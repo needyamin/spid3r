@@ -17,6 +17,7 @@ Spid3r is a general-purpose programming language (`.matrix` / `.mt`) designed fo
 
 <p align="center">
   <a href="https://spid3r-spkg.github.io/"><strong>📦 Package Registry</strong></a> ·
+   <a href="https://github.com/spid3r-spkg/spkg"><strong>📦 Package Manager</strong></a> ·
   <a href="docs/html/doc.html">📚 Documentation</a> ·
   <a href="docs/html/package.html">📦 Package Guide</a> ·
   <a href="docs/html/playground.html">💻 Playground</a> ·
@@ -128,6 +129,20 @@ SPID3R_SIGN_KEY=<64-hex-seed> spkg publish --to-dir ./registry
 | Project `.matrix` / `.mt` | Local workspace source | Shipped |
 | Vendored packages & wheels | Zero install scripts · SHA-256 lock + fail-closed Ed25519 (`spkg verify` / `audit` / `--frozen`) | Shipped |
 | Native C FFI (`extern fn`) | Trusted C ABI + verified vendored `[ffi]` auto-linking (AOT only) | Shipped |
+
+## SPKM Spid3r Package Manager
+
+**A self-hosted, standard package manager for the Spid3r language written in Spid3r.**
+
+<img width="1177" height="787" alt="Package Manager" src="https://github.com/user-attachments/assets/bacb7f37-98aa-4220-b9ce-e7919102b29c" />
+
+spkm is a complete, from-scratch package manager implementing the same thin-index
+registry protocol, lockfile format and vendor layout as the reference `spkg`
+tool — so it is a drop-in replacement and a proof that the ecosystem tooling
+can be written in the language it serves.
+
+<a href="https://github.com/spid3r-spkg/spkg/releases"><strong>📦 Download Latest Releases</strong></a> 
+
 
 ## Toolchain & component CLIs
 
