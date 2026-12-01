@@ -124,6 +124,27 @@ fn expect_c(st, code, what) {
     perr(st, "expected " + what + ", found " + describe(st));
 }
 
+fn expect_stmt_semi(st, stmt_kw) {
+    if eat_c(st, K_SEMI) {
+        return;
+    }
+    let prev = prev_span(st);
+    let cur = tsp(st);
+    if kd(st) != K_EOF and cur[0] > prev[0] {
+        throw [
+            "expected ';' to end this " + stmt_kw + " (before " + describe(st) + " on line " + string(cur[0]) + ")",
+            prev[0],
+            prev[1],
+            prev[2],
+        ];
+    }
+    let sp = cur;
+    if kd(st) == K_EOF {
+        sp = prev;
+    }
+    throw ["expected ';' after " + stmt_kw + ", found " + describe(st), sp[0], sp[1], sp[2]];
+}
+
 fn expect_ident(st) {
     if kd(st) == K_IDENT {
         let name = kv(st);
@@ -763,15 +784,19 @@ fn parse_block(st) {
     expect_c(st, K_LBRACE, "'{'");
     let start = prev_span(st);
     let stmts = [];
+    let max_depth = 0;
     while not at_c(st, K_RBRACE) {
         if at_eof(st) {
             let n = st[0].len();
             throw ["unterminated block; expected '}'", start[0], start[1], start[2]];
         }
+        st[7] = 0;
         stmts.push(parse_statement(st));
+        max_depth = p_max_i(max_depth, st[7]);
     }
     let end = expect_kw_rbrace(st);
     st[4] -= 1;
+    st[7] = max_depth;
     return n_block(stmts, join(start, end));
 }
 
@@ -903,7 +928,7 @@ fn parse_let_tuple(st, vis) {
     expect_c(st, K_ASSIGN, "'=' before the value");
     let value = parse_expr(st);
     let sp = join(start, nsp(value));
-    expect_c(st, K_SEMI, "';' after the let");
+    expect_stmt_semi(st, "let");
     return n_let_tuple(vis, names, value, sp);
 }
 
@@ -928,7 +953,7 @@ fn parse_let_inner(st, with_semi, eat_let) {
         value = parse_expr(st);
     }
     if with_semi {
-        expect_c(st, K_SEMI, "';' after let");
+        expect_stmt_semi(st, "let");
     }
     return n_let("private", name, ty, value, sp);
 }
@@ -942,7 +967,7 @@ fn parse_const(st) {
     }
     expect_c(st, K_ASSIGN, "'=' in const declaration");
     let value = parse_expr(st);
-    expect_c(st, K_SEMI, "';' after const");
+    expect_stmt_semi(st, "const");
     return n_const("private", name, ty, value, sp);
 }
 
@@ -998,7 +1023,9 @@ fn parse_if_expr(st) {
 
 fn parse_if_expr_after_kw(st, sp) {
     let cond = parse_expr(st);
+    let max_depth = st[7];
     let then = parse_value_block(st);
+    max_depth = p_max_i(max_depth, st[7]);
     let els = null;
     if eat_kw(st, "elif") {
         let elif_sp = prev_span(st);
@@ -1008,6 +1035,7 @@ fn parse_if_expr_after_kw(st, sp) {
         st[4] += 1;
         let nested = parse_if_expr_after_kw(st, elif_sp);
         st[4] -= 1;
+        max_depth = p_max_i(max_depth, st[7]);
         els = n_block([n_expr_stmt(nested)], nsp(nested));
     } else if eat_kw(st, "else") {
         if at_kw(st, "if") {
@@ -1017,11 +1045,16 @@ fn parse_if_expr_after_kw(st, sp) {
             st[4] += 1;
             let nested = parse_if_expr(st);
             st[4] -= 1;
+            max_depth = p_max_i(max_depth, st[7]);
             els = n_block([n_expr_stmt(nested)], nsp(nested));
         } else {
             els = parse_value_block(st);
+            max_depth = p_max_i(max_depth, st[7]);
         }
     }
+    let depth = max_depth + 1;
+    p_check_expr_depth(st, depth);
+    st[7] = depth;
     let end_span = nsp(then);
     if els != null {
         end_span = nsp(els);
@@ -1034,6 +1067,7 @@ fn parse_match_expr(st) {
     let start = expect_kw_n(st, "match");
     expect_c(st, K_LPAREN, "'(' after match");
     let scrutinee = parse_expr(st);
+    let max_depth = st[7];
     expect_c(st, K_RPAREN, "')' after the matched value");
     expect_c(st, K_LBRACE, "'{' to open the match arms");
     let arms = [];
@@ -1049,20 +1083,26 @@ fn parse_match_expr(st) {
             st[6] = true;
             let g = parse_expr(st);
             st[6] = prev;
+            max_depth = p_max_i(max_depth, st[7]);
             guard = g;
         }
         expect_c(st, K_FATARROW, "'=>' after the pattern");
         let body = null;
         if at_c(st, K_LBRACE) and not is_map_literal_at_lbrace(st) {
             body = parse_value_block(st);
+            max_depth = p_max_i(max_depth, st[7]);
         } else {
             let e = parse_expr(st);
+            max_depth = p_max_i(max_depth, st[7]);
             body = n_block([n_expr_stmt(e)], nsp(e));
         }
         arms.push(n_match_arm(pattern, guard, body, join(arm_start, nsp(body))));
         let _comma = eat_c(st, K_COMMA);
     }
     let end = expect_kw_rbrace(st);
+    let depth = max_depth + 1;
+    p_check_expr_depth(st, depth);
+    st[7] = depth;
     return n_match(scrutinee, arms, join(start, end));
 }
 
@@ -1398,8 +1438,21 @@ fn parse_shift(st) {
     return left;
 }
 
-fn parse_cmp(st) {
+fn parse_range(st) {
     let left = parse_shift(st);
+    let depth = st[7];
+    if eat_c(st, K_DOTDOT) {
+        let right = parse_shift(st);
+        depth = p_max_i(depth, st[7]) + 1;
+        p_check_expr_depth(st, depth);
+        left = bit_call("range", left, right);
+    }
+    st[7] = depth;
+    return left;
+}
+
+fn parse_cmp(st) {
+    let left = parse_range(st);
     let depth = st[7];
     while true {
         let op = null;
@@ -1420,7 +1473,7 @@ fn parse_cmp(st) {
             break;
         }
         p_adv(st);
-        let right = parse_shift(st);
+        let right = parse_range(st);
         depth = p_max_i(depth, st[7]) + 1;
         p_check_expr_depth(st, depth);
         left = n_binary(op, left, right, join(nsp(left), nsp(right)));
@@ -1534,6 +1587,15 @@ fn parse_unary_inner(st) {
         p_check_expr_depth(st, d);
         st[7] = d;
         return n_unary("Not", e, join(sp, nsp(e)));
+    }
+    if at_c(st, K_TILDE) {
+        p_adv(st);
+        let e = parse_unary(st);
+        let d = st[7] + 1;
+        p_check_expr_depth(st, d);
+        st[7] = d;
+        let full = join(sp, nsp(e));
+        return n_call(n_ident("bit_xor", sp), [e, n_int(-1, sp)], full);
     }
     if at_c(st, K_MINUS) {
         p_adv(st);
@@ -1758,7 +1820,26 @@ fn parse_primary(st) {
     }
     if k == K_KW and kv(st) == "new" {
         p_adv(st);
-        let cls = expect_ident(st)[0];
+        let cls_id = expect_ident(st);
+        let cls = cls_id[0];
+        let cls_sp = cls_id[1];
+        if eat_c(st, K_DOT) {
+            let obj = n_ident(cls, cls_sp);
+            let mem_id = expect_ident(st);
+            let mem = mem_id[0];
+            let mem_sp = mem_id[1];
+            while eat_c(st, K_DOT) {
+                obj = n_field(mem, obj, join(nsp(obj), mem_sp));
+                let next_id = expect_ident(st);
+                mem = next_id[0];
+                mem_sp = next_id[1];
+            }
+            let args = parse_args(st);
+            let depth = st[7] + 1;
+            p_check_expr_depth(st, depth);
+            st[7] = depth;
+            return n_method(mem, obj, args, join(sp, prev_span(st)));
+        }
         let args = parse_args(st);
         let depth = st[7] + 1;
         p_check_expr_depth(st, depth);
@@ -1767,6 +1848,9 @@ fn parse_primary(st) {
     }
     if k == K_KW and (kv(st) == "fn" or kv(st) == "async") {
         let f = parse_fn(st, true, null, false);
+        let depth = st[7] + 1;
+        p_check_expr_depth(st, depth);
+        st[7] = depth;
         return n_fn_expr(f);
     }
     if k == K_LBRACE {
@@ -1808,6 +1892,9 @@ fn parse_primary(st) {
 
 fn parse_ident_arrow(st, name, sp) {
     let body = parse_arrow_body(st);
+    let depth = st[7] + 1;
+    p_check_expr_depth(st, depth);
+    st[7] = depth;
     return n_fn_expr(n_fnproto("private", false, false, null, [n_param(name, null, null, sp)], null, [], body, join(sp, nsp(body))));
 }
 
@@ -1819,6 +1906,9 @@ fn parse_paren_arrow(st, sp) {
     }
     expect_c(st, K_FATARROW, "'=>' after arrow parameters");
     let body = parse_arrow_body(st);
+    let depth = st[7] + 1;
+    p_check_expr_depth(st, depth);
+    st[7] = depth;
     return n_fn_expr(n_fnproto("private", false, false, null, params, ret, [], body, join(sp, nsp(body))));
 }
 

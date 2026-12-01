@@ -40,7 +40,7 @@ public fn op(name) {
         "end_try", "throw", "await", "spawn", "import", "class", "truthy",
         "for_each_init", "len", "enter_finally", "dup", "dup2", "capture_sync",
         "uncapture", "import_as", "define_const", "super_ctor", "super_method",
-        "field_get_soft", "rotate"];
+        "field_get_soft", "rotate", "iadd", "isub", "imul", "idiv", "imod"];
     let i = 0;
     while i < names.len() {
         if names[i] == name {
@@ -1398,15 +1398,15 @@ fn compile_assign(fr_stack, ci, target, op, value, importer_file, embedded, keys
 }
 
 fn emit_binop(fr, op) {
-    let oc = "add";
+    let oc = "iadd";
     if op == "SubAssign" {
-        oc = "sub";
+        oc = "isub";
     } else if op == "MulAssign" {
-        oc = "mul";
+        oc = "imul";
     } else if op == "DivAssign" {
-        oc = "div";
+        oc = "idiv";
     } else if op == "ModAssign" {
-        oc = "mod";
+        oc = "imod";
     }
     emit_op(fr[0], oc);
     return;

@@ -172,7 +172,8 @@ spid3r build app.matrix -o App.exe --release --icon app.ico --subsystem windows
 | `--icon <path.ico>` | Embeds the icon as `RT_ICON` + `RT_GROUP_ICON`; every size in the file is kept. |
 | `--subsystem windows` | PE subsystem `2` (GUI) instead of `3`, plus `-entry:mainCRTStartup`. Windows allocates no console. Windows-only; ignored by the ELF/Mach-O linkers. |
 | `--allow-gui` | Build a program that uses GUI natives even though the AOT runtime does not link the bridge. |
-| `--embed <path>` | Appends a file or directory to the executable so `gui --payload` can run it in place. Repeatable; relative paths resolve beside the source. |
+| `--embed <path>` | Appends a file or directory inside the source tree to the executable so `gui --payload` can run it in place. Repeatable; relative paths resolve beside the source; paths outside the source directory are rejected (use `--staging`). |
+| `--staging <path>` | Appends an external build/staging file or directory to the payload, re-rooting its contents into the payload root (repeatable). |
 | `--bundle-runtime` | Also appends the running `spid3r` executable, so the app starts its own runtime copy on a machine with no Spid3r installed. Implies a payload. |
 | `--product-name` / `--version` | `RT_VERSION` metadata (Properties → Details). |
 
@@ -220,7 +221,11 @@ spid3r build app.matrix -o App.exe --allow-gui --subsystem windows \
 Relative `--embed` paths resolve beside the source file, and the embedded names
 keep that layout (`ui/index.html`, `ui/app.js`). `spid3r gui --payload App.exe`
 then reads them out of the binary and serves `ui/` from memory over the
-`spid3r://app/` protocol — no temp directory, no sidecar files.
+`spid3r://app/` protocol — no temp directory, no sidecar files. If the payload
+embeds no `.html` page and `--html` is omitted, `gui --payload` falls back to
+the built-in bridge page (so `gui_set_html(...)` apps work without a separate
+HTML file). If multiple programs are embedded without a `main.matrixc` /
+`main.matrix` entry, pass `--entry <name>` to select one explicitly.
 
 The same flag also accepts a loose layout: with no payload present it falls back
 to a `.matrix` and `ui/` beside the executable, so a build made without `--embed`

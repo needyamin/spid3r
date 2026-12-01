@@ -90,7 +90,7 @@ fn fmt_tok_text_len(tok, range) {
     if k == K_KW {
         return tok[1].len();
     }
-    if k == K_EQEQ or k == K_BANGEQ or k == K_LE or k == K_GE or k == K_PLUSEQ or k == K_MINUSEQ or k == K_STAREQ or k == K_SLASHEQ or k == K_PERCENTEQ or k == K_ARROW or k == K_AMPAMP or k == K_PIPEPIPE {
+    if k == K_EQEQ or k == K_BANGEQ or k == K_LE or k == K_GE or k == K_PLUSEQ or k == K_MINUSEQ or k == K_STAREQ or k == K_SLASHEQ or k == K_PERCENTEQ or k == K_ARROW or k == K_AMPAMP or k == K_PIPEPIPE or k == K_DOTDOT {
         return 2;
     }
     if k == K_EOF {
@@ -101,7 +101,7 @@ fn fmt_tok_text_len(tok, range) {
 
 fn fmt_needs_space(prev, next) {
     let nk = next[0];
-    if nk == K_COMMA or nk == K_SEMI or nk == K_COLON or nk == K_DOT or nk == K_RPAREN or nk == K_RBRACKET {
+    if nk == K_COMMA or nk == K_SEMI or nk == K_COLON or nk == K_DOT or nk == K_DOTDOT or nk == K_RPAREN or nk == K_RBRACKET {
         return false;
     }
     let pk = prev[0];
@@ -120,10 +120,10 @@ fn fmt_needs_space(prev, next) {
         }
         return true;
     }
-    if nk == K_MINUS or nk == K_PLUS {
+    if nk == K_MINUS or nk == K_PLUS or nk == K_TILDE {
         return not (pk == K_LPAREN or pk == K_LBRACKET or pk == K_DOT);
     }
-    if pk == K_LPAREN or pk == K_LBRACKET or pk == K_DOT {
+    if pk == K_LPAREN or pk == K_LBRACKET or pk == K_DOT or pk == K_DOTDOT {
         return false;
     }
     return true;
@@ -542,6 +542,8 @@ public fn fmt_format_source(src, path) {
                 }
             } else if tkind == K_DOT {
                 fmt_put_ascii(st, ".");
+            } else if tkind == K_DOTDOT {
+                fmt_put_ascii(st, "..");
             } else if tkind == K_ARROW {
                 fmt_put_ascii(st, "->");
             } else if tkind == K_KW {
@@ -557,12 +559,27 @@ public fn fmt_format_source(src, path) {
                     fmt_put_ascii(st, "+");
                 }
                 st["after_unary"] = unary;
+            } else if tkind == K_TILDE {
+                fmt_put_ascii(st, "~");
+                st["after_unary"] = true;
             } else {
                 fmt_put_raw(st, raws[tok_i]);
             }
 
-            st["cur_out_src_line"] = tline;
-            st["last_src_line"] = tline;
+            let end_line = tline;
+            if tkind == K_STR or tkind == K_INTERP {
+                let rbs = bytes(raws[tok_i]);
+                let ri = 0;
+                let rn = rbs.len();
+                while ri < rn {
+                    if rbs[ri] == 10 {
+                        end_line += 1;
+                    }
+                    ri += 1;
+                }
+            }
+            st["cur_out_src_line"] = end_line;
+            st["last_src_line"] = end_line;
             st["first"] = false;
             st["last_was_comment"] = false;
             prev_tok = tok;
@@ -636,24 +653,195 @@ fn fmt_collect_matrix_files(dir) {
     return out;
 }
 
+// Simple glob matcher supporting `*` and `?` (LB-52).
+fn fmt_glob_match(pat, text) {
+    let pb = bytes(pat);
+    let tb = bytes(text);
+    let plen = pb.len();
+    let tlen = tb.len();
+    let pi = 0;
+    let ti = 0;
+    let star_p = -1;
+    let star_t = 0;
+    while ti < tlen {
+        if pi < plen and (pb[pi] == 63 or pb[pi] == tb[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < plen and pb[pi] == 42 {
+            star_p = pi;
+            pi += 1;
+            star_t = ti;
+        } else if star_p >= 0 {
+            pi = star_p + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < plen and pb[pi] == 42 {
+        pi += 1;
+    }
+    return pi == plen;
+}
+
+fn fmt_norm_slashes(s) {
+    let parts = s.split("\\");
+    return parts.join("/");
+}
+
+fn fmt_pattern_matches(raw_pat, rel_path) {
+    let pat = fmt_norm_slashes(raw_pat.trim());
+    if pat.len() == 0 {
+        return false;
+    }
+    let rel = fmt_norm_slashes(rel_path);
+    if fmt_starts_with(rel, "./") {
+        rel = rel.slice(2, rel.len());
+    }
+    let dir_only = fmt_ends_with(pat, "/");
+    while fmt_ends_with(pat, "/") {
+        pat = pat.slice(0, pat.len() - 1);
+    }
+    let anchored = fmt_starts_with(pat, "/");
+    while fmt_starts_with(pat, "/") {
+        pat = pat.slice(1, pat.len());
+    }
+    if pat.len() == 0 {
+        return false;
+    }
+    let has_slash = pat.contains("/");
+    if dir_only {
+        if rel == pat or fmt_starts_with(rel, pat + "/") {
+            return true;
+        }
+        if not anchored and not has_slash {
+            for seg in rel.split("/") {
+                if fmt_glob_match(pat, seg) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if has_slash {
+        let pat2 = pat;
+        if fmt_starts_with(pat2, "**/") {
+            pat2 = pat2.slice(3, pat2.len());
+        }
+        if fmt_glob_match(pat, rel) or fmt_glob_match(pat2, rel) {
+            return true;
+        }
+        if not anchored {
+            let segs = rel.split("/");
+            let k = 1;
+            while k < segs.len() {
+                let tail_parts = [];
+                let j = k;
+                while j < segs.len() {
+                    tail_parts.push(segs[j]);
+                    j += 1;
+                }
+                let tail = tail_parts.join("/");
+                if fmt_glob_match(pat, tail) or fmt_glob_match(pat2, tail) {
+                    return true;
+                }
+                k += 1;
+            }
+        }
+        return false;
+    }
+    let segs = rel.split("/");
+    for seg in segs {
+        if fmt_glob_match(pat, seg) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn fmt_load_gitignore(dir) {
+    let rules = [];
+    let gi = fmt_join_path(dir, ".gitignore");
+    if is_file(gi) {
+        let rr = read_file(gi);
+        if rr.is_ok() {
+            let lines = fmt_normalize_lf(rr.unwrap()).split("\n");
+            for raw_line in lines {
+                let line = raw_line.trim();
+                if line.len() == 0 or fmt_starts_with(line, "#") {
+                    continue;
+                }
+                if fmt_starts_with(line, "!") {
+                    let neg = line.slice(1, line.len());
+                    if neg.len() > 0 {
+                        rules.push([true, neg]);
+                    }
+                } else {
+                    rules.push([false, line]);
+                }
+            }
+        }
+    }
+    return rules;
+}
+
+fn fmt_is_ignored(rules, rel) {
+    let ignored = false;
+    for rule in rules {
+        if fmt_pattern_matches(rule[1], rel) {
+            ignored = not rule[0];
+        }
+    }
+    return ignored;
+}
+
+fn fmt_is_excluded(excludes, rel) {
+    for pat in excludes {
+        if fmt_pattern_matches(pat, rel) {
+            return true;
+        }
+    }
+    return false;
+}
+
 public fn fmt_run_cli(argv) {
     let check = false;
+    let excludes = [];
     let files = [];
-    for a in argv {
+    let i = 0;
+    while i < argv.len() {
+        let a = argv[i];
         if a == "--check" {
             check = true;
+        } else if a == "--exclude" {
+            i += 1;
+            if i >= argv.len() {
+                eprint("error[usage]: --exclude needs a glob pattern\n");
+                return 2;
+            }
+            excludes.push(argv[i]);
+        } else if fmt_starts_with(a, "--exclude=") {
+            let pat = a.slice(10, a.len());
+            if pat.len() == 0 {
+                eprint("error[usage]: --exclude needs a non-empty glob pattern\n");
+                return 2;
+            }
+            excludes.push(pat);
         } else if fmt_starts_with(a, "--") {
             eprint("error[usage]: unknown option '" + a + "'\n");
             return 2;
         } else {
             files.push(a);
         }
+        i += 1;
     }
 
     if files.len() == 0 {
         let bench_dir = if is_dir("benchmarks/spid3r") { "benchmarks/spid3r" } else { "benchmarks" };
         for dir in ["examples", bench_dir] {
             if is_dir(dir) {
+                let gi_rules = fmt_load_gitignore(dir);
                 let r = list_dir(dir);
                 if not r.is_ok() {
                     eprint("error[usage]: cannot read " + dir + "/: " + string(r.unwrap_err()) + "\n");
@@ -662,7 +850,10 @@ public fn fmt_run_cli(argv) {
                 let found = [];
                 for name in r.unwrap() {
                     if fmt_is_source_name(name) {
-                        found.push(fmt_join_path(dir, name));
+                        let full = fmt_join_path(dir, name);
+                        if not fmt_is_ignored(gi_rules, name) and not fmt_is_ignored(gi_rules, full) and not fmt_is_excluded(excludes, name) and not fmt_is_excluded(excludes, full) {
+                            found.push(full);
+                        }
                     }
                 }
                 found.sort();
@@ -679,8 +870,10 @@ public fn fmt_run_cli(argv) {
     }
 
     let expanded = [];
+    let any_filtered = false;
     for arg in files {
         if is_dir(arg) {
+            let gi_rules = fmt_load_gitignore(arg);
             let found = [];
             try {
                 found = fmt_collect_matrix_files(arg);
@@ -693,11 +886,23 @@ public fn fmt_run_cli(argv) {
                 return 2;
             }
             for f in found {
+                let rel = basename(f);
+                if fmt_is_ignored(gi_rules, rel) or fmt_is_ignored(gi_rules, f) or fmt_is_excluded(excludes, rel) or fmt_is_excluded(excludes, f) {
+                    any_filtered = true;
+                    continue;
+                }
                 expanded.push(f);
             }
         } else {
+            if fmt_is_excluded(excludes, arg) {
+                any_filtered = true;
+                continue;
+            }
             expanded.push(arg);
         }
+    }
+    if expanded.len() == 0 and any_filtered {
+        return 0;
     }
 
     let changed = 0;

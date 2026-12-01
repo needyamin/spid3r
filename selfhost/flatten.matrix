@@ -520,6 +520,8 @@ fn fl_rewrite_top_stmt(s, prefix, top_names, scopes) {
 // bound as a private const so rebinding the alias is a const violation.
 fn fl_build_namespace_const(alias, own, sp) {
     let args = [];
+    args.push(["Str", "__spid3r_ns__", sp]);
+    args.push(["Str", alias, sp]);
     for exp in own[1] {
         args.push(["Str", exp, sp]);
         args.push(["Ident", "__mod_" + alias + "_" + exp, sp]);

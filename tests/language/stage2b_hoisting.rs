@@ -174,7 +174,7 @@ fn logical_operators_still_short_circuit_when_hoisting() {
     both(
         "hoist_logic",
         "fn side(n) {\n    println(\"s{n}\");\n    return n;\n}\nfn main() {\n    println(false and (if (true) { side(1) } else { 0 }));\n    println(true or (if (true) { side(2) } else { 0 }));\n    println(true and (if (true) { side(3) } else { 0 }));\n    return 0;\n}\n",
-        "false\ntrue\ns3\n3",
+        "false\ntrue\ns3\ntrue",
     );
 }
 

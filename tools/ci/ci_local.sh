@@ -95,7 +95,7 @@ if [ "$QUICK" -eq 1 ]; then
   STAGE0="target/debug/spid3r${EXE_SUF}"
 else
   step "Build slim release runtime staticlib (native)" \
-    cargo build --release --locked --lib --no-default-features --features native
+    cargo build --release --locked --lib --no-default-features --features native,tls
   mkdir -p "$TMP_DIR/rt-native"
   cp -f "target/release/${LIB_NAME}" "$TMP_DIR/rt-native/${LIB_NAME}"
   step "Build release stage0 (gui+native+tls)" \

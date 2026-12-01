@@ -135,3 +135,13 @@ optimization.
   via general superinstructions, `src/vm/mod.rs:1877-2000` will be deleted and `REGION2_MAX_COUNT` in
   `tests/vm_integrity_guard.rs` tightened to `0`.
 
+## Benchmarking Caveat: Optimizer Dead-Code & Loop Fusion (`LB-48`)
+
+Both the VM bytecode optimizer (`src/vm/opt.rs`) + runtime loop superinstructions and the LLVM AOT backend aggressively optimize or eliminate work whose results are never observed.
+
+- **Always consume benchmark results** (e.g., print or assert the final accumulator/checksum outside the timed region).
+- **Compare against `--no-opt`** (`spid3r run --engine vm --no-opt`) to separate raw VM dispatch overhead from optimizer + superinstruction effects.
+- **Inspect optimizer activity with `--prof`:** `spid3r run --engine vm --prof` prints the per-opcode execution table along with `optimizer: chunks=... folded=... removed=... rotated_loops=...` so eliminated instructions and rotated loops are visible.
+- **Use sub-millisecond monotonic clocks (`LB-43`):** prefer `now_us()` or `now_ns()` over `now_ms()` when timing fast native AOT kernels or small collections.
+
+

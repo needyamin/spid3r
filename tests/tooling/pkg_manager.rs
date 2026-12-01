@@ -1565,4 +1565,94 @@ mod r8_tests {
         let _ = srv_handle.join();
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// Phase 8 (`LB-14`): `pack`, `publish`, and `vendor` accept safe static
+    /// web/UI files under `assets/` while rejecting executables/binaries.
+    #[test]
+    fn phase8_lb14_pack_publish_and_vendor_assets_policy() {
+        let root = temp_dir("lb14_assets");
+        let pkg = root.join("ui_pkg");
+        write_file(
+            &pkg.join("spider.toml"),
+            "[package]\nname = \"ui_pkg\"\nversion = \"0.1.0\"\nentry = \"src/lib.matrix\"\n",
+        );
+        write_file(
+            &pkg.join("src/lib.matrix"),
+            "public fn greet() { return \"hi\"; }\n",
+        );
+        write_file(
+            &pkg.join("assets/index.html"),
+            "<!doctype html><html><body>UI</body></html>\n",
+        );
+        write_file(&pkg.join("assets/ui/app.js"), "console.log('ok');\n");
+
+        // 1. `pack` includes assets/ entries cleanly.
+        let pack_out = run_spid3r(&pkg, &["pack"], &[]);
+        assert!(
+            pack_out.status.success(),
+            "pack with safe assets/ failed: {}",
+            String::from_utf8_lossy(&pack_out.stderr)
+        );
+        let tar_bytes = std::fs::read(pkg.join("dist/ui_pkg-0.1.0.tar")).expect("read tar");
+        let entries = spid3r_lang::pkg::tar::read_tar(&tar_bytes).expect("parse tar");
+        assert!(
+            entries.iter().any(|(n, _)| n == "assets/index.html"),
+            "expected assets/index.html in tar: {:?}",
+            entries.iter().map(|(n, _)| n).collect::<Vec<_>>()
+        );
+        assert!(
+            entries.iter().any(|(n, _)| n == "assets/ui/app.js"),
+            "expected assets/ui/app.js in tar"
+        );
+
+        // 2. `publish --to-dir` publishes `assets/` alongside `src/` and `package.tar`.
+        let reg = root.join("reg");
+        let pub_out = run_spid3r(&pkg, &["publish", "--to-dir", reg.to_str().unwrap()], &[]);
+        assert!(
+            pub_out.status.success(),
+            "publish with assets/ failed: {}",
+            String::from_utf8_lossy(&pub_out.stderr)
+        );
+        assert!(reg.join("ui_pkg/0.1.0/assets/index.html").is_file());
+
+        // 3. Vendoring copies safe assets into `vendor/ui_pkg/_assets/` without
+        // breaking `sha256.txt` verification.
+        let app = root.join("consumer");
+        write_file(
+            &app.join("spider.toml"),
+            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(&app.join("src/main.matrix"), "fn main() { return 0; }\n");
+        let add_out = run_spid3r(&app, &["add", "ui_pkg", "--path", "../ui_pkg"], &[]);
+        assert!(
+            add_out.status.success(),
+            "add ui_pkg failed: {}",
+            String::from_utf8_lossy(&add_out.stderr)
+        );
+        assert!(
+            app.join("vendor/ui_pkg/_assets/index.html").is_file(),
+            "vendored _assets/index.html missing"
+        );
+        let verify_out = run_spid3r(&app, &["verify"], &[]);
+        assert!(
+            verify_out.status.success(),
+            "verify after vendoring assets/ failed: {}",
+            String::from_utf8_lossy(&verify_out.stderr)
+        );
+
+        // 4. Disallowed executable inside `assets/` is rejected by `pack`.
+        write_file(&pkg.join("assets/evil.exe"), "MZ");
+        let bad_pack = run_spid3r(&pkg, &["pack"], &[]);
+        assert!(
+            !bad_pack.status.success(),
+            "pack must reject .exe inside assets/"
+        );
+        assert!(
+            String::from_utf8_lossy(&bad_pack.stderr).contains("disallowed asset extension"),
+            "stderr: {}",
+            String::from_utf8_lossy(&bad_pack.stderr)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

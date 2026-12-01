@@ -416,3 +416,91 @@ fn gh8b_multiline_map_literals_and_comments_converge_in_one_pass() {
         check_roundtrip(name, src);
     }
 }
+
+#[test]
+fn lb51_multiline_raw_string_keeps_semicolon_attached_and_formats_tilde() {
+    let src = "fn main() {\n    let drawer_resize_js = r#\"\n(function(){ return 1; })();\n\"#;\n    let mask = (~0x0f) & 0xff;\n    println(drawer_resize_js);\n    println(mask);\n    return 0;\n}\n";
+    let file: Arc<str> = Arc::from("<lb51>");
+    let out = format_source(src, &file).expect("fmt lb51");
+    assert!(
+        out.contains("\"#;\n"),
+        "LB-51: trailing `;` must stay attached to closing `\"#`:\n{out}"
+    );
+    assert!(
+        !out.contains("\n;\n"),
+        "LB-51: formatter must not emit a standalone bare `;`:\n{out}"
+    );
+    assert!(
+        out.contains("(~0x0f) & 0xff"),
+        "LB-31: unary `~` must stay tight to its operand:\n{out}"
+    );
+    assert_eq!(
+        out, src,
+        "LB-51 canonical source should already be formatted"
+    );
+    check_roundtrip("lb51-raw-string", src);
+}
+
+/// Phase 8 (`LB-52`): `spid3r fmt` supports repeatable `--exclude <glob>` and
+/// honours `.gitignore` when scanning directories.
+#[test]
+fn phase8_lb52_fmt_exclude_and_gitignore() {
+    use std::process::Command;
+    let dir = std::env::temp_dir().join(format!("spid3r_fmt_lb52_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+
+    std::fs::write(dir.join(".gitignore"), "ignored*.matrix\n").expect("write gitignore");
+    std::fs::write(dir.join("clean.matrix"), "fn main() {\n    return 0;\n}\n")
+        .expect("write clean");
+    std::fs::write(dir.join("_dbg_scratch.matrix"), "fn main(){return 1;}\n").expect("write dbg");
+    std::fs::write(dir.join("ignored_tmp.matrix"), "fn main(){return 2;}\n")
+        .expect("write ignored");
+
+    // With `--exclude "_dbg*"`, both `_dbg_scratch.matrix` (--exclude) and
+    // `ignored_tmp.matrix` (.gitignore) are skipped -> `--check` exits 0!
+    let ok = Command::new(env!("CARGO_BIN_EXE_spid3r"))
+        .args([
+            "fmt",
+            "--check",
+            "--exclude",
+            "_dbg*",
+            dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("fmt --check --exclude");
+    assert!(
+        ok.status.success(),
+        "LB-52: --exclude + .gitignore should pass:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let ok_stdout = String::from_utf8_lossy(&ok.stdout);
+    assert!(ok_stdout.contains("clean.matrix"), "stdout={ok_stdout}");
+    assert!(
+        !ok_stdout.contains("_dbg_scratch.matrix") && !ok_stdout.contains("ignored_tmp.matrix"),
+        "excluded/ignored files must not be checked: {ok_stdout}"
+    );
+
+    // Without `--exclude`, `_dbg_scratch.matrix` fails `--check`, while
+    // `ignored_tmp.matrix` is still ignored by `.gitignore`.
+    let fail = Command::new(env!("CARGO_BIN_EXE_spid3r"))
+        .args(["fmt", "--check", dir.to_str().unwrap()])
+        .output()
+        .expect("fmt --check");
+    assert!(
+        !fail.status.success(),
+        "LB-52: unexcluded messy file must fail --check"
+    );
+    let fail_stdout = String::from_utf8_lossy(&fail.stdout);
+    assert!(
+        fail_stdout.contains("would reformat") && fail_stdout.contains("_dbg_scratch.matrix"),
+        "stdout={fail_stdout}"
+    );
+    assert!(
+        !fail_stdout.contains("ignored_tmp.matrix"),
+        ".gitignore must still exclude ignored_tmp.matrix: {fail_stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

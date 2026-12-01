@@ -8113,43 +8113,9 @@ impl<'ctx> Ir<'ctx> {
                 Ok(self.builder.build_float_mul(lhs, rhs, &n).unwrap())
             }
             BinOp::Div => {
-                let f64_t = self.ctx.f64_type();
-                let is_zero_raw = self
-                    .builder
-                    .build_float_compare(FloatPredicate::OEQ, rhs, f64_t.const_float(0.0), "fdivz")
-                    .unwrap();
-                let is_zero = self.expect_i1(is_zero_raw, false);
-                let fast_bb = self.new_block("fdiv.fast");
-                let slow_bb = self.new_block("fdiv.slow");
-                let cont_bb = self.new_block("fdiv.cont");
-                self.builder
-                    .build_conditional_branch(is_zero, slow_bb, fast_bb)
-                    .unwrap();
-
-                self.builder.position_at_end(fast_bb);
+                // IEEE-754 float division (`1.0 / 0.0 = inf`, `-1.0 / 0.0 = -inf`, `0.0 / 0.0 = NaN`).
                 let fnm = self.tmp_name("fdiv");
-                let fast = self.builder.build_float_div(lhs, rhs, &fnm).unwrap();
-                let fast_from = self.cur_block().unwrap();
-                self.br_to(cont_bb);
-
-                self.builder.position_at_end(slow_bb);
-                let bl = self.v_float_from_f64(lhs);
-                let br = self.v_float_from_f64(rhs);
-                let bv = self.call_binop(bl, br, binop_code(BinOp::Div));
-                self.throw_guard();
-                let tof = self.tramp("spid3r_to_f64", &[self.ptr_ty().into()], Some(f64_t.into()));
-                let call_r = self.builder.build_call(tof, &[bv.into()], "f64").unwrap();
-                let slow = match call_r.try_as_basic_value() {
-                    inkwell::values::ValueKind::Basic(v) => v.into_float_value(),
-                    _ => unreachable!(),
-                };
-                let slow_from = self.cur_block().unwrap();
-                self.br_to(cont_bb);
-
-                self.builder.position_at_end(cont_bb);
-                let phi = self.builder.build_phi(f64_t, "fdiv.phi").unwrap();
-                phi.add_incoming(&[(&fast, fast_from), (&slow, slow_from)]);
-                Ok(phi.as_basic_value().into_float_value())
+                Ok(self.builder.build_float_div(lhs, rhs, &fnm).unwrap())
             }
             _ => unreachable!(),
         }
@@ -12533,13 +12499,18 @@ impl<'ctx> Ir<'ctx> {
         let cb_id = self.cb_counter;
         self.cb_counter += 1;
 
-        let v2_ty = self.val_v2_ty();
-        let slot_gv = self
-            .module
-            .add_global(v2_ty, None, &format!("__spid3r_cb_slot_{cb_id}"));
-        slot_gv.set_initializer(&v2_ty.const_zero());
-        slot_gv.set_linkage(Linkage::Internal);
-        self.copy_v2(slot_gv.as_pointer_value(), closure_v);
+        // Store the callback closure in the runtime global table (owned `Value`,
+        // immune to thread-local `AOT_HEAP` sweeps and rope ring evictions).
+        let cb_slot_name = format!("__spid3r_cb_slot_{cb_id}");
+        let (cb_name_ptr, _) = self.str_global(&cb_slot_name);
+        let f_gset = self.tramp(
+            "spid3r_global_set",
+            &[self.ptr_ty().into(), self.ptr_ty().into()],
+            None,
+        );
+        self.builder
+            .build_call(f_gset, &[cb_name_ptr.into(), closure_v.into()], "")
+            .unwrap();
 
         let mut llvm_params: Vec<inkwell::types::BasicMetadataTypeEnum<'ctx>> =
             Vec::with_capacity(param_tys.len());
@@ -12567,8 +12538,9 @@ impl<'ctx> Ir<'ctx> {
         let saved_ret_slots = std::mem::take(&mut self.ret_slots);
         let saved_frame_ph = self.frame_base_placeholder.take();
         let saved_frame_cnt = std::mem::replace(&mut self.frame_slot_count, 0);
+        self.begin_v2_frame();
 
-        let clos = slot_gv.as_pointer_value();
+        let clos = self.call1p("spid3r_global_get", cb_name_ptr);
 
         let mut boxed_args = Vec::with_capacity(param_tys.len());
         for (idx, pt) in param_tys.iter().enumerate() {
@@ -12613,7 +12585,9 @@ impl<'ctx> Ir<'ctx> {
             .build_conditional_branch(is_threw, err_bb, ok_bb)
             .unwrap();
 
+        let f_exit = self.tramp("spid3r_frame_exit", &[], None);
         self.builder.position_at_end(err_bb);
+        self.builder.build_call(f_exit, &[], "").unwrap();
         match ret_ty.as_deref() {
             None => {
                 self.builder.build_return(None).unwrap();
@@ -12641,6 +12615,7 @@ impl<'ctx> Ir<'ctx> {
         if let Some(rt) = ret_ty.as_deref() {
             let mut dummy_free = Vec::new();
             let c_ret = self.marshal_c_scalar(res_ptr, rt, "ffi_callback", &mut dummy_free)?;
+            self.builder.build_call(f_exit, &[], "").unwrap();
             let bv: inkwell::values::BasicValueEnum<'ctx> = match c_ret {
                 inkwell::values::BasicMetadataValueEnum::IntValue(x) => x.into(),
                 inkwell::values::BasicMetadataValueEnum::FloatValue(x) => x.into(),
@@ -12649,9 +12624,11 @@ impl<'ctx> Ir<'ctx> {
             };
             self.builder.build_return(Some(&bv)).unwrap();
         } else {
+            self.builder.build_call(f_exit, &[], "").unwrap();
             self.builder.build_return(None).unwrap();
         }
 
+        self.finish_v2_frame(thunk_fn);
         self.frame_slot_count = saved_frame_cnt;
         self.frame_base_placeholder = saved_frame_ph;
         self.exc = saved_exc;
@@ -12869,7 +12846,11 @@ impl<'ctx> Ir<'ctx> {
             } else {
                 None
             };
-            let ret_val_slot = self.builder.build_alloca(self.val_v2_ty(), "mret").unwrap();
+            let ret_val_slot = if ret_int_slot.is_some() {
+                self.builder.build_alloca(self.val_v2_ty(), "mret").unwrap()
+            } else {
+                self.alloc_v2_slot()
+            };
             {
                 self.builder.position_at_end(propagate_bb);
                 if let Some(rs) = ret_int_slot {
@@ -13192,10 +13173,13 @@ impl<'ctx> Ir<'ctx> {
             let saved_frame_ph = self.frame_base_placeholder.take();
             let saved_frame_cnt = std::mem::replace(&mut self.frame_slot_count, 0);
             self.begin_v2_frame();
-            let ret_val_slot = self
-                .builder
-                .build_alloca(self.val_v2_ty(), "rret.v")
-                .unwrap();
+            let ret_val_slot = if ret_sc.is_none() {
+                self.alloc_v2_slot()
+            } else {
+                self.builder
+                    .build_alloca(self.val_v2_ty(), "rret.v")
+                    .unwrap()
+            };
             let ret_threw_slot = self.builder.build_alloca(self.i8_ty(), "rret.ex").unwrap();
             self.builder
                 .build_store(ret_threw_slot, self.i8c(0))
@@ -13722,19 +13706,19 @@ impl<'ctx> Ir<'ctx> {
                 }
             }
         }
-        // compound assignment: x += e  ==>  x = x + e
+        // compound assignment: x += e ==> x = x.__iadd__(e) or x + e (LB-32)
         if op != AssignOp::Assign {
-            let bin = match op {
-                AssignOp::AddAssign => BinOp::Add,
-                AssignOp::SubAssign => BinOp::Sub,
-                AssignOp::MulAssign => BinOp::Mul,
-                AssignOp::DivAssign => BinOp::Div,
-                AssignOp::ModAssign => BinOp::Mod,
+            let op_code = match op {
+                AssignOp::AddAssign => 11,
+                AssignOp::SubAssign => 12,
+                AssignOp::MulAssign => 13,
+                AssignOp::DivAssign => 14,
+                AssignOp::ModAssign => 15,
                 AssignOp::Assign => unreachable!(),
             };
             let cur = self.compile_expr(target)?;
             let rhs = self.compile_expr(value)?;
-            let result = self.call_binop(cur, rhs, binop_code(bin));
+            let result = self.call_binop(cur, rhs, op_code);
             return self.store_assign(target, result);
         }
         let v = self.compile_expr(value)?;

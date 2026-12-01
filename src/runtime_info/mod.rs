@@ -459,6 +459,10 @@ fn collect_with(redact: bool, remote: bool) -> Vec<Section> {
         "Embedded stdlib",
         format!("{} modules", crate::stdlib_embed::names().len()),
     );
+    s.push(
+        "Native builtins",
+        format!("{} functions", crate::stdlib::builtin_defs().len()),
+    );
     out.push(s);
 
     let mut s = Section::new("Configuration");
@@ -968,7 +972,18 @@ pub fn render_text(sections: &[Section]) -> String {
     out
 }
 
-/// JSON object of `section -> {key: value}`.
+/// Sorted list of all runtime builtin function names (LB-42).
+pub fn builtin_names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = crate::stdlib::builtin_defs()
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// JSON object of `section -> {key: value}`, plus `"Builtins": [...]` (LB-42).
 pub fn render_json(sections: &[Section]) -> String {
     let mut obj = BTreeMap::new();
     for sec in sections {
@@ -978,7 +993,20 @@ pub fn render_json(sections: &[Section]) -> String {
         }
         obj.insert(sec.name.clone(), inner);
     }
-    json_object_of_maps(&obj)
+    let mut parts = Vec::new();
+    for (sec, inner) in &obj {
+        let mut kv = Vec::new();
+        for (k, v) in inner {
+            kv.push(format!("\"{}\":\"{}\"", json_escape(k), json_escape(v)));
+        }
+        parts.push(format!("\"{}\":{{{}}}", json_escape(sec), kv.join(",")));
+    }
+    let builtins_json: Vec<String> = builtin_names()
+        .into_iter()
+        .map(|n| format!("\"{}\"", json_escape(n)))
+        .collect();
+    parts.push(format!("\"Builtins\":[{}]", builtins_json.join(",")));
+    format!("{{{}}}", parts.join(","))
 }
 
 fn json_escape(s: &str) -> String {
@@ -997,21 +1025,9 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn json_object_of_maps(m: &BTreeMap<String, BTreeMap<String, String>>) -> String {
-    let mut parts = Vec::new();
-    for (sec, inner) in m {
-        let mut kv = Vec::new();
-        for (k, v) in inner {
-            kv.push(format!("\"{}\":\"{}\"", json_escape(k), json_escape(v)));
-        }
-        parts.push(format!("\"{}\":{{{}}}", json_escape(sec), kv.join(",")));
-    }
-    format!("{{{}}}", parts.join(","))
-}
-
 // ------------------------------------------------------------------- native
 
-/// Convert sections into a Spid3r map of maps.
+/// Convert sections into a Spid3r map of maps, plus `"Builtins"` list (LB-42).
 pub fn sections_to_value(sections: &[Section]) -> Value {
     let mut outer = Vec::new();
     for sec in sections {
@@ -1027,6 +1043,11 @@ pub fn sections_to_value(sections: &[Section]) -> Value {
             Value::Map(new_ref(MapData::from_entries(rows))),
         ));
     }
+    let builtins: Vec<Value> = builtin_names()
+        .into_iter()
+        .map(|n| Value::Str(n.into()))
+        .collect();
+    outer.push((MapKey::Str("Builtins".into()), make_list(builtins)));
     Value::Map(new_ref(MapData::from_entries(outer)))
 }
 

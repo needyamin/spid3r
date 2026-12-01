@@ -17,7 +17,7 @@ pub mod decode;
 mod opt;
 
 pub use debug::{DebugState, StepMode, DEBUG_QUIT};
-pub use opt::{optimize_script, OptStats};
+pub use opt::{last_opt_stats, optimize_script, OptStats};
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -124,6 +124,8 @@ struct Handler {
 enum FrameLabel {
     /// No qualified name: fall back to `func.name`.
     Fn,
+    /// Top-level initialization of an imported module (`LB-31`).
+    ModuleInit,
     Method {
         class: Arc<VmClass>,
         method: crate::value::ThinArcStr,
@@ -138,6 +140,7 @@ impl FrameLabel {
     fn render(&self) -> Option<String> {
         match self {
             FrameLabel::Fn => None,
+            FrameLabel::ModuleInit => Some("<module init>".to_string()),
             FrameLabel::Method { class, method } => Some(format!("{}::{}", class.name, method)),
             FrameLabel::Ctor { class } => Some(format!("{}::new", class.name)),
         }
@@ -1035,7 +1038,7 @@ impl Vm {
             }
         }
         validate_chunk(&script.chunk)?;
-        self.call_vfunc_frame(Arc::new(script), Vec::new(), FrameLabel::Fn)
+        self.call_vfunc_frame(Arc::new(script), Vec::new(), FrameLabel::ModuleInit)
             .map_err(|e| e.to_diag())?;
         let _ = self.run().map_err(|e| e.to_diag())?;
         // Const-ness of public bindings, from the module AST (mirrors the
@@ -1126,6 +1129,28 @@ impl Vm {
         }
         Some(
             self.call_value_sync(&f, vec![v.clone()])
+                .map_err(|e| e.message),
+        )
+    }
+
+    /// Ternary operator dispatch (`__setitem__`): calls `obj.__setitem__(idx, val)`
+    /// on a class instance when defined (`LB-32`).
+    fn try_ternary_operator(
+        &mut self,
+        obj: &Value,
+        a: &Value,
+        b: &Value,
+        method: &str,
+    ) -> Option<Result<Value, String>> {
+        let f = match obj {
+            Value::VInstance(inst) => {
+                let cls = inst.lock().unwrap().class.clone();
+                Value::VFunc(find_method_vclass(&cls, method)?)
+            }
+            _ => return None,
+        };
+        Some(
+            self.call_value_sync(&f, vec![obj.clone(), a.clone(), b.clone()])
                 .map_err(|e| e.message),
         )
     }
@@ -3169,6 +3194,70 @@ impl Vm {
                         Err(m) => self.fail(m),
                     }
                 }
+                OpCode::IAdd | OpCode::ISub | OpCode::IMul | OpCode::IDiv | OpCode::IMod => {
+                    self.frames[nf].ip = ip + 1;
+                    let r = self.pop_top();
+                    let l = self.pop_top();
+                    let (idunder, fwd, rev, bin) = match op {
+                        OpCode::IAdd => ("__iadd__", "__add__", "__radd__", BinOp::Add),
+                        OpCode::ISub => ("__isub__", "__sub__", "__rsub__", BinOp::Sub),
+                        OpCode::IMul => ("__imul__", "__mul__", "__rmul__", BinOp::Mul),
+                        OpCode::IDiv => ("__idiv__", "__div__", "__rdiv__", BinOp::Div),
+                        _ => ("__imod__", "__mod__", "__rmod__", BinOp::Mod),
+                    };
+                    let res = match (&l, &r, bin) {
+                        (Value::Int(a), Value::Int(b), BinOp::Add) => {
+                            crate::value::checked_int("+", *a, *b).map(Value::Int)
+                        }
+                        (Value::Int(a), Value::Int(b), BinOp::Sub) => {
+                            crate::value::checked_int("-", *a, *b).map(Value::Int)
+                        }
+                        (Value::Int(a), Value::Int(b), BinOp::Mul) => {
+                            crate::value::checked_int("*", *a, *b).map(Value::Int)
+                        }
+                        (Value::Str(a), Value::Str(b), BinOp::Add) => {
+                            crate::budget::concat_strings_checked(a, b)
+                                .map(|s| Value::Str(s.into()))
+                        }
+                        _ => match self
+                            .try_operator(&l, &r, idunder)
+                            .or_else(|| self.try_operator(&l, &r, fwd))
+                            .or_else(|| self.try_operator(&r, &l, rev))
+                        {
+                            Some(over) => over,
+                            None => vm_eval_binary(bin, l, r),
+                        },
+                    };
+                    match res {
+                        Ok(v) => {
+                            if op == OpCode::IAdd
+                                && self.debug.is_none()
+                                && self.frames[nf].captured.is_empty()
+                            {
+                                let code = &self.frames[nf].func.chunk.code;
+                                if code.get(ip + 1) == Some(&(OpCode::SetLocal as u8))
+                                    && code.get(ip + 3) == Some(&(OpCode::Pop as u8))
+                                {
+                                    let dst = code[ip + 2] as usize;
+                                    if dst < self.frames[nf].slots.len() {
+                                        if self
+                                            .pending_str
+                                            .as_ref()
+                                            .is_some_and(|&(pf, ps, _)| pf == nf && ps == dst)
+                                        {
+                                            self.pending_str = None;
+                                        }
+                                        self.frames[nf].slots[dst] = v;
+                                        self.frames[nf].ip = ip + 4;
+                                        continue;
+                                    }
+                                }
+                            }
+                            self.frames[nf].slots.push(v);
+                        }
+                        Err(m) => self.fail(m),
+                    }
+                }
                 OpCode::Neg => {
                     self.frames[nf].ip = ip + 1;
                     let v = self.pop_top();
@@ -3199,9 +3288,16 @@ impl Vm {
                         continue;
                     }
                     let l = self.pop_top();
-                    self.frames[nf]
-                        .slots
-                        .push(Value::Bool(values_equal(&l, &r)));
+                    match self
+                        .try_operator(&l, &r, "__eq__")
+                        .or_else(|| self.try_operator(&r, &l, "__eq__"))
+                    {
+                        Some(Ok(v)) => self.frames[nf].slots.push(v),
+                        Some(Err(m)) => self.fail(m),
+                        None => self.frames[nf]
+                            .slots
+                            .push(Value::Bool(values_equal(&l, &r))),
+                    }
                 }
                 OpCode::NotEqual => {
                     self.frames[nf].ip = ip + 1;
@@ -3213,9 +3309,27 @@ impl Vm {
                         continue;
                     }
                     let l = self.pop_top();
-                    self.frames[nf]
-                        .slots
-                        .push(Value::Bool(!values_equal(&l, &r)));
+                    if let Some(res) = self
+                        .try_operator(&l, &r, "__ne__")
+                        .or_else(|| self.try_operator(&r, &l, "__ne__"))
+                    {
+                        match res {
+                            Ok(v) => self.frames[nf].slots.push(v),
+                            Err(m) => self.fail(m),
+                        }
+                    } else if let Some(res) = self
+                        .try_operator(&l, &r, "__eq__")
+                        .or_else(|| self.try_operator(&r, &l, "__eq__"))
+                    {
+                        match res {
+                            Ok(v) => self.frames[nf].slots.push(Value::Bool(!truthy(&v))),
+                            Err(m) => self.fail(m),
+                        }
+                    } else {
+                        self.frames[nf]
+                            .slots
+                            .push(Value::Bool(!values_equal(&l, &r)));
+                    }
                 }
                 OpCode::Less => {
                     self.frames[nf].ip = ip + 1;
@@ -3227,7 +3341,13 @@ impl Vm {
                         continue;
                     }
                     let l = self.pop_top();
-                    match vm_eval_binary(BinOp::Lt, l, r) {
+                    match match self
+                        .try_operator(&l, &r, "__lt__")
+                        .or_else(|| self.try_operator(&r, &l, "__gt__"))
+                    {
+                        Some(over) => over,
+                        None => vm_eval_binary(BinOp::Lt, l, r),
+                    } {
                         Ok(v) => self.frames[nf].slots.push(v),
                         Err(m) => self.fail(m),
                     }
@@ -3242,7 +3362,13 @@ impl Vm {
                         continue;
                     }
                     let l = self.pop_top();
-                    match vm_eval_binary(BinOp::Le, l, r) {
+                    match match self
+                        .try_operator(&l, &r, "__le__")
+                        .or_else(|| self.try_operator(&r, &l, "__ge__"))
+                    {
+                        Some(over) => over,
+                        None => vm_eval_binary(BinOp::Le, l, r),
+                    } {
                         Ok(v) => self.frames[nf].slots.push(v),
                         Err(m) => self.fail(m),
                     }
@@ -3257,7 +3383,13 @@ impl Vm {
                         continue;
                     }
                     let l = self.pop_top();
-                    match vm_eval_binary(BinOp::Gt, l, r) {
+                    match match self
+                        .try_operator(&l, &r, "__gt__")
+                        .or_else(|| self.try_operator(&r, &l, "__lt__"))
+                    {
+                        Some(over) => over,
+                        None => vm_eval_binary(BinOp::Gt, l, r),
+                    } {
                         Ok(v) => self.frames[nf].slots.push(v),
                         Err(m) => self.fail(m),
                     }
@@ -3272,7 +3404,13 @@ impl Vm {
                         continue;
                     }
                     let l = self.pop_top();
-                    match vm_eval_binary(BinOp::Ge, l, r) {
+                    match match self
+                        .try_operator(&l, &r, "__ge__")
+                        .or_else(|| self.try_operator(&r, &l, "__le__"))
+                    {
+                        Some(over) => over,
+                        None => vm_eval_binary(BinOp::Ge, l, r),
+                    } {
                         Ok(v) => self.frames[nf].slots.push(v),
                         Err(m) => self.fail(m),
                     }
@@ -3906,10 +4044,24 @@ impl Vm {
                                     }
                                     None => {
                                         self.frames[nf].slots.truncate(recv_idx);
-                                        self.fail(format!(
-                                            "class {} has no method '{}'",
-                                            class.name, name
-                                        ));
+                                        if name.as_ref() == "class_name" {
+                                            // LB-22: built-in runtime class identity method.
+                                            if argc != 0 {
+                                                self.fail(format!(
+                                                    "method class_name expects 0 argument(s), got {}",
+                                                    argc
+                                                ));
+                                            } else {
+                                                self.frames[nf]
+                                                    .slots
+                                                    .push(Value::Str(class.name.as_str().into()));
+                                            }
+                                        } else {
+                                            self.fail(format!(
+                                                "class {} has no method '{}'",
+                                                class.name, name
+                                            ));
+                                        }
                                     }
                                 }
                                 continue;
@@ -3987,14 +4139,14 @@ impl Vm {
                             let guard = crate::value::lock_ref(m);
                             match guard.find_str(k.as_ref()) {
                                 Some(i) => Ok(guard.entries[i].1.clone()),
-                                None => Err(format!("missing key {}", k)),
+                                None => Err(collections::missing_map_key_str(k.as_ref())),
                             }
                         }
                         (Value::Map(m), Value::Int(n)) => {
                             let guard = crate::value::lock_ref(m);
                             match guard.find(&crate::value::MapKey::Int(*n)) {
                                 Some(i) => Ok(guard.entries[i].1.clone()),
-                                None => Err(format!("missing key {}", n)),
+                                None => Err(collections::missing_map_key_int(*n)),
                             }
                         }
                         (Value::List(d) | Value::VecDyn(d), Value::Int(n)) => {
@@ -4006,6 +4158,12 @@ impl Vm {
                                 Ok(items[resolved as usize].clone())
                             } else {
                                 Err(format!("index {} out of bounds for length {}", n, len))
+                            }
+                        }
+                        (Value::VInstance(_), _) => {
+                            match self.try_operator(&obj, &idx, "__getitem__") {
+                                Some(over) => over,
+                                None => collections::index_get(&obj, &idx),
                             }
                         }
                         _ => collections::index_get(&obj, &idx),
@@ -4020,7 +4178,16 @@ impl Vm {
                     let v = self.pop_top();
                     let idx = self.pop_top();
                     let obj = self.pop_top();
-                    match collections::index_set(&obj, &idx, v.clone()) {
+                    let res = if matches!(&obj, Value::VInstance(_)) {
+                        match self.try_ternary_operator(&obj, &idx, &v, "__setitem__") {
+                            Some(Ok(_)) => Ok(()),
+                            Some(Err(msg)) => Err(msg),
+                            None => collections::index_set(&obj, &idx, v.clone()),
+                        }
+                    } else {
+                        collections::index_set(&obj, &idx, v.clone())
+                    };
+                    match res {
                         // Leave the assigned value on the stack, matching
                         // `SetLocal`/`SetGlobal` (see the FieldSet note).
                         Ok(()) => self.frames[nf].slots.push(v),
@@ -4089,7 +4256,7 @@ impl Vm {
                             };
                             match self.cached_map_field_get(nf, ip, &m, &name) {
                                 Some(val) => self.frames[nf].slots.push(val),
-                                None => self.fail(format!("missing key '{}'", name)),
+                                None => self.fail(collections::missing_map_key_str(name.as_ref())),
                             }
                         }
                         other => {
@@ -4652,9 +4819,12 @@ impl Vm {
                             // The alias is a **module namespace**: a read-only
                             // view of the module's exports (see the tree
                             // engine's import path).
-                            let map_val = Value::Map(new_ref(collections::MapData::namespace(
-                                entries, frozen,
-                            )));
+                            let map_val =
+                                Value::Map(new_ref(collections::MapData::named_namespace(
+                                    Some(alias.to_string()),
+                                    entries,
+                                    frozen,
+                                )));
                             {
                                 let mut consts = self.global_consts.lock().unwrap();
                                 consts.insert(alias.to_string());
@@ -5577,6 +5747,15 @@ impl Vm {
                             trace: Vec::new(),
                         });
                     }
+                    crate::modules::Claim::Aborted(message) => {
+                        return Err(VmError {
+                            fatal: true,
+                            thrown: None,
+                            message,
+                            span: self.cur_span(),
+                            trace: Vec::new(),
+                        });
+                    }
                     crate::modules::Claim::Acquired(claim) => claim,
                 };
                 // A module runs against its OWN globals map: sharing the
@@ -5651,6 +5830,15 @@ impl Vm {
                     trace: Vec::new(),
                 });
             }
+            crate::modules::Claim::Aborted(message) => {
+                return Err(VmError {
+                    fatal: true,
+                    thrown: None,
+                    message,
+                    span: self.cur_span(),
+                    trace: Vec::new(),
+                });
+            }
             crate::modules::Claim::Acquired(claim) => claim,
         };
         let src = crate::modules::read_module_source(&resolved).map_err(|e| VmError {
@@ -5661,13 +5849,15 @@ impl Vm {
             trace: Vec::new(),
         })?;
         let file: Arc<str> = Arc::from(resolved.to_string_lossy().to_string());
-        let program = parser::parse_file(&src, file.clone()).map_err(|d| VmError {
-            fatal: false,
-            thrown: None,
-            message: d.message,
-            span: d.span.unwrap_or_else(|| self.cur_span()),
-            trace: Vec::new(),
-        })?;
+        let program = parser::parse_file(&src, file.clone())
+            .map_err(|d| crate::modules::sanitize_import_parse_err(path, d))
+            .map_err(|d| VmError {
+                fatal: false,
+                thrown: None,
+                message: d.message,
+                span: d.span.unwrap_or_else(|| self.cur_span()),
+                trace: Vec::new(),
+            })?;
         semantic::check_file(&program, false, &resolved.to_string_lossy()).map_err(|d| {
             VmError {
                 fatal: false,
@@ -5717,7 +5907,7 @@ impl Vm {
             thrown: d.thrown,
             message: d.message,
             span: d.span.unwrap_or_else(|| self.cur_span()),
-            trace: Vec::new(),
+            trace: d.trace,
         });
         let exports = match exports {
             // A module whose initialization exhausted the shared budget (or
@@ -5753,7 +5943,7 @@ impl Vm {
                 trace: Vec::new(),
             });
         }
-        self.call_vfunc_frame(func, Vec::new(), FrameLabel::Fn)?;
+        self.call_vfunc_frame(func, Vec::new(), FrameLabel::ModuleInit)?;
         let _ = self.run()?;
         let g = self.globals.lock().unwrap();
         // Const-ness comes from the module's own constant set (populated by
@@ -8518,7 +8708,6 @@ pub(crate) fn vm_eval_binary(op: BinOp, l: Value, r: Value) -> Result<Value, Str
             },
             (Int(a), Float(b)) => Ok(Float(*a as f64 / b)),
             (Float(a), Int(b)) => Ok(Float(a / *b as f64)),
-            (Float(a), Float(b)) if *b == 0.0 => Err("division by zero".into()),
             (Float(a), Float(b)) => Ok(Float(a / b)),
             _ => Err(format!(
                 "cannot divide {} by {}",
@@ -8531,7 +8720,6 @@ pub(crate) fn vm_eval_binary(op: BinOp, l: Value, r: Value) -> Result<Value, Str
             (Int(a), Int(b)) => Ok(Int(a.wrapping_rem(*b))),
             (Int(a), Float(b)) => Ok(Float(*a as f64 % b)),
             (Float(a), Int(b)) => Ok(Float(a % *b as f64)),
-            (Float(a), Float(b)) if *b == 0.0 => Err("modulo by zero".into()),
             (Float(a), Float(b)) => Ok(Float(a % b)),
             _ => Err(format!(
                 "cannot take {} mod {}",
@@ -8578,6 +8766,10 @@ pub(crate) fn vm_eval_unary(op: UnOp, v: Value) -> Result<Value, String> {
         UnOp::Neg => match v {
             Value::Int(i) => Ok(Value::Int(crate::value::checked_neg(i)?)),
             Value::Float(f) => Ok(Value::Float(-f)),
+            Value::Native(n) if n.name == "inf" || n.name == "nan" => Err(format!(
+                "cannot negate builtin function '{}' (call it as -{}())",
+                n.name, n.name
+            )),
             other => Err(format!("cannot negate {}", type_name(&other))),
         },
     }

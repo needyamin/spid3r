@@ -314,6 +314,7 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'^' => TokenKind::Caret,
+            b'~' => TokenKind::Tilde,
             b'(' => TokenKind::LParen,
             b')' => TokenKind::RParen,
             b'{' => TokenKind::LBrace,
@@ -323,7 +324,14 @@ impl<'a> Lexer<'a> {
             b',' => TokenKind::Comma,
             b':' => TokenKind::Colon,
             b';' => TokenKind::Semi,
-            b'.' => TokenKind::Dot,
+            b'.' => {
+                if self.peek() == Some(b'.') {
+                    self.bump();
+                    TokenKind::DotDot
+                } else {
+                    TokenKind::Dot
+                }
+            }
             b'#' if self.peek() == Some(b'{') => {
                 self.bump();
                 TokenKind::LBrace

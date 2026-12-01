@@ -7,14 +7,14 @@ Global functions available in every program. These are ordinary global values
 
 Standard library natives signal failure in one of three documented ways:
 
-| Failure mode | Meaning | Examples |
+| Failure mode | Meaning | Builtins |
 |---|---|---|
-| `result` (`ok(v)` / `err(msg)`) | Expected operational / I/O / decoding failure that callers handle explicitly. | `read_file`, `write_file`, `read_csv`, `parse_csv`, `gunzip`, `inflate`, `gzip`, `deflate`, `msgpack_decode`, `cbor_decode`, `pb_decode`, `tz_info`, `tcp_*`, `db_*`, `spawn_process`, `exec_capture`, `bytes.to_string`, `jwt_verify` |
-| `option` (`some(v)` / `none`) | Lookup or search with a normal "absent" outcome. | `env`, `regex_find`, `channel.try_recv`, `map.get` |
-| `throws` (catchable via `try`/`catch`) | Programmer error, invalid syntax/pattern/encoding, arity/type mismatch, or security policy denial. | `json_parse`, `regex_match`, `regex_find` (bad pattern), `regex_replace` (bad pattern), `base64_decode`, `clamp`, `jwt_sign` (empty secret), `assert`, `assert_eq`, wrong argument count/type |
-| `infallible` | Always returns a value for valid argument types (e.g., `bytes.to_hex`, `is_dir`, `is_file`, `file_exists`, `sha256`, `now_ms`). | `bytes.to_hex`, `is_dir`, `is_file`, `file_exists`, `sha256`, `now_ms`, `unix_time` |
+| **`result`** (`ok(v)` / `err(msg)`) | Expected operational, filesystem, process, network, database, or binary-decoding failure that callers handle explicitly (`.is_ok()`, `.unwrap()`, `.unwrap_or(...)`). | **Files & env:** `read_file`, `write_file`, `write_file_atomic`, `read_bytes`, `write_bytes`, `rename`, `copy_file`, `file_size`, `file_mtime`, `list_dir`, `file_delete`, `remove_file`, `dir_create`, `dir_remove`, `cwd`, `exe_path`, `chdir`, `env_set` · **Process & entropy:** `spawn_process`, `exec_capture`, `random_bytes` · **Codecs & compression:** `read_csv`, `parse_csv`, `deflate`, `inflate`, `gzip_compress`, `gunzip`, `zlib_compress`, `unzlib`, `zip_list`, `zip_read`, `msgpack_decode`, `cbor_decode`, `pb_decode`, `png_decode`, `wav_decode`, `tz_info`, `jwt_verify`, `bytes.to_string` · **Network & DB:** `tcp_*`, `udp_*`, `http_*`, `ws_*`, `db_*`, `smtp_*`, `ftp_*` |
+| **`option`** (`some(v)` / `none`) | Lookup or non-blocking probe with a normal "absent" outcome (`.is_some()`, `.unwrap()`, `.unwrap_or(...)`). | `env`, `regex_find`, `channel.try_recv` |
+| **`throws`** (catchable via `try`/`catch`) | Programmer error, invalid text/syntax/pattern/encoding, missing map key, arity/type mismatch, or security policy denial. | `json_parse`, `json_write`, `toml_parse`, `int`, `float`, `base64_decode`, `base64_url_decode`, `hex_decode`, `base32_decode`, `regex_match`, `regex_find` (bad pattern), `regex_replace` (bad pattern), `clamp`, `jwt_sign` (empty secret), `assert`, `assert_eq`, `map.get` / `m["k"]` (missing key), wrong argument count/type |
+| **`infallible`** | Always returns a plain value for valid argument types. | `bytes.to_hex`, `is_dir`, `is_file`, `file_exists`, `sha256`, `sha512`, `now`, `now_ms`, `now_us`, `now_ns`, `unix_time`, `unix_ms`, `path_join`, `basename`, `dirname`, `path_ext` |
 
-Note that `spid3r doc --json` also emits a `"failure_mode"` field on extracted `.matrix` functions and methods (`"result"`, `"option"`, `"throws"`, `"result|throws"`, `"option|throws"`, or `"infallible"`).
+`spid3r check` warns (`result-in-string`) when a `Result` or `Option` is concatenated directly with a `string` via `+` (e.g. `cwd() + "/foo"`, which would otherwise format `"ok(...)/foo"`) or passed directly to `len(...)`. `spid3r doc --json` also emits a `"failure_mode"` field on extracted `.matrix` functions and methods (`"result"`, `"option"`, `"throws"`, `"result|throws"`, `"option|throws"`, or `"infallible"`).
 
 ## Console & output
 
@@ -42,9 +42,11 @@ policy covers `db_open`, `tcp_recv_to_file` and `tcp_send_file`.
 
 | Function | Description |
 |---|---|
-| `read_file(path)` | Read a text file; returns `ok(text)` / `err(msg)`. |
-| `write_file(path, text)` | Write a text file; returns `ok(null)` / `err(msg)`. |
-| `write_file_atomic(path, text)` | Durable save: write to a temp file in the same directory, then rename it over `path`. A crash mid-write leaves the original content intact; returns `ok(null)` / `err(msg)`. |
+| `read_file(path)` | Read a text file; returns `Result` (`ok(text)` / `err(msg)`). |
+| `write_file(path, text[, opts])` | Write a text file; returns `Result` (`ok(null)` / `err(msg)`). Optional 3rd `opts` map supports `"eol"` (`"crlf"`, `"lf"`, or `"native"`) and `"executable"` (`bool`, sets execute bits on Unix). |
+| `read_bytes(path)` | Read a binary file; returns `Result` (`ok(bytes)` / `err(msg)`). |
+| `write_bytes(path, bytes)` | Write a `bytes` buffer to a file; returns `Result` (`ok(null)` / `err(msg)`). |
+| `write_file_atomic(path, text[, opts])` | Durable save: write to a temp file in the same directory, then rename it over `path`. Accepts the same optional `opts` map (`"eol"`, `"executable"`) as `write_file`; returns `Result` (`ok(null)` / `err(msg)`). |
 | `rename(from, to)` | Atomically rename/move a file or directory, replacing an existing target (POSIX `rename(2)` / Windows `MoveFileExW(REPLACE_EXISTING)`); returns `ok(null)` / `err(msg)`. |
 | `copy_file(from, to)` | Copy a file, replacing an existing target; returns `ok(null)` / `err(msg)`. |
 | `file_exists(path)` | `true` if the path exists (files and directories). |
@@ -98,8 +100,9 @@ name, not an extension (`path_ext(".gitignore")` = `""`).
 | `unix_time()` | Wall clock | Current Unix epoch timestamp in whole seconds (`int`). |
 | `unix_ms()` | Wall clock | Current Unix epoch timestamp in milliseconds (`int`). |
 | `sleep_ms(n)` | Timer | Sleep for `n` milliseconds (yields the task). |
-| `spawn_process(cmd, args[, opts])` | Process | Run an external command to completion (synchronous, argv passed directly, no shell); returns `ok(exit_code)` / `err(msg)`. The optional `opts` map accepts `hidden` (bool): on Windows the child is started with `CREATE_NO_WINDOW`, so a GUI-subsystem launcher can start a console toolchain without a terminal flashing up. `hidden` has no effect on Unix, where a child simply inherits the parent's terminal. |
-| `exec_capture(cmd, args, stdin_text)` | Process | Run a command and capture its output. `stdin_text` is a string written to the child's stdin before waiting (`null` closes stdin immediately). Returns `ok(map("code", exit_code, "stdout", stdout_str, "stderr", stderr_str))`, or `err(msg)` if the process cannot be spawned or its output is not valid UTF-8. Each pipe is capped at 64 MiB. |
+| `spawn_process(cmd, args[, opts])` | Process | Run an external command (`argv` passed directly, no shell). By default waits for completion (synchronous) and returns `ok(exit_code)` / `err(msg)`. The optional `opts` map accepts `hidden` (bool, Windows `CREATE_NO_WINDOW`), `detached` (bool: when `true`, spawns without waiting and returns `ok(pid)` immediately), `cwd` (string), and `env` (map of strings). |
+| `exec_capture(cmd, args, stdin_text)` | Process | Run a command directly (no shell — argv is passed verbatim to the OS; invoke executables or `.bat` scripts directly with separate `args` rather than passing a combined string to `cmd /c`). `stdin_text` is written to stdin (`null` closes stdin immediately). Returns `ok(map("code", exit_code, "stdout", stdout_str, "stderr", stderr_str))` or `err(msg)`. Each pipe is capped at 64 MiB. |
+| `exec_shell(cmdline[, stdin_text])` | Process | Execute a shell command line (`cmd.exe /D /S /C` on Windows preserving quotes verbatim; `/bin/sh -c` on Unix). Returns the same `ok({"code", "stdout", "stderr"})` / `err(msg)` map as `exec_capture`. |
 | `yield()` | Scheduler | Cooperatively yield the current task to the scheduler. |
 | `task_count()` | Number of live scheduler tasks. |
 | `task.cancel()` (task method) | Request cancellation: the task stops at its next cancellation point (instruction boundary in the VM, statement boundary in the tree engine, loop poll every 2048 iterations in the native backend, or a channel wait) and its result becomes the error "task cancelled". Returns `true` when the request was accepted (the task was still running), `false` when it had already finished. `task.status()` reports `"cancelled"`. |
@@ -117,7 +120,7 @@ produce the usual float result (`nan()`, `inf()`, or a negative argument to
 | `sqrt(x)` | Square root. |
 | `pow(base, exp)` | Exponentiation. |
 | `clamp(x, lo, hi)` | `x` limited to the closed range `[lo, hi]`; throws when `lo > hi` or a bound is not a number. |
-| `floor(x)` / `ceil(x)` / `trunc(x)` / `round(x)` | Round toward −∞, toward +∞, toward zero, half away from zero. |
+| `floor(x)` / `ceil(x)` / `trunc(x)` / `round(x[, digits])` | Round toward −∞, toward +∞, toward zero, or half away from zero (`round` accepts optional `digits` in `-15..=15`). |
 | `sign(x)` | `-1.0`, `0.0` or `1.0` (preserving the sign of zero); `nan()` for `nan()`. |
 | `exp(x)` / `ln(x)` / `log10(x)` / `log2(x)` | Exponentials and logarithms. |
 | `sin(x)` / `cos(x)` / `tan(x)` | Trigonometric functions, radians. |
@@ -126,7 +129,12 @@ produce the usual float result (`nan()`, `inf()`, or a negative argument to
 | `is_nan(x)` / `is_inf(x)` | `true` for a NaN / an infinite argument. |
 | `float_or(text, default)` | Parse `text` as a float, falling back to `default` when it is not a number. A numeric argument passes through unchanged. |
 | `nan()` / `inf()` | The float constants NaN and +∞. |
-| `min(a, b)` / `max(a, b)` | Minimum / maximum. |
+| `min(a, b, ...)` / `min(list)` / `max(a, b, ...)` / `max(list)` | Minimum / maximum over 2+ numbers or a single list/tuple of numbers or strings. |
+| `float_bits(x)` / `bits_float(i)` | IEEE-754 binary64 float ↔ raw 64-bit integer bit pattern (`float32_bits` / `bits_float32` for binary32). |
+| `range(end)` / `range(start, end[, step])` | Integer range list (also produced by `start..end` range syntax, e.g. `for i in 0..5`). |
+| `view_of(list_or_view[, offset[, len[, stride]]])` | Zero-copy strided `list_view` sharing the parent list's backing storage (`a.view(...)` is equivalent; mutating `v[i]` mutates the parent in place). |
+| `join(list[, sep])` | Join list elements into a string with separator `sep` (default `""`). |
+| `format(fmt, ...)` / `to_fixed(x[, decimals])` / `to_sci(x[, decimals])` | Formatted text (`{}`, `{:.2}`, `{:.2f}`, `{:.2e}`, `{:.4g}`), fixed-point decimals, and scientific notation. |
 | `random_int(lo, hi)` | Random integer in `[lo, hi]` from a per-thread xorshift PRNG seeded off the clock, a stack address and the thread id. **Not cryptographic**: the stream is invertible, so never use it for tokens, session ids or anything an attacker can guess at — use `random_bytes` instead. |
 | `random_float()` | Uniform float in `[0.0, 1.0)`. |
 | `random_normal()` | One sample from the standard normal distribution (Box–Muller). |
@@ -187,7 +195,7 @@ public keys (order 1/2/4/8), which is stricter than RFC 8032.
 | Function | Description |
 |---|---|
 | `json_parse(text)` | Parse strict RFC 8259 JSON into Spid3r values (including `\uXXXX` escapes and UTF-16 surrogate pairs; raw unescaped control characters U+0000–U+001F are rejected); nesting is capped at 512 levels. |
-| `json_write(value)` | Serialize a value to a JSON string. Non-finite floats are an error; nesting is capped at 512 levels. |
+| `json_write(value[, opts])` / `json_stringify(value[, opts])` | Serialize a value to a JSON string (preserving map insertion order; nesting capped at 512). Optional 2nd arg: indent `int` (`0..=16`), `bool` (`true` = 2-space pretty), or opts map (`{"indent": 2, "allow_nan": true}` where `allow_nan` emits `null` for NaN/±inf instead of throwing). |
 | `msgpack_encode(val)` / `msgpack_decode(bytes)` | MessagePack binary serialization. `encode` returns `bytes`; `decode` returns `ok(val)` or `err(msg)`. |
 | `cbor_encode(val)` / `cbor_decode(bytes)` | RFC 8949 Concise Binary Object Representation. `encode` returns `bytes`; `decode` returns `ok(val)`. |
 | `pb_encode(map)` / `pb_decode(bytes)` | Protocol Buffers wire-format encoding and decoding. `map` maps field numbers to values or lists. |
@@ -281,7 +289,7 @@ Built directly on `std::net` with zero third-party dependencies. Sockets are rep
 | `udp_close(handle)` | Close the socket; `true` if it was open. |
 | `http_read_request(conn_id)` | Read and parse an HTTP 1.1 request (`ok(req)` map with method, path, query, headers, body). |
 | `http_write_response(conn_id, status, headers, body)` | Send an HTTP 1.1 response (`ok(bytes_sent)`). |
-| `http_fetch(method, url, headers?, body?)` | High-level HTTP client request (`ok(res)` map with status, headers, body). `https://` requires the `tls` feature (`--features tls`; native-tls → OS certificate store); without it an `err` result explains the rebuild. |
+| `http_fetch(method, url, headers?, body?, opts?)` | High-level HTTP client (`method` first, e.g. `"GET"`, then `url`). Returns `ok(res)` map with `status` (int), `headers` (map with lowercase keys), `body` (string), and `body_bytes` (bytes). Follows 301/302/303/307/308 redirects by default (up to 10 hops, stripping `Authorization`/`Cookie` cross-origin). Optional `opts` map accepts `"follow_redirects"` (bool), `"max_redirects"` (0..=20), `"ca_cert"`, and `"ca_pem"`. `https://` requires `--features tls`. |
 | `url_decode(s)` | Decode percent-encoded string (with form `+` as space). |
 | `url_encode(s)` | Percent-encode string adhering to RFC 3986. |
 

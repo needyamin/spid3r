@@ -37,7 +37,7 @@ Spid3r follows the **core programming language model of PHP, Python, and Java**:
 2. **Respect `removed.txt`:** Never cite, import, or recommend any removed subsystem (`kernel`, `oci`, `container`, `agent`, `admin`, `crypto`, `plugin`, `plugins-wasm`, `wasmi`, `redis`, `ml`, `dataframe`, `ssh`) as if it exists.
 3. **Use real, current numbers (verify if changed):**
    - `26` embedded `.matrix` stdlib modules (`stdlib/`)
-   - `254` built-in native stdlib functions (`src/stdlib/`)
+   - `268` built-in native stdlib functions (`src/stdlib/`)
    - `45` `spid3r.ini` schema keys across `12` sections (`src/config/schema.rs`)
    - `3` optional Cargo features: `gui`, `native`, `tls` (zero external deps with `--no-default-features`)
    - `136` frozen selfhost corpus programs (`137` files in `selfhost/corpus/MANIFEST.sha256`)
@@ -60,7 +60,10 @@ Spid3r follows the **core programming language model of PHP, Python, and Java**:
 
 1. **No fake implementations, no fake results.** Only claim a step is done when its real verification gate has run and passed on this repository.
 2. **No speed claim without benchmark evidence.** Use `tools/bench/phase0_bench.py` (9 warmups / 21 repeats / 2 passes, MAD/median ≤ 5%, two-pass agreement ≤ 3%, startup-subtracted). Tiers: **A** no-regression floors (blocking), **B** measured targets (blocking), **C** stretch (advisory). Never promise numbers.
-3. **Engine contract holds after every step.** `tools/ci/gate.sh` 9/9, `tools/ci/difftest.sh` ALL MATCH, `cargo fmt --check`, and `cargo clippy --all-targets --features native -- -D warnings`. The tree interpreter is the semantic oracle (`docs/ENGINE_CONTRACT.md`).
+3. **Engine contract & tiered verification cadence.** The tree interpreter is the semantic oracle (`docs/ENGINE_CONTRACT.md`), and the full engine contract (`tools/ci/gate.sh`, `tools/ci/difftest.sh` ALL MATCH, `cargo fmt --check`, `cargo clippy --all-targets --features native -- -D warnings`, and selfhost Stage 1/2 parity) must hold before final sign-off / commit / release.
+   - **Fast loop (during active coding / normal phases):** Run **targeted** checks only (`cargo fmt --check`, targeted `cargo test --features native --test <relevant>` / `--lib <filter>`, and item repros on `tree`/`vm`/`native`). Do **NOT** run slow heavy gates (`tools/ci/gate.sh`, `tools/ci/difftest.sh`, full `cargo test`, `--release` builds, or Stage 1/2 `selfhost_*_parity.sh`) after every normal step or phase.
+   - **Heavy gates (end of coding session — or critical changes only):** Run `tools/ci/gate.sh`, `tools/ci/difftest.sh`, full `cargo test --features native`, selfhost Stage 1/2 parity, and doc-claim checks **once after completing the coding session** (before commit/release). Mid-session heavy runs are allowed **only** for critical/high-risk changes (memory safety, GC, security, ABI, core runtime/compiler crash fixes) or when explicitly requested by the owner.
+   - **Honesty (GR-1):** Always report plainly which targeted checks ran now and which heavy gates are deferred until the end of coding. Never claim a deferred gate passed.
 4. **Frozen corpus (SH-4).** `selfhost/corpus/` (`136` programs, `137` files, pinned by `MANIFEST.sha256`) is what parity gates run against. Any change requires a ledger entry explaining why + `python tools/selfhost/corpus_manifest.py build && python tools/selfhost/corpus_manifest.py verify`.
 5. **Parity is measured against Stage 0 (Rust `spid3r`)**, never from memory. Any lexer/parser/semantic/lower/vm-emission change must be mirrored in `selfhost/*.matrix` (SH-3).
 6. **Teeth proof.** Every new parity harness or gate must be broken once, shown RED, restored, and recorded.
@@ -87,7 +90,7 @@ Stage 2  spid3r-self-2 = Stage 1 compiling selfhost/main.matrix (bit-identical f
 ```
 
 - Selfhost pipeline (`selfhost/main.matrix`): `parse → check → flatten → lower → codegen (LLVM-C) → verify → emit object → link.matrix`.
-- Runtime staticlib: `spid3r_lang.lib` (`117` AOT trampolines + `254` stdlib natives; see `docs/selfhost/RUNTIME_ABI.md`).
+- Runtime staticlib: `spid3r_lang.lib` (`117` AOT trampolines + `268` stdlib natives; see `docs/selfhost/RUNTIME_ABI.md`).
 - Retained in Rust (SH-2): Stage 0 oracle, runtime staticlib, VM, tree interpreter, LSP, GUI, `spid3r-control`, debugger, REPL, WASM target.
 
 ---
@@ -126,8 +129,8 @@ Stage 2  spid3r-self-2 = Stage 1 compiling selfhost/main.matrix (bit-identical f
 ## 7. Workflow & Git Rules
 
 1. Read relevant source and docs before editing.
-2. Mirror compiler/semantic changes in `selfhost/` (SH-3) and run parity harnesses (`tools/selfhost_*_parity.sh`).
-3. Run standing gates (`fmt`, `clippy`, `cargo test`, `tools/ci/gate.sh`, `tools/ci/difftest.sh`, doc claim checks) before claiming done.
+2. Mirror compiler/semantic changes in `selfhost/` (SH-3). During active coding, verify with fast targeted tests + `tree`/`vm`/`native` repros; defer slow Stage 1/2 `tools/selfhost/*_parity.sh` runs until the end of the coding session unless the change is critical or the owner asks.
+3. Run the heavy standing gates (`cargo clippy`, full `cargo test`, `tools/ci/gate.sh`, `tools/ci/difftest.sh`, selfhost Stage 1/2 parity, doc claim checks) **once after completing the coding session** (before commit/release), or immediately when landing a critical/high-risk bug fix. Always report deferred gates honestly.
 4. **Never commit, push, force-push, or rewrite history without the owner explicitly asking.** Always ask before committing.
 5. **Mimosa hook quirk (`.mimosa/`):** If `git commit` is blocked because a staged filename appears in the command text, stage by parent directory (`git add <dir>/`) and commit without naming the file.
 

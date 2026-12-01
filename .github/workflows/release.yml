@@ -90,7 +90,7 @@ jobs:
             export CARGO_PROFILE_RELEASE_LTO=false
             export CFLAGS="-arch x86_64"
           fi
-          if ! cargo build --release --locked --target ${{ matrix.target }} --lib --bin spid3r --no-default-features --features native 2>&1 | tee cargo_build.log; then
+          if ! cargo build --release --locked --target ${{ matrix.target }} --lib --bin spid3r --no-default-features --features native,tls 2>&1 | tee cargo_build.log; then
             (grep -E 'warning: ignoring file|ld: |error(\[|:)' cargo_build.log | head -n 8; tail -n 6 cargo_build.log) | while IFS= read -r line; do
               echo "::error::${line}"
             done
@@ -260,9 +260,9 @@ jobs:
         timeout-minutes: 55
         shell: pwsh
         run: |
-          # Build slim native-only runtime staticlib first (matches P-5 size budget
-          # and Linux/macOS runtime tarballs; AOT targets do not link egui/wasmtime).
-          cargo build --release --locked --lib --no-default-features --features native
+          # Build slim native+tls runtime staticlib first (LB-03: AOT binaries
+          # ship with OS TLS via SChannel; AOT targets do not link wry/tao GUI).
+          cargo build --release --locked --lib --no-default-features --features native,tls
           New-Item -ItemType Directory -Force -Path target/rt-native | Out-Null
           Copy-Item -Force target/release/spid3r_lang.lib target/rt-native/spid3r_lang.lib
           # Build full-featured Stage-0 CLI & GUI control host binaries (NSIS installs

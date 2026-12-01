@@ -1686,7 +1686,7 @@
         <p class="page-subtitle">
           Concise, complete manual for <strong>Spid3r v<span data-spid3r-version="plain">1.5.4</span></strong> — zero-dependency core VM,
           <strong>YamLLVM</strong> native AOT, <strong>YamGC</strong> memory management, 26 embedded stdlib modules,
-          254 native builtins, and interactive browser WASM examples.
+          268 native builtins, and interactive browser WASM examples.
         </p>
       </header>
 
@@ -1701,7 +1701,7 @@
         <div class="feature-grid">
           <div class="feature-card">
             <h4>⚡ Spid3r Engine</h4>
-            <p>Four verified backends sharing one front end: AST <code>tree</code> oracle, 60-opcode <code>spvm</code> bytecode VM, <code>YamLLVM</code> (LLVM 23) AOT, and browser <code>wasm32</code>.</p>
+            <p>Four verified backends sharing one front end: AST <code>tree</code> oracle, 65-opcode <code>spvm</code> bytecode VM, <code>YamLLVM</code> (LLVM 23) AOT, and browser <code>wasm32</code>.</p>
           </div>
           <div class="feature-card">
             <h4>🪶 Zero-Dep Core</h4>
@@ -1709,7 +1709,7 @@
           </div>
           <div class="feature-card">
             <h4>🧰 Batteries Included</h4>
-            <p>26 embedded stdlib modules, 254 native builtins (SQLite, PostgreSQL, MySQL, HTTP/WS, JSON/CSV/MsgPack/CBOR/Protobuf), 20+ containers &amp; BLAS.</p>
+            <p>26 embedded stdlib modules, 268 native builtins (SQLite, PostgreSQL, MySQL, HTTP/WS, JSON/CSV/MsgPack/CBOR/Protobuf), 20+ containers &amp; BLAS.</p>
           </div>
           <div class="feature-card">
             <h4>🔁 Self-Hosted AOT</h4>
@@ -1740,7 +1740,7 @@
               <tr>
                 <td><strong>Bytecode &amp; VM</strong></td>
                 <td><code>yamcvm</code> · <code>spvm</code> (<code>spvm_rt</code>)</td>
-                <td>Compiles SHA-256-verified v3 <code>.matrixc</code> chunks and executes them on the pre-decoded 60-opcode VM.</td>
+                <td>Compiles SHA-256-verified v3 <code>.matrixc</code> chunks and executes them on the pre-decoded 65-opcode VM.</td>
               </tr>
               <tr>
                 <td><strong>Package Manager</strong></td>
@@ -1750,7 +1750,7 @@
               <tr>
                 <td><strong>Runtime &amp; GC</strong></td>
                 <td><code>spid3r_lang</code> · <strong>YamGC</strong></td>
-                <td>117 C-ABI AOT trampolines, 254 natives, 16-byte RC values, 30-type cycle collector, and bounded <code>AOT_HEAP</code> arenas.</td>
+                <td>117 C-ABI AOT trampolines, 268 natives, 16-byte RC values, 30-type cycle collector, and bounded <code>AOT_HEAP</code> arenas.</td>
               </tr>
             </tbody>
           </table>
@@ -1901,7 +1901,7 @@ fn main() {
               <tr>
                 <td><strong>5. Backends</strong></td>
                 <td><code>src/vm/</code> · <code>src/interpreter/</code> · <code>src/native/</code></td>
-                <td><strong>spvm:</strong> pre-decoded 16-byte 60-opcode stream; <strong>tree:</strong> oracle; <strong>YamLLVM:</strong> LLVM 23 AOT with unboxed containers &amp; split runtime staticlibs.</td>
+                <td><strong>spvm:</strong> pre-decoded 16-byte 65-opcode stream; <strong>tree:</strong> oracle; <strong>YamLLVM:</strong> LLVM 23 AOT with unboxed containers &amp; split runtime staticlibs.</td>
               </tr>
               <tr>
                 <td><strong>6. YamGC</strong></td>
@@ -1951,13 +1951,13 @@ fn main() {
               </tr>
               <tr>
                 <td><code>spid3r build</code> · <code>yamc</code></td>
-                <td><code>--release</code> (<code>x86-64-v3</code>), <code>--icon</code>, <code>--subsystem windows</code>, <code>--embed</code>, <code>--bytecode</code>, <code>--bundle-runtime</code>, <code>--link-lib</code>, <code>--freestanding</code>, <code>--enforce-budget N</code></td>
+                <td><code>--release</code> (<code>x86-64-v3</code>), <code>--icon</code>, <code>--subsystem windows</code>, <code>--embed</code>, <code>--staging</code>, <code>--bytecode *.matrixc</code>, <code>--bundle-runtime</code>, <code>--link-lib</code>, <code>--freestanding</code>, <code>--enforce-budget N</code></td>
                 <td><strong>YamLLVM</strong> native executable linked against split SHA-256-pinned <code>spid3r_lang</code> groups.</td>
               </tr>
               <tr>
                 <td><code>spid3r gui &lt;file&gt;</code></td>
-                <td><code>--width</code>/<code>--height</code>, <code>--theme</code>, <code>--devtools</code>, <code>--payload &lt;exe&gt;</code></td>
-                <td>Native WebView desktop app (secure <code>spid3r.app</code> origin, memory-served payloads).</td>
+                <td><code>--width</code>/<code>--height</code>, <code>--theme</code>, <code>--devtools</code>, <code>--payload &lt;exe&gt;</code>, <code>--entry &lt;name&gt;</code></td>
+                <td>Native WebView desktop app (secure <code>spid3r.app</code> origin, memory-served payloads, built-in HTML fallback).</td>
               </tr>
               <tr>
                 <td><code>spid3r bundle &lt;file&gt;</code></td>
@@ -1966,8 +1966,8 @@ fn main() {
               </tr>
               <tr>
                 <td><code>spid3r fmt</code> · <code>doc</code> · <code>lsp</code> · <code>repl</code> · <code>debug</code></td>
-                <td><code>fmt --check</code>, <code>doc --json</code>, <code>debug --break N</code></td>
-                <td>Canonical formatter, HTML/JSON doc extractor, stdio LSP, TTY REPL, and step debugger.</td>
+                <td><code>fmt --check --exclude &lt;glob&gt;</code>, <code>doc --json</code>, <code>debug --break N</code></td>
+                <td>Canonical formatter (honours <code>.gitignore</code>), HTML/JSON doc extractor, stdio LSP, TTY REPL, and step debugger.</td>
               </tr>
               <tr>
                 <td><code>spid3r test</code> · <code>bench</code></td>
@@ -2016,14 +2016,15 @@ fn main() {
         <h3 class="section-h3" id="module-resolution">Module Resolution</h3>
         <p>
           Every backend resolves <code>import "name"</code> through one shared resolver (<code>spid3r modules --tree</code> shows which won):
-          <strong>(1)</strong> importing file's folder → <strong>(2)</strong> <code>SPID3R_PATH</code> → <strong>(3)</strong> <code>./stdlib</code> → <strong>(4)</strong> binary's <code>stdlib/</code> → <strong>(5)</strong> enclosing <code>vendor/</code> → <strong>(6)</strong> embedded stdlib.
+          <strong>(1)</strong> importing file's folder → <strong>(2)</strong> <code>SPID3R_PATH</code> → <strong>(3)</strong> <code>./stdlib</code> → <strong>(4)</strong> binary's <code>stdlib/</code> → <strong>(5)</strong> enclosing <code>vendor/</code> → <strong>(6)</strong> enclosing project root (<code>spider.toml</code> or <code>studio.json</code>, plus its <code>src/</code>) → <strong>(7)</strong> embedded stdlib.
+          Package-style imports (<code>import "pkg/mod"</code>) also resolve against <code>&lt;dir&gt;/&lt;pkg&gt;/src/&lt;mod&gt;</code> when <code>&lt;pkg&gt;/spider.toml</code> exists, and missing-module errors list every searched directory.
           Paths with <code>..</code>, drive letters, or absolute roots are rejected everywhere. Imported modules export only <code>public</code> declarations, supporting both <code>import "mod" as m;</code> and selective <code>import { A, B as C } from "mod";</code>.
         </p>
 
         <h3 class="section-h3" id="ecosystem">The Ecosystem: Packages &amp; Trust</h3>
         <figure class="diagram">
           <img src="../diagrams/ecosystem.svg"
-            alt="A Spid3r program receives code through four core routes: the 26 embedded standard library modules and 254 built-in natives, project source files, vendored packages, and native FFI (extern fn) in AOT builds.">
+            alt="A Spid3r program receives code through four core routes: the 26 embedded standard library modules and 268 built-in natives, project source files, vendored packages, and native FFI (extern fn) in AOT builds.">
           <figcaption>Four supported code routes by trust tier. Hosts embed via <code>spid3r_lang::embed::Engine</code>; external CLI tools run as <code>spidr-&lt;name&gt;</code> on <code>PATH</code>.</figcaption>
         </figure>
         <div class="table-wrap">
@@ -2039,7 +2040,7 @@ fn main() {
               <tr>
                 <td><strong>T0</strong></td>
                 <td>Embedded stdlib</td>
-                <td>26 compiled-in <code>.matrix</code> modules + 254 native builtins.</td>
+                <td>26 compiled-in <code>.matrix</code> modules + 268 native builtins.</td>
               </tr>
               <tr>
                 <td><strong>T1</strong></td>
@@ -2062,7 +2063,7 @@ fn main() {
 
         <h4 id="packages" style="font-size: 1.05rem; font-weight: 600; margin: 18px 0 8px; color: var(--fg-primary);">Packages (<code>spid3r</code> / <code>spkg</code>)</h4>
         <p>
-          A package has a <code>spider.toml</code> and <code>src/</code>. <code>spkg install</code> / <code>spid3r install</code> resolves path, git, local directory, and HTTP(S) registries (<code>SPID3R_REGISTRY</code> / <code>packages.registry</code>; HTTPS requires the <code>tls</code> feature, enabled on Windows), verifies SHA-256 + Ed25519 signatures (<code>packages.trust_pk</code> / <code>registry.pub</code>), unifies diamond semver constraints across workspaces, and <strong>never executes install-time build scripts</strong>.
+          A package has a <code>spider.toml</code>, <code>src/</code>, and an optional <code>assets/</code> directory for safe static UI assets (<code>.html</code>, <code>.css</code>, <code>.js</code>, images, fonts — executables/native binaries rejected in <code>assets/</code>). <code>spkg install</code> / <code>spid3r install</code> resolves path, git, local directory, and HTTP(S) registries (<code>SPID3R_REGISTRY</code> / <code>packages.registry</code>; HTTPS requires the <code>tls</code> feature, enabled on Windows), verifies SHA-256 + Ed25519 signatures (<code>packages.trust_pk</code> / <code>registry.pub</code>), unifies diamond semver constraints across workspaces, and <strong>never executes install-time build scripts</strong>.
         </p>
         <figure class="diagram">
           <img src="../diagrams/packages.svg"
@@ -2101,8 +2102,8 @@ fn main() {
                 <td>Writes Windows <code>RT_VERSION</code> file Properties metadata.</td>
               </tr>
               <tr>
-                <td><code>--embed &lt;path&gt;</code> · <code>--allow-gui</code></td>
-                <td>Bundles assets/source into the binary trailer for <code>gui --payload</code>; <code>run_payload()</code> sets working dir &amp; hides child console.</td>
+                <td><code>--embed &lt;path&gt;</code> · <code>--staging &lt;path&gt;</code> · <code>--allow-gui</code></td>
+                <td><code>--embed</code> bundles files inside the source tree (rejecting paths outside it); <code>--staging</code> re-roots external build artifacts into the payload root for <code>gui --payload</code>.</td>
               </tr>
             </tbody>
           </table>
@@ -2110,7 +2111,7 @@ fn main() {
 
         <h3 class="section-h3" id="shipping-single-file">Shipping a Single File</h3>
         <p>
-          Combine <code>--bytecode &lt;app.matrixc&gt;</code> (replaces application IR with a strict <code>run_payload_strict()</code> launcher) and <code>--bundle-runtime</code> (embeds runtime extracted to <code>%LOCALAPPDATA%\Spid3r\runtime\&lt;hash&gt;\</code>) to ship one self-contained executable needing only OS WebView2/WebKit for GUI windows.
+          Combine <code>--bytecode &lt;app.matrixc&gt;</code> (must end in <code>.matrixc</code>; emits <code>run_payload_strict()</code> with <code>--bundle-runtime</code> or <code>run_payload()</code> without it) and <code>--bundle-runtime</code> (embeds runtime extracted to <code>%LOCALAPPDATA%\Spid3r\runtime\&lt;hash&gt;\</code>) to ship one self-contained executable needing only OS WebView2/WebKit for GUI windows. Multi-program payloads require <code>gui --payload &lt;exe&gt; --entry &lt;name&gt;</code> when no <code>main.*</code> is present; payloads without HTML fall back to the built-in bridge page.
         </p>
         <div class="w3-card-example" id="ex-ship-cli">
           <div class="w3-card-header">
@@ -2311,22 +2312,22 @@ yamc app.matrix -o App.exe --release --icon app.ico \
               <tr>
                 <td><strong>Arithmetic &amp; Assign</strong></td>
                 <td><code>+ - * / %</code> · <code>= += -= *= /= %=</code></td>
-                <td>Int division truncates; mixed int/float promotes to <code>float</code>.</td>
+                <td>Int division truncates (div-by-zero throws); float <code>/ 0.0</code> and <code>% 0.0</code> follow IEEE-754 (<code>inf</code>/<code>-inf</code>/<code>nan</code>); mixed int/float promotes to <code>float</code>.</td>
               </tr>
               <tr>
-                <td><strong>Bitwise</strong></td>
-                <td><code>&amp; | ^ ~ &lt;&lt; &gt;&gt;</code></td>
-                <td>Parenthesize masks in comparisons: <code>(u &amp; 128) == 0</code>.</td>
+                <td><strong>Range &amp; Bitwise</strong></td>
+                <td><code>a..b</code> · <code>&amp; | ^ ~ &lt;&lt; &gt;&gt;</code></td>
+                <td><code>a..b</code> desugars to <code>range(a, b)</code>; parenthesize masks in comparisons: <code>(u &amp; 128) == 0</code>.</td>
               </tr>
               <tr>
                 <td><strong>Comparison &amp; Logic</strong></td>
-                <td><code>== != &lt; &lt;= &gt; &gt;=</code> · <code>and/&&</code>, <code>or/||</code>, <code>not/!</code></td>
-                <td>Short-circuit evaluation across all four engines.</td>
+                <td><code>== != &lt; &lt;= &gt; &gt;=</code> · <code>and/&amp;&amp;</code>, <code>or/||</code>, <code>not/!</code></td>
+                <td>Short-circuit evaluation returning <code>bool</code> across all four engines.</td>
               </tr>
               <tr>
-                <td><strong>Null Safety</strong></td>
-                <td><code>??</code> (coalesce) · <code>?.</code> (optional nav)</td>
-                <td>Flow analysis narrows <code>T?</code> to <code>T</code> after <code>if x != null</code>.</td>
+                <td><strong>Null Safety &amp; Overloading</strong></td>
+                <td><code>??</code> · <code>?.</code> · <code>__add__</code>..<code>__iadd__</code>, <code>__eq__</code>..<code>__ge__</code>, <code>__getitem__</code>/<code>__setitem__</code></td>
+                <td>Flow analysis narrows <code>T?</code> to <code>T</code> after <code>if x != null</code>; classes overload binary, reflected, unary (<code>__neg__</code>), in-place compound, comparison, and index operators on all engines.</td>
               </tr>
             </tbody>
           </table>
@@ -2814,9 +2815,9 @@ fn main() {
             </thead>
             <tbody>
               <tr>
-                <td><strong>List</strong></td>
-                <td><code>list(1, 2)</code> · <code>[1, 2]</code></td>
-                <td><code>push</code>, <code>pop</code>, <code>get</code>, <code>set</code>, <code>remove(value)</code>, <code>remove_at(idx)</code>, <code>insert</code>, <code>sort</code>, <code>sort_by</code>, <code>argsort</code>, <code>slice</code>, <code>map</code>/<code>filter</code>/<code>reduce</code>. Prints as <code>[1, 2]</code>.</td>
+                <td><strong>List &amp; ListView</strong></td>
+                <td><code>list(1, 2)</code> · <code>[1, 2]</code> · <code>a.view(off, len, stride)</code> · <code>view_of(a, ...)</code></td>
+                <td><code>push</code>, <code>pop</code>, <code>get</code>, <code>set</code>, <code>remove(value)</code>, <code>remove_at(idx)</code>, <code>insert</code>, <code>sort</code>, <code>sort_by</code>, <code>sort_by_key</code>/<code>sorted_by_key</code>, <code>argsort</code>, <code>unique</code>, <code>isin</code>, <code>factorize</code>, <code>slice</code>, <code>view</code> (zero-copy strided <code>list_view</code> aliasing the parent list), <code>map</code>/<code>filter</code>/<code>reduce</code>. Prints as <code>[1, 2]</code>.</td>
               </tr>
               <tr id="maps">
                 <td><strong>Map</strong></td>
@@ -2841,7 +2842,7 @@ fn main() {
               <tr id="bytes">
                 <td><strong>Bytes</strong></td>
                 <td><code>bytes("s")</code> · <code>bytes([65, 66])</code></td>
-                <td>Mutable/sliced binary buffer up to the 256 MiB single-allocation ceiling; <code>get</code>, <code>set</code>, <code>slice</code>, <code>to_hex</code>, <code>to_base64</code>.</td>
+                <td>Mutable/sliced binary buffer up to the 256 MiB single-allocation ceiling; <code>get</code>, <code>set</code>, <code>slice</code>, <code>utf8</code>/<code>latin1</code>/<code>decode</code>, <code>to_hex</code>, <code>to_base64</code> (pairs with <code>string.utf8_bytes</code>/<code>latin1_bytes</code>).</td>
               </tr>
               <tr id="stacks-queues">
                 <td><strong>Stack / Queue / Deque</strong></td>
@@ -3038,7 +3039,7 @@ fn main() {
       <section class="chapter" id="stdlib">
         <h2 class="chapter-title"><span class="ch-num">14.</span> Standard Library &amp; System API</h2>
         <p class="chapter-lead">
-          <strong>254</strong> compiled-in native builtins plus <strong>26</strong> embedded <code>.matrix</code> modules — available across CLI, VM, AOT, and WASM (OS/network builtins omit cleanly in browser sandboxes).
+          <strong>268</strong> compiled-in native builtins plus <strong>26</strong> embedded <code>.matrix</code> modules — available across CLI, VM, AOT, and WASM (OS/network builtins omit cleanly in browser sandboxes).
         </p>
 
         <h3 class="section-h3" id="stdlib-console">System, Filesystem, Networking &amp; Databases</h3>
@@ -3054,23 +3055,23 @@ fn main() {
             <tbody>
               <tr>
                 <td><strong>Console &amp; Runtime</strong></td>
-                <td><code>print</code>, <code>println</code>, <code>eprint</code>, <code>read_line</code>, <code>type_of</code>, <code>len</code>, <code>now_ms</code>, <code>unix_ms</code>, <code>env</code>, <code>env_set</code>, <code>args</code>, <code>spid3rinfo</code>, <code>config_get</code>/<code>set</code></td>
-                <td>Cross-engine I/O, monotonic &amp; wall clocks, introspection.</td>
+                <td><code>print</code>, <code>println</code>, <code>eprint</code>, <code>read_line</code>, <code>type_of</code>, <code>len</code>, <code>range</code>, <code>view_of</code>, <code>join</code>, <code>format</code>, <code>to_fixed</code>, <code>to_sci</code>, <code>now_ms</code>/<code>now_us</code>/<code>now_ns</code>, <code>unix_ms</code>, <code>env</code>, <code>env_set</code>, <code>args</code>, <code>spid3rinfo</code>, <code>config_get</code>/<code>set</code></td>
+                <td>Cross-engine I/O, formatting, zero-copy views, monotonic/wall clocks, introspection (<code>type_of</code> returns class names for instances).</td>
               </tr>
               <tr id="stdlib-fs">
                 <td><strong>Filesystem &amp; Paths</strong></td>
-                <td><code>read_file</code>, <code>write_file</code>, <code>file_exists</code>, <code>is_file</code>, <code>is_dir</code>, <code>list_dir</code>, <code>remove_file</code>, <code>exe_path</code>, <code>file_open</code>/<code>read</code>/<code>write</code>/<code>seek</code>/<code>fsync</code>/<code>lock</code>, <code>path_join</code></td>
-                <td>Returns <code>ok(...)</code>/<code>err(...)</code> results; enforces <code>security.basedir</code>.</td>
+                <td><code>read_file</code>, <code>write_file</code>, <code>write_file_atomic</code>, <code>file_exists</code>, <code>is_file</code>, <code>is_dir</code>, <code>list_dir</code>, <code>remove_file</code>, <code>exe_path</code>, <code>file_open</code>/<code>read</code>/<code>write</code>/<code>seek</code>/<code>fsync</code>/<code>lock</code>, <code>path_join</code></td>
+                <td>Returns <code>ok(...)</code>/<code>err(...)</code> results; <code>write_file*</code> accept <code>{eol, executable}</code> opts; enforces <code>security.basedir</code>.</td>
               </tr>
               <tr>
                 <td><strong>Process, Poll &amp; Signals</strong></td>
-                <td><code>spawn_process</code>, <code>exec_capture</code>, <code>poll_create</code>/<code>wait</code>, <code>after_ms</code>, <code>signal_requested</code>, <code>shutdown_requested</code></td>
-                <td>Process spawning (<code>hidden: true</code> on Windows), <code>epoll</code>/<code>kqueue</code>/<code>WSAPoll</code>, graceful shutdown.</td>
+                <td><code>spawn_process</code>, <code>exec_capture</code>, <code>exec_shell</code>, <code>poll_create</code>/<code>wait</code>, <code>after_ms</code>, <code>signal_requested</code>, <code>shutdown_requested</code></td>
+                <td><code>spawn_process</code> is synchronous by default (<code>detached: true</code> returns <code>ok(pid)</code>; <code>hidden: true</code> on Windows); <code>exec_shell</code> runs shell commands; <code>epoll</code>/<code>kqueue</code>/<code>WSAPoll</code>.</td>
               </tr>
               <tr>
                 <td><strong>HTTP, TLS, WS &amp; UDS</strong></td>
                 <td><code>http_fetch</code>, <code>http_write_response_chunk</code>, <code>tls_listen</code>/<code>tls_accept</code>, <code>ws_connect</code>/<code>accept</code>/<code>send</code>/<code>recv</code>, <code>uds_listen</code>/<code>connect</code></td>
-                <td>TLS backed by OS <code>native-tls</code> (Schannel/OpenSSL/Security.framework) with <code>--features tls</code>.</td>
+                <td><code>http_fetch</code> follows 3xx redirects by default (<code>follow_redirects: false</code> opts out); TLS backed by OS <code>native-tls</code> with <code>--features tls</code>.</td>
               </tr>
               <tr>
                 <td><strong>SQL Databases</strong></td>
@@ -3079,8 +3080,8 @@ fn main() {
               </tr>
               <tr id="stdlib-math">
                 <td><strong>Math &amp; Random</strong></td>
-                <td><code>abs</code>, <code>sqrt</code>, <code>pow</code>, <code>min</code>, <code>max</code>, <code>clamp</code>, <code>floor</code>, <code>ceil</code>, <code>round</code>, <code>sin</code>/<code>cos</code>/<code>tan</code>, <code>random_int</code>, <code>random_float</code>, <code>random_bytes(n)</code></td>
-                <td>Only <code>random_bytes(n)</code> is CSPRNG-backed (<code>/dev/urandom</code> / OS entropy).</td>
+                <td><code>abs</code>, <code>sqrt</code>, <code>pow</code>, <code>min</code>, <code>max</code>, <code>clamp</code>, <code>floor</code>, <code>ceil</code>, <code>round(x[, digits])</code>, <code>float_bits</code>/<code>bits_float</code>/<code>float32_bits</code>/<code>bits_float32</code>, <code>sin</code>/<code>cos</code>/<code>tan</code>, <code>random_int</code>, <code>random_float</code>, <code>random_bytes(n)</code></td>
+                <td><code>min</code>/<code>max</code> accept 2+ args or a single list; only <code>random_bytes(n)</code> is CSPRNG-backed (OS entropy).</td>
               </tr>
             </tbody>
           </table>
@@ -3114,8 +3115,8 @@ fn main() {
               </tr>
               <tr id="stdlib-formats">
                 <td><strong>JSON &amp; CSV</strong></td>
-                <td><code>json_parse</code>, <code>json_write</code>, <code>parse_csv</code>, <code>write_csv</code></td>
-                <td>SWAR-accelerated RFC 8259 JSON parser/writer and RFC 4180 CSV.</td>
+                <td><code>json_parse</code>, <code>json_write</code>/<code>json_stringify</code>, <code>parse_csv</code>, <code>write_csv</code></td>
+                <td>SWAR-accelerated RFC 8259 JSON parser/writer (pretty indent &amp; <code>allow_nan</code> opts) and RFC 4180 CSV.</td>
               </tr>
               <tr id="stdlib-compression">
                 <td><strong>Compression</strong></td>
@@ -3355,7 +3356,7 @@ disable_natives =</div>
               <tr>
                 <td><strong>Bytecode VM (<code>spvm</code>)</strong></td>
                 <td><code>spid3r run</code> · <code>exec</code></td>
-                <td>60-opcode chunks compiled to 16-byte pre-decoded records (<code>src/vm/decode.rs</code>) with fused superinstructions &amp; leaf call fast paths.</td>
+                <td>65-opcode chunks compiled to 16-byte pre-decoded records (<code>src/vm/decode.rs</code>) with fused superinstructions &amp; leaf call fast paths.</td>
               </tr>
               <tr>
                 <td><strong>Tree Oracle</strong></td>
@@ -3373,7 +3374,7 @@ disable_natives =</div>
 
         <h3 class="section-h3" id="selfhost-arch">Self-Hosted Compiler Architecture</h3>
         <p>
-          <code>selfhost/</code> hosts a <strong>17-module</strong> compiler and dev CLI (<code>spid3r-self</code>) built with zero Cargo/Rust calls after Stage 0 bootstrap, validated bit-identically (Stage 1 → 2 → 3) across the <strong>136-program</strong> frozen corpus and coupled cleanly to Rust's <strong>117 C-ABI trampolines</strong> + 254 natives.
+          <code>selfhost/</code> hosts a <strong>17-module</strong> compiler and dev CLI (<code>spid3r-self</code>) built with zero Cargo/Rust calls after Stage 0 bootstrap, validated bit-identically (Stage 1 → 2 → 3) across the <strong>136-program</strong> frozen corpus and coupled cleanly to Rust's <strong>117 C-ABI trampolines</strong> + 268 natives.
         </p>
 
         <figure class="diagram">
@@ -3388,13 +3389,13 @@ disable_natives =</div>
         </figure>
         <figure class="diagram">
           <img src="../selfhost/diagrams/rust-vs-selfhost-boundary.svg"
-            alt="Ownership boundary between pure self-hosted compiler/CLI builds (zero cargo/rustc), the SHA-256-pinned spid3r_lang runtime staticlib ABI (117 C-ABI trampolines and 254 stdlib natives in src/native/rt.rs), and permanently retained Rust Stage 0 oracle, runtime, and non-AOT tooling.">
+            alt="Ownership boundary between pure self-hosted compiler/CLI builds (zero cargo/rustc), the SHA-256-pinned spid3r_lang runtime staticlib ABI (117 C-ABI trampolines and 268 stdlib natives in src/native/rt.rs), and permanently retained Rust Stage 0 oracle, runtime, and non-AOT tooling.">
           <figcaption>Stage 0 Rust vs self-hosted Spid3r boundary over the SHA-256-verified <code>spid3r_lang</code> ABI.</figcaption>
         </figure>
 
         <h3 class="section-h3" id="bytecode-chunk">Bytecode Format, Frames, Optimizer &amp; Policy</h3>
         <p id="vm-frames">
-          A <strong><code>Chunk</code></strong> packs 60 opcodes, constant pools, nested <code>Arc</code> prototypes, and source spans inside a SHA-256-verified v3 <code>.matrixc</code> container (exits <code>4</code> on tamper; forward <code>1.x</code> compatible). <strong>Frames</strong> preserve lexical module globals and cap recursion at <strong>1,000</strong> catchable frames, while <code>try</code>/<code>catch</code>/<code>finally</code> restores operand-stack depth cleanly.
+          A <strong><code>Chunk</code></strong> packs 65 opcodes, constant pools, nested <code>Arc</code> prototypes, and source spans inside a SHA-256-verified v3 <code>.matrixc</code> container (exits <code>4</code> on tamper; forward <code>1.x</code> compatible). <strong>Frames</strong> preserve lexical module globals and cap recursion at <strong>1,000</strong> catchable frames, while <code>try</code>/<code>catch</code>/<code>finally</code> restores operand-stack depth cleanly.
         </p>
         <p id="vm-optimizer">
           The <strong>optimizer</strong> applies oracle-identical constant folding, peepholes, dead-code elimination, and <code>while</code> loop rotation (<code>--no-opt</code> disables optimization + runtime superinstructions cleanly).
@@ -3616,12 +3617,12 @@ println("SHA-256 of sum: " + sha256(string(sum)));
           '(?<comment>\\/\\/[^\\r\\n]*|\\/\\*[\\s\\S]*?(?:\\*\\/|$))',
           '(?<str>"(?:\\\\.|[^"\\r\\n\\\\])*"|\'(?:\\\\.|[^\'\\r\\n\\\\])*\')',
           '(?<num>\\b0x[0-9a-fA-F_]+\\b|\\b0b[01_]+\\b|\\b0o[0-7_]+\\b|\\b\\d[\\d_]*(?:\\.\\d[\\d_]*)?(?:[eE][+-]?\\d+)?\\b)',
-          '(?<type>\\b(?:int|float|string|bool|list|vec|tuple|map|set|bag|bytes|bigint|ptr|usize|stack|queue|deque|heap|priority_queue|binary_tree|bst|trie|graph|matrix|vector|ring_buffer|linked_list|hash_table|option|result|ref|weak|any|void)\\b)',
+          '(?<type>\\b(?:int|float|string|bool|list|list_view|vec|tuple|map|set|bag|bytes|bigint|ptr|usize|stack|queue|deque|heap|priority_queue|binary_tree|bst|trie|graph|matrix|vector|ring_buffer|linked_list|hash_table|option|result|ref|weak|any|void)\\b)',
           '(?<kw>\\b(?:fn|let|const|if|elif|else|while|for|in|return|break|continue|throw|try|catch|finally|spawn|async|await|class|struct|extern|static|extends|implements|public|private|new|import|as|self|super|match|enum|interface|abstract|yield|and|or|not)\\b)',
           '(?<lit>\\b(?:true|false|null|some|none|ok|err)\\b)',
-          '(?<builtin>\\b(?:println|print|eprint|read_line|read_file|write_file|file_exists|file_open|file_read|file_read_line|file_write|file_seek|file_tell|file_flush|file_fsync|file_lock|file_unlock|file_close|signal_requested|shutdown_requested|uds_listen|uds_connect|poll_create|poll_add|poll_mod|poll_del|poll_wait|poll_close|after_ms|timer_check|timer_cancel|http_fetch|http_write_response_chunk|len|type_of|now|abs|sqrt|pow|min|max|clamp|random_int|random_float|sha256|sha512|hmac_sha256|base64_encode|base64_decode|hex_encode|hex_decode|ed25519_keypair|ed25519_sign|ed25519_verify|json_parse|json_write|parse_csv|write_csv|regex_match|regex_find|regex_find_all|regex_replace|datetime_parts|format_datetime|gc_collect|gc_live_cells|vector|matrix|stack|queue|heap|trie|graph|channel|mutex|atomic_int|spid3rinfo|config_get|config_set|config_reload|db_open|pg_connect|mysql_connect|msgpack_encode|cbor_encode|pb_encode)\\b)',
+          '(?<builtin>\\b(?:println|print|eprint|read_line|read_file|write_file|write_file_atomic|file_exists|file_open|file_read|file_read_line|file_write|file_seek|file_tell|file_flush|file_fsync|file_lock|file_unlock|file_close|spawn_process|exec_capture|exec_shell|signal_requested|shutdown_requested|uds_listen|uds_connect|poll_create|poll_add|poll_mod|poll_del|poll_wait|poll_close|after_ms|timer_check|timer_cancel|http_fetch|http_write_response_chunk|len|type_of|range|view_of|join|format|to_fixed|to_sci|float_bits|bits_float|float32_bits|bits_float32|now|now_ms|now_us|now_ns|abs|sqrt|pow|min|max|clamp|round|random_int|random_float|sha256|sha512|hmac_sha256|base64_encode|base64_decode|hex_encode|hex_decode|ed25519_keypair|ed25519_sign|ed25519_verify|json_parse|json_write|json_stringify|parse_csv|write_csv|regex_match|regex_find|regex_find_all|regex_replace|datetime_parts|format_datetime|gc_collect|gc_live_cells|vector|matrix|stack|queue|heap|trie|graph|channel|mutex|atomic_int|spid3rinfo|config_get|config_set|config_reload|db_open|pg_connect|mysql_connect|msgpack_encode|cbor_encode|pb_encode)\\b)',
           '(?<fn>\\b[A-Za-z_][A-Za-z0-9_]*(?=\\s*\\())',
-          '(?<op>==|!=|<=|>=|=>|->|\\+\\+|--|\\+=|-=|\\*=|\\/=|%=|&&|\\|\\||\\?\\.|\\?\\?|[+\\-*\\/%!=<>~&|^?:])'
+          '(?<op>==|!=|<=|>=|=>|->|\\.\\.|\\+\\+|--|\\+=|-=|\\*=|\\/=|%=|&&|\\|\\||\\?\\.|\\?\\?|[+\\-*\\/%!=<>~&|^?:])'
         ].join('|'),
         'g'
       );

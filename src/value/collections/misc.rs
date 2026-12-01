@@ -2345,7 +2345,7 @@ impl MatrixData {
                 let s = want_num(&args[0], "matrix.scale")?;
                 self.scale(s)
             }
-            "add" | "mul" | "sub" | "hadamard" => {
+            "add" | "mul" | "matmul" | "sub" | "hadamard" => {
                 want(name, args, 1)?;
                 let other = match &args[0] {
                     Value::Matrix(m) => m.lock().unwrap().clone(),
@@ -2353,7 +2353,7 @@ impl MatrixData {
                 };
                 match name {
                     "add" => self.add(&other),
-                    "mul" => self.mul(&other),
+                    "mul" | "matmul" => self.mul(&other),
                     "sub" => self.sub(&other),
                     "hadamard" => self.hadamard(&other),
                     _ => unreachable!(),
@@ -2902,6 +2902,51 @@ pub fn bytes_method(cell: &Ref<Vec<u8>>, name: &str, args: &[Value]) -> Result<V
             match std::str::from_utf8(&b) {
                 Ok(s) => Ok(Value::ok(Value::Str(s.into()))),
                 Err(e) => Ok(Value::err(Value::Str(format!("utf-8 error: {}", e).into()))),
+            }
+        }
+        "utf8" => {
+            // LB-06: direct UTF-8 decoding to string (throws on invalid UTF-8).
+            want(name, args, 0)?;
+            let b = cell.lock().unwrap();
+            match std::str::from_utf8(&b) {
+                Ok(s) => Ok(Value::Str(s.into())),
+                Err(e) => Err(format!("bytes.utf8: invalid utf-8: {}", e)),
+            }
+        }
+        "latin1" => {
+            // LB-06: ISO-8859-1 / Latin-1 decoding (each byte 0..=255 -> U+0000..=U+00FF).
+            want(name, args, 0)?;
+            let b = cell.lock().unwrap();
+            let s: String = b.iter().map(|&byte| byte as char).collect();
+            Ok(Value::Str(s.into()))
+        }
+        "decode" => {
+            // LB-06: decode bytes with optional encoding ("utf-8" default, or "latin-1").
+            if args.len() > 1 {
+                return Err(format!(
+                    "bytes.decode expects 0 or 1 argument, got {}",
+                    args.len()
+                ));
+            }
+            let enc = if args.len() == 1 {
+                want_str(&args[0], "bytes.decode")?.to_ascii_lowercase()
+            } else {
+                "utf-8".to_string()
+            };
+            let b = cell.lock().unwrap();
+            match enc.as_str() {
+                "utf-8" | "utf8" => match std::str::from_utf8(&b) {
+                    Ok(s) => Ok(Value::Str(s.into())),
+                    Err(e) => Err(format!("bytes.decode: invalid utf-8: {}", e)),
+                },
+                "latin-1" | "latin1" | "iso-8859-1" | "iso8859-1" => {
+                    let s: String = b.iter().map(|&byte| byte as char).collect();
+                    Ok(Value::Str(s.into()))
+                }
+                other => Err(format!(
+                    "bytes.decode: unsupported encoding '{}' (supported: 'utf-8', 'latin-1')",
+                    other
+                )),
             }
         }
         "to_hex" => {

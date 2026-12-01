@@ -115,8 +115,17 @@ fn an_out_of_range_negative_index_names_the_original_index() {
 /// to have "found int".
 #[test]
 fn index_errors_name_the_actual_operand() {
-    let (_, _, err) = run(
+    // Static subscript check catches literal string index on inferred list<int>.
+    let (_, _, serr) = run(
         "fn main() {\n    let xs = [1];\n    println(xs[\"a\"]);\n    return 0;\n}\n",
+        "index_str_static",
+        "tree",
+    );
+    assert!(serr.contains("must be an int, got string"), "{}", serr);
+
+    // Dynamic index reaches runtime and names the actual operand type.
+    let (_, _, err) = run(
+        "fn dyn_idx(xs, k) { return xs[k]; }\nfn main() {\n    println(dyn_idx([1], \"a\"));\n    return 0;\n}\n",
         "index_str",
         "tree",
     );

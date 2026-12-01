@@ -160,6 +160,8 @@ fn token_json(t: &Token, out: &mut String) {
         TokenKind::Pipe => out.push_str("\"Pipe\""),
         TokenKind::PipePipe => out.push_str("\"PipePipe\""),
         TokenKind::Caret => out.push_str("\"Caret\""),
+        TokenKind::Tilde => out.push_str("\"Tilde\""),
+        TokenKind::DotDot => out.push_str("\"DotDot\""),
         TokenKind::Shl => out.push_str("\"Shl\""),
         TokenKind::Shr => out.push_str("\"Shr\""),
         TokenKind::Question => out.push_str("\"Question\""),

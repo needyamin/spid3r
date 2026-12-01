@@ -203,6 +203,10 @@ pub enum TokenKind {
     PipePipe,
     /// `^` — bitwise xor (desugared to `bit_xor(a, b)`).
     Caret,
+    /// `~` — unary bitwise not (desugared to `bit_xor(x, -1)`).
+    Tilde,
+    /// `..` — half-open integer range (desugared to `range(a, b)`).
+    DotDot,
     /// `<<` — shift left (desugared to `shl(a, b)`).
     Shl,
     /// `>>` — shift right (desugared to `shr(a, b)`).

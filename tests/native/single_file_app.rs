@@ -774,3 +774,200 @@ fn payload_positionals_reach_the_program() {
     assert!(out.stdout.contains("1=beta"), "args() was: {}", out.stdout);
     let _ = fs::remove_dir_all(&app.dir);
 }
+
+/// Phase 8 (`LB-10`, `LB-11`):
+/// - Multiple embedded programs without `main.*` refuse to guess alphabetically
+///   and instruct `--entry <name>`.
+/// - `--entry <name>` selects the requested program explicitly.
+/// - A payload with no `.html` entry falls back to the built-in bridge page.
+#[test]
+fn phase8_lb10_lb11_payload_entry_and_builtin_html_fallback() {
+    let Some(app) = make_app("phase8-lb10-lb11") else {
+        return;
+    };
+    fs::write(
+        app.dir.join("_dbg.matrix"),
+        "fn main() { println(\"WRONG_DBG\"); return 0; }\n",
+    )
+    .expect("write _dbg");
+    fs::write(
+        &app.source,
+        "fn main() { gui_set_html(\"<h1>Inline</h1>\"); println(\"RIGHT_APP\"); return 0; }\n",
+    )
+    .expect("write app");
+
+    // Build with TWO programs and NO HTML page embedded at all.
+    let exe = app.dir.join("Multi.exe");
+    let built = run(&[
+        "build",
+        app.source.to_str().unwrap(),
+        "-o",
+        exe.to_str().unwrap(),
+        "--allow-gui",
+        "--embed",
+        "_dbg.matrix",
+        "--embed",
+        "app.matrix",
+    ]);
+    assert_eq!(built.code, 0, "build failed: {}", built.stderr);
+
+    // Without `--entry`, must refuse to guess `_dbg.matrix`.
+    let ambig = run(&["gui", "--payload", exe.to_str().unwrap(), "--dry-run"]);
+    assert_ne!(ambig.code, 0, "ambiguous payload must fail without --entry");
+    assert!(
+        ambig.stderr.contains("--entry")
+            && ambig.stderr.contains("_dbg.matrix")
+            && ambig.stderr.contains("app.matrix"),
+        "ambiguous error must list candidates and mention --entry: {}",
+        ambig.stderr
+    );
+    assert!(
+        !ambig.stdout.contains("WRONG_DBG"),
+        "must not run _dbg.matrix"
+    );
+
+    // With `--entry app.matrix` and NO HTML page embedded, must succeed via
+    // PageSource::Builtin fallback (`LB-11`).
+    let picked = run(&[
+        "gui",
+        "--payload",
+        exe.to_str().unwrap(),
+        "--entry",
+        "app.matrix",
+        "--dry-run",
+    ]);
+    assert_eq!(
+        picked.code, 0,
+        "gui --payload --entry without HTML must succeed: {}",
+        picked.stderr
+    );
+    assert!(
+        picked.stdout.contains("RIGHT_APP"),
+        "expected app.matrix output: {}",
+        picked.stdout
+    );
+    let _ = fs::remove_dir_all(&app.dir);
+}
+
+/// Phase 8 (`LB-12`, `LB-13`, `LB-49`, `LB-53`):
+/// - `LB-49`: `--bytecode` rejects non-*.matrixc files up front with zero
+///   premature stdout output.
+/// - `LB-53`: `--embed` rejects BOTH absolute external paths and `..` paths
+///   uniformly, pointing to `--staging`.
+/// - `LB-13`: `--staging <dir>` re-roots external artifacts cleanly into the
+///   payload root.
+/// - `LB-12`: `--bytecode` without `--bundle-runtime` emits a clear GUI note
+///   and uses `run_payload()` (never falsely claiming "payload is missing or
+///   truncated").
+#[test]
+fn phase8_lb12_lb13_lb49_lb53_bytecode_ext_embed_policy_and_staging() {
+    let Some(app) = make_app("phase8-build-policy") else {
+        return;
+    };
+    let ext_dir = scratch("phase8-external");
+    let ext_html = ext_dir.join("host.html");
+    fs::write(&ext_html, "<!doctype html><html><body>Staged</body></html>").expect("write ext");
+
+    // LB-49: non-.matrixc bytecode file rejected before printing anything.
+    let bad_bc = app.dir.join("prog.mtc");
+    fs::copy(&app.bytecode, &bad_bc).expect("copy bc");
+    let exe_bad = app.dir.join("Bad.exe");
+    let r49 = run(&[
+        "build",
+        app.source.to_str().unwrap(),
+        "-o",
+        exe_bad.to_str().unwrap(),
+        "--bytecode",
+        bad_bc.to_str().unwrap(),
+    ]);
+    assert_ne!(r49.code, 0, "LB-49: .mtc bytecode must be rejected");
+    assert!(
+        r49.stderr.contains("*.matrixc"),
+        "LB-49: expected *.matrixc diagnostic, got: {}",
+        r49.stderr
+    );
+    assert!(
+        !r49.stdout.contains("bytecode program:"),
+        "LB-49: must not print premature bytecode line: {}",
+        r49.stdout
+    );
+
+    // LB-53: absolute external path AND `..` path both rejected uniformly.
+    let r53_abs = run(&[
+        "build",
+        app.source.to_str().unwrap(),
+        "-o",
+        exe_bad.to_str().unwrap(),
+        "--bytecode",
+        app.bytecode.to_str().unwrap(),
+        "--embed",
+        ext_html.to_str().unwrap(),
+    ]);
+    assert_ne!(
+        r53_abs.code, 0,
+        "LB-53: absolute external --embed must error"
+    );
+    assert!(
+        r53_abs.stderr.contains("outside") && r53_abs.stderr.contains("--staging"),
+        "LB-53: absolute external --embed must point to --staging: {}",
+        r53_abs.stderr
+    );
+
+    let rel_parent = format!(
+        "../{}/host.html",
+        ext_dir.file_name().unwrap().to_str().unwrap()
+    );
+    let r53_rel = run(&[
+        "build",
+        app.source.to_str().unwrap(),
+        "-o",
+        exe_bad.to_str().unwrap(),
+        "--bytecode",
+        app.bytecode.to_str().unwrap(),
+        "--embed",
+        &rel_parent,
+    ]);
+    assert_ne!(r53_rel.code, 0, "LB-53: ../ external --embed must error");
+    assert!(
+        r53_rel.stderr.contains("outside") && r53_rel.stderr.contains("--staging"),
+        "LB-53: ../ external --embed must use the same error pointing to --staging: {}",
+        r53_rel.stderr
+    );
+
+    // LB-13 + LB-12: `--staging` re-roots external dir into payload root, and
+    // `--bytecode` without `--bundle-runtime` prints the GUI note.
+    let exe_ok = app.dir.join("StagedApp.exe");
+    let r_ok = run(&[
+        "build",
+        app.source.to_str().unwrap(),
+        "-o",
+        exe_ok.to_str().unwrap(),
+        "--bytecode",
+        app.bytecode.to_str().unwrap(),
+        "--staging",
+        ext_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(r_ok.code, 0, "LB-13 staging build failed: {}", r_ok.stderr);
+    assert!(
+        r_ok.stderr.contains("without --bundle-runtime"),
+        "LB-12: expected build-time GUI note when --bundle-runtime omitted: {}",
+        r_ok.stderr
+    );
+    // Verify `host.html` is embedded cleanly at payload root and runs!
+    let dry = run(&[
+        "gui",
+        "--payload",
+        exe_ok.to_str().unwrap(),
+        "--html",
+        "host.html",
+        "--dry-run",
+    ]);
+    assert_eq!(
+        dry.code, 0,
+        "LB-13: staged host.html must be servable from payload: {}",
+        dry.stderr
+    );
+
+    let _ = fs::remove_dir_all(&ext_dir);
+    let _ = fs::remove_dir_all(&app.dir);
+}

@@ -232,6 +232,15 @@ pub enum OpCode {
     /// order. n < 2 or n deeper than the stack fails cleanly at run time.
     /// Additive opcode (docs/BYTECODE_STABILITY.md): no format-version bump.
     Rotate = 59,
+    /// In-place compound assignment operators (`+=`, `-=`, `*=`, `/=`, `%=`):
+    /// try `__iadd__`/`__isub__`/`__imul__`/`__idiv__`/`__imod__` on instances
+    /// and maps before falling back to regular binary operator dispatch (`LB-32`).
+    /// Additive opcodes: no format-version bump.
+    IAdd = 60,
+    ISub = 61,
+    IMul = 62,
+    IDiv = 63,
+    IMod = 64,
 }
 
 impl OpCode {
@@ -277,6 +286,11 @@ impl OpCode {
             OpCode::FieldSet => "field_set",
             OpCode::FieldGetSoft => "field_get_soft",
             OpCode::Rotate => "rotate",
+            OpCode::IAdd => "iadd",
+            OpCode::ISub => "isub",
+            OpCode::IMul => "imul",
+            OpCode::IDiv => "idiv",
+            OpCode::IMod => "imod",
             OpCode::Construct => "construct",
             OpCode::Return => "return",
             OpCode::Try => "try",
@@ -369,6 +383,11 @@ impl OpCode {
             57 => Some(OpCode::SuperMethod),
             58 => Some(OpCode::FieldGetSoft),
             59 => Some(OpCode::Rotate),
+            60 => Some(OpCode::IAdd),
+            61 => Some(OpCode::ISub),
+            62 => Some(OpCode::IMul),
+            63 => Some(OpCode::IDiv),
+            64 => Some(OpCode::IMod),
             _ => None,
         }
     }
@@ -1852,8 +1871,9 @@ mod tests {
     fn from_u8_rejects_garbage_without_ub() {
         // Any byte outside the assigned range must decode to None (no
         // transmute / UB). 58 is `FieldGetSoft` (F-4, additive opcode); 59 is
-        // `Rotate` (assignment RHS-first lowering, additive opcode).
-        for b in 60u16..=255 {
+        // `Rotate` (assignment RHS-first lowering, additive opcode); 60..=64 are
+        // `IAdd..=IMod` (LB-32 compound assignment dunders, additive opcodes).
+        for b in 65u16..=255 {
             assert!(OpCode::from_u8(b as u8).is_none(), "byte {} decoded", b);
         }
         // A handful of real opcodes round-trip.
@@ -1870,6 +1890,8 @@ mod tests {
         assert_eq!(OpCode::from_u8(57), Some(OpCode::SuperMethod));
         assert_eq!(OpCode::from_u8(58), Some(OpCode::FieldGetSoft));
         assert_eq!(OpCode::from_u8(59), Some(OpCode::Rotate));
+        assert_eq!(OpCode::from_u8(60), Some(OpCode::IAdd));
+        assert_eq!(OpCode::from_u8(64), Some(OpCode::IMod));
     }
 
     #[test]

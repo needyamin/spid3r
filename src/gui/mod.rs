@@ -97,6 +97,7 @@ pub fn cmd_gui(args: &[String]) -> Result<i32, Diagnostic> {
     let mut file: Option<String> = None;
     let mut html: Option<String> = None;
     let mut payload: Option<String> = None;
+    let mut entry: Option<String> = None;
     let mut dry_run = false;
     let mut persist = false;
     let mut engine_vm = false;
@@ -198,6 +199,14 @@ pub fn cmd_gui(args: &[String]) -> Result<i32, Diagnostic> {
                         .ok_or_else(|| usage("--payload needs an executable path"))?,
                 );
             }
+            "--entry" => {
+                i += 1;
+                entry = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| usage("--entry needs an embedded program name"))?,
+                );
+            }
             other if other.starts_with('-') => {
                 return Err(usage(format!("unknown option '{}'", other)));
             }
@@ -222,8 +231,11 @@ pub fn cmd_gui(args: &[String]) -> Result<i32, Diagnostic> {
              already carries the program",
         ));
     }
+    if entry.is_some() && payload.is_none() {
+        return Err(usage("--entry can only be used with --payload"));
+    }
     let loaded = match (&payload, &file) {
-        (Some(exe), _) => load_packaged(exe, html.as_deref())?,
+        (Some(exe), _) => load_packaged(exe, html.as_deref(), entry.as_deref())?,
         (None, Some(f)) => {
             let path = Path::new(f);
             if !path.is_file() {
@@ -404,7 +416,7 @@ struct Loaded {
 /// Prefers the payload embedded by `spid3r build --embed`. Falls back to the
 /// folder layout beside the executable (a `.matrix` plus `ui/index.html`), so
 /// a launcher built without `--embed` still runs while it is developed.
-fn load_packaged(exe: &str, html: Option<&str>) -> Result<Loaded, Diagnostic> {
+fn load_packaged(exe: &str, html: Option<&str>, entry: Option<&str>) -> Result<Loaded, Diagnostic> {
     let exe_path = Path::new(exe);
     if !exe_path.is_file() {
         return Err(usage(format!("--payload '{}': no such file", exe)));
@@ -421,17 +433,9 @@ fn load_packaged(exe: &str, html: Option<&str>) -> Result<Loaded, Diagnostic> {
         for (name, data) in entries {
             files.insert(name, data);
         }
-        // Bytecode first: a build that ships `.matrixc` ships no source at all,
-        // and one that ships both should run the compiled form.
-        let bytecode_name = pick(&files, "main.matrixc", ".matrixc");
-        let source_name =
-            pick(&files, "main.matrix", ".matrix").or_else(|| pick(&files, "main.mt", ".mt"));
-        if bytecode_name.is_none() && source_name.is_none() {
-            return Err(gui_error(format!(
-                "'{}' carries an embedded payload but no .matrixc or .matrix program in it",
-                exe
-            )));
-        }
+        // LB-10: honor explicit `--entry <name>`, prefer `main.*`, and refuse
+        // to guess alphabetically when multiple candidate programs are embedded.
+        let (bytecode_name, source_name) = select_payload_program(exe, &files, entry)?;
         // Read the program before `files` moves into the page source.
         let bytecode = bytecode_name.as_ref().map(|n| files[n].clone());
         let source = match (&bytecode, &source_name) {
@@ -449,6 +453,9 @@ fn load_packaged(exe: &str, html: Option<&str>) -> Result<Loaded, Diagnostic> {
         // accepted here: the payload is what the app ships, and a page picked
         // up from wherever the process happens to run is not that app's UI —
         // it is a page the runtime cannot account for.
+        // LB-11: when `--html` is omitted and the payload embeds no HTML page,
+        // fall back to `PageSource::Builtin` (matching loose-file `spid3r gui`)
+        // so `gui_set_html(...)` / inline-HTML apps work inside single-file payloads.
         let page = match html {
             Some(h) if files.contains_key(h) => PageSource::Memory {
                 entry: h.to_string(),
@@ -462,18 +469,13 @@ fn load_packaged(exe: &str, html: Option<&str>) -> Result<Loaded, Diagnostic> {
                     html_entries(&files)
                 )))
             }
-            None => {
-                let entry = pick(&files, "ui/index.html", ".html").ok_or_else(|| {
-                    gui_error(format!(
-                        "'{}' carries an embedded payload but no HTML page in it",
-                        exe
-                    ))
-                })?;
-                PageSource::Memory {
+            None => match pick(&files, "ui/index.html", ".html") {
+                Some(entry) => PageSource::Memory {
                     entry,
                     files: Arc::new(files),
-                }
-            }
+                },
+                None => PageSource::Builtin,
+            },
         };
         let program_name = bytecode_name.or(source_name).unwrap_or_default();
         let display = format!("{}/{}", exe, program_name);
@@ -501,8 +503,22 @@ fn load_packaged(exe: &str, html: Option<&str>) -> Result<Loaded, Diagnostic> {
             .map(|e| e.path())
             .find(|p| p.extension().and_then(|x| x.to_str()) == Some(ext))
     };
-    let bytecode_path = loose("matrixc");
-    let matrix = loose("matrix").or_else(|| loose("mt"));
+    let (bytecode_path, matrix) = if let Some(req) = entry {
+        let p = base.join(req);
+        if !p.is_file() {
+            return Err(gui_error(format!(
+                "--entry '{}' not found beside '{}'",
+                req, exe
+            )));
+        }
+        if p.extension().and_then(|x| x.to_str()) == Some("matrixc") {
+            (Some(p), None)
+        } else {
+            (None, Some(p))
+        }
+    } else {
+        (loose("matrixc"), loose("matrix").or_else(|| loose("mt")))
+    };
     let chosen = bytecode_path
         .clone()
         .or_else(|| matrix.clone())
@@ -546,6 +562,99 @@ fn load_packaged(exe: &str, html: Option<&str>) -> Result<Loaded, Diagnostic> {
         display,
         page,
     })
+}
+
+/// Select the embedded program from a payload, honoring `--entry <name>`,
+/// preferring `main.*`, and refusing to guess alphabetically when multiple
+/// candidate programs exist (`LB-10`).
+fn select_payload_program(
+    exe: &str,
+    files: &std::collections::HashMap<String, Vec<u8>>,
+    entry: Option<&str>,
+) -> Result<(Option<String>, Option<String>), Diagnostic> {
+    let mut bytecode_candidates: Vec<&str> = files
+        .keys()
+        .map(|k| k.as_str())
+        .filter(|k| k.ends_with(".matrixc"))
+        .collect();
+    bytecode_candidates.sort();
+
+    let mut source_candidates: Vec<&str> = files
+        .keys()
+        .map(|k| k.as_str())
+        .filter(|k| k.ends_with(".matrix") || k.ends_with(".mt"))
+        .collect();
+    source_candidates.sort();
+
+    if let Some(req) = entry {
+        let norm = req.replace('\\', "/");
+        let norm = norm.strip_prefix("./").unwrap_or(&norm);
+        if files.contains_key(norm) {
+            if norm.ends_with(".matrixc") {
+                return Ok((Some(norm.to_string()), None));
+            }
+            if norm.ends_with(".matrix") || norm.ends_with(".mt") {
+                return Ok((None, Some(norm.to_string())));
+            }
+            return Err(gui_error(format!(
+                "--entry '{}' in '{}' is not a .matrixc, .matrix, or .mt program",
+                req, exe
+            )));
+        }
+        let mut all: Vec<&str> = bytecode_candidates
+            .iter()
+            .chain(source_candidates.iter())
+            .copied()
+            .collect();
+        all.sort();
+        let avail = if all.is_empty() {
+            "none".to_string()
+        } else {
+            all.join(", ")
+        };
+        return Err(gui_error(format!(
+            "--entry '{}' is not an entry in '{}'; available programs: {}",
+            req, exe, avail
+        )));
+    }
+
+    // Bytecode first: a build that ships `.matrixc` ships no source at all,
+    // and one that ships both should run the compiled form.
+    if !bytecode_candidates.is_empty() {
+        if files.contains_key("main.matrixc") {
+            return Ok((Some("main.matrixc".to_string()), None));
+        }
+        if bytecode_candidates.len() == 1 {
+            return Ok((Some(bytecode_candidates[0].to_string()), None));
+        }
+        return Err(gui_error(format!(
+            "'{}' embeds multiple .matrixc programs ({}); pass `--entry <name>` to choose one",
+            exe,
+            bytecode_candidates.join(", ")
+        )));
+    }
+
+    if !source_candidates.is_empty() {
+        if files.contains_key("main.matrix") {
+            return Ok((None, Some("main.matrix".to_string())));
+        }
+        if files.contains_key("main.mt") {
+            return Ok((None, Some("main.mt".to_string())));
+        }
+        if source_candidates.len() == 1 {
+            return Ok((None, Some(source_candidates[0].to_string())));
+        }
+        return Err(gui_error(format!(
+            "'{}' embeds multiple programs ({}); pass `--entry <name>` to choose one",
+            exe,
+            source_candidates.join(", ")
+        )));
+    }
+
+    Err(gui_error(format!(
+        "'{}' carries an embedded payload but no .matrixc or .matrix program in it",
+        exe
+    )))
 }
 
 /// Pick `preferred` if present, else the alphabetically first key ending in

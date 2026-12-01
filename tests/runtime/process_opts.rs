@@ -319,3 +319,48 @@ fn non_unix_uds_returns_clean_error_result() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Phase 8 (`LB-17`): `spawn_process(cmd, args, map("detached", true))` spawns
+/// non-blockingly and returns `ok(pid)` immediately.
+#[test]
+fn phase8_lb17_spawn_process_detached_returns_pid() {
+    let dir = scratch_dir("lb17_detached");
+    let script = dir.join("detached.matrix");
+    let (cmd, args_lit) = if cfg!(windows) {
+        ("cmd.exe", r#"["/c", "exit", "0"]"#)
+    } else {
+        ("sh", r#"["-c", "exit 0"]"#)
+    };
+    std::fs::write(
+        &script,
+        format!(
+            r#"fn main() {{
+    let r = spawn_process("{cmd}", {args_lit}, map("detached", true, "hidden", true));
+    assert(r.is_ok());
+    let pid = r.unwrap();
+    assert(pid > 0);
+    println("DETACHED_OK");
+    return 0;
+}}
+"#
+        ),
+    )
+    .expect("write detached");
+
+    for engine in ["tree", "vm"] {
+        let out = Command::new(bin())
+            .args(["run", "--engine", engine, script.to_str().unwrap()])
+            .current_dir(&dir)
+            .output()
+            .expect("run detached");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "[{engine}] stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "DETACHED_OK");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -3719,21 +3719,30 @@ fn n_http_write_response_chunk(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Val
 }
 
 /// `http_fetch(method, url, headers?, body?, opts?)` -> `ok(response)` where
-/// the response map has `status` (int), `headers` (map), and `body`.
+/// the response map has `status` (int), `headers` (map with lowercase keys),
+/// `body` (string), and `body_bytes` (bytes).
 ///
-/// Optional `opts` map supports `"ca_cert"` (path to PEM/DER root cert) and
-/// `"ca_pem"` (PEM string) while keeping OS root verification + hostname
-/// verification active by default.
+/// Follows HTTP 301/302/303/307/308 redirects by default (up to 10 hops).
+/// Optional `opts` map supports `"follow_redirects"` (bool, default `true`),
+/// `"max_redirects"` (int, 0..=20, default 10), `"ca_cert"` (path to PEM/DER
+/// root cert), and `"ca_pem"` (PEM string).
 fn n_http_fetch(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     const WHO: &str = "http_fetch";
     if !(2..=5).contains(&args.len()) {
         return Err(format!(
-            "{} expects 2 to 5 arguments, got {}",
+            "{} expects 2 to 5 arguments (method, url, headers?, body?, opts?), got {}",
             WHO,
             args.len()
         ));
     }
-    let method = want_str(&args[0], WHO)?.to_ascii_uppercase();
+    let raw_method = want_str(&args[0], WHO)?;
+    if raw_method.starts_with("http://") || raw_method.starts_with("https://") {
+        return Err(format!(
+            "{}: first argument is the HTTP method (e.g. \"GET\"), second is the URL — got '{}'",
+            WHO, raw_method
+        ));
+    }
+    let method = raw_method.to_ascii_uppercase();
     let url = want_str(&args[1], WHO)?;
     let headers = match args.get(2) {
         Some(v) => header_pairs(v, WHO)?,
@@ -3744,32 +3753,231 @@ fn n_http_fetch(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         Some(Value::Bytes(b)) => b.lock().unwrap().clone(),
         Some(v) => want_str(v, WHO)?.into_bytes(),
     };
-    let tls_opts = parse_tls_client_opts(args.get(4), WHO)?;
+    let (tls_opts, max_redirects) = parse_http_fetch_opts(args.get(4), WHO)?;
     if method.is_empty() || !method.bytes().all(|b| b.is_ascii_alphabetic()) {
         return Err(format!("{}: invalid method '{}'", WHO, method));
     }
-    match fetch(&method, &url, &headers, &body, tls_opts.as_ref()) {
+    match fetch_with_redirects(
+        &method,
+        &url,
+        &headers,
+        &body,
+        tls_opts.as_ref(),
+        max_redirects,
+    ) {
         Ok(v) => ok(v),
         Err(e) => err(e),
     }
+}
+
+const DEFAULT_MAX_REDIRECTS: usize = 10;
+
+fn parse_http_fetch_opts(
+    opts: Option<&Value>,
+    who: &str,
+) -> Result<(Option<TlsClientOpts>, usize), String> {
+    let Some(v) = opts else {
+        return Ok((None, DEFAULT_MAX_REDIRECTS));
+    };
+    match v {
+        Value::Null => Ok((None, DEFAULT_MAX_REDIRECTS)),
+        Value::Map(m) => {
+            let guard = m.lock().unwrap();
+            let mut ca_cert = None;
+            let mut ca_pem = None;
+            let mut follow_redirects: Option<bool> = None;
+            let mut max_redirects: Option<usize> = None;
+            for (k, val) in &guard.entries {
+                let key = k.display();
+                match key.as_str() {
+                    "ca_cert" => match val {
+                        Value::Null => {}
+                        Value::Str(s) => ca_cert = Some(s.to_string()),
+                        other => {
+                            return Err(format!(
+                                "{}: opts['ca_cert'] must be a string path, found {}",
+                                who,
+                                type_name(other)
+                            ))
+                        }
+                    },
+                    "ca_pem" => match val {
+                        Value::Null => {}
+                        Value::Str(s) => ca_pem = Some(s.to_string()),
+                        other => {
+                            return Err(format!(
+                                "{}: opts['ca_pem'] must be a string, found {}",
+                                who,
+                                type_name(other)
+                            ))
+                        }
+                    },
+                    "follow_redirects" => match val {
+                        Value::Bool(b) => follow_redirects = Some(*b),
+                        other => {
+                            return Err(format!(
+                                "{}: opts['follow_redirects'] must be a bool, found {}",
+                                who,
+                                type_name(other)
+                            ))
+                        }
+                    },
+                    "max_redirects" => match val {
+                        Value::Int(n) if (0..=20).contains(n) => max_redirects = Some(*n as usize),
+                        Value::Int(n) => {
+                            return Err(format!(
+                                "{}: opts['max_redirects'] must be between 0 and 20, got {}",
+                                who, n
+                            ))
+                        }
+                        other => {
+                            return Err(format!(
+                                "{}: opts['max_redirects'] must be an int, found {}",
+                                who,
+                                type_name(other)
+                            ))
+                        }
+                    },
+                    other => {
+                        return Err(format!("{}: unknown option '{}'", who, other));
+                    }
+                }
+            }
+            let tls = if ca_cert.is_none() && ca_pem.is_none() {
+                None
+            } else {
+                Some(TlsClientOpts { ca_cert, ca_pem })
+            };
+            let hops = match (follow_redirects, max_redirects) {
+                (Some(false), _) => 0,
+                (_, Some(n)) => n,
+                _ => DEFAULT_MAX_REDIRECTS,
+            };
+            Ok((tls, hops))
+        }
+        other => Err(format!(
+            "{} expects an opts map or null, found {}",
+            who,
+            type_name(other)
+        )),
+    }
+}
+
+/// Resolve an HTTP `Location` header relative to `base_url`.
+fn resolve_redirect_url(base_url: &str, location: &str) -> Result<String, String> {
+    let loc = location.trim();
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return Ok(loc.to_string());
+    }
+    let (scheme, rest) = if let Some(r) = base_url.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = base_url.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        return Err(format!("http_fetch: invalid base URL '{}'", base_url));
+    };
+    if let Some(after) = loc.strip_prefix("//") {
+        return Ok(format!("{}://{}", scheme, after));
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if loc.starts_with('/') {
+        return Ok(format!("{}://{}{}", scheme, authority, loc));
+    }
+    let path_no_q = path.split('?').next().unwrap_or("/");
+    let dir = match path_no_q.rfind('/') {
+        Some(i) => &path_no_q[..=i],
+        None => "/",
+    };
+    Ok(format!("{}://{}{}{}", scheme, authority, dir, loc))
+}
+
+fn url_origin(url: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
+        ("https", r)
+    } else {
+        ("http", url.strip_prefix("http://")?)
+    };
+    let authority = match rest.find('/') {
+        Some(i) => &rest[..i],
+        None => rest,
+    };
+    Some((scheme, authority))
 }
 
 /// Raw HTTP response `(status, headers, body_bytes)`.
 pub type HttpBytesResponse = (u16, Vec<(String, String)>, Vec<u8>);
 
 /// Low-level HTTP/HTTPS client returning raw status, headers, and exact response bytes
-/// (without lossy UTF-8 conversion). Used both by `http_fetch` and the remote
-/// package registry client.
+/// (without lossy UTF-8 conversion). Follows up to `DEFAULT_MAX_REDIRECTS` redirects.
 pub fn fetch_bytes(
     method: &str,
     url: &str,
     headers: &[(String, String)],
     body: &[u8],
 ) -> Result<HttpBytesResponse, String> {
-    fetch_bytes_with_tls(method, url, headers, body, None)
+    fetch_bytes_redirects(method, url, headers, body, None, DEFAULT_MAX_REDIRECTS)
 }
 
-pub(crate) fn fetch_bytes_with_tls(
+pub(crate) fn fetch_bytes_redirects(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    tls_opts: Option<&TlsClientOpts>,
+    max_redirects: usize,
+) -> Result<HttpBytesResponse, String> {
+    const WHO: &str = "http_fetch";
+    let mut cur_method = method.to_string();
+    let mut cur_url = url.to_string();
+    let mut cur_headers = headers.to_vec();
+    let mut cur_body = body.to_vec();
+    for hop in 0..=max_redirects {
+        let (status, resp_headers, body_bytes) =
+            fetch_bytes_once(&cur_method, &cur_url, &cur_headers, &cur_body, tls_opts)?;
+        let is_redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
+        if !is_redirect || max_redirects == 0 {
+            return Ok((status, resp_headers, body_bytes));
+        }
+        let loc = resp_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+            .map(|(_, v)| v.as_str());
+        let Some(location) = loc else {
+            return Ok((status, resp_headers, body_bytes));
+        };
+        if hop == max_redirects {
+            return Err(format!(
+                "{}: too many redirects (exceeded max_redirects={})",
+                WHO, max_redirects
+            ));
+        }
+        let next_url = resolve_redirect_url(&cur_url, location)?;
+        // Strip sensitive credentials when crossing origins.
+        if url_origin(&cur_url) != url_origin(&next_url) {
+            cur_headers.retain(|(k, _)| {
+                !k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("cookie")
+            });
+        }
+        // RFC 9110 redirect method rewriting: 303 always becomes GET; 301/302
+        // rewrite non-GET/HEAD to GET; 307/308 preserve method and body.
+        if status == 303
+            || (matches!(status, 301 | 302) && cur_method != "GET" && cur_method != "HEAD")
+        {
+            cur_method = "GET".to_string();
+            cur_body.clear();
+        }
+        cur_url = next_url;
+    }
+    Err(format!(
+        "{}: too many redirects (exceeded max_redirects={})",
+        WHO, max_redirects
+    ))
+}
+
+pub(crate) fn fetch_bytes_once(
     method: &str,
     url: &str,
     headers: &[(String, String)],
@@ -3920,15 +4128,16 @@ pub(crate) fn fetch_bytes_with_tls(
     Ok((status as u16, head.headers, body_bytes))
 }
 
-pub(crate) fn fetch(
+pub(crate) fn fetch_with_redirects(
     method: &str,
     url: &str,
     headers: &[(String, String)],
     body: &[u8],
     tls_opts: Option<&TlsClientOpts>,
+    max_redirects: usize,
 ) -> Result<Value, String> {
     let (status, resp_headers, body_bytes) =
-        fetch_bytes_with_tls(method, url, headers, body, tls_opts)?;
+        fetch_bytes_redirects(method, url, headers, body, tls_opts, max_redirects)?;
     make_map(vec![
         ("status".to_string(), Value::Int(status as i64)),
         ("headers".to_string(), headers_value(&resp_headers)?),
@@ -3938,6 +4147,17 @@ pub(crate) fn fetch(
         ),
         ("body_bytes".to_string(), Value::Bytes(new_ref(body_bytes))),
     ])
+}
+
+#[allow(dead_code)]
+pub(crate) fn fetch(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    tls_opts: Option<&TlsClientOpts>,
+) -> Result<Value, String> {
+    fetch_with_redirects(method, url, headers, body, tls_opts, DEFAULT_MAX_REDIRECTS)
 }
 
 /// One connection surface for HTTP framing: a plain TCP stream or (with the

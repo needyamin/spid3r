@@ -530,6 +530,7 @@ pub fn track_immutable<T: GcTrace + Send + Sync + 'static>(cell: Arc<T>) -> Arc<
 fn for_each_cell_id(v: &Value, f: &mut dyn FnMut(usize)) {
     match v {
         Value::List(a) | Value::VecDyn(a) => f(Arc::as_ptr(a) as *const () as usize),
+        Value::ListView(v) => f(Arc::as_ptr(&v.data) as *const () as usize),
         Value::Stack(a) => f(Arc::as_ptr(a) as *const () as usize),
         Value::Queue(a) => f(Arc::as_ptr(a) as *const () as usize),
         Value::Deque(a) => f(Arc::as_ptr(a) as *const () as usize),
@@ -832,13 +833,13 @@ static NEXT_GC: AtomicUsize = AtomicUsize::new(1024);
 /// plus the 8192 baseline (F-4).
 static PRUNE_AT: AtomicUsize = AtomicUsize::new(8192);
 
-/// Is automatic collection enabled? **On by default**; `SPID3R_GC=0` or
-/// `spid3r.gc = false` in `spid3r.ini` disables it.
-fn auto_enabled() -> bool {
+/// Is automatic collection enabled? **On by default**; `SPID3R_GC=0`/`false`
+/// or `spid3r.gc = false` in `spid3r.ini` disables it.
+pub(crate) fn auto_enabled() -> bool {
     static E: OnceLock<bool> = OnceLock::new();
     *E.get_or_init(|| {
         if let Ok(v) = std::env::var("SPID3R_GC") {
-            return v != "0";
+            return crate::config::schema::parse_bool(&v);
         }
         crate::config::get("spid3r.gc")
             .map(|v| crate::config::schema::parse_bool(&v))
@@ -847,7 +848,7 @@ fn auto_enabled() -> bool {
 }
 
 /// Configured `memory.gc_threshold` from `spid3r.ini` (`0` = default amortized backoff).
-fn gc_threshold() -> usize {
+pub(crate) fn gc_threshold() -> usize {
     static T: OnceLock<usize> = OnceLock::new();
     *T.get_or_init(|| {
         crate::config::get("memory.gc_threshold")

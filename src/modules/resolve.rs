@@ -146,7 +146,7 @@ pub fn search_roots() -> Vec<(PathBuf, ModuleOrigin)> {
 }
 
 /// Walk up from `importer`'s parent directory looking for the nearest
-/// enclosing `spider.toml` package root.
+/// enclosing project root (`spider.toml` or `studio.json`, `LB-55`).
 fn find_enclosing_package_root(importer: &std::path::Path) -> Option<PathBuf> {
     let start = importer.parent()?;
     let abs = if start.is_absolute() {
@@ -162,7 +162,7 @@ fn find_enclosing_package_root(importer: &std::path::Path) -> Option<PathBuf> {
     };
     let mut cur = Some(abs.as_path());
     while let Some(dir) = cur {
-        if dir.join("spider.toml").is_file() {
+        if dir.join("spider.toml").is_file() || dir.join("studio.json").is_file() {
             return Some(dir.to_path_buf());
         }
         cur = dir.parent();
@@ -201,6 +201,30 @@ pub fn resolve_module(
     }
 
     let pol = crate::stdlib::fs_policy::policy();
+    // N-6: under `security.deny_filesystem`, refuse disk module resolution
+    // before reading or parsing any file; embedded/virtual stdlib modules
+    // remain available without touching the filesystem.
+    if pol.deny_filesystem {
+        if let Some(path) = virtual_path(spec) {
+            return Ok(ResolvedModule {
+                path,
+                origin: ModuleOrigin::Disk,
+            });
+        }
+        if let Some(path) = embedded_path(spec) {
+            return Ok(ResolvedModule {
+                path,
+                origin: ModuleOrigin::Embedded,
+            });
+        }
+        return Err(Diagnostic::new(
+            Phase::Semantic,
+            format!(
+                "import '{}' denied: filesystem access is disabled by policy",
+                spec
+            ),
+        ));
+    }
     let restricted_fs = crate::stdlib::sandbox_armed() || pol.deny_filesystem;
     let basedir_on = crate::stdlib::fs_policy::basedir_active(pol);
 
@@ -211,12 +235,17 @@ pub fn resolve_module(
     }
     roots.extend(search_roots());
     roots.extend(extra_dirs.iter().cloned().map(|d| (d, ModuleOrigin::Disk)));
-    // Enclosing package root (nearest ancestor containing `spider.toml`), so
-    // project-root-relative imports (e.g. `import "framework/Request"` from
-    // `framework/Application.matrix`) resolve without requiring `SPID3R_PATH=.`.
+    // Enclosing project root (nearest ancestor containing `spider.toml` or
+    // `studio.json`), plus its `src/` subdirectory when present (`LB-55`), so
+    // files in `tests/` or nested subdirectories resolve project modules
+    // without requiring `SPID3R_PATH=.`.
     if let Some(pkg_root) = find_enclosing_package_root(&base) {
+        let pkg_src = pkg_root.join("src");
         if !roots.iter().any(|(existing, _)| existing == &pkg_root) {
             roots.push((pkg_root, ModuleOrigin::Disk));
+        }
+        if pkg_src.is_dir() && !roots.iter().any(|(existing, _)| existing == &pkg_src) {
+            roots.push((pkg_src, ModuleOrigin::Disk));
         }
     }
     // Current working directory fallback so subdirectory modules (e.g.
@@ -233,18 +262,35 @@ pub fn resolve_module(
     }
 
     let allow_bare = !restricted_fs || spec.ends_with(".matrix") || spec.ends_with(".mt");
-    for (dir, origin) in roots {
+    for (dir, origin) in &roots {
         // As written first, then with `.matrix`, then `.mt`: `import "util"`,
         // `import "util.matrix"`, and `import "util.mt"` all work, and an
         // extensionless file named `util` wins over suffixed files beside it.
         // Under `--sandbox` / `deny_filesystem`, bare non-`.matrix`/`.mt` files
         // are skipped so `import "secret.txt"` cannot probe arbitrary disk files.
-        let mut candidates = Vec::with_capacity(3);
+        let mut candidates = Vec::with_capacity(6);
         if allow_bare {
             candidates.push(dir.join(spec));
         }
         candidates.push(dir.join(format!("{}.matrix", spec)));
         candidates.push(dir.join(format!("{}.mt", spec)));
+
+        // LB-29: package-style imports (`import "pkg/module"`) resolve against
+        // `<dir>/<pkg>/src/<module>.{matrix,mt}` when `<dir>/<pkg>/spider.toml`
+        // exists.
+        if let Some((pkg, rest)) = spec.split_once('/') {
+            if !pkg.is_empty() && pkg != "." && !rest.is_empty() {
+                let pkg_dir = dir.join(pkg);
+                if pkg_dir.join("spider.toml").is_file() {
+                    let pkg_src = pkg_dir.join("src");
+                    if allow_bare {
+                        candidates.push(pkg_src.join(rest));
+                    }
+                    candidates.push(pkg_src.join(format!("{}.matrix", rest)));
+                    candidates.push(pkg_src.join(format!("{}.mt", rest)));
+                }
+            }
+        }
 
         for candidate in candidates {
             if candidate.is_file() {
@@ -259,7 +305,7 @@ pub fn resolve_module(
                     // import spelling: `import "lib/util"` and
                     // `import "./lib/util"` must be ONE module instance.
                     path: canonical_key(&candidate),
-                    origin,
+                    origin: *origin,
                 });
             }
         }
@@ -276,11 +322,24 @@ pub fn resolve_module(
             origin: ModuleOrigin::Embedded,
         });
     }
+    // LB-29: report the actual searched directories so import failures are
+    // directly diagnosable without guessing what SPID3R_PATH or roots were used.
+    let searched: Vec<String> = roots
+        .iter()
+        .map(|(d, _)| {
+            if d.as_os_str().is_empty() {
+                ".".to_string()
+            } else {
+                d.display().to_string()
+            }
+        })
+        .collect();
     Err(Diagnostic::new(
         Phase::Semantic,
         format!(
-            "module '{}' not found (looked next to the importing file and on SPID3R_PATH)",
-            spec
+            "module '{}' not found (searched: [{}]; also checked embedded stdlib and SPID3R_PATH)",
+            spec,
+            searched.join(", ")
         ),
     ))
 }

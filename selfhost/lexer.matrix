@@ -438,6 +438,9 @@ fn punct_kind(c: int, sl: int, sc: int, start: int) -> int {
     if c == 94 {
         return K_CARET;
     }
+    if c == 126 {
+        return K_TILDE;
+    }
     if c == 40 {
         return K_LPAREN;
     }
@@ -466,6 +469,10 @@ fn punct_kind(c: int, sl: int, sc: int, start: int) -> int {
         return K_SEMI;
     }
     if c == 46 {
+        if pk() == 46 {
+            adv();
+            return K_DOTDOT;
+        }
         return K_DOT;
     }
     if c == 35 and pk() == 123 {

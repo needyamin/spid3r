@@ -11,7 +11,7 @@ Spid3r is a general-purpose, gradually and statically checkable programming lang
 
 Core surface inventory (verified against the repository):
 - **26** embedded `.matrix` standard library modules (`stdlib/`)
-- **254** built-in native standard library functions (`src/stdlib/`) split into core primitives (`core_defs`), freestanding subset (`freestanding_defs`), and **10** opt-in subsystem groups (`json`, `fs`, `net`, `db`, `media`, `tz`, `unicode`, `crypto`, `data`, `info`)
+- **268** built-in native standard library functions (`src/stdlib/`) split into core primitives (`core_defs`), freestanding subset (`freestanding_defs`), and **10** opt-in subsystem groups (`json`, `fs`, `net`, `db`, `media`, `tz`, `unicode`, `crypto`, `data`, `info`)
 - **45** `spid3r.ini` configuration keys across **12** sections (`src/config/schema.rs`)
 - **3** optional Cargo features (`gui`, `native`, `tls`); core builds cleanly with zero external crate dependencies (`--no-default-features`)
 - **136** frozen parity corpus programs (`selfhost/corpus/`, pinned by `MANIFEST.sha256`)

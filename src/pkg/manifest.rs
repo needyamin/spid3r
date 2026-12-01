@@ -285,6 +285,33 @@ pub fn validate_native_rel_path(rel: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate a relative path inside `assets/` for static UI/package assets
+/// (`LB-14`), blocking traversal, executables, and native/script payloads while
+/// permitting safe web/static assets.
+pub fn validate_asset_rel_path(rel: &str) -> Result<(), String> {
+    let clean = super::tar::validate_archive_path(rel)?;
+    let fname = clean
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    const ALLOWED_ASSET_EXTS: &[&str] = &[
+        ".html", ".htm", ".css", ".js", ".mjs", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif",
+        ".ico", ".woff", ".woff2", ".ttf", ".otf", ".json", ".txt", ".md", ".xml", ".csv", ".toml",
+        ".yaml", ".yml", ".map",
+    ];
+    let allowed = ALLOWED_ASSET_EXTS.iter().any(|ext| fname.ends_with(ext));
+    if !allowed {
+        return Err(format!(
+            "assets: unsupported or disallowed asset extension in '{}' \
+             (executables and native binaries are forbidden in assets/; allowed: {})",
+            rel,
+            ALLOWED_ASSET_EXTS.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 /// Validate a `[bin]` command name and relative `.matrix` / `.mt` entry path.
 pub fn validate_bin_entry(name: &str, rel_path: &str) -> Result<(), String> {
     valid_pkg_name(name)?;

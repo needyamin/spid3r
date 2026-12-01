@@ -135,7 +135,7 @@ fn main() {
 
 const EXPECTED: &str = concat!(
     "1 safe-dot null: true\n",
-    "2 caught: missing key 'nope'\n",
+    "2 caught: missing key 'nope' on map\n",
     "3 caught: stack overflow: call depth limit reached\n",
     "4 depth ok: 8\n",
     "5 caught: int is not callable\n",

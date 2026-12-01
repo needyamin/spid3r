@@ -334,6 +334,33 @@ pub fn pack_entries_for_target(
         }
     }
 
+    // LB-14: include safe static UI/package assets under `assets/` if present.
+    let assets_dir = root.join("assets");
+    match std::fs::symlink_metadata(&assets_dir) {
+        Ok(ameta) => {
+            if ameta.file_type().is_symlink() || !ameta.is_dir() {
+                return Err(format!(
+                    "refusing symlinked or non-directory assets/ in '{}'",
+                    root.display()
+                ));
+            }
+            let afiles = collect_regular_files(&assets_dir)?;
+            for f in afiles {
+                let rel_under_assets = f.strip_prefix(&assets_dir).unwrap_or(&f);
+                let rel_asset_str = rel_under_assets.to_string_lossy().replace('\\', "/");
+                super::manifest::validate_asset_rel_path(&rel_asset_str)?;
+                let rel_str = format!("assets/{}", rel_asset_str);
+                let bytes =
+                    std::fs::read(&f).map_err(|e| format!("cannot read {}: {}", f.display(), e))?;
+                entries.push((rel_str, bytes));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("cannot inspect {}: {}", assets_dir.display(), e));
+        }
+    }
+
     if let Some(triple) = target {
         super::manifest::valid_pkg_name(triple)?;
         let native_dir = root.join("native").join(triple);

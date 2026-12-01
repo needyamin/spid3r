@@ -943,18 +943,23 @@ fn vm_rejects_more_than_255_call_arguments() {
 #[test]
 fn vm_rejects_more_than_255_locals() {
     // Was: slot indices were `locals.len() as u8`, so local 299 silently
-    // aliased slot 43 and read the wrong value.
+    // aliased slot 43 and read the wrong value. LB-09 promoted this to a
+    // semantic check so both tree and vm reject >255 locals up front.
     let mut body = String::from("fn main() {\n");
     for i in 0..300 {
         body.push_str(&format!("    let v{} = {};\n", i, i));
     }
     body.push_str("    println(v299);\n    return 0;\n}\n");
-    let tree = run_src("tree", "locals300_tree", &body).expect("tree handles 300 locals");
-    assert_eq!(tree, "299\n");
+    let tree = run_src("tree", "locals300_tree", &body).unwrap_err();
+    assert!(
+        tree.contains("too many locals"),
+        "expected a clean locals diagnostic on tree, got: {}",
+        tree
+    );
     let vm = run_src("vm", "locals300_vm", &body).unwrap_err();
     assert!(
         vm.contains("too many locals"),
-        "expected a clean locals diagnostic, got: {}",
+        "expected a clean locals diagnostic on vm, got: {}",
         vm
     );
 }

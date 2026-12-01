@@ -1062,10 +1062,20 @@ impl Interp {
                         Value::Float(f) => Ok(Value::Float(-f)),
                         other => match self.unary_operator_call(&other, "__neg__", span) {
                             Some(res) => res,
-                            None => Err(self.rt(
-                                span,
-                                format!("cannot negate {}", crate::value::type_name(&other)),
-                            )),
+                            None => {
+                                let msg = match &other {
+                                    Value::Native(n) if n.name == "inf" || n.name == "nan" => {
+                                        format!(
+                                            "cannot negate builtin function '{}' (call it as -{}())",
+                                            n.name, n.name
+                                        )
+                                    }
+                                    _ => {
+                                        format!("cannot negate {}", crate::value::type_name(&other))
+                                    }
+                                };
+                                Err(self.rt(span, msg))
+                            }
                         },
                     },
                 }
@@ -1368,7 +1378,10 @@ impl Interp {
                         let guard = crate::value::lock_ref(m);
                         match guard.find_str(k.as_ref()) {
                             Some(i) => Ok(guard.entries[i].1.clone()),
-                            None => Err(self.rt(span, format!("missing key {}", k))),
+                            None => Err(self.rt(
+                                span,
+                                crate::value::collections::missing_map_key_str(k.as_ref()),
+                            )),
                         }
                     }
                     (Value::List(d) | Value::VecDyn(d), Value::Int(n)) => {

@@ -9,7 +9,8 @@ use super::hash::{
     tree_hash, vendor_src_hash,
 };
 use super::manifest::{
-    host_target_triple, valid_pkg_name, validate_native_rel_path, DepSource, Manifest,
+    host_target_triple, valid_pkg_name, validate_asset_rel_path, validate_native_rel_path,
+    DepSource, Manifest,
 };
 use super::sha256::hex_decode;
 
@@ -169,6 +170,26 @@ pub fn vendor_dep_full(root: &Path, name: &str, dep_dir: &Path) -> Result<Vendor
         Err(_) => false,
     };
 
+    let assets_src_dir = dep_dir.join("assets");
+    let has_assets_dir = match std::fs::symlink_metadata(&assets_src_dir) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(format!(
+                "dependency '{}': refusing symlinked assets directory {}",
+                name,
+                assets_src_dir.display()
+            ));
+        }
+        Ok(m) if m.is_dir() => true,
+        Ok(_) => {
+            return Err(format!(
+                "dependency '{}': non-directory at {}",
+                name,
+                assets_src_dir.display()
+            ));
+        }
+        Err(_) => false,
+    };
+
     let mut ffi_libs = Vec::new();
     let manifest_src = dep_dir.join("spider.toml");
     let has_manifest = match std::fs::symlink_metadata(&manifest_src) {
@@ -217,6 +238,30 @@ pub fn vendor_dep_full(root: &Path, name: &str, dep_dir: &Path) -> Result<Vendor
         if has_manifest {
             std::fs::copy(&manifest_src, stage.join(".spid3r-manifest.toml"))
                 .map_err(|e| format!("cannot snapshot manifest for '{}': {}", name, e))?;
+        }
+        if has_assets_dir {
+            let asset_files = collect_regular_files(&assets_src_dir)?;
+            let assets_dest = stage.join("_assets");
+            std::fs::create_dir_all(&assets_dest)
+                .map_err(|e| format!("cannot create {}: {}", assets_dest.display(), e))?;
+            for af in &asset_files {
+                let rel = af.strip_prefix(&assets_src_dir).unwrap_or(af);
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                validate_asset_rel_path(&rel_str)?;
+                let target = assets_dest.join(rel);
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
+                }
+                std::fs::copy(af, &target).map_err(|e| {
+                    format!(
+                        "cannot copy {} -> {}: {}",
+                        af.display(),
+                        target.display(),
+                        e
+                    )
+                })?;
+            }
         }
         let (target_opt, native_sha_opt) = if has_native_dir {
             let native_files = collect_regular_files(&native_src_dir)?;

@@ -263,3 +263,386 @@ fn a_concrete_method_that_ignores_self_still_warns() {
         err
     );
 }
+
+/// Phase 2 / LB-38: `int_lit ^ int_lit` emits a semantic warning pointing to `pow()`,
+/// while variable XOR (`a ^ b`) stays silent and `--allow bitwise-xor-literal` suppresses it.
+#[test]
+fn lb38_bitwise_xor_of_int_literals_warns() {
+    let path = write(
+        "lb38_xor_lit",
+        "fn main() {\n    let v = 2 ^ 10;\n    println(v);\n    return 0;\n}\n",
+    );
+    let (code, _, err) = check(&path, &[]);
+    assert_eq!(code, 0, "{}", err);
+    assert!(
+        err.contains("'^' is bitwise XOR; use pow() for exponentiation"),
+        "expected LB-38 warning:\n{}",
+        err
+    );
+
+    let path2 = write(
+        "lb38_xor_allow",
+        "fn main() {\n    let v = 2 ^ 10;\n    println(v);\n    return 0;\n}\n",
+    );
+    let (code2, _, err2) = check(&path2, &["--allow", "bitwise-xor-literal"]);
+    assert_eq!(code2, 0, "{}", err2);
+    assert!(
+        !err2.contains("bitwise XOR"),
+        "--allow bitwise-xor-literal should silence LB-38:\n{}",
+        err2
+    );
+
+    let path3 = write(
+        "lb38_xor_vars",
+        "fn main() {\n    let a = 5;\n    let b = 3;\n    println(a ^ b);\n    return 0;\n}\n",
+    );
+    let (code3, _, err3) = check(&path3, &["--deny-warnings"]);
+    assert_eq!(code3, 0, "variable XOR must not warn:\n{}", err3);
+}
+
+/// Phase 2 / LB-19: a module-level function with the same name as a builtin
+/// emits `warning[semantic]: function '<name>' shadows builtin '<name>'`.
+#[test]
+fn lb19_module_function_shadowing_builtin_warns() {
+    let path = write(
+        "lb19_shadow",
+        "fn sqrt(x) {\n    return x;\n}\nfn main() {\n    println(sqrt(4));\n    return 0;\n}\n",
+    );
+    let (code, _, err) = check(&path, &[]);
+    assert_eq!(code, 0, "{}", err);
+    assert!(
+        err.contains("function 'sqrt' shadows builtin 'sqrt'"),
+        "expected LB-19 warning:\n{}",
+        err
+    );
+
+    let path2 = write(
+        "lb19_shadow_allow",
+        "fn sqrt(x) {\n    return x;\n}\nfn main() {\n    println(sqrt(4));\n    return 0;\n}\n",
+    );
+    let (code2, _, err2) = check(&path2, &["--allow", "builtin-shadow", "--deny-warnings"]);
+    assert_eq!(code2, 0, "--allow builtin-shadow should pass:\n{}", err2);
+}
+
+/// Phase 2 / LB-41: consuming the result of `list.sort()` warns (and types as `null`,
+/// catching `sorted[0]` at check time), while a bare `ys.sort();` statement stays silent.
+#[test]
+fn lb41_list_sort_result_warns_and_types_as_null() {
+    let path_stmt = write(
+        "lb41_stmt_ok",
+        "fn main() {\n    let ys = [3, 1, 2];\n    ys.sort();\n    println(ys);\n    return 0;\n}\n",
+    );
+    let (code_ok, _, err_ok) = check(&path_stmt, &["--deny-warnings"]);
+    assert_eq!(code_ok, 0, "bare ys.sort() must not warn:\n{}", err_ok);
+
+    let path_val = write(
+        "lb41_val_warn",
+        "fn main() {\n    let ys = [3, 1, 2];\n    let s = ys.sort();\n    println(s);\n    return 0;\n}\n",
+    );
+    let (code_w, _, err_w) = check(&path_val, &[]);
+    assert_eq!(code_w, 0, "{}", err_w);
+    assert!(
+        err_w.contains("the result of sort() is always null"),
+        "expected LB-41 warning:\n{}",
+        err_w
+    );
+
+    let path_idx = write(
+        "lb41_idx_err",
+        "fn main() {\n    let ys = [3, 1, 2];\n    let s = ys.sort();\n    println(s[0]);\n    return 0;\n}\n",
+    );
+    let (code_e, _, err_e) = check(&path_idx, &[]);
+    assert_eq!(code_e, 1, "indexing result of sort() must fail check");
+    assert!(
+        err_e.contains("cannot index nullable type null"),
+        "expected null index error:\n{}",
+        err_e
+    );
+}
+
+/// Phase 2 / LB-21: `spid3r check` rejects method calls on primitive scalars
+/// (`float`, `int`, `bool`, `null`) with the same wording as the runtime.
+#[test]
+fn lb21_primitive_method_calls_rejected_at_check_time() {
+    for (label, expr, want) in [
+        (
+            "float",
+            "let f = 3.14159;\n    println(f.to_string());",
+            "float values have no methods",
+        ),
+        (
+            "int",
+            "let n = 42;\n    println(n.abs());",
+            "int values have no methods",
+        ),
+        (
+            "bool",
+            "let b = true;\n    println(b.to_string());",
+            "bool values have no methods",
+        ),
+        (
+            "null",
+            "const z = null;\n    println(z.len());",
+            "null values have no methods",
+        ),
+    ] {
+        let src = format!("fn main() {{\n    {}\n    return 0;\n}}\n", expr);
+        let path = write(&format!("lb21_{label}"), &src);
+        let (code, _, err) = check(&path, &[]);
+        assert_eq!(code, 1, "{label} method call must fail check:\n{err}");
+        assert!(err.contains(want), "expected '{want}' for {label}:\n{err}");
+    }
+}
+
+/// Phase 2 / LB-56: `type_of(x) == "list"` narrows `x` to `list` inside the branch,
+/// diagnosing non-int subscripts like `res["count"]` while allowing integer subscripts.
+#[test]
+fn lb56_type_of_list_narrowing_diagnoses_string_subscript() {
+    let bad = write(
+        "lb56_bad",
+        "fn probe(res) {\n    if type_of(res) == \"list\" {\n        return res[\"count\"];\n    }\n    return 0;\n}\nfn main() {\n    println(probe([1, 2]));\n    return 0;\n}\n",
+    );
+    let (code_b, _, err_b) = check(&bad, &[]);
+    assert_eq!(
+        code_b, 1,
+        "string subscript on narrowed list must fail check"
+    );
+    assert!(
+        err_b.contains("subscript of list must be an int"),
+        "expected LB-56 diagnostic:\n{}",
+        err_b
+    );
+
+    let good = write(
+        "lb56_good",
+        "fn probe(res) {\n    if type_of(res) == \"list\" {\n        return res[0];\n    }\n    return 0;\n}\nfn main() {\n    println(probe([1, 2]));\n    return 0;\n}\n",
+    );
+    let (code_g, _, err_g) = check(&good, &["--deny-warnings"]);
+    assert_eq!(
+        code_g, 0,
+        "int subscript on narrowed list must pass:\n{}",
+        err_g
+    );
+}
+
+/// Phase 3 / LB-39 & LB-40: transitive base classes imported via selective
+/// imports remain visible to the semantic checker, and `B()` / `new B()`
+/// perform identical constructor and method checking.
+#[test]
+fn lb39_lb40_cross_module_inherited_members_and_ctor_parity() {
+    let dir = std::env::temp_dir().join(format!("spid3r_p3_lb39_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    std::fs::write(
+        dir.join("a.mt"),
+        "public class A {\n    public let tag: string;\n    fn new() { self.tag = \"a\"; }\n    public fn kind(self) -> string { return self.tag; }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("b.mt"),
+        "import { A } from \"a\";\npublic class B extends A {\n    fn new() { super(); }\n}\n",
+    )
+    .unwrap();
+
+    // Positive: both `new B().kind()` and `B().kind()` pass with --deny-warnings.
+    let ok_path = dir.join("ok.mt");
+    std::fs::write(
+        &ok_path,
+        "import { B } from \"b\";\nfn main() {\n    let x = new B();\n    let y = B();\n    println(x.kind());\n    println(y.kind());\n    println(x.tag);\n    println(y.tag);\n    return 0;\n}\n",
+    )
+    .unwrap();
+    let (c_ok, _, e_ok) = check(&ok_path, &["--deny-warnings"]);
+    assert_eq!(
+        c_ok, 0,
+        "LB-39/LB-40 inherited member access must pass:\n{e_ok}"
+    );
+
+    // Negative 1 (LB-40): `B().nonexistent()` must fail just like `new B().nonexistent()`.
+    let bad_method = dir.join("bad_method.mt");
+    std::fs::write(
+        &bad_method,
+        "import { B } from \"b\";\nfn main() {\n    let y = B();\n    println(y.nonexistent());\n    return 0;\n}\n",
+    )
+    .unwrap();
+    let (c_bm, _, e_bm) = check(&bad_method, &[]);
+    assert_eq!(c_bm, 1, "B().nonexistent() must fail check");
+    assert!(
+        e_bm.contains("class 'B' has no method 'nonexistent'"),
+        "expected missing method error on B():\n{e_bm}"
+    );
+
+    // Negative 2 (LB-40): `B(1)` and `new B(1)` must both reject wrong constructor arity.
+    for (name, call) in [("ctor_new", "new B(1)"), ("ctor_bare", "B(1)")] {
+        let p = dir.join(format!("{name}.mt"));
+        std::fs::write(
+            &p,
+            format!("import {{ B }} from \"b\";\nfn main() {{\n    let _x = {call};\n    return 0;\n}}\n"),
+        )
+        .unwrap();
+        let (c, _, e) = check(&p, &[]);
+        assert_eq!(c, 1, "{call} must reject wrong constructor arity");
+        assert!(
+            e.contains("expects 0 argument(s), got 1"),
+            "expected arity error for {call}:\n{e}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Phase 3 / LB-18: brace-imported classes and interfaces used via `new`,
+/// `extends`, `implements`, or type annotations must not trigger `unused import`.
+#[test]
+fn lb18_brace_imported_class_used_via_new_or_type_not_flagged_unused() {
+    let dir = std::env::temp_dir().join(format!("spid3r_p3_lb18_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    std::fs::write(
+        dir.join("mod_cmd.mt"),
+        "public interface Runner { fn run(self) -> int; }\npublic class FfmpegCmd {\n    fn new() {}\n    public fn run(self) -> int { return 0; }\n}\npublic class BaseJob {\n    fn new() {}\n}\n",
+    )
+    .unwrap();
+    let main_path = dir.join("main.mt");
+    std::fs::write(
+        &main_path,
+        "import { FfmpegCmd, BaseJob, Runner } from \"mod_cmd\";\nclass SubJob extends BaseJob implements Runner {\n    public let id: int;\n    fn new(id: int) { super(); self.id = id; }\n    public fn run(self) -> int { return self.id; }\n}\nfn take(c: FfmpegCmd) -> int { return c.run(); }\nfn main() {\n    let cmd = new FfmpegCmd();\n    let job = new SubJob(1);\n    println(take(cmd) + job.run());\n    return 0;\n}\n",
+    )
+    .unwrap();
+    let (code, _, err) = check(&main_path, &["--deny-warnings"]);
+    assert_eq!(
+        code, 0,
+        "LB-18 brace-imported classes/interfaces must not warn unused:\n{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Phase 3 / LB-24: `spid3r check` collects and prints all semantic errors in
+/// one pass instead of stopping at the first error.
+#[test]
+fn lb24_check_reports_all_semantic_errors_in_one_pass() {
+    let src = "fn main() {\n    let a = alpha(1);\n    let b = beta(2);\n    let c = gamma(3);\n    println(string(a) + string(b) + string(c));\n    return 0;\n}\n";
+    let path = write("lb24_multi", src);
+    let (code, _, err) = check(&path, &[]);
+    assert_eq!(code, 1, "expected semantic check failure");
+    for sym in ["alpha", "beta", "gamma"] {
+        assert!(
+            err.contains(&format!("unknown name '{sym}'")),
+            "expected '{sym}' in multi-error stderr:\n{err}"
+        );
+    }
+
+    let jpath = write("lb24_multi_json", src);
+    let (jcode, jout, jerr) = check(&jpath, &["--json"]);
+    assert_eq!(jcode, 1, "expected semantic check --json failure:\n{jerr}");
+    let lines: Vec<&str> = jout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(
+        lines.len() >= 3,
+        "expected >= 3 JSON diagnostics, got {}:\n{jout}",
+        lines.len()
+    );
+    assert!(jout.contains("alpha") && jout.contains("beta") && jout.contains("gamma"));
+}
+
+/// Phase 4 / N-2: `spid3r check` enforces the VM's 255-local limit per function
+/// while allowing sibling blocks to reuse slots after closing.
+#[test]
+fn n2_check_enforces_255_locals_per_function_matching_vm() {
+    let mut too_many = String::from("fn main() {\n");
+    for i in 0..260 {
+        too_many.push_str(&format!("    let v{i} = {i};\n"));
+    }
+    too_many.push_str("    println(v0);\n    return 0;\n}\n");
+    let bad = write("n2_locals_260", &too_many);
+    let (code, _, err) = check(&bad, &[]);
+    assert_eq!(code, 1, "260 locals in one function must fail check");
+    assert!(
+        err.contains("too many locals in one function (max 255)"),
+        "expected N-2 locals cap diagnostic:\n{err}"
+    );
+
+    // Sibling blocks release slots at `}`, so two sequential blocks of 150 locals
+    // each peak at 150 (<= 255) and must pass both `check` and `vm`.
+    let mut sibling = String::from("fn main() {\n    {\n");
+    for i in 0..150 {
+        sibling.push_str(&format!("        let _a{i} = {i};\n"));
+    }
+    sibling.push_str("    }\n    {\n");
+    for i in 0..150 {
+        sibling.push_str(&format!("        let _b{i} = {i};\n"));
+    }
+    sibling.push_str("    }\n    return 0;\n}\n");
+    let ok = write("n2_locals_sibling_blocks", &sibling);
+    let (ok_code, _, ok_err) = check(&ok, &["--deny-warnings"]);
+    assert_eq!(
+        ok_code, 0,
+        "sibling blocks with 150 locals each must pass check:\n{ok_err}"
+    );
+}
+
+#[test]
+fn lb04_lb09_result_in_string_and_len_warnings() {
+    let src = r#"fn main() {
+    let p = cwd() + "/foo";
+    let h = env("HOME") + "/x";
+    let n = len(list_dir("."));
+    println(p + h + string(n));
+    return 0;
+}
+"#;
+    let f = write("lb09_res_str", src);
+    let (code, _, err) = check(&f, &["--deny-warnings"]);
+    assert_ne!(
+        code, 0,
+        "expected result-in-string warnings to fail --deny-warnings"
+    );
+    assert!(
+        err.contains("concatenating a result with a string"),
+        "expected Result + string warning:\n{err}"
+    );
+    assert!(
+        err.contains("concatenating an option with a string"),
+        "expected Option + string warning:\n{err}"
+    );
+    assert!(
+        err.contains("passing a result directly to len()"),
+        "expected len(Result) warning:\n{err}"
+    );
+
+    // `--allow result-in-string` silences the lint cleanly.
+    let f2 = write("lb09_res_str_allow", src);
+    let (code2, _, err2) = check(&f2, &["--deny-warnings", "--allow", "result-in-string"]);
+    assert_eq!(
+        code2, 0,
+        "expected --allow result-in-string to pass:\n{err2}"
+    );
+}
+
+#[test]
+fn lb50_unterminated_let_anchors_on_unterminated_statement() {
+    let src = "fn main() {\n    let win = true;\n    let wrapper = if win { \"a.bat\" } else { \"a.sh\" }\n    let gm = { \"code\": 1 };\n    println(wrapper + string(gm[\"code\"]));\n    return 0;\n}\n";
+    let f = write("lb50_unterminated_let", src);
+    let (code, _, err) = check(&f, &[]);
+    assert_ne!(code, 0, "unterminated let must fail parse");
+    assert!(
+        err.contains(":3:"),
+        "LB-50: diagnostic must anchor on line 3 (unterminated let), not line 4:\n{err}"
+    );
+    assert!(
+        err.contains("expected ';' to end this let"),
+        "LB-50: expected clear unterminated-let message:\n{err}"
+    );
+}
+
+#[test]
+fn lb31_bitwise_not_tilde_has_no_xor_literal_warning() {
+    let src =
+        "fn main() {\n    let a = ~5;\n    let b = ~0;\n    println(a + b);\n    return 0;\n}\n";
+    let f = write("lb31_tilde_no_warn", src);
+    let (code, _, err) = check(&f, &["--deny-warnings"]);
+    assert_eq!(
+        code, 0,
+        "LB-31: `~5` must not trigger bitwise-xor-literal warning:\n{err}"
+    );
+}

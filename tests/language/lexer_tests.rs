@@ -236,8 +236,10 @@ fn unterminated_string_and_bad_escape_and_bad_char() {
     let e = lex_err(r#""\q""#);
     assert_eq!(e.phase, Phase::Lexer);
     assert!(e.message.contains("unknown escape"), "{}", e.message);
-    // `@` is the decorator marker now; `~` is still an unknown character.
-    let e = lex_err("~");
+    // `@` is the decorator marker and `~` is unary bitwise NOT (LB-31);
+    // backtick is still an unknown character.
+    assert_eq!(kinds("~")[0], TokenKind::Tilde);
+    let e = lex_err("`");
     assert_eq!(e.phase, Phase::Lexer);
 }
 

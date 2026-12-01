@@ -586,3 +586,110 @@ fn gh8c_gh9c_subdirectory_imports_root_modules_without_spid3r_path_and_multi_fil
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Phase 8 (`LB-29`, `LB-55`):
+/// - `import "pkg/mod"` resolves `<root>/pkg/src/mod.mt` when `<root>/pkg/spider.toml` exists.
+/// - Nested `tests/app_test.mt` inside a project with `studio.json` (no `spider.toml`,
+///   no `SPID3R_PATH`, run from an unrelated working directory) resolves project modules.
+/// - Missing module diagnostic includes the actual searched directories.
+#[test]
+fn phase8_lb29_lb55_package_src_resolution_studio_json_and_searched_dirs() {
+    let dir = scratch("phase8_resolve");
+    // 1. LB-29: package directory with spider.toml + src/helper.mt
+    let pkg_base = dir.join("packages");
+    write(
+        &pkg_base,
+        "mathpkg/spider.toml",
+        "[package]\nname = \"mathpkg\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &pkg_base,
+        "mathpkg/src/helper.mt",
+        "public fn double_it(x) { return x * 2; }\n",
+    );
+    write(
+        &dir,
+        "use_pkg.matrix",
+        "import \"mathpkg/helper\" as h;\nfn main() { println(h.double_it(21)); return 0; }\n",
+    );
+    for engine in ["tree", "vm"] {
+        let o = Command::new(bin())
+            .args([
+                "run",
+                "--engine",
+                engine,
+                dir.join("use_pkg.matrix").to_str().unwrap(),
+            ])
+            .env("SPID3R_PATH", &pkg_base)
+            .output()
+            .expect("run use_pkg");
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "LB-29 [{engine}] failed: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "42");
+    }
+
+    // 2. LB-55: project with `studio.json` (no spider.toml) + nested tests/app_test.mt
+    let studio = dir.join("my_studio_app");
+    write(&studio, "studio.json", "{\"name\":\"demo\"}\n");
+    write(
+        &studio,
+        "src/calc.mt",
+        "public fn add1(x) { return x + 1; }\n",
+    );
+    write(
+        &studio,
+        "lib/tag.mt",
+        "public fn label() { return \"ok\"; }\n",
+    );
+    write(
+        &studio,
+        "tests/app_test.mt",
+        "import \"calc\";\nimport \"lib/tag\";\nfn main() { println(label() + \":\" + string(add1(4))); return 0; }\n",
+    );
+    let unrelated_cwd = dir.join("other_cwd");
+    std::fs::create_dir_all(&unrelated_cwd).expect("mkdir");
+    for engine in ["tree", "vm"] {
+        let o = Command::new(bin())
+            .args([
+                "run",
+                "--engine",
+                engine,
+                studio.join("tests/app_test.mt").to_str().unwrap(),
+            ])
+            .current_dir(&unrelated_cwd)
+            .env_remove("SPID3R_PATH")
+            .output()
+            .expect("run studio test");
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "LB-55 [{engine}] failed: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "ok:5");
+    }
+
+    // 3. LB-29 diagnostic lists searched directories.
+    write(
+        &dir,
+        "missing_mod.matrix",
+        "import \"totally_missing_mod_99\";\nfn main() { return 0; }\n",
+    );
+    let miss = Command::new(bin())
+        .args(["check", dir.join("missing_mod.matrix").to_str().unwrap()])
+        .env("SPID3R_PATH", &pkg_base)
+        .output()
+        .expect("check missing");
+    assert_ne!(miss.status.code(), Some(0));
+    let err_txt = String::from_utf8_lossy(&miss.stderr);
+    assert!(
+        err_txt.contains("searched:") && err_txt.contains("packages"),
+        "LB-29: missing module error should list searched dirs: {err_txt}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

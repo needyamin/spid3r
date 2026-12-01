@@ -8,7 +8,7 @@
 #     --work-dir <dir>            Scratch build/profile dir (default: mktemp; removed on exit)
 #     --keep-work                 Keep --work-dir (retains s0.profdata / rt.profdata)
 #     --bin-features <list>       Cargo features for `spid3r` binary (default: auto)
-#     --lib-features <list>       Cargo features for `spid3r_lang` runtime staticlib (default: native)
+#     --lib-features <list>       Cargo features for `spid3r_lang` runtime staticlib (default: native,tls)
 #     --build-selfhost <path>     Also emit Stage-1 self-hosted compiler via PGO Stage 0 + runtime
 #     --verify-fixed-point        Build Stage 2/3 via Stage 1 and assert byte-identical spid3r_main.o
 #     --llvm-profdata <path>      Override llvm-profdata executable
@@ -31,7 +31,7 @@ OUT_DIR="$ROOT/target/release"
 WORK_DIR=""
 KEEP_WORK=0
 BIN_FEATURES=""
-LIB_FEATURES="native"
+LIB_FEATURES="native,tls"
 SELFHOST_OUT=""
 VERIFY_FP=0
 LLVM_PROFDATA=""

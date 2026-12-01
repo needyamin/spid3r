@@ -1267,18 +1267,21 @@ fn lower_logical(st, e) {
         pre.push(x);
     }
     let lspan = nsp(left);
-    pre.push(let_stmt_n(t, left, lspan));
+    let left_b = n_unary("Not", n_unary("Not", left, lspan), lspan);
+    pre.push(let_stmt_n(t, left_b, lspan));
     let cond = null;
     if op == "And" {
         cond = n_ident(t, lspan);
     } else {
         cond = n_unary("Not", n_ident(t, lspan), lspan);
     }
+    let rspan = nsp(right);
+    let right_b = n_unary("Not", n_unary("Not", right, rspan), rspan);
     let then_stmts = [];
     for x in right_pre {
         then_stmts.push(x);
     }
-    then_stmts.push(n_expr_stmt(n_assign("Assign", n_ident(t, e[4]), right, e[4])));
+    then_stmts.push(n_expr_stmt(n_assign("Assign", n_ident(t, e[4]), right_b, e[4])));
     pre.push(n_if(cond, n_block(then_stmts, e[4]), [], null, e[4]));
     return [n_ident(t, e[4]), pre];
 }

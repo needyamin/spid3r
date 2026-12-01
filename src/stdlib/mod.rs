@@ -145,13 +145,29 @@ pub fn core_defs() -> Vec<NativeDef> {
         ("bytes_concat", n_bytes_concat),
         ("unix_time", n_unix_time),
         ("now_ms", n_now_ms),
+        ("now_us", n_now_us),
+        ("now_ns", n_now_ns),
         ("elapsed_ms", n_now_ms),
         ("unix_ms", n_unix_ms),
+        ("join", n_join),
+        ("range", n_range),
+        ("view_of", n_view_of),
+        ("format", n_format),
+        ("to_fixed", n_to_fixed),
+        ("to_sci", n_to_sci),
+        ("float_bits", n_float_bits),
+        ("bits_float", n_bits_float),
+        ("float32_bits", n_float32_bits),
+        ("bits_float32", n_bits_float32),
     ]
 }
 
 pub fn json_defs() -> Vec<NativeDef> {
-    vec![("json_parse", n_json_parse), ("json_write", n_json_write)]
+    vec![
+        ("json_parse", n_json_parse),
+        ("json_write", n_json_write),
+        ("json_stringify", n_json_write),
+    ]
 }
 
 pub fn fs_defs() -> Vec<NativeDef> {
@@ -187,6 +203,7 @@ pub fn fs_defs() -> Vec<NativeDef> {
         ("run_payload", n_run_payload),
         ("run_payload_strict", n_run_payload_strict),
         ("exec_capture", n_exec_capture),
+        ("exec_shell", n_exec_shell),
     ];
     defs.extend(file::native_defs());
     defs
@@ -292,14 +309,15 @@ pub fn info_defs() -> Vec<NativeDef> {
 /// Contains zero function pointers so linker dead-stripping drops unused groups.
 pub fn stdlib_group_for_name(name: &str) -> Option<&'static str> {
     match name {
-        "json_parse" | "json_write" => Some("json"),
+        "json_parse" | "json_write" | "json_stringify" => Some("json"),
         "read_file" | "write_file" | "write_file_atomic" | "file_exists" | "file_delete"
         | "remove_file" | "rename" | "copy_file" | "list_dir" | "is_dir" | "is_file"
         | "file_size" | "file_mtime" | "cwd" | "chdir" | "exe_path" | "path_join" | "basename"
         | "dirname" | "path_ext" | "dir_create" | "dir_remove" | "read_bytes" | "write_bytes"
-        | "spawn_process" | "run_payload" | "run_payload_strict" | "exec_capture" | "file_open"
-        | "file_read" | "file_read_line" | "file_write" | "file_seek" | "file_tell"
-        | "file_flush" | "file_fsync" | "file_lock" | "file_unlock" | "file_close" => Some("fs"),
+        | "spawn_process" | "run_payload" | "run_payload_strict" | "exec_capture"
+        | "exec_shell" | "file_open" | "file_read" | "file_read_line" | "file_write"
+        | "file_seek" | "file_tell" | "file_flush" | "file_fsync" | "file_lock" | "file_unlock"
+        | "file_close" => Some("fs"),
         "tcp_listen"
         | "tcp_accept"
         | "tcp_accept_timeout"
@@ -469,8 +487,20 @@ pub fn is_known_builtin_name(name: &str) -> bool {
             | "bytes_concat"
             | "unix_time"
             | "now_ms"
+            | "now_us"
+            | "now_ns"
             | "elapsed_ms"
             | "unix_ms"
+            | "join"
+            | "range"
+            | "view_of"
+            | "format"
+            | "to_fixed"
+            | "to_sci"
+            | "float_bits"
+            | "bits_float"
+            | "float32_bits"
+            | "bits_float32"
     ) || stdlib_group_for_name(name).is_some()
 }
 
@@ -876,18 +906,131 @@ fn n_read_file(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     }
 }
 
+/// Optional write options for `write_file` / `write_file_atomic` (`LB-54`):
+/// `{ "eol": "crlf" | "lf" | "native", "executable": true | false }`.
+struct WriteFileOpts {
+    eol: Option<String>,
+    executable: bool,
+}
+
+fn parse_write_file_opts(opt: Option<&Value>, who: &str) -> Result<WriteFileOpts, String> {
+    let mut out = WriteFileOpts {
+        eol: None,
+        executable: false,
+    };
+    let Some(v) = opt else {
+        return Ok(out);
+    };
+    match v {
+        Value::Null => Ok(out),
+        Value::Map(m) => {
+            let guard = m.lock().unwrap();
+            for (k, val) in &guard.entries {
+                match k.display().as_str() {
+                    "eol" => match val {
+                        Value::Null => {}
+                        Value::Str(s) => {
+                            let mode = s.to_ascii_lowercase();
+                            if !matches!(mode.as_str(), "crlf" | "lf" | "native") {
+                                return Err(format!(
+                                    "{}: opts['eol'] must be 'crlf', 'lf', or 'native', got '{}'",
+                                    who, s
+                                ));
+                            }
+                            out.eol = Some(mode);
+                        }
+                        other => {
+                            return Err(format!(
+                                "{}: opts['eol'] must be a string, found {}",
+                                who,
+                                crate::value::type_name(other)
+                            ))
+                        }
+                    },
+                    "executable" => match val {
+                        Value::Bool(b) => out.executable = *b,
+                        other => {
+                            return Err(format!(
+                                "{}: opts['executable'] must be a bool, found {}",
+                                who,
+                                crate::value::type_name(other)
+                            ))
+                        }
+                    },
+                    other => {
+                        return Err(format!("{}: unknown write option '{}'", who, other));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        other => Err(format!(
+            "{} expects an options map as 3rd argument, found {}",
+            who,
+            crate::value::type_name(other)
+        )),
+    }
+}
+
+fn normalize_eol(text: String, eol: Option<&str>) -> String {
+    let Some(mode) = eol else {
+        return text;
+    };
+    let target = match mode {
+        "crlf" => "\r\n",
+        "lf" => "\n",
+        "native" => {
+            if cfg!(windows) {
+                "\r\n"
+            } else {
+                "\n"
+            }
+        }
+        _ => return text,
+    };
+    let lf = text.replace("\r\n", "\n");
+    if target == "\n" {
+        lf
+    } else {
+        lf.replace('\n', "\r\n")
+    }
+}
+
+fn apply_executable_bit(path: &str, executable: bool) -> std::io::Result<()> {
+    if !executable {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(path)?;
+        let mut perms = meta.permissions();
+        let mode = perms.mode();
+        perms.set_mode(mode | 0o111);
+        std::fs::set_permissions(path, perms)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
 fn n_write_file(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
-    if args.len() != 2 {
+    if !(2..=3).contains(&args.len()) {
         return Err(format!(
-            "write_file expects 2 arguments, got {}",
+            "write_file expects 2 or 3 arguments, got {}",
             args.len()
         ));
     }
     let path = want_str(&args[0], "write_file")?;
     let contents = want_str(&args[1], "write_file")?;
+    let opts = parse_write_file_opts(args.get(2), "write_file")?;
+    let payload = normalize_eol(contents, opts.eol.as_deref());
     // Documented contract: returns `ok(null)` / `err(msg)` rather than
     // throwing or returning a bare null.
-    match std::fs::write(&path, contents) {
+    match std::fs::write(&path, payload).and_then(|()| apply_executable_bit(&path, opts.executable))
+    {
         Ok(()) => collections::construct("ok", vec![Value::Null]),
         Err(e) => collections::construct(
             "err",
@@ -952,14 +1095,16 @@ fn n_copy_file(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
 /// mid-write leaves the ORIGINAL content intact instead of a truncated or
 /// empty file (plain `write_file` truncates in place).
 fn n_write_file_atomic(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
-    if args.len() != 2 {
+    if !(2..=3).contains(&args.len()) {
         return Err(format!(
-            "write_file_atomic expects 2 arguments, got {}",
+            "write_file_atomic expects 2 or 3 arguments, got {}",
             args.len()
         ));
     }
     let path = want_str(&args[0], "write_file_atomic")?;
     let contents = want_str(&args[1], "write_file_atomic")?;
+    let opts = parse_write_file_opts(args.get(2), "write_file_atomic")?;
+    let payload = normalize_eol(contents, opts.eol.as_deref());
     let tmp = format!("{}.tmp", path);
     let fail = |what: String, e: std::io::Error| {
         collections::construct(
@@ -967,7 +1112,9 @@ fn n_write_file_atomic(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, Stri
             vec![Value::Str(format!("{} '{}': {}", what, path, e).into())],
         )
     };
-    if let Err(e) = std::fs::write(&tmp, contents.as_bytes()) {
+    if let Err(e) = std::fs::write(&tmp, payload.as_bytes())
+        .and_then(|()| apply_executable_bit(&tmp, opts.executable))
+    {
         return fail("write_file_atomic (temp write)".into(), e);
     }
     match std::fs::rename(&tmp, &path) {
@@ -1481,10 +1628,11 @@ fn n_spawn_process(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
     }
     let cmd = want_str(&args[0], "spawn_process")?;
     let argv = argv_list(&args[1], "spawn_process")?;
-    // Optional third argument: map("hidden", true, "cwd", "/dir", "env", map("K", "V"))
-    // starts a child process with optional hidden console, working directory,
-    // and environment overrides.
+    // Optional third argument: map("hidden", true, "detached", true, "cwd", "/dir", "env", map("K", "V"))
+    // starts a child process with optional hidden console, detached mode,
+    // working directory, and environment overrides.
     let mut hidden = false;
+    let mut detached = false;
     let mut cwd_opt: Option<String> = None;
     let mut env_pairs: Vec<(String, String)> = Vec::new();
     if args.len() == 3 {
@@ -1498,6 +1646,16 @@ fn n_spawn_process(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
                         other => {
                             return Err(format!(
                                 "spawn_process: 'hidden' must be a bool, found {}",
+                                crate::value::type_name(&other)
+                            ));
+                        }
+                    },
+                    "detached" => match v {
+                        Value::Bool(b) => detached = b,
+                        Value::Null => {}
+                        other => {
+                            return Err(format!(
+                                "spawn_process: 'detached' must be a bool, found {}",
                                 crate::value::type_name(&other)
                             ));
                         }
@@ -1571,14 +1729,25 @@ fn n_spawn_process(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
         command.envs(env_pairs);
     }
     apply_spawn_flags(&mut command, hidden);
-    match command.status() {
-        Ok(status) => {
-            collections::construct("ok", vec![Value::Int(status.code().unwrap_or(-1) as i64)])
+    if detached {
+        // LB-17: non-blocking spawn returning ok(pid) without waiting.
+        match command.spawn() {
+            Ok(child) => collections::construct("ok", vec![Value::Int(child.id() as i64)]),
+            Err(e) => collections::construct(
+                "err",
+                vec![Value::Str(format!("spawn_process '{}': {}", cmd, e).into())],
+            ),
         }
-        Err(e) => collections::construct(
-            "err",
-            vec![Value::Str(format!("spawn_process '{}': {}", cmd, e).into())],
-        ),
+    } else {
+        match command.status() {
+            Ok(status) => {
+                collections::construct("ok", vec![Value::Int(status.code().unwrap_or(-1) as i64)])
+            }
+            Err(e) => collections::construct(
+                "err",
+                vec![Value::Str(format!("spawn_process '{}': {}", cmd, e).into())],
+            ),
+        }
     }
 }
 
@@ -2228,12 +2397,16 @@ fn read_pipe_capped<R: std::io::Read>(r: R) -> Result<String, String> {
     String::from_utf8(buf).map_err(|_| "exec_capture: child output is not valid UTF-8".to_string())
 }
 
-/// `exec_capture(cmd, args, stdin_text) -> result` — run a process and capture
-/// its output. `stdin_text` is written to the child's stdin before waiting
-/// (`null` closes stdin immediately). On success the payload is a map with
-/// `"code"` (int exit status), `"stdout"` and `"stderr"` (strings, each capped
-/// at 64 MiB). A process that cannot be spawned — or that writes output which
-/// is not valid UTF-8 — yields `err(msg)` instead of throwing.
+/// `exec_capture(cmd, args, stdin_text) -> result` — run a process directly
+/// without a shell (argv is passed verbatim to the OS; on Windows `Command`
+/// quotes each element according to MSVC argv rules, so do NOT pass a whole
+/// command line as a single element to `cmd /c` — invoke the executable or
+/// `.bat` directly with separate `args`, or use `exec_shell(cmdline)`).
+/// `stdin_text` is written to the child's stdin before waiting (`null` closes
+/// stdin immediately). On success the payload is a map with `"code"` (int exit
+/// status), `"stdout"` and `"stderr"` (strings, each capped at 64 MiB). A
+/// process that cannot be spawned — or that writes output which is not valid
+/// UTF-8 — yields `err(msg)` instead of throwing.
 fn n_exec_capture(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     if args.len() != 3 {
         return Err(format!(
@@ -2256,6 +2429,109 @@ fn n_exec_capture(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     // Documented contract: a failed spawn is a `result`, not a throw, so
     // scripts can branch on it without a try block.
     match run_capture(&cmd, &argv, stdin_text.as_deref()) {
+        Ok((code, stdout, stderr)) => collections::construct(
+            "ok",
+            vec![collections::construct(
+                "map",
+                vec![
+                    Value::Str("code".into()),
+                    Value::Int(code),
+                    Value::Str("stdout".into()),
+                    Value::Str(stdout.into()),
+                    Value::Str("stderr".into()),
+                    Value::Str(stderr.into()),
+                ],
+            )?],
+        ),
+        Err(msg) => collections::construct("err", vec![Value::Str(msg.into())]),
+    }
+}
+
+/// `exec_shell(cmdline[, stdin_text]) -> result` (`LB-57`) — execute a raw
+/// shell command line via `cmd.exe /D /S /C <cmdline>` (Windows, using
+/// `raw_arg` so quotes are preserved verbatim) or `/bin/sh -c <cmdline>`
+/// (Unix). Returns the same `ok({"code", "stdout", "stderr"})` / `err(msg)`
+/// shape as `exec_capture`.
+fn n_exec_shell(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if !(1..=2).contains(&args.len()) {
+        return Err(format!(
+            "exec_shell expects 1 or 2 arguments, got {}",
+            args.len()
+        ));
+    }
+    let cmdline = want_str(&args[0], "exec_shell")?;
+    let stdin_text = match args.get(1) {
+        None | Some(Value::Null) => None,
+        Some(Value::Str(s)) => Some(s.to_string()),
+        Some(other) => {
+            return Err(format!(
+                "exec_shell expects a string or null for stdin, found {}",
+                crate::value::type_name(other)
+            ))
+        }
+    };
+    let mut cmd = {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut c = std::process::Command::new("cmd.exe");
+            c.args(["/D", "/S", "/C"]);
+            // Wrap in outer quotes if the command line itself starts with a quote
+            // or contains `&`/`|`/spaces per `cmd /S /C` parsing rules.
+            let raw = format!("\"{}\"", cmdline);
+            c.raw_arg(raw);
+            c
+        }
+        #[cfg(not(windows))]
+        {
+            let mut c = std::process::Command::new("/bin/sh");
+            c.args(["-c", &cmdline]);
+            c
+        }
+    };
+    let mut child = match cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return collections::construct(
+                "err",
+                vec![Value::Str(format!("exec_shell: {}", e).into())],
+            );
+        }
+    };
+    let stdin_writer = match (child.stdin.take(), stdin_text) {
+        (Some(mut stdin), Some(text)) => Some(std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = stdin.write_all(text.as_bytes());
+            let _ = stdin.flush();
+        })),
+        _ => None,
+    };
+    let stdout_reader = child.stdout.take().map(|out| {
+        std::thread::spawn(move || read_pipe_capped(out).map_err(|e| format!("stdout: {}", e)))
+    });
+    let stderr_reader = child.stderr.take().map(|out| {
+        std::thread::spawn(move || read_pipe_capped(out).map_err(|e| format!("stderr: {}", e)))
+    });
+    let stdout = join_reader(stdout_reader);
+    let stderr = join_reader(stderr_reader);
+    if let Some(h) = stdin_writer {
+        let _ = h.join();
+    }
+    let waited = child.wait();
+    let res = (|| -> Result<(i64, String, String), String> {
+        let stdout = stdout?;
+        let stderr = stderr?;
+        match waited {
+            Ok(status) => Ok((status.code().unwrap_or(-1) as i64, stdout, stderr)),
+            Err(e) => Err(format!("exec_shell: waiting failed: {}", e)),
+        }
+    })();
+    match res {
         Ok((code, stdout, stderr)) => collections::construct(
             "ok",
             vec![collections::construct(
@@ -2325,8 +2601,27 @@ fn n_pow(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
 }
 
 fn n_min(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if args.len() == 1 {
+        match &args[0] {
+            Value::List(d) | Value::VecDyn(d) => return d.lock().unwrap().method("min", &[]),
+            Value::Tuple(t) => {
+                let items = t.lock().unwrap();
+                if items.is_empty() {
+                    return Err("cannot compute min of empty tuple".to_string());
+                }
+                let mut best = items[0].clone();
+                for v in &items[1..] {
+                    if collections::seq::natural_cmp(v, &best) == std::cmp::Ordering::Less {
+                        best = v.clone();
+                    }
+                }
+                return Ok(best);
+            }
+            _ => return Err("min expects at least 2 arguments (or a single list)".to_string()),
+        }
+    }
     if args.len() < 2 {
-        return Err("min expects at least 2 arguments".to_string());
+        return Err("min expects at least 2 arguments (or a single list)".to_string());
     }
     let mut best = args[0].clone();
     for v in &args[1..] {
@@ -2345,8 +2640,27 @@ fn n_min(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
 }
 
 fn n_max(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if args.len() == 1 {
+        match &args[0] {
+            Value::List(d) | Value::VecDyn(d) => return d.lock().unwrap().method("max", &[]),
+            Value::Tuple(t) => {
+                let items = t.lock().unwrap();
+                if items.is_empty() {
+                    return Err("cannot compute max of empty tuple".to_string());
+                }
+                let mut best = items[0].clone();
+                for v in &items[1..] {
+                    if collections::seq::natural_cmp(v, &best) == std::cmp::Ordering::Greater {
+                        best = v.clone();
+                    }
+                }
+                return Ok(best);
+            }
+            _ => return Err("max expects at least 2 arguments (or a single list)".to_string()),
+        }
+    }
     if args.len() < 2 {
-        return Err("max expects at least 2 arguments".to_string());
+        return Err("max expects at least 2 arguments (or a single list)".to_string());
     }
     let mut best = args[0].clone();
     for v in &args[1..] {
@@ -2380,7 +2694,210 @@ macro_rules! math1 {
 
 math1!(n_floor, "floor", |x: f64| Value::Float(x.floor()));
 math1!(n_ceil, "ceil", |x: f64| Value::Float(x.ceil()));
-math1!(n_round, "round", |x: f64| Value::Float(x.round()));
+
+/// `round(x[, digits])` (`LB-28` / `LB-45`): round `x` to `digits` decimal
+/// places (default `0`; negative `digits` rounds to tens/hundreds).
+fn n_round(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if !(1..=2).contains(&args.len()) {
+        return Err(format!(
+            "round expects 1 or 2 arguments, got {}",
+            args.len()
+        ));
+    }
+    let x = want_num(&args[0], "round")?;
+    if args.len() == 1 {
+        return Ok(Value::Float(x.round()));
+    }
+    let digits = match &args[1] {
+        Value::Int(d) if (-15..=15).contains(d) => *d as i32,
+        Value::Int(d) => {
+            return Err(format!(
+                "round: digits must be between -15 and 15, got {}",
+                d
+            ))
+        }
+        other => {
+            return Err(format!(
+                "round expects an int precision as 2nd argument, found {}",
+                crate::value::type_name(other)
+            ))
+        }
+    };
+    if !x.is_finite() || digits == 0 {
+        return Ok(Value::Float(x.round()));
+    }
+    let scale = 10f64.powi(digits);
+    let mut r = (x * scale).round() / scale;
+    if r == 0.0 {
+        r = 0.0;
+    }
+    Ok(Value::Float(r))
+}
+
+/// `join(list, sep = "")` (`LB-45`) — top-level companion to `list.join(sep)`.
+fn n_join(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if !(1..=2).contains(&args.len()) {
+        return Err(format!("join expects 1 or 2 arguments, got {}", args.len()));
+    }
+    let sep_val = args
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| Value::Str("".into()));
+    collections::call_method(&args[0], "join", vec![sep_val])
+}
+
+/// `view_of(list_or_view[, offset[, len[, stride]]])` (`LB-33`): construct a
+/// zero-copy strided view sharing the parent list's backing buffer.
+fn n_view_of(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if args.is_empty() || args.len() > 4 {
+        return Err(format!(
+            "view_of expects 1 to 4 arguments (list[, offset[, len[, stride]]]), got {}",
+            args.len()
+        ));
+    }
+    collections::list_view_from_args(&args[0], &args[1..])
+}
+
+/// `range(end)` / `range(start, end[, step])` (`LB-45`, also target of `a..b`).
+fn n_range(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    let want_i = |v: &Value| match v {
+        Value::Int(n) => Ok(*n),
+        other => Err(format!(
+            "range expects int arguments, found {}",
+            crate::value::type_name(other)
+        )),
+    };
+    let (start, end, step) = match args.len() {
+        1 => (0i64, want_i(&args[0])?, 1i64),
+        2 => (want_i(&args[0])?, want_i(&args[1])?, 1i64),
+        3 => (want_i(&args[0])?, want_i(&args[1])?, want_i(&args[2])?),
+        n => return Err(format!("range expects 1 to 3 arguments, got {}", n)),
+    };
+    if step == 0 {
+        return Err("range: step must not be 0".to_string());
+    }
+    let count: usize = if (step > 0 && start >= end) || (step < 0 && start <= end) {
+        0
+    } else {
+        let diff: i128 = if step > 0 {
+            (end as i128) - (start as i128)
+        } else {
+            (start as i128) - (end as i128)
+        };
+        let abs_step: i128 = (step as i128).abs();
+        let n = (diff + abs_step - 1) / abs_step;
+        usize::try_from(n).map_err(|_| "range: length overflow".to_string())?
+    };
+    crate::budget::check_vec_grow::<Value>(0, count)?;
+    let mut out = Vec::with_capacity(count);
+    let mut cur = start;
+    for _ in 0..count {
+        out.push(Value::Int(cur));
+        cur = cur.wrapping_add(step);
+    }
+    Ok(Value::List(crate::value::new_ref(
+        collections::VecData::from_items(out),
+    )))
+}
+
+/// `format(fmt, ...)` (`LB-44`) — top-level companion to `str.format(...)`.
+fn n_format(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if args.is_empty() {
+        return Err("format expects at least 1 argument (format string)".to_string());
+    }
+    let fmt = want_str(&args[0], "format")?;
+    collections::string_method(&fmt, "format", &args[1..])
+}
+
+/// `to_fixed(x[, decimals = 2])` (`LB-44`) — fixed-point decimal formatting.
+fn n_to_fixed(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if !(1..=2).contains(&args.len()) {
+        return Err(format!(
+            "to_fixed expects 1 or 2 arguments, got {}",
+            args.len()
+        ));
+    }
+    let x = want_num(&args[0], "to_fixed")?;
+    let dec = match args.get(1) {
+        None => 2usize,
+        Some(Value::Int(n)) if (0..=15).contains(n) => *n as usize,
+        Some(Value::Int(n)) => {
+            return Err(format!(
+                "to_fixed: decimals must be between 0 and 15, got {}",
+                n
+            ))
+        }
+        Some(other) => {
+            return Err(format!(
+                "to_fixed expects an int decimals count, found {}",
+                crate::value::type_name(other)
+            ))
+        }
+    };
+    Ok(Value::Str(format!("{:.*}", dec, x).into()))
+}
+
+/// `to_sci(x[, decimals = 2])` (`LB-44`) — scientific-notation float formatting.
+fn n_to_sci(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if !(1..=2).contains(&args.len()) {
+        return Err(format!(
+            "to_sci expects 1 or 2 arguments, got {}",
+            args.len()
+        ));
+    }
+    let x = want_num(&args[0], "to_sci")?;
+    let dec = match args.get(1) {
+        None => 2usize,
+        Some(Value::Int(n)) if (0..=15).contains(n) => *n as usize,
+        Some(Value::Int(n)) => {
+            return Err(format!(
+                "to_sci: decimals must be between 0 and 15, got {}",
+                n
+            ))
+        }
+        Some(other) => {
+            return Err(format!(
+                "to_sci expects an int decimals count, found {}",
+                crate::value::type_name(other)
+            ))
+        }
+    };
+    Ok(Value::Str(format!("{:.*e}", dec, x).into()))
+}
+
+/// `float_bits(x) -> int` (`LB-37`) — raw IEEE-754 binary64 bit pattern as i64.
+fn n_float_bits(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    let x = want_num(&one("float_bits", &args)?, "float_bits")?;
+    Ok(Value::Int(x.to_bits() as i64))
+}
+
+/// `bits_float(i) -> float` (`LB-37`) — reconstruct f64 from IEEE-754 binary64 bits.
+fn n_bits_float(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    match one("bits_float", &args)? {
+        Value::Int(i) => Ok(Value::Float(f64::from_bits(i as u64))),
+        other => Err(format!(
+            "bits_float expects an int, found {}",
+            crate::value::type_name(&other)
+        )),
+    }
+}
+
+/// `float32_bits(x) -> int` (`LB-37`) — raw IEEE-754 binary32 bit pattern (unsigned in i64).
+fn n_float32_bits(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    let x = want_num(&one("float32_bits", &args)?, "float32_bits")?;
+    Ok(Value::Int((x as f32).to_bits() as i64))
+}
+
+/// `bits_float32(i) -> float` (`LB-37`) — reconstruct float from IEEE-754 binary32 bits.
+fn n_bits_float32(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    match one("bits_float32", &args)? {
+        Value::Int(i) => Ok(Value::Float(f32::from_bits(i as u32) as f64)),
+        other => Err(format!(
+            "bits_float32 expects an int, found {}",
+            crate::value::type_name(&other)
+        )),
+    }
+}
 math1!(n_trunc, "trunc", |x: f64| Value::Float(x.trunc()));
 math1!(n_sign, "sign", |x: f64| Value::Float(if x.is_nan() {
     f64::NAN
@@ -3287,7 +3804,17 @@ fn n_is_failure(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
 
 fn n_type_of(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     let v = one("type_of", &args)?;
-    Ok(Value::Str(crate::value::type_name(&v).into()))
+    // LB-22: return the runtime class name for class instances so scripts can
+    // inspect and dispatch on user-defined types across all engines.
+    let name: std::borrow::Cow<'_, str> = match &v {
+        Value::Instance(inst) => std::borrow::Cow::Owned(inst.lock().unwrap().class.name.clone()),
+        Value::VInstance(inst) => {
+            std::borrow::Cow::Owned(crate::value::lock_ref(inst).class.name.clone())
+        }
+        Value::CInstance(inst) => std::borrow::Cow::Owned(inst.lock().unwrap().class.name.clone()),
+        other => std::borrow::Cow::Borrowed(crate::value::type_name(other)),
+    };
+    Ok(Value::Str(name.as_ref().into()))
 }
 
 /// `gc_collect()` — run one cycle-collection pass; returns the cells swept.
@@ -3455,8 +3982,186 @@ pub fn json_write_arc(v: &Value) -> Result<crate::value::ThinArcStr, String> {
 }
 
 fn n_json_write(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
-    let v = one("json_write", &args)?;
-    Ok(Value::Str(json_write_arc(&v)?))
+    if !(1..=2).contains(&args.len()) {
+        return Err(format!(
+            "json_write expects 1 or 2 arguments, got {}",
+            args.len()
+        ));
+    }
+    if args.len() == 1 {
+        return Ok(Value::Str(json_write_arc(&args[0])?));
+    }
+    // LB-27: optional 2nd argument for pretty printing and/or non-finite float handling.
+    let mut indent: usize = 0;
+    let mut allow_nan = false;
+    match &args[1] {
+        Value::Null => {}
+        Value::Bool(b) => {
+            if *b {
+                indent = 2;
+            }
+        }
+        Value::Int(n) if (0..=16).contains(n) => indent = *n as usize,
+        Value::Int(n) => {
+            return Err(format!(
+                "json_write: indent must be between 0 and 16, got {}",
+                n
+            ))
+        }
+        Value::Map(m) => {
+            let guard = m.lock().unwrap();
+            for (k, v) in &guard.entries {
+                match k.display().as_str() {
+                    "indent" => match v {
+                        Value::Null => {}
+                        Value::Bool(b) => indent = if *b { 2 } else { 0 },
+                        Value::Int(n) if (0..=16).contains(n) => indent = *n as usize,
+                        Value::Int(n) => {
+                            return Err(format!(
+                                "json_write: opts['indent'] must be between 0 and 16, got {}",
+                                n
+                            ))
+                        }
+                        other => {
+                            return Err(format!(
+                                "json_write: opts['indent'] must be an int or bool, found {}",
+                                crate::value::type_name(other)
+                            ))
+                        }
+                    },
+                    "pretty" => match v {
+                        Value::Bool(b) => {
+                            if *b && indent == 0 {
+                                indent = 2;
+                            } else if !*b {
+                                indent = 0;
+                            }
+                        }
+                        other => {
+                            return Err(format!(
+                                "json_write: opts['pretty'] must be a bool, found {}",
+                                crate::value::type_name(other)
+                            ))
+                        }
+                    },
+                    "allow_nan" => match v {
+                        Value::Bool(b) => allow_nan = *b,
+                        other => {
+                            return Err(format!(
+                                "json_write: opts['allow_nan'] must be a bool, found {}",
+                                crate::value::type_name(other)
+                            ))
+                        }
+                    },
+                    other => {
+                        return Err(format!("json_write: unknown option '{}'", other));
+                    }
+                }
+            }
+        }
+        other => {
+            return Err(format!(
+                "json_write expects an indent int, bool, or options map as 2nd argument, found {}",
+                crate::value::type_name(other)
+            ))
+        }
+    }
+    if indent == 0 && !allow_nan {
+        return Ok(Value::Str(json_write_arc(&args[0])?));
+    }
+    let mut out = Vec::with_capacity(json_write_capacity(&args[0]).saturating_mul(2));
+    write_json_pretty(&args[0], &mut out, 0, indent, allow_nan)?;
+    let s = String::from_utf8(out).map_err(|_| "json_write: invalid UTF-8 output".to_string())?;
+    Ok(Value::Str(s.into()))
+}
+
+fn write_json_pretty(
+    v: &Value,
+    out: &mut Vec<u8>,
+    depth: usize,
+    indent: usize,
+    allow_nan: bool,
+) -> Result<(), String> {
+    if depth > JSON_MAX_DEPTH {
+        return Err(json_cycle_err());
+    }
+    let push_indent = |out: &mut Vec<u8>, lvl: usize| {
+        if indent > 0 {
+            out.push(b'\n');
+            for _ in 0..(lvl * indent) {
+                out.push(b' ');
+            }
+        }
+    };
+    match v {
+        Value::Null => out.extend_from_slice(b"null"),
+        Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        Value::Int(i) => push_i64_decimal(*i, out),
+        Value::Float(f) => {
+            if f.is_finite() {
+                let _ = std::io::Write::write_fmt(out, format_args!("{:?}", f));
+            } else if allow_nan {
+                out.extend_from_slice(b"null");
+            } else {
+                return Err(format!(
+                    "json_write: float {} cannot be written as JSON (non-finite)",
+                    f
+                ));
+            }
+        }
+        Value::Str(s) => write_json_str(s, out),
+        Value::List(d) | Value::VecDyn(d) => {
+            let items = d.lock().unwrap().clone_items();
+            if items.is_empty() {
+                out.extend_from_slice(b"[]");
+                return Ok(());
+            }
+            out.push(b'[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                push_indent(out, depth + 1);
+                write_json_pretty(item, out, depth + 1, indent, allow_nan)?;
+            }
+            push_indent(out, depth);
+            out.push(b']');
+        }
+        Value::Map(d) => {
+            let entries = d.lock().unwrap().entries.clone();
+            if entries.is_empty() {
+                out.extend_from_slice(b"{}");
+                return Ok(());
+            }
+            out.push(b'{');
+            for (i, (k, val)) in entries.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                push_indent(out, depth + 1);
+                write_json_key(k, out);
+                if indent > 0 {
+                    out.extend_from_slice(b": ");
+                } else {
+                    out.push(b':');
+                }
+                write_json_pretty(val, out, depth + 1, indent, allow_nan)?;
+            }
+            push_indent(out, depth);
+            out.push(b'}');
+        }
+        Value::Option(o) => match o {
+            Some(inner) => write_json_pretty(&inner.0, out, depth + 1, indent, allow_nan)?,
+            None => out.extend_from_slice(b"null"),
+        },
+        other => {
+            return Err(format!(
+                "json_write: {} cannot be written as JSON",
+                crate::value::type_name(other)
+            ))
+        }
+    }
+    Ok(())
 }
 
 /// Host-code JSON writer over the same `write_json` the builtin uses.
@@ -4801,7 +5506,7 @@ mod json_byte_parity_tests {
             }
         }
         let all = builtin_defs();
-        assert_eq!(all.len(), 254);
+        assert_eq!(all.len(), 268);
         assert_eq!(seen.len(), all.len());
         for &(name, _) in &all {
             assert!(
@@ -5476,6 +6181,22 @@ fn n_now_ms(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     Ok(Value::Int(crate::sched::now_ms()))
 }
 
+/// `now_us()` - a monotonic microsecond clock, for sub-millisecond timing (LB-43).
+fn n_now_us(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if !args.is_empty() {
+        return Err(format!("now_us expects 0 arguments, got {}", args.len()));
+    }
+    Ok(Value::Int(crate::sched::now_us()))
+}
+
+/// `now_ns()` - a monotonic nanosecond clock, for high-resolution timing (LB-43).
+fn n_now_ns(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if !args.is_empty() {
+        return Err(format!("now_ns expects 0 arguments, got {}", args.len()));
+    }
+    Ok(Value::Int(crate::sched::now_ns()))
+}
+
 fn n_unix_time(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     if !args.is_empty() {
         return Err(format!("unix_time takes 0 arguments, got {}", args.len()));
@@ -6034,6 +6755,7 @@ mod arity_sweep_tests {
             "bag",
             "array",
             "binary_tree",
+            "format",
         ];
 
         let sched = crate::sched::Scheduler::shared();

@@ -333,6 +333,7 @@ pub fn format_source(src: &str, file: &Arc<str>) -> Result<String, Diagnostic> {
                         }
                     }
                     TokenKind::Dot => f.put("."),
+                    TokenKind::DotDot => f.put(".."),
                     TokenKind::Arrow => f.put("->"),
                     TokenKind::Kw(Keyword::For) => {
                         f.for_header.push(true);
@@ -348,6 +349,10 @@ pub fn format_source(src: &str, file: &Arc<str>) -> Result<String, Diagnostic> {
                         });
                         f.after_unary = unary;
                     }
+                    TokenKind::Tilde => {
+                        f.put("~");
+                        f.after_unary = true;
+                    }
                     _ => {
                         // Literals and identifiers: raw source slice.
                         let (a, b) = f.ranges[*ti];
@@ -356,8 +361,22 @@ pub fn format_source(src: &str, file: &Arc<str>) -> Result<String, Diagnostic> {
                     }
                 }
 
-                f.cur_out_src_line = tline;
-                f.last_src_line = tline;
+                // LB-51: multiline string literals (e.g. raw strings `r#"\n...\n"#`)
+                // end on `tline + newline_count`, not `tline`. Tracking the end line
+                // keeps a trailing `;` attached to `"#` instead of breaking onto a
+                // standalone line.
+                let end_line = if matches!(tok.kind, TokenKind::Str(_) | TokenKind::InterpStr(_)) {
+                    let (a, b) = f.ranges[*ti];
+                    let nl = f.src.as_bytes()[a..b]
+                        .iter()
+                        .filter(|&&c| c == b'\n')
+                        .count() as u32;
+                    tline + nl
+                } else {
+                    tline
+                };
+                f.cur_out_src_line = end_line;
+                f.last_src_line = end_line;
                 f.first = false;
                 f.last_was_comment = false;
             }
@@ -577,7 +596,8 @@ fn token_text_len(t: &Token, range: (usize, usize)) -> usize {
         | TokenKind::PercentEq
         | TokenKind::Arrow
         | TokenKind::AmpAmp
-        | TokenKind::PipePipe => 2,
+        | TokenKind::PipePipe
+        | TokenKind::DotDot => 2,
         TokenKind::Eof => 0,
         _ => 1,
     }
@@ -593,6 +613,7 @@ fn needs_space(prev: &TokenKind, next: &TokenKind) -> bool {
         | TokenKind::Semi
         | TokenKind::Colon
         | TokenKind::Dot
+        | TokenKind::DotDot
         | TokenKind::RParen
         | TokenKind::RBracket => false,
         // An opening bracket hugs what it applies to — a value or call
@@ -616,13 +637,13 @@ fn needs_space(prev: &TokenKind, next: &TokenKind) -> bool {
         // every other position it is a unary operand and needs the space
         // (`= -1`, `, -1`, `+ -3`, `return -1`). Treating "not a value" as
         // tight produced `let a =-1;` and `bump(counter,-1)`.
-        TokenKind::Minus | TokenKind::Plus => !matches!(
+        TokenKind::Minus | TokenKind::Plus | TokenKind::Tilde => !matches!(
             prev,
             TokenKind::LParen | TokenKind::LBracket | TokenKind::Dot
         ),
         _ => match prev {
             // Nothing after these on the same line is spaced (`(x`, `[x`).
-            TokenKind::LParen | TokenKind::LBracket | TokenKind::Dot => false,
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::Dot | TokenKind::DotDot => false,
             _ => true,
         },
     }

@@ -53,10 +53,20 @@ impl OptStats {
     }
 }
 
+std::thread_local! {
+    static LAST_OPT_STATS: std::cell::Cell<OptStats> = std::cell::Cell::new(OptStats::default());
+}
+
+/// Statistics from the most recent `optimize_script` call on this thread (LB-48).
+pub fn last_opt_stats() -> OptStats {
+    LAST_OPT_STATS.with(|c| c.get())
+}
+
 /// Optimize every chunk reachable from a compiled script function.
 pub fn optimize_script(script: &mut VmFunc) -> OptStats {
     let mut stats = OptStats::default();
     optimize_chunk(Arc::make_mut(&mut script.chunk), &mut stats);
+    LAST_OPT_STATS.with(|c| c.set(stats));
     stats
 }
 

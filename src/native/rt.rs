@@ -251,6 +251,9 @@ fn is_rope_epoch_rooted(ep: u32) -> bool {
             return true;
         }
         for &(base, len) in frames.iter() {
+            if base.is_null() || len == 0 {
+                continue;
+            }
             // SAFETY: registered frame roots point to live stack `[len x ValueV2]`.
             let slice = unsafe { std::slice::from_raw_parts(base, len) };
             for v in slice {
@@ -509,11 +512,13 @@ fn alloc_pinned_v2(v: Value) -> ValueV2 {
 
 /// Register a compiled function's stack-allocated `[len x ValueV2]` frame
 /// slots as precise GC roots for the duration of the call (DP-1 / RT-2).
+///
+/// Always pushes an entry (even when `len == 0`) so every paired
+/// `spid3r_frame_enter` / `spid3r_frame_exit` stays strictly balanced and can
+/// never pop a caller's frame prematurely.
 #[no_mangle]
 pub extern "C" fn spid3r_frame_enter(slots: *const ValueV2, len: usize) {
-    if !slots.is_null() && len > 0 {
-        ROOT_FRAMES.with(|rf| rf.borrow_mut().push((slots, len)));
-    }
+    ROOT_FRAMES.with(|rf| rf.borrow_mut().push((slots, len)));
 }
 
 /// Unregister the current compiled function's frame roots on return/unwind.
@@ -522,6 +527,25 @@ pub extern "C" fn spid3r_frame_exit() {
     ROOT_FRAMES.with(|rf| {
         rf.borrow_mut().pop();
     });
+}
+
+/// RAII guard for Rust-to-compiled root frames so `ROOT_FRAMES` stays strictly
+/// balanced across normal returns, early error returns, and unwinding.
+struct FrameRootGuard;
+
+impl FrameRootGuard {
+    #[inline]
+    fn new(slots: *const ValueV2, len: usize) -> Self {
+        spid3r_frame_enter(slots, len);
+        Self
+    }
+}
+
+impl Drop for FrameRootGuard {
+    #[inline]
+    fn drop(&mut self) {
+        spid3r_frame_exit();
+    }
 }
 
 /// Sweep unreachable `AOT_HEAP` `Box<Value>` allocations and stale `AOT_ROPE`
@@ -534,6 +558,9 @@ fn sweep_aot_heap_now() {
     let mut live_epochs = crate::value::collections::FxHashSet::default();
     ROOT_FRAMES.with(|rf| {
         for &(base, len) in rf.borrow().iter() {
+            if base.is_null() || len == 0 {
+                continue;
+            }
             // SAFETY: each active frame registered its stack-allocated
             // `[len x ValueV2]` array on entry and pops it before returning.
             let slice = unsafe { std::slice::from_raw_parts(base, len) };
@@ -621,9 +648,20 @@ fn sweep_aot_heap_now() {
 /// Loop-backedge / statement GC safepoint (DP-1 / RT-2). Sweeps unreachable
 /// `AOT_HEAP` `Box<Value>` allocations and stale `AOT_ROPE` history epochs
 /// when live heap objects, container pressure, or rope history reach threshold.
+///
+/// Honors `spid3r.gc = false` (from `spid3r.ini` or `SPID3R_GC=0`/`false`) and
+/// `memory.gc_threshold` so AOT builds match the interpreter/VM GC switches.
 #[no_mangle]
 pub extern "C" fn spid3r_gc_safepoint() {
-    let heap_due = AOT_HEAP.with(|h| h.borrow().live.len() >= 256)
+    if !crate::value::gc::auto_enabled() {
+        return;
+    }
+    if ROOT_FRAMES.with(|rf| rf.borrow().is_empty()) {
+        return;
+    }
+    let cfg_thresh = crate::value::gc::gc_threshold();
+    let heap_limit = if cfg_thresh > 0 { cfg_thresh } else { 256 };
+    let heap_due = AOT_HEAP.with(|h| h.borrow().live.len() >= heap_limit)
         || CONTAINER_ALLOC_PRESSURE.with(|c| c.get() >= 2048);
     let has_rope_history = AOT_ROPE.with(|r| !r.borrow().history.is_empty());
     let rope_due = has_rope_history && AOT_ROPE.with(|r| r.borrow().history.len() >= 1024);
@@ -826,27 +864,40 @@ static RT_CORE_INIT: OnceLock<()> = OnceLock::new();
 
 fn install_aot_eventloop_invoker() {
     crate::stdlib::eventloop::set_aot_invoker(std::sync::Arc::new(|cb, args| {
-        let mut frame_vals: Vec<ValueV2> = Vec::with_capacity(args.len() + 2);
-        frame_vals.push(from_value_v2(cb));
-        for a in args {
-            frame_vals.push(from_value_v2(a));
+        let n = args.len() + 2;
+        let mut frame_vals = vec![ValueV2::NULL; n];
+        let base = frame_vals.as_mut_ptr();
+        let _frame = FrameRootGuard::new(base, n);
+        // SAFETY: `base` points to `n == args.len() + 2` initialized `ValueV2` slots in `frame_vals`.
+        unsafe {
+            *base = from_value_v2(cb);
+            for (i, a) in args.into_iter().enumerate() {
+                *base.add(1 + i) = from_value_v2(a);
+            }
         }
-        frame_vals.push(ValueV2::NULL); // out slot
-        let f_ptr = &frame_vals[0] as *const ValueV2;
-        let arg_ptrs: Vec<*const ValueV2> = (1..frame_vals.len() - 1)
-            .map(|i| &frame_vals[i] as *const ValueV2)
+        let arg_ptrs: Vec<*const ValueV2> = (1..n - 1)
+            .map(|i| {
+                // SAFETY: `i < n - 1` is strictly within `frame_vals`.
+                unsafe { base.add(i) as *const ValueV2 }
+            })
             .collect();
-        spid3r_frame_enter(frame_vals.as_ptr(), frame_vals.len());
-        let res = spid3r_call_inner_dispatch(f_ptr, arg_ptrs.len(), arg_ptrs.as_ptr());
-        spid3r_frame_exit();
-        if spid3r_threw() != 0 {
+        let res =
+            spid3r_call_inner_dispatch(base as *const ValueV2, arg_ptrs.len(), arg_ptrs.as_ptr());
+        // SAFETY: `n - 1` is the dedicated rooted out slot in `frame_vals`.
+        unsafe {
+            *base.add(n - 1) = res;
+        }
+        let outcome = if spid3r_threw() != 0 {
             match take_thrown_value() {
                 None => Err("event loop callback threw".to_string()),
                 Some(v) => Err(crate::value::display_value(&v)),
             }
         } else {
             Ok(v2_to_value(res))
-        }
+        };
+        drop(_frame);
+        drop(frame_vals);
+        outcome
     }));
 }
 
@@ -1268,9 +1319,32 @@ pub fn unop_from_u8(op: u8) -> Option<UnOp> {
     })
 }
 
-/// The dunder pair a binary operator overloads, or `None` for operators with
-/// no overload (`%`, comparisons) — the same set the tree interpreter
-/// (`operator_call`) and the VM (`try_operator`) dispatch.
+/// Decode `spid3r_binop` op code (`0..=10` regular ops, `11..=15` in-place
+/// compound assignments `+=`..`%=` trying `__iadd__`..`__imod__` first).
+fn binop_and_inplace_from_u8(op: u8) -> Option<(BinOp, Option<&'static str>)> {
+    Some(match op {
+        0 => (BinOp::Add, None),
+        1 => (BinOp::Sub, None),
+        2 => (BinOp::Mul, None),
+        3 => (BinOp::Div, None),
+        4 => (BinOp::Mod, None),
+        5 => (BinOp::Eq, None),
+        6 => (BinOp::Ne, None),
+        7 => (BinOp::Lt, None),
+        8 => (BinOp::Le, None),
+        9 => (BinOp::Gt, None),
+        10 => (BinOp::Ge, None),
+        11 => (BinOp::Add, Some("__iadd__")),
+        12 => (BinOp::Sub, Some("__isub__")),
+        13 => (BinOp::Mul, Some("__imul__")),
+        14 => (BinOp::Div, Some("__idiv__")),
+        15 => (BinOp::Mod, Some("__imod__")),
+        _ => return None,
+    })
+}
+
+/// The dunder pair a binary operator overloads — the same set the tree
+/// interpreter (`operator_call`) and the VM (`try_operator`) dispatch (`LB-32`).
 fn overload_dunders(op: BinOp) -> Option<(&'static str, &'static str)> {
     Some(match op {
         BinOp::Add => ("__add__", "__radd__"),
@@ -1278,7 +1352,12 @@ fn overload_dunders(op: BinOp) -> Option<(&'static str, &'static str)> {
         BinOp::Mul => ("__mul__", "__rmul__"),
         BinOp::Div => ("__div__", "__rdiv__"),
         BinOp::Mod => ("__mod__", "__rmod__"),
-        _ => return None,
+        BinOp::Eq => ("__eq__", "__eq__"),
+        BinOp::Ne => ("__ne__", "__ne__"),
+        BinOp::Lt => ("__lt__", "__gt__"),
+        BinOp::Le => ("__le__", "__ge__"),
+        BinOp::Gt => ("__gt__", "__lt__"),
+        BinOp::Ge => ("__ge__", "__le__"),
     })
 }
 
@@ -1287,19 +1366,32 @@ fn overload_dunders(op: BinOp) -> Option<(&'static str, &'static str)> {
 /// construction all go through the shared `spid3r_call_inner`, so the
 /// semantics — including the arity diagnostic — match a direct call.
 fn native_call_value(f: Value, args: Vec<Value>) -> Result<Value, String> {
-    let mut frame_vals: Vec<ValueV2> = Vec::with_capacity(args.len() + 1);
-    frame_vals.push(from_value_v2(f));
-    for a in args {
-        frame_vals.push(from_value_v2(a));
+    let n = args.len() + 2;
+    let mut frame_vals = vec![ValueV2::NULL; n];
+    let base = frame_vals.as_mut_ptr();
+    let _frame = FrameRootGuard::new(base, n);
+    // SAFETY: `base` points to `n == args.len() + 2` initialized `ValueV2` slots in `frame_vals`.
+    unsafe {
+        *base = from_value_v2(f);
+        for (i, a) in args.into_iter().enumerate() {
+            *base.add(1 + i) = from_value_v2(a);
+        }
     }
-    let f_ptr = &frame_vals[0] as *const ValueV2;
-    let argv: Vec<*const ValueV2> = (1..frame_vals.len())
-        .map(|i| &frame_vals[i] as *const ValueV2)
+    let argv: Vec<*const ValueV2> = (1..n - 1)
+        .map(|i| {
+            // SAFETY: `i < n - 1` is strictly within `frame_vals`.
+            unsafe { base.add(i) as *const ValueV2 }
+        })
         .collect();
-    spid3r_frame_enter(frame_vals.as_ptr(), frame_vals.len());
-    let r = spid3r_call_inner(f_ptr, argv.len(), argv.as_ptr());
-    spid3r_frame_exit();
-    Ok(v2_to_value(r))
+    let r = spid3r_call_inner(base as *const ValueV2, argv.len(), argv.as_ptr());
+    // SAFETY: `n - 1` is the dedicated rooted out slot in `frame_vals`.
+    unsafe {
+        *base.add(n - 1) = r;
+    }
+    let val = v2_to_value(r);
+    drop(_frame);
+    drop(frame_vals);
+    Ok(val)
 }
 
 fn call_cfn_method(cfn: &CompiledFn, method: &str, args: &[Value]) -> Result<Value, String> {
@@ -1310,19 +1402,37 @@ fn call_cfn_method(cfn: &CompiledFn, method: &str, args: &[Value]) -> Result<Val
             method, cfn.arity, argc
         ));
     }
-    let mut frame_vals: Vec<ValueV2> = args.iter().map(|a| from_value_v2(a.clone())).collect();
-    let argv: Vec<*const ValueV2> = frame_vals.iter().map(|v| v as *const ValueV2).collect();
-    let mut out = ValueV2::NULL;
     if !enter_call() {
         return Err("stack overflow: call depth limit reached".to_string());
     }
-    spid3r_frame_enter(frame_vals.as_ptr(), frame_vals.len());
-    // SAFETY: `cfn.code` is a compiled Spid3r function pointer with matching ABI.
-    unsafe { (cfn.code)(&mut out, cfn.env, argc, argv.as_ptr()) };
-    spid3r_frame_exit();
+    let n = argc + 1;
+    let mut frame_vals = vec![ValueV2::NULL; n];
+    let base = frame_vals.as_mut_ptr();
+    let _frame = FrameRootGuard::new(base, n);
+    // SAFETY: `base` points to `n == argc + 1` initialized `ValueV2` slots in `frame_vals`.
+    unsafe {
+        for (i, a) in args.iter().enumerate() {
+            *base.add(i) = from_value_v2(a.clone());
+        }
+    }
+    let argv: Vec<*const ValueV2> = (0..argc)
+        .map(|i| {
+            // SAFETY: `i < argc < n` is strictly within `frame_vals`.
+            unsafe { base.add(i) as *const ValueV2 }
+        })
+        .collect();
+    // SAFETY: `argc < n` is the dedicated rooted out slot, and `cfn.code` matches the AOT ABI.
+    unsafe {
+        let out_ptr = base.add(argc);
+        (cfn.code)(out_ptr, cfn.env, argc, argv.as_ptr());
+    }
     leave_call();
-    let _ = &mut frame_vals;
-    Ok(v2_to_value(out))
+    // SAFETY: `argc < n` is valid and initialized by `cfn.code`.
+    let out = unsafe { *base.add(argc) };
+    let val = v2_to_value(out);
+    drop(_frame);
+    drop(frame_vals);
+    Ok(val)
 }
 
 /// Operator overloading in compiled code — the native half of the VM's
@@ -1371,6 +1481,27 @@ fn native_try_unary_operator(v: &Value, method: &str) -> Option<Result<Value, St
             let class = inst.lock().unwrap().class.clone();
             let (_, cfn) = find_method_cclass(&class, method)?;
             Some(call_cfn_method(&cfn, method, std::slice::from_ref(v)))
+        }
+        _ => None,
+    }
+}
+
+/// Ternary counterpart (`__setitem__`) for compiled class instances (`LB-32`).
+fn native_try_ternary_operator(
+    obj: &Value,
+    a: &Value,
+    b: &Value,
+    method: &str,
+) -> Option<Result<Value, String>> {
+    match obj {
+        Value::CInstance(inst) => {
+            let class = inst.lock().unwrap().class.clone();
+            let (_, cfn) = find_method_cclass(&class, method)?;
+            Some(call_cfn_method(
+                &cfn,
+                method,
+                &[obj.clone(), a.clone(), b.clone()],
+            ))
         }
         _ => None,
     }
@@ -1597,7 +1728,7 @@ fn concat_str_v2(lv: ValueV2, rv: ValueV2) -> Option<ValueV2> {
 
 #[no_mangle]
 pub extern "C" fn spid3r_binop(out: *mut ValueV2, l: *const ValueV2, r: *const ValueV2, op: i64) {
-    let op = match binop_from_u8(op as u8) {
+    let (op, inplace_dunder) = match binop_and_inplace_from_u8(op as u8) {
         Some(o) => o,
         None => abort("native runtime: unknown binop"),
     };
@@ -1653,20 +1784,8 @@ pub extern "C" fn spid3r_binop(out: *mut ValueV2, l: *const ValueV2, r: *const V
             BinOp::Add => ValueV2::from_float(a + b),
             BinOp::Sub => ValueV2::from_float(a - b),
             BinOp::Mul => ValueV2::from_float(a * b),
-            BinOp::Div => {
-                if b == 0.0 {
-                    rt_throw_v2("division by zero")
-                } else {
-                    ValueV2::from_float(a / b)
-                }
-            }
-            BinOp::Mod => {
-                if b == 0.0 {
-                    rt_throw_v2("modulo by zero")
-                } else {
-                    ValueV2::from_float(a % b)
-                }
-            }
+            BinOp::Div => ValueV2::from_float(a / b),
+            BinOp::Mod => ValueV2::from_float(a % b),
             BinOp::Eq => ValueV2::from_bool(a == b),
             BinOp::Ne => ValueV2::from_bool(a != b),
             BinOp::Lt => ValueV2::from_bool(a < b),
@@ -1692,6 +1811,16 @@ pub extern "C" fn spid3r_binop(out: *mut ValueV2, l: *const ValueV2, r: *const V
     }
     let l = v2_to_value(lv);
     let r = v2_to_value(rv);
+    if let Some(idunder) = inplace_dunder {
+        if let Some(res) = native_try_operator(&l, &r, idunder) {
+            let v = match res {
+                Ok(v) => from_value_v2(v),
+                Err(msg) => rt_throw_v2(&msg),
+            };
+            write_out(out, v);
+            return;
+        }
+    }
     if let Some((fwd, rev)) = overload_dunders(op) {
         let over = native_try_operator(&l, &r, fwd).or_else(|| native_try_operator(&r, &l, rev));
         if let Some(res) = over {
@@ -1701,6 +1830,18 @@ pub extern "C" fn spid3r_binop(out: *mut ValueV2, l: *const ValueV2, r: *const V
             };
             write_out(out, v);
             return;
+        }
+        if op == BinOp::Ne {
+            if let Some(res) = native_try_operator(&l, &r, "__eq__")
+                .or_else(|| native_try_operator(&r, &l, "__eq__"))
+            {
+                let v = match res {
+                    Ok(val) => ValueV2::from_bool(!crate::value::truthy(&val)),
+                    Err(msg) => rt_throw_v2(&msg),
+                };
+                write_out(out, v);
+                return;
+            }
         }
     }
     let v = match vm_eval_binary(op, l, r) {
@@ -2041,7 +2182,8 @@ fn try_fast_native_call_1(
         }
     } else if n.name == "json_parse" {
         if let Some(parse_fn) = JSON_PARSE_HOOK.get() {
-            if CONTAINER_ALLOC_PRESSURE.with(|c| c.get() >= 2000)
+            if crate::value::gc::auto_enabled()
+                && CONTAINER_ALLOC_PRESSURE.with(|c| c.get() >= 2000)
                 && ROOT_FRAMES.with(|rf| !rf.borrow().is_empty())
             {
                 sweep_aot_heap_now();
@@ -2420,6 +2562,16 @@ fn spid3r_method_inner(
             if let Some((_, cfn)) = find_method_cclass(&class, name.as_ref()) {
                 return invoke_cfn(obj, &cfn, name.as_ref(), argc, argv);
             }
+            // LB-22: built-in runtime class identity method when not overridden.
+            if name.as_ref() == "class_name" {
+                if argc != 0 {
+                    return rt_throw_v2(&format!(
+                        "method class_name expects 0 argument(s), got {}",
+                        argc
+                    ));
+                }
+                return from_value_v2(Value::Str(class.name.as_str().into()));
+            }
             return rt_throw_v2(&format!("class {} has no method '{}'", class.name, name));
         }
         // SAFETY: AOT codegen passes a valid argv array of length argc containing initialized ValueV2 pointers.
@@ -2536,24 +2688,33 @@ fn spid3r_super_call_inner(
                 ctor_class_name, want, argc
             ));
         }
-        let mut frame_vals: Vec<ValueV2> = Vec::with_capacity(argc + 1);
-        frame_vals.push(from_value_v2(object.clone()));
-        for a in &args {
-            frame_vals.push(from_value_v2(a.clone()));
-        }
-        let call_args: Vec<*const ValueV2> =
-            frame_vals.iter().map(|v| v as *const ValueV2).collect();
-        let env = ctor.env;
-        let code = ctor.code;
         if !enter_call() {
             return rt_throw_v2("stack overflow: call depth limit reached");
         }
-        let mut out = ValueV2::NULL;
-        spid3r_frame_enter(frame_vals.as_ptr(), frame_vals.len());
-        // SAFETY: compiled function pointer, closure env, out-slot, and argv slice satisfy the AOT calling convention.
-        unsafe { (code)(&mut out, env, argc + 1, call_args.as_ptr()) };
-        spid3r_frame_exit();
+        let n = argc + 2;
+        let mut frame_vals = vec![ValueV2::NULL; n];
+        let base = frame_vals.as_mut_ptr();
+        let _frame = FrameRootGuard::new(base, n);
+        // SAFETY: `base` points to `n == argc + 2` initialized `ValueV2` slots in `frame_vals`.
+        unsafe {
+            *base = from_value_v2(object.clone());
+            for (i, a) in args.iter().enumerate() {
+                *base.add(1 + i) = from_value_v2(a.clone());
+            }
+        }
+        let call_args: Vec<*const ValueV2> = (0..argc + 1)
+            .map(|i| {
+                // SAFETY: `i < argc + 1 < n` is strictly within `frame_vals`.
+                unsafe { base.add(i) as *const ValueV2 }
+            })
+            .collect();
+        let env = ctor.env;
+        let code = ctor.code;
+        // SAFETY: compiled function pointer, closure env, rooted out-slot (`argc + 1`), and argv slice satisfy the AOT calling convention.
+        unsafe { (code)(base.add(argc + 1), env, argc + 1, call_args.as_ptr()) };
         leave_call();
+        drop(_frame);
+        drop(frame_vals);
         return ValueV2::NULL;
     }
     let m = cstr(method_name);
@@ -2575,23 +2736,35 @@ fn spid3r_super_call_inner(
         };
         return rt_throw_v2(&format!("method {} expects {}, got {}", m, want, argc));
     }
-    let mut frame_vals: Vec<ValueV2> = Vec::with_capacity(argc + 1);
-    frame_vals.push(from_value_v2(object.clone()));
-    for a in &args {
-        frame_vals.push(from_value_v2(a.clone()));
-    }
-    let call_args: Vec<*const ValueV2> = frame_vals.iter().map(|v| v as *const ValueV2).collect();
-    let env = f.env;
-    let code = f.code;
     if !enter_call() {
         return rt_throw_v2("stack overflow: call depth limit reached");
     }
-    let mut out = ValueV2::NULL;
-    spid3r_frame_enter(frame_vals.as_ptr(), frame_vals.len());
-    // SAFETY: compiled function pointer, closure env, out-slot, and argv slice satisfy the AOT calling convention.
-    unsafe { (code)(&mut out, env, argc + 1, call_args.as_ptr()) };
-    spid3r_frame_exit();
+    let n = argc + 2;
+    let mut frame_vals = vec![ValueV2::NULL; n];
+    let base = frame_vals.as_mut_ptr();
+    let _frame = FrameRootGuard::new(base, n);
+    // SAFETY: `base` points to `n == argc + 2` initialized `ValueV2` slots in `frame_vals`.
+    unsafe {
+        *base = from_value_v2(object.clone());
+        for (i, a) in args.iter().enumerate() {
+            *base.add(1 + i) = from_value_v2(a.clone());
+        }
+    }
+    let call_args: Vec<*const ValueV2> = (0..argc + 1)
+        .map(|i| {
+            // SAFETY: `i < argc + 1 < n` is strictly within `frame_vals`.
+            unsafe { base.add(i) as *const ValueV2 }
+        })
+        .collect();
+    let env = f.env;
+    let code = f.code;
+    // SAFETY: compiled function pointer, closure env, rooted out-slot (`argc + 1`), and argv slice satisfy the AOT calling convention.
+    unsafe { (code)(base.add(argc + 1), env, argc + 1, call_args.as_ptr()) };
     leave_call();
+    // SAFETY: `argc + 1 < n` is valid and initialized by `code`.
+    let out = unsafe { *base.add(argc + 1) };
+    drop(_frame);
+    drop(frame_vals);
     out
 }
 
@@ -2614,29 +2787,45 @@ impl collections::CallbackHost for NativeCallbackHost {
                         args.len()
                     ));
                 }
-                let frame_vals: Vec<ValueV2> =
-                    args.iter().map(|a| from_value_v2(a.clone())).collect();
-                let argv: Vec<*const ValueV2> =
-                    frame_vals.iter().map(|v| v as *const ValueV2).collect();
                 let code = cfn.code;
                 let env = cfn.env;
                 if !enter_call() {
                     return Err("stack overflow: call depth limit reached".to_string());
                 }
-                let mut out = ValueV2::NULL;
-                spid3r_frame_enter(frame_vals.as_ptr(), frame_vals.len());
-                // SAFETY: compiled function pointer, closure env, out-slot, and argv slice satisfy the AOT calling convention.
-                unsafe { (code)(&mut out, env, args.len(), argv.as_ptr()) };
-                spid3r_frame_exit();
+                let argc = args.len();
+                let n = argc + 1;
+                let mut frame_vals = vec![ValueV2::NULL; n];
+                let base = frame_vals.as_mut_ptr();
+                let _frame = FrameRootGuard::new(base, n);
+                // SAFETY: `base` points to `n == argc + 1` initialized `ValueV2` slots in `frame_vals`.
+                unsafe {
+                    for (i, a) in args.iter().enumerate() {
+                        *base.add(i) = from_value_v2(a.clone());
+                    }
+                }
+                let argv: Vec<*const ValueV2> = (0..argc)
+                    .map(|i| {
+                        // SAFETY: `i < argc < n` is strictly within `frame_vals`.
+                        unsafe { base.add(i) as *const ValueV2 }
+                    })
+                    .collect();
+                // SAFETY: compiled function pointer, closure env, rooted out-slot (`argc`), and argv slice satisfy the AOT calling convention.
+                unsafe { (code)(base.add(argc), env, argc, argv.as_ptr()) };
                 leave_call();
-                if spid3r_threw() != 0 {
+                let res = if spid3r_threw() != 0 {
                     let msg = THROWN.with(|t| match t.borrow().as_ref() {
                         Some(v) => crate::value::display_value(v),
                         None => "throw in callback".to_string(),
                     });
-                    return Err(msg);
-                }
-                Ok(v2_to_value(out))
+                    Err(msg)
+                } else {
+                    // SAFETY: `argc < n` is valid and initialized by `code`.
+                    let out = unsafe { *base.add(argc) };
+                    Ok(v2_to_value(out))
+                };
+                drop(_frame);
+                drop(frame_vals);
+                res
             }
             Value::Native(n) => {
                 let ctx = crate::value::NativeCtx {
@@ -2688,21 +2877,21 @@ fn find_method_cclass(
 #[inline(never)]
 fn throw_missing_key_bytes(raw: &[u8]) -> i8 {
     let k = std::str::from_utf8(raw).unwrap_or("");
-    rt_throw_v2(&format!("missing key {}", k));
+    rt_throw_v2(&collections::missing_map_key_str(k));
     1
 }
 
 #[cold]
 #[inline(never)]
 fn throw_missing_key_str(key: &str) -> i8 {
-    rt_throw_v2(&format!("missing key {}", key));
+    rt_throw_v2(&collections::missing_map_key_str(key));
     1
 }
 
 #[cold]
 #[inline(never)]
 fn throw_missing_key_int(n: i64) -> i8 {
-    rt_throw_v2(&format!("missing key {}", n));
+    rt_throw_v2(&collections::missing_map_key_int(n));
     1
 }
 
@@ -2732,6 +2921,22 @@ fn index_get_slow(out: *mut ValueV2, ov: ValueV2, iv: ValueV2) -> i8 {
                     write_out(out, ValueV2::from_int(byte as i64));
                     return 0;
                 }
+            }
+        }
+        if matches!(object, Value::CInstance(_)) {
+            let obj_val = object.clone();
+            let idx_val = v2_to_value(iv);
+            if let Some(res) = native_try_operator(&obj_val, &idx_val, "__getitem__") {
+                return match res {
+                    Ok(v) => {
+                        write_out(out, from_value_v2(v));
+                        0
+                    }
+                    Err(msg) => {
+                        rt_throw_v2(&msg);
+                        1
+                    }
+                };
             }
         }
         return match collections::index_get(object, &v2_to_value(iv)) {
@@ -3125,6 +3330,9 @@ pub extern "C" fn spid3r_fast_len_i64(obj: *const ValueV2) -> i64 {
                 }
                 return crate::value::with_ref(b, |g| g.len() as i64);
             }
+            Value::ListView(v) => {
+                return v.len as i64;
+            }
             _ => {}
         }
     }
@@ -3368,39 +3576,60 @@ pub struct StrPart {
 #[cold]
 #[inline(never)]
 fn str_build_slow_fallback(out: *mut ValueV2, parts: &[StrPart]) {
-    let mut vals: Vec<ValueV2> = Vec::with_capacity(parts.len());
-    for p in parts {
-        let v = match p.kind {
-            0 => {
-                let mut tmp = ValueV2::NULL;
-                spid3r_value_str(&mut tmp, p.a as usize as *const u8, p.b as usize);
-                tmp
-            }
-            1 => {
-                let mut tmp = ValueV2::NULL;
-                spid3r_str_from_i64(&mut tmp, p.a as i64);
-                tmp
-            }
-            _ => read_v2(p.a as usize as *const ValueV2),
-        };
-        vals.push(v);
-    }
-    if vals.is_empty() {
+    if parts.is_empty() {
         write_out(out, ValueV2::from_sso_bytes(b""));
         return;
     }
-    let mut acc = vals[0];
-    let add_op = binop_code_add();
-    for item in &vals[1..] {
-        let mut next = ValueV2::NULL;
-        spid3r_binop(&mut next, &acc, item, add_op);
-        if spid3r_threw() != 0 {
-            write_out(out, next);
-            return;
+    // Root `acc` (slot 0), `next` (slot 1), and every converted part (slots 2..)
+    // in `ROOT_FRAMES` before allocating any ropes or invoking `spid3r_binop`
+    // (which may allocate >8 ropes, invoke `__add__`/`__radd__`, or trigger GC).
+    let n = parts.len() + 2;
+    let mut rooted = vec![ValueV2::NULL; n];
+    let base = rooted.as_mut_ptr();
+    let _frame = FrameRootGuard::new(base, n);
+    for (i, p) in parts.iter().enumerate() {
+        // SAFETY: `2 + i < n` points to a dedicated rooted `ValueV2` slot in `rooted`.
+        let slot = unsafe { base.add(2 + i) };
+        match p.kind {
+            0 => spid3r_value_str(slot, p.a as usize as *const u8, p.b as usize),
+            1 => spid3r_str_from_i64(slot, p.a as i64),
+            _ => {
+                let v = read_v2(p.a as usize as *const ValueV2);
+                // SAFETY: `slot` is an initialized element of `rooted`.
+                unsafe {
+                    *slot = v;
+                }
+            }
         }
-        acc = next;
     }
-    write_out(out, acc);
+    // SAFETY: `n >= 3`, so slots `0`, `1`, and `2..n` are valid in `rooted`.
+    unsafe {
+        *base = *base.add(2);
+    }
+    let add_op = binop_code_add();
+    for i in 1..parts.len() {
+        // SAFETY: slots `0` (`acc`), `1` (`next`), and `2 + i` (`item`) are disjoint rooted slots in `rooted`.
+        unsafe {
+            spid3r_binop(
+                base.add(1),
+                base as *const ValueV2,
+                base.add(2 + i) as *const ValueV2,
+                add_op,
+            );
+            if spid3r_threw() != 0 {
+                write_out(out, *base.add(1));
+                drop(_frame);
+                drop(rooted);
+                return;
+            }
+            *base = *base.add(1);
+        }
+    }
+    // SAFETY: slot `0` holds the final accumulated `ValueV2`.
+    let final_val = unsafe { *base };
+    write_out(out, final_val);
+    drop(_frame);
+    drop(rooted);
 }
 
 #[inline]
@@ -3632,10 +3861,21 @@ pub extern "C" fn spid3r_index_set(obj: *const ValueV2, idx: *const ValueV2, v: 
     let ov = read_v2(obj);
     let iv = read_v2(idx);
     let val = to_owned_v2(v);
+    let idx_val = v2_to_value(iv);
     let res = if let Some(object) = deref_heap(ov) {
-        collections::index_set(object, &v2_to_value(iv), val)
+        if matches!(object, Value::CInstance(_)) {
+            let obj_val = object.clone();
+            if let Some(over) = native_try_ternary_operator(&obj_val, &idx_val, &val, "__setitem__")
+            {
+                over.map(|_| ())
+            } else {
+                collections::index_set(&obj_val, &idx_val, val)
+            }
+        } else {
+            collections::index_set(object, &idx_val, val)
+        }
     } else {
-        collections::index_set(&v2_to_value(ov), &v2_to_value(iv), val)
+        collections::index_set(&v2_to_value(ov), &idx_val, val)
     };
     if let Err(msg) = res {
         rt_throw_v2(&msg);
@@ -3678,7 +3918,7 @@ pub extern "C" fn spid3r_field_get(out: *mut ValueV2, obj: *const ValueV2, name:
                 let guard = crate::value::lock_ref(m);
                 match guard.find_str(name.as_ref()) {
                     Some(i) => value_ref_to_v2(&guard.entries[i].1),
-                    None => rt_throw_v2(&format!("missing key '{}'", name)),
+                    None => rt_throw_v2(&collections::missing_map_key_str(name.as_ref())),
                 }
             }
             other => rt_throw_v2(&crate::value::no_field_error(other, name.as_ref())),
@@ -4132,24 +4372,38 @@ pub fn construct_cinstance(
                 args.len()
             ));
         }
-        let mut frame_vals: Vec<ValueV2> = Vec::with_capacity(args.len() + 1);
-        frame_vals.push(obj_v2);
-        for a in &args {
-            frame_vals.push(from_value_v2(a.clone()));
-        }
-        let call_args: Vec<*const ValueV2> =
-            frame_vals.iter().map(|v| v as *const ValueV2).collect();
         if !enter_call() {
             return rt_throw_v2("stack overflow: call depth limit reached");
         }
-        let mut out = ValueV2::NULL;
-        spid3r_frame_enter(frame_vals.as_ptr(), frame_vals.len());
-        // SAFETY: compiled function pointer, closure env, out-slot, and argv slice satisfy the AOT calling convention.
+        let n = args.len() + 2;
+        let mut frame_vals = vec![ValueV2::NULL; n];
+        let base = frame_vals.as_mut_ptr();
+        let _frame = FrameRootGuard::new(base, n);
+        // SAFETY: `base` points to `n == args.len() + 2` initialized `ValueV2` slots in `frame_vals`.
         unsafe {
-            (ctor.code)(&mut out, ctor.env, args.len() + 1, call_args.as_ptr());
+            *base = obj_v2;
+            for (i, a) in args.iter().enumerate() {
+                *base.add(1 + i) = from_value_v2(a.clone());
+            }
         }
-        spid3r_frame_exit();
+        let call_args: Vec<*const ValueV2> = (0..args.len() + 1)
+            .map(|i| {
+                // SAFETY: `i < args.len() + 1 < n` is strictly within `frame_vals`.
+                unsafe { base.add(i) as *const ValueV2 }
+            })
+            .collect();
+        // SAFETY: compiled function pointer, closure env, rooted out-slot (`args.len() + 1`), and argv slice satisfy the AOT calling convention.
+        unsafe {
+            (ctor.code)(
+                base.add(args.len() + 1),
+                ctor.env,
+                args.len() + 1,
+                call_args.as_ptr(),
+            );
+        }
         leave_call();
+        drop(_frame);
+        drop(frame_vals);
     }
     obj_v2
 }
@@ -4268,23 +4522,29 @@ pub extern "C" fn spid3r_spawn(out: *mut ValueV2, f: *const ValueV2) {
                 let cfn = cfn;
                 let argv: [*const ValueV2; 0] = [];
                 let mut r = ValueV2::NULL;
-                // SAFETY: compiled function pointer, closure env, out-slot, and argv slice satisfy the AOT calling convention.
-                unsafe { (cfn.code)(&mut r, cfn.env, 0usize, argv.as_ptr()) };
-                let outcome = if spid3r_threw() != 0 {
-                    match take_thrown_value() {
-                        None => crate::sched::TaskOutcome {
-                            result: Err("task threw".to_string()),
+                let r_ptr: *mut ValueV2 = &mut r;
+                let outcome = {
+                    let _frame = FrameRootGuard::new(r_ptr, 1);
+                    // SAFETY: compiled function pointer, closure env, rooted out-slot, and argv slice satisfy the AOT calling convention.
+                    unsafe { (cfn.code)(r_ptr, cfn.env, 0usize, argv.as_ptr()) };
+                    if spid3r_threw() != 0 {
+                        match take_thrown_value() {
+                            None => crate::sched::TaskOutcome {
+                                result: Err("task threw".to_string()),
+                                thrown: None,
+                            },
+                            Some(v) => crate::sched::TaskOutcome {
+                                thrown: Some(v.clone()),
+                                result: Err(crate::value::display_value(&v)),
+                            },
+                        }
+                    } else {
+                        // SAFETY: `r_ptr` points to the live stack slot `r` written by `cfn.code`.
+                        let rv = unsafe { *r_ptr };
+                        crate::sched::TaskOutcome {
+                            result: Ok(v2_to_value(rv)),
                             thrown: None,
-                        },
-                        Some(v) => crate::sched::TaskOutcome {
-                            thrown: Some(v.clone()),
-                            result: Err(crate::value::display_value(&v)),
-                        },
-                    }
-                } else {
-                    crate::sched::TaskOutcome {
-                        result: Ok(v2_to_value(r)),
-                        thrown: None,
+                        }
                     }
                 };
                 // Reclaim thread-local AOT_HEAP / AOT_ROPE objects from the
@@ -5073,6 +5333,70 @@ mod tests {
             0
         );
         assert!(matches!(owned(got), Value::Int(999)));
+    }
+
+    /// LB-01 regression: an empty `spid3r_frame_enter(null, 0)` / `spid3r_frame_exit()`
+    /// pair must stay strictly balanced and never pop the caller's live frame roots.
+    #[test]
+    fn lb01_empty_frame_enter_exit_preserves_caller_roots() {
+        let mut frame = [ValueV2::NULL; 2];
+        let _outer = FrameRootGuard::new(frame.as_ptr(), frame.len());
+        let long_lit = b"C:/very/long/root/dir/vendor/pkg_name_12345";
+        spid3r_value_str(&mut frame[0], long_lit.as_ptr(), long_lit.len());
+        frame[1] = alloc_heap_v2(Value::Str("kept_heap".into()));
+
+        // Simulate a 0-argument callback enter/exit pair.
+        spid3r_frame_enter(std::ptr::null(), 0);
+        spid3r_frame_exit();
+
+        // Churn > 8 ropes and trigger a safepoint sweep; caller roots must survive.
+        let mut scratch = ValueV2::NULL;
+        for i in 0..32 {
+            let s = b"churn_rope_longer_than_fifteen:";
+            spid3r_str_lit_i64(&mut scratch, s.as_ptr(), s.len(), i);
+        }
+        for i in 0..512 {
+            let _ = alloc_heap_v2(Value::Str(format!("unrooted-{}", i).into()));
+        }
+        sweep_aot_heap_now();
+
+        assert_eq!(
+            crate::value::display_value(&owned(frame[0])),
+            "C:/very/long/root/dir/vendor/pkg_name_12345"
+        );
+        assert_eq!(crate::value::display_value(&owned(frame[1])), "kept_heap");
+    }
+
+    /// LB-01 regression: `str_build_slow_fallback` must root every intermediate
+    /// rope/value so >8 long `i64` ropes + non-string operands never trigger a
+    /// stale rope reference.
+    #[test]
+    fn lb01_str_build_slow_fallback_roots_all_parts() {
+        let mut frame = [ValueV2::NULL; 2];
+        let _outer = FrameRootGuard::new(frame.as_ptr(), frame.len());
+        let non_str = ValueV2::from_int(7);
+        let mut parts = Vec::new();
+        for i in 0..12i64 {
+            parts.push(StrPart {
+                kind: 1,
+                a: (i64::MIN + i + 1) as u64,
+                b: 0,
+            });
+        }
+        // Trigger slow fallback with a non-string part at the end (string + int throws
+        // cleanly instead of aborting on a stale rope reference).
+        parts.push(StrPart {
+            kind: 2,
+            a: (&non_str as *const ValueV2) as usize as u64,
+            b: 0,
+        });
+        spid3r_str_build(&mut frame[0], parts.as_ptr(), parts.len());
+        assert_ne!(
+            spid3r_threw(),
+            0,
+            "string + int in slow fallback should raise a catchable type error, not abort"
+        );
+        let _ = take_thrown_value();
     }
 
     unsafe fn set_probe_ctor(cls: *const ValueV2) {

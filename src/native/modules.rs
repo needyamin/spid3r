@@ -244,7 +244,11 @@ fn own_top_decls(stmts: &[Stmt]) -> OwnTops {
 /// (`module_namespace` is the shared constructor the tree/VM paths use too),
 /// bound as a private const so rebinding the alias is a const violation.
 fn build_namespace_const(alias: &str, own: &OwnTops, span: &Span) -> Stmt {
-    let mut map_args: Vec<Expr> = Vec::with_capacity(own.public_exports.len() * 2);
+    let mut map_args: Vec<Expr> = Vec::with_capacity(own.public_exports.len() * 2 + 2);
+    // LB-25: record the alias name on the namespace map so missing-member
+    // diagnostics report `module '<alias>' has no public function '<name>'`.
+    map_args.push(Expr::Str("__spid3r_ns__".to_string(), span.clone()));
+    map_args.push(Expr::Str(alias.to_string(), span.clone()));
     for exp in &own.public_exports {
         map_args.push(Expr::Str(exp.clone(), span.clone()));
         map_args.push(Expr::Ident(

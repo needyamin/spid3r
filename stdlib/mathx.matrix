@@ -13,6 +13,10 @@
 
 import "stats" as st;
 
+// IEEE-754 non-finite float constants (LB-31).
+public const INF = inf();
+public const NAN = nan();
+
 // ------------------------------------------------------------- random draws
 
 /// Exponential with rate `lambda` (inverse-CDF sampling).

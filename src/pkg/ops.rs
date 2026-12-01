@@ -10,8 +10,8 @@ use super::hash::{
 };
 pub use super::lockfile::{read_lock, LockEntry};
 use super::manifest::{
-    parse_manifest, toml_escape_string, valid_pkg_name, validate_native_rel_path, DepSource,
-    Manifest, PackageInfo,
+    parse_manifest, toml_escape_string, valid_pkg_name, validate_asset_rel_path,
+    validate_native_rel_path, DepSource, Manifest, PackageInfo,
 };
 use super::registry;
 use super::semver::Version;
@@ -644,6 +644,28 @@ pub fn publish_to_dir_with_target(
                 ));
             }
             copy_tree_no_symlinks(&src, &dest.join("src"))?;
+
+            // LB-14: validate and publish `assets/` when present.
+            let assets_src = root.join("assets");
+            match std::fs::symlink_metadata(&assets_src) {
+                Ok(ameta) => {
+                    if ameta.file_type().is_symlink() || !ameta.is_dir() {
+                        return Err(format!(
+                            "invalid or symlinked assets/ directory in {}",
+                            root.display()
+                        ));
+                    }
+                    for af in super::hash::collect_regular_files(&assets_src)? {
+                        let rel = af.strip_prefix(&assets_src).unwrap_or(&af);
+                        validate_asset_rel_path(&rel.to_string_lossy().replace('\\', "/"))?;
+                    }
+                    copy_tree_no_symlinks(&assets_src, &dest.join("assets"))?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!("cannot inspect {}: {}", assets_src.display(), e));
+                }
+            }
 
             let hash = content_hash(&dest.join("src"))?;
             let sha_txt = format!("{}\n", hash);

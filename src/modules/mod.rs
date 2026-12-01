@@ -41,9 +41,25 @@ pub enum Claim {
     /// The *current thread* already has this path in flight — a genuine
     /// import cycle.
     Cyclic(String),
+    /// Wall-clock deadline expired while waiting for another task's load (N-8).
+    Aborted(String),
     /// This thread may load the module; the [`LoadClaim`] guard releases the
     /// path on drop (including a panic), waking any waiter.
     Acquired(LoadClaim),
+}
+
+/// N-6: Under `--sandbox` or `security.deny_filesystem`, redact lex/parse
+/// diagnostics from imported disk modules so neither the real disk path nor
+/// offending token text is disclosed.
+pub fn sanitize_import_parse_err(spec: &str, d: Diagnostic) -> Diagnostic {
+    if crate::stdlib::sandbox_armed() || crate::stdlib::fs_policy::policy().deny_filesystem {
+        Diagnostic::new(
+            d.phase,
+            format!("failed to parse imported module '{}'", spec),
+        )
+    } else {
+        d
+    }
 }
 
 /// Atomically claim `resolved` for loading: consult the cache, treat a
@@ -52,6 +68,7 @@ pub enum Claim {
 /// the claim here so the error surfaces with this task's span).
 pub fn claim_load(modules: &Arc<Mutex<ModuleCache>>, resolved: &Path, path: &str) -> Claim {
     let mut guard = modules.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sliced = false;
     loop {
         if let Some(exports) = guard.loaded.get(resolved) {
             return Claim::AlreadyLoaded(exports.clone());
@@ -69,9 +86,20 @@ pub fn claim_load(modules: &Arc<Mutex<ModuleCache>>, resolved: &Path, path: &str
                 return Claim::Cyclic(circular_import_message(&chain, path));
             }
             Some(_) => {
-                // Another task is loading it: wait for it to finish, then
-                // re-check (the loop re-serves from the cache or retries).
-                guard = LOAD_DONE.wait(guard).unwrap_or_else(|e| e.into_inner());
+                // Another task is loading it: wait for it to finish, polling
+                // the wall-clock deadline when armed (N-8).
+                if !sliced && !crate::budget::active_wall_armed() {
+                    guard = LOAD_DONE.wait(guard).unwrap_or_else(|e| e.into_inner());
+                } else {
+                    sliced = true;
+                    if let Some(msg) = crate::budget::active_wall_message() {
+                        return Claim::Aborted(msg);
+                    }
+                    let (g, _) = LOAD_DONE
+                        .wait_timeout(guard, std::time::Duration::from_millis(50))
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = g;
+                }
             }
             None => {
                 guard
@@ -351,6 +379,9 @@ pub fn load(
         Claim::Cyclic(message) => {
             return Err(Diagnostic::at(Phase::Semantic, span.clone(), message))
         }
+        Claim::Aborted(message) => {
+            return Err(Diagnostic::at(Phase::Runtime, span.clone(), message))
+        }
         Claim::Acquired(claim) => claim,
     };
     let src = read_module_source(&resolved).map_err(|e| {
@@ -361,7 +392,8 @@ pub fn load(
         )
     })?;
     let file: Arc<str> = Arc::from(resolved.to_string_lossy().to_string());
-    let program: Program = parser::parse_file(&src, file.clone())?;
+    let program: Program =
+        parser::parse_file(&src, file.clone()).map_err(|e| sanitize_import_parse_err(path, e))?;
     // Check the module with its REAL path: the semantic pass resolves the
     // module's own `import`s relative to the importing file, and "<memory>"
     // (the default) would break that for any module that imports another
@@ -507,6 +539,11 @@ pub struct ModuleExports {
     pub names: Vec<(String, bool)>,
     pub unexported: Vec<(String, String, &'static str)>,
     pub classes: Vec<crate::ast::ClassDecl>,
+    /// Transitive base classes imported by this module (e.g. via selective
+    /// `import { A } from "a"; public class B extends A {}`) so downstream
+    /// importers can resolve inherited members on `B` without bringing `A`
+    /// into the importer's own value scope (LB-39).
+    pub ancestor_classes: Vec<crate::ast::ClassDecl>,
     pub interfaces: Vec<crate::ast::InterfaceDecl>,
     pub enums: Vec<crate::ast::EnumDecl>,
 }
@@ -590,7 +627,7 @@ fn module_exports_inner(
         Ok(p) => p,
         Err(e) => {
             visiting.pop();
-            return Err(e);
+            return Err(sanitize_import_parse_err(path, e));
         }
     };
     let mod_display = resolved
@@ -623,8 +660,55 @@ fn module_exports_inner(
                     }
                 };
                 out.classes.extend(sub.classes);
+                out.ancestor_classes.extend(sub.ancestor_classes);
                 out.interfaces.extend(sub.interfaces);
                 out.enums.extend(sub.enums);
+            }
+            crate::ast::Stmt::Import {
+                path: sub_path,
+                alias: Some(sub_alias),
+                span: sub_span,
+            } => {
+                if let Some(sel) = parse_import_selections(sub_alias) {
+                    let sub = match module_exports_inner(
+                        sub_path,
+                        &resolved_str,
+                        sub_span,
+                        extra_dirs,
+                        visited,
+                        visiting,
+                        false,
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            visiting.pop();
+                            return Err(e);
+                        }
+                    };
+                    out.ancestor_classes.extend(sub.ancestor_classes);
+                    for c in sub.classes {
+                        for (exp, loc) in &sel {
+                            if exp == &c.name && loc != &c.name {
+                                let mut aliased = c.clone();
+                                aliased.name = loc.clone();
+                                out.ancestor_classes.push(aliased);
+                            }
+                        }
+                        out.ancestor_classes.push(c);
+                    }
+                    for i in sub.interfaces {
+                        for (exp, loc) in &sel {
+                            if exp == &i.name && loc != &i.name {
+                                let mut aliased = i.clone();
+                                aliased.name = loc.clone();
+                                out.interfaces.push(aliased);
+                            }
+                        }
+                        if sel.iter().any(|(exp, _)| exp == &i.name) {
+                            out.interfaces.push(i);
+                        }
+                    }
+                }
             }
             crate::ast::Stmt::Fn(f) if direct => {
                 if let Some(n) = &f.name {
@@ -747,7 +831,7 @@ pub fn module_info_with_funcs_in(
         )
     })?;
     let file: Arc<str> = Arc::from(resolved.to_string_lossy().to_string());
-    let program = parser::parse_file(&src, file)?;
+    let program = parser::parse_file(&src, file).map_err(|e| sanitize_import_parse_err(path, e))?;
     let mod_display = resolved
         .file_name()
         .and_then(|s| s.to_str())

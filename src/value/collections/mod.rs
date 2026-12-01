@@ -374,9 +374,16 @@ pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
                     args.len()
                 ));
             }
+            let mut ns_name: Option<String> = None;
             let mut entries = Vec::new();
             let mut it = args.into_iter();
             while let (Some(k), Some(v)) = (it.next(), it.next()) {
+                if let (Value::Str(ks), Value::Str(vs)) = (&k, &v) {
+                    if ks.as_ref() == "__spid3r_ns__" && ns_name.is_none() {
+                        ns_name = Some(vs.to_string());
+                        continue;
+                    }
+                }
                 let key = crate::value::as_map_key(&k)?;
                 if let Some(slot) = entries
                     .iter_mut()
@@ -387,7 +394,8 @@ pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
                     entries.push((key, v));
                 }
             }
-            Ok(Value::Map(new_ref(seq::MapData::namespace(
+            Ok(Value::Map(new_ref(seq::MapData::named_namespace(
+                ns_name,
                 entries,
                 FxHashSet::default(),
             ))))
@@ -747,6 +755,8 @@ pub fn is_callback_method(name: &str) -> bool {
             | "any"
             | "sort_by"
             | "sorted_by"
+            | "sort_by_key"
+            | "sorted_by_key"
             | "argsort"
             // option/result combinators: the VM has to route these through a
             // callback host as well, or they fail with "higher-order methods …
@@ -838,6 +848,9 @@ pub fn call_method_host(
     }
     match obj {
         Value::List(d) | Value::VecDyn(d) => {
+            if name == "view" {
+                return list_view_from_args(obj, &args);
+            }
             if is_callback_method(name) {
                 // Snapshot the items so the callback cannot mutate the list
                 // while it is being iterated (both engines share this rule).
@@ -869,7 +882,20 @@ pub fn call_method_host(
                     }
                 }
             }
-            if matches!(name, "contains" | "index_of" | "remove" | "slice" | "join") {
+            if matches!(name, "vec_add" | "vec_sub" | "vec_mul" | "vec_div" | "dot") {
+                return seq::vec_numeric_binary(d, name, &args);
+            }
+            if matches!(
+                name,
+                "contains"
+                    | "index_of"
+                    | "remove"
+                    | "slice"
+                    | "join"
+                    | "unique"
+                    | "isin"
+                    | "factorize"
+            ) {
                 // Audit A-7: these compare or deep-clone item values, and an
                 // item can be (or reach) the receiver — running them under
                 // the receiver's Mutex would re-lock it and hang. Snapshot
@@ -968,9 +994,13 @@ pub fn call_method_host(
                 res
             } else {
                 let key = crate::value::MapKey::Str(name.into());
-                let callable = {
+                let (callable, is_ns, ns_name) = {
                     let guard = d.lock().unwrap();
-                    guard.find(&key).map(|i| guard.entries[i].1.clone())
+                    (
+                        guard.find(&key).map(|i| guard.entries[i].1.clone()),
+                        guard.namespace,
+                        guard.namespace_name.clone(),
+                    )
                 };
                 match callable {
                     Some(f) => {
@@ -984,6 +1014,10 @@ pub fn call_method_host(
                             ))
                         }
                     }
+                    None if is_ns => match ns_name {
+                        Some(m) => Err(format!("module '{}' has no public function '{}'", m, name)),
+                        None => Err(format!("module has no public function '{}'", name)),
+                    },
                     None => Err(format!("map has no method or function '{}'", name)),
                 }
             }
@@ -1076,7 +1110,11 @@ pub fn call_method_host(
         Value::HashTable(d) => d.lock().unwrap().method(name, &args),
         Value::Trie(d) => d.lock().unwrap().method(name, &args),
         Value::Matrix(d) => {
-            if matches!(name, "add" | "mul" | "sub" | "hadamard" | "solve") && args.len() == 1 {
+            if matches!(
+                name,
+                "add" | "mul" | "matmul" | "sub" | "hadamard" | "solve"
+            ) && args.len() == 1
+            {
                 if let Value::Matrix(o) = &args[0] {
                     if std::sync::Arc::ptr_eq(d, o) {
                         let snap = {
@@ -1116,6 +1154,7 @@ pub fn call_method_host(
             d.lock().unwrap().method(name, &args)
         }
         Value::Bytes(d) => misc::bytes_method(d, name, &args),
+        Value::ListView(v) => list_view_method(v, name, &args),
         Value::Ring(d) => {
             if name == "contains" {
                 // Audit A-7: snapshot-then-operate, see the list arm above.
@@ -1277,6 +1316,109 @@ pub fn list_callback_method(
                     Ok(Value::Null)
                 }
                 _ => Err("sort_by needs a list receiver".to_string()),
+            }
+        }
+        "sort_by_key" | "sorted_by_key" => {
+            // LB-15: sort a list of maps/instances by field/key name, or any list
+            // by a key-extractor callback `fn(x) -> key`.
+            want(name, args, 1)?;
+            let keys: Vec<Value> = if crate::value::is_callable(&args[0]) {
+                let f = args[0].clone();
+                let mut ks = Vec::with_capacity(items.len());
+                for it in items {
+                    ks.push(host.call_callback(&f, vec![it.clone()])?);
+                }
+                ks
+            } else {
+                let key_val = &args[0];
+                let map_key = crate::value::as_map_key(key_val)?;
+                let field_str = match key_val {
+                    Value::Str(s) => Some(s.as_ref()),
+                    _ => None,
+                };
+                let mut ks = Vec::with_capacity(items.len());
+                for it in items {
+                    let extracted = match it {
+                        Value::Map(m) => {
+                            let guard = crate::value::lock_ref(m);
+                            match guard.find(&map_key) {
+                                Some(i) => guard.entries[i].1.clone(),
+                                None => return Err(missing_map_key_key(&map_key)),
+                            }
+                        }
+                        Value::Instance(inst) => {
+                            let fname = field_str.ok_or_else(|| {
+                                format!("{name}: string key required for class instances")
+                            })?;
+                            let ib = inst.lock().unwrap();
+                            match ib.fields.get(fname) {
+                                Some(v) => v.clone(),
+                                None => {
+                                    return Err(format!(
+                                        "instance of {} has no field '{}'",
+                                        ib.class.name, fname
+                                    ))
+                                }
+                            }
+                        }
+                        Value::VInstance(inst) => {
+                            let fname = field_str.ok_or_else(|| {
+                                format!("{name}: string key required for class instances")
+                            })?;
+                            let ib = crate::value::lock_ref(inst);
+                            match ib
+                                .class
+                                .slot_index
+                                .get(fname)
+                                .copied()
+                                .and_then(|i| ib.slots.get(i))
+                            {
+                                Some(v) => v.clone(),
+                                None => {
+                                    return Err(format!(
+                                        "instance of {} has no field '{}'",
+                                        ib.class.name, fname
+                                    ))
+                                }
+                            }
+                        }
+                        Value::CInstance(inst) => {
+                            let fname = field_str.ok_or_else(|| {
+                                format!("{name}: string key required for class instances")
+                            })?;
+                            let ib = inst.lock().unwrap();
+                            match ib.fields.get(fname) {
+                                Some(v) => v.clone(),
+                                None => {
+                                    return Err(format!(
+                                        "instance of {} has no field '{}'",
+                                        ib.class.name, fname
+                                    ))
+                                }
+                            }
+                        }
+                        other => {
+                            return Err(format!(
+                                "{name}: expected map or class instance element, found {}",
+                                super::type_name(other)
+                            ));
+                        }
+                    };
+                    ks.push(extracted);
+                }
+                ks
+            };
+            let order = seq::argsort_indices(&keys)?;
+            let sorted = seq::permuted(items, &order);
+            if name == "sorted_by_key" {
+                return Ok(make_list(sorted));
+            }
+            match receiver {
+                Some(Value::List(d)) | Some(Value::VecDyn(d)) => {
+                    d.lock().unwrap().set_items(sorted);
+                    Ok(Value::Null)
+                }
+                _ => Err("sort_by_key needs a list receiver".to_string()),
             }
         }
         "argsort" => {
@@ -1478,6 +1620,27 @@ pub fn string_method(s: &str, name: &str, args: &[Value]) -> Result<Value, Strin
                     .collect(),
             ))
         }
+        "utf8_bytes" | "to_bytes" => {
+            // LB-06: encode string to raw UTF-8 bytes.
+            want(name, args, 0)?;
+            Ok(Value::Bytes(new_ref(s.as_bytes().to_vec())))
+        }
+        "latin1_bytes" => {
+            // LB-06: encode string to ISO-8859-1 / Latin-1 bytes (rejecting codepoints > 0xFF).
+            want(name, args, 0)?;
+            let mut out = Vec::with_capacity(s.len());
+            for ch in s.chars() {
+                let cp = ch as u32;
+                if cp > 0xFF {
+                    return Err(format!(
+                        "string.latin1_bytes: character '{}' (U+{:04X}) is outside Latin-1 range (U+0000..=U+00FF)",
+                        ch, cp
+                    ));
+                }
+                out.push(cp as u8);
+            }
+            Ok(Value::Bytes(new_ref(out)))
+        }
         "pad_left" | "pad_right" => {
             if args.len() != 2 {
                 return Err(format!(
@@ -1588,15 +1751,40 @@ pub fn string_method(s: &str, name: &str, args: &[Value]) -> Result<Value, Strin
 const MAX_FORMAT_PRECISION: usize = 15;
 
 /// Render one `format` placeholder. `spec` is the text between the braces, so
-/// `{}` gives `""`, `{:.2}` gives `":.2"`, and `{name}` gives `"name"` (a name
-/// is accepted for symmetry with `{}` and still fills positionally).
+/// `{}` gives `""`, `{:.2}` / `{:.2f}` gives fixed-point, `{:.2e}` / `{:.2E}`
+/// gives scientific notation, `{:.4g}` gives general notation, and `{name}`
+/// fills positionally (`LB-44`).
 fn format_one_placeholder(spec: &str, v: &Value) -> Result<String, String> {
+    if spec == ":e" || spec == ":E" {
+        let num = match v {
+            Value::Int(i) => *i as f64,
+            Value::Float(f) => *f,
+            other => {
+                return Err(format!(
+                    "format: '{}' expects a number, found {}",
+                    spec,
+                    type_name(other)
+                ))
+            }
+        };
+        return Ok(if spec == ":e" {
+            format!("{:e}", num)
+        } else {
+            format!("{:E}", num)
+        });
+    }
     match spec.strip_prefix(":.") {
-        Some(digits) => {
+        Some(rest) => {
+            let (digits, mode) = match rest.as_bytes().last().copied() {
+                Some(b'f' | b'e' | b'E' | b'g' | b'G') => {
+                    (&rest[..rest.len() - 1], rest.as_bytes()[rest.len() - 1])
+                }
+                _ => (rest, b'f'),
+            };
             let n: usize = digits.parse().map_err(|_| {
                 format!(
                     "format: ':.{}' is not a precision (expected ':.0' through ':.{}')",
-                    digits, MAX_FORMAT_PRECISION
+                    rest, MAX_FORMAT_PRECISION
                 )
             })?;
             if n > MAX_FORMAT_PRECISION {
@@ -1607,20 +1795,50 @@ fn format_one_placeholder(spec: &str, v: &Value) -> Result<String, String> {
             }
             // An int is widened so the precision applies to it too: the whole
             // point of a fixed precision is a stable number of decimals.
-            match v {
-                Value::Int(i) => Ok(format!("{:.*}", n, *i as f64)),
-                Value::Float(f) => Ok(format!("{:.*}", n, f)),
-                other => Err(format!(
-                    "format: ':.{}' expects a number, found {}",
-                    n,
-                    type_name(other)
-                )),
+            let num = match v {
+                Value::Int(i) => *i as f64,
+                Value::Float(f) => *f,
+                other => {
+                    return Err(format!(
+                        "format: ':.{}' expects a number, found {}",
+                        rest,
+                        type_name(other)
+                    ))
+                }
+            };
+            match mode {
+                b'e' => Ok(format!("{:.*e}", n, num)),
+                b'E' => Ok(format!("{:.*E}", n, num)),
+                b'g' | b'G' => {
+                    let sig = n.max(1);
+                    let a = num.abs();
+                    if !num.is_finite() {
+                        Ok(format!("{}", num))
+                    } else if a != 0.0 && (a < 1e-4 || a >= 10f64.powi(sig as i32)) {
+                        let s = if mode == b'g' {
+                            format!("{:.*e}", sig - 1, num)
+                        } else {
+                            format!("{:.*E}", sig - 1, num)
+                        };
+                        Ok(s)
+                    } else {
+                        let exp = if a == 0.0 { 0 } else { a.log10().floor() as i32 };
+                        let frac = (sig as i32 - 1 - exp).max(0) as usize;
+                        let s = format!("{:.*}", frac, num);
+                        if s.contains('.') {
+                            Ok(s.trim_end_matches('0').trim_end_matches('.').to_string())
+                        } else {
+                            Ok(s)
+                        }
+                    }
+                }
+                _ => Ok(format!("{:.*}", n, num)),
             }
         }
         // Anything else keeps the historical behavior (display form), except
         // that a stray ':' or '.' is now reported instead of being ignored.
         None if spec.contains(':') || spec.contains('.') => Err(format!(
-            "format: '{{{}}}' is not a valid placeholder (expected '{{}}' or '{{:.N}}')",
+            "format: '{{{}}}' is not a valid placeholder (expected '{{}}', '{{:.N}}', '{{:.Ne}}', or '{{:.Ng}}')",
             spec
         )),
         None => Ok(crate::value::display_value(v).to_string()),
@@ -1720,7 +1938,10 @@ fn option_method(
                 None => args[0].clone(),
             })
         }
-        _ => Err(unknown(name, "option")),
+        _ => Err(format!(
+            "option has no method '{}' (available: is_some, is_none, unwrap, unwrap_or, unwrap_or_else, map, and_then, ok_or, flatten)",
+            name
+        )),
     }
 }
 
@@ -1799,7 +2020,10 @@ fn result_method(
                 Err(_) => args[0].clone(),
             })
         }
-        _ => Err(unknown(name, "result")),
+        _ => Err(format!(
+            "result has no method '{}' (available: is_ok, is_err, unwrap, unwrap_err, unwrap_or, unwrap_or_else, map, map_err, and_then, flatten)",
+            name
+        )),
     }
 }
 
@@ -1996,6 +2220,13 @@ pub fn index_get(obj: &Value, idx: &Value) -> Result<Value, String> {
             let i = misc::resolve_bytes_index(idx, b.len(), "bytes index")?;
             Ok(Value::Int(b[i] as i64))
         }
+        Value::ListView(v) => {
+            let i = want_int(idx, "list_view index")?;
+            let g = v.data.lock().unwrap();
+            let items = g.as_slice();
+            let phys = v.resolve_physical(i, items.len())?;
+            Ok(items[phys].clone())
+        }
         Value::HashTable(h) => {
             let h = h.lock().unwrap();
             let k = as_map_key(idx)?;
@@ -2006,17 +2237,35 @@ pub fn index_get(obj: &Value, idx: &Value) -> Result<Value, String> {
             if let Value::Str(s) = idx {
                 return match d.find_str(s.as_ref()) {
                     Some(i) => Ok(d.entries[i].1.clone()),
-                    None => Err(format!("missing key {}", s)),
+                    None => Err(missing_map_key_str(s.as_ref())),
                 };
             }
             let k = as_map_key(idx)?;
             match d.find(&k) {
                 Some(i) => Ok(d.entries[i].1.clone()),
-                None => Err(format!("missing key {}", k.display())),
+                None => Err(missing_map_key_key(&k)),
             }
         }
         other => Err(format!("{} does not support indexing", type_name(other))),
     }
+}
+
+/// Canonical missing-key diagnostic for string keys on a map (`LB-05`).
+pub fn missing_map_key_str(key: &str) -> String {
+    format!("missing key '{}' on map", key)
+}
+
+/// Canonical missing-key diagnostic for any `MapKey` (`LB-05`).
+pub fn missing_map_key_key(key: &MapKey) -> String {
+    match key {
+        MapKey::Str(s) => missing_map_key_str(s.as_ref()),
+        other => format!("missing key {} on map", other.display()),
+    }
+}
+
+/// Canonical missing-key diagnostic for integer map keys (`LB-05`).
+pub fn missing_map_key_int(n: i64) -> String {
+    format!("missing key {} on map", n)
 }
 
 /// `obj[idx] = v` writes. Supported on list, vec, matrix, and hash_table.
@@ -2076,6 +2325,27 @@ pub fn index_set(obj: &Value, idx: &Value, v: Value) -> Result<(), String> {
                 return Err(format!("byte value must be between 0 and 255, got {}", val));
             }
             b[i] = val as u8;
+            Ok(())
+        }
+        Value::ListView(lv) => {
+            let i = want_int(idx, "list_view index")?;
+            let non_scalar = !seq::is_non_recursive_scalar(&v);
+            if non_scalar {
+                seq::track_if_untracked(&v);
+            }
+            let mut need_track = false;
+            {
+                let mut guard = lv.data.lock().unwrap();
+                let phys = lv.resolve_physical(i, guard.len())?;
+                if non_scalar && !guard.gc_tracked {
+                    guard.gc_tracked = true;
+                    need_track = true;
+                }
+                guard.set_item(phys, v);
+            }
+            if need_track {
+                crate::value::gc::track(lv.data.clone());
+            }
             Ok(())
         }
         Value::HashTable(h) => {
@@ -2198,6 +2468,7 @@ pub fn iter_values(v: &Value) -> Result<Vec<Value>, String> {
             let items = d.lock().unwrap().clone();
             Ok(items.into_iter().map(|b| Value::Int(b as i64)).collect())
         }
+        Value::ListView(v) => v.snapshot(),
         Value::Bag(d) => {
             let counts = d.lock().unwrap().counts.clone();
             let mut out = Vec::new();
@@ -2226,6 +2497,227 @@ pub fn iter_values(v: &Value) -> Result<Vec<Value>, String> {
     }
 }
 
+/// Construct a zero-copy `ListView` from a `List`, `VecDyn`, or existing
+/// `ListView` (`LB-33`). Accepts `(offset[, len[, stride]])` (or 0 args for a
+/// full-length view with `offset=0, stride=1`).
+pub fn list_view_from_args(obj: &Value, args: &[Value]) -> Result<Value, String> {
+    if args.len() > 3 {
+        return Err(format!(
+            "view expects 0 to 3 arguments (offset[, len[, stride]]), got {}",
+            args.len()
+        ));
+    }
+    let offset = if args.is_empty() {
+        0
+    } else {
+        want_int(&args[0], "view offset")?
+    };
+    let len = if args.len() >= 2 {
+        match &args[1] {
+            Value::Null => None,
+            v => Some(want_int(v, "view length")?),
+        }
+    } else {
+        None
+    };
+    let stride = if args.len() >= 3 {
+        want_int(&args[2], "view stride")?
+    } else {
+        1
+    };
+    match obj {
+        Value::List(d) | Value::VecDyn(d) => {
+            let lv = crate::value::ListViewData::from_list(d.clone(), offset, len, stride)?;
+            Ok(Value::ListView(Arc::new(lv)))
+        }
+        Value::ListView(parent) => {
+            let lv = parent.sub_view(offset, len, stride)?;
+            Ok(Value::ListView(Arc::new(lv)))
+        }
+        other => Err(format!(
+            "view_of expects a list or list_view, found {}",
+            type_name(other)
+        )),
+    }
+}
+
+fn list_view_method(
+    v: &Arc<crate::value::ListViewData>,
+    name: &str,
+    args: &[Value],
+) -> Result<Value, String> {
+    match name {
+        "len" => {
+            if !args.is_empty() {
+                return Err(format!(
+                    "list_view.len expects 0 arguments, got {}",
+                    args.len()
+                ));
+            }
+            Ok(Value::Int(v.len as i64))
+        }
+        "is_empty" => {
+            if !args.is_empty() {
+                return Err(format!(
+                    "list_view.is_empty expects 0 arguments, got {}",
+                    args.len()
+                ));
+            }
+            Ok(Value::Bool(v.len == 0))
+        }
+        "is_view" => {
+            if !args.is_empty() {
+                return Err(format!(
+                    "list_view.is_view expects 0 arguments, got {}",
+                    args.len()
+                ));
+            }
+            Ok(Value::Bool(true))
+        }
+        "offset" => {
+            if !args.is_empty() {
+                return Err(format!(
+                    "list_view.offset expects 0 arguments, got {}",
+                    args.len()
+                ));
+            }
+            Ok(Value::Int(v.offset as i64))
+        }
+        "stride" => {
+            if !args.is_empty() {
+                return Err(format!(
+                    "list_view.stride expects 0 arguments, got {}",
+                    args.len()
+                ));
+            }
+            Ok(Value::Int(v.stride as i64))
+        }
+        "get" => {
+            if args.len() != 1 {
+                return Err(format!(
+                    "list_view.get expects 1 argument, got {}",
+                    args.len()
+                ));
+            }
+            let i = want_int(&args[0], "list_view.get")?;
+            let g = v.data.lock().unwrap();
+            let items = g.as_slice();
+            let phys = v.resolve_physical(i, items.len())?;
+            Ok(items[phys].clone())
+        }
+        "set" => {
+            if args.len() != 2 {
+                return Err(format!(
+                    "list_view.set expects 2 arguments, got {}",
+                    args.len()
+                ));
+            }
+            let val = args[1].clone();
+            index_set(&Value::ListView(v.clone()), &args[0], val)?;
+            Ok(Value::Null)
+        }
+        "view" => list_view_from_args(&Value::ListView(v.clone()), args),
+        "slice" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(format!(
+                    "list_view.slice expects 1 or 2 arguments, got {}",
+                    args.len()
+                ));
+            }
+            let start = want_int(&args[0], "list_view.slice")?;
+            let len_i = v.len as i64;
+            let s = if start < 0 {
+                (len_i + start).max(0)
+            } else {
+                start.min(len_i)
+            };
+            let e = if args.len() == 2 {
+                let end = want_int(&args[1], "list_view.slice")?;
+                if end < 0 {
+                    (len_i + end).max(0)
+                } else {
+                    end.min(len_i)
+                }
+            } else {
+                len_i
+            };
+            let new_len = (e - s).max(0);
+            let sub = v.sub_view(s, Some(new_len), 1)?;
+            Ok(Value::ListView(Arc::new(sub)))
+        }
+        "to_list" => {
+            if !args.is_empty() {
+                return Err(format!(
+                    "list_view.to_list expects 0 arguments, got {}",
+                    args.len()
+                ));
+            }
+            let items = v.snapshot()?;
+            Ok(Value::List(new_ref(VecData::from_items(items))))
+        }
+        "first" => {
+            if !args.is_empty() {
+                return Err(format!(
+                    "list_view.first expects 0 arguments, got {}",
+                    args.len()
+                ));
+            }
+            if v.len == 0 {
+                return Err("list_view is empty".to_string());
+            }
+            let g = v.data.lock().unwrap();
+            let items = g.as_slice();
+            let phys = v.resolve_physical(0, items.len())?;
+            Ok(items[phys].clone())
+        }
+        "last" => {
+            if !args.is_empty() {
+                return Err(format!(
+                    "list_view.last expects 0 arguments, got {}",
+                    args.len()
+                ));
+            }
+            if v.len == 0 {
+                return Err("list_view is empty".to_string());
+            }
+            let g = v.data.lock().unwrap();
+            let items = g.as_slice();
+            let phys = v.resolve_physical(v.len as i64 - 1, items.len())?;
+            Ok(items[phys].clone())
+        }
+        "contains" => {
+            if args.len() != 1 {
+                return Err(format!(
+                    "list_view.contains expects 1 argument, got {}",
+                    args.len()
+                ));
+            }
+            let items = v.snapshot()?;
+            Ok(Value::Bool(
+                items
+                    .iter()
+                    .any(|x| crate::value::values_equal(x, &args[0])),
+            ))
+        }
+        "index_of" => {
+            if args.len() != 1 {
+                return Err(format!(
+                    "list_view.index_of expects 1 argument, got {}",
+                    args.len()
+                ));
+            }
+            let items = v.snapshot()?;
+            let idx = items
+                .iter()
+                .position(|x| crate::value::values_equal(x, &args[0]))
+                .map(|i| i as i64)
+                .unwrap_or(-1);
+            Ok(Value::Int(idx))
+        }
+        _ => Err(format!("list_view has no method '{}'", name)),
+    }
+}
+
 /// Length for the global `len()` function.
 pub fn len_of(v: &Value) -> Result<usize, String> {
     match v {
@@ -2250,6 +2742,7 @@ pub fn len_of(v: &Value) -> Result<usize, String> {
         }
         Value::Vector(d) => Ok(d.lock().unwrap().data.len()),
         Value::Bytes(d) => Ok(d.lock().unwrap().len()),
+        Value::ListView(v) => Ok(v.len),
         Value::Channel(c) => Ok(c.len()),
         Value::Bag(d) => Ok(d.lock().unwrap().counts.iter().map(|(_, n)| *n).sum()),
         Value::LinkedList(d) | Value::SinglyList(d) | Value::DoublyList(d) => {

@@ -793,13 +793,12 @@ fn analyze(text: &str) -> Doc {
                     Stmt::Fn(f) => f.name.as_deref() == Some("main"),
                     _ => false,
                 });
-                // Errors and warnings, exactly like `spid3r check`: on
-                // error the checker stops at the first one, and that one
-                // is what the editor must show (dropping it would leave
-                // the file looking clean).
-                diags = match semantic::check_file_with_warnings(&p, has_main, "<lsp>") {
+                // Errors and warnings, matching `spid3r check` (LB-24): report
+                // all collected semantic errors so the editor shows every issue
+                // in one pass.
+                diags = match semantic::check_file_collect(&p, has_main, "<lsp>") {
                     Ok(warnings) => warnings,
-                    Err(first_error) => vec![first_error],
+                    Err(errors) => errors,
                 };
                 program = p;
             }

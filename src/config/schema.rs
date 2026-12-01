@@ -553,7 +553,8 @@ pub static KEYS: &[KeySpec] = &[
         "Named natives replaced by a catchable 'disabled by configuration' denial (';' or ',' separated); unknown names are noted and ignored."
     ),
     // [packages]
-    key!(
+    // N-5: packages.registry is path/URL-bearing and frozen at startup like its siblings.
+    key_frozen_startup!(
         "packages",
         "registry",
         ConfigValue::Str,
@@ -1193,6 +1194,7 @@ mod tests {
             "modules.disable",
             "modules.path",
             "errors.log_file",
+            "packages.registry",
             "packages.allow_insecure_git",
             "packages.allow_local_git",
             "packages.trust_pk",
@@ -1208,10 +1210,16 @@ mod tests {
             "the frozen set drifted from the pinned list"
         );
 
-        for dotted in ["packages.registry", "modules.assert_active"] {
-            let k = known_key(dotted).unwrap();
-            assert!(!k.frozen, "{} must stay non-frozen", dotted);
-        }
+        let reg = known_key("packages.registry").unwrap();
+        assert!(
+            reg.frozen && reg.reload == ReloadSafety::StartupOnly,
+            "packages.registry must be frozen startup-only"
+        );
+        let assert_active = known_key("modules.assert_active").unwrap();
+        assert!(
+            !assert_active.frozen,
+            "modules.assert_active must stay non-frozen"
+        );
     }
 
     #[test]

@@ -803,7 +803,11 @@ impl Interp {
                         // of the module's exports. `mu.get()` calls the
                         // module's `get`, and the namespace cannot be mutated.
                         let map_val = Value::Map(crate::value::new_ref(
-                            crate::value::collections::MapData::namespace(entries, frozen),
+                            crate::value::collections::MapData::named_namespace(
+                                Some(alias_name.clone()),
+                                entries,
+                                frozen,
+                            ),
                         ));
                         environment::define_const(env, alias_name, map_val);
                     } else {
@@ -1301,10 +1305,20 @@ impl Interp {
                         Value::Float(f) => Ok(Value::Float(-f)),
                         other => match self.unary_operator_call(&other, "__neg__", span) {
                             Some(res) => res,
-                            None => Err(self.rt(
-                                span,
-                                format!("cannot negate {}", crate::value::type_name(&other)),
-                            )),
+                            None => {
+                                let msg = match &other {
+                                    Value::Native(n) if n.name == "inf" || n.name == "nan" => {
+                                        format!(
+                                            "cannot negate builtin function '{}' (call it as -{}())",
+                                            n.name, n.name
+                                        )
+                                    }
+                                    _ => {
+                                        format!("cannot negate {}", crate::value::type_name(&other))
+                                    }
+                                };
+                                Err(self.rt(span, msg))
+                            }
                         },
                     },
                 }
@@ -1670,14 +1684,17 @@ impl Interp {
     }
 
     fn compound(&self, op: AssignOp, old: Value, new: Value, span: &Span) -> Result<Value, Flow> {
-        let bin = match op {
+        let (bin, in_place) = match op {
             AssignOp::Assign => return Ok(new),
-            AssignOp::AddAssign => BinOp::Add,
-            AssignOp::SubAssign => BinOp::Sub,
-            AssignOp::MulAssign => BinOp::Mul,
-            AssignOp::DivAssign => BinOp::Div,
-            AssignOp::ModAssign => BinOp::Mod,
+            AssignOp::AddAssign => (BinOp::Add, "__iadd__"),
+            AssignOp::SubAssign => (BinOp::Sub, "__isub__"),
+            AssignOp::MulAssign => (BinOp::Mul, "__imul__"),
+            AssignOp::DivAssign => (BinOp::Div, "__idiv__"),
+            AssignOp::ModAssign => (BinOp::Mod, "__imod__"),
         };
+        if let Some(res) = self.operator_call(&old, &new, in_place, span) {
+            return res;
+        }
         self.eval_binary(bin, old, new, span)
     }
 
@@ -1761,7 +1778,6 @@ impl Interp {
                 },
                 (Int(a), Float(b)) => Ok(Float(*a as f64 / b)),
                 (Float(a), Int(b)) => Ok(Float(a / *b as f64)),
-                (Float(a), Float(b)) if *b == 0.0 => Err(self.rt(span, "division by zero")),
                 (Float(a), Float(b)) => Ok(Float(a / b)),
                 _ => match self
                     .operator_call(&l, &r, "__div__", span)
@@ -1783,7 +1799,6 @@ impl Interp {
                 (Int(a), Int(b)) => Ok(Int(a.wrapping_rem(*b))),
                 (Int(a), Float(b)) => Ok(Float(*a as f64 % b)),
                 (Float(a), Int(b)) => Ok(Float(a % *b as f64)),
-                (Float(a), Float(b)) if *b == 0.0 => Err(self.rt(span, "modulo by zero")),
                 (Float(a), Float(b)) => Ok(Float(a % b)),
                 _ => match self
                     .operator_call(&l, &r, "__mod__", span)
@@ -1800,8 +1815,30 @@ impl Interp {
                     )),
                 },
             },
-            BinOp::Eq => Ok(Bool(crate::value::values_equal(&l, &r))),
-            BinOp::Ne => Ok(Bool(!crate::value::values_equal(&l, &r))),
+            BinOp::Eq => {
+                if let Some(res) = self
+                    .operator_call(&l, &r, "__eq__", span)
+                    .or_else(|| self.operator_call(&r, &l, "__eq__", span))
+                {
+                    return res;
+                }
+                Ok(Bool(crate::value::values_equal(&l, &r)))
+            }
+            BinOp::Ne => {
+                if let Some(res) = self
+                    .operator_call(&l, &r, "__ne__", span)
+                    .or_else(|| self.operator_call(&r, &l, "__ne__", span))
+                {
+                    return res;
+                }
+                if let Some(res) = self
+                    .operator_call(&l, &r, "__eq__", span)
+                    .or_else(|| self.operator_call(&r, &l, "__eq__", span))
+                {
+                    return res.map(|v| Bool(!crate::value::truthy(&v)));
+                }
+                Ok(Bool(!crate::value::values_equal(&l, &r)))
+            }
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let ord = match (&l, &r) {
                     (Int(a), Int(b)) => Some(a.cmp(b)),
@@ -1821,24 +1858,58 @@ impl Interp {
                         };
                         Ok(Bool(res))
                     }
-                    None => Err(self.rt(
-                        span,
-                        format!(
-                            "cannot compare {} and {}",
-                            crate::value::type_name(&l),
-                            crate::value::type_name(&r)
-                        ),
-                    )),
+                    None => {
+                        let (fwd, rev) = match op {
+                            BinOp::Lt => ("__lt__", "__gt__"),
+                            BinOp::Le => ("__le__", "__ge__"),
+                            BinOp::Gt => ("__gt__", "__lt__"),
+                            _ => ("__ge__", "__le__"),
+                        };
+                        if let Some(res) = self
+                            .operator_call(&l, &r, fwd, span)
+                            .or_else(|| self.operator_call(&r, &l, rev, span))
+                        {
+                            return res;
+                        }
+                        Err(self.rt(
+                            span,
+                            format!(
+                                "cannot compare {} and {}",
+                                crate::value::type_name(&l),
+                                crate::value::type_name(&r)
+                            ),
+                        ))
+                    }
                 }
             }
         }
     }
 
     fn index_get(&self, obj: &Value, idx: &Value, span: &Span) -> Result<Value, Flow> {
+        if let Value::Instance(inst) = obj {
+            let has = {
+                let ib = inst.lock().unwrap();
+                Self::find_method(&ib.class, "__getitem__").is_some()
+            };
+            if has {
+                return self.call_instance_method(inst, "__getitem__", vec![idx.clone()], span);
+            }
+        }
         collections::index_get(obj, idx).map_err(|msg| self.rt(span, msg))
     }
 
     fn index_set(&self, obj: &Value, idx: &Value, v: Value, span: &Span) -> Result<(), Flow> {
+        if let Value::Instance(inst) = obj {
+            let has = {
+                let ib = inst.lock().unwrap();
+                Self::find_method(&ib.class, "__setitem__").is_some()
+            };
+            if has {
+                let _ =
+                    self.call_instance_method(inst, "__setitem__", vec![idx.clone(), v], span)?;
+                return Ok(());
+            }
+        }
         collections::index_set(obj, idx, v).map_err(|msg| self.rt(span, msg))
     }
 
@@ -1859,7 +1930,9 @@ impl Interp {
                 let guard = m.lock().unwrap();
                 match guard.find(&key) {
                     Some(i) => Ok(guard.entries[i].1.clone()),
-                    None => Err(self.rt(span, format!("missing key '{}'", name))),
+                    None => {
+                        Err(self.rt(span, crate::value::collections::missing_map_key_str(name)))
+                    }
                 }
             }
             other => Err(self.rt(span, crate::value::no_field_error(other, name))),
@@ -2105,11 +2178,27 @@ impl Interp {
         };
         if let Some((callee, _)) = stack.last() {
             push(&mut out, callee.to_name(), err_span.clone());
+        } else if self.is_module {
+            // LB-31: top-level throw during module initialization reports `<module init>`.
+            push(
+                &mut out,
+                Some("<module init>".to_string()),
+                err_span.clone(),
+            );
         }
         for k in (0..stack.len()).rev() {
             // The frame below sits at the call site of the frame above.
             if let Some((_, call_site)) = stack.get(k + 1) {
                 push(&mut out, stack[k].0.to_name(), call_site.clone());
+            }
+        }
+        if self.is_module {
+            if let Some((_, call_site)) = stack.first() {
+                push(
+                    &mut out,
+                    Some("<module init>".to_string()),
+                    call_site.clone(),
+                );
             }
         }
         out
@@ -2464,10 +2553,23 @@ impl Interp {
         let fd = match Self::find_method(class, name) {
             Some(fd) => fd,
             None => {
+                // LB-22: built-in runtime class identity method when not overridden.
+                if name == "class_name" {
+                    if !args.is_empty() {
+                        return Err(self.rt(
+                            span,
+                            format!(
+                                "method class_name expects 0 argument(s), got {}",
+                                args.len()
+                            ),
+                        ));
+                    }
+                    return Ok(Value::Str(class.name.as_str().into()));
+                }
                 return Err(self.rt(
                     span,
                     format!("class {} has no method '{}'", class.name, name),
-                ))
+                ));
             }
         };
         if args.len() + 1 < fd.proto.min_arity() || args.len() + 1 > fd.proto.params.len() {

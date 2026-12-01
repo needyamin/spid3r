@@ -257,6 +257,7 @@ fn is_yamc_build_flag(arg: &str) -> bool {
             | "--emit-obj"
             | "--bytecode"
             | "--embed"
+            | "--staging"
             | "--no-auto-ffi"
     )
 }
@@ -433,7 +434,9 @@ COMMANDS:
     magic [command] [args...]              Execute Spid3r project magic commands
     check <file.matrix> [--json]           Lex, parse, semantic-check; no run.
       [--deny-warnings] [--allow LINT]     Lints: unused-variable, unused-parameter,
-                                           unused-import, unreachable-code
+                                           unused-import, unreachable-code,
+                                           bitwise-xor-literal, builtin-shadow,
+                                           void-method-result, result-in-string
     compile <file.matrix> [-o out] [--dump] [--no-opt]
                                            Write bytecode (.matrixc); --dump prints it;
                                            --no-opt disables bytecode optimizations
@@ -1056,11 +1059,16 @@ OPTIONS:
     --allow-gui            Build even though GUI natives are not linked in AOT
                            builds (they resolve to null at runtime — use this for
                            a launcher that hands off to `spid3r gui`)
-    --embed <path>         Embed a file or directory into the executable, keeping
+    --embed <path>         Embed a file or directory inside the source tree, keeping
                            its path relative to the source file (repeatable;
-                           relative paths resolve beside the source). Then
+                           relative paths resolve beside the source; paths outside
+                           the source directory are rejected — use --staging). Then
                            `spid3r gui --payload <exe>` runs it from inside the
                            binary, so the app ships as one file
+    --staging <path>       Embed an external build/staging file or directory,
+                           re-rooting its contents into the payload root
+                           (repeatable; e.g. `--staging target/web` embeds
+                           `target/web/index.html` as `index.html`)
     --bytecode <file.matrixc>
                            Ship a compiled program instead of its source. The
                            launcher is compiled from a three-line stub, so no
@@ -1090,7 +1098,11 @@ OPTIONS:
                            payload entry name only (disk paths apply only to
                            unembedded loose-file launchers)
     --payload <exe>        Run the program embedded in <exe> by `spid3r build
-                           --embed`, serving its assets from memory
+                           --embed`, serving its assets from memory. If no HTML
+                           page is embedded, falls back to the built-in page
+    --entry <name>         Select a specific embedded program entry inside
+                           `--payload <exe>` (required when multiple programs are
+                           embedded and there is no `main.matrixc`/`main.matrix`)
     --icon <path>          Window & taskbar icon (.ico or .png; disk path or
                            embedded payload entry; defaults to embedded app icon)
     --width <px>           Initial window width in logical pixels (default 920)
@@ -1214,6 +1226,8 @@ USAGE:
 
 OPTIONS:
     --check                Exit with code 1 if any file differs without modifying files
+    --exclude <glob>       Skip files/directories matching <glob> (repeatable;
+                           directory scans also honour .gitignore)
     -h, --help             Print help information
 "),
         "lsp" => Some("\
@@ -2075,13 +2089,22 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
                 // source hash, so a stale entry is impossible by
                 // construction. `--no-opt` bypasses the cache (different
                 // compiler output for the same source).
-                let (file_name, script) = match bytecode_cache_lookup_bytes(&file, src.as_bytes()) {
-                    Some(hit) => hit,
-                    None => {
-                        let (program, file_name) = front_end_source(&file, &src, file_arc)?;
-                        let (script, _public) = crate::vm::compile_program(&program, &file, &dirs)?;
-                        bytecode_cache_store_bytes(src.as_bytes(), &script);
-                        (file_name, script)
+                let (file_name, script) = if prof {
+                    // LB-48: under `--prof`, compile fresh so optimizer stats
+                    // (folded/removed/rotated loops) reflect this script.
+                    let (program, file_name) = front_end_source(&file, &src, file_arc)?;
+                    let (script, _public) = crate::vm::compile_program(&program, &file, &dirs)?;
+                    (file_name, script)
+                } else {
+                    match bytecode_cache_lookup_bytes(&file, src.as_bytes()) {
+                        Some(hit) => hit,
+                        None => {
+                            let (program, file_name) = front_end_source(&file, &src, file_arc)?;
+                            let (script, _public) =
+                                crate::vm::compile_program(&program, &file, &dirs)?;
+                            bytecode_cache_store_bytes(src.as_bytes(), &script);
+                            (file_name, script)
+                        }
                     }
                 };
                 let mut vm = Vm::new(file_name, dirs);
@@ -2107,6 +2130,15 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
             };
             if prof {
                 eprint!("{}", report);
+                if no_opt {
+                    eprintln!("optimizer: disabled (--no-opt)");
+                } else {
+                    let st = crate::vm::last_opt_stats();
+                    eprintln!(
+                        "optimizer: chunks={} folded={} removed={} rotated_loops={} (consume benchmark results or compare with --no-opt)",
+                        st.chunks, st.folded, st.removed, st.rotations
+                    );
+                }
             }
             if coverage {
                 // The table goes to stderr so a program's stdout stays exactly
@@ -2165,7 +2197,7 @@ fn run_native_cached(
     script_args: &[String],
 ) -> Result<i32, Diagnostic> {
     let mut key_buf = Vec::with_capacity(src.len() + 256);
-    key_buf.extend_from_slice(b"spid3r-aot-cache-v1\0");
+    key_buf.extend_from_slice(b"spid3r-aot-cache-v2\0");
     key_buf.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
     key_buf.push(0);
     if let Ok(exe) = std::env::current_exe() {
@@ -2188,6 +2220,18 @@ fn run_native_cached(
     }
     key_buf.push(0);
     key_buf.extend_from_slice(src.as_bytes());
+    // LB-46: hash transitive imported modules into the AOT cache key so edits
+    // to any imported module invalidate the cached executable.
+    if let Ok(graph) = crate::modules::graph::build(Path::new(file), &[]) {
+        for node in graph.nodes.iter().skip(1) {
+            key_buf.push(0);
+            key_buf.extend_from_slice(node.path.to_string_lossy().as_bytes());
+            key_buf.push(0);
+            if let Ok(mod_src) = crate::modules::read_module_source(&node.path) {
+                key_buf.extend_from_slice(mod_src.as_bytes());
+            }
+        }
+    }
     let key = crate::pkg::sha256_hex(&key_buf);
 
     let cache_dir = std::env::var_os("SPID3R_AOT_CACHE_DIR")
@@ -2240,6 +2284,8 @@ fn run_native_cached(
             )
         })?;
         let (program, _) = front_end_source(file, src, file_arc)?;
+        // LB-46: flatten static imports into a single compilation unit, matching `spid3r build`.
+        let program = crate::native::modules::flatten_imports(&program, file)?;
         let stem = Path::new(file)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -2411,16 +2457,24 @@ fn check_single_file(
     allow: &[String],
 ) -> Result<i32, Diagnostic> {
     let (src, file_name) = read_source(file)?;
+    let file_name_str = file_name.clone();
     let program = if dump_registry {
         parser::parse_file(&src, file_name)?
     } else {
         let (prog, parse_errors) = parser::parse_file_recovering(&src, file_name);
         if !parse_errors.is_empty() {
+            let lines: Vec<&str> = src.lines().collect();
+            let mut err_out = std::io::BufWriter::new(std::io::stderr().lock());
             for d in &parse_errors {
                 if json {
                     println!("{}", d.to_json());
                 } else {
-                    eprintln!("{}", d.render_stderr());
+                    use std::io::Write;
+                    let _ = writeln!(
+                        err_out,
+                        "{}",
+                        d.render_stderr_with_lines(&file_name_str, &lines)
+                    );
                 }
             }
             return Ok(EXIT_USER_ERROR);
@@ -2442,17 +2496,49 @@ fn check_single_file(
         print!("{}", registry);
         return Ok(EXIT_OK);
     }
-    let warnings = semantic::check_file_with_warnings(&program, has_main, file)?;
-    let mut reported = 0usize;
-    for w in &warnings {
-        if allow.iter().any(|a| a == w.lint.as_str()) {
-            continue;
+    let warnings = match semantic::check_file_collect(&program, has_main, file) {
+        Ok(w) => w,
+        Err(errors) => {
+            let lines: Vec<&str> = src.lines().collect();
+            let mut err_out = std::io::BufWriter::new(std::io::stderr().lock());
+            for e in &errors {
+                if json {
+                    println!("{}", e.to_json());
+                } else {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        err_out,
+                        "{}",
+                        e.render_stderr_with_lines(&file_name_str, &lines)
+                    );
+                }
+            }
+            return Ok(EXIT_USER_ERROR);
         }
-        reported += 1;
-        if json {
-            println!("{}", w.to_json());
+    };
+    let mut reported = 0usize;
+    if !warnings.is_empty() {
+        let lines: Vec<&str> = if json {
+            Vec::new()
         } else {
-            eprintln!("{}", w.render_stderr());
+            src.lines().collect()
+        };
+        let mut err_out = std::io::BufWriter::new(std::io::stderr().lock());
+        for w in &warnings {
+            if allow.iter().any(|a| a == w.lint.as_str()) {
+                continue;
+            }
+            reported += 1;
+            if json {
+                println!("{}", w.to_json());
+            } else {
+                use std::io::Write;
+                let _ = writeln!(
+                    err_out,
+                    "{}",
+                    w.render_stderr_with_lines(&file_name_str, &lines)
+                );
+            }
         }
     }
     if dump {
@@ -5145,6 +5231,149 @@ fn cmd_install(args: &[String]) -> Result<i32, Diagnostic> {
     add_and_install_specs(&root, &parsed, true)
 }
 
+/// Simple glob matcher supporting `*` and `?` (`LB-52`).
+fn fmt_glob_match(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Check whether a normalized forward-slash relative path matches one glob or
+/// `.gitignore` pattern (`LB-52`).
+fn fmt_pattern_matches(raw_pat: &str, rel_path: &str) -> bool {
+    let pat = raw_pat.trim().replace('\\', "/");
+    if pat.is_empty() {
+        return false;
+    }
+    let rel = rel_path.replace('\\', "/");
+    let rel = rel.strip_prefix("./").unwrap_or(&rel);
+
+    let dir_only = pat.ends_with('/');
+    let pat = pat.trim_end_matches('/');
+    let anchored = pat.starts_with('/');
+    let pat = pat.trim_start_matches('/');
+    if pat.is_empty() {
+        return false;
+    }
+
+    if dir_only {
+        let prefix = format!("{}/", pat);
+        if rel == pat || rel.starts_with(&prefix) {
+            return true;
+        }
+        if !anchored && !pat.contains('/') {
+            return rel.split('/').any(|seg| fmt_glob_match(pat, seg));
+        }
+        return false;
+    }
+
+    if pat.contains('/') {
+        let pat_no_globstar = pat.strip_prefix("**/").unwrap_or(pat);
+        if fmt_glob_match(pat, rel) || fmt_glob_match(pat_no_globstar, rel) {
+            return true;
+        }
+        if !anchored {
+            // Also match as a suffix after any directory separator.
+            let mut rest = rel;
+            while let Some((_, tail)) = rest.split_once('/') {
+                if fmt_glob_match(pat, tail) || fmt_glob_match(pat_no_globstar, tail) {
+                    return true;
+                }
+                rest = tail;
+            }
+        }
+        return false;
+    }
+
+    // Bare pattern without '/': match against basename or any path component.
+    if let Some(base) = rel.rsplit('/').next() {
+        if fmt_glob_match(pat, base) {
+            return true;
+        }
+    }
+    rel.split('/').any(|seg| fmt_glob_match(pat, seg))
+}
+
+/// Load `.gitignore` patterns from `dir` (and its nearest enclosing `.gitignore`
+/// up to a `.git` / `spider.toml` root), returning `(negated, pattern)` pairs
+/// in evaluation order (`LB-52`).
+fn fmt_load_gitignore(dir: &Path) -> Vec<(bool, String)> {
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(dir)
+    } else {
+        dir.to_path_buf()
+    };
+    let mut gitignores: Vec<PathBuf> = Vec::new();
+    let mut cur = Some(abs.as_path());
+    while let Some(d) = cur {
+        let gi = d.join(".gitignore");
+        if gi.is_file() {
+            gitignores.push(gi);
+        }
+        if d.join(".git").exists() || d.join("spider.toml").is_file() {
+            break;
+        }
+        cur = d.parent();
+    }
+    gitignores.reverse(); // outer first, inner overrides
+    let mut rules: Vec<(bool, String)> = Vec::new();
+    for gi in gitignores {
+        if let Ok(text) = std::fs::read_to_string(&gi) {
+            for raw_line in text.lines() {
+                let line = raw_line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Some(neg) = line.strip_prefix('!') {
+                    if !neg.is_empty() {
+                        rules.push((true, neg.to_string()));
+                    }
+                } else {
+                    rules.push((false, line.to_string()));
+                }
+            }
+        }
+    }
+    rules
+}
+
+fn fmt_is_ignored_by_rules(rules: &[(bool, String)], rel: &str) -> bool {
+    let mut ignored = false;
+    for (neg, pat) in rules {
+        if fmt_pattern_matches(pat, rel) {
+            ignored = !neg;
+        }
+    }
+    ignored
+}
+
+fn fmt_is_excluded(excludes: &[String], rel: &str) -> bool {
+    excludes.iter().any(|pat| fmt_pattern_matches(pat, rel))
+}
+
 /// Rewrite files in canonical form. Without `--check`, files are formatted in
 /// place; with `--check`, nothing is written and the command exits 1 when any
 /// file is not yet formatted (CI mode). With no files given, formats every
@@ -5152,13 +5381,30 @@ fn cmd_install(args: &[String]) -> Result<i32, Diagnostic> {
 /// the shipped set lives in benchmarks/).
 fn cmd_fmt(args: &[String]) -> Result<i32, Diagnostic> {
     let mut check = false;
+    let mut excludes: Vec<String> = Vec::new();
     let mut files: Vec<String> = Vec::new();
-    for a in args {
-        match a.as_str() {
-            "--check" => check = true,
-            s if s.starts_with("--") => return Err(usage(&format!("unknown option '{}'", s))),
-            s => files.push(s.to_string()),
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--check" {
+            check = true;
+        } else if a == "--exclude" {
+            i += 1;
+            let pat = args
+                .get(i)
+                .ok_or_else(|| usage("--exclude needs a glob pattern"))?;
+            excludes.push(pat.clone());
+        } else if let Some(pat) = a.strip_prefix("--exclude=") {
+            if pat.is_empty() {
+                return Err(usage("--exclude needs a non-empty glob pattern"));
+            }
+            excludes.push(pat.to_string());
+        } else if a.starts_with("--") {
+            return Err(usage(&format!("unknown option '{}'", a)));
+        } else {
+            files.push(a.to_string());
         }
+        i += 1;
     }
     if files.is_empty() {
         let bench_dir = if Path::new("benchmarks/spid3r").is_dir() {
@@ -5169,10 +5415,16 @@ fn cmd_fmt(args: &[String]) -> Result<i32, Diagnostic> {
         for dir in ["examples", bench_dir] {
             let d = PathBuf::from(dir);
             if d.is_dir() {
+                let gi_rules = fmt_load_gitignore(&d);
                 let mut found: Vec<String> = std::fs::read_dir(&d)
                     .map_err(|e| usage(&format!("cannot read {}/: {}", dir, e)))?
                     .filter_map(|e| e.ok().map(|e| e.path()))
                     .filter(|p| is_source_path(p))
+                    .filter(|p| {
+                        let rel = p.to_string_lossy().replace('\\', "/");
+                        !fmt_is_ignored_by_rules(&gi_rules, &rel)
+                            && !fmt_is_excluded(&excludes, &rel)
+                    })
                     .map(|p| p.to_string_lossy().to_string())
                     .collect();
                 found.sort();
@@ -5185,30 +5437,56 @@ fn cmd_fmt(args: &[String]) -> Result<i32, Diagnostic> {
     }
 
     // Expand directory arguments in place: each directory contributes its
-    // `*.matrix` files (sorted by name, non-recursive) and then behaves
-    // exactly like multiple file arguments. A directory without any .matrix
-    // file is a clean usage error instead of a failed directory read.
+    // `*.matrix`/`*.mt` files (sorted by name, non-recursive) filtered by
+    // `.gitignore` and `--exclude` (`LB-52`). A directory with zero source
+    // files at all is a clean usage error; a directory whose files were all
+    // excluded cleanly succeeds with 0 files formatted.
     let mut expanded: Vec<String> = Vec::new();
+    let mut any_filtered = false;
     for arg in &files {
         let path = Path::new(arg);
         if path.is_dir() {
-            let mut found: Vec<String> = std::fs::read_dir(path)
+            let gi_rules = fmt_load_gitignore(path);
+            let mut all_found: Vec<PathBuf> = std::fs::read_dir(path)
                 .map_err(|e| usage(&format!("cannot read '{}': {}", arg, e)))?
                 .filter_map(|entry| entry.ok().map(|e| e.path()))
                 .filter(|p| p.is_file() && is_source_path(p))
-                .map(|p| p.to_string_lossy().to_string())
                 .collect();
-            found.sort();
-            if found.is_empty() {
+            all_found.sort();
+            if all_found.is_empty() {
                 return Err(usage(&format!(
                     "no .matrix files found in directory '{}'",
                     arg
                 )));
             }
-            expanded.extend(found);
+            for p in all_found {
+                let rel_under_dir = p
+                    .strip_prefix(path)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let full_str = p.to_string_lossy().replace('\\', "/");
+                if fmt_is_ignored_by_rules(&gi_rules, &rel_under_dir)
+                    || fmt_is_ignored_by_rules(&gi_rules, &full_str)
+                    || fmt_is_excluded(&excludes, &rel_under_dir)
+                    || fmt_is_excluded(&excludes, &full_str)
+                {
+                    any_filtered = true;
+                    continue;
+                }
+                expanded.push(p.to_string_lossy().to_string());
+            }
         } else {
+            let rel = arg.replace('\\', "/");
+            if fmt_is_excluded(&excludes, &rel) {
+                any_filtered = true;
+                continue;
+            }
             expanded.push(arg.clone());
         }
+    }
+    if expanded.is_empty() && any_filtered {
+        return Ok(EXIT_OK);
     }
     let files = expanded;
 

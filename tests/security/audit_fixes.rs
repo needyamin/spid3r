@@ -351,10 +351,11 @@ fn main() {
     // AUD-COMPAT-01: POSIX leftmost-longest alternation
     assert_eq(regex_find("a|ab", "ab").unwrap(), "ab");
 
-    // AUD-COMPAT-02: Numeric edge cases
-    let div0_f = false;
-    try { let _x = 1.0 / 0.0; } catch (e) { div0_f = true; }
-    assert(div0_f, "float div by zero must throw");
+    // AUD-COMPAT-02 + LB-20: Numeric edge cases (IEEE-754 float div/mod, integer traps)
+    assert(is_inf(1.0 / 0.0) and (1.0 / 0.0) > 0.0, "1.0 / 0.0 must be +inf");
+    assert(is_inf(-1.0 / 0.0) and (-1.0 / 0.0) < 0.0, "-1.0 / 0.0 must be -inf");
+    assert(is_nan(0.0 / 0.0), "0.0 / 0.0 must be NaN");
+    assert(is_nan(1.0 % 0.0), "1.0 % 0.0 must be NaN");
     let div0_i = false;
     try { let _x = 1 / 0; } catch (e) { div0_i = true; }
     assert(div0_i, "int div by zero must throw");
@@ -658,7 +659,7 @@ fn aud_bug_02_all_growable_containers_and_string_ops_respect_memory_limit_mb() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ------------------------------------------------------------ AUD-T-07 (254/254 native sweep)
+// ------------------------------------------------------------ AUD-T-07 (268/268 native sweep)
 
 #[test]
 fn aud_t_07_all_254_builtins_panic_free_under_sandbox_and_bad_args() {
@@ -668,7 +669,7 @@ fn aud_t_07_all_254_builtins_panic_free_under_sandbox_and_bad_args() {
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     let defs = builtin_defs();
-    assert_eq!(defs.len(), 254, "expected 254 builtin natives");
+    assert_eq!(defs.len(), 268, "expected 268 builtin natives");
     let ctx = NativeCtx {
         sched: Scheduler::shared(),
     };

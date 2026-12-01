@@ -183,7 +183,7 @@ cmd_package() {
   "schema": 1,
   "package": "spid3r",
   "version": "$(json_escape "$version")",
-  "language_version": "1.5.4",
+  "language_version": "$(json_escape "$version")",
   "abi_version": 1,
   "target": "$(json_escape "$target")",
   "profile": "$(json_escape "$profile")",
@@ -199,7 +199,7 @@ cmd_package() {
   },
   "interface": {
     "trampolines": $tramp_count,
-    "stdlib_natives": 257
+    "stdlib_natives": 268
   },
   "created_at_utc": "$(json_escape "$created_at")"
 }
@@ -262,6 +262,12 @@ cmd_verify() {
   if [ -z "$git_commit" ] || [ -z "$llvm_ver" ]; then
     echo "error[corrupt]: runtime manifest missing provenance (git_commit / llvm_version)" >&2
     exit 4
+  fi
+  if [ "${SPID3R_REQUIRE_CLEAN_RELEASE:-0}" = "1" ]; then
+    if grep -qE '"git_dirty"[[:space:]]*:[[:space:]]*true' "$manifest"; then
+      echo "error[corrupt]: runtime manifest '$manifest' was built from a dirty git tree (N-1)" >&2
+      exit 4
+    fi
   fi
   case "$lib_name" in
     */*|*\\*|*..*)

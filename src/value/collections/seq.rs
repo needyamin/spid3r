@@ -503,6 +503,199 @@ impl VecData {
                 vals.reverse();
                 Ok(Value::List(new_ref(VecData::from_items(vals))))
             }
+            // Phase 5 / LB-34 & LB-47: native Rust numeric reduction kernels on flat lists.
+            "sum" => {
+                want(name, args, 0)?;
+                if self.items.is_empty() {
+                    return Ok(Value::Int(0));
+                }
+                if let Some(ref df) = self.dense_f64 {
+                    let mut acc = 0.0f64;
+                    for &x in df {
+                        acc += x;
+                    }
+                    if acc == 0.0 {
+                        acc = 0.0;
+                    }
+                    return Ok(Value::Float(acc));
+                }
+                if let Some(ref di) = self.dense_i64 {
+                    let mut isum: i64 = 0;
+                    let mut overflowed = false;
+                    let mut fsum = 0.0f64;
+                    for &x in di {
+                        if !overflowed {
+                            if let Some(n) = isum.checked_add(x) {
+                                isum = n;
+                            } else {
+                                overflowed = true;
+                                fsum = (isum as f64) + (x as f64);
+                            }
+                        } else {
+                            fsum += x as f64;
+                        }
+                    }
+                    return Ok(if overflowed {
+                        Value::Float(fsum)
+                    } else {
+                        Value::Int(isum)
+                    });
+                }
+                let mut all_int = true;
+                let mut isum: i64 = 0;
+                let mut fsum: f64 = 0.0;
+                for v in &self.items {
+                    match v {
+                        Value::Int(n) => {
+                            if all_int {
+                                if let Some(next) = isum.checked_add(*n) {
+                                    isum = next;
+                                } else {
+                                    all_int = false;
+                                    fsum = (isum as f64) + (*n as f64);
+                                }
+                            } else {
+                                fsum += *n as f64;
+                            }
+                        }
+                        Value::Float(f) => {
+                            if all_int {
+                                all_int = false;
+                                fsum = (isum as f64) + *f;
+                            } else {
+                                fsum += *f;
+                            }
+                        }
+                        other => {
+                            return Err(format!(
+                                "sum expects numeric elements, found {}",
+                                super::type_name(other)
+                            ));
+                        }
+                    }
+                }
+                if all_int {
+                    Ok(Value::Int(isum))
+                } else {
+                    if fsum == 0.0 {
+                        fsum = 0.0;
+                    }
+                    Ok(Value::Float(fsum))
+                }
+            }
+            "mean" => {
+                want(name, args, 0)?;
+                if self.items.is_empty() {
+                    return Err("cannot compute mean of empty list".to_string());
+                }
+                let sum: f64 = if let Some(ref df) = self.dense_f64 {
+                    df.iter().copied().sum()
+                } else if let Some(ref di) = self.dense_i64 {
+                    di.iter().map(|&x| x as f64).sum()
+                } else {
+                    let mut acc = 0.0f64;
+                    for v in &self.items {
+                        match v {
+                            Value::Int(n) => acc += *n as f64,
+                            Value::Float(f) => acc += *f,
+                            other => {
+                                return Err(format!(
+                                    "mean expects numeric elements, found {}",
+                                    super::type_name(other)
+                                ));
+                            }
+                        }
+                    }
+                    acc
+                };
+                let mut out = sum / (self.items.len() as f64);
+                if out == 0.0 {
+                    out = 0.0;
+                }
+                Ok(Value::Float(out))
+            }
+            "min" => {
+                want(name, args, 0)?;
+                if self.items.is_empty() {
+                    return Err("cannot compute min of empty list".to_string());
+                }
+                if let Some(ref df) = self.dense_f64 {
+                    let mut best = df[0];
+                    for &x in &df[1..] {
+                        if x.total_cmp(&best) == std::cmp::Ordering::Less {
+                            best = x;
+                        }
+                    }
+                    return Ok(Value::Float(best));
+                }
+                if let Some(ref di) = self.dense_i64 {
+                    let mut best = di[0];
+                    for &x in &di[1..] {
+                        if x < best {
+                            best = x;
+                        }
+                    }
+                    return Ok(Value::Int(best));
+                }
+                let all_num = self
+                    .items
+                    .iter()
+                    .all(|v| matches!(v, Value::Int(_) | Value::Float(_)));
+                let all_str = self.items.iter().all(|v| matches!(v, Value::Str(_)));
+                if !(all_num || all_str) {
+                    return Err(
+                        "cannot compute min: values are not all numbers or all strings".to_string(),
+                    );
+                }
+                let mut best = &self.items[0];
+                for v in &self.items[1..] {
+                    if natural_cmp(v, best) == std::cmp::Ordering::Less {
+                        best = v;
+                    }
+                }
+                Ok(best.clone())
+            }
+            "max" => {
+                want(name, args, 0)?;
+                if self.items.is_empty() {
+                    return Err("cannot compute max of empty list".to_string());
+                }
+                if let Some(ref df) = self.dense_f64 {
+                    let mut best = df[0];
+                    for &x in &df[1..] {
+                        if x.total_cmp(&best) == std::cmp::Ordering::Greater {
+                            best = x;
+                        }
+                    }
+                    return Ok(Value::Float(best));
+                }
+                if let Some(ref di) = self.dense_i64 {
+                    let mut best = di[0];
+                    for &x in &di[1..] {
+                        if x > best {
+                            best = x;
+                        }
+                    }
+                    return Ok(Value::Int(best));
+                }
+                let all_num = self
+                    .items
+                    .iter()
+                    .all(|v| matches!(v, Value::Int(_) | Value::Float(_)));
+                let all_str = self.items.iter().all(|v| matches!(v, Value::Str(_)));
+                if !(all_num || all_str) {
+                    return Err(
+                        "cannot compute max: values are not all numbers or all strings".to_string(),
+                    );
+                }
+                let mut best = &self.items[0];
+                for v in &self.items[1..] {
+                    if natural_cmp(v, best) == std::cmp::Ordering::Greater {
+                        best = v;
+                    }
+                }
+                Ok(best.clone())
+            }
             _ => Err(unknown(name, "list")),
         }
     }
@@ -597,7 +790,256 @@ pub fn vec_detached(
             // its own (audit A-7 rationale).
             Ok(Value::Str(join_parts(items, &sep)?.into()))
         }
+        "unique" => {
+            // LB-36: order-preserving deduplication for homogeneous string/scalar/general lists.
+            want(name, args, 0)?;
+            let mut out: Vec<Value> = Vec::new();
+            let mut seen_keys: super::FxHashSet<super::MapKey> = super::FxHashSet::default();
+            let mut seen_other: Vec<Value> = Vec::new();
+            for item in items {
+                if let Ok(mk) = crate::value::as_map_key(item) {
+                    if seen_keys.insert(mk) {
+                        out.push(item.clone());
+                    }
+                } else if !seen_other.iter().any(|v| values_equal(v, item)) {
+                    seen_other.push(item.clone());
+                    out.push(item.clone());
+                }
+            }
+            Ok(Value::List(new_ref(VecData::from_items(out))))
+        }
+        "isin" => {
+            // LB-36: elementwise membership mask against a list or set.
+            want(name, args, 1)?;
+            let needle_items: Vec<Value> = match &args[0] {
+                Value::List(o) | Value::VecDyn(o) => o.lock().unwrap().clone_items(),
+                Value::Set(o) => o.lock().unwrap().items.clone(),
+                Value::Tuple(o) => o.lock().unwrap().clone(),
+                other => {
+                    return Err(format!(
+                        "isin expects a list, set, or tuple, found {}",
+                        super::type_name(other)
+                    ));
+                }
+            };
+            let mut needle_keys: super::FxHashSet<super::MapKey> = super::FxHashSet::default();
+            let mut needle_other: Vec<Value> = Vec::new();
+            for n in &needle_items {
+                if let Ok(mk) = crate::value::as_map_key(n) {
+                    needle_keys.insert(mk);
+                } else {
+                    needle_other.push(n.clone());
+                }
+            }
+            let mask: Vec<Value> = items
+                .iter()
+                .map(|it| {
+                    let hit = match crate::value::as_map_key(it) {
+                        Ok(mk) => needle_keys.contains(&mk),
+                        Err(_) => needle_other.iter().any(|v| values_equal(v, it)),
+                    };
+                    Value::Bool(hit)
+                })
+                .collect();
+            Ok(Value::List(new_ref(VecData::from_items(mask))))
+        }
+        "factorize" => {
+            // LB-36: integer-code categorical/label lists into `{ "codes": [...], "uniques": [...] }`.
+            want(name, args, 0)?;
+            let mut uniques: Vec<Value> = Vec::new();
+            let mut key_to_code: super::FxHashMap<super::MapKey, i64> = super::FxHashMap::default();
+            let mut codes: Vec<Value> = Vec::with_capacity(items.len());
+            for item in items {
+                let code = if let Ok(mk) = crate::value::as_map_key(item) {
+                    if let Some(&c) = key_to_code.get(&mk) {
+                        c
+                    } else {
+                        let c = uniques.len() as i64;
+                        key_to_code.insert(mk, c);
+                        uniques.push(item.clone());
+                        c
+                    }
+                } else if let Some(pos) = uniques.iter().position(|u| values_equal(u, item)) {
+                    pos as i64
+                } else {
+                    let c = uniques.len() as i64;
+                    uniques.push(item.clone());
+                    c
+                };
+                codes.push(Value::Int(code));
+            }
+            let entries = vec![
+                (
+                    super::MapKey::Str("codes".into()),
+                    Value::List(new_ref(VecData::from_items(codes))),
+                ),
+                (
+                    super::MapKey::Str("uniques".into()),
+                    Value::List(new_ref(VecData::from_items(uniques))),
+                ),
+            ];
+            Ok(Value::Map(new_ref(MapData::from_entries(entries))))
+        }
         _ => unreachable!(),
+    }
+}
+
+/// Extract a numeric list into a flat `Vec<f64>` (reusing `dense_f64` when
+/// already populated) for native Rust elementwise / dot kernels (LB-34/LB-47).
+fn list_to_f64_vec(items: &[Value], op: &str) -> Result<Vec<f64>, String> {
+    let mut out = Vec::with_capacity(items.len());
+    for v in items {
+        match v {
+            Value::Float(f) => out.push(*f),
+            Value::Int(n) => out.push(*n as f64),
+            other => {
+                return Err(format!(
+                    "{op} expects numeric list elements, found {}",
+                    super::type_name(other)
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Phase 5 / LB-34 & LB-47: native Rust elementwise binary kernels
+/// (`vec_add`, `vec_sub`, `vec_mul`, `vec_div`) and `dot` over flat lists
+/// (safe against self-aliasing `xs.vec_add(xs)`).
+pub fn vec_numeric_binary(
+    lhs_ref: &crate::value::Ref<VecData>,
+    name: &str,
+    args: &[Value],
+) -> Result<Value, String> {
+    want(name, args, 1)?;
+    let lhs_f64: Vec<f64> = {
+        let g = lhs_ref.lock().unwrap();
+        if let Some(ref df) = g.dense_f64 {
+            df.clone()
+        } else {
+            list_to_f64_vec(&g.items, name)?
+        }
+    };
+    let n = lhs_f64.len();
+    match &args[0] {
+        Value::List(rhs_ref) | Value::VecDyn(rhs_ref) => {
+            let rhs_f64: Vec<f64> = if std::sync::Arc::ptr_eq(lhs_ref, rhs_ref) {
+                lhs_f64.clone()
+            } else {
+                let g = rhs_ref.lock().unwrap();
+                if let Some(ref df) = g.dense_f64 {
+                    df.clone()
+                } else {
+                    list_to_f64_vec(&g.items, name)?
+                }
+            };
+            if rhs_f64.len() != n {
+                return Err(format!(
+                    "{name} length mismatch: {} and {}",
+                    n,
+                    rhs_f64.len()
+                ));
+            }
+            if name == "dot" {
+                let mut acc = 0.0f64;
+                for i in 0..n {
+                    acc += lhs_f64[i] * rhs_f64[i];
+                }
+                if acc == 0.0 {
+                    acc = 0.0;
+                }
+                return Ok(Value::Float(acc));
+            }
+            crate::budget::check_vec_grow::<Value>(0, n)?;
+            let mut out = Vec::with_capacity(n);
+            match name {
+                "vec_add" => {
+                    for i in 0..n {
+                        out.push(Value::Float(lhs_f64[i] + rhs_f64[i]));
+                    }
+                }
+                "vec_sub" => {
+                    for i in 0..n {
+                        out.push(Value::Float(lhs_f64[i] - rhs_f64[i]));
+                    }
+                }
+                "vec_mul" => {
+                    for i in 0..n {
+                        out.push(Value::Float(lhs_f64[i] * rhs_f64[i]));
+                    }
+                }
+                "vec_div" => {
+                    for i in 0..n {
+                        out.push(Value::Float(lhs_f64[i] / rhs_f64[i]));
+                    }
+                }
+                _ => unreachable!("vec_numeric_binary called for '{}'", name),
+            }
+            Ok(Value::List(new_ref(VecData::from_items_untracked(out))))
+        }
+        Value::Int(k) if name != "dot" => {
+            let s = *k as f64;
+            crate::budget::check_vec_grow::<Value>(0, n)?;
+            let mut out = Vec::with_capacity(n);
+            match name {
+                "vec_add" => {
+                    for &x in &lhs_f64 {
+                        out.push(Value::Float(x + s));
+                    }
+                }
+                "vec_sub" => {
+                    for &x in &lhs_f64 {
+                        out.push(Value::Float(x - s));
+                    }
+                }
+                "vec_mul" => {
+                    for &x in &lhs_f64 {
+                        out.push(Value::Float(x * s));
+                    }
+                }
+                "vec_div" => {
+                    for &x in &lhs_f64 {
+                        out.push(Value::Float(x / s));
+                    }
+                }
+                _ => unreachable!(),
+            }
+            Ok(Value::List(new_ref(VecData::from_items_untracked(out))))
+        }
+        Value::Float(s) if name != "dot" => {
+            let s = *s;
+            crate::budget::check_vec_grow::<Value>(0, n)?;
+            let mut out = Vec::with_capacity(n);
+            match name {
+                "vec_add" => {
+                    for &x in &lhs_f64 {
+                        out.push(Value::Float(x + s));
+                    }
+                }
+                "vec_sub" => {
+                    for &x in &lhs_f64 {
+                        out.push(Value::Float(x - s));
+                    }
+                }
+                "vec_mul" => {
+                    for &x in &lhs_f64 {
+                        out.push(Value::Float(x * s));
+                    }
+                }
+                "vec_div" => {
+                    for &x in &lhs_f64 {
+                        out.push(Value::Float(x / s));
+                    }
+                }
+                _ => unreachable!(),
+            }
+            Ok(Value::List(new_ref(VecData::from_items_untracked(out))))
+        }
+        other => Err(format!(
+            "{name} expects a list{}, found {}",
+            if name == "dot" { "" } else { " or number" },
+            super::type_name(other)
+        )),
     }
 }
 
@@ -1022,6 +1464,9 @@ pub struct MapData {
     /// shadows a built-in map method (`mu.get()` is the module's `get`, not
     /// `map.get`).
     pub namespace: bool,
+    /// Optional module alias name for a module namespace (`import "m" as core`
+    /// records `"core"` so missing-member errors name the module; LB-25).
+    pub namespace_name: Option<String>,
     pub gc_tracked: bool,
     /// The module's `public const` exports. They are frozen: a namespace copy
     /// of a constant must not be rebindable (`mu["VERSION"] = 9`).
@@ -1064,6 +1509,7 @@ impl MapData {
             slots: Vec::new(),
             dense_sso_i64: None,
             namespace: false,
+            namespace_name: None,
             gc_tracked: true,
             frozen: None,
             generation: 0,
@@ -1091,6 +1537,7 @@ impl MapData {
             slots: Vec::new(),
             dense_sso_i64: None,
             namespace: false,
+            namespace_name: None,
             gc_tracked: false,
             frozen: None,
             generation: 0,
@@ -1115,6 +1562,7 @@ impl MapData {
             slots: Vec::new(),
             dense_sso_i64: None,
             namespace: false,
+            namespace_name: None,
             gc_tracked: true,
             frozen: None,
             generation: 0,
@@ -1285,8 +1733,19 @@ impl MapData {
         entries: Vec<(super::MapKey, Value)>,
         frozen: super::FxHashSet<super::MapKey>,
     ) -> MapData {
+        Self::named_namespace(None, entries, frozen)
+    }
+
+    /// Build a **module namespace** carrying its import alias name for clearer
+    /// missing-member diagnostics (`module '<name>' has no public function …`, LB-25).
+    pub fn named_namespace(
+        name: Option<String>,
+        entries: Vec<(super::MapKey, Value)>,
+        frozen: super::FxHashSet<super::MapKey>,
+    ) -> MapData {
         let mut m = MapData::from_entries(entries);
         m.namespace = true;
+        m.namespace_name = name;
         m.frozen = if frozen.is_empty() {
             None
         } else {
@@ -1743,7 +2202,7 @@ impl MapData {
                 let k = as_key(&args[0])?;
                 match self.find(&k) {
                     Some(i) => Ok(self.entries[i].1.clone()),
-                    None => Err(format!("missing key {}", k.display())),
+                    None => Err(super::missing_map_key_key(&k)),
                 }
             }
             "remove" | "delete" => {
@@ -1754,7 +2213,7 @@ impl MapData {
                 }
                 match self.find(&k) {
                     Some(i) => Ok(self.remove_at(&k, i)),
-                    None => Err(format!("missing key {}", k.display())),
+                    None => Err(super::missing_map_key_key(&k)),
                 }
             }
             "has" => {

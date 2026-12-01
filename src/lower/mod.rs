@@ -1909,7 +1909,18 @@ impl Lower {
         let t = self.fresh();
         let mut pre = left_pre;
         let lspan = left.span().clone();
-        pre.push(let_null(&t, left, lspan.clone()));
+        // Coerce to `bool` (`not not expr`) so lowered `and`/`or` with preludes
+        // always yields a `bool`, matching `Expr::Logical` without preludes.
+        let to_bool = |e: Expr, sp: Span| Expr::Unary {
+            op: UnOp::Not,
+            expr: Box::new(Expr::Unary {
+                op: UnOp::Not,
+                expr: Box::new(e),
+                span: sp.clone(),
+            }),
+            span: sp,
+        };
+        pre.push(let_null(&t, to_bool(left, lspan.clone()), lspan.clone()));
         // `and` takes the right operand when the left is truthy; `or` when it is
         // falsy.
         let t_ident = Expr::Ident(t.clone(), lspan.clone());
@@ -1921,11 +1932,12 @@ impl Lower {
                 span: lspan,
             },
         };
+        let rspan = right.span().clone();
         let mut then_stmts = right_pre;
         then_stmts.push(Stmt::Expr(Expr::Assign {
             target: Box::new(Expr::Ident(t.clone(), span.clone())),
             op: AssignOp::Assign,
-            value: Box::new(right),
+            value: Box::new(to_bool(right, rspan)),
             span: span.clone(),
         }));
         pre.push(Stmt::If {

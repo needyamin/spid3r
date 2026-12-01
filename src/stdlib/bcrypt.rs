@@ -436,7 +436,15 @@ fn n_bcrypt_verify(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
     };
     match bcrypt_verify_inner(&password, &hash, true) {
         Ok(ok) => Ok(Value::Bool(ok)),
-        Err(_) => Ok(Value::Bool(false)),
+        Err(e) => {
+            // N-8: surface wall-clock deadline expiry immediately instead of
+            // swallowing it as `false` for one extra statement.
+            if let Some(msg) = crate::budget::active_wall_message() {
+                return Err(msg);
+            }
+            let _ = e;
+            Ok(Value::Bool(false))
+        }
     }
 }
 

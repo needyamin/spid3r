@@ -106,6 +106,10 @@ pub enum Lint {
     UnusedParameter,
     UnusedImport,
     UnreachableCode,
+    BitwiseXorLiteral,
+    BuiltinShadow,
+    VoidMethodResult,
+    ResultInString,
 }
 
 impl Lint {
@@ -117,6 +121,10 @@ impl Lint {
             Lint::UnusedParameter => "unused-parameter",
             Lint::UnusedImport => "unused-import",
             Lint::UnreachableCode => "unreachable-code",
+            Lint::BitwiseXorLiteral => "bitwise-xor-literal",
+            Lint::BuiltinShadow => "builtin-shadow",
+            Lint::VoidMethodResult => "void-method-result",
+            Lint::ResultInString => "result-in-string",
         }
     }
 }
@@ -267,6 +275,10 @@ impl Diagnostic {
                 Lint::UnusedParameter => "E1392",
                 Lint::UnusedImport => "E1393",
                 Lint::UnreachableCode => "E1394",
+                Lint::BitwiseXorLiteral => "E1395",
+                Lint::BuiltinShadow => "E1396",
+                Lint::VoidMethodResult => "E1397",
+                Lint::ResultInString => "E1398",
                 Lint::None => {
                     if self.message.contains("unknown name") {
                         "E1301"
@@ -331,6 +343,31 @@ impl Diagnostic {
         self.render_ansi(None, should_color_stderr())
     }
 
+    /// Render for stderr using pre-split lines of `file_path` so rendering many
+    /// diagnostics for one file is O(1) per diagnostic with zero disk re-reads (N-3).
+    pub fn render_stderr_with_lines(&self, file_path: &str, lines: &[&str]) -> String {
+        let color = should_color_stderr();
+        let force_code = self.explicit_code().is_some()
+            || std::env::var_os("SPID3R_ERROR_CODES").is_some_and(|v| v != "0");
+        let restrict_file_quote =
+            crate::stdlib::sandbox_armed() || crate::stdlib::fs_policy::policy().deny_filesystem;
+        if restrict_file_quote {
+            return self.render_full_with_line(None, color, force_code);
+        }
+        let cached_line = self.span.as_ref().and_then(|sp| {
+            if sp.file.as_ref() == file_path && sp.line > 0 {
+                lines.get((sp.line as usize) - 1).copied()
+            } else {
+                None
+            }
+        });
+        if cached_line.is_some() {
+            self.render_full_with_line(cached_line, color, force_code)
+        } else {
+            self.render_full(None, color, force_code)
+        }
+    }
+
     /// Like [`Diagnostic::render`], always including the `[E1xxx]` code in the
     /// header (`error[E1027][parser]: …`).
     pub fn render_coded(&self, source: Option<&str>) -> String {
@@ -351,6 +388,47 @@ impl Diagnostic {
         let force_code = self.explicit_code().is_some()
             || std::env::var_os("SPID3R_ERROR_CODES").is_some_and(|v| v != "0");
         self.render_full(source, color, force_code)
+    }
+
+    fn render_full_with_line(&self, line: Option<&str>, color: bool, show_code: bool) -> String {
+        let mut out = String::new();
+        let kind = match self.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        };
+        let header = if show_code {
+            format!("{}[{}][{}]", kind, self.code(), self.phase.as_str())
+        } else {
+            format!("{}[{}]", kind, self.phase.as_str())
+        };
+        if color {
+            let ansi = match self.severity {
+                Severity::Error => "\x1b[1;31m",
+                Severity::Warning => "\x1b[1;33m",
+            };
+            out.push_str(&format!("{}{}\x1b[0m: {}", ansi, header, self.message));
+        } else {
+            out.push_str(&format!("{}: {}", header, self.message));
+        }
+        if let Some(v) = &self.thrown {
+            out.push_str(&format!(" (thrown: {})", crate::value::display_value(v)));
+        }
+        let Some(span) = &self.span else {
+            self.push_footer(&mut out);
+            return out;
+        };
+        if color {
+            out.push_str(&format!("\n  \x1b[1;34m-->\x1b[0m {}", span));
+        } else {
+            out.push_str(&format!("\n  --> {}", span));
+        }
+        if let Some(l) = line {
+            if let Some(snippet) = snippet_for_line(l, span) {
+                out.push_str(&snippet);
+            }
+        }
+        self.push_footer(&mut out);
+        out
     }
 
     fn render_full(&self, source: Option<&str>, color: bool, show_code: bool) -> String {
@@ -499,6 +577,14 @@ fn snippet_for(text: &str, span: &Span) -> Option<String> {
         return None;
     }
     let line = text.lines().nth(line_no - 1)?;
+    snippet_for_line(line, span)
+}
+
+fn snippet_for_line(line: &str, span: &Span) -> Option<String> {
+    let line_no = span.line as usize;
+    if line_no == 0 {
+        return None;
+    }
     // Tabs are expanded so the caret lines up with what a terminal shows.
     let shown: String = line.replace('\t', "    ");
     let col = span.col.max(1) as usize;

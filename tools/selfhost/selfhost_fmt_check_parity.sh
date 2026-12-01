@@ -130,7 +130,7 @@ run_cmp_stdout_rc "check-clean" check examples/hello.matrix
 run_cmp_stdout_rc "check-registry-flag" check examples/hello.matrix --dump-registry-json
 
 cat >"$TMP/warns.matrix" <<'EOF'
-import "math";
+import "mathx";
 fn helper(unused_param: int) -> int {
     let unused_var = 42;
     return 1;

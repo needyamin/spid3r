@@ -44,26 +44,28 @@ fn normalize_exe_path(out: String, triple: &str) -> String {
     }
 }
 
+const GUI_NATIVE_NAMES: &[&str] = &[
+    "gui_eval",
+    "gui_set_html",
+    "gui_on",
+    "gui_emit",
+    "gui_title",
+    "gui_icon",
+    "gui_size",
+    "gui_min_size",
+    "gui_maximize",
+    "gui_fullscreen",
+    "gui_resizable",
+    "gui_decorations",
+    "gui_theme",
+    "gui_bg_color",
+    "gui_devtools",
+    "gui_cancel_close",
+    "gui_close",
+];
+
 fn has_gui_natives(program: &Program) -> bool {
-    const GUI_NATIVES: &[&str] = &[
-        "gui_eval",
-        "gui_set_html",
-        "gui_on",
-        "gui_emit",
-        "gui_title",
-        "gui_icon",
-        "gui_size",
-        "gui_min_size",
-        "gui_maximize",
-        "gui_fullscreen",
-        "gui_resizable",
-        "gui_decorations",
-        "gui_theme",
-        "gui_bg_color",
-        "gui_devtools",
-        "gui_cancel_close",
-        "gui_close",
-    ];
+    const GUI_NATIVES: &[&str] = GUI_NATIVE_NAMES;
     fn check_expr(e: &crate::ast::Expr) -> bool {
         match e {
             crate::ast::Expr::Ident(name, _) => GUI_NATIVES.contains(&name.as_str()),
@@ -208,19 +210,50 @@ pub struct BuildMeta {
     pub emit_obj: bool,
 }
 
-/// The program compiled when `--bytecode` is given.
+/// Check whether a deserialized bytecode chunk (including nested functions and
+/// embedded modules) references any `gui_*` native by name (`LB-12`).
+fn chunk_uses_gui_natives(chunk: &crate::vm::bytecode::Chunk) -> bool {
+    for c in &chunk.constants {
+        if let crate::value::Value::Str(s) = c {
+            if GUI_NATIVE_NAMES.contains(&s.as_ref()) {
+                return true;
+            }
+        }
+    }
+    for f in &chunk.functions {
+        if chunk_uses_gui_natives(&f.chunk) {
+            return true;
+        }
+    }
+    for m in &chunk.modules {
+        if chunk_uses_gui_natives(&m.func.chunk) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The program compiled when `--bytecode` is given WITH `--bundle-runtime`.
 ///
 /// Deliberately trivial: it must not mention anything from the application, or
 /// the application's symbols and literals end up in the native image again.
-/// `run_payload_strict()` finds the runtime, anchors the working directory and
-/// hands the payload over — and, unlike `run_payload()`, treats a *missing*
-/// payload as fatal. Stripping the 24-byte trailer makes `body_range` report
-/// "no payload", which the lenient form resolves by launching an installed
-/// `spid3r.exe` from `%SPID3R_EXE%`, the per-user install or `PATH`; a
-/// same-user process can strip those bytes to redirect the launch.
-const LAUNCHER_STUB: &str = "\
+/// `run_payload_strict()` finds the bundled runtime, anchors the working
+/// directory and hands the payload over — and, unlike `run_payload()`, treats a
+/// *missing* payload as fatal so stripping the 24-byte trailer cannot redirect
+/// the launch to an installed binary on `PATH`.
+const LAUNCHER_STUB_STRICT: &str = "\
 fn main() {
     return run_payload_strict();
+}
+";
+
+/// The program compiled when `--bytecode` is given WITHOUT `--bundle-runtime`
+/// (`LB-12`). Calls `run_payload()` so the launcher uses an installed `spid3r`
+/// runtime (or reports a clear missing-runtime message instead of claiming the
+/// payload was truncated).
+const LAUNCHER_STUB_FALLBACK: &str = "\
+fn main() {
+    return run_payload();
 }
 ";
 
@@ -313,6 +346,7 @@ pub fn cmd_build(args: &[String]) -> Result<i32, Diagnostic> {
     let mut emit_obj = false;
     let mut bytecode: Option<PathBuf> = None;
     let mut embed: Vec<String> = Vec::new();
+    let mut staging: Vec<String> = Vec::new();
     let mut link_libs: Vec<String> = Vec::new();
     let mut no_auto_ffi = false;
     let mut i = 0;
@@ -461,6 +495,14 @@ pub fn cmd_build(args: &[String]) -> Result<i32, Diagnostic> {
                         .ok_or_else(|| err("--embed needs a file or directory"))?,
                 );
             }
+            "--staging" => {
+                i += 1;
+                staging.push(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| err("--staging needs a file or directory"))?,
+                );
+            }
             other if other.starts_with('-') => {
                 return Err(err(format!("unknown option '{}'", other)));
             }
@@ -549,6 +591,16 @@ pub fn cmd_build(args: &[String]) -> Result<i32, Diagnostic> {
             if !bc.is_file() {
                 return Err(err(format!("--bytecode '{}' is not a file", bc.display())));
             }
+            // LB-49: reject non-*.matrixc extensions up front before printing
+            // anything, so build never prints `bytecode program: ...` and then
+            // aborts claiming the payload contains no program.
+            if bc.extension().and_then(|e| e.to_str()) != Some("matrixc") {
+                return Err(err(format!(
+                    "--bytecode expects a *.matrixc file, got '{}' \
+                     (compile with `spid3r compile <file> -o <name>.matrixc`)",
+                    bc.display()
+                )));
+            }
             let bytes = std::fs::read(bc).map_err(|e| {
                 Diagnostic::new(
                     Phase::Build,
@@ -558,7 +610,7 @@ pub fn cmd_build(args: &[String]) -> Result<i32, Diagnostic> {
             // Validate here, not at first launch: a truncated or unrelated file
             // used to build fine and then fail inside the GUI on the target
             // machine, where the error is invisible for a windows-subsystem exe.
-            crate::vm::bytecode::deserialize_vmfunc(&bytes).map_err(|e| {
+            let vm_func = crate::vm::bytecode::deserialize_vmfunc(&bytes).map_err(|e| {
                 Diagnostic::new(
                     Phase::Build,
                     format!(
@@ -569,11 +621,25 @@ pub fn cmd_build(args: &[String]) -> Result<i32, Diagnostic> {
                     ),
                 )
             })?;
+            // LB-12: inform clearly when a GUI bytecode launcher is built
+            // without `--bundle-runtime`, and use `run_payload()` instead of
+            // `run_payload_strict()` so launching it does not claim the payload
+            // is missing or truncated.
+            if !bundle_runtime && chunk_uses_gui_natives(&vm_func.chunk) {
+                eprintln!(
+                    "note: --bytecode '{}' uses GUI natives without --bundle-runtime; \
+                     the launcher will require an installed `spid3r` runtime at launch \
+                     (pass --bundle-runtime for a self-contained app)",
+                    bc.display()
+                );
+            }
             bytecode_bytes = Some(bytes);
-            (
-                LAUNCHER_STUB.to_string(),
-                std::sync::Arc::from("<launcher>"),
-            )
+            let stub = if bundle_runtime {
+                LAUNCHER_STUB_STRICT
+            } else {
+                LAUNCHER_STUB_FALLBACK
+            };
+            (stub.to_string(), std::sync::Arc::from("<launcher>"))
         }
         None => (
             std::fs::read_to_string(path)
@@ -676,13 +742,14 @@ pub fn cmd_build(args: &[String]) -> Result<i32, Diagnostic> {
     // `--embed`/`--bytecode` combination used to be detected after the linker
     // had already written the executable, so the build failed but left a
     // half-finished artifact behind (and wasted a full AOT compile).
-    let mut entries = if embed.is_empty() {
+    let mut entries = if embed.is_empty() && staging.is_empty() {
         Vec::new()
     } else {
-        collect_embed(&embed, path)?
+        collect_embed_and_staging(&embed, &staging, path)?
     };
     // `--bytecode` embeds the compiled program under its own file name; the
     // payload reader prefers a `.matrixc` entry over a `.matrix` one.
+    let mut bytecode_summary: Option<(String, usize)> = None;
     if let Some(bc) = &bytecode {
         let name = bc
             .file_name()
@@ -697,15 +764,15 @@ pub fn cmd_build(args: &[String]) -> Result<i32, Diagnostic> {
             return Err(Diagnostic::new(
                 Phase::Build,
                 format!(
-                    "--bytecode '{}' collides with an --embed entry of the same name",
+                    "--bytecode '{}' collides with an --embed/--staging entry of the same name",
                     name
                 ),
             ));
         }
-        println!("bytecode program: {} ({} bytes)", name, data.len());
+        bytecode_summary = Some((name.clone(), data.len()));
         entries.push((name, data));
     }
-    // Two `--embed` specs can expand to the same entry name (`--embed ui
+    // Two `--embed`/`--staging` specs can expand to the same entry name (`--embed ui
     // --embed ui/index.html`): the payload reader folds entries into a map, so
     // which copy won used to depend on iteration order. Reject it here, while
     // the user can still tell which flag to drop.
@@ -715,8 +782,8 @@ pub fn cmd_build(args: &[String]) -> Result<i32, Diagnostic> {
             return Err(Diagnostic::new(
                 Phase::Build,
                 format!(
-                    "--embed produced two entries named '{}'; the payload cannot hold both \
-                     (check for a repeated or overlapping --embed path)",
+                    "--embed/--staging produced two entries named '{}'; the payload cannot hold both \
+                     (check for a repeated or overlapping --embed/--staging path)",
                     name
                 ),
             ));
@@ -736,6 +803,9 @@ pub fn cmd_build(args: &[String]) -> Result<i32, Diagnostic> {
             "the payload would contain no program: add `--bytecode app.matrixc` or \
              `--embed app.matrix` (a payload without a program cannot be launched)",
         ));
+    }
+    if let Some((name, len)) = bytecode_summary {
+        println!("bytecode program: {} ({} bytes)", name, len);
     }
     // `--bundle-runtime` ships the toolchain itself: the launcher hands off to
     // a runtime extracted from this payload, so the target machine needs no
@@ -947,44 +1017,130 @@ impl EmbedBudget {
     }
 }
 
-/// Expand `--embed` specs into `(path, contents)` pairs.
+/// Expand `--embed` and `--staging` specs into `(path, contents)` pairs.
 ///
-/// Paths are kept relative to the source file's directory, so a bundle
-/// reproduces the folder layout the app expects: `--embed ui` becomes
-/// `ui/index.html`, `ui/app.js`, and so on. Dot-entries are skipped, which
-/// keeps editor and tooling directories out of the binary.
-fn collect_embed(specs: &[String], source: &Path) -> Result<Vec<(String, Vec<u8>)>, Diagnostic> {
-    let base = source.parent().unwrap_or(Path::new("."));
+/// `--embed` keeps paths relative to the source file's directory (`--embed ui`
+/// becomes `ui/index.html`, `ui/app.js`, etc.) and consistently rejects any
+/// path outside that directory — both absolute paths and `..` traversals —
+/// pointing the user at `--staging` (`LB-53`).
+///
+/// `--staging` accepts external build/staging files or directories and re-roots
+/// their contents cleanly into the payload root (`LB-13`). Dot-entries and
+/// symlinks are skipped in both modes.
+fn collect_embed_and_staging(
+    embed_specs: &[String],
+    staging_specs: &[String],
+    source: &Path,
+) -> Result<Vec<(String, Vec<u8>)>, Diagnostic> {
+    let base_raw = source.parent().unwrap_or(Path::new("."));
+    let base = if base_raw.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        base_raw
+    };
+    let base_canon = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
     let mut out: Vec<(String, Vec<u8>)> = Vec::new();
     let mut budget = EmbedBudget::default();
-    for spec in specs {
-        // Relative specs resolve against the source file's directory, the same
-        // base the entry names use — so the build does not depend on the
-        // caller's working directory.
-        let p = match Path::new(spec).is_absolute() {
-            true => PathBuf::from(spec),
-            false => base.join(spec),
-        };
-        let p = p.as_path();
-        if p.is_dir() {
-            collect_dir(p, base, &mut out, 0, &mut budget)?;
-        } else if p.is_file() {
-            push_entry(p, base, &mut out, &mut budget)?;
+
+    for spec in embed_specs {
+        let spec_path = Path::new(spec);
+        // Resolve relative specs against the source file's directory so builds
+        // do not depend on the caller's working directory.
+        let p = if spec_path.is_absolute() {
+            spec_path.to_path_buf()
         } else {
-            return Err(Diagnostic::new(
+            base.join(spec_path)
+        };
+        let md = std::fs::symlink_metadata(&p).map_err(|_| {
+            Diagnostic::new(
                 Phase::Usage,
                 format!(
                     "--embed '{}': no such file or directory (looked in '{}')",
                     spec,
-                    if base.as_os_str().is_empty() {
-                        ".".to_string()
-                    } else {
-                        base.display().to_string()
-                    }
+                    base.display()
+                ),
+            )
+        })?;
+        if md.file_type().is_symlink() {
+            return Err(Diagnostic::new(
+                Phase::Usage,
+                format!(
+                    "--embed '{}': symbolic links and junctions are not followed",
+                    spec
                 ),
             ));
         }
+        // LB-53: unify external-path rejection for both absolute paths and `..`
+        // traversals. Any path that resolves outside `base` is rejected cleanly
+        // with a pointer to `--staging <path>`.
+        let p_canon = std::fs::canonicalize(&p).map_err(|e| {
+            Diagnostic::new(
+                Phase::Usage,
+                format!("--embed '{}': cannot resolve path: {}", spec, e),
+            )
+        })?;
+        if p_canon.strip_prefix(&base_canon).is_err() {
+            return Err(Diagnostic::new(
+                Phase::Usage,
+                format!(
+                    "--embed '{}': path is outside '{}' (not a safe relative path); \
+                     use `--staging <path>` to re-root external artifacts into the payload",
+                    spec,
+                    base.display()
+                ),
+            ));
+        }
+        if md.is_dir() {
+            collect_dir(&p_canon, &base_canon, &mut out, 0, &mut budget)?;
+        } else if md.is_file() {
+            push_entry(&p_canon, &base_canon, &mut out, &mut budget)?;
+        } else {
+            return Err(Diagnostic::new(
+                Phase::Usage,
+                format!("--embed '{}': not a regular file or directory", spec),
+            ));
+        }
     }
+
+    for spec in staging_specs {
+        let p = Path::new(spec);
+        let md = std::fs::symlink_metadata(p).map_err(|_| {
+            Diagnostic::new(
+                Phase::Usage,
+                format!("--staging '{}': no such file or directory", spec),
+            )
+        })?;
+        if md.file_type().is_symlink() {
+            return Err(Diagnostic::new(
+                Phase::Usage,
+                format!(
+                    "--staging '{}': symbolic links and junctions are not followed",
+                    spec
+                ),
+            ));
+        }
+        if md.is_dir() {
+            collect_dir(p, p, &mut out, 0, &mut budget)?;
+        } else if md.is_file() {
+            let base_name = p
+                .file_name()
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        Phase::Usage,
+                        format!("--staging '{}': cannot determine file name", spec),
+                    )
+                })?
+                .to_string_lossy()
+                .replace('\\', "/");
+            push_named_entry(p, base_name, &mut out, &mut budget)?;
+        } else {
+            return Err(Diagnostic::new(
+                Phase::Usage,
+                format!("--staging '{}': not a regular file or directory", spec),
+            ));
+        }
+    }
+
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
 }
@@ -1056,26 +1212,26 @@ fn push_entry(
     out: &mut Vec<(String, Vec<u8>)>,
     budget: &mut EmbedBudget,
 ) -> Result<(), Diagnostic> {
-    let name = match file.strip_prefix(base) {
-        Ok(p) => p.to_string_lossy().replace('\\', "/"),
-        Err(_) => {
-            // A path outside the source tree (`--embed C:\Users\me\.ssh\id_rsa`)
-            // used to be embedded under its bare file name without a word. Keep
-            // the fallback, but say so.
-            let base_name = file
-                .file_name()
-                .unwrap_or_else(|| std::ffi::OsStr::new("file"))
-                .to_string_lossy()
-                .replace('\\', "/");
-            eprintln!(
-                "warning: --embed: '{}' is outside '{}'; embedding it as '{}'",
+    let rel = file.strip_prefix(base).map_err(|_| {
+        Diagnostic::new(
+            Phase::Usage,
+            format!(
+                "--embed: '{}' is outside '{}' (use `--staging <path>` to re-root external artifacts)",
                 file.display(),
-                base.display(),
-                base_name
-            );
-            base_name
-        }
-    };
+                base.display()
+            ),
+        )
+    })?;
+    let name = rel.to_string_lossy().replace('\\', "/");
+    push_named_entry(file, name, out, budget)
+}
+
+fn push_named_entry(
+    file: &Path,
+    name: String,
+    out: &mut Vec<(String, Vec<u8>)>,
+    budget: &mut EmbedBudget,
+) -> Result<(), Diagnostic> {
     if budget.entries + 1 > MAX_EMBED_ENTRIES {
         return Err(EmbedBudget::limit_error("file count", MAX_EMBED_ENTRIES));
     }
@@ -1904,6 +2060,11 @@ fn link_windows(
         "ws2_32.lib",
         "dbghelp.lib",
         "advapi32.lib",
+        // LB-03: Windows SChannel / CryptoAPI import libs for TLS-enabled
+        // spid3r_lang.lib (dead-stripped by /OPT:REF when unused).
+        "secur32.lib",
+        "crypt32.lib",
+        "ncrypt.lib",
     ] {
         tail_args.push(l.to_string());
     }
@@ -2039,6 +2200,17 @@ fn link_plain(
         "-ldl".to_string(),
         "-lm".to_string(),
     ]);
+    // LB-03: OS TLS libraries for TLS-enabled spid3r_lang staticlibs.
+    if cfg!(target_os = "macos") {
+        args.extend([
+            "-framework".to_string(),
+            "Security".to_string(),
+            "-framework".to_string(),
+            "CoreFoundation".to_string(),
+        ]);
+    } else if cfg!(feature = "tls") {
+        args.extend(["-lssl".to_string(), "-lcrypto".to_string()]);
+    }
     if opt {
         if cfg!(target_os = "macos") {
             args.push("-Wl,-dead_strip".to_string());

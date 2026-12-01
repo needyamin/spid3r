@@ -258,6 +258,29 @@ fn cg_finish_v2_frame(st, func) {
     return;
 }
 
+fn cg_finish_v2_frame_if_used(st, func, ret_bb) {
+    if st["v2_frame_cnt"] == 0 {
+        let ph = st["v2_frame_ph"];
+        st["v2_frame_ph"] = null;
+        if ph != null {
+            LLVMInstructionEraseFromParent(ph);
+        }
+        return;
+    }
+    cg_finish_v2_frame(st, func);
+    let cur = cur_block(st);
+    let term = LLVMGetBasicBlockTerminator(ret_bb);
+    if term != 0 {
+        LLVMPositionBuilderBefore(st["builder"], term);
+        let f_exit = tramp(st, "spid3r_frame_exit", [], null);
+        emit_call(st, f_exit, [], "");
+    }
+    if cur != 0 {
+        LLVMPositionBuilderAtEnd(st["builder"], cur);
+    }
+    return;
+}
+
 fn cg_alloc_v2_slot(st) {
     let base = st["v2_frame_ph"];
     if base != null {
@@ -681,27 +704,7 @@ fn cg_emit_f64_binop(st, lhs, rhs, op) {
         return LLVMBuildFMul(st["builder"], lhs, rhs, "fmul");
     }
     if op == "Div" {
-        let zero = LLVMConstReal(st["f64"], 0.0);
-        let is_zero_raw = LLVMBuildFCmp(st["builder"], FCMP_OEQ, rhs, zero, "fdivz");
-        let is_zero = cg_expect_i1(st, is_zero_raw, false);
-        let fast_bb = new_block(st, "fdiv.fast");
-        let slow_bb = new_block(st, "fdiv.slow");
-        let cont_bb = new_block(st, "fdiv.cont");
-        LLVMBuildCondBr(st["builder"], is_zero, slow_bb, fast_bb);
-        LLVMPositionBuilderAtEnd(st["builder"], fast_bb);
-        let fast = LLVMBuildFDiv(st["builder"], lhs, rhs, "fdiv");
-        br_to(st, cont_bb);
-        LLVMPositionBuilderAtEnd(st["builder"], slow_bb);
-        let bl = v_float_from_f64(st, lhs);
-        let br = v_float_from_f64(st, rhs);
-        call_binop(st, bl, br, 3);
-        throw_guard(st);
-        let slow_def_bb = cur_block(st);
-        br_to(st, cont_bb);
-        LLVMPositionBuilderAtEnd(st["builder"], cont_bb);
-        let merged = LLVMBuildPhi(st["builder"], st["f64"], "fdiv.phi");
-        add_incoming(st, merged, [fast, zero], [fast_bb, slow_def_bb]);
-        return merged;
+        return LLVMBuildFDiv(st["builder"], lhs, rhs, "fdiv");
     }
     throw ["internal error: unsupported f64 binop " + op, 0, 0, 0, "native"];
 }
@@ -2054,12 +2057,12 @@ fn assign_binop_op(op) {
 }
 
 fn assign_binop_code(op) {
-    if op == "AddAssign" { return 0; }
-    if op == "SubAssign" { return 1; }
-    if op == "MulAssign" { return 2; }
-    if op == "DivAssign" { return 3; }
-    if op == "ModAssign" { return 4; }
-    return 0;
+    if op == "AddAssign" { return 11; }
+    if op == "SubAssign" { return 12; }
+    if op == "MulAssign" { return 13; }
+    if op == "DivAssign" { return 14; }
+    if op == "ModAssign" { return 15; }
+    return 11;
 }
 
 // ---------------------------------------------------------- expressions
@@ -4854,7 +4857,16 @@ fn cg_try_compile_raw_call(st, name, args) {
         } else if ret_sc == "bool" {
             ret_bool_slot = LLVMBuildAlloca(st["builder"], st["i8"], "rret.b");
         }
-        let ret_val_slot = LLVMBuildAlloca(st["builder"], st["v2"], "rret.v");
+        let saved_v2_ph = st["v2_frame_ph"];
+        let saved_v2_cnt = st["v2_frame_cnt"];
+        cg_begin_v2_frame(st);
+
+        let ret_val_slot = null;
+        if ret_sc == null {
+            ret_val_slot = cg_alloc_v2_slot(st);
+        } else {
+            ret_val_slot = LLVMBuildAlloca(st["builder"], st["v2"], "rret.v");
+        }
         let ret_threw_slot = LLVMBuildAlloca(st["builder"], st["i8"], "rret.ex");
         LLVMBuildStore(st["builder"], i8c(st, 0), ret_threw_slot);
 
@@ -4872,11 +4884,6 @@ fn cg_try_compile_raw_call(st, name, args) {
         LLVMBuildStore(st["builder"], i8c(st, 1), ret_threw_slot);
         LLVMBuildBr(st["builder"], ret_bb);
         LLVMPositionBuilderAtEnd(st["builder"], entry_bb);
-
-        let saved_v2_ph = st["v2_frame_ph"];
-        let saved_v2_cnt = st["v2_frame_cnt"];
-        st["v2_frame_ph"] = null;
-        st["v2_frame_cnt"] = 0;
 
         let boxed = boxing_set(proto);
         let int_params = map();
@@ -4987,6 +4994,7 @@ fn cg_try_compile_raw_call(st, name, args) {
         let agg2 = LLVMBuildInsertValue(st["builder"], agg1, ex_i1, 1, "rr1");
         LLVMBuildRet(st["builder"], agg2);
 
+        cg_finish_v2_frame_if_used(st, fv, ret_bb);
         st["v2_frame_ph"] = saved_v2_ph;
         st["v2_frame_cnt"] = saved_v2_cnt;
 

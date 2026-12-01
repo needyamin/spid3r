@@ -318,6 +318,7 @@ cmd_build() {
   local skip_msix=0
   local smoke_install=0
   local use_pgo=0
+  local allow_dirty=0
   local msix_identity="${MSIX_IDENTITY_NAME:-ANSNEWTECH.Spid3r}"
   local msix_publisher="${MSIX_PUBLISHER:-CN=087A9974-75CB-44FC-B893-8D3999E5E5E5}"
   local msix_publisher_display="${MSIX_PUBLISHER_DISPLAY_NAME:-ANSNEW TECH.}"
@@ -332,6 +333,7 @@ cmd_build() {
       --target)                  target="${2:?--target requires a value}"; shift 2 ;;
       --llvm-version)            llvm_ver="${2:?--llvm-version requires a value}"; shift 2 ;;
       --pgo)                     use_pgo=1; shift ;;
+      --allow-dirty)             allow_dirty=1; shift ;;
       --skip-installer)          skip_installer=1; shift ;;
       --skip-msix)               skip_msix=1; shift ;;
       --msix-identity)           msix_identity="${2:?--msix-identity requires a value}"; shift 2 ;;
@@ -343,6 +345,16 @@ cmd_build() {
         exit 2 ;;
     esac
   done
+
+  # N-1 release hygiene: refuse building a release from a dirty git tree in CI
+  # or when SPID3R_REQUIRE_CLEAN_RELEASE=1 (override locally with --allow-dirty).
+  if [ "$allow_dirty" -eq 0 ] && { [ "${SPID3R_REQUIRE_CLEAN_RELEASE:-0}" = "1" ] || [ "${GITHUB_ACTIONS:-}" = "true" ]; }; then
+    if git -C "$ROOT" rev-parse HEAD >/dev/null 2>&1 && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
+      echo "FAIL: git working tree is dirty; commit version bump before building release artifacts (N-1)" >&2
+      git -C "$ROOT" status --short >&2
+      exit 1
+    fi
+  fi
 
   [ -n "$target" ] || target="$(detect_target_triple)"
   TARGET="$target"
@@ -379,6 +391,16 @@ cmd_build() {
   if [ -z "$staticlib" ] || [ ! -f "$staticlib" ]; then
     echo "error[usage]: runtime staticlib not found; pass --staticlib" >&2
     exit 2
+  fi
+
+  # N-1 release hygiene: ensure Stage-0 binary reports the exact Cargo.toml version.
+  if [ -n "$stage0" ] && [ -x "$stage0" ]; then
+    local s0_ver
+    s0_ver="$("$stage0" --version 2>/dev/null | tr -d '\r' | head -n 1 || true)"
+    if ! printf '%s' "$s0_ver" | grep -Fq "$version"; then
+      echo "FAIL: Stage-0 binary ($stage0) reports '$s0_ver', expected Cargo.toml version '$version' (N-1)" >&2
+      exit 1
+    fi
   fi
 
   if [ -n "$stage1" ] && [ ! -f "$stage1" ]; then

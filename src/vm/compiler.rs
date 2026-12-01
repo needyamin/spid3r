@@ -379,7 +379,8 @@ fn compile_one(
                     Diagnostic::new(Phase::Semantic, format!("cannot import '{}': {}", path, e))
                 })?;
             let file: Arc<str> = Arc::from(rkey.clone());
-            let mod_program = parser::parse_file(&src, file.clone())?;
+            let mod_program = parser::parse_file(&src, file.clone())
+                .map_err(|e| crate::modules::sanitize_import_parse_err(path, e))?;
             semantic::check_file(&mod_program, false, &rkey)?;
             // An imported module is a program: it goes through the same lowering
             // seam, or an `enum`/`match` inside it reaches the compiler raw.
@@ -1505,11 +1506,11 @@ fn compile_assign(
 
 fn emit_binop(compilers: &mut [Compiler], ci: usize, op: AssignOp) {
     let oc = match op {
-        AssignOp::AddAssign => OpCode::Add,
-        AssignOp::SubAssign => OpCode::Sub,
-        AssignOp::MulAssign => OpCode::Mul,
-        AssignOp::DivAssign => OpCode::Div,
-        AssignOp::ModAssign => OpCode::Mod,
+        AssignOp::AddAssign => OpCode::IAdd,
+        AssignOp::SubAssign => OpCode::ISub,
+        AssignOp::MulAssign => OpCode::IMul,
+        AssignOp::DivAssign => OpCode::IDiv,
+        AssignOp::ModAssign => OpCode::IMod,
         AssignOp::Assign => return,
     };
     compilers[ci].chunk.emit(oc);

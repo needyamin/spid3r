@@ -303,7 +303,8 @@ fn link_windows(obj_path, out_path, staticlib_path, opt) {
     // Static CRT (matching the staticlib's build — .cargo/config.toml)
     for l in ["libcmt.lib", "libvcruntime.lib", "libucrt.lib",
     "kernel32.lib", "ntdll.lib", "userenv.lib",
-    "ws2_32.lib", "dbghelp.lib", "advapi32.lib"] {
+    "ws2_32.lib", "dbghelp.lib", "advapi32.lib",
+    "secur32.lib", "crypt32.lib", "ncrypt.lib"] {
         args.push(l);
     }
     // Windows resource metadata (the oracle's compile_windows_resources):
@@ -396,8 +397,16 @@ fn link_unix(obj_path, out_path, staticlib_path, triple, opt) {
     args.push("-ldl");
     args.push("-lm");
     if is_macos {
+        args.push("-framework");
+        args.push("Security");
+        args.push("-framework");
+        args.push("CoreFoundation");
         args.push("-Wl,-dead_strip");
     } else {
+        if spid3rinfo()["Features"]["tls"] == "enabled" {
+            args.push("-lssl");
+            args.push("-lcrypto");
+        }
         args.push("-Wl,--gc-sections");
         if opt {
             args.push("-Wl,--strip-all");

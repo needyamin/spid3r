@@ -129,3 +129,62 @@ public fn to_string(a) {
     }
     return string(a["re"]) + "+" + string(im) + "i";
 }
+
+// ------------------------------------------------ [re, im] pair helpers (LB-35)
+
+fn pair_re_im(x, who) {
+    let t = type_of(x);
+    if t == "list" and len(x) == 2 {
+        return [float(x[0]), float(x[1])];
+    }
+    if t == "map" and x.has("re") and x.has("im") {
+        return [float(x["re"]), float(x["im"])];
+    }
+    if t == "int" or t == "float" {
+        return [float(x), 0.0];
+    }
+    throw "complex." + who + ": expected [re, im] pair, complex map, or number, found " + t;
+}
+
+public fn cadd(a, b) {
+    let p = pair_re_im(a, "cadd");
+    let q = pair_re_im(b, "cadd");
+    return [p[0] + q[0], p[1] + q[1]];
+}
+
+public fn csub(a, b) {
+    let p = pair_re_im(a, "csub");
+    let q = pair_re_im(b, "csub");
+    return [p[0] - q[0], p[1] - q[1]];
+}
+
+public fn cmul(a, b) {
+    let p = pair_re_im(a, "cmul");
+    let q = pair_re_im(b, "cmul");
+    return [p[0] * q[0] - p[1] * q[1], p[0] * q[1] + p[1] * q[0]];
+}
+
+public fn cdiv(a, b) {
+    let p = pair_re_im(a, "cdiv");
+    let q = pair_re_im(b, "cdiv");
+    let d = q[0] * q[0] + q[1] * q[1];
+    if d == 0.0 {
+        throw "complex.cdiv: division by zero";
+    }
+    return [(p[0] * q[0] + p[1] * q[1]) / d, (p[1] * q[0] - p[0] * q[1]) / d];
+}
+
+public fn cconj(a) {
+    let p = pair_re_im(a, "cconj");
+    return [p[0], -p[1]];
+}
+
+public fn cabs(a) {
+    let p = pair_re_im(a, "cabs");
+    return hypot(p[0], p[1]);
+}
+
+public fn carg(a) {
+    let p = pair_re_im(a, "carg");
+    return atan2(p[1], p[0]);
+}

@@ -173,7 +173,7 @@ pub fn collect_regular_files_excluding(
 
 /// Reserved internal filenames/directories stored inside `vendor/<pkg>/`
 /// that must not alter the package's pure `src/` checksum.
-pub const VENDOR_RESERVED_TOP_ENTRIES: &[&str] = &["_native", ".spid3r-manifest.toml"];
+pub const VENDOR_RESERVED_TOP_ENTRIES: &[&str] = &["_native", "_assets", ".spid3r-manifest.toml"];
 
 /// Hash a vendored package's source files (`vendor/<pkg>/`) excluding
 /// `_native/` and `.spid3r-manifest.toml`. Returns `(file_count, sha256)`.

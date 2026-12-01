@@ -298,11 +298,11 @@ fn cmp_of(op: OpCode) -> Option<CmpKind> {
 #[inline]
 fn bin_of(op: OpCode) -> Option<BinKind> {
     Some(match op {
-        OpCode::Add => BinKind::Add,
-        OpCode::Sub => BinKind::Sub,
-        OpCode::Mul => BinKind::Mul,
-        OpCode::Div => BinKind::Div,
-        OpCode::Mod => BinKind::Mod,
+        OpCode::Add | OpCode::IAdd => BinKind::Add,
+        OpCode::Sub | OpCode::ISub => BinKind::Sub,
+        OpCode::Mul | OpCode::IMul => BinKind::Mul,
+        OpCode::Div | OpCode::IDiv => BinKind::Div,
+        OpCode::Mod | OpCode::IMod => BinKind::Mod,
         _ => return None,
     })
 }
@@ -426,7 +426,7 @@ impl DecodedChunk {
                 && raw[k + 5].op == OpCode::GetLocal
                 && raw[k + 6].op == OpCode::IndexGet
                 && raw[k + 7].op == OpCode::Mul
-                && raw[k + 8].op == OpCode::Add
+                && matches!(raw[k + 8].op, OpCode::Add | OpCode::IAdd)
                 && raw[k + 9].op == OpCode::SetLocal
                 && raw[k + 10].op == OpCode::Pop
                 && raw[k].a_u8 == raw[k + 9].a_u8
@@ -452,7 +452,7 @@ impl DecodedChunk {
             if k + 4 < raw.len()
                 && raw[k].op == OpCode::GetLocal
                 && raw[k + 1].op == OpCode::Constant
-                && raw[k + 2].op == OpCode::Add
+                && matches!(raw[k + 2].op, OpCode::Add | OpCode::IAdd)
                 && raw[k + 3].op == OpCode::SetLocal
                 && raw[k + 4].op == OpCode::Pop
                 && raw[k].a_u8 == raw[k + 3].a_u8
@@ -612,7 +612,7 @@ impl DecodedChunk {
                 && raw[k + 1].op == OpCode::GetLocal
                 && raw[k + 2].op == OpCode::GetLocal
                 && raw[k + 3].op == OpCode::IndexGet
-                && raw[k + 4].op == OpCode::Add
+                && matches!(raw[k + 4].op, OpCode::Add | OpCode::IAdd)
                 && raw[k + 5].op == OpCode::SetLocal
                 && raw[k + 6].op == OpCode::Pop
                 && raw[k].a_u8 == raw[k + 5].a_u8
@@ -640,7 +640,7 @@ impl DecodedChunk {
                 && raw[k + 2].op == OpCode::Invoke
                 && raw[k + 2].b_u8 == 0
                 && is_len_const(chunk, raw[k + 2].a_u16)
-                && raw[k + 3].op == OpCode::Add
+                && matches!(raw[k + 3].op, OpCode::Add | OpCode::IAdd)
                 && raw[k + 4].op == OpCode::SetLocal
                 && raw[k + 5].op == OpCode::Pop
                 && raw[k].a_u8 == raw[k + 4].a_u8
@@ -731,12 +731,15 @@ impl DecodedChunk {
                 && no_internal_targets(&raw[k..], 5, &targets)
             {
                 if raw[k + 1].op == OpCode::Constant
-                    && (raw[k + 2].op == OpCode::Add || raw[k + 2].op == OpCode::Sub)
+                    && matches!(
+                        raw[k + 2].op,
+                        OpCode::Add | OpCode::IAdd | OpCode::Sub | OpCode::ISub
+                    )
                 {
                     if let Some(c_ic) = get_ic(raw[k + 1].a_u16) {
                         insts.push(DecodedInst {
                             orig_ip,
-                            op: if raw[k + 2].op == OpCode::Add {
+                            op: if matches!(raw[k + 2].op, OpCode::Add | OpCode::IAdd) {
                                 DecodedOp::AddLocalConst
                             } else {
                                 DecodedOp::SubLocalConst

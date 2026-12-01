@@ -1406,6 +1406,198 @@ impl Drop for ResultData {
     }
 }
 
+/// Zero-copy strided view over a shared `VecData` backing buffer (`LB-33`).
+///
+/// Mutating an element through the view mutates the parent list in place;
+/// creating a sub-view composes `offset` and `stride` flatly over the same
+/// backing buffer without copying.
+#[derive(Debug)]
+pub struct ListViewData {
+    pub data: Ref<crate::value::collections::VecData>,
+    pub offset: usize,
+    pub len: usize,
+    pub stride: isize,
+}
+
+impl ListViewData {
+    /// Construct a zero-copy view over `data` with `(offset[, len[, stride]])`.
+    pub fn from_list(
+        data: Ref<crate::value::collections::VecData>,
+        offset: i64,
+        len: Option<i64>,
+        stride: i64,
+    ) -> Result<Self, String> {
+        if stride == 0 {
+            return Err("view stride cannot be 0".to_string());
+        }
+        let backing_len = data.lock().unwrap().len();
+        let norm_offset = if offset < 0 {
+            backing_len as i64 + offset
+        } else {
+            offset
+        };
+        if norm_offset < 0 || (norm_offset as usize) > backing_len {
+            return Err(format!(
+                "view offset {} out of bounds for length {}",
+                offset, backing_len
+            ));
+        }
+        let off = norm_offset as usize;
+        let step = isize::try_from(stride).map_err(|_| "view stride out of range".to_string())?;
+        let view_len = match len {
+            Some(l) => {
+                if l < 0 {
+                    return Err(format!("view length must be >= 0, got {}", l));
+                }
+                l as usize
+            }
+            None => {
+                if step > 0 {
+                    let rem = backing_len.saturating_sub(off);
+                    rem.div_ceil(step as usize)
+                } else if off >= backing_len {
+                    0
+                } else {
+                    (off / step.unsigned_abs()) + 1
+                }
+            }
+        };
+        if view_len > 0 {
+            if off >= backing_len {
+                return Err(format!(
+                    "view offset {} out of bounds for non-empty view on length {}",
+                    offset, backing_len
+                ));
+            }
+            let last_delta = (view_len as i128 - 1) * (stride as i128);
+            let last_idx = (off as i128) + last_delta;
+            if last_idx < 0 || last_idx >= backing_len as i128 {
+                return Err(format!(
+                    "view (offset={}, len={}, stride={}) exceeds backing list length {}",
+                    off, view_len, stride, backing_len
+                ));
+            }
+        }
+        Ok(Self {
+            data,
+            offset: off,
+            len: view_len,
+            stride: step,
+        })
+    }
+
+    /// Construct a flat zero-copy sub-view over an existing `ListViewData`.
+    pub fn sub_view(&self, offset: i64, len: Option<i64>, stride: i64) -> Result<Self, String> {
+        if stride == 0 {
+            return Err("view stride cannot be 0".to_string());
+        }
+        let norm_offset = if offset < 0 {
+            self.len as i64 + offset
+        } else {
+            offset
+        };
+        if norm_offset < 0 || (norm_offset as usize) > self.len {
+            return Err(format!(
+                "view offset {} out of bounds for view length {}",
+                offset, self.len
+            ));
+        }
+        let off = norm_offset as usize;
+        let step = isize::try_from(stride).map_err(|_| "view stride out of range".to_string())?;
+        let new_len = match len {
+            Some(l) => {
+                if l < 0 {
+                    return Err(format!("view length must be >= 0, got {}", l));
+                }
+                l as usize
+            }
+            None => {
+                if step > 0 {
+                    let rem = self.len.saturating_sub(off);
+                    rem.div_ceil(step as usize)
+                } else if off >= self.len {
+                    0
+                } else {
+                    (off / step.unsigned_abs()) + 1
+                }
+            }
+        };
+        if new_len > 0 {
+            if off >= self.len {
+                return Err(format!(
+                    "view offset {} out of bounds for non-empty sub-view on length {}",
+                    offset, self.len
+                ));
+            }
+            let last_rel = (off as i128) + (new_len as i128 - 1) * (stride as i128);
+            if last_rel < 0 || last_rel >= self.len as i128 {
+                return Err(format!(
+                    "sub-view (offset={}, len={}, stride={}) exceeds view length {}",
+                    off, new_len, stride, self.len
+                ));
+            }
+        }
+        let composed_stride = self
+            .stride
+            .checked_mul(step)
+            .ok_or_else(|| "view stride overflow".to_string())?;
+        let composed_offset = if new_len == 0 {
+            self.offset
+        } else {
+            let phys = (self.offset as i128) + (off as i128) * (self.stride as i128);
+            if phys < 0 {
+                return Err("view offset underflow".to_string());
+            }
+            phys as usize
+        };
+        Ok(Self {
+            data: self.data.clone(),
+            offset: composed_offset,
+            len: new_len,
+            stride: composed_stride,
+        })
+    }
+
+    /// Resolve a logical view index `i` (supporting negative indices) into a
+    /// verified physical index in the backing list.
+    pub fn resolve_physical(&self, i: i64, backing_len: usize) -> Result<usize, String> {
+        let logical = if i < 0 { self.len as i64 + i } else { i };
+        if logical < 0 || (logical as usize) >= self.len {
+            return Err(format!(
+                "index {} out of bounds for view length {}",
+                i, self.len
+            ));
+        }
+        let phys = (self.offset as i128) + (logical as i128) * (self.stride as i128);
+        if phys < 0 || phys >= backing_len as i128 {
+            return Err(format!(
+                "view index {} maps to physical index {} outside backing list length {}",
+                i, phys, backing_len
+            ));
+        }
+        Ok(phys as usize)
+    }
+
+    /// Snapshot the current elements visible through this view.
+    pub fn snapshot(&self) -> Result<Vec<Value>, String> {
+        let g = self.data.lock().unwrap();
+        let items = g.as_slice();
+        let backing_len = items.len();
+        let mut out = Vec::with_capacity(self.len);
+        for logical in 0..self.len {
+            let phys = (self.offset as i128) + (logical as i128) * (self.stride as i128);
+            if phys < 0 || phys >= backing_len as i128 {
+                return Err(format!(
+                    "view element {} maps to physical index {} outside backing list length {}",
+                    logical, phys, backing_len
+                ));
+            }
+            out.push(items[phys as usize].clone());
+        }
+        Ok(out)
+    }
+}
+
 #[derive(Clone)]
 pub enum Value {
     Int(i64),
@@ -1417,6 +1609,8 @@ pub enum Value {
     Null,
 
     List(Ref<crate::value::collections::VecData>),
+    /// Zero-copy strided view into a `List` / `VecDyn` backing buffer (`LB-33`).
+    ListView(Arc<ListViewData>),
     VecDyn(Ref<crate::value::collections::VecData>),
     Stack(Ref<crate::value::collections::StackData>),
     Queue(Ref<crate::value::collections::QueueData>),
@@ -1746,6 +1940,7 @@ macro_rules! ref_id_of {
 fn ref_id(v: &Value) -> Option<u64> {
     match v {
         Value::List(r) | Value::VecDyn(r) => ref_id_of!(r),
+        Value::ListView(v) => Some(Arc::as_ptr(v) as usize as u64),
         Value::Stack(r) => ref_id_of!(r),
         Value::Queue(r) => ref_id_of!(r),
         Value::Deque(r) => ref_id_of!(r),
@@ -2038,6 +2233,20 @@ fn values_equal_inner(a: &Value, b: &Value, seen: &mut collections::FxHashSet<(u
                     .zip(yi.iter())
                     .all(|(a, b)| values_equal_inner(a, b, seen))
         }
+        (ListView(x), ListView(y)) => {
+            if x.len != y.len {
+                return false;
+            }
+            let Ok(xi) = x.snapshot() else {
+                return false;
+            };
+            let Ok(yi) = y.snapshot() else {
+                return false;
+            };
+            xi.iter()
+                .zip(yi.iter())
+                .all(|(a, b)| values_equal_inner(a, b, seen))
+        }
         (Stack(x), Stack(y)) => {
             let xi = x.lock().unwrap().items.clone();
             let yi = y.lock().unwrap().items.clone();
@@ -2150,6 +2359,7 @@ pub fn type_name(v: &Value) -> &'static str {
         Value::Str(_) => "string",
         Value::Null => "null",
         Value::List(_) => "list",
+        Value::ListView(_) => "list_view",
         Value::VecDyn(_) => "vec",
         Value::Stack(_) => "stack",
         Value::Queue(_) => "queue",
@@ -2203,6 +2413,7 @@ fn has_len(v: &Value) -> bool {
         v,
         Value::Str(_)
             | Value::List(_)
+            | Value::ListView(_)
             | Value::VecDyn(_)
             | Value::Stack(_)
             | Value::Queue(_)
@@ -2284,7 +2495,35 @@ pub fn display_value(v: &Value) -> String {
         _ => {}
     }
     let mut seen = collections::FxHashSet::default();
-    display_value_inner(v, &mut seen)
+    display_value_inner(v, &mut seen, 0)
+}
+
+/// Bounds applied when rendering fields inside a class instance (`string(obj)` /
+/// `println(obj)`), preventing O(N) giant string materialization for data-holding
+/// classes while keeping small instances unchanged across all three engines.
+const INSTANCE_MAX_FIELDS: usize = 32;
+const INSTANCE_MAX_ELEMS: usize = 16;
+const INSTANCE_MAX_STR_CHARS: usize = 128;
+const INSTANCE_MAX_DEPTH: usize = 4;
+
+fn format_bounded_str(s: &str, inst_depth: usize) -> String {
+    if inst_depth == 0 {
+        return s.to_string();
+    }
+    let mut chars = s.chars();
+    let mut prefix = String::new();
+    for _ in 0..INSTANCE_MAX_STR_CHARS {
+        match chars.next() {
+            Some(c) => prefix.push(c),
+            None => return s.to_string(),
+        }
+    }
+    let remaining = chars.count();
+    if remaining == 0 {
+        return s.to_string();
+    }
+    let total = INSTANCE_MAX_STR_CHARS + remaining;
+    format!("{}... ({} chars)", prefix, total)
 }
 
 /// `Class { a: 1, b: 2 }` with the fields in **declaration order**.
@@ -2309,29 +2548,45 @@ fn format_instance_ordered(
     order: &[&str],
     fields: &[(String, Value)],
     seen: &mut collections::FxHashSet<u64>,
+    inst_depth: usize,
 ) -> String {
+    if inst_depth >= INSTANCE_MAX_DEPTH {
+        return format!("<{} ...>", cname);
+    }
     if fields.is_empty() {
         return format!("{} {{}}", cname);
     }
-    let mut parts: Vec<String> = Vec::with_capacity(fields.len());
+    let next_depth = inst_depth + 1;
+    let mut ordered: Vec<(&str, &Value)> = Vec::with_capacity(fields.len());
     let mut rendered: collections::FxHashSet<&str> = collections::FxHashSet::default();
     for name in order {
         if rendered.insert(name) {
             if let Some((_, v)) = fields.iter().find(|(k, _)| k == name) {
-                parts.push(format!("{}: {}", name, display_value_inner(v, seen)));
+                ordered.push((*name, v));
             }
         }
     }
-    if parts.len() < fields.len() {
-        let mut extra: Vec<(&String, &Value)> = fields
+    if ordered.len() < fields.len() {
+        let mut extra: Vec<(&str, &Value)> = fields
             .iter()
-            .map(|(k, v)| (k, v))
-            .filter(|(k, _)| !order.contains(&k.as_str()))
+            .map(|(k, v)| (k.as_str(), v))
+            .filter(|(k, _)| !rendered.contains(k))
             .collect();
         extra.sort_by(|a, b| a.0.cmp(b.0));
-        for (k, v) in extra {
-            parts.push(format!("{}: {}", k, display_value_inner(v, seen)));
-        }
+        ordered.extend(extra);
+    }
+    let total = ordered.len();
+    let shown = total.min(INSTANCE_MAX_FIELDS);
+    let mut parts: Vec<String> = Vec::with_capacity(shown + usize::from(total > shown));
+    for (k, v) in ordered.into_iter().take(shown) {
+        parts.push(format!(
+            "{}: {}",
+            k,
+            display_value_inner(v, seen, next_depth)
+        ));
+    }
+    if total > shown {
+        parts.push(format!("... {} more fields", total - shown));
     }
     format!("{} {{{}}}", cname, parts.join(", "))
 }
@@ -2346,21 +2601,40 @@ fn format_instance_slots(
     names: &[String],
     slots: &[Value],
     seen: &mut collections::FxHashSet<u64>,
+    inst_depth: usize,
 ) -> String {
+    if inst_depth >= INSTANCE_MAX_DEPTH {
+        return format!("<{} ...>", cname);
+    }
     if slots.is_empty() {
         return format!("{} {{}}", cname);
     }
-    let mut parts: Vec<String> = Vec::with_capacity(slots.len());
-    for (name, v) in names.iter().zip(slots.iter()) {
-        parts.push(format!("{}: {}", name, display_value_inner(v, seen)));
+    let next_depth = inst_depth + 1;
+    let total = slots.len();
+    let shown = total.min(INSTANCE_MAX_FIELDS);
+    let mut parts: Vec<String> = Vec::with_capacity(shown + usize::from(total > shown));
+    for (idx, v) in slots.iter().take(shown).enumerate() {
+        let name = names
+            .get(idx)
+            .map(|s| s.as_str())
+            .unwrap_or("<unnamed slot>");
+        parts.push(format!(
+            "{}: {}",
+            name,
+            display_value_inner(v, seen, next_depth)
+        ));
     }
-    for v in slots.iter().skip(names.len()) {
-        parts.push(format!("<unnamed slot>: {}", display_value_inner(v, seen)));
+    if total > shown {
+        parts.push(format!("... {} more fields", total - shown));
     }
     format!("{} {{{}}}", cname, parts.join(", "))
 }
 
-fn display_value_inner(v: &Value, seen: &mut collections::FxHashSet<u64>) -> String {
+fn display_value_inner(
+    v: &Value,
+    seen: &mut collections::FxHashSet<u64>,
+    inst_depth: usize,
+) -> String {
     let _guard = match enter_value_recursion() {
         Some(g) => g,
         None => return "…".to_string(),
@@ -2376,6 +2650,11 @@ fn display_value_inner(v: &Value, seen: &mut collections::FxHashSet<u64>) -> Str
             };
         }
     }
+    let elem_cap = if inst_depth > 0 {
+        Some(INSTANCE_MAX_ELEMS)
+    } else {
+        None
+    };
     let out = match v {
         Value::Int(i) => i.to_string(),
         Value::Float(f) => {
@@ -2386,64 +2665,111 @@ fn display_value_inner(v: &Value, seen: &mut collections::FxHashSet<u64>) -> Str
             }
         }
         Value::Bool(b) => b.to_string(),
-        Value::Str(s) => s.to_string(),
+        Value::Str(s) => format_bounded_str(s.as_ref(), inst_depth),
         Value::Null => "null".to_string(),
         Value::Weak(_) => "weak".to_string(),
         Value::List(d) | Value::VecDyn(d) => {
-            let items = d.lock().unwrap().clone_items();
-            format!(
-                "[{}]",
-                items
-                    .iter()
-                    .map(|it| display_value_inner(it, seen))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
+            let (items, omitted) = {
+                let g = d.lock().unwrap();
+                let slice = g.as_slice();
+                match elem_cap {
+                    Some(cap) if slice.len() > cap => (slice[..cap].to_vec(), slice.len() - cap),
+                    _ => (slice.to_vec(), 0),
+                }
+            };
+            let mut rendered: Vec<String> = items
+                .iter()
+                .map(|it| display_value_inner(it, seen, inst_depth))
+                .collect();
+            if omitted > 0 {
+                rendered.push(format!("... {} more", omitted));
+            }
+            format!("[{}]", rendered.join(", "))
         }
         Value::Stack(d) => {
-            let raw = d.lock().unwrap().items.clone();
-            let mut items: Vec<String> =
-                raw.iter().map(|it| display_value_inner(it, seen)).collect();
-            items.reverse(); // top first
+            let (raw, omitted) = {
+                let g = d.lock().unwrap();
+                let len = g.items.len();
+                match elem_cap {
+                    Some(cap) if len > cap => (g.items[len - cap..].to_vec(), len - cap),
+                    _ => (g.items.clone(), 0),
+                }
+            };
+            let mut items: Vec<String> = raw
+                .iter()
+                .rev()
+                .map(|it| display_value_inner(it, seen, inst_depth))
+                .collect();
+            if omitted > 0 {
+                items.push(format!("... {} more", omitted));
+            }
             format!("stack({})", items.join(", "))
         }
         Value::Queue(d) => {
-            let items: Vec<Value> = d.lock().unwrap().items.iter().cloned().collect();
-            format!(
-                "queue({})",
-                items
-                    .iter()
-                    .map(|it| display_value_inner(it, seen))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
+            let (items, omitted) = {
+                let g = d.lock().unwrap();
+                let len = g.items.len();
+                match elem_cap {
+                    Some(cap) if len > cap => {
+                        (g.items.iter().take(cap).cloned().collect(), len - cap)
+                    }
+                    _ => (g.items.iter().cloned().collect::<Vec<_>>(), 0),
+                }
+            };
+            let mut rendered: Vec<String> = items
+                .iter()
+                .map(|it| display_value_inner(it, seen, inst_depth))
+                .collect();
+            if omitted > 0 {
+                rendered.push(format!("... {} more", omitted));
+            }
+            format!("queue({})", rendered.join(", "))
         }
         Value::Deque(d) => {
-            let items: Vec<Value> = d.lock().unwrap().items.iter().cloned().collect();
-            format!(
-                "deque({})",
-                items
-                    .iter()
-                    .map(|it| display_value_inner(it, seen))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
+            let (items, omitted) = {
+                let g = d.lock().unwrap();
+                let len = g.items.len();
+                match elem_cap {
+                    Some(cap) if len > cap => {
+                        (g.items.iter().take(cap).cloned().collect(), len - cap)
+                    }
+                    _ => (g.items.iter().cloned().collect::<Vec<_>>(), 0),
+                }
+            };
+            let mut rendered: Vec<String> = items
+                .iter()
+                .map(|it| display_value_inner(it, seen, inst_depth))
+                .collect();
+            if omitted > 0 {
+                rendered.push(format!("... {} more", omitted));
+            }
+            format!("deque({})", rendered.join(", "))
         }
         Value::LinkedList(d) | Value::SinglyList(d) | Value::DoublyList(d) => {
             let mut vals = Vec::new();
+            let mut omitted = 0usize;
             let mut cur = d.lock().unwrap().head.clone();
             while let Some(n) = cur {
                 let (val, next) = {
                     let node = n.lock().unwrap();
-                    (node.value.clone(), node.next.clone())
+                    let next = node.next.clone();
+                    let take = elem_cap.is_none_or(|cap| vals.len() < cap);
+                    (if take { Some(node.value.clone()) } else { None }, next)
                 };
-                vals.push(val);
+                if let Some(v) = val {
+                    vals.push(v);
+                } else {
+                    omitted += 1;
+                }
                 cur = next;
             }
-            let out: Vec<String> = vals
+            let mut out: Vec<String> = vals
                 .iter()
-                .map(|it| display_value_inner(it, seen))
+                .map(|it| display_value_inner(it, seen, inst_depth))
                 .collect();
+            if omitted > 0 {
+                out.push(format!("... {} more", omitted));
+            }
             let kind = match v {
                 Value::LinkedList(_) => "linked_list",
                 Value::SinglyList(_) => "singly_linked_list",
@@ -2452,94 +2778,167 @@ fn display_value_inner(v: &Value, seen: &mut collections::FxHashSet<u64>) -> Str
             format!("{}[{}]", kind, out.join(", "))
         }
         Value::Map(d) => {
-            let entries = d.lock().unwrap().entries.clone();
-            // A value type may carry a precomputed display string
-            // (`__display__`): bigint/decimal/rational/complex set it so they
-            // print as "0.30" instead of their internal map.
-            for (k, v) in &entries {
-                if k.display() == "__display__" {
-                    if let Value::Str(s) = v {
-                        return s.to_string();
+            let (display_override, visible, omitted) = {
+                let g = d.lock().unwrap();
+                let mut override_str = None;
+                for (k, v) in &g.entries {
+                    if k.display() == "__display__" {
+                        if let Value::Str(s) = v {
+                            override_str = Some(s.to_string());
+                            break;
+                        }
                     }
                 }
+                if override_str.is_some() {
+                    (override_str, Vec::new(), 0usize)
+                } else {
+                    let mut vis = Vec::new();
+                    let mut om = 0usize;
+                    for (k, v) in &g.entries {
+                        if k.display().starts_with("__") {
+                            continue;
+                        }
+                        if elem_cap.is_none_or(|cap| vis.len() < cap) {
+                            vis.push((k.clone(), v.clone()));
+                        } else {
+                            om += 1;
+                        }
+                    }
+                    (None, vis, om)
+                }
+            };
+            if let Some(s) = display_override {
+                format_bounded_str(&s, inst_depth)
+            } else {
+                // Keys starting with `__` are internal (operator methods such as
+                // `__add__`); they are not part of the value's visible shape.
+                let mut parts: Vec<String> = visible
+                    .iter()
+                    .map(|(k, v)| {
+                        format!(
+                            "{}: {}",
+                            format_bounded_str(&k.display(), inst_depth),
+                            display_value_inner(v, seen, inst_depth)
+                        )
+                    })
+                    .collect();
+                if omitted > 0 {
+                    parts.push(format!("... {} more", omitted));
+                }
+                format!("map{{{}}}", parts.join(", "))
             }
-            // Keys starting with `__` are internal (operator methods such as
-            // `__add__`); they are not part of the value's visible shape.
-            let body = entries
-                .iter()
-                .filter(|(k, _)| !k.display().starts_with("__"))
-                .map(|(k, v)| format!("{}: {}", k.display(), display_value_inner(v, seen)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("map{{{}}}", body)
         }
         Value::Set(d) => {
-            let items = d.lock().unwrap().items.clone();
-            let body = items
+            let (items, omitted) = {
+                let g = d.lock().unwrap();
+                let len = g.items.len();
+                match elem_cap {
+                    Some(cap) if len > cap => (g.items[..cap].to_vec(), len - cap),
+                    _ => (g.items.clone(), 0),
+                }
+            };
+            let mut parts: Vec<String> = items
                 .iter()
-                .map(|it| display_value_inner(it, seen))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("set{{{}}}", body)
+                .map(|it| display_value_inner(it, seen, inst_depth))
+                .collect();
+            if omitted > 0 {
+                parts.push(format!("... {} more", omitted));
+            }
+            format!("set{{{}}}", parts.join(", "))
         }
         Value::Tuple(t) => {
-            let items = t.lock().unwrap().0.clone();
-            let body = items
+            let (items, omitted) = {
+                let g = t.lock().unwrap();
+                let len = g.0.len();
+                match elem_cap {
+                    Some(cap) if len > cap => (g.0[..cap].to_vec(), len - cap),
+                    _ => (g.0.clone(), 0),
+                }
+            };
+            let mut parts: Vec<String> = items
                 .iter()
-                .map(|it| display_value_inner(it, seen))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("({})", body)
+                .map(|it| display_value_inner(it, seen, inst_depth))
+                .collect();
+            if omitted > 0 {
+                parts.push(format!("... {} more", omitted));
+            }
+            format!("({})", parts.join(", "))
         }
         Value::BinTree(d) => {
-            let items = d.lock().unwrap().inorder();
-            format!(
-                "binary_tree[{}]",
-                items
-                    .iter()
-                    .map(|it| display_value_inner(it, seen))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
+            let all = d.lock().unwrap().inorder();
+            let (slice, omitted) = match elem_cap {
+                Some(cap) if all.len() > cap => (&all[..cap], all.len() - cap),
+                _ => (all.as_slice(), 0),
+            };
+            let mut parts: Vec<String> = slice
+                .iter()
+                .map(|it| display_value_inner(it, seen, inst_depth))
+                .collect();
+            if omitted > 0 {
+                parts.push(format!("... {} more", omitted));
+            }
+            format!("binary_tree[{}]", parts.join(", "))
         }
         Value::Bst(d) => {
-            let items = d.lock().unwrap().inorder();
-            format!(
-                "bst[{}]",
-                items
-                    .iter()
-                    .map(|it| display_value_inner(it, seen))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
+            let all = d.lock().unwrap().inorder();
+            let (slice, omitted) = match elem_cap {
+                Some(cap) if all.len() > cap => (&all[..cap], all.len() - cap),
+                _ => (all.as_slice(), 0),
+            };
+            let mut parts: Vec<String> = slice
+                .iter()
+                .map(|it| display_value_inner(it, seen, inst_depth))
+                .collect();
+            if omitted > 0 {
+                parts.push(format!("... {} more", omitted));
+            }
+            format!("bst[{}]", parts.join(", "))
         }
         Value::Heap(d) => {
-            let items = d.lock().unwrap().items.clone();
-            format!(
-                "heap[{}]",
-                items
-                    .iter()
-                    .map(|it| display_value_inner(it, seen))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
+            let (items, omitted) = {
+                let g = d.lock().unwrap();
+                let len = g.items.len();
+                match elem_cap {
+                    Some(cap) if len > cap => (g.items[..cap].to_vec(), len - cap),
+                    _ => (g.items.clone(), 0),
+                }
+            };
+            let mut parts: Vec<String> = items
+                .iter()
+                .map(|it| display_value_inner(it, seen, inst_depth))
+                .collect();
+            if omitted > 0 {
+                parts.push(format!("... {} more", omitted));
+            }
+            format!("heap[{}]", parts.join(", "))
         }
         Value::PrioQueue(d) => {
-            let pairs: Vec<(Value, f64)> = d
-                .lock()
-                .unwrap()
-                .items
-                .iter()
-                .map(|it| (it.value.clone(), it.prio))
-                .collect();
-            let body = pairs
+            let (pairs, omitted) = {
+                let g = d.lock().unwrap();
+                let len = g.items.len();
+                let take = elem_cap.map_or(len, |cap| len.min(cap));
+                let pairs: Vec<(Value, f64)> = g
+                    .items
+                    .iter()
+                    .take(take)
+                    .map(|it| (it.value.clone(), it.prio))
+                    .collect();
+                (pairs, len - take)
+            };
+            let mut parts: Vec<String> = pairs
                 .iter()
                 .map(|(val, prio)| {
-                    format!("{}@{}", display_value_inner(val, seen), display_prio(*prio))
+                    format!(
+                        "{}@{}",
+                        display_value_inner(val, seen, inst_depth),
+                        display_prio(*prio)
+                    )
                 })
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("priority_queue({})", body)
+                .collect();
+            if omitted > 0 {
+                parts.push(format!("... {} more", omitted));
+            }
+            format!("priority_queue({})", parts.join(", "))
         }
         Value::Graph(d) => {
             let d = d.lock().unwrap();
@@ -2563,64 +2962,130 @@ fn display_value_inner(v: &Value, seen: &mut collections::FxHashSet<u64>) -> Str
             format!("trie({} words)", d.count)
         }
         Value::Matrix(d) => {
-            let (rows_n, cols_n, data) = {
-                let d = d.lock().unwrap();
-                (d.rows, d.cols, d.data.clone())
+            let (rows_n, cols_n, shown_rows, shown_cols, sampled) = {
+                let g = d.lock().unwrap();
+                let sr = elem_cap.map_or(g.rows, |cap| g.rows.min(cap));
+                let sc = elem_cap.map_or(g.cols, |cap| g.cols.min(cap));
+                let mut buf = Vec::with_capacity(sr * sc);
+                for r in 0..sr {
+                    let base = r * g.cols;
+                    buf.extend_from_slice(&g.data[base..base + sc]);
+                }
+                (g.rows, g.cols, sr, sc, buf)
             };
-            let rows = (0..rows_n)
+            let mut rows: Vec<String> = (0..shown_rows)
                 .map(|r| {
-                    let row: Vec<String> = (0..cols_n)
-                        .map(|c| display_value_inner(&Value::Float(data[r * cols_n + c]), seen))
+                    let mut row: Vec<String> = (0..shown_cols)
+                        .map(|c| {
+                            display_value_inner(
+                                &Value::Float(sampled[r * shown_cols + c]),
+                                seen,
+                                inst_depth,
+                            )
+                        })
                         .collect();
+                    if cols_n > shown_cols {
+                        row.push(format!("... {} more", cols_n - shown_cols));
+                    }
                     format!("[{}]", row.join(", "))
                 })
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("matrix[{}]", rows)
+                .collect();
+            if rows_n > shown_rows {
+                rows.push(format!("... {} more rows", rows_n - shown_rows));
+            }
+            format!("matrix[{}]", rows.join(", "))
         }
         Value::Vector(d) => {
-            let data = d.lock().unwrap().data.clone();
-            let items: Vec<String> = data
+            let (data, omitted) = {
+                let g = d.lock().unwrap();
+                let len = g.data.len();
+                match elem_cap {
+                    Some(cap) if len > cap => (g.data[..cap].to_vec(), len - cap),
+                    _ => (g.data.clone(), 0),
+                }
+            };
+            let mut items: Vec<String> = data
                 .iter()
-                .map(|v| display_value_inner(&Value::Float(*v), seen))
+                .map(|v| display_value_inner(&Value::Float(*v), seen, inst_depth))
                 .collect();
+            if omitted > 0 {
+                items.push(format!("... {} more", omitted));
+            }
             format!("vector[{}]", items.join(", "))
         }
         Value::Bytes(d) => {
             let len = d.lock().unwrap().len();
             format!("<bytes len={}>", len)
         }
-        Value::Ring(d) => {
-            let items: Vec<Value> = d.lock().unwrap().items.iter().cloned().collect();
-            format!(
-                "ring_buffer[{}]",
-                items
+        Value::ListView(v) => match v.snapshot() {
+            Ok(items) => {
+                let (shown, omitted) = match elem_cap {
+                    Some(cap) if items.len() > cap => (&items[..cap], items.len() - cap),
+                    _ => (&items[..], 0),
+                };
+                let mut parts: Vec<String> = shown
                     .iter()
-                    .map(|it| display_value_inner(it, seen))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
+                    .map(|it| display_value_inner(it, seen, inst_depth))
+                    .collect();
+                if omitted > 0 {
+                    parts.push(format!("... {} more", omitted));
+                }
+                format!("[{}]", parts.join(", "))
+            }
+            Err(_) => format!(
+                "<list_view offset={} len={} stride={}>",
+                v.offset, v.len, v.stride
+            ),
+        },
+        Value::Ring(d) => {
+            let (items, omitted) = {
+                let g = d.lock().unwrap();
+                let len = g.items.len();
+                match elem_cap {
+                    Some(cap) if len > cap => {
+                        (g.items.iter().take(cap).cloned().collect(), len - cap)
+                    }
+                    _ => (g.items.iter().cloned().collect::<Vec<_>>(), 0),
+                }
+            };
+            let mut parts: Vec<String> = items
+                .iter()
+                .map(|it| display_value_inner(it, seen, inst_depth))
+                .collect();
+            if omitted > 0 {
+                parts.push(format!("... {} more", omitted));
+            }
+            format!("ring_buffer[{}]", parts.join(", "))
         }
         Value::Bag(d) => {
-            let counts = d.lock().unwrap().counts.clone();
-            let body = counts
+            let (counts, omitted) = {
+                let g = d.lock().unwrap();
+                let len = g.counts.len();
+                match elem_cap {
+                    Some(cap) if len > cap => (g.counts[..cap].to_vec(), len - cap),
+                    _ => (g.counts.clone(), 0),
+                }
+            };
+            let mut parts: Vec<String> = counts
                 .iter()
-                .map(|(v, n)| format!("{}: {}", display_value_inner(v, seen), n))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("bag{{{}}}", body)
+                .map(|(v, n)| format!("{}: {}", display_value_inner(v, seen, inst_depth), n))
+                .collect();
+            if omitted > 0 {
+                parts.push(format!("... {} more", omitted));
+            }
+            format!("bag{{{}}}", parts.join(", "))
         }
         Value::RefBox(d) => {
             let inner = d.lock().unwrap().value.clone();
-            format!("ref({})", display_value_inner(&inner, seen))
+            format!("ref({})", display_value_inner(&inner, seen, inst_depth))
         }
         Value::Option(o) => match o {
-            Some(v) => format!("some({})", display_value_inner(&v.0, seen)),
+            Some(v) => format!("some({})", display_value_inner(&v.0, seen, inst_depth)),
             None => "none".to_string(),
         },
         Value::Result(r) => match &r.0 {
-            Ok(v) => format!("ok({})", display_value_inner(v, seen)),
-            Err(v) => format!("err({})", display_value_inner(v, seen)),
+            Ok(v) => format!("ok({})", display_value_inner(v, seen, inst_depth)),
+            Err(v) => format!("err({})", display_value_inner(v, seen, inst_depth)),
         },
         Value::Function(f) => match &f.proto.name {
             Some(n) => format!("<fn {}>", n),
@@ -2656,14 +3121,14 @@ fn display_value_inner(v: &Value, seen: &mut collections::FxHashSet<u64>) -> Str
                 .rev()
                 .flat_map(|c| c.fields.iter().map(|(f, _)| f.as_str()))
                 .collect();
-            format_instance_ordered(&class.name, &order, &fields, seen)
+            format_instance_ordered(&class.name, &order, &fields, seen, inst_depth)
         }
         Value::VInstance(i) => {
             let (class, slots) = {
                 let i = i.lock().unwrap();
                 (i.class.clone(), i.slots.clone())
             };
-            format_instance_slots(&class.name, &class.slot_names, &slots, seen)
+            format_instance_slots(&class.name, &class.slot_names, &slots, seen, inst_depth)
         }
         Value::Task(t) => format!("<task {}>", t.id),
         Value::Channel(_) => "<channel>".to_string(),
@@ -2682,26 +3147,28 @@ fn display_value_inner(v: &Value, seen: &mut collections::FxHashSet<u64>) -> Str
         },
         Value::CClass(c) => format!("<class {}>", c.name),
         Value::CInstance(i) => {
-            let (cname, fields): (String, Vec<(String, Value)>) = {
+            let (class, fields): (Arc<CompiledClass>, Vec<(String, Value)>) = {
                 let i = i.lock().unwrap();
                 (
-                    i.class.name.clone(),
+                    i.class.clone(),
                     i.fields
                         .iter()
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect(),
                 )
             };
-            if fields.is_empty() {
-                format!("{} {{}}", cname)
-            } else {
-                let body = fields
-                    .iter()
-                    .map(|(k, v)| format!("{}: {}", k, display_value_inner(v, seen)))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("{} {{{}}}", cname, body)
+            let mut chain: Vec<Arc<CompiledClass>> = Vec::new();
+            let mut cur = Some(class.clone());
+            while let Some(c) = cur {
+                cur = c.parent.clone();
+                chain.push(c);
             }
+            let order: Vec<&str> = chain
+                .iter()
+                .rev()
+                .flat_map(|c| c.fields.iter().map(|(f, _)| f.as_str()))
+                .collect();
+            format_instance_ordered(&class.name, &order, &fields, seen, inst_depth)
         }
     };
     if let Some(id) = ref_id(v) {
@@ -2838,11 +3305,12 @@ fn deep_clone_inner(v: &Value, memo: &mut collections::FxHashMap<u64, Value>) ->
             handle
         }
         Value::Map(d) => {
-            let (entries, namespace, frozen) = {
+            let (entries, namespace, ns_name, frozen) = {
                 let guard = d.lock().unwrap();
                 (
                     guard.entries.clone(),
                     guard.namespace,
+                    guard.namespace_name.clone(),
                     guard.frozen.as_deref().cloned().unwrap_or_default(),
                 )
             };
@@ -2853,9 +3321,9 @@ fn deep_clone_inner(v: &Value, memo: &mut collections::FxHashMap<u64, Value>) ->
                 .map(|(k, vv)| (k.clone(), deep_clone_inner(vv, memo)))
                 .collect();
             // A cloned module namespace stays a namespace (read-only, with
-            // the same frozen constants).
+            // the same frozen constants and alias name).
             *nd.lock().unwrap() = if namespace {
-                c::MapData::namespace(cloned, frozen)
+                c::MapData::named_namespace(ns_name, cloned, frozen)
             } else {
                 c::MapData::from_entries(cloned)
             };
@@ -3011,6 +3479,18 @@ fn deep_clone_inner(v: &Value, memo: &mut collections::FxHashMap<u64, Value>) ->
         Value::Bytes(d) => {
             let data = d.lock().unwrap().clone();
             Value::Bytes(new_ref(data))
+        }
+        Value::ListView(v) => {
+            let items = v.snapshot().unwrap_or_default();
+            let cloned: Vec<Value> = items.iter().map(|it| deep_clone_inner(it, memo)).collect();
+            let len = cloned.len();
+            let nd = new_ref(c::VecData::from_items(cloned));
+            Value::ListView(Arc::new(ListViewData {
+                data: nd,
+                offset: 0,
+                len,
+                stride: 1,
+            }))
         }
         Value::Ring(d) => {
             let (cap, items) = {
@@ -3365,5 +3845,59 @@ mod tests {
         }
         let swept_res = gc::collect();
         assert!(swept_res >= 1, "expected cycle through Result to be swept");
+    }
+
+    /// LB-30 regression: `display_value` keeps small instances unchanged while
+    /// bounding huge nested lists, strings, and deep instance chains.
+    #[test]
+    fn lb30_instance_display_is_bounded_and_preserves_small_instances() {
+        let small_cls = Arc::new(ClassData {
+            name: "Point".to_string(),
+            parent: None,
+            interfaces: Vec::new(),
+            fields: vec![
+                ("x".to_string(), crate::ast::Vis::Public),
+                ("y".to_string(), crate::ast::Vis::Public),
+            ],
+            methods: std::collections::HashMap::new(),
+            ctor: None,
+        });
+        let mut small_fields = std::collections::HashMap::new();
+        small_fields.insert("x".to_string(), Value::Int(1));
+        small_fields.insert("y".to_string(), Value::Int(2));
+        let small = Value::Instance(Arc::new(FastMutex::new(InstanceData {
+            class: small_cls,
+            fields: small_fields,
+        })));
+        assert_eq!(display_value(&small), "Point {x: 1, y: 2}");
+
+        let big_cls = Arc::new(ClassData {
+            name: "Big".to_string(),
+            parent: None,
+            interfaces: Vec::new(),
+            fields: vec![
+                ("data".to_string(), crate::ast::Vis::Public),
+                ("note".to_string(), crate::ast::Vis::Public),
+            ],
+            methods: std::collections::HashMap::new(),
+            ctor: None,
+        });
+        let huge_list = collections::make_list((0..50_000).map(Value::Int).collect());
+        let huge_str = Value::Str(ThinArcStr::from("a".repeat(500).as_str()));
+        let mut big_fields = std::collections::HashMap::new();
+        big_fields.insert("data".to_string(), huge_list);
+        big_fields.insert("note".to_string(), huge_str);
+        let big = Value::Instance(Arc::new(FastMutex::new(InstanceData {
+            class: big_cls,
+            fields: big_fields,
+        })));
+        let rendered = display_value(&big);
+        assert!(
+            rendered.len() < 1024,
+            "instance display must stay bounded, got {} bytes",
+            rendered.len()
+        );
+        assert!(rendered.contains("... 49984 more"), "got: {}", rendered);
+        assert!(rendered.contains("... (500 chars)"), "got: {}", rendered);
     }
 }

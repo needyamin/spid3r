@@ -60,7 +60,9 @@ public const K_QUESTIONDOT = 44;
 public const K_QUESTIONQUESTION = 45;
 public const K_FATARROW = 46;
 public const K_INTMIN = 47;
-public const K_EOF = 48;
+public const K_TILDE = 48;
+public const K_DOTDOT = 49;
+public const K_EOF = 50;
 
 // Indexed by kind code; MUST stay in the same order as the constants above.
 // These are the oracle's serialization names (src/oracle.rs token_json).
@@ -73,7 +75,7 @@ public const KIND_NAMES = [
     "Comma", "Colon", "Semi", "Dot", "Arrow",
     "Amp", "AmpAmp", "Pipe", "PipePipe", "Caret",
     "Shl", "Shr", "Question", "QuestionDot", "QuestionQuestion",
-    "FatArrow", "IntMinMagnitude", "Eof",
+    "FatArrow", "IntMinMagnitude", "Tilde", "DotDot", "Eof",
 ];
 
 // The 39 keywords (src/lexer/token.rs Keyword::from_ident). The token VALUE

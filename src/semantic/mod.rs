@@ -145,6 +145,21 @@ struct Checker {
     imported_funcs: HashMap<String, FuncInfo>,
     /// Imported namespace-aliased function signatures (`alias -> fn -> info`).
     imported_ns_funcs: HashMap<String, HashMap<String, FuncInfo>>,
+    /// Transitive ancestor classes loaded across module boundaries for
+    /// inheritance lookup without polluting this module's value scope (LB-39).
+    ancestor_classes: HashMap<String, ClassInfo>,
+    /// Span of the outermost expression of a `Stmt::Expr(e)` currently being
+    /// checked, so void-returning mutators (`xs.sort();`) stay silent when
+    /// discarded as statements and warn only when consumed as values (LB-41).
+    expr_stmt_root: Option<Span>,
+    /// Multi-error collection buffer used by `check_file_collect` (`sp check`, LB-24).
+    collect_errors: bool,
+    errors: Vec<Diagnostic>,
+    /// Per-lexical-scope local slot count (parallel to `scopes`) and the stack
+    /// of function-root scope indices so `check` enforces the VM's 255-local
+    /// limit per function (N-2).
+    scope_slot_counts: Vec<usize>,
+    fn_scope_base: Vec<usize>,
 }
 
 pub fn check(program: &Program, is_main: bool) -> SpidResult<()> {
@@ -168,6 +183,37 @@ pub fn check_file_with_warnings(
     c.check_program(program)?;
     // Warnings surface when a scope closes, which is inside-out; sort them so
     // they read top-to-bottom like the source.
+    c.warnings.sort_by_key(|w| {
+        w.span
+            .as_ref()
+            .map(|s| (s.line, s.col))
+            .unwrap_or((u32::MAX, u32::MAX))
+    });
+    Ok(c.warnings)
+}
+
+/// Like [`check_file_with_warnings`], but collects multiple semantic errors
+/// across statements/functions in a single run instead of stopping at the first
+/// error (LB-24, used by `spid3r check` and the LSP).
+pub fn check_file_collect(
+    program: &Program,
+    is_main: bool,
+    source_file: &str,
+) -> Result<Vec<Diagnostic>, Vec<Diagnostic>> {
+    let mut c = Checker::new(is_main, source_file);
+    c.collect_errors = true;
+    if let Err(e) = c.check_program(program) {
+        c.errors.push(e);
+    }
+    if !c.errors.is_empty() {
+        c.errors.sort_by_key(|d| {
+            d.span
+                .as_ref()
+                .map(|s| (s.line, s.col))
+                .unwrap_or((u32::MAX, u32::MAX))
+        });
+        return Err(c.errors);
+    }
     c.warnings.sort_by_key(|w| {
         w.span
             .as_ref()
@@ -640,6 +686,12 @@ impl Checker {
             narrowed: vec![HashMap::new()],
             imported_funcs: HashMap::new(),
             imported_ns_funcs: HashMap::new(),
+            ancestor_classes: HashMap::new(),
+            expr_stmt_root: None,
+            collect_errors: false,
+            errors: Vec::new(),
+            scope_slot_counts: vec![0],
+            fn_scope_base: Vec::new(),
         }
     }
 
@@ -935,6 +987,8 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     // datetime
     "unix_time",
     "now_ms",
+    "now_us",
+    "now_ns",
     "elapsed_ms",
     "unix_ms",
     "datetime_parts",
@@ -955,6 +1009,19 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "unicode_version",
     // sqlite database (src/stdlib/db.rs)
     "db_open",
+    // Phase 7 additions (LB-27, LB-37, LB-44, LB-45, LB-57)
+    "json_stringify",
+    "exec_shell",
+    "join",
+    "range",
+    "view_of",
+    "format",
+    "to_fixed",
+    "to_sci",
+    "float_bits",
+    "bits_float",
+    "float32_bits",
+    "bits_float32",
 ];
 
 /// GUI natives (`spid3r gui`). Only known when the toolchain is built with the
@@ -996,18 +1063,20 @@ pub fn gui_builtins() -> &'static [&'static str] {
 /// precise static type. Anything not listed returns `Any`.
 fn builtin_return_type(name: &str) -> Option<Ty> {
     Some(match name {
-        "int" | "len" | "abs" | "random_int" | "now" | "now_ms" | "elapsed_ms" | "unix_time"
-        | "unix_ms" => Ty::Int,
+        "int" | "len" | "abs" | "random_int" | "now" | "now_ms" | "now_us" | "now_ns"
+        | "elapsed_ms" | "unix_time" | "unix_ms" | "float_bits" | "float32_bits" => Ty::Int,
         // Every 1-arg scalar math builtin (plus the 2-/3-arg float helpers
         // and the random float generators) answers with a float.
         "float" | "sqrt" | "pow" | "clamp" | "floor" | "ceil" | "round" | "trunc" | "sign"
         | "exp" | "ln" | "log10" | "log2" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan"
-        | "atan2" | "hypot" | "float_or" | "nan" | "inf" | "random_float" | "random_normal" => {
-            Ty::Float
-        }
+        | "atan2" | "hypot" | "float_or" | "nan" | "inf" | "random_float" | "random_normal"
+        | "bits_float" | "bits_float32" => Ty::Float,
         "is_nan" | "is_inf" | "is_ok" | "is_err" => Ty::Bool,
         "secure_compare" | "ed25519_verify" => Ty::Bool,
-        "string" => Ty::Str,
+        "string" | "join" | "format" | "to_fixed" | "to_sci" | "json_write" | "json_stringify" => {
+            Ty::Str
+        }
+        "range" => Ty::Coll("list".to_string(), Some(Box::new(Ty::Int))),
         "bit_and" | "bit_or" | "bit_xor" | "shl" | "shr" => Ty::Int,
         "sha256" | "sha512" | "hmac_sha256" | "pbkdf2_sha256" | "ed25519_sign" => Ty::Str,
         "crc32" | "adler32" => Ty::Int,
@@ -1021,6 +1090,18 @@ fn builtin_return_type(name: &str) -> Option<Ty> {
         "bool" => Ty::Bool,
         "type_of" => Ty::Str,
         "is_failure" => Ty::Bool,
+        // LB-04 / LB-09: operational I/O, process, and codec builtins return Result.
+        "read_file" | "write_file" | "write_file_atomic" | "read_bytes" | "write_bytes"
+        | "rename" | "copy_file" | "file_size" | "file_mtime" | "list_dir" | "file_delete"
+        | "remove_file" | "dir_create" | "dir_remove" | "cwd" | "exe_path" | "chdir"
+        | "env_set" | "spawn_process" | "exec_capture" | "exec_shell" | "random_bytes"
+        | "read_csv" | "parse_csv" | "deflate" | "inflate" | "gzip_compress" | "gunzip"
+        | "zlib_compress" | "unzlib" | "zip_list" | "zip_read" | "msgpack_decode"
+        | "cbor_decode" | "pb_decode" | "png_decode" | "wav_decode" | "tz_info" | "jwt_verify" => {
+            Ty::Coll("result".to_string(), None)
+        }
+        // Lookup builtins with an absent outcome return Option.
+        "env" => Ty::Coll("option".to_string(), None),
         _ => return None,
     })
 }
@@ -1427,38 +1508,7 @@ impl Checker {
                             if seen.contains(&c.name) || self.classes.contains_key(&c.name) {
                                 continue;
                             }
-                            let mut fields = HashMap::new();
-                            for f in &c.fields {
-                                fields.insert(f.name.clone(), (f.vis, f.ty.clone()));
-                            }
-                            let mut methods = HashMap::new();
-                            for m in &c.methods {
-                                let mname = m.name.clone().unwrap_or_default();
-                                methods.insert(
-                                    mname,
-                                    MethodInfo {
-                                        vis: m.vis,
-                                        params: m.params.iter().map(|p| p.ty.clone()).collect(),
-                                        param_names: m
-                                            .params
-                                            .iter()
-                                            .map(|p| p.name.clone())
-                                            .collect(),
-                                        ret: m.ret.clone(),
-                                        min_arity: m.min_arity(),
-                                    },
-                                );
-                            }
-                            let ci = ClassInfo {
-                                parent: c.parent.clone(),
-                                interfaces: c.interfaces.clone(),
-                                fields,
-                                methods,
-                                is_abstract: c.is_abstract,
-                                abstracts: c.abstracts.clone(),
-                                type_params: c.type_params.clone(),
-                                type_bounds: c.type_bounds.clone(),
-                            };
+                            let ci = Self::class_info_from_decl(&c);
                             if let Some(sel) = &selections {
                                 for (exp, loc) in sel {
                                     if exp == &c.name && loc != &c.name && !seen.contains(loc) {
@@ -1467,6 +1517,14 @@ impl Checker {
                                 }
                             }
                             self.classes.insert(c.name.clone(), ci);
+                        }
+                        for c in exports.ancestor_classes {
+                            if !self.classes.contains_key(&c.name)
+                                && !self.ancestor_classes.contains_key(&c.name)
+                            {
+                                self.ancestor_classes
+                                    .insert(c.name.clone(), Self::class_info_from_decl(&c));
+                            }
                         }
                     }
                     for e in exports.enums {
@@ -1632,7 +1690,7 @@ impl Checker {
             let mut required: Vec<(String, String)> = Vec::new();
             let mut cur = ci.parent.clone();
             while let Some(p) = cur {
-                let Some(pc) = self.classes.get(&p).cloned() else {
+                let Some(pc) = self.class_info(&p).cloned() else {
                     break;
                 };
                 for a in &pc.abstracts {
@@ -1647,7 +1705,7 @@ impl Checker {
                     if cn == owner {
                         break;
                     }
-                    let Some(cc) = self.classes.get(&cn).cloned() else {
+                    let Some(cc) = self.class_info(&cn).cloned() else {
                         break;
                     };
                     // A concrete definition (not the abstract declaration).
@@ -1764,26 +1822,73 @@ impl Checker {
                     }
                 }
             }
-            self.check_stmt(s)?;
+            if let Err(d) = self.check_stmt(s) {
+                if self.collect_errors && self.errors.len() < 50 {
+                    self.errors.push(d);
+                    // Bind a placeholder `Any` variable when a `let`/`const`
+                    // initializer failed so later lines don't cascade into
+                    // spurious `unknown name` errors (LB-24).
+                    match s {
+                        Stmt::Let { name, span, .. } | Stmt::Const { name, span, .. }
+                            if !self.scopes.last().is_some_and(|sc| sc.contains_key(name)) =>
+                        {
+                            let _ = self.declare(
+                                name,
+                                span,
+                                VarInfo {
+                                    is_const: matches!(s, Stmt::Const { .. }),
+                                    used: true,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                } else {
+                    return Err(d);
+                }
+            }
         }
         self.pop_scope();
         Ok(())
     }
 
+    fn alloc_local_slots(&mut self, count: usize, span: &Span) -> SpidResult<()> {
+        if let Some(&base) = self.fn_scope_base.last() {
+            let live: usize = self
+                .scope_slot_counts
+                .get(base..)
+                .map(|s| s.iter().sum())
+                .unwrap_or(0);
+            if live + count > 256 {
+                return Err(self.err(span, "too many locals in one function (max 255)"));
+            }
+            if let Some(top) = self.scope_slot_counts.last_mut() {
+                *top += count;
+            }
+        }
+        Ok(())
+    }
+
     fn declare(&mut self, name: &str, span: &Span, mut info: VarInfo) -> SpidResult<()> {
         if name == "_" {
+            self.alloc_local_slots(1, span)?;
             return Ok(());
         }
         // The lint needs the declaration site; every caller already has it.
         info.decl = Some(span.clone());
-        let scope = self.scopes.last_mut().unwrap();
+        let scope = self.scopes.last().unwrap();
         if scope.contains_key(name) {
             return Err(self.err(
                 span,
                 format!("'{}' is already declared in this scope", name),
             ));
         }
-        scope.insert(name.to_string(), info);
+        self.alloc_local_slots(1, span)?;
+        self.scopes
+            .last_mut()
+            .unwrap()
+            .insert(name.to_string(), info);
         Ok(())
     }
 
@@ -1813,6 +1918,16 @@ impl Checker {
         }
     }
 
+    fn is_builtin_name(name: &str) -> bool {
+        BUILTIN_CONSTRUCTORS.contains(&name)
+            || BUILTIN_FUNCTIONS.contains(&name)
+            || matches!(
+                name,
+                "ffi_callback" | "dl_open" | "dl_sym" | "dl_close" | "dl_call"
+            )
+            || gui_builtins().contains(&name)
+    }
+
     fn known(&self, name: &str) -> bool {
         // Host-registered names (embedding API) resolve dynamically.
         self.externals.contains(name)
@@ -1822,13 +1937,44 @@ impl Checker {
             || self.interfaces.contains_key(name)
             || name == "Object"
             || name == "none"
-            || BUILTIN_CONSTRUCTORS.contains(&name)
-            || BUILTIN_FUNCTIONS.contains(&name)
-            || matches!(
-                name,
-                "ffi_callback" | "dl_open" | "dl_sym" | "dl_close" | "dl_call"
-            )
-            || gui_builtins().contains(&name)
+            || Self::is_builtin_name(name)
+    }
+
+    fn class_info(&self, name: &str) -> Option<&ClassInfo> {
+        self.classes
+            .get(name)
+            .or_else(|| self.ancestor_classes.get(name))
+    }
+
+    fn class_info_from_decl(c: &crate::ast::ClassDecl) -> ClassInfo {
+        let mut fields = HashMap::new();
+        for f in &c.fields {
+            fields.insert(f.name.clone(), (f.vis, f.ty.clone()));
+        }
+        let mut methods = HashMap::new();
+        for m in &c.methods {
+            let mname = m.name.clone().unwrap_or_default();
+            methods.insert(
+                mname,
+                MethodInfo {
+                    vis: m.vis,
+                    params: m.params.iter().map(|p| p.ty.clone()).collect(),
+                    param_names: m.params.iter().map(|p| p.name.clone()).collect(),
+                    ret: m.ret.clone(),
+                    min_arity: m.min_arity(),
+                },
+            );
+        }
+        ClassInfo {
+            parent: c.parent.clone(),
+            interfaces: c.interfaces.clone(),
+            fields,
+            methods,
+            is_abstract: c.is_abstract,
+            abstracts: c.abstracts.clone(),
+            type_params: c.type_params.clone(),
+            type_bounds: c.type_bounds.clone(),
+        }
     }
 
     /// Field visibility and declaring class through the inheritance chain.
@@ -1839,7 +1985,7 @@ impl Checker {
             if !seen.insert(c.clone()) {
                 return None; // cycle guard
             }
-            let info = self.classes.get(&c)?;
+            let info = self.class_info(&c)?;
             if let Some((vis, _)) = info.fields.get(field) {
                 return Some((*vis, c));
             }
@@ -2074,7 +2220,7 @@ impl Checker {
             if !seen.insert(c.clone()) {
                 return None; // cycle guard
             }
-            let ci = self.classes.get(&c)?;
+            let ci = self.class_info(&c)?;
             if let Some(m) = ci.methods.get(method) {
                 return Some((m, c));
             }
@@ -2097,6 +2243,7 @@ impl Checker {
     fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
         self.narrowed.push(HashMap::new());
+        self.scope_slot_counts.push(0);
     }
 
     fn lookup_narrowed(&self, name: &str) -> Option<Ty> {
@@ -2163,6 +2310,7 @@ impl Checker {
             {
                 Self::non_null_ty(elem)
             }
+            Ty::Null => Ty::Any,
             other => other.clone(),
         }
     }
@@ -2178,6 +2326,63 @@ impl Checker {
 
     /// Extract `(when_true, when_false)` narrowing maps from a guard condition
     /// (`x != null`, `x == null`, `is_null(x)`, `not ...`, `and`, `or`).
+    fn type_of_tag_ty(tag: &str) -> Option<Ty> {
+        match tag {
+            "int" => Some(Ty::Int),
+            "float" => Some(Ty::Float),
+            "bool" => Some(Ty::Bool),
+            "string" => Some(Ty::Str),
+            "null" => Some(Ty::Null),
+            "list" => Some(Ty::Coll("list".to_string(), None)),
+            "map" => Some(Ty::Coll("map".to_string(), None)),
+            "set" => Some(Ty::Coll("set".to_string(), None)),
+            "bytes" => Some(Ty::Coll("bytes".to_string(), None)),
+            "tuple" => Some(Ty::Coll("tuple".to_string(), None)),
+            _ => None,
+        }
+    }
+
+    fn type_of_arg_ident(e: &Expr) -> Option<&str> {
+        if let Expr::Call { callee, args, .. } = e {
+            if let Expr::Ident(fname, _) = &**callee {
+                if fname == "type_of" && args.len() == 1 {
+                    if let Expr::Ident(name, _) = &args[0] {
+                        return Some(name.as_str());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn check_index_key_ty(&self, ot: &Ty, it: &Ty, span: &Span) -> SpidResult<()> {
+        let needs_int = match ot {
+            Ty::Str => true,
+            Ty::Coll(kind, _) => {
+                matches!(kind.as_str(), "list" | "tuple" | "bytes" | "ring_buffer")
+            }
+            _ => false,
+        };
+        if needs_int {
+            let can_be_int = match it {
+                Ty::Any | Ty::Int => true,
+                Ty::Union(ms) => ms.iter().any(|m| matches!(m, Ty::Int | Ty::Any)),
+                _ => false,
+            };
+            if !can_be_int {
+                return Err(self.mismatch(
+                    span,
+                    format!(
+                        "subscript of {} must be an int, got {}",
+                        ot.name(),
+                        it.name()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn extract_null_guards(&self, cond: &Expr) -> (HashMap<String, Ty>, HashMap<String, Ty>) {
         match cond {
             Expr::Binary { op, l, r, .. } if matches!(op, BinOp::Ne | BinOp::Eq) => {
@@ -2200,6 +2405,45 @@ impl Checker {
                         f_map.insert(name.to_string(), non_null);
                     }
                     return (t_map, f_map);
+                }
+                // LB-56: narrow `type_of(x) == "list"` (and other runtime type tags).
+                let tag_guard = match (
+                    Self::type_of_arg_ident(l),
+                    Self::string_literal(r),
+                    Self::type_of_arg_ident(r),
+                    Self::string_literal(l),
+                ) {
+                    (Some(name), Some(tag), _, _) => Some((name, tag)),
+                    (_, _, Some(name), Some(tag)) => Some((name, tag)),
+                    _ => None,
+                };
+                if let Some((name, tag)) = tag_guard {
+                    let narrow_ty = Self::type_of_tag_ty(tag).or_else(|| {
+                        if self.classes.contains_key(tag) || self.ancestor_classes.contains_key(tag)
+                        {
+                            Some(Ty::Class(tag.to_string()))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(narrow_ty) = narrow_ty {
+                        let mut t_map = HashMap::new();
+                        let mut f_map = HashMap::new();
+                        if *op == BinOp::Eq {
+                            t_map.insert(name.to_string(), narrow_ty.clone());
+                            if narrow_ty == Ty::Null {
+                                let base = self.declared_or_narrowed_ty(name);
+                                f_map.insert(name.to_string(), Self::non_null_ty(&base));
+                            }
+                        } else {
+                            f_map.insert(name.to_string(), narrow_ty.clone());
+                            if narrow_ty == Ty::Null {
+                                let base = self.declared_or_narrowed_ty(name);
+                                t_map.insert(name.to_string(), Self::non_null_ty(&base));
+                            }
+                        }
+                        return (t_map, f_map);
+                    }
                 }
                 (HashMap::new(), HashMap::new())
             }
@@ -2319,6 +2563,7 @@ impl Checker {
 
     fn pop_scope(&mut self) {
         let _ = self.narrowed.pop();
+        let _ = self.scope_slot_counts.pop();
         let scope = match self.scopes.pop() {
             Some(s) => s,
             None => return,
@@ -2371,7 +2616,32 @@ impl Checker {
                 ));
                 dead_reported = true;
             }
-            self.check_stmt(s)?;
+            if let Err(d) = self.check_stmt(s) {
+                if self.collect_errors && self.errors.len() < 50 {
+                    self.errors.push(d);
+                    // Bind a placeholder `Any` variable when a `let`/`const`
+                    // initializer failed so later lines don't cascade into
+                    // spurious `unknown name` errors (LB-24).
+                    match s {
+                        Stmt::Let { name, span, .. } | Stmt::Const { name, span, .. }
+                            if !self.scopes.last().is_some_and(|sc| sc.contains_key(name)) =>
+                        {
+                            let _ = self.declare(
+                                name,
+                                span,
+                                VarInfo {
+                                    is_const: matches!(s, Stmt::Const { .. }),
+                                    used: true,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                } else {
+                    return Err(d);
+                }
+            }
             terminated = matches!(
                 s,
                 Stmt::Return { .. }
@@ -2614,6 +2884,17 @@ impl Checker {
                         }
                     }
                 }
+                if self.scopes.len() == 1 {
+                    if let Some(name) = &f.name {
+                        if Self::is_builtin_name(name) {
+                            self.warnings.push(Diagnostic::warning(
+                                Lint::BuiltinShadow,
+                                f.span.clone(),
+                                format!("function '{}' shadows builtin '{}'", name, name),
+                            ));
+                        }
+                    }
+                }
                 if self.scopes.len() > 1 {
                     if let Some(name) = &f.name {
                         self.declare(
@@ -2644,6 +2925,7 @@ impl Checker {
                 // checker accepts it and the VM compiler then panics on a
                 // `break` bound for an enclosing loop it cannot see).
                 let was_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+                self.fn_scope_base.push(self.scopes.len());
                 self.push_scope();
                 let mut names = HashSet::new();
                 if f.params.len() > 255 {
@@ -2664,6 +2946,9 @@ impl Checker {
                                 ),
                             ));
                         }
+                    }
+                    if let Some(t) = &p.ty {
+                        self.mark_type_used(t);
                     }
                     let class = p.ty.as_ref().and_then(|t| {
                         if self.classes.contains_key(&t.name) {
@@ -2694,6 +2979,7 @@ impl Checker {
                 self.in_main_fn = was_main_fn;
                 self.current_ret = saved_ret;
                 self.pop_scope();
+                self.fn_scope_base.pop();
                 self.in_async = was_async;
                 self.loop_depth = was_loop_depth;
                 self.fn_depth -= 1;
@@ -2701,10 +2987,31 @@ impl Checker {
                 r
             }
             Stmt::Class(c) => {
+                // LB-18: base class, implemented interfaces, field types, and
+                // method signature types all count as uses of imported names.
+                if let Some(p) = &c.parent {
+                    self.mark_used(p);
+                }
+                for iface in &c.interfaces {
+                    self.mark_used(iface);
+                }
+                for f in &c.fields {
+                    if let Some(t) = &f.ty {
+                        self.mark_type_used(t);
+                    }
+                }
                 self.current_class = Some(c.name.clone());
                 self.type_params.push(c.type_params.clone());
                 // method bodies: self + fields in scope
                 for m in &c.methods {
+                    for p in &m.params {
+                        if let Some(t) = &p.ty {
+                            self.mark_type_used(t);
+                        }
+                    }
+                    if let Some(ret) = &m.ret {
+                        self.mark_type_used(ret);
+                    }
                     if m.params.len() > 255 {
                         return Err(
                             self.err(&m.span, "too many parameters in one function (max 255)")
@@ -2735,6 +3042,7 @@ impl Checker {
                     self.in_async = m.is_async;
                     // Fresh loop context per method body (see Stmt::Fn).
                     let was_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+                    self.fn_scope_base.push(self.scopes.len());
                     self.push_scope();
                     self.type_params.push(m.type_params.clone());
                     let is_ctor = m.name.as_deref() == Some("new");
@@ -2808,6 +3116,7 @@ impl Checker {
                     let r = self.check_stmts(&m.body.stmts);
                     self.current_ret = saved_ret;
                     self.pop_scope();
+                    self.fn_scope_base.pop();
                     self.type_params.pop();
                     self.in_async = was_async;
                     self.loop_depth = was_loop_depth;
@@ -2833,6 +3142,15 @@ impl Checker {
                     Some(Expr::New { class, .. }) if self.classes.contains_key(class) => {
                         Some(class.clone())
                     }
+                    Some(Expr::Call { callee, .. }) => match &**callee {
+                        Expr::Ident(class, _)
+                            if !self.funcs.contains_key(class)
+                                && self.classes.contains_key(class) =>
+                        {
+                            Some(class.clone())
+                        }
+                        _ => None,
+                    },
                     _ => ty.as_ref().and_then(|t| {
                         if self.classes.contains_key(&t.name) {
                             Some(t.name.clone())
@@ -2892,12 +3210,17 @@ impl Checker {
                 if let Some(v) = value {
                     let vt = self.type_of(v);
                     if ty.is_none() {
-                        if matches!(v, Expr::Propagate(..)) && vt != Ty::Any {
-                            self.set_narrowed(name.clone(), vt);
-                        } else if let Ty::Class(ref en) = vt {
-                            if self.enums.contains_key(en) {
-                                self.set_narrowed(name.clone(), vt);
+                        let infer_narrow = match &vt {
+                            Ty::Any => false,
+                            Ty::Null => matches!(v, Expr::Method { .. }),
+                            Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Coll(_, _) => true,
+                            Ty::Class(en) => {
+                                matches!(v, Expr::Propagate(..)) || self.enums.contains_key(en)
                             }
+                            _ => matches!(v, Expr::Propagate(..)),
+                        };
+                        if infer_narrow {
+                            self.set_narrowed(name.clone(), vt);
                         }
                     } else if let Some(ref dt) = declared_ty {
                         if matches!(dt, Ty::Nullable(_) | Ty::Union(_)) && vt != Ty::Any {
@@ -2956,7 +3279,17 @@ impl Checker {
                         is_import: false,
                         ..Default::default()
                     },
-                )
+                )?;
+                if ty.is_none() {
+                    let vt = self.type_of(value);
+                    if matches!(
+                        vt,
+                        Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Null | Ty::Coll(_, _)
+                    ) {
+                        self.set_narrowed(name.clone(), vt);
+                    }
+                }
+                Ok(())
             }
             Stmt::If {
                 cond,
@@ -3016,6 +3349,9 @@ impl Checker {
             } => {
                 self.check_expr(iter)?;
                 self.push_scope();
+                // VM allocates 2 hidden iterator slots (`__for_items`, `__for_idx`)
+                // alongside the loop variable(s) (N-2).
+                self.alloc_local_slots(2, s.span())?;
                 self.declare(
                     var,
                     s.span(),
@@ -3150,7 +3486,12 @@ impl Checker {
                 Ok(())
             }
             Stmt::Block(b) => self.check_block(b),
-            Stmt::Expr(e) => self.check_expr(e),
+            Stmt::Expr(e) => {
+                let prev = self.expr_stmt_root.replace(e.span().clone());
+                let r = self.check_expr(e);
+                self.expr_stmt_root = prev;
+                r
+            }
             Stmt::Spawn { callable, .. } => {
                 // Any expression that evaluates to a function: the runtime
                 // reports a clear error when the value is not callable, and a
@@ -3260,11 +3601,16 @@ impl Checker {
         match e {
             Expr::Ident(n, _) if n == "self" => self.current_class.clone(),
             Expr::Ident(n, _) => {
+                if let Some(Ty::Class(c)) = self.lookup_narrowed(n) {
+                    if self.class_info(&c).is_some() {
+                        return Some(c);
+                    }
+                }
                 if let Some(v) = self.lookup(n) {
                     v.class
                         .clone()
                         .or_else(|| match &v.ty {
-                            Some(Ty::Class(c)) if self.classes.contains_key(c) => Some(c.clone()),
+                            Some(Ty::Class(c)) if self.class_info(c).is_some() => Some(c.clone()),
                             _ => None,
                         })
                         .or_else(|| {
@@ -3281,7 +3627,7 @@ impl Checker {
                 }
             }
             other => match self.type_of(other) {
-                Ty::Class(c) if self.classes.contains_key(&c) => Some(c),
+                Ty::Class(c) if self.class_info(&c).is_some() => Some(c),
                 _ => None,
             },
         }
@@ -3456,6 +3802,37 @@ impl Checker {
                 }
             };
             self.check_binop_types(bop, &lt, &rt, bspan)?;
+            // LB-09: concatenating a Result or Option with a string silently formats
+            // `"ok(...)"` / `"some(...)"` at runtime (e.g. `cwd() + "/foo"`).
+            if matches!(bop, BinOp::Add) {
+                let is_res_or_opt = |t: &Ty| match t {
+                    Ty::Coll(k, _) if k == "result" => Some("result"),
+                    Ty::Coll(k, _) if k == "option" => Some("option"),
+                    _ => None,
+                };
+                let warn_kind = if matches!(lt, Ty::Str) {
+                    is_res_or_opt(&rt)
+                } else if matches!(rt, Ty::Str) {
+                    is_res_or_opt(&lt)
+                } else {
+                    None
+                };
+                if let Some(kind) = warn_kind {
+                    let (art, lit) = if kind == "result" {
+                        ("a", "'ok(...)'/'err(...)'")
+                    } else {
+                        ("an", "'some(...)'/'none'")
+                    };
+                    self.warnings.push(Diagnostic::warning(
+                        Lint::ResultInString,
+                        bspan.clone(),
+                        format!(
+                            "concatenating {} {} with a string produces {} literally; call .unwrap() or .unwrap_or(...) first",
+                            art, kind, lit
+                        ),
+                    ));
+                }
+            }
             lt = Self::binary_result_type(bop, &lt, &rt);
         }
         Ok(lt)
@@ -3645,6 +4022,11 @@ impl Checker {
                     if let Some(rt) = builtin_return_type(name) {
                         return rt;
                     }
+                    // LB-40: calling a known class directly (`B()`) returns `Ty::Class("B")`,
+                    // matching `new B()`.
+                    if self.classes.contains_key(name) {
+                        return Ty::Class(name.clone());
+                    }
                     // F5: a signature-carrying function value bound to a name.
                     if let Ty::Fn(Some(sig)) = self
                         .lookup(name)
@@ -3667,6 +4049,15 @@ impl Checker {
                             .map(|t| self.resolve_type(t))
                             .unwrap_or(Ty::Any);
                     }
+                    if name == "class_name" {
+                        return Ty::Str;
+                    }
+                } else if matches!(
+                    self.type_of(object),
+                    Ty::Coll(ref kind, _) if matches!(kind.as_str(), "list" | "vector")
+                ) && matches!(name.as_str(), "sort" | "sort_by" | "reverse")
+                {
+                    return Ty::Null;
                 }
                 Ty::Any
             }
@@ -3692,11 +4083,26 @@ impl Checker {
                 let mut ty = self.type_of(cur);
                 while let Some(fname) = fields.pop() {
                     if let Ty::Class(c) = ty {
-                        if let Some(ci) = self.classes.get(&c) {
-                            if let Some((_, Some(ft))) = ci.fields.get(fname) {
-                                ty = self.resolve_type(ft);
-                                continue;
+                        let mut cur_cls = Some(c);
+                        let mut seen_cls = HashSet::new();
+                        let mut found = None;
+                        while let Some(cn) = cur_cls {
+                            if !seen_cls.insert(cn.clone()) {
+                                break;
                             }
+                            if let Some(ci) = self.class_info(&cn) {
+                                if let Some((_, Some(ft))) = ci.fields.get(fname) {
+                                    found = Some(self.resolve_type(ft));
+                                    break;
+                                }
+                                cur_cls = ci.parent.clone();
+                            } else {
+                                break;
+                            }
+                        }
+                        if let Some(ft) = found {
+                            ty = ft;
+                            continue;
                         }
                     }
                     return Ty::Any;
@@ -3816,7 +4222,7 @@ impl Checker {
             if !seen.insert(c.clone()) {
                 return false;
             }
-            cur = self.classes.get(&c).and_then(|ci| ci.parent.clone());
+            cur = self.class_info(&c).and_then(|ci| ci.parent.clone());
         }
         false
     }
@@ -3828,7 +4234,7 @@ impl Checker {
             if !seen.insert(c.clone()) {
                 return false;
             }
-            if let Some(ci) = self.classes.get(&c) {
+            if let Some(ci) = self.class_info(&c) {
                 if ci.interfaces.iter().any(|i| i == iface) {
                     return true;
                 }
@@ -3840,13 +4246,28 @@ impl Checker {
         false
     }
 
-    fn check_type_expr(&self, t: &TypeExpr) -> SpidResult<()> {
+    fn mark_type_used(&mut self, t: &TypeExpr) {
+        self.mark_used(&t.name);
+        for arg in &t.args {
+            self.mark_type_used(arg);
+        }
+        for u in &t.union {
+            self.mark_used(&u.name);
+            for arg in &u.args {
+                self.mark_type_used(arg);
+            }
+        }
+    }
+
+    fn check_type_expr(&mut self, t: &TypeExpr) -> SpidResult<()> {
         self.check_type_name(&t.name, &t.span)?;
+        self.mark_used(&t.name);
         for arg in &t.args {
             self.check_type_expr(arg)?;
         }
         for u in &t.union {
             self.check_type_name(&u.name, &u.span)?;
+            self.mark_used(&u.name);
             for arg in &u.args {
                 self.check_type_expr(arg)?;
             }
@@ -3892,7 +4313,7 @@ impl Checker {
     }
 
     fn check_generic_instantiation(
-        &self,
+        &mut self,
         kind: &str,
         name: &str,
         tparams: &[String],
@@ -4122,6 +4543,7 @@ impl Checker {
                 // never bound to a loop outside the literal (see the Stmt::Fn
                 // path for the full rationale).
                 let was_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+                self.fn_scope_base.push(self.scopes.len());
                 self.push_scope();
                 let mut names = HashSet::new();
                 if f.params.len() > 255 {
@@ -4165,6 +4587,7 @@ impl Checker {
                 let r = self.check_stmts(&f.body.stmts);
                 self.current_ret = saved_ret;
                 self.pop_scope();
+                self.fn_scope_base.pop();
                 self.in_async = was_async;
                 self.loop_depth = was_loop_depth;
                 self.fn_depth -= 1;
@@ -4267,6 +4690,7 @@ impl Checker {
                                 format!("cannot index with nullable type {}", it.detail_name()),
                             ));
                         }
+                        self.check_index_key_ty(&ot, &it, span)?;
                         // A module namespace is a read-only view of the
                         // module: its `public const` exports cannot be
                         // rebound through the alias (`mu["VERSION"] = 1`).
@@ -4314,8 +4738,10 @@ impl Checker {
                         }
                         let recv = self.type_of(object);
                         if let Ty::Class(c) = recv {
-                            if let Some((_, Some(ft))) =
-                                self.classes.get(&c).and_then(|ci| ci.fields.get(name))
+                            if let Some((_, Some(ft))) = self
+                                .field_decl(&c, name)
+                                .and_then(|(_, dc)| self.class_info(&dc))
+                                .and_then(|ci| ci.fields.get(name))
                             {
                                 let want = self.resolve_type(ft);
                                 let got = self.type_of(value);
@@ -4369,7 +4795,32 @@ impl Checker {
                     }
                     return Ok(());
                 }
-                if let Expr::Ident(name, _) = &**callee {
+                if let Expr::Ident(name, callee_span) = &**callee {
+                    // LB-38: `2 ^ 10` desugars in the parser via `bit_call` with
+                    // `callee_span == span`; warn when both operands are integer literals.
+                    if name == "bit_xor"
+                        && args.len() == 2
+                        && callee_span == span
+                        && matches!(&args[0], Expr::Int(_, _))
+                        && matches!(&args[1], Expr::Int(_, _))
+                    {
+                        self.warnings.push(Diagnostic::warning(
+                            Lint::BitwiseXorLiteral,
+                            span.clone(),
+                            "'^' is bitwise XOR; use pow() for exponentiation",
+                        ));
+                    }
+                    // LB-04: `len(list_dir(d))` fails at runtime because `len` does not unwrap Result.
+                    if name == "len"
+                        && args.len() == 1
+                        && matches!(self.type_of(&args[0]), Ty::Coll(ref k, _) if k == "result")
+                    {
+                        self.warnings.push(Diagnostic::warning(
+                            Lint::ResultInString,
+                            span.clone(),
+                            "passing a result directly to len() fails at runtime; call .unwrap() or check .is_ok() first",
+                        ));
+                    }
                     // A call is a READ of the callee: `f()` uses `f`. Without
                     // this the unused-variable lint fired on every closure held
                     // in a variable and then called.
@@ -4445,6 +4896,11 @@ impl Checker {
                                 format!("{} expects {}, got {}", name, want, args.len()),
                             ));
                         }
+                    } else if let Some(ci) = self.classes.get(name).cloned() {
+                        // LB-40: `ClassName(args)` constructs an instance just
+                        // like `new ClassName(args)`, so check generics,
+                        // abstractness, and constructor arity/named args here too.
+                        self.check_class_ctor_call(name, &ci, type_args, args, span, name)?;
                     } else {
                         // F5: a signature-carrying function value bound to a
                         // name (`let g = f`, a nested fn, an imported fn
@@ -4602,9 +5058,24 @@ impl Checker {
                             }
                         }
                         None => {
-                            return Err(
-                                self.err(span, format!("class '{}' has no method '{}'", cls, name))
-                            )
+                            if name == "class_name" {
+                                // LB-22: built-in runtime class identity method
+                                // available on every class instance.
+                                if !args.is_empty() {
+                                    return Err(self.err(
+                                        span,
+                                        format!(
+                                            "method 'class_name' expects 0 argument(s), got {}",
+                                            args.len()
+                                        ),
+                                    ));
+                                }
+                            } else {
+                                return Err(self.err(
+                                    span,
+                                    format!("class '{}' has no method '{}'", cls, name),
+                                ));
+                            }
                         }
                     }
                     // argument type checking against the method signature
@@ -4627,6 +5098,40 @@ impl Checker {
                                 }
                             }
                         }
+                    }
+                } else {
+                    let recv_ty = self.type_of(object);
+                    // LB-21: reject method calls on primitive scalars at check time,
+                    // matching the runtime error wording.
+                    if matches!(recv_ty, Ty::Int | Ty::Float | Ty::Bool | Ty::Null) {
+                        return Err(
+                            self.err(span, format!("{} values have no methods", recv_ty.name()))
+                        );
+                    }
+                    // LB-41: warn when an in-place mutator (`sort`/`sort_by`/`reverse`)
+                    // that always returns `null` is used in a value-producing position.
+                    if matches!(
+                        recv_ty,
+                        Ty::Coll(ref kind, _) if matches!(kind.as_str(), "list" | "vector")
+                    ) && matches!(
+                        name.as_str(),
+                        "sort" | "sort_by" | "sort_by_key" | "reverse"
+                    ) && self.expr_stmt_root.as_ref() != Some(span)
+                    {
+                        let hint = if name == "sort" {
+                            " (sort mutates in place; use sorted() for a new list)"
+                        } else if name == "sort_by" {
+                            " (sort_by mutates in place; use sorted_by() for a new list)"
+                        } else if name == "sort_by_key" {
+                            " (sort_by_key mutates in place; use sorted_by_key() for a new list)"
+                        } else {
+                            " (mutates in place)"
+                        };
+                        self.warnings.push(Diagnostic::warning(
+                            Lint::VoidMethodResult,
+                            span.clone(),
+                            format!("the result of {}() is always null{}", name, hint),
+                        ));
                     }
                 }
                 Ok(())
@@ -4652,6 +5157,7 @@ impl Checker {
                         format!("cannot index with nullable type {}", it.detail_name()),
                     ));
                 }
+                self.check_index_key_ty(&ot, &it, span)?;
                 Ok(())
             }
             Expr::Field { object, name, span } => {
@@ -4695,12 +5201,12 @@ impl Checker {
                             }
                         }
                         recv_class = self
-                            .classes
-                            .get(&cls)
+                            .field_decl(&cls, fname)
+                            .and_then(|(_, decl_cls)| self.class_info(&decl_cls))
                             .and_then(|ci| ci.fields.get(fname))
                             .and_then(|(_, ft)| ft.as_ref())
                             .and_then(|ft| match self.resolve_type(ft) {
-                                Ty::Class(next) if self.classes.contains_key(&next) => Some(next),
+                                Ty::Class(next) if self.class_info(&next).is_some() => Some(next),
                                 _ => None,
                             });
                     } else {
@@ -4715,6 +5221,8 @@ impl Checker {
                 args,
                 span,
             } => {
+                // LB-18: instantiating an imported class counts as a use.
+                self.mark_used(class);
                 // An imported public name (e.g. a class re-exported by a
                 // module) is in scope as a variable even though its class body
                 // is not in this file; accept it as constructible. Locally
@@ -4727,51 +5235,8 @@ impl Checker {
                     return Err(self.err(span, format!("unknown class '{}'", class)));
                 }
                 if let Some(ci) = self.classes.get(class).cloned() {
-                    let _ = self.check_generic_instantiation(
-                        "class",
-                        class,
-                        &ci.type_params,
-                        &ci.type_bounds,
-                        type_args,
-                        span,
-                    )?;
-                    if ci.is_abstract {
-                        return Err(self.err(
-                            span,
-                            format!(
-                                "cannot instantiate the abstract class '{}' (subclass it and \
-                                 implement its abstract methods)",
-                                class
-                            ),
-                        ));
-                    }
-                    if let Some(mi) = self.method_sig(class, "new") {
-                        if Self::has_named_args(args) {
-                            let names = mi.param_names.clone();
-                            self.check_named_args(
-                                args,
-                                &names,
-                                mi.min_arity,
-                                &format!("new {}", class),
-                                span,
-                            )?;
-                        } else if args.len() < mi.min_arity || args.len() > mi.arity() {
-                            let want = if mi.min_arity == mi.arity() {
-                                format!("{} argument(s)", mi.arity())
-                            } else {
-                                format!("{} to {} argument(s)", mi.min_arity, mi.arity())
-                            };
-                            return Err(self.err(
-                                span,
-                                format!("new {} expects {}, got {}", class, want, args.len()),
-                            ));
-                        }
-                    } else if !args.is_empty() {
-                        return Err(self.err(
-                            span,
-                            format!("new {} expects 0 argument(s), got {}", class, args.len()),
-                        ));
-                    }
+                    let label = format!("new {}", class);
+                    self.check_class_ctor_call(class, &ci, type_args, args, span, &label)?;
                 } else if class == "Object" && !args.is_empty() {
                     return Err(self.err(
                         span,
@@ -4800,5 +5265,57 @@ impl Checker {
                 self.check_expr(inner)
             }
         }
+    }
+
+    /// Shared constructor validation for both `new Class(args)` and `Class(args)` (LB-40).
+    fn check_class_ctor_call(
+        &mut self,
+        class: &str,
+        ci: &ClassInfo,
+        type_args: &[TypeExpr],
+        args: &[Expr],
+        span: &Span,
+        label: &str,
+    ) -> SpidResult<()> {
+        let _ = self.check_generic_instantiation(
+            "class",
+            class,
+            &ci.type_params,
+            &ci.type_bounds,
+            type_args,
+            span,
+        )?;
+        if ci.is_abstract {
+            return Err(self.err(
+                span,
+                format!(
+                    "cannot instantiate the abstract class '{}' (subclass it and \
+                     implement its abstract methods)",
+                    class
+                ),
+            ));
+        }
+        if let Some(mi) = self.method_sig(class, "new") {
+            if Self::has_named_args(args) {
+                let names = mi.param_names.clone();
+                self.check_named_args(args, &names, mi.min_arity, label, span)?;
+            } else if args.len() < mi.min_arity || args.len() > mi.arity() {
+                let want = if mi.min_arity == mi.arity() {
+                    format!("{} argument(s)", mi.arity())
+                } else {
+                    format!("{} to {} argument(s)", mi.min_arity, mi.arity())
+                };
+                return Err(self.err(
+                    span,
+                    format!("{} expects {}, got {}", label, want, args.len()),
+                ));
+            }
+        } else if !args.is_empty() {
+            return Err(self.err(
+                span,
+                format!("{} expects 0 argument(s), got {}", label, args.len()),
+            ));
+        }
+        Ok(())
     }
 }

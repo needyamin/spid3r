@@ -157,6 +157,7 @@ impl Capability {
                 "run_payload",
                 "run_payload_strict",
                 "exec_capture",
+                "exec_shell",
             ],
             Capability::Network => &[
                 "tcp_listen",

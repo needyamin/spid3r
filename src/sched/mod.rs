@@ -410,7 +410,7 @@ impl MutexData {
             while state.locked {
                 if !sliced && !crate::budget::active_wall_armed() {
                     let _blocked = enter_blocked();
-                    state = self.cv.wait(state).unwrap();
+                    state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
                 } else {
                     sliced = true;
                     if let Some(msg) = crate::budget::active_wall_message() {
@@ -420,7 +420,7 @@ impl MutexData {
                     let (guard, _timeout) = self
                         .cv
                         .wait_timeout(state, std::time::Duration::from_millis(50))
-                        .unwrap();
+                        .unwrap_or_else(|e| e.into_inner());
                     state = guard;
                 }
             }
@@ -599,7 +599,7 @@ impl TaskHandle {
             while r.is_none() {
                 if !sliced && !crate::budget::active_wall_armed() {
                     let _blocked = enter_blocked();
-                    r = self.state.cv.wait(r).unwrap();
+                    r = self.state.cv.wait(r).unwrap_or_else(|e| e.into_inner());
                 } else {
                     sliced = true;
                     if let Some(msg) = crate::budget::active_wall_message() {
@@ -610,7 +610,7 @@ impl TaskHandle {
                         .state
                         .cv
                         .wait_timeout(r, std::time::Duration::from_millis(50))
-                        .unwrap();
+                        .unwrap_or_else(|e| e.into_inner());
                     r = guard;
                 }
             }
@@ -1061,8 +1061,27 @@ impl Scheduler {
                     thrown: None,
                 }
             });
-            self.enqueue(wrapped);
-            self.grow_for_queue();
+            let cancel_state = handle.state.clone();
+            if self.enqueue(wrapped) {
+                self.grow_for_queue();
+            } else {
+                // N-8: wall-clock expired while queue was at capacity; fail the
+                // unqueued task cleanly without exceeding `queue_cap`.
+                let msg = crate::budget::active_wall_message()
+                    .unwrap_or_else(|| "wall-clock limit exceeded".to_string());
+                {
+                    let mut r = cancel_state
+                        .result
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *r = Some(TaskOutcome {
+                        result: Err(msg),
+                        thrown: None,
+                    });
+                    cancel_state.cv.notify_all();
+                }
+                task_finished(&self.inner);
+            }
             handle
         }
     }
@@ -1072,21 +1091,22 @@ impl Scheduler {
     /// producer grows the pool first — the queued jobs may all be blocked, in
     /// which case extra workers are the only way to drain — and then parks
     /// until a worker takes a job. Workers signal `space_cv` while holding the
-    /// queue lock, so a producer cannot miss the wakeup.
+    /// queue lock, so a producer cannot miss the wakeup. Returns `false` if
+    /// the wall-clock deadline expired while the queue was full (N-8).
     #[cfg(not(target_arch = "wasm32"))]
-    fn enqueue(&self, job: Job) {
+    fn enqueue(&self, job: Job) -> bool {
         let mut job = Some(job);
         {
-            let mut q = self.inner.queue.lock().unwrap();
+            let mut q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
             if q.len() < self.inner.queue_cap {
                 q.push_back(job.take().expect("job"));
                 drop(q);
                 self.inner.cv.notify_one();
-                return;
+                return true;
             }
         }
         self.grow_for_queue();
-        let mut q = self.inner.queue.lock().unwrap();
+        let mut q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
         let mut sliced = false;
         while q.len() >= self.inner.queue_cap {
             if !sliced && !crate::budget::active_wall_armed() {
@@ -1098,9 +1118,8 @@ impl Scheduler {
             } else {
                 sliced = true;
                 if crate::budget::active_wall_exceeded() {
-                    // Wall-clock already expired; stop waiting so the caller
-                    // returns to the engine poll and aborts cleanly.
-                    break;
+                    // Wall-clock already expired; do not push past `queue_cap` (N-8).
+                    return false;
                 }
                 let (guard, _timeout) = self
                     .inner
@@ -1113,6 +1132,7 @@ impl Scheduler {
         q.push_back(job.take().expect("job"));
         drop(q);
         self.inner.cv.notify_one();
+        true
     }
 
     /// Grow the pool so every outstanding job has a worker (audit A-3). A
@@ -1570,12 +1590,17 @@ pub fn sleep_ms(ms: i64) -> Result<(), String> {
 /// (`now_ms() - now() == 0` at the same instant). Before the unification each
 /// builtin initialised its own start instant, which made `now()` disagree with
 /// `now_ms()` by however long had elapsed between their first calls.
+#[cfg(not(target_arch = "wasm32"))]
+fn monotonic_elapsed() -> std::time::Duration {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    start.elapsed()
+}
+
 pub fn now_ms() -> i64 {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-        let start = START.get_or_init(std::time::Instant::now);
-        start.elapsed().as_millis() as i64
+        monotonic_elapsed().as_millis() as i64
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -1583,6 +1608,30 @@ pub fn now_ms() -> i64 {
         // the value non-decreasing, starting at 0 like the native origin.
         static START_COUNTER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
         START_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Monotonic microsecond clock sharing the same process-wide origin as `now_ms()` (LB-43).
+pub fn now_us() -> i64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        monotonic_elapsed().as_micros().min(i64::MAX as u128) as i64
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        now_ms().saturating_mul(1_000)
+    }
+}
+
+/// Monotonic nanosecond clock sharing the same process-wide origin as `now_ms()` (LB-43).
+pub fn now_ns() -> i64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        monotonic_elapsed().as_nanos().min(i64::MAX as u128) as i64
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        now_ms().saturating_mul(1_000_000)
     }
 }
 

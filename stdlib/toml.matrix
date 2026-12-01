@@ -46,6 +46,11 @@ class TomlParser {
     private let line;
 
     fn new (text) {
+        // LB-07: strip optional UTF-8 BOM so Windows/PowerShell-generated TOML
+        // lockfiles parse cleanly from line 1.
+        if len(text) > 0 and ord(text.slice(0, 1)) == 65279 {
+            text = text.slice(1, len(text));
+        }
         self.src = text;
         self.pos = 0;
         self.line = 1;

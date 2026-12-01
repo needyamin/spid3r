@@ -249,6 +249,47 @@ impl Parser {
         }
     }
 
+    /// LB-50: expect the terminating `;` of a `let`/`const` statement. When the
+    /// next token sits on a later line (e.g. an unterminated `let x = if ... { ... } else { ... }`),
+    /// anchor the diagnostic on the end of the unterminated statement rather
+    /// than on the innocent following declaration.
+    fn expect_stmt_semi(&mut self, stmt_kw: &str, stmt_start: &Span) -> SpidResult<()> {
+        if self.eat(&TokenKind::Semi) {
+            return Ok(());
+        }
+        let prev = self.prev_span();
+        let cur = self.span();
+        if !self.at(&TokenKind::Eof) && cur.line > prev.line {
+            let prev_line = prev.line;
+            let mut d = err_at(
+                Phase::Parser,
+                prev,
+                format!(
+                    "expected ';' to end this {} (before {} on line {})",
+                    stmt_kw,
+                    describe(self.kind()),
+                    cur.line
+                ),
+            );
+            if stmt_start.line != prev_line {
+                d = d.with_note(format!(
+                    "{} statement started at line {}:{}",
+                    stmt_kw, stmt_start.line, stmt_start.col
+                ));
+            }
+            return Err(d);
+        }
+        Err(err_at(
+            Phase::Parser,
+            if self.at(&TokenKind::Eof) { prev } else { cur },
+            format!(
+                "expected ';' after {}, found {}",
+                stmt_kw,
+                describe(self.kind())
+            ),
+        ))
+    }
+
     fn expect_ident(&mut self) -> SpidResult<(String, Span)> {
         match self.kind().clone() {
             TokenKind::Ident(s) => {
@@ -732,15 +773,19 @@ impl Parser {
         let mut seen_default = false;
         if !self.at(&TokenKind::RParen) {
             loop {
-                if self.at(&TokenKind::Dot) {
+                if self.at(&TokenKind::DotDot) || self.at(&TokenKind::Dot) {
                     if !allow_variadic {
                         return Err(self.err_here(
                             "variadic '...' is only supported on extern fn declarations",
                         ));
                     }
-                    self.expect(&TokenKind::Dot, "'.'")?;
-                    self.expect(&TokenKind::Dot, "'.'")?;
-                    self.expect(&TokenKind::Dot, "'.'")?;
+                    if self.eat(&TokenKind::DotDot) {
+                        self.expect(&TokenKind::Dot, "'.'")?;
+                    } else {
+                        self.expect(&TokenKind::Dot, "'.'")?;
+                        self.expect(&TokenKind::Dot, "'.'")?;
+                        self.expect(&TokenKind::Dot, "'.'")?;
+                    }
                     if params.is_empty() {
                         return Err(self.err_here(
                             "variadic extern fn requires at least one fixed parameter before '...'",
@@ -1174,6 +1219,7 @@ impl Parser {
                 .expect(&TokenKind::LBrace, "'{'")
                 .map(|()| self.prev_span())?;
             let mut stmts = Vec::new();
+            let mut max_depth = 0usize;
             while !self.at(&TokenKind::RBrace) {
                 if self.at(&TokenKind::Eof) {
                     return Err(err_at(
@@ -1183,8 +1229,12 @@ impl Parser {
                     ));
                 }
                 let stmt_start = self.pos;
+                self.expr_depth = 0;
                 match self.parse_statement() {
-                    Ok(s) => stmts.push(s),
+                    Ok(s) => {
+                        max_depth = max_depth.max(self.expr_depth);
+                        stmts.push(s);
+                    }
                     Err(d) if self.recovering => {
                         if !self.record_recovery_err(d, stmt_start) {
                             break;
@@ -1194,6 +1244,7 @@ impl Parser {
                 }
             }
             let end = self.expect_kw_rbrace()?;
+            self.expr_depth = max_depth;
             Ok(Block {
                 stmts,
                 span: join(start, end),
@@ -1341,8 +1392,8 @@ impl Parser {
         self.expect(&TokenKind::RParen, "')' after the names")?;
         self.expect(&TokenKind::Assign, "'=' before the value")?;
         let value = self.parse_expr()?;
-        let span = join(start, value.span().clone());
-        self.expect(&TokenKind::Semi, "';' after the let")?;
+        let span = join(start.clone(), value.span().clone());
+        self.expect_stmt_semi("let", &start)?;
         Ok(Stmt::LetTuple {
             vis,
             names,
@@ -1373,7 +1424,7 @@ impl Parser {
             None
         };
         if with_semi {
-            self.expect(&TokenKind::Semi, "';' after let")?;
+            self.expect_stmt_semi("let", &sp)?;
         }
         Ok(Stmt::Let {
             vis: Vis::Private,
@@ -1394,7 +1445,7 @@ impl Parser {
         };
         self.expect(&TokenKind::Assign, "'=' in const declaration")?;
         let value = self.parse_expr()?;
-        self.expect(&TokenKind::Semi, "';' after const")?;
+        self.expect_stmt_semi("const", &sp)?;
         Ok(Stmt::Const {
             vis: Vis::Private,
             name,
@@ -1480,7 +1531,9 @@ impl Parser {
 
     fn parse_if_expr_after_kw(&mut self, sp: Span) -> SpidResult<Expr> {
         let cond = self.parse_expr()?;
+        let mut max_depth = self.expr_depth;
         let then = self.parse_value_block()?;
+        max_depth = max_depth.max(self.expr_depth);
         let mut els = None;
         if self.eat_kw(Keyword::Elif) {
             let elif_sp = self.prev_span();
@@ -1495,6 +1548,7 @@ impl Parser {
             let nested = self.parse_if_expr_after_kw(elif_sp);
             self.depth -= 1;
             let nested = nested?;
+            max_depth = max_depth.max(self.expr_depth);
             let span = nested.span().clone();
             els = Some(Block {
                 stmts: vec![Stmt::Expr(nested)],
@@ -1516,6 +1570,7 @@ impl Parser {
                 let nested = self.parse_if_expr();
                 self.depth -= 1;
                 let nested = nested?;
+                max_depth = max_depth.max(self.expr_depth);
                 let span = nested.span().clone();
                 els = Some(Block {
                     stmts: vec![Stmt::Expr(nested)],
@@ -1523,8 +1578,12 @@ impl Parser {
                 });
             } else {
                 els = Some(self.parse_value_block()?);
+                max_depth = max_depth.max(self.expr_depth);
             }
         }
+        let depth = max_depth + 1;
+        self.check_expr_depth(depth)?;
+        self.expr_depth = depth;
         let end_span = els
             .as_ref()
             .map(|b| b.span.clone())
@@ -1544,6 +1603,7 @@ impl Parser {
         let start = self.expect_kw(Keyword::Match)?;
         self.expect(&TokenKind::LParen, "'(' after match")?;
         let scrutinee = self.parse_expr()?;
+        let mut max_depth = self.expr_depth;
         self.expect(&TokenKind::RParen, "')' after the matched value")?;
         self.expect(&TokenKind::LBrace, "'{' to open the match arms")?;
         let mut arms = Vec::new();
@@ -1558,7 +1618,9 @@ impl Parser {
                 self.in_match_guard = true;
                 let g = self.parse_expr();
                 self.in_match_guard = prev;
-                Some(g?)
+                let g = g?;
+                max_depth = max_depth.max(self.expr_depth);
+                Some(g)
             } else {
                 None
             };
@@ -1566,9 +1628,12 @@ impl Parser {
             // `=> expr` and `=> { statements; value }` are both accepted; the
             // bare form is wrapped in a one-statement block.
             let body = if self.at(&TokenKind::LBrace) && !self.is_map_literal_at_lbrace() {
-                self.parse_value_block()?
+                let b = self.parse_value_block()?;
+                max_depth = max_depth.max(self.expr_depth);
+                b
             } else {
                 let e = self.parse_expr()?;
+                max_depth = max_depth.max(self.expr_depth);
                 let span = e.span().clone();
                 Block {
                     stmts: vec![Stmt::Expr(e)],
@@ -1586,6 +1651,9 @@ impl Parser {
             let _ = self.eat(&TokenKind::Comma);
         }
         let end = self.expect_kw_rbrace()?;
+        let depth = max_depth + 1;
+        self.check_expr_depth(depth)?;
+        self.expr_depth = depth;
         Ok(Expr::Match {
             scrutinee: Box::new(scrutinee),
             arms,
@@ -2071,9 +2139,22 @@ impl Parser {
         Ok(left)
     }
 
+    #[inline(never)]
+    fn parse_dotdot_tail(&mut self, left: Expr, depth: &mut usize) -> SpidResult<Expr> {
+        let right = self.parse_shift()?;
+        *depth = (*depth).max(self.expr_depth) + 1;
+        if *depth > MAX_EXPR_CHAIN {
+            return Err(self.chain_depth_err());
+        }
+        Ok(bit_call("range", left, right))
+    }
+
     fn parse_cmp(&mut self) -> SpidResult<Expr> {
         let mut left = self.parse_shift()?;
         let mut depth = self.expr_depth;
+        if self.eat(&TokenKind::DotDot) {
+            left = self.parse_dotdot_tail(left, &mut depth)?;
+        }
         loop {
             let op = match self.kind() {
                 TokenKind::EqEq => BinOp::Eq,
@@ -2085,8 +2166,12 @@ impl Parser {
                 _ => break,
             };
             self.pos += 1;
-            let right = self.parse_shift()?;
-            depth = depth.max(self.expr_depth) + 1;
+            let mut right = self.parse_shift()?;
+            let mut rdepth = self.expr_depth;
+            if self.eat(&TokenKind::DotDot) {
+                right = self.parse_dotdot_tail(right, &mut rdepth)?;
+            }
+            depth = depth.max(rdepth) + 1;
             if depth > MAX_EXPR_CHAIN {
                 return Err(self.chain_depth_err());
             }
@@ -2200,6 +2285,27 @@ impl Parser {
         Ok(left)
     }
 
+    #[inline(never)]
+    fn parse_tilde_unary(&mut self, sp: Span) -> SpidResult<Expr> {
+        self.pos += 1;
+        let e = self.parse_unary()?;
+        let depth = self.expr_depth + 1;
+        if depth > MAX_EXPR_CHAIN {
+            return Err(self.chain_depth_err());
+        }
+        self.expr_depth = depth;
+        let span = join(sp.clone(), e.span().clone());
+        // LB-31: unary bitwise NOT `~x` desugars to `bit_xor(x, -1)` (two's complement).
+        // Keeping `callee_span = sp` (`~`) ensures `callee_span != span`, so the
+        // `BitwiseXorLiteral` (`^`) lint never false-fires on `~5`.
+        Ok(Expr::Call {
+            callee: Box::new(Expr::Ident("bit_xor".to_string(), sp.clone())),
+            type_args: Vec::new(),
+            args: vec![e, Expr::Int(-1, sp)],
+            span,
+        })
+    }
+
     fn parse_unary(&mut self) -> SpidResult<Expr> {
         if self.depth >= MAX_PARSE_DEPTH {
             return Err(err_at(
@@ -2255,6 +2361,9 @@ impl Parser {
                 expr: Box::new(e),
                 span,
             });
+        }
+        if self.at(&TokenKind::Tilde) {
+            return self.parse_tilde_unary(sp);
         }
         if self.at(&TokenKind::Minus) {
             self.pos += 1;
@@ -2603,28 +2712,7 @@ impl Parser {
                 }
                 Ok(Expr::Ident(name, sp))
             }
-            TokenKind::Kw(Keyword::New) => {
-                self.pos += 1;
-                let (class, _) = self.expect_ident()?;
-                let type_args = if self.eat(&TokenKind::Lt) {
-                    self.parse_type_arg_list()?
-                } else {
-                    Vec::new()
-                };
-                let args = self.parse_args()?;
-                let depth = self.expr_depth + 1;
-                if depth > MAX_EXPR_CHAIN {
-                    return Err(self.chain_depth_err());
-                }
-                self.expr_depth = depth;
-                let span = join(sp, self.prev_span());
-                Ok(Expr::New {
-                    class,
-                    type_args,
-                    args,
-                    span,
-                })
-            }
+            TokenKind::Kw(Keyword::New) => self.parse_new_expr(sp),
             TokenKind::Kw(Keyword::Fn) | TokenKind::Kw(Keyword::Async) => self.parse_fn_expr(),
             TokenKind::LBrace => self.parse_map_literal(sp),
             TokenKind::LBracket => self.parse_list_literal(sp),
@@ -2682,14 +2770,78 @@ impl Parser {
     }
 
     #[inline(never)]
+    fn parse_new_expr(&mut self, sp: Span) -> SpidResult<Expr> {
+        self.pos += 1;
+        let (class, cls_sp) = self.expect_ident()?;
+        // LB-23: `new module.Class(args)` (and chained `new a.b.Class(args)`)
+        // constructs a class exported on a module namespace map by desugaring
+        // to the equivalent `module.Class(args)` call.
+        if self.eat(&TokenKind::Dot) {
+            let mut object = Expr::Ident(class, cls_sp);
+            let (mut member, mut mem_sp) = self.expect_ident()?;
+            while self.eat(&TokenKind::Dot) {
+                let fspan = join(object.span().clone(), mem_sp);
+                object = Expr::Field {
+                    object: Box::new(object),
+                    name: member,
+                    span: fspan,
+                };
+                let next = self.expect_ident()?;
+                member = next.0;
+                mem_sp = next.1;
+            }
+            if self.eat(&TokenKind::Lt) {
+                let _ = self.parse_type_arg_list()?;
+            }
+            let args = self.parse_args()?;
+            let depth = self.expr_depth + 1;
+            if depth > MAX_EXPR_CHAIN {
+                return Err(self.chain_depth_err());
+            }
+            self.expr_depth = depth;
+            let span = join(sp, self.prev_span());
+            return Ok(Expr::Method {
+                object: Box::new(object),
+                name: member,
+                args,
+                span,
+            });
+        }
+        let type_args = if self.eat(&TokenKind::Lt) {
+            self.parse_type_arg_list()?
+        } else {
+            Vec::new()
+        };
+        let args = self.parse_args()?;
+        let depth = self.expr_depth + 1;
+        if depth > MAX_EXPR_CHAIN {
+            return Err(self.chain_depth_err());
+        }
+        self.expr_depth = depth;
+        let span = join(sp, self.prev_span());
+        Ok(Expr::New {
+            class,
+            type_args,
+            args,
+            span,
+        })
+    }
+
+    #[inline(never)]
     fn parse_fn_expr(&mut self) -> SpidResult<Expr> {
         let proto = self.parse_fn(true, None, false)?;
+        let depth = self.expr_depth + 1;
+        self.check_expr_depth(depth)?;
+        self.expr_depth = depth;
         Ok(Expr::Fn(Box::new(proto)))
     }
 
     #[inline(never)]
     fn parse_ident_arrow(&mut self, name: String, sp: Span) -> SpidResult<Expr> {
         let body = self.parse_arrow_body()?;
+        let depth = self.expr_depth + 1;
+        self.check_expr_depth(depth)?;
+        self.expr_depth = depth;
         let span = join(sp.clone(), body.span.clone());
         Ok(Expr::Fn(Box::new(FnProto {
             vis: Vis::Private,
@@ -2721,6 +2873,9 @@ impl Parser {
         };
         self.expect(&TokenKind::FatArrow, "'=>' after arrow parameters")?;
         let body = self.parse_arrow_body()?;
+        let depth = self.expr_depth + 1;
+        self.check_expr_depth(depth)?;
+        self.expr_depth = depth;
         let span = join(sp, body.span.clone());
         Ok(Expr::Fn(Box::new(FnProto {
             vis: Vis::Private,
@@ -3271,5 +3426,40 @@ mod audit_fix_tests {
             .expect("spawn 2 MB test thread")
             .join()
             .expect("MAX_EXPR_CHAIN check/lower/compile must not overflow 2 MB stack");
+    }
+
+    /// Phase 4 / N-4: nested control-flow expressions (`fn`, `if`, `match`)
+    /// must propagate their inner `expr_depth` upward so stacking closures +
+    /// chains cannot exceed `MAX_EXPR_CHAIN`.
+    #[test]
+    fn n4_nested_closures_and_if_propagate_expr_depth() {
+        // Closure body has 300-deep `+` chain, followed by 300 more `+ 1` outside
+        // (left-associative): true AST height ~603 > MAX_EXPR_CHAIN (512) with
+        // minimal nesting (self.depth << 64).
+        let chain300 = (0..300).map(|_| "1").collect::<Vec<_>>().join("+");
+        let tail300 = "+1".repeat(300);
+        let src = format!(
+            "fn main() {{ let x = (fn() {{ return {chain300}; }})(){tail300}; return x; }}"
+        );
+        let file: std::sync::Arc<str> = std::sync::Arc::from("n4_closures.matrix");
+        let err = parse_file(&src, file).expect_err("deep closure+chain nesting must fail parse");
+        assert!(
+            err.message.contains("expression chain deeper than"),
+            "expected N-4 depth cap error, got: {}",
+            err.message
+        );
+
+        // Same check through value-position `if`: deep `then` branch is NOT masked
+        // by a shallow `else` branch; max(cond, then, else) + 1 propagates out.
+        let src_if = format!(
+            "fn main() {{ let x = (if true {{ {chain300} }} else {{ 0 }}){tail300}; return x; }}"
+        );
+        let file_if: std::sync::Arc<str> = std::sync::Arc::from("n4_if.matrix");
+        let err_if = parse_file(&src_if, file_if).expect_err("deep if+chain nesting must fail");
+        assert!(
+            err_if.message.contains("expression chain deeper than"),
+            "expected N-4 depth cap error on if-expr, got: {}",
+            err_if.message
+        );
     }
 }

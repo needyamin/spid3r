@@ -786,4 +786,58 @@ fn import_hardened_under_sandbox_and_basedir() {
         String::from_utf8_lossy(&out_bd_ok.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&out_bd_ok.stdout).trim(), "7");
+
+    // 4. Phase 4 / N-6: under `security.deny_filesystem = true`, disk imports
+    //    are refused before reading/parsing (no path or token disclosure), while
+    //    embedded stdlib imports (`semver`) continue to work.
+    let deny_ini = dir.join("deny_fs.ini");
+    std::fs::write(&deny_ini, "[security]\ndeny_filesystem = true\n").unwrap();
+    write_in(&dir, "secret_mod.matrix", "let UNIQUE_LEAK_TOKEN = @;\n");
+    let p_deny_disk = write_in(
+        &dir,
+        "try_deny_disk.matrix",
+        "import \"secret_mod\";\nfn main() { return 0; }\n",
+    );
+    let out_deny = Command::new(bin())
+        .env("SPID3R_INI", &deny_ini)
+        .args(["run", p_deny_disk.to_str().unwrap()])
+        .current_dir(&dir)
+        .output()
+        .expect("spawn spid3r");
+    assert_eq!(out_deny.status.code(), Some(1));
+    let err_deny = String::from_utf8_lossy(&out_deny.stderr);
+    assert!(
+        err_deny.contains("denied"),
+        "deny_filesystem must refuse disk import before reading: {err_deny}"
+    );
+    assert!(
+        !err_deny.contains("UNIQUE_LEAK_TOKEN") && !err_deny.contains("secret_mod.matrix"),
+        "deny_filesystem diagnostic leaked path or token: {err_deny}"
+    );
+
+    let p_deny_emb = write_in(
+        &dir,
+        "try_deny_emb.matrix",
+        "import \"semver\";\nfn main() { println(compare(\"1.2.3\", \"1.2.3\") == 0); return 0; }\n",
+    );
+    let out_emb = Command::new(bin())
+        .env("SPID3R_INI", &deny_ini)
+        .args(["run", p_deny_emb.to_str().unwrap()])
+        .current_dir(&dir)
+        .output()
+        .expect("spawn spid3r");
+    assert_eq!(
+        out_emb.status.code(),
+        Some(0),
+        "embedded stdlib import must work under deny_filesystem: {}",
+        String::from_utf8_lossy(&out_emb.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out_emb.stdout).trim(), "true");
+
+    // 5. Phase 4 / N-6: under `--sandbox`, even a parse error in a sibling
+    //    `.matrix` import must not reveal its disk path or offending token text.
+    assert!(
+        !err_b.contains("broken_mod.matrix") && !err_b.contains('@'),
+        "sandboxed import parse error leaked disk path or offending token: {err_b}"
+    );
 }
