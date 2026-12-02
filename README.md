@@ -15,10 +15,10 @@
 </table>
 </div>
 
-<p align="center">
+
   <strong>⚡ One Frontend. Four Backends. Zero Runtime Dependencies.</strong><br/>
   A general-purpose programming language (<code>.matrix</code> / <code>.mt</code>) with identical semantics across AST interpreter, bytecode VM, LLVM native AOT, and WebAssembly.
-</p>
+
 
 <p align="center">
   <img width="800" alt="Spid3r Programming Language" src="https://github.com/user-attachments/assets/cc61998d-95f0-408f-942f-ec4b1256c4ac" />
@@ -53,7 +53,7 @@ cargo install --path . --no-default-features
 
 | Platform / Tool | How to Install |
 | :--- | :--- |
-| **Windows** | **[Microsoft Store](https://apps.microsoft.com/detail/9NPH5XX0F6KF?hl=en&gl=BD&ocid=pdpshare)** (`9NPH5XX0F6KF`) or `Spid3r-Setup-<ver>.exe` from [Releases](https://github.com/needyamin/spid3r/releases) (includes LLVM, `spkm-gui`, `spid3r-control`, and opt-in Desktop shortcut) |
+| **Windows** | **[Microsoft Store](https://apps.microsoft.com/detail/9NPH5XX0F6KF?hl=en&gl=BD&ocid=pdpshare)** (`9NPH5XX0F6KF`) [Releases](https://github.com/needyamin/spid3r/releases) (includes LLVM, `spkm-gui`, `spid3r-control`, and opt-in Desktop shortcut) |
 | **Linux / macOS** | `install.sh` installs into `~/.spid3r/bin` with interactive `PATH` & Desktop shortcut prompts |
 | **Native AOT / GUI** | Requires **LLVM 23.1+** (`native`) and OS WebView (`gui` — WebView2 / WebKit2GTK / WKWebView) |
 | **Editor Support** | Install **`ANSNEWTECH.spid3r-formatter`** from [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=ANSNEWTECH.spid3r-formatter) or [Open VSX](https://open-vsx.org/vscode/item?itemName=ANSNEWTECH.spid3r-formatter) (auto-recommended via `.vscode/extensions.json`) |

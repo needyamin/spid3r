@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 280" width="880" height="280" role="img">
-<title>Spid3r enterprise spkg architecture: wheels, atomic vendoring, signed registries, audit, SBOM, auto-FFI, and global tools</title>
-<desc>A Spid3r package combines a spider.toml manifest (dependencies, dev-dependencies, optional-dependencies, [ffi], and [bin]) with src/ and optional prebuilt native/&lt;target&gt;/ binaries. spkg install resolves local paths, Git, directory registries, and HTTPS registries (supporting per-target wheels, SPID3R_REGISTRY_TOKEN Bearer auth, --frozen, --offline, --dev, and --extra), staging files atomically into vendor/&lt;pkg&gt;/ and locking source plus native SHA-256 digests in spider.lock. spkg verify, spkg audit, and spkg freeze --sbom check vendor hashes, signed registry metadata (registry.toml.sig, index.txt.sig, yanked.txt.sig, advisories.txt.sig), and export CycloneDX 1.5 SBOMs. yamc / spid3r build re-verifies vendor hashes against spider.lock before auto-linking [ffi] libraries, and spkg tool compiles [bin] entrypoints into isolated .matrixc shims. Zero install-time build scripts run.</desc>
+<title>Spid3r package architecture (spkm, spkm-gui, spkg): wheels, atomic vendoring, signed registries, audit, SBOM, auto-FFI, and global tools</title>
+<desc>A Spid3r package combines a spider.toml manifest (dependencies, dev-dependencies, optional-dependencies, [ffi], and [bin]) with src/ and optional prebuilt native/&lt;target&gt;/ binaries. Both spkm (CLI + spkm-gui desktop manager) and spkg install from local paths, Git, directory registries, and HTTPS registries (spid3r-spkg.github.io, supporting per-target wheels, SPID3R_REGISTRY_TOKEN Bearer auth, --frozen, --offline, --dev, and --extra), staging files atomically into vendor/&lt;pkg&gt;/ and locking source plus native SHA-256 digests in spider.lock. verify, audit, and freeze --sbom check vendor hashes, signed registry metadata (registry.toml.sig, index.txt.sig, yanked.txt.sig, advisories.txt.sig), and export CycloneDX 1.5 SBOMs. yamc / spid3r build re-verifies vendor hashes against spider.lock before auto-linking [ffi] libraries, and spkg tool compiles [bin] entrypoints into isolated .matrixc shims. Zero install-time build scripts run.</desc>
 <defs>
 <marker id="pa" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
 <path d="M2 1L8 5L2 9" fill="none" stroke="#94A3B8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
@@ -8,7 +8,7 @@
 </defs>
 <rect x="0" y="0" width="880" height="280" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
 
-<text x="440" y="28" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700" fill="#0F172A">Enterprise Package Lifecycle (spkg / spid3r pkg)</text>
+<text x="440" y="28" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700" fill="#0F172A">Enterprise Package Lifecycle (spkm · spkm-gui · spkg)</text>
 
 <rect x="24" y="84" width="148" height="96" rx="8" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1"/>
 <text x="98" y="106" text-anchor="middle" dominant-baseline="central" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600" fill="#0F172A">spider.toml</text>
@@ -32,7 +32,7 @@
 
 <rect x="380" y="84" width="152" height="96" rx="8" fill="#F0FDFA" stroke="#0D9488" stroke-width="1"/>
 <text x="456" y="106" text-anchor="middle" dominant-baseline="central" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600" fill="#134E4A">audit &amp; SBOM</text>
-<text x="456" y="128" text-anchor="middle" dominant-baseline="central" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" fill="#0F766E">spkg verify / audit</text>
+<text x="456" y="128" text-anchor="middle" dominant-baseline="central" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" fill="#0F766E">spkm / spkg verify · audit</text>
 <text x="456" y="146" text-anchor="middle" dominant-baseline="central" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" fill="#0F766E">freeze --sbom (CDX)</text>
 <text x="456" y="164" text-anchor="middle" dominant-baseline="central" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10" fill="#0F766E">--frozen · --offline</text>
 

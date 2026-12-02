@@ -1,7 +1,11 @@
 # Normalize text files to LF across all platforms so tools/scripts and
 # `spid3r fmt --check` behave identically on Windows, macOS, and Linux.
 * text=auto eol=lf
-*.matrix text eol=lf
+# Exclude `.matrix` and `.mt` from GitHub Linguist auto-detection so `.mt` is
+# not misclassified as Wolfram Language / Mathematica until Spid3r is
+# registered upstream in github-linguist/linguist (`languages.yml`).
+*.matrix text eol=lf linguist-detectable=false
+*.mt text eol=lf linguist-detectable=false
 *.rs text eol=lf
 *.toml text eol=lf
 *.sh text eol=lf
@@ -15,6 +19,5 @@
 *.ico binary
 *.bmp binary
 *.matrixc binary
-# A plugin guest module is committed with its sample; keep git from ever
-# normalising its bytes.
+# WebAssembly runtime binaries (`web/spid3r.wasm`).
 *.wasm binary
