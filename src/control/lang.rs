@@ -497,7 +497,7 @@ fn spawn_unix_terminal(
             .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|e| format!("cannot launch macOS Terminal: {}", e))?;
-        return Ok("Terminal.app".to_string());
+        Ok("Terminal.app".to_string())
     }
     #[cfg(not(target_os = "macos"))]
     {
