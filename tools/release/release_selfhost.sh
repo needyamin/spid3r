@@ -396,11 +396,14 @@ cmd_build() {
   fi
 
   # N-1 release hygiene: ensure Stage-0 binary reports the exact Cargo.toml version.
+  # Note: `spid3r --version` prints a multi-line banner starting with a blank line,
+  # so check the full output rather than only line 1.
   if [ -n "$stage0" ] && [ -x "$stage0" ]; then
-    local s0_ver
-    s0_ver="$("$stage0" --version 2>/dev/null | tr -d '\r' | head -n 1 || true)"
-    if ! printf '%s' "$s0_ver" | grep -Fq "$version"; then
-      echo "FAIL: Stage-0 binary ($stage0) reports '$s0_ver', expected Cargo.toml version '$version' (N-1)" >&2
+    local s0_ver s0_ver_line
+    s0_ver="$("$stage0" --version 2>/dev/null | tr -d '\r' || true)"
+    s0_ver_line="$(printf '%s\n' "$s0_ver" | grep -E 'Version|spid3r' | head -n 1 || true)"
+    if ! printf '%s\n' "$s0_ver" | grep -Fq "$version"; then
+      echo "FAIL: Stage-0 binary ($stage0) reports '${s0_ver_line:-<empty>}', expected Cargo.toml version '$version' (N-1)" >&2
       exit 1
     fi
   fi
