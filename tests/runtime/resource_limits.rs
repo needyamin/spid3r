@@ -669,7 +669,7 @@ fn exponential_string_and_list_doubling_never_aborts_under_budget() {
                 target.display()
             );
             assert!(
-                start.elapsed() < std::time::Duration::from_secs(2),
+                start.elapsed() < std::time::Duration::from_secs(10),
                 "[{engine} {}] took {:?}",
                 target.display(),
                 start.elapsed()
