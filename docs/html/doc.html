@@ -1940,7 +1940,7 @@ fn main() {
               <tr>
                 <td><code>spid3r run &lt;file&gt;</code> · <code>sp run</code></td>
                 <td><code>--engine vm|tree</code>, <code>--prof</code>, <code>--budget N</code>, <code>--max-call-depth N</code>, <code>--coverage</code>, <code>--no-opt</code>, <code>--sandbox</code></td>
-                <td>Compile &amp; execute <code>.matrix</code>/<code>.mt</code> immediately (default: <code>spvm</code> bytecode VM).</td>
+                <td>Execute <code>.matrix</code>/<code>.mt</code> or precompiled v3 <code>.matrixc</code> directly (default: <code>spvm</code> bytecode VM; exits <code>4</code> on tamper).</td>
               </tr>
               <tr>
                 <td><code>spid3r check &lt;file&gt;</code></td>
@@ -3273,7 +3273,7 @@ fn main() {
               <tr>
                 <td><code>[modules]</code> · <code>[security]</code></td>
                 <td><code>path</code>, <code>disable</code>, <code>assert_active</code> · <code>basedir</code>, <code>disable_natives</code>, <code>deny_*</code></td>
-                <td>Import search roots, module/assert toggles, script capability filters.</td>
+                <td>Import search roots, module/assert toggles, and script capability filters (<code>basedir</code> denies dangling symlinks fail-closed; <code>config validate</code> warns if <code>basedir</code> is set with <code>deny_process = false</code>).</td>
               </tr>
               <tr>
                 <td><code>[packages]</code> · <code>[paths]</code> · <code>[cache]</code></td>
@@ -3426,7 +3426,7 @@ disable_natives =</div>
           A <strong><code>Chunk</code></strong> packs 65 opcodes, constant pools, nested <code>Arc</code> prototypes, and source spans inside a SHA-256-verified v3 <code>.matrixc</code> container (exits <code>4</code> on tamper; forward <code>1.x</code> compatible). <strong>Frames</strong> preserve lexical module globals and cap recursion at <strong>1,000</strong> catchable frames, while <code>try</code>/<code>catch</code>/<code>finally</code> restores operand-stack depth cleanly.
         </p>
         <p id="vm-optimizer">
-          The <strong>optimizer</strong> applies oracle-identical constant folding, peepholes, dead-code elimination, and <code>while</code> loop rotation (<code>--no-opt</code> disables optimization + runtime superinstructions cleanly).
+          The <strong>optimizer</strong> applies oracle-identical constant folding, peepholes, dead-code elimination, and <code>while</code> loop rotation, backed by pre-decoded <code>DecodedOp</code> dispatch, zero-upvalue frame pooling, monomorphic map caching, and <code>O(N)</code> linear string append across <code>tree</code>, <code>vm</code>, and LLVM AOT (<code>--no-opt</code> disables optimization + runtime superinstructions cleanly). LLVM AOT also applies guarded unannotated <code>(int...) -&gt; int|bool</code> specialization at proven-integer call sites with catchable recursion-depth guards.
         </p>
         <p id="vm-budget">
           Embedders enforce step limits (<code>--budget N</code>) and script-level native capability filters (<code>--sandbox</code>, <code>[security]</code>, <code>Engine::deny</code>). Native AOT binaries always execute with full OS user authority.

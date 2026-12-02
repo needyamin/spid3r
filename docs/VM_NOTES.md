@@ -106,9 +106,11 @@ two_local_append_with_rhs_rebinds_and_reads`). `s = s + s` stays generic.
 Measured: 26.2 ms -> 11.6 ms at 30k appends, 69.0 -> 12.1 ms at 60k —
 scaling 2.63x -> 1.04x per doubling; all eight perf floors PASS.
 
-## Phase 0 Disclosure: VM-1 Trial-Division Fingerprint (Scheduled for Removal in Phase 3)
+**Follow-up landed (Master Plan Phase 3):** linear `O(N)` string append now covers constant rhs (`StrAppendLocalConst`), two-local rhs (`BinOpLocal2Set`), and call-result rhs (`s = s + f(x)` via `StrAppendMark` / `StrAppendFinish` inside `run_decoded_loop`, keeping uncaptured pending locals alive across calls), plus matching `O(N)` append in the tree interpreter (`FastSlots`) and LLVM AOT (`spid3r_str_build` in-place tail append).
 
-**Status:** disclosed in Phase 0 (2026-11-22); guarded by `tests/vm_integrity_guard.rs`; scheduled for deletion in Phase 3.
+## Phase 0 Disclosure: VM-1 Trial-Division Fingerprint (RESOLVED)
+
+**Status:** resolved (Master Plan Phase 2) — `tests/engines/vm_integrity_guard.rs` now locks `REGION2_MAX_COUNT = 0`; general pre-decoded `DecodedOp` dispatch, zero-upvalue `frame_pool`, multi-arity `exec_pure_leaf_slice`, and monomorphic map inline caching replaced legacy deep lookahead.
 
 An audit of `src/vm/mod.rs` found two legacy deep bytecode-lookahead regions (`N > 14` bytes ahead of `ip`) added prior to the Phase 0 integrity policy:
 

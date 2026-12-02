@@ -1,4 +1,9 @@
 fn main() -> std::process::ExitCode {
+    // Standalone CLI starts strictly single-threaded; every thread-spawning
+    // path (`sched`, `stdlib`, `control`, `eventloop`) calls
+    // `mark_multithreaded()` before spawning, letting single-threaded `run`
+    // and `exec` scripts reuse the zero-lock `FastMutex` fast path.
+    spid3r_lang::value::enter_single_thread_process();
     // `env::args()` panics on an argument that is not valid UTF-8 (on Unix a
     // filename may be arbitrary bytes). `args_os` lets us replace the invalid
     // ones lossily and still run, instead of aborting before any code runs.

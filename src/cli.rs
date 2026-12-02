@@ -1983,8 +1983,7 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
             manifest.entry().to_string()
         }
     };
-    let (src, file_arc) = read_source(&file)?;
-    reject_gui_source(&file, &src, file_arc.clone())?;
+    let is_bytecode = is_bytecode_path(Path::new(&file));
     // `args()` must see the program's arguments, not the interpreter's argv.
     crate::stdlib::set_script_args(script_args.clone());
     // `--max-steps` is a documented alias of `--budget`: one feature, two
@@ -2023,6 +2022,62 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
     if max_call_depth.is_none() {
         max_call_depth = crate::budget::configured_max_call_depth(&cfg);
     }
+    if is_bytecode {
+        if engine_set && engine != "vm" {
+            return Err(usage(
+                "cannot run compiled .matrixc bytecode with --engine tree or --native; omit --engine or use --engine vm",
+            ));
+        }
+        let bytes =
+            std::fs::read(&file).map_err(|e| usage(&format!("cannot read '{}': {}", file, e)))?;
+        let script = match deserialize_vmfunc(&bytes) {
+            Ok(s) => s,
+            Err(d) => {
+                eprintln!("{}", d.render());
+                return Ok(EXIT_BYTECODE);
+            }
+        };
+        let file_name: Arc<str> = Arc::from(file.as_str());
+        let dirs = modules::default_module_dirs();
+        let mut vm = Vm::new(file_name, dirs);
+        if no_opt {
+            vm.set_opt_enabled(false);
+        }
+        vm.set_budget(budget.map(crate::budget::Budget::new));
+        if let Some(n) = max_call_depth {
+            vm.set_max_call_depth(n);
+        }
+        vm.set_wall_clock(run_limits.0.clone());
+        vm.set_mem_limit(run_limits.1.clone());
+        if prof {
+            vm.enable_profiling();
+        }
+        if coverage {
+            vm.enable_coverage();
+        }
+        let result = vm.run_compiled(Arc::new(script));
+        if prof {
+            eprint!("{}", vm.profiling_report());
+            if no_opt {
+                eprintln!("optimizer: disabled (--no-opt)");
+            } else {
+                eprintln!("optimizer: precompiled (.matrixc)");
+            }
+        }
+        if coverage {
+            if let Some(c) = vm.coverage() {
+                eprint!("{}", c.report());
+                if let Some(path) = &coverage_out {
+                    if let Err(e) = std::fs::write(path, c.lcov()) {
+                        eprintln!("cannot write coverage to '{}': {}", path, e);
+                    }
+                }
+            }
+        }
+        return result;
+    }
+    let (src, file_arc) = read_source(&file)?;
+    reject_gui_source(&file, &src, file_arc.clone())?;
     // The `spid3r.engine` config key ("Default engine for `spid3r run` when
     // --engine is omitted", per the schema) was historically declared but
     // never read — the CLI used its own default regardless. An explicit
@@ -4894,6 +4949,9 @@ fn cmd_config(args: &[String]) -> Result<i32, Diagnostic> {
             let cfg = crate::config::snapshot();
             let mut problems = crate::config::validate(&cfg);
             problems.extend(crate::config::pin_problems(&cfg));
+            for note in crate::config::security_advisories(&cfg) {
+                eprintln!("{}", crate::runtime_info::redact_diagnostic(&note));
+            }
             if problems.is_empty() {
                 println!("ok");
                 Ok(EXIT_OK)
@@ -6101,5 +6159,45 @@ mod tests {
                 assert!(is_dir_on_path(&tmp, Some(pv.as_os_str())));
             }
         }
+    }
+
+    #[test]
+    fn run_accepts_matrixc_valid_corrupt_and_rejects_tree() {
+        let dir = std::env::temp_dir().join(format!("spid3r_run_matrixc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("app.matrix");
+        let bc_path = dir.join("app.matrixc");
+        std::fs::write(&src_path, "fn main() { return 0; }\n").unwrap();
+
+        let compile_rc = super::cmd_compile(&[
+            src_path.to_string_lossy().into_owned(),
+            "-o".to_string(),
+            bc_path.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert_eq!(compile_rc, super::EXIT_OK);
+
+        // Valid .matrixc runs cleanly via `spid3r run`
+        let run_rc = super::cmd_run(&[bc_path.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(run_rc, super::EXIT_OK);
+
+        // `--engine tree` on .matrixc fails with usage error
+        let tree_err = super::cmd_run(&[
+            "--engine".to_string(),
+            "tree".to_string(),
+            bc_path.to_string_lossy().into_owned(),
+        ]);
+        assert!(tree_err.is_err());
+
+        // Corrupt .matrixc exits with EXIT_BYTECODE (4)
+        let mut raw = std::fs::read(&bc_path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xFF;
+        std::fs::write(&bc_path, &raw).unwrap();
+        let corrupt_rc = super::cmd_run(&[bc_path.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(corrupt_rc, super::EXIT_BYTECODE);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

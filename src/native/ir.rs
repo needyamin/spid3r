@@ -817,9 +817,421 @@ fn is_scalar_type_expr(te: &crate::ast::TypeExpr) -> Option<&'static str> {
     }
 }
 
-/// AOT-5: collect top-level typed non-generic functions that are declared once,
-/// never reassigned, have no default parameters, and accept/return at least one
-/// unboxed scalar (`int`, `float`, `bool`).
+fn make_scalar_type_expr(name: &str, span: crate::diagnostics::Span) -> crate::ast::TypeExpr {
+    crate::ast::TypeExpr {
+        name: name.to_string(),
+        args: Vec::new(),
+        nullable: false,
+        union: Vec::new(),
+        span,
+    }
+}
+
+fn stmts_always_return(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Return { .. } | Stmt::Throw { .. } => return true,
+            Stmt::Block(b) => {
+                if stmts_always_return(&b.stmts) {
+                    return true;
+                }
+            }
+            Stmt::If {
+                then,
+                elifs,
+                els: Some(eb),
+                ..
+            } if stmts_always_return(&then.stmts)
+                && elifs.iter().all(|(_, b)| stmts_always_return(&b.stmts))
+                && stmts_always_return(&eb.stmts) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Collect every `return expr;` expression inside `stmts` (not descending into
+/// nested function/class bodies). Returns `false` if any bare `return;` or
+/// `try` block is encountered so unannotated inference stays strictly sound.
+fn collect_return_exprs<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a Expr>) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Return { value: Some(e), .. } => out.push(e),
+            Stmt::Return { value: None, .. } | Stmt::Try { .. } => return false,
+            Stmt::Block(b) => {
+                if !collect_return_exprs(&b.stmts, out) {
+                    return false;
+                }
+            }
+            Stmt::If {
+                then, elifs, els, ..
+            } => {
+                if !collect_return_exprs(&then.stmts, out) {
+                    return false;
+                }
+                for (_, b) in elifs {
+                    if !collect_return_exprs(&b.stmts, out) {
+                        return false;
+                    }
+                }
+                if let Some(eb) = els {
+                    if !collect_return_exprs(&eb.stmts, out) {
+                        return false;
+                    }
+                }
+            }
+            Stmt::While { body, .. } | Stmt::ForIn { body, .. } => {
+                if !collect_return_exprs(&body.stmts, out) {
+                    return false;
+                }
+            }
+            Stmt::ForC { body, .. } => {
+                if !collect_return_exprs(&body.stmts, out) {
+                    return false;
+                }
+            }
+            Stmt::Fn(_) | Stmt::Class(_) | Stmt::Interface(_) | Stmt::Enum(_) => {}
+            _ => {}
+        }
+    }
+    true
+}
+
+fn expr_has_calls(e: &Expr) -> bool {
+    match e {
+        Expr::Call { .. }
+        | Expr::Method { .. }
+        | Expr::New { .. }
+        | Expr::Super { .. }
+        | Expr::SuperCall { .. }
+        | Expr::Spawn { .. } => true,
+        Expr::Unary { expr, .. }
+        | Expr::Await(expr, _)
+        | Expr::Propagate(expr, _)
+        | Expr::NamedArg { value: expr, .. } => expr_has_calls(expr),
+        Expr::Binary { l, r, .. }
+        | Expr::Logical { l, r, .. }
+        | Expr::Coalesce { l, r, .. }
+        | Expr::Assign {
+            target: l,
+            value: r,
+            ..
+        }
+        | Expr::Index {
+            object: l,
+            index: r,
+            ..
+        } => expr_has_calls(l) || expr_has_calls(r),
+        Expr::Field { object, .. } | Expr::OptField { object, .. } => expr_has_calls(object),
+        Expr::List(xs, _) => xs.iter().any(expr_has_calls),
+        Expr::If {
+            cond, then, els, ..
+        } => {
+            expr_has_calls(cond)
+                || block_has_calls(&then.stmts)
+                || els.as_ref().is_some_and(|b| block_has_calls(&b.stmts))
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_has_calls(scrutinee)
+                || arms.iter().any(|a| {
+                    a.guard.as_ref().is_some_and(expr_has_calls) || block_has_calls(&a.body.stmts)
+                })
+        }
+        Expr::Fn(_) => false,
+        _ => false,
+    }
+}
+
+fn block_has_calls(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Let { value, .. } => value.as_ref().is_some_and(expr_has_calls),
+        Stmt::Const { value, .. }
+        | Stmt::LetTuple { value, .. }
+        | Stmt::Expr(value)
+        | Stmt::Throw { value, .. } => expr_has_calls(value),
+        Stmt::Return { value, .. } => value.as_ref().is_some_and(expr_has_calls),
+        Stmt::If {
+            cond,
+            then,
+            elifs,
+            els,
+            ..
+        } => {
+            expr_has_calls(cond)
+                || block_has_calls(&then.stmts)
+                || elifs
+                    .iter()
+                    .any(|(c, b)| expr_has_calls(c) || block_has_calls(&b.stmts))
+                || els.as_ref().is_some_and(|b| block_has_calls(&b.stmts))
+        }
+        Stmt::While { cond, body, .. } => expr_has_calls(cond) || block_has_calls(&body.stmts),
+        Stmt::ForIn { iter, body, .. } => expr_has_calls(iter) || block_has_calls(&body.stmts),
+        Stmt::ForC {
+            init,
+            cond,
+            post,
+            body,
+            ..
+        } => {
+            block_has_calls(std::slice::from_ref(init.as_ref()))
+                || expr_has_calls(cond)
+                || expr_has_calls(post)
+                || block_has_calls(&body.stmts)
+        }
+        Stmt::Block(b) => block_has_calls(&b.stmts),
+        Stmt::Try {
+            body,
+            catch,
+            finally,
+            ..
+        } => {
+            block_has_calls(&body.stmts)
+                || catch
+                    .as_ref()
+                    .is_some_and(|c| block_has_calls(&c.body.stmts))
+                || finally.as_ref().is_some_and(|b| block_has_calls(&b.stmts))
+        }
+        Stmt::Spawn { .. } => true,
+        Stmt::Fn(_) | Stmt::Class(_) | Stmt::Interface(_) | Stmt::Enum(_) => false,
+        _ => false,
+    })
+}
+
+fn block_has_loops(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::While { .. } | Stmt::ForIn { .. } | Stmt::ForC { .. } => true,
+        Stmt::Block(b) => block_has_loops(&b.stmts),
+        Stmt::If {
+            then, elifs, els, ..
+        } => {
+            block_has_loops(&then.stmts)
+                || elifs.iter().any(|(_, b)| block_has_loops(&b.stmts))
+                || els.as_ref().is_some_and(|b| block_has_loops(&b.stmts))
+        }
+        Stmt::Try {
+            body,
+            catch,
+            finally,
+            ..
+        } => {
+            block_has_loops(&body.stmts)
+                || catch
+                    .as_ref()
+                    .is_some_and(|c| block_has_loops(&c.body.stmts))
+                || finally.as_ref().is_some_and(|b| block_has_loops(&b.stmts))
+        }
+        _ => false,
+    })
+}
+
+fn is_pure_bool_expr_for_raw(
+    e: &Expr,
+    int_vars: &HashSet<String>,
+    raw_fns: &HashMap<String, FnProto>,
+    shadowed: &HashSet<String>,
+    self_bool_name: Option<&str>,
+    self_arity: usize,
+) -> bool {
+    let empty_ulists = HashMap::new();
+    let empty_strs = HashSet::new();
+    match e {
+        Expr::Bool(..) => true,
+        Expr::Unary {
+            op: UnOp::Not,
+            expr,
+            ..
+        } => is_pure_bool_expr_for_raw(
+            expr,
+            int_vars,
+            raw_fns,
+            shadowed,
+            self_bool_name,
+            self_arity,
+        ),
+        Expr::Logical { l, r, .. } => {
+            is_pure_bool_expr_for_raw(l, int_vars, raw_fns, shadowed, self_bool_name, self_arity)
+                && is_pure_bool_expr_for_raw(
+                    r,
+                    int_vars,
+                    raw_fns,
+                    shadowed,
+                    self_bool_name,
+                    self_arity,
+                )
+        }
+        Expr::Binary {
+            op: BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne,
+            l,
+            r,
+            ..
+        } => {
+            is_pure_int_expr_with_strs(l, int_vars, &empty_ulists, &empty_strs, raw_fns, shadowed)
+                && is_pure_int_expr_with_strs(
+                    r,
+                    int_vars,
+                    &empty_ulists,
+                    &empty_strs,
+                    raw_fns,
+                    shadowed,
+                )
+        }
+        Expr::Call {
+            callee,
+            type_args,
+            args,
+            ..
+        } if type_args.is_empty() => {
+            if let Expr::Ident(fn_name, _) = &**callee {
+                if shadowed.contains(fn_name) {
+                    return false;
+                }
+                if self_bool_name == Some(fn_name.as_str()) && args.len() == self_arity {
+                    return args.iter().all(|a| {
+                        is_pure_int_expr_with_strs(
+                            a,
+                            int_vars,
+                            &empty_ulists,
+                            &empty_strs,
+                            raw_fns,
+                            shadowed,
+                        )
+                    });
+                }
+                if let Some(rproto) = raw_fns.get(fn_name) {
+                    if rproto.ret.as_ref().and_then(is_scalar_type_expr) == Some("bool")
+                        && rproto.params.len() == args.len()
+                    {
+                        return rproto.params.iter().zip(args.iter()).all(|(p, a)| {
+                            match p.ty.as_ref().and_then(is_scalar_type_expr) {
+                                Some("int") => is_pure_int_expr_with_strs(
+                                    a,
+                                    int_vars,
+                                    &empty_ulists,
+                                    &empty_strs,
+                                    raw_fns,
+                                    shadowed,
+                                ),
+                                None => true,
+                                _ => false,
+                            }
+                        });
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Phase 4: infer an unboxed `(int, ..., int) -> int|bool` specialization for
+/// an unannotated top-level function. Call sites are still guarded by
+/// `can_direct_raw_call` (`is_int_expr` on every argument), so dynamic calls
+/// with string/float/any arguments continue hitting the generic function.
+fn infer_unannotated_int_sig(
+    f: &FnProto,
+    name: &str,
+    known_raw: &HashMap<String, FnProto>,
+) -> Option<FnProto> {
+    if f.params.is_empty() || f.params.len() > 6 {
+        return None;
+    }
+    if f.ret.is_some() || f.params.iter().any(|p| p.ty.is_some()) {
+        return None;
+    }
+    if !stmts_always_return(&f.body.stmts) {
+        return None;
+    }
+    let mut rets = Vec::new();
+    if !collect_return_exprs(&f.body.stmts, &mut rets) || rets.is_empty() {
+        return None;
+    }
+    let boxed = boxing_set(f);
+    let mut param_set = HashSet::new();
+    for p in &f.params {
+        if boxed.contains(&p.name) || !param_set.insert(p.name.clone()) {
+            return None;
+        }
+    }
+    let mut shadowed = param_set.clone();
+    collect_declared(&f.body.stmts, &mut shadowed);
+    let empty_ulists = HashMap::new();
+    let empty_strs = HashSet::new();
+
+    // Candidate 1: `(int...) -> int` (allowing self-recursion as int -> int).
+    let mut synth_int = f.clone();
+    for p in &mut synth_int.params {
+        p.ty = Some(make_scalar_type_expr("int", p.span.clone()));
+    }
+    synth_int.ret = Some(make_scalar_type_expr("int", f.span.clone()));
+    let mut raw_with_self = known_raw.clone();
+    raw_with_self.insert(name.to_string(), synth_int.clone());
+    let int_vars = analyze_int_locals_with_params(
+        &synth_int,
+        &boxed,
+        &param_set,
+        &empty_ulists,
+        &empty_strs,
+        &raw_with_self,
+        &shadowed,
+    );
+    if f.params.iter().all(|p| int_vars.contains(&p.name))
+        && rets.iter().all(|e| {
+            is_pure_int_expr_with_strs(
+                e,
+                &int_vars,
+                &empty_ulists,
+                &empty_strs,
+                &raw_with_self,
+                &shadowed,
+            )
+        })
+    {
+        return Some(synth_int);
+    }
+
+    // Candidate 2: `(int...) -> bool` (e.g. `is_prime(n)`).
+    let int_vars_bool = analyze_int_locals_with_params(
+        f,
+        &boxed,
+        &param_set,
+        &empty_ulists,
+        &empty_strs,
+        known_raw,
+        &shadowed,
+    );
+    if f.params.iter().all(|p| int_vars_bool.contains(&p.name))
+        && rets.iter().all(|e| {
+            is_pure_bool_expr_for_raw(
+                e,
+                &int_vars_bool,
+                known_raw,
+                &shadowed,
+                Some(name),
+                f.params.len(),
+            )
+        })
+    {
+        let mut synth_bool = f.clone();
+        for p in &mut synth_bool.params {
+            p.ty = Some(make_scalar_type_expr("int", p.span.clone()));
+        }
+        synth_bool.ret = Some(make_scalar_type_expr("bool", f.span.clone()));
+        return Some(synth_bool);
+    }
+
+    None
+}
+
+/// AOT-5 + Phase 4: collect top-level non-generic functions that are declared
+/// once, never reassigned, have no default parameters, and either explicitly
+/// annotate at least one unboxed scalar (`int`, `float`, `bool`) or can be
+/// soundly specialized as `(int...) -> int|bool` at `is_int_expr` call sites.
 fn collect_raw_fns(program: &Program) -> HashMap<String, FnProto> {
     let mut top_counts: HashMap<String, usize> = HashMap::new();
     for s in &program.stmts {
@@ -839,6 +1251,7 @@ fn collect_raw_fns(program: &Program) -> HashMap<String, FnProto> {
         }
     }
     let mut out = HashMap::new();
+    let mut unannotated: Vec<(&str, &FnProto)> = Vec::new();
     for s in &program.stmts {
         let Stmt::Fn(f) = s else { continue };
         let Some(ref name) = f.name else { continue };
@@ -851,14 +1264,6 @@ fn collect_raw_fns(program: &Program) -> HashMap<String, FnProto> {
         {
             continue;
         }
-        let has_scalar_param = f
-            .params
-            .iter()
-            .any(|p| p.ty.as_ref().and_then(is_scalar_type_expr).is_some());
-        let has_scalar_ret = f.ret.as_ref().and_then(is_scalar_type_expr).is_some();
-        if !has_scalar_param && !has_scalar_ret {
-            continue;
-        }
         if program
             .stmts
             .iter()
@@ -866,7 +1271,31 @@ fn collect_raw_fns(program: &Program) -> HashMap<String, FnProto> {
         {
             continue;
         }
-        out.insert(name.clone(), f.clone());
+        let has_scalar_param = f
+            .params
+            .iter()
+            .any(|p| p.ty.as_ref().and_then(is_scalar_type_expr).is_some());
+        let has_scalar_ret = f.ret.as_ref().and_then(is_scalar_type_expr).is_some();
+        if has_scalar_param || has_scalar_ret {
+            out.insert(name.clone(), f.clone());
+        } else {
+            unannotated.push((name.as_str(), f));
+        }
+    }
+    for _ in 0..4 {
+        let mut added = false;
+        for &(name, f) in &unannotated {
+            if out.contains_key(name) {
+                continue;
+            }
+            if let Some(spec) = infer_unannotated_int_sig(f, name, &out) {
+                out.insert(name.to_string(), spec);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
     }
     out
 }
@@ -958,6 +1387,10 @@ pub struct Ir<'ctx> {
     raw_fns: HashMap<String, FnProto>,
     /// AOT-5: already-emitted `spid3r_fn_raw__*` specializations.
     raw_compiled: HashMap<String, MonoFnSig<'ctx>>,
+    /// Phase 4: raw specializations that take a trailing hidden `i64` depth param.
+    raw_has_depth: HashSet<String>,
+    /// Phase 4: active hidden `i64` depth param inside a non-leaf raw function.
+    raw_depth_param: Option<inkwell::values::IntValue<'ctx>>,
     /// DP-1 / RT-2: placeholder alloca for the current function's `[M x { i64, i64 }]`
     /// `ValueV2` frame slots array (`None` in pure unboxed raw functions).
     frame_base_placeholder: Option<PointerValue<'ctx>>,
@@ -1069,6 +1502,8 @@ impl<'ctx> Ir<'ctx> {
             mono_ret_threw_slot: None,
             raw_fns: HashMap::new(),
             raw_compiled: HashMap::new(),
+            raw_has_depth: HashSet::new(),
+            raw_depth_param: None,
             frame_base_placeholder: None,
             frame_slot_count: 0,
             row_bce_vars: HashMap::new(),
@@ -2174,8 +2609,10 @@ fn is_pure_int_expr(
     ulists: &HashMap<String, UnboxedElem>,
 ) -> bool {
     static EMPTY_STRS: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+    static EMPTY_RAW: std::sync::OnceLock<HashMap<String, FnProto>> = std::sync::OnceLock::new();
     let empty = EMPTY_STRS.get_or_init(HashSet::new);
-    is_pure_int_expr_with_strs(e, int_vars, ulists, empty)
+    let empty_raw = EMPTY_RAW.get_or_init(HashMap::new);
+    is_pure_int_expr_with_strs(e, int_vars, ulists, empty, empty_raw, empty)
 }
 
 fn is_pure_int_expr_with_strs(
@@ -2183,6 +2620,8 @@ fn is_pure_int_expr_with_strs(
     int_vars: &HashSet<String>,
     ulists: &HashMap<String, UnboxedElem>,
     str_vars: &HashSet<String>,
+    raw_fns: &HashMap<String, FnProto>,
+    shadowed: &HashSet<String>,
 ) -> bool {
     match e {
         Expr::Int(..) => true,
@@ -2191,19 +2630,19 @@ fn is_pure_int_expr_with_strs(
             op: UnOp::Neg,
             expr,
             ..
-        } => is_pure_int_expr_with_strs(expr, int_vars, ulists, str_vars),
+        } => is_pure_int_expr_with_strs(expr, int_vars, ulists, str_vars, raw_fns, shadowed),
         Expr::Binary {
             op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod,
             l,
             r,
             ..
         } => {
-            is_pure_int_expr_with_strs(l, int_vars, ulists, str_vars)
-                && is_pure_int_expr_with_strs(r, int_vars, ulists, str_vars)
+            is_pure_int_expr_with_strs(l, int_vars, ulists, str_vars, raw_fns, shadowed)
+                && is_pure_int_expr_with_strs(r, int_vars, ulists, str_vars, raw_fns, shadowed)
         }
         Expr::Index { object, index, .. } => {
             matches!(&**object, Expr::Ident(n, _) if ulists.get(n) == Some(&UnboxedElem::I64))
-                && is_pure_int_expr_with_strs(index, int_vars, ulists, str_vars)
+                && is_pure_int_expr_with_strs(index, int_vars, ulists, str_vars, raw_fns, shadowed)
         }
         Expr::Method {
             object, name, args, ..
@@ -2217,6 +2656,33 @@ fn is_pure_int_expr_with_strs(
             } else {
                 false
             }
+        }
+        Expr::Call {
+            callee,
+            type_args,
+            args,
+            ..
+        } if type_args.is_empty() => {
+            if let Expr::Ident(fn_name, _) = &**callee {
+                if !shadowed.contains(fn_name) {
+                    if let Some(rproto) = raw_fns.get(fn_name) {
+                        if rproto.ret.as_ref().and_then(is_scalar_type_expr) == Some("int")
+                            && rproto.params.len() == args.len()
+                        {
+                            return rproto.params.iter().zip(args.iter()).all(|(p, a)| {
+                                match p.ty.as_ref().and_then(is_scalar_type_expr) {
+                                    Some("int") => is_pure_int_expr_with_strs(
+                                        a, int_vars, ulists, str_vars, raw_fns, shadowed,
+                                    ),
+                                    None => true,
+                                    _ => false,
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            false
         }
         _ => false,
     }
@@ -2606,6 +3072,8 @@ fn analyze_int_locals_with_params(
     int_params: &HashSet<String>,
     ulists: &HashMap<String, UnboxedElem>,
     str_vars: &HashSet<String>,
+    raw_fns: &HashMap<String, FnProto>,
+    shadowed_here: &HashSet<String>,
 ) -> HashSet<String> {
     let mut acc = IntAnalysisAcc::default();
 
@@ -2638,11 +3106,25 @@ fn analyze_int_locals_with_params(
             for init in &acc.inits {
                 if &init.name == name {
                     let pure = if init.scoped_ints.is_empty() {
-                        is_pure_int_expr_with_strs(init.expr, &int_vars, ulists, str_vars)
+                        is_pure_int_expr_with_strs(
+                            init.expr,
+                            &int_vars,
+                            ulists,
+                            str_vars,
+                            raw_fns,
+                            shadowed_here,
+                        )
                     } else {
                         let mut eff = int_vars.clone();
                         eff.extend(init.scoped_ints.iter().cloned());
-                        is_pure_int_expr_with_strs(init.expr, &eff, ulists, str_vars)
+                        is_pure_int_expr_with_strs(
+                            init.expr,
+                            &eff,
+                            ulists,
+                            str_vars,
+                            raw_fns,
+                            shadowed_here,
+                        )
                     };
                     if !pure {
                         ok = false;
@@ -2654,11 +3136,25 @@ fn analyze_int_locals_with_params(
                 for assign in &acc.assignments {
                     if &assign.name == name {
                         let pure = if assign.scoped_ints.is_empty() {
-                            is_pure_int_expr_with_strs(assign.expr, &int_vars, ulists, str_vars)
+                            is_pure_int_expr_with_strs(
+                                assign.expr,
+                                &int_vars,
+                                ulists,
+                                str_vars,
+                                raw_fns,
+                                shadowed_here,
+                            )
                         } else {
                             let mut eff = int_vars.clone();
                             eff.extend(assign.scoped_ints.iter().cloned());
-                            is_pure_int_expr_with_strs(assign.expr, &eff, ulists, str_vars)
+                            is_pure_int_expr_with_strs(
+                                assign.expr,
+                                &eff,
+                                ulists,
+                                str_vars,
+                                raw_fns,
+                                shadowed_here,
+                            )
                         };
                         if !pure {
                             ok = false;
@@ -4659,25 +5155,42 @@ fn analyze_fn_locals(
     int_params: &HashSet<String>,
     float_params: &HashSet<String>,
     shadowed_globals: &HashSet<String>,
+    raw_fns: &HashMap<String, FnProto>,
 ) -> (
     HashSet<String>,
     HashSet<String>,
     HashMap<String, UnboxedElem>,
     HashSet<String>,
 ) {
-    let mut shadowed_here = shadowed_globals.clone();
+    let mut shadowed_local = HashSet::new();
     for p in &proto.params {
-        shadowed_here.insert(p.name.clone());
+        shadowed_local.insert(p.name.clone());
     }
-    collect_declared(&proto.body.stmts, &mut shadowed_here);
+    collect_declared(&proto.body.stmts, &mut shadowed_local);
+    let mut shadowed_here = shadowed_globals.clone();
+    shadowed_here.extend(shadowed_local.iter().cloned());
     let str_locals = analyze_str_locals(proto, boxed, &shadowed_here);
     let empty_ulists = HashMap::new();
-    let int_0 =
-        analyze_int_locals_with_params(proto, boxed, int_params, &empty_ulists, &str_locals);
+    let int_0 = analyze_int_locals_with_params(
+        proto,
+        boxed,
+        int_params,
+        &empty_ulists,
+        &str_locals,
+        raw_fns,
+        &shadowed_local,
+    );
     let ulists = analyze_unboxed_lists(proto, boxed, &int_0);
     let safe_ulists = filter_top_level_ulists(&proto.body.stmts, &ulists);
-    let int_locals =
-        analyze_int_locals_with_params(proto, boxed, int_params, &safe_ulists, &str_locals);
+    let int_locals = analyze_int_locals_with_params(
+        proto,
+        boxed,
+        int_params,
+        &safe_ulists,
+        &str_locals,
+        raw_fns,
+        &shadowed_local,
+    );
     let float_locals = analyze_float_locals(proto, boxed, &int_locals, float_params, &safe_ulists);
     (int_locals, float_locals, ulists, str_locals)
 }
@@ -12877,6 +13390,7 @@ impl<'ctx> Ir<'ctx> {
                 &int_params,
                 &float_params,
                 &self.shadowed_builtins,
+                &self.raw_fns,
             );
             let saved = (
                 self.env_param.take(),
@@ -12901,6 +13415,7 @@ impl<'ctx> Ir<'ctx> {
                     collect_float_hint_vars(&proto.params, &proto.body.stmts),
                 ),
                 self.str_locals.replace(str_locals),
+                self.raw_depth_param.take(),
             );
             self.ret_slots.push(ret_val_slot);
             self.exc = vec![propagate_bb];
@@ -13000,6 +13515,7 @@ impl<'ctx> Ir<'ctx> {
             self.frame_slot_count = saved_frame_cnt;
             self.frame_base_placeholder = saved_frame_ph;
 
+            self.raw_depth_param = saved.19;
             self.str_locals = saved.18;
             self.float_hint_vars = saved.17;
             self.mono_ret_threw_slot = saved.16;
@@ -13100,8 +13616,15 @@ impl<'ctx> Ir<'ctx> {
             return Ok(None);
         };
         let f64_t = self.ctx.f64_type();
-        let (fv, ret_sc, param_scs) = if let Some(cached) = self.raw_compiled.get(name).cloned() {
-            cached
+        let (fv, ret_sc, param_scs, callee_has_depth) = if let Some(cached) =
+            self.raw_compiled.get(name).cloned()
+        {
+            (
+                cached.0,
+                cached.1,
+                cached.2,
+                self.raw_has_depth.contains(name),
+            )
         } else {
             if self.raw_compiled.len() >= 128 {
                 return Ok(None);
@@ -13120,6 +13643,8 @@ impl<'ctx> Ir<'ctx> {
                         .map(|s| s.to_string())
                 })
                 .collect();
+            let needs_depth = block_has_calls(&proto.body.stmts);
+            let has_loops = block_has_loops(&proto.body.stmts);
             let base_ret_ty: BasicTypeEnum<'ctx> = match ret_sc.as_deref() {
                 Some("int") => self.i64_ty().into(),
                 Some("float") => f64_t.into(),
@@ -13129,7 +13654,7 @@ impl<'ctx> Ir<'ctx> {
             let ret_struct_ty = self
                 .ctx
                 .struct_type(&[base_ret_ty, self.ctx.bool_type().into()], false);
-            let llvm_params: Vec<inkwell::types::BasicMetadataTypeEnum<'ctx>> = param_scs
+            let mut llvm_params: Vec<inkwell::types::BasicMetadataTypeEnum<'ctx>> = param_scs
                 .iter()
                 .map(|sc| match sc.as_deref() {
                     Some("int") => self.i64_ty().into(),
@@ -13138,16 +13663,24 @@ impl<'ctx> Ir<'ctx> {
                     _ => self.ptr_ty().into(),
                 })
                 .collect();
+            if needs_depth {
+                llvm_params.push(self.i64_ty().into());
+            }
             let fty = ret_struct_ty.fn_type(&llvm_params, false);
             let raw_name = format!("spid3r_fn_raw__{}", name);
             let fv = self
                 .module
                 .add_function(&raw_name, fty, Some(Linkage::Internal));
             self.add_fn_enum_attr(fv, "nounwind", 0);
-            self.add_fn_enum_attr(fv, "willreturn", 0);
+            if !needs_depth && !has_loops {
+                self.add_fn_enum_attr(fv, "willreturn", 0);
+            }
             self.add_fn_enum_attr(fv, "inlinehint", 0);
             self.raw_compiled
                 .insert(name.to_string(), (fv, ret_sc.clone(), param_scs.clone()));
+            if needs_depth {
+                self.raw_has_depth.insert(name.to_string());
+            }
 
             let caller_bb = self.builder.get_insert_block();
             let entry_bb = self.ctx.append_basic_block(fv, "entry");
@@ -13206,6 +13739,58 @@ impl<'ctx> Ir<'ctx> {
                 self.builder.position_at_end(entry_bb);
             }
 
+            let depth_val = if needs_depth {
+                let dv = fv
+                    .get_nth_param(proto.params.len() as u32)
+                    .unwrap()
+                    .into_int_value();
+                let over_raw = self
+                    .builder
+                    .build_int_compare(
+                        IntPredicate::SGT,
+                        dv,
+                        self.i64c(crate::vm::MAX_CALL_DEPTH as i64),
+                        "rdepth.ov",
+                    )
+                    .unwrap();
+                let over = self.expect_i1(over_raw, false);
+                let ov_bb = self.ctx.append_basic_block(fv, "rdepth.throw");
+                let ok_bb = self.ctx.append_basic_block(fv, "rdepth.ok");
+                self.builder
+                    .build_conditional_branch(over, ov_bb, ok_bb)
+                    .unwrap();
+                self.builder.position_at_end(ov_bb);
+                let msg_slot = self
+                    .builder
+                    .build_alloca(self.val_v2_ty(), "rdepth.msg")
+                    .unwrap();
+                let (gptr, len) = self.str_global("stack overflow: call depth limit reached");
+                let f_str = self.tramp(
+                    "spid3r_value_str",
+                    &[
+                        self.ptr_ty().into(),
+                        self.ptr_ty().into(),
+                        self.i64_ty().into(),
+                    ],
+                    None,
+                );
+                self.builder
+                    .build_call(
+                        f_str,
+                        &[msg_slot.into(), gptr.into(), self.i64c(len as i64).into()],
+                        "",
+                    )
+                    .unwrap();
+                self.throw_value(msg_slot);
+                self.builder
+                    .build_unconditional_branch(propagate_bb)
+                    .unwrap();
+                self.builder.position_at_end(ok_bb);
+                Some(dv)
+            } else {
+                None
+            };
+
             let boxed_set = boxing_set(&proto);
             let mut int_params = HashSet::new();
             let mut float_params = HashSet::new();
@@ -13222,6 +13807,7 @@ impl<'ctx> Ir<'ctx> {
                 &int_params,
                 &float_params,
                 &self.shadowed_builtins,
+                &self.raw_fns,
             );
             let saved = (
                 self.env_param.take(),
@@ -13246,6 +13832,7 @@ impl<'ctx> Ir<'ctx> {
                     collect_float_hint_vars(&proto.params, &proto.body.stmts),
                 ),
                 self.str_locals.replace(str_locals),
+                std::mem::replace(&mut self.raw_depth_param, depth_val),
             );
             self.ret_slots.push(ret_val_slot);
             self.exc = vec![propagate_bb];
@@ -13361,6 +13948,7 @@ impl<'ctx> Ir<'ctx> {
             self.frame_slot_count = saved_frame_cnt;
             self.frame_base_placeholder = saved_frame_ph;
 
+            self.raw_depth_param = saved.19;
             self.str_locals = saved.18;
             self.float_hint_vars = saved.17;
             self.mono_ret_threw_slot = saved.16;
@@ -13383,11 +13971,11 @@ impl<'ctx> Ir<'ctx> {
             if let Some(bb) = caller_bb {
                 self.builder.position_at_end(bb);
             }
-            (fv, ret_sc, param_scs)
+            (fv, ret_sc, param_scs, needs_depth)
         };
 
         let mut call_args: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
-            Vec::with_capacity(args.len());
+            Vec::with_capacity(args.len() + usize::from(callee_has_depth));
         for (i, a) in args.iter().enumerate() {
             match param_scs[i].as_deref() {
                 Some("int") => {
@@ -13410,6 +13998,16 @@ impl<'ctx> Ir<'ctx> {
                     call_args.push(self.compile_expr(a)?.into());
                 }
             }
+        }
+        if callee_has_depth {
+            let next_depth = match self.raw_depth_param {
+                Some(cur) => self
+                    .builder
+                    .build_int_add(cur, self.i64c(1), "rdepth.next")
+                    .unwrap(),
+                None => self.i64c(1),
+            };
+            call_args.push(next_depth.into());
         }
         let call = self.emit_call(fv, &call_args, "raw");
         let pair = match call.try_as_basic_value() {
@@ -13919,6 +14517,7 @@ impl<'ctx> Ir<'ctx> {
             &HashSet::new(),
             &HashSet::new(),
             &self.shadowed_builtins,
+            &self.raw_fns,
         );
         let saved = (
             self.env_param.replace(env),
@@ -13943,6 +14542,7 @@ impl<'ctx> Ir<'ctx> {
                 collect_float_hint_vars(&proto.params, &proto.body.stmts),
             ),
             self.str_locals.replace(str_locals),
+            self.raw_depth_param.take(),
         );
         self.ret_slots.push(ret_slot);
         self.exc = vec![propagate_bb];
@@ -14052,6 +14652,7 @@ impl<'ctx> Ir<'ctx> {
         self.frame_base_placeholder = saved_frame_ph;
 
         // restore
+        self.raw_depth_param = saved.19;
         self.str_locals = saved.18;
         self.float_hint_vars = saved.17;
         self.mono_ret_threw_slot = saved.16;
@@ -14280,6 +14881,8 @@ impl<'ctx> Ir<'ctx> {
             std::mem::take(&mut self.generic_fns),
             std::mem::take(&mut self.raw_fns),
             std::mem::take(&mut self.raw_compiled),
+            std::mem::take(&mut self.raw_has_depth),
+            self.raw_depth_param.take(),
             self.mono_ret_int_slot.take(),
             self.mono_ret_float_slot.take(),
             self.mono_ret_bool_slot.take(),
@@ -14382,13 +14985,15 @@ impl<'ctx> Ir<'ctx> {
         self.frame_slot_count = saved_frame_cnt;
         self.frame_base_placeholder = saved_frame_ph;
 
-        self.str_locals = saved.24;
-        self.shadowed_builtins = saved.23;
-        self.float_hint_vars = saved.22;
-        self.mono_ret_threw_slot = saved.21;
-        self.mono_ret_bool_slot = saved.20;
-        self.mono_ret_float_slot = saved.19;
-        self.mono_ret_int_slot = saved.18;
+        self.str_locals = saved.26;
+        self.shadowed_builtins = saved.25;
+        self.float_hint_vars = saved.24;
+        self.mono_ret_threw_slot = saved.23;
+        self.mono_ret_bool_slot = saved.22;
+        self.mono_ret_float_slot = saved.21;
+        self.mono_ret_int_slot = saved.20;
+        self.raw_depth_param = saved.19;
+        self.raw_has_depth = saved.18;
         self.raw_compiled = saved.17;
         self.raw_fns = saved.16;
         self.generic_fns = saved.15;

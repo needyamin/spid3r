@@ -101,6 +101,12 @@ impl BinKind {
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodedOp {
+    /// `GetLocal s; Const str_cidx; Add|IAdd; SetLocal s; Pop` (`a = s`, `b = str_cidx`).
+    StrAppendLocalConst,
+    /// Start `s = s + <expr>` without materializing `pending_str` (`a = s`).
+    StrAppendMark,
+    /// Finish `s = s + <expr>` (`Add|IAdd; SetLocal s; Pop`; `a = s`).
+    StrAppendFinish,
     /// `GetLocal src; Const int_c; Add; SetLocal dst; Pop`
     /// `a = dst`, `b = src`, `c = ic_idx`.
     AddLocalConst,
@@ -151,6 +157,22 @@ pub enum DecodedOp {
     EvalStrTemplate,
     /// `GetGlobal gidx; GetLocal arg; Call 1` (`a = gidx`, `b = arg_slot`, `ext = byte_len`).
     CallGlobal1,
+    /// `GetLocal slot; Const int_c; Add` (leaves result on stack; `a = slot`, `b = ic_idx`).
+    AddLocalConstPush,
+    /// `GetLocal slot; Const int_c; Sub` (leaves result on stack; `a = slot`, `b = ic_idx`).
+    SubLocalConstPush,
+    /// `GetLocal xs; GetLocal v; Invoke "push" 1; Pop` (`a = xs_slot`, `b = v_slot`).
+    ListPushLocal2,
+    /// `GetGlobal gidx` (`a = gidx`).
+    GetGlobal,
+    /// `Call argc` (`aux = argc`, `ext = byte_len`).
+    Call,
+    /// Stack-based `IndexGet` (`obj, idx -> val`).
+    IndexGet,
+    /// Stack-based `IndexSet` (`obj, idx, val -> val`).
+    IndexSet,
+    /// `IndexSet; Pop` (`obj, idx, val -> ()`).
+    IndexSetPop,
     /// `GetLocal obj; Invoke "len" 0` (`a = obj_slot`).
     InvokeLenLocal,
     /// `GetLocal dst; GetLocal obj; Invoke "len" 0; Add; SetLocal dst; Pop` (`a = dst`, `b = obj`).
@@ -194,6 +216,13 @@ pub enum DecodedOp {
     LessEq,
     Greater,
     GreaterEq,
+    True,
+    False,
+    Null,
+    Not,
+    Neg,
+    Dup,
+    Rotate,
     Pop,
     /// Delegate this original bytecode instruction at `orig_ip` to `run_loop`.
     Fallback,
@@ -408,12 +437,36 @@ impl DecodedChunk {
         let mut pending_jumps: Vec<(usize, usize)> = Vec::new();
         let mut str_templates: Vec<StrTemplate> = Vec::new();
         let mut str_keys: Vec<(crate::value::collections::KeyStr, u64)> = Vec::new();
+        let mut str_append_finishes: HashMap<usize, u16> = HashMap::new();
 
         let mut k = 0usize;
         while k < raw.len() {
             let pc = u16::try_from(insts.len()).ok()? as usize;
             let orig_ip = raw[k].off as u32;
             ip_to_pc[raw[k].off] = pc as u32;
+
+            // 0. Finish marker for an earlier `StrAppendMark` (`Add|IAdd; SetLocal s; Pop`).
+            if let Some(&slot) = str_append_finishes.get(&k) {
+                if k + 2 < raw.len()
+                    && matches!(raw[k].op, OpCode::Add | OpCode::IAdd)
+                    && raw[k + 1].op == OpCode::SetLocal
+                    && raw[k + 1].a_u8 as u16 == slot
+                    && raw[k + 2].op == OpCode::Pop
+                {
+                    insts.push(DecodedInst {
+                        orig_ip,
+                        op: DecodedOp::StrAppendFinish,
+                        aux: 0,
+                        a: slot,
+                        b: 0,
+                        c: 0,
+                        d: 0,
+                        ext: 0,
+                    });
+                    k += 3;
+                    continue;
+                }
+            }
 
             // 1. AddLocalMulIndex2 (11 instructions):
             //    GetLocal dst; GetLocal la; GetLocal idx; IndexGet; GetLocal lb; GetLocal idx2; IndexGet; Mul; Add; SetLocal dst2; Pop
@@ -753,6 +806,25 @@ impl DecodedChunk {
                         });
                         k += 5;
                         continue;
+                    } else if matches!(raw[k + 2].op, OpCode::Add | OpCode::IAdd)
+                        && raw[k].a_u8 == raw[k + 3].a_u8
+                        && matches!(
+                            chunk.constants.get(raw[k + 1].a_u16 as usize),
+                            Some(Value::Str(_))
+                        )
+                    {
+                        insts.push(DecodedInst {
+                            orig_ip,
+                            op: DecodedOp::StrAppendLocalConst,
+                            aux: 0,
+                            a: raw[k].a_u8 as u16,
+                            b: raw[k + 1].a_u16,
+                            c: 0,
+                            d: 0,
+                            ext: 0,
+                        });
+                        k += 5;
+                        continue;
                     }
                 } else if raw[k + 1].op == OpCode::GetLocal {
                     if let Some(bk) = bin_of(raw[k + 2].op) {
@@ -818,7 +890,34 @@ impl DecodedChunk {
                 }
             }
 
-            // 11. CallGlobal1 (3 instructions): GetGlobal g; GetLocal arg; Call 1
+            // 11. ListPushLocal2 (4 instructions): GetLocal xs; GetLocal v; Invoke "push" 1; Pop
+            if k + 3 < raw.len()
+                && raw[k].op == OpCode::GetLocal
+                && raw[k + 1].op == OpCode::GetLocal
+                && raw[k + 2].op == OpCode::Invoke
+                && raw[k + 2].b_u8 == 1
+                && raw[k + 3].op == OpCode::Pop
+                && matches!(
+                    chunk.constants.get(raw[k + 2].a_u16 as usize),
+                    Some(Value::Str(s)) if s.as_ref() == "push"
+                )
+                && no_internal_targets(&raw[k..], 4, &targets)
+            {
+                insts.push(DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::ListPushLocal2,
+                    aux: 0,
+                    a: raw[k].a_u8 as u16,
+                    b: raw[k + 1].a_u8 as u16,
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                });
+                k += 4;
+                continue;
+            }
+
+            // 11b. CallGlobal1 (3 instructions): GetGlobal g; GetLocal arg; Call 1
             if k + 2 < raw.len()
                 && raw[k].op == OpCode::GetGlobal
                 && raw[k + 1].op == OpCode::GetLocal
@@ -839,6 +938,34 @@ impl DecodedChunk {
                 });
                 k += 3;
                 continue;
+            }
+
+            // 11c. AddLocalConstPush / SubLocalConstPush (3 instructions): GetLocal s; Const ic; Add|Sub
+            if k + 2 < raw.len()
+                && raw[k].op == OpCode::GetLocal
+                && raw[k + 1].op == OpCode::Constant
+                && matches!(raw[k + 2].op, OpCode::Add | OpCode::Sub)
+                && no_internal_targets(&raw[k..], 3, &targets)
+            {
+                if let Some(ic) = get_ic(raw[k + 1].a_u16) {
+                    let op = if raw[k + 2].op == OpCode::Add {
+                        DecodedOp::AddLocalConstPush
+                    } else {
+                        DecodedOp::SubLocalConstPush
+                    };
+                    insts.push(DecodedInst {
+                        orig_ip,
+                        op,
+                        aux: 0,
+                        a: raw[k].a_u8 as u16,
+                        b: ic,
+                        c: 0,
+                        d: 0,
+                        ext: 0,
+                    });
+                    k += 3;
+                    continue;
+                }
             }
 
             // 12. IndexGetLocal2 (3 instructions): GetLocal container; GetLocal idx; IndexGet
@@ -1004,6 +1131,90 @@ impl DecodedChunk {
                     });
                     k += 2;
                     continue;
+                }
+                if raw[k].op == OpCode::IndexSet && raw[k + 1].op == OpCode::Pop {
+                    insts.push(DecodedInst {
+                        orig_ip,
+                        op: DecodedOp::IndexSetPop,
+                        aux: 0,
+                        a: 0,
+                        b: 0,
+                        c: 0,
+                        d: 0,
+                        ext: 0,
+                    });
+                    k += 2;
+                    continue;
+                }
+            }
+
+            // 14b. General `s = s + <expr>` append mark (`GetLocal s; <rhs not touching s>; Add|IAdd; SetLocal s; Pop`)
+            if raw[k].op == OpCode::GetLocal {
+                let s_slot = raw[k].a_u8;
+                let mut depth: i32 = 0;
+                let mut found_end: Option<usize> = None;
+                let max_j = (raw.len().saturating_sub(k + 3)).min(16);
+                for j in 1..=max_j {
+                    let cur = &raw[k + j];
+                    if targets.contains(&cur.off) {
+                        break;
+                    }
+                    if depth == 1
+                        && matches!(cur.op, OpCode::Add | OpCode::IAdd)
+                        && k + j + 2 < raw.len()
+                        && !targets.contains(&raw[k + j + 1].off)
+                        && !targets.contains(&raw[k + j + 2].off)
+                        && raw[k + j + 1].op == OpCode::SetLocal
+                        && raw[k + j + 1].a_u8 == s_slot
+                        && raw[k + j + 2].op == OpCode::Pop
+                    {
+                        found_end = Some(k + j);
+                        break;
+                    }
+                    let delta = match cur.op {
+                        OpCode::GetLocal if cur.a_u8 != s_slot => 1,
+                        OpCode::GetGlobal
+                        | OpCode::Constant
+                        | OpCode::True
+                        | OpCode::False
+                        | OpCode::Null => 1,
+                        OpCode::Add
+                        | OpCode::IAdd
+                        | OpCode::Sub
+                        | OpCode::Mul
+                        | OpCode::Div
+                        | OpCode::Mod
+                        | OpCode::IndexGet => -1,
+                        OpCode::Neg | OpCode::Not => 0,
+                        OpCode::Call => -(cur.a_u8 as i32),
+                        OpCode::Invoke => -(cur.b_u8 as i32),
+                        _ => break,
+                    };
+                    depth += delta;
+                    if depth <= 0 {
+                        break;
+                    }
+                }
+                if let Some(end_k) = found_end {
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        str_append_finishes.entry(end_k)
+                    {
+                        e.insert(s_slot as u16);
+                        // Ensure no multi-instruction rule in `k+1..end_k` fuses across `end_k`.
+                        targets.insert(raw[end_k].off);
+                        insts.push(DecodedInst {
+                            orig_ip,
+                            op: DecodedOp::StrAppendMark,
+                            aux: 0,
+                            a: s_slot as u16,
+                            b: 0,
+                            c: 0,
+                            d: 0,
+                            ext: 0,
+                        });
+                        k += 1;
+                        continue;
+                    }
                 }
             }
 
@@ -1204,6 +1415,116 @@ impl DecodedChunk {
                     d: 0,
                     ext: 0,
                 },
+                OpCode::GetGlobal => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::GetGlobal,
+                    aux: 0,
+                    a: raw[k].a_u16,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
+                OpCode::Call => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::Call,
+                    aux: raw[k].a_u8,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    ext: raw[k].len as u16,
+                },
+                OpCode::IndexGet => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::IndexGet,
+                    aux: 0,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
+                OpCode::IndexSet => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::IndexSet,
+                    aux: 0,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
+                OpCode::True => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::True,
+                    aux: 0,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
+                OpCode::False => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::False,
+                    aux: 0,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
+                OpCode::Null => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::Null,
+                    aux: 0,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
+                OpCode::Not => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::Not,
+                    aux: 0,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
+                OpCode::Neg => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::Neg,
+                    aux: 0,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
+                OpCode::Dup => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::Dup,
+                    aux: 0,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
+                OpCode::Rotate => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::Rotate,
+                    aux: raw[k].a_u8,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
                 _ => DecodedInst {
                     orig_ip,
                     op: DecodedOp::Fallback,
@@ -1238,6 +1559,8 @@ impl DecodedChunk {
                     ins.op,
                     DecodedOp::AddLocalConst
                         | DecodedOp::SubLocalConst
+                        | DecodedOp::AddLocalConstPush
+                        | DecodedOp::SubLocalConstPush
                         | DecodedOp::IncCmpJumpLocal
                         | DecodedOp::IncMulCmpJumpLocal
                         | DecodedOp::CmpJumpLocal2
@@ -1270,6 +1593,12 @@ impl DecodedChunk {
                         | DecodedOp::LessEq
                         | DecodedOp::Greater
                         | DecodedOp::GreaterEq
+                        | DecodedOp::True
+                        | DecodedOp::False
+                        | DecodedOp::Null
+                        | DecodedOp::Not
+                        | DecodedOp::Neg
+                        | DecodedOp::Dup
                         | DecodedOp::Pop
                 )
             });

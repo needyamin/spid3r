@@ -37,6 +37,7 @@ pub fn dispatch(op: &str, params: &str) -> Result<String, String> {
         "config_reload" => op_config_reload(),
         "config_validate" => op_config_validate(),
         "logs_tail" => op_logs_tail(params),
+        "logs_clear" => op_logs_clear(),
         "lang_info" => super::lang::op_lang_info(),
         "lang_exec" => super::lang::op_lang_exec(params),
         "lang_terminal" => super::lang::op_lang_terminal(params),
@@ -724,6 +725,20 @@ fn op_logs_tail(params: &str) -> Result<String, String> {
         "{{\"path\":{},\"text\":{}}}",
         jstr(&path.display().to_string()),
         jstr(&lines[start..].join("\n")),
+    ))
+}
+
+fn op_logs_clear() -> Result<String, String> {
+    let path = crate::logging::path();
+    let Some(path) = path else {
+        return Ok("{\"ok\":true,\"path\":\"\"}".to_string());
+    };
+    if path.exists() {
+        std::fs::write(&path, b"").map_err(|e| format!("failed to clear log: {}", e))?;
+    }
+    Ok(format!(
+        "{{\"ok\":true,\"path\":{}}}",
+        jstr(&path.display().to_string()),
     ))
 }
 

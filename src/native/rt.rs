@@ -3092,6 +3092,45 @@ fn index_get_hot(out: *mut ValueV2, obj: *const ValueV2, idx: *const ValueV2) ->
                 }
                 return index_get_list_locked(out, d, i);
             }
+            Value::Vector(v) if iv.tag == ValueV2::TAG_INT => {
+                let i = iv.payload as i64;
+                if let Some(guard) = v.try_borrow_single_thread() {
+                    let len = guard.data.len();
+                    let resolved = if i >= 0 {
+                        let u = i as usize;
+                        if u < len {
+                            Some(u)
+                        } else {
+                            None
+                        }
+                    } else {
+                        let neg = i.unsigned_abs() as usize;
+                        if neg > 0 && neg <= len {
+                            Some(len - neg)
+                        } else {
+                            None
+                        }
+                    };
+                    return match resolved {
+                        Some(u) => {
+                            write_out(out, ValueV2::from_float(guard.data[u]));
+                            0
+                        }
+                        None => throw_index_oob(i, len),
+                    };
+                }
+            }
+            Value::Matrix(m) if iv.tag == ValueV2::TAG_INT => {
+                let i = iv.payload as i64;
+                if i >= 0 {
+                    if let Some(guard) = m.try_borrow_single_thread() {
+                        if let Some(&val) = guard.data.get(i as usize) {
+                            write_out(out, ValueV2::from_float(val));
+                            return 0;
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -3652,6 +3691,171 @@ pub extern "C" fn spid3r_str_build(out: *mut ValueV2, parts: *const StrPart, cou
     }
     // SAFETY: caller passes `count` initialized `StrPart` descriptors on stack.
     let slice = unsafe { std::slice::from_raw_parts(parts, count) };
+
+    // Fast path: O(1) amortized in-place tail append when `slice[0]` is a
+    // ValueV2 rope already sitting at the end of an active `AOT_ROPE` slot
+    // (e.g. `s = s + "a"`, `s = s + tag(i)`, `s = s + string(i)` in loops).
+    if count >= 2 && slice[0].kind == 2 {
+        let v0 = read_v2(slice[0].a as usize as *const ValueV2);
+        if v0.is_rope() {
+            let lep = v0.rope_epoch();
+            let l_len = v0.rope_len();
+            let in_place = AOT_ROPE.with(|cell| {
+                let mut rope = cell.borrow_mut();
+                let slot_idx = rope
+                    .slots
+                    .iter()
+                    .position(|s| s.epoch == lep && s.buf.len() == l_len)?;
+                let orig_len = rope.slots[slot_idx].buf.len();
+                let orig_ascii = rope.slots[slot_idx].ascii;
+                let mut ok = true;
+                for p in &slice[1..] {
+                    match p.kind {
+                        0 => {
+                            let ptr = p.a as usize as *const u8;
+                            let len = p.b as usize;
+                            if len > 0 && !ptr.is_null() {
+                                if rope.slots[slot_idx].buf.len().saturating_add(len)
+                                    > u32::MAX as usize
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                                // SAFETY: compiler-emitted static valid UTF-8 literal.
+                                let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+                                // SAFETY: compiler-emitted literals are valid UTF-8.
+                                let s = unsafe { std::str::from_utf8_unchecked(bytes) };
+                                let is_asc = s.is_ascii();
+                                rope.slots[slot_idx].buf.push_str(s);
+                                rope.slots[slot_idx].ascii &= is_asc;
+                            }
+                        }
+                        1 => {
+                            let mut nbuf = [0u8; 24];
+                            let digits = format_i64_stack(p.a as i64, &mut nbuf);
+                            if rope.slots[slot_idx].buf.len().saturating_add(digits.len())
+                                > u32::MAX as usize
+                            {
+                                ok = false;
+                                break;
+                            }
+                            // SAFETY: digits are pure ASCII.
+                            let s = unsafe { std::str::from_utf8_unchecked(digits) };
+                            rope.slots[slot_idx].buf.push_str(s);
+                        }
+                        _ => {
+                            let v = read_v2(p.a as usize as *const ValueV2);
+                            if v.is_sso() {
+                                let mut sso_buf = [0u8; 16];
+                                let rlen = v.write_sso_bytes(&mut sso_buf);
+                                if rope.slots[slot_idx].buf.len().saturating_add(rlen)
+                                    > u32::MAX as usize
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                                match std::str::from_utf8(&sso_buf[1..1 + rlen]) {
+                                    Ok(s) => {
+                                        let is_asc = s.is_ascii();
+                                        rope.slots[slot_idx].buf.push_str(s);
+                                        rope.slots[slot_idx].ascii &= is_asc;
+                                    }
+                                    Err(_) => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            } else if let Some(Value::Str(s)) = deref_heap(v) {
+                                if rope.slots[slot_idx].buf.len().saturating_add(s.len())
+                                    > u32::MAX as usize
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                                let is_asc = s.is_ascii();
+                                rope.slots[slot_idx].buf.push_str(s.as_ref());
+                                rope.slots[slot_idx].ascii &= is_asc;
+                            } else if v.is_rope() {
+                                let rep = v.rope_epoch();
+                                let rlen = v.rope_len();
+                                if rope.slots[slot_idx].buf.len().saturating_add(rlen)
+                                    > u32::MAX as usize
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                                if rep == lep {
+                                    let copied =
+                                        rope.slots[slot_idx].buf.get(..rlen).map(|s| s.to_owned());
+                                    if let Some(cs) = copied {
+                                        let is_asc =
+                                            v.tag == ValueV2::TAG_ROPE_ASCII || cs.is_ascii();
+                                        rope.slots[slot_idx].buf.push_str(&cs);
+                                        rope.slots[slot_idx].ascii &= is_asc;
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                } else if let Some(j) =
+                                    rope.slots.iter().position(|s| s.epoch == rep)
+                                {
+                                    let (src, dst) = if j < slot_idx {
+                                        let (lo, hi) = rope.slots.split_at_mut(slot_idx);
+                                        (&lo[j], &mut hi[0])
+                                    } else {
+                                        let (lo, hi) = rope.slots.split_at_mut(j);
+                                        (&hi[0], &mut lo[slot_idx])
+                                    };
+                                    if let Some(rs) = src.buf.get(..rlen) {
+                                        let is_asc =
+                                            v.tag == ValueV2::TAG_ROPE_ASCII || rs.is_ascii();
+                                        dst.buf.push_str(rs);
+                                        dst.ascii &= is_asc;
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                } else if let Some(arc) = rope.history.get(&rep).cloned() {
+                                    if let Some(rs) = arc.get(..rlen) {
+                                        let is_asc =
+                                            v.tag == ValueV2::TAG_ROPE_ASCII || rs.is_ascii();
+                                        rope.slots[slot_idx].buf.push_str(rs);
+                                        rope.slots[slot_idx].ascii &= is_asc;
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !ok {
+                    rope.slots[slot_idx].buf.truncate(orig_len);
+                    rope.slots[slot_idx].ascii = orig_ascii;
+                    return None;
+                }
+                let new_len = rope.slots[slot_idx].buf.len() as u32;
+                let ascii = rope.slots[slot_idx].ascii;
+                Some(if ascii {
+                    ValueV2::from_rope_ascii(lep, new_len)
+                } else {
+                    ValueV2::from_rope(lep, new_len)
+                })
+            });
+            if let Some(res) = in_place {
+                write_out(out, res);
+                return;
+            }
+        }
+    }
+
     let mut stack_buf = [0u8; 256];
     let mut stack_len = 0usize;
     let mut overflow: Option<String> = None;
@@ -3860,6 +4064,96 @@ pub extern "C" fn spid3r_map_get_str_h(
 pub extern "C" fn spid3r_index_set(obj: *const ValueV2, idx: *const ValueV2, v: *const ValueV2) {
     let ov = read_v2(obj);
     let iv = read_v2(idx);
+    let vv = read_v2(v);
+    if let Some(object) = deref_heap(ov) {
+        if iv.tag == ValueV2::TAG_INT {
+            let i = iv.payload as i64;
+            match object {
+                Value::Vector(vec_ref)
+                    if vv.tag == ValueV2::TAG_FLOAT || vv.tag == ValueV2::TAG_INT =>
+                {
+                    let n = if vv.tag == ValueV2::TAG_FLOAT {
+                        f64::from_bits(vv.payload)
+                    } else {
+                        (vv.payload as i64) as f64
+                    };
+                    let mut guard = vec_ref.lock().unwrap();
+                    let len = guard.data.len();
+                    let resolved = if i >= 0 {
+                        let u = i as usize;
+                        if u < len {
+                            Some(u)
+                        } else {
+                            None
+                        }
+                    } else {
+                        let neg = i.unsigned_abs() as usize;
+                        if neg > 0 && neg <= len {
+                            Some(len - neg)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(u) = resolved {
+                        guard.data[u] = n;
+                        return;
+                    }
+                }
+                Value::Matrix(m)
+                    if i >= 0 && (vv.tag == ValueV2::TAG_FLOAT || vv.tag == ValueV2::TAG_INT) =>
+                {
+                    let n = if vv.tag == ValueV2::TAG_FLOAT {
+                        f64::from_bits(vv.payload)
+                    } else {
+                        (vv.payload as i64) as f64
+                    };
+                    let mut guard = m.lock().unwrap();
+                    if let Some(slot) = guard.data.get_mut(i as usize) {
+                        *slot = n;
+                        return;
+                    }
+                }
+                Value::List(d) | Value::VecDyn(d)
+                    if matches!(
+                        vv.tag,
+                        ValueV2::TAG_NULL
+                            | ValueV2::TAG_BOOL
+                            | ValueV2::TAG_INT
+                            | ValueV2::TAG_FLOAT
+                    ) =>
+                {
+                    let scalar = match vv.tag {
+                        ValueV2::TAG_NULL => Value::Null,
+                        ValueV2::TAG_BOOL => Value::Bool(vv.payload != 0),
+                        ValueV2::TAG_INT => Value::Int(vv.payload as i64),
+                        _ => Value::Float(f64::from_bits(vv.payload)),
+                    };
+                    let mut guard = d.lock().unwrap();
+                    let len = guard.len();
+                    let resolved = if i >= 0 {
+                        let u = i as usize;
+                        if u < len {
+                            Some(u)
+                        } else {
+                            None
+                        }
+                    } else {
+                        let neg = i.unsigned_abs() as usize;
+                        if neg > 0 && neg <= len {
+                            Some(len - neg)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(u) = resolved {
+                        guard.set_item(u, scalar);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let val = to_owned_v2(v);
     let idx_val = v2_to_value(iv);
     let res = if let Some(object) = deref_heap(ov) {

@@ -560,6 +560,10 @@ pub fn append_string_checked(buf: &mut String, rhs: &str) -> Result<(), String> 
         .len()
         .checked_add(rhs.len())
         .ok_or_else(|| "out of memory: string size overflow".to_string())?;
+    if total <= buf.capacity() {
+        buf.push_str(rhs);
+        return Ok(());
+    }
     check_alloc_fast(total)?;
     buf.try_reserve(rhs.len())
         .map_err(|_| format!("out of memory: cannot grow string to {} bytes", total))?;

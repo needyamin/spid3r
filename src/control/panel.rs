@@ -1023,6 +1023,7 @@ const CONTROL_PAGE: &str = r##"<!doctype html>
         </select>
         <div class="grow"></div>
         <button class="ghost" onclick="copyAudit()">Copy</button>
+        <button class="danger" onclick="clearAudit()">Clear</button>
         <button class="act" onclick="loadAudit()">Refresh</button>
       </div>
       <div class="log-box">
@@ -1527,6 +1528,14 @@ function copyAudit() {
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(_rawAudit).then(() => toast('Copied')).catch(() => toast('Copy unavailable', true));
   } else { toast('Press Ctrl+C to copy'); }
+}
+async function clearAudit() {
+  try {
+    await call('logs_clear', {});
+    _rawAudit = '';
+    renderAudit();
+    toast('Log cleared');
+  } catch (e) { handleErr(e); }
 }
 
 // -------------------------------------------------------- folder browser --

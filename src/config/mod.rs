@@ -826,6 +826,25 @@ pub fn suspicious_key_warnings(cfg: &Config) -> Vec<String> {
     warnings
 }
 
+/// Return non-fatal operator advisories for risky `[security]` combinations.
+/// These are printed by `spid3r config validate` without failing validation so
+/// intentional setups keep exit code 0 while operators get a clear heads-up.
+pub fn security_advisories(cfg: &Config) -> Vec<String> {
+    let mut advisories = Vec::new();
+    let has_basedir = cfg
+        .get("security.basedir")
+        .is_some_and(|v| v.split([',', ';']).any(|s| !s.trim().is_empty()));
+    if has_basedir && !cfg.bool_of("security.deny_process") {
+        advisories.push(
+            "note[security]: security.basedir is active while security.deny_process = false; \
+             spawned child processes are not confined by basedir — set security.deny_process = true \
+             to close process-escape paths"
+                .to_string(),
+        );
+    }
+    advisories
+}
+
 /// Write a commented default `spid3r.ini` next to the first candidate path.
 pub fn write_default_ini(path: Option<&Path>) -> Result<PathBuf, String> {
     let path = path
@@ -1001,5 +1020,22 @@ mod tests {
             !warnings.iter().any(|w| w.contains("custom.foo")),
             "unrelated custom section should stay silent: {warnings:?}"
         );
+    }
+
+    #[test]
+    fn security_advisories_notes_basedir_without_deny_process() {
+        let (doc_warn, _) = parse_ini("[security]\nbasedir = /tmp\ndeny_process = false\n");
+        let cfg_warn = build_from_doc(doc_warn, None, None, Vec::new(), "default");
+        let adv = security_advisories(&cfg_warn);
+        assert_eq!(adv.len(), 1, "expected 1 advisory: {adv:?}");
+        assert!(adv[0].contains("security.basedir") && adv[0].contains("security.deny_process"));
+
+        let (doc_ok, _) = parse_ini("[security]\nbasedir = /tmp\ndeny_process = true\n");
+        let cfg_ok = build_from_doc(doc_ok, None, None, Vec::new(), "default");
+        assert!(security_advisories(&cfg_ok).is_empty());
+
+        let (doc_empty, _) = parse_ini("[security]\nbasedir =\ndeny_process = false\n");
+        let cfg_empty = build_from_doc(doc_empty, None, None, Vec::new(), "default");
+        assert!(security_advisories(&cfg_empty).is_empty());
     }
 }

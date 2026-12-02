@@ -185,3 +185,100 @@ fn runtime_error_paths_are_catchable_on_all_engines() {
     let _ = std::fs::remove_file(&exe);
     let _ = std::fs::remove_file(&src_path);
 }
+
+#[test]
+fn phase4_unannotated_raw_specialization_and_vector_matrix_parity() {
+    let src_code = r#"
+fn add(a, b) {
+    return a + b;
+}
+
+fn fib(n) {
+    if n < 2 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn is_prime(n) {
+    if n < 2 { return false; }
+    let d = 2;
+    while d * d <= n {
+        if n % d == 0 { return false; }
+        d = d + 1;
+    }
+    return true;
+}
+
+fn main() {
+    // Same unannotated function called with int, string, float, and checked overflow
+    println(add(10, 32));
+    println(add("hi ", "spid3r"));
+    println(add(1.5, 2.25));
+    try {
+        println(add(9223372036854775807, 1));
+    } catch(e) {
+        println("ovf: " + e);
+    }
+
+    let acc = 0;
+    let i = 0;
+    while i < 100 {
+        acc = add(acc, i);
+        i = i + 1;
+    }
+    println("acc=" + string(acc));
+    println("fib12=" + string(fib(12)));
+    println("p97=" + string(is_prime(97)) + ",p99=" + string(is_prime(99)));
+
+    // Vector and Matrix hot indexing + bounds catchability
+    let v = vector([1.5, 2.5, 3.5]);
+    v[1] = 10;
+    v[-1] = 7.25;
+    println("vec=" + string(v[0]) + "," + string(v[1]) + "," + string(v[-1]));
+    try {
+        let _x = v[9];
+    } catch(e) {
+        println("voob: " + e);
+    }
+
+    let m = matrix(2, 2, 1.5);
+    m[2] = 9;
+    println("mat=" + string(m[0]) + "," + string(m[2]) + "," + string(m[3]));
+    try {
+        let _y = m[9];
+    } catch(e) {
+        println("moob: " + e);
+    }
+}
+"#;
+    let dir = std::env::temp_dir();
+    let src_path = dir.join("spid3r_phase4_parity.matrix");
+    std::fs::write(&src_path, src_code).expect("write phase4 parity probe");
+    let src = src_path.to_str().unwrap().to_string();
+
+    let (code, tree, err) = run(Command::new(bin()).args(["run", "--engine", "tree", &src]));
+    assert_eq!(code, 0, "tree exited {code}:\n{err}");
+
+    let (code, vm, err) = run(Command::new(bin()).args(["run", "--engine", "vm", &src]));
+    assert_eq!(code, 0, "vm exited {code}:\n{err}");
+    assert_eq!(vm, tree, "vm stdout differs from tree");
+
+    if !native_available() {
+        eprintln!("skip native arm: LLVM-C.dll not found");
+        return;
+    }
+    let exe = dir.join(if cfg!(windows) {
+        "spid3r_phase4_parity.exe"
+    } else {
+        "spid3r_phase4_parity"
+    });
+    let exe_s = exe.to_str().unwrap().to_string();
+    let (bcode, _, berr) = run(Command::new(bin()).args(["build", &src, "-o", &exe_s]));
+    assert_eq!(bcode, 0, "native build failed:\n{berr}");
+    let (code, native, err) = run(&mut Command::new(&exe));
+    assert_eq!(code, 0, "native exited {code}:\n{err}");
+    assert_eq!(native, tree, "native stdout differs from tree");
+    let _ = std::fs::remove_file(&exe);
+    let _ = std::fs::remove_file(&src_path);
+}

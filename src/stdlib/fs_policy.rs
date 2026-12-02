@@ -153,6 +153,15 @@ fn resolve_for_compare(path: &str) -> Option<PathBuf> {
                 return Some(resolved);
             }
             Err(_) => {
+                // Fail-closed on dangling symlinks or junctions: if `cur` is a
+                // link whose target does not exist yet, canonicalize() fails,
+                // and stepping up to its parent inside basedir would falsely
+                // allow creating the target outside basedir.
+                if std::fs::read_link(cur).is_ok()
+                    || std::fs::symlink_metadata(cur).is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    return None;
+                }
                 let last = cur.file_name()?;
                 let parent = cur.parent()?;
                 missing.push(last.to_os_string());
@@ -753,5 +762,30 @@ mod tests {
 
     fn module_disabled_in(pol: &Policy, spec: &str) -> Option<String> {
         super::disabled_by_module_names(&pol.disabled_modules, spec)
+    }
+
+    #[test]
+    fn dangling_symlink_inside_basedir_is_denied() {
+        let dir = scratch("dangling_link");
+        let inside_dir = dir.join("inside");
+        let outside_dir = dir.join("outside");
+        std::fs::create_dir_all(&inside_dir).expect("mkdir inside");
+        std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
+        let dangling_target = outside_dir.join("never_created.txt");
+        let link_path = inside_dir.join("escape_link.txt");
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&dangling_target, &link_path).is_ok();
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&dangling_target, &link_path).is_ok();
+        if !created {
+            // Unprivileged Windows without Developer Mode may refuse symlink creation; skip cleanly.
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(
+            !allowed(&[inside_dir.to_str().unwrap()], link_path.to_str().unwrap()),
+            "dangling symlink pointing outside basedir must be denied"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

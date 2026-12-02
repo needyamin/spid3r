@@ -1066,6 +1066,9 @@ struct Reader<'a> {
     /// until the host's stack overflowed (an uncatchable abort); the limit is
     /// far above anything the compiler can emit (parser depth is 96).
     depth: usize,
+    /// Reused filename `Arc<str>` across consecutive `Span` records in a chunk,
+    /// avoiding a fresh `String` + `Arc` allocation for every instruction span.
+    last_span_file: Option<Arc<str>>,
 }
 
 /// Deepest function/module nesting accepted while deserializing a `.matrixc`.
@@ -1081,6 +1084,7 @@ impl<'a> Reader<'a> {
             p: 0,
             depth: 0,
             version: FORMAT_VERSION,
+            last_span_file: None,
         }
     }
 
@@ -1125,21 +1129,51 @@ impl<'a> Reader<'a> {
         Ok(self.u8()? != 0)
     }
 
-    fn str(&mut self) -> SpidResult<String> {
+    fn str_bytes(&mut self) -> SpidResult<&'a [u8]> {
         let n = self.usize()?;
         // checked_add: a crafted length near usize::MAX would otherwise wrap
         // `self.p + n` past the bounds check and panic the host on the slice.
         match n.checked_add(self.p) {
             Some(end) if end <= self.b.len() => {
-                let s = String::from_utf8_lossy(&self.b[self.p..end]).into_owned();
+                let raw = &self.b[self.p..end];
                 self.p = end;
-                Ok(s)
+                Ok(raw)
             }
             _ => Err(err(
                 Phase::Vm,
                 "invalid file format: string length exceeds file",
             )),
         }
+    }
+
+    fn str(&mut self) -> SpidResult<String> {
+        let raw = self.str_bytes()?;
+        Ok(String::from_utf8_lossy(raw).into_owned())
+    }
+
+    fn thin_str(&mut self) -> SpidResult<crate::value::ThinArcStr> {
+        let raw = self.str_bytes()?;
+        match std::str::from_utf8(raw) {
+            Ok(s) => Ok(crate::value::ThinArcStr::from(s)),
+            Err(_) => Ok(crate::value::ThinArcStr::from(
+                String::from_utf8_lossy(raw).as_ref(),
+            )),
+        }
+    }
+
+    fn span_file(&mut self) -> SpidResult<Arc<str>> {
+        let raw = self.str_bytes()?;
+        if let Some(prev) = &self.last_span_file {
+            if prev.as_bytes() == raw {
+                return Ok(Arc::clone(prev));
+            }
+        }
+        let arc: Arc<str> = match std::str::from_utf8(raw) {
+            Ok(s) => Arc::from(s),
+            Err(_) => Arc::from(String::from_utf8_lossy(raw).into_owned()),
+        };
+        self.last_span_file = Some(Arc::clone(&arc));
+        Ok(arc)
     }
 
     fn opt_str(&mut self) -> SpidResult<Option<String>> {
@@ -1189,7 +1223,7 @@ impl<'a> Reader<'a> {
                 self.p += 8;
                 Ok(Value::Float(f64::from_bits(u64::from_le_bytes(a))))
             }
-            2 => Ok(Value::Str(self.str()?.into())),
+            2 => Ok(Value::Str(self.thin_str()?)),
             3 => Ok(Value::Bool(self.u8()? != 0)),
             4 => Ok(Value::Null),
             _ => Err(err(
@@ -1211,11 +1245,11 @@ impl<'a> Reader<'a> {
     }
 
     fn span(&mut self) -> SpidResult<Span> {
-        let file = self.str()?;
+        let file = self.span_file()?;
         let line = self.usize()? as u32;
         let col = self.usize()? as u32;
         let len = self.usize()? as u32;
-        Ok(Span::new(Arc::from(file), line, col, len))
+        Ok(Span::new(file, line, col, len))
     }
 }
 

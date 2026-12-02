@@ -20,7 +20,7 @@ const REGION1_MAX_COUNT: usize = 10;
 const REGION2_MARKER: &str = "// VM-1: Batched unboxed `i64` trial-division";
 const REGION2_WINDOW_LINES: usize = 130;
 const REGION2_MAX_OFFSET: usize = 44;
-const REGION2_MAX_COUNT: usize = 33;
+const REGION2_MAX_COUNT: usize = 0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LookaheadAudit {
@@ -280,11 +280,10 @@ fn vm_has_no_unauthorized_bytecode_fingerprints() {
         audit.region1_count,
         REGION1_MAX_COUNT
     );
-    assert!(
-        audit.region2_count <= REGION2_MAX_COUNT,
+    assert_eq!(
+        audit.region2_count, REGION2_MAX_COUNT,
         "Region 2 deep peek count grew: {} > {}",
-        audit.region2_count,
-        REGION2_MAX_COUNT
+        audit.region2_count, REGION2_MAX_COUNT
     );
     assert!(
         audit.total_deep_peeks <= REGION1_MAX_COUNT + REGION2_MAX_COUNT,

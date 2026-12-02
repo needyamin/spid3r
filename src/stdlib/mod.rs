@@ -2337,6 +2337,7 @@ fn run_capture(
 
     // Dropping the handle closes the child's stdin, which is how a program
     // like `cat` learns the input is finished.
+    crate::value::mark_multithreaded();
     let stdin_writer = match (child.stdin.take(), stdin_text) {
         (Some(mut stdin), Some(text)) => {
             let text = text.to_string();
@@ -2507,6 +2508,7 @@ fn n_exec_shell(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             );
         }
     };
+    crate::value::mark_multithreaded();
     let stdin_writer = match (child.stdin.take(), stdin_text) {
         (Some(mut stdin), Some(text)) => Some(std::thread::spawn(move || {
             use std::io::Write;
@@ -5726,6 +5728,20 @@ fn write_json_entries(
             Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
             Value::Int(n) => push_i64_decimal(*n, out),
             Value::Str(s) => write_json_str(s, out),
+            Value::List(d) | Value::VecDyn(d) if depth < JSON_MAX_DEPTH => {
+                if let Some(guard) = d.try_borrow_single_thread() {
+                    write_json_slice(guard.as_slice(), out, depth + 1)?;
+                } else {
+                    write_json(val, out, depth + 1)?;
+                }
+            }
+            Value::Map(m) if depth < JSON_MAX_DEPTH => {
+                if let Some(guard) = m.try_borrow_single_thread() {
+                    write_json_entries(&guard.entries, out, depth + 1)?;
+                } else {
+                    write_json(val, out, depth + 1)?;
+                }
+            }
             other => write_json(other, out, depth + 1)?,
         }
     }

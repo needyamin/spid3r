@@ -51,6 +51,8 @@ let g_log: list = list();
 let g_results: channel = channel();
 let g_busy: bool = false;
 let g_busy_label: string = "";
+let g_pending_op: string = "";
+let g_pending_arg: string = "";
 let g_bar_mode: string = "";           // "" | "open" | "new"
 let g_path_draft: string = "";
 let g_log_h: int = 136;
@@ -1189,15 +1191,27 @@ fn refresh_log() {
 // ---------------------------------------------------------------------------
 // worker operations (return structured maps over g_results; thread-safe)
 // ---------------------------------------------------------------------------
-fn load_project() {
+fn load_project() -> string {
     g_proj = "";
     if len(g_root) == 0 {
-        return;
+        return "no workspace selected";
     }
     let m = manifest.load(g_root + "/spider.toml");
     if m.is_ok() {
         g_proj = string(m.unwrap()["name"]);
+        return "";
     }
+    return string(m.unwrap_err());
+}
+
+fn is_toolchain_dir(dir: string) -> bool {
+    let self_exe = exe_path().unwrap_or("");
+    if len(self_exe) == 0 {
+        return false;
+    }
+    let bin_dir = norm_dir_path(dirname(self_exe)).lower();
+    let cand = norm_dir_path(dir).lower();
+    return len(bin_dir) > 0 and cand == bin_dir;
 }
 
 fn pins_except(root: string, exclude: map) -> map {
@@ -1597,6 +1611,13 @@ fn build_preview_detail(name: string) -> map {
 
 fn start_op(op: string, arg: string) {
     if g_busy {
+        if g_busy_label == "inspect" or g_busy_label == "scan-vendor" or g_busy_label == "boot" {
+            if op != "boot" and op != "scan-vendor" {
+                g_pending_op = op;
+                g_pending_arg = arg;
+            }
+            return;
+        }
         push_log("[warn] busy (" + g_busy_label + ")");
         refresh_log();
         return;
@@ -1738,13 +1759,24 @@ fn on_ready(_payload: string) {
     gui_eval("window._spkmQuery='';window._spkmFilter=function(val){window._spkmQuery=val||'';var q=window._spkmQuery.trim().toLowerCase();var rows=document.querySelectorAll('.pkg-row');var shown=0;for(var i=0;i<rows.length;i++){var r=rows[i];var n=r.getAttribute('data-name')||'';var d=r.getAttribute('data-desc')||'';var ok=!q||n.indexOf(q)>=0||d.indexOf(q)>=0;r.style.display=ok?'':'none';if(ok)shown++;}var em=document.getElementById('search-empty');if(em){em.style.display=(rows.length>0&&shown===0)?'flex':'none';}};document.addEventListener('keydown',function(e){if(e.key==='Escape'&&document.querySelector('.modal-bg')){window.spid3r.emit('cmd','browse-close');}});");
     gui_eval("document.addEventListener('contextmenu',function(e){if(e.target.tagName!=='INPUT'&&e.target.tagName!=='TEXTAREA')e.preventDefault();});document.addEventListener('dragstart',function(e){e.preventDefault();});var st=document.createElement('style');st.textContent='body{-webkit-user-select:none;user-select:none}input,textarea,.code,.portal-url,.l{-webkit-user-select:text;user-select:text}';document.head.appendChild(st);");
 
+    let loaded_ok = false;
     let proj = projectmod.find_root(util.cwd_str());
     if proj.is_ok() {
-        g_root = norm_slashes(string(proj.unwrap()));
-        g_is_global = g_root == global_workspace_dir();
-        load_project();
-        push_log("[ok] project " + g_proj + " (" + g_root + ")");
-    } else {
+        let cand = norm_slashes(string(proj.unwrap()));
+        if not is_toolchain_dir(cand) {
+            g_root = cand;
+            let perr = load_project();
+            if len(perr) == 0 {
+                g_is_global = g_root == global_workspace_dir();
+                push_log("[ok] project " + g_proj + " (" + g_root + ")");
+                loaded_ok = true;
+            } else {
+                push_log("[warn] skipped invalid spider.toml in " + cand + ": " + perr);
+                g_root = "";
+            }
+        }
+    }
+    if not loaded_ok {
         let gw = ensure_global_workspace();
         if len(gw) > 0 {
             g_root = gw;
@@ -2138,6 +2170,13 @@ fn on_poll(_payload: string) {
         } else {
             refresh_page();
         }
+        if len(g_pending_op) > 0 {
+            let pop_op = g_pending_op;
+            let pop_arg = g_pending_arg;
+            g_pending_op = "";
+            g_pending_arg = "";
+            start_op(pop_op, pop_arg);
+        }
     } elif g_busy {
         gui_eval("setTimeout(function(){ window.spid3r.emit('poll', ''); }, 30);");
     }
@@ -2160,6 +2199,12 @@ fn on_set_root(payload: string) {
             refresh_log();
             return true;
         }
+    }
+    let mcheck = manifest.load(p + "/spider.toml");
+    if mcheck.is_err() {
+        push_log("[err] invalid spider.toml in " + p + ": " + string(mcheck.unwrap_err()));
+        refresh_log();
+        return true;
     }
     g_root = p;
     g_is_global = g_root == global_workspace_dir();

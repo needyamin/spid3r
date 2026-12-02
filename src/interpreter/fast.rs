@@ -631,6 +631,72 @@ fn resolve_fn(proto: &FnProto) -> Option<ResolvedFn> {
 
 // ------------------------------------------------------------ slot executor
 
+struct FastSlots<'a> {
+    vals: &'a mut [Value],
+    pending: Option<(u16, String)>,
+}
+
+impl<'a> FastSlots<'a> {
+    #[inline(always)]
+    fn new(vals: &'a mut [Value]) -> Self {
+        FastSlots {
+            vals,
+            pending: None,
+        }
+    }
+
+    #[inline(always)]
+    fn flush(&mut self) {
+        if let Some((slot, buf)) = self.pending.take() {
+            self.vals[slot as usize] = Value::Str(crate::value::ThinArcStr::from(buf.as_str()));
+        }
+    }
+
+    #[inline(always)]
+    fn flush_if(&mut self, slot: u16) {
+        if self.pending.as_ref().is_some_and(|&(s, _)| s == slot) {
+            self.flush();
+        }
+    }
+
+    #[inline(always)]
+    fn clear_if(&mut self, slot: u16) {
+        if self.pending.as_ref().is_some_and(|&(s, _)| s == slot) {
+            self.pending = None;
+        }
+    }
+
+    #[inline(always)]
+    fn get(&mut self, slot: u16) -> Value {
+        self.flush_if(slot);
+        self.vals[slot as usize].clone()
+    }
+
+    #[inline(always)]
+    fn set(&mut self, slot: u16, v: Value) {
+        self.clear_if(slot);
+        self.vals[slot as usize] = v;
+    }
+
+    #[inline(always)]
+    fn try_append_str(&mut self, slot: u16, rhs: &str) -> Result<bool, String> {
+        if let Some((ps, ref mut buf)) = self.pending {
+            if ps == slot {
+                crate::budget::append_string_checked(buf, rhs)?;
+                return Ok(true);
+            }
+        }
+        if let Value::Str(cur) = &self.vals[slot as usize] {
+            let cur_s = cur.clone();
+            self.flush();
+            let buf = crate::budget::concat_strings_checked(cur_s.as_ref(), rhs)?;
+            self.pending = Some((slot, buf));
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
 impl Interp {
     pub(super) fn exec_resolved_fn(
         &self,
@@ -656,17 +722,19 @@ impl Interp {
                 ),
             ));
         }
-        let mut slots = alloc_local_slots(rfn.num_slots);
+        let mut slots_vec = alloc_local_slots(rfn.num_slots);
         let argc = args.len();
         for (i, v) in args.into_iter().enumerate() {
-            slots[i] = v;
+            slots_vec[i] = v;
         }
+        let mut slots = FastSlots::new(&mut slots_vec);
         for (i, def) in rfn.defaults.iter().enumerate().skip(argc) {
             if let Some(d) = def {
                 match self.eval_r(d, &mut slots, &self.globals) {
-                    Ok(v) => slots[i] = v,
+                    Ok(v) => slots.set(i as u16, v),
                     Err(e) => {
-                        free_local_slots(slots);
+                        drop(slots);
+                        free_local_slots(slots_vec);
                         return Err(e);
                     }
                 }
@@ -675,8 +743,9 @@ impl Interp {
         let mark = self.guard_mark();
         let mut poll = 0u32;
         let flow = self.exec_r_block(&rfn.body, &mut slots, &fd.env, &mut poll);
+        drop(slots);
         self.release_guards(mark);
-        free_local_slots(slots);
+        free_local_slots(slots_vec);
         match flow {
             Flow::Value(v) => Ok(v),
             Flow::Return(v) => Ok(v),
@@ -697,14 +766,16 @@ impl Interp {
         if 1 < fd.proto.min_arity() || fd.proto.params.is_empty() {
             return self.exec_resolved_fn(fd, rfn, vec![arg0], span);
         }
-        let mut slots = alloc_local_slots(rfn.num_slots);
-        slots[0] = arg0;
+        let mut slots_vec = alloc_local_slots(rfn.num_slots);
+        slots_vec[0] = arg0;
+        let mut slots = FastSlots::new(&mut slots_vec);
         for (i, def) in rfn.defaults.iter().enumerate().skip(1) {
             if let Some(d) = def {
                 match self.eval_r(d, &mut slots, &self.globals) {
-                    Ok(v) => slots[i] = v,
+                    Ok(v) => slots.set(i as u16, v),
                     Err(e) => {
-                        free_local_slots(slots);
+                        drop(slots);
+                        free_local_slots(slots_vec);
                         return Err(e);
                     }
                 }
@@ -713,8 +784,9 @@ impl Interp {
         let mark = self.guard_mark();
         let mut poll = 0u32;
         let flow = self.exec_r_block(&rfn.body, &mut slots, &fd.env, &mut poll);
+        drop(slots);
         self.release_guards(mark);
-        free_local_slots(slots);
+        free_local_slots(slots_vec);
         match flow {
             Flow::Value(v) => Ok(v),
             Flow::Return(v) => Ok(v),
@@ -726,12 +798,17 @@ impl Interp {
     }
 
     #[inline(always)]
-    fn eval_r_int(e: &RExpr, slots: &[Value]) -> Option<i64> {
+    fn eval_r_int(e: &RExpr, slots: &FastSlots<'_>) -> Option<i64> {
         match e {
-            RExpr::Local(s) => match slots[*s as usize] {
-                Value::Int(i) => Some(i),
-                _ => None,
-            },
+            RExpr::Local(s) => {
+                if slots.pending.as_ref().is_some_and(|&(ps, _)| ps == *s) {
+                    return None;
+                }
+                match slots.vals[*s as usize] {
+                    Value::Int(i) => Some(i),
+                    _ => None,
+                }
+            }
             RExpr::Int(i) => Some(*i),
             RExpr::Binary { op, l, r, .. } => {
                 let a = Self::eval_r_int(l, slots)?;
@@ -750,9 +827,9 @@ impl Interp {
     }
 
     #[inline(always)]
-    fn eval_r_atom(&self, e: &RExpr, slots: &mut [Value], env: &Env) -> Result<Value, Flow> {
+    fn eval_r_atom(&self, e: &RExpr, slots: &mut FastSlots<'_>, env: &Env) -> Result<Value, Flow> {
         match e {
-            RExpr::Local(slot) => Ok(slots[*slot as usize].clone()),
+            RExpr::Local(slot) => Ok(slots.get(*slot)),
             RExpr::Int(i) => Ok(Value::Int(*i)),
             RExpr::Bool(b) => Ok(Value::Bool(*b)),
             RExpr::Str(s) => Ok(Value::Str(s.clone())),
@@ -762,7 +839,7 @@ impl Interp {
     }
 
     #[inline(always)]
-    fn eval_r_cond(&self, e: &RExpr, slots: &mut [Value], env: &Env) -> Result<bool, Flow> {
+    fn eval_r_cond(&self, e: &RExpr, slots: &mut FastSlots<'_>, env: &Env) -> Result<bool, Flow> {
         if let RExpr::Binary { op, l, r, span } = e {
             if let (Some(a), Some(b)) = (Self::eval_r_int(l, slots), Self::eval_r_int(r, slots)) {
                 match op {
@@ -798,7 +875,7 @@ impl Interp {
     fn exec_r_block(
         &self,
         stmts: &[RStmt],
-        slots: &mut [Value],
+        slots: &mut FastSlots<'_>,
         env: &Env,
         poll: &mut u32,
     ) -> Flow {
@@ -828,7 +905,7 @@ impl Interp {
         Flow::Value(Value::Null)
     }
 
-    fn exec_r_stmt(&self, s: &RStmt, slots: &mut [Value], env: &Env, poll: &mut u32) -> Flow {
+    fn exec_r_stmt(&self, s: &RStmt, slots: &mut FastSlots<'_>, env: &Env, poll: &mut u32) -> Flow {
         match s {
             RStmt::Let { slot, value, .. } => {
                 let v = match value {
@@ -838,7 +915,7 @@ impl Interp {
                     },
                     None => Value::Null,
                 };
-                slots[*slot as usize] = v;
+                slots.set(*slot, v);
                 Flow::Value(Value::Null)
             }
             RStmt::If {
@@ -929,7 +1006,7 @@ impl Interp {
                             return flow;
                         }
                     }
-                    slots[*slot as usize] = item;
+                    slots.set(*slot, item);
                     let mark = self.guard_mark();
                     let res = self.exec_r_block(body, slots, env, poll);
                     self.release_guards(mark);
@@ -1003,24 +1080,80 @@ impl Interp {
                 r
             }
             RStmt::Expr(e, _) => {
-                // Fast statement-level local assignment (`x = expr;`): avoids
-                // cloning the assigned value just to discard it.
+                // Fast statement-level local assignment (`x = expr;` / `x += expr;`):
+                // avoids cloning the assigned value just to discard it and buffers
+                // consecutive string appends (`s = s + rhs` / `s += rhs`) in O(1).
                 if let RExpr::AssignLocal {
                     slot,
                     op: AssignOp::Assign,
                     value,
-                    ..
+                    span,
                 } = e
                 {
+                    if let RExpr::Binary {
+                        op: BinOp::Add,
+                        l,
+                        r,
+                        span: bspan,
+                    } = value.as_ref()
+                    {
+                        if matches!(l.as_ref(), RExpr::Local(ls) if *ls == *slot) {
+                            let rhs = match self.eval_r_atom(r, slots, env) {
+                                Ok(v) => v,
+                                Err(f) => return f,
+                            };
+                            if let Value::Str(rs) = &rhs {
+                                match slots.try_append_str(*slot, rs.as_ref()) {
+                                    Ok(true) => return Flow::Value(Value::Null),
+                                    Ok(false) => {}
+                                    Err(msg) => return self.rt(bspan, msg),
+                                }
+                            }
+                            let lhs = slots.get(*slot);
+                            let res = match self.eval_binary(BinOp::Add, lhs, rhs, bspan) {
+                                Ok(v) => v,
+                                Err(f) => return f,
+                            };
+                            slots.set(*slot, res);
+                            return Flow::Value(Value::Null);
+                        }
+                    }
                     if let Some(iv) = Self::eval_r_int(value, slots) {
-                        slots[*slot as usize] = Value::Int(iv);
+                        slots.set(*slot, Value::Int(iv));
                         return Flow::Value(Value::Null);
                     }
                     let v = match self.eval_r_atom(value, slots, env) {
                         Ok(v) => v,
                         Err(f) => return f,
                     };
-                    slots[*slot as usize] = v;
+                    slots.set(*slot, v);
+                    let _ = span;
+                    return Flow::Value(Value::Null);
+                }
+                if let RExpr::AssignLocal {
+                    slot,
+                    op: AssignOp::AddAssign,
+                    value,
+                    span,
+                } = e
+                {
+                    let rhs = match self.eval_r_atom(value, slots, env) {
+                        Ok(v) => v,
+                        Err(f) => return f,
+                    };
+                    if let Value::Str(rs) = &rhs {
+                        match slots.try_append_str(*slot, rs.as_ref()) {
+                            Ok(true) => return Flow::Value(Value::Null),
+                            Ok(false) => {}
+                            Err(msg) => return self.rt(span, msg),
+                        }
+                    }
+                    let old = slots.get(*slot);
+                    let res = match self.compound(AssignOp::AddAssign, old, rhs, span) {
+                        Ok(v) => v,
+                        Err(f) => return f,
+                    };
+                    slots.set(*slot, res);
                     return Flow::Value(Value::Null);
                 }
                 match self.eval_r(e, slots, env) {
@@ -1031,7 +1164,7 @@ impl Interp {
         }
     }
 
-    fn eval_r(&self, e: &RExpr, slots: &mut [Value], env: &Env) -> Result<Value, Flow> {
+    fn eval_r(&self, e: &RExpr, slots: &mut FastSlots<'_>, env: &Env) -> Result<Value, Flow> {
         match e {
             RExpr::Int(i) => Ok(Value::Int(*i)),
             RExpr::Float(f) => Ok(Value::Float(*f)),
@@ -1039,7 +1172,7 @@ impl Interp {
             RExpr::Null => Ok(Value::Null),
             RExpr::NoneVal => Ok(Value::Option(None)),
             RExpr::Str(s) => Ok(Value::Str(s.clone())),
-            RExpr::Local(slot) => Ok(slots[*slot as usize].clone()),
+            RExpr::Local(slot) => Ok(slots.get(*slot)),
             RExpr::Global(name, span) => match cached_global_get(env, name) {
                 Some(v) => Ok(v),
                 None => Err(self.rt(span, format!("unknown name '{}'", name))),
@@ -1157,14 +1290,13 @@ impl Interp {
                 span,
             } => {
                 let v = self.eval_r(value, slots, env)?;
-                let idx = *slot as usize;
                 let new_v = if *op == AssignOp::Assign {
                     v
                 } else {
-                    let old = slots[idx].clone();
+                    let old = slots.get(*slot);
                     self.compound(*op, old, v, span)?
                 };
-                slots[idx] = new_v.clone();
+                slots.set(*slot, new_v.clone());
                 Ok(new_v)
             }
             RExpr::AssignGlobal {
@@ -1423,7 +1555,7 @@ impl Interp {
                 span,
             } => {
                 let val_opt = match class_slot {
-                    Some(slot) => Some(slots[*slot as usize].clone()),
+                    Some(slot) => Some(slots.get(*slot)),
                     None => cached_global_get(env, class_name),
                 };
                 let c = match val_opt {
