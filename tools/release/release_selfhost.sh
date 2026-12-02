@@ -854,7 +854,7 @@ cmd_build() {
         if [ -n "$spkm_gui_html" ] && [ -f "$spkm_gui_html" ]; then
           cp -f "$spkm_gui_html" "$msix_stage/spkm-gui.html"
         fi
-        spkm_block=$'    <Application\n      Id="SpkmCli"\n      Executable="spkm.exe"\n      EntryPoint="Windows.FullTrustApplication">\n      <uap:VisualElements\n        DisplayName="Spid3r Package Manager (spkm)"\n        Description="Self-hosted Spid3r Package Manager CLI"\n        BackgroundColor="transparent"\n        Square150x150Logo="Assets\\Square150x150Logo.png"\n        Square44x44Logo="Assets\\Square44x44Logo.png" />\n      <Extensions>\n        <uap5:Extension Category="windows.appExecutionAlias" Executable="spkm.exe" EntryPoint="Windows.FullTrustApplication">\n          <uap5:AppExecutionAlias>\n            <uap5:ExecutionAlias Alias="spkm.exe" />\n          </uap5:AppExecutionAlias>\n        </uap5:Extension>\n      </Extensions>\n    </Application>\n\n    <Application\n      Id="SpkmGui"\n      Executable="spkm-gui.exe"\n      EntryPoint="Windows.FullTrustApplication">\n      <uap:VisualElements\n        DisplayName="Spid3r Package Manager"\n        Description="Spid3r Package Manager desktop application"\n        BackgroundColor="transparent"\n        Square150x150Logo="Assets\\Square150x150Logo.png"\n        Square44x44Logo="Assets\\Square44x44Logo.png" />\n      <Extensions>\n        <uap5:Extension Category="windows.appExecutionAlias" Executable="spkm-gui.exe" EntryPoint="Windows.FullTrustApplication">\n          <uap5:AppExecutionAlias>\n            <uap5:ExecutionAlias Alias="spkm-gui.exe" />\n          </uap5:AppExecutionAlias>\n        </uap5:Extension>\n      </Extensions>\n    </Application>\n'
+        spkm_block=$'    <Application\n      Id="SpkmCli"\n      Executable="spkm.exe"\n      EntryPoint="Windows.FullTrustApplication">\n      <uap:VisualElements\n        DisplayName="Spid3r Package Manager (spkm)"\n        Description="Self-hosted Spid3r Package Manager CLI"\n        BackgroundColor="transparent"\n        Square150x150Logo="Assets\\Square150x150Logo.png"\n        Square44x44Logo="Assets\\Square44x44Logo.png"\n        AppListEntry="none" />\n      <Extensions>\n        <uap5:Extension Category="windows.appExecutionAlias" Executable="spkm.exe" EntryPoint="Windows.FullTrustApplication">\n          <uap5:AppExecutionAlias>\n            <uap5:ExecutionAlias Alias="spkm.exe" />\n          </uap5:AppExecutionAlias>\n        </uap5:Extension>\n      </Extensions>\n    </Application>\n\n    <Application\n      Id="SpkmGui"\n      Executable="spkm-gui.exe"\n      EntryPoint="Windows.FullTrustApplication">\n      <uap:VisualElements\n        DisplayName="Spid3r Package Manager"\n        Description="Spid3r Package Manager desktop application"\n        BackgroundColor="transparent"\n        Square150x150Logo="Assets\\Square150x150Logo.png"\n        Square44x44Logo="Assets\\Square44x44Logo.png" />\n      <Extensions>\n        <uap5:Extension Category="windows.appExecutionAlias" Executable="spkm-gui.exe" EntryPoint="Windows.FullTrustApplication">\n          <uap5:AppExecutionAlias>\n            <uap5:ExecutionAlias Alias="spkm-gui.exe" />\n          </uap5:AppExecutionAlias>\n        </uap5:Extension>\n      </Extensions>\n    </Application>\n'
       fi
 
       local control_block="" cli_default_tile=""
@@ -876,6 +876,14 @@ cmd_build() {
       tpl="${tpl//@MSIX_CLI_DEFAULT_TILE@/$cli_default_tile}"
       tpl="${tpl//@MSIX_SPKM_BLOCK@/$spkm_block}"
       printf '%s\n' "$tpl" > "$msix_stage/AppxManifest.xml"
+
+      local app_count
+      app_count="$(grep -c '<Application\b' "$msix_stage/AppxManifest.xml" || true)"
+      if [ "${app_count:-0}" -gt 8 ]; then
+        echo "FAIL: MSIX AppxManifest.xml declares $app_count <Application> entries (Microsoft Store limit is 8)" >&2
+        exit 1
+      fi
+      echo "  MSIX manifest applications: $app_count / 8 (Store limit OK)"
 
       MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$makeappx" pack /o /d "$(to_win_path "$msix_stage")" /p "$(to_win_path "$msix_out")"
       [ -s "$msix_out" ] || {

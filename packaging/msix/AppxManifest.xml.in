@@ -43,6 +43,8 @@
         <uap5:Extension Category="windows.appExecutionAlias" Executable="spid3r.exe" EntryPoint="Windows.FullTrustApplication">
           <uap5:AppExecutionAlias>
             <uap5:ExecutionAlias Alias="spid3r.exe" />
+            <uap5:ExecutionAlias Alias="sp.exe" />
+            <uap5:ExecutionAlias Alias="yamcvm.exe" />
           </uap5:AppExecutionAlias>
         </uap5:Extension>
         <uap:Extension Category="windows.fileTypeAssociation">
@@ -58,25 +60,6 @@
     </Application>
 
     <Application
-      Id="SpCli"
-      Executable="sp.exe"
-      EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements
-        DisplayName="Spid3r (sp)"
-        Description="Spid3r short CLI alias"
-        BackgroundColor="transparent"
-        Square150x150Logo="Assets\Square150x150Logo.png"
-        Square44x44Logo="Assets\Square44x44Logo.png" />
-      <Extensions>
-        <uap5:Extension Category="windows.appExecutionAlias" Executable="sp.exe" EntryPoint="Windows.FullTrustApplication">
-          <uap5:AppExecutionAlias>
-            <uap5:ExecutionAlias Alias="sp.exe" />
-          </uap5:AppExecutionAlias>
-        </uap5:Extension>
-      </Extensions>
-    </Application>
-
-    <Application
       Id="YamcCli"
       Executable="yamc.exe"
       EntryPoint="Windows.FullTrustApplication">
@@ -85,30 +68,12 @@
         Description="Spid3r YamLLVM native AOT compiler"
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
-        Square44x44Logo="Assets\Square44x44Logo.png" />
+        Square44x44Logo="Assets\Square44x44Logo.png"
+        AppListEntry="none" />
       <Extensions>
         <uap5:Extension Category="windows.appExecutionAlias" Executable="yamc.exe" EntryPoint="Windows.FullTrustApplication">
           <uap5:AppExecutionAlias>
             <uap5:ExecutionAlias Alias="yamc.exe" />
-          </uap5:AppExecutionAlias>
-        </uap5:Extension>
-      </Extensions>
-    </Application>
-
-    <Application
-      Id="YamcvmCli"
-      Executable="yamcvm.exe"
-      EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements
-        DisplayName="Spid3r Bytecode Compiler (yamcvm)"
-        Description="Spid3r .matrixc bytecode compiler"
-        BackgroundColor="transparent"
-        Square150x150Logo="Assets\Square150x150Logo.png"
-        Square44x44Logo="Assets\Square44x44Logo.png" />
-      <Extensions>
-        <uap5:Extension Category="windows.appExecutionAlias" Executable="yamcvm.exe" EntryPoint="Windows.FullTrustApplication">
-          <uap5:AppExecutionAlias>
-            <uap5:ExecutionAlias Alias="yamcvm.exe" />
           </uap5:AppExecutionAlias>
         </uap5:Extension>
       </Extensions>
@@ -123,7 +88,8 @@
         Description="Spid3r Engine virtual machine runner"
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
-        Square44x44Logo="Assets\Square44x44Logo.png" />
+        Square44x44Logo="Assets\Square44x44Logo.png"
+        AppListEntry="none" />
       <Extensions>
         <uap5:Extension Category="windows.appExecutionAlias" Executable="spvm.exe" EntryPoint="Windows.FullTrustApplication">
           <uap5:AppExecutionAlias>
@@ -142,7 +108,8 @@
         Description="Spid3r spider.toml package manager"
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
-        Square44x44Logo="Assets\Square44x44Logo.png" />
+        Square44x44Logo="Assets\Square44x44Logo.png"
+        AppListEntry="none" />
       <Extensions>
         <uap5:Extension Category="windows.appExecutionAlias" Executable="spkg.exe" EntryPoint="Windows.FullTrustApplication">
           <uap5:AppExecutionAlias>
@@ -161,7 +128,8 @@
         Description="Spid3r self-hosted compiler and dev CLI"
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
-        Square44x44Logo="Assets\Square44x44Logo.png" />
+        Square44x44Logo="Assets\Square44x44Logo.png"
+        AppListEntry="none" />
       <Extensions>
         <uap5:Extension Category="windows.appExecutionAlias" Executable="spid3r-self.exe" EntryPoint="Windows.FullTrustApplication">
           <uap5:AppExecutionAlias>
