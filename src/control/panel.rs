@@ -12,9 +12,8 @@
 //! [`super::ops::dispatch`] and replies with
 //! `window.__spid3rReply(id, {ok, data|error})`.
 //!
-//! Layout contract: the window has a minimum size (860×580 logical) and the
-//! page is responsive below that — a two-pane panel must not lose its
-//! controls when the user shrinks or DPI-scales the window.
+//! Layout contract: fluid from compact (`720×520`) up to maximized/ultrawide
+//! monitors — every grid, split pane, and full-height panel adapts cleanly.
 
 use std::borrow::Cow;
 #[cfg(target_os = "windows")]
@@ -37,214 +36,1031 @@ const INIT_SCRIPT: &str = r#"window.spid3r = {
   }
 };"#;
 
-/// The control-panel page. Single file, zero external assets: the installer
-/// payload stays opaque and `file://`/custom-protocol quirks never matter.
-/// `##` closes the raw string because the CSS contains `#` selectors.
+/// Fully fluid, icon-first Spid3r Control Panel matching `spkm` Package Manager.
+/// Single file, zero external assets; `##` closes the raw string because CSS uses `#`.
 const CONTROL_PAGE: &str = r##"<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
 <title>Spid3r Control Panel</title>
 <style>
-  :root { --bg:#f4f6f5; --panel:#ffffff; --ink:#1c2422; --muted:#66736e;
-          --line:#dfe6e2; --accent:#0f8a5f; --accent-soft:#e3f3ec;
-          --warn:#b45309; --warn-soft:#fef3e2; --bad:#b91c1c; --bad-soft:#fdecec; }
+  :root {
+    --bg: #f6f8fa;
+    --surface: #ffffff;
+    --surface-2: #f0f4f8;
+    --line: #d8dee4;
+    --line-soft: #eaeef2;
+    --ink: #1f2328;
+    --muted: #57606a;
+    --dim: #8c959f;
+    --accent: #1a7f4b;
+    --accent-hover: #15693d;
+    --accent-soft: #dafbe1;
+    --accent-line: #aceebb;
+    --blue: #0969da;
+    --blue-soft: #ddf4ff;
+    --blue-line: #9cd1ff;
+    --warn: #9a6700;
+    --warn-soft: #fff8c5;
+    --warn-line: #d4a72c;
+    --bad: #cf222e;
+    --bad-soft: #ffebe9;
+    --bad-line: #ff8182;
+    --purple: #6639ba;
+    --purple-soft: #fbefff;
+    --purple-line: #d8b9ff;
+    --mono: 'Cascadia Code', Consolas, ui-monospace, monospace;
+    --sans: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    --radius: 10px;
+    --shadow: 0 1px 2px rgba(31, 35, 40, .05);
+  }
   * { box-sizing: border-box; }
-  html, body { height: 100%; }
-  body { margin:0; font:14px/1.5 "Segoe UI",system-ui,sans-serif;
-         background:var(--bg); color:var(--ink); display:flex; overflow:hidden; }
-  nav { width:186px; min-width:186px; background:var(--panel);
-        border-right:1px solid var(--line); padding:16px 0;
-        display:flex; flex-direction:column; }
-  .brand { font-weight:700; font-size:16px; padding:0 18px 14px; }
-  .brand small { display:block; color:var(--muted); font-weight:400; font-size:11px; }
-  nav button { display:block; width:100%; text-align:left; padding:9px 18px;
-        border:0; background:none; cursor:pointer; font-size:13.5px; color:var(--ink); }
-  nav button:hover { background:var(--accent-soft); }
-  nav button.on { background:var(--accent-soft); color:var(--accent);
-        font-weight:600; border-right:3px solid var(--accent); }
-  .nav-danger { margin-top:auto; padding:12px 18px 0; border-top:1px solid var(--line);
-        font-size:11.5px; color:var(--muted); }
-  main { flex:1; overflow:auto; padding:22px 26px; min-width:0; }
-  h1 { font-size:19px; margin:0 0 4px; }
-  .sub { color:var(--muted); margin:0 0 18px; font-size:12.5px; max-width:860px; }
-  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px;
-          padding:14px 16px; margin-bottom:12px; max-width:980px; }
-  .row { display:flex; justify-content:space-between; gap:14px; padding:5px 0;
-         flex-wrap:wrap; }
-  .row .k { color:var(--muted); flex-shrink:0; }
-  .row .v { text-align:right; word-break:break-all; min-width:0; }
-  .ok { color:var(--accent); font-weight:600; }
-  .bad { color:var(--bad); font-weight:600; }
-  .warn { color:var(--warn); font-weight:600; }
-  .banner { border-radius:10px; padding:12px 16px; margin-bottom:14px;
-        font-weight:600; max-width:980px; }
-  .banner.all-safe { background:var(--accent-soft); color:var(--accent);
-        border:1px solid #bfe3d4; }
-  .banner.some-open { background:var(--warn-soft); color:var(--warn);
-        border:1px solid #f3ddb8; }
-  .sec-title { font-size:13px; font-weight:700; text-transform:uppercase;
-        letter-spacing:.04em; color:var(--muted); margin:20px 0 8px; }
-  .item { display:flex; align-items:flex-start; gap:14px; padding:11px 0;
-        border-bottom:1px solid var(--line); flex-wrap:wrap; }
-  .item:last-child { border-bottom:0; }
-  .item .info { flex:1 1 320px; min-width:0; }
-  .item .info b { font-size:14px; }
-  .item .info .desc { color:var(--muted); font-size:12.5px; margin-top:2px; }
-  .item .info .key { font:11px Consolas,monospace; color:var(--muted); opacity:.8; }
-  .item .ctl { display:flex; align-items:center; gap:10px; flex-shrink:0; }
-  .state-chip { font-size:11.5px; font-weight:700; padding:3px 9px; border-radius:99px; }
-  .state-chip.open { background:var(--bad-soft); color:var(--bad); }
-  .state-chip.safe { background:var(--accent-soft); color:var(--accent); }
-  /* Toggle switch */
-  .switch { position:relative; width:42px; height:23px; flex-shrink:0; }
-  .switch input { opacity:0; width:0; height:0; }
-  .switch span { position:absolute; inset:0; background:#c3cdc8; border-radius:99px;
-        transition:background .18s; cursor:pointer; }
-  .switch span::before { content:""; position:absolute; width:17px; height:17px;
-        left:3px; top:3px; background:#fff; border-radius:50%; transition:left .18s; }
-  .switch input:checked + span { background:var(--accent); }
-  .switch input:checked + span::before { left:22px; }
-  .switch.dangerous input:checked + span { background:var(--bad); }
-  input[type=text], input[type=number] { padding:6px 8px; border:1px solid var(--line);
-        border-radius:6px; font:12.5px/1.4 Consolas,monospace; width:220px; max-width:100%; }
-  select { padding:6px 8px; border:1px solid var(--line); border-radius:6px;
-        font:12.5px/1.4 system-ui; max-width:220px; }
-  button.act { background:var(--accent); color:#fff; border:0; border-radius:6px;
-        padding:6px 13px; cursor:pointer; font-size:12.5px; }
-  button.act:hover { filter:brightness(1.08); }
-  button.ghost { background:none; border:1px solid var(--line); color:var(--ink);
-        border-radius:6px; padding:5px 11px; cursor:pointer; font-size:12.5px; }
-  button.ghost:hover { background:var(--accent-soft); }
-  .mod-chip { font-size:11px; color:var(--warn); background:var(--warn-soft);
-        border-radius:99px; padding:2px 8px; }
-  pre { background:#f0f3f1; border:1px solid var(--line); border-radius:8px;
-        padding:12px; font:12px/1.5 Consolas,monospace; overflow:auto;
-        max-height:360px; white-space:pre-wrap; }
-  .hidden { display:none; }
-  textarea { width:100%; min-height:260px; border:1px solid var(--line); border-radius:8px;
-        padding:10px; font:12.5px/1.5 Consolas,monospace; resize:vertical; tab-size:4; }
-  #toast { position:fixed; bottom:16px; right:16px; background:var(--ink); color:#fff;
-        padding:10px 16px; border-radius:8px; font-size:13px; opacity:0;
-        transition:opacity .25s; pointer-events:none; max-width:460px;
-        word-break:break-word; z-index:10; }
-  #toast.show { opacity:.96; }
-  #toast.bad { background:var(--bad); }
-  @media (max-width: 760px) {
-    nav { width:64px; min-width:64px; }
-    .brand { font-size:0; padding:0 8px 12px; }
-    .brand small { display:none; }
-    nav button { font-size:11px; padding:9px 6px; text-align:center; }
-    main { padding:16px 14px; }
+  html, body { height: 100%; width: 100%; margin: 0; overflow: hidden; }
+  body {
+    font: 13.5px/1.45 var(--sans);
+    background: var(--bg);
+    color: var(--ink);
+    display: flex;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  input, textarea, pre, code, .selectable { -webkit-user-select: text; user-select: text; }
+
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: #cfd7df; border-radius: 99px; }
+  ::-webkit-scrollbar-thumb:hover { background: #aeb8c2; }
+
+  /* Sidebar */
+  nav {
+    width: clamp(196px, 16vw, 236px);
+    min-width: 190px;
+    background: var(--surface);
+    border-right: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    padding: 14px 10px 12px;
+    gap: 3px;
+    flex-shrink: 0;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 10px 14px;
+    margin-bottom: 6px;
+    border-bottom: 1px solid var(--line-soft);
+  }
+  .brand-mark {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    background: linear-gradient(135deg, #1a7f4b, #0f6d3d);
+    color: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    box-shadow: 0 2px 6px rgba(26, 127, 75, .25);
+  }
+  .brand-text strong { display: block; font: 700 15px/1.1 var(--mono); color: var(--ink); }
+  .brand-text small { display: block; color: var(--muted); font-size: 11px; margin-top: 2px; }
+
+  .nav-sep {
+    font: 700 10px/1 var(--mono);
+    text-transform: uppercase;
+    letter-spacing: .08em;
+    color: var(--dim);
+    padding: 10px 10px 4px;
+  }
+  nav button[data-tab] {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    text-align: left;
+    padding: 9px 10px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: none;
+    cursor: pointer;
+    font: 600 13px/1.15 var(--sans);
+    color: var(--muted);
+    transition: background .12s, color .12s, border-color .12s;
+  }
+  nav button[data-tab] svg { width: 17px; height: 17px; flex-shrink: 0; }
+  nav button[data-tab]:hover { background: var(--bg); color: var(--ink); }
+  nav button[data-tab].on {
+    background: var(--accent-soft);
+    border-color: var(--accent-line);
+    color: var(--accent);
+  }
+  .nav-badge {
+    margin-left: auto;
+    font: 700 10.5px/1 var(--mono);
+    padding: 3px 7px;
+    border-radius: 99px;
+    background: var(--surface-2);
+    color: var(--muted);
+    border: 1px solid var(--line);
+  }
+  .nav-badge.warn { background: var(--warn-soft); color: var(--warn); border-color: var(--warn-line); }
+  .nav-badge.ok { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-line); }
+
+  .nav-tools {
+    margin-top: auto;
+    padding-top: 12px;
+    border-top: 1px solid var(--line-soft);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .nav-tool-btn {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: 100%;
+    text-align: left;
+    padding: 9px 11px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--bg);
+    cursor: pointer;
+    font: 600 12.5px/1.15 var(--sans);
+    color: var(--ink);
+    transition: background .12s, border-color .12s, color .12s, transform .08s;
+  }
+  .nav-tool-btn svg { width: 16px; height: 16px; flex-shrink: 0; }
+  .nav-tool-btn.pm svg { color: var(--accent); }
+  .nav-tool-btn.sh svg { color: var(--blue); }
+  .nav-tool-btn:hover { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent); }
+  .nav-tool-btn.sh:hover { background: var(--blue-soft); border-color: var(--blue-line); color: var(--blue); }
+
+  /* Shell & Topbar */
+  .shell { flex: 1; display: flex; flex-direction: column; min-width: 0; height: 100%; }
+  .topbar {
+    height: 50px;
+    min-height: 50px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+    padding: 0 clamp(14px, 2vw, 26px);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+  .topbar-icon {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .topbar-title { font: 700 15px/1 var(--sans); color: var(--ink); }
+  .grow { flex: 1; min-width: 0; }
+
+  main {
+    flex: 1;
+    overflow-y: auto;
+    padding: clamp(14px, 2vw, 24px);
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .page {
+    width: 100%;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-height: 0;
+  }
+  .hidden { display: none !important; }
+
+  /* Badges */
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font: 600 11px/1.2 var(--mono);
+    padding: 3px 8px;
+    border-radius: 99px;
+    border: 1px solid var(--line);
+    background: var(--bg);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .tag.ok { color: var(--accent); border-color: var(--accent-line); background: var(--accent-soft); }
+  .tag.warn { color: var(--warn); border-color: var(--warn-line); background: var(--warn-soft); }
+  .tag.bad { color: var(--bad); border-color: var(--bad-line); background: var(--bad-soft); }
+  .tag.blue { color: var(--blue); border-color: var(--blue-line); background: var(--blue-soft); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+
+  /* Fluid Grids & Cards */
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 16px 18px;
+    box-shadow: var(--shadow);
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-bottom: 10px;
+    margin-bottom: 12px;
+    border-bottom: 1px solid var(--line-soft);
+    flex-wrap: wrap;
+  }
+  .card-head-l { display: flex; align-items: center; gap: 8px; }
+  .card-head-l svg { width: 16px; height: 16px; color: var(--accent); flex-shrink: 0; }
+  .card-head h2 { margin: 0; font: 700 14px/1.2 var(--sans); }
+
+  /* Overview KPIs (4-up on desktop, 2-up medium, 1-up compact) */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 12px;
+  }
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+    box-shadow: var(--shadow);
+    display: flex;
+    align-items: center;
+    gap: 13px;
+    min-width: 0;
+  }
+  .kpi.clickable { cursor: pointer; transition: border-color .14s, transform .1s, box-shadow .14s; }
+  .kpi.clickable:hover { border-color: var(--accent-line); transform: translateY(-1px); box-shadow: 0 4px 12px rgba(31,35,40,.06); }
+  .kpi-ico {
+    width: 42px;
+    height: 42px;
+    border-radius: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .kpi-ico.ok { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-line); }
+  .kpi-ico.warn { background: var(--warn-soft); color: var(--warn); border: 1px solid var(--warn-line); }
+  .kpi-ico.bad { background: var(--bad-soft); color: var(--bad); border: 1px solid var(--bad-line); }
+  .kpi-ico.blue { background: var(--blue-soft); color: var(--blue); border: 1px solid var(--blue-line); }
+  .kpi-ico svg { width: 20px; height: 20px; }
+  .kpi-body { min-width: 0; flex: 1; }
+  .kpi-label { font: 700 10.5px/1 var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--dim); }
+  .kpi-val { font: 700 16px/1.25 var(--mono); color: var(--ink); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kpi-val.ok { color: var(--accent); }
+  .kpi-val.warn { color: var(--warn); }
+  .kpi-val.bad { color: var(--bad); }
+  .kpi-sub { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
+
+  /* Visual Hero Launcher Cards */
+  .tool-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+    gap: 14px;
+  }
+  .tool-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 20px 22px;
+    box-shadow: var(--shadow);
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    transition: border-color .14s, box-shadow .14s;
+  }
+  .tool-card:hover { border-color: #b6c2ce; box-shadow: 0 4px 14px rgba(31,35,40,.06); }
+  .tool-emblem {
+    width: 56px;
+    height: 56px;
+    border-radius: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .tool-emblem.pm {
+    background: linear-gradient(135deg, #dafbe1, #bfeecb);
+    border: 1px solid var(--accent-line);
+    color: var(--accent);
+  }
+  .tool-emblem.sh {
+    background: linear-gradient(135deg, #ddf4ff, #c2e5ff);
+    border: 1px solid var(--blue-line);
+    color: var(--blue);
+  }
+  .tool-emblem svg { width: 28px; height: 28px; }
+  .tool-body { flex: 1; min-width: 0; }
+  .tool-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .tool-body h3 { margin: 0; font: 700 15.5px/1.2 var(--sans); }
+  .tool-body p { margin: 4px 0 12px; font-size: 12.5px; color: var(--muted); }
+  .tool-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  /* Compact Environment Strip */
+  .env-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 10px 18px;
+  }
+  .env-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 7px;
+    background: var(--bg);
+    border: 1px solid var(--line-soft);
+    min-width: 0;
+  }
+  .env-row svg { width: 15px; height: 15px; color: var(--muted); flex-shrink: 0; }
+  .env-row .ek { font: 700 10.5px/1 var(--mono); text-transform: uppercase; color: var(--dim); }
+  .env-row .ev { font: 12px/1.35 var(--mono); color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .env-row .eb { min-width: 0; flex: 1; }
+
+  /* Buttons, Inputs, Switches */
+  button.act, button.blue-act, button.ghost, button.danger, button.pill {
+    font: 600 12px/1.2 var(--mono);
+    border-radius: 7px;
+    cursor: pointer;
+    transition: background .12s, border-color .12s, color .12s;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  button svg { width: 14px; height: 14px; flex-shrink: 0; }
+  button.act { background: var(--accent); color: #fff; border: 1px solid var(--accent); padding: 7px 14px; }
+  button.act:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+  button.blue-act { background: var(--blue); color: #fff; border: 1px solid var(--blue); padding: 7px 14px; }
+  button.blue-act:hover { background: #0757b8; border-color: #0757b8; }
+  button.ghost { background: var(--bg); color: var(--ink); border: 1px solid var(--line); padding: 6px 11px; }
+  button.ghost:hover { background: var(--surface-2); border-color: #b6c2ce; }
+  button.danger { background: var(--bad-soft); color: var(--bad); border: 1px solid var(--bad-line); padding: 6px 11px; }
+  button.danger:hover { background: #ffd8d5; }
+  button.pill {
+    background: var(--surface); color: var(--muted); border: 1px solid var(--line);
+    padding: 5px 11px; font-size: 11.5px; border-radius: 99px;
+  }
+  button.pill:hover { color: var(--ink); border-color: #b6c2ce; }
+  button.pill.on { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-line); }
+
+  input[type=text], input[type=number], select {
+    padding: 6px 10px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--surface);
+    color: var(--ink);
+    font: 12px/1.4 var(--mono);
+    outline: none;
+    min-width: 0;
+  }
+  input[type=text]:focus, input[type=number]:focus, select:focus { border-color: var(--accent); }
+
+  .switch { position: relative; width: 44px; height: 24px; flex-shrink: 0; display: inline-block; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .switch span { position: absolute; inset: 0; background: #c5cfd8; border-radius: 99px; transition: background .16s; cursor: pointer; }
+  .switch span::before {
+    content: ""; position: absolute; width: 18px; height: 18px;
+    left: 3px; top: 3px; background: #fff; border-radius: 50%;
+    box-shadow: 0 1px 2px rgba(0,0,0,.18); transition: left .16s;
+  }
+  .switch input:checked + span { background: var(--accent); }
+  .switch input:checked + span::before { left: 23px; }
+  .switch.dangerous input:checked + span { background: var(--bad); }
+
+  /* Language Workbench (fluid 2-column split on wide screens) */
+  .lang-bar {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 10px;
+    align-items: center;
+  }
+  .field { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .field input, .field select { flex: 1; min-width: 0; }
+  .quick-bar {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--line-soft);
+    align-items: center;
+  }
+  .quick-div { width: 1px; height: 22px; background: var(--line); margin: 0 4px; }
+
+  .workbench-split {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+    gap: 14px;
+    flex: 1;
+    min-height: 300px;
+  }
+  .pane-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    min-height: 280px;
+    min-width: 0;
+  }
+  pre.console {
+    flex: 1;
+    margin: 0;
+    background: #f6f8fa;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    padding: 12px;
+    font: 12px/1.5 var(--mono);
+    color: var(--ink);
+    overflow: auto;
+    min-height: 180px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  textarea.editor {
+    flex: 1;
+    width: 100%;
+    min-height: 180px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: #fcfdfd;
+    color: var(--ink);
+    padding: 11px 12px;
+    font: 12.5px/1.55 var(--mono);
+    resize: none;
+    tab-size: 4;
+    outline: none;
+  }
+  textarea.editor:focus { border-color: var(--accent); background: #fff; }
+
+  /* Safety Visual Grid (2x2 on normal/wide, 1-col on narrow) */
+  .safety-hero {
+    border-radius: var(--radius);
+    padding: 16px 20px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+    font-weight: 700;
+    font-size: 14px;
+  }
+  .safety-hero.all-safe { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-line); }
+  .safety-hero.some-open { background: var(--warn-soft); color: var(--warn); border: 1px solid var(--warn-line); }
+  .safety-hero-ico {
+    width: 40px; height: 40px; border-radius: 10px;
+    background: rgba(255,255,255,.65);
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .safety-hero-ico svg { width: 22px; height: 22px; }
+
+  .safety-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+    gap: 12px;
+  }
+  .safety-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 16px 18px;
+    box-shadow: var(--shadow);
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .safety-card.open-card { border-color: var(--bad-line); }
+  .safety-ico {
+    width: 44px; height: 44px; border-radius: 11px;
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .safety-ico.safe { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-line); }
+  .safety-ico.open { background: var(--bad-soft); color: var(--bad); border: 1px solid var(--bad-line); }
+  .safety-ico svg { width: 22px; height: 22px; }
+  .safety-info { flex: 1; min-width: 0; }
+  .safety-info b { display: block; font: 700 14px/1.2 var(--sans); }
+  .safety-info .s-hint { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .safety-info .s-key { font: 11px/1.3 var(--mono); color: var(--dim); margin-top: 4px; }
+  .safety-ctl { display: flex; flex-direction: column; align-items: flex-end; gap: 7px; flex-shrink: 0; }
+
+  /* Configuration (auto-flowing 2-column grid on wide screens) */
+  .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .pills { display: flex; gap: 6px; flex-wrap: wrap; }
+  .cfg-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(440px, 1fr));
+    gap: 14px;
+    align-items: start;
+  }
+  .item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--line-soft);
+    flex-wrap: wrap;
+  }
+  .item:last-child { border-bottom: 0; }
+  .item .info { flex: 1 1 200px; min-width: 0; }
+  .item .info b { font: 600 13px/1.3 var(--sans); color: var(--ink); display: block; }
+  .item .info .key { font: 11px/1.35 var(--mono); color: var(--dim); margin-top: 3px; display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .item .ctl { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .item .ctl input[type=text], .item .ctl input[type=number] { width: 150px; }
+  .mod-link { color: var(--warn); text-decoration: underline; cursor: pointer; font-weight: 700; }
+
+  /* Full-Height Logs Viewer */
+  .log-box {
+    flex: 1;
+    min-height: 260px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    overflow: hidden;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+  }
+  .log-path {
+    padding: 8px 14px;
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--line);
+    font: 11.5px/1.3 var(--mono);
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    word-break: break-all;
+  }
+  .log-lines {
+    flex: 1;
+    padding: 10px 14px;
+    font: 12px/1.55 var(--mono);
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .log-l { color: var(--muted); }
+  .log-l.err { color: var(--bad); }
+  .log-l.warn { color: var(--warn); }
+  .log-l.ok { color: var(--accent); }
+
+  /* Toast */
+  #toast {
+    position: fixed;
+    bottom: 18px;
+    right: 20px;
+    background: var(--ink);
+    color: #fff;
+    padding: 10px 16px;
+    border-radius: 8px;
+    font: 500 12.5px/1.35 var(--sans);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, .18);
+    opacity: 0;
+    transform: translateY(6px);
+    transition: opacity .2s, transform .2s;
+    pointer-events: none;
+    max-width: 440px;
+    word-break: break-word;
+    z-index: 40;
+  }
+  #toast.show { opacity: .98; transform: translateY(0); }
+  #toast.bad { background: var(--bad); }
+
+  /* Instant Folder Browser Modal */
+  .modal-bg {
+    position: fixed;
+    inset: 0;
+    background: rgba(31, 35, 40, .42);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 18px;
+    z-index: 30;
+    backdrop-filter: blur(2px);
+  }
+  .modal-card {
+    width: min(760px, 94vw);
+    height: min(540px, 86vh);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    box-shadow: 0 18px 48px rgba(31, 35, 40, .22);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .modal-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--line);
+    background: var(--bg);
+  }
+  .modal-head h3 { margin: 0; font: 700 14px/1.2 var(--sans); }
+  .modal-pathbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--line-soft);
+    background: var(--surface);
+  }
+  .modal-crumbs {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    font: 12px/1.3 var(--mono);
+    white-space: nowrap;
+  }
+  .crumb-btn {
+    border: 1px solid transparent;
+    background: var(--bg);
+    color: var(--ink);
+    border-radius: 6px;
+    padding: 3px 7px;
+    font: 600 11.5px/1.2 var(--mono);
+    cursor: pointer;
+  }
+  .crumb-btn:hover { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent); }
+  .crumb-sep { color: var(--dim); font-size: 11px; }
+  .modal-body {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 176px 1fr;
+    min-height: 0;
+  }
+  .modal-quick {
+    border-right: 1px solid var(--line-soft);
+    background: var(--bg);
+    padding: 10px 8px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .q-btn {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    width: 100%;
+    text-align: left;
+    padding: 7px 9px;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--ink);
+    font: 600 12px/1.2 var(--sans);
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .q-btn:hover { background: var(--surface); border-color: var(--line); }
+  .q-btn.active { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent); }
+  .modal-list {
+    padding: 8px 10px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .dir-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 10px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    cursor: pointer;
+    font: 500 12.5px/1.25 var(--sans);
+    color: var(--ink);
+  }
+  .dir-row:hover { background: var(--bg); border-color: var(--line-soft); }
+  .dir-row svg { width: 16px; height: 16px; color: var(--accent); flex-shrink: 0; }
+  .dir-row .dn { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .modal-foot {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 16px;
+    border-top: 1px solid var(--line);
+    background: var(--bg);
+  }
+  .modal-cur {
+    flex: 1;
+    font: 11.5px/1.3 var(--mono);
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  @media (max-width: 820px) {
+    nav { width: 68px; min-width: 68px; padding: 10px 6px; }
+    .brand { justify-content: center; padding: 4px 0 12px; }
+    .brand-text, .nav-sep, .nav-badge { display: none; }
+    nav button[data-tab], .nav-tool-btn { justify-content: center; padding: 10px 6px; font-size: 0; gap: 0; }
+    .workbench-split, .cfg-grid { grid-template-columns: 1fr; }
   }
 </style>
 </head>
 <body>
 <nav>
-  <div class="brand">Spid3r<small>Control Panel</small></div>
-  <button data-tab="overview" class="on">Overview</button>
-  <button data-tab="language">Language</button>
-  <button data-tab="safety">Safety</button>
-  <button data-tab="config">Configuration</button>
-  <button data-tab="audit">Logs</button>
-  <div class="nav-danger">Every change on this panel is validated against the
-    schema and saved to spid3r.ini.</div>
+  <div class="brand">
+    <div class="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"></polygon>
+        <polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline>
+        <line x1="12" y1="22.08" x2="12" y2="12"></line>
+      </svg>
+    </div>
+    <div class="brand-text">
+      <strong>Spid3r</strong>
+      <small>Control Panel</small>
+    </div>
+  </div>
+
+  <div class="nav-sep">Panel</div>
+  <button data-tab="overview" class="on" title="Overview">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
+    Overview
+  </button>
+  <button data-tab="language" title="Language Workbench">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+    Language
+  </button>
+  <button data-tab="safety" title="Safety">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+    Safety
+    <span class="nav-badge" id="nav-safety-badge">…</span>
+  </button>
+  <button data-tab="config" title="Configuration">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+    Config
+  </button>
+  <button data-tab="audit" title="Logs">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+    Logs
+  </button>
+
+  <div class="nav-tools">
+    <div class="nav-sep" style="padding-top:0">Launch</div>
+    <button class="nav-tool-btn pm" id="nav-launch-pm" title="Open Spid3r Package Manager" onclick="launchPackageManager()">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+      Package Manager
+    </button>
+    <button class="nav-tool-btn sh" id="nav-launch-shell" title="Open Spid3r Shell" onclick="launchShell()">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+      Spid3r Shell
+    </button>
+  </div>
 </nav>
-<main>
-  <section id="tab-overview">
-    <h1>Overview</h1>
-    <p class="sub">Runtime status and quick operations for this machine.</p>
-    <div class="card" id="overview-cards"></div>
-    <div class="card" style="display:flex;gap:8px;flex-wrap:wrap">
-      <button class="act" onclick="reloadIni()">Reload spid3r.ini</button>
-      <button class="ghost" onclick="refreshOverview()">Refresh</button>
-    </div>
-  </section>
-  <section id="tab-language" class="hidden">
-    <h1>Language</h1>
-    <p class="sub">Drive the Spid3r toolchain: every action runs the real
-       <code>spid3r</code> binary (same flags, exit codes and sandbox as the CLI).
-       Interactive tools (repl, debug, lsp) stay in a terminal.</p>
-    <div class="card" id="lang-info"></div>
-    <div class="card">
-      <div class="item">
-        <div class="info"><b>Project folder</b>
-          <div class="desc">Working directory for commands; leave empty for the panel's own.</div></div>
-        <div class="ctl"><input type="text" id="lang-cwd" placeholder="C:\path\to\project" style="width:340px">
-          <button class="ghost" onclick="langScan()">Scan files</button></div>
+
+<div class="shell">
+  <header class="topbar">
+    <div class="topbar-icon" id="top-icon"></div>
+    <span class="topbar-title" id="top-title">Overview</span>
+    <div class="grow"></div>
+    <button class="ghost" title="Reload spid3r.ini" onclick="reloadIni()">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+      Reload
+    </button>
+    <span class="tag ok" id="top-ver"><span class="dot"></span>Spid3r</span>
+  </header>
+
+  <main>
+    <!-- =========================================================== OVERVIEW -->
+    <section id="tab-overview" class="page">
+      <div class="kpi-grid" id="overview-kpis"></div>
+
+      <div class="tool-grid">
+        <div class="tool-card">
+          <div class="tool-emblem pm" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+          </div>
+          <div class="tool-body">
+            <div class="tool-top">
+              <h3>Package Manager</h3>
+              <span class="tag" id="pm-pill">…</span>
+            </div>
+            <p>Install, update &amp; verify packages</p>
+            <div class="tool-actions">
+              <button class="act" id="btn-launch-pm" onclick="launchPackageManager()">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+                Open Package Manager
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="tool-card">
+          <div class="tool-emblem sh" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><polyline points="6 10 10 13 6 16"/><line x1="12" y1="16" x2="18" y2="16"/></svg>
+          </div>
+          <div class="tool-body">
+            <div class="tool-top">
+              <h3>Spid3r Shell</h3>
+              <span class="tag blue">CLI + PATH</span>
+            </div>
+            <p>Terminal with <code>spid3r</code> &amp; <code>spkm</code> ready</p>
+            <div class="tool-actions">
+              <button class="blue-act" id="btn-launch-shell" onclick="launchShell()">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+                Open Spid3r Shell
+              </button>
+              <button class="ghost" onclick="switchTab('language')">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+                Workbench
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
-      <div class="item">
-        <div class="info"><b>Source file</b>
-          <div class="desc">.matrix / .mt / .matrixc path (or pick a scanned one).</div></div>
-        <div class="ctl"><select id="lang-pick" style="max-width:260px"><option value="">— scanned files —</option></select>
-          <input type="text" id="lang-file" placeholder="src\main.matrix" style="width:260px"></div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-head-l">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+            <h2>Environment</h2>
+          </div>
+          <div style="display:flex;gap:6px" id="env-actions">
+            <button class="ghost" onclick="refreshOverview()">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+              Refresh
+            </button>
+          </div>
+        </div>
+        <div class="env-grid" id="overview-cards"></div>
       </div>
-      <div class="item">
-        <div class="info"><b>Command</b>
-          <div class="desc">Extra flags go in the box; put program arguments after <code> -- </code>.</div></div>
-        <div class="ctl"><select id="lang-cmd"></select>
-          <input type="text" id="lang-args" placeholder="--sandbox --budget 1000000" style="width:260px">
-          <button class="act" onclick="langRun()">Run command</button></div>
+    </section>
+
+    <!-- =========================================================== LANGUAGE -->
+    <section id="tab-language" class="page hidden">
+      <div class="card" style="padding:14px 16px">
+        <div class="lang-bar">
+          <div class="field">
+            <input type="text" id="lang-cwd" placeholder="Project folder…">
+            <button class="ghost" title="Browse folders" onclick="openDirBrowser()">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+              Browse
+            </button>
+            <button class="ghost" title="Scan .matrix / .mt files" onclick="langScan()">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              Scan
+            </button>
+          </div>
+          <div class="field">
+            <select id="lang-pick" style="max-width:170px"><option value="">Files…</option></select>
+            <input type="text" id="lang-file" placeholder="src\main.matrix">
+          </div>
+          <div class="field">
+            <select id="lang-cmd" style="max-width:125px"></select>
+            <input type="text" id="lang-args" placeholder="Flags…">
+            <button class="act" onclick="langRun()">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+              Run
+            </button>
+          </div>
+        </div>
+
+        <div class="quick-bar">
+          <button class="ghost" onclick="langQuick('run','--sandbox')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>Sandbox</button>
+          <button class="ghost" onclick="langQuick('run','')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>Run</button>
+          <button class="ghost" onclick="langQuick('check','')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>Check</button>
+          <button class="ghost" onclick="langQuick('fmt','')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="21" y1="10" x2="7" y2="10"/><line x1="21" y1="6" x2="3" y2="6"/><line x1="21" y1="14" x2="3" y2="14"/><line x1="21" y1="18" x2="7" y2="18"/></svg>Format</button>
+          <button class="ghost" onclick="langQuick('compile','')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/></svg>Compile</button>
+          <button class="ghost" onclick="langQuick('build','--release')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>Build</button>
+          <button class="ghost" onclick="langQuick('test','',true)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 3h6"/><path d="M10 3v6l-5 9a2 2 0 0 0 1.7 3h10.6a2 2 0 0 0 1.7-3l-5-9V3"/></svg>Test</button>
+          <button class="ghost" onclick="langQuick('info','',true)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>Info</button>
+          <span class="quick-div"></span>
+          <button class="ghost" onclick="langTerm('repl',true)">REPL</button>
+          <button class="ghost" onclick="langTerm('debug')">Debug</button>
+          <button class="ghost" onclick="langTerm('gui')">GUI</button>
+          <button class="ghost" onclick="launchPackageManager(true)">Package Manager</button>
+          <button class="ghost" onclick="launchShell(true)">Shell</button>
+          <div class="grow"></div>
+          <span class="tag" id="lang-info">…</span>
+        </div>
       </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;padding-top:6px">
-        <button class="ghost" onclick="langQuick('run','--sandbox')">Run (sandboxed)</button>
-        <button class="ghost" onclick="langQuick('run','')">Run</button>
-        <button class="ghost" onclick="langQuick('check','')">Check</button>
-        <button class="ghost" onclick="langQuick('fmt','')">Format</button>
-        <button class="ghost" onclick="langQuick('compile','')">Compile</button>
-        <button class="ghost" onclick="langQuick('build','--release')">Build exe</button>
-        <button class="ghost" onclick="langQuick('test','',true)">Test</button>
-        <button class="ghost" onclick="langQuick('modules','--tree')">Modules</button>
-        <button class="ghost" onclick="langQuick('init','',true)">Init project</button>
-        <button class="ghost" onclick="langQuick('install','',true)">Install deps</button>
-        <button class="ghost" onclick="langQuick('info','',true)">Runtime info</button>
-        <button class="ghost" onclick="langTerm('repl',true)">Open REPL</button>
-        <button class="ghost" onclick="langTerm('debug')">Debug…</button>
-        <button class="ghost" onclick="langTerm('gui')">Run as GUI</button>
+
+      <div class="workbench-split">
+        <div class="pane-card">
+          <div class="card-head">
+            <div class="card-head-l">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+              <h2>Editor</h2>
+            </div>
+            <div style="display:flex;gap:6px">
+              <button class="ghost" onclick="langOpen()">Open</button>
+              <button class="act" onclick="langSave()">Save</button>
+              <button class="ghost" onclick="langSaveRun()">Save &amp; Check</button>
+            </div>
+          </div>
+          <textarea class="editor" id="lang-src" spellcheck="false" placeholder="Select a file above and click Open (Ctrl+S to save)…"></textarea>
+        </div>
+
+        <div class="pane-card">
+          <div class="card-head">
+            <div class="card-head-l">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+              <h2>Output</h2>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px">
+              <span id="lang-status" class="tag hidden"></span>
+              <button class="ghost" onclick="document.getElementById('lang-out').textContent='(cleared)'">Clear</button>
+            </div>
+          </div>
+          <pre class="console" id="lang-out">(ready)</pre>
+        </div>
       </div>
-    </div>
-    <div class="sec-title">Output <span id="lang-status" class="mod-chip" style="display:none"></span></div>
-    <pre id="lang-out">(nothing run yet)</pre>
-    <div class="sec-title">Editor</div>
-    <div class="card">
-      <textarea id="lang-src" spellcheck="false" placeholder="Open the file named above to edit it here…"></textarea>
-      <div style="margin-top:8px;display:flex;gap:8px">
-        <button class="ghost" onclick="langOpen()">Open</button>
-        <button class="act" onclick="langSave()">Save</button>
-        <button class="ghost" onclick="langSaveRun()">Save &amp; check</button>
+    </section>
+
+    <!-- ============================================================= SAFETY -->
+    <section id="tab-safety" class="page hidden">
+      <div id="safety-banner"></div>
+      <div class="safety-grid" id="safety-list"></div>
+    </section>
+
+    <!-- ============================================================= CONFIG -->
+    <section id="tab-config" class="page hidden">
+      <div class="toolbar">
+        <input type="text" id="cfg-filter" placeholder="Search settings…" style="width:240px">
+        <button class="pill" id="cfg-mod-only" onclick="toggleModOnly()">Modified</button>
+        <div class="grow"></div>
+        <button class="ghost" onclick="reloadIni().then(() => loadConfig(true))">Reload</button>
+        <button class="danger" onclick="resetAllConfig()">Reset All</button>
       </div>
+      <div class="pills" id="cfg-pills"></div>
+      <div class="cfg-grid" id="config-groups"></div>
+    </section>
+
+    <!-- =============================================================== LOGS -->
+    <section id="tab-audit" class="page hidden">
+      <div class="toolbar">
+        <input type="text" id="log-filter" placeholder="Filter log…" style="width:240px">
+        <select id="log-lines-n" style="width:120px">
+          <option value="50">50 lines</option>
+          <option value="150" selected>150 lines</option>
+          <option value="400">400 lines</option>
+          <option value="1000">1000 lines</option>
+        </select>
+        <div class="grow"></div>
+        <button class="ghost" onclick="copyAudit()">Copy</button>
+        <button class="act" onclick="loadAudit()">Refresh</button>
+      </div>
+      <div class="log-box">
+        <div class="log-path">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+          <span id="audit-path">spid3r.log</span>
+        </div>
+        <div class="log-lines selectable" id="audit-text">(loading…)</div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="dir-modal" class="modal-bg hidden" onclick="if (event.target === this) closeDirBrowser()">
+  <div class="modal-card">
+    <div class="modal-head">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--accent)"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+      <h3>Choose Project Folder</h3>
+      <div class="grow"></div>
+      <button class="ghost" onclick="closeDirBrowser()">Close</button>
     </div>
-  </section>
-  <section id="tab-safety" class="hidden">
-    <h1>Safety switches</h1>
-    <p class="sub">What a Spid3r <b>program</b> may do on this machine. "Open"
-       means programs can use the capability; "Restricted" means the runtime
-       denies it. Changes save to spid3r.ini and apply to newly started runs.</p>
-    <div id="safety-banner"></div>
-    <div id="safety-list"></div>
-  </section>
-  <section id="tab-config" class="hidden">
-    <h1>Configuration</h1>
-    <p class="sub" id="config-sub">spid3r.ini — grouped by section. Boolean and
-       enum keys save immediately; text and number keys save on Set. Secret
-       values are shown redacted.</p>
-    <div style="margin-bottom:10px;display:flex;gap:8px;flex-wrap:wrap">
-      <input type="text" id="cfg-filter" placeholder="filter keys…" style="width:260px">
-      <button class="ghost" onclick="reloadIni().then(loadConfig)">Reload spid3r.ini</button>
-      <button class="ghost" onclick="resetAllConfig()">Reset all to defaults</button>
+    <div class="modal-pathbar">
+      <button class="ghost" id="dir-up-btn" onclick="browseUp()" title="Parent folder">↑ Up</button>
+      <div class="modal-crumbs" id="dir-crumbs"></div>
     </div>
-    <div id="config-groups"></div>
-  </section>
-  <section id="tab-audit" class="hidden">
-    <h1>Logs</h1>
-    <p class="sub">Inspect <code>spid3r.log</code> (runtime diagnostics, controlled by
-       <code>[logging]</code> &amp; <code>[debug]</code> in spid3r.ini).</p>
-    <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap">
-      <button class="act" onclick="loadAudit()">Refresh log</button>
+    <div class="modal-body">
+      <div class="modal-quick" id="dir-quick"></div>
+      <div class="modal-list" id="dir-list"></div>
     </div>
-    <pre id="audit-text"></pre>
-  </section>
-</main>
+    <div class="modal-foot">
+      <span class="modal-cur selectable" id="dir-cur"></span>
+      <span class="tag ok hidden" id="dir-proj-tag">spider.toml</span>
+      <button class="ghost" onclick="closeDirBrowser()">Cancel</button>
+      <button class="act" onclick="selectBrowsedDir()">Select Folder</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast"></div>
 <script>
 let _id = 0; const _pending = {};
@@ -259,81 +1075,193 @@ function call(op, params = {}) {
     window.spid3r.emit(JSON.stringify({ op, id, params }));
   });
 }
-function toast(msg, isBad) { const t = document.getElementById('toast');
-  t.textContent = msg; t.classList.toggle('bad', !!isBad); t.classList.add('show');
-  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 4500); }
-function esc(s) { const d = document.createElement('div'); d.textContent = s ?? '';
-  return d.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
+function toast(msg, isBad) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.toggle('bad', !!isBad);
+  t.classList.add('show');
+  clearTimeout(t._h);
+  t._h = setTimeout(() => t.classList.remove('show'), 3800);
+}
+function esc(s) {
+  const d = document.createElement('div');
+  d.textContent = s ?? '';
+  return d.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
 function handleErr(e) { toast(String(e), true); }
+
+document.addEventListener('contextmenu', (e) => {
+  if (!['INPUT', 'TEXTAREA'].includes(e.target.tagName)) e.preventDefault();
+});
+
+const ICO = {
+  overview: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>',
+  language: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>',
+  safety:   '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
+  config:   '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
+  audit:    '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>',
+  pkg:      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>',
+  file:     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
+  proc:     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+  net:      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>',
+  env:      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>',
+  cpu:      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>'
+};
+
+const TAB_TITLES = {
+  overview: 'Overview',
+  language: 'Language',
+  safety:   'Safety',
+  config:   'Configuration',
+  audit:    'Logs'
+};
+
+function switchTab(tab) {
+  document.querySelectorAll('nav button[data-tab]').forEach(x => x.classList.toggle('on', x.dataset.tab === tab));
+  document.querySelectorAll('main section').forEach(s => s.classList.add('hidden'));
+  document.getElementById('tab-' + tab).classList.remove('hidden');
+  document.getElementById('top-title').textContent = TAB_TITLES[tab] || tab;
+  document.getElementById('top-icon').innerHTML = ICO[tab] || ICO.overview;
+  if (tab === 'overview') refreshOverview();
+  if (tab === 'language') loadLanguage();
+  if (tab === 'safety') loadSafety();
+  if (tab === 'config') loadConfig();
+  if (tab === 'audit') loadAudit();
+}
 
 // ------------------------------------------------------------- overview --
 async function refreshOverview() {
   try {
-    const s = await call('status');
-    const ini = s.ini_exists === 'true'
-      ? (s.ini_valid === 'true'
-          ? '<span class="ok">valid</span>'
-          : '<span class="bad">INVALID</span><br><code>' + esc(s.ini_errors) + '</code>')
-      : '<span class="warn">no spid3r.ini yet</span> <button class="ghost" onclick="initIni()">write default</button>' +
-        (s.ini_errors ? '<br><span class="bad">' + esc(s.ini_errors) + '</span>' : '');
+    const [s, sf] = await Promise.all([call('status'), call('safety_overview')]);
+    const open = parseInt(sf.open, 10), total = parseInt(sf.total, 10);
+    const navB = document.getElementById('nav-safety-badge');
+    navB.textContent = open === 0 ? 'SAFE' : open + '/' + total;
+    navB.className = 'nav-badge ' + (open === 0 ? 'ok' : 'warn');
+
+    document.getElementById('top-ver').innerHTML = '<span class="dot"></span>v' + esc(s.version);
+
+    const iniOk = s.ini_exists === 'true' && s.ini_valid === 'true';
+    const iniVal = s.ini_exists === 'true' ? (s.ini_valid === 'true' ? 'Valid' : 'Invalid') : 'Default';
+    const iniCls = iniOk ? 'ok' : (s.ini_exists === 'true' ? 'bad' : 'warn');
+
+    const pmReady = s.spkm_gui_found === 'true' || s.spkm_found === 'true';
+    const pmPill = document.getElementById('pm-pill');
+    pmPill.className = 'tag ' + (pmReady ? 'ok' : 'warn');
+    pmPill.textContent = pmReady ? 'Ready' : 'Missing';
+
+    document.getElementById('overview-kpis').innerHTML =
+      '<div class="kpi">' +
+        '<div class="kpi-ico ok">' + ICO.cpu + '</div>' +
+        '<div class="kpi-body"><div class="kpi-label">Spid3r</div><div class="kpi-val ok">v' + esc(s.version) + '</div><div class="kpi-sub">env: ' + esc(s.env || 'default') + '</div></div>' +
+      '</div>' +
+      '<div class="kpi clickable" onclick="launchPackageManager()">' +
+        '<div class="kpi-ico ' + (pmReady ? 'ok' : 'warn') + '">' + ICO.pkg + '</div>' +
+        '<div class="kpi-body"><div class="kpi-label">Packages</div><div class="kpi-val ' + (pmReady ? 'ok' : 'warn') + '">' + (pmReady ? 'spkm Ready' : 'Not Found') + '</div><div class="kpi-sub">Click to open</div></div>' +
+      '</div>' +
+      '<div class="kpi clickable" onclick="switchTab(\'config\')">' +
+        '<div class="kpi-ico ' + iniCls + '">' + ICO.config + '</div>' +
+        '<div class="kpi-body"><div class="kpi-label">spid3r.ini</div><div class="kpi-val ' + iniCls + '">' + iniVal + '</div><div class="kpi-sub">Click to edit</div></div>' +
+      '</div>' +
+      '<div class="kpi clickable" onclick="switchTab(\'safety\')">' +
+        '<div class="kpi-ico ' + (open === 0 ? 'ok' : 'warn') + '">' + ICO.safety + '</div>' +
+        '<div class="kpi-body"><div class="kpi-label">Safety</div><div class="kpi-val ' + (open === 0 ? 'ok' : 'warn') + '">' + (open === 0 ? 'Restricted' : open + ' / ' + total + ' Open') + '</div><div class="kpi-sub">Click to manage</div></div>' +
+      '</div>';
+
+    const envActions = document.getElementById('env-actions');
+    envActions.innerHTML =
+      (s.ini_exists !== 'true' ? '<button class="act" onclick="initIni()">Create spid3r.ini</button>' : '') +
+      '<button class="ghost" onclick="refreshOverview()">Refresh</button>';
+
     document.getElementById('overview-cards').innerHTML =
-      '<div class="row"><span class="k">Spid3r</span><span class="v">v' + esc(s.version) +
-        ' (language ' + esc(s.language) + ' · env: ' + esc(s.env || 'default') + ')</span></div>' +
-      '<div class="row"><span class="k">spid3r.ini</span><span class="v">' + esc(s.ini_path) + ' — ' + ini + '</span></div>' +
-      '<div class="row"><span class="k">State dir</span><span class="v">' + esc(s.state_dir) + '</span></div>';
+      '<div class="env-row" title="' + esc(s.ini_path) + '">' + ICO.config + '<div class="eb"><div class="ek">Config</div><div class="ev selectable">' + esc(s.ini_path || 'default') + '</div></div></div>' +
+      '<div class="env-row" title="' + esc(s.state_dir) + '">' + ICO.file + '<div class="eb"><div class="ek">State</div><div class="ev selectable">' + esc(s.state_dir) + '</div></div></div>' +
+      '<div class="env-row" title="' + esc(s.spkm_path) + '">' + ICO.pkg + '<div class="eb"><div class="ek">spkm</div><div class="ev selectable">' + esc(s.spkm_path || 'not detected') + '</div></div></div>';
   } catch (e) { handleErr(e); }
 }
+
 async function reloadIni() {
-  try { const r = await call('config_reload'); toast(r.message); await refreshOverview(); }
+  try { const r = await call('config_reload'); _cfgCache = null; toast(r.message); await refreshOverview(); }
   catch (e) { handleErr(e); }
 }
 async function resetAllConfig() {
-  if (!confirm('Reset ALL spid3r.ini keys to their schema defaults?')) return;
-  try { const r = await call('config_reset_all', { section: '' }); toast(r.message); await loadConfig(); await refreshOverview(); }
+  if (!confirm('Reset ALL spid3r.ini keys to defaults?')) return;
+  try { const r = await call('config_reset_all', { section: '' }); toast(r.message); await loadConfig(true); await refreshOverview(); }
   catch (e) { handleErr(e); }
 }
 async function initIni() {
   try { const r = await call('ini_init', { force: false }); toast(r.message); await refreshOverview(); }
   catch (e) { handleErr(e); }
 }
+async function launchPackageManager(useProjectCwd) {
+  const cwd = useProjectCwd ? (document.getElementById('lang-cwd')?.value.trim() || '') : '';
+  try { const r = await call('launch_package_manager', { cwd }); toast(r.message); }
+  catch (e) { handleErr(e); }
+}
+async function launchShell(useProjectCwd) {
+  const cwd = useProjectCwd ? (document.getElementById('lang-cwd')?.value.trim() || '') : '';
+  try { const r = await call('launch_shell', { cwd }); toast(r.message); }
+  catch (e) { handleErr(e); }
+}
 
 // --------------------------------------------------------------- safety --
-// deny_* keys are SAFE when true (the capability is denied). The other
-// safety keys are OPEN when true. Restricting a deny_* key writes "true";
-// restricting any other key writes "false".
 function denyFamily(key) { return key.startsWith('security.deny_'); }
 function restrictValue(key) { return denyFamily(key) ? 'true' : 'false'; }
 function openValue(key) { return denyFamily(key) ? 'false' : 'true'; }
+function safetyIcon(key) {
+  if (key.includes('filesystem')) return ICO.file;
+  if (key.includes('process')) return ICO.proc;
+  if (key.includes('network')) return ICO.net;
+  return ICO.env;
+}
+function safetyShortHint(key, fallback) {
+  if (key.includes('filesystem')) return 'Read & write local files';
+  if (key.includes('process')) return 'Launch system commands';
+  if (key.includes('network')) return 'Open TCP / HTTP connections';
+  if (key.includes('environment')) return 'Read host env variables';
+  return fallback;
+}
 
+let _safetyKeys = [];
 async function loadSafety() {
   try {
     const s = await call('safety_overview');
     const open = parseInt(s.open, 10), total = parseInt(s.total, 10);
-    document.getElementById('safety-banner').className =
-      'banner ' + (open === 0 ? 'all-safe' : 'some-open');
-    document.getElementById('safety-banner').innerHTML = open === 0
-      ? 'All capabilities restricted — programs run with no machine access beyond the runtime.'
-      : open + ' of ' + total + ' capabilities OPEN. Review the switches below.';
+    const navB = document.getElementById('nav-safety-badge');
+    navB.textContent = open === 0 ? 'SAFE' : open + '/' + total;
+    navB.className = 'nav-badge ' + (open === 0 ? 'ok' : 'warn');
+
+    const banner = document.getElementById('safety-banner');
+    banner.className = 'safety-hero ' + (open === 0 ? 'all-safe' : 'some-open');
+    banner.innerHTML =
+      '<div class="safety-hero-ico">' + ICO.safety + '</div>' +
+      '<span>' + (open === 0 ? 'All ' + total + ' capabilities restricted' : open + ' of ' + total + ' capabilities open') + '</span>' +
+      '<div class="grow"></div>' +
+      (open > 0 ? '<button class="ghost" onclick="restrictAllSafety()">Restrict All</button>' : '<span class="tag ok">Protected</span>');
+
     const list = document.getElementById('safety-list');
     list.innerHTML = '';
+    _safetyKeys = [];
     for (const row of s.items.split('\n')) {
       if (!row) continue;
-      const [key, state, label, consequence, value] = row.split('|');
+      const [key, state, label, consequence] = row.split('|');
+      _safetyKeys.push(key);
       const isOpen = state === 'open';
       const card = document.createElement('div');
-      card.className = 'card';
+      card.className = 'safety-card' + (isOpen ? ' open-card' : '');
       card.innerHTML =
-        '<div class="item">' +
-          '<div class="info"><b>' + esc(label) + '</b>' +
-            '<div class="desc">' + esc(consequence) + '</div>' +
-            '<div class="key">' + esc(key) + ' = ' + esc(value) + '</div></div>' +
-          '<div class="ctl">' +
-            '<span class="state-chip ' + (isOpen ? 'open' : 'safe') + '">' +
-              (isOpen ? 'OPEN' : 'RESTRICTED') + '</span>' +
-            '<label class="switch' + (isOpen ? ' dangerous' : '') + '">' +
-              '<input type="checkbox" data-safety="' + esc(key) + '"' + (isOpen ? ' checked' : '') + '>' +
-              '<span title="toggle"></span></label>' +
-          '</div></div>';
+        '<div class="safety-ico ' + (isOpen ? 'open' : 'safe') + '">' + safetyIcon(key) + '</div>' +
+        '<div class="safety-info">' +
+          '<b>' + esc(label) + '</b>' +
+          '<div class="s-hint">' + esc(safetyShortHint(key, consequence)) + '</div>' +
+          '<div class="s-key">' + esc(key) + '</div>' +
+        '</div>' +
+        '<div class="safety-ctl">' +
+          '<span class="tag ' + (isOpen ? 'bad' : 'ok') + '">' + (isOpen ? 'OPEN' : 'SAFE') + '</span>' +
+          '<label class="switch' + (isOpen ? ' dangerous' : '') + '">' +
+            '<input type="checkbox" data-safety="' + esc(key) + '"' + (isOpen ? ' checked' : '') + '>' +
+            '<span></span>' +
+          '</label>' +
+        '</div>';
       list.appendChild(card);
     }
     list.querySelectorAll('input[data-safety]').forEach(cb => {
@@ -343,110 +1271,140 @@ async function loadSafety() {
 }
 async function toggleSafety(key, wantOpen) {
   const val = wantOpen ? openValue(key) : restrictValue(key);
-  if (wantOpen && !confirm('Open ' + key + '?\n\nPrograms will be able to use this capability.')) {
-    loadSafety(); return;
-  }
+  if (wantOpen && !confirm('Allow ' + key + '?')) { loadSafety(); return; }
   try {
     const r = await call('config_set', { key, value: val });
     toast(r.message);
+    _cfgCache = null;
+    await loadSafety(); await refreshOverview();
+  } catch (e) { handleErr(e); await loadSafety(); }
+}
+async function restrictAllSafety() {
+  try {
+    const r = await call('safety_restrict_all');
+    toast(r.message || 'All capabilities restricted');
+    _cfgCache = null;
     await loadSafety(); await refreshOverview();
   } catch (e) { handleErr(e); await loadSafety(); }
 }
 
 // ---------------------------------------------------------------- config --
 const SECTION_TITLES = {
-  spid3r: 'Core & Scheduler [spid3r]', runtime: 'Execution & Timezone [runtime]',
-  net: 'Networking [net]', memory: 'Resource Limits [memory]',
-  debug: 'Debugging [debug]', errors: 'Diagnostics [errors]',
+  spid3r: 'Core [spid3r]', runtime: 'Runtime [runtime]',
+  net: 'Network [net]', memory: 'Memory [memory]',
+  debug: 'Debug [debug]', errors: 'Errors [errors]',
   logging: 'Logging [logging]', modules: 'Modules [modules]',
-  security: 'Security & Sandbox [security]', packages: 'Package Manager [packages]',
-  paths: 'Host Paths [paths]', cache: 'Bytecode Cache [cache]',
+  security: 'Security [security]', packages: 'Packages [packages]',
+  paths: 'Paths [paths]', cache: 'Cache [cache]'
 };
-async function loadConfig() {
+let _cfgSection = 'all';
+let _cfgModOnly = false;
+let _cfgCache = null;
+
+function toggleModOnly() {
+  _cfgModOnly = !_cfgModOnly;
+  document.getElementById('cfg-mod-only').classList.toggle('on', _cfgModOnly);
+  renderConfig();
+}
+function pickCfgSection(sec) { _cfgSection = sec; renderConfig(); }
+
+async function loadConfig(force = false) {
   try {
-    const filter = document.getElementById('cfg-filter').value.toLowerCase();
-    const s = await call('config_list');
-    const groups = {};
-    for (const row of s.keys.split('\n')) {
-      if (!row) continue;
-      const [key, kind, value, def, desc, options, reload, frozen] = row.split('|');
-      if (filter && !key.toLowerCase().includes(filter) &&
-          !desc.toLowerCase().includes(filter)) continue;
-      const sec = key.split('.')[0];
-      (groups[sec] = groups[sec] || []).push({ key, kind, value, def, desc, options, reload, frozen });
-    }
-    const root = document.getElementById('config-groups');
-    root.innerHTML = '';
-    for (const [sec, keys] of Object.entries(groups)) {
-      const title = document.createElement('div');
-      title.className = 'sec-title';
-      title.textContent = SECTION_TITLES[sec] || sec;
-      root.appendChild(title);
-      const card = document.createElement('div');
-      card.className = 'card';
-      for (const k of keys) {
-        const modified = k.value !== k.def;
-        const row = document.createElement('div');
-        row.className = 'item';
-        let editor;
-        if (k.kind === 'Bool') {
-          editor = '<label class="switch"><input type="checkbox" data-bool="' + esc(k.key) + '"' +
-            (k.value === 'true' ? ' checked' : '') + '><span></span></label>';
-        } else if (k.kind === 'Enum' && k.options) {
-          editor = '<select data-enum="' + esc(k.key) + '">' +
-            k.options.split(',').map(o =>
-              '<option' + (o === k.value ? ' selected' : '') + '>' + esc(o) + '</option>').join('') +
-            '</select>';
-        } else if (k.kind === 'Int') {
-          editor = '<input type="number" data-num="' + esc(k.key) + '" value="' + esc(k.value) + '">' +
-            '<button class="ghost" data-set="' + esc(k.key) + '">Set</button>';
-        } else {
-          editor = '<input type="text" data-text="' + esc(k.key) + '" value="' + esc(k.value) + '">' +
-            '<button class="ghost" data-set="' + esc(k.key) + '">Set</button>';
-        }
-        row.innerHTML =
-          '<div class="info"><b>' + esc(k.desc) + '</b>' +
-            '<div class="key">' + esc(k.key) +
-            (k.reload === 'live' ? ' · live' : ' · startup') +
-            (k.frozen === 'true' ? ' · host-only' : '') +
-            (modified ? ' <span class="mod-chip">modified · default: ' + esc(k.def) +
-              ' <a href="#" data-reset="' + esc(k.key) + '">reset</a></span>' : '') +
-            '</div></div>' +
-          '<div class="ctl">' + editor + '</div>';
-        card.appendChild(row);
+    if (force || !_cfgCache) {
+      const s = await call('config_list');
+      const rows = [];
+      for (const row of s.keys.split('\n')) {
+        if (!row) continue;
+        const [key, kind, value, def, desc, options, reload, frozen] = row.split('|');
+        const sec = key.split('.')[0];
+        rows.push({
+          key, keyLow: key.toLowerCase(), sec, kind, value, def, desc,
+          descLow: (desc || '').toLowerCase(), options, reload, frozen,
+          modified: value !== def
+        });
       }
-      root.appendChild(card);
+      _cfgCache = rows;
     }
-    root.querySelectorAll('input[data-bool]').forEach(cb =>
-      cb.addEventListener('change', () => setKey(cb.dataset.bool, cb.checked ? 'true' : 'false')));
-    root.querySelectorAll('select[data-enum]').forEach(sel =>
-      sel.addEventListener('change', () => setKey(sel.dataset.enum, sel.value)));
-    root.querySelectorAll('[data-set]').forEach(btn =>
-      btn.addEventListener('click', () => {
-        const key = btn.dataset.set;
-        const el = root.querySelector('[data-num="' + CSS.escape(key) + '"], [data-text="' + CSS.escape(key) + '"]');
-        if (el) setKey(key, el.value);
-      }));
-    root.querySelectorAll('[data-reset]').forEach(a =>
-      a.addEventListener('click', (ev) => {
-        ev.preventDefault();
-        resetKey(a.dataset.reset);
-      }));
+    renderConfig();
   } catch (e) { handleErr(e); }
+}
+
+function renderConfig() {
+  if (!_cfgCache) return;
+  const filter = document.getElementById('cfg-filter').value.toLowerCase();
+  const allSecs = [];
+  const groups = {};
+  let modCount = 0;
+  for (const k of _cfgCache) {
+    if (!allSecs.includes(k.sec)) allSecs.push(k.sec);
+    if (k.modified) modCount++;
+    if (_cfgModOnly && !k.modified) continue;
+    if (_cfgSection !== 'all' && k.sec !== _cfgSection) continue;
+    if (filter && !k.keyLow.includes(filter) && !k.descLow.includes(filter)) continue;
+    (groups[k.sec] = groups[k.sec] || []).push(k);
+  }
+
+  document.getElementById('cfg-mod-only').textContent = 'Modified (' + modCount + ')';
+  document.getElementById('cfg-pills').innerHTML =
+    '<button class="pill' + (_cfgSection === 'all' ? ' on' : '') + '" onclick="pickCfgSection(\'all\')">all</button>' +
+    allSecs.map(sec => '<button class="pill' + (_cfgSection === sec ? ' on' : '') + '" onclick="pickCfgSection(\'' + esc(sec) + '\')">' + esc(sec) + '</button>').join('');
+
+  const root = document.getElementById('config-groups');
+  root.innerHTML = '';
+  const entries = Object.entries(groups);
+  if (entries.length === 0) {
+    root.innerHTML = '<div class="card" style="text-align:center;color:var(--muted);padding:26px">No matching settings.</div>';
+    return;
+  }
+  for (const [sec, keys] of entries) {
+    const card = document.createElement('div');
+    card.className = 'card';
+    card.innerHTML = '<div class="card-head"><div class="card-head-l">' + ICO.config + '<h2>' + esc(SECTION_TITLES[sec] || sec) + '</h2></div><span class="tag">' + keys.length + '</span></div>';
+    for (const k of keys) {
+      const row = document.createElement('div');
+      row.className = 'item';
+      let editor;
+      if (k.kind === 'Bool') {
+        editor = '<label class="switch"><input type="checkbox" data-bool="' + esc(k.key) + '"' + (k.value === 'true' ? ' checked' : '') + '><span></span></label>';
+      } else if (k.kind === 'Enum' && k.options) {
+        editor = '<select data-enum="' + esc(k.key) + '">' +
+          k.options.split(',').map(o => '<option' + (o === k.value ? ' selected' : '') + '>' + esc(o) + '</option>').join('') + '</select>';
+      } else if (k.kind === 'Int') {
+        editor = '<input type="number" data-num="' + esc(k.key) + '" value="' + esc(k.value) + '"><button class="ghost" data-set="' + esc(k.key) + '">Set</button>';
+      } else {
+        editor = '<input type="text" data-text="' + esc(k.key) + '" value="' + esc(k.value) + '"><button class="ghost" data-set="' + esc(k.key) + '">Set</button>';
+      }
+      row.innerHTML =
+        '<div class="info"><b title="' + esc(k.desc) + '">' + esc(k.key.split('.')[1] || k.key) + '</b>' +
+          '<div class="key">' +
+            '<span>' + esc(k.desc) + '</span>' +
+            (k.modified ? '<span class="tag warn">modified <a class="mod-link" data-reset="' + esc(k.key) + '">reset</a></span>' : '') +
+          '</div></div>' +
+        '<div class="ctl">' + editor + '</div>';
+      card.appendChild(row);
+    }
+    root.appendChild(card);
+  }
+  root.querySelectorAll('input[data-bool]').forEach(cb =>
+    cb.addEventListener('change', () => setKey(cb.dataset.bool, cb.checked ? 'true' : 'false')));
+  root.querySelectorAll('select[data-enum]').forEach(sel =>
+    sel.addEventListener('change', () => setKey(sel.dataset.enum, sel.value)));
+  root.querySelectorAll('[data-set]').forEach(btn =>
+    btn.addEventListener('click', () => {
+      const key = btn.dataset.set;
+      const el = root.querySelector('[data-num="' + CSS.escape(key) + '"], [data-text="' + CSS.escape(key) + '"]');
+      if (el) setKey(key, el.value);
+    }));
+  root.querySelectorAll('[data-reset]').forEach(a =>
+    a.addEventListener('click', (ev) => { ev.preventDefault(); resetKey(a.dataset.reset); }));
 }
 async function setKey(key, value) {
-  try {
-    const r = await call('config_set', { key, value });
-    toast(r.message);
-    await loadConfig(); await refreshOverview();
-  } catch (e) { handleErr(e); await loadConfig(); }
+  try { const r = await call('config_set', { key, value }); toast(r.message); await loadConfig(true); await refreshOverview(); }
+  catch (e) { handleErr(e); await loadConfig(true); }
 }
 async function resetKey(key) {
-  if (!confirm('Reset ' + key + ' to its default value?')) return;
-  try {
-    const r = await call('config_reset', { key });
-    toast(r.message); await loadConfig(); await refreshOverview();
-  } catch (e) { handleErr(e); }
+  try { const r = await call('config_reset', { key }); toast(r.message); await loadConfig(true); await refreshOverview(); }
+  catch (e) { handleErr(e); }
 }
 
 // ------------------------------------------------------------- language --
@@ -458,14 +1416,12 @@ function langParams(cmd, args) {
 async function loadLanguage() {
   try {
     const s = await call('lang_info');
-    document.getElementById('lang-info').innerHTML =
-      '<div class="row"><span class="k">Toolchain</span><span class="v">' + esc(s.exe) + ' — ' +
-      (s.found === 'true' ? '<span class="ok">' + esc(s.version.split('\n')[0]) + '</span>'
-                          : '<span class="bad">not found — install spid3r.exe beside the panel</span>') +
-      '</span></div>';
+    const info = document.getElementById('lang-info');
+    info.className = 'tag ' + (s.found === 'true' ? 'ok' : 'bad');
+    info.textContent = s.found === 'true' ? s.version.split('\n')[0] : 'spid3r not found';
+    info.title = s.exe;
     if (!_langReady) {
-      const sel = document.getElementById('lang-cmd');
-      sel.innerHTML = s.commands.split(',').map(c => '<option>' + esc(c) + '</option>').join('');
+      document.getElementById('lang-cmd').innerHTML = s.commands.split(',').map(c => '<option>' + esc(c) + '</option>').join('');
       if (!document.getElementById('lang-cwd').value) document.getElementById('lang-cwd').value = s.cwd;
       _langReady = true;
     }
@@ -474,9 +1430,10 @@ async function loadLanguage() {
 async function langScan() {
   try {
     const r = await call('lang_files', { dir: document.getElementById('lang-cwd').value.trim() });
-    const sel = document.getElementById('lang-pick');
-    sel.innerHTML = '<option value="">— ' + (r.files ? r.files.split('\n').length : 0) + ' files —</option>' +
-      (r.files ? r.files.split('\n').map(f => '<option value="' + esc(f) + '">' + esc(f) + '</option>').join('') : '');
+    const items = r.files ? r.files.split('\n').filter(Boolean) : [];
+    document.getElementById('lang-pick').innerHTML = '<option value="">' + items.length + ' files…</option>' +
+      items.map(f => '<option value="' + esc(f) + '">' + esc(f) + '</option>').join('');
+    toast('Found ' + items.length + ' file(s)');
   } catch (e) { handleErr(e); }
 }
 async function langExec(cmd, args, noFile) {
@@ -484,14 +1441,13 @@ async function langExec(cmd, args, noFile) {
   const st = document.getElementById('lang-status');
   const p = langParams(cmd, args);
   if (noFile) p.file = '';
-  out.textContent = '$ spid3r ' + cmd + ' ' + args + ' …';
-  st.style.display = 'none';
+  out.textContent = '$ spid3r ' + cmd + (args ? ' ' + args : '') + ' …';
+  st.classList.add('hidden');
   try {
     const r = await call('lang_exec', p);
     out.textContent = '$ ' + r.command + '\n\n' + r.stdout + (r.stderr ? '\n[stderr]\n' + r.stderr : '');
-    st.style.display = 'inline-block';
+    st.className = 'tag ' + (r.code === '0' ? 'ok' : 'bad');
     st.textContent = 'exit ' + r.code + ' · ' + r.ms + ' ms';
-    st.style.color = r.code === '0' ? 'var(--accent)' : 'var(--bad)';
     return r;
   } catch (e) { out.textContent = String(e); handleErr(e); }
 }
@@ -499,34 +1455,34 @@ function langRun() {
   const cmd = document.getElementById('lang-cmd').value;
   const globalOnly = [
     'version','help','info','init','install','tree','verify','pack','dist',
-    'add','remove','search','publish','unpack','test'
+    'add','remove','search','publish','unpack','test','audit','cache','freeze',
+    'list','outdated','show','tool','verify-runtime','neofetch'
   ].includes(cmd);
   const optionalFile = ['bench','magic','fmt','doc'].includes(cmd) && !document.getElementById('lang-file').value.trim();
   return langExec(cmd, document.getElementById('lang-args').value.trim(), globalOnly || optionalFile);
 }
 function langQuick(cmd, args, noFile) {
   const needsFile = !noFile && !document.getElementById('lang-file').value.trim();
-  if (needsFile) { toast('Pick or type a source file first.', true); return; }
-  if (cmd === 'run' && !args.includes('--sandbox') &&
-      !confirm('Run this program WITHOUT the sandbox? It may use files, network and processes per your Safety settings.')) return;
+  if (needsFile) { toast('Pick a source file first.', true); return; }
+  if (cmd === 'run' && !args.includes('--sandbox') && !confirm('Run WITHOUT sandbox?')) return;
   return langExec(cmd, args, noFile);
 }
 async function langTerm(cmd, noFile) {
   const p = langParams(cmd, '');
   if (noFile) p.file = '';
-  else if (!p.file) { toast('Pick or type a source file first.', true); return; }
+  else if (!p.file) { toast('Pick a source file first.', true); return; }
   try { const r = await call('lang_terminal', p); toast(r.message); } catch (e) { handleErr(e); }
 }
 async function langOpen() {
   const f = document.getElementById('lang-file').value.trim();
-  if (!f) { toast('Type a file path first.', true); return; }
+  if (!f) { toast('Enter a file path first.', true); return; }
   const cwd = document.getElementById('lang-cwd').value.trim();
-  try { const r = await call('lang_read', { path: f, cwd }); document.getElementById('lang-src').value = r.text; toast('opened ' + r.path); }
+  try { const r = await call('lang_read', { path: f, cwd }); document.getElementById('lang-src').value = r.text; toast('Opened'); }
   catch (e) { handleErr(e); }
 }
 async function langSave() {
   const f = document.getElementById('lang-file').value.trim();
-  if (!f) { toast('Type a file path first.', true); return false; }
+  if (!f) { toast('Enter a file path first.', true); return false; }
   const cwd = document.getElementById('lang-cwd').value.trim();
   try { const r = await call('lang_write', { path: f, cwd, text: document.getElementById('lang-src').value }); toast(r.message); return true; }
   catch (e) { handleErr(e); return false; }
@@ -542,26 +1498,146 @@ document.getElementById('lang-src').addEventListener('keydown', (ev) => {
 });
 
 // ----------------------------------------------------------------- logs --
+let _rawAudit = '';
+function renderAudit() {
+  const q = document.getElementById('log-filter').value.toLowerCase();
+  const box = document.getElementById('audit-text');
+  if (!_rawAudit) { box.textContent = '(empty)'; return; }
+  const lines = _rawAudit.split('\n').filter(l => !q || l.toLowerCase().includes(q));
+  if (lines.length === 0) { box.textContent = '(no matches)'; return; }
+  box.innerHTML = lines.map(l => {
+    const low = l.toLowerCase();
+    const cls = low.includes('error') || low.includes('fail') ? 'err'
+      : (low.includes('warn') ? 'warn'
+      : (low.includes('ok') || low.includes('ready') ? 'ok' : ''));
+    return '<div class="log-l ' + cls + '">' + esc(l) + '</div>';
+  }).join('');
+}
 async function loadAudit() {
   try {
-    const s = await call('logs_tail', { n: 100 });
-    document.getElementById('audit-text').textContent =
-      (s.path ? '# ' + s.path + '\n' : '') + (s.text || '(empty)');
+    const n = parseInt(document.getElementById('log-lines-n').value, 10) || 150;
+    const s = await call('logs_tail', { n });
+    document.getElementById('audit-path').textContent = s.path || 'spid3r.log';
+    _rawAudit = s.text || '';
+    renderAudit();
+  } catch (e) { handleErr(e); }
+}
+function copyAudit() {
+  if (!_rawAudit) { toast('Nothing to copy.', true); return; }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(_rawAudit).then(() => toast('Copied')).catch(() => toast('Copy unavailable', true));
+  } else { toast('Press Ctrl+C to copy'); }
+}
+
+// -------------------------------------------------------- folder browser --
+let _browseCur = '';
+let _browseParent = '';
+
+async function openDirBrowser() {
+  const start = document.getElementById('lang-cwd').value.trim();
+  document.getElementById('dir-modal').classList.remove('hidden');
+  await browseTo(start);
+}
+function closeDirBrowser() {
+  document.getElementById('dir-modal').classList.add('hidden');
+}
+function browseUp() {
+  if (_browseParent) browseTo(_browseParent);
+}
+function selectBrowsedDir() {
+  if (_browseCur) {
+    document.getElementById('lang-cwd').value = _browseCur;
+    closeDirBrowser();
+    langScan();
+  }
+}
+function buildCrumbs(fullPath) {
+  const box = document.getElementById('dir-crumbs');
+  box.innerHTML = '';
+  const norm = fullPath.replace(/\\/g, '/');
+  const isWin = /^[A-Za-z]:/.test(norm);
+  const parts = norm.split('/').filter(Boolean);
+  let acc = isWin ? '' : '/';
+  if (!isWin) {
+    const rootBtn = document.createElement('button');
+    rootBtn.className = 'crumb-btn';
+    rootBtn.textContent = '/';
+    rootBtn.onclick = () => browseTo('/');
+    box.appendChild(rootBtn);
+  }
+  parts.forEach((p, idx) => {
+    if (idx === 0 && isWin) {
+      acc = p + '\\';
+    } else {
+      acc = isWin ? (acc.endsWith('\\') ? acc + p : acc + '\\' + p) : (acc === '/' ? '/' + p : acc + '/' + p);
+    }
+    if (idx > 0 || !isWin) {
+      const sep = document.createElement('span');
+      sep.className = 'crumb-sep';
+      sep.textContent = '›';
+      box.appendChild(sep);
+    }
+    const target = acc;
+    const btn = document.createElement('button');
+    btn.className = 'crumb-btn';
+    btn.textContent = p;
+    btn.onclick = () => browseTo(target);
+    box.appendChild(btn);
+  });
+}
+async function browseTo(dir) {
+  try {
+    let r;
+    try {
+      r = await call('list_dirs', { dir: dir || '' });
+    } catch (_) {
+      r = await call('list_dirs', { dir: '' });
+    }
+    _browseCur = r.dir || '';
+    _browseParent = r.parent || '';
+    document.getElementById('dir-cur').textContent = _browseCur;
+    document.getElementById('dir-up-btn').disabled = !_browseParent;
+    document.getElementById('dir-proj-tag').classList.toggle('hidden', r.is_proj !== 'true');
+    buildCrumbs(_browseCur);
+
+    const qEl = document.getElementById('dir-quick');
+    qEl.innerHTML = '';
+    for (const row of (r.quick || '').split('\n')) {
+      if (!row) continue;
+      const [label, path] = row.split('|');
+      const b = document.createElement('button');
+      b.className = 'q-btn' + (path === _browseCur ? ' active' : '');
+      b.title = path;
+      b.innerHTML = ICO.file + '<span>' + esc(label) + '</span>';
+      b.onclick = () => browseTo(path);
+      qEl.appendChild(b);
+    }
+
+    const listEl = document.getElementById('dir-list');
+    listEl.innerHTML = '';
+    const rows = (r.dirs || '').split('\n').filter(Boolean);
+    if (rows.length === 0) {
+      listEl.innerHTML = '<div style="padding:24px;text-align:center;color:var(--muted);font-size:12.5px">No subfolders here. Click <b>Select Folder</b> to use this folder.</div>';
+    } else {
+      for (const row of rows) {
+        const [name, path, isProj] = row.split('|');
+        const el = document.createElement('div');
+        el.className = 'dir-row';
+        el.innerHTML = ICO.file + '<span class="dn">' + esc(name) + '</span>' +
+          (isProj === '1' ? '<span class="tag ok">spider.toml</span>' : '');
+        el.onclick = () => browseTo(path);
+        listEl.appendChild(el);
+      }
+    }
   } catch (e) { handleErr(e); }
 }
 
-document.querySelectorAll('nav button').forEach(b => b.addEventListener('click', () => {
-  document.querySelectorAll('nav button').forEach(x => x.classList.toggle('on', x === b));
-  document.querySelectorAll('main section').forEach(s => s.classList.add('hidden'));
-  const tab = b.dataset.tab;
-  document.getElementById('tab-' + tab).classList.remove('hidden');
-  if (tab === 'overview') refreshOverview();
-  if (tab === 'language') loadLanguage();
-  if (tab === 'safety') loadSafety();
-  if (tab === 'config') loadConfig();
-  if (tab === 'audit') loadAudit();
-}));
-document.getElementById('cfg-filter').addEventListener('input', loadConfig);
+document.getElementById('top-icon').innerHTML = ICO.overview;
+document.querySelectorAll('nav button[data-tab]').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+document.getElementById('cfg-filter').addEventListener('input', renderConfig);
+document.getElementById('log-filter').addEventListener('input', renderAudit);
+document.getElementById('log-lines-n').addEventListener('change', loadAudit);
+document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeDirBrowser(); });
 refreshOverview();
 </script>
 </body>
@@ -631,8 +1707,8 @@ pub fn run() -> Result<(), String> {
 
     let wb = tao::window::WindowBuilder::new()
         .with_title("Spid3r Control Panel")
-        .with_inner_size(tao::dpi::LogicalSize::new(1080.0, 720.0))
-        .with_min_inner_size(tao::dpi::LogicalSize::new(680.0, 500.0));
+        .with_inner_size(tao::dpi::LogicalSize::new(1160.0, 760.0))
+        .with_min_inner_size(tao::dpi::LogicalSize::new(720.0, 520.0));
     #[cfg(target_os = "windows")]
     let wb = {
         use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows};
@@ -810,5 +1886,9 @@ mod tests {
         assert!(CONTROL_PAGE.contains("handleErr(e)"));
         assert!(!CONTROL_PAGE.contains("runLocalOp"));
         assert!(!CONTROL_PAGE.contains("showAgent"));
+        assert!(CONTROL_PAGE.contains("launch_package_manager"));
+        assert!(CONTROL_PAGE.contains("launch_shell"));
+        assert!(CONTROL_PAGE.contains("Open Package Manager"));
+        assert!(CONTROL_PAGE.contains("Open Spid3r Shell"));
     }
 }

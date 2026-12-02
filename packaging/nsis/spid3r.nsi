@@ -68,7 +68,7 @@ Unicode true
     !endif
   !endif
 !endif
-; The desktop control panel (spid3r-control.exe). Passed by build.rs when the
+; The desktop control panel (spid3r-control.exe). Passed by build.rs / release_selfhost.sh when the
 ; gui payload built it; absent in core-only installers.
 ;!ifdef CONTROL_EXE — defined on the makensis command line
 ; The Stage-2 self-hosted compiler (spid3r-self.exe) and its runtime pin
@@ -76,6 +76,11 @@ Unicode true
 ;!ifdef SPID3R_SELF_EXE
 ;!ifdef RUNTIME_SHA256
 ;!ifdef RUNTIME_MANIFEST
+; The bundled Spid3r Package Manager (spkm CLI, spkm-gui launcher, and bytecode):
+;!ifdef SPKM_EXE
+;!ifdef SPKM_GUI_EXE
+;!ifdef SPKM_GUI_BC
+;!ifdef SPKM_GUI_HTML
 
 !define APPNAME        "Spid3r"
 !define PUBLISHER      "ANSNEW TECH."
@@ -91,6 +96,7 @@ Unicode true
 !endif
 
 Var WelcomePathCheckbox
+Var WelcomeDesktopCheckbox
 Var PathAdded
 Var FinishPathSummary
 Var FinishRunHint
@@ -122,7 +128,7 @@ BrandingText "Spid3r Programming Language — Spid3r Engine Zero-Dependency Core
 !define MUI_WELCOMEFINISHPAGE_BITMAP "assets\welcome.bmp"
 !define MUI_UNWELCOMEFINISHPAGE_BITMAP "assets\welcome.bmp"
 
-!define MUI_WELCOMEPAGE_TEXT "Setup will guide you through installing Spid3r ${APPVERSION} per-user in your Local AppData folder (no administrator prompt needed).$\r$\n$\r$\nClick Next to continue, or uncheck the PATH option below if you prefer not to modify your shell PATH."
+!define MUI_WELCOMEPAGE_TEXT "Setup will guide you through installing Spid3r ${APPVERSION} and the Spid3r Package Manager (spkm) per-user in your Local AppData folder (no administrator prompt needed).$\r$\n$\r$\nClick Next to continue, or adjust the PATH and Desktop shortcut options below."
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW WelcomeShow
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE WelcomeLeave
 !insertmacro MUI_PAGE_WELCOME
@@ -169,6 +175,10 @@ Function ${UN}StopSpid3rProcesses
   ${EndIf}
   ${If} ${FileExists} "$2"
     nsExec::ExecToLog '"$2" /F /T /IM "spid3r-control.exe"'
+    Pop $1
+    nsExec::ExecToLog '"$2" /F /T /IM "spkm-gui.exe"'
+    Pop $1
+    nsExec::ExecToLog '"$2" /F /T /IM "spkm.exe"'
     Pop $1
     nsExec::ExecToLog '"$2" /F /T /IM "spid3r-self.exe"'
     Pop $1
@@ -360,6 +370,14 @@ Function PrepareInstDir
     Call ForceDeletePath
     StrCpy $0 "spid3r-control.exe"
     Call ForceDeletePath
+    StrCpy $0 "spkm.exe"
+    Call ForceDeletePath
+    StrCpy $0 "spkm-gui.exe"
+    Call ForceDeletePath
+    StrCpy $0 "spkm-gui.matrixc"
+    Call ForceDeletePath
+    StrCpy $0 "spkm-gui.html"
+    Call ForceDeletePath
     StrCpy $0 "calculator.exe"
     Call ForceDeletePath
     StrCpy $0 "LLVM-C.dll"
@@ -382,7 +400,7 @@ Section "Spid3r compiler & runtime (required)" SecCore
   SectionIn RO
   StrCpy $PathAdded "0"
   StrCpy $FinishPathSummary " (user PATH was not modified)."
-  StrCpy $FinishRunHint 'Open "Spid3r Command Shell" from Start Menu, or run: "$INSTDIR\spid3r.exe" version'
+  StrCpy $FinishRunHint 'Open "Spid3r Control Panel" from Start Menu (to launch Package Manager or Shell), or run: "$INSTDIR\spid3r.exe" version'
 
   ; Terminate any running old binaries and clear legacy artifacts before writing.
   Call PrepareInstDir
@@ -399,6 +417,18 @@ Section "Spid3r compiler & runtime (required)" SecCore
 !endif
 !ifdef CONTROL_EXE
   File "${CONTROL_EXE}"
+!endif
+!ifdef SPKM_EXE
+  File "/oname=spkm.exe" "${SPKM_EXE}"
+!endif
+!ifdef SPKM_GUI_EXE
+  File "/oname=spkm-gui.exe" "${SPKM_GUI_EXE}"
+!endif
+!ifdef SPKM_GUI_BC
+  File "/oname=spkm-gui.matrixc" "${SPKM_GUI_BC}"
+!endif
+!ifdef SPKM_GUI_HTML
+  File "/oname=spkm-gui.html" "${SPKM_GUI_HTML}"
 !endif
 !if ${WITH_NATIVE} == 1
   File "${LLVM_DLL}"
@@ -429,15 +459,13 @@ Section "Spid3r compiler & runtime (required)" SecCore
   WriteRegDWORD HKCU "Software\Spid3r" "AddedToPath" 0
 
   ; --- Start Menu shortcuts ---
+  ; Control Panel is the single desktop entry point (launching both Package
+  ; Manager and Shell); never create separate Package Manager or Shell shortcuts.
   CreateDirectory "$SMPROGRAMS\Spid3r"
-  CreateShortCut "$SMPROGRAMS\Spid3r\Spid3r Command Shell.lnk" "$SYSDIR\cmd.exe" '/K "set $\"PATH=$INSTDIR;$LOCALAPPDATA\Spid3r\state\bin;%PATH%$\" & spid3r version & echo Welcome to Spid3r! Type spid3r --help for commands."' "$INSTDIR\spid3r.ico" 0
 !ifdef CONTROL_EXE
   CreateShortCut "$SMPROGRAMS\Spid3r\Spid3r Control Panel.lnk" "$INSTDIR\spid3r-control.exe" "" "$INSTDIR\spid3r.ico" 0
-!endif
-!if ${WITH_GUI} == 1
-!if /FileExists "${CALCULATOR_EXE}"
-  CreateShortCut "$SMPROGRAMS\Spid3r\Spid3r Calculator.lnk" "$INSTDIR\calculator.exe" "" "$INSTDIR\spid3r.ico" 0
-!endif
+!else
+  CreateShortCut "$SMPROGRAMS\Spid3r\Spid3r Command Shell.lnk" "$SYSDIR\cmd.exe" '/K "set $\"PATH=$INSTDIR;$LOCALAPPDATA\Spid3r\state\bin;%PATH%$\" & spid3r version & echo Welcome to Spid3r! Type spid3r --help for commands."' "$INSTDIR\spid3r.ico" 0
 !endif
   CreateShortCut "$SMPROGRAMS\Spid3r\Uninstall Spid3r.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\uninstall.exe" 0
 
@@ -579,12 +607,9 @@ SectionEnd
 ; in the repository and at DOCSURL, so shipping a second copy in Program Files
 ; only meant stale docs on disk and 100+ extra files to uninstall.
 
-Section /o "Desktop shortcuts" SecDesktop
-  CreateShortCut "$DESKTOP\Spid3r Shell.lnk" "$SYSDIR\cmd.exe" '/K "set $\"PATH=$INSTDIR;$LOCALAPPDATA\Spid3r\state\bin;%PATH%$\" & spid3r version"' "$INSTDIR\spid3r.ico" 0
-!if ${WITH_GUI} == 1
-!if /FileExists "${CALCULATOR_EXE}"
-  CreateShortCut "$DESKTOP\Spid3r Calculator.lnk" "$INSTDIR\calculator.exe" "" "$INSTDIR\spid3r.ico" 0
-!endif
+Section /o "Desktop shortcut (Spid3r Control Panel)" SecDesktop
+!ifdef CONTROL_EXE
+  CreateShortCut "$DESKTOP\Spid3r Control Panel.lnk" "$INSTDIR\spid3r-control.exe" "" "$INSTDIR\spid3r.ico" 0
 !endif
 SectionEnd
 
@@ -743,14 +768,14 @@ SectionEnd
 
 ; --------------------------------------------------------- descriptions ----
 !if ${WITH_NATIVE} == 1
-LangString DESC_SecCore  ${LANG_ENGLISH} "The spid3r toolchain: spid3r, sp, yamc, yamcvm, spvm, spkg, YamLLVM native AOT, and standalone calculator app."
+LangString DESC_SecCore  ${LANG_ENGLISH} "The Spid3r toolchain: spid3r, sp, yamc, yamcvm, spvm, spkg, spkm (Spid3r Package Manager), YamLLVM native AOT, and Spid3r Control Panel."
 !else if ${WITH_GUI} == 1
-LangString DESC_SecCore  ${LANG_ENGLISH} "The spid3r toolchain: spid3r, sp, yamc, yamcvm, spvm, spkg, the Spid3r Control Panel, and standalone calculator app."
+LangString DESC_SecCore  ${LANG_ENGLISH} "The Spid3r toolchain: spid3r, sp, yamc, yamcvm, spvm, spkg, spkm (Spid3r Package Manager), and Spid3r Control Panel."
 !else
-LangString DESC_SecCore  ${LANG_ENGLISH} "The spid3r toolchain: spid3r, sp, yamc, yamcvm, spvm, and spkg zero-dependency core binaries."
+LangString DESC_SecCore  ${LANG_ENGLISH} "The Spid3r toolchain: spid3r, sp, yamc, yamcvm, spvm, spkg, and spkm core binaries."
 !endif
-LangString DESC_SecPath ${LANG_ENGLISH} "Adds $INSTDIR and $LOCALAPPDATA\Spid3r\state\bin to your current user PATH so spid3r, spkg, and installed CLI tools work directly in new cmd and PowerShell windows."
-LangString DESC_SecDesktop ${LANG_ENGLISH} "Creates convenient shortcuts on your desktop for quick terminal access and the standalone calculator."
+LangString DESC_SecPath ${LANG_ENGLISH} "Adds $INSTDIR and $LOCALAPPDATA\Spid3r\state\bin to your current user PATH so spid3r, spkm, spkg, and installed CLI tools work directly in new cmd and PowerShell windows."
+LangString DESC_SecDesktop ${LANG_ENGLISH} "Creates a Desktop shortcut for the Spid3r Control Panel (which launches the Package Manager and Spid3r Shell)."
 LangString DESC_SecAssoc ${LANG_ENGLISH} "Associates .matrix and .mt source files with Spid3r and registers Explorer context menu actions (Run, Check syntax, GUI)."
 !ifdef HAVE_FORMATTER_VSIX
 LangString DESC_SecEditorExt ${LANG_ENGLISH} "Bundles the offline spid3r-formatter.vsix extension and installs it automatically for detected VS Code, Cursor, Windsurf, or VSCodium editors on PATH."
@@ -777,6 +802,16 @@ LangString DESC_SecWebView2 ${LANG_ENGLISH} "Installs the Microsoft Edge WebView
 Function .onInit
   ClearErrors
   ${GetParameters} $0
+  ${GetOptions} "$0" "/DESKTOP" $1
+  ${IfNot} ${Errors}
+    !insertmacro SelectSection ${SecDesktop}
+  ${EndIf}
+  ClearErrors
+  ${GetOptions} "$0" "/NODESKTOP" $1
+  ${IfNot} ${Errors}
+    !insertmacro UnselectSection ${SecDesktop}
+  ${EndIf}
+  ClearErrors
   ${GetOptions} "$0" "/NOPATH" $1
   ${IfNot} ${Errors}
     !insertmacro UnselectSection ${SecPath}
@@ -789,7 +824,7 @@ Function .onInit
 FunctionEnd
 
 Function WelcomeShow
-  ${NSD_CreateCheckbox} 120u 154u 195u 16u "Add Spid3r to PATH (cmd / PowerShell / terminal)"
+  ${NSD_CreateCheckbox} 120u 144u 195u 14u "Add Spid3r to PATH (cmd / PowerShell / terminal)"
   Pop $WelcomePathCheckbox
   SetCtlColors $WelcomePathCheckbox "" "${MUI_BGCOLOR}"
   ; Ensure checkbox renders above the Welcome text label at all DPI scales.
@@ -799,6 +834,18 @@ Function WelcomeShow
   ${Else}
     ${NSD_Uncheck} $WelcomePathCheckbox
   ${EndIf}
+
+!ifdef CONTROL_EXE
+  ${NSD_CreateCheckbox} 120u 162u 195u 14u "Create Desktop shortcut (Spid3r Control Panel)"
+  Pop $WelcomeDesktopCheckbox
+  SetCtlColors $WelcomeDesktopCheckbox "" "${MUI_BGCOLOR}"
+  System::Call 'user32::SetWindowPos(p $WelcomeDesktopCheckbox, p 0, i 0, i 0, i 0, i 0, i 3)'
+  ${If} ${SectionIsSelected} ${SecDesktop}
+    ${NSD_Check} $WelcomeDesktopCheckbox
+  ${Else}
+    ${NSD_Uncheck} $WelcomeDesktopCheckbox
+  ${EndIf}
+!endif
 FunctionEnd
 
 Function WelcomeLeave
@@ -808,6 +855,14 @@ Function WelcomeLeave
   ${Else}
     !insertmacro UnselectSection ${SecPath}
   ${EndIf}
+!ifdef CONTROL_EXE
+  ${NSD_GetState} $WelcomeDesktopCheckbox $0
+  ${If} $0 == ${BST_CHECKED}
+    !insertmacro SelectSection ${SecDesktop}
+  ${Else}
+    !insertmacro UnselectSection ${SecDesktop}
+  ${EndIf}
+!endif
 FunctionEnd
 
 ; ------------------------------------------------------------ uninstall ----
@@ -827,8 +882,10 @@ Section "Uninstall"
 
   ; --- Start Menu & Desktop shortcuts ---
   RMDir /r "$SMPROGRAMS\Spid3r"
+  Delete "$DESKTOP\Spid3r Control Panel.lnk"
   Delete "$DESKTOP\Spid3r Shell.lnk"
   Delete "$DESKTOP\Spid3r Calculator.lnk"
+  Delete "$DESKTOP\Spid3r Package Manager.lnk"
 
   ; --- uninstall entry + install record ---
   DeleteRegKey HKCU "${UNINSTKEY}"
@@ -852,6 +909,14 @@ Section "Uninstall"
   StrCpy $0 "spid3r-self.exe"
   Call un.ForceDeletePath
   StrCpy $0 "spid3r-control.exe"
+  Call un.ForceDeletePath
+  StrCpy $0 "spkm.exe"
+  Call un.ForceDeletePath
+  StrCpy $0 "spkm-gui.exe"
+  Call un.ForceDeletePath
+  StrCpy $0 "spkm-gui.matrixc"
+  Call un.ForceDeletePath
+  StrCpy $0 "spkm-gui.html"
   Call un.ForceDeletePath
   StrCpy $0 "calculator.exe"
   Call un.ForceDeletePath

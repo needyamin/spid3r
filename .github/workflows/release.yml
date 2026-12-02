@@ -49,14 +49,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install LLVM 23 (Linux)
+      - name: Install LLVM 23 & Control Panel GUI dev libs (Linux)
         if: runner.os == 'Linux'
         timeout-minutes: 25
         run: |
           wget -q -O "$RUNNER_TEMP/llvm.sh" https://apt.llvm.org/llvm.sh
           chmod +x "$RUNNER_TEMP/llvm.sh"
           sudo "$RUNNER_TEMP/llvm.sh" 23
-          sudo apt-get install -y llvm-23-dev libllvm23
+          sudo apt-get install -y llvm-23-dev libllvm23 \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
           echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
           echo "SPID3R_LLVM_LIB_DIR=/usr/lib/llvm-23/lib" >> "$GITHUB_ENV"
           echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
@@ -81,7 +82,7 @@ jobs:
           toolchain: "1.99.1"
           targets: ${{ matrix.target }}
 
-      - name: Build Stage-0 bootstrap & pinned runtime staticlib
+      - name: Build Stage-0 bootstrap, Control Panel GUI & pinned runtime staticlib
         timeout-minutes: 45
         shell: bash
         run: |
@@ -90,14 +91,44 @@ jobs:
             export CARGO_PROFILE_RELEASE_LTO=false
             export CFLAGS="-arch x86_64"
           fi
-          if ! cargo build --release --locked --target ${{ matrix.target }} --lib --bin spid3r --no-default-features --features native,tls 2>&1 | tee "$RUNNER_TEMP/cargo_build.log"; then
-            (grep -E 'warning: ignoring file|ld: |error(\[|:)' "$RUNNER_TEMP/cargo_build.log" | head -n 8; tail -n 6 "$RUNNER_TEMP/cargo_build.log") | while IFS= read -r line; do
-              echo "::error::${line}"
-            done
-            exit 101
+          # 1. Build slim native+tls runtime staticlib (AOT binaries do not link wry/tao GUI)
+          #    and headless-safe spid3r CLI on Linux.
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            if ! cargo build --release --locked --target ${{ matrix.target }} --lib --bin spid3r --no-default-features --features native,tls 2>&1 | tee "$RUNNER_TEMP/cargo_build.log"; then
+              (grep -E 'warning: ignoring file|ld: |error(\[|:)' "$RUNNER_TEMP/cargo_build.log" | head -n 8; tail -n 6 "$RUNNER_TEMP/cargo_build.log") | while IFS= read -r line; do
+                echo "::error::${line}"
+              done
+              exit 101
+            fi
+            mkdir -p target/rt-native
+            cp -f "target/${{ matrix.target }}/release/libspid3r_lang.a" target/rt-native/libspid3r_lang.a
+            # Build desktop Control Panel binary separately so headless spid3r CLI has zero GTK/WebKit dependency.
+            if ! cargo build --release --locked --target ${{ matrix.target }} --bin spid3r-control --no-default-features --features gui,native,tls 2>&1 | tee "$RUNNER_TEMP/cargo_build_ctrl.log"; then
+              (grep -E 'warning: ignoring file|ld: |error(\[|:)' "$RUNNER_TEMP/cargo_build_ctrl.log" | head -n 8; tail -n 6 "$RUNNER_TEMP/cargo_build_ctrl.log") | while IFS= read -r line; do
+                echo "::error::${line}"
+              done
+              exit 101
+            fi
+          else
+            # macOS ships system WebKit/AppKit: build slim runtime staticlib first,
+            # then build spid3r + spid3r-control with gui,native,tls.
+            if ! cargo build --release --locked --target ${{ matrix.target }} --lib --no-default-features --features native,tls 2>&1 | tee "$RUNNER_TEMP/cargo_build.log"; then
+              (grep -E 'warning: ignoring file|ld: |error(\[|:)' "$RUNNER_TEMP/cargo_build.log" | head -n 8; tail -n 6 "$RUNNER_TEMP/cargo_build.log") | while IFS= read -r line; do
+                echo "::error::${line}"
+              done
+              exit 101
+            fi
+            mkdir -p target/rt-native
+            cp -f "target/${{ matrix.target }}/release/libspid3r_lang.a" target/rt-native/libspid3r_lang.a
+            if ! cargo build --release --locked --target ${{ matrix.target }} --bin spid3r --bin spid3r-control --no-default-features --features gui,native,tls 2>&1 | tee "$RUNNER_TEMP/cargo_build_ctrl.log"; then
+              (grep -E 'warning: ignoring file|ld: |error(\[|:)' "$RUNNER_TEMP/cargo_build_ctrl.log" | head -n 8; tail -n 6 "$RUNNER_TEMP/cargo_build_ctrl.log") | while IFS= read -r line; do
+                echo "::error::${line}"
+              done
+              exit 101
+            fi
           fi
 
-      - name: Build & verify self-hosted release tarball (Stage 1 -> Stage 2 -> Stage 3)
+      - name: Build & verify self-hosted release tarball (Stage 1 -> Stage 2 -> Stage 3 + spkm)
         timeout-minutes: 25
         shell: bash
         run: |
@@ -105,7 +136,8 @@ jobs:
           if ! bash tools/release/release_selfhost.sh build \
             --target "${{ matrix.target }}" \
             --stage0 "target/${{ matrix.target }}/release/spid3r" \
-            --staticlib "target/${{ matrix.target }}/release/libspid3r_lang.a" \
+            --control "target/${{ matrix.target }}/release/spid3r-control" \
+            --staticlib "target/rt-native/libspid3r_lang.a" \
             --out-dir release-out \
             --skip-installer 2>&1 | tee "$RUNNER_TEMP/release_selfhost.log"; then
             tail -n 8 "$RUNNER_TEMP/release_selfhost.log" | while IFS= read -r line; do
@@ -133,6 +165,7 @@ jobs:
               /tmp/sp-direct/yamcvm --version
               /tmp/sp-direct/spvm --version
               /tmp/sp-direct/spkg --version
+              /tmp/sp-direct/spkm --version
               /tmp/sp-direct/spid3r-self --version
               printf "fn main() -> int { println(\"ok\"); return 0; }\n" > /tmp/hello.mt
               test "$(/tmp/sp-direct/sp run /tmp/hello.mt)" = "ok"
@@ -151,6 +184,7 @@ jobs:
               /tmp/sp-test/bin/yamcvm --version
               /tmp/sp-test/bin/spvm --version
               /tmp/sp-test/bin/spkg --version
+              /tmp/sp-test/bin/spkm --version
               /tmp/sp-test/bin/spid3r-self --version
               test "$(/tmp/sp-test/bin/sp run /tmp/hello.mt)" = "ok"
               test "$(/tmp/sp-test/bin/spvm /tmp/hello.mt)" = "ok"
@@ -347,9 +381,10 @@ jobs:
             aarch64-apple-darwin; do
             test -s "spid3r-${t}.tar.gz" || { echo "MISSING: spid3r-${t}.tar.gz"; exit 1; }
             tar tzf "spid3r-${t}.tar.gz" | grep -q '^spid3r-self$' || { echo "MISSING spid3r-self in spid3r-${t}.tar.gz"; exit 1; }
-            for alias_bin in sp yamc yamcvm spvm spkg; do
+            for alias_bin in sp yamc yamcvm spvm spkg spkm spkm-gui spid3r-control; do
               tar tzf "spid3r-${t}.tar.gz" | grep -q "^${alias_bin}$" || { echo "MISSING ${alias_bin} in spid3r-${t}.tar.gz"; exit 1; }
             done
+            tar tzf "spid3r-${t}.tar.gz" | grep -q '^spkm-gui\.matrixc$' || { echo "MISSING spkm-gui.matrixc in spid3r-${t}.tar.gz"; exit 1; }
             tar tzf "spid3r-${t}.tar.gz" | grep -q '^spid3r-formatter\.vsix$' || { echo "MISSING spid3r-formatter.vsix in spid3r-${t}.tar.gz"; exit 1; }
           done
           ls Spid3r-Setup-*.exe || { echo "MISSING: Spid3r-Setup-*.exe"; exit 1; }

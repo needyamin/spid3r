@@ -1,0 +1,16 @@
+[package]
+name = "spkm"
+version = "0.2.0"
+entry = "src/lib.mt"
+description = "spkm — the self-hosted Spid3r package manager, written in Spid3r. Dependency resolution, verified installs, lockfiles, caching, auditing and packing against the spkg thin-index registry protocol."
+license = "MIT"
+spid3r = ">=1.0.0"
+categories = ["cli", "devtools", "package-manager"]
+targets = ["windows", "linux", "macos"]
+
+[bin]
+spkm = "src/cli.mt"
+spkm-gui = "src/gui.mt"
+
+
+[dependencies]

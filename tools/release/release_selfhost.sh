@@ -485,6 +485,40 @@ cmd_build() {
 
   smoke_test_compiler_binary "$stage2_bin" "$out_dir/runtime" "Stage-2 spid3r-self"
 
+  local spkm_cli_bin="" spkm_gui_bin="" spkm_gui_bc="" spkm_gui_html=""
+  if [ -n "$stage0" ] && [ -x "$stage0" ] && [ -f "$ROOT/spkm/src/cli.mt" ] && [ -f "$ROOT/spkm/src/gui.mt" ]; then
+    echo "[release_selfhost] 3b. Building Spid3r Package Manager (spkm CLI, spkm-gui launcher, bytecode)..."
+    mkdir -p "$out_dir/_work/spkm"
+    spkm_cli_bin="$out_dir/_work/spkm/spkm${exe_suf}"
+    spkm_gui_bin="$out_dir/_work/spkm/spkm-gui${exe_suf}"
+    spkm_gui_bc="$out_dir/_work/spkm/spkm-gui.matrixc"
+    if [ -f "$ROOT/spkm/index.html" ]; then
+      spkm_gui_html="$ROOT/spkm/index.html"
+    fi
+
+    local spkm_cli_args=(build --release "$ROOT/spkm/src/cli.mt" -o "$spkm_cli_bin")
+    local spkm_gui_args=(build --release "$ROOT/spkm/src/gui-launcher.mt" -o "$spkm_gui_bin")
+    if [ "$is_win" -eq 1 ]; then
+      spkm_cli_args+=(--product-name "Spid3r Package Manager" --version "$version")
+      spkm_gui_args+=(--subsystem windows --product-name "Spid3r Package Manager" --version "$version")
+    fi
+    SPID3R_RUNTIME_LIB="$rt_lib_copy" "$stage0" "${spkm_cli_args[@]}"
+    "$stage0" compile "$ROOT/spkm/src/gui.mt" -o "$spkm_gui_bc"
+    SPID3R_RUNTIME_LIB="$rt_lib_copy" "$stage0" "${spkm_gui_args[@]}"
+
+    [ -s "$spkm_cli_bin" ] && [ -s "$spkm_gui_bin" ] && [ -s "$spkm_gui_bc" ] || {
+      echo "FAIL: spkm build did not emit expected artifacts under $out_dir/_work/spkm" >&2
+      exit 1
+    }
+    local spkm_ver_out
+    spkm_ver_out="$("$spkm_cli_bin" --version 2>&1 | tr -d '\r' || true)"
+    if ! printf '%s' "$spkm_ver_out" | grep -q "spkm"; then
+      echo "FAIL: built spkm --version unexpected: '$spkm_ver_out'" >&2
+      exit 1
+    fi
+    echo "  spkm CLI verified: $spkm_ver_out"
+  fi
+
   echo "[release_selfhost] 4. Packaging release tarball (spid3r-${target}.tar.gz)..."
   cp -f "$stage2_bin" "$out_dir/_work/tar/spid3r-self${exe_suf}"
   local tar_members=("spid3r-self${exe_suf}")
@@ -496,6 +530,27 @@ cmd_build() {
         ln -sf spid3r "$out_dir/_work/tar/${alias_bin}"
         tar_members+=("${alias_bin}")
       done
+    fi
+  fi
+  if [ -z "$control_bin" ] && [ -n "$stage0" ] && [ -f "$(dirname "$stage0")/spid3r-control${exe_suf}" ]; then
+    control_bin="$(dirname "$stage0")/spid3r-control${exe_suf}"
+  fi
+  if [ -n "$control_bin" ] && [ -f "$control_bin" ]; then
+    cp -f "$control_bin" "$out_dir/_work/tar/spid3r-control${exe_suf}"
+    tar_members+=("spid3r-control${exe_suf}")
+    if [ "$is_win" -eq 0 ] && [ -f "$ROOT/packaging/msix/Assets/Square150x150Logo.png" ]; then
+      cp -f "$ROOT/packaging/msix/Assets/Square150x150Logo.png" "$out_dir/_work/tar/spid3r.png"
+      tar_members+=("spid3r.png")
+    fi
+  fi
+  if [ -n "$spkm_cli_bin" ] && [ -f "$spkm_cli_bin" ]; then
+    cp -f "$spkm_cli_bin" "$out_dir/_work/tar/spkm${exe_suf}"
+    cp -f "$spkm_gui_bin" "$out_dir/_work/tar/spkm-gui${exe_suf}"
+    cp -f "$spkm_gui_bc" "$out_dir/_work/tar/spkm-gui.matrixc"
+    tar_members+=("spkm${exe_suf}" "spkm-gui${exe_suf}" "spkm-gui.matrixc")
+    if [ -n "$spkm_gui_html" ] && [ -f "$spkm_gui_html" ]; then
+      cp -f "$spkm_gui_html" "$out_dir/_work/tar/spkm-gui.html"
+      tar_members+=("spkm-gui.html")
     fi
   fi
   # Bundle libLLVM shared library on Linux so the prebuilt tarball runs on
@@ -532,6 +587,9 @@ cmd_build() {
           fi
           if [ -x "$stage2_bin" ]; then
             dep_queue+=("$stage2_bin")
+          fi
+          if [ -n "$spkm_cli_bin" ] && [ -x "$spkm_cli_bin" ]; then
+            dep_queue+=("$spkm_cli_bin")
           fi
           local q_idx=0
           while [ "$q_idx" -lt "${#dep_queue[@]}" ]; do
@@ -630,6 +688,16 @@ cmd_build() {
       if [ "$with_gui" -eq 1 ]; then
         nsis_args+=("/DCONTROL_EXE=$(to_win_path "$control_bin")")
       fi
+      if [ -n "$spkm_cli_bin" ] && [ -f "$spkm_cli_bin" ]; then
+        nsis_args+=(
+          "/DSPKM_EXE=$(to_win_path "$spkm_cli_bin")"
+          "/DSPKM_GUI_EXE=$(to_win_path "$spkm_gui_bin")"
+          "/DSPKM_GUI_BC=$(to_win_path "$spkm_gui_bc")"
+        )
+        if [ -n "$spkm_gui_html" ] && [ -f "$spkm_gui_html" ]; then
+          nsis_args+=("/DSPKM_GUI_HTML=$(to_win_path "$spkm_gui_html")")
+        fi
+      fi
       nsis_args+=("/DWITH_GUI=${with_gui}")
       if [ "$has_vsix" -eq 1 ]; then
         nsis_args+=("/DFORMATTER_VSIX=$(to_win_path "$ROOT/packaging/vscode/spid3r-formatter.vsix")")
@@ -665,6 +733,23 @@ cmd_build() {
             exit 1
           }
         done
+        if [ -n "$spkm_cli_bin" ] && [ -f "$spkm_cli_bin" ]; then
+          for sreq in spkm.exe spkm-gui.exe spkm-gui.matrixc; do
+            [ -f "$sin_dir/$sreq" ] || {
+              echo "FAIL: installed spkm file missing: $sin_dir/$sreq" >&2
+              exit 1
+            }
+          done
+          local spkm_inst_ver
+          spkm_inst_ver="$("$sin_dir/spkm.exe" --version | tr -d '\r')"
+          case "$spkm_inst_ver" in
+            *"spkm"*) ;;
+            *)
+              echo "FAIL: installed spkm.exe --version unexpected: $spkm_inst_ver" >&2
+              exit 1
+              ;;
+          esac
+        fi
         # Verify multicall argv[0] persona dispatch and VM round-trip on installed copies.
         for comp in yamc yamcvm spvm spkg; do
           local comp_ver
@@ -737,10 +822,21 @@ cmd_build() {
         cp -f "$ROOT/packaging/vscode/spid3r-formatter.vsix" "$msix_stage/editor/spid3r-formatter.vsix"
       fi
 
+      local spkm_block=""
+      if [ -n "$spkm_cli_bin" ] && [ -f "$spkm_cli_bin" ]; then
+        cp -f "$spkm_cli_bin" "$msix_stage/spkm.exe"
+        cp -f "$spkm_gui_bin" "$msix_stage/spkm-gui.exe"
+        cp -f "$spkm_gui_bc" "$msix_stage/spkm-gui.matrixc"
+        if [ -n "$spkm_gui_html" ] && [ -f "$spkm_gui_html" ]; then
+          cp -f "$spkm_gui_html" "$msix_stage/spkm-gui.html"
+        fi
+        spkm_block=$'    <Application\n      Id="SpkmCli"\n      Executable="spkm.exe"\n      EntryPoint="Windows.FullTrustApplication">\n      <uap:VisualElements\n        DisplayName="Spid3r Package Manager (spkm)"\n        Description="Self-hosted Spid3r Package Manager CLI"\n        BackgroundColor="transparent"\n        Square150x150Logo="Assets\\Square150x150Logo.png"\n        Square44x44Logo="Assets\\Square44x44Logo.png" />\n      <Extensions>\n        <uap5:Extension Category="windows.appExecutionAlias" Executable="spkm.exe" EntryPoint="Windows.FullTrustApplication">\n          <uap5:AppExecutionAlias>\n            <uap5:ExecutionAlias Alias="spkm.exe" />\n          </uap5:AppExecutionAlias>\n        </uap5:Extension>\n      </Extensions>\n    </Application>\n\n    <Application\n      Id="SpkmGui"\n      Executable="spkm-gui.exe"\n      EntryPoint="Windows.FullTrustApplication">\n      <uap:VisualElements\n        DisplayName="Spid3r Package Manager"\n        Description="Spid3r Package Manager desktop application"\n        BackgroundColor="transparent"\n        Square150x150Logo="Assets\\Square150x150Logo.png"\n        Square44x44Logo="Assets\\Square44x44Logo.png" />\n      <Extensions>\n        <uap5:Extension Category="windows.appExecutionAlias" Executable="spkm-gui.exe" EntryPoint="Windows.FullTrustApplication">\n          <uap5:AppExecutionAlias>\n            <uap5:ExecutionAlias Alias="spkm-gui.exe" />\n          </uap5:AppExecutionAlias>\n        </uap5:Extension>\n      </Extensions>\n    </Application>\n'
+      fi
+
       local control_block="" cli_default_tile=""
       if [ "$with_gui" -eq 1 ]; then
         cp -f "$control_bin" "$msix_stage/spid3r-control.exe"
-        control_block=$'    <Application\n      Id="Spid3rControl"\n      Executable="spid3r-control.exe"\n      EntryPoint="Windows.FullTrustApplication">\n      <uap:VisualElements\n        DisplayName="Spid3r"\n        Description="Spid3r Control Panel and language settings dashboard"\n        BackgroundColor="transparent"\n        Square150x150Logo="Assets\\Square150x150Logo.png"\n        Square44x44Logo="Assets\\Square44x44Logo.png">\n        <uap:DefaultTile\n          Wide310x150Logo="Assets\\Wide310x150Logo.png"\n          Square310x310Logo="Assets\\Square310x310Logo.png"\n          Square71x71Logo="Assets\\Square71x71Logo.png" />\n      </uap:VisualElements>\n      <Extensions>\n        <uap5:Extension Category="windows.appExecutionAlias" Executable="spid3r-control.exe" EntryPoint="Windows.FullTrustApplication">\n          <uap5:AppExecutionAlias>\n            <uap5:ExecutionAlias Alias="spid3r-control.exe" />\n          </uap5:AppExecutionAlias>\n        </uap5:Extension>\n      </Extensions>\n    </Application>\n\n'
+        control_block=$'    <Application\n      Id="Spid3rControl"\n      Executable="spid3r-control.exe"\n      EntryPoint="Windows.FullTrustApplication">\n      <uap:VisualElements\n        DisplayName="Spid3r Control Panel"\n        Description="Spid3r Control Panel — manage settings, launch Package Manager (spkm) and Spid3r Shell"\n        BackgroundColor="transparent"\n        Square150x150Logo="Assets\\Square150x150Logo.png"\n        Square44x44Logo="Assets\\Square44x44Logo.png">\n        <uap:DefaultTile\n          Wide310x150Logo="Assets\\Wide310x150Logo.png"\n          Square310x310Logo="Assets\\Square310x310Logo.png"\n          Square71x71Logo="Assets\\Square71x71Logo.png" />\n      </uap:VisualElements>\n      <Extensions>\n        <uap5:Extension Category="windows.appExecutionAlias" Executable="spid3r-control.exe" EntryPoint="Windows.FullTrustApplication">\n          <uap5:AppExecutionAlias>\n            <uap5:ExecutionAlias Alias="spid3r-control.exe" />\n          </uap5:AppExecutionAlias>\n        </uap5:Extension>\n      </Extensions>\n    </Application>\n\n'
       else
         cli_default_tile=$'\n        <uap:DefaultTile\n          Wide310x150Logo="Assets\\Wide310x150Logo.png"\n          Square310x310Logo="Assets\\Square310x310Logo.png"\n          Square71x71Logo="Assets\\Square71x71Logo.png" />\n      '
       fi
@@ -754,6 +850,7 @@ cmd_build() {
       tpl="${tpl//@MSIX_ARCH@/$msix_arch}"
       tpl="${tpl//@MSIX_CONTROL_BLOCK@/$control_block}"
       tpl="${tpl//@MSIX_CLI_DEFAULT_TILE@/$cli_default_tile}"
+      tpl="${tpl//@MSIX_SPKM_BLOCK@/$spkm_block}"
       printf '%s\n' "$tpl" > "$msix_stage/AppxManifest.xml"
 
       MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$makeappx" pack /o /d "$(to_win_path "$msix_stage")" /p "$(to_win_path "$msix_out")"
@@ -838,6 +935,14 @@ cmd_verify() {
       echo "FAIL: $t does not contain spid3r-self" >&2
       exit 1
     fi
+    if [ -f "$ROOT/spkm/src/cli.mt" ]; then
+      if ! printf '%s\n' "$listing" | grep -qE '^(\./)?spkm(\.exe)?$' \
+        || ! printf '%s\n' "$listing" | grep -qE '^(\./)?spkm-gui(\.exe)?$' \
+        || ! printf '%s\n' "$listing" | grep -qE '^(\./)?spkm-gui\.matrixc$'; then
+        echo "FAIL: $t does not contain bundled spkm / spkm-gui / spkm-gui.matrixc" >&2
+        exit 1
+      fi
+    fi
     local expect_vsix=0
     if verify_formatter_vsix; then
       expect_vsix=1
@@ -879,12 +984,13 @@ cmd_verify() {
     TARGET="${TARGET%.tar.gz}"
     smoke_test_compiler_binary "$self_bin" "$out_dir/runtime" "unpacked $base_tar"
     if [ "$skip_budgets" -eq 0 ]; then
-      check_size_budget "spid3r-self ($base_tar)" "$self_bin" "${SPID3R_MAX_SELF_BYTES:-7500000}"
-      local max_tar="${SPID3R_MAX_TAR_BYTES:-10000000}"
+      # Ceilings updated for LB-03 OS TLS runtime + bundled spkm/spkm-gui/spid3r-control.
+      check_size_budget "spid3r-self ($base_tar)" "$self_bin" "${SPID3R_MAX_SELF_BYTES:-8500000}"
+      local max_tar="${SPID3R_MAX_TAR_BYTES:-22000000}"
       if [ -d "$ext_tmp/lib" ] && [ -z "${SPID3R_MAX_TAR_BYTES:-}" ]; then
         # Linux tarballs bundle libLLVM.so.23.1 and its non-base transitive
-        # deps (e.g. libz3, libxml2/libicu) so clean hosts need no system libllvm23.
-        max_tar=95000000
+        # deps (e.g. libz3, libxml2/libicu) plus spkm/spkm-gui/spid3r-control.
+        max_tar=105000000
       fi
       check_size_budget "$base_tar" "$t" "$max_tar"
     fi
@@ -900,11 +1006,11 @@ cmd_verify() {
     local rt_tar inst_exe
     for rt_tar in "$out_dir"/spid3r-runtime-*.tar.gz; do
       [ -f "$rt_tar" ] || continue
-      check_size_budget "$(basename "$rt_tar")" "$rt_tar" "${SPID3R_MAX_RT_TAR_BYTES:-24000000}"
+      check_size_budget "$(basename "$rt_tar")" "$rt_tar" "${SPID3R_MAX_RT_TAR_BYTES:-28000000}"
     done
     for inst_exe in "$out_dir"/Spid3r-Setup-*.exe; do
       [ -f "$inst_exe" ] || continue
-      check_size_budget "$(basename "$inst_exe")" "$inst_exe" "${SPID3R_MAX_INSTALLER_BYTES:-48000000}"
+      check_size_budget "$(basename "$inst_exe")" "$inst_exe" "${SPID3R_MAX_INSTALLER_BYTES:-52000000}"
     done
     local msix_pkg
     for msix_pkg in "$out_dir"/Spid3r-*.msix; do

@@ -844,6 +844,7 @@ fn msix_manifest_and_packaging_are_valid() {
         "@MSIX_ARCH@",
         "@MSIX_CONTROL_BLOCK@",
         "@MSIX_CLI_DEFAULT_TILE@",
+        "@MSIX_SPKM_BLOCK@",
         r#"Name="Windows.Desktop""#,
         r#"<rescap:Capability Name="runFullTrust" />"#,
         r#"Alias="spid3r.exe""#,
@@ -912,9 +913,47 @@ fn msix_manifest_and_packaging_are_valid() {
         "spkg.exe",
         "spid3r-self.exe",
         "spid3r-control.exe",
+        "spkm.exe",
+        "spkm-gui.exe",
     ] {
         std::fs::write(stage.join(exe), b"MZ dummy").expect("write dummy exe");
     }
+
+    let spkm_block = "    <Application\n\
+      Id=\"SpkmCli\"\n\
+      Executable=\"spkm.exe\"\n\
+      EntryPoint=\"Windows.FullTrustApplication\">\n\
+      <uap:VisualElements\n\
+        DisplayName=\"Spid3r Package Manager (spkm)\"\n\
+        Description=\"Self-hosted Spid3r Package Manager CLI\"\n\
+        BackgroundColor=\"transparent\"\n\
+        Square150x150Logo=\"Assets\\Square150x150Logo.png\"\n\
+        Square44x44Logo=\"Assets\\Square44x44Logo.png\" />\n\
+      <Extensions>\n\
+        <uap5:Extension Category=\"windows.appExecutionAlias\" Executable=\"spkm.exe\" EntryPoint=\"Windows.FullTrustApplication\">\n\
+          <uap5:AppExecutionAlias>\n\
+            <uap5:ExecutionAlias Alias=\"spkm.exe\" />\n\
+          </uap5:AppExecutionAlias>\n\
+        </uap5:Extension>\n\
+      </Extensions>\n\
+    </Application>\n\n    <Application\n\
+      Id=\"SpkmGui\"\n\
+      Executable=\"spkm-gui.exe\"\n\
+      EntryPoint=\"Windows.FullTrustApplication\">\n\
+      <uap:VisualElements\n\
+        DisplayName=\"Spid3r Package Manager\"\n\
+        Description=\"Spid3r Package Manager desktop application\"\n\
+        BackgroundColor=\"transparent\"\n\
+        Square150x150Logo=\"Assets\\Square150x150Logo.png\"\n\
+        Square44x44Logo=\"Assets\\Square44x44Logo.png\" />\n\
+      <Extensions>\n\
+        <uap5:Extension Category=\"windows.appExecutionAlias\" Executable=\"spkm-gui.exe\" EntryPoint=\"Windows.FullTrustApplication\">\n\
+          <uap5:AppExecutionAlias>\n\
+            <uap5:ExecutionAlias Alias=\"spkm-gui.exe\" />\n\
+          </uap5:AppExecutionAlias>\n\
+        </uap5:Extension>\n\
+      </Extensions>\n\
+    </Application>\n";
 
     let control_block = "    <Application\n\
       Id=\"Spid3rControl\"\n\
@@ -950,7 +989,8 @@ fn msix_manifest_and_packaging_are_valid() {
         .replace("@MSIX_VERSION@", "1.5.4.0")
         .replace("@MSIX_ARCH@", "x64")
         .replace("@MSIX_CONTROL_BLOCK@", control_block)
-        .replace("@MSIX_CLI_DEFAULT_TILE@", "");
+        .replace("@MSIX_CLI_DEFAULT_TILE@", "")
+        .replace("@MSIX_SPKM_BLOCK@", spkm_block);
     assert!(
         !rendered.contains("AppListEntry=\"none\""),
         "Store MSIX must not declare AppListEntry=\"none\" (requires HeadlessAppBypass waiver)"

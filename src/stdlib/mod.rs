@@ -2321,13 +2321,16 @@ fn run_capture(
     argv: &[String],
     stdin_text: Option<&str>,
 ) -> Result<(i64, String, String), String> {
-    let mut child = match std::process::Command::new(cmd)
+    let mut command = std::process::Command::new(cmd);
+    command
         .args(argv)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-    {
+        .stderr(std::process::Stdio::piped());
+    // Captured subprocesses communicate strictly over pipes, so suppress any
+    // console window allocation on Windows (prevents flashing terminals in GUI apps).
+    apply_spawn_flags(&mut command, true);
+    let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => return Err(format!("exec_capture '{}': {}", cmd, e)),
     };
@@ -2489,6 +2492,7 @@ fn n_exec_shell(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             c
         }
     };
+    apply_spawn_flags(&mut cmd, true);
     let mut child = match cmd
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

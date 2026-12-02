@@ -17,7 +17,7 @@
     <DisplayName>Spid3r</DisplayName>
     <PublisherDisplayName>@MSIX_PUBLISHER_DISPLAY@</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
-    <Description>Spid3r programming language toolchain: Spid3r Engine (spvm), YamLLVM native AOT compiler (yamc, spid3r-self), bytecode compiler (yamcvm), package manager (spkg), and Control Panel.</Description>
+    <Description>Spid3r programming language toolchain: Spid3r Engine (spvm), YamLLVM native AOT compiler (yamc, spid3r-self), bytecode compiler (yamcvm), Spid3r Package Manager (spkm / spkg), and Control Panel.</Description>
   </Properties>
 
   <Dependencies>
@@ -170,7 +170,8 @@
         </uap5:Extension>
       </Extensions>
     </Application>
-  </Applications>
+
+@MSIX_SPKM_BLOCK@  </Applications>
 
   <Capabilities>
     <rescap:Capability Name="runFullTrust" />

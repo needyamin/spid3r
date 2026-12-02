@@ -55,6 +55,12 @@ INSTALL_EDITOR_EXT=1
 if [ "${SPID3R_NO_EDITOR_EXT:-0}" = "1" ]; then
     INSTALL_EDITOR_EXT=0
 fi
+DESKTOP_SHORTCUT=""
+if [ "${SPID3R_DESKTOP_SHORTCUT:-}" = "1" ]; then
+    DESKTOP_SHORTCUT="1"
+elif [ "${SPID3R_DESKTOP_SHORTCUT:-}" = "0" ]; then
+    DESKTOP_SHORTCUT="0"
+fi
 DO_UNINSTALL=0
 INSTALL_DIR="${SPID3R_INSTALL_DIR:-}"
 
@@ -90,6 +96,8 @@ Options:
   --no-modify-path        Do not append PATH exports to shell profiles (or set SPID3R_NO_PATH=1)
   --editor-ext            Install bundled IDE formatter extension into detected editors (default)
   --no-editor-ext         Skip IDE formatter extension install (or set SPID3R_NO_EDITOR_EXT=1)
+  --desktop-shortcut      Create a Desktop shortcut for Spid3r Control Panel (opt-in; never for spkm/shell)
+  --no-desktop-shortcut   Do not create a Desktop shortcut (default when non-interactive)
   --uninstall             Remove installed Spid3r binaries, symlinks, bundled libs, and PATH edits
   -h, --help              Show this help message
 EOF
@@ -111,6 +119,9 @@ while [ $# -gt 0 ]; do
         --no-modify-path)   NO_MODIFY_PATH=1; MODIFY_PATH_OPT=0; shift ;;
         --editor-ext)       INSTALL_EDITOR_EXT=1; shift ;;
         --no-editor-ext)    INSTALL_EDITOR_EXT=0; shift ;;
+        --desktop-shortcut) DESKTOP_SHORTCUT="1"; shift ;;
+        --no-desktop-shortcut)
+                            DESKTOP_SHORTCUT="0"; shift ;;
         --uninstall)        DO_UNINSTALL=1; shift ;;
         -h|--help)          show_help; exit 0 ;;
         *)                  die "unknown option: $1 (try --help)" ;;
@@ -585,9 +596,70 @@ remove_path_from_rc() { # remove_path_from_rc <rc_file>
     fi
 }
 
+configure_desktop_shortcut() {
+    # Never create separate desktop shortcuts for Package Manager or Shell.
+    # Only create a Desktop shortcut for Spid3r Control Panel if explicitly selected.
+    [ -x "${INSTALL_DIR}/spid3r-control" ] || return 0
+
+    cds_want=0
+    if [ "$DESKTOP_SHORTCUT" = "1" ]; then
+        cds_want=1
+    elif [ "$DESKTOP_SHORTCUT" = "0" ]; then
+        cds_want=0
+    elif [ -t 0 ] && [ -t 1 ]; then
+        printf 'Create a Desktop shortcut for Spid3r Control Panel? [y/N] '
+        IFS= read -r cds_reply || cds_reply="n"
+        case "$cds_reply" in
+            y|Y|yes|YES|Yes) cds_want=1 ;;
+            *) cds_want=0 ;;
+        esac
+    else
+        cds_want=0
+    fi
+
+    if [ "$cds_want" -ne 1 ]; then
+        return 0
+    fi
+
+    cds_desktop="${HOME_PREFIX}/Desktop"
+    [ -d "$cds_desktop" ] || mkdir -p "$cds_desktop" 2>/dev/null || return 0
+    cds_share="$(dirname "$INSTALL_DIR")/share/spid3r"
+
+    case "$(uname -s)" in
+        Darwin)
+            cds_file="${cds_desktop}/Spid3r Control Panel.command"
+            cat > "$cds_file" <<EOF
+#!/bin/sh
+nohup "${INSTALL_DIR}/spid3r-control" >/dev/null 2>&1 &
+EOF
+            chmod 0755 "$cds_file"
+            say "Created Desktop shortcut: ${cds_file}"
+            ;;
+        Linux)
+            cds_file="${cds_desktop}/Spid3r Control Panel.desktop"
+            cds_icon=""
+            if [ -f "${cds_share}/spid3r.png" ]; then
+                cds_icon="Icon=${cds_share}/spid3r.png"
+            fi
+            cat > "$cds_file" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Spid3r Control Panel
+Comment=Manage Spid3r runtime settings, launch Package Manager (spkm) and Spid3r Shell
+Exec=${INSTALL_DIR}/spid3r-control
+${cds_icon}
+Terminal=false
+Categories=Development;IDE;
+EOF
+            chmod 0755 "$cds_file"
+            say "Created Desktop shortcut: ${cds_file}"
+            ;;
+    esac
+}
+
 do_uninstall() {
     say "Uninstalling Spid3r from ${INSTALL_DIR}..."
-    for bin_name in spid3r sp yamc yamcvm spvm spkg spid3r-self spid3r-control; do
+    for bin_name in spid3r sp yamc yamcvm spvm spkg spkm spkm-gui spid3r-self spid3r-control; do
         target_p="${INSTALL_DIR}/${bin_name}"
         if [ -e "$target_p" ] || [ -L "$target_p" ]; then
             rm -f "$target_p"
@@ -599,11 +671,23 @@ do_uninstall() {
 
     parent_dir="$(dirname "$INSTALL_DIR")"
     share_dir="${parent_dir}/share/spid3r"
-    if [ -e "${share_dir}/spid3r-formatter.vsix" ]; then
-        rm -f "${share_dir}/spid3r-formatter.vsix"
-    fi
+    for sf in spid3r-formatter.vsix spkm-gui.matrixc spkm-gui.html spid3r.png; do
+        if [ -e "${share_dir}/${sf}" ]; then
+            rm -f "${share_dir}/${sf}"
+        fi
+    done
     rmdir "$share_dir" 2>/dev/null || true
     rmdir "${parent_dir}/share" 2>/dev/null || true
+
+    for ds in \
+        "${HOME_PREFIX}/Desktop/Spid3r Control Panel.desktop" \
+        "${HOME_PREFIX}/Desktop/Spid3r Control Panel.command" \
+        "${HOME_PREFIX}/Desktop/Spid3r Package Manager.desktop" \
+        "${HOME_PREFIX}/Desktop/Spid3r Shell.desktop"; do
+        if [ -e "$ds" ] || [ -L "$ds" ]; then
+            rm -f "$ds"
+        fi
+    done
 
     lib_dir="$(lib_dir_for_install)"
     case "$lib_dir" in
@@ -649,8 +733,11 @@ print_post_install_hint() {
     say "    spid3r run hello.matrix    # or: sp run hello.mt  /  spvm hello.mt"
     say "    yamc hello.mt -o hello     # native AOT build (YamLLVM)"
     say "    yamcvm hello.mt            # compile .matrixc bytecode"
-    say "    spkg init myapp            # package & project commands"
+    say "    spkm init myapp            # Spid3r Package Manager (spkm / spkg)"
     say "    spid3r control status      # runtime dashboard (config, safety, logs)"
+    if [ -x "${INSTALL_DIR}/spid3r-control" ]; then
+        say "    spid3r-control             # open Spid3r Control Panel GUI (Package Manager & Shell)"
+    fi
 
     if [ -n "${GITHUB_PATH-}" ]; then
         say ""
@@ -727,6 +814,30 @@ if [ "$FROM_SOURCE" -eq 1 ]; then
         done
     fi
 
+    # Build bundled Spid3r Package Manager (spkm + spkm-gui) if building from a local checkout.
+    if [ -n "$SCRIPT_DIR" ] && [ -d "${SCRIPT_DIR}/spkm/src" ] && [ -x "${INSTALL_DIR}/spid3r" ]; then
+        SHARE_DIR="${PARENT_DIR}/share/spid3r"
+        mkdir -p "$SHARE_DIR"
+        if "${INSTALL_DIR}/spid3r" compile "${SCRIPT_DIR}/spkm/src/gui.mt" -o "${SHARE_DIR}/spkm-gui.matrixc" >/dev/null 2>&1; then
+            [ -f "${SCRIPT_DIR}/spkm/index.html" ] && cp -f "${SCRIPT_DIR}/spkm/index.html" "${SHARE_DIR}/spkm-gui.html"
+            say "Installed spkm-gui bytecode into ${SHARE_DIR}/spkm-gui.matrixc"
+        fi
+        case ",${FEATURES}," in
+            *,native,*)
+                if "${INSTALL_DIR}/spid3r" build --release "${SCRIPT_DIR}/spkm/src/cli.mt" -o "${INSTALL_DIR}/spkm" >/dev/null 2>&1; then
+                    chmod 0755 "${INSTALL_DIR}/spkm"
+                    say "Built and installed spkm into ${INSTALL_DIR}/spkm"
+                else
+                    warn "could not AOT-build spkm from source (you can still run: spid3r run spkm/src/cli.mt)"
+                fi
+                if "${INSTALL_DIR}/spid3r" build --release "${SCRIPT_DIR}/spkm/src/gui-launcher.mt" -o "${INSTALL_DIR}/spkm-gui" >/dev/null 2>&1; then
+                    chmod 0755 "${INSTALL_DIR}/spkm-gui"
+                    say "Built and installed spkm-gui into ${INSTALL_DIR}/spkm-gui"
+                fi
+                ;;
+        esac
+    fi
+
     remove_legacy_stdlib
     configure_path
 
@@ -734,6 +845,7 @@ if [ "$FROM_SOURCE" -eq 1 ]; then
         || warn "could not write the default spid3r.ini (run: spid3r control ini --init)"
 
     install_editor_extension ""
+    configure_desktop_shortcut
 
     say "Done. spid3r is installed into ${INSTALL_DIR}."
     print_post_install_hint
@@ -825,10 +937,16 @@ fi
 tar -xzf "${TMPDIR_DL}/spid3r.tar.gz" -C "$TMPDIR_DL" \
     || die "failed to extract the tarball"
 
-# Locate the binary inside the extracted tree (tolerates a wrapping dir).
+# Locate binaries inside the extracted tree (tolerates a wrapping dir).
 BIN_SRC="$(find "$TMPDIR_DL" -type f -name spid3r | head -n 1)"
 [ -n "$BIN_SRC" ] || die "tarball did not contain a 'spid3r' binary"
 SELF_SRC="$(find "$TMPDIR_DL" -type f -name spid3r-self | head -n 1 || true)"
+CTRL_SRC="$(find "$TMPDIR_DL" -type f -name spid3r-control | head -n 1 || true)"
+SPKM_SRC="$(find "$TMPDIR_DL" -type f -name spkm | head -n 1 || true)"
+SPKM_GUI_SRC="$(find "$TMPDIR_DL" -type f -name spkm-gui | head -n 1 || true)"
+SPKM_BC_SRC="$(find "$TMPDIR_DL" -type f -name spkm-gui.matrixc | head -n 1 || true)"
+SPKM_HTML_SRC="$(find "$TMPDIR_DL" -type f -name spkm-gui.html | head -n 1 || true)"
+ICON_SRC="$(find "$TMPDIR_DL" -type f -name spid3r.png | head -n 1 || true)"
 
 # ----------------------------------------------------------------- install ---
 mkdir -p "$INSTALL_DIR"
@@ -840,6 +958,34 @@ done
 if [ -n "$SELF_SRC" ] && [ -f "$SELF_SRC" ]; then
     atomic_install_file "$SELF_SRC" "${INSTALL_DIR}/spid3r-self" 0755 \
         || die "failed to install spid3r-self into ${INSTALL_DIR}"
+fi
+if [ -n "$CTRL_SRC" ] && [ -f "$CTRL_SRC" ]; then
+    atomic_install_file "$CTRL_SRC" "${INSTALL_DIR}/spid3r-control" 0755 \
+        || die "failed to install spid3r-control into ${INSTALL_DIR}"
+fi
+if [ -n "$SPKM_SRC" ] && [ -f "$SPKM_SRC" ]; then
+    atomic_install_file "$SPKM_SRC" "${INSTALL_DIR}/spkm" 0755 \
+        || die "failed to install spkm into ${INSTALL_DIR}"
+fi
+if [ -n "$SPKM_GUI_SRC" ] && [ -f "$SPKM_GUI_SRC" ]; then
+    atomic_install_file "$SPKM_GUI_SRC" "${INSTALL_DIR}/spkm-gui" 0755 \
+        || die "failed to install spkm-gui into ${INSTALL_DIR}"
+fi
+SHARE_DIR="$(dirname "$INSTALL_DIR")/share/spid3r"
+if [ -n "$SPKM_BC_SRC" ] && [ -f "$SPKM_BC_SRC" ]; then
+    mkdir -p "$SHARE_DIR"
+    atomic_install_file "$SPKM_BC_SRC" "${SHARE_DIR}/spkm-gui.matrixc" 0644 \
+        || die "failed to install spkm-gui.matrixc into ${SHARE_DIR}"
+fi
+if [ -n "$SPKM_HTML_SRC" ] && [ -f "$SPKM_HTML_SRC" ]; then
+    mkdir -p "$SHARE_DIR"
+    atomic_install_file "$SPKM_HTML_SRC" "${SHARE_DIR}/spkm-gui.html" 0644 \
+        || die "failed to install spkm-gui.html into ${SHARE_DIR}"
+fi
+if [ -n "$ICON_SRC" ] && [ -f "$ICON_SRC" ]; then
+    mkdir -p "$SHARE_DIR"
+    atomic_install_file "$ICON_SRC" "${SHARE_DIR}/spid3r.png" 0644 \
+        || die "failed to install spid3r.png into ${SHARE_DIR}"
 fi
 # Install any bundled shared libraries (e.g. libLLVM.so.23.1 and its bundled
 # transitive deps on Linux) atomically into the $ORIGIN-relative lib directory.
@@ -868,9 +1014,16 @@ if [ -x "${INSTALL_DIR}/spid3r" ]; then
         SELF_OUT="$("${INSTALL_DIR}/spid3r-self" --version 2>&1)" \
             || die "installed selfhost binary failed to run (${INSTALL_DIR}/spid3r-self --version): ${SELF_OUT}"
     fi
+    if [ -x "${INSTALL_DIR}/spkm" ]; then
+        SPKM_OUT="$("${INSTALL_DIR}/spkm" --version 2>&1)" \
+            || die "installed spkm binary failed to run (${INSTALL_DIR}/spkm --version): ${SPKM_OUT}"
+    fi
     say ""
     say "Spid3r installed successfully:"
     printf '%s\n' "$VERSION_OUT"
+    if [ -n "${SPKM_OUT:-}" ]; then
+        printf 'Package Manager: %s\n' "$SPKM_OUT"
+    fi
     "${INSTALL_DIR}/spid3r" control ini --init >/dev/null 2>&1 \
         || warn "could not write the default spid3r.ini (run: spid3r control ini --init)"
 else
@@ -878,4 +1031,5 @@ else
 fi
 
 install_editor_extension "$TMPDIR_DL"
+configure_desktop_shortcut
 print_post_install_hint

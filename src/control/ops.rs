@@ -26,6 +26,7 @@ pub fn dispatch(op: &str, params: &str) -> Result<String, String> {
     match op {
         "status" => op_status(params),
         "safety_overview" => op_safety_overview(),
+        "safety_restrict_all" => op_safety_restrict_all(),
         "ini_info" => op_ini_info(),
         "ini_init" => op_ini_init(params),
         "config_list" => op_config_list(),
@@ -42,6 +43,9 @@ pub fn dispatch(op: &str, params: &str) -> Result<String, String> {
         "lang_files" => super::lang::op_lang_files(params),
         "lang_read" => super::lang::op_lang_read(params),
         "lang_write" => super::lang::op_lang_write(params),
+        "list_dirs" => super::lang::op_list_dirs(params),
+        "launch_package_manager" => super::lang::op_launch_package_manager(params),
+        "launch_shell" => super::lang::op_launch_shell(params),
         other => Err(format!("unknown control op '{}'", other)),
     }
 }
@@ -140,6 +144,36 @@ fn op_safety_overview() -> Result<String, String> {
         open,
         rows.len(),
         jstr(&rows.join("\n")),
+    ))
+}
+
+/// Restrict all safety switches in a single atomic load/save pass instead of
+/// N separate `config_set` round-trips.
+fn op_safety_restrict_all() -> Result<String, String> {
+    let _ = ensure_writable_ini()?;
+    for k in SAFETY_KEYS {
+        let val = if k.danger_when_open { "false" } else { "true" };
+        config::set_live(k.dotted, val)?;
+    }
+    let errors = config::validate(&config::snapshot());
+    if !errors.is_empty() {
+        config::reload();
+        return Err(errors
+            .iter()
+            .map(|error| crate::runtime_info::redact_diagnostic(error))
+            .collect::<Vec<_>>()
+            .join("; "));
+    }
+    let path = config::save(&config::snapshot())?;
+    Ok(format!(
+        "{{\"count\":\"{}\",\"path\":{},\"message\":{}}}",
+        SAFETY_KEYS.len(),
+        jstr(&path.display().to_string()),
+        jstr(&format!(
+            "Restricted all {} capabilities — saved to {}",
+            SAFETY_KEYS.len(),
+            path.display()
+        )),
     ))
 }
 
@@ -351,11 +385,13 @@ fn op_status(_params: &str) -> Result<String, String> {
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     let ini_exists = ini_active.as_ref().is_some_and(|p| p.is_file());
+    let spkm_cli = super::lang::find_spkm_cli();
+    let spkm_gui_avail = super::lang::spkm_gui_available();
     Ok(format!(
         "{{\"version\":{},\"language\":{},\
          \"env\":{},\
          \"ini_path\":{},\"ini_exists\":{},\"ini_valid\":{},\"ini_errors\":{},\
-         \"state_dir\":{}}}",
+         \"state_dir\":{},\"spkm_found\":{},\"spkm_path\":{},\"spkm_gui_found\":{}}}",
         jstr(crate::VERSION),
         jstr(crate::LANGUAGE_VERSION),
         jstr(&config::get("spid3r.env").unwrap_or_else(|| "default".into())),
@@ -364,6 +400,14 @@ fn op_status(_params: &str) -> Result<String, String> {
         jstr(if errors.is_empty() { "true" } else { "false" }),
         jstr(&errors.join("\n")),
         jstr(&config::state_dir().display().to_string()),
+        jstr(if spkm_cli.is_some() { "true" } else { "false" }),
+        jstr(
+            &spkm_cli
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        ),
+        jstr(if spkm_gui_avail { "true" } else { "false" }),
     ))
 }
 
