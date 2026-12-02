@@ -485,29 +485,23 @@ cmd_build() {
 
   smoke_test_compiler_binary "$stage2_bin" "$out_dir/runtime" "Stage-2 spid3r-self"
 
+  if [ -z "$control_bin" ] && [ -n "$stage0" ] && [ -f "$(dirname "$stage0")/spid3r-control${exe_suf}" ]; then
+    control_bin="$(dirname "$stage0")/spid3r-control${exe_suf}"
+  fi
+
   local spkm_cli_bin="" spkm_gui_bin="" spkm_gui_bc="" spkm_gui_html=""
-  if [ -n "$stage0" ] && [ -x "$stage0" ] && [ -f "$ROOT/spkm/src/cli.mt" ] && [ -f "$ROOT/spkm/src/gui.mt" ]; then
-    echo "[release_selfhost] 3b. Building Spid3r Package Manager (spkm CLI, spkm-gui launcher, bytecode)..."
+  if [ -n "$stage0" ] && [ -x "$stage0" ] && [ -f "$ROOT/spkm/src/cli.mt" ]; then
+    echo "[release_selfhost] 3b. Building Spid3r Package Manager (spkm CLI & GUI)..."
     mkdir -p "$out_dir/_work/spkm"
     spkm_cli_bin="$out_dir/_work/spkm/spkm${exe_suf}"
-    spkm_gui_bin="$out_dir/_work/spkm/spkm-gui${exe_suf}"
-    spkm_gui_bc="$out_dir/_work/spkm/spkm-gui.matrixc"
-    if [ -f "$ROOT/spkm/index.html" ]; then
-      spkm_gui_html="$ROOT/spkm/index.html"
-    fi
 
     local spkm_cli_args=(build --release "$ROOT/spkm/src/cli.mt" -o "$spkm_cli_bin")
-    local spkm_gui_args=(build --release "$ROOT/spkm/src/gui-launcher.mt" -o "$spkm_gui_bin")
     if [ "$is_win" -eq 1 ]; then
       spkm_cli_args+=(--product-name "Spid3r Package Manager" --version "$version")
-      spkm_gui_args+=(--subsystem windows --product-name "Spid3r Package Manager" --version "$version")
     fi
     SPID3R_RUNTIME_LIB="$rt_lib_copy" "$stage0" "${spkm_cli_args[@]}"
-    "$stage0" compile "$ROOT/spkm/src/gui.mt" -o "$spkm_gui_bc"
-    SPID3R_RUNTIME_LIB="$rt_lib_copy" "$stage0" "${spkm_gui_args[@]}"
-
-    [ -s "$spkm_cli_bin" ] && [ -s "$spkm_gui_bin" ] && [ -s "$spkm_gui_bc" ] || {
-      echo "FAIL: spkm build did not emit expected artifacts under $out_dir/_work/spkm" >&2
+    [ -s "$spkm_cli_bin" ] || {
+      echo "FAIL: spkm CLI build did not emit $spkm_cli_bin" >&2
       exit 1
     }
     local spkm_ver_out
@@ -517,6 +511,36 @@ cmd_build() {
       exit 1
     fi
     echo "  spkm CLI verified: $spkm_ver_out"
+
+    if [ -f "$ROOT/spkm/src/gui.mt" ]; then
+      local gui_bc_cand="$out_dir/_work/spkm/spkm-gui.matrixc"
+      local gui_compiled=0
+      if "$stage0" compile "$ROOT/spkm/src/gui.mt" -o "$gui_bc_cand" 2>/dev/null; then
+        gui_compiled=1
+      elif [ -n "$control_bin" ] && [ -x "$control_bin" ]; then
+        "$control_bin" --compile "$ROOT/spkm/src/gui.mt" -o "$gui_bc_cand"
+        gui_compiled=1
+      fi
+      if [ "$gui_compiled" -eq 1 ]; then
+        spkm_gui_bc="$gui_bc_cand"
+        spkm_gui_bin="$out_dir/_work/spkm/spkm-gui${exe_suf}"
+        if [ -f "$ROOT/spkm/index.html" ]; then
+          spkm_gui_html="$ROOT/spkm/index.html"
+        fi
+        local spkm_gui_args=(build --release "$ROOT/spkm/src/gui-launcher.mt" -o "$spkm_gui_bin")
+        if [ "$is_win" -eq 1 ]; then
+          spkm_gui_args+=(--subsystem windows --product-name "Spid3r Package Manager" --version "$version")
+        fi
+        SPID3R_RUNTIME_LIB="$rt_lib_copy" "$stage0" "${spkm_gui_args[@]}"
+        [ -s "$spkm_gui_bin" ] && [ -s "$spkm_gui_bc" ] || {
+          echo "FAIL: spkm GUI build did not emit expected artifacts under $out_dir/_work/spkm" >&2
+          exit 1
+        }
+        echo "  spkm GUI built: $spkm_gui_bin + $spkm_gui_bc"
+      else
+        echo "  spkm GUI skipped (headless toolchain build without gui feature)"
+      fi
+    fi
   fi
 
   echo "[release_selfhost] 4. Packaging release tarball (spid3r-${target}.tar.gz)..."
@@ -532,9 +556,6 @@ cmd_build() {
       done
     fi
   fi
-  if [ -z "$control_bin" ] && [ -n "$stage0" ] && [ -f "$(dirname "$stage0")/spid3r-control${exe_suf}" ]; then
-    control_bin="$(dirname "$stage0")/spid3r-control${exe_suf}"
-  fi
   if [ -n "$control_bin" ] && [ -f "$control_bin" ]; then
     cp -f "$control_bin" "$out_dir/_work/tar/spid3r-control${exe_suf}"
     tar_members+=("spid3r-control${exe_suf}")
@@ -545,9 +566,12 @@ cmd_build() {
   fi
   if [ -n "$spkm_cli_bin" ] && [ -f "$spkm_cli_bin" ]; then
     cp -f "$spkm_cli_bin" "$out_dir/_work/tar/spkm${exe_suf}"
+    tar_members+=("spkm${exe_suf}")
+  fi
+  if [ -n "$spkm_gui_bin" ] && [ -f "$spkm_gui_bin" ] && [ -n "$spkm_gui_bc" ] && [ -f "$spkm_gui_bc" ]; then
     cp -f "$spkm_gui_bin" "$out_dir/_work/tar/spkm-gui${exe_suf}"
     cp -f "$spkm_gui_bc" "$out_dir/_work/tar/spkm-gui.matrixc"
-    tar_members+=("spkm${exe_suf}" "spkm-gui${exe_suf}" "spkm-gui.matrixc")
+    tar_members+=("spkm-gui${exe_suf}" "spkm-gui.matrixc")
     if [ -n "$spkm_gui_html" ] && [ -f "$spkm_gui_html" ]; then
       cp -f "$spkm_gui_html" "$out_dir/_work/tar/spkm-gui.html"
       tar_members+=("spkm-gui.html")
@@ -936,11 +960,16 @@ cmd_verify() {
       exit 1
     fi
     if [ -f "$ROOT/spkm/src/cli.mt" ]; then
-      if ! printf '%s\n' "$listing" | grep -qE '^(\./)?spkm(\.exe)?$' \
-        || ! printf '%s\n' "$listing" | grep -qE '^(\./)?spkm-gui(\.exe)?$' \
-        || ! printf '%s\n' "$listing" | grep -qE '^(\./)?spkm-gui\.matrixc$'; then
-        echo "FAIL: $t does not contain bundled spkm / spkm-gui / spkm-gui.matrixc" >&2
+      if ! printf '%s\n' "$listing" | grep -qE '^(\./)?spkm(\.exe)?$'; then
+        echo "FAIL: $t does not contain bundled spkm" >&2
         exit 1
+      fi
+      if printf '%s\n' "$listing" | grep -qE '^(\./)?spid3r-control(\.exe)?$'; then
+        if ! printf '%s\n' "$listing" | grep -qE '^(\./)?spkm-gui(\.exe)?$' \
+          || ! printf '%s\n' "$listing" | grep -qE '^(\./)?spkm-gui\.matrixc$'; then
+          echo "FAIL: $t contains spid3r-control but is missing spkm-gui / spkm-gui.matrixc" >&2
+          exit 1
+        fi
       fi
     fi
     local expect_vsix=0

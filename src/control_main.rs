@@ -24,9 +24,10 @@ fn main() {
                 println!(
                     "Spid3r Control Panel {}\n\n\
                      USAGE:\n    \
-                     spid3r-control                  Open the Spid3r Control Panel GUI\n    \
-                     spid3r-control --gui <args...>  Run a Spid3r GUI program or .matrixc payload\n    \
-                     spid3r-control --version        Print version",
+                     spid3r-control                     Open the Spid3r Control Panel GUI\n    \
+                     spid3r-control --gui <args...>     Run a Spid3r GUI program or .matrixc payload\n    \
+                     spid3r-control --compile <args...> Compile a Spid3r GUI source to .matrixc bytecode\n    \
+                     spid3r-control --version           Print version",
                     spid3r_lang::VERSION
                 );
                 std::process::exit(0);
@@ -40,6 +41,11 @@ fn main() {
                     }
                 };
                 std::process::exit(code);
+            }
+            "--compile" => {
+                let mut argv = vec!["spid3r".to_string(), "compile".to_string()];
+                argv.extend_from_slice(&args[2..]);
+                std::process::exit(spid3r_lang::cli::run(argv));
             }
             other => {
                 eprintln!(
