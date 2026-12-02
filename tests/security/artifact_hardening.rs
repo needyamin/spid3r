@@ -995,6 +995,16 @@ fn msix_manifest_and_packaging_are_valid() {
         !rendered.contains("AppListEntry=\"none\""),
         "Store MSIX must not declare AppListEntry=\"none\" (requires HeadlessAppBypass waiver)"
     );
+    assert!(
+        !rel_sh.contains("AppListEntry=\"none\""),
+        "release_selfhost.sh must not emit AppListEntry=\"none\" (requires HeadlessAppBypass waiver)"
+    );
+    let app_count =
+        rendered.matches("<Application\n").count() + rendered.matches("<Application ").count();
+    assert!(
+        app_count <= 8,
+        "Store MSIX declares {app_count} <Application> entries, exceeding Microsoft Partner Center limit of 8"
+    );
     std::fs::write(stage.join("AppxManifest.xml"), rendered).expect("write AppxManifest.xml");
 
     let output = Command::new(&makeappx)

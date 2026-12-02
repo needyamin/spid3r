@@ -13,7 +13,7 @@ This directory holds the Microsoft Store MSIX manifest template (`AppxManifest.x
 
 ## What the `.msix` Contains
 
-- `spid3r.exe`, `sp.exe`, `yamc.exe`, `yamcvm.exe`, `spvm.exe`, `spkg.exe`, `spid3r-self.exe`, `spkm.exe`, `spkm-gui.exe`, and `spid3r-control.exe` — all registered under `windows.appExecutionAlias` so Windows automatically exposes them on `PATH` inside `%LOCALAPPDATA%\Microsoft\WindowsApps` without modifying registry `PATH`. Declares **8 `<Application>` entries** (the Microsoft Store Partner Center maximum, enforced at build time by `release_selfhost.sh`), sharing `sp.exe` and `yamcvm.exe` aliases under `Spid3rCli` and setting `AppListEntry="none"` on secondary CLI-only entries to keep Start Menu uncluttered.
+- `spid3r.exe`, `sp.exe`, `yamc.exe`, `yamcvm.exe`, `spvm.exe`, `spkg.exe`, `spid3r-self.exe`, `spkm.exe`, `spkm-gui.exe`, and `spid3r-control.exe` — all registered under `windows.appExecutionAlias` so Windows automatically exposes them on `PATH` inside `%LOCALAPPDATA%\Microsoft\WindowsApps` without modifying registry `PATH`. Declares **8 `<Application>` entries** (the Microsoft Store Partner Center maximum, enforced at build time by `release_selfhost.sh` and `artifact_hardening.rs`, with no `AppListEntry="none"` entries so no `HeadlessAppBypass` waiver is required), sharing `sp.exe` and `yamcvm.exe` aliases under `Spid3rCli`.
 - `LLVM-C.dll`, `LLVM-C.lib`, SHA-256-pinned `spid3r_lang.lib`, `spid3r_lang.lib.sha256`, `runtime-manifest.json`
 - `editor\spid3r-formatter.vsix`
 - `.matrix` and `.mt` `windows.fileTypeAssociation`
