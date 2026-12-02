@@ -348,10 +348,12 @@ cmd_build() {
 
   # N-1 release hygiene: refuse building a release from a dirty git tree in CI
   # or when SPID3R_REQUIRE_CLEAN_RELEASE=1 (override locally with --allow-dirty).
+  # Check tracked files only (`--untracked-files=no`) so ephemeral CI logs or
+  # runner downloads in the workspace never masquerade as uncommitted source edits.
   if [ "$allow_dirty" -eq 0 ] && { [ "${SPID3R_REQUIRE_CLEAN_RELEASE:-0}" = "1" ] || [ "${GITHUB_ACTIONS:-}" = "true" ]; }; then
-    if git -C "$ROOT" rev-parse HEAD >/dev/null 2>&1 && [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
+    if git -C "$ROOT" rev-parse HEAD >/dev/null 2>&1 && [ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
       echo "FAIL: git working tree is dirty; commit version bump before building release artifacts (N-1)" >&2
-      git -C "$ROOT" status --short >&2
+      git -C "$ROOT" status --short --untracked-files=no >&2
       exit 1
     fi
   fi

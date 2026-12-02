@@ -148,7 +148,7 @@ cmd_package() {
   local git_dirty="false"
   if git -C "$ROOT" rev-parse HEAD >/dev/null 2>&1; then
     git_commit=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null | tr -d '\r')
-    if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then
+    if [ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
       git_dirty="true"
     fi
   fi

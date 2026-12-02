@@ -277,9 +277,9 @@ jobs:
           # llvm.sh script wires up the apt.llvm.org repository (key, list,
           # update) and installs the toolchain. The dev package carries
           # llvm-config-23; the shared library comes with libllvm23.
-          wget -q https://apt.llvm.org/llvm.sh
-          chmod +x llvm.sh
-          sudo ./llvm.sh 23
+          wget -q -O "$RUNNER_TEMP/llvm.sh" https://apt.llvm.org/llvm.sh
+          chmod +x "$RUNNER_TEMP/llvm.sh"
+          sudo "$RUNNER_TEMP/llvm.sh" 23
           sudo apt-get install -y llvm-23-dev libllvm23
 
       - name: Install Rust toolchain (pinned)
@@ -318,7 +318,7 @@ jobs:
 
       - name: Run the suite with the native backend
         timeout-minutes: 30
-        run: cargo test --no-default-features --features native 2>&1 | tee cargo_test_native.txt
+        run: cargo test --no-default-features --features native 2>&1 | tee "$RUNNER_TEMP/cargo_test_native.txt"
         shell: bash
 
       - name: Verify runtime staticlib artifact & Linux selfhost release pipeline (Phases 9.1 & 10.1, SH-6 / SH-2)
@@ -348,14 +348,14 @@ jobs:
         shell: bash
         run: |
           echo "### Native failures" >> "$GITHUB_STEP_SUMMARY"
-          if [ -f cargo_test_native.txt ]; then
-            grep -E "FAILED|panicked at|test result:|^error" cargo_test_native.txt >> "$GITHUB_STEP_SUMMARY" || true
-            tail -n 60 cargo_test_native.txt >> "$GITHUB_STEP_SUMMARY" || true
+          if [ -f "$RUNNER_TEMP/cargo_test_native.txt" ]; then
+            grep -E "FAILED|panicked at|test result:|^error" "$RUNNER_TEMP/cargo_test_native.txt" >> "$GITHUB_STEP_SUMMARY" || true
+            tail -n 60 "$RUNNER_TEMP/cargo_test_native.txt" >> "$GITHUB_STEP_SUMMARY" || true
             # Emit panic lines and failure blocks as GitHub Actions annotations.
-            grep -A 20 "panicked at" cargo_test_native.txt | head -25 | while IFS= read -r line; do
+            grep -A 20 "panicked at" "$RUNNER_TEMP/cargo_test_native.txt" | head -25 | while IFS= read -r line; do
               echo "::error::${line}"
             done || true
-            grep -E "^error(\[|:)|FAILED$|conformance failure|^\[" cargo_test_native.txt | head -12 | while IFS= read -r line; do
+            grep -E "^error(\[|:)|FAILED$|conformance failure|^\[" "$RUNNER_TEMP/cargo_test_native.txt" | head -12 | while IFS= read -r line; do
               echo "::error::${line}"
             done || true
           fi

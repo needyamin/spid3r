@@ -53,9 +53,9 @@ jobs:
         if: runner.os == 'Linux'
         timeout-minutes: 25
         run: |
-          wget -q https://apt.llvm.org/llvm.sh
-          chmod +x llvm.sh
-          sudo ./llvm.sh 23
+          wget -q -O "$RUNNER_TEMP/llvm.sh" https://apt.llvm.org/llvm.sh
+          chmod +x "$RUNNER_TEMP/llvm.sh"
+          sudo "$RUNNER_TEMP/llvm.sh" 23
           sudo apt-get install -y llvm-23-dev libllvm23
           echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
           echo "SPID3R_LLVM_LIB_DIR=/usr/lib/llvm-23/lib" >> "$GITHUB_ENV"
@@ -90,8 +90,8 @@ jobs:
             export CARGO_PROFILE_RELEASE_LTO=false
             export CFLAGS="-arch x86_64"
           fi
-          if ! cargo build --release --locked --target ${{ matrix.target }} --lib --bin spid3r --no-default-features --features native,tls 2>&1 | tee cargo_build.log; then
-            (grep -E 'warning: ignoring file|ld: |error(\[|:)' cargo_build.log | head -n 8; tail -n 6 cargo_build.log) | while IFS= read -r line; do
+          if ! cargo build --release --locked --target ${{ matrix.target }} --lib --bin spid3r --no-default-features --features native,tls 2>&1 | tee "$RUNNER_TEMP/cargo_build.log"; then
+            (grep -E 'warning: ignoring file|ld: |error(\[|:)' "$RUNNER_TEMP/cargo_build.log" | head -n 8; tail -n 6 "$RUNNER_TEMP/cargo_build.log") | while IFS= read -r line; do
               echo "::error::${line}"
             done
             exit 101
@@ -107,8 +107,8 @@ jobs:
             --stage0 "target/${{ matrix.target }}/release/spid3r" \
             --staticlib "target/${{ matrix.target }}/release/libspid3r_lang.a" \
             --out-dir release-out \
-            --skip-installer 2>&1 | tee release_selfhost.log; then
-            tail -n 8 release_selfhost.log | while IFS= read -r line; do
+            --skip-installer 2>&1 | tee "$RUNNER_TEMP/release_selfhost.log"; then
+            tail -n 8 "$RUNNER_TEMP/release_selfhost.log" | while IFS= read -r line; do
               echo "::error::${line}"
             done
             exit 2
@@ -230,9 +230,10 @@ jobs:
           }
           if (-not $makensis) {
             Write-Host "Downloading portable NSIS 3.10 archive fallback..."
-            curl.exe -fsSL --retry 3 --retry-delay 5 -o nsis-3.10.zip "https://sourceforge.net/projects/nsis/files/NSIS%203/3.10/nsis-3.10.zip/download"
-            if ($LASTEXITCODE -eq 0 -and (Test-Path nsis-3.10.zip)) {
-              Expand-Archive -Force -Path nsis-3.10.zip -DestinationPath C:\nsis
+            $nsisZip = Join-Path $env:RUNNER_TEMP "nsis-3.10.zip"
+            curl.exe -fsSL --retry 3 --retry-delay 5 -o $nsisZip "https://sourceforge.net/projects/nsis/files/NSIS%203/3.10/nsis-3.10.zip/download"
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $nsisZip)) {
+              Expand-Archive -Force -Path $nsisZip -DestinationPath C:\nsis
               $makensis = Find-Makensis
             }
           }
@@ -243,9 +244,10 @@ jobs:
           $nsisDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           Write-Host "Using makensis: $makensis ($(& $makensis /VERSION))"
 
-          curl.exe -fsSL --retry 3 --retry-delay 5 -o LLVM-23.1.0-win64.msi "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.0/LLVM-23.1.0-win64.msi"
+          $llvmMsi = Join-Path $env:RUNNER_TEMP "LLVM-23.1.0-win64.msi"
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $llvmMsi "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.0/LLVM-23.1.0-win64.msi"
           if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM-23.1.0-win64.msi" }
-          $msiProc = Start-Process msiexec -ArgumentList '/i', 'LLVM-23.1.0-win64.msi', '/qn', '/norestart' -PassThru -Wait
+          $msiProc = Start-Process msiexec -ArgumentList '/i', $llvmMsi, '/qn', '/norestart' -PassThru -Wait
           if ($msiProc.ExitCode -ne 0 -and $msiProc.ExitCode -ne 3010) {
             throw "LLVM MSI install failed with exit code $($msiProc.ExitCode)"
           }
@@ -287,8 +289,8 @@ jobs:
             --staticlib "$LIB" \
             --llvm-version 23.1.0 \
             --smoke-install \
-            --out-dir release-out 2>&1 | tee release_selfhost_win.log; then
-            tail -n 8 release_selfhost_win.log | while IFS= read -r line; do
+            --out-dir release-out 2>&1 | tee "$RUNNER_TEMP/release_selfhost_win.log"; then
+            tail -n 8 "$RUNNER_TEMP/release_selfhost_win.log" | while IFS= read -r line; do
               echo "::error::${line}"
             done
             exit 2
