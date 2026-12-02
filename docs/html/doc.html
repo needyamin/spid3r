@@ -1527,6 +1527,7 @@
           <a href="#module-resolution" class="sb-link"><span>Module Resolution</span><span
               class="sb-tag">import</span></a>
           <a href="#ecosystem" class="sb-link"><span>Ecosystem &amp; Trust</span><span class="sb-tag">pkg</span></a>
+          <a href="#spkm" class="sb-link"><span>SPKM Package Manager</span><span class="sb-tag">GUI</span></a>
         </div>
       </div>
 
@@ -1640,6 +1641,7 @@
         </div>
         <div class="sb-links">
           <a href="#runtime-config" class="sb-link"><span>spid3r.ini</span><span class="sb-tag">config</span></a>
+          <a href="#control-panel" class="sb-link"><span>Control Panel GUI</span><span class="sb-tag">panel</span></a>
           <a href="#spid3rinfo" class="sb-link"><span>spid3rinfo()</span></a>
         </div>
       </div>
@@ -1678,13 +1680,13 @@
       <div class="breadcrumb">
         <a href="doc.html">Spid3r Documentation</a>
         <span>/</span>
-        <span>Developer Reference (v<span data-spid3r-version="plain">1.5.4</span>)</span>
+        <span>Developer Reference (v<span data-spid3r-version="plain">1.5.5</span>)</span>
       </div>
 
       <header class="page-header">
         <h1 class="page-title">Spid3r Language &amp; Developer Reference</h1>
         <p class="page-subtitle">
-          Concise, complete manual for <strong>Spid3r v<span data-spid3r-version="plain">1.5.4</span></strong> — zero-dependency core VM,
+          Concise, complete manual for <strong>Spid3r v<span data-spid3r-version="plain">1.5.5</span></strong> — zero-dependency core VM,
           <strong>YamLLVM</strong> native AOT, <strong>YamGC</strong> memory management, 26 embedded stdlib modules,
           268 native builtins, and interactive browser WASM examples.
         </p>
@@ -1744,8 +1746,13 @@
               </tr>
               <tr>
                 <td><strong>Package Manager</strong></td>
-                <td><code>spkg</code></td>
-                <td>Declarative <code>spider.toml</code> dependencies, SHA-256 <code>spider.lock</code>, Ed25519 registries, zero install-time scripts.</td>
+                <td><code>spkm</code> · <code>spkm-gui</code> · <code>spkg</code></td>
+                <td>Self-hosted CLI &amp; desktop GUI (<code>spkm</code>) plus in-process <code>spkg</code>: declarative <code>spider.toml</code>, SHA-256 <code>spider.lock</code>, Ed25519 registries, zero install scripts.</td>
+              </tr>
+              <tr>
+                <td><strong>Control Panel</strong></td>
+                <td><code>spid3r-control</code></td>
+                <td>Cross-platform desktop dashboard for settings, safety switches, Language Workbench, Logs, and launching Package Manager &amp; Spid3r Shell.</td>
               </tr>
               <tr>
                 <td><strong>Runtime &amp; GC</strong></td>
@@ -1761,8 +1768,9 @@
           Spid3r ships as a self-contained binary with static C-runtime linkage and all 26 stdlib modules embedded (only <code>spid3r gui</code> uses the OS WebView). Install via the
           <a href="https://apps.microsoft.com/detail/9NPH5XX0F6KF?hl=en&amp;gl=BD&amp;ocid=pdpshare" target="_blank" rel="noopener noreferrer">Microsoft Store ↗</a>,
           <a href="https://github.com/needyamin/spid3r/releases" target="_blank" rel="noopener noreferrer">GitHub Releases ↗</a>,
-          grab the editor formatter on the
-          <a href="https://marketplace.visualstudio.com/items?itemName=ANSNEWTECH.spid3r-formatter" target="_blank" rel="noopener noreferrer">VS Code Marketplace ↗</a>,
+          grab the editor extension on
+          <a href="https://marketplace.visualstudio.com/items?itemName=ANSNEWTECH.spid3r-formatter" target="_blank" rel="noopener noreferrer">VS Code Marketplace ↗</a>
+          or <a href="https://open-vsx.org/vscode/item?itemName=ANSNEWTECH.spid3r-formatter" target="_blank" rel="noopener noreferrer">Open VSX ↗</a>,
           or explore packages at
           <a href="https://spid3r-spkg.github.io/" target="_blank" rel="noopener noreferrer">spid3r-spkg.github.io ↗</a>.
         </p>
@@ -1779,17 +1787,17 @@
               <tr>
                 <td><strong>Windows Installer</strong></td>
                 <td><code>Spid3r-Setup-&lt;ver&gt;.exe</code></td>
-                <td>NSIS setup with Python-style <strong>Add Spid3r to PATH</strong> checkbox (<code>/NOPATH</code> / <code>SPID3R_NO_PATH=1</code>), locked-process safe upgrade/uninstall, <code>.matrix</code> association, <code>LLVM-C</code>/<code>spid3r_lang.lib</code>, <code>spid3r-control.exe</code>, and offline <code>spid3r-formatter.vsix</code> (v1.0.1).</td>
+                <td>NSIS setup with <strong>Add Spid3r to PATH</strong> (<code>/NOPATH</code> / <code>SPID3R_NO_PATH=1</code>) and opt-in <strong>Spid3r Control Panel</strong> Desktop shortcut (<code>/DESKTOP</code> / <code>/NODESKTOP</code>; off by default). Bundles <code>spid3r</code>, <code>spid3r-self</code>, <code>spkm</code>, <code>spkm-gui</code>, <code>spid3r-control</code>, <code>LLVM-C</code>, <code>spid3r_lang.lib</code>, and offline <code>spid3r-formatter.vsix</code>.</td>
               </tr>
               <tr>
                 <td><strong><a href="https://apps.microsoft.com/detail/9NPH5XX0F6KF?hl=en&amp;gl=BD&amp;ocid=pdpshare" target="_blank" rel="noopener noreferrer">Microsoft Store ↗</a></strong></td>
                 <td><code>Spid3r-&lt;ver&gt;-x64.msix</code></td>
-                <td>Install directly from the <a href="https://apps.microsoft.com/detail/9NPH5XX0F6KF?hl=en&amp;gl=BD&amp;ocid=pdpshare" target="_blank" rel="noopener noreferrer">Microsoft Store (<code>9NPH5XX0F6KF</code>) ↗</a> (<code>ANSNEWTECH.Spid3r</code>). Exposes instant <code>AppExecutionAlias</code> commands on Windows <code>PATH</code>: <code>spid3r</code>, <code>sp</code>, <code>yamc</code>, <code>yamcvm</code>, <code>spvm</code>, <code>spkg</code>, <code>spid3r-self</code>, <code>spid3r-control</code>.</td>
+                <td>Install directly from the <a href="https://apps.microsoft.com/detail/9NPH5XX0F6KF?hl=en&amp;gl=BD&amp;ocid=pdpshare" target="_blank" rel="noopener noreferrer">Microsoft Store (<code>9NPH5XX0F6KF</code>) ↗</a> (<code>ANSNEWTECH.Spid3r</code>). Exposes instant <code>AppExecutionAlias</code> commands on Windows <code>PATH</code>: <code>spid3r</code>, <code>sp</code>, <code>yamc</code>, <code>yamcvm</code>, <code>spvm</code>, <code>spkg</code>, <code>spkm</code>, <code>spkm-gui</code>, <code>spid3r-self</code>, <code>spid3r-control</code>.</td>
               </tr>
               <tr>
                 <td><strong>Linux / macOS</strong></td>
                 <td><code>install.sh</code></td>
-                <td>Detects OS/arch, installs atomically into <code>~/.spid3r/bin</code> (or <code>--dir</code> / <code>SPID3R_INSTALL_DIR</code>), prompts/updates <code>PATH</code> (<code>--modify-path</code>, <code>--no-modify-path</code>, <code>SPID3R_NO_PATH=1</code>), and supports <code>--source</code> + <code>--uninstall</code>.</td>
+                <td>Detects OS/arch, installs <code>spid3r</code>, <code>spid3r-self</code>, <code>spkm</code>, <code>spkm-gui</code>, and <code>spid3r-control</code> atomically into <code>~/.spid3r/bin</code> (or <code>--dir</code> / <code>SPID3R_INSTALL_DIR</code>), prompts for <code>PATH</code> (<code>--modify-path</code> / <code>--no-modify-path</code>) and opt-in Control Panel Desktop shortcut (<code>--desktop-shortcut</code> / <code>--no-desktop-shortcut</code>), and supports <code>--source</code> + <code>--uninstall</code>.</td>
               </tr>
               <tr>
                 <td><strong>Build from Source</strong></td>
@@ -1797,9 +1805,9 @@
                 <td><code>--no-default-features</code> (zero external crates) or enable any mix of <code>native</code>, <code>gui</code>, and <code>tls</code>.</td>
               </tr>
               <tr>
-                <td><strong><a href="https://marketplace.visualstudio.com/items?itemName=ANSNEWTECH.spid3r-formatter" target="_blank" rel="noopener noreferrer">VS Code Extension ↗</a></strong></td>
+                <td><strong>Editor Extension</strong></td>
                 <td><code>ANSNEWTECH.spid3r-formatter</code></td>
-                <td>Official <a href="https://marketplace.visualstudio.com/items?itemName=ANSNEWTECH.spid3r-formatter" target="_blank" rel="noopener noreferrer">Visual Studio Marketplace ↗</a> extension for <code>.matrix</code> / <code>.mt</code> syntax highlighting and formatting (also bundled offline as <code>spid3r-formatter.vsix</code>).</td>
+                <td>Available on <a href="https://marketplace.visualstudio.com/items?itemName=ANSNEWTECH.spid3r-formatter" target="_blank" rel="noopener noreferrer">Visual Studio Marketplace ↗</a> (VS Code) and <a href="https://open-vsx.org/vscode/item?itemName=ANSNEWTECH.spid3r-formatter" target="_blank" rel="noopener noreferrer">Open VSX ↗</a> (Cursor, Windsurf, VSCodium) for <code>.matrix</code> / <code>.mt</code> syntax highlighting &amp; formatting. Automatically recommended via <code>.vscode/extensions.json</code> in every <code>spid3r init</code> / <code>spkm init</code> project and bundled offline as <code>spid3r-formatter.vsix</code>.</td>
               </tr>
             </tbody>
           </table>
@@ -1844,7 +1852,7 @@ fn main() {
     println("Hello, World!");
 
     let language = "Spid3r";
-    let version = "1.5.0";
+    let version = "1.5.5";
     println("Welcome to " + language + " v" + version + "!");
     return 0;
 }</div>
@@ -1961,8 +1969,8 @@ fn main() {
               </tr>
               <tr>
                 <td><code>spid3r bundle &lt;file&gt;</code></td>
-                <td><code>--target wasm|desktop|android</code></td>
-                <td>Package self-contained app or browser WebAssembly bundle.</td>
+                <td><code>--target wasm|wasm32|spid3r-wasm|desktop|android</code></td>
+                <td>Package self-contained desktop/mobile app or Spid3r WebAssembly (<code>wasm32</code>) browser bundle.</td>
               </tr>
               <tr>
                 <td><code>spid3r fmt</code> · <code>doc</code> · <code>lsp</code> · <code>repl</code> · <code>debug</code></td>
@@ -1975,9 +1983,9 @@ fn main() {
                 <td>Differential 3-engine test runner and timing suite with regression gate.</td>
               </tr>
               <tr id="cli-info">
-                <td><code>spid3r info</code> · <code>control</code></td>
-                <td><code>info --json|--html|--no-redact</code>; <code>spid3r-control.exe</code></td>
-                <td>Runtime diagnostics, local web panel (<code>spid3r control</code>), and native config dashboard.</td>
+                <td><code>spid3r info</code> · <code>control</code> · <code>spid3r-control</code></td>
+                <td><code>info --json|--html|--no-redact</code>; <code>spid3r-control [--gui|--compile|--version]</code></td>
+                <td>Runtime diagnostics, CLI control ops, and the cross-platform Control Panel desktop GUI (also hosts GUI <code>.matrixc</code> apps via <code>--gui</code>).</td>
               </tr>
               <tr id="cli-neofetch">
                 <td><code>spid3r neofetch</code></td>
@@ -1990,9 +1998,9 @@ fn main() {
                 <td>Manage local <code>spid3r.ini</code> keys cleanly (usage error = exit <code>2</code>; invalid = exit <code>1</code>).</td>
               </tr>
               <tr>
-                <td><code>spid3r init|add|install|verify|publish</code> · <code>spkg</code></td>
-                <td><code>remove</code>, <code>tree</code>, <code>search --local</code>, <code>modules --tree</code>, <code>dist</code>, <code>pack</code>/<code>unpack</code></td>
-                <td>Declarative package management with SHA-256 lockfiles and Ed25519 registry signing.</td>
+                <td><code>spkm</code> · <code>spkm-gui</code> · <code>spkg</code></td>
+                <td><code>init</code>, <code>add</code>, <code>install</code>, <code>update</code>, <code>remove</code>, <code>verify</code>, <code>audit</code>, <code>tree</code>, <code>doctor</code>, <code>publish</code>, <code>gui</code></td>
+                <td>Self-hosted Package Manager CLI &amp; desktop GUI (<code>spkm</code>) plus in-process <code>spkg</code> with SHA-256 lockfiles and Ed25519 registry signing.</td>
               </tr>
             </tbody>
           </table>
@@ -2008,8 +2016,8 @@ fn main() {
           <figcaption>CI (<code>ci.yml</code>), Multi-OS Release + MSIX/NSIS (<code>release.yml</code>), and continuous libFuzzer gates (<code>fuzz.yml</code>).</figcaption>
         </figure>
         <ul>
-          <li><strong>CI Matrix:</strong> 6 parallel jobs covering zero-dep Core, GUI, WASM, LLVM 23 AOT + Linux self-host bootstrap, Phase 0 benchmarks, and 136-program self-host parity.</li>
-          <li><strong>Release Pipeline:</strong> Builds 4 Unix tarballs, Windows NSIS setup (<code>Spid3r-Setup-&lt;ver&gt;.exe</code>), Windows Microsoft Store <code>.msix</code> (<code>makeappx.exe</code>), and VS Code <code>.vsix</code>.</li>
+          <li><strong>CI Matrix:</strong> 6 parallel jobs covering zero-dep Core, GUI, Spid3r WebAssembly Runtime (<code>wasm32</code>), LLVM 23 AOT + Linux self-host bootstrap, Phase 0 benchmarks, and 136-program self-host parity.</li>
+          <li><strong>Release Pipeline:</strong> Builds 4 Unix tarballs, Windows NSIS setup (<code>Spid3r-Setup-&lt;ver&gt;.exe</code>), Windows Microsoft Store <code>.msix</code> (<code>makeappx.exe</code>), bundled <code>spkm</code> / <code>spkm-gui</code> / <code>spid3r-control</code>, and VS Code <code>.vsix</code>.</li>
           <li><strong>Fuzz Suite:</strong> Automated <code>cargo-fuzz</code> coverage across lexer, parser, VM loader, HTTP, WebSocket, and binary codecs.</li>
         </ul>
 
@@ -2070,6 +2078,15 @@ fn main() {
             alt="Package flow: spider.toml plus src tree, spid3r add vendors and pins it in spider.lock, spid3r verify re-hashes every file against the lock so hand edits fail, publish --to-dir writes package.tar, index.txt, sha256.txt and Ed25519 sha256.txt.sig, spid3r install supports local or HTTP(S) registries with signature verification and diamond semver unification. Installing never executes package code.">
           <figcaption>Zero-script package lifecycle: declare, vendor, SHA-256 verify, Ed25519 sign/publish, and diamond-unify.</figcaption>
         </figure>
+
+        <h3 class="section-h3" id="spkm">SPKM: Self-Hosted Package Manager (CLI &amp; Desktop GUI)</h3>
+        <p>
+          <strong><code>spkm</code></strong> (CLI) and <strong><code>spkm-gui</code></strong> (desktop GUI) are written in Spid3r itself and ship bundled with every Spid3r installer (Windows NSIS, Microsoft Store MSIX, macOS, and Linux), sharing the exact <code>spider.toml</code>, <code>spider.lock</code>, <code>vendor/</code>, SHA-256, and Ed25519 protocol as <code>spkg</code>.
+        </p>
+        <ul>
+          <li><strong>Zero-Setup Global Workspace:</strong> Opening <code>spkm-gui</code> (or launching it from <strong>Spid3r Control Panel</strong>) outside a project automatically initializes <code>~/.spkm/global</code> so you can install, update, and verify packages immediately — or switch to any project via the instant in-app <strong>Folder Browser</strong> (with Quick Access pins, clickable breadcrumbs, inline <strong>New Folder</strong>, and <code>spider.toml</code> badges).</li>
+          <li><strong>Fast &amp; Rollback-Safe:</strong> Non-blocking registry boot, background vendor SHA-256 caching, 0&nbsp;ms client-side search filtering, session-cached package inspector (with direct clickable <strong>Full Info</strong> links to <code>spid3r-spkg.github.io/html/package.html</code> for every package), and automatic <code>spider.toml</code> rollback if an <code>add</code>, <code>update</code>, or <code>remove</code> fails.</li>
+        </ul>
 
         <h3 class="section-h3" id="native-compilation">Native Compilation (AOT)</h3>
         <p>
@@ -3295,6 +3312,17 @@ basedir =
 disable_natives =</div>
         </div>
 
+        <h3 class="section-h3" id="control-panel">Spid3r Control Panel (<code>spid3r-control</code>)</h3>
+        <p>
+          <strong><code>spid3r-control</code></strong> is Spid3r's cross-platform desktop dashboard over the exact same JSON op layer as <code>spid3r control</code> — never executing user <code>.matrix</code> code in-process.
+        </p>
+        <ul>
+          <li><strong>Overview &amp; Launchers:</strong> Live toolchain, <code>spid3r.ini</code>, and safety KPIs plus one-click launchers for <strong>Package Manager</strong> (<code>spkm-gui</code>) and <strong>Spid3r Shell</strong> (pre-configured with <code>spid3r</code> and <code>spkm</code> on <code>PATH</code>).</li>
+          <li><strong>Language Workbench:</strong> Instant in-app <strong>Folder Browser</strong>, <code>.matrix</code>/<code>.mt</code> scanner, built-in source editor (<code>Ctrl+S</code>), and allow-listed <code>run</code> / <code>check</code> / <code>fmt</code> / <code>compile</code> / <code>build</code> / <code>test</code> / <code>REPL</code> / <code>Debug</code> / <code>GUI</code> execution.</li>
+          <li><strong>Safety, Config &amp; Logs:</strong> Visual capability toggles with single-pass atomic <strong>Restrict All</strong>, 0&nbsp;ms in-memory search across all 45 <code>spid3r.ini</code> keys, and a filterable live audit log viewer.</li>
+          <li><strong>GUI Host Mode:</strong> <code>spid3r-control --gui &lt;app.matrixc&gt;</code> runs packaged GUI apps (including <code>spkm-gui.matrixc</code>), and <code>spid3r-control --compile &lt;src&gt; -o &lt;out&gt;</code> compiles GUI sources even when the CLI binary is built headless on Linux.</li>
+        </ul>
+
         <h3 class="section-h3" id="spid3rinfo">The <code>spid3rinfo()</code> Builtin</h3>
         <p>
           One collector, multiple formats: <code>spid3rinfo()</code> (redacted map), <code>spid3rinfo("json")</code>, <code>spid3rinfo("html")</code>, <code>spid3rinfo("text")</code>, or <code>spid3rinfo("map", true)</code> (local unredacted).
@@ -3419,8 +3447,16 @@ disable_natives =</div>
           <figcaption>YamGC three-tier memory model: immediate 16-byte RC, 30-type cycle collection, and AOT <code>ValueV2</code>/<code>AOT_HEAP</code> safepoint reclamation.</figcaption>
         </figure>
 
-        <h3 class="section-h3" id="wasm-arch">WebAssembly: Browser VM ABI</h3>
-        <p><code>web/spid3r.wasm</code> compiles the dependency-free <code>spvm</code> engine to <code>wasm32-unknown-unknown</code>:</p>
+        <h3 class="section-h3" id="wasm-arch">Spid3r WebAssembly Runtime (<code>wasm32</code>)</h3>
+        <p>
+          <code>web/spid3r.wasm</code> compiles the zero-dependency <code>spvm</code> + <code>tree</code> engines into a standard 32-bit WebAssembly module (reported as <strong>Spid3r WebAssembly (<code>wasm32</code>)</strong> / <code>spid3r-wasm32</code> in runtime info, and targeted via <code>spid3r bundle --target wasm</code>, <code>wasm32</code>, or <code>spid3r-wasm</code>):
+        </p>
+        <div class="callout">
+          <div class="callout-header">📌 Why Cargo Uses <code>wasm32-unknown-unknown</code> Internally</div>
+          <p>
+            At the Rust/LLVM compiler layer, <code>cargo build --target wasm32-unknown-unknown</code> uses LLVM's standard <code>&lt;arch&gt;-&lt;vendor&gt;-&lt;os&gt;</code> triple: 32-bit WebAssembly (<code>wasm32</code>), vendor-neutral (<code>unknown</code>), and freestanding OS-free browser sandbox (<code>unknown</code>, no WASI syscalls). Keeping this standard triple inside Cargo preserves pinned stable Rust compatibility and direct zero-polyfill execution in browsers, Node.js, Deno, and Workers.
+          </p>
+        </div>
         <div class="table-wrap">
           <table>
             <thead>
@@ -3669,7 +3705,7 @@ println("SHA-256 of sum: " + sha256(string(sum)));
         return html;
       }
 
-      const CONSOLE_CMDS = /^(?:spid3r|sp|spkg|yamc|yamcvm|spvm|curl|sh|cargo|mkdir|cd)$/;
+      const CONSOLE_CMDS = /^(?:spid3r|sp|spid3r-self|spid3r-control|spkm|spkm-gui|spkg|yamc|yamcvm|spvm|curl|sh|cargo|mkdir|cd)$/;
       const CONSOLE_SUBS = /^(?:version|neofetch|run|check|compile|build|exec|disasm|test|bench|fmt|doc|lsp|repl|debug|gui|bundle|init|add|remove|uninstall|install|list|show|outdated|audit|freeze|tree|verify|search|publish|pack|unpack|cache|tool|dist|modules|info|config|control|reset)$/;
 
       function highlightConsole(code) {

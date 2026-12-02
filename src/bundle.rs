@@ -28,7 +28,7 @@ pub enum BundleTarget {
 impl BundleTarget {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.to_lowercase().as_str() {
-            "wasm" | "web" | "browser" => Ok(BundleTarget::Wasm),
+            "wasm" | "wasm32" | "spid3r-wasm" | "web" | "browser" => Ok(BundleTarget::Wasm),
             "desktop" | "windows" | "linux" | "macos" => Ok(BundleTarget::Desktop),
             "android" | "mobile" => Ok(BundleTarget::Android),
             other => Err(format!(
@@ -1242,5 +1242,13 @@ mod launcher_quote_tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_target_parse_accepts_spid3r_wasm_aliases() {
+        for alias in ["wasm", "wasm32", "spid3r-wasm", "web", "browser", "WASM32"] {
+            assert_eq!(BundleTarget::parse(alias), Ok(BundleTarget::Wasm));
+        }
+        assert!(BundleTarget::parse("invalid-target").is_err());
     }
 }

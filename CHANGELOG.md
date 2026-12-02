@@ -2,7 +2,14 @@
 
 All notable user-visible and security-relevant changes to the Spid3r language toolchain are documented in this file.
 
-## Unreleased (post-v1.5.4 hardening & bug-fix phases)
+## v1.5.5
+
+### Package Manager (`spkm` / `spkm-gui`), Control Panel & Developer Experience
+- **Self-hosted Package Manager (`spkm` + `spkm-gui`) bundled across all installers:** Integrated `spkm` CLI and `spkm-gui` desktop GUI into Windows (NSIS & MSIX), macOS, and Linux releases, sharing `spider.toml`, `spider.lock`, `vendor/`, SHA-256, and Ed25519 signature verification with `spkg`.
+- **Fluid Control Panel & Package Manager Redesign:** Added instant in-app **Folder Browser** modals to both `spid3r-control` and `spkm-gui`, moved registry catalog + vendor SHA-256 scans off the UI thread with 0 ms client-side search filtering, eliminated Windows console flashes (`CREATE_NO_WINDOW` / `hidden: true, detached: true`), and added clickable **Full Info** portal links (`https://spid3r-spkg.github.io/html/package.html?name=<pkg>&version=<ver>`) to the package inspector sidebar.
+- **Control Panel CLI & Headless Linux Parity:** Added `spid3r-control --gui`, `--compile`, `--version`, and `--help`, plus opt-in Desktop shortcut creation (Control Panel only) in `install.sh` and NSIS.
+- **WebAssembly Runtime Naming (`Spid3r WebAssembly (wasm32)`):** Surfaced `Spid3r WebAssembly (wasm32)` / `spid3r-wasm32` in `runtime_info()`, added `wasm32` / `spid3r-wasm` aliases to `BundleTarget::parse`, and preserved `wasm32-unknown-unknown` internally for Rust/Cargo compatibility.
+- **Automatic Editor Formatter Recommendation:** Added `.vscode/extensions.json` (generated automatically by `spid3r init` and `spkm init`) recommending `ANSNEWTECH.spid3r-formatter` on VS Code Marketplace and Open VSX when opening `.matrix` / `.mt` workspaces.
 
 ### Security & Release Hygiene (Phase 4)
 - **`packages.registry` frozen at startup (`N-5`):** `packages.registry` is now a `frozen`, startup-only `spid3r.ini` key and cannot be mutated via script `config_set()`.

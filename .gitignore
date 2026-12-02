@@ -62,7 +62,8 @@ packaging/nsis/redist/
 Spid3r-Setup-*.exe
 
 # --- Editor / IDE ------------------------------------------------------------
-.vscode/
+.vscode/*
+!.vscode/extensions.json
 .idea/
 *.swp
 *.swo

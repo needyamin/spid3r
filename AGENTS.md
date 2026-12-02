@@ -1,6 +1,6 @@
 # Spid3r — Strict Agent Rules & Language Scope Constitution
 
-Project: **Spid3r**, a general-purpose programming language (`.matrix` sources) with a Rust Stage-0 implementation (v1.5.4, LLVM 23.1.0 AOT backend) and a self-hosted compiler (`selfhost/`, `spid3r-self`).
+Project: **Spid3r**, a general-purpose programming language (`.matrix` sources) with a Rust Stage-0 implementation (v1.5.5, LLVM 23.1.0 AOT backend) and a self-hosted compiler (`selfhost/`, `spid3r-self`).
 Architecture decisions: `docs/selfhost/SELFHOST.md` (SH-1…SH-8). Removed non-language subsystems: `removed.txt`.
 
 ---
@@ -48,7 +48,7 @@ Spid3r follows the **core programming language model of PHP, Python, and Java**:
 
 ## 1. Current State
 
-- Core toolchain: Stage 0 (`src/`, Rust v1.5.4) + Stage 1/2/3 self-hosted compiler (`selfhost/`, `spid3r-self`, LLVM 23.1.0 AOT).
+- Core toolchain: Stage 0 (`src/`, Rust v1.5.5) + Stage 1/2/3 self-hosted compiler (`selfhost/`, `spid3r-self`, LLVM 23.1.0 AOT).
 - Phases 0–9 + 10.2 + 11.1–11.9 closed; `10.1` release workflow awaits owner `workflow_dispatch`/tag.
 - Post-Phase 11 work completed: generics (`DP-1`), WS/HTTP/tar fuzzing (`R12.2`), Tracks 1–6 speed parity, local `spid3r.ini` (`45/45` keys) + `spid3r-control.exe`, and removal of the 6 non-language subsystems listed in `removed.txt`.
 - Stale ledger rows in `docs/selfhost/SELFHOST.md` are never deleted (append-only ledger; add a correction note instead).
@@ -68,6 +68,7 @@ Spid3r follows the **core programming language model of PHP, Python, and Java**:
 5. **Parity is measured against Stage 0 (Rust `spid3r`)**, never from memory. Any lexer/parser/semantic/lower/vm-emission change must be mirrored in `selfhost/*.matrix` (SH-3).
 6. **Teeth proof.** Every new parity harness or gate must be broken once, shown RED, restored, and recorded.
 7. **Report honestly.** Record negative results, divergences, flakes, and open items plainly.
+8. **Mandatory documentation sync (NON-NEGOTIABLE).** `docs/html/doc.html` is the primary official developer documentation. Whenever anything is newly implemented, modified, improved, or removed, ALWAYS update `docs/html/doc.html`, `README.md`, and `SECURITY.md` (when security-relevant) in the same task so documentation always reflects the actual implementation. Keep docs concise, clear, and verified with `node tools/docs/verify_doc_claims.js` and `node tools/docs/verify_dev_snippets.js`.
 
 ---
 

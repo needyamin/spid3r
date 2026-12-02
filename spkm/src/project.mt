@@ -60,7 +60,8 @@ public fn init(dir: string, name: string) {
     let files = map(
         "spider.toml", manifest.init_manifest(name),
         "src/main.mt", manifest.init_main(name),
-        ".gitignore", "vendor/\ntarget/\n*.matrixc\n"
+        ".gitignore", "vendor/\ntarget/\n*.matrixc\n",
+        ".vscode/extensions.json", "{\n  \"recommendations\": [\n    \"ANSNEWTECH.spid3r-formatter\"\n  ]\n}\n"
     );
     let keys = files.keys();
     let i = 0;

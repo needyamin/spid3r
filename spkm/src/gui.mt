@@ -402,6 +402,38 @@ fn latest_of(name: string) -> string {
     return latest_of_in(g_catalog, name);
 }
 
+fn portal_pkg_url(name: string, ver: string) -> string {
+    let origin = "https://spid3r-spkg.github.io";
+    if g_client_open {
+        let co = m_str(g_client, "origin", "");
+        if co.starts_with("https://") or co.starts_with("http://127.0.0.1") or co.starts_with("http://localhost") {
+            origin = co;
+        }
+    }
+    while origin.ends_with("/") {
+        origin = origin.slice(0, len(origin) - 1);
+    }
+    let url = origin + "/html/package.html?name=" + name;
+    if len(ver) > 0 {
+        url = url + "&version=" + ver;
+    }
+    return url;
+}
+
+fn open_external_url(url: string) {
+    let bg = map("hidden", true, "detached", true);
+    let r = spawn_process("rundll32", list("url.dll,FileProtocolHandler", url), bg);
+    if r.is_err() {
+        r = spawn_process("xdg-open", list(url), bg);
+    }
+    if r.is_err() {
+        r = spawn_process("open", list(url), bg);
+    }
+    if r.is_err() {
+        push_log("[err] could not open browser");
+    }
+}
+
 fn build_rows() -> list {
     let rows = list();
     let seen = map();
@@ -561,6 +593,10 @@ fn get_css() -> string {
     c.push(".kv{display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px solid var(--line-soft);font:11.5px var(--mono)}");
     c.push(".kv span:first-child{color:var(--dim)}.kv span:last-child{text-align:right;word-break:break-all}");
     c.push(".lnk{color:var(--blue);cursor:pointer;text-decoration:underline}");
+    c.push(".portal-box{display:flex;align-items:flex-start;gap:7px;background:var(--bg);border:1px solid var(--line);border-radius:7px;padding:7px 9px;transition:border-color .12s,background .12s}");
+    c.push(".portal-box:hover{border-color:var(--blue-line);background:var(--blue-soft)}");
+    c.push(".portal-box svg{width:14px;height:14px;color:var(--blue);flex-shrink:0;margin-top:2px}");
+    c.push(".portal-url{color:var(--blue);font:11.5px/1.4 var(--mono);word-break:break-all;text-decoration:underline;cursor:pointer}");
     c.push(".lbl{font:700 10px var(--mono);color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin:13px 0 6px}");
     c.push(".code{background:var(--bg);border:1px solid var(--line);border-radius:7px;padding:7px 9px;font:11.5px var(--mono);color:var(--blue);word-break:break-all}");
     c.push(".chips{display:flex;flex-wrap:wrap;gap:6px}");
@@ -732,6 +768,14 @@ fn render_detail() -> string {
     if len(repo) > 0 {
         out.push("<div class=\"kv\"><span>Source</span><span><a class=\"lnk\" onclick=\"" + emit_cmd("open-src") + "\">GitHub</a></span></div>");
     }
+
+    let portal_ver = inst;
+    if len(portal_ver) == 0 {
+        portal_ver = latest;
+    }
+    let portal_url = portal_pkg_url(g_selected, portal_ver);
+    out.push("<div class=\"lbl\">Full Info</div>");
+    out.push("<div class=\"portal-box\">" + ICO_GLOBE + "<a class=\"portal-url\" title=\"Open full package page in browser\" onclick=\"" + emit_cmd("open-portal") + "\">" + esc(portal_url) + "</a></div>");
 
     out.push("<div class=\"lbl\">Import</div>");
     out.push("<div class=\"code\">import \"" + esc(g_selected) + "/lib\" as " + esc(g_selected.replace("-", "_")) + ";</div>");
@@ -1692,7 +1736,7 @@ fn on_ready(_payload: string) {
     gui_eval("(function(){var d=null;document.addEventListener('mousedown',function(e){if(e.target.id==='vsplit'){var s=document.querySelector('.side');if(s){d={x:e.clientX,w:s.offsetWidth};e.preventDefault();}}});document.addEventListener('mousemove',function(e){if(d){var w=Math.max(240,Math.min(620,d.w+(d.x-e.clientX)));document.querySelector('.main').style.setProperty('--sw',w+'px');}});document.addEventListener('mouseup',function(){if(d){var s=document.querySelector('.side');if(s)window.spid3r.emit('side-w',String(s.offsetWidth));d=null;}});})();");
     gui_eval("(function(){var d=null;document.addEventListener('mousedown',function(e){if(e.target.id==='splitter'){var l=document.querySelector('.log');if(l){d={y:e.clientY,h:l.offsetHeight};e.preventDefault();}}});document.addEventListener('mousemove',function(e){if(d){var h=Math.max(80,Math.min(window.innerHeight-280,d.h+(d.y-e.clientY)));document.querySelector('.log').style.height=h+'px';}});document.addEventListener('mouseup',function(){if(d){var l=document.querySelector('.log');if(l)window.spid3r.emit('log-h',String(l.offsetHeight));d=null;}});})();");
     gui_eval("window._spkmQuery='';window._spkmFilter=function(val){window._spkmQuery=val||'';var q=window._spkmQuery.trim().toLowerCase();var rows=document.querySelectorAll('.pkg-row');var shown=0;for(var i=0;i<rows.length;i++){var r=rows[i];var n=r.getAttribute('data-name')||'';var d=r.getAttribute('data-desc')||'';var ok=!q||n.indexOf(q)>=0||d.indexOf(q)>=0;r.style.display=ok?'':'none';if(ok)shown++;}var em=document.getElementById('search-empty');if(em){em.style.display=(rows.length>0&&shown===0)?'flex':'none';}};document.addEventListener('keydown',function(e){if(e.key==='Escape'&&document.querySelector('.modal-bg')){window.spid3r.emit('cmd','browse-close');}});");
-    gui_eval("document.addEventListener('contextmenu',function(e){if(e.target.tagName!=='INPUT'&&e.target.tagName!=='TEXTAREA')e.preventDefault();});document.addEventListener('dragstart',function(e){e.preventDefault();});var st=document.createElement('style');st.textContent='body{-webkit-user-select:none;user-select:none}input,textarea,.code,.l{-webkit-user-select:text;user-select:text}';document.head.appendChild(st);");
+    gui_eval("document.addEventListener('contextmenu',function(e){if(e.target.tagName!=='INPUT'&&e.target.tagName!=='TEXTAREA')e.preventDefault();});document.addEventListener('dragstart',function(e){e.preventDefault();});var st=document.createElement('style');st.textContent='body{-webkit-user-select:none;user-select:none}input,textarea,.code,.portal-url,.l{-webkit-user-select:text;user-select:text}';document.head.appendChild(st);");
 
     let proj = projectmod.find_root(util.cwd_str());
     if proj.is_ok() {
@@ -1814,6 +1858,24 @@ fn on_cmd(payload: string) {
         open_spid3r_shell(g_root);
         return true;
     }
+    if op == "open-portal" {
+        if len(g_selected) == 0 {
+            return true;
+        }
+        let pver = m_str(g_detail, "installed", "");
+        if len(pver) == 0 {
+            pver = m_str(g_detail, "latest", "");
+        }
+        let url = portal_pkg_url(g_selected, pver);
+        if not url.starts_with("https://") and not url.starts_with("http://127.0.0.1") and not url.starts_with("http://localhost") {
+            push_log("[err] refusing untrusted portal URL: " + url);
+            refresh_log();
+            return true;
+        }
+        open_external_url(url);
+        refresh_log();
+        return true;
+    }
     if op == "open-src" {
         let url = m_str(g_detail, "repo", "");
         if not url.starts_with("https://github.com/") {
@@ -1821,17 +1883,7 @@ fn on_cmd(payload: string) {
             refresh_log();
             return true;
         }
-        let bg = map("hidden", true, "detached", true);
-        let r = spawn_process("rundll32", list("url.dll,FileProtocolHandler", url), bg);
-        if r.is_err() {
-            r = spawn_process("xdg-open", list(url), bg);
-        }
-        if r.is_err() {
-            r = spawn_process("open", list(url), bg);
-        }
-        if r.is_err() {
-            push_log("[err] could not open browser");
-        }
+        open_external_url(url);
         refresh_log();
         return true;
     }

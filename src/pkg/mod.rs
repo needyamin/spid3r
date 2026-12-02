@@ -47,7 +47,9 @@ pub use resolver::{
 pub use semver::{Constraint, Version};
 pub use tar::{pack, pack_entries, pack_for_target, pack_workspace, read_tar, unpack, write_tar};
 
-/// Create `spider.toml`, `src/main.matrix`, and `.gitignore` in `dir` (if missing).
+/// Create `spider.toml`, `src/main.matrix`, `.gitignore`, and
+/// `.vscode/extensions.json` (recommending `ANSNEWTECH.spid3r-formatter`) in
+/// `dir` (never overwriting existing files).
 pub fn init(dir: &Path, name: &str) -> Result<Vec<String>, String> {
     let mut created = Vec::new();
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
@@ -97,6 +99,18 @@ pub fn init(dir: &Path, name: &str) -> Result<Vec<String>, String> {
             std::fs::write(&gitignore, text)
                 .map_err(|e| format!("cannot write {}: {}", gitignore.display(), e))?;
         }
+    }
+    let vscode_dir = dir.join(".vscode");
+    let vscode_ext = vscode_dir.join("extensions.json");
+    if !vscode_ext.exists() {
+        std::fs::create_dir_all(&vscode_dir)
+            .map_err(|e| format!("cannot create {}: {}", vscode_dir.display(), e))?;
+        std::fs::write(
+            &vscode_ext,
+            "{\n  \"recommendations\": [\n    \"ANSNEWTECH.spid3r-formatter\"\n  ]\n}\n",
+        )
+        .map_err(|e| format!("cannot write {}: {}", vscode_ext.display(), e))?;
+        created.push(".vscode/extensions.json".to_string());
     }
     Ok(created)
 }

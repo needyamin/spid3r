@@ -107,8 +107,8 @@ step "3-engine differential (spid3r test)" "$STAGE0" test
 step "Format check (examples/ + benchmarks/)" "$STAGE0" fmt --check
 step "Format check (selfhost/main.matrix)" "$STAGE0" fmt --check selfhost/main.matrix
 
-# 10: WebAssembly CI parity.
-step "WASM Clippy (wasm32-unknown-unknown)" \
+# 10: Spid3r WebAssembly CI parity (compiled via Rust's standard freestanding wasm32 triple).
+step "Spid3r WebAssembly Clippy (wasm32)" \
   cargo clippy --target wasm32-unknown-unknown --lib --no-default-features -- -D warnings
 step "WASM Build (release)" \
   cargo build --target wasm32-unknown-unknown --release --lib --no-default-features

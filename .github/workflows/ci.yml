@@ -172,7 +172,7 @@ jobs:
         run: cargo test --no-default-features --features gui --test gui_tests
 
   wasm:
-    name: WebAssembly Runtime (wasm32-unknown-unknown)
+    name: Spid3r WebAssembly Runtime (wasm32)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

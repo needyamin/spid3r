@@ -1246,8 +1246,8 @@ pub(crate) mod host_probes {
             HostSnapshot {
                 username: super::super::whoami(),
                 hostname: super::super::hostname(),
-                os_display: "WebAssembly (wasm32)".to_string(),
-                kernel: "wasm32-unknown-unknown".to_string(),
+                os_display: "Spid3r WebAssembly (wasm32)".to_string(),
+                kernel: "spid3r-wasm32".to_string(),
                 shell: "sandbox".to_string(),
                 terminal: "Web".to_string(),
                 cpu_brand: "wasm32 virtual CPU".to_string(),

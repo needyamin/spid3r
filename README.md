@@ -26,7 +26,8 @@ Spid3r is a general-purpose programming language (`.matrix` / `.mt`) designed fo
 
 <p align="center">
   <a href="https://apps.microsoft.com/detail/9NPH5XX0F6KF?hl=en&gl=BD&ocid=pdpshare">🪟 Microsoft Store</a> ·
-  <a href="https://marketplace.visualstudio.com/items?itemName=ANSNEWTECH.spid3r-formatter">🧩 VS Code Extension</a> ·
+  <a href="https://marketplace.visualstudio.com/items?itemName=ANSNEWTECH.spid3r-formatter">🧩 VS Code Marketplace</a> ·
+  <a href="https://open-vsx.org/vscode/item?itemName=ANSNEWTECH.spid3r-formatter">🧩 Open VSX</a> ·
   <a href="https://github.com/needyamin/spid3r/releases">🚀 Releases</a>
 </p>
 
@@ -59,11 +60,18 @@ curl -fsSL https://raw.githubusercontent.com/needyamin/spid3r/main/install.sh | 
 cargo install --path . --no-default-features
 ```
 
-- **Windows:** install directly from the **[Microsoft Store](https://apps.microsoft.com/detail/9NPH5XX0F6KF?hl=en&gl=BD&ocid=pdpshare)** (`9NPH5XX0F6KF`, instant `AppExecutionAlias` commands on `PATH`) or run `Spid3r-Setup-<version>.exe` from the [latest release](https://github.com/needyamin/spid3r/releases) (bundles `spid3r-self`, `spid3r`, `sp`, `yamc`, `yamcvm`, `spvm`, `spkg`, `spid3r-control`, LLVM, `.matrix`/`.mt` file associations, and configures `PATH` for both the toolchain and `spkg tool` shims).
-- **Core CLI (`tree` / `vm` / `repl`):** zero runtime dependencies.
-- **Desktop GUI (`spid3r gui`):** uses OS WebView (WebView2 on Windows 10/11, WebKit2GTK + GTK3 on Linux).
+- **Windows:** install directly from the **[Microsoft Store](https://apps.microsoft.com/detail/9NPH5XX0F6KF?hl=en&gl=BD&ocid=pdpshare)** (`9NPH5XX0F6KF`, instant `AppExecutionAlias` commands on `PATH`) or run `Spid3r-Setup-<version>.exe` from the [latest release](https://github.com/needyamin/spid3r/releases) (bundles `spid3r-self`, `spid3r`, `sp`, `yamc`, `yamcvm`, `spvm`, `spkg`, `spkm`, `spkm-gui`, `spid3r-control`, LLVM, `.matrix`/`.mt` associations, `PATH`, and an opt-in **Spid3r Control Panel** Desktop shortcut).
+- **Linux / macOS:** `install.sh` installs `spid3r`, `spid3r-self`, `spkm`, `spkm-gui`, and `spid3r-control` into `~/.spid3r/bin` with interactive `PATH` and opt-in Control Panel Desktop shortcut prompts.
+- **Core CLI (`tree` / `vm` / `repl`):** zero external runtime dependencies (`--no-default-features`).
+- **Desktop GUI (`spid3r gui`, `spid3r-control`, `spkm-gui`):** uses OS WebView (WebView2 on Windows, WebKit2GTK on Linux, WKWebView on macOS).
 - **Native AOT (`spid3r build` / `spid3r-self`):** LLVM 23.1+; outputs standalone native executables.
-- **VS Code Extension:** install [Spid3r Formatter (`ANSNEWTECH.spid3r-formatter`)](https://marketplace.visualstudio.com/items?itemName=ANSNEWTECH.spid3r-formatter) from the Visual Studio Marketplace for `.matrix`/`.mt` syntax highlighting and formatting (also bundled offline in the installers).
+- **Editor Extension (`.matrix` / `.mt`):** install **`ANSNEWTECH.spid3r-formatter`** from [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=ANSNEWTECH.spid3r-formatter) (VS Code) or [Open VSX](https://open-vsx.org/vscode/item?itemName=ANSNEWTECH.spid3r-formatter) (Cursor, Windsurf, VSCodium, Theia) — automatically recommended via `.vscode/extensions.json` in `spid3r init` / `spkm init` projects and bundled offline in installers.
+
+## Why Spid3r?
+
+- **Consistent across 4 backends:** Tree oracle, 65-opcode bytecode VM (`spvm`), LLVM 23 native AOT (`yamc` / `spid3r-self`), and browser WebAssembly (`wasm32`) share one checked front end.
+- **Zero-dependency core, batteries-included stdlib:** `26` embedded stdlib modules, `268` native functions (HTTP/WS/TLS, SQLite/PostgreSQL/MySQL, JSON/TOML/YAML/XML/CSV/MsgPack/CBOR/Protobuf, regex, crypto, BLAS vectors & matrices), and `20+` built-in data structures.
+- **Self-hosted toolchain & desktop tooling:** Stage 1→2→3 self-hosted compiler (`spid3r-self`), bundled **SPKM** Package Manager (CLI + desktop GUI), and **Spid3r Control Panel** (`spid3r-control`).
 
 ## The language
 
@@ -87,16 +95,16 @@ fn main() {
 }
 ```
 
-Nullable types (`T?`, `int | string`) with flow-sensitive narrowing (`if x != null`, `?`, `?.`), classes, interfaces, enums with exhaustive `match`, generics, closures, structured `try`/`catch`, `spawn` + channels, `20+` built-in containers, vectors/matrices, `26` embedded stdlib modules (`254` native functions), and multi-error `E1xxx` diagnostics.
+Nullable types (`T?`, `int | string`) with flow-sensitive narrowing (`if x != null`, `?`, `?.`), classes, interfaces, enums with exhaustive `match`, generics, closures, structured `try`/`catch`, `spawn` + channels, `20+` built-in containers, vectors/matrices, `26` embedded stdlib modules (`268` native functions), and multi-error `E1xxx` diagnostics.
 
 ## Architecture & backends
 
 Source passes through a single checked front end (`lexer` → `parser` → `semantic` → `lower`) consumed by four backends verified together by `spid3r test`:
 
 - **`tree`** — AST interpreter and differential semantic reference oracle.
-- **`vm`** — 60-opcode bytecode VM (**`spvm`**) running `.matrixc` compiled by **`yamcvm`**.
+- **`vm`** — 65-opcode bytecode VM (**`spvm`**) running `.matrixc` compiled by **`yamcvm`**.
 - **`native`** — LLVM 23 ahead-of-time native compiler (**`yamc`** / **`spid3r build`** and self-hosted **`spid3r-self`**) backed by **YamGC** (deterministic reference counting + cycle collector).
-- **`wasm`** — `wasm32` bytecode target for browser execution (`spid3r bundle --target wasm`).
+- **`wasm`** — **Spid3r WebAssembly Runtime (`wasm32`)** for zero-dependency browser, Node.js, and Worker execution (`spid3r bundle --target wasm` / `wasm32` / `spid3r-wasm`).
 
 **Self-hosting:** Stage 1/2/3 self-hosted compiler (`spid3r-self` in `selfhost/`) drives `tokens`, `parse`, `check`, `compile`, `build`, `test`, `fmt`, and package artifact checks against the SHA-256-pinned `spid3r_lang` runtime — see [docs/selfhost/](docs/selfhost/README.md).
 
@@ -125,24 +133,19 @@ SPID3R_SIGN_KEY=<64-hex-seed> spkg publish --to-dir ./registry
 
 | Route | Trust & Integrity | Status |
 |---|---|---|
-| Embedded stdlib | Immutable, compiled in (`26` modules, `254` natives) | Shipped |
+| Embedded stdlib | Immutable, compiled in (`26` modules, `268` natives) | Shipped |
 | Project `.matrix` / `.mt` | Local workspace source | Shipped |
 | Vendored packages & wheels | Zero install scripts · SHA-256 lock + fail-closed Ed25519 (`spkg verify` / `audit` / `--frozen`) | Shipped |
 | Native C FFI (`extern fn`) | Trusted C ABI + verified vendored `[ffi]` auto-linking (AOT only) | Shipped |
 
-## SPKM Spid3r Package Manager
+## SPKM Package Manager & Control Panel GUI
 
-**A self-hosted, standard package manager for the Spid3r language written in Spid3r.**
+**Self-hosted package manager (`spkm` / `spkm-gui`) and desktop Control Panel (`spid3r-control`) — bundled with every Spid3r installation.**
 
 <img width="1177" height="787" alt="Package Manager" src="https://github.com/user-attachments/assets/bacb7f37-98aa-4220-b9ce-e7919102b29c" />
 
-spkm is a complete, from-scratch package manager implementing the same thin-index
-registry protocol, lockfile format and vendor layout as the reference `spkg`
-tool — so it is a drop-in replacement and a proof that the ecosystem tooling
-can be written in the language it serves.
-
-<a href="https://github.com/spid3r-spkg/spkg/releases"><strong>📦 Download Latest Releases</strong></a> 
-
+- **`spkm` & `spkm-gui`:** Written in Spid3r itself using the same `spider.toml`, SHA-256 `spider.lock`, Ed25519 signature, and `vendor/` layout as `spkg`. Opens ready to use with an auto-initialized `~/.spkm/global` workspace, instant in-app Folder Browser, 0 ms search, background integrity verification, and rollback-safe installs/updates/removals.
+- **`spid3r-control`:** Cross-platform desktop Control Panel for managing `spid3r.ini`, Safety capability switches, the Language Workbench (with instant Folder Browser & source editor), audit logs, and one-click launchers for **Package Manager** and **Spid3r Shell**.
 
 ## Toolchain & component CLIs
 
@@ -151,8 +154,10 @@ All commands below accept both `.matrix` and `.mt` sources and are available via
 | Binary | Role | Key Commands |
 |---|---|---|
 | **`spid3r`** / **`sp`** | Unified CLI | `run`, `check`, `compile`, `build`, `exec`, `disasm`, `test`, `bench`, `fmt`, `doc`, `lsp`, `repl`, `debug`, `gui`, `bundle`, `info`, `config`, `control` |
-| **`spkg`** | Package manager | `init`, `add`, `remove`/`uninstall`, `install`, `list`, `show`, `outdated`, `audit`, `freeze`, `tree`, `verify`, `search`, `publish`, `pack`, `unpack`, `cache`, `tool`, `dist`, `modules` |
-| **`yamc`** | Native AOT compiler | `yamc app.matrix -o app --release`, `build`, `check`, `compile`, `verify-runtime` |
+| **`spkm`** / **`spkm-gui`** | Self-hosted Package Manager | `init`, `add`, `install`, `update`, `remove`, `verify`, `audit`, `tree`, `doctor`, `publish`, `gui` |
+| **`spkg`** | In-process Package Manager | `init`, `add`, `remove`/`uninstall`, `install`, `list`, `show`, `outdated`, `audit`, `freeze`, `tree`, `verify`, `search`, `publish`, `pack`, `unpack`, `cache`, `tool`, `dist`, `modules` |
+| **`spid3r-control`** | Desktop Control Panel & GUI host | `spid3r-control`, `--gui <app.matrixc>`, `--compile <src> -o <out>`, `--version` |
+| **`yamc`** / **`spid3r-self`** | Native AOT compiler | `yamc app.matrix -o app --release`, `build`, `check`, `compile`, `verify-runtime` |
 | **`yamcvm`** | Bytecode compiler | `yamcvm app.matrix -o app.matrixc`, `compile`, `disasm`, `check`, `dist` |
 | **`spvm`** | Bytecode VM | `spvm app.matrixc`, `exec`, `run`, `disasm`, `repl`, `debug` |
 
