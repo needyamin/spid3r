@@ -679,6 +679,12 @@ impl<'a> FastSlots<'a> {
     }
 
     #[inline(always)]
+    fn is_str(&self, slot: u16) -> bool {
+        self.pending.as_ref().is_some_and(|&(ps, _)| ps == slot)
+            || matches!(self.vals[slot as usize], Value::Str(_))
+    }
+
+    #[inline(always)]
     fn try_append_str(&mut self, slot: u16, rhs: &str) -> Result<bool, String> {
         if let Some((ps, ref mut buf)) = self.pending {
             if ps == slot {
@@ -694,6 +700,86 @@ impl<'a> FastSlots<'a> {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    #[inline(always)]
+    fn try_append_strs(
+        &mut self,
+        slot: u16,
+        parts: &[crate::value::ThinArcStr],
+    ) -> Result<bool, String> {
+        if let Some((ps, ref mut buf)) = self.pending {
+            if ps == slot {
+                let orig_len = buf.len();
+                for p in parts {
+                    if let Err(e) = crate::budget::append_string_checked(buf, p.as_ref()) {
+                        buf.truncate(orig_len);
+                        return Err(e);
+                    }
+                }
+                return Ok(true);
+            }
+        }
+        if let Value::Str(cur) = &self.vals[slot as usize] {
+            let cur_s = cur.clone();
+            self.flush();
+            let total_extra: usize = parts.iter().map(|p| p.len()).sum();
+            let mut buf = String::with_capacity(cur_s.len().saturating_add(total_extra));
+            crate::budget::append_string_checked(&mut buf, cur_s.as_ref())?;
+            for p in parts {
+                crate::budget::append_string_checked(&mut buf, p.as_ref())?;
+            }
+            self.pending = Some((slot, buf));
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+fn rexpr_writes_local(e: &RExpr, slot: u16) -> bool {
+    match e {
+        RExpr::Int(_)
+        | RExpr::Float(_)
+        | RExpr::Bool(_)
+        | RExpr::Null
+        | RExpr::NoneVal
+        | RExpr::Str(_)
+        | RExpr::Local(_)
+        | RExpr::Global(_, _) => false,
+        RExpr::AssignLocal { slot: s, value, .. } => *s == slot || rexpr_writes_local(value, slot),
+        RExpr::AssignGlobal { value, .. } => rexpr_writes_local(value, slot),
+        RExpr::AssignIndex {
+            object,
+            index,
+            value,
+            ..
+        } => {
+            rexpr_writes_local(object, slot)
+                || rexpr_writes_local(index, slot)
+                || rexpr_writes_local(value, slot)
+        }
+        RExpr::AssignField { object, value, .. } => {
+            rexpr_writes_local(object, slot) || rexpr_writes_local(value, slot)
+        }
+        RExpr::Unary { expr, .. } | RExpr::Await(expr, _) => rexpr_writes_local(expr, slot),
+        RExpr::Binary { l, r, .. } | RExpr::Logical { l, r, .. } => {
+            rexpr_writes_local(l, slot) || rexpr_writes_local(r, slot)
+        }
+        RExpr::Index { object, index, .. } => {
+            rexpr_writes_local(object, slot) || rexpr_writes_local(index, slot)
+        }
+        RExpr::Field { object, .. } | RExpr::OptField { object, .. } => {
+            rexpr_writes_local(object, slot)
+        }
+        RExpr::List(items, _)
+        | RExpr::Construct { args: items, .. }
+        | RExpr::New { args: items, .. } => items.iter().any(|it| rexpr_writes_local(it, slot)),
+        RExpr::Call { callee, args, .. } => {
+            rexpr_writes_local(callee, slot) || args.iter().any(|a| rexpr_writes_local(a, slot))
+        }
+        RExpr::Method { object, args, .. } => {
+            rexpr_writes_local(object, slot) || args.iter().any(|a| rexpr_writes_local(a, slot))
+        }
     }
 }
 
@@ -1097,7 +1183,9 @@ impl Interp {
                         span: bspan,
                     } = value.as_ref()
                     {
-                        if matches!(l.as_ref(), RExpr::Local(ls) if *ls == *slot) {
+                        if matches!(l.as_ref(), RExpr::Local(ls) if *ls == *slot)
+                            && !rexpr_writes_local(r, *slot)
+                        {
                             let rhs = match self.eval_r_atom(r, slots, env) {
                                 Ok(v) => v,
                                 Err(f) => return f,
@@ -1116,6 +1204,109 @@ impl Interp {
                             };
                             slots.set(*slot, res);
                             return Flow::Value(Value::Null);
+                        }
+                        if slots.is_str(*slot)
+                            && matches!(l.as_ref(), RExpr::Binary { op: BinOp::Add, .. })
+                        {
+                            // Collect left-associative `s + e1 + e2 + ... + ek` chain.
+                            let mut chain: [Option<(&RExpr, &Span)>; 8] = [None; 8];
+                            let mut chain_len = 0usize;
+                            let mut cur: &RExpr = value.as_ref();
+                            let mut ok_chain = true;
+                            while let RExpr::Binary {
+                                op: BinOp::Add,
+                                l: cl,
+                                r: cr,
+                                span: cspan,
+                            } = cur
+                            {
+                                if chain_len >= chain.len() || rexpr_writes_local(cr, *slot) {
+                                    ok_chain = false;
+                                    break;
+                                }
+                                chain[chain_len] = Some((cr.as_ref(), cspan));
+                                chain_len += 1;
+                                cur = cl.as_ref();
+                            }
+                            if ok_chain
+                                && chain_len >= 2
+                                && matches!(cur, RExpr::Local(ls) if *ls == *slot)
+                            {
+                                chain[..chain_len].reverse();
+                                let mut str_parts: [Option<crate::value::ThinArcStr>; 8] =
+                                    Default::default();
+                                let mut n_strs = 0usize;
+                                let mut fallback_from: Option<(usize, Value)> = None;
+                                for (idx, item) in chain[..chain_len].iter().enumerate() {
+                                    let (expr_i, _) = item.unwrap();
+                                    let v = match self.eval_r_atom(expr_i, slots, env) {
+                                        Ok(v) => v,
+                                        Err(f) => return f,
+                                    };
+                                    if let Value::Str(s) = v {
+                                        str_parts[n_strs] = Some(s);
+                                        n_strs += 1;
+                                    } else {
+                                        fallback_from = Some((idx, v));
+                                        break;
+                                    }
+                                }
+                                if let Some((fail_idx, fail_val)) = fallback_from {
+                                    let mut acc = slots.get(*slot);
+                                    for i in 0..n_strs {
+                                        let (_, sp) = chain[i].unwrap();
+                                        let part = Value::Str(str_parts[i].take().unwrap());
+                                        acc = match self.eval_binary(BinOp::Add, acc, part, sp) {
+                                            Ok(v) => v,
+                                            Err(f) => return f,
+                                        };
+                                    }
+                                    let (_, fail_sp) = chain[fail_idx].unwrap();
+                                    acc = match self.eval_binary(BinOp::Add, acc, fail_val, fail_sp)
+                                    {
+                                        Ok(v) => v,
+                                        Err(f) => return f,
+                                    };
+                                    for item in &chain[fail_idx + 1..chain_len] {
+                                        let (expr_i, sp) = item.unwrap();
+                                        let v = match self.eval_r_atom(expr_i, slots, env) {
+                                            Ok(v) => v,
+                                            Err(f) => return f,
+                                        };
+                                        acc = match self.eval_binary(BinOp::Add, acc, v, sp) {
+                                            Ok(v) => v,
+                                            Err(f) => return f,
+                                        };
+                                    }
+                                    slots.set(*slot, acc);
+                                    return Flow::Value(Value::Null);
+                                }
+                                let mut slices: [crate::value::ThinArcStr; 8] = Default::default();
+                                for i in 0..n_strs {
+                                    slices[i] = str_parts[i].take().unwrap();
+                                }
+                                match slots.try_append_strs(*slot, &slices[..n_strs]) {
+                                    Ok(true) => return Flow::Value(Value::Null),
+                                    Ok(false) => {
+                                        let mut acc = slots.get(*slot);
+                                        for i in 0..n_strs {
+                                            let (_, sp) = chain[i].unwrap();
+                                            acc = match self.eval_binary(
+                                                BinOp::Add,
+                                                acc,
+                                                Value::Str(slices[i].clone()),
+                                                sp,
+                                            ) {
+                                                Ok(v) => v,
+                                                Err(f) => return f,
+                                            };
+                                        }
+                                        slots.set(*slot, acc);
+                                        return Flow::Value(Value::Null);
+                                    }
+                                    Err(msg) => return self.rt(bspan, msg),
+                                }
+                            }
                         }
                     }
                     if let Some(iv) = Self::eval_r_int(value, slots) {

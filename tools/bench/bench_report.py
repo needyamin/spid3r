@@ -35,6 +35,7 @@ OUT_JSON = JSON_DIR / "micro-suite.json"
 REF_P1_JSON = JSON_DIR / "compute-baseline.json"
 LATEST_COMPUTE_JSON = JSON_DIR / "compute-latest.json"
 REF_P2_JSON = JSON_DIR / "selfhost-baseline.json"
+LATEST_SELFHOST_JSON = JSON_DIR / "selfhost-latest.json"
 BUDGETS_JSON = JSON_DIR / "footprint-budgets.json"
 
 ITERS = {
@@ -46,6 +47,8 @@ ITERS = {
     "closures": 40_000,
     "json": 2_000,
     "tasks": 2_000,
+    "equality": 100_000,
+    "set": 5_000,
 }
 
 FLOORS = {
@@ -57,11 +60,24 @@ FLOORS = {
     "closures": 170_000,
     "json": 8_000,
     "tasks": 6_000,
+    "equality": 500_000,
+    "set": 30_000,
 }
 
 STARTUP_FLOOR_MS = 8.5
 
-WORKLOAD_ORDER = ["arith", "methods", "strings", "list", "map", "closures", "json", "tasks"]
+WORKLOAD_ORDER = [
+    "arith",
+    "methods",
+    "strings",
+    "list",
+    "map",
+    "closures",
+    "json",
+    "tasks",
+    "equality",
+    "set",
+]
 
 BENCH_NAMES = {
     "arith": "Arithmetic &amp; Loop",
@@ -72,6 +88,8 @@ BENCH_NAMES = {
     "closures": "Closures",
     "json": "JSON Encode / Decode",
     "tasks": "Spawn &amp; Join",
+    "equality": "Scalar Equality",
+    "set": "Set Probes",
     "stress_suite": "Stress Suite",
 }
 
@@ -84,6 +102,8 @@ BENCH_DESC = {
     "closures": "40K closure allocations and calls",
     "json": "2K encode/decode round-trips",
     "tasks": "2K spawn/channel task round-trips",
+    "equality": "100K dynamic/scalar equality checks",
+    "set": "5K hash set inserts and membership probes",
     "stress_suite": "Mixed workload, correctness only (ungated)",
 }
 
@@ -563,6 +583,11 @@ def main():
             else None
         )
         ref_p2 = json.loads(REF_P2_JSON.read_text(encoding="utf-8")) if REF_P2_JSON.is_file() else None
+        latest_selfhost = (
+            json.loads(LATEST_SELFHOST_JSON.read_text(encoding="utf-8"))
+            if LATEST_SELFHOST_JSON.is_file()
+            else None
+        )
         budgets = json.loads(BUDGETS_JSON.read_text(encoding="utf-8")) if BUDGETS_JSON.is_file() else None
         rendered = render(
             data,
@@ -573,6 +598,7 @@ def main():
             ref_p1=ref_p1,
             ref_p2=ref_p2,
             latest_compute=latest_compute,
+            latest_selfhost=latest_selfhost,
             budgets=budgets,
         )
         OUT_HTML.write_text(rendered, encoding="utf-8", newline="\n")

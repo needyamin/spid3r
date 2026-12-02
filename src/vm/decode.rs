@@ -96,6 +96,17 @@ impl BinKind {
             }
         }
     }
+
+    #[inline(always)]
+    pub fn eval_f64(self, a: f64, b: f64) -> f64 {
+        match self {
+            BinKind::Add => a + b,
+            BinKind::Sub => a - b,
+            BinKind::Mul => a * b,
+            BinKind::Div => a / b,
+            BinKind::Mod => a % b,
+        }
+    }
 }
 
 #[repr(u8)]
@@ -103,9 +114,11 @@ impl BinKind {
 pub enum DecodedOp {
     /// `GetLocal s; Const str_cidx; Add|IAdd; SetLocal s; Pop` (`a = s`, `b = str_cidx`).
     StrAppendLocalConst,
-    /// Start `s = s + <expr>` without materializing `pending_str` (`a = s`).
+    /// Start `s = s + <expr> [+ <expr>...]` without materializing `pending_str` (`a = s`).
     StrAppendMark,
-    /// Finish `s = s + <expr>` (`Add|IAdd; SetLocal s; Pop`; `a = s`).
+    /// Intermediate `+` in `s = s + <expr1> + <expr2> ...` (`a = s`).
+    StrAppendStep,
+    /// Finish `s = s + <expr> [+ <expr>...]` (`Add|IAdd; SetLocal s; Pop`; `a = s`).
     StrAppendFinish,
     /// `GetLocal src; Const int_c; Add; SetLocal dst; Pop`
     /// `a = dst`, `b = src`, `c = ic_idx`.
@@ -163,6 +176,15 @@ pub enum DecodedOp {
     SubLocalConstPush,
     /// `GetLocal xs; GetLocal v; Invoke "push" 1; Pop` (`a = xs_slot`, `b = v_slot`).
     ListPushLocal2,
+    /// `Invoke "push" 1; Pop` on stack `[xs, v] -> []`.
+    ListPushPop,
+    /// `Uncapture var; GetLocal idx; GetLocal items; Len; Less; JumpIfFalse end; GetLocal items; GetLocal idx; IndexGet; SetLocal var; Pop`
+    /// `a = items_slot`, `b = idx_slot`, `c = var_slot`, `d = end_pc`.
+    ForEachNext,
+    /// `Uncapture slot` (no-op inside `run_decoded_loop` where `captured.is_empty()`).
+    Uncapture,
+    /// Stack `Len` (`obj -> Int(len)`).
+    Len,
     /// `GetGlobal gidx` (`a = gidx`).
     GetGlobal,
     /// `Call argc` (`aux = argc`, `ext = byte_len`).
@@ -437,6 +459,7 @@ impl DecodedChunk {
         let mut pending_jumps: Vec<(usize, usize)> = Vec::new();
         let mut str_templates: Vec<StrTemplate> = Vec::new();
         let mut str_keys: Vec<(crate::value::collections::KeyStr, u64)> = Vec::new();
+        let mut str_append_steps: HashMap<usize, u16> = HashMap::new();
         let mut str_append_finishes: HashMap<usize, u16> = HashMap::new();
 
         let mut k = 0usize;
@@ -445,7 +468,25 @@ impl DecodedChunk {
             let orig_ip = raw[k].off as u32;
             ip_to_pc[raw[k].off] = pc as u32;
 
-            // 0. Finish marker for an earlier `StrAppendMark` (`Add|IAdd; SetLocal s; Pop`).
+            // 0a. Intermediate `+` step for an earlier `StrAppendMark`.
+            if let Some(&slot) = str_append_steps.get(&k) {
+                if matches!(raw[k].op, OpCode::Add | OpCode::IAdd) {
+                    insts.push(DecodedInst {
+                        orig_ip,
+                        op: DecodedOp::StrAppendStep,
+                        aux: 0,
+                        a: slot,
+                        b: 0,
+                        c: 0,
+                        d: 0,
+                        ext: 0,
+                    });
+                    k += 1;
+                    continue;
+                }
+            }
+
+            // 0b. Finish marker for an earlier `StrAppendMark` (`Add|IAdd; SetLocal s; Pop`).
             if let Some(&slot) = str_append_finishes.get(&k) {
                 if k + 2 < raw.len()
                     && matches!(raw[k].op, OpCode::Add | OpCode::IAdd)
@@ -498,6 +539,43 @@ impl DecodedChunk {
                 });
                 k += 11;
                 continue;
+            }
+
+            // 1b. ForEachNext (11 instructions):
+            //     Uncapture var; GetLocal idx; GetLocal items; Len; Less; JumpIfFalse end;
+            //     GetLocal items; GetLocal idx; IndexGet; SetLocal var; Pop
+            if k + 10 < raw.len()
+                && raw[k].op == OpCode::Uncapture
+                && raw[k + 1].op == OpCode::GetLocal
+                && raw[k + 2].op == OpCode::GetLocal
+                && raw[k + 3].op == OpCode::Len
+                && raw[k + 4].op == OpCode::Less
+                && raw[k + 5].op == OpCode::JumpIfFalse
+                && raw[k + 6].op == OpCode::GetLocal
+                && raw[k + 7].op == OpCode::GetLocal
+                && raw[k + 8].op == OpCode::IndexGet
+                && raw[k + 9].op == OpCode::SetLocal
+                && raw[k + 10].op == OpCode::Pop
+                && raw[k + 1].a_u8 == raw[k + 7].a_u8
+                && raw[k + 2].a_u8 == raw[k + 6].a_u8
+                && raw[k].a_u8 == raw[k + 9].a_u8
+                && no_internal_targets(&raw[k..], 11, &targets)
+            {
+                if let Some(target_off) = raw[k + 5].jump_target() {
+                    pending_jumps.push((pc, target_off));
+                    insts.push(DecodedInst {
+                        orig_ip,
+                        op: DecodedOp::ForEachNext,
+                        aux: 0,
+                        a: raw[k + 2].a_u8 as u16,
+                        b: raw[k + 1].a_u8 as u16,
+                        c: raw[k].a_u8 as u16,
+                        d: 0,
+                        ext: 0,
+                    });
+                    k += 11;
+                    continue;
+                }
             }
 
             // 2. IncMulCmpJumpLocal / IncCmpJumpLocal (tolerating 0..=4 trailing block Pops):
@@ -1146,30 +1224,56 @@ impl DecodedChunk {
                     k += 2;
                     continue;
                 }
+                if raw[k].op == OpCode::Invoke
+                    && raw[k].b_u8 == 1
+                    && raw[k + 1].op == OpCode::Pop
+                    && matches!(
+                        chunk.constants.get(raw[k].a_u16 as usize),
+                        Some(Value::Str(s)) if s.as_ref() == "push"
+                    )
+                {
+                    insts.push(DecodedInst {
+                        orig_ip,
+                        op: DecodedOp::ListPushPop,
+                        aux: 0,
+                        a: 0,
+                        b: 0,
+                        c: 0,
+                        d: 0,
+                        ext: 0,
+                    });
+                    k += 2;
+                    continue;
+                }
             }
 
-            // 14b. General `s = s + <expr>` append mark (`GetLocal s; <rhs not touching s>; Add|IAdd; SetLocal s; Pop`)
+            // 14b. General `s = s + <e1> [+ <e2> ...]` append mark:
+            //      `GetLocal s; <rhs1>; Add|IAdd; [<rhs2>; Add|IAdd; ...] SetLocal s; Pop`
             if raw[k].op == OpCode::GetLocal {
                 let s_slot = raw[k].a_u8;
                 let mut depth: i32 = 0;
+                let mut steps: Vec<usize> = Vec::new();
                 let mut found_end: Option<usize> = None;
-                let max_j = (raw.len().saturating_sub(k + 3)).min(16);
+                let max_j = (raw.len().saturating_sub(k + 3)).min(48);
                 for j in 1..=max_j {
                     let cur = &raw[k + j];
                     if targets.contains(&cur.off) {
                         break;
                     }
-                    if depth == 1
-                        && matches!(cur.op, OpCode::Add | OpCode::IAdd)
-                        && k + j + 2 < raw.len()
-                        && !targets.contains(&raw[k + j + 1].off)
-                        && !targets.contains(&raw[k + j + 2].off)
-                        && raw[k + j + 1].op == OpCode::SetLocal
-                        && raw[k + j + 1].a_u8 == s_slot
-                        && raw[k + j + 2].op == OpCode::Pop
-                    {
-                        found_end = Some(k + j);
-                        break;
+                    if depth == 1 && matches!(cur.op, OpCode::Add | OpCode::IAdd) {
+                        if k + j + 2 < raw.len()
+                            && !targets.contains(&raw[k + j + 1].off)
+                            && !targets.contains(&raw[k + j + 2].off)
+                            && raw[k + j + 1].op == OpCode::SetLocal
+                            && raw[k + j + 1].a_u8 == s_slot
+                            && raw[k + j + 2].op == OpCode::Pop
+                        {
+                            found_end = Some(k + j);
+                            break;
+                        }
+                        steps.push(k + j);
+                        depth = 0;
+                        continue;
                     }
                     let delta = match cur.op {
                         OpCode::GetLocal if cur.a_u8 != s_slot => 1,
@@ -1178,16 +1282,20 @@ impl DecodedChunk {
                         | OpCode::True
                         | OpCode::False
                         | OpCode::Null => 1,
+                        OpCode::Neg | OpCode::Not | OpCode::FieldGet if depth >= 1 => 0,
                         OpCode::Add
                         | OpCode::IAdd
                         | OpCode::Sub
                         | OpCode::Mul
                         | OpCode::Div
                         | OpCode::Mod
-                        | OpCode::IndexGet => -1,
-                        OpCode::Neg | OpCode::Not => 0,
-                        OpCode::Call => -(cur.a_u8 as i32),
-                        OpCode::Invoke => -(cur.b_u8 as i32),
+                        | OpCode::IndexGet
+                            if depth >= 2 =>
+                        {
+                            -1
+                        }
+                        OpCode::Call if depth > cur.a_u8 as i32 => -(cur.a_u8 as i32),
+                        OpCode::Invoke if depth > cur.b_u8 as i32 => -(cur.b_u8 as i32),
                         _ => break,
                     };
                     depth += delta;
@@ -1196,12 +1304,20 @@ impl DecodedChunk {
                     }
                 }
                 if let Some(end_k) = found_end {
-                    if let std::collections::hash_map::Entry::Vacant(e) =
-                        str_append_finishes.entry(end_k)
-                    {
-                        e.insert(s_slot as u16);
-                        // Ensure no multi-instruction rule in `k+1..end_k` fuses across `end_k`.
+                    let conflict = str_append_finishes.contains_key(&end_k)
+                        || str_append_steps.contains_key(&end_k)
+                        || steps.iter().any(|sk| {
+                            str_append_steps.contains_key(sk)
+                                || str_append_finishes.contains_key(sk)
+                        });
+                    if !conflict {
+                        str_append_finishes.insert(end_k, s_slot as u16);
+                        // Ensure no multi-instruction rule in `k+1..end_k` fuses across `end_k` or any `step_k`.
                         targets.insert(raw[end_k].off);
+                        for step_k in steps {
+                            str_append_steps.insert(step_k, s_slot as u16);
+                            targets.insert(raw[step_k].off);
+                        }
                         insts.push(DecodedInst {
                             orig_ip,
                             op: DecodedOp::StrAppendMark,
@@ -1519,6 +1635,26 @@ impl DecodedChunk {
                     orig_ip,
                     op: DecodedOp::Rotate,
                     aux: raw[k].a_u8,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
+                OpCode::Uncapture => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::Uncapture,
+                    aux: 0,
+                    a: raw[k].a_u8 as u16,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
+                OpCode::Len => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::Len,
+                    aux: 0,
                     a: 0,
                     b: 0,
                     c: 0,

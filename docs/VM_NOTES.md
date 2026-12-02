@@ -106,7 +106,7 @@ two_local_append_with_rhs_rebinds_and_reads`). `s = s + s` stays generic.
 Measured: 26.2 ms -> 11.6 ms at 30k appends, 69.0 -> 12.1 ms at 60k —
 scaling 2.63x -> 1.04x per doubling; all eight perf floors PASS.
 
-**Follow-up landed (Master Plan Phase 3):** linear `O(N)` string append now covers constant rhs (`StrAppendLocalConst`), two-local rhs (`BinOpLocal2Set`), and call-result rhs (`s = s + f(x)` via `StrAppendMark` / `StrAppendFinish` inside `run_decoded_loop`, keeping uncaptured pending locals alive across calls), plus matching `O(N)` append in the tree interpreter (`FastSlots`) and LLVM AOT (`spid3r_str_build` in-place tail append).
+**Follow-up landed (Master Plan Phase 3 + Round 2):** linear `O(N)` string append now covers constant rhs (`StrAppendLocalConst`), two-local rhs (`BinOpLocal2Set`), call-result rhs (`s = s + f(x)`), and arbitrary multi-part left-associative chains (`s = s + a + b + ...` via `StrAppendMark` / `StrAppendStep` / `StrAppendFinish` with rollback-safe `pending_str_tx` transactions inside `run_decoded_loop`), plus matching rollback-safe multi-part `O(N)` append in the tree interpreter (`FastSlots`) and LLVM AOT (`spid3r_str_build` in-place tail append with 32-slot `AOT_ROPE` ring). `DecodedOp` dispatch also covers `ForEachNext`, `Uncapture`, `Len`, `ListPushPop`, `Tuple`/`Matrix` indexing, and `Float`/mixed arithmetic.
 
 ## Phase 0 Disclosure: VM-1 Trial-Division Fingerprint (RESOLVED)
 

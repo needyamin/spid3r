@@ -313,8 +313,8 @@
         and <strong>Rust</strong>. Every timed run verifies deterministic checksums across all engines.
       </p>
       <div class="chips">
-        <span class="chip"><b>2026-11-26 12:15:03</b></span>
-        <span class="chip">spid3r 1.1.1 (language 1.1.1) · commit <code>df5b1bc</code></span>
+        <span class="chip"><b>2026-12-03 01:19:58</b></span>
+        <span class="chip">spid3r 1.5.5 (language 1.5.5) · commit <code>74ed1bf</code></span>
         <span class="chip">Intel(R) Core(TM) Ultra 7 265K &middot; 20 threads</span>
         <span class="chip">Windows-11-10.0.26300-SP0</span>
       </div>
@@ -323,17 +323,17 @@
     <div class="cards">
       <div class="card">
         <div class="k">Perf Gate</div>
-        <div class="v green">8/8 PASS</div>
-        <div class="n">1.9&times; min margin (strings) · 27.6&times; max (tasks)</div>
+        <div class="v green">10/10 PASS</div>
+        <div class="n">9.3&times; min margin (equality) · 27.4&times; max (tasks)</div>
       </div>
       <div class="card">
         <div class="k">CLI Cold Start</div>
-        <div class="v cyan">8.13 ms</div>
+        <div class="v cyan">7.93 ms</div>
         <div class="n">Tier-A ceiling &le; 8.5 ms (measured P-5: 8.099 ms)</div>
       </div>
       <div class="card">
         <div class="k">AOT vs VM Geomean</div>
-        <div class="v">1.93&times;</div>
+        <div class="v">2.59&times;</div>
         <div class="n">YamLLVM release speedup across gated workloads</div>
       </div>
       <div class="card">
@@ -351,7 +351,7 @@
     
     <h2 id="sec-arch"><span class="num">01</span>Enterprise Architecture &amp; Positioning</h2>
     <p class="section-lead">
-      One unified front end feeds four parity-pinned execution engines — AST oracle, 60-opcode bytecode VM,
+      One unified front end feeds four parity-pinned execution engines — AST oracle, 65-opcode bytecode VM,
       <strong>YamLLVM</strong> LLVM 23 AOT compiler, and dependency-free WebAssembly — paired with
       <strong>YamGC</strong> deterministic memory reclamation and a zero-dependency core build.
     </p>
@@ -368,13 +368,13 @@
         <tbody>
           <tr>
             <td class="name"><strong>YamLLVM AOT</strong><small><code>spid3r build</code> · <code>yamc</code> · <code>spid3r-self</code></small></td>
-            <td>LLVM 23 machine code, split SHA-256 staticlibs, 16-byte <code>ValueV2</code>, unboxed <code>list&lt;int|float&gt;</code></td>
+            <td>LLVM 23 machine code, split SHA-256 staticlibs, 16-byte <code>ValueV2</code>, guarded unannotated int specialization</td>
             <td>Compute services, CLI tools, self-contained single-file apps, C FFI (<code>extern fn</code>)</td>
             <td>Full user authority; SHA-256 staticlib pinning (exit 4 on tamper); opt-in <code>--allow-dlopen</code></td>
           </tr>
           <tr>
             <td class="name"><strong>Spid3r VM (<code>spvm</code>)</strong><small><code>spid3r run</code> · <code>exec</code> · <code>yamcvm</code></small></td>
-            <td>16-byte pre-decoded 60-opcode bytecode with fused superinstructions &amp; leaf call fast path</td>
+            <td>16-byte pre-decoded 65-opcode bytecode with fused superinstructions, frame pooling &amp; leaf call fast path</td>
             <td>Fast-start automation, untrusted script policy gating, portable v3 <code>.matrixc</code> artifacts</td>
             <td>SHA-256 verified bytecode (exit 4 on tamper); <code>--sandbox</code>, <code>--budget N</code>, <code>spid3r.ini</code></td>
           </tr>
@@ -385,10 +385,10 @@
             <td><code>Engine::deny_all()</code> default-deny capability allowlisting + saturating step budgets</td>
           </tr>
           <tr>
-            <td class="name"><strong>WebAssembly &amp; Packaging</strong><small><code>wasm32</code> · <code>spkg</code> · <code>YamGC</code></small></td>
+            <td class="name"><strong>WebAssembly &amp; Packaging</strong><small><code>wasm32</code> · <code>spkg</code> / <code>spkm</code> · <code>YamGC</code></small></td>
             <td>Zero-dep <code>spid3r.wasm</code> + 16-byte RC / 30-type cycle GC / <code>spider.lock</code></td>
             <td>Browser evaluation, sandboxed edge workers, reproducible vendored builds</td>
-            <td><code>spkg install</code> executes <strong>zero</strong> install-time build scripts; Ed25519 registry signatures</td>
+            <td><code>spkg</code> / <code>spkm install</code> executes <strong>zero</strong> install-time build scripts; Ed25519 registry signatures</td>
           </tr>
         </tbody>
       </table>
@@ -398,7 +398,7 @@
         <h3>Where Spid3r Excels</h3>
         <ul>
           <li><b>Zero external core dependencies:</b> Compiles clean via <code>--no-default-features</code> with static CRT linkage on shipped Windows binaries.</li>
-          <li><b>All-in-one batteries:</b> 26 embedded stdlib modules + 254 native builtins (SQLite, PostgreSQL SCRAM-SHA-256, MySQL 8, HTTP/WS/TLS, JSON/MsgPack/CBOR/Protobuf, BLAS).</li>
+          <li><b>All-in-one batteries:</b> 26 embedded stdlib modules + 268 native builtins (SQLite, PostgreSQL SCRAM-SHA-256, MySQL 8, HTTP/WS/TLS, JSON/MsgPack/CBOR/Protobuf, BLAS).</li>
           <li><b>Fast cold start:</b> Lazy stdlib/tzdata initialization keeps CLI startup under <code>8.5 ms</code>.</li>
         </ul>
       </div>
@@ -406,8 +406,8 @@
         <h3>Honest Structural Tradeoffs</h3>
         <ul>
           <li><b>Checked AOT safety:</b> Preserves signed <code>i64</code> overflow trapping, safepoint cancellation polling, and mutex-safe containers — unlike unchecked C/Rust raw loops.</li>
-          <li><b>No speculative JIT yet:</b> V8 / JVM / Rust <code>-O</code> outpace dynamic map/JSON loops where hidden classes or zero-cost structs apply.</li>
-          <li><b>Un-audited pure-Rust crypto:</b> Passing RFC vectors, awaiting independent audit (<code>R12.1</code>); transport TLS delegates to OS <code>native-tls</code>.</li>
+          <li><b>No speculative JIT yet:</b> V8 / JVM / Rust <code>-O</code> outpace dynamic method-dispatch and polymorphic object loops where inline hidden classes apply.</li>
+          <li><b>Standard hashing &amp; OS TLS:</b> Built-in hashing/KDF/Ed25519 primitives pass RFC vectors (awaiting external audit <code>R12.1</code>); transport TLS delegates strictly to OS <code>native-tls</code>.</li>
         </ul>
       </div>
     </div>
@@ -417,7 +417,7 @@
     <p class="section-lead">
       Measured fresh from <code>benchmarks/{spid3r,nodejs,php,python}/</code> (best of 5 runs per Spid3r engine,
       best of 5 for peers) and archived in <code>benchmarks/json/micro-suite.json</code>. Startup measured separately:
-      Spid3r CLI: <b>8.1 ms</b> · Spid3r AOT empty: <b>5.7 ms</b> · Node 26.11.1: <b>29.2 ms</b> · PHP 8.3.33: <b>22.5 ms</b> · Python 3.15.0: <b>15.5 ms</b>.
+      Spid3r CLI: <b>7.9 ms</b> · Spid3r AOT empty: <b>5.7 ms</b> · Node 26.11.1: <b>29.7 ms</b> · PHP 8.3.33: <b>22.1 ms</b> · Python 3.15.0: <b>16.5 ms</b>.
     </p>
 
     <div class="panel">
@@ -428,7 +428,7 @@
       <div class="legend">
         <span class="legend-item"><i class="aot"></i>Spid3r AOT (YamLLVM)</span><span class="legend-item"><i class="spid3r"></i>Spid3r VM (spvm)</span><span class="legend-item"><i class="nodejs"></i>Node.js 26.11.1</span><span class="legend-item"><i class="php"></i>PHP 8.3.33</span><span class="legend-item"><i class="python"></i>Python 3.15.0</span>
       </div>
-      <svg class="chart" viewBox="0 0 778 1178" role="img" aria-label="Startup-adjusted compute time per benchmark, log scale, lower is faster"><title>Startup-adjusted compute time per benchmark (ms, log scale)</title><rect x="0" y="6.0" width="778" height="104.0" rx="6" class="chart-band"/><rect x="0" y="234.0" width="778" height="104.0" rx="6" class="chart-band"/><rect x="0" y="462.0" width="778" height="104.0" rx="6" class="chart-band"/><rect x="0" y="690.0" width="778" height="104.0" rx="6" class="chart-band"/><rect x="0" y="918.0" width="778" height="104.0" rx="6" class="chart-band"/><line x1="108.0" y1="8" x2="108.0" y2="1140" class="grid"/><text x="108.0" y="1156.0" class="chart-tick" text-anchor="middle">1 ms</text><line x1="222.5" y1="8" x2="222.5" y2="1140" class="grid"/><text x="222.5" y="1156.0" class="chart-tick" text-anchor="middle">3 ms</text><line x1="348.0" y1="8" x2="348.0" y2="1140" class="grid"/><text x="348.0" y="1156.0" class="chart-tick" text-anchor="middle">10 ms</text><line x1="462.6" y1="8" x2="462.6" y2="1140" class="grid"/><text x="462.6" y="1156.0" class="chart-tick" text-anchor="middle">30 ms</text><line x1="588.1" y1="8" x2="588.1" y2="1140" class="grid"/><text x="588.1" y="1156.0" class="chart-tick" text-anchor="middle">100 ms</text><text x="368.0" y="1174.0" class="chart-axis-cap" text-anchor="middle">Compute time (ms, logarithmic scale &mdash; shorter is faster)</text><text x="8" y="62.0" class="chart-label">arith</text><rect x="108.0" y="10.0" width="27.5" height="14" rx="3" class="bar aot"><title>arith &middot; Spid3r AOT (YamLLVM): 1.30 ms</title></rect><text x="142.5" y="22.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 1.30 ms</text><rect x="108.0" y="30.0" width="265.6" height="14" rx="3" class="bar spid3r"><title>arith &middot; Spid3r VM (spvm): 12.8 ms</title></rect><text x="380.6" y="42.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 12.8 ms</text><rect x="108.0" y="50.0" width="272.9" height="14" rx="3" class="bar nodejs"><title>arith &middot; Node.js 26.11.1: 13.7 ms</title></rect><text x="387.9" y="62.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 13.7 ms</text><rect x="108.0" y="70.0" width="311.6" height="14" rx="3" class="bar php"><title>arith &middot; PHP 8.3.33: 19.9 ms</title></rect><text x="426.6" y="82.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 19.9 ms</text><rect x="108.0" y="90.0" width="384.7" height="14" rx="3" class="bar python"><title>arith &middot; Python 3.15.0: 40.0 ms</title></rect><text x="499.7" y="102.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 40.0 ms</text><text x="8" y="176.0" class="chart-label">methods</text><rect x="108.0" y="124.0" width="344.1" height="14" rx="3" class="bar aot"><title>methods &middot; Spid3r AOT (YamLLVM): 27.1 ms</title></rect><text x="459.1" y="136.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 27.1 ms</text><rect x="108.0" y="144.0" width="269.4" height="14" rx="3" class="bar spid3r"><title>methods &middot; Spid3r VM (spvm): 13.2 ms</title></rect><text x="384.4" y="156.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 13.2 ms</text><rect x="108.0" y="164.0" width="167.1" height="14" rx="3" class="bar nodejs"><title>methods &middot; Node.js 26.11.1: 4.97 ms</title></rect><text x="282.1" y="176.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 4.97 ms</text><rect x="108.0" y="184.0" width="227.1" height="14" rx="3" class="bar php"><title>methods &middot; PHP 8.3.33: 8.83 ms</title></rect><text x="342.1" y="196.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 8.83 ms</text><rect x="108.0" y="204.0" width="198.0" height="14" rx="3" class="bar python"><title>methods &middot; Python 3.15.0: 6.68 ms</title></rect><text x="313.0" y="216.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 6.68 ms</text><text x="8" y="290.0" class="chart-label">strings</text><rect x="108.0" y="238.0" width="372.0" height="14" rx="3" class="bar aot"><title>strings &middot; Spid3r AOT (YamLLVM): 35.5 ms</title></rect><text x="487.0" y="250.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 35.5 ms</text><rect x="108.0" y="258.0" width="484.9" height="14" rx="3" class="bar spid3r"><title>strings &middot; Spid3r VM (spvm): 104.8 ms</title></rect><text x="599.9" y="270.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 104.8 ms</text><rect x="108.0" y="278.0" width="207.7" height="14" rx="3" class="bar nodejs"><title>strings &middot; Node.js 26.11.1: 7.33 ms</title></rect><text x="322.7" y="290.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 7.33 ms</text><rect x="108.0" y="298.0" width="203.7" height="14" rx="3" class="bar php"><title>strings &middot; PHP 8.3.33: 7.06 ms</title></rect><text x="318.7" y="310.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 7.06 ms</text><rect x="108.0" y="318.0" width="132.2" height="14" rx="3" class="bar python"><title>strings &middot; Python 3.15.0: 3.55 ms</title></rect><text x="247.2" y="330.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 3.55 ms</text><text x="8" y="404.0" class="chart-label">list</text><rect x="108.0" y="352.0" width="206.4" height="14" rx="3" class="bar aot"><title>list &middot; Spid3r AOT (YamLLVM): 7.24 ms</title></rect><text x="321.4" y="364.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 7.24 ms</text><rect x="108.0" y="372.0" width="310.8" height="14" rx="3" class="bar spid3r"><title>list &middot; Spid3r VM (spvm): 19.7 ms</title></rect><text x="425.8" y="384.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 19.7 ms</text><rect x="108.0" y="392.0" width="217.9" height="14" rx="3" class="bar nodejs"><title>list &middot; Node.js 26.11.1: 8.09 ms</title></rect><text x="332.9" y="404.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 8.09 ms</text><rect x="108.0" y="412.0" width="166.0" height="14" rx="3" class="bar php"><title>list &middot; PHP 8.3.33: 4.92 ms</title></rect><text x="281.0" y="424.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 4.92 ms</text><rect x="108.0" y="432.0" width="196.4" height="14" rx="3" class="bar python"><title>list &middot; Python 3.15.0: 6.58 ms</title></rect><text x="311.4" y="444.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 6.58 ms</text><text x="8" y="518.0" class="chart-label">map</text><rect x="108.0" y="466.0" width="198.8" height="14" rx="3" class="bar aot"><title>map &middot; Spid3r AOT (YamLLVM): 6.73 ms</title></rect><text x="313.8" y="478.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 6.73 ms</text><rect x="108.0" y="486.0" width="267.8" height="14" rx="3" class="bar spid3r"><title>map &middot; Spid3r VM (spvm): 13.1 ms</title></rect><text x="382.8" y="498.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 13.1 ms</text><rect x="108.0" y="506.0" width="247.0" height="14" rx="3" class="bar nodejs"><title>map &middot; Node.js 26.11.1: 10.7 ms</title></rect><text x="362.0" y="518.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 10.7 ms</text><rect x="108.0" y="526.0" width="106.9" height="14" rx="3" class="bar php"><title>map &middot; PHP 8.3.33: 2.79 ms</title></rect><text x="221.9" y="538.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 2.79 ms</text><rect x="108.0" y="546.0" width="151.0" height="14" rx="3" class="bar python"><title>map &middot; Python 3.15.0: 4.26 ms</title></rect><text x="266.0" y="558.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 4.26 ms</text><text x="8" y="632.0" class="chart-label">closures</text><rect x="108.0" y="580.0" width="146.1" height="14" rx="3" class="bar aot"><title>closures &middot; Spid3r AOT (YamLLVM): 4.06 ms</title></rect><text x="261.1" y="592.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 4.06 ms</text><rect x="108.0" y="600.0" width="150.7" height="14" rx="3" class="bar spid3r"><title>closures &middot; Spid3r VM (spvm): 4.24 ms</title></rect><text x="265.7" y="612.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 4.24 ms</text><rect x="108.0" y="620.0" width="180.8" height="14" rx="3" class="bar nodejs"><title>closures &middot; Node.js 26.11.1: 5.66 ms</title></rect><text x="295.8" y="632.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 5.66 ms</text><rect x="108.0" y="640.0" width="42.1" height="14" rx="3" class="bar php"><title>closures &middot; PHP 8.3.33: 1.50 ms</title></rect><text x="157.1" y="652.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 1.50 ms</text><rect x="108.0" y="660.0" width="76.8" height="14" rx="3" class="bar python"><title>closures &middot; Python 3.15.0: 2.09 ms</title></rect><text x="191.8" y="672.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 2.09 ms</text><text x="8" y="746.0" class="chart-label">json</text><rect x="108.0" y="694.0" width="148.1" height="14" rx="3" class="bar aot"><title>json &middot; Spid3r AOT (YamLLVM): 4.14 ms</title></rect><text x="263.1" y="706.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 4.14 ms</text><rect x="108.0" y="714.0" width="167.4" height="14" rx="3" class="bar spid3r"><title>json &middot; Spid3r VM (spvm): 4.98 ms</title></rect><text x="282.4" y="726.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 4.98 ms</text><rect x="108.0" y="734.0" width="206.9" height="14" rx="3" class="bar nodejs"><title>json &middot; Node.js 26.11.1: 7.28 ms</title></rect><text x="321.9" y="746.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 7.28 ms</text><rect x="108.0" y="754.0" width="105.9" height="14" rx="3" class="bar php"><title>json &middot; PHP 8.3.33: 2.76 ms</title></rect><text x="220.9" y="766.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 2.76 ms</text><rect x="108.0" y="774.0" width="293.2" height="14" rx="3" class="bar python"><title>json &middot; Python 3.15.0: 16.6 ms</title></rect><text x="408.2" y="786.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 16.6 ms</text><text x="8" y="860.0" class="chart-label">tasks</text><rect x="108.0" y="808.0" width="70.1" height="14" rx="3" class="bar aot"><title>tasks &middot; Spid3r AOT (YamLLVM): 1.96 ms</title></rect><text x="185.1" y="820.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 1.96 ms</text><rect x="108.0" y="828.0" width="143.5" height="14" rx="3" class="bar spid3r"><title>tasks &middot; Spid3r VM (spvm): 3.96 ms</title></rect><text x="258.5" y="840.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 3.96 ms</text><rect x="108.0" y="848.0" width="318.0" height="14" rx="3" class="bar nodejs"><title>tasks &middot; Node.js 26.11.1: 21.1 ms</title></rect><text x="433.0" y="860.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 21.1 ms</text><rect x="108.0" y="868.0" width="76.4" height="14" rx="3" class="bar php"><title>tasks &middot; PHP 8.3.33: 2.08 ms</title></rect><text x="191.4" y="880.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 2.08 ms</text><rect x="108.0" y="888.0" width="246.5" height="14" rx="3" class="bar python"><title>tasks &middot; Python 3.15.0: 10.6 ms</title></rect><text x="361.5" y="900.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 10.6 ms</text><text x="8" y="974.0" class="chart-label">equality</text><rect x="108.0" y="942.0" width="261.9" height="14" rx="3" class="bar spid3r"><title>equality &middot; Spid3r VM (spvm): 12.3 ms</title></rect><text x="376.9" y="954.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 12.3 ms</text><text x="8" y="1088.0" class="chart-label">set</text><rect x="108.0" y="1056.0" width="100.3" height="14" rx="3" class="bar spid3r"><title>set &middot; Spid3r VM (spvm): 2.62 ms</title></rect><text x="215.3" y="1068.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 2.62 ms</text></svg>
+      <svg class="chart" viewBox="0 0 778 1178" role="img" aria-label="Startup-adjusted compute time per benchmark, log scale, lower is faster"><title>Startup-adjusted compute time per benchmark (ms, log scale)</title><rect x="0" y="6.0" width="778" height="104.0" rx="6" class="chart-band"/><rect x="0" y="234.0" width="778" height="104.0" rx="6" class="chart-band"/><rect x="0" y="462.0" width="778" height="104.0" rx="6" class="chart-band"/><rect x="0" y="690.0" width="778" height="104.0" rx="6" class="chart-band"/><rect x="0" y="918.0" width="778" height="104.0" rx="6" class="chart-band"/><line x1="141.9" y1="8" x2="141.9" y2="1140" class="grid"/><text x="141.9" y="1156.0" class="chart-tick" text-anchor="middle">0.3 ms</text><line x1="242.7" y1="8" x2="242.7" y2="1140" class="grid"/><text x="242.7" y="1156.0" class="chart-tick" text-anchor="middle">1 ms</text><line x1="334.6" y1="8" x2="334.6" y2="1140" class="grid"/><text x="334.6" y="1156.0" class="chart-tick" text-anchor="middle">3 ms</text><line x1="435.3" y1="8" x2="435.3" y2="1140" class="grid"/><text x="435.3" y="1156.0" class="chart-tick" text-anchor="middle">10 ms</text><line x1="527.3" y1="8" x2="527.3" y2="1140" class="grid"/><text x="527.3" y="1156.0" class="chart-tick" text-anchor="middle">30 ms</text><line x1="628.0" y1="8" x2="628.0" y2="1140" class="grid"/><text x="628.0" y="1156.0" class="chart-tick" text-anchor="middle">100 ms</text><text x="368.0" y="1174.0" class="chart-axis-cap" text-anchor="middle">Compute time (ms, logarithmic scale &mdash; shorter is faster)</text><text x="8" y="62.0" class="chart-label">arith</text><rect x="108.0" y="10.0" width="156.6" height="14" rx="3" class="bar aot"><title>arith &middot; Spid3r AOT (YamLLVM): 1.30 ms</title></rect><text x="271.6" y="22.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 1.30 ms</text><rect x="108.0" y="30.0" width="370.0" height="14" rx="3" class="bar spid3r"><title>arith &middot; Spid3r VM (spvm): 16.6 ms</title></rect><text x="485.0" y="42.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 16.6 ms</text><rect x="108.0" y="50.0" width="328.7" height="14" rx="3" class="bar nodejs"><title>arith &middot; Node.js 26.11.1: 10.2 ms</title></rect><text x="443.7" y="62.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 10.2 ms</text><rect x="108.0" y="70.0" width="373.6" height="14" rx="3" class="bar php"><title>arith &middot; PHP 8.3.33: 17.4 ms</title></rect><text x="488.6" y="82.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 17.4 ms</text><rect x="108.0" y="90.0" width="440.4" height="14" rx="3" class="bar python"><title>arith &middot; Python 3.15.0: 38.6 ms</title></rect><text x="555.4" y="102.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 38.6 ms</text><text x="8" y="176.0" class="chart-label">methods</text><rect x="108.0" y="124.0" width="410.4" height="14" rx="3" class="bar aot"><title>methods &middot; Spid3r AOT (YamLLVM): 27.0 ms</title></rect><text x="525.4" y="136.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 27.0 ms</text><rect x="108.0" y="144.0" width="354.1" height="14" rx="3" class="bar spid3r"><title>methods &middot; Spid3r VM (spvm): 13.8 ms</title></rect><text x="469.1" y="156.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 13.8 ms</text><rect x="108.0" y="164.0" width="243.8" height="14" rx="3" class="bar nodejs"><title>methods &middot; Node.js 26.11.1: 3.69 ms</title></rect><text x="358.8" y="176.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 3.69 ms</text><rect x="108.0" y="184.0" width="320.2" height="14" rx="3" class="bar php"><title>methods &middot; PHP 8.3.33: 9.18 ms</title></rect><text x="435.2" y="196.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 9.18 ms</text><rect x="108.0" y="204.0" width="273.2" height="14" rx="3" class="bar python"><title>methods &middot; Python 3.15.0: 5.24 ms</title></rect><text x="388.2" y="216.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 5.24 ms</text><text x="8" y="290.0" class="chart-label">strings</text><rect x="108.0" y="238.0" width="110.6" height="14" rx="3" class="bar aot"><title>strings &middot; Spid3r AOT (YamLLVM): 0.75 ms</title></rect><text x="225.6" y="250.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 0.75 ms</text><rect x="108.0" y="258.0" width="220.4" height="14" rx="3" class="bar spid3r"><title>strings &middot; Spid3r VM (spvm): 2.79 ms</title></rect><text x="335.4" y="270.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 2.79 ms</text><rect x="108.0" y="278.0" width="275.3" height="14" rx="3" class="bar nodejs"><title>strings &middot; Node.js 26.11.1: 5.37 ms</title></rect><text x="390.3" y="290.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 5.37 ms</text><rect x="108.0" y="298.0" width="246.1" height="14" rx="3" class="bar php"><title>strings &middot; PHP 8.3.33: 3.79 ms</title></rect><text x="361.1" y="310.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 3.79 ms</text><rect x="108.0" y="318.0" width="70.1" height="14" rx="3" class="bar python"><title>strings &middot; Python 3.15.0: 0.46 ms</title></rect><text x="185.1" y="330.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 0.46 ms</text><text x="8" y="404.0" class="chart-label">list</text><rect x="108.0" y="352.0" width="302.1" height="14" rx="3" class="bar aot"><title>list &middot; Spid3r AOT (YamLLVM): 7.39 ms</title></rect><text x="417.1" y="364.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 7.39 ms</text><rect x="108.0" y="372.0" width="353.2" height="14" rx="3" class="bar spid3r"><title>list &middot; Spid3r VM (spvm): 13.6 ms</title></rect><text x="468.2" y="384.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 13.6 ms</text><rect x="108.0" y="392.0" width="288.8" height="14" rx="3" class="bar nodejs"><title>list &middot; Node.js 26.11.1: 6.31 ms</title></rect><text x="403.8" y="404.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 6.31 ms</text><rect x="108.0" y="412.0" width="241.7" height="14" rx="3" class="bar php"><title>list &middot; PHP 8.3.33: 3.59 ms</title></rect><text x="356.7" y="424.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 3.59 ms</text><rect x="108.0" y="432.0" width="273.9" height="14" rx="3" class="bar python"><title>list &middot; Python 3.15.0: 5.28 ms</title></rect><text x="388.9" y="444.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 5.28 ms</text><text x="8" y="518.0" class="chart-label">map</text><rect x="108.0" y="466.0" width="294.9" height="14" rx="3" class="bar aot"><title>map &middot; Spid3r AOT (YamLLVM): 6.79 ms</title></rect><text x="409.9" y="478.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 6.79 ms</text><rect x="108.0" y="486.0" width="350.6" height="14" rx="3" class="bar spid3r"><title>map &middot; Spid3r VM (spvm): 13.2 ms</title></rect><text x="465.6" y="498.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 13.2 ms</text><rect x="108.0" y="506.0" width="332.1" height="14" rx="3" class="bar nodejs"><title>map &middot; Node.js 26.11.1: 10.6 ms</title></rect><text x="447.1" y="518.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 10.6 ms</text><rect x="108.0" y="526.0" width="241.0" height="14" rx="3" class="bar php"><title>map &middot; PHP 8.3.33: 3.56 ms</title></rect><text x="356.0" y="538.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 3.56 ms</text><rect x="108.0" y="546.0" width="250.7" height="14" rx="3" class="bar python"><title>map &middot; Python 3.15.0: 4.00 ms</title></rect><text x="365.7" y="558.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 4.00 ms</text><text x="8" y="632.0" class="chart-label">closures</text><rect x="108.0" y="580.0" width="254.3" height="14" rx="3" class="bar aot"><title>closures &middot; Spid3r AOT (YamLLVM): 4.18 ms</title></rect><text x="369.3" y="592.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 4.18 ms</text><rect x="108.0" y="600.0" width="266.5" height="14" rx="3" class="bar spid3r"><title>closures &middot; Spid3r VM (spvm): 4.83 ms</title></rect><text x="381.5" y="612.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 4.83 ms</text><rect x="108.0" y="620.0" width="268.8" height="14" rx="3" class="bar nodejs"><title>closures &middot; Node.js 26.11.1: 4.97 ms</title></rect><text x="383.8" y="632.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 4.97 ms</text><rect x="108.0" y="640.0" width="190.5" height="14" rx="3" class="bar php"><title>closures &middot; PHP 8.3.33: 1.95 ms</title></rect><text x="305.5" y="652.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 1.95 ms</text><rect x="108.0" y="660.0" width="167.0" height="14" rx="3" class="bar python"><title>closures &middot; Python 3.15.0: 1.47 ms</title></rect><text x="282.0" y="672.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 1.47 ms</text><text x="8" y="746.0" class="chart-label">json</text><rect x="108.0" y="694.0" width="254.0" height="14" rx="3" class="bar aot"><title>json &middot; Spid3r AOT (YamLLVM): 4.16 ms</title></rect><text x="369.0" y="706.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 4.16 ms</text><rect x="108.0" y="714.0" width="296.2" height="14" rx="3" class="bar spid3r"><title>json &middot; Spid3r VM (spvm): 6.89 ms</title></rect><text x="411.2" y="726.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 6.89 ms</text><rect x="108.0" y="734.0" width="270.7" height="14" rx="3" class="bar nodejs"><title>json &middot; Node.js 26.11.1: 5.08 ms</title></rect><text x="385.7" y="746.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 5.08 ms</text><rect x="108.0" y="754.0" width="193.7" height="14" rx="3" class="bar php"><title>json &middot; PHP 8.3.33: 2.03 ms</title></rect><text x="308.7" y="766.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 2.03 ms</text><rect x="108.0" y="774.0" width="358.4" height="14" rx="3" class="bar python"><title>json &middot; Python 3.15.0: 14.5 ms</title></rect><text x="473.4" y="786.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 14.5 ms</text><text x="8" y="860.0" class="chart-label">tasks</text><rect x="108.0" y="808.0" width="197.2" height="14" rx="3" class="bar aot"><title>tasks &middot; Spid3r AOT (YamLLVM): 2.11 ms</title></rect><text x="312.2" y="820.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 2.11 ms</text><rect x="108.0" y="828.0" width="255.0" height="14" rx="3" class="bar spid3r"><title>tasks &middot; Spid3r VM (spvm): 4.21 ms</title></rect><text x="370.0" y="840.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 4.21 ms</text><rect x="108.0" y="848.0" width="375.6" height="14" rx="3" class="bar nodejs"><title>tasks &middot; Node.js 26.11.1: 17.8 ms</title></rect><text x="490.6" y="860.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 17.8 ms</text><rect x="108.0" y="868.0" width="133.7" height="14" rx="3" class="bar php"><title>tasks &middot; PHP 8.3.33: 0.99 ms</title></rect><text x="248.7" y="880.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 0.99 ms</text><rect x="108.0" y="888.0" width="298.4" height="14" rx="3" class="bar python"><title>tasks &middot; Python 3.15.0: 7.07 ms</title></rect><text x="413.4" y="900.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 7.07 ms</text><text x="8" y="974.0" class="chart-label">equality</text><rect x="108.0" y="922.0" width="134.0" height="14" rx="3" class="bar aot"><title>equality &middot; Spid3r AOT (YamLLVM): 0.99 ms</title></rect><text x="249.0" y="934.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 0.99 ms</text><rect x="108.0" y="942.0" width="352.4" height="14" rx="3" class="bar spid3r"><title>equality &middot; Spid3r VM (spvm): 13.5 ms</title></rect><text x="467.4" y="954.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 13.5 ms</text><text x="8" y="1088.0" class="chart-label">set</text><rect x="108.0" y="1036.0" width="126.8" height="14" rx="3" class="bar aot"><title>set &middot; Spid3r AOT (YamLLVM): 0.91 ms</title></rect><text x="241.8" y="1048.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 0.91 ms</text><rect x="108.0" y="1056.0" width="218.6" height="14" rx="3" class="bar spid3r"><title>set &middot; Spid3r VM (spvm): 2.73 ms</title></rect><text x="333.6" y="1068.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 2.73 ms</text></svg>
     </div>
 
     <div class="toolbar">
@@ -464,92 +464,92 @@
           <tr data-bench="arith">
           <td class="name">Arithmetic &amp; Loop<small>2M-iteration integer accumulation loop</small></td>
           <td class="mono col-aot">1.30&nbsp;ms</td>
-          <td class="mono col-vm">12.8&nbsp;ms</td>
-          <td class="mono col-tree">46.7&nbsp;ms</td>
-          <td class="mono col-nodejs">13.7&nbsp;ms</td>
-          <td class="mono col-php">19.9&nbsp;ms</td>
-          <td class="mono col-python">40.0&nbsp;ms</td>
-          <td class="mono col-ratio">0.64&times;</td>
+          <td class="mono col-vm">16.6&nbsp;ms</td>
+          <td class="mono col-tree">79.3&nbsp;ms</td>
+          <td class="mono col-nodejs">10.2&nbsp;ms</td>
+          <td class="mono col-php">17.4&nbsp;ms</td>
+          <td class="mono col-python">38.6&nbsp;ms</td>
+          <td class="mono col-ratio">0.96&times;</td>
         </tr><tr data-bench="methods">
           <td class="name">Method Dispatch<small>200K method calls on objects</small></td>
-          <td class="mono col-aot">27.1&nbsp;ms</td>
-          <td class="mono col-vm">13.2&nbsp;ms</td>
-          <td class="mono col-tree">98.6&nbsp;ms</td>
-          <td class="mono col-nodejs">4.97&nbsp;ms</td>
-          <td class="mono col-php">8.83&nbsp;ms</td>
-          <td class="mono col-python">6.68&nbsp;ms</td>
+          <td class="mono col-aot">27.0&nbsp;ms</td>
+          <td class="mono col-vm">13.8&nbsp;ms</td>
+          <td class="mono col-tree">96.0&nbsp;ms</td>
+          <td class="mono col-nodejs">3.69&nbsp;ms</td>
+          <td class="mono col-php">9.18&nbsp;ms</td>
+          <td class="mono col-python">5.24&nbsp;ms</td>
           <td class="mono col-ratio">1.50&times;</td>
         </tr><tr data-bench="strings">
           <td class="name">String Building<small>30K string concatenations and slices</small></td>
-          <td class="mono col-aot">35.5&nbsp;ms</td>
-          <td class="mono col-vm">104.8&nbsp;ms</td>
-          <td class="mono col-tree">99.4&nbsp;ms</td>
-          <td class="mono col-nodejs">7.33&nbsp;ms</td>
-          <td class="mono col-php">7.06&nbsp;ms</td>
-          <td class="mono col-python">3.55&nbsp;ms</td>
-          <td class="mono col-ratio">14.84&times;</td>
+          <td class="mono col-aot">0.75&nbsp;ms</td>
+          <td class="mono col-vm">2.79&nbsp;ms</td>
+          <td class="mono col-tree">3.48&nbsp;ms</td>
+          <td class="mono col-nodejs">5.37&nbsp;ms</td>
+          <td class="mono col-php">3.79&nbsp;ms</td>
+          <td class="mono col-python">0.46&nbsp;ms</td>
+          <td class="mono col-ratio">0.74&times;</td>
         </tr><tr data-bench="list">
           <td class="name">List Churn<small>200K pushes then pops, summing values</small></td>
-          <td class="mono col-aot">7.24&nbsp;ms</td>
-          <td class="mono col-vm">19.7&nbsp;ms</td>
-          <td class="mono col-tree">30.4&nbsp;ms</td>
-          <td class="mono col-nodejs">8.09&nbsp;ms</td>
-          <td class="mono col-php">4.92&nbsp;ms</td>
-          <td class="mono col-python">6.58&nbsp;ms</td>
-          <td class="mono col-ratio">4.01&times;</td>
+          <td class="mono col-aot">7.39&nbsp;ms</td>
+          <td class="mono col-vm">13.6&nbsp;ms</td>
+          <td class="mono col-tree">32.6&nbsp;ms</td>
+          <td class="mono col-nodejs">6.31&nbsp;ms</td>
+          <td class="mono col-php">3.59&nbsp;ms</td>
+          <td class="mono col-python">5.28&nbsp;ms</td>
+          <td class="mono col-ratio">3.79&times;</td>
         </tr><tr data-bench="map">
           <td class="name">Map / Dict<small>40K hash inserts and lookups</small></td>
-          <td class="mono col-aot">6.73&nbsp;ms</td>
-          <td class="mono col-vm">13.1&nbsp;ms</td>
-          <td class="mono col-tree">16.0&nbsp;ms</td>
-          <td class="mono col-nodejs">10.7&nbsp;ms</td>
-          <td class="mono col-php">2.79&nbsp;ms</td>
-          <td class="mono col-python">4.26&nbsp;ms</td>
-          <td class="mono col-ratio">4.68&times;</td>
+          <td class="mono col-aot">6.79&nbsp;ms</td>
+          <td class="mono col-vm">13.2&nbsp;ms</td>
+          <td class="mono col-tree">16.3&nbsp;ms</td>
+          <td class="mono col-nodejs">10.6&nbsp;ms</td>
+          <td class="mono col-php">3.56&nbsp;ms</td>
+          <td class="mono col-python">4.00&nbsp;ms</td>
+          <td class="mono col-ratio">3.71&times;</td>
         </tr><tr data-bench="closures">
           <td class="name">Closures<small>40K closure allocations and calls</small></td>
-          <td class="mono col-aot">4.06&nbsp;ms</td>
-          <td class="mono col-vm">4.24&nbsp;ms</td>
-          <td class="mono col-tree">45.0&nbsp;ms</td>
-          <td class="mono col-nodejs">5.66&nbsp;ms</td>
-          <td class="mono col-php">1.50&nbsp;ms</td>
-          <td class="mono col-python">2.09&nbsp;ms</td>
-          <td class="mono col-ratio">2.83&times;</td>
+          <td class="mono col-aot">4.18&nbsp;ms</td>
+          <td class="mono col-vm">4.83&nbsp;ms</td>
+          <td class="mono col-tree">44.3&nbsp;ms</td>
+          <td class="mono col-nodejs">4.97&nbsp;ms</td>
+          <td class="mono col-php">1.95&nbsp;ms</td>
+          <td class="mono col-python">1.47&nbsp;ms</td>
+          <td class="mono col-ratio">2.48&times;</td>
         </tr><tr data-bench="json">
           <td class="name">JSON Encode / Decode<small>2K encode/decode round-trips</small></td>
-          <td class="mono col-aot">4.14&nbsp;ms</td>
-          <td class="mono col-vm">4.98&nbsp;ms</td>
-          <td class="mono col-tree">5.87&nbsp;ms</td>
-          <td class="mono col-nodejs">7.28&nbsp;ms</td>
-          <td class="mono col-php">2.76&nbsp;ms</td>
-          <td class="mono col-python">16.6&nbsp;ms</td>
-          <td class="mono col-ratio">1.80&times;</td>
+          <td class="mono col-aot">4.16&nbsp;ms</td>
+          <td class="mono col-vm">6.89&nbsp;ms</td>
+          <td class="mono col-tree">6.68&nbsp;ms</td>
+          <td class="mono col-nodejs">5.08&nbsp;ms</td>
+          <td class="mono col-php">2.03&nbsp;ms</td>
+          <td class="mono col-python">14.5&nbsp;ms</td>
+          <td class="mono col-ratio">3.40&times;</td>
         </tr><tr data-bench="tasks">
           <td class="name">Spawn &amp; Join<small>2K spawn/channel task round-trips</small></td>
-          <td class="mono col-aot">1.96&nbsp;ms</td>
-          <td class="mono col-vm">3.96&nbsp;ms</td>
-          <td class="mono col-tree">4.22&nbsp;ms</td>
-          <td class="mono col-nodejs">21.1&nbsp;ms</td>
-          <td class="mono col-php">2.08&nbsp;ms</td>
-          <td class="mono col-python">10.6&nbsp;ms</td>
-          <td class="mono col-ratio">1.90&times;</td>
+          <td class="mono col-aot">2.11&nbsp;ms</td>
+          <td class="mono col-vm">4.21&nbsp;ms</td>
+          <td class="mono col-tree">4.71&nbsp;ms</td>
+          <td class="mono col-nodejs">17.8&nbsp;ms</td>
+          <td class="mono col-php">0.99&nbsp;ms</td>
+          <td class="mono col-python">7.07&nbsp;ms</td>
+          <td class="mono col-ratio">4.26&times;</td>
         </tr><tr data-bench="equality">
-          <td class="name">equality<small></small></td>
-          <td class="mono col-aot">&mdash;&nbsp;ms</td>
-          <td class="mono col-vm">12.3&nbsp;ms</td>
-          <td class="mono col-tree">18.6&nbsp;ms</td>
-          <td class="mono col-nodejs">&mdash;&nbsp;ms</td>
-          <td class="mono col-php">&mdash;&nbsp;ms</td>
-          <td class="mono col-python">&mdash;&nbsp;ms</td>
+          <td class="name">Scalar Equality<small>100K dynamic/scalar equality checks</small></td>
+          <td class="mono col-aot">0.99&nbsp;ms</td>
+          <td class="mono col-vm">13.5&nbsp;ms</td>
+          <td class="mono col-tree">18.0&nbsp;ms</td>
+          <td class="mono col-nodejs">&mdash;</td>
+          <td class="mono col-php">&mdash;</td>
+          <td class="mono col-python">&mdash;</td>
           <td class="mono col-ratio">&mdash;</td>
         </tr><tr data-bench="set">
-          <td class="name">set<small></small></td>
-          <td class="mono col-aot">&mdash;&nbsp;ms</td>
-          <td class="mono col-vm">2.62&nbsp;ms</td>
-          <td class="mono col-tree">2.03&nbsp;ms</td>
-          <td class="mono col-nodejs">&mdash;&nbsp;ms</td>
-          <td class="mono col-php">&mdash;&nbsp;ms</td>
-          <td class="mono col-python">&mdash;&nbsp;ms</td>
+          <td class="name">Set Probes<small>5K hash set inserts and membership probes</small></td>
+          <td class="mono col-aot">0.91&nbsp;ms</td>
+          <td class="mono col-vm">2.73&nbsp;ms</td>
+          <td class="mono col-tree">2.85&nbsp;ms</td>
+          <td class="mono col-nodejs">&mdash;</td>
+          <td class="mono col-php">&mdash;</td>
+          <td class="mono col-python">&mdash;</td>
           <td class="mono col-ratio">&mdash;</td>
         </tr>
         </tbody>
@@ -557,7 +557,7 @@
     </div>
 
     <details>
-      <summary>In-Tree Performance Gate Margins (<code>8/8 PASS</code>)</summary>
+      <summary>In-Tree Performance Gate Margins (<code>10/10 PASS</code>)</summary>
       <div class="table-wrap" style="margin-top:10px">
         <table>
           <thead>
@@ -575,34 +575,34 @@
             <tr>
           <td class="name">Arithmetic &amp; Loop<small>2M-iteration integer accumulation loop</small></td>
           <td class="mono">2,000,000</td>
-          <td class="mono">95.66M<span class="dim">/s</span></td>
+          <td class="mono">81.37M<span class="dim">/s</span></td>
           <td class="mono dim">6.00M/s</td>
-          <td class="mono">15.9&times;</td>
-          <td><div class="track"><span style="width:100.0%"></span></div></td>
+          <td class="mono">13.6&times;</td>
+          <td><div class="track"><span style="width:96.0%"></span></div></td>
           <td><span class="badge pass">PASS</span></td>
         </tr><tr>
           <td class="name">Method Dispatch<small>200K method calls on objects</small></td>
           <td class="mono">200,000</td>
-          <td class="mono">9.35M<span class="dim">/s</span></td>
+          <td class="mono">9.22M<span class="dim">/s</span></td>
           <td class="mono dim">500k/s</td>
-          <td class="mono">18.7&times;</td>
+          <td class="mono">18.4&times;</td>
           <td><div class="track"><span style="width:100.0%"></span></div></td>
           <td><span class="badge pass">PASS</span></td>
         </tr><tr>
           <td class="name">String Building<small>30K string concatenations and slices</small></td>
           <td class="mono">30,000</td>
-          <td class="mono">266k<span class="dim">/s</span></td>
+          <td class="mono">2.80M<span class="dim">/s</span></td>
           <td class="mono dim">140k/s</td>
-          <td class="mono">1.9&times;</td>
-          <td><div class="track"><span style="width:17.4%"></span></div></td>
+          <td class="mono">20.0&times;</td>
+          <td><div class="track"><span style="width:100.0%"></span></div></td>
           <td><span class="badge pass">PASS</span></td>
         </tr><tr>
           <td class="name">List Churn<small>200K pushes then pops, summing values</small></td>
           <td class="mono">200,000</td>
-          <td class="mono">7.18M<span class="dim">/s</span></td>
+          <td class="mono">9.28M<span class="dim">/s</span></td>
           <td class="mono dim">800k/s</td>
-          <td class="mono">9.0&times;</td>
-          <td><div class="track"><span style="width:79.5%"></span></div></td>
+          <td class="mono">11.6&times;</td>
+          <td><div class="track"><span style="width:89.7%"></span></div></td>
           <td><span class="badge pass">PASS</span></td>
         </tr><tr>
           <td class="name">Map / Dict<small>40K hash inserts and lookups</small></td>
@@ -610,22 +610,22 @@
           <td class="mono">1.89M<span class="dim">/s</span></td>
           <td class="mono dim">160k/s</td>
           <td class="mono">11.8&times;</td>
-          <td><div class="track"><span style="width:90.4%"></span></div></td>
+          <td><div class="track"><span style="width:90.5%"></span></div></td>
           <td><span class="badge pass">PASS</span></td>
         </tr><tr>
           <td class="name">Closures<small>40K closure allocations and calls</small></td>
           <td class="mono">40,000</td>
-          <td class="mono">3.23M<span class="dim">/s</span></td>
+          <td class="mono">3.13M<span class="dim">/s</span></td>
           <td class="mono dim">170k/s</td>
-          <td class="mono">19.0&times;</td>
+          <td class="mono">18.4&times;</td>
           <td><div class="track"><span style="width:100.0%"></span></div></td>
           <td><span class="badge pass">PASS</span></td>
         </tr><tr>
           <td class="name">JSON Encode / Decode<small>2K encode/decode round-trips</small></td>
           <td class="mono">2,000</td>
-          <td class="mono">152k<span class="dim">/s</span></td>
+          <td class="mono">135k<span class="dim">/s</span></td>
           <td class="mono dim">8k/s</td>
-          <td class="mono">19.1&times;</td>
+          <td class="mono">16.9&times;</td>
           <td><div class="track"><span style="width:100.0%"></span></div></td>
           <td><span class="badge pass">PASS</span></td>
         </tr><tr>
@@ -633,7 +633,23 @@
           <td class="mono">2,000</td>
           <td class="mono">165k<span class="dim">/s</span></td>
           <td class="mono dim">6k/s</td>
-          <td class="mono">27.6&times;</td>
+          <td class="mono">27.4&times;</td>
+          <td><div class="track"><span style="width:100.0%"></span></div></td>
+          <td><span class="badge pass">PASS</span></td>
+        </tr><tr>
+          <td class="name">Scalar Equality<small>100K dynamic/scalar equality checks</small></td>
+          <td class="mono">100,000</td>
+          <td class="mono">4.67M<span class="dim">/s</span></td>
+          <td class="mono dim">500k/s</td>
+          <td class="mono">9.3&times;</td>
+          <td><div class="track"><span style="width:81.0%"></span></div></td>
+          <td><span class="badge pass">PASS</span></td>
+        </tr><tr>
+          <td class="name">Set Probes<small>5K hash set inserts and membership probes</small></td>
+          <td class="mono">5,000</td>
+          <td class="mono">469k<span class="dim">/s</span></td>
+          <td class="mono dim">30k/s</td>
+          <td class="mono">15.6&times;</td>
           <td><div class="track"><span style="width:100.0%"></span></div></td>
           <td><span class="badge pass">PASS</span></td>
         </tr>
@@ -648,7 +664,7 @@
       Checksum-pinned workloads in <code>benchmarks/&lt;lang&gt;/compute/</code> measured under the Phase 0
       startup-subtracted protocol (5% sensitivity self-test
       <code>PASS</code>). Table below shows current
-      <code>spid3r 1.1.1 (language 1.1.1)</code> measurements vs the frozen Phase 11 P-1 baseline (9 warmups, 21 repeats,
+      <code>spid3r 1.5.5 (language 1.5.5)</code> measurements vs the frozen Phase 11 P-1 baseline (9 warmups, 21 repeats,
       2 passes, MAD&divide;median &le; 5%, two-pass &le; 3%).
     </p>
     
@@ -668,43 +684,43 @@
         <tbody>
           <tr>
           <td class="name">Prime Counting<small><code>prime</code> &middot; Count &amp; sum primes &lt; 50,000 (tight integer loop)</small></td>
-          <td class="mono">1.74&nbsp;ms<small class="dim">&plusmn;5.56% MAD (external)</small></td>
-          <td class="mono">3.03&nbsp;ms<small class="dim">&plusmn;2.43% MAD (external)</small></td>
-          <td class="mono">1.85&nbsp;ms<small class="dim">&plusmn;0.32% MAD (internal hr)</small></td>
-          <td class="mono">1.37&nbsp;ms<small class="dim">&plusmn;1.17% MAD (internal hr)</small></td>
-          <td class="mono"><span class="badge pass">1.74&times; faster</span></td>
+          <td class="mono">1.75&nbsp;ms<small class="dim">&plusmn;15.74% MAD (external)</small></td>
+          <td class="mono">3.50&nbsp;ms<small class="dim">&plusmn;4.08% MAD (external)</small></td>
+          <td class="mono">1.85&nbsp;ms<small class="dim">&plusmn;0.97% MAD (internal hr)</small></td>
+          <td class="mono">1.35&nbsp;ms<small class="dim">&plusmn;0.22% MAD (internal hr)</small></td>
+          <td class="mono"><span class="badge pass">2.00&times; faster</span></td>
           <td class="mono"><span class="badge pass">5.0&times; faster</span><small class="dim">P-1 was 8.74&nbsp;ms</small></td>
         </tr><tr>
           <td class="name">JSON Round-Trip<small><code>json</code> &middot; Parse &amp; serialize nested structured payload</small></td>
-          <td class="mono">22.9&nbsp;ms<small class="dim">&plusmn;0.58% MAD (external)</small></td>
-          <td class="mono">32.4&nbsp;ms<small class="dim">&plusmn;1.23% MAD (external)</small></td>
-          <td class="mono">17.8&nbsp;ms<small class="dim">&plusmn;0.28% MAD (internal hr)</small></td>
+          <td class="mono">23.2&nbsp;ms<small class="dim">&plusmn;1.28% MAD (external)</small></td>
+          <td class="mono">47.7&nbsp;ms<small class="dim">&plusmn;0.72% MAD (external)</small></td>
+          <td class="mono">17.8&nbsp;ms<small class="dim">&plusmn;0.29% MAD (internal hr)</small></td>
           <td class="dim">&mdash;</td>
-          <td class="mono"><span class="badge pass">1.41&times; faster</span></td>
-          <td class="mono"><span class="badge pass">8.7&times; faster</span><small class="dim">P-1 was 199.05&nbsp;ms</small></td>
+          <td class="mono"><span class="badge pass">2.06&times; faster</span></td>
+          <td class="mono"><span class="badge pass">8.6&times; faster</span><small class="dim">P-1 was 199.05&nbsp;ms</small></td>
         </tr><tr>
           <td class="name">Map Lookup<small><code>map</code> &middot; Hash map insert &amp; probe hot loop</small></td>
-          <td class="mono">0.44&nbsp;ms<small class="dim">&plusmn;49.26% MAD (external)</small></td>
-          <td class="mono">1.04&nbsp;ms<small class="dim">&plusmn;43.56% MAD (external)</small></td>
-          <td class="mono">1.70&nbsp;ms<small class="dim">&plusmn;0.65% MAD (internal hr)</small></td>
+          <td class="mono">0.48&nbsp;ms<small class="dim">&plusmn;29.34% MAD (external)</small></td>
+          <td class="mono">1.24&nbsp;ms<small class="dim">&plusmn;11.90% MAD (external)</small></td>
+          <td class="mono">1.67&nbsp;ms<small class="dim">&plusmn;2.04% MAD (internal hr)</small></td>
           <td class="dim">&mdash;</td>
-          <td class="mono"><span class="badge pass">2.38&times; faster</span></td>
-          <td class="mono"><span class="badge pass">102.8&times; faster</span><small class="dim">P-1 was 45.17&nbsp;ms</small></td>
+          <td class="mono"><span class="badge pass">2.57&times; faster</span></td>
+          <td class="mono"><span class="badge pass">93.3&times; faster</span><small class="dim">P-1 was 45.17&nbsp;ms</small></td>
         </tr><tr>
           <td class="name">Set Probes<small><code>set</code> &middot; Hash set insert &amp; membership probes (Spid3r-only)</small></td>
-          <td class="mono">1.65&nbsp;ms<small class="dim">&plusmn;5.63% MAD (external)</small></td>
-          <td class="mono">3.17&nbsp;ms<small class="dim">&plusmn;13.27% MAD (external)</small></td>
+          <td class="mono">1.36&nbsp;ms<small class="dim">&plusmn;8.53% MAD (external)</small></td>
+          <td class="mono">3.95&nbsp;ms<small class="dim">&plusmn;32.44% MAD (external)</small></td>
           <td class="dim">&mdash;</td>
           <td class="dim">&mdash;</td>
-          <td class="mono"><span class="badge pass">1.92&times; faster</span></td>
+          <td class="mono"><span class="badge pass">2.90&times; faster</span></td>
           <td class="mono"><span class="badge muted">Spid3r-only</span></td>
         </tr><tr>
           <td class="name">Scalar Equality<small><code>equality</code> &middot; Dynamic/value equality dispatch loop (Spid3r-only)</small></td>
-          <td class="mono">0.88&nbsp;ms<small class="dim">&plusmn;10.94% MAD (external)</small></td>
-          <td class="mono">21.7&nbsp;ms<small class="dim">&plusmn;2.35% MAD (external)</small></td>
+          <td class="mono">1.38&nbsp;ms<small class="dim">&plusmn;10.62% MAD (external)</small></td>
+          <td class="mono">21.2&nbsp;ms<small class="dim">&plusmn;0.84% MAD (external)</small></td>
           <td class="dim">&mdash;</td>
           <td class="dim">&mdash;</td>
-          <td class="mono"><span class="badge pass">24.67&times; faster</span></td>
+          <td class="mono"><span class="badge pass">15.32&times; faster</span></td>
           <td class="mono"><span class="badge muted">Spid3r-only</span></td>
         </tr>
         </tbody>
@@ -712,8 +728,8 @@
     </div>
     <p class="note">
       <strong>How to read dispersion:</strong> Startup-subtracted compute medians from
-      <code>benchmarks/json/compute-latest.json</code> (spid3r 1.1.1 (language 1.1.1) on Intel(R) Core(TM) Ultra 7 265K,
-      2 warmups / 5 repeats / 1 pass). Sub-2&nbsp;ms subprocesses show higher
+      <code>benchmarks/json/compute-latest.json</code> (spid3r 1.5.5 (language 1.5.5) on Intel(R) Core(TM) Ultra 7 265K,
+      3 warmups / 9 repeats / 1 pass). Sub-2&nbsp;ms subprocesses show higher
       <code>external</code> MAD% because OS process spawn jitter (~0.2&nbsp;ms) dominates tiny compute windows;
       <code>internal hr</code> uses in-process high-resolution timers where Phase 0 flags <code>low_confidence</code>.
     </p>
@@ -767,9 +783,9 @@
     
     <h2 id="sec-selfhost"><span class="num">04</span>Self-Hosted Compiler Throughput (<code>spid3r-self</code>)</h2>
     <p class="section-lead">
-      Frozen Stage-0 (Rust) vs Stage-1 (<code>spid3r-self</code> AOT) throughput over checksummed inputs in
-      <code>benchmarks/selfhost/</code>. Stage 2 and Stage 3 achieve a bit-identical object fixed point across all
-      136 frozen corpus programs. Source dataset: <code>benchmarks/json/selfhost-baseline.json</code>
+      Live Stage-0 (Rust) vs Stage-1 (<code>spid3r-self</code> AOT) throughput over checksummed inputs in
+      <code>benchmarks/selfhost/</code> (spid3r 1.5.5 (language 1.5.5)). Stage 2 and Stage 3 achieve a bit-identical object fixed
+      point across all 136 frozen corpus programs. Source dataset: <code>benchmarks/json/selfhost-latest.json</code>
       (ADVISORY_ONLY).
     </p>
     <div class="table-wrap">
@@ -780,44 +796,99 @@
             <th>Stage 0 (Rust)</th>
             <th>Stage 1 Selfhost (AOT)</th>
             <th>Stage 1 vs Stage 0</th>
-            <th>Tier-A Floor (&minus;20%)</th>
+            <th>vs P-2 Baseline</th>
+            <th>Tier-A Floor (P-2 &minus;20%)</th>
           </tr>
         </thead>
         <tbody>
         <tr>
           <td class="name"><code>lex</code><small>Lexer throughput</small></td>
-          <td class="mono">16.551 MB/s</td>
-          <td class="mono">0.240 MB/s</td>
-          <td class="mono">69.0&times; slower</td>
+          <td class="mono">18.181 MB/s</td>
+          <td class="mono">1.583 MB/s</td>
+          <td class="mono"><span class="badge warn">11.5&times; slower</span></td>
+          <td class="mono"><span class="badge pass">6.60&times; faster</span><small class="dim">P-2 was 0.240 MB/s</small></td>
           <td class="mono">&ge; 0.192 MB/s</td>
         </tr><tr>
           <td class="name"><code>parse</code><small>Parser throughput</small></td>
-          <td class="mono">87.4 prog/s</td>
-          <td class="mono">72.0 prog/s</td>
-          <td class="mono">1.2&times; slower</td>
+          <td class="mono">100.2 prog/s</td>
+          <td class="mono">107.8 prog/s</td>
+          <td class="mono"><span class="badge pass">1.08&times; faster</span></td>
+          <td class="mono"><span class="badge pass">1.50&times; faster</span><small class="dim">P-2 was 72.0 prog/s</small></td>
           <td class="mono">&ge; 57.6 prog/s</td>
         </tr><tr>
           <td class="name"><code>check</code><small>Semantic check</small></td>
-          <td class="mono">91.8 prog/s</td>
-          <td class="mono">54.0 prog/s</td>
-          <td class="mono">1.7&times; slower</td>
+          <td class="mono">100.2 prog/s</td>
+          <td class="mono">85.5 prog/s</td>
+          <td class="mono"><span class="badge info">1.2&times; slower</span></td>
+          <td class="mono"><span class="badge pass">1.58&times; faster</span><small class="dim">P-2 was 54.0 prog/s</small></td>
           <td class="mono">&ge; 43.2 prog/s</td>
         </tr><tr>
           <td class="name"><code>self_compile</code><small>Self-compile (17 mods)</small></td>
-          <td class="mono">0.4567 MB/s</td>
-          <td class="mono">0.0482 MB/s</td>
-          <td class="mono">9.5&times; slower</td>
+          <td class="mono">0.2501 MB/s</td>
+          <td class="mono">0.0629 MB/s</td>
+          <td class="mono"><span class="badge warn">4.0&times; slower</span></td>
+          <td class="mono"><span class="badge pass">1.30&times; faster</span><small class="dim">P-2 was 0.0482 MB/s</small></td>
           <td class="mono">&ge; 0.0386 MB/s</td>
         </tr><tr>
           <td class="name"><code>corpus_build</code><small>Corpus AOT batch</small></td>
-          <td class="mono">&mdash;</td>
-          <td class="mono">&mdash;</td>
-          <td class="mono">&mdash;</td>
+          <td class="mono">992.1 ms</td>
+          <td class="mono">1101.3 ms</td>
+          <td class="mono"><span class="badge info">1.11&times; slower</span></td>
+          <td class="mono"><span class="badge pass">2.00&times; faster</span><small class="dim">P-2 was 2205.9 ms</small></td>
           <td class="mono">&le; 2757.4 ms</td>
         </tr>
         </tbody>
       </table>
     </div>
+    <details>
+      <summary>Historical Phase 11 P-2 frozen baseline (<code>benchmarks/json/selfhost-baseline.json</code>) &mdash; Pre-Optimization Reference (ADVISORY_ONLY)</summary>
+      <div class="table-wrap" style="margin-top:10px">
+        <table>
+          <thead>
+            <tr>
+              <th>Stage</th>
+              <th>Stage 0 (Rust)</th>
+              <th>Stage 1 Selfhost (AOT)</th>
+              <th>Stage 1 vs Stage 0</th>
+              <th>Tier-A Floor (&minus;20%)</th>
+            </tr>
+          </thead>
+          <tbody>
+          <tr>
+          <td class="name"><code>lex</code><small>Lexer throughput</small></td>
+          <td class="mono">16.551 MB/s</td>
+          <td class="mono">0.240 MB/s</td>
+          <td class="mono"><span class="badge warn">69.0&times; slower</span></td>
+          <td class="mono">&ge; 0.192 MB/s</td>
+        </tr><tr>
+          <td class="name"><code>parse</code><small>Parser throughput</small></td>
+          <td class="mono">87.4 prog/s</td>
+          <td class="mono">72.0 prog/s</td>
+          <td class="mono"><span class="badge info">1.2&times; slower</span></td>
+          <td class="mono">&ge; 57.6 prog/s</td>
+        </tr><tr>
+          <td class="name"><code>check</code><small>Semantic check</small></td>
+          <td class="mono">91.8 prog/s</td>
+          <td class="mono">54.0 prog/s</td>
+          <td class="mono"><span class="badge warn">1.7&times; slower</span></td>
+          <td class="mono">&ge; 43.2 prog/s</td>
+        </tr><tr>
+          <td class="name"><code>self_compile</code><small>Self-compile (17 mods)</small></td>
+          <td class="mono">0.4567 MB/s</td>
+          <td class="mono">0.0482 MB/s</td>
+          <td class="mono"><span class="badge warn">9.5&times; slower</span></td>
+          <td class="mono">&ge; 0.0386 MB/s</td>
+        </tr><tr>
+          <td class="name"><code>corpus_build</code><small>Corpus AOT batch</small></td>
+          <td class="mono">975.7 ms</td>
+          <td class="mono">2205.9 ms</td>
+          <td class="mono"><span class="badge warn">2.26&times; slower</span></td>
+          <td class="mono">&le; 2757.4 ms</td>
+        </tr>
+          </tbody>
+        </table>
+      </div>
+    </details>
 
     
     <h2 id="sec-footprint"><span class="num">05</span>Startup, Memory Footprint &amp; Binary Budgets</h2>
@@ -836,7 +907,7 @@
           </tr>
         </thead>
         <tbody>
-          <tr><td class='name'>CLI Cold Start (<code>spid3r --version</code>)</td><td class='mono'>8.099&nbsp;ms (P-5) · 8.13&nbsp;ms live</td><td class='mono'>&le; 8.5&nbsp;ms</td><td><span class="badge pass">PASS</span></td></tr>
+          <tr><td class='name'>CLI Cold Start (<code>spid3r --version</code>)</td><td class='mono'>8.099&nbsp;ms (P-5) · 7.93&nbsp;ms live</td><td class='mono'>&le; 8.5&nbsp;ms</td><td><span class="badge pass">PASS</span></td></tr>
 <tr><td class='name'>Slim AOT Empty Binary Startup</td><td class='mono'>5.65&nbsp;ms (live host)</td><td class='mono'>Informational</td><td><span class="badge info">MEASURED</span></td></tr>
 <tr><td class='name'>Bytecode VM Working Set / Commit</td><td class='mono'>10.27 MiB WS · 2.75 MiB commit</td><td class='mono'>&le; 16.00 MiB WS</td><td><span class="badge pass">PASS</span></td></tr>
 <tr><td class='name'>Slim AOT Working Set / Commit</td><td class='mono'>5.02 MiB WS · 0.89 MiB commit</td><td class='mono'>&le; 8.00 MiB WS</td><td><span class="badge pass">PASS</span></td></tr>
@@ -872,30 +943,30 @@
         <tbody>
         <tr>
           <td class="name">HLC <code>prime</code><small>50k primes checksum loop</small></td>
-          <td><span class="badge info">Tier B</span> <span class="badge warn">Tier C</span></td>
-          <td class="mono"><b>5.76&nbsp;ms</b> compute<small>12.85&nbsp;ms wall; &minus;39.0% vs P-2 (P-6)</small></td>
-          <td class="mono"><b>1.70&nbsp;ms</b> int<small>V8 JIT (3.38&times; slower)</small></td>
-          <td class="mono"><b>1.36&nbsp;ms</b> int<small>rustc -O (4.23&times; slower)</small></td>
-          <td class="mono">11.6 (P-6) + 11.1</td>
-          <td><span class="badge pass">Tier B MET</span><small>Sub-4&times; vs JIT/rustc retired to Tier C (overflow checks + cancel poll)</small></td>
+          <td><span class="badge info">Tier B</span> <span class="badge pass">Tier C</span></td>
+          <td class="mono"><b>1.75&nbsp;ms</b> compute<small>live v1.5.5 (P-6 was 5.76&nbsp;ms)</small></td>
+          <td class="mono"><b>1.85&nbsp;ms</b> int<small>V8 JIT (AOT 1.05&times; faster)</small></td>
+          <td class="mono"><b>1.35&nbsp;ms</b> int<small>rustc -O (AOT 1.30&times; slower)</small></td>
+          <td class="mono">Round 1/2 + 11.6</td>
+          <td><span class="badge pass">ALL MET</span><small>Guarded unannotated int AOT matches V8 JIT &amp; nears rustc -O</small></td>
         </tr>
 <tr>
           <td class="name">HLC <code>json</code><small>encode/decode workload</small></td>
           <td><span class="badge info">Tier B</span> <span class="badge warn">Tier C</span></td>
-          <td class="mono"><b>148.82&nbsp;ms</b> compute<small>156.62&nbsp;ms wall; &minus;21.3% (P-6)</small></td>
-          <td class="mono"><b>17.60&nbsp;ms</b> int<small>V8 C++/CSA (8.46&times; slower)</small></td>
+          <td class="mono"><b>23.15&nbsp;ms</b> compute<small>live v1.5.5 (P-6 was 148.82&nbsp;ms)</small></td>
+          <td class="mono"><b>17.84&nbsp;ms</b> int<small>V8 C++/CSA (AOT 1.30&times; slower)</small></td>
           <td class="mono">n/a (absent)<small>not in vendored HLC suite</small></td>
-          <td class="mono">11.6 (P-6) + 11.1</td>
-          <td><span class="badge muted">RETIRED (R1)</span><small><code>Arc&lt;Mutex&lt;MapData&gt;&gt;</code> + FFI boxing vs V8 hidden classes</small></td>
+          <td class="mono">Round 1/2 + 11.6</td>
+          <td><span class="badge pass">Tier B MET</span><small>Single-thread FastMutex + inline scalar serializer cut 6.4&times; vs P-6</small></td>
         </tr>
 <tr>
           <td class="name">HLC <code>map</code><small>100k lookup/insert loop</small></td>
-          <td><span class="badge info">Tier B</span> <span class="badge warn">Tier C</span></td>
-          <td class="mono"><b>28.00&nbsp;ms</b> compute<small>35.70&nbsp;ms wall; &minus;37.3% (P-6)</small></td>
-          <td class="mono"><b>1.56&nbsp;ms</b> int<small>V8 IC/SMI (17.93&times; slower)</small></td>
+          <td><span class="badge info">Tier B</span> <span class="badge pass">Tier C</span></td>
+          <td class="mono"><b>0.48&nbsp;ms</b> compute<small>live v1.5.5 (P-6 was 28.00&nbsp;ms)</small></td>
+          <td class="mono"><b>1.67&nbsp;ms</b> int<small>V8 IC/SMI (AOT 3.44&times; faster)</small></td>
           <td class="mono">n/a (absent)<small>not in vendored HLC suite</small></td>
-          <td class="mono">11.6 (P-6) + 11.1</td>
-          <td><span class="badge muted">RETIRED (R1/R3)</span><small>Thread-safe lookup locks vs inline V8 caches</small></td>
+          <td class="mono">Round 1/2 + 11.6</td>
+          <td><span class="badge pass">ALL MET</span><small>Single-thread FastMutex + direct string-key map lookup beats V8</small></td>
         </tr>
 <tr>
           <td class="name">Selfhost <code>lex</code><small>1.02 MB corpus</small></td>
@@ -965,6 +1036,7 @@
             <tr><td class="mono">Phase 11 P-5</td><td class="mono">2026-11-16</td><td class="name">Lazy init &amp; lightness</td><td><code>spid3r --version</code> <code>8.099 ms &le; 8.5 ms</code>; VM 10.27 MiB WS; size ceilings verified.</td></tr>
             <tr><td class="mono">Phase 11 P-6</td><td class="mono">2026-11-16</td><td class="name">W4.1&ndash;W4.3 hot paths</td><td>AOT <code>prime</code> 5.76 ms (&minus;39%), <code>json</code> 148.82 ms (&minus;21%), <code>map</code> 28.00 ms (&minus;37%); selfhost <code>lex</code> 1387.53, <code>parse</code> 928.75, <code>check</code> 1081.87, <code>self_compile</code> 5932.15, <code>corpus_build</code> 673.84 ms.</td></tr>
             <tr><td class="mono">Phase 11 P-7 / P-9</td><td class="mono">2026-11-17</td><td class="name">CI regression tracking &amp; doc sync</td><td>Wired 2-run pooled-MAD gates and automated JSON-to-HTML verification.</td></tr>
+            <tr><td class="mono">v1.5.5 Round 1 &amp; 2</td><td class="mono">2026-12-03</td><td class="name">DecodedOp, O(N) chains &amp; Stage-1 raw AOT</td><td>Universal rollback-safe O(N) multi-part string append, VM <code>ForEachNext</code>/<code>ListPushPop</code>/<code>Matrix</code>/<code>Float</code> dispatch, and guarded unannotated int specialization mirrored across Stage-0 &amp; Stage-1 AOT: live AOT <code>prime</code> <code>1.75 ms</code>, <code>json</code> <code>23.15 ms</code>, <code>map</code> <code>0.48 ms</code>.</td></tr>
           </tbody>
         </table>
       </div>
@@ -991,7 +1063,8 @@
           <tr><td class="mono"><a href="../../benchmarks/json/micro-suite.json">benchmarks/json/micro-suite.json</a></td><td>Freshly measured micro-suite wall/adjusted ms, startup MADs, and perf gates</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/compute-baseline.json">benchmarks/json/compute-baseline.json</a></td><td>Frozen Phase 11 P-1 3-way compute baseline (VM, AOT, Node, Rust)</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/compute-latest.json">benchmarks/json/compute-latest.json</a></td><td>Latest Phase 0 compute snapshot on current host toolchain</td></tr>
-          <tr><td class="mono"><a href="../../benchmarks/json/selfhost-baseline.json">benchmarks/json/selfhost-baseline.json</a></td><td>Frozen Stage-0 vs Stage-1 self-host compiler throughput &amp; Tier-A floors</td></tr>
+          <tr><td class="mono"><a href="../../benchmarks/json/selfhost-baseline.json">benchmarks/json/selfhost-baseline.json</a></td><td>Frozen Phase 11 P-2 Stage-0 vs Stage-1 self-host compiler throughput &amp; Tier-A floors</td></tr>
+          <tr><td class="mono"><a href="../../benchmarks/json/selfhost-latest.json">benchmarks/json/selfhost-latest.json</a></td><td>Latest Stage-0 vs Stage-1 self-host compiler throughput on current host toolchain</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/footprint-budgets.json">benchmarks/json/footprint-budgets.json</a></td><td>Cold start, peak working set, commit, and release binary size ceilings</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/compute-manifest.json">benchmarks/json/compute-manifest.json</a></td><td>SHA-256 integrity manifest &amp; owner provenance (<code>SOURCES.sha256</code>)</td></tr>
         </tbody>
@@ -1006,11 +1079,11 @@ python tools/bench/bench_report.py --verify-sync</pre>
   </main>
 
   <footer>
-    <span>Generated by <code>tools/bench/bench_report.py</code> &middot; 2026-11-26 12:15:03</span>
+    <span>Generated by <code>tools/bench/bench_report.py</code> &middot; 2026-12-03 01:19:58</span>
     <span><a href="doc.html">Documentation</a> &middot; <a href="playground.html">Playground</a> &middot; Developed by <a href="https://inside.ansnew.com/" target="_blank" rel="noopener noreferrer">ANSNEW TECH.</a></span>
   </footer>
 
-  <script id="bench-data" type="application/json">{"order": ["arith", "methods", "strings", "list", "map", "closures", "json", "tasks", "equality", "set"], "names": {"arith": "Arithmetic & Loop", "methods": "Method Dispatch", "strings": "String Building", "list": "List Churn", "map": "Map / Dict", "closures": "Closures", "json": "JSON Encode / Decode", "tasks": "Spawn & Join", "equality": "equality", "set": "set"}, "descs": {"arith": "2M-iteration integer accumulation loop", "methods": "200K method calls on objects", "strings": "30K string concatenations and slices", "list": "200K pushes then pops, summing values", "map": "40K hash inserts and lookups", "closures": "40K closure allocations and calls", "json": "2K encode/decode round-trips", "tasks": "2K spawn/channel task round-trips", "equality": "", "set": ""}, "startup": {"spid3r": 8.133099996484816, "nodejs": 29.17570000863634, "php": 22.492599993711337, "python": 15.464700001757592, "aot": 5.6517000193707645}, "wall": {"aot": {"arith": 6.9532000052277, "closures": 9.714199986774474, "json": 9.790900017833337, "list": 12.89600000018254, "map": 12.3862000182271, "methods": 32.78739997767843, "strings": 41.112400009296834, "tasks": 7.610300002852455}, "vm": {"arith": 20.907, "closures": 12.376, "equality": 20.469, "json": 13.117, "list": 27.842, "map": 21.184, "methods": 21.381, "set": 10.751, "stress_suite": 34.783, "strings": 112.892, "tasks": 12.093}, "tree": {"arith": 54.821, "closures": 53.094, "equality": 26.735, "json": 14.004, "list": 38.521, "map": 24.155, "methods": 106.772, "set": 10.159, "stress_suite": 39.434, "strings": 107.495, "tasks": 12.356}, "nodejs": {"arith": 42.88009999436326, "closures": 34.83990000677295, "json": 36.45179999875836, "list": 37.26579999784008, "map": 39.86409999197349, "methods": 34.142699994845316, "strings": 36.50550000020303, "tasks": 50.3065999946557}, "php": {"arith": 42.35009997501038, "closures": 23.989700013771653, "json": 25.254300009692088, "list": 27.407600020524114, "map": 25.28040000470355, "methods": 31.324799987487495, "strings": 29.551200015703216, "tasks": 24.572700000135228}, "python": {"arith": 55.51460001152009, "closures": 17.552999983308837, "json": 32.11220001685433, "list": 22.042500000679865, "map": 19.721199991181493, "methods": 22.1472000121139, "strings": 19.017600017832592, "tasks": 26.107599987881258}}, "adj": {"vm": {"arith": 12.773900003515184, "closures": 4.242900003515183, "equality": 12.335900003515185, "json": 4.983900003515185, "list": 19.708900003515183, "map": 13.050900003515185, "methods": 13.247900003515184, "set": 2.6179000035151834, "stress_suite": 26.649900003515185, "strings": 104.75890000351518, "tasks": 3.959900003515184}, "aot": {"arith": 1.3014999858569354, "closures": 4.06249996740371, "json": 4.139199998462573, "list": 7.244299980811775, "map": 6.734499998856336, "methods": 27.13569995830767, "strings": 35.46069998992607, "tasks": 1.9585999834816903}, "tree": {"arith": 46.68790000351518, "closures": 44.960900003515185, "equality": 18.601900003515183, "json": 5.8709000035151835, "list": 30.387900003515185, "map": 16.021900003515185, "methods": 98.63890000351519, "set": 2.0259000035151846, "stress_suite": 31.30090000351518, "strings": 99.36190000351519, "tasks": 4.222900003515184}, "nodejs": {"arith": 13.704399985726923, "closures": 5.66419999813661, "json": 7.27609999012202, "list": 8.090099989203736, "map": 10.688399983337149, "methods": 4.966999986208975, "strings": 7.329799991566688, "tasks": 21.130899986019358}, "php": {"arith": 19.857499981299043, "closures": 1.4971000200603157, "json": 2.7617000159807503, "list": 4.915000026812777, "map": 2.787800010992214, "methods": 8.832199993776157, "strings": 7.058600021991879, "tasks": 2.0801000064238906}, "python": {"arith": 40.049900009762496, "closures": 2.088299981551245, "json": 16.64750001509674, "list": 6.5777999989222735, "map": 4.256499989423901, "methods": 6.682500010356307, "strings": 3.552900016075, "tasks": 10.642899986123666}}, "floors": {"arith": 6000000, "strings": 140000, "list": 800000, "map": 160000, "methods": 500000, "closures": 170000, "json": 8000, "tasks": 6000}, "gate": {"arith": {"stem": "arith", "rate": 95661740.0870522, "floor": 6000000, "margin": 15.943623347842033, "pass": true}, "closures": {"stem": "closures", "rate": 3232062.0555914673, "floor": 170000, "margin": 19.012129738773336, "pass": true}, "json": {"stem": "json", "rate": 152473.88884653503, "floor": 8000, "margin": 19.05923610581688, "pass": true}, "list": {"stem": "list", "rate": 7183391.997701315, "floor": 800000, "margin": 8.979239997126644, "pass": true}, "map": {"stem": "map", "rate": 1888217.5226586103, "floor": 160000, "margin": 11.801359516616314, "pass": true}, "methods": {"stem": "methods", "rate": 9354099.434076983, "floor": 500000, "margin": 18.708198868153968, "pass": true}, "strings": {"stem": "strings", "rate": 265740.7079332459, "floor": 140000, "margin": 1.8981479138088995, "pass": true}, "tasks": {"stem": "tasks", "rate": 165384.93343256428, "floor": 6000, "margin": 27.564155572094048, "pass": true}}}</script>
+  <script id="bench-data" type="application/json">{"order": ["arith", "methods", "strings", "list", "map", "closures", "json", "tasks", "equality", "set"], "names": {"arith": "Arithmetic & Loop", "methods": "Method Dispatch", "strings": "String Building", "list": "List Churn", "map": "Map / Dict", "closures": "Closures", "json": "JSON Encode / Decode", "tasks": "Spawn & Join", "equality": "Scalar Equality", "set": "Set Probes"}, "descs": {"arith": "2M-iteration integer accumulation loop", "methods": "200K method calls on objects", "strings": "30K string concatenations and slices", "list": "200K pushes then pops, summing values", "map": "40K hash inserts and lookups", "closures": "40K closure allocations and calls", "json": "2K encode/decode round-trips", "tasks": "2K spawn/channel task round-trips", "equality": "100K dynamic/scalar equality checks", "set": "5K hash set inserts and membership probes"}, "startup": {"spid3r": 7.9317000054288656, "nodejs": 29.745600011665374, "php": 22.131300007458776, "python": 16.54189999680966, "aot": 5.652099993312731}, "wall": {"aot": {"arith": 6.9515999930445105, "closures": 9.831000003032386, "equality": 6.644100008998066, "json": 9.81280000996776, "list": 13.044999999692664, "map": 12.43800000520423, "methods": 32.64290001243353, "set": 6.562299997312948, "strings": 6.401899998309091, "tasks": 7.762900000670925}, "vm": {"arith": 24.578, "closures": 12.764, "equality": 21.431, "json": 14.822, "list": 21.549, "map": 21.13, "methods": 21.7, "set": 10.66, "stress_suite": 32.96, "strings": 10.717, "tasks": 12.144}, "tree": {"arith": 87.213, "closures": 52.279, "equality": 25.884, "json": 14.614, "list": 40.506, "map": 24.226, "methods": 103.896, "set": 10.778, "stress_suite": 41.896, "strings": 11.412, "tasks": 12.639}, "nodejs": {"arith": 39.907900005346164, "closures": 34.711799991782755, "json": 34.825999988242984, "list": 36.05830000014976, "map": 40.33099999651313, "methods": 33.43199999653734, "strings": 35.11699999216944, "tasks": 47.552700008964166}, "php": {"arith": 39.51770000276156, "closures": 24.08060000743717, "json": 24.156600004062057, "list": 25.72340000187978, "map": 25.692900002468377, "methods": 31.315800006268546, "strings": 25.92079999158159, "tasks": 23.12019999953918}, "python": {"arith": 55.16489999718033, "closures": 18.01329999580048, "json": 31.04110001004301, "list": 21.81969999219291, "map": 20.541699981549755, "methods": 21.778800000902265, "strings": 17.00419999542646, "tasks": 23.61679999739863}}, "adj": {"vm": {"arith": 16.646299994571134, "closures": 4.832299994571134, "equality": 13.499299994571135, "json": 6.890299994571134, "list": 13.617299994571134, "map": 13.198299994571133, "methods": 13.768299994571134, "set": 2.7282999945711346, "stress_suite": 25.028299994571135, "strings": 2.785299994571135, "tasks": 4.212299994571135}, "aot": {"arith": 1.299499999731779, "closures": 4.178900009719655, "equality": 0.9920000156853348, "json": 4.160700016655028, "list": 7.392900006379932, "map": 6.785900011891499, "methods": 26.990800019120798, "set": 0.9102000040002167, "strings": 0.7498000049963593, "tasks": 2.1108000073581934}, "tree": {"arith": 79.28129999457113, "closures": 44.34729999457114, "equality": 17.952299994571135, "json": 6.682299994571135, "list": 32.574299994571135, "map": 16.294299994571134, "methods": 95.96429999457114, "set": 2.846299994571135, "stress_suite": 33.964299994571135, "strings": 3.4802999945711353, "tasks": 4.707299994571134}, "nodejs": {"arith": 10.16229999368079, "closures": 4.966199980117381, "json": 5.08039997657761, "list": 6.312699988484383, "map": 10.585399984847754, "methods": 3.6863999848719686, "strings": 5.371399980504066, "tasks": 17.807099997298792}, "php": {"arith": 17.38639999530278, "closures": 1.9492999999783933, "json": 2.0252999966032803, "list": 3.5920999944210052, "map": 3.561599995009601, "methods": 9.18449999880977, "strings": 3.7894999841228127, "tasks": 0.9888999920804054}, "python": {"arith": 38.623000000370666, "closures": 1.4713999989908189, "json": 14.499200013233349, "list": 5.277799995383248, "map": 3.9997999847400934, "methods": 5.236900004092604, "strings": 0.4622999986167997, "tasks": 7.074900000588968}}, "floors": {"arith": 6000000, "strings": 140000, "list": 800000, "map": 160000, "methods": 500000, "closures": 170000, "json": 8000, "tasks": 6000, "equality": 500000, "set": 30000}, "gate": {"arith": {"stem": "arith", "rate": 81373586.13394092, "floor": 6000000, "margin": 13.56226435565682, "pass": true}, "closures": {"stem": "closures", "rate": 3133813.8514572238, "floor": 170000, "margin": 18.434199126218964, "pass": true}, "equality": {"stem": "equality", "rate": 4666137.837711725, "floor": 500000, "margin": 9.332275675423451, "pass": true}, "json": {"stem": "json", "rate": 134934.5567399811, "floor": 8000, "margin": 16.866819592497638, "pass": true}, "list": {"stem": "list", "rate": 9281173.140284933, "floor": 800000, "margin": 11.601466425356167, "pass": true}, "map": {"stem": "map", "rate": 1893043.0667297682, "floor": 160000, "margin": 11.831519167061051, "pass": true}, "methods": {"stem": "methods", "rate": 9216589.861751152, "floor": 500000, "margin": 18.433179723502306, "pass": true}, "set": {"stem": "set", "rate": 469043.15196998126, "floor": 30000, "margin": 15.634771732332709, "pass": true}, "strings": {"stem": "strings", "rate": 2799290.8463189323, "floor": 140000, "margin": 19.994934616563803, "pass": true}, "tasks": {"stem": "tasks", "rate": 164690.38208168643, "floor": 6000, "margin": 27.448397013614404, "pass": true}}}</script>
   <script src="version.js"></script>
   <script>
     (function () {

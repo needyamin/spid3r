@@ -108,6 +108,8 @@ public fn new_codegen() {
     st["top_ints"] = map();
     st["raw_fns"] = map();
     st["raw_compiled"] = map();
+    st["raw_has_depth"] = map();
+    st["raw_depth_param"] = null;
     st["raw_ret_int"] = null;
     st["raw_ret_float"] = null;
     st["raw_ret_bool"] = null;
@@ -3553,7 +3555,8 @@ fn cg_compile_function(st, proto, caps, name_hint, self_offset) {
     LLVMPositionBuilderAtEnd(st["builder"], entry_bb);
 
     let boxed = boxing_set(proto);
-    let int_locals = analyze_int_locals(proto, boxed);
+    let shadowed_fn = cg_collect_fn_shadowed(proto);
+    let int_locals = analyze_int_locals_raw(proto, boxed, map(), st["raw_fns"], shadowed_fn);
     let float_locals = cg_analyze_float_locals(proto, boxed, int_locals, map());
     let ulists = cg_analyze_unboxed_lists(proto, boxed, int_locals);
     // Save the enclosing frame.
@@ -3561,7 +3564,7 @@ fn cg_compile_function(st, proto, caps, name_hint, self_offset) {
                  st["scopes"], st["loops"], st["exc"], st["fstack"], st["is_entry"],
                  st["int_locals"], st["float_locals"], st["raw_ret_int"],
                  st["raw_ret_float"], st["raw_ret_bool"], st["raw_ret_threw"],
-                 st["unboxed_lists"]];
+                 st["unboxed_lists"], st["raw_depth_param"]];
     st["env"] = env;
     st["ret_slot"] = ret_slot;
     st["ret_bb"] = ret_bb;
@@ -3578,6 +3581,7 @@ fn cg_compile_function(st, proto, caps, name_hint, self_offset) {
     st["raw_ret_bool"] = null;
     st["raw_ret_threw"] = null;
     st["unboxed_lists"] = ulists;
+    st["raw_depth_param"] = null;
 
     cg_push_scope(st);
     let i = 0;
@@ -3663,6 +3667,7 @@ fn cg_compile_function(st, proto, caps, name_hint, self_offset) {
     st["raw_ret_bool"] = saved[14];
     st["raw_ret_threw"] = saved[15];
     st["unboxed_lists"] = saved[16];
+    st["raw_depth_param"] = saved[17];
     if saved_bb != 0 {
         LLVMPositionBuilderAtEnd(st["builder"], saved_bb);
     }
@@ -3951,11 +3956,15 @@ fn build_entry(st, prog) {
     let saved_top_ints = st["top_ints"];
     let saved_raw_fns = st["raw_fns"];
     let saved_raw_compiled = st["raw_compiled"];
+    let saved_raw_has_depth = st["raw_has_depth"];
+    let saved_raw_depth_param = st["raw_depth_param"];
     let top_pair = cg_collect_top_consts(prog[0]);
     st["top_consts"] = top_pair[0];
     st["top_ints"] = top_pair[1];
     st["raw_fns"] = cg_collect_raw_fns(prog[0]);
     st["raw_compiled"] = map();
+    st["raw_has_depth"] = map();
+    st["raw_depth_param"] = null;
     st["is_entry"] = true;
     // Bottom handler for top-level statements: an uncaught throw is a
     // program error.
@@ -4010,6 +4019,8 @@ fn build_entry(st, prog) {
     st["top_ints"] = saved_top_ints;
     st["raw_fns"] = saved_raw_fns;
     st["raw_compiled"] = saved_raw_compiled;
+    st["raw_has_depth"] = saved_raw_has_depth;
+    st["raw_depth_param"] = saved_raw_depth_param;
     return entry;
 }
 
@@ -4090,18 +4101,43 @@ public fn cg_dispose(st) {
 // call (spid3r_i64_add/...), so error messages and throw routing are
 // unchanged.
 
-fn ia_pure_int_expr(e, int_vars) {
+fn ia_pure_int_expr_raw(e, int_vars, raw_fns, shadowed) {
     let t = e[0];
     if t == "Int" { return true; }
     if t == "Ident" { return int_vars.has(e[1]); }
-    if t == "Unary" and e[1] == "Neg" { return ia_pure_int_expr(e[2], int_vars); }
+    if t == "Unary" and e[1] == "Neg" { return ia_pure_int_expr_raw(e[2], int_vars, raw_fns, shadowed); }
     if t == "Binary" {
         let op = e[1];
         if op == "Add" or op == "Sub" or op == "Mul" or op == "Div" or op == "Mod" {
-            return ia_pure_int_expr(e[2], int_vars) and ia_pure_int_expr(e[3], int_vars);
+            return ia_pure_int_expr_raw(e[2], int_vars, raw_fns, shadowed) and ia_pure_int_expr_raw(e[3], int_vars, raw_fns, shadowed);
+        }
+    }
+    if t == "Call" and e[1][0] == "Ident" {
+        let fn_name = e[1][1];
+        if (not shadowed.has(fn_name)) and raw_fns.has(fn_name) {
+            let rproto = raw_fns[fn_name];
+            if cg_scalar_type_name(rproto[6]) == "int" and rproto[5].len() == e[2].len() {
+                let pi = 0;
+                while pi < e[2].len() {
+                    let psc = cg_scalar_type_name(rproto[5][pi][2]);
+                    if psc == "int" {
+                        if not ia_pure_int_expr_raw(e[2][pi], int_vars, raw_fns, shadowed) {
+                            return false;
+                        }
+                    } else if psc != null {
+                        return false;
+                    }
+                    pi += 1;
+                }
+                return true;
+            }
         }
     }
     return false;
+}
+
+fn ia_pure_int_expr(e, int_vars) {
+    return ia_pure_int_expr_raw(e, int_vars, map(), map());
 }
 
 // The walkers: decl counts, candidates, invalids, inits and assignments.
@@ -4290,10 +4326,14 @@ fn ia_expr(e, assignments, invalid) {
 // Locals that may live in unboxed i64 slots: declared exactly once, not
 // boxed/captured, every init and assignment pure-int — a fixpoint.
 fn analyze_int_locals(proto, boxed) {
-    return analyze_int_locals_with_params(proto, boxed, map());
+    return analyze_int_locals_raw(proto, boxed, map(), map(), map());
 }
 
 fn analyze_int_locals_with_params(proto, boxed, int_params) {
+    return analyze_int_locals_raw(proto, boxed, int_params, map(), map());
+}
+
+fn analyze_int_locals_raw(proto, boxed, int_params, raw_fns, shadowed) {
     let decl_counts = map();
     let candidates = map();
     let invalid = map();
@@ -4334,13 +4374,13 @@ fn analyze_int_locals_with_params(proto, boxed, int_params) {
         for name in int_vars {
             let ok = true;
             for entry in inits {
-                if entry[0] == name and not ia_pure_int_expr(entry[1], int_vars) {
+                if entry[0] == name and not ia_pure_int_expr_raw(entry[1], int_vars, raw_fns, shadowed) {
                     ok = false;
                 }
             }
             if ok {
                 for entry in assignments {
-                    if entry[0] == name and not ia_pure_int_expr(entry[2], int_vars) {
+                    if entry[0] == name and not ia_pure_int_expr_raw(entry[2], int_vars, raw_fns, shadowed) {
                         ok = false;
                     }
                 }
@@ -4722,9 +4762,365 @@ fn cg_collect_assigned_stmts(stmts, out) {
     return;
 }
 
+fn cg_make_scalar_type(name, sp) {
+    return ["Type", name, null, false, [], sp];
+}
+
+fn cg_collect_declared_stmts(stmts, out) {
+    for s in stmts {
+        let t = s[0];
+        if t == "Let" or t == "Const" {
+            out[s[2]] = 1;
+        } else if t == "LetTuple" {
+            for nm in s[1] {
+                out[nm] = 1;
+            }
+        } else if t == "Fn" and s[1][4] != null {
+            out[s[1][4]] = 1;
+        } else if t == "Class" {
+            out[s[2]] = 1;
+        } else if t == "BlockStmt" {
+            cg_collect_declared_stmts(s[1][1], out);
+        } else if t == "If" {
+            cg_collect_declared_stmts(s[2][1], out);
+            for el in s[3] {
+                cg_collect_declared_stmts(el[2][1], out);
+            }
+            if s[4] != null {
+                cg_collect_declared_stmts(s[4][1], out);
+            }
+        } else if t == "While" {
+            cg_collect_declared_stmts(s[2][1], out);
+        } else if t == "ForIn" {
+            out[s[1]] = 1;
+            if s[2] != null { out[s[2]] = 1; }
+            cg_collect_declared_stmts(s[4][1], out);
+        } else if t == "ForC" {
+            cg_collect_declared_stmts([s[1]], out);
+            cg_collect_declared_stmts(s[4][1], out);
+        } else if t == "Try" {
+            cg_collect_declared_stmts(s[1][1], out);
+            if s[2] != null {
+                out[s[2][1]] = 1;
+                cg_collect_declared_stmts(s[2][2][1], out);
+            }
+            if s[3] != null {
+                cg_collect_declared_stmts(s[3][1], out);
+            }
+        }
+    }
+    return;
+}
+
+fn cg_collect_fn_shadowed(proto) {
+    let sh = map();
+    for pp in proto[5] {
+        sh[pp[1]] = 1;
+    }
+    cg_collect_declared_stmts(proto[8][1], sh);
+    return sh;
+}
+
+fn cg_stmts_always_return(stmts) {
+    for s in stmts {
+        let t = s[0];
+        if t == "Return" or t == "Throw" {
+            return true;
+        }
+        if t == "BlockStmt" {
+            if cg_stmts_always_return(s[1][1]) {
+                return true;
+            }
+        } else if t == "If" and s[4] != null {
+            if cg_stmts_always_return(s[2][1]) and cg_stmts_always_return(s[4][1]) {
+                let all_elifs = true;
+                for el in s[3] {
+                    if not cg_stmts_always_return(el[2][1]) {
+                        all_elifs = false;
+                        break;
+                    }
+                }
+                if all_elifs {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn cg_collect_return_exprs(stmts, out) {
+    for s in stmts {
+        let t = s[0];
+        if t == "Return" {
+            if s[1] == null {
+                return false;
+            }
+            out.push(s[1]);
+        } else if t == "Try" {
+            return false;
+        } else if t == "BlockStmt" {
+            if not cg_collect_return_exprs(s[1][1], out) { return false; }
+        } else if t == "If" {
+            if not cg_collect_return_exprs(s[2][1], out) { return false; }
+            for el in s[3] {
+                if not cg_collect_return_exprs(el[2][1], out) { return false; }
+            }
+            if s[4] != null {
+                if not cg_collect_return_exprs(s[4][1], out) { return false; }
+            }
+        } else if t == "While" {
+            if not cg_collect_return_exprs(s[2][1], out) { return false; }
+        } else if t == "ForIn" or t == "ForC" {
+            if not cg_collect_return_exprs(s[4][1], out) { return false; }
+        }
+    }
+    return true;
+}
+
+fn cg_expr_has_calls(e) {
+    let t = e[0];
+    if t == "Call" or t == "Method" or t == "New" or t == "Super" or t == "SuperCall" or t == "SpawnE" {
+        return true;
+    }
+    if t == "Unary" or t == "Await" or t == "Propagate" {
+        return cg_expr_has_calls(e[2]);
+    }
+    if t == "Binary" or t == "Logical" or t == "Coalesce" or t == "Assign" {
+        return cg_expr_has_calls(e[2]) or cg_expr_has_calls(e[3]);
+    }
+    if t == "Index" {
+        return cg_expr_has_calls(e[1]) or cg_expr_has_calls(e[2]);
+    }
+    if t == "FieldE" or t == "OptField" {
+        return cg_expr_has_calls(e[2]);
+    }
+    if t == "List" {
+        for it in e[1] {
+            if cg_expr_has_calls(it) { return true; }
+        }
+        return false;
+    }
+    if t == "IfE" {
+        if cg_expr_has_calls(e[1]) or cg_block_has_calls(e[2][1]) { return true; }
+        if e[3] != null and cg_block_has_calls(e[3][1]) { return true; }
+        return false;
+    }
+    if t == "Match" {
+        if cg_expr_has_calls(e[1]) { return true; }
+        for arm in e[2] {
+            if arm[2] != null and cg_expr_has_calls(arm[2]) { return true; }
+            if cg_block_has_calls(arm[3][1]) { return true; }
+        }
+        return false;
+    }
+    return false;
+}
+
+fn cg_block_has_calls(stmts) {
+    for s in stmts {
+        let t = s[0];
+        if t == "Let" {
+            if s[4] != null and cg_expr_has_calls(s[4]) { return true; }
+        } else if t == "Const" {
+            if cg_expr_has_calls(s[4]) { return true; }
+        } else if t == "LetTuple" {
+            if cg_expr_has_calls(s[2]) { return true; }
+        } else if t == "ExprStmt" or t == "Throw" {
+            if cg_expr_has_calls(s[1]) { return true; }
+        } else if t == "Return" {
+            if s[1] != null and cg_expr_has_calls(s[1]) { return true; }
+        } else if t == "Spawn" {
+            return true;
+        } else if t == "BlockStmt" {
+            if cg_block_has_calls(s[1][1]) { return true; }
+        } else if t == "If" {
+            if cg_expr_has_calls(s[1]) or cg_block_has_calls(s[2][1]) { return true; }
+            for el in s[3] {
+                if cg_expr_has_calls(el[1]) or cg_block_has_calls(el[2][1]) { return true; }
+            }
+            if s[4] != null and cg_block_has_calls(s[4][1]) { return true; }
+        } else if t == "While" {
+            if cg_expr_has_calls(s[1]) or cg_block_has_calls(s[2][1]) { return true; }
+        } else if t == "ForIn" {
+            if cg_expr_has_calls(s[3]) or cg_block_has_calls(s[4][1]) { return true; }
+        } else if t == "ForC" {
+            if cg_block_has_calls([s[1]]) or cg_expr_has_calls(s[2]) or cg_expr_has_calls(s[3]) or cg_block_has_calls(s[4][1]) {
+                return true;
+            }
+        } else if t == "Try" {
+            if cg_block_has_calls(s[1][1]) { return true; }
+            if s[2] != null and cg_block_has_calls(s[2][2][1]) { return true; }
+            if s[3] != null and cg_block_has_calls(s[3][1]) { return true; }
+        }
+    }
+    return false;
+}
+
+fn cg_block_has_loops(stmts) {
+    for s in stmts {
+        let t = s[0];
+        if t == "While" or t == "ForIn" or t == "ForC" {
+            return true;
+        }
+        if t == "BlockStmt" {
+            if cg_block_has_loops(s[1][1]) { return true; }
+        } else if t == "If" {
+            if cg_block_has_loops(s[2][1]) { return true; }
+            for el in s[3] {
+                if cg_block_has_loops(el[2][1]) { return true; }
+            }
+            if s[4] != null and cg_block_has_loops(s[4][1]) { return true; }
+        } else if t == "Try" {
+            if cg_block_has_loops(s[1][1]) { return true; }
+            if s[2] != null and cg_block_has_loops(s[2][2][1]) { return true; }
+            if s[3] != null and cg_block_has_loops(s[3][1]) { return true; }
+        }
+    }
+    return false;
+}
+
+fn cg_is_pure_bool_for_raw(e, int_vars, raw_fns, shadowed, self_name, self_arity) {
+    let t = e[0];
+    if t == "Bool" { return true; }
+    if t == "Unary" and e[1] == "Not" {
+        return cg_is_pure_bool_for_raw(e[2], int_vars, raw_fns, shadowed, self_name, self_arity);
+    }
+    if t == "Logical" {
+        return cg_is_pure_bool_for_raw(e[2], int_vars, raw_fns, shadowed, self_name, self_arity)
+            and cg_is_pure_bool_for_raw(e[3], int_vars, raw_fns, shadowed, self_name, self_arity);
+    }
+    if t == "Binary" {
+        let op = e[1];
+        if op == "Lt" or op == "Le" or op == "Gt" or op == "Ge" or op == "Eq" or op == "Ne" {
+            return ia_pure_int_expr_raw(e[2], int_vars, raw_fns, shadowed)
+                and ia_pure_int_expr_raw(e[3], int_vars, raw_fns, shadowed);
+        }
+    }
+    if t == "Call" and e[1][0] == "Ident" {
+        let fn_name = e[1][1];
+        if shadowed.has(fn_name) {
+            return false;
+        }
+        if self_name != null and fn_name == self_name and e[2].len() == self_arity {
+            for a in e[2] {
+                if not ia_pure_int_expr_raw(a, int_vars, raw_fns, shadowed) { return false; }
+            }
+            return true;
+        }
+        if raw_fns.has(fn_name) {
+            let rproto = raw_fns[fn_name];
+            if cg_scalar_type_name(rproto[6]) == "bool" and rproto[5].len() == e[2].len() {
+                let pi = 0;
+                while pi < e[2].len() {
+                    let psc = cg_scalar_type_name(rproto[5][pi][2]);
+                    if psc == "int" {
+                        if not ia_pure_int_expr_raw(e[2][pi], int_vars, raw_fns, shadowed) { return false; }
+                    } else if psc != null {
+                        return false;
+                    }
+                    pi += 1;
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn cg_synth_int_proto(p, ret_name) {
+    let new_params = [];
+    for pp in p[5] {
+        new_params.push(["Param", pp[1], cg_make_scalar_type("int", pp[4]), pp[3], pp[4]]);
+    }
+    return ["FnProto", p[1], p[2], p[3], p[4], new_params, cg_make_scalar_type(ret_name, p[9]), p[7], p[8], p[9]];
+}
+
+fn cg_infer_unannotated_int_sig(p, name, known_raw) {
+    if p[5].len() == 0 or p[5].len() > 6 {
+        return null;
+    }
+    if p[6] != null {
+        return null;
+    }
+    for pp in p[5] {
+        if pp[2] != null {
+            return null;
+        }
+    }
+    if not cg_stmts_always_return(p[8][1]) {
+        return null;
+    }
+    let rets = [];
+    if (not cg_collect_return_exprs(p[8][1], rets)) or rets.len() == 0 {
+        return null;
+    }
+    let boxed = boxing_set(p);
+    let param_set = map();
+    for pp in p[5] {
+        if boxed.has(pp[1]) or param_set.has(pp[1]) {
+            return null;
+        }
+        param_set[pp[1]] = 1;
+    }
+    let shadowed = cg_collect_fn_shadowed(p);
+
+    // Candidate 1: `(int...) -> int`
+    let synth_int = cg_synth_int_proto(p, "int");
+    let raw_with_self = map();
+    for k in known_raw {
+        raw_with_self[k] = known_raw[k];
+    }
+    raw_with_self[name] = synth_int;
+    let int_vars = analyze_int_locals_raw(synth_int, boxed, param_set, raw_with_self, shadowed);
+    let params_ok = true;
+    for pp in p[5] {
+        if not int_vars.has(pp[1]) {
+            params_ok = false;
+            break;
+        }
+    }
+    if params_ok {
+        let all_int = true;
+        for re in rets {
+            if not ia_pure_int_expr_raw(re, int_vars, raw_with_self, shadowed) {
+                all_int = false;
+                break;
+            }
+        }
+        if all_int {
+            return synth_int;
+        }
+    }
+
+    // Candidate 2: `(int...) -> bool`
+    let int_vars_b = analyze_int_locals_raw(p, boxed, param_set, known_raw, shadowed);
+    let params_ok_b = true;
+    for pp in p[5] {
+        if not int_vars_b.has(pp[1]) {
+            params_ok_b = false;
+            break;
+        }
+    }
+    if params_ok_b {
+        let all_bool = true;
+        for re in rets {
+            if not cg_is_pure_bool_for_raw(re, int_vars_b, known_raw, shadowed, name, p[5].len()) {
+                all_bool = false;
+                break;
+            }
+        }
+        if all_bool {
+            return cg_synth_int_proto(p, "bool");
+        }
+    }
+    return null;
+}
+
 fn cg_collect_raw_fns(stmts) {
     let counts = map();
     let protos = map();
+    let unannotated = [];
     for s in stmts {
         let t = s[0];
         let bname = null;
@@ -4754,19 +5150,15 @@ fn cg_collect_raw_fns(stmts) {
                         has_scalar = true;
                     }
                 }
-                if (not has_default) and has_scalar {
-                    protos[p[4]] = p;
+                if not has_default {
+                    if has_scalar {
+                        protos[p[4]] = p;
+                    } else {
+                        unannotated.push([p[4], p]);
+                    }
                 }
             }
         }
-    }
-    let has_any = false;
-    for _k in protos {
-        has_any = true;
-        break;
-    }
-    if not has_any {
-        return map();
     }
     let assigned = map();
     cg_collect_assigned_stmts(stmts, assigned);
@@ -4775,6 +5167,24 @@ fn cg_collect_raw_fns(stmts) {
         if counts.has(name) and counts[name] == 1 and (not assigned.has(name)) {
             out[name] = protos[name];
         }
+    }
+    let pass = 0;
+    while pass < 4 {
+        let added = false;
+        for pair in unannotated {
+            let uname = pair[0];
+            if (not out.has(uname)) and counts.has(uname) and counts[uname] == 1 and (not assigned.has(uname)) {
+                let spec = cg_infer_unannotated_int_sig(pair[1], uname, out);
+                if spec != null {
+                    out[uname] = spec;
+                    added = true;
+                }
+            }
+        }
+        if not added {
+            break;
+        }
+        pass += 1;
     }
     return out;
 }
@@ -4789,6 +5199,17 @@ fn cg_can_direct_raw_call(st, name, args) {
     let proto = st["raw_fns"][name];
     if proto[5].len() != args.len() {
         return null;
+    }
+    let pi = 0;
+    while pi < args.len() {
+        let psc = cg_scalar_type_name(proto[5][pi][2]);
+        if psc == "int" and (not is_int_expr_now(st, args[pi])) {
+            return null;
+        }
+        if psc == "float" and (not is_float_expr_now(st, args[pi])) and (not is_int_expr_now(st, args[pi])) {
+            return null;
+        }
+        pi += 1;
     }
     let rsc = cg_scalar_type_name(proto[6]);
     if rsc == null {
@@ -4832,14 +5253,24 @@ fn cg_try_compile_raw_call(st, name, args) {
             base_ret_ty = st["i8"];
         }
         let ret_struct_ty = LLVMStructTypeInContext(st["ctx"], carr([base_ret_ty, st["i1"]]), 2, 0);
+        let needs_depth = cg_block_has_calls(proto[8][1]);
+        let has_loops = cg_block_has_loops(proto[8][1]);
+        if needs_depth {
+            llvm_params.push(st["i64"]);
+        }
         let fty = LLVMFunctionType(ret_struct_ty, carr(llvm_params), llvm_params.len(), 0);
         let fv = LLVMAddFunction(st["module"], "spid3r_fn_raw__" + name, fty);
         LLVMSetLinkage(fv, LINKAGE_INTERNAL);
         cg_add_fn_attr(st, fv, "nounwind");
-        cg_add_fn_attr(st, fv, "willreturn");
+        if (not needs_depth) and (not has_loops) {
+            cg_add_fn_attr(st, fv, "willreturn");
+        }
         cg_add_fn_attr(st, fv, "inlinehint");
-        entry = [fv, fty, ret_sc, param_scs];
+        entry = [fv, fty, ret_sc, param_scs, needs_depth];
         st["raw_compiled"][name] = entry;
+        if needs_depth {
+            st["raw_has_depth"][name] = 1;
+        }
 
         let caller_bb = cur_block(st);
         let entry_bb = LLVMAppendBasicBlockInContext(st["ctx"], fv, "entry");
@@ -4885,6 +5316,25 @@ fn cg_try_compile_raw_call(st, name, args) {
         LLVMBuildBr(st["builder"], ret_bb);
         LLVMPositionBuilderAtEnd(st["builder"], entry_bb);
 
+        let depth_val = null;
+        if needs_depth {
+            let dv = LLVMGetParam(fv, proto[5].len());
+            let over = LLVMBuildICmp(st["builder"], ICMP_SGT, dv, i64c(st, 1000), "rdepth.ov");
+            let ov_bb = LLVMAppendBasicBlockInContext(st["ctx"], fv, "rdepth.throw");
+            let ok_bb = LLVMAppendBasicBlockInContext(st["ctx"], fv, "rdepth.ok");
+            LLVMBuildCondBr(st["builder"], over, ov_bb, ok_bb);
+            LLVMPositionBuilderAtEnd(st["builder"], ov_bb);
+            let msg_slot = LLVMBuildAlloca(st["builder"], st["v2"], "rdepth.msg");
+            let msg_txt = "stack overflow: call depth limit reached";
+            let gptr = str_global(st, msg_txt);
+            let f_str = tramp(st, "spid3r_value_str", [st["ptr"], st["ptr"], st["i64"]], null);
+            emit_call(st, f_str, [msg_slot, gptr, i64c(st, bytes(msg_txt).len())], "");
+            throw_value(st, msg_slot);
+            LLVMBuildBr(st["builder"], propagate_bb);
+            LLVMPositionBuilderAtEnd(st["builder"], ok_bb);
+            depth_val = dv;
+        }
+
         let boxed = boxing_set(proto);
         let int_params = map();
         let float_params = map();
@@ -4897,7 +5347,8 @@ fn cg_try_compile_raw_call(st, name, args) {
             }
             pi += 1;
         }
-        let int_locals = analyze_int_locals_with_params(proto, boxed, int_params);
+        let shadowed_raw = cg_collect_fn_shadowed(proto);
+        let int_locals = analyze_int_locals_raw(proto, boxed, int_params, st["raw_fns"], shadowed_raw);
         let float_locals = cg_analyze_float_locals(proto, boxed, int_locals, float_params);
         let ulists = cg_analyze_unboxed_lists(proto, boxed, int_locals);
 
@@ -4905,7 +5356,7 @@ fn cg_try_compile_raw_call(st, name, args) {
                      st["scopes"], st["loops"], st["exc"], st["fstack"], st["is_entry"],
                      st["int_locals"], st["float_locals"], st["raw_ret_int"],
                      st["raw_ret_float"], st["raw_ret_bool"], st["raw_ret_threw"],
-                     st["unboxed_lists"]];
+                     st["unboxed_lists"], st["raw_depth_param"]];
         st["env"] = null;
         st["ret_slot"] = ret_val_slot;
         st["ret_bb"] = ret_bb;
@@ -4923,6 +5374,7 @@ fn cg_try_compile_raw_call(st, name, args) {
         st["raw_ret_bool"] = ret_bool_slot;
         st["raw_ret_threw"] = ret_threw_slot;
         st["unboxed_lists"] = ulists;
+        st["raw_depth_param"] = depth_val;
 
         cg_push_scope(st);
         pi = 0;
@@ -5015,6 +5467,7 @@ fn cg_try_compile_raw_call(st, name, args) {
         st["raw_ret_bool"] = saved[14];
         st["raw_ret_threw"] = saved[15];
         st["unboxed_lists"] = saved[16];
+        st["raw_depth_param"] = saved[17];
         if caller_bb != 0 {
             LLVMPositionBuilderAtEnd(st["builder"], caller_bb);
         }
@@ -5024,6 +5477,7 @@ fn cg_try_compile_raw_call(st, name, args) {
     let fty = entry[1];
     let ret_sc = entry[2];
     let param_scs = entry[3];
+    let callee_has_depth = entry[4];
     let call_args = [];
     let ai = 0;
     while ai < args.len() {
@@ -5052,6 +5506,15 @@ fn cg_try_compile_raw_call(st, name, args) {
             call_args.push(cg_compile_expr(st, a));
         }
         ai += 1;
+    }
+    if callee_has_depth {
+        let next_d = null;
+        if st["raw_depth_param"] != null {
+            next_d = LLVMBuildAdd(st["builder"], st["raw_depth_param"], i64c(st, 1), "rdepth.next");
+        } else {
+            next_d = i64c(st, 1);
+        }
+        call_args.push(next_d);
     }
     let res_agg = LLVMBuildCall2(st["builder"], fty, fv, carr(call_args), call_args.len(), "rawc");
     let val = LLVMBuildExtractValue(st["builder"], res_agg, 0, "rawv");

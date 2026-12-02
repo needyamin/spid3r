@@ -164,7 +164,7 @@ impl AotHeapState {
     }
 }
 
-const ROPE_RING_LEN: usize = 8;
+const ROPE_RING_LEN: usize = 32;
 
 struct RopeSlot {
     epoch: u32,
@@ -5643,9 +5643,9 @@ mod tests {
         spid3r_frame_enter(std::ptr::null(), 0);
         spid3r_frame_exit();
 
-        // Churn > 8 ropes and trigger a safepoint sweep; caller roots must survive.
+        // Churn > ROPE_RING_LEN ropes and trigger a safepoint sweep; caller roots must survive.
         let mut scratch = ValueV2::NULL;
-        for i in 0..32 {
+        for i in 0..(ROPE_RING_LEN as i64 * 4) {
             let s = b"churn_rope_longer_than_fifteen:";
             spid3r_str_lit_i64(&mut scratch, s.as_ptr(), s.len(), i);
         }

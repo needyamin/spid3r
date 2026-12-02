@@ -1,0 +1,1283 @@
+{
+  "schema": "spid3r.selfhost.bench/1",
+  "generated_utc": "2026-12-02T19:28:24+00:00",
+  "plan": {
+    "file": "docs/selfhost/SELFHOST.md",
+    "phase": "11.P-2",
+    "commit_sha": "74ed1bf"
+  },
+  "protocol": {
+    "warmup": 2,
+    "repeats": 5,
+    "passes": 1,
+    "mad_gate": 0.05,
+    "agreement_band_pass": 0.03,
+    "startup_mad_gate_ms": 2.0
+  },
+  "host": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "system": "Windows",
+    "machine": "AMD64",
+    "cpu": "Intel(R) Core(TM) Ultra 7 265K",
+    "cores": 20,
+    "python": "3.15.0"
+  },
+  "toolchain": {
+    "spid3r": "spid3r 1.5.5 (language 1.5.5)",
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "python": "3.15.0",
+    "php": "8.3.33",
+    "php_opcache_enable_cli": null,
+    "php_opcache_jit": null,
+    "node": "v26.11.1",
+    "selfhost_build_mode": "stage0 build --release",
+    "selfhost_bin_sha256": "3848ae5d5827f9398842352e1fe27cce5f8aaa7815437648a4c2a972ef40cfe7"
+  },
+  "fairness": {
+    "cpu_pinning": {
+      "pinned": false,
+      "requested_core": null,
+      "method": null,
+      "cpuset": null,
+      "host_isolation": "shared / unpinned host",
+      "disclosure": "No CPU pinning applied. Absolute milliseconds are host-specific; only ratios and deltas are portable."
+    }
+  },
+  "manifest": [
+    {
+      "path": "benchmarks/selfhost/lex_workload.matrix",
+      "sha256": "31eeb19a65c92b91d9f81f1562535343517f7b0b1032c5dad8a04bf85eaa7a12",
+      "bytes": 1036592
+    },
+    {
+      "path": "benchmarks/selfhost/parse_check_list.txt",
+      "sha256": "1d002f2e10def0536b9f9b3ecd3ea46929d156e65c87246c4c13d043a0fcacb4",
+      "bytes": 6075
+    },
+    {
+      "path": "benchmarks/selfhost/corpus_build_list.txt",
+      "sha256": "c2b62b25d7c6356a994c6c77e9bec70b55776ad2282dab9fe1660ec9211ca44d",
+      "bytes": 237
+    },
+    {
+      "path": "benchmarks/selfhost/selfcompile_modules.txt",
+      "sha256": "fe0b6844ff22e9422c85af9342ecbdf7c369148f5b065ed98b8ebf4994019717",
+      "bytes": 392
+    }
+  ],
+  "selfhost_source_sha256": {
+    "selfhost/ast.matrix": "a1b59dd05ab6ea021e0c48261a49f27e635c7dfc8fb6dbefb40351c8a51ef706",
+    "selfhost/bytecode_matrix.matrix": "9ae989c50b1881ad1e80639850a7378f88d8ce53282fae35d4cc8d6899936c23",
+    "selfhost/codegen.matrix": "6080184332a389e14b2468701b4a9bec594b600ffc799f76e6184e479d763b16",
+    "selfhost/flatten.matrix": "8d6f0e6c8c45c92090c721edf6999a8319cb530ed51f28e06ccfd049168baf94",
+    "selfhost/fmt.matrix": "720dbcb113fc88242808d59c49db1a38101d83d790f65e591bb2204de5fb6a7b",
+    "selfhost/lexer.matrix": "899e24951297b1d9e46411430a54f341403b39a445f2444d8e3a19e34294610c",
+    "selfhost/lexer_json.matrix": "a695644a4745f7aad065f5304504b6089ead44013d44f8bfeb03af1f7ad2c191",
+    "selfhost/link.matrix": "1314fa0a43ac4bc92fc983755a033733e94020bac6f529b72475c751dbb43457",
+    "selfhost/llvm.matrix": "e0a54c1701fb857b591430de2537e59889cf69bf7b7c42d1d592e393190510ab",
+    "selfhost/lower.matrix": "a3d9d0c9f0d1fc5cec6f6372843045d1f5b842319a281b70877b8b38c4a5aaf0",
+    "selfhost/main.matrix": "d22ded31b38b92764dec91b96c4615783a1d9cac1dc991652ca16f84b7f0af72",
+    "selfhost/parser.matrix": "2092e5916546b8535cccd7ec499cbd1912e03627b06ecb16f888c55f0cfe3688",
+    "selfhost/pkg.matrix": "d11712df972ec412af725ae3682813be82f31b84a5ad87aee35f5461818e5d96",
+    "selfhost/semantic.matrix": "4f416a726b80113e894dd6201b42873526d852a560df64b56f904592c3364ef1",
+    "selfhost/test_runner.matrix": "965980c29e32e854c65552d25c3f0cb7bb7adeca6142d587d8787feb84eae69c",
+    "selfhost/token.matrix": "9673c46431daf056f77bd5c87c46e17817fd609ed277d4e705262477290dcc1b",
+    "selfhost/vmc.matrix": "5cc54657f35bff31bfbc922ea840e5f68ef288e30333f915b8e8f184bbc5a7fd"
+  },
+  "selftest": {
+    "schema": "spid3r.phase0.selftest/1",
+    "blocking": true,
+    "runs": 2,
+    "max_attempts": 5,
+    "attempts_used": 3,
+    "invalidate_rerun_policy": "An attempt invalidated by host noise is discarded and rerun (plan.html sections 10-11). No threshold is loosened; after max_attempts the verdict is FAIL (blocking).",
+    "logic": {
+      "pass": true,
+      "method": "seeded deterministic mock-clock series through phase0_bench.stats()",
+      "baseline_median_ms": 30.05,
+      "plus5_median_ms": 31.5699,
+      "baseline": {
+        "n": 21,
+        "min": 29.850303804817464,
+        "median": 30.050029223673015,
+        "p95": 30.24584775358094,
+        "mad": 0.13610111792494095,
+        "mad_over_median": 0.004529150933993844
+      },
+      "plus5": {
+        "n": 21,
+        "min": 31.18571997616809,
+        "median": 31.569858793269596,
+        "p95": 31.760196963539876,
+        "mad": 0.12230873774861095,
+        "mad_over_median": 0.0038742250495807113
+      },
+      "delta_detected": true,
+      "delta_ms": 1.5198,
+      "delta_rel": 0.049329,
+      "noise_floor_ms": 0.3876,
+      "control_detected": false,
+      "control_delta_ms": 0.0
+    },
+    "pipeline": {
+      "runs": [
+        {
+          "pass": true,
+          "arm_binary": "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\target\\release\\spid3r.exe",
+          "arm_command": [
+            "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\target\\release\\spid3r.exe",
+            "run",
+            "--engine",
+            "vm",
+            "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\benchmarks\\spid3r\\compute\\json.matrix"
+          ],
+          "arm_workload": "benchmarks/spid3r/compute/json.matrix (verbatim, pinned RESULT 249868800 9163)",
+          "warmup": 9,
+          "measured": 5,
+          "injected_ns": 2441230,
+          "injection_basis": "5% of pilot COMPUTE median (wall - startup)",
+          "pilot_compute_median_ms": 48.8246,
+          "startup_baseline_ms": 11.0376,
+          "startup_mad_ms": 0.2516,
+          "startup_mad_ok": true,
+          "medians_compute_ms": {
+            "B": 48.4946,
+            "P": 49.7929,
+            "C": 48.2228
+          },
+          "mad_ms": {
+            "B": 0.806,
+            "P": 0.5079,
+            "C": 0.3486
+          },
+          "mad_over_median": {
+            "B": 0.01662,
+            "P": 0.0102,
+            "C": 0.007229
+          },
+          "mad_ok": true,
+          "detection_method": "paired per-iteration differences (P_i - B_i); rel > 3% AND median(diff) > 3*MAD(diff)/2",
+          "paired": {
+            "bp_diff_median_ms": 2.1043,
+            "bp_diff_mad_ms": 1.3196,
+            "bc_diff_median_ms": 0.0768,
+            "bc_diff_mad_ms": 0.6858,
+            "bp_diffs_ms": [
+              -2.3499,
+              0.7847,
+              2.1043,
+              2.4387,
+              6.6456
+            ]
+          },
+          "achieved_delta_pct": 4.3392,
+          "delta_ms": 2.1043,
+          "delta_rel": 0.043392,
+          "noise_floor_ms": 1.9794,
+          "delta_detected": true,
+          "control_detected": false,
+          "control_delta_ms": 0.0768,
+          "achieved_in_band": true,
+          "band_pct": [
+            3.5,
+            6.5
+          ]
+        },
+        {
+          "pass": true,
+          "arm_binary": "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\target\\release\\spid3r.exe",
+          "arm_command": [
+            "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\target\\release\\spid3r.exe",
+            "run",
+            "--engine",
+            "vm",
+            "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\benchmarks\\spid3r\\compute\\json.matrix"
+          ],
+          "arm_workload": "benchmarks/spid3r/compute/json.matrix (verbatim, pinned RESULT 249868800 9163)",
+          "warmup": 9,
+          "measured": 5,
+          "injected_ns": 2421880,
+          "injection_basis": "5% of pilot COMPUTE median (wall - startup)",
+          "pilot_compute_median_ms": 48.4376,
+          "startup_baseline_ms": 10.8585,
+          "startup_mad_ms": 0.3996,
+          "startup_mad_ok": true,
+          "medians_compute_ms": {
+            "B": 49.3049,
+            "P": 52.0845,
+            "C": 49.4438
+          },
+          "mad_ms": {
+            "B": 0.2864,
+            "P": 1.9139,
+            "C": 1.2687
+          },
+          "mad_over_median": {
+            "B": 0.005809,
+            "P": 0.036746,
+            "C": 0.025659
+          },
+          "mad_ok": true,
+          "detection_method": "paired per-iteration differences (P_i - B_i); rel > 3% AND median(diff) > 3*MAD(diff)/2",
+          "paired": {
+            "bp_diff_median_ms": 2.5055,
+            "bp_diff_mad_ms": 1.6398,
+            "bc_diff_median_ms": -0.1352,
+            "bc_diff_mad_ms": 1.6066,
+            "bp_diffs_ms": [
+              1.8504,
+              0.8657,
+              8.9336,
+              6.3689,
+              2.5055
+            ]
+          },
+          "achieved_delta_pct": 5.0816,
+          "delta_ms": 2.5055,
+          "delta_rel": 0.050816,
+          "noise_floor_ms": 2.4597,
+          "delta_detected": true,
+          "control_detected": false,
+          "control_delta_ms": -0.1352,
+          "achieved_in_band": true,
+          "band_pct": [
+            3.5,
+            6.5
+          ]
+        }
+      ],
+      "attempts": [
+        {
+          "attempt": 1,
+          "consistent": false,
+          "achieved_delta_pct": [
+            6.6942,
+            5.2554
+          ],
+          "delta_detected": [
+            true,
+            true
+          ],
+          "control_detected": [
+            false,
+            false
+          ],
+          "runs": [
+            {
+              "pass": false,
+              "arm_binary": "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\target\\release\\spid3r.exe",
+              "arm_command": [
+                "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\target\\release\\spid3r.exe",
+                "run",
+                "--engine",
+                "vm",
+                "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\benchmarks\\spid3r\\compute\\json.matrix"
+              ],
+              "arm_workload": "benchmarks/spid3r/compute/json.matrix (verbatim, pinned RESULT 249868800 9163)",
+              "warmup": 9,
+              "measured": 5,
+              "injected_ns": 2366895,
+              "injection_basis": "5% of pilot COMPUTE median (wall - startup)",
+              "pilot_compute_median_ms": 47.3379,
+              "startup_baseline_ms": 10.9233,
+              "startup_mad_ms": 0.2701,
+              "startup_mad_ok": true,
+              "medians_compute_ms": {
+                "B": 47.8906,
+                "P": 50.906,
+                "C": 47.9617
+              },
+              "mad_ms": {
+                "B": 0.4045,
+                "P": 1.1646,
+                "C": 0.4208
+              },
+              "mad_over_median": {
+                "B": 0.008446,
+                "P": 0.022877,
+                "C": 0.008774
+              },
+              "mad_ok": true,
+              "detection_method": "paired per-iteration differences (P_i - B_i); rel > 3% AND median(diff) > 3*MAD(diff)/2",
+              "paired": {
+                "bp_diff_median_ms": 3.2059,
+                "bp_diff_mad_ms": 0.7222,
+                "bc_diff_median_ms": 0.0708,
+                "bc_diff_mad_ms": 0.3972,
+                "bp_diffs_ms": [
+                  8.2618,
+                  2.5039,
+                  7.5168,
+                  3.2059,
+                  2.4837
+                ]
+              },
+              "achieved_delta_pct": 6.6942,
+              "delta_ms": 3.2059,
+              "delta_rel": 0.066942,
+              "noise_floor_ms": 1.0833,
+              "delta_detected": true,
+              "control_detected": false,
+              "control_delta_ms": 0.0708,
+              "achieved_in_band": false,
+              "band_pct": [
+                3.5,
+                6.5
+              ]
+            },
+            {
+              "pass": true,
+              "arm_binary": "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\target\\release\\spid3r.exe",
+              "arm_command": [
+                "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\target\\release\\spid3r.exe",
+                "run",
+                "--engine",
+                "vm",
+                "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\benchmarks\\spid3r\\compute\\json.matrix"
+              ],
+              "arm_workload": "benchmarks/spid3r/compute/json.matrix (verbatim, pinned RESULT 249868800 9163)",
+              "warmup": 9,
+              "measured": 5,
+              "injected_ns": 2375780,
+              "injection_basis": "5% of pilot COMPUTE median (wall - startup)",
+              "pilot_compute_median_ms": 47.5156,
+              "startup_baseline_ms": 10.7963,
+              "startup_mad_ms": 0.251,
+              "startup_mad_ok": true,
+              "medians_compute_ms": {
+                "B": 47.9795,
+                "P": 50.1212,
+                "C": 47.5085
+              },
+              "mad_ms": {
+                "B": 0.1751,
+                "P": 0.5549,
+                "C": 0.5119
+              },
+              "mad_over_median": {
+                "B": 0.003649,
+                "P": 0.011071,
+                "C": 0.010775
+              },
+              "mad_ok": true,
+              "detection_method": "paired per-iteration differences (P_i - B_i); rel > 3% AND median(diff) > 3*MAD(diff)/2",
+              "paired": {
+                "bp_diff_median_ms": 2.5215,
+                "bp_diff_mad_ms": 0.6878,
+                "bc_diff_median_ms": -0.6225,
+                "bc_diff_mad_ms": 0.7488,
+                "bp_diffs_ms": [
+                  3.1785,
+                  1.5841,
+                  2.5215,
+                  3.3835,
+                  1.8337
+                ]
+              },
+              "achieved_delta_pct": 5.2554,
+              "delta_ms": 2.5215,
+              "delta_rel": 0.052554,
+              "noise_floor_ms": 1.0317,
+              "delta_detected": true,
+              "control_detected": false,
+              "control_delta_ms": -0.6225,
+              "achieved_in_band": true,
+              "band_pct": [
+                3.5,
+                6.5
+              ]
+            }
+          ]
+        },
+        {
+          "attempt": 2,
+          "consistent": false,
+          "achieved_delta_pct": [
+            5.8878,
+            4.2837
+          ],
+          "delta_detected": [
+            false,
+            true
+          ],
+          "control_detected": [
+            false,
+            false
+          ],
+          "runs": [
+            {
+              "pass": false,
+              "arm_binary": "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\target\\release\\spid3r.exe",
+              "arm_command": [
+                "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\target\\release\\spid3r.exe",
+                "run",
+                "--engine",
+                "vm",
+                "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\benchmarks\\spid3r\\compute\\json.matrix"
+              ],
+              "arm_workload": "benchmarks/spid3r/compute/json.matrix (verbatim, pinned RESULT 249868800 9163)",
+              "warmup": 9,
+              "measured": 5,
+              "injected_ns": 2418865,
+              "injection_basis": "5% of pilot COMPUTE median (wall - startup)",
+              "pilot_compute_median_ms": 48.3773,
+              "startup_baseline_ms": 10.9649,
+              "startup_mad_ms": 0.3181,
+              "startup_mad_ok": true,
+              "medians_compute_ms": {
+                "B": 49.3071,
+                "P": 50.3682,
+                "C": 48.0709
+              },
+              "mad_ms": {
+                "B": 2.1643,
+                "P": 0.3223,
+                "C": 0.5155
+              },
+              "mad_over_median": {
+                "B": 0.043894,
+                "P": 0.006399,
+                "C": 0.010724
+              },
+              "mad_ok": true,
+              "detection_method": "paired per-iteration differences (P_i - B_i); rel > 3% AND median(diff) > 3*MAD(diff)/2",
+              "paired": {
+                "bp_diff_median_ms": 2.9031,
+                "bp_diff_mad_ms": 2.9005,
+                "bc_diff_median_ms": -1.2362,
+                "bc_diff_mad_ms": 1.6488,
+                "bp_diffs_ms": [
+                  3.7862,
+                  7.258,
+                  2.9031,
+                  -2.2931,
+                  0.0026
+                ]
+              },
+              "achieved_delta_pct": 5.8878,
+              "delta_ms": 2.9031,
+              "delta_rel": 0.058878,
+              "noise_floor_ms": 4.3508,
+              "delta_detected": false,
+              "control_detected": false,
+              "control_delta_ms": -1.2362,
+              "achieved_in_band": true,
+              "band_pct": [
+                3.5,
+                6.5
+              ]
+            },
+            {
+              "pass": true,
+              "arm_binary": "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\target\\release\\spid3r.exe",
+              "arm_command": [
+                "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\target\\release\\spid3r.exe",
+                "run",
+                "--engine",
+                "vm",
+                "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\benchmarks\\spid3r\\compute\\json.matrix"
+              ],
+              "arm_workload": "benchmarks/spid3r/compute/json.matrix (verbatim, pinned RESULT 249868800 9163)",
+              "warmup": 9,
+              "measured": 5,
+              "injected_ns": 2447290,
+              "injection_basis": "5% of pilot COMPUTE median (wall - startup)",
+              "pilot_compute_median_ms": 48.9458,
+              "startup_baseline_ms": 10.7524,
+              "startup_mad_ms": 0.1967,
+              "startup_mad_ok": true,
+              "medians_compute_ms": {
+                "B": 48.2789,
+                "P": 51.0362,
+                "C": 47.6055
+              },
+              "mad_ms": {
+                "B": 0.6,
+                "P": 0.3116,
+                "C": 0.5136
+              },
+              "mad_over_median": {
+                "B": 0.012428,
+                "P": 0.006105,
+                "C": 0.010789
+              },
+              "mad_ok": true,
+              "detection_method": "paired per-iteration differences (P_i - B_i); rel > 3% AND median(diff) > 3*MAD(diff)/2",
+              "paired": {
+                "bp_diff_median_ms": 2.0681,
+                "bp_diff_mad_ms": 1.1125,
+                "bc_diff_median_ms": -0.9819,
+                "bc_diff_mad_ms": 0.3085,
+                "bp_diffs_ms": [
+                  2.0681,
+                  -3.4249,
+                  3.1806,
+                  3.3918,
+                  1.9026
+                ]
+              },
+              "achieved_delta_pct": 4.2837,
+              "delta_ms": 2.0681,
+              "delta_rel": 0.042837,
+              "noise_floor_ms": 1.6688,
+              "delta_detected": true,
+              "control_detected": false,
+              "control_delta_ms": -0.9819,
+              "achieved_in_band": true,
+              "band_pct": [
+                3.5,
+                6.5
+              ]
+            }
+          ]
+        },
+        {
+          "attempt": 3,
+          "consistent": true,
+          "achieved_delta_pct": [
+            4.3392,
+            5.0816
+          ],
+          "delta_detected": [
+            true,
+            true
+          ],
+          "control_detected": [
+            false,
+            false
+          ],
+          "runs": [
+            {
+              "pass": true,
+              "arm_binary": "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\target\\release\\spid3r.exe",
+              "arm_command": [
+                "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\target\\release\\spid3r.exe",
+                "run",
+                "--engine",
+                "vm",
+                "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\benchmarks\\spid3r\\compute\\json.matrix"
+              ],
+              "arm_workload": "benchmarks/spid3r/compute/json.matrix (verbatim, pinned RESULT 249868800 9163)",
+              "warmup": 9,
+              "measured": 5,
+              "injected_ns": 2441230,
+              "injection_basis": "5% of pilot COMPUTE median (wall - startup)",
+              "pilot_compute_median_ms": 48.8246,
+              "startup_baseline_ms": 11.0376,
+              "startup_mad_ms": 0.2516,
+              "startup_mad_ok": true,
+              "medians_compute_ms": {
+                "B": 48.4946,
+                "P": 49.7929,
+                "C": 48.2228
+              },
+              "mad_ms": {
+                "B": 0.806,
+                "P": 0.5079,
+                "C": 0.3486
+              },
+              "mad_over_median": {
+                "B": 0.01662,
+                "P": 0.0102,
+                "C": 0.007229
+              },
+              "mad_ok": true,
+              "detection_method": "paired per-iteration differences (P_i - B_i); rel > 3% AND median(diff) > 3*MAD(diff)/2",
+              "paired": {
+                "bp_diff_median_ms": 2.1043,
+                "bp_diff_mad_ms": 1.3196,
+                "bc_diff_median_ms": 0.0768,
+                "bc_diff_mad_ms": 0.6858,
+                "bp_diffs_ms": [
+                  -2.3499,
+                  0.7847,
+                  2.1043,
+                  2.4387,
+                  6.6456
+                ]
+              },
+              "achieved_delta_pct": 4.3392,
+              "delta_ms": 2.1043,
+              "delta_rel": 0.043392,
+              "noise_floor_ms": 1.9794,
+              "delta_detected": true,
+              "control_detected": false,
+              "control_delta_ms": 0.0768,
+              "achieved_in_band": true,
+              "band_pct": [
+                3.5,
+                6.5
+              ]
+            },
+            {
+              "pass": true,
+              "arm_binary": "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\target\\release\\spid3r.exe",
+              "arm_command": [
+                "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\target\\release\\spid3r.exe",
+                "run",
+                "--engine",
+                "vm",
+                "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\benchmarks\\spid3r\\compute\\json.matrix"
+              ],
+              "arm_workload": "benchmarks/spid3r/compute/json.matrix (verbatim, pinned RESULT 249868800 9163)",
+              "warmup": 9,
+              "measured": 5,
+              "injected_ns": 2421880,
+              "injection_basis": "5% of pilot COMPUTE median (wall - startup)",
+              "pilot_compute_median_ms": 48.4376,
+              "startup_baseline_ms": 10.8585,
+              "startup_mad_ms": 0.3996,
+              "startup_mad_ok": true,
+              "medians_compute_ms": {
+                "B": 49.3049,
+                "P": 52.0845,
+                "C": 49.4438
+              },
+              "mad_ms": {
+                "B": 0.2864,
+                "P": 1.9139,
+                "C": 1.2687
+              },
+              "mad_over_median": {
+                "B": 0.005809,
+                "P": 0.036746,
+                "C": 0.025659
+              },
+              "mad_ok": true,
+              "detection_method": "paired per-iteration differences (P_i - B_i); rel > 3% AND median(diff) > 3*MAD(diff)/2",
+              "paired": {
+                "bp_diff_median_ms": 2.5055,
+                "bp_diff_mad_ms": 1.6398,
+                "bc_diff_median_ms": -0.1352,
+                "bc_diff_mad_ms": 1.6066,
+                "bp_diffs_ms": [
+                  1.8504,
+                  0.8657,
+                  8.9336,
+                  6.3689,
+                  2.5055
+                ]
+              },
+              "achieved_delta_pct": 5.0816,
+              "delta_ms": 2.5055,
+              "delta_rel": 0.050816,
+              "noise_floor_ms": 2.4597,
+              "delta_detected": true,
+              "control_detected": false,
+              "control_delta_ms": -0.1352,
+              "achieved_in_band": true,
+              "band_pct": [
+                3.5,
+                6.5
+              ]
+            }
+          ]
+        }
+      ],
+      "consistent": true
+    },
+    "pass": true
+  },
+  "workloads": {
+    "lex": {
+      "workload": "benchmarks/selfhost/lex_workload.matrix",
+      "bytes": 1036592,
+      "metric": "compute_mb_s",
+      "parity_verified": true,
+      "stage0": {
+        "passes": [
+          {
+            "pass": 1,
+            "wall_ms": [
+              68.6226,
+              68.5754,
+              67.9487,
+              67.8527,
+              65.6913
+            ],
+            "wall": {
+              "n": 5,
+              "min": 65.6913,
+              "max": 68.6226,
+              "median": 67.9487,
+              "p95": 68.6226,
+              "p95_method": "nearest-rank ceil(0.95*n)",
+              "mad": 0.6266999999999996,
+              "stdev": 1.0705407317799749,
+              "stdev_method": "population (statistics.pstdev)",
+              "mad_over_median": 0.009223134511771374
+            },
+            "compute": {
+              "n": 5,
+              "min": 54.7566,
+              "max": 57.687900000000006,
+              "median": 57.014,
+              "p95": 57.687900000000006,
+              "p95_method": "nearest-rank ceil(0.95*n)",
+              "mad": 0.6266999999999996,
+              "stdev": 1.0705407317799749,
+              "stdev_method": "population (statistics.pstdev)",
+              "mad_over_median": 0.01099203704353316
+            },
+            "startup_baseline_ms": 10.9347,
+            "startup_mad_ms": 0.2552,
+            "startup_share": 0.16092581609361178
+          }
+        ],
+        "attempts_used": 1,
+        "median_ms": 57.014,
+        "wall_median_ms": 67.9487,
+        "startup_baseline_ms": 10.9347,
+        "startup_share": 0.1609,
+        "mad_over_median_pct": 1.0992,
+        "median_agreement_pct": 0.0,
+        "mad_ok": true,
+        "startup_mad_ok": true,
+        "verdict": "PASS",
+        "compute_mb_s": 18.1814,
+        "raw_mb_s": 15.2555
+      },
+      "selfhost": {
+        "passes": [
+          {
+            "pass": 1,
+            "wall_ms": [
+              649.3155,
+              666.3525,
+              669.7376,
+              661.5685,
+              673.9115
+            ],
+            "wall": {
+              "n": 5,
+              "min": 649.3155,
+              "max": 673.9115,
+              "median": 666.3525,
+              "p95": 673.9115,
+              "p95_method": "nearest-rank ceil(0.95*n)",
+              "mad": 4.783999999999992,
+              "stdev": 8.46264754421452,
+              "stdev_method": "population (statistics.pstdev)",
+              "mad_over_median": 0.0071793832843727486
+            },
+            "compute": {
+              "n": 5,
+              "min": 637.7838,
+              "max": 662.3798,
+              "median": 654.8208,
+              "p95": 662.3798,
+              "p95_method": "nearest-rank ceil(0.95*n)",
+              "mad": 4.783999999999992,
+              "stdev": 8.46264754421452,
+              "stdev_method": "population (statistics.pstdev)",
+              "mad_over_median": 0.007305815575803322
+            },
+            "startup_baseline_ms": 11.5317,
+            "startup_mad_ms": 1.0466,
+            "startup_share": 0.01730570531362905
+          }
+        ],
+        "attempts_used": 1,
+        "median_ms": 654.8208,
+        "wall_median_ms": 666.3525,
+        "startup_baseline_ms": 11.5317,
+        "startup_share": 0.0173,
+        "mad_over_median_pct": 0.7306,
+        "median_agreement_pct": 0.0,
+        "mad_ok": true,
+        "startup_mad_ok": true,
+        "verdict": "PASS",
+        "compute_mb_s": 1.583,
+        "raw_mb_s": 1.5556
+      },
+      "selfhost_vs_stage0": 0.0871
+    },
+    "parse": {
+      "workload": "benchmarks/selfhost/parse_check_list.txt",
+      "programs": 120,
+      "metric": "programs_per_s",
+      "stage0": {
+        "passes": [
+          {
+            "pass": 1,
+            "wall_ms": [
+              1197.657,
+              1183.274,
+              1223.4399,
+              1223.2052,
+              1178.3265
+            ],
+            "wall": {
+              "n": 5,
+              "min": 1178.3265,
+              "max": 1223.4399,
+              "median": 1197.657,
+              "p95": 1223.4399,
+              "p95_method": "nearest-rank ceil(0.95*n)",
+              "mad": 19.33050000000003,
+              "stdev": 19.16210535900488,
+              "stdev_method": "population (statistics.pstdev)",
+              "mad_over_median": 0.016140263865196822
+            },
+            "compute": {
+              "n": 5,
+              "min": 1178.3265,
+              "max": 1223.4399,
+              "median": 1197.657,
+              "p95": 1223.4399,
+              "p95_method": "nearest-rank ceil(0.95*n)",
+              "mad": 19.33050000000003,
+              "stdev": 19.16210535900488,
+              "stdev_method": "population (statistics.pstdev)",
+              "mad_over_median": 0.016140263865196822
+            },
+            "startup_baseline_ms": 0.0,
+            "startup_mad_ms": 0.0,
+            "startup_share": 0.0
+          }
+        ],
+        "attempts_used": 1,
+        "median_ms": 1197.657,
+        "wall_median_ms": 1197.657,
+        "startup_baseline_ms": 0.0,
+        "startup_share": 0.0,
+        "mad_over_median_pct": 1.614,
+        "median_agreement_pct": 0.0,
+        "mad_ok": true,
+        "startup_mad_ok": true,
+        "verdict": "PASS",
+        "programs_per_s": 100.196
+      },
+      "selfhost": {
+        "passes": [
+          {
+            "pass": 1,
+            "wall_ms": [
+              1144.1076,
+              1146.8515,
+              1110.3771,
+              1107.3339,
+              1112.6939
+            ],
+            "wall": {
+              "n": 5,
+              "min": 1107.3339,
+              "max": 1146.8515,
+              "median": 1112.6939,
+              "p95": 1146.8515,
+              "p95_method": "nearest-rank ceil(0.95*n)",
+              "mad": 5.3599999999999,
+              "stdev": 17.420130433725234,
+              "stdev_method": "population (statistics.pstdev)",
+              "mad_over_median": 0.004817137938834661
+            },
+            "compute": {
+              "n": 5,
+              "min": 1107.3339,
+              "max": 1146.8515,
+              "median": 1112.6939,
+              "p95": 1146.8515,
+              "p95_method": "nearest-rank ceil(0.95*n)",
+              "mad": 5.3599999999999,
+              "stdev": 17.420130433725234,
+              "stdev_method": "population (statistics.pstdev)",
+              "mad_over_median": 0.004817137938834661
+            },
+            "startup_baseline_ms": 0.0,
+            "startup_mad_ms": 0.0,
+            "startup_share": 0.0
+          }
+        ],
+        "attempts_used": 1,
+        "median_ms": 1112.6939,
+        "wall_median_ms": 1112.6939,
+        "startup_baseline_ms": 0.0,
+        "startup_share": 0.0,
+        "mad_over_median_pct": 0.4817,
+        "median_agreement_pct": 0.0,
+        "mad_ok": true,
+        "startup_mad_ok": true,
+        "verdict": "PASS",
+        "programs_per_s": 107.846
+      },
+      "selfhost_vs_stage0": 1.0764
+    },
+    "check": {
+      "workload": "benchmarks/selfhost/parse_check_list.txt",
+      "programs": 120,
+      "metric": "programs_per_s",
+      "stage0": {
+        "passes": [
+          {
+            "pass": 1,
+            "wall_ms": [
+              1166.145,
+              1194.9287,
+              1230.2173,
+              1222.9141,
+              1197.3397
+            ],
+            "wall": {
+              "n": 5,
+              "min": 1166.145,
+              "max": 1230.2173,
+              "median": 1197.3397,
+              "p95": 1230.2173,
+              "p95_method": "nearest-rank ceil(0.95*n)",
+              "mad": 25.57439999999997,
+              "stdev": 22.761551008101367,
+              "stdev_method": "population (statistics.pstdev)",
+              "mad_over_median": 0.02135935190322343
+            },
+            "compute": {
+              "n": 5,
+              "min": 1166.145,
+              "max": 1230.2173,
+              "median": 1197.3397,
+              "p95": 1230.2173,
+              "p95_method": "nearest-rank ceil(0.95*n)",
+              "mad": 25.57439999999997,
+              "stdev": 22.761551008101367,
+              "stdev_method": "population (statistics.pstdev)",
+              "mad_over_median": 0.02135935190322343
+            },
+            "startup_baseline_ms": 0.0,
+            "startup_mad_ms": 0.0,
+            "startup_share": 0.0
+          }
+        ],
+        "attempts_used": 1,
+        "median_ms": 1197.3397,
+        "wall_median_ms": 1197.3397,
+        "startup_baseline_ms": 0.0,
+        "startup_share": 0.0,
+        "mad_over_median_pct": 2.1359,
+        "median_agreement_pct": 0.0,
+        "mad_ok": true,
+        "startup_mad_ok": true,
+        "verdict": "PASS",
+        "programs_per_s": 100.222
+      },
+      "selfhost": {
+        "passes": [
+          {
+            "pass": 1,
+            "wall_ms": [
+              1401.0786,
+              1428.1706,
+              1430.0647,
+              1399.6436,
+              1404.1333
+            ],
+            "wall": {
+              "n": 5,
+              "min": 1399.6436,
+              "max": 1430.0647,
+              "median": 1404.1333,
+              "p95": 1430.0647,
+              "p95_method": "nearest-rank ceil(0.95*n)",
+              "mad": 4.489699999999857,
+              "stdev": 13.562843723437876,
+              "stdev_method": "population (statistics.pstdev)",
+              "mad_over_median": 0.0031974884435828545
+            },
+            "compute": {
+              "n": 5,
+              "min": 1399.6436,
+              "max": 1430.0647,
+              "median": 1404.1333,
+              "p95": 1430.0647,
+              "p95_method": "nearest-rank ceil(0.95*n)",
+              "mad": 4.489699999999857,
+              "stdev": 13.562843723437876,
+              "stdev_method": "population (statistics.pstdev)",
+              "mad_over_median": 0.0031974884435828545
+            },
+            "startup_baseline_ms": 0.0,
+            "startup_mad_ms": 0.0,
+            "startup_share": 0.0
+          }
+        ],
+        "attempts_used": 1,
+        "median_ms": 1404.1333,
+        "wall_median_ms": 1404.1333,
+        "startup_baseline_ms": 0.0,
+        "startup_share": 0.0,
+        "mad_over_median_pct": 0.3197,
+        "median_agreement_pct": 0.0,
+        "mad_ok": true,
+        "startup_mad_ok": true,
+        "verdict": "PASS",
+        "programs_per_s": 85.462
+      },
+      "selfhost_vs_stage0": 0.8527
+    },
+    "self_compile": {
+      "workload": "selfhost/main.matrix",
+      "modules": 17,
+      "bytes": 756223,
+      "metric": "compute_mb_s",
+      "stage0": {
+        "passes": [
+          {
+            "pass": 1,
+            "wall_ms": [
+              3088.4798,
+              3031.4364,
+              3022.6734,
+              3033.282,
+              3085.9196
+            ],
+            "wall": {
+              "n": 5,
+              "min": 3022.6734,
+              "max": 3088.4798,
+              "median": 3033.282,
+              "p95": 3088.4798,
+              "p95_method": "nearest-rank ceil(0.95*n)",
+              "mad": 10.608600000000024,
+              "stdev": 28.684309401594458,
+              "stdev_method": "population (statistics.pstdev)",
+              "mad_over_median": 0.0034973998461072936
+            },
+            "compute": {
+              "n": 5,
+              "min": 3012.6792,
+              "max": 3078.4856,
+              "median": 3023.2878,
+              "p95": 3078.4856,
+              "p95_method": "nearest-rank ceil(0.95*n)",
+              "mad": 10.608600000000024,
+              "stdev": 28.684309401594458,
+              "stdev_method": "population (statistics.pstdev)",
+              "mad_over_median": 0.0035089613367275266
+            },
+            "startup_baseline_ms": 9.9942,
+            "startup_mad_ms": 0.4427,
+            "startup_share": 0.003294846967739893
+          }
+        ],
+        "attempts_used": 1,
+        "median_ms": 3023.2878,
+        "wall_median_ms": 3033.282,
+        "startup_baseline_ms": 9.9942,
+        "startup_share": 0.0033,
+        "mad_over_median_pct": 0.3509,
+        "median_agreement_pct": 0.0,
+        "mad_ok": true,
+        "startup_mad_ok": true,
+        "verdict": "PASS",
+        "compute_mb_s": 0.25013,
+        "raw_mb_s": 0.24931
+      },
+      "selfhost": {
+        "passes": [
+          {
+            "pass": 1,
+            "wall_ms": [
+              13497.8903,
+              12081.6869,
+              11982.7235,
+              12035.2385,
+              11966.2147
+            ],
+            "wall": {
+              "n": 5,
+              "min": 11966.2147,
+              "max": 13497.8903,
+              "median": 12035.2385,
+              "p95": 13497.8903,
+              "p95_method": "nearest-rank ceil(0.95*n)",
+              "mad": 52.51499999999942,
+              "stdev": 593.9637235291808,
+              "stdev_method": "population (statistics.pstdev)",
+              "mad_over_median": 0.0043634365866533865
+            },
+            "compute": {
+              "n": 5,
+              "min": 11955.789700000001,
+              "max": 13487.4653,
+              "median": 12024.8135,
+              "p95": 13487.4653,
+              "p95_method": "nearest-rank ceil(0.95*n)",
+              "mad": 52.51499999999942,
+              "stdev": 593.9637235291808,
+              "stdev_method": "population (statistics.pstdev)",
+              "mad_over_median": 0.00436721949991153
+            },
+            "startup_baseline_ms": 10.425,
+            "startup_mad_ms": 0.4159,
+            "startup_share": 0.0008662063489643351
+          }
+        ],
+        "attempts_used": 1,
+        "median_ms": 12024.8135,
+        "wall_median_ms": 12035.2385,
+        "startup_baseline_ms": 10.425,
+        "startup_share": 0.0009,
+        "mad_over_median_pct": 0.4367,
+        "median_agreement_pct": 0.0,
+        "mad_ok": true,
+        "startup_mad_ok": true,
+        "verdict": "PASS",
+        "compute_mb_s": 0.06289,
+        "raw_mb_s": 0.06283
+      },
+      "selfhost_vs_stage0": 0.2514
+    },
+    "corpus_build": {
+      "workload": "benchmarks/selfhost/corpus_build_list.txt",
+      "programs": 6,
+      "metric": "batch_ms",
+      "parity_verified": true,
+      "stage0": {
+        "passes": [
+          {
+            "pass": 1,
+            "wall_ms": [
+              1010.6123,
+              984.352,
+              996.3212,
+              992.0753,
+              981.3862
+            ],
+            "wall": {
+              "n": 5,
+              "min": 981.3862,
+              "max": 1010.6123,
+              "median": 992.0753,
+              "p95": 1010.6123,
+              "p95_method": "nearest-rank ceil(0.95*n)",
+              "mad": 7.723299999999995,
+              "stdev": 10.312458518316568,
+              "stdev_method": "population (statistics.pstdev)",
+              "mad_over_median": 0.007784993739890505
+            },
+            "compute": {
+              "n": 5,
+              "min": 981.3862,
+              "max": 1010.6123,
+              "median": 992.0753,
+              "p95": 1010.6123,
+              "p95_method": "nearest-rank ceil(0.95*n)",
+              "mad": 7.723299999999995,
+              "stdev": 10.312458518316568,
+              "stdev_method": "population (statistics.pstdev)",
+              "mad_over_median": 0.007784993739890505
+            },
+            "startup_baseline_ms": 0.0,
+            "startup_mad_ms": 0.0,
+            "startup_share": 0.0
+          }
+        ],
+        "attempts_used": 1,
+        "median_ms": 992.0753,
+        "wall_median_ms": 992.0753,
+        "startup_baseline_ms": 0.0,
+        "startup_share": 0.0,
+        "mad_over_median_pct": 0.7785,
+        "median_agreement_pct": 0.0,
+        "mad_ok": true,
+        "startup_mad_ok": true,
+        "verdict": "PASS",
+        "programs_per_s": 6.048
+      },
+      "selfhost": {
+        "passes": [
+          {
+            "pass": 1,
+            "wall_ms": [
+              1087.9163,
+              1092.4321,
+              1106.522,
+              1110.3237,
+              1101.2557
+            ],
+            "wall": {
+              "n": 5,
+              "min": 1087.9163,
+              "max": 1110.3237,
+              "median": 1101.2557,
+              "p95": 1110.3237,
+              "p95_method": "nearest-rank ceil(0.95*n)",
+              "mad": 8.823599999999942,
+              "stdev": 8.408333250674536,
+              "stdev_method": "population (statistics.pstdev)",
+              "mad_over_median": 0.008012308131526532
+            },
+            "compute": {
+              "n": 5,
+              "min": 1087.9163,
+              "max": 1110.3237,
+              "median": 1101.2557,
+              "p95": 1110.3237,
+              "p95_method": "nearest-rank ceil(0.95*n)",
+              "mad": 8.823599999999942,
+              "stdev": 8.408333250674536,
+              "stdev_method": "population (statistics.pstdev)",
+              "mad_over_median": 0.008012308131526532
+            },
+            "startup_baseline_ms": 0.0,
+            "startup_mad_ms": 0.0,
+            "startup_share": 0.0
+          }
+        ],
+        "attempts_used": 1,
+        "median_ms": 1101.2557,
+        "wall_median_ms": 1101.2557,
+        "startup_baseline_ms": 0.0,
+        "startup_share": 0.0,
+        "mad_over_median_pct": 0.8012,
+        "median_agreement_pct": 0.0,
+        "mad_ok": true,
+        "startup_mad_ok": true,
+        "verdict": "PASS",
+        "programs_per_s": 5.448
+      },
+      "selfhost_vs_stage0_time": 1.1101
+    }
+  },
+  "targets": {
+    "lex": {
+      "metric": "compute_mb_s",
+      "stage0_baseline": 18.1814,
+      "selfhost_baseline": 1.583,
+      "selfhost_vs_stage0": 0.0871,
+      "tier_a_floor_mb_s": 1.266
+    },
+    "parse": {
+      "metric": "programs_per_s",
+      "stage0_baseline": 100.196,
+      "selfhost_baseline": 107.846,
+      "selfhost_vs_stage0": 1.0764,
+      "tier_a_floor_programs_s": 86.3
+    },
+    "check": {
+      "metric": "programs_per_s",
+      "stage0_baseline": 100.222,
+      "selfhost_baseline": 85.462,
+      "selfhost_vs_stage0": 0.8527,
+      "tier_a_floor_programs_s": 68.4
+    },
+    "self_compile": {
+      "metric": "compute_mb_s",
+      "stage0_baseline": 0.25013,
+      "selfhost_baseline": 0.06289,
+      "selfhost_vs_stage0": 0.2514,
+      "tier_a_floor_mb_s": 0.0503
+    },
+    "corpus_build": {
+      "metric": "batch_ms",
+      "stage0_baseline_ms": 992.0753,
+      "selfhost_baseline_ms": 1101.2557,
+      "selfhost_vs_stage0_time": 1.1101,
+      "tier_a_max_batch_ms": 1376.6
+    }
+  },
+  "verdict": {
+    "status": "ADVISORY_ONLY",
+    "frozen": false,
+    "numeric_band": "PASS",
+    "selftest_pass": true
+  }
+}

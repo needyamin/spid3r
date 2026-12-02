@@ -5686,22 +5686,45 @@ fn json_cycle_err() -> String {
     )
 }
 
+#[inline(never)]
+fn write_json_float(f: f64, out: &mut Vec<u8>) -> Result<(), String> {
+    if !f.is_finite() {
+        return Err(format!(
+            "json_write: float {} cannot be written as JSON (non-finite)",
+            f
+        ));
+    }
+    if f.fract() == 0.0 && (-1.0e15..=1.0e15).contains(&f) && (f != 0.0 || f.is_sign_positive()) {
+        push_i64_decimal(f as i64, out);
+        out.extend_from_slice(b".0");
+    } else {
+        let _ = std::io::Write::write_fmt(out, format_args!("{:?}", f));
+    }
+    Ok(())
+}
+
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn write_json_slice(items: &[Value], out: &mut Vec<u8>, depth: usize) -> Result<(), String> {
+    out.reserve(items.len().saturating_mul(4).min(65536).saturating_add(2));
     out.push(b'[');
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
             out.push(b',');
         }
-        if depth < JSON_MAX_DEPTH {
-            if let Value::Map(d) = item {
+        match item {
+            Value::Null => out.extend_from_slice(b"null"),
+            Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+            Value::Int(n) => push_i64_decimal(*n, out),
+            Value::Str(s) => write_json_str(s, out),
+            Value::Map(d) if depth < JSON_MAX_DEPTH => {
                 if let Some(guard) = d.try_borrow_single_thread() {
                     write_json_entries(&guard.entries, out, depth + 1)?;
-                    continue;
+                } else {
+                    write_json(item, out, depth + 1)?;
                 }
             }
+            _ => write_json(item, out, depth + 1)?,
         }
-        write_json(item, out, depth + 1)?;
     }
     out.push(b']');
     Ok(())
@@ -5759,16 +5782,7 @@ fn write_json(v: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), String> 
         Value::Int(i) => {
             push_i64_decimal(*i, out);
         }
-        Value::Float(f) => {
-            if f.is_finite() {
-                let _ = std::io::Write::write_fmt(out, format_args!("{:?}", f));
-            } else {
-                return Err(format!(
-                    "json_write: float {} cannot be written as JSON (non-finite)",
-                    f
-                ));
-            }
-        }
+        Value::Float(f) => write_json_float(*f, out)?,
         Value::Str(s) => write_json_str(s, out),
         Value::List(d) | Value::VecDyn(d) => {
             if let Some(guard) = d.try_borrow_single_thread() {

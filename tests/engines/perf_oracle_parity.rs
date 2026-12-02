@@ -1120,3 +1120,110 @@ fn vm_closure_cycles_are_collected() {
         );
     }
 }
+
+/// Multi-part `s = s + a + b + ...` chains must agree across tree, VM, VM `--no-opt`,
+/// and AOT native — including aliasing (`s = s + "," + s`), rhs mutation, non-string
+/// type-error rollback, and throwing callee rollback after intermediate appends.
+#[test]
+fn multipart_string_append_chain_parity_and_rollback() {
+    let src = concat!(
+        "fn flush_and_throw() {\n",
+        "    let tmp = \"\";\n",
+        "    tmp = tmp + \"x\" + \"y\";\n",
+        "    throw \"boom\";\n",
+        "}\n",
+        "fn flush_and_return(v) {\n",
+        "    let tmp = \"\";\n",
+        "    tmp = tmp + \"[\" + string(v) + \"]\";\n",
+        "    return tmp;\n",
+        "}\n",
+        "fn test_chains() {\n",
+        "    let s = \"\";\n",
+        "    let i = 0;\n",
+        "    while (i < 5) {\n",
+        "        s = s + \",\" + string(i);\n",
+        "        i = i + 1;\n",
+        "    }\n",
+        "    println(s);\n",
+        "    let a = \"hi\";\n",
+        "    a = a + \":\" + a + \"!\";\n",
+        "    println(a);\n",
+        "    let b = \"start\";\n",
+        "    b = b + \"-\" + flush_and_return(7);\n",
+        "    println(b);\n",
+        "    let c = \"keep\";\n",
+        "    try {\n",
+        "        c = c + \",\" + flush_and_throw();\n",
+        "    } catch (e) {\n",
+        "        println(c + \"|\" + string(e));\n",
+        "    }\n",
+        "    let d = \"safe\";\n",
+        "    try {\n",
+        "        d = d + \",\" + 123;\n",
+        "    } catch (e) {\n",
+        "        println(d);\n",
+        "    }\n",
+        "    let m = \"a\";\n",
+        "    m = m + (m = \"z\") + \"!\";\n",
+        "    println(m);\n",
+        "    let x = 1;\n",
+        "    x = x + 2 + 3 + 4;\n",
+        "    println(x);\n",
+        "    return 0;\n",
+        "}\n",
+        "fn main() { return test_chains(); }\n",
+    );
+    let out = assert_parity("multipart_str_append", src);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(
+        out.stdout.replace("\r\n", "\n"),
+        ",0,1,2,3,4\nhi:hi!\nstart-[7]\nkeep|boom\nsafe\naz!\n10\n",
+    );
+}
+
+/// Phase 3 VM decoded-loop parity: `for-in` (both plain and with per-iteration
+/// closure capture), `xs.push(expr)`, `matrix` indexing/mutation, and float/mixed
+/// arithmetic + NaN comparison error must match tree and `--no-opt`.
+#[test]
+fn vm_decoded_forin_push_matrix_and_float_parity() {
+    let src = concat!(
+        "fn main() {\n",
+        "    let xs = list();\n",
+        "    for i in range(0, 6) {\n",
+        "        xs.push(i * 2 + 1);\n",
+        "    }\n",
+        "    let sum = 0;\n",
+        "    for x in xs { sum = sum + x; }\n",
+        "    println(sum);\n",
+        "    let fns = list();\n",
+        "    for x in xs {\n",
+        "        fns.push(fn() { return x; });\n",
+        "    }\n",
+        "    println(fns[0]() + fns[5]());\n",
+        "    let m = matrix(2, 2, 0.0);\n",
+        "    m[0] = 1.5; m[1] = 2; m[2] = 3.0; m[3] = 4.5;\n",
+        "    println(m[0] * m[1] + m[2] * m[3]);\n",
+        "    try {\n",
+        "        let bad = m[-1];\n",
+        "        println(bad);\n",
+        "    } catch (e) {\n",
+        "        println(\"neg-oob\");\n",
+        "    }\n",
+        "    let z = 1.5 + 2;\n",
+        "    println(z - 0.5);\n",
+        "    try {\n",
+        "        let n = nan();\n",
+        "        println(n < 1.0);\n",
+        "    } catch (e) {\n",
+        "        println(\"nan-cmp\");\n",
+        "    }\n",
+        "    return 0;\n",
+        "}\n",
+    );
+    let out = assert_parity("vm_decoded_phase3", src);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(
+        out.stdout.replace("\r\n", "\n"),
+        "36\n12\n16.5\nneg-oob\n3.0\nnan-cmp\n",
+    );
+}

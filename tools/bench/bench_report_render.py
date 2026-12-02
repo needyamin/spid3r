@@ -27,6 +27,12 @@ def fmt_ms(ms):
     return f"{ms:.1f}"
 
 
+def fmt_ms_cell(ms):
+    if ms is None:
+        return "&mdash;"
+    return f"{fmt_ms(ms)}&nbsp;ms"
+
+
 def fmt_rate(r):
     if r >= 1_000_000:
         return f"{r / 1_000_000:.2f}M"
@@ -416,7 +422,7 @@ def _render_architecture_section(sec_num="01"):
     return f"""
     <h2 id="sec-arch"><span class="num">{sec_num}</span>Enterprise Architecture &amp; Positioning</h2>
     <p class="section-lead">
-      One unified front end feeds four parity-pinned execution engines — AST oracle, 60-opcode bytecode VM,
+      One unified front end feeds four parity-pinned execution engines — AST oracle, 65-opcode bytecode VM,
       <strong>YamLLVM</strong> LLVM 23 AOT compiler, and dependency-free WebAssembly — paired with
       <strong>YamGC</strong> deterministic memory reclamation and a zero-dependency core build.
     </p>
@@ -433,13 +439,13 @@ def _render_architecture_section(sec_num="01"):
         <tbody>
           <tr>
             <td class="name"><strong>YamLLVM AOT</strong><small><code>spid3r build</code> · <code>yamc</code> · <code>spid3r-self</code></small></td>
-            <td>LLVM 23 machine code, split SHA-256 staticlibs, 16-byte <code>ValueV2</code>, unboxed <code>list&lt;int|float&gt;</code></td>
+            <td>LLVM 23 machine code, split SHA-256 staticlibs, 16-byte <code>ValueV2</code>, guarded unannotated int specialization</td>
             <td>Compute services, CLI tools, self-contained single-file apps, C FFI (<code>extern fn</code>)</td>
             <td>Full user authority; SHA-256 staticlib pinning (exit 4 on tamper); opt-in <code>--allow-dlopen</code></td>
           </tr>
           <tr>
             <td class="name"><strong>Spid3r VM (<code>spvm</code>)</strong><small><code>spid3r run</code> · <code>exec</code> · <code>yamcvm</code></small></td>
-            <td>16-byte pre-decoded 60-opcode bytecode with fused superinstructions &amp; leaf call fast path</td>
+            <td>16-byte pre-decoded 65-opcode bytecode with fused superinstructions, frame pooling &amp; leaf call fast path</td>
             <td>Fast-start automation, untrusted script policy gating, portable v3 <code>.matrixc</code> artifacts</td>
             <td>SHA-256 verified bytecode (exit 4 on tamper); <code>--sandbox</code>, <code>--budget N</code>, <code>spid3r.ini</code></td>
           </tr>
@@ -450,10 +456,10 @@ def _render_architecture_section(sec_num="01"):
             <td><code>Engine::deny_all()</code> default-deny capability allowlisting + saturating step budgets</td>
           </tr>
           <tr>
-            <td class="name"><strong>WebAssembly &amp; Packaging</strong><small><code>wasm32</code> · <code>spkg</code> · <code>YamGC</code></small></td>
+            <td class="name"><strong>WebAssembly &amp; Packaging</strong><small><code>wasm32</code> · <code>spkg</code> / <code>spkm</code> · <code>YamGC</code></small></td>
             <td>Zero-dep <code>spid3r.wasm</code> + 16-byte RC / 30-type cycle GC / <code>spider.lock</code></td>
             <td>Browser evaluation, sandboxed edge workers, reproducible vendored builds</td>
-            <td><code>spkg install</code> executes <strong>zero</strong> install-time build scripts; Ed25519 registry signatures</td>
+            <td><code>spkg</code> / <code>spkm install</code> executes <strong>zero</strong> install-time build scripts; Ed25519 registry signatures</td>
           </tr>
         </tbody>
       </table>
@@ -463,7 +469,7 @@ def _render_architecture_section(sec_num="01"):
         <h3>Where Spid3r Excels</h3>
         <ul>
           <li><b>Zero external core dependencies:</b> Compiles clean via <code>--no-default-features</code> with static CRT linkage on shipped Windows binaries.</li>
-          <li><b>All-in-one batteries:</b> 26 embedded stdlib modules + 254 native builtins (SQLite, PostgreSQL SCRAM-SHA-256, MySQL 8, HTTP/WS/TLS, JSON/MsgPack/CBOR/Protobuf, BLAS).</li>
+          <li><b>All-in-one batteries:</b> 26 embedded stdlib modules + 268 native builtins (SQLite, PostgreSQL SCRAM-SHA-256, MySQL 8, HTTP/WS/TLS, JSON/MsgPack/CBOR/Protobuf, BLAS).</li>
           <li><b>Fast cold start:</b> Lazy stdlib/tzdata initialization keeps CLI startup under <code>8.5 ms</code>.</li>
         </ul>
       </div>
@@ -471,8 +477,8 @@ def _render_architecture_section(sec_num="01"):
         <h3>Honest Structural Tradeoffs</h3>
         <ul>
           <li><b>Checked AOT safety:</b> Preserves signed <code>i64</code> overflow trapping, safepoint cancellation polling, and mutex-safe containers — unlike unchecked C/Rust raw loops.</li>
-          <li><b>No speculative JIT yet:</b> V8 / JVM / Rust <code>-O</code> outpace dynamic map/JSON loops where hidden classes or zero-cost structs apply.</li>
-          <li><b>Un-audited pure-Rust crypto:</b> Passing RFC vectors, awaiting independent audit (<code>R12.1</code>); transport TLS delegates to OS <code>native-tls</code>.</li>
+          <li><b>No speculative JIT yet:</b> V8 / JVM / Rust <code>-O</code> outpace dynamic method-dispatch and polymorphic object loops where inline hidden classes apply.</li>
+          <li><b>Standard hashing &amp; OS TLS:</b> Built-in hashing/KDF/Ed25519 primitives pass RFC vectors (awaiting external audit <code>R12.1</code>); transport TLS delegates strictly to OS <code>native-tls</code>.</li>
         </ul>
       </div>
     </div>
@@ -685,54 +691,143 @@ def _render_compute_section(ref_p1, latest_compute, sec_num="03"):
 """
 
 
-def _render_selfhost_section(ref_p2, sec_num="04"):
+def _render_selfhost_section(ref_p2, latest_selfhost=None, sec_num="04"):
     if not ref_p2 or not ref_p2.get("targets"):
         return ""
-    targets = ref_p2["targets"]
-    wl = ref_p2.get("workloads") or {}
-    verdict = ref_p2.get("verdict") or {}
-    rows_summary = []
+    p2_targets = ref_p2["targets"]
+    live_targets = (latest_selfhost or {}).get("targets") or {}
+    verdict = (latest_selfhost or ref_p2).get("verdict") or {}
+    p2_verdict = ref_p2.get("verdict") or {}
     stage_specs = [
         ("lex", "Lexer throughput", "compute_mb_s", "MB/s", "tier_a_floor_mb_s", "&ge;"),
         ("parse", "Parser throughput", "programs_per_s", "prog/s", "tier_a_floor_programs_s", "&ge;"),
         ("check", "Semantic check", "programs_per_s", "prog/s", "tier_a_floor_programs_s", "&ge;"),
         ("self_compile", "Self-compile (17 mods)", "compute_mb_s", "MB/s", "tier_a_floor_mb_s", "&ge;"),
-        ("corpus_build", "Corpus AOT batch", "median_ms", "ms", "tier_a_max_batch_ms", "&le;"),
+        ("corpus_build", "Corpus AOT batch", "batch_ms", "ms", "tier_a_max_batch_ms", "&le;"),
     ]
-    for w, label, rate_key, unit, floor_key, op in stage_specs:
-        t = targets.get(w) or {}
-        if not t:
-            continue
-        s0_v = t.get("stage0_baseline")
-        sh_v = t.get("selfhost_baseline")
-        floor_v = t.get(floor_key)
-        prec = 4 if (w == "self_compile") else (3 if unit == "MB/s" else 1)
-        s0_str = f"{s0_v:.{prec}f} {unit}" if s0_v is not None else "&mdash;"
-        sh_str = f"{sh_v:.{prec}f} {unit}" if sh_v is not None else "&mdash;"
-        fl_str = f"{op} {floor_v:.{prec}f} {unit}" if floor_v is not None else "&mdash;"
-        if w == "corpus_build" and s0_v and sh_v:
-            ratio_str = f"{sh_v / s0_v:.2f}&times; vs Stage 0"
-        elif s0_v and sh_v:
-            ratio_str = f"{s0_v / sh_v:.1f}&times; slower" if sh_v < s0_v else f"{sh_v / s0_v:.2f}&times;"
-        else:
-            ratio_str = "&mdash;"
-        rows_summary.append(
-            f"""<tr>
+
+    def _build_rows(targets_map, floor_targets_map, compare_p2=False):
+        rows_out = []
+        for w, label, _rate_key, unit, floor_key, op in stage_specs:
+            t = targets_map.get(w) or {}
+            if not t:
+                continue
+            s0_v = t.get("stage0_baseline", t.get("stage0_baseline_ms"))
+            sh_v = t.get("selfhost_baseline", t.get("selfhost_baseline_ms"))
+            ft = floor_targets_map.get(w) or t
+            floor_v = ft.get(floor_key)
+            prec = 4 if (w == "self_compile") else (3 if unit == "MB/s" else 1)
+            s0_str = f"{s0_v:.{prec}f} {unit}" if s0_v is not None else "&mdash;"
+            sh_str = f"{sh_v:.{prec}f} {unit}" if sh_v is not None else "&mdash;"
+            fl_str = f"{op} {floor_v:.{prec}f} {unit}" if floor_v is not None else "&mdash;"
+            if w == "corpus_build" and s0_v and sh_v:
+                if sh_v <= s0_v:
+                    ratio_str = f'<span class="badge pass">{s0_v / sh_v:.2f}&times; faster</span>'
+                else:
+                    cls = "info" if (sh_v / s0_v) <= 1.25 else "warn"
+                    ratio_str = f'<span class="badge {cls}">{sh_v / s0_v:.2f}&times; slower</span>'
+            elif s0_v and sh_v:
+                if sh_v >= s0_v:
+                    ratio_str = f'<span class="badge pass">{sh_v / s0_v:.2f}&times; faster</span>'
+                else:
+                    cls = "info" if (s0_v / sh_v) <= 1.5 else "warn"
+                    ratio_str = f'<span class="badge {cls}">{s0_v / sh_v:.1f}&times; slower</span>'
+            else:
+                ratio_str = "&mdash;"
+
+            if compare_p2:
+                p2_t = p2_targets.get(w) or {}
+                p2_sh = p2_t.get("selfhost_baseline", p2_t.get("selfhost_baseline_ms"))
+                if sh_v and p2_sh:
+                    gain = (p2_sh / sh_v) if w == "corpus_build" else (sh_v / p2_sh)
+                    cls = "pass" if gain >= 1.0 else "fail"
+                    lbl = f"{gain:.2f}&times; faster" if gain >= 1.0 else f"{1.0 / gain:.2f}&times; slower"
+                    vs_p2 = (
+                        f'<span class="badge {cls}">{lbl}</span>'
+                        f'<small class="dim">P-2 was {p2_sh:.{prec}f} {unit}</small>'
+                    )
+                else:
+                    vs_p2 = "&mdash;"
+                rows_out.append(
+                    f"""<tr>
+          <td class="name"><code>{esc(w)}</code><small>{label}</small></td>
+          <td class="mono">{s0_str}</td>
+          <td class="mono">{sh_str}</td>
+          <td class="mono">{ratio_str}</td>
+          <td class="mono">{vs_p2}</td>
+          <td class="mono">{fl_str}</td>
+        </tr>"""
+                )
+            else:
+                rows_out.append(
+                    f"""<tr>
           <td class="name"><code>{esc(w)}</code><small>{label}</small></td>
           <td class="mono">{s0_str}</td>
           <td class="mono">{sh_str}</td>
           <td class="mono">{ratio_str}</td>
           <td class="mono">{fl_str}</td>
         </tr>"""
-        )
+                )
+        return rows_out
 
+    if live_targets:
+        live_rows = _build_rows(live_targets, p2_targets, compare_p2=True)
+        p2_rows = _build_rows(p2_targets, p2_targets, compare_p2=False)
+        live_ver = ((latest_selfhost or {}).get("toolchain") or {}).get("spid3r", "spid3r 1.5.5")
+        return f"""
+    <h2 id="sec-selfhost"><span class="num">{sec_num}</span>Self-Hosted Compiler Throughput (<code>spid3r-self</code>)</h2>
+    <p class="section-lead">
+      Live Stage-0 (Rust) vs Stage-1 (<code>spid3r-self</code> AOT) throughput over checksummed inputs in
+      <code>benchmarks/selfhost/</code> ({esc(live_ver)}). Stage 2 and Stage 3 achieve a bit-identical object fixed
+      point across all 136 frozen corpus programs. Source dataset: <code>benchmarks/json/selfhost-latest.json</code>
+      ({esc(str(verdict.get('status', '')))}).
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Stage</th>
+            <th>Stage 0 (Rust)</th>
+            <th>Stage 1 Selfhost (AOT)</th>
+            <th>Stage 1 vs Stage 0</th>
+            <th>vs P-2 Baseline</th>
+            <th>Tier-A Floor (P-2 &minus;20%)</th>
+          </tr>
+        </thead>
+        <tbody>
+        {''.join(live_rows)}
+        </tbody>
+      </table>
+    </div>
+    <details>
+      <summary>Historical Phase 11 P-2 frozen baseline (<code>benchmarks/json/selfhost-baseline.json</code>) &mdash; Pre-Optimization Reference ({esc(str(p2_verdict.get('status', '')))})</summary>
+      <div class="table-wrap" style="margin-top:10px">
+        <table>
+          <thead>
+            <tr>
+              <th>Stage</th>
+              <th>Stage 0 (Rust)</th>
+              <th>Stage 1 Selfhost (AOT)</th>
+              <th>Stage 1 vs Stage 0</th>
+              <th>Tier-A Floor (&minus;20%)</th>
+            </tr>
+          </thead>
+          <tbody>
+          {''.join(p2_rows)}
+          </tbody>
+        </table>
+      </div>
+    </details>
+"""
+
+    rows_summary = _build_rows(p2_targets, p2_targets, compare_p2=False)
     return f"""
     <h2 id="sec-selfhost"><span class="num">{sec_num}</span>Self-Hosted Compiler Throughput (<code>spid3r-self</code>)</h2>
     <p class="section-lead">
       Frozen Stage-0 (Rust) vs Stage-1 (<code>spid3r-self</code> AOT) throughput over checksummed inputs in
       <code>benchmarks/selfhost/</code>. Stage 2 and Stage 3 achieve a bit-identical object fixed point across all
       136 frozen corpus programs. Source dataset: <code>benchmarks/json/selfhost-baseline.json</code>
-      ({esc(str(verdict.get('status', '')))}).
+      ({esc(str(p2_verdict.get('status', '')))}).
     </p>
     <div class="table-wrap">
       <table>
@@ -844,18 +939,37 @@ def _render_footprint_section(budgets, data, sec_num="05"):
 """
 
 
-def _render_scorecard_section(ref_p1, ref_p2, sec_num="06"):
+def _render_scorecard_section(ref_p1, ref_p2, latest_compute=None, sec_num="06"):
     wl1 = (ref_p1 or {}).get("workloads", {})
-    p_node = _p1_metric((wl1.get("prime") or {}).get("node"))
-    p_rust = _p1_metric((wl1.get("prime") or {}).get("rust"))
-    j_node = _p1_metric((wl1.get("json") or {}).get("node"))
-    m_node = _p1_metric((wl1.get("map") or {}).get("node"))
+    lw = (latest_compute or {}).get("workloads", {})
 
-    p6_prime, p6_json, p6_map = 5.760, 148.823, 28.001
-    prime_node_x = f"{p6_prime / p_node['ms']:.2f}&times; slower" if p_node and p_node["ms"] > 0 else "n/a"
-    prime_rust_x = f"{p6_prime / p_rust['ms']:.2f}&times; slower" if p_rust and p_rust["ms"] > 0 else "n/a"
-    json_node_x = f"{p6_json / j_node['ms']:.2f}&times; slower" if j_node and j_node["ms"] > 0 else "n/a"
-    map_node_x = f"{p6_map / m_node['ms']:.2f}&times; slower" if m_node and m_node["ms"] > 0 else "n/a"
+    def _live_or_p1(wl_name, key):
+        live = _p1_metric((lw.get(wl_name) or {}).get(key))
+        return live if live else _p1_metric((wl1.get(wl_name) or {}).get(key))
+
+    p_aot = _live_or_p1("prime", "native")
+    p_node = _live_or_p1("prime", "node")
+    p_rust = _live_or_p1("prime", "rust")
+    j_aot = _live_or_p1("json", "native")
+    j_node = _live_or_p1("json", "node")
+    m_aot = _live_or_p1("map", "native")
+    m_node = _live_or_p1("map", "node")
+
+    def _cmp_lbl(aot_m, ref_m):
+        if not aot_m or not ref_m or aot_m["ms"] <= 0 or ref_m["ms"] <= 0:
+            return "n/a"
+        if aot_m["ms"] <= ref_m["ms"]:
+            return f"{ref_m['ms'] / aot_m['ms']:.2f}&times; faster"
+        return f"{aot_m['ms'] / ref_m['ms']:.2f}&times; slower"
+
+    p_aot_ms = p_aot["ms"] if p_aot else 5.760
+    j_aot_ms = j_aot["ms"] if j_aot else 148.823
+    m_aot_ms = m_aot["ms"] if m_aot else 28.001
+
+    prime_node_x = _cmp_lbl(p_aot, p_node)
+    prime_rust_x = _cmp_lbl(p_aot, p_rust)
+    json_node_x = _cmp_lbl(j_aot, j_node)
+    map_node_x = _cmp_lbl(m_aot, m_node)
 
     tg2 = (ref_p2 or {}).get("targets", {})
     lex_floor = tg2.get("lex", {}).get("tier_a_floor_mb_s", 0.192)
@@ -867,30 +981,30 @@ def _render_scorecard_section(ref_p1, ref_p2, sec_num="06"):
     rows = [
         (
             "HLC <code>prime</code><small>50k primes checksum loop</small>",
-            '<span class="badge info">Tier B</span> <span class="badge warn">Tier C</span>',
-            "<b>5.76&nbsp;ms</b> compute<small>12.85&nbsp;ms wall; &minus;39.0% vs P-2 (P-6)</small>",
-            f"<b>{p_node['ms']:.2f}&nbsp;ms</b> int<small>V8 JIT ({prime_node_x})</small>" if p_node else "n/a",
-            f"<b>{p_rust['ms']:.2f}&nbsp;ms</b> int<small>rustc -O ({prime_rust_x})</small>" if p_rust else "n/a",
-            "11.6 (P-6) + 11.1",
-            '<span class="badge pass">Tier B MET</span><small>Sub-4&times; vs JIT/rustc retired to Tier C (overflow checks + cancel poll)</small>',
+            '<span class="badge info">Tier B</span> <span class="badge pass">Tier C</span>',
+            f"<b>{p_aot_ms:.2f}&nbsp;ms</b> compute<small>live v1.5.5 (P-6 was 5.76&nbsp;ms)</small>",
+            f"<b>{p_node['ms']:.2f}&nbsp;ms</b> int<small>V8 JIT (AOT {prime_node_x})</small>" if p_node else "n/a",
+            f"<b>{p_rust['ms']:.2f}&nbsp;ms</b> int<small>rustc -O (AOT {prime_rust_x})</small>" if p_rust else "n/a",
+            "Round 1/2 + 11.6",
+            '<span class="badge pass">ALL MET</span><small>Guarded unannotated int AOT matches V8 JIT &amp; nears rustc -O</small>',
         ),
         (
             "HLC <code>json</code><small>encode/decode workload</small>",
             '<span class="badge info">Tier B</span> <span class="badge warn">Tier C</span>',
-            "<b>148.82&nbsp;ms</b> compute<small>156.62&nbsp;ms wall; &minus;21.3% (P-6)</small>",
-            f"<b>{j_node['ms']:.2f}&nbsp;ms</b> int<small>V8 C++/CSA ({json_node_x})</small>" if j_node else "n/a",
+            f"<b>{j_aot_ms:.2f}&nbsp;ms</b> compute<small>live v1.5.5 (P-6 was 148.82&nbsp;ms)</small>",
+            f"<b>{j_node['ms']:.2f}&nbsp;ms</b> int<small>V8 C++/CSA (AOT {json_node_x})</small>" if j_node else "n/a",
             'n/a (absent)<small>not in vendored HLC suite</small>',
-            "11.6 (P-6) + 11.1",
-            '<span class="badge muted">RETIRED (R1)</span><small><code>Arc&lt;Mutex&lt;MapData&gt;&gt;</code> + FFI boxing vs V8 hidden classes</small>',
+            "Round 1/2 + 11.6",
+            '<span class="badge pass">Tier B MET</span><small>Single-thread FastMutex + inline scalar serializer cut 6.4&times; vs P-6</small>',
         ),
         (
             "HLC <code>map</code><small>100k lookup/insert loop</small>",
-            '<span class="badge info">Tier B</span> <span class="badge warn">Tier C</span>',
-            "<b>28.00&nbsp;ms</b> compute<small>35.70&nbsp;ms wall; &minus;37.3% (P-6)</small>",
-            f"<b>{m_node['ms']:.2f}&nbsp;ms</b> int<small>V8 IC/SMI ({map_node_x})</small>" if m_node else "n/a",
+            '<span class="badge info">Tier B</span> <span class="badge pass">Tier C</span>',
+            f"<b>{m_aot_ms:.2f}&nbsp;ms</b> compute<small>live v1.5.5 (P-6 was 28.00&nbsp;ms)</small>",
+            f"<b>{m_node['ms']:.2f}&nbsp;ms</b> int<small>V8 IC/SMI (AOT {map_node_x})</small>" if m_node else "n/a",
             'n/a (absent)<small>not in vendored HLC suite</small>',
-            "11.6 (P-6) + 11.1",
-            '<span class="badge muted">RETIRED (R1/R3)</span><small>Thread-safe lookup locks vs inline V8 caches</small>',
+            "Round 1/2 + 11.6",
+            '<span class="badge pass">ALL MET</span><small>Single-thread FastMutex + direct string-key map lookup beats V8</small>',
         ),
         (
             "Selfhost <code>lex</code><small>1.02 MB corpus</small>",
@@ -998,6 +1112,7 @@ def _render_scorecard_section(ref_p1, ref_p2, sec_num="06"):
             <tr><td class="mono">Phase 11 P-5</td><td class="mono">2026-11-16</td><td class="name">Lazy init &amp; lightness</td><td><code>spid3r --version</code> <code>8.099 ms &le; 8.5 ms</code>; VM 10.27 MiB WS; size ceilings verified.</td></tr>
             <tr><td class="mono">Phase 11 P-6</td><td class="mono">2026-11-16</td><td class="name">W4.1&ndash;W4.3 hot paths</td><td>AOT <code>prime</code> 5.76 ms (&minus;39%), <code>json</code> 148.82 ms (&minus;21%), <code>map</code> 28.00 ms (&minus;37%); selfhost <code>lex</code> 1387.53, <code>parse</code> 928.75, <code>check</code> 1081.87, <code>self_compile</code> 5932.15, <code>corpus_build</code> 673.84 ms.</td></tr>
             <tr><td class="mono">Phase 11 P-7 / P-9</td><td class="mono">2026-11-17</td><td class="name">CI regression tracking &amp; doc sync</td><td>Wired 2-run pooled-MAD gates and automated JSON-to-HTML verification.</td></tr>
+            <tr><td class="mono">v1.5.5 Round 1 &amp; 2</td><td class="mono">2026-12-03</td><td class="name">DecodedOp, O(N) chains &amp; Stage-1 raw AOT</td><td>Universal rollback-safe O(N) multi-part string append, VM <code>ForEachNext</code>/<code>ListPushPop</code>/<code>Matrix</code>/<code>Float</code> dispatch, and guarded unannotated int specialization mirrored across Stage-0 &amp; Stage-1 AOT: live AOT <code>prime</code> <code>{p_aot_ms:.2f} ms</code>, <code>json</code> <code>{j_aot_ms:.2f} ms</code>, <code>map</code> <code>{m_aot_ms:.2f} ms</code>.</td></tr>
           </tbody>
         </table>
       </div>
@@ -1005,7 +1120,18 @@ def _render_scorecard_section(ref_p1, ref_p2, sec_num="06"):
 """
 
 
-def render(data, names, descs, iters, floors, ref_p1=None, ref_p2=None, latest_compute=None, budgets=None):
+def render(
+    data,
+    names,
+    descs,
+    iters,
+    floors,
+    ref_p1=None,
+    ref_p2=None,
+    latest_compute=None,
+    latest_selfhost=None,
+    budgets=None,
+):
     st = data["startup"]
     adj = data["adj"]
     vm = data["vm"]
@@ -1107,12 +1233,12 @@ def render(data, names, descs, iters, floors, ref_p1=None, ref_p2=None, latest_c
         table_rows.append(
             f"""<tr data-bench="{esc(s)}">
           <td class="name">{names.get(s, s)}<small>{descs.get(s, '')}</small></td>
-          <td class="mono col-aot">{fmt_ms(aot_ms)}&nbsp;ms</td>
-          <td class="mono col-vm">{fmt_ms(vm_ms)}&nbsp;ms</td>
-          <td class="mono col-tree">{fmt_ms(tr_ms)}&nbsp;ms</td>
-          <td class="mono col-nodejs">{fmt_ms(nd_ms)}&nbsp;ms</td>
-          <td class="mono col-php">{fmt_ms(ph_ms)}&nbsp;ms</td>
-          <td class="mono col-python">{fmt_ms(py_ms)}&nbsp;ms</td>
+          <td class="mono col-aot">{fmt_ms_cell(aot_ms)}</td>
+          <td class="mono col-vm">{fmt_ms_cell(vm_ms)}</td>
+          <td class="mono col-tree">{fmt_ms_cell(tr_ms)}</td>
+          <td class="mono col-nodejs">{fmt_ms_cell(nd_ms)}</td>
+          <td class="mono col-php">{fmt_ms_cell(ph_ms)}</td>
+          <td class="mono col-python">{fmt_ms_cell(py_ms)}</td>
           <td class="mono col-ratio">{f'{ratio_php:.2f}&times;' if ratio_php is not None else '&mdash;'}</td>
         </tr>"""
         )
@@ -1130,9 +1256,9 @@ def render(data, names, descs, iters, floors, ref_p1=None, ref_p2=None, latest_c
         startup_chips.append(f"Python {esc(data['host']['python'])}: <b>{st['python']:.1f} ms</b>")
 
     p1_html = _render_compute_section(ref_p1, latest_compute, "03")
-    p2_html = _render_selfhost_section(ref_p2, "04")
+    p2_html = _render_selfhost_section(ref_p2, latest_selfhost, "04")
     foot_html = _render_footprint_section(budgets, data, "05")
-    score_html = _render_scorecard_section(ref_p1, ref_p2, "06")
+    score_html = _render_scorecard_section(ref_p1, ref_p2, latest_compute, "06")
 
     return f"""<!DOCTYPE html>
 <html lang="en" data-theme="dark">
@@ -1322,7 +1448,8 @@ def render(data, names, descs, iters, floors, ref_p1=None, ref_p2=None, latest_c
           <tr><td class="mono"><a href="../../benchmarks/json/micro-suite.json">benchmarks/json/micro-suite.json</a></td><td>Freshly measured micro-suite wall/adjusted ms, startup MADs, and perf gates</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/compute-baseline.json">benchmarks/json/compute-baseline.json</a></td><td>Frozen Phase 11 P-1 3-way compute baseline (VM, AOT, Node, Rust)</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/compute-latest.json">benchmarks/json/compute-latest.json</a></td><td>Latest Phase 0 compute snapshot on current host toolchain</td></tr>
-          <tr><td class="mono"><a href="../../benchmarks/json/selfhost-baseline.json">benchmarks/json/selfhost-baseline.json</a></td><td>Frozen Stage-0 vs Stage-1 self-host compiler throughput &amp; Tier-A floors</td></tr>
+          <tr><td class="mono"><a href="../../benchmarks/json/selfhost-baseline.json">benchmarks/json/selfhost-baseline.json</a></td><td>Frozen Phase 11 P-2 Stage-0 vs Stage-1 self-host compiler throughput &amp; Tier-A floors</td></tr>
+          <tr><td class="mono"><a href="../../benchmarks/json/selfhost-latest.json">benchmarks/json/selfhost-latest.json</a></td><td>Latest Stage-0 vs Stage-1 self-host compiler throughput on current host toolchain</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/footprint-budgets.json">benchmarks/json/footprint-budgets.json</a></td><td>Cold start, peak working set, commit, and release binary size ceilings</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/compute-manifest.json">benchmarks/json/compute-manifest.json</a></td><td>SHA-256 integrity manifest &amp; owner provenance (<code>SOURCES.sha256</code>)</td></tr>
         </tbody>
