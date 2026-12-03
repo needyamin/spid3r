@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" width="960" height="560" role="img">
 <title>Spid3r GitHub Actions workflows: CI, release, fuzz</title>
-<desc>Three automation lanes. ci.yml runs a 6-job matrix (core differential, GUI, WASM + doc gates, native AOT + Linux self-host release check, Phase 0 measurement gates, self-host parity gate over the 136-program frozen corpus). release.yml builds four Stage 1-2-3 self-hosted Linux/macOS tarballs (with spid3r-self, spid3r, spkm, spkm-gui, spid3r-control, spid3r-formatter.vsix, and pinned runtime staticlib) plus Windows NSIS and Store MSIX installers (with spid3r-self, spid3r, spkm, spkm-gui, spkg, spid3r-control, slim native staticlib, and LLVM-C.dll), then verifies and publishes on v* tags. fuzz.yml runs six cargo-fuzz targets (lexer, parser, bytecode, ini_parser, serialize, http_ws) on a weekly schedule with crash artifacts and a 2048 MB RSS cap.</desc>
+<desc>Three automation lanes. ci.yml runs a 6-job matrix (core differential across tree/vm/vm-jit/exec, GUI, Spid3r WebAssembly wasm32 + doc gates, native AOT + Tier-1 ORC v2 LLJIT + Linux self-host release check, Phase 0 measurement gates, self-host parity gate over the 136-program frozen corpus). release.yml builds four Stage 1-2-3 self-hosted Linux/macOS tarballs (with spid3r-self, spid3r, spkm, spkm-gui, spid3r-control, spid3r-formatter.vsix, and pinned runtime staticlib) plus Windows NSIS and Store MSIX installers (with spid3r-self, spid3r, spkm, spkm-gui, spkg, spid3r-control, slim native staticlib, and LLVM-C.dll), then verifies and publishes on v* tags. fuzz.yml runs six cargo-fuzz targets (lexer, parser, bytecode, ini_parser, serialize, http_ws) on a weekly schedule with crash artifacts and a 2048 MB RSS cap.</desc>
 <defs>
 <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
 <path d="M2 1L8 5L2 9" fill="none" stroke="#94A3B8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
@@ -38,7 +38,7 @@
 <rect x="36" y="308" width="356" height="44" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
 <rect x="46" y="322" width="10" height="10" rx="3" fill="#EC4899"/>
 <text x="66" y="330" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#0F172A">Native AOT (LLVM 23)</text>
-<text x="382" y="330" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" fill="#64748B">diff · SHA-256 · selfhost rel</text>
+<text x="382" y="330" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" fill="#64748B">AOT · ORC JIT · selfhost rel</text>
 
 <rect x="36" y="360" width="356" height="44" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
 <rect x="46" y="374" width="10" height="10" rx="3" fill="#F59E0B"/>

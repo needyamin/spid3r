@@ -96,12 +96,18 @@ One checked front end (`lexer → parser → semantic → lower`) powers four di
 
 | Backend | Binary / Target | Role |
 | :--- | :--- | :--- |
-| **`tree`** | `spid3r run --engine tree` | AST interpreter & differential semantic reference oracle |
-| **`vm`** | `spvm` / `yamcvm` | 65-opcode Tier-0 decoded VM + lazy **Tier-1 LLVM 23 ORC v2 LLJIT** (`--jit=off\|auto\|eager`, Loop-OSR) |
-| **`native`** | `yamc` / `spid3r build` / `spid3r-self` | LLVM 23 AOT native compiler + **YamGC** (RC + cycle GC) |
+| **`tree`** | `spid3r run --engine tree` | Slot-indexed AST interpreter (`fast.rs`) & differential semantic reference oracle |
+| **`vm`** | `spvm` / `yamcvm` | 65-opcode Tier-0 decoded VM (4-entry PICs, dense `i64`/`f64` views) + lazy **Tier-1 LLVM 23 ORC v2 LLJIT** (`--jit=off\|auto\|eager`, Loop-OSR) |
+| **`native`** | `yamc` / `spid3r build` / `spid3r-self` | LLVM 23 AOT native compiler (slot-indexed instances, static devirt, unboxed lists) + **YamGC** (16B RC/7B SSO + 32-type cycle GC) |
 | **`wasm`** | `spid3r bundle --target wasm` (`wasm32`) | **Spid3r WebAssembly Runtime (`wasm32`)** for browsers, Node.js & Workers |
 
-> **Self-Hosting:** Stage 1→2→3 self-hosted compiler (`spid3r-self` in `selfhost/`) drives `build`, `compile`, `check`, `test`, `fmt`, and artifact verification against the SHA-256-pinned `spid3r_lang` runtime ([docs/selfhost/](docs/selfhost/README.md)).
+### Tiered VM Execution (Tier-0 + Lazy Tier-1 ORC v2 LLJIT)
+
+![Spid3r tiered VM execution: Tier-0 interpreter, lazy Tier-1 LLVM 23 ORC v2 LLJIT, Loop-OSR and exact deopt](docs/diagrams/jit-architecture.svg)
+
+Scripts start immediately on the **Tier-0** decoded VM with zero LLVM load overhead. When hot functions (`60,000` calls) or loops (`2,000,000` OSR back-edges) cross threshold under default `--jit=auto` (or immediately with `--jit=eager`), Spid3r compiles verified in-memory chunks via delay-loaded **LLVM 23 ORC v2 LLJIT** (`64 MiB` cache cap, checked overflow IR, speculative monomorphic inlining) and deoptimizes cleanly via `JitDeoptPoint` back to Tier-0 on overflow, guard misses, or resource limits — auto-disabled under `--sandbox`, `--debug`, `--prof`, `--coverage`, `--no-opt`, or `wasm32`.
+
+> **Self-Hosting:** Stage 1→2→3 self-hosted compiler (`spid3r-self` in `selfhost/`) drives `build`, `compile`, `check`, `test`, `fmt`, and artifact verification against the SHA-256-pinned `spid3r_lang` runtime (`135` C-ABI exports, `268` natives — [docs/selfhost/](docs/selfhost/README.md)).
 
 ---
 

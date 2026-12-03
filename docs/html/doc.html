@@ -1742,7 +1742,7 @@
               <tr>
                 <td><strong>Bytecode &amp; VM</strong></td>
                 <td><code>yamcvm</code> · <code>spvm</code> (<code>spvm_rt</code>)</td>
-                <td>Compiles SHA-256-verified v3 <code>.matrixc</code> chunks and executes them on the pre-decoded 65-opcode VM.</td>
+                <td>Compiles SHA-256-verified v3 <code>.matrixc</code> chunks and executes them on the 65-opcode Tier-0 pre-decoded VM with lazy <strong>Tier-1 LLVM 23 ORC v2 LLJIT</strong> (<code>--jit</code>, Loop-OSR).</td>
               </tr>
               <tr>
                 <td><strong>Package Manager</strong></td>
@@ -1752,12 +1752,12 @@
               <tr>
                 <td><strong>Control Panel</strong></td>
                 <td><code>spid3r-control</code></td>
-                <td>Cross-platform desktop dashboard for settings, safety switches, Language Workbench, Logs, and launching Package Manager &amp; Spid3r Shell.</td>
+                <td>Cross-platform desktop dashboard for settings (<code>49</code> <code>spid3r.ini</code> keys across <code>13</code> sections), safety switches, Language Workbench, Logs, and launching Package Manager &amp; Spid3r Shell.</td>
               </tr>
               <tr>
                 <td><strong>Runtime &amp; GC</strong></td>
                 <td><code>spid3r_lang</code> · <strong>YamGC</strong></td>
-                <td>117 C-ABI AOT trampolines, 268 natives, 16-byte RC values, 30-type cycle collector, and bounded <code>AOT_HEAP</code> arenas.</td>
+                <td>135 C-ABI AOT exports (124 trampolines + 11 split-staticlib registrars), 268 natives, 16-byte RC values (7-byte SSO), 32-type cycle collector, and bounded <code>AOT_HEAP</code> arenas.</td>
               </tr>
             </tbody>
           </table>
@@ -1872,8 +1872,8 @@ fn main() {
 
         <figure class="diagram">
           <img src="../diagrams/pipeline.svg"
-            alt="Source passes through lexer, parser, semantic checker and lowering into a checked AST; four backends consume it — tree walker, bytecode VM, LLVM native, and WebAssembly.">
-          <figcaption>One front end, four parity-pinned backends reproducing identical stdout, error phases, and exit codes.</figcaption>
+            alt="Source passes through lexer, parser, semantic checker and lowering into a checked AST; four backends consume it — slot-indexed tree oracle, 65-opcode Tier-0 bytecode VM with lazy Tier-1 LLVM 23 ORC v2 LLJIT and Loop-OSR, YamLLVM LLVM 23 native AOT, and Spid3r WebAssembly (wasm32).">
+          <figcaption>One front end, four parity-pinned backends (including Tier-1 ORC v2 LLJIT) reproducing identical stdout, error phases, and exit codes.</figcaption>
         </figure>
 
         <div class="table-wrap">
@@ -1909,12 +1909,12 @@ fn main() {
               <tr>
                 <td><strong>5. Backends</strong></td>
                 <td><code>src/vm/</code> · <code>src/interpreter/</code> · <code>src/native/</code></td>
-                <td><strong>spvm:</strong> pre-decoded 16-byte 65-opcode stream; <strong>tree:</strong> oracle; <strong>YamLLVM:</strong> LLVM 23 AOT with unboxed containers &amp; split runtime staticlibs.</td>
+                <td><strong>spvm:</strong> pre-decoded 16-byte 65-opcode Tier-0 VM (4-entry PICs, dense <code>i64</code>/<code>f64</code> views) + lazy <strong>Tier-1 LLVM 23 ORC v2 LLJIT</strong> (Loop-OSR &amp; exact deopt); <strong>tree:</strong> slot-indexed oracle + flat <code>RExpr</code> arena; <strong>YamLLVM:</strong> LLVM 23 AOT with static devirt, unboxed containers &amp; split runtime staticlibs.</td>
               </tr>
               <tr>
                 <td><strong>6. YamGC</strong></td>
                 <td><code>src/value/gc.rs</code> · <code>src/value/mod.rs</code></td>
-                <td>16-byte RC values, 30-type cycle collector, non-blocking <code>REGISTRY</code> pruning, and AOT <code>ValueV2</code>/<code>AOT_HEAP</code> safepoints.</td>
+                <td>16-byte RC values (8-byte <code>ThinArcStr</code> with 7-byte inline SSO), out-degree-0 scalar skip, 32-type cycle collector, non-blocking <code>REGISTRY</code> pruning, and AOT <code>ValueV2</code>/<code>AOT_HEAP</code> + <code>STATIC_ROOTS</code> safepoints.</td>
               </tr>
             </tbody>
           </table>
@@ -1923,8 +1923,8 @@ fn main() {
         <h3 class="section-h3" id="cli">The Spid3r Toolchain CLI</h3>
         <figure class="diagram">
           <img src="../diagrams/targets.svg"
-            alt="One .matrix source file feeds five delivery paths: spid3r run for direct execution, spid3r build for an AOT native executable, bundle --target wasm for a wasm module, spid3r gui for a desktop app on a native WebView, and the spid3r_lang crate for embedding in a Rust host.">
-          <figcaption>Five delivery paths from one source file — CLI, native AOT, WASM bundle, desktop WebView GUI, and Rust <code>Engine</code> embed.</figcaption>
+            alt="One .matrix source file feeds five delivery paths: spid3r run for Tier-0 bytecode VM with lazy Tier-1 ORC v2 LLJIT (--jit) or --engine tree, spid3r build for a YamLLVM AOT native executable, bundle --target wasm for Spid3r WebAssembly (wasm32), spid3r gui for a desktop app on a native WebView, and the spid3r_lang crate for embedding in a Rust host.">
+          <figcaption>Five delivery paths from one source file — CLI (<code>spvm</code> + Tier-1 ORC JIT), native AOT, <code>wasm32</code> bundle, desktop WebView GUI, and Rust <code>Engine</code> embed.</figcaption>
         </figure>
 
         <div class="table-wrap">
@@ -2809,8 +2809,8 @@ fn main() {
 
         <figure class="diagram">
           <img src="../diagrams/generics-unboxing.svg"
-            alt="Generics, constraint bounds, AOT monomorphization, unboxed list&lt;int&gt; / list&lt;float&gt; specialization, hoisted 2D row handles, and dense SSO map views in Spid3r.">
-          <figcaption>Generics &amp; unboxing (DP-1): monomorphized <code>spid3r_mono_*</code>, unboxed numeric lists, hoisted 2D row handles, and dense SSO map views.</figcaption>
+            alt="Generics, constraint bounds, 16-byte Value with 7-byte SSO and guarded dense i64/f64 VecData slices plus Tier-1 ORC JIT scalar lowering on VM, and AOT monomorphization with unboxed list&lt;int&gt;/list&lt;float&gt;, slot-indexed instances, static devirtualization, hoisted 2D row handles, and dense SSO map views.">
+          <figcaption>Generics &amp; specialization (DP-1): VM dense <code>i64</code>/<code>f64</code> views &amp; Tier-1 ORC JIT scalar lowering alongside AOT monomorphized <code>spid3r_mono_*</code>, slot-indexed instances, and unboxed numeric lists.</figcaption>
         </figure>
       </section>
 
@@ -3413,7 +3413,7 @@ code_cache_mb = 64</div>
 
         <h3 class="section-h3" id="selfhost-arch">Self-Hosted Compiler Architecture</h3>
         <p>
-          <code>selfhost/</code> hosts a <strong>17-module</strong> compiler and dev CLI (<code>spid3r-self</code>) built with zero Cargo/Rust calls after Stage 0 bootstrap, validated bit-identically (Stage 1 → 2 → 3) across the <strong>136-program</strong> frozen corpus and coupled cleanly to Rust's <strong>117 C-ABI trampolines</strong> + 268 natives.
+          <code>selfhost/</code> hosts the self-hosted compiler and dev CLI (<code>spid3r-self</code>) built with zero Cargo/Rust calls after Stage 0 bootstrap, validated bit-identically (Stage 1 → 2 → 3) across the <strong>136-program</strong> frozen corpus and coupled cleanly to Rust's <strong>135 C-ABI exports</strong> (124 runtime trampolines + 11 split-staticlib registrars) and 268 natives.
         </p>
 
         <figure class="diagram">
@@ -3423,12 +3423,12 @@ code_cache_mb = 64</div>
         </figure>
         <figure class="diagram">
           <img src="../selfhost/diagrams/selfhost-pipeline.svg"
-            alt="17-module compiler and dev-CLI architecture under selfhost/ driven by main.matrix across front end, bytecode, LLVM-C AOT, and test/fmt/pkg tools.">
+            alt="Self-hosted compiler and dev-CLI architecture under selfhost/ driven by main.matrix across byte-scanned front end, v3 .matrixc bytecode, LLVM-C AOT with static globals and inline bitwise, and test/fmt/pkg tools.">
           <figcaption>Internal architecture of <code>selfhost/</code>: flat module root driving front end, <code>.matrixc</code>, LLVM-C AOT, and CLI tools.</figcaption>
         </figure>
         <figure class="diagram">
           <img src="../selfhost/diagrams/rust-vs-selfhost-boundary.svg"
-            alt="Ownership boundary between pure self-hosted compiler/CLI builds (zero cargo/rustc), the SHA-256-pinned spid3r_lang runtime staticlib ABI (117 C-ABI trampolines and 268 stdlib natives in src/native/rt.rs), and permanently retained Rust Stage 0 oracle, runtime, and non-AOT tooling.">
+            alt="Ownership boundary between pure self-hosted compiler/CLI builds (zero cargo/rustc), the SHA-256-pinned spid3r_lang runtime staticlib ABI (135 C-ABI exports and 268 stdlib natives in src/native/rt.rs), and permanently retained Rust Stage 0 oracle, runtime, Tier-0/Tier-1 ORC JIT VM, and non-AOT tooling.">
           <figcaption>Stage 0 Rust vs self-hosted Spid3r boundary over the SHA-256-verified <code>spid3r_lang</code> ABI.</figcaption>
         </figure>
 
@@ -3439,23 +3439,28 @@ code_cache_mb = 64</div>
         <p id="vm-optimizer">
           The <strong>optimizer</strong> applies oracle-identical constant folding, peepholes, dead-code elimination, and <code>while</code> loop rotation, backed by pre-decoded <code>DecodedOp</code> Tier-0 dispatch (with 4-entry field/method PICs, dense <code>i64</code>/<code>f64</code> list fast paths, zero-upvalue frame pooling, monomorphic map caching, and rollback-safe <code>O(N)</code> linear string append) plus lazy <strong>Tier-1 LLVM 23 ORC v2 LLJIT</strong> (<code>--jit[=off|auto|eager]</code>, hot-function compilation, Loop-OSR, speculative monomorphic function/method inlining, checked overflow intrinsics, and exact <code>JitDeoptPoint</code> bailout back to Tier-0; <code>--no-opt</code> disables optimization, superinstructions, and JIT cleanly). Both Stage-0 Rust and Stage-1/2 self-hosted LLVM AOT apply slot-indexed instance fields, static devirtualization, guarded unannotated <code>(int...) -&gt; int|bool</code> specialization, and inline bitwise lowering with catchable recursion-depth guards.
         </p>
+        <figure class="diagram">
+          <img src="../diagrams/jit-architecture.svg"
+            alt="Spid3r Tiered VM Execution: v3 .matrixc Chunks lazily decode into 16-byte DecodedInst streams with FeedbackVector counters and 4-entry PICs. Execution starts on Tier-0 Vm::run_decoded_loop with zero LLVM load, promotes hot functions (60,000 calls) or hot loops (2,000,000 OSR back-edges) to delay-loaded Tier-1 LLVM 23 ORC v2 LLJIT (JIT-1 hot functions, JIT-2 Loop-OSR and speculative monomorphic inlining), and deoptimizes cleanly via JitDeoptPoint back to exact Tier-0 (orig_ip, slots) on overflow, div0, guard miss, or resource limits. Auto-disabled under --sandbox, --debug, --prof, --coverage, --no-opt, or wasm32.">
+          <figcaption>Tiered VM execution: fast-start Tier-0 decoded loop, lazy delay-loaded Tier-1 LLVM 23 ORC v2 LLJIT (<code>JIT-1</code> + <code>JIT-2</code> Loop-OSR &amp; inlining), and exact <code>JitDeoptPoint</code> bailout.</figcaption>
+        </figure>
         <p id="vm-budget">
           Embedders enforce step limits (<code>--budget N</code>) and script-level native capability filters (<code>--sandbox</code>, <code>[security]</code>, <code>Engine::deny</code>). Native AOT binaries always execute with full OS user authority.
         </p>
         <figure class="diagram">
           <img src="../diagrams/security.svg"
-            alt="A script reaches the operating system only through built-in natives, which can be filtered opt-in on script engines (tree/vm) via --sandbox, spid3r.ini [security], or Engine::deny; Native AOT binaries run with full user authority.">
-          <figcaption>Policy filtering applies to script engines (<code>tree</code>/<code>vm</code>) via native stubs; Native AOT runs with full user authority.</figcaption>
+            alt="A script reaches the operating system only through built-in natives, which can be filtered opt-in on script engines (tree/vm) via --sandbox, spid3r.ini [security] (49 keys across 13 sections), or Engine::deny; --sandbox also auto-disables Tier-1 ORC v2 LLJIT, while Native AOT binaries run with full user authority.">
+          <figcaption>Policy filtering applies to script engines (<code>tree</code>/<code>vm</code>) via native stubs and auto-disables Tier-1 ORC JIT under <code>--sandbox</code>; Native AOT runs with full user authority.</figcaption>
         </figure>
 
         <h3 class="section-h3" id="gc">YamGC: Reference Counting, Cycle Sweep &amp; AOT Arenas</h3>
         <p>
-          <strong>YamGC</strong> pairs immediate reference counting on compact <strong>16-byte <code>Value</code></strong> cells (8-byte <code>ThinArcStr</code> + lock-free single-threaded <code>FastMutex</code>) with a rootless mark-sweep cycle collector (triggered every 1,024 tracked allocations across 30 <code>GcTrace</code> impls + <code>REGISTRY</code> pruning) and bounded thread-local <code>ValueV2</code> / <code>AOT_HEAP</code> frame-root sweeps on Native AOT (<code>gc_collect()</code>, <code>gc_live_cells()</code>, <code>SPID3R_GC=0</code>).
+          <strong>YamGC</strong> pairs immediate reference counting on compact <strong>16-byte <code>Value</code></strong> cells (8-byte <code>ThinArcStr</code> with 7-byte inline SSO, flat open-addressed <code>SetData</code>, out-degree-0 scalar GC skip, and lock-free single-threaded <code>FastMutex</code>) with a rootless mark-sweep cycle collector (triggered every 1,024 tracked allocations across 32 <code>GcTrace</code> impls + <code>REGISTRY</code> pruning) and bounded thread-local <code>ValueV2</code> / <code>AOT_HEAP</code> + <code>STATIC_ROOTS</code> frame-root sweeps on Native AOT (<code>gc_collect()</code>, <code>gc_live_cells()</code>, <code>SPID3R_GC=0</code>).
         </p>
         <figure class="diagram">
           <img src="../diagrams/memory.svg"
-            alt="Top left: compact 16-byte reference-counted Values (ThinArcStr, lock-free FastMutex) free acyclic garbage immediately. Top right: cyclic graphs are reclaimed by the mark-sweep cycle collector (30 GcTrace impls) with automatic REGISTRY pruning. Bottom: Native AOT uses 16-byte ValueV2 inline scalars/SSO strings, thread-local AOT_HEAP with precise frame roots and loop safepoints, and bounded multithreaded container pools with worker-exit sweeps.">
-          <figcaption>YamGC three-tier memory model: immediate 16-byte RC, 30-type cycle collection, and AOT <code>ValueV2</code>/<code>AOT_HEAP</code> safepoint reclamation.</figcaption>
+            alt="Top left: compact 16-byte reference-counted Values (8-byte ThinArcStr with 7-byte inline SSO, lock-free FastMutex, flat SetData, out-degree-0 scalar skip) free acyclic garbage immediately. Top right: cyclic graphs are reclaimed by the mark-sweep cycle collector (32 GcTrace impls) with automatic REGISTRY pruning. Bottom: Native AOT uses 16-byte ValueV2 inline scalars/SSO strings, slot-indexed CompiledInstanceData, thread-local AOT_HEAP with precise frame roots, STATIC_ROOTS, and loop safepoints, plus bounded multithreaded container pools with worker-exit sweeps.">
+          <figcaption>YamGC three-tier memory model: immediate 16-byte RC (7-byte SSO), 32-type cycle collection, and AOT <code>ValueV2</code>/<code>AOT_HEAP</code> safepoint reclamation.</figcaption>
         </figure>
 
         <h3 class="section-h3" id="wasm-arch">Spid3r WebAssembly Runtime (<code>wasm32</code>)</h3>

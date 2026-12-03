@@ -5,6 +5,12 @@ on:
     branches: [main, master]
   pull_request:
 
+# Cancel superseded runs on the same ref so rapid pushes do not exhaust
+# hosted macOS arm64 runner capacity.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   SPID3R_NO_INSTALLER: "1"
@@ -127,7 +133,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Use macos-15-intel here while `core` uses macos-latest (arm64):
+        # cuts concurrent macos-latest arm64 demand in half (avoiding GitHub's
+        # 15-min runner-acquisition cancellation under capacity pressure) while
+        # exercising both Apple Silicon and Intel macOS in CI.
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
