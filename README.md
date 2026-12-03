@@ -70,7 +70,7 @@ cargo install --path . --no-default-features
 
 Clean, expressive syntax — classes, interfaces, generics, lambdas, null-safety, and more:
 
-```js
+```php
 interface Greetable {
     public fn greet(self) -> string { return "Hi, " + self.name; }
 }
