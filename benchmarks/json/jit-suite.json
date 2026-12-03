@@ -1,0 +1,175 @@
+{
+  "generated": "2026-12-03 20:17:03",
+  "git_sha": "2d9c92c",
+  "spid3r_version": "spid3r 1.5.6 (language 1.5.6)",
+  "host": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "cpu": "Intel(R) Core(TM) Ultra 7 265K",
+    "cores": 20
+  },
+  "runs": 5,
+  "startup": {
+    "spid3r": 7.501100000808947,
+    "aot": 5.1603000010800315
+  },
+  "startup_mad": {
+    "spid3r": 0.10290000136592425,
+    "aot": 0.25690000074973796
+  },
+  "workloads": [
+    {
+      "stem": "loop_osr",
+      "path": "benchmarks/spid3r/jit/loop_osr.matrix",
+      "title": "20M-iter Loop-OSR",
+      "desc": "20M-iteration integer loop inside main() (triggers OSR at 2M)",
+      "checksum": "959998845",
+      "wall": {
+        "tier0": 372.5470999997924,
+        "jit_auto": 76.74129999941215,
+        "jit_eager": 37.76079999988724,
+        "aot": 17.274200001338613
+      },
+      "adj": {
+        "tier0": 365.04599999898346,
+        "jit_auto": 69.2401999986032,
+        "jit_eager": 30.259699999078293,
+        "aot": 12.113900000258582
+      },
+      "speedup_auto_vs_tier0": 5.272168480252044,
+      "speedup_eager_vs_tier0": 12.063767982171097,
+      "speedup_aot_vs_tier0": 30.134473620484833
+    },
+    {
+      "stem": "bitwise_mix",
+      "path": "benchmarks/spid3r/jit/bitwise_mix.matrix",
+      "title": "10M Bitwise Mix",
+      "desc": "10M-iteration xorshift (^, <<, >>, &) + Loop-OSR",
+      "checksum": "649995995",
+      "wall": {
+        "tier0": 3298.5859000000346,
+        "jit_auto": 710.536200000206,
+        "jit_eager": 49.799299998994684,
+        "aot": 118.09399999947345
+      },
+      "adj": {
+        "tier0": 3291.0847999992257,
+        "jit_auto": 703.0350999993971,
+        "jit_eager": 42.29819999818574,
+        "aot": 112.93369999839342
+      },
+      "speedup_auto_vs_tier0": 4.681252472319018,
+      "speedup_eager_vs_tier0": 77.80673409602271,
+      "speedup_aot_vs_tier0": 29.141742456379664
+    },
+    {
+      "stem": "method_inline",
+      "path": "benchmarks/spid3r/jit/method_inline.matrix",
+      "title": "3M Leaf Methods",
+      "desc": "3M monomorphic 0-arg leaf method calls (ClassId-guarded inline)",
+      "checksum": "3000000",
+      "wall": {
+        "tier0": 136.29560000117635,
+        "jit_auto": 111.72979999901145,
+        "jit_eager": 23.27040000091074,
+        "aot": 32.17459999905259
+      },
+      "adj": {
+        "tier0": 128.7945000003674,
+        "jit_auto": 104.2286999982025,
+        "jit_eager": 15.769300000101794,
+        "aot": 27.014299997972557
+      },
+      "speedup_auto_vs_tier0": 1.2356913211292913,
+      "speedup_eager_vs_tier0": 8.167420240564642,
+      "speedup_aot_vs_tier0": 4.767641582792577
+    },
+    {
+      "stem": "recursion",
+      "path": "benchmarks/spid3r/jit/recursion.matrix",
+      "title": "Recursive fib(30)",
+      "desc": "2.69M recursive calls exercising Tier-1 self-recursion",
+      "checksum": "832040",
+      "wall": {
+        "tier0": 236.0078000001522,
+        "jit_auto": 38.18429999955697,
+        "jit_eager": 29.63400000044203,
+        "aot": 15.681000000768108
+      },
+      "adj": {
+        "tier0": 228.50669999934325,
+        "jit_auto": 30.683199998748023,
+        "jit_eager": 22.132899999633082,
+        "aot": 10.520699999688077
+      },
+      "speedup_auto_vs_tier0": 7.447290374167854,
+      "speedup_eager_vs_tier0": 10.324300024087735,
+      "speedup_aot_vs_tier0": 21.71972397332099
+    },
+    {
+      "stem": "hot_calls",
+      "path": "benchmarks/spid3r/jit/hot_calls.matrix",
+      "title": "250K Hot Helper Calls",
+      "desc": "250K calls to pure integer helper (triggers hot-fn JIT at 60K)",
+      "checksum": "376249237",
+      "wall": {
+        "tier0": 27.186100000108127,
+        "jit_auto": 38.814499999716645,
+        "jit_eager": 27.665300000080606,
+        "aot": 6.515200000649202
+      },
+      "adj": {
+        "tier0": 19.68499999929918,
+        "jit_auto": 31.3133999989077,
+        "jit_eager": 20.16419999927166,
+        "aot": 1.3548999995691702
+      },
+      "speedup_auto_vs_tier0": 0.628644605823253,
+      "speedup_eager_vs_tier0": 0.9762351097494675,
+      "speedup_aot_vs_tier0": 14.528747513143847
+    },
+    {
+      "stem": "prime",
+      "path": "benchmarks/spid3r/compute/prime.matrix",
+      "title": "Prime Counting (<50K)",
+      "desc": "Phase 0 prime loop calling is_prime() 50K times",
+      "checksum": "RESULT 5133 121013308",
+      "wall": {
+        "tier0": 13.487599999280064,
+        "jit_auto": 14.755000000150176,
+        "jit_eager": 29.049999999188003,
+        "aot": 7.383800000752672
+      },
+      "adj": {
+        "tier0": 5.986499998471118,
+        "jit_auto": 7.253899999341229,
+        "jit_eager": 21.548899998379056,
+        "aot": 2.22349999967264
+      },
+      "speedup_auto_vs_tier0": 0.8252801939666646,
+      "speedup_eager_vs_tier0": 0.27781000417290125,
+      "speedup_aot_vs_tier0": 2.6923768830008967
+    },
+    {
+      "stem": "arith",
+      "path": "benchmarks/spid3r/arith.matrix",
+      "title": "2M Arith Loop",
+      "desc": "Micro-suite 2M-iteration integer accumulation loop",
+      "checksum": "1999999000000",
+      "wall": {
+        "tier0": 23.83929999996326,
+        "jit_auto": 27.660300000206917,
+        "jit_eager": 22.902000000613043,
+        "aot": 6.142400001408532
+      },
+      "adj": {
+        "tier0": 16.338199999154313,
+        "jit_auto": 20.15919999939797,
+        "jit_eager": 15.400899999804096,
+        "aot": 0.9821000003285008
+      },
+      "speedup_auto_vs_tier0": 0.8104587483452832,
+      "speedup_eager_vs_tier0": 1.0608600795643202,
+      "speedup_aot_vs_tier0": 16.635984109244863
+    }
+  ]
+}

@@ -105,7 +105,7 @@ One checked front end (`lexer → parser → semantic → lower`) powers four di
 
 ![Spid3r tiered VM execution: Tier-0 interpreter, lazy Tier-1 LLVM 23 ORC v2 LLJIT, Loop-OSR and exact deopt](docs/diagrams/jit-architecture.svg)
 
-Scripts start immediately on the **Tier-0** decoded VM with zero LLVM load overhead. When hot functions (`60,000` calls) or loops (`2,000,000` OSR back-edges) cross threshold under default `--jit=auto` (or immediately with `--jit=eager`), Spid3r compiles verified in-memory chunks via delay-loaded **LLVM 23 ORC v2 LLJIT** (`64 MiB` cache cap, checked overflow IR, speculative monomorphic inlining) and deoptimizes cleanly via `JitDeoptPoint` back to Tier-0 on overflow, guard misses, or resource limits — auto-disabled under `--sandbox`, `--debug`, `--prof`, `--coverage`, `--no-opt`, or `wasm32`.
+Scripts start immediately on the **Tier-0** decoded VM with zero LLVM load overhead. When hot functions (`60,000` calls) or loops (`2,000,000` OSR back-edges) cross threshold under default `--jit=auto` (or immediately with `--jit=eager`), Spid3r compiles verified in-memory chunks via delay-loaded **LLVM 23 ORC v2 LLJIT** (`64 MiB` cache cap, checked overflow IR, speculative monomorphic inlining) and deoptimizes cleanly via `JitDeoptPoint` back to Tier-0 on overflow, guard misses, or resource limits — auto-disabled under `--sandbox`, `--debug`, `--prof`, `--coverage`, `--no-opt`, or `wasm32` (see [docs/JIT.md](docs/JIT.md)).
 
 > **Self-Hosting:** Stage 1→2→3 self-hosted compiler (`spid3r-self` in `selfhost/`) drives `build`, `compile`, `check`, `test`, `fmt`, and artifact verification against the SHA-256-pinned `spid3r_lang` runtime (`135` C-ABI exports, `268` natives — [docs/selfhost/](docs/selfhost/README.md)).
 
@@ -158,7 +158,7 @@ All commands accept `.matrix` and `.mt` files (`run`, `exec`, and `gui` also run
 | :--- | :--- |
 | **Start & Ecosystem** | [Language Guide](docs/html/doc.html) · [Package Registry](https://spid3r-spkg.github.io/) · [Package Guide](docs/html/package.html) · [Playground](docs/html/playground.html) · [Benchmarks](docs/html/benchmark.html) |
 | **Language & Runtime** | [Grammar](docs/GRAMMAR.md) · [Standard Library](docs/STANDARD_LIBRARY.md) · [Data Structures](docs/DATA_STRUCTURES.md) · [Garbage Collection](docs/GC.md) |
-| **Native, GUI & Embed** | [Native Backend](docs/NATIVE.md) · [FFI](docs/FFI.md) · [Runtime ABI](docs/selfhost/RUNTIME_ABI.md) · [GUI](docs/GUI.md) · [Embedding](docs/EMBEDDING.md) |
+| **Native, JIT, GUI & Embed** | [Native Backend](docs/NATIVE.md) · [Tier-1 JIT](docs/JIT.md) · [FFI](docs/FFI.md) · [Runtime ABI](docs/selfhost/RUNTIME_ABI.md) · [GUI](docs/GUI.md) · [Embedding](docs/EMBEDDING.md) |
 | **Self-Host & Security** | [Self-Hosting](docs/selfhost/README.md) · [ADRs](docs/selfhost/SELFHOST.md) · [Environment](docs/ENVIRONMENT.md) · [Security Policy](SECURITY.md) |
 
 ---

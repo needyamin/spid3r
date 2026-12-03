@@ -1,0 +1,13 @@
+// benchmarks/spid3r/jit/loop_osr.matrix - 20M-iteration integer loop inside main().
+// Triggers Tier-1 Loop-OSR under default --jit=auto (threshold_osr = 2,000,000).
+fn main() {
+    let n = 20000000;
+    let s = 0;
+    let i = 0;
+    while i < n {
+        s = s + (i % 97);
+        i = i + 1;
+    }
+    println(s);
+    return 0;
+}

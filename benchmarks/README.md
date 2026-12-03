@@ -18,6 +18,7 @@ benchmarks/
 │   ├── set.matrix               # Set add/contains churn
 │   ├── equality.matrix          # Scalar equality churn
 │   ├── stress_suite.matrix      # Mixed correctness suite (ungated)
+│   ├── jit/                     # Tier-0 vs Tier-1 LLVM 23 ORC v2 LLJIT & Loop-OSR workloads
 │   └── compute/                 # Checksum-pinned Phase 0 compute workloads + calibration
 ├── python/                      # Python 3 reference suite + compute/
 ├── php/                         # PHP 8.3 reference suite + compute/
@@ -26,9 +27,11 @@ benchmarks/
 ├── selfhost/                    # Frozen compiler-throughput corpus inputs & MANIFEST.sha256
 └── json/                        # All JSON measurements, baselines, budgets & manifests
     ├── micro-suite.json         # Latest multi-runtime micro-suite data
+    ├── jit-suite.json           # Latest Tier-0 vs Tier-1 ORC v2 LLJIT (--jit=auto/eager) vs AOT data
     ├── compute-baseline.json    # Frozen Phase 11 P-1 3-way compute baseline
     ├── compute-latest.json      # Freshly measured Phase 0 compute snapshot
     ├── selfhost-baseline.json   # Frozen Stage-0 vs Stage-1 compiler throughput baseline
+    ├── selfhost-latest.json     # Freshly measured Stage-0 vs Stage-1 selfhost snapshot
     ├── footprint-budgets.json   # Startup, RSS, commit & binary size budgets
     ├── compute-manifest.json    # SHA-256 workload provenance & integrity manifest
     └── SOURCES.sha256           # sha256sum ledger for compute-manifest.json

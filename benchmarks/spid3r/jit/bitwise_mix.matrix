@@ -1,0 +1,17 @@
+// benchmarks/spid3r/jit/bitwise_mix.matrix - 10M-iteration integer bitwise mixing loop.
+// Exercises native bitwise AST/VM lowering (^, <<, >>, &) + Tier-1 Loop-OSR.
+fn main() {
+    let n = 10000000;
+    let x = 2463534242;
+    let acc = 0;
+    let i = 0;
+    while i < n {
+        x = x ^ ((x << 13) & 4294967295);
+        x = x ^ (x >> 17);
+        x = x ^ ((x << 5) & 4294967295);
+        acc = (acc + (x & 65535)) % 1000000007;
+        i = i + 1;
+    }
+    println(acc);
+    return 0;
+}

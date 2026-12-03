@@ -1,0 +1,27 @@
+// benchmarks/spid3r/jit/method_inline.matrix - 3M monomorphic 0-arg leaf method calls.
+// Exercises Loop-OSR + speculative ClassId-guarded InvokeLocal0 leaf-method inlining.
+class Counter {
+    public let n;
+
+    fn new () {
+        self.n = 0;
+    }
+
+    public fn bump(self) -> int {
+        self.n = self.n + 1;
+        return self.n;
+    }
+}
+
+fn main() {
+    let n = 3000000;
+    let c = new Counter();
+    let i = 0;
+    let last = 0;
+    while i < n {
+        last = c.bump();
+        i = i + 1;
+    }
+    println(last);
+    return 0;
+}

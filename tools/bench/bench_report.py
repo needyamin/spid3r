@@ -32,6 +32,7 @@ JSON_DIR = BENCH / "json"
 SPID3R_DIR = BENCH / "spid3r"
 OUT_HTML = ROOT / "docs" / "html" / "benchmark.html"
 OUT_JSON = JSON_DIR / "micro-suite.json"
+JIT_SUITE_JSON = JSON_DIR / "jit-suite.json"
 REF_P1_JSON = JSON_DIR / "compute-baseline.json"
 LATEST_COMPUTE_JSON = JSON_DIR / "compute-latest.json"
 REF_P2_JSON = JSON_DIR / "selfhost-baseline.json"
@@ -253,6 +254,142 @@ def measure_aot(binp: str, stems, runs_aot: int):
                 continue
             results[stem] = best_of([str(out_exe)], runs_aot, expected_stdout=expected)
     return results, aot_startup, None
+
+
+JIT_WORKLOADS = [
+    ("loop_osr", "jit/loop_osr.matrix", "20M-iter Loop-OSR", "20M-iteration integer loop inside main() (triggers OSR at 2M)"),
+    ("bitwise_mix", "jit/bitwise_mix.matrix", "10M Bitwise Mix", "10M-iteration xorshift (^, <<, >>, &) + Loop-OSR"),
+    ("method_inline", "jit/method_inline.matrix", "3M Leaf Methods", "3M monomorphic 0-arg leaf method calls (ClassId-guarded inline)"),
+    ("recursion", "jit/recursion.matrix", "Recursive fib(30)", "2.69M recursive calls exercising Tier-1 self-recursion"),
+    ("hot_calls", "jit/hot_calls.matrix", "250K Hot Helper Calls", "250K calls to pure integer helper (triggers hot-fn JIT at 60K)"),
+    ("prime", "compute/prime.matrix", "Prime Counting (<50K)", "Phase 0 prime loop calling is_prime() 50K times"),
+    ("arith", "arith.matrix", "2M Arith Loop", "Micro-suite 2M-iteration integer accumulation loop"),
+]
+
+
+def measure_jit(binp: str, runs: int = 5):
+    """Measure Tier-0 (--jit=off) vs Tier-1 (--jit=auto / --jit=eager) vs Native AOT."""
+    exe_suf = ".exe" if os.name == "nt" else ""
+    sp_startup, sp_mad = startup_stats([binp, "--version"], runs=9)
+    out = {
+        "generated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "git_sha": git_sha(),
+        "spid3r_version": parse_spid3r_version(
+            subprocess.run(
+                [binp, "--version"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            ).stdout
+        ),
+        "host": {
+            "os": platform.platform(),
+            "cpu": cpu_name(),
+            "cores": os.cpu_count(),
+        },
+        "runs": runs,
+        "startup": {"spid3r": sp_startup},
+        "startup_mad": {"spid3r": sp_mad},
+        "workloads": [],
+    }
+
+    with tempfile.TemporaryDirectory(prefix="spid3r_jit_aot_") as td:
+        tmp = Path(td)
+        empty_src = tmp / "empty.matrix"
+        empty_src.write_text("fn main() { return 0; }\n", encoding="utf-8")
+        empty_exe = tmp / f"empty{exe_suf}"
+        b0 = subprocess.run(
+            [binp, "build", "--release", str(empty_src), "-o", str(empty_exe)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        aot_ok = b0.returncode == 0
+        aot_startup = 0.0
+        if aot_ok:
+            aot_startup, aot_mad = startup_stats([str(empty_exe)], runs=9)
+            out["startup"]["aot"] = aot_startup
+            out["startup_mad"]["aot"] = aot_mad
+
+        for stem, rel, title, desc in JIT_WORKLOADS:
+            src = SPID3R_DIR / rel
+            if not src.is_file():
+                continue
+            ref = subprocess.run(
+                [binp, "run", "--engine", "vm", "--jit=off", str(src)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if ref.returncode != 0:
+                continue
+            expected = ref.stdout.strip()
+            # For compute/prime.matrix (which prints RESULT + TIME_US), pin the RESULT line only
+            check_stdout = None if "TIME_US " in expected else expected
+            expected_result = next((l for l in expected.splitlines() if l.startswith("RESULT ")), None)
+
+            def best_checked(cmd):
+                best = float("inf")
+                for _ in range(runs):
+                    t0 = time.perf_counter()
+                    p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
+                    dt = (time.perf_counter() - t0) * 1000.0
+                    if p.returncode != 0:
+                        raise RuntimeError(f"{cmd} failed: {p.stderr.strip()}")
+                    if check_stdout is not None and p.stdout.strip() != check_stdout:
+                        raise RuntimeError(f"checksum mismatch for {cmd}: {p.stdout.strip()!r} != {check_stdout!r}")
+                    if expected_result is not None and expected_result not in p.stdout:
+                        raise RuntimeError(f"RESULT mismatch for {cmd}: missing {expected_result!r}")
+                    best = min(best, dt)
+                return best
+
+            t0_wall = best_checked([binp, "run", "--engine", "vm", "--jit=off", str(src)])
+            auto_wall = best_checked([binp, "run", "--engine", "vm", "--jit=auto", str(src)])
+            eager_wall = best_checked([binp, "run", "--engine", "vm", "--jit=eager", str(src)])
+            aot_wall = None
+            if aot_ok:
+                out_exe = tmp / f"{stem}{exe_suf}"
+                b = subprocess.run(
+                    [binp, "build", "--release", str(src), "-o", str(out_exe)],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                )
+                if b.returncode == 0:
+                    aot_wall = best_checked([str(out_exe)])
+
+            t0_adj = max(0.01, t0_wall - sp_startup)
+            auto_adj = max(0.01, auto_wall - sp_startup)
+            eager_adj = max(0.01, eager_wall - sp_startup)
+            aot_adj = max(0.01, aot_wall - aot_startup) if aot_wall is not None else None
+            out["workloads"].append(
+                {
+                    "stem": stem,
+                    "path": f"benchmarks/spid3r/{rel}",
+                    "title": title,
+                    "desc": desc,
+                    "checksum": expected_result or expected,
+                    "wall": {
+                        "tier0": t0_wall,
+                        "jit_auto": auto_wall,
+                        "jit_eager": eager_wall,
+                        "aot": aot_wall,
+                    },
+                    "adj": {
+                        "tier0": t0_adj,
+                        "jit_auto": auto_adj,
+                        "jit_eager": eager_adj,
+                        "aot": aot_adj,
+                    },
+                    "speedup_auto_vs_tier0": t0_adj / auto_adj,
+                    "speedup_eager_vs_tier0": t0_adj / eager_adj,
+                    "speedup_aot_vs_tier0": (t0_adj / aot_adj) if aot_adj else None,
+                }
+            )
+    return out
 
 
 def measure(runs_spid3r=5, runs_tree=3, runs_other=3):
@@ -559,8 +696,13 @@ def main():
         data = measure(runs_spid3r=args.runs, runs_other=args.other_runs)
         OUT_JSON.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
         print(f"wrote {OUT_JSON.relative_to(ROOT)}")
+        print("measuring Tier-1 ORC v2 LLJIT suite (--jit=off vs --jit=auto vs --jit=eager vs AOT)...")
+        jit_data = measure_jit(str(bin_path()), runs=args.runs)
+        JIT_SUITE_JSON.write_text(json.dumps(jit_data, indent=2) + "\n", encoding="utf-8", newline="\n")
+        print(f"wrote {JIT_SUITE_JSON.relative_to(ROOT)}")
     else:
         data = json.loads(OUT_JSON.read_text(encoding="utf-8"))
+        jit_data = json.loads(JIT_SUITE_JSON.read_text(encoding="utf-8")) if JIT_SUITE_JSON.is_file() else None
 
     if do_measure or not do_render:
         print_ratios(data)
@@ -600,6 +742,7 @@ def main():
             latest_compute=latest_compute,
             latest_selfhost=latest_selfhost,
             budgets=budgets,
+            jit_suite=jit_data,
         )
         OUT_HTML.write_text(rendered, encoding="utf-8", newline="\n")
         print(f"wrote {OUT_HTML.relative_to(ROOT)} ({len(rendered):,} bytes)")

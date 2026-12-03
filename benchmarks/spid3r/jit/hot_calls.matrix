@@ -1,0 +1,18 @@
+// benchmarks/spid3r/jit/hot_calls.matrix - 250K calls to a hot pure integer helper.
+// Triggers Tier-1 hot-function compilation under default --jit=auto (threshold_calls = 60,000).
+fn mix_step(x: int) -> int {
+    let a = (x * 3 + 7) % 1000003;
+    return a + (x / 2);
+}
+
+fn main() {
+    let n = 250000;
+    let acc = 0;
+    let i = 0;
+    while i < n {
+        acc = (acc + mix_step(i)) % 1000000007;
+        i = i + 1;
+    }
+    println(acc);
+    return 0;
+}

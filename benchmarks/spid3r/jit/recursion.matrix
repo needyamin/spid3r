@@ -1,0 +1,13 @@
+// benchmarks/spid3r/jit/recursion.matrix - Recursive Fibonacci (fib(30) = 832040).
+// Exercises Tier-1 LLVM 23 ORC v2 LLJIT self-recursion lowering (~2.69M calls).
+fn fib(n: int) -> int {
+    if n < 2 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn main() {
+    println(fib(30));
+    return 0;
+}

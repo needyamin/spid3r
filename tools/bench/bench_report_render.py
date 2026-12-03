@@ -422,9 +422,10 @@ def _render_architecture_section(sec_num="01"):
     return f"""
     <h2 id="sec-arch"><span class="num">{sec_num}</span>Enterprise Architecture &amp; Positioning</h2>
     <p class="section-lead">
-      One unified front end feeds four parity-pinned execution engines — AST oracle, 65-opcode bytecode VM,
-      <strong>YamLLVM</strong> LLVM 23 AOT compiler, and dependency-free WebAssembly — paired with
-      <strong>YamGC</strong> deterministic memory reclamation and a zero-dependency core build.
+      One unified front end feeds four parity-pinned execution engines — AST oracle, 65-opcode bytecode VM with
+      lazy <strong>Tier-1 LLVM 23 ORC v2 LLJIT</strong> (<a href="../JIT.md">docs/JIT.md</a>),
+      <strong>YamLLVM</strong> LLVM 23 AOT compiler, and dependency-free Spid3r WebAssembly (<code>wasm32</code>) —
+      paired with <strong>YamGC</strong> deterministic memory reclamation and a zero-dependency core build.
     </p>
     <div class="table-wrap">
       <table>
@@ -439,25 +440,25 @@ def _render_architecture_section(sec_num="01"):
         <tbody>
           <tr>
             <td class="name"><strong>YamLLVM AOT</strong><small><code>spid3r build</code> · <code>yamc</code> · <code>spid3r-self</code></small></td>
-            <td>LLVM 23 machine code, split SHA-256 staticlibs, 16-byte <code>ValueV2</code>, guarded unannotated int specialization</td>
+            <td>LLVM 23 machine code, split SHA-256 staticlibs, 16-byte <code>ValueV2</code>, slot-indexed instances, static devirt &amp; unboxed specialization</td>
             <td>Compute services, CLI tools, self-contained single-file apps, C FFI (<code>extern fn</code>)</td>
             <td>Full user authority; SHA-256 staticlib pinning (exit 4 on tamper); opt-in <code>--allow-dlopen</code></td>
           </tr>
           <tr>
-            <td class="name"><strong>Spid3r VM (<code>spvm</code>)</strong><small><code>spid3r run</code> · <code>exec</code> · <code>yamcvm</code></small></td>
-            <td>16-byte pre-decoded 65-opcode bytecode with fused superinstructions, frame pooling &amp; leaf call fast path</td>
-            <td>Fast-start automation, untrusted script policy gating, portable v3 <code>.matrixc</code> artifacts</td>
-            <td>SHA-256 verified bytecode (exit 4 on tamper); <code>--sandbox</code>, <code>--budget N</code>, <code>spid3r.ini</code></td>
+            <td class="name"><strong>Spid3r VM (<code>spvm</code> + ORC JIT)</strong><small><code>spid3r run</code> · <code>--jit[=off|auto|eager]</code></small></td>
+            <td>16-byte pre-decoded 65-opcode Tier-0 VM (4-entry PICs, dense <code>i64</code>/<code>f64</code> views) + lazy Tier-1 LLVM 23 ORC v2 LLJIT (Loop-OSR, monomorphic inlining &amp; exact deopt)</td>
+            <td>Fast-start automation, hot compute scripts, untrusted script policy gating, portable v3 <code>.matrixc</code> artifacts</td>
+            <td>SHA-256 verified bytecode (exit 4 on tamper); JIT auto-disabled under <code>--sandbox</code>, <code>--debug</code>, <code>--prof</code>, <code>--coverage</code>, <code>--no-opt</code>, or <code>wasm32</code></td>
           </tr>
           <tr>
             <td class="name"><strong>Tree Oracle &amp; Embed</strong><small><code>--engine tree</code> · <code>Engine</code></small></td>
-            <td>Direct AST walker and embeddable Rust host crate (<code>spid3r_lang::embed::Engine</code>)</td>
+            <td>Slot-indexed AST walker (<code>fast.rs</code>, flat <code>RExpr</code> arena) and embeddable Rust host crate (<code>spid3r_lang::embed::Engine</code>)</td>
             <td>Differential truth oracle, policy-sandboxed plugin scripting inside Rust services</td>
             <td><code>Engine::deny_all()</code> default-deny capability allowlisting + saturating step budgets</td>
           </tr>
           <tr>
             <td class="name"><strong>WebAssembly &amp; Packaging</strong><small><code>wasm32</code> · <code>spkg</code> / <code>spkm</code> · <code>YamGC</code></small></td>
-            <td>Zero-dep <code>spid3r.wasm</code> + 16-byte RC / 30-type cycle GC / <code>spider.lock</code></td>
+            <td>Zero-dep <code>spid3r.wasm</code> + 16-byte RC (7-byte SSO) / 32-type cycle GC / <code>spider.lock</code></td>
             <td>Browser evaluation, sandboxed edge workers, reproducible vendored builds</td>
             <td><code>spkg</code> / <code>spkm install</code> executes <strong>zero</strong> install-time build scripts; Ed25519 registry signatures</td>
           </tr>
@@ -470,18 +471,83 @@ def _render_architecture_section(sec_num="01"):
         <ul>
           <li><b>Zero external core dependencies:</b> Compiles clean via <code>--no-default-features</code> with static CRT linkage on shipped Windows binaries.</li>
           <li><b>All-in-one batteries:</b> 26 embedded stdlib modules + 268 native builtins (SQLite, PostgreSQL SCRAM-SHA-256, MySQL 8, HTTP/WS/TLS, JSON/MsgPack/CBOR/Protobuf, BLAS).</li>
-          <li><b>Fast cold start:</b> Lazy stdlib/tzdata initialization keeps CLI startup under <code>8.5 ms</code>.</li>
+          <li><b>Fast cold start + lazy Tier-1 JIT:</b> Delay-loaded <code>LLVM-C</code> keeps cold CLI startup under <code>8.5 ms</code> while hot loops and functions tier up automatically into native machine code.</li>
         </ul>
       </div>
       <div class="panel">
         <h3>Honest Structural Tradeoffs</h3>
         <ul>
-          <li><b>Checked AOT safety:</b> Preserves signed <code>i64</code> overflow trapping, safepoint cancellation polling, and mutex-safe containers — unlike unchecked C/Rust raw loops.</li>
-          <li><b>No speculative JIT yet:</b> V8 / JVM / Rust <code>-O</code> outpace dynamic method-dispatch and polymorphic object loops where inline hidden classes apply.</li>
+          <li><b>Checked safety everywhere:</b> Both AOT and Tier-1 ORC JIT preserve signed <code>i64</code> overflow trapping, div-by-zero checks, safepoint polling, and exact deopt — unlike unchecked C/Rust raw loops.</li>
+          <li><b>Scoped Tier-1 ORC JIT:</b> Accelerates hot numeric loops (Loop-OSR), self-recursion, bitwise loops, and monomorphic leaf methods; deeply polymorphic or allocation-heavy object loops stay on Tier-0 or use YamLLVM AOT.</li>
           <li><b>Standard hashing &amp; OS TLS:</b> Built-in hashing/KDF/Ed25519 primitives pass RFC vectors (awaiting external audit <code>R12.1</code>); transport TLS delegates strictly to OS <code>native-tls</code>.</li>
         </ul>
       </div>
     </div>
+"""
+
+
+def _render_jit_section(jit_suite, sec_num="03"):
+    if not jit_suite or not jit_suite.get("workloads"):
+        return ""
+    rows = []
+    for w in jit_suite["workloads"]:
+        adj = w.get("adj") or {}
+        t0 = adj.get("tier0")
+        ja = adj.get("jit_auto")
+        je = adj.get("jit_eager")
+        aot = adj.get("aot")
+        sp_a = w.get("speedup_auto_vs_tier0")
+        sp_e = w.get("speedup_eager_vs_tier0")
+        cls_a = "pass" if (sp_a and sp_a >= 1.25) else ("info" if (sp_a and sp_a >= 0.95) else "warn")
+        cls_e = "pass" if (sp_e and sp_e >= 1.25) else ("info" if (sp_e and sp_e >= 0.95) else "warn")
+        b_a = f'<span class="badge {cls_a}">{sp_a:.2f}&times;</span>' if sp_a else "&mdash;"
+        b_e = f'<span class="badge {cls_e}">{sp_e:.2f}&times;</span>' if sp_e else "&mdash;"
+        rows.append(
+            f"""<tr>
+          <td class="name">{esc(w['title'])}<small><code>{esc(w['path'])}</code> &middot; {esc(w['desc'])}</small></td>
+          <td class="mono">{fmt_ms_cell(t0)}</td>
+          <td class="mono">{fmt_ms_cell(ja)}</td>
+          <td class="mono">{fmt_ms_cell(je)}</td>
+          <td class="mono">{fmt_ms_cell(aot)}</td>
+          <td class="mono">{b_a}</td>
+          <td class="mono">{b_e}</td>
+        </tr>"""
+        )
+    jit_ver = jit_suite.get("spid3r_version", "spid3r 1.5.6")
+    jit_runs = jit_suite.get("runs", 5)
+    return f"""
+    <h2 id="sec-jit"><span class="num">{sec_num}</span>Tier-1 LLVM 23 ORC v2 LLJIT &amp; Loop-OSR Suite</h2>
+    <p class="section-lead">
+      Startup-subtracted compute times comparing <strong>Tier-0 (<code>--jit=off</code>)</strong>, default
+      <strong>Tier-1 Auto (<code>--jit=auto</code></strong>: <code>60,000</code> calls / <code>2,000,000</code> OSR back-edges),
+      <strong>Tier-1 Eager (<code>--jit=eager</code>)</strong>, and <strong>YamLLVM AOT</strong> on checksum-verified workloads
+      ({esc(jit_ver)}, best of {jit_runs} fresh processes, archived in <code>benchmarks/json/jit-suite.json</code>).
+      See <a href="../JIT.md"><code>docs/JIT.md</code></a> and
+      <a href="../diagrams/jit-architecture.svg"><code>jit-architecture.svg</code></a> for architecture and deopt guarantees.
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Workload</th>
+            <th>Tier-0 (<code>--jit=off</code>)</th>
+            <th>Tier-1 Auto (<code>--jit=auto</code>)</th>
+            <th>Tier-1 Eager (<code>--jit=eager</code>)</th>
+            <th>YamLLVM AOT</th>
+            <th>Auto vs Tier-0</th>
+            <th>Eager vs Tier-0</th>
+          </tr>
+        </thead>
+        <tbody>
+          {''.join(rows)}
+        </tbody>
+      </table>
+    </div>
+    <p class="note">
+      <strong>Reading compile amortization:</strong> Every sample spawns a fresh OS process, so <code>--jit=auto</code> and
+      <code>--jit=eager</code> times <em>include</em> first-run LLVM ORC v2 JIT compilation (~10&ndash;25&nbsp;ms one-time per process).
+      Short scripts below threshold stay on Tier-0 with zero LLVM load overhead; longer loops amortize JIT compile cost and approach native AOT speed.
+    </p>
 """
 
 
@@ -526,7 +592,7 @@ def _render_compute_section(ref_p1, latest_compute, sec_num="03"):
     latest_w = latest_method.get("warmup", 2)
     latest_r = latest_method.get("repeats", 5)
     latest_p = latest_method.get("passes", 1)
-    latest_ver = ((latest_compute or {}).get("toolchain") or {}).get("spid3r", "spid3r 1.5.5")
+    latest_ver = ((latest_compute or {}).get("toolchain") or {}).get("spid3r", "spid3r 1.5.6")
     latest_cpu = ((latest_compute or {}).get("host") or {}).get("cpu", "current host")
 
     for w in ("prime", "json", "map", "set", "equality"):
@@ -773,7 +839,7 @@ def _render_selfhost_section(ref_p2, latest_selfhost=None, sec_num="04"):
     if live_targets:
         live_rows = _build_rows(live_targets, p2_targets, compare_p2=True)
         p2_rows = _build_rows(p2_targets, p2_targets, compare_p2=False)
-        live_ver = ((latest_selfhost or {}).get("toolchain") or {}).get("spid3r", "spid3r 1.5.5")
+        live_ver = ((latest_selfhost or {}).get("toolchain") or {}).get("spid3r", "spid3r 1.5.6")
         return f"""
     <h2 id="sec-selfhost"><span class="num">{sec_num}</span>Self-Hosted Compiler Throughput (<code>spid3r-self</code>)</h2>
     <p class="section-lead">
@@ -978,32 +1044,33 @@ def _render_scorecard_section(ref_p1, ref_p2, latest_compute=None, sec_num="06")
     sc_floor = tg2.get("self_compile", {}).get("tier_a_floor_mb_s", 0.0386)
     cb_max = tg2.get("corpus_build", {}).get("tier_a_max_batch_ms", 2757.4)
 
+    live_tag = (((latest_compute or {}).get("toolchain") or {}).get("spid3r") or "v1.5.6").replace("spid3r ", "v")
     rows = [
         (
             "HLC <code>prime</code><small>50k primes checksum loop</small>",
             '<span class="badge info">Tier B</span> <span class="badge pass">Tier C</span>',
-            f"<b>{p_aot_ms:.2f}&nbsp;ms</b> compute<small>live v1.5.5 (P-6 was 5.76&nbsp;ms)</small>",
+            f"<b>{p_aot_ms:.2f}&nbsp;ms</b> compute<small>live {esc(live_tag)} (P-6 was 5.76&nbsp;ms)</small>",
             f"<b>{p_node['ms']:.2f}&nbsp;ms</b> int<small>V8 JIT (AOT {prime_node_x})</small>" if p_node else "n/a",
             f"<b>{p_rust['ms']:.2f}&nbsp;ms</b> int<small>rustc -O (AOT {prime_rust_x})</small>" if p_rust else "n/a",
-            "Round 1/2 + 11.6",
+            "Round 1/2 + 1.5.6",
             '<span class="badge pass">ALL MET</span><small>Guarded unannotated int AOT matches V8 JIT &amp; nears rustc -O</small>',
         ),
         (
             "HLC <code>json</code><small>encode/decode workload</small>",
             '<span class="badge info">Tier B</span> <span class="badge warn">Tier C</span>',
-            f"<b>{j_aot_ms:.2f}&nbsp;ms</b> compute<small>live v1.5.5 (P-6 was 148.82&nbsp;ms)</small>",
+            f"<b>{j_aot_ms:.2f}&nbsp;ms</b> compute<small>live {esc(live_tag)} (P-6 was 148.82&nbsp;ms)</small>",
             f"<b>{j_node['ms']:.2f}&nbsp;ms</b> int<small>V8 C++/CSA (AOT {json_node_x})</small>" if j_node else "n/a",
             'n/a (absent)<small>not in vendored HLC suite</small>',
-            "Round 1/2 + 11.6",
+            "Round 1/2 + 1.5.6",
             '<span class="badge pass">Tier B MET</span><small>Single-thread FastMutex + inline scalar serializer cut 6.4&times; vs P-6</small>',
         ),
         (
             "HLC <code>map</code><small>100k lookup/insert loop</small>",
             '<span class="badge info">Tier B</span> <span class="badge pass">Tier C</span>',
-            f"<b>{m_aot_ms:.2f}&nbsp;ms</b> compute<small>live v1.5.5 (P-6 was 28.00&nbsp;ms)</small>",
+            f"<b>{m_aot_ms:.2f}&nbsp;ms</b> compute<small>live {esc(live_tag)} (P-6 was 28.00&nbsp;ms)</small>",
             f"<b>{m_node['ms']:.2f}&nbsp;ms</b> int<small>V8 IC/SMI (AOT {map_node_x})</small>" if m_node else "n/a",
             'n/a (absent)<small>not in vendored HLC suite</small>',
-            "Round 1/2 + 11.6",
+            "Round 1/2 + 1.5.6",
             '<span class="badge pass">ALL MET</span><small>Single-thread FastMutex + direct string-key map lookup beats V8</small>',
         ),
         (
@@ -1112,7 +1179,8 @@ def _render_scorecard_section(ref_p1, ref_p2, latest_compute=None, sec_num="06")
             <tr><td class="mono">Phase 11 P-5</td><td class="mono">2026-11-16</td><td class="name">Lazy init &amp; lightness</td><td><code>spid3r --version</code> <code>8.099 ms &le; 8.5 ms</code>; VM 10.27 MiB WS; size ceilings verified.</td></tr>
             <tr><td class="mono">Phase 11 P-6</td><td class="mono">2026-11-16</td><td class="name">W4.1&ndash;W4.3 hot paths</td><td>AOT <code>prime</code> 5.76 ms (&minus;39%), <code>json</code> 148.82 ms (&minus;21%), <code>map</code> 28.00 ms (&minus;37%); selfhost <code>lex</code> 1387.53, <code>parse</code> 928.75, <code>check</code> 1081.87, <code>self_compile</code> 5932.15, <code>corpus_build</code> 673.84 ms.</td></tr>
             <tr><td class="mono">Phase 11 P-7 / P-9</td><td class="mono">2026-11-17</td><td class="name">CI regression tracking &amp; doc sync</td><td>Wired 2-run pooled-MAD gates and automated JSON-to-HTML verification.</td></tr>
-            <tr><td class="mono">v1.5.5 Round 1 &amp; 2</td><td class="mono">2026-12-03</td><td class="name">DecodedOp, O(N) chains &amp; Stage-1 raw AOT</td><td>Universal rollback-safe O(N) multi-part string append, VM <code>ForEachNext</code>/<code>ListPushPop</code>/<code>Matrix</code>/<code>Float</code> dispatch, and guarded unannotated int specialization mirrored across Stage-0 &amp; Stage-1 AOT: live AOT <code>prime</code> <code>{p_aot_ms:.2f} ms</code>, <code>json</code> <code>{j_aot_ms:.2f} ms</code>, <code>map</code> <code>{m_aot_ms:.2f} ms</code>.</td></tr>
+            <tr><td class="mono">v1.5.5 Round 1 &amp; 2</td><td class="mono">2026-12-03</td><td class="name">DecodedOp, O(N) chains &amp; Stage-1 raw AOT</td><td>Universal rollback-safe O(N) multi-part string append, VM <code>ForEachNext</code>/<code>ListPushPop</code>/<code>Matrix</code>/<code>Float</code> dispatch, and guarded unannotated int specialization mirrored across Stage-0 &amp; Stage-1 AOT.</td></tr>
+            <tr><td class="mono">v1.5.6 Phases 1&ndash;4</td><td class="mono">2026-12-03</td><td class="name">Cross-Engine Opt &amp; Tier-1 ORC v2 LLJIT</td><td>7-byte inline SSO <code>ThinArcStr</code>, flat <code>SetData</code>, slot-indexed AOT/Tree instances + static devirt, 4-entry VM PICs, lazy Tier-1 LLVM 23 ORC v2 LLJIT + Loop-OSR + speculative leaf inlining + exact deopt: live AOT <code>prime</code> <code>{p_aot_ms:.2f} ms</code>, <code>json</code> <code>{j_aot_ms:.2f} ms</code>, <code>map</code> <code>{m_aot_ms:.2f} ms</code>.</td></tr>
           </tbody>
         </table>
       </div>
@@ -1131,6 +1199,7 @@ def render(
     latest_compute=None,
     latest_selfhost=None,
     budgets=None,
+    jit_suite=None,
 ):
     st = data["startup"]
     adj = data["adj"]
@@ -1255,10 +1324,19 @@ def render(
     if "python" in st:
         startup_chips.append(f"Python {esc(data['host']['python'])}: <b>{st['python']:.1f} ms</b>")
 
-    p1_html = _render_compute_section(ref_p1, latest_compute, "03")
-    p2_html = _render_selfhost_section(ref_p2, latest_selfhost, "04")
-    foot_html = _render_footprint_section(budgets, data, "05")
-    score_html = _render_scorecard_section(ref_p1, ref_p2, latest_compute, "06")
+    jit_html = _render_jit_section(jit_suite, "03")
+    if jit_html:
+        p1_html = _render_compute_section(ref_p1, latest_compute, "04")
+        p2_html = _render_selfhost_section(ref_p2, latest_selfhost, "05")
+        foot_html = _render_footprint_section(budgets, data, "06")
+        score_html = _render_scorecard_section(ref_p1, ref_p2, latest_compute, "07")
+        method_num = "08"
+    else:
+        p1_html = _render_compute_section(ref_p1, latest_compute, "03")
+        p2_html = _render_selfhost_section(ref_p2, latest_selfhost, "04")
+        foot_html = _render_footprint_section(budgets, data, "05")
+        score_html = _render_scorecard_section(ref_p1, ref_p2, latest_compute, "06")
+        method_num = "07"
 
     return f"""<!DOCTYPE html>
 <html lang="en" data-theme="dark">
@@ -1266,7 +1344,7 @@ def render(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Spid3r Enterprise Benchmark &amp; Architecture Report</title>
-  <meta name="description" content="Checksum-verified enterprise performance report for Spid3r v1.5.6 across YamLLVM AOT, spvm bytecode VM, AST tree oracle, Node.js, PHP, Python, and Rust.">
+  <meta name="description" content="Checksum-verified enterprise performance report for Spid3r v1.5.6 across YamLLVM AOT, spvm bytecode VM + Tier-1 ORC v2 LLJIT, AST tree oracle, Node.js, PHP, Python, and Rust.">
   <link rel="icon" type="image/png" href="../../src/assets/spid3r.png">
   <script>
     (function () {{
@@ -1290,6 +1368,7 @@ def render(
     <nav class="topbar-nav">
       <a href="#sec-arch" class="nav-tab">Architecture</a>
       <a href="#sec-micro" class="nav-tab">Micro-Suite</a>
+      <a href="#sec-jit" class="nav-tab">Tier-1 JIT</a>
       <a href="#sec-compute" class="nav-tab">Cross-Language</a>
       <a href="#sec-selfhost" class="nav-tab">Self-Host</a>
       <a href="#sec-footprint" class="nav-tab">Footprint</a>
@@ -1423,12 +1502,13 @@ def render(
       </div>
     </details>
 
+    {jit_html}
     {p1_html}
     {p2_html}
     {foot_html}
     {score_html}
 
-    <h2 id="sec-method"><span class="num">07</span>Methodology, Caveats &amp; JSON Artifact Directory</h2>
+    <h2 id="sec-method"><span class="num">{method_num}</span>Methodology, Caveats &amp; JSON Artifact Directory</h2>
     <ul>
       <li><b>Fresh OS process per sample:</b> Prevents JIT/cache bleed across unrelated workloads; startup cost is calibrated via empty/no-op invocations.</li>
       <li><b>Checksum-first acceptance:</b> Runs failing deterministic output or <code>RESULT</code> pin checks are rejected before computing medians.</li>
@@ -1446,6 +1526,7 @@ def render(
         </thead>
         <tbody>
           <tr><td class="mono"><a href="../../benchmarks/json/micro-suite.json">benchmarks/json/micro-suite.json</a></td><td>Freshly measured micro-suite wall/adjusted ms, startup MADs, and perf gates</td></tr>
+          <tr><td class="mono"><a href="../../benchmarks/json/jit-suite.json">benchmarks/json/jit-suite.json</a></td><td>Freshly measured Tier-0 vs Tier-1 ORC v2 LLJIT (--jit=auto/eager) vs YamLLVM AOT speedups</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/compute-baseline.json">benchmarks/json/compute-baseline.json</a></td><td>Frozen Phase 11 P-1 3-way compute baseline (VM, AOT, Node, Rust)</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/compute-latest.json">benchmarks/json/compute-latest.json</a></td><td>Latest Phase 0 compute snapshot on current host toolchain</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/selfhost-baseline.json">benchmarks/json/selfhost-baseline.json</a></td><td>Frozen Phase 11 P-2 Stage-0 vs Stage-1 self-host compiler throughput &amp; Tier-A floors</td></tr>
