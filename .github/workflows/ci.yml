@@ -33,7 +33,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Pin macos-15 (Apple Silicon arm64) instead of macos-latest (macos-26)
+        # to avoid macos-26 hosted runner capacity starvation.
+        os: [ubuntu-latest, windows-latest, macos-15]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
