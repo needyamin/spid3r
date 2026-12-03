@@ -1,8 +1,18 @@
-# Spid3r Programming Language — License
+<div align="center">
 
-Copyright (C) 2026 ANSNEW TECH / Md. Yamin Hossain and Spid3r Contributors.
+# 📄 Spid3r Programming Language — License
 
-## Summary (Plain-Language Guide)
+**Copyright (C) 2026 ANSNEW TECH / Md. Yamin Hossain and Spid3r Contributors.**
+
+Free to change the toolchain. Free to ship your apps however you like.
+
+[![Toolchain](https://img.shields.io/badge/toolchain-GPL--3.0--or--later-blue)](#-summary-plain-language-guide)
+[![Your Apps](https://img.shields.io/badge/your%20apps-any%20license-brightgreen)](#-summary-plain-language-guide)
+[![Core Deps](https://img.shields.io/badge/core%20deps-0-brightgreen)](#-summary-plain-language-guide)
+
+</div>
+
+## 📋 Summary (Plain-Language Guide)
 
 | Component | License | What It Means |
 | :--- | :--- | :--- |
@@ -10,7 +20,11 @@ Copyright (C) 2026 ANSNEW TECH / Md. Yamin Hossain and Spid3r Contributors.
 | **Programs You Write in Spid3r** (`.matrix` / `.mt` → `.matrixc`, native executables, or `spid3r bundle` outputs) | **Any license of your choice** *(GPLv3 Section 7 Runtime Exception)* | Writing, compiling, or distributing your own Spid3r apps (including MIT, Apache-2.0, BSD, or commercial) does **not** require GPL, provided `spid3r_lang` is unmodified and output comes from an Eligible Compilation Process. |
 | **Core & Optional Dependencies** | **Zero deps** (core / `wasm32`) · **MIT / Apache-2.0** (optional features) | Core (`--no-default-features`) and WebAssembly (`wasm32`) have zero external deps. Optional `native` (`inkwell`/LLVM), `gui` (`wry`/`tao`), and `tls` (`native-tls`) use GPLv3-compatible permissive licenses. |
 
+> [!NOTE]
+> The full license text below is the official **GNU General Public License v3** document — it is reproduced verbatim and must not be modified.
+
 ---
+
 
                     GNU GENERAL PUBLIC LICENSE
                        Version 3, 29 June 2007

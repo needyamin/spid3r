@@ -1,35 +1,47 @@
-# Security Policy
+# 🛡️ Security Policy
 
-**A Spid3r script is code, not data.** By default, `.matrix` / `.mt` programs run with full user process authority (files, sockets, child processes, environment), just like `sh` or `python`.
+<div align="center">
+
+**A Spid3r script is code, not data.**
+
+By default, `.matrix` / `.mt` programs run with **full user process authority** (files, sockets, child processes, environment) — just like `sh` or `python`. Prefer isolation? Gate it deliberately.
+
+</div>
 
 ![Trust boundary: no gate by default, opt-in capability gate via --sandbox, spid3r.ini, or Engine::deny](docs/diagrams/security.svg)
 
 ---
 
-## Supported Versions
+## 📌 Supported Versions
 
 | Version | Supported |
 | :--- | :--- |
-| `1.5.x` (`v1.5.6`, current) | Yes |
-| `<= 1.1.x` | No |
+| `1.5.x` (`v1.5.6`, current) | ✅ Yes |
+| `<= 1.1.x` | ❌ No |
 
 ---
 
-## Reporting a Vulnerability
+## 📬 Reporting a Vulnerability
 
-**Do not open a public GitHub issue.** Report vulnerabilities privately via:
+> [!IMPORTANT]
+> **Do not open a public GitHub issue.** Report vulnerabilities privately via:
+>
+> - **GitHub Security Advisories:** <https://github.com/needyamin/spid3r/security/advisories/new>
+> - **Email:** `needyamin@gmail.com` (subject: `[SECURITY] Spid3r vulnerability report`)
 
-- **GitHub Security Advisories:** <https://github.com/needyamin/spid3r/security/advisories/new>
-- **Email:** `needyamin@gmail.com` (subject: `[SECURITY] Spid3r vulnerability report`)
+Please include: `spid3r --version` · OS/architecture · a minimal reproducer · expected vs. actual behavior.
 
-Include `spid3r --version`, OS/architecture, minimal reproducer, and expected vs. actual behavior.
-**Targets:** acknowledge within **7 days** · ship critical fixes/mitigations within **30 days**.
+| Target | Commitment |
+| :--- | :--- |
+| **Acknowledgment** | within **7 days** |
+| **Critical fix / mitigation** | within **30 days** |
 
 ---
 
-## Scope & Threat Model
+## 🎯 Scope & Threat Model
 
 ### In Scope
+
 - **Memory safety:** Panics or UB in Stage 0 host, `spvm`, `tree`, **YamGC**, or `spid3r_lang` reachable from `.matrix`/`.mt`.
 - **Capability / pin bypass:** Escaping `--sandbox`, `spid3r.ini`, or `Engine::deny` (including `spid3rinfo`, `config_set`, `chdir`, DB natives), or bypassing `SPID3R_INI` config pinning.
 - **Hostile inputs & traversal:** Malformed v3 `.matrixc`, `--embed` trailers, JSON/TOML/YAML/XML/MsgPack/CBOR/Protobuf/regex/HTTP/WS/tar frames, or `bundle`/`pack`/`install`/`security.basedir` path traversal.
@@ -37,6 +49,7 @@ Include `spid3r --version`, OS/architecture, minimal reproducer, and expected vs
 - **GUI host:** Breaking `spid3r://` origin pinning or escaping `spid3r-control` / `spkm-gui` IPC & URL allowlists.
 
 ### Out of Scope (By Design)
+
 | Report | Documented Behavior |
 | :--- | :--- |
 | Script accessed files or network | Scripts run with user authority unless restricted by `--sandbox`, `spid3r.ini`, or `Engine::deny`. |
@@ -46,7 +59,7 @@ Include `spid3r --version`, OS/architecture, minimal reproducer, and expected vs
 
 ---
 
-## Hardening Controls
+## 🔒 Hardening Controls
 
 | Area | Controls |
 | :--- | :--- |
@@ -61,19 +74,21 @@ Include `spid3r --version`, OS/architecture, minimal reproducer, and expected vs
 
 ---
 
-## Known Gaps
+## ⚠️ Known Gaps
+
+Honest and tracked — nothing is hidden:
 
 | Gap | Status |
 | :--- | :--- |
-| Pure-Rust hashing/KDF/Ed25519 await independent third-party crypto audit (`R12.1`); `jwt_verify` is `HS256` only | Open (`R12.1`) |
-| No per-host network allowlist; `security.basedir` path scoping has an inherent OS TOCTOU window | Open |
-| Native LLVM AOT is less battle-tested on hostile untrusted source than `tree`/`vm`; `wry`/`tao` GUI is smoke-tested only | Beta / Open |
-| No built-in CSRF middleware in `stdlib/web.matrix`; web sessions are HMAC-signed, not encrypted | Open / By design |
-| Documented safety caps: depth `64` on display/eq/clone, decompression caps on `gunzip`/`zip_read`, `SPID3R_PAYLOAD_TRUST_PK` for strict `--embed` v2 verification, `SPID3R_INI`-only config pinning | Documented (2026-11 audit) |
+| Pure-Rust hashing/KDF/Ed25519 await independent third-party crypto audit (`R12.1`); `jwt_verify` is `HS256` only | 🔶 Open (`R12.1`) |
+| No per-host network allowlist; `security.basedir` path scoping has an inherent OS TOCTOU window | 🔶 Open |
+| Native LLVM AOT is less battle-tested on hostile untrusted source than `tree`/`vm`; `wry`/`tao` GUI is smoke-tested only | 🧪 Beta / Open |
+| No built-in CSRF middleware in `stdlib/web.matrix`; web sessions are HMAC-signed, not encrypted | 🔶 Open / By design |
+| Documented safety caps: depth `64` on display/eq/clone, decompression caps on `gunzip`/`zip_read`, `SPID3R_PAYLOAD_TRUST_PK` for strict `--embed` v2 verification, `SPID3R_INI`-only config pinning | 📄 Documented (2026-11 audit) |
 
 ---
 
-## Deeper Reading
+## 📖 Deeper Reading
 
 | Document | Scope |
 | :--- | :--- |
@@ -81,3 +96,9 @@ Include `spid3r --version`, OS/architecture, minimal reproducer, and expected vs
 | [docs/FFI.md](docs/FFI.md) | Native AOT (`T5`) trust model, POD structs, callbacks & `--allow-dlopen` |
 | [docs/selfhost/RUNTIME_ABI.md](docs/selfhost/RUNTIME_ABI.md) | Versioned runtime staticlib manifest & SHA-256 `exit 4` contract |
 | [docs/AUDIT_REPORT.md](docs/AUDIT_REPORT.md) · [docs/AUDIT_STATUS.md](docs/AUDIT_STATUS.md) | Audit findings, fixes, and open items |
+
+---
+
+<div align="center">
+<sub>Found something? Report privately — we acknowledge in 7 days, fix criticals in 30.</sub>
+</div>

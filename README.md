@@ -1,7 +1,4 @@
 <div align="center">
-<table>
-<tr>
-<td align="left">
 <pre>
 ███████╗██████╗ ██╗██████╗ ██████╗ ██████╗         ╱     ╲
 ██╔════╝██╔══██╗██║██╔══██╗╚════██╗██╔══██╗    ╱╲  ╲ ▄█▄ ╱  ╱╲
@@ -10,38 +7,47 @@
 ███████║██║     ██║██████╔╝██████╔╝██║  ██║    ╱  ╱ █████ ╲  ╲
 ╚══════╝╚═╝     ╚═╝╚═════╝ ╚═════╝ ╚═╝  ╚═╝    ╲  ╲ ▀███▀ ╱  ╱
 </pre>
-</td>
-</tr>
-</table>
-</div>
 
+**A general-purpose language with a joyful toolchain.**
 
-  <strong>⚡ One Frontend. Four Backends. Zero Runtime Dependencies.</strong><br/>
-  A general-purpose programming language (<code>.matrix</code> / <code>.mt</code>) with identical semantics across AST interpreter, bytecode VM, LLVM native AOT, and WebAssembly.
+⚡ One Frontend. Four Backends. Zero Runtime Dependencies.
 
+[![Version](https://img.shields.io/badge/version-1.5.6-6f42c1)](https://github.com/needyamin/spid3r/releases)
+[![Backends](https://img.shields.io/badge/backends-4-3366cc)](#%EF%B8%8F-architecture--backends)
+[![Dependencies](https://img.shields.io/badge/core%20deps-0-brightgreen)](#-install)
+[![Stdlib](https://img.shields.io/badge/stdlib-26%20modules%20·%20268%20natives-brightgreen)](#-quick-start--language)
+[![License](https://img.shields.io/badge/license-GPL--3.0%20%2B%20runtime%20exception-blue)](LICENSE.md)
 
-<p align="center">
-  <img width="800" alt="Spid3r Programming Language" src="https://github.com/user-attachments/assets/cc61998d-95f0-408f-942f-ec4b1256c4ac" />
-</p>
+**[Install](#-install) · [Quick Start](#-quick-start--language) · [Architecture](#%EF%B8%8F-architecture--backends) · [Packages](#-packages-spkm--spkg--control-panel-gui) · [Toolchain](#%EF%B8%8F-toolchain-clis) · [Docs](#-documentation)**
 
-<p align="center">
+<p>
   <a href="docs/html/doc.html">📚 Docs</a> ·
   <a href="docs/html/playground.html">💻 Playground</a> ·
   <a href="https://spid3r-spkg.github.io/">📦 Package Registry</a> ·
-  <a href="docs/html/package.html">📦 Package Guide</a> ·
   <a href="docs/html/benchmark.html">📊 Benchmarks</a> ·
-  <a href="https://github.com/needyamin/spid3r/releases">🚀 Releases</a>
+  <a href="https://github.com/needyamin/spid3r/releases">🚀 Releases</a> ·
+  <a href="https://apps.microsoft.com/detail/9NPH5XX0F6KF?hl=en&gl=BD&ocid=pdpshare">🪟 Microsoft Store</a> ·
+  <a href="https://marketplace.visualstudio.com/items?itemName=ANSNEWTECH.spid3r-formatter">🧩 VS Code</a>
 </p>
 
-<p align="center">
-  <a href="https://apps.microsoft.com/detail/9NPH5XX0F6KF?hl=en&gl=BD&ocid=pdpshare">🪟 Microsoft Store</a> ·
-  <a href="https://marketplace.visualstudio.com/items?itemName=ANSNEWTECH.spid3r-formatter">🧩 VS Code Extension</a> ·
-  <a href="https://open-vsx.org/vscode/item?itemName=ANSNEWTECH.spid3r-formatter">🧩 Open VSX</a>
-</p>
+<img width="800" alt="Spid3r Programming Language" src="https://github.com/user-attachments/assets/cc61998d-95f0-408f-942f-ec4b1256c4ac" />
+
+</div>
 
 ---
 
-## Install
+Spid3r (`.matrix` / `.mt`) is a general-purpose programming language with **identical semantics across four execution backends** — AST interpreter, bytecode VM, LLVM native AOT, and WebAssembly. One language, checked once, runs everywhere from the terminal to the browser.
+
+| | |
+|---|---|
+| **One frontend** | A single checked pipeline (`lexer → parser → semantic → lower`) feeds all four backends — differential-tested against each other. |
+| **Four backends** | Interpret instantly, run on a tiered JIT VM, compile to native AOT, or bundle to `wasm32` for browsers and Workers. |
+| **Batteries included** | `26` stdlib modules · `268` native functions · `20+` built-in containers — HTTP/WS/TLS, SQLite/PostgreSQL/MySQL, JSON/TOML/YAML/XML/CSV/MsgPack/CBOR/Protobuf, regex, crypto, BLAS vectors & matrices. |
+| **Zero dependencies** | The core VM & interpreter build with `cargo` and nothing else. |
+
+---
+
+## 🚀 Install
 
 ```bash
 # Linux / macOS (installs spid3r, spid3r-self, spkm, spkm-gui, spid3r-control)
@@ -53,14 +59,16 @@ cargo install --path . --no-default-features
 
 | Platform / Tool | How to Install |
 | :--- | :--- |
-| **Windows** | **[Microsoft Store](https://apps.microsoft.com/detail/9NPH5XX0F6KF?hl=en&gl=BD&ocid=pdpshare)** (`9NPH5XX0F6KF`) [Releases](https://github.com/needyamin/spid3r/releases) (includes LLVM, `spkm-gui`, `spid3r-control`, and opt-in Desktop shortcut) |
+| **Windows** | **[Microsoft Store](https://apps.microsoft.com/detail/9NPH5XX0F6KF?hl=en&gl=BD&ocid=pdpshare)** (`9NPH5XX0F6KF`) · [Releases](https://github.com/needyamin/spid3r/releases) (includes LLVM, `spkm-gui`, `spid3r-control`, and opt-in Desktop shortcut) |
 | **Linux / macOS** | `install.sh` installs into `~/.spid3r/bin` with interactive `PATH` & Desktop shortcut prompts |
 | **Native AOT / GUI** | Requires **LLVM 23.1+** (`native`) and OS WebView (`gui` — WebView2 / WebKit2GTK / WKWebView) |
-| **Editor Support** | Install **`ANSNEWTECH.spid3r-formatter`** from [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=ANSNEWTECH.spid3r-formatter) or [Open VSX](https://open-vsx.org/vscode/item?itemName=ANSNEWTECH.spid3r-formatter) (auto-recommended via `.vscode/extensions.json`) |
+| **Editor Support** | Install **`ANSNEWTECH.spid3r-formatter`** from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=ANSNEWTECH.spid3r-formatter) or [Open VSX](https://open-vsx.org/vscode/item?itemName=ANSNEWTECH.spid3r-formatter) (auto-recommended via `.vscode/extensions.json`) |
 
 ---
 
-## Quick Start & Language
+## ⚡ Quick Start & the Language
+
+Clean, expressive syntax — classes, interfaces, generics, lambdas, null-safety, and more:
 
 ```js
 interface Greetable {
@@ -84,15 +92,15 @@ fn main() {
 spid3r run hello.matrix   # or: sp run hello.mt
 ```
 
-**Batteries included:** `26` embedded stdlib modules · `268` native functions (HTTP/WS/TLS, SQLite/PostgreSQL/MySQL, JSON/TOML/YAML/XML/CSV/MsgPack/CBOR/Protobuf, regex, crypto, BLAS vectors & matrices) · `20+` built-in containers · null-safety (`T?`, `?.`), classes, interfaces, enums + exhaustive `match`, generics, `try`/`catch`, and `spawn`/channels.
+**In the box:** null-safety (`T?`, `?.`), classes, interfaces, enums + exhaustive `match`, generics, `try`/`catch`, and `spawn`/channels — with all `268` natives compiled in.
 
 ---
 
-## Architecture & Backends
+## 🏗️ Architecture & Backends
 
 ![Spid3r pipeline: one front end, four backends](docs/diagrams/pipeline.svg)
 
-One checked front end (`lexer → parser → semantic → lower`) powers four differential-tested backends:
+One checked front end powers four differential-tested backends:
 
 | Backend | Binary / Target | Role |
 | :--- | :--- | :--- |
@@ -101,17 +109,18 @@ One checked front end (`lexer → parser → semantic → lower`) powers four di
 | **`native`** | `yamc` / `spid3r build` / `spid3r-self` | LLVM 23 AOT native compiler (slot-indexed instances, static devirt, unboxed lists) + **YamGC** (16B RC/7B SSO + 32-type cycle GC) |
 | **`wasm`** | `spid3r bundle --target wasm` (`wasm32`) | **Spid3r WebAssembly Runtime (`wasm32`)** for browsers, Node.js & Workers |
 
-### Tiered VM Execution (Tier-0 + Lazy Tier-1 ORC v2 LLJIT)
+### 🧠 Tiered VM Execution (Tier-0 + Lazy Tier-1 ORC v2 LLJIT)
 
 ![Spid3r tiered VM execution: Tier-0 interpreter, lazy Tier-1 LLVM 23 ORC v2 LLJIT, Loop-OSR and exact deopt](docs/diagrams/jit-architecture.svg)
 
-Scripts start immediately on the **Tier-0** decoded VM with zero LLVM load overhead. When hot functions (`60,000` calls) or loops (`2,000,000` OSR back-edges) cross threshold under default `--jit=auto` (or immediately with `--jit=eager`), Spid3r compiles verified in-memory chunks via delay-loaded **LLVM 23 ORC v2 LLJIT** (`64 MiB` cache cap, checked overflow IR, speculative monomorphic inlining) and deoptimizes cleanly via `JitDeoptPoint` back to Tier-0 on overflow, guard misses, or resource limits — auto-disabled under `--sandbox`, `--debug`, `--prof`, `--coverage`, `--no-opt`, or `wasm32` (see [docs/JIT.md](docs/JIT.md)).
+Scripts start immediately on the **Tier-0** decoded VM with zero LLVM load overhead. When hot functions (`60,000` calls) or loops (`2,000,000` OSR back-edges) cross threshold under default `--jit=auto` (or immediately with `--jit=eager`), Spid3r compiles verified in-memory chunks via delay-loaded **LLVM 23 ORC v2 LLJIT** (`64 MiB` cache cap, checked overflow IR, speculative monomorphic inlining) and deoptimizes cleanly via `JitDeoptPoint` back to Tier-0 on overflow, guard misses, or resource limits — auto-disabled under `--sandbox`, `--debug`, `--prof`, `--coverage`, `--no-opt`, or `wasm32`.
 
+> **📖 Deep dive:** [docs/JIT.md](docs/JIT.md) ·
 > **Self-Hosting:** Stage 1→2→3 self-hosted compiler (`spid3r-self` in `selfhost/`) drives `build`, `compile`, `check`, `test`, `fmt`, and artifact verification against the SHA-256-pinned `spid3r_lang` runtime (`135` C-ABI exports, `268` natives — [docs/selfhost/](docs/selfhost/README.md)).
 
 ---
 
-## Packages (`spkm` / `spkg`) & Control Panel GUI
+## 📦 Packages (`spkm` / `spkg`) & Control Panel GUI
 
 <img width="1177" height="787" alt="Spid3r Package Manager GUI" src="https://github.com/user-attachments/assets/bacb7f37-98aa-4220-b9ce-e7919102b29c" />
 
@@ -135,7 +144,7 @@ spkm gui                         # launches Spid3r Package Manager GUI
 
 ---
 
-## Toolchain CLIs
+## 🛠️ Toolchain CLIs
 
 All commands accept `.matrix` and `.mt` files (`run`, `exec`, and `gui` also run precompiled `.matrixc` directly):
 
@@ -152,7 +161,7 @@ All commands accept `.matrix` and `.mt` files (`run`, `exec`, and `gui` also run
 
 ---
 
-## Documentation
+## 📚 Documentation
 
 | Category | Links |
 | :--- | :--- |
@@ -163,6 +172,12 @@ All commands accept `.matrix` and `.mt` files (`run`, `exec`, and `gui` also run
 
 ---
 
-## License
+## 📄 License
 
-Licensed under **GPL-3.0-or-later** with the **Spid3r Runtime Library Exception** (GPLv3 Section 7) — see [LICENSE.md](LICENSE.md). Compiled `.matrixc` bytecode, native executables, and `bundle` outputs you build may be distributed under any license of your choice.
+Licensed under **GPL-3.0-or-later** with the **Spid3r Runtime Library Exception** (GPLv3 Section 7) — see [LICENSE.md](LICENSE.md). Compiled `.matrixc` bytecode, native executables, and `bundle` outputs you build may be distributed under **any license of your choice**.
+
+---
+
+<div align="center">
+<sub>One frontend · Four backends · Checked once, runs everywhere</sub>
+</div>
