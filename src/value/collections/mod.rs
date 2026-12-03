@@ -80,12 +80,12 @@ pub(crate) fn take_children_pooled(
         }};
     }
     // Instances are the other realistic deep chain (`class Node { next }`), so
-    // their field maps are drained too.
+    // their slot vectors are drained iteratively (`TR-1`).
     macro_rules! fields {
         ($arc:expr) => {{
             if let Ok(data) = Arc::try_unwrap($arc) {
                 let mut d = data.into_inner().unwrap_or_else(|e| e.into_inner());
-                out.extend(std::mem::take(&mut d.fields).into_values());
+                out.extend(std::mem::take(&mut d.slots));
             }
         }};
     }
@@ -200,7 +200,12 @@ pub(crate) fn take_children_pooled(
                 out.extend(std::mem::take(&mut d.slots));
             }
         }
-        Value::CInstance(a) => fields!(a),
+        Value::CInstance(a) => {
+            if let Ok(data) = Arc::try_unwrap(a) {
+                let mut d = data.into_inner().unwrap_or_else(|e| e.into_inner());
+                out.extend(std::mem::take(&mut d.slots));
+            }
+        }
         Value::Tuple(a) => {
             if let Ok(items) = Arc::try_unwrap(a) {
                 let mut items = items.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -1351,7 +1356,13 @@ pub fn list_callback_method(
                                 format!("{name}: string key required for class instances")
                             })?;
                             let ib = inst.lock().unwrap();
-                            match ib.fields.get(fname) {
+                            match ib
+                                .class
+                                .slot_index
+                                .get(fname)
+                                .copied()
+                                .and_then(|i| ib.slots.get(i))
+                            {
                                 Some(v) => v.clone(),
                                 None => {
                                     return Err(format!(
@@ -1387,7 +1398,13 @@ pub fn list_callback_method(
                                 format!("{name}: string key required for class instances")
                             })?;
                             let ib = inst.lock().unwrap();
-                            match ib.fields.get(fname) {
+                            match ib
+                                .class
+                                .slot_index
+                                .get(fname)
+                                .copied()
+                                .and_then(|i| ib.slots.get(i))
+                            {
                                 Some(v) => v.clone(),
                                 None => {
                                     return Err(format!(

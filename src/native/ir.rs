@@ -58,12 +58,13 @@ enum VarLoc<'ctx> {
     UListI64(PointerValue<'ctx>),
     /// R10.3: stack slot holding a raw `Vec<f64>` handle (`list<float>`).
     UListF64(PointerValue<'ctx>),
-    /// Phase 1: loop-hoisted contiguous read-only `i64` slice view.
+    /// Phase 1: loop-hoisted contiguous read-only `i64` (or `u8` Bytes) slice view.
     RowViewI64 {
         data: PointerValue<'ctx>,
         len: inkwell::values::IntValue<'ctx>,
         orig_slot: PointerValue<'ctx>,
         is_ulist: bool,
+        is_bytes: Option<inkwell::values::IntValue<'ctx>>,
     },
     /// Phase 1: loop-hoisted contiguous read-only `f64` slice view.
     RowViewF64 {
@@ -1304,6 +1305,19 @@ fn collect_raw_fns(program: &Program) -> HashMap<String, FnProto> {
 // code generator
 // ---------------------------------------------------------------------------
 
+struct CompiledClassMeta<'ctx> {
+    cid_gv: inkwell::values::GlobalValue<'ctx>,
+    /// Method name -> `(llvm_fn, max_arity_with_self, min_arity_with_self, is_leaf)`.
+    methods: HashMap<String, (FunctionValue<'ctx>, usize, usize, bool)>,
+}
+
+#[derive(Clone)]
+struct NonEscapingClosure<'ctx> {
+    fn_val: FunctionValue<'ctx>,
+    param_count: usize,
+    cap_names: Vec<String>,
+}
+
 pub struct Ir<'ctx> {
     ctx: &'ctx Context,
     module: Module<'ctx>,
@@ -1353,8 +1367,29 @@ pub struct Ir<'ctx> {
     top_ints: HashMap<String, i64>,
     /// R3.4: runtime class-id global for the enclosing class's methods/ctor.
     current_class_id_gv: Option<inkwell::values::GlobalValue<'ctx>>,
+    /// AOT-1/AOT-2: compiled top-level class metadata (`cid_gv` + method table).
+    compiled_classes: HashMap<String, CompiledClassMeta<'ctx>>,
+    /// AOT-2: local variables in the current function whose exact class is statically known.
+    local_classes: HashMap<String, String>,
+    /// AOT-8: non-escaping local closure AST pointers & compiled direct-call entries.
+    nonesc_closure_ptrs: HashSet<usize>,
+    nonesc_closures: HashMap<String, NonEscapingClosure<'ctx>>,
+    /// AOT-1: single-basic-block store-to-load cache for `self.<field>` inside
+    /// methods; tagged with its defining `BasicBlock` so any control-flow transition
+    /// automatically invalidates it, and cleared on any call/method/write.
+    self_field_cache: Option<(BasicBlock<'ctx>, HashMap<String, PointerValue<'ctx>>)>,
     /// R3.5: per-module `{ i64 gen, ptr val }` cache slots for globals/builtins.
     global_caches: HashMap<String, inkwell::values::GlobalValue<'ctx>>,
+    /// AOT-4: direct static `[K x ValueV2]` LLVM global array for top-level
+    /// single-thread module globals (registered in `ROOT_FRAMES` by `entry`).
+    static_globals_arr: Option<(inkwell::values::GlobalValue<'ctx>, usize)>,
+    static_global_slots: HashMap<String, usize>,
+    /// AOT-3/AOT-4: pre-declared direct-call `f_chk -> i8` entries for single-decl,
+    /// never-reassigned top-level functions (`name -> (f_chk, max_arity, min_arity, needs_depth)`).
+    top_direct_fns: HashMap<String, (FunctionValue<'ctx>, usize, usize, bool)>,
+    /// Inline single-thread call-depth counter (`@__sp_call_depth`) preserving F-9
+    /// `MAX_CALL_DEPTH` on direct top-level calls with zero FFI overhead.
+    call_depth_gv: Option<inkwell::values::GlobalValue<'ctx>>,
     /// R9.1: register-class POD struct definitions.
     pod_structs: HashMap<String, PodStruct>,
     /// R9.1: target triple for ABI-specific struct-by-value lowering.
@@ -1485,7 +1520,16 @@ impl<'ctx> Ir<'ctx> {
             top_consts: HashMap::new(),
             top_ints: HashMap::new(),
             current_class_id_gv: None,
+            compiled_classes: HashMap::new(),
+            local_classes: HashMap::new(),
+            nonesc_closure_ptrs: HashSet::new(),
+            nonesc_closures: HashMap::new(),
+            self_field_cache: None,
             global_caches: HashMap::new(),
+            static_globals_arr: None,
+            static_global_slots: HashMap::new(),
+            top_direct_fns: HashMap::new(),
+            call_depth_gv: None,
             pod_structs: HashMap::new(),
             target_triple: None,
             var_c_hints: HashMap::new(),
@@ -1569,8 +1613,12 @@ impl<'ctx> Ir<'ctx> {
 
     /// Finalize the `ValueV2` frame: replace the placeholder alloca with the
     /// exact `[M x { i64, i64 }]` array, zero-init it (`TAG_NULL = 0`), and
-    /// register it with `spid3r_frame_enter`.
+    /// register it with `spid3r_frame_enter` when `register_roots` is true.
     fn finish_v2_frame(&mut self, func: FunctionValue<'ctx>) {
+        self.finish_v2_frame_ex(func, true);
+    }
+
+    fn finish_v2_frame_ex(&mut self, func: FunctionValue<'ctx>, register_roots: bool) {
         let Some(placeholder) = self.frame_base_placeholder.take() else {
             return;
         };
@@ -1590,24 +1638,25 @@ impl<'ctx> Ir<'ctx> {
         }
         let real_arr = self.builder.build_alloca(arr_ty, "v2frame").unwrap();
 
-        // Zero-init and register frame roots right before `placeholder` (before
-        // any GEP into `placeholder` executes).
+        // Zero-init and optionally register frame roots right before `placeholder`.
         self.builder.position_before(&ph_inst);
         self.builder
             .build_memset(real_arr, 8, self.i8c(0), self.i64c((count as i64) * 16))
             .unwrap();
-        let f_enter = self.tramp(
-            "spid3r_frame_enter",
-            &[self.ptr_ty().into(), self.i64_ty().into()],
-            None,
-        );
-        self.builder
-            .build_call(
-                f_enter,
-                &[real_arr.into(), self.i64c(count as i64).into()],
-                "",
-            )
-            .unwrap();
+        if register_roots {
+            let f_enter = self.tramp(
+                "spid3r_frame_enter",
+                &[self.ptr_ty().into(), self.i64_ty().into()],
+                None,
+            );
+            self.builder
+                .build_call(
+                    f_enter,
+                    &[real_arr.into(), self.i64c(count as i64).into()],
+                    "",
+                )
+                .unwrap();
+        }
 
         // Replace every GEP use of `placeholder` with `real_arr` and erase it.
         ph_inst.replace_all_uses_with(&real_arr.as_instruction().unwrap());
@@ -2588,12 +2637,19 @@ fn nested_fns_expr<'a>(e: &'a Expr, out: &mut Vec<&'a FnProto>) {
 /// function at any depth: exactly the variables that must live in upvalue
 /// cells instead of plain stack slots.
 fn boxing_set(p: &FnProto) -> HashSet<String> {
+    boxing_set_excluding(p, &HashSet::new())
+}
+
+fn boxing_set_excluding(p: &FnProto, skip_fn_ptrs: &HashSet<usize>) -> HashSet<String> {
     let mut locals: HashSet<String> = p.params.iter().map(|x| x.name.clone()).collect();
     collect_declared(&p.body.stmts, &mut locals);
     let mut nested: Vec<&FnProto> = Vec::new();
     nested_fns_block(&p.body.stmts, &mut nested);
     let mut needed: HashSet<String> = HashSet::new();
     for g in nested {
+        if skip_fn_ptrs.contains(&(g as *const FnProto as usize)) {
+            continue;
+        }
         for name in capture_list(g) {
             if locals.contains(&name) {
                 needed.insert(name);
@@ -3489,11 +3545,25 @@ fn analyze_unboxed_lists(
                         continue;
                     }
                     if !boxed.contains(name)
-                        && !items.is_empty()
                         && items
                             .iter()
                             .all(|it| is_pure_int_expr(it, int_locals, &HashMap::new()))
                     {
+                        cands.insert(name.clone(), UnboxedElem::I64);
+                        inferred_ints.insert(name.clone());
+                    }
+                }
+                Stmt::Let {
+                    name,
+                    ty: None,
+                    value: Some(Expr::Call { callee, args, .. }),
+                    ..
+                } if matches!(&**callee, Expr::Ident(n, _) if n == "list") && args.is_empty() => {
+                    if cands.contains_key(name) {
+                        shadowed.insert(name.clone());
+                        continue;
+                    }
+                    if !boxed.contains(name) {
                         cands.insert(name.clone(), UnboxedElem::I64);
                         inferred_ints.insert(name.clone());
                     }
@@ -5290,6 +5360,17 @@ impl<'ctx> Ir<'ctx> {
                 ..
             } if type_args.is_empty() => {
                 if let Expr::Ident(name, _) = &**callee {
+                    if args.len() == 2
+                        && matches!(
+                            name.as_str(),
+                            "bit_and" | "bit_or" | "bit_xor" | "shl" | "shr"
+                        )
+                        && self.is_unshadowed_builtin(name)
+                        && self.is_int_expr(&args[0])
+                        && self.is_int_expr(&args[1])
+                    {
+                        return true;
+                    }
                     return self.can_direct_raw_call(name, args) == Some("int");
                 }
                 false
@@ -5923,8 +6004,75 @@ impl<'ctx> Ir<'ctx> {
         Ok(phi.as_basic_value().into_int_value())
     }
 
-    /// Phase 1: emit inline slice read for a hoisted `RowViewI64`, eliding the
-    /// per-iteration bounds check when pre-loop BCE proved `0 <= idx < len`.
+    /// Phase 1: emit inline slice read for a hoisted `RowViewI64` (`i64` list or
+    /// `u8` `Value::Bytes`), eliding the per-iteration bounds check when pre-loop
+    /// BCE proved `0 <= idx < len`.
+    fn emit_row_view_i64_load(
+        &mut self,
+        data: PointerValue<'ctx>,
+        idx: inkwell::values::IntValue<'ctx>,
+        is_bytes: Option<inkwell::values::IntValue<'ctx>>,
+    ) -> inkwell::values::IntValue<'ctx> {
+        if let Some(ib) = is_bytes {
+            let bytes_bb = self.new_block("rv.b");
+            let i64_bb = self.new_block("rv.i");
+            let join_bb = self.new_block("rv.j");
+            self.builder
+                .build_conditional_branch(ib, bytes_bb, i64_bb)
+                .unwrap();
+
+            self.builder.position_at_end(bytes_bb);
+            // SAFETY: caller verified `0 <= idx < len` and `is_bytes` guarantees `data` is `*const u8`.
+            let bp = unsafe {
+                self.builder
+                    .build_in_bounds_gep(self.i8_ty(), data, &[idx], "rv.bp")
+                    .unwrap()
+            };
+            let bv = self
+                .builder
+                .build_load(self.i8_ty(), bp, "rv.bv")
+                .unwrap()
+                .into_int_value();
+            let bv64 = self
+                .builder
+                .build_int_z_extend(bv, self.i64_ty(), "rv.bz")
+                .unwrap();
+            let b_from = self.cur_block().unwrap();
+            self.br_to(join_bb);
+
+            self.builder.position_at_end(i64_bb);
+            // SAFETY: caller verified `0 <= idx < len` and `!is_bytes` guarantees `data` is `*const i64`.
+            let ip = unsafe {
+                self.builder
+                    .build_in_bounds_gep(self.i64_ty(), data, &[idx], "rv.ip")
+                    .unwrap()
+            };
+            let iv = self
+                .builder
+                .build_load(self.i64_ty(), ip, "rv.iv")
+                .unwrap()
+                .into_int_value();
+            let i_from = self.cur_block().unwrap();
+            self.br_to(join_bb);
+
+            self.builder.position_at_end(join_bb);
+            let phi = self.builder.build_phi(self.i64_ty(), "rv.ev").unwrap();
+            phi.add_incoming(&[(&bv64, b_from), (&iv, i_from)]);
+            return phi.as_basic_value().into_int_value();
+        }
+        // SAFETY: caller verified `0 <= idx < len` and `data` is `*const i64`.
+        let elem_ptr = unsafe {
+            self.builder
+                .build_in_bounds_gep(self.i64_ty(), data, &[idx], "rv.ep")
+                .unwrap()
+        };
+        self.builder
+            .build_load(self.i64_ty(), elem_ptr, "rv.ev")
+            .unwrap()
+            .into_int_value()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn emit_row_view_i64_get(
         &mut self,
         bce_hit: bool,
@@ -5932,20 +6080,11 @@ impl<'ctx> Ir<'ctx> {
         len: inkwell::values::IntValue<'ctx>,
         orig_slot: PointerValue<'ctx>,
         is_ulist: bool,
+        is_bytes: Option<inkwell::values::IntValue<'ctx>>,
         idx: inkwell::values::IntValue<'ctx>,
     ) -> IrResult<inkwell::values::IntValue<'ctx>> {
         if bce_hit {
-            // SAFETY: pre-loop BCE check proved `0 <= idx < bound <= len`.
-            let elem_ptr = unsafe {
-                self.builder
-                    .build_in_bounds_gep(self.i64_ty(), data, &[idx], "rv.ep")
-                    .unwrap()
-            };
-            return Ok(self
-                .builder
-                .build_load(self.i64_ty(), elem_ptr, "rv.ev")
-                .unwrap()
-                .into_int_value());
+            return Ok(self.emit_row_view_i64_load(data, idx, is_bytes));
         }
 
         let inb_raw = self
@@ -5961,17 +6100,7 @@ impl<'ctx> Ir<'ctx> {
             .unwrap();
 
         self.builder.position_at_end(fast_bb);
-        // SAFETY: `ULT(idx, len)` above guarantees `0 <= idx < len`.
-        let elem_ptr = unsafe {
-            self.builder
-                .build_in_bounds_gep(self.i64_ty(), data, &[idx], "rv.ep")
-                .unwrap()
-        };
-        let fast_v = self
-            .builder
-            .build_load(self.i64_ty(), elem_ptr, "rv.ev")
-            .unwrap()
-            .into_int_value();
+        let fast_v = self.emit_row_view_i64_load(data, idx, is_bytes);
         let fast_from = self.cur_block().unwrap();
         self.br_to(cont_bb);
 
@@ -7471,12 +7600,24 @@ impl<'ctx> Ir<'ctx> {
                         .unwrap()
                         .into_int_value();
                     let loc = match elem {
-                        UnboxedElem::I64 => VarLoc::RowViewI64 {
-                            data,
-                            len,
-                            orig_slot,
-                            is_ulist: false,
-                        },
+                        UnboxedElem::I64 => {
+                            let is_bytes = self
+                                .builder
+                                .build_int_compare(
+                                    IntPredicate::EQ,
+                                    ok_i8,
+                                    self.i8c(2),
+                                    "lv.isbytes",
+                                )
+                                .unwrap();
+                            VarLoc::RowViewI64 {
+                                data,
+                                len,
+                                orig_slot,
+                                is_ulist: false,
+                                is_bytes: Some(is_bytes),
+                            }
+                        }
                         UnboxedElem::F64 => VarLoc::RowViewF64 {
                             data,
                             len,
@@ -7509,6 +7650,7 @@ impl<'ctx> Ir<'ctx> {
                             len,
                             orig_slot,
                             is_ulist: true,
+                            is_bytes: None,
                         },
                     ));
                 }
@@ -9449,11 +9591,12 @@ impl<'ctx> Ir<'ctx> {
                             len,
                             orig_slot,
                             is_ulist,
+                            is_bytes,
                         }) => {
                             let idx = self.compile_expr_i64(index)?;
                             let bce_hit = self.is_row_bce_hit(name, index);
                             return self.emit_row_view_i64_get(
-                                bce_hit, data, len, orig_slot, is_ulist, idx,
+                                bce_hit, data, len, orig_slot, is_ulist, is_bytes, idx,
                             );
                         }
                         Some(VarLoc::MapViewSsoI64 {
@@ -9518,6 +9661,15 @@ impl<'ctx> Ir<'ctx> {
             } => {
                 if let Expr::Ident(name, _) = &**callee {
                     if type_args.is_empty() {
+                        if args.len() == 2
+                            && matches!(
+                                name.as_str(),
+                                "bit_and" | "bit_or" | "bit_xor" | "shl" | "shr"
+                            )
+                            && self.is_unshadowed_builtin(name)
+                        {
+                            return self.emit_i64_bitop(name, &args[0], &args[1]);
+                        }
                         if let Some(val) = self.try_compile_raw_call(name, args)? {
                             return Ok(val.into_int_value());
                         }
@@ -9647,6 +9799,43 @@ impl<'ctx> Ir<'ctx> {
                     self.declare(name, loc);
                     return Ok(());
                 }
+                if !in_entry_root {
+                    if let Some(Expr::Fn(fproto)) = value {
+                        let ptr_id = fproto.as_ref() as *const FnProto as usize;
+                        if self.nonesc_closure_ptrs.contains(&ptr_id) {
+                            let mut cap_names = Vec::new();
+                            for cn in capture_list(fproto) {
+                                if self.lookup(&cn).is_some() {
+                                    cap_names.push(cn);
+                                }
+                            }
+                            let mut synth = fproto.as_ref().clone();
+                            for cn in &cap_names {
+                                synth.params.push(crate::ast::Param {
+                                    name: cn.clone(),
+                                    ty: None,
+                                    default: None,
+                                    span: fproto.span.clone(),
+                                });
+                            }
+                            let fn_val = self.compile_function(
+                                &synth,
+                                Vec::new(),
+                                &format!("nonesc.{}", name),
+                                0,
+                            )?;
+                            self.nonesc_closures.insert(
+                                name.clone(),
+                                NonEscapingClosure {
+                                    fn_val,
+                                    param_count: fproto.params.len(),
+                                    cap_names,
+                                },
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
                 let is_int = !in_entry_root
                     && self
                         .int_locals
@@ -9756,6 +9945,64 @@ impl<'ctx> Ir<'ctx> {
                 }
             }
             Stmt::Fn(p) => {
+                let in_entry_root = self.is_entry && self.scopes.len() == 1;
+                if in_entry_root {
+                    if let Some(ref name) = p.name {
+                        if let Some(&(f_chk, _, _, _)) = self.top_direct_fns.get(name) {
+                            self.compile_function_into(f_chk, p, Vec::new(), 0, true)?;
+                            let ptr_ty = self.ptr_ty();
+                            let wty = self.ctx.void_type().fn_type(
+                                &[
+                                    ptr_ty.into(),
+                                    ptr_ty.into(),
+                                    self.i64_ty().into(),
+                                    ptr_ty.into(),
+                                ],
+                                false,
+                            );
+                            self.fn_counter += 1;
+                            let wname = format!("spid3r_fn.{}.{}", self.fn_counter, name);
+                            let wf = self.module.add_function(
+                                &wname,
+                                wty,
+                                Some(inkwell::module::Linkage::Internal),
+                            );
+                            self.add_fn_enum_attr(wf, "nounwind", 0);
+                            self.add_fn_enum_attr(wf, "willreturn", 0);
+                            let saved_bb = self.builder.get_insert_block();
+                            let wbb = self.ctx.append_basic_block(wf, "entry");
+                            self.builder.position_at_end(wbb);
+                            let p0 = wf.get_nth_param(0).unwrap();
+                            let p1 = wf.get_nth_param(1).unwrap();
+                            let p2 = wf.get_nth_param(2).unwrap();
+                            let p3 = wf.get_nth_param(3).unwrap();
+                            let _ = self
+                                .builder
+                                .build_call(
+                                    f_chk,
+                                    &[p0.into(), p1.into(), p2.into(), p3.into()],
+                                    "",
+                                )
+                                .unwrap();
+                            self.builder.build_return(None).unwrap();
+                            if let Some(b) = saved_bb {
+                                self.builder.position_at_end(b);
+                            }
+                            let (name_ptr, _) = self.str_global(name);
+                            let code_ptr = wf.as_global_value().as_pointer_value();
+                            let null_env = self.null_ptr();
+                            let v = self.build_make_fn(
+                                name_ptr,
+                                p.params.len() as i64,
+                                p.min_arity() as i64,
+                                code_ptr,
+                                null_env,
+                            );
+                            self.bind_declaration(name, v)?;
+                            return Ok(());
+                        }
+                    }
+                }
                 // A named nested function is a local binding holding a closure.
                 let v = self.compile_closure(p)?;
                 if let Some(n) = &p.name {
@@ -10754,6 +11001,10 @@ impl<'ctx> Ir<'ctx> {
     fn bind_declaration(&mut self, name: &str, v: PointerValue<'ctx>) -> IrResult<()> {
         let in_entry_root = self.is_entry && self.scopes.len() == 1;
         if in_entry_root {
+            if let Some(gptr) = self.static_global_slot_ptr(name) {
+                self.copy_v2(gptr, v);
+                return Ok(());
+            }
             let (np, _) = self.str_global(name);
             let f = self.tramp(
                 "spid3r_global_set",
@@ -11140,6 +11391,218 @@ impl<'ctx> Ir<'ctx> {
         Ok(out)
     }
 
+    /// Inline native `i64` bitwise lowering (`SH-2`): emits single-instruction
+    /// `and`/`or`/`xor`/`shl`/`ashr` with unsigned `< 64` shift guard falling back
+    /// to the stdlib builtin on out-of-range shift so exact runtime errors match.
+    fn emit_i64_bitop(
+        &mut self,
+        name: &str,
+        lhs_expr: &Expr,
+        rhs_expr: &Expr,
+    ) -> IrResult<inkwell::values::IntValue<'ctx>> {
+        let a = self.compile_expr_i64(lhs_expr)?;
+        let b = self.compile_expr_i64(rhs_expr)?;
+        match name {
+            "bit_and" => Ok(self.builder.build_and(a, b, "band").unwrap()),
+            "bit_or" => Ok(self.builder.build_or(a, b, "bor").unwrap()),
+            "bit_xor" => Ok(self.builder.build_xor(a, b, "bxor").unwrap()),
+            "shl" | "shr" => {
+                // Constant in-range shift needs no runtime range check.
+                if let Expr::Int(k, _) = rhs_expr {
+                    if (0..64).contains(k) {
+                        return Ok(if name == "shl" {
+                            self.builder.build_left_shift(a, b, "shl").unwrap()
+                        } else {
+                            self.builder.build_right_shift(a, b, true, "shr").unwrap()
+                        });
+                    }
+                }
+                let ok_raw = self
+                    .builder
+                    .build_int_compare(IntPredicate::ULT, b, self.i64c(64), "sh.ok")
+                    .unwrap();
+                let ok = self.expect_i1(ok_raw, true);
+                let fast_bb = self.new_block("sh.fast");
+                let slow_bb = self.new_block("sh.slow");
+                let cont_bb = self.new_block("sh.cont");
+                self.builder
+                    .build_conditional_branch(ok, fast_bb, slow_bb)
+                    .unwrap();
+
+                self.builder.position_at_end(fast_bb);
+                let res = if name == "shl" {
+                    self.builder.build_left_shift(a, b, "shl").unwrap()
+                } else {
+                    self.builder.build_right_shift(a, b, true, "shr").unwrap()
+                };
+                self.br_to(cont_bb);
+                let fast_end = self.cur_block();
+
+                self.builder.position_at_end(slow_bb);
+                let va = self.v_int_from_i64(a);
+                let vb = self.v_int_from_i64(b);
+                let callee = self.compile_ident(name)?;
+                let arr = self.argv_array(&[va, vb]);
+                let _ = self.build_call_value(callee, 2, arr)?;
+                self.throw_guard();
+                self.br_to(cont_bb);
+                let slow_end = self.cur_block();
+
+                self.builder.position_at_end(cont_bb);
+                let phi = self.builder.build_phi(self.i64_ty(), "sh.v").unwrap();
+                let z = self.i64c(0);
+                phi.add_incoming(&[(&res, fast_end.unwrap()), (&z, slow_end.unwrap())]);
+                Ok(phi.as_basic_value().into_int_value())
+            }
+            _ => unreachable!("emit_i64_bitop called on non-bitwise builtin {}", name),
+        }
+    }
+
+    /// Inline `ValueV2` bitwise fast path (`SH-2`): checks `TAG_INT` on both
+    /// operands (and `rhs < 64` unsigned for shifts), executing inline in registers
+    /// and falling back to `spid3r_call` only on type/range errors.
+    fn emit_v2_bitop(
+        &mut self,
+        name: &str,
+        lhs_expr: &Expr,
+        rhs_expr: &Expr,
+    ) -> IrResult<PointerValue<'ctx>> {
+        let a = self.compile_expr(lhs_expr)?;
+        let b = self.compile_expr(rhs_expr)?;
+        let out = self.alloc_v2_slot();
+        let v2_ty = self.val_v2_ty();
+        // SAFETY: LLVM in-bounds GEP targets field 0 (tag) of allocated ValueV2 slots.
+        let lt_p = unsafe {
+            self.builder
+                .build_in_bounds_gep(v2_ty, a, &[self.i64c(0), self.i32c(0)], "v2bit.ltp")
+                .unwrap()
+        };
+        // SAFETY: LLVM in-bounds GEP targets field 0 (tag) of allocated ValueV2 slots.
+        let rt_p = unsafe {
+            self.builder
+                .build_in_bounds_gep(v2_ty, b, &[self.i64c(0), self.i32c(0)], "v2bit.rtp")
+                .unwrap()
+        };
+        let l_tag = self
+            .builder
+            .build_load(self.i64_ty(), lt_p, "v2bit.lt")
+            .unwrap()
+            .into_int_value();
+        let r_tag = self
+            .builder
+            .build_load(self.i64_ty(), rt_p, "v2bit.rt")
+            .unwrap()
+            .into_int_value();
+        let int_tag = self.i64c(crate::value::ValueV2::TAG_INT as i64);
+        let l_is_int = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, l_tag, int_tag, "v2bit.li")
+            .unwrap();
+        let r_is_int = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, r_tag, int_tag, "v2bit.ri")
+            .unwrap();
+        let both_raw = self
+            .builder
+            .build_and(l_is_int, r_is_int, "v2bit.bi")
+            .unwrap();
+        let both = self.expect_i1(both_raw, true);
+
+        let fast_bb = self.new_block("v2bit.fast");
+        let slow_bb = self.new_block("v2bit.slow");
+        let cont_bb = self.new_block("v2bit.cont");
+        self.builder
+            .build_conditional_branch(both, fast_bb, slow_bb)
+            .unwrap();
+
+        self.builder.position_at_end(fast_bb);
+        // SAFETY: LLVM in-bounds GEP targets field 1 (payload) of allocated ValueV2 slots.
+        let lp_p = unsafe {
+            self.builder
+                .build_in_bounds_gep(v2_ty, a, &[self.i64c(0), self.i32c(1)], "v2bit.lpp")
+                .unwrap()
+        };
+        // SAFETY: LLVM in-bounds GEP targets field 1 (payload) of allocated ValueV2 slots.
+        let rp_p = unsafe {
+            self.builder
+                .build_in_bounds_gep(v2_ty, b, &[self.i64c(0), self.i32c(1)], "v2bit.rpp")
+                .unwrap()
+        };
+        let lhs = self
+            .builder
+            .build_load(self.i64_ty(), lp_p, "v2bit.lp")
+            .unwrap()
+            .into_int_value();
+        let rhs = self
+            .builder
+            .build_load(self.i64_ty(), rp_p, "v2bit.rp")
+            .unwrap()
+            .into_int_value();
+
+        match name {
+            "bit_and" | "bit_or" | "bit_xor" => {
+                let res = match name {
+                    "bit_and" => self.builder.build_and(lhs, rhs, "v2bit.and").unwrap(),
+                    "bit_or" => self.builder.build_or(lhs, rhs, "v2bit.or").unwrap(),
+                    _ => self.builder.build_xor(lhs, rhs, "v2bit.xor").unwrap(),
+                };
+                self.store_v2_inline(out, crate::value::ValueV2::TAG_INT, res);
+                self.br_to(cont_bb);
+            }
+            "shl" | "shr" => {
+                let ok_raw = self
+                    .builder
+                    .build_int_compare(IntPredicate::ULT, rhs, self.i64c(64), "v2bit.shok")
+                    .unwrap();
+                let ok = self.expect_i1(ok_raw, true);
+                let shift_bb = self.new_block("v2bit.sh");
+                self.builder
+                    .build_conditional_branch(ok, shift_bb, slow_bb)
+                    .unwrap();
+                self.builder.position_at_end(shift_bb);
+                let res = if name == "shl" {
+                    self.builder
+                        .build_left_shift(lhs, rhs, "v2bit.shl")
+                        .unwrap()
+                } else {
+                    self.builder
+                        .build_right_shift(lhs, rhs, true, "v2bit.shr")
+                        .unwrap()
+                };
+                self.store_v2_inline(out, crate::value::ValueV2::TAG_INT, res);
+                self.br_to(cont_bb);
+            }
+            _ => unreachable!("emit_v2_bitop called on non-bitwise builtin {}", name),
+        }
+
+        self.builder.position_at_end(slow_bb);
+        let callee = self.compile_ident(name)?;
+        let arr = self.argv_array(&[a, b]);
+        let f_call = self.tramp(
+            "spid3r_call",
+            &[
+                self.ptr_ty().into(),
+                self.ptr_ty().into(),
+                self.i64_ty().into(),
+                self.ptr_ty().into(),
+            ],
+            None,
+        );
+        self.builder
+            .build_call(
+                f_call,
+                &[out.into(), callee.into(), self.i64c(2).into(), arr.into()],
+                "",
+            )
+            .unwrap();
+        self.throw_guard();
+        self.br_to(cont_bb);
+
+        self.builder.position_at_end(cont_bb);
+        self.expr_guarded = true;
+        Ok(out)
+    }
+
     fn is_unshadowed_str_int_call<'a>(&self, e: &'a Expr) -> Option<&'a Expr> {
         if let Expr::Call {
             callee,
@@ -11152,6 +11615,24 @@ impl<'ctx> Ir<'ctx> {
                 && args.len() == 1
                 && matches!(callee.as_ref(), Expr::Ident(n, _) if n == "string" && self.is_unshadowed_builtin("string"))
                 && self.is_int_expr(&args[0])
+            {
+                return Some(&args[0]);
+            }
+        }
+        None
+    }
+
+    fn is_unshadowed_str_any_call<'a>(&self, e: &'a Expr) -> Option<&'a Expr> {
+        if let Expr::Call {
+            callee,
+            type_args,
+            args,
+            ..
+        } = e
+        {
+            if type_args.is_empty()
+                && args.len() == 1
+                && matches!(callee.as_ref(), Expr::Ident(n, _) if n == "string" && self.is_unshadowed_builtin("string"))
             {
                 return Some(&args[0]);
             }
@@ -11444,6 +11925,7 @@ impl<'ctx> Ir<'ctx> {
             Lit(PointerValue<'ctx>, usize),
             Int(inkwell::values::IntValue<'ctx>, bool),
             Val(PointerValue<'ctx>),
+            StrVal(PointerValue<'ctx>),
         }
         let mut compiled = Vec::with_capacity(parts.len());
         let mut has_val = false;
@@ -11460,6 +11942,11 @@ impl<'ctx> Ir<'ctx> {
                     let gc = Self::expr_contains_generic_call(arg);
                     has_generic_call |= gc;
                     compiled.push(CompiledPart::Int(iv, gc));
+                }
+                _ if self.is_unshadowed_str_any_call(p).is_some() => {
+                    let arg = self.is_unshadowed_str_any_call(p).unwrap();
+                    let pv = self.compile_expr(arg)?;
+                    compiled.push(CompiledPart::StrVal(pv));
                 }
                 other => {
                     has_val = true;
@@ -11501,6 +11988,13 @@ impl<'ctx> Ir<'ctx> {
                         .build_ptr_to_int(pv, self.i64_ty(), "sp.v")
                         .unwrap();
                     (self.i64c(2), ai, self.i64c(0))
+                }
+                CompiledPart::StrVal(pv) => {
+                    let ai = self
+                        .builder
+                        .build_ptr_to_int(pv, self.i64_ty(), "sp.sv")
+                        .unwrap();
+                    (self.i64c(3), ai, self.i64c(0))
                 }
             };
             let f0 = self
@@ -11650,12 +12144,10 @@ impl<'ctx> Ir<'ctx> {
                     argv.push(self.compile_expr(i)?);
                 }
                 let arr = self.argv_array(&argv);
-                let (np, _) = self.str_global("list");
                 let out = self.alloc_v2_slot();
                 let f = self.tramp(
-                    "spid3r_construct",
+                    "spid3r_list_new",
                     &[
-                        self.ptr_ty().into(),
                         self.ptr_ty().into(),
                         self.i64_ty().into(),
                         self.ptr_ty().into(),
@@ -11664,8 +12156,9 @@ impl<'ctx> Ir<'ctx> {
                 );
                 let n = self.i64c(items.len() as i64);
                 self.builder
-                    .build_call(f, &[out.into(), np.into(), n.into(), arr.into()], "")
+                    .build_call(f, &[out.into(), n.into(), arr.into()], "")
                     .unwrap();
+                self.expr_guarded = true;
                 Ok(out)
             }
             Expr::Fn(p) => self.compile_closure(p),
@@ -11832,10 +12325,61 @@ impl<'ctx> Ir<'ctx> {
                 type_args,
                 args,
                 ..
-            } => self.compile_call_with_types(callee, type_args, args),
+            } => {
+                self.self_field_cache = None;
+                self.compile_call_with_types(callee, type_args, args)
+            }
             Expr::Method {
                 object, name, args, ..
             } => {
+                self.self_field_cache = None;
+                // Fused `bytes.slice(start, end).to_string().unwrap()` fast path (`AOT-6`).
+                if name == "unwrap" && args.is_empty() {
+                    if let Expr::Method {
+                        object: to_str_obj,
+                        name: to_str_name,
+                        args: to_str_args,
+                        ..
+                    } = object.as_ref()
+                    {
+                        if to_str_name == "to_string" && to_str_args.is_empty() {
+                            if let Expr::Method {
+                                object: slice_obj,
+                                name: slice_name,
+                                args: slice_args,
+                                ..
+                            } = to_str_obj.as_ref()
+                            {
+                                if slice_name == "slice" && slice_args.len() == 2 {
+                                    let obj_v = self.compile_expr(slice_obj)?;
+                                    let a_v = self.compile_expr(&slice_args[0])?;
+                                    let b_v = self.compile_expr(&slice_args[1])?;
+                                    let out = self.alloc_v2_slot();
+                                    let f = self.tramp(
+                                        "spid3r_bytes_slice_str_unwrap",
+                                        &[
+                                            self.ptr_ty().into(),
+                                            self.ptr_ty().into(),
+                                            self.ptr_ty().into(),
+                                            self.ptr_ty().into(),
+                                        ],
+                                        Some(self.i8_ty().into()),
+                                    );
+                                    let call_r = self
+                                        .builder
+                                        .build_call(
+                                            f,
+                                            &[out.into(), obj_v.into(), a_v.into(), b_v.into()],
+                                            "bs.str",
+                                        )
+                                        .unwrap();
+                                    self.throw_guard_i8_call(call_r);
+                                    return Ok(out);
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Expr::Ident(vname, _) = &**object {
                     match (self.lookup(vname), name.as_str()) {
                         (Some(VarLoc::UListI64(slot)), "push") if args.len() == 1 => {
@@ -11949,81 +12493,25 @@ impl<'ctx> Ir<'ctx> {
                         _ => {}
                     }
                 }
-                let obj = self.compile_expr(object)?;
-                let mut argv: Vec<PointerValue<'ctx>> = Vec::with_capacity(args.len());
-                for a in args {
-                    argv.push(self.compile_expr(a)?);
-                }
                 let is_self = matches!(object.as_ref(), Expr::Ident(id, _) if id == "self");
-                if !is_self {
-                    // Track 3 RT-5 / Phase 2: inline `.len()` on ASCII ropes and
-                    // SSO strings with `spid3r_list_len` fallback, plus `.push(x)`.
-                    if name == "len" && argv.is_empty() {
-                        return self.emit_v2_len_inline(obj);
-                    }
-                    if name == "push" && argv.len() == 1 {
-                        return Ok(self.call2p("spid3r_list_push", obj, argv[0]));
-                    }
-                }
-                let (np, _) = self.str_global(name);
-                let arr = self.argv_array(&argv);
-                let n = self.i64c(args.len() as i64);
-                if is_self {
-                    if let Some(cid_gv) = self.current_class_id_gv {
-                        let cid = self
-                            .builder
-                            .build_load(self.i64_ty(), cid_gv.as_pointer_value(), "cid")
-                            .unwrap()
-                            .into_int_value();
-                        let slot_name = self.tmp_name("mslot");
-                        let slot_gv = self.module.add_global(self.i64_ty(), None, &slot_name);
-                        slot_gv.set_initializer(&self.i64_ty().const_int((-2i64) as u64, true));
-                        slot_gv.set_linkage(inkwell::module::Linkage::Internal);
-                        let slot_ptr = slot_gv.as_pointer_value();
-                        let cur_slot = self
-                            .builder
-                            .build_load(self.i64_ty(), slot_ptr, "slot")
-                            .unwrap()
-                            .into_int_value();
-                        let uninit = self
-                            .builder
-                            .build_int_compare(
-                                IntPredicate::EQ,
-                                cur_slot,
-                                self.i64_ty().const_int((-2i64) as u64, true),
-                                "slot.uninit",
-                            )
-                            .unwrap();
-                        let f_cur = self.current_fn();
-                        let cur_bb = self.builder.get_insert_block().unwrap();
-                        let resolve_bb = self.ctx.append_basic_block(f_cur, "slot.resolve");
-                        let call_bb = self.ctx.append_basic_block(f_cur, "slot.call");
-                        self.builder
-                            .build_conditional_branch(uninit, resolve_bb, call_bb)
-                            .unwrap();
-
-                        self.builder.position_at_end(resolve_bb);
-                        let f_slot_of = self.tramp(
-                            "spid3r_class_slot_of",
-                            &[self.i64_ty().into(), self.ptr_ty().into()],
-                            Some(self.i64_ty().into()),
-                        );
-                        let resolved =
-                            call_int(self.emit_call(f_slot_of, &[cid.into(), np.into()], "rslot"));
-                        self.builder.build_store(slot_ptr, resolved).unwrap();
-                        self.builder.build_unconditional_branch(call_bb).unwrap();
-
-                        self.builder.position_at_end(call_bb);
-                        let phi = self.builder.build_phi(self.i64_ty(), "slot.val").unwrap();
-                        phi.add_incoming(&[(&cur_slot, cur_bb), (&resolved, resolve_bb)]);
+                if !is_self
+                    && self.known_receiver_cid_gv(object).is_none()
+                    && name == "push"
+                    && args.len() == 1
+                {
+                    if let Expr::List(items, _) = &args[0] {
+                        let obj = self.compile_expr(object)?;
+                        let mut item_argv: Vec<PointerValue<'ctx>> =
+                            Vec::with_capacity(items.len());
+                        for it in items {
+                            item_argv.push(self.compile_expr(it)?);
+                        }
+                        let arr = self.argv_array(&item_argv);
                         let out = self.alloc_v2_slot();
-                        let f_mslot = self.tramp(
-                            "spid3r_method_slot",
+                        let f = self.tramp(
+                            "spid3r_list_push_new_list",
                             &[
                                 self.ptr_ty().into(),
-                                self.ptr_ty().into(),
-                                self.i64_ty().into(),
-                                self.i64_ty().into(),
                                 self.ptr_ty().into(),
                                 self.i64_ty().into(),
                                 self.ptr_ty().into(),
@@ -12032,14 +12520,11 @@ impl<'ctx> Ir<'ctx> {
                         );
                         self.builder
                             .build_call(
-                                f_mslot,
+                                f,
                                 &[
                                     out.into(),
                                     obj.into(),
-                                    cid.into(),
-                                    phi.as_basic_value().into(),
-                                    np.into(),
-                                    n.into(),
+                                    self.i64c(items.len() as i64).into(),
                                     arr.into(),
                                 ],
                                 "",
@@ -12047,6 +12532,160 @@ impl<'ctx> Ir<'ctx> {
                             .unwrap();
                         return Ok(out);
                     }
+                }
+                let obj = self.compile_expr(object)?;
+                let mut argv: Vec<PointerValue<'ctx>> = Vec::with_capacity(args.len());
+                for a in args {
+                    argv.push(self.compile_expr(a)?);
+                }
+                if !is_self && self.known_receiver_cid_gv(object).is_none() {
+                    // Track 3 RT-5 / Phase 2 + AOT-6/AOT-7: direct collection fast paths
+                    // (`len`, `push`, `pop`, `set`, `get`) bypassing generic `spid3r_method`.
+                    if name == "len" && argv.is_empty() {
+                        return self.emit_v2_len_inline(obj);
+                    }
+                    if name == "push" && argv.len() == 1 {
+                        return Ok(self.call2p("spid3r_list_push", obj, argv[0]));
+                    }
+                    if name == "pop" && argv.is_empty() {
+                        return Ok(self.call1p("spid3r_list_pop", obj));
+                    }
+                    if name == "set" && argv.len() == 2 {
+                        return Ok(self.call3p("spid3r_map_set", obj, argv[0], argv[1]));
+                    }
+                    if name == "get" && argv.len() == 1 {
+                        return Ok(self.call2p("spid3r_map_get", obj, argv[0]));
+                    }
+                    if name == "has" && argv.len() == 1 {
+                        return Ok(self.call2p("spid3r_has", obj, argv[0]));
+                    }
+                }
+                let (np, _) = self.str_global(name);
+                let arr = self.argv_array(&argv);
+                let n = self.i64c(args.len() as i64);
+                // AOT-2: direct static devirtualization for known-class leaf methods
+                // (`let c = new Counter(); c.bump()`), or generalized `spid3r_method_slot`
+                // for known-class non-leaf methods and `self.m(...)`.
+                let known_class_cid = if is_self {
+                    self.current_class_id_gv
+                } else if let Expr::Ident(vname, _) = object.as_ref() {
+                    if let Some(cname) = self.local_classes.get(vname).cloned() {
+                        if let Some(meta) = self.compiled_classes.get(&cname) {
+                            if let Some(&(fn_val, max_arity, min_arity, is_leaf)) =
+                                meta.methods.get(name)
+                            {
+                                let total_argc = args.len() + 1;
+                                if is_leaf && total_argc >= min_arity && total_argc <= max_arity {
+                                    let mut full_argv = Vec::with_capacity(total_argc);
+                                    full_argv.push(obj);
+                                    full_argv.extend_from_slice(&argv);
+                                    let full_arr = self.argv_array(&full_argv);
+                                    let out = self.alloc_v2_slot();
+                                    let null_env = self.null_ptr();
+                                    let call_r = self
+                                        .builder
+                                        .build_call(
+                                            fn_val,
+                                            &[
+                                                out.into(),
+                                                null_env.into(),
+                                                self.i64c(total_argc as i64).into(),
+                                                full_arr.into(),
+                                            ],
+                                            "dm.threw",
+                                        )
+                                        .unwrap();
+                                    self.throw_guard_i8_call(call_r);
+                                    return Ok(out);
+                                }
+                            }
+                            Some(meta.cid_gv)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(cid_gv) = known_class_cid {
+                    let cid = self
+                        .builder
+                        .build_load(self.i64_ty(), cid_gv.as_pointer_value(), "cid")
+                        .unwrap()
+                        .into_int_value();
+                    let slot_name = self.tmp_name("mslot");
+                    let slot_gv = self.module.add_global(self.i64_ty(), None, &slot_name);
+                    slot_gv.set_initializer(&self.i64_ty().const_int((-2i64) as u64, true));
+                    slot_gv.set_linkage(inkwell::module::Linkage::Internal);
+                    let slot_ptr = slot_gv.as_pointer_value();
+                    let cur_slot = self
+                        .builder
+                        .build_load(self.i64_ty(), slot_ptr, "slot")
+                        .unwrap()
+                        .into_int_value();
+                    let uninit = self
+                        .builder
+                        .build_int_compare(
+                            IntPredicate::EQ,
+                            cur_slot,
+                            self.i64_ty().const_int((-2i64) as u64, true),
+                            "slot.uninit",
+                        )
+                        .unwrap();
+                    let f_cur = self.current_fn();
+                    let cur_bb = self.builder.get_insert_block().unwrap();
+                    let resolve_bb = self.ctx.append_basic_block(f_cur, "slot.resolve");
+                    let call_bb = self.ctx.append_basic_block(f_cur, "slot.call");
+                    self.builder
+                        .build_conditional_branch(uninit, resolve_bb, call_bb)
+                        .unwrap();
+
+                    self.builder.position_at_end(resolve_bb);
+                    let f_slot_of = self.tramp(
+                        "spid3r_class_slot_of",
+                        &[self.i64_ty().into(), self.ptr_ty().into()],
+                        Some(self.i64_ty().into()),
+                    );
+                    let resolved =
+                        call_int(self.emit_call(f_slot_of, &[cid.into(), np.into()], "rslot"));
+                    self.builder.build_store(slot_ptr, resolved).unwrap();
+                    self.builder.build_unconditional_branch(call_bb).unwrap();
+
+                    self.builder.position_at_end(call_bb);
+                    let phi = self.builder.build_phi(self.i64_ty(), "slot.val").unwrap();
+                    phi.add_incoming(&[(&cur_slot, cur_bb), (&resolved, resolve_bb)]);
+                    let out = self.alloc_v2_slot();
+                    let f_mslot = self.tramp(
+                        "spid3r_method_slot",
+                        &[
+                            self.ptr_ty().into(),
+                            self.ptr_ty().into(),
+                            self.i64_ty().into(),
+                            self.i64_ty().into(),
+                            self.ptr_ty().into(),
+                            self.i64_ty().into(),
+                            self.ptr_ty().into(),
+                        ],
+                        None,
+                    );
+                    self.builder
+                        .build_call(
+                            f_mslot,
+                            &[
+                                out.into(),
+                                obj.into(),
+                                cid.into(),
+                                phi.as_basic_value().into(),
+                                np.into(),
+                                n.into(),
+                                arr.into(),
+                            ],
+                            "",
+                        )
+                        .unwrap();
+                    return Ok(out);
                 }
                 let out = self.alloc_v2_slot();
                 let f = self.tramp(
@@ -12107,6 +12746,7 @@ impl<'ctx> Ir<'ctx> {
                             len,
                             orig_slot,
                             is_ulist,
+                            is_bytes,
                         }) => {
                             let idx = if self.is_int_expr(index) {
                                 self.compile_expr_i64(index)?
@@ -12116,7 +12756,7 @@ impl<'ctx> Ir<'ctx> {
                             };
                             let bce_hit = self.is_row_bce_hit(name, index);
                             let iv = self.emit_row_view_i64_get(
-                                bce_hit, data, len, orig_slot, is_ulist, idx,
+                                bce_hit, data, len, orig_slot, is_ulist, is_bytes, idx,
                             )?;
                             return Ok(self.v_int_from_i64(iv));
                         }
@@ -12185,6 +12825,25 @@ impl<'ctx> Ir<'ctx> {
                     self.throw_guard_i8_call(call_r);
                     return Ok(out);
                 }
+                if self.is_int_expr(index) {
+                    let idx_i64 = self.compile_expr_i64(index)?;
+                    let out = self.alloc_v2_slot();
+                    let f = self.tramp(
+                        "spid3r_index_get_i64_chk",
+                        &[
+                            self.ptr_ty().into(),
+                            self.ptr_ty().into(),
+                            self.i64_ty().into(),
+                        ],
+                        Some(self.i8_ty().into()),
+                    );
+                    let call_r = self
+                        .builder
+                        .build_call(f, &[out.into(), obj.into(), idx_i64.into()], "idx.threw")
+                        .unwrap();
+                    self.throw_guard_i8_call(call_r);
+                    return Ok(out);
+                }
                 let idx = self.compile_expr(index)?;
                 let out = self.alloc_v2_slot();
                 let f = self.tramp(
@@ -12204,9 +12863,82 @@ impl<'ctx> Ir<'ctx> {
                 Ok(out)
             }
             Expr::Field { object, name, .. } => {
+                let is_self_obj = matches!(object.as_ref(), Expr::Ident(id, _) if id == "self")
+                    && self.current_class_id_gv.is_some();
+                if is_self_obj {
+                    if let (Some(cur_bb), Some((cache_bb, map))) =
+                        (self.cur_block(), self.self_field_cache.as_ref())
+                    {
+                        if cur_bb == *cache_bb {
+                            if let Some(&cached_slot) = map.get(name) {
+                                let out = self.alloc_v2_slot();
+                                self.copy_v2(out, cached_slot);
+                                self.expr_guarded = true;
+                                return Ok(out);
+                            }
+                        }
+                    }
+                }
                 let obj = self.compile_expr(object)?;
                 let (np, _) = self.str_global(name);
-                Ok(self.call2p("spid3r_field_get", obj, np))
+                let field_cid_gv = self.known_receiver_cid_gv(object);
+                if let Some(cid_gv) = field_cid_gv {
+                    let ic_ptr = self.emit_field_slot_ic(cid_gv, np);
+                    let out = self.alloc_v2_slot();
+                    let f = self.tramp(
+                        "spid3r_field_ic_get",
+                        &[
+                            self.ptr_ty().into(),
+                            self.ptr_ty().into(),
+                            self.ptr_ty().into(),
+                        ],
+                        Some(self.i8_ty().into()),
+                    );
+                    let call_r = self
+                        .builder
+                        .build_call(f, &[out.into(), obj.into(), ic_ptr.into()], "fget.threw")
+                        .unwrap();
+                    self.throw_guard_i8_call(call_r);
+                    if is_self_obj {
+                        if let Some(cur_bb) = self.cur_block() {
+                            let mut map = match self.self_field_cache.take() {
+                                Some((bb, m)) if bb == cur_bb => m,
+                                _ => HashMap::new(),
+                            };
+                            map.insert(name.clone(), out);
+                        }
+                    }
+                    return Ok(out);
+                }
+                // AOT-5: pre-hashed map dot-access (`node.kind`, `st.pos`, etc.)
+                let (kp, klen) = self.str_global(name);
+                let hash = crate::value::collections::fx_hash_str(name);
+                let out = self.alloc_v2_slot();
+                let f = self.tramp(
+                    "spid3r_field_get_h",
+                    &[
+                        self.ptr_ty().into(),
+                        self.ptr_ty().into(),
+                        self.ptr_ty().into(),
+                        self.i64_ty().into(),
+                        self.i64_ty().into(),
+                    ],
+                    None,
+                );
+                self.builder
+                    .build_call(
+                        f,
+                        &[
+                            out.into(),
+                            obj.into(),
+                            kp.into(),
+                            self.i64c(klen as i64).into(),
+                            self.i64c(hash as i64).into(),
+                        ],
+                        "",
+                    )
+                    .unwrap();
+                Ok(out)
             }
             // `obj?.field` — the null-safe dot (F-4): a null receiver and a
             // missing map key read as null; the trampoline throws for every
@@ -12342,10 +13074,8 @@ impl<'ctx> Ir<'ctx> {
         }
     }
 
-    /// Read a name from the runtime global table via the generation-guarded
-    /// per-module cache slot (`{ i64 gen, ptr val }`).
-    fn global_value(&mut self, name: &str) -> PointerValue<'ctx> {
-        let slot_gv = if let Some(&gv) = self.global_caches.get(name) {
+    fn get_global_cache_slot(&mut self, name: &str) -> inkwell::values::GlobalValue<'ctx> {
+        if let Some(&gv) = self.global_caches.get(name) {
             gv
         } else {
             let slot_ty = self
@@ -12361,9 +13091,66 @@ impl<'ctx> Ir<'ctx> {
             gv.set_linkage(inkwell::module::Linkage::Internal);
             self.global_caches.insert(name.to_string(), gv);
             gv
+        }
+    }
+
+    fn static_global_slot_ptr(&self, name: &str) -> Option<PointerValue<'ctx>> {
+        let &idx = self.static_global_slots.get(name)?;
+        let (gv, _) = self.static_globals_arr?;
+        // SAFETY: `idx < count` is guaranteed by `static_global_slots` populated from `@__sp_static_globals`.
+        let ptr = unsafe {
+            self.builder
+                .build_in_bounds_gep(
+                    self.val_v2_ty(),
+                    gv.as_pointer_value(),
+                    &[self.i64c(idx as i64)],
+                    "sg.slot",
+                )
+                .unwrap()
         };
+        Some(ptr)
+    }
+
+    /// Read a name from the runtime global table via its direct static `ValueV2`
+    /// slot (when single-threaded) or its per-global direct cell slot (`AOT-4`).
+    fn global_value(&mut self, name: &str) -> PointerValue<'ctx> {
+        if let Some(gptr) = self.static_global_slot_ptr(name) {
+            let tmp = self.alloc_v2_slot();
+            self.copy_v2(tmp, gptr);
+            self.expr_guarded = true;
+            return tmp;
+        }
+        let slot_gv = self.get_global_cache_slot(name);
         let (np, _) = self.str_global(name);
         self.call2p("spid3r_global_cached", np, slot_gv.as_pointer_value())
+    }
+
+    /// Write a name to the runtime global table via its direct static `ValueV2`
+    /// slot (when single-threaded) or its per-global direct cell slot (`AOT-4`).
+    fn global_set_value(&mut self, name: &str, v: PointerValue<'ctx>) {
+        if let Some(gptr) = self.static_global_slot_ptr(name) {
+            self.copy_v2(gptr, v);
+            self.expr_guarded = true;
+            return;
+        }
+        let slot_gv = self.get_global_cache_slot(name);
+        let (np, _) = self.str_global(name);
+        let f = self.tramp(
+            "spid3r_global_set_cached",
+            &[
+                self.ptr_ty().into(),
+                self.ptr_ty().into(),
+                self.ptr_ty().into(),
+            ],
+            None,
+        );
+        self.builder
+            .build_call(
+                f,
+                &[np.into(), slot_gv.as_pointer_value().into(), v.into()],
+                "",
+            )
+            .unwrap();
     }
 
     /// Call an arbitrary value handle with `argc` arguments from a raw array.
@@ -14078,10 +14865,123 @@ impl<'ctx> Ir<'ctx> {
     fn compile_call(&mut self, callee: &Expr, args: &[Expr]) -> IrResult<PointerValue<'ctx>> {
         // `extern fn` — a direct C call, marshalled explicitly.
         if let Expr::Ident(name, _) = callee {
+            if let Some(nc) = self.nonesc_closures.get(name).cloned() {
+                if args.len() == nc.param_count {
+                    let mut full_argv: Vec<PointerValue<'ctx>> =
+                        Vec::with_capacity(args.len() + nc.cap_names.len());
+                    for a in args {
+                        full_argv.push(self.compile_expr(a)?);
+                    }
+                    for cn in &nc.cap_names {
+                        full_argv.push(self.compile_ident(cn)?);
+                    }
+                    let arr = self.argv_array(&full_argv);
+                    let out = self.alloc_v2_slot();
+                    let null_env = self.null_ptr();
+                    self.builder
+                        .build_call(
+                            nc.fn_val,
+                            &[
+                                out.into(),
+                                null_env.into(),
+                                self.i64c(full_argv.len() as i64).into(),
+                                arr.into(),
+                            ],
+                            "",
+                        )
+                        .unwrap();
+                    return Ok(out);
+                }
+            }
             if let Some(fv) = self.externs.get(name).copied() {
                 return self.compile_extern_call(name, fv, args);
             }
+            if self.lookup(name).is_none() {
+                if let Some(&(f_chk, max_arity, min_arity, needs_depth)) =
+                    self.top_direct_fns.get(name)
+                {
+                    if args.len() >= min_arity && args.len() <= max_arity {
+                        let mut argv: Vec<PointerValue<'ctx>> = Vec::with_capacity(args.len());
+                        for a in args {
+                            argv.push(self.compile_expr(a)?);
+                        }
+                        let arr = self.argv_array(&argv);
+                        let out = self.alloc_v2_slot();
+                        let null_env = self.null_ptr();
+                        let argc_v = self.i64c(args.len() as i64);
+                        if needs_depth {
+                            if let Some(dgv) = self.call_depth_gv {
+                                let dptr = dgv.as_pointer_value();
+                                let cur_d = self
+                                    .builder
+                                    .build_load(self.i64_ty(), dptr, "cd")
+                                    .unwrap()
+                                    .into_int_value();
+                                let over_raw = self
+                                    .builder
+                                    .build_int_compare(
+                                        IntPredicate::SGE,
+                                        cur_d,
+                                        self.i64c(crate::vm::MAX_CALL_DEPTH as i64),
+                                        "cd.ov",
+                                    )
+                                    .unwrap();
+                                let over = self.expect_i1(over_raw, false);
+                                let ov_bb = self.new_block("cd.ov");
+                                let go_bb = self.new_block("cd.go");
+                                self.builder
+                                    .build_conditional_branch(over, ov_bb, go_bb)
+                                    .unwrap();
+                                self.builder.position_at_end(ov_bb);
+                                let f_ov = self.tramp("spid3r_throw_stack_overflow", &[], None);
+                                self.builder.build_call(f_ov, &[], "").unwrap();
+                                if let Some(&handler) = self.exc.last() {
+                                    self.br_to(handler);
+                                } else {
+                                    self.br_to(go_bb);
+                                }
+                                self.builder.position_at_end(go_bb);
+                                let next_d = self
+                                    .builder
+                                    .build_int_add(cur_d, self.i64c(1), "cd.inc")
+                                    .unwrap();
+                                self.builder.build_store(dptr, next_d).unwrap();
+                                let call_r = self
+                                    .builder
+                                    .build_call(
+                                        f_chk,
+                                        &[out.into(), null_env.into(), argc_v.into(), arr.into()],
+                                        "df.threw",
+                                    )
+                                    .unwrap();
+                                self.builder.build_store(dptr, cur_d).unwrap();
+                                self.throw_guard_i8_call(call_r);
+                                return Ok(out);
+                            }
+                        }
+                        let call_r = self
+                            .builder
+                            .build_call(
+                                f_chk,
+                                &[out.into(), null_env.into(), argc_v.into(), arr.into()],
+                                "df.threw",
+                            )
+                            .unwrap();
+                        self.throw_guard_i8_call(call_r);
+                        return Ok(out);
+                    }
+                }
+            }
             match name.as_str() {
+                "bit_and" | "bit_or" | "bit_xor" | "shl" | "shr"
+                    if args.len() == 2 && self.is_unshadowed_builtin(name) =>
+                {
+                    if self.is_int_expr(&args[0]) && self.is_int_expr(&args[1]) {
+                        let iv = self.emit_i64_bitop(name, &args[0], &args[1])?;
+                        return Ok(self.v_int_from_i64(iv));
+                    }
+                    return self.emit_v2_bitop(name, &args[0], &args[1]);
+                }
                 "string"
                     if args.len() == 1
                         && self.is_unshadowed_builtin("string")
@@ -14190,6 +15090,95 @@ impl<'ctx> Ir<'ctx> {
         op: AssignOp,
         value: &Expr,
     ) -> IrResult<PointerValue<'ctx>> {
+        if let Expr::Field { object, name, .. } = target {
+            if let Some(cid_gv) = self.known_receiver_cid_gv(object) {
+                let compound_rhs: Option<(BinOp, &Expr)> = match op {
+                    AssignOp::AddAssign => Some((BinOp::Add, value)),
+                    AssignOp::SubAssign => Some((BinOp::Sub, value)),
+                    AssignOp::MulAssign => Some((BinOp::Mul, value)),
+                    AssignOp::Assign => {
+                        if let (
+                            Expr::Ident(oid1, _),
+                            Expr::Binary {
+                                op: bop @ (BinOp::Add | BinOp::Sub | BinOp::Mul),
+                                l,
+                                r,
+                                ..
+                            },
+                        ) = (object.as_ref(), value)
+                        {
+                            if let Expr::Field {
+                                object: obj2,
+                                name: name2,
+                                ..
+                            } = l.as_ref()
+                            {
+                                if matches!(obj2.as_ref(), Expr::Ident(oid2, _) if oid2 == oid1)
+                                    && name2 == name
+                                {
+                                    Some((*bop, r.as_ref()))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((bop, rhs_expr)) = compound_rhs {
+                    let is_self_obj = matches!(object.as_ref(), Expr::Ident(id, _) if id == "self")
+                        && self.current_class_id_gv.is_some();
+                    let obj = self.compile_expr(object)?;
+                    let rhs_v = self.compile_expr(rhs_expr)?;
+                    let (np, _) = self.str_global(name);
+                    let ic_ptr = self.emit_field_slot_ic(cid_gv, np);
+                    let out = self.alloc_v2_slot();
+                    let f = self.tramp(
+                        "spid3r_field_ic_binop",
+                        &[
+                            self.ptr_ty().into(),
+                            self.ptr_ty().into(),
+                            self.ptr_ty().into(),
+                            self.ptr_ty().into(),
+                            self.i64_ty().into(),
+                        ],
+                        Some(self.i8_ty().into()),
+                    );
+                    let call_r = self
+                        .builder
+                        .build_call(
+                            f,
+                            &[
+                                out.into(),
+                                obj.into(),
+                                ic_ptr.into(),
+                                rhs_v.into(),
+                                self.i64c(binop_code(bop) as i64).into(),
+                            ],
+                            "fbin.threw",
+                        )
+                        .unwrap();
+                    self.throw_guard_i8_call(call_r);
+                    if is_self_obj {
+                        if let Some(cur_bb) = self.cur_block() {
+                            let mut map = match self.self_field_cache.take() {
+                                Some((bb, m)) if bb == cur_bb => m,
+                                _ => HashMap::new(),
+                            };
+                            map.insert(name.clone(), out);
+                            self.self_field_cache = Some((cur_bb, map));
+                        }
+                    } else {
+                        self.self_field_cache = None;
+                    }
+                    return Ok(out);
+                }
+            }
+        }
         if let Expr::Ident(name, _) = target {
             if let Some(VarLoc::LocalInt(slot)) = self.lookup(name) {
                 let iv = if op == AssignOp::Assign {
@@ -14395,21 +15384,46 @@ impl<'ctx> Ir<'ctx> {
                     Err(self.err("internal: cannot reassign unboxed list"))
                 }
                 None => {
-                    let (np, _) = self.str_global(name);
-                    let f = self.tramp(
-                        "spid3r_global_set",
-                        &[self.ptr_ty().into(), self.ptr_ty().into()],
-                        None,
-                    );
-                    self.builder
-                        .build_call(f, &[np.into(), v.into()], "")
-                        .unwrap();
+                    self.global_set_value(name, v);
                     Ok(v)
                 }
             },
             Expr::Field { object, name, .. } => {
+                let is_self_obj = matches!(object.as_ref(), Expr::Ident(id, _) if id == "self")
+                    && self.current_class_id_gv.is_some();
                 let obj = self.compile_expr(object)?;
                 let (np, _) = self.str_global(name);
+                if let Some(cid_gv) = self.known_receiver_cid_gv(object) {
+                    let ic_ptr = self.emit_field_slot_ic(cid_gv, np);
+                    let f = self.tramp(
+                        "spid3r_field_ic_set",
+                        &[
+                            self.ptr_ty().into(),
+                            self.ptr_ty().into(),
+                            self.ptr_ty().into(),
+                        ],
+                        Some(self.i8_ty().into()),
+                    );
+                    let call_r = self
+                        .builder
+                        .build_call(f, &[obj.into(), ic_ptr.into(), v.into()], "fset.threw")
+                        .unwrap();
+                    self.throw_guard_i8_call(call_r);
+                    if is_self_obj {
+                        if let Some(cur_bb) = self.cur_block() {
+                            let mut map = match self.self_field_cache.take() {
+                                Some((bb, m)) if bb == cur_bb => m,
+                                _ => HashMap::new(),
+                            };
+                            map.insert(name.clone(), v);
+                            self.self_field_cache = Some((cur_bb, map));
+                        }
+                    } else {
+                        self.self_field_cache = None;
+                    }
+                    return Ok(v);
+                }
+                self.self_field_cache = None;
                 let f = self.tramp(
                     "spid3r_field_set",
                     &[
@@ -14465,27 +15479,60 @@ impl<'ctx> Ir<'ctx> {
         name_hint: &str,
         self_offset: usize,
     ) -> IrResult<FunctionValue<'ctx>> {
+        self.compile_function_ex(proto, caps, name_hint, self_offset, false)
+    }
+
+    fn compile_function_ex(
+        &mut self,
+        proto: &FnProto,
+        caps: Vec<String>,
+        name_hint: &str,
+        self_offset: usize,
+        return_threw: bool,
+    ) -> IrResult<FunctionValue<'ctx>> {
         let ptr_ty = self.ptr_ty();
-        let fty = self.ctx.void_type().fn_type(
-            &[
-                ptr_ty.into(),
-                ptr_ty.into(),
-                self.i64_ty().into(),
-                ptr_ty.into(),
-            ],
-            false,
-        );
+        let params_ty = [
+            ptr_ty.into(),
+            ptr_ty.into(),
+            self.i64_ty().into(),
+            ptr_ty.into(),
+        ];
+        let fty = if return_threw {
+            self.i8_ty().fn_type(&params_ty, false)
+        } else {
+            self.ctx.void_type().fn_type(&params_ty, false)
+        };
         self.fn_counter += 1;
         let llvm_name = format!("spid3r_fn.{}.{}", self.fn_counter, name_hint);
-        let f = self.module.add_function(&llvm_name, fty, None);
+        let f = self
+            .module
+            .add_function(&llvm_name, fty, Some(inkwell::module::Linkage::Internal));
         self.add_fn_enum_attr(f, "nounwind", 0);
         self.add_fn_enum_attr(f, "willreturn", 0);
+        self.compile_function_into(f, proto, caps, self_offset, return_threw)
+    }
+
+    fn compile_function_into(
+        &mut self,
+        f: FunctionValue<'ctx>,
+        proto: &FnProto,
+        caps: Vec<String>,
+        self_offset: usize,
+        return_threw: bool,
+    ) -> IrResult<FunctionValue<'ctx>> {
+        let ptr_ty = self.ptr_ty();
         let saved_bb = self.builder.get_insert_block();
         let entry_bb = self.ctx.append_basic_block(f, "entry");
         self.builder.position_at_end(entry_bb);
 
+        let returns_scalar = proto.ret.as_ref().and_then(is_scalar_type_expr).is_some();
+        let leaf_no_frame = !block_contains_call_or_alloc(&proto.body.stmts)
+            && (!block_contains_loop(&proto.body.stmts) || returns_scalar)
+            && proto.body.stmts.len() <= 16;
+
         let saved_frame_ph = self.frame_base_placeholder.take();
         let saved_frame_cnt = std::mem::replace(&mut self.frame_slot_count, 0);
+        let saved_field_cache = self.self_field_cache.take();
         self.begin_v2_frame();
 
         // out + environment + argc + argv
@@ -14498,19 +15545,38 @@ impl<'ctx> Ir<'ctx> {
         {
             self.builder.position_at_end(ret_bb);
             self.copy_v2(out_ptr, ret_slot);
-            let f_exit = self.tramp("spid3r_frame_exit", &[], None);
-            self.builder.build_call(f_exit, &[], "").unwrap();
-            self.builder.build_return(None).unwrap();
+            if !leaf_no_frame {
+                let f_exit = self.tramp("spid3r_frame_exit", &[], None);
+                self.builder.build_call(f_exit, &[], "").unwrap();
+            }
+            if return_threw {
+                let z = self.i8c(0);
+                self.builder.build_return(Some(&z)).unwrap();
+            } else {
+                self.builder.build_return(None).unwrap();
+            }
             self.builder.position_at_end(entry_bb);
         }
         let propagate_bb = self.ctx.append_basic_block(f, "propagate");
         {
             self.builder.position_at_end(propagate_bb);
-            self.store_v2_inline(ret_slot, crate::value::ValueV2::TAG_NULL, self.i64c(0));
-            self.builder.build_unconditional_branch(ret_bb).unwrap();
+            if return_threw {
+                self.store_v2_inline(out_ptr, crate::value::ValueV2::TAG_NULL, self.i64c(0));
+                if !leaf_no_frame {
+                    let f_exit = self.tramp("spid3r_frame_exit", &[], None);
+                    self.builder.build_call(f_exit, &[], "").unwrap();
+                }
+                let one = self.i8c(1);
+                self.builder.build_return(Some(&one)).unwrap();
+            } else {
+                self.store_v2_inline(ret_slot, crate::value::ValueV2::TAG_NULL, self.i64c(0));
+                self.builder.build_unconditional_branch(ret_bb).unwrap();
+            }
             self.builder.position_at_end(entry_bb);
         }
-        let boxed_set = boxing_set(proto);
+        let nonesc_ptrs = collect_nonescaping_closures(proto);
+        let boxed_set = boxing_set_excluding(proto, &nonesc_ptrs);
+        let known_classes = collect_known_class_locals(proto, &boxed_set, &self.compiled_classes);
         let (int_locals, float_locals, unboxed_lists, str_locals) = analyze_fn_locals(
             proto,
             &boxed_set,
@@ -14519,6 +15585,9 @@ impl<'ctx> Ir<'ctx> {
             &self.shadowed_builtins,
             &self.raw_fns,
         );
+        let saved_local_classes = std::mem::replace(&mut self.local_classes, known_classes);
+        let saved_nonesc_ptrs = std::mem::replace(&mut self.nonesc_closure_ptrs, nonesc_ptrs);
+        let saved_nonesc_closures = std::mem::take(&mut self.nonesc_closures);
         let saved = (
             self.env_param.replace(env),
             self.ret_bb.replace(ret_bb),
@@ -14647,9 +15716,13 @@ impl<'ctx> Ir<'ctx> {
         self.builder.build_unconditional_branch(ret_bb).unwrap();
         self.builder.position_at_end(ret_bb);
 
-        self.finish_v2_frame(f);
+        self.finish_v2_frame_ex(f, !leaf_no_frame);
         self.frame_slot_count = saved_frame_cnt;
         self.frame_base_placeholder = saved_frame_ph;
+        self.self_field_cache = saved_field_cache;
+        self.local_classes = saved_local_classes;
+        self.nonesc_closure_ptrs = saved_nonesc_ptrs;
+        self.nonesc_closures = saved_nonesc_closures;
 
         // restore
         self.raw_depth_param = saved.19;
@@ -14900,6 +15973,77 @@ impl<'ctx> Ir<'ctx> {
         let (tc, ti) = collect_top_const_maps(program);
         self.top_consts = tc;
         self.top_ints = ti;
+        // AOT-4: allocate direct static `[K x ValueV2]` LLVM global array for
+        // single-threaded top-level module globals and register it in `ROOT_FRAMES`.
+        let saved_static_globals = (
+            self.static_globals_arr.take(),
+            std::mem::take(&mut self.static_global_slots),
+            std::mem::take(&mut self.top_direct_fns),
+            self.call_depth_gv.take(),
+        );
+        if !self.freestanding && !program_contains_spawn(program) {
+            let sg_names = collect_static_global_names(program, &self.top_consts);
+            if !sg_names.is_empty() {
+                let arr_ty = self.val_v2_ty().array_type(sg_names.len() as u32);
+                let gv = self.module.add_global(arr_ty, None, "__sp_static_globals");
+                gv.set_initializer(&arr_ty.const_zero());
+                gv.set_linkage(inkwell::module::Linkage::Internal);
+                for (idx, name) in sg_names.iter().enumerate() {
+                    self.static_global_slots.insert(name.clone(), idx);
+                }
+                self.static_globals_arr = Some((gv, sg_names.len()));
+                let f_root = self.tramp(
+                    "spid3r_root_static",
+                    &[self.ptr_ty().into(), self.i64_ty().into()],
+                    None,
+                );
+                self.builder
+                    .build_call(
+                        f_root,
+                        &[
+                            gv.as_pointer_value().into(),
+                            self.i64c(sg_names.len() as i64).into(),
+                        ],
+                        "",
+                    )
+                    .unwrap();
+            }
+            // Pre-declare direct-call `f_chk -> i8` entries for single-decl,
+            // never-reassigned top-level functions (so forward & mutual calls
+            // bypass `spid3r_global_cached` + `spid3r_call` + `spid3r_threw`).
+            let direct_specs = collect_top_direct_fn_specs(program);
+            if !direct_specs.is_empty() {
+                let dgv = self
+                    .module
+                    .add_global(self.i64_ty(), None, "__sp_call_depth");
+                dgv.set_initializer(&self.i64_ty().const_zero());
+                dgv.set_linkage(inkwell::module::Linkage::Internal);
+                self.call_depth_gv = Some(dgv);
+                let ptr_ty = self.ptr_ty();
+                let chk_ty = self.i8_ty().fn_type(
+                    &[
+                        ptr_ty.into(),
+                        ptr_ty.into(),
+                        self.i64_ty().into(),
+                        ptr_ty.into(),
+                    ],
+                    false,
+                );
+                for (name, max_arity, min_arity, needs_depth) in direct_specs {
+                    self.fn_counter += 1;
+                    let llvm_name = format!("spid3r_df.{}.{}", self.fn_counter, name);
+                    let f_chk = self.module.add_function(
+                        &llvm_name,
+                        chk_ty,
+                        Some(inkwell::module::Linkage::Internal),
+                    );
+                    self.add_fn_enum_attr(f_chk, "nounwind", 0);
+                    self.add_fn_enum_attr(f_chk, "willreturn", 0);
+                    self.top_direct_fns
+                        .insert(name, (f_chk, max_arity, min_arity, needs_depth));
+                }
+            }
+        }
         self.raw_fns = collect_raw_fns(program);
         for s in &program.stmts {
             if let Stmt::Fn(f) = s {
@@ -14982,6 +16126,10 @@ impl<'ctx> Ir<'ctx> {
         self.builder.build_return(None).unwrap();
 
         self.finish_v2_frame(entry);
+        self.static_globals_arr = saved_static_globals.0;
+        self.static_global_slots = saved_static_globals.1;
+        self.top_direct_fns = saved_static_globals.2;
+        self.call_depth_gv = saved_static_globals.3;
         self.frame_slot_count = saved_frame_cnt;
         self.frame_base_placeholder = saved_frame_ph;
 
@@ -15064,6 +16212,8 @@ impl<'ctx> Ir<'ctx> {
         cid_gv.set_initializer(&self.i64_ty().const_zero());
         cid_gv.set_linkage(inkwell::module::Linkage::Internal);
         let prev_class_id_gv = self.current_class_id_gv.replace(cid_gv);
+        let mut method_meta: HashMap<String, (FunctionValue<'ctx>, usize, usize, bool)> =
+            HashMap::new();
         for m in &c.methods {
             let is_ctor = m.name.as_deref() == Some("new");
             let arity = if is_ctor {
@@ -15079,13 +16229,62 @@ impl<'ctx> Ir<'ctx> {
             // constructors carry an implicit self at argv[0], so their
             // parameters start one slot later (matching the VM's layout)
             let self_offset = if is_ctor { 1 } else { 0 };
-            let f = self.compile_function(
-                m,
-                Vec::new(),
-                &format!("{}.{}", c.name, m.name.as_deref().unwrap_or("m")),
-                self_offset,
-            )?;
-            let code_ptr = f.as_global_value().as_pointer_value();
+            let mname = m.name.as_deref().unwrap_or("m");
+            let is_leaf = !is_ctor
+                && !block_contains_call_or_alloc(&m.body.stmts)
+                && !block_contains_loop(&m.body.stmts);
+            let (f_abi, f_devirt) = if is_leaf {
+                let f_chk = self.compile_function_ex(
+                    m,
+                    Vec::new(),
+                    &format!("{}.{}.chk", c.name, mname),
+                    self_offset,
+                    true,
+                )?;
+                // Emit a tiny void-returning C-ABI wrapper for dynamic `CompiledFn::code` calls.
+                let ptr_ty = self.ptr_ty();
+                let wty = self.ctx.void_type().fn_type(
+                    &[
+                        ptr_ty.into(),
+                        ptr_ty.into(),
+                        self.i64_ty().into(),
+                        ptr_ty.into(),
+                    ],
+                    false,
+                );
+                self.fn_counter += 1;
+                let wname = format!("spid3r_fn.{}.{}.{}", self.fn_counter, c.name, mname);
+                let wf =
+                    self.module
+                        .add_function(&wname, wty, Some(inkwell::module::Linkage::Internal));
+                self.add_fn_enum_attr(wf, "nounwind", 0);
+                self.add_fn_enum_attr(wf, "willreturn", 0);
+                let saved_bb = self.builder.get_insert_block();
+                let wbb = self.ctx.append_basic_block(wf, "entry");
+                self.builder.position_at_end(wbb);
+                let p0 = wf.get_nth_param(0).unwrap();
+                let p1 = wf.get_nth_param(1).unwrap();
+                let p2 = wf.get_nth_param(2).unwrap();
+                let p3 = wf.get_nth_param(3).unwrap();
+                let _ = self
+                    .builder
+                    .build_call(f_chk, &[p0.into(), p1.into(), p2.into(), p3.into()], "")
+                    .unwrap();
+                self.builder.build_return(None).unwrap();
+                if let Some(b) = saved_bb {
+                    self.builder.position_at_end(b);
+                }
+                (wf, f_chk)
+            } else {
+                let f = self.compile_function(
+                    m,
+                    Vec::new(),
+                    &format!("{}.{}", c.name, mname),
+                    self_offset,
+                )?;
+                (f, f)
+            };
+            let code_ptr = f_abi.as_global_value().as_pointer_value();
             if is_ctor {
                 let ft = self.tramp(
                     "spid3r_class_set_ctor",
@@ -15110,7 +16309,8 @@ impl<'ctx> Ir<'ctx> {
                     )
                     .unwrap();
             } else {
-                let (mp, _) = self.str_global(m.name.as_deref().unwrap_or("m"));
+                method_meta.insert(mname.to_string(), (f_devirt, arity, min_arity, is_leaf));
+                let (mp, _) = self.str_global(mname);
                 let ft = self.tramp(
                     "spid3r_class_add_method",
                     &[
@@ -15138,6 +16338,13 @@ impl<'ctx> Ir<'ctx> {
             }
         }
         self.current_class_id_gv = prev_class_id_gv;
+        self.compiled_classes.insert(
+            c.name.clone(),
+            CompiledClassMeta {
+                cid_gv,
+                methods: method_meta,
+            },
+        );
         // Mint class_id + MRO-flatten vtable right before publishing globally.
         let pub_fn = self.tramp(
             "spid3r_class_publish",
@@ -15177,6 +16384,750 @@ impl<'ctx> Ir<'ctx> {
         let code = call_int(r);
         self.builder.build_return(Some(&code)).unwrap();
     }
+
+    fn known_receiver_cid_gv(&self, object: &Expr) -> Option<inkwell::values::GlobalValue<'ctx>> {
+        if let Expr::Ident(id, _) = object {
+            if id == "self" {
+                return self.current_class_id_gv;
+            }
+            if let Some(cname) = self.local_classes.get(id) {
+                return self.compiled_classes.get(cname).map(|m| m.cid_gv);
+            }
+        }
+        None
+    }
+
+    fn emit_field_slot_ic(
+        &mut self,
+        cid_gv: inkwell::values::GlobalValue<'ctx>,
+        name_ptr: PointerValue<'ctx>,
+    ) -> PointerValue<'ctx> {
+        let ic_ty = self.ctx.struct_type(
+            &[
+                self.ptr_ty().into(),
+                self.i64_ty().into(),
+                self.ptr_ty().into(),
+            ],
+            false,
+        );
+        let ic_name = self.tmp_name("fic");
+        let ic_gv = self.module.add_global(ic_ty, None, &ic_name);
+        let init = ic_ty.const_named_struct(&[
+            cid_gv.as_pointer_value().into(),
+            self.i64_ty().const_int((-2i64) as u64, true).into(),
+            name_ptr.into(),
+        ]);
+        ic_gv.set_initializer(&init);
+        ic_gv.set_linkage(inkwell::module::Linkage::Internal);
+        ic_gv.as_pointer_value()
+    }
+}
+
+fn block_contains_loop(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::While { .. } | Stmt::ForIn { .. } | Stmt::ForC { .. } => return true,
+            Stmt::If {
+                then, elifs, els, ..
+            } => {
+                if block_contains_loop(&then.stmts)
+                    || elifs.iter().any(|(_, b)| block_contains_loop(&b.stmts))
+                    || els.as_ref().is_some_and(|b| block_contains_loop(&b.stmts))
+                {
+                    return true;
+                }
+            }
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+                ..
+            } if block_contains_loop(&body.stmts)
+                || catch
+                    .as_ref()
+                    .is_some_and(|c| block_contains_loop(&c.body.stmts))
+                || finally
+                    .as_ref()
+                    .is_some_and(|b| block_contains_loop(&b.stmts)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Collect locals initialized by `let x = new KnownClass(...)` that are declared
+/// once, never reassigned, and never captured — safe for static devirtualization (`AOT-2`).
+fn collect_known_class_locals<'ctx>(
+    proto: &FnProto,
+    boxed_set: &HashSet<String>,
+    compiled_classes: &HashMap<String, CompiledClassMeta<'ctx>>,
+) -> HashMap<String, String> {
+    if compiled_classes.is_empty() {
+        return HashMap::new();
+    }
+    let mut param_names: HashSet<String> = proto.params.iter().map(|p| p.name.clone()).collect();
+    param_names.insert("self".to_string());
+    let mut candidates: HashMap<String, String> = HashMap::new();
+    let mut decl_counts: HashMap<String, usize> = HashMap::new();
+    let mut reassigned: HashSet<String> = HashSet::new();
+
+    fn walk_expr(e: &Expr, reassigned: &mut HashSet<String>) {
+        match e {
+            Expr::Assign { target, value, .. } => {
+                if let Expr::Ident(name, _) = target.as_ref() {
+                    reassigned.insert(name.clone());
+                }
+                walk_expr(target, reassigned);
+                walk_expr(value, reassigned);
+            }
+            Expr::Unary { expr, .. }
+            | Expr::Await(expr, _)
+            | Expr::Propagate(expr, _)
+            | Expr::NamedArg { value: expr, .. }
+            | Expr::Field { object: expr, .. }
+            | Expr::OptField { object: expr, .. } => walk_expr(expr, reassigned),
+            Expr::Binary { l, r, .. }
+            | Expr::Logical { l, r, .. }
+            | Expr::Coalesce { l, r, .. }
+            | Expr::Index {
+                object: l,
+                index: r,
+                ..
+            } => {
+                walk_expr(l, reassigned);
+                walk_expr(r, reassigned);
+            }
+            Expr::Call { callee, args, .. } => {
+                walk_expr(callee, reassigned);
+                for a in args {
+                    walk_expr(a, reassigned);
+                }
+            }
+            Expr::Method { object, args, .. } => {
+                walk_expr(object, reassigned);
+                for a in args {
+                    walk_expr(a, reassigned);
+                }
+            }
+            Expr::New { args, .. } | Expr::List(args, _) | Expr::SuperCall { args, .. } => {
+                for a in args {
+                    walk_expr(a, reassigned);
+                }
+            }
+            Expr::Spawn { callable, .. } => walk_expr(callable, reassigned),
+            Expr::If {
+                cond, then, els, ..
+            } => {
+                walk_expr(cond, reassigned);
+                for s in &then.stmts {
+                    walk_stmt_assigns(s, reassigned);
+                }
+                if let Some(b) = els {
+                    for s in &b.stmts {
+                        walk_stmt_assigns(s, reassigned);
+                    }
+                }
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                walk_expr(scrutinee, reassigned);
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        walk_expr(g, reassigned);
+                    }
+                    for s in &a.body.stmts {
+                        walk_stmt_assigns(s, reassigned);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn walk_stmt_assigns(s: &Stmt, reassigned: &mut HashSet<String>) {
+        match s {
+            Stmt::Let { value: Some(e), .. }
+            | Stmt::Const { value: e, .. }
+            | Stmt::LetTuple { value: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Throw { value: e, .. }
+            | Stmt::Return { value: Some(e), .. } => walk_expr(e, reassigned),
+            Stmt::Yield { value, .. } => walk_expr(value, reassigned),
+            Stmt::If {
+                cond,
+                then,
+                elifs,
+                els,
+                ..
+            } => {
+                walk_expr(cond, reassigned);
+                for st in &then.stmts {
+                    walk_stmt_assigns(st, reassigned);
+                }
+                for (c, b) in elifs {
+                    walk_expr(c, reassigned);
+                    for st in &b.stmts {
+                        walk_stmt_assigns(st, reassigned);
+                    }
+                }
+                if let Some(b) = els {
+                    for st in &b.stmts {
+                        walk_stmt_assigns(st, reassigned);
+                    }
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                walk_expr(cond, reassigned);
+                for st in &body.stmts {
+                    walk_stmt_assigns(st, reassigned);
+                }
+            }
+            Stmt::ForIn { iter, body, .. } => {
+                walk_expr(iter, reassigned);
+                for st in &body.stmts {
+                    walk_stmt_assigns(st, reassigned);
+                }
+            }
+            Stmt::ForC {
+                init,
+                cond,
+                post,
+                body,
+                ..
+            } => {
+                walk_stmt_assigns(init, reassigned);
+                walk_expr(cond, reassigned);
+                walk_expr(post, reassigned);
+                for st in &body.stmts {
+                    walk_stmt_assigns(st, reassigned);
+                }
+            }
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+                ..
+            } => {
+                for st in &body.stmts {
+                    walk_stmt_assigns(st, reassigned);
+                }
+                if let Some(c) = catch {
+                    for st in &c.body.stmts {
+                        walk_stmt_assigns(st, reassigned);
+                    }
+                }
+                if let Some(b) = finally {
+                    for st in &b.stmts {
+                        walk_stmt_assigns(st, reassigned);
+                    }
+                }
+            }
+            Stmt::Spawn { callable, .. } => walk_expr(callable, reassigned),
+            _ => {}
+        }
+    }
+
+    fn walk_decls<'ctx>(
+        stmts: &[Stmt],
+        compiled_classes: &HashMap<String, CompiledClassMeta<'ctx>>,
+        candidates: &mut HashMap<String, String>,
+        decl_counts: &mut HashMap<String, usize>,
+    ) {
+        for s in stmts {
+            match s {
+                Stmt::Let { name, value, .. } => {
+                    *decl_counts.entry(name.clone()).or_insert(0) += 1;
+                    if let Some(Expr::New { class, .. }) = value {
+                        if compiled_classes.contains_key(class) {
+                            candidates.insert(name.clone(), class.clone());
+                        }
+                    }
+                }
+                Stmt::Const { name, value, .. } => {
+                    *decl_counts.entry(name.clone()).or_insert(0) += 1;
+                    if let Expr::New { class, .. } = value {
+                        if compiled_classes.contains_key(class) {
+                            candidates.insert(name.clone(), class.clone());
+                        }
+                    }
+                }
+                Stmt::If {
+                    then, elifs, els, ..
+                } => {
+                    walk_decls(&then.stmts, compiled_classes, candidates, decl_counts);
+                    for (_, b) in elifs {
+                        walk_decls(&b.stmts, compiled_classes, candidates, decl_counts);
+                    }
+                    if let Some(b) = els {
+                        walk_decls(&b.stmts, compiled_classes, candidates, decl_counts);
+                    }
+                }
+                Stmt::While { body, .. } | Stmt::ForIn { body, .. } | Stmt::ForC { body, .. } => {
+                    walk_decls(&body.stmts, compiled_classes, candidates, decl_counts);
+                }
+                Stmt::Try {
+                    body,
+                    catch,
+                    finally,
+                    ..
+                } => {
+                    walk_decls(&body.stmts, compiled_classes, candidates, decl_counts);
+                    if let Some(c) = catch {
+                        walk_decls(&c.body.stmts, compiled_classes, candidates, decl_counts);
+                    }
+                    if let Some(b) = finally {
+                        walk_decls(&b.stmts, compiled_classes, candidates, decl_counts);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    walk_decls(
+        &proto.body.stmts,
+        compiled_classes,
+        &mut candidates,
+        &mut decl_counts,
+    );
+    for s in &proto.body.stmts {
+        walk_stmt_assigns(s, &mut reassigned);
+    }
+
+    candidates.retain(|name, cname| {
+        !param_names.contains(name)
+            && !param_names.contains(cname)
+            && !decl_counts.contains_key(cname)
+            && !boxed_set.contains(name)
+            && !reassigned.contains(name)
+            && decl_counts.get(name).copied().unwrap_or(0) == 1
+    });
+    candidates
+}
+
+/// Detect non-escaping leaf local closures (`let f = fn(params) { ... }`) whose
+/// captures are read-only and whose sole uses are direct exact-arity calls `f(...)` (`AOT-8`).
+/// Returns the AST pointer addresses (`&FnProto as *const FnProto as usize`) eligible for
+/// zero-allocation direct calls and unboxed capture passing.
+fn collect_nonescaping_closures(proto: &FnProto) -> HashSet<usize> {
+    let mut param_names: HashSet<String> = proto.params.iter().map(|p| p.name.clone()).collect();
+    param_names.insert("self".to_string());
+    // name -> (fn_proto_ptr, param_count)
+    let mut cands: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut decl_counts: HashMap<String, usize> = HashMap::new();
+    let mut escaped: HashSet<String> = HashSet::new();
+    let mut allowed_callee_ptrs: HashSet<usize> = HashSet::new();
+
+    fn assigns_any(stmts: &[Stmt], targets: &HashSet<String>) -> bool {
+        fn expr_assigns(e: &Expr, targets: &HashSet<String>) -> bool {
+            match e {
+                Expr::Assign { target, value, .. } => {
+                    if let Expr::Ident(n, _) = target.as_ref() {
+                        if targets.contains(n) {
+                            return true;
+                        }
+                    }
+                    expr_assigns(target, targets) || expr_assigns(value, targets)
+                }
+                Expr::Unary { expr, .. }
+                | Expr::Await(expr, _)
+                | Expr::Propagate(expr, _)
+                | Expr::NamedArg { value: expr, .. }
+                | Expr::Field { object: expr, .. }
+                | Expr::OptField { object: expr, .. }
+                | Expr::Spawn { callable: expr, .. } => expr_assigns(expr, targets),
+                Expr::Binary { l, r, .. }
+                | Expr::Logical { l, r, .. }
+                | Expr::Coalesce { l, r, .. }
+                | Expr::Index {
+                    object: l,
+                    index: r,
+                    ..
+                } => expr_assigns(l, targets) || expr_assigns(r, targets),
+                Expr::Call { callee, args, .. } => {
+                    expr_assigns(callee, targets) || args.iter().any(|a| expr_assigns(a, targets))
+                }
+                Expr::Method { object, args, .. } => {
+                    expr_assigns(object, targets) || args.iter().any(|a| expr_assigns(a, targets))
+                }
+                Expr::New { args, .. } | Expr::List(args, _) | Expr::SuperCall { args, .. } => {
+                    args.iter().any(|a| expr_assigns(a, targets))
+                }
+                Expr::If {
+                    cond, then, els, ..
+                } => {
+                    expr_assigns(cond, targets)
+                        || assigns_any(&then.stmts, targets)
+                        || els.as_ref().is_some_and(|b| assigns_any(&b.stmts, targets))
+                }
+                Expr::Match {
+                    scrutinee, arms, ..
+                } => {
+                    expr_assigns(scrutinee, targets)
+                        || arms.iter().any(|a| {
+                            a.guard.as_ref().is_some_and(|g| expr_assigns(g, targets))
+                                || assigns_any(&a.body.stmts, targets)
+                        })
+                }
+                Expr::Fn(_) => true,
+                _ => false,
+            }
+        }
+        for s in stmts {
+            let hit = match s {
+                Stmt::Let { value: Some(e), .. }
+                | Stmt::Const { value: e, .. }
+                | Stmt::LetTuple { value: e, .. }
+                | Stmt::Expr(e)
+                | Stmt::Throw { value: e, .. }
+                | Stmt::Return { value: Some(e), .. }
+                | Stmt::Spawn { callable: e, .. } => expr_assigns(e, targets),
+                Stmt::Yield { value, .. } => expr_assigns(value, targets),
+                Stmt::If {
+                    cond,
+                    then,
+                    elifs,
+                    els,
+                    ..
+                } => {
+                    expr_assigns(cond, targets)
+                        || assigns_any(&then.stmts, targets)
+                        || elifs.iter().any(|(c, b)| {
+                            expr_assigns(c, targets) || assigns_any(&b.stmts, targets)
+                        })
+                        || els.as_ref().is_some_and(|b| assigns_any(&b.stmts, targets))
+                }
+                Stmt::While { cond, body, .. } => {
+                    expr_assigns(cond, targets) || assigns_any(&body.stmts, targets)
+                }
+                Stmt::ForIn { iter, body, .. } => {
+                    expr_assigns(iter, targets) || assigns_any(&body.stmts, targets)
+                }
+                Stmt::ForC {
+                    init,
+                    cond,
+                    post,
+                    body,
+                    ..
+                } => {
+                    assigns_any(std::slice::from_ref(init), targets)
+                        || expr_assigns(cond, targets)
+                        || expr_assigns(post, targets)
+                        || assigns_any(&body.stmts, targets)
+                }
+                Stmt::Try {
+                    body,
+                    catch,
+                    finally,
+                    ..
+                } => {
+                    assigns_any(&body.stmts, targets)
+                        || catch
+                            .as_ref()
+                            .is_some_and(|c| assigns_any(&c.body.stmts, targets))
+                        || finally
+                            .as_ref()
+                            .is_some_and(|b| assigns_any(&b.stmts, targets))
+                }
+                Stmt::Fn(_) => true,
+                _ => false,
+            };
+            if hit {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn walk_decls(
+        stmts: &[Stmt],
+        cands: &mut HashMap<String, (usize, usize)>,
+        decl_counts: &mut HashMap<String, usize>,
+    ) {
+        for s in stmts {
+            match s {
+                Stmt::Let { name, value, .. } => {
+                    *decl_counts.entry(name.clone()).or_insert(0) += 1;
+                    if let Some(Expr::Fn(fp)) = value {
+                        let caps: HashSet<String> = capture_list(fp).into_iter().collect();
+                        let has_nested = {
+                            let mut nv = Vec::new();
+                            nested_fns_block(&fp.body.stmts, &mut nv);
+                            !nv.is_empty()
+                        };
+                        let ok = !fp.is_async
+                            && fp.params.iter().all(|p| p.default.is_none())
+                            && !has_nested
+                            && !caps.contains(name)
+                            && !block_contains_call_or_alloc(&fp.body.stmts)
+                            && !block_contains_loop(&fp.body.stmts)
+                            && !assigns_any(&fp.body.stmts, &caps);
+                        if ok {
+                            cands.insert(
+                                name.clone(),
+                                (fp.as_ref() as *const FnProto as usize, fp.params.len()),
+                            );
+                        }
+                    }
+                }
+                Stmt::Const { name, .. } => {
+                    *decl_counts.entry(name.clone()).or_insert(0) += 1;
+                }
+                Stmt::If {
+                    then, elifs, els, ..
+                } => {
+                    walk_decls(&then.stmts, cands, decl_counts);
+                    for (_, b) in elifs {
+                        walk_decls(&b.stmts, cands, decl_counts);
+                    }
+                    if let Some(b) = els {
+                        walk_decls(&b.stmts, cands, decl_counts);
+                    }
+                }
+                Stmt::While { body, .. } | Stmt::ForIn { body, .. } | Stmt::ForC { body, .. } => {
+                    walk_decls(&body.stmts, cands, decl_counts);
+                }
+                Stmt::Block(b) => walk_decls(&b.stmts, cands, decl_counts),
+                Stmt::Try {
+                    body,
+                    catch,
+                    finally,
+                    ..
+                } => {
+                    walk_decls(&body.stmts, cands, decl_counts);
+                    if let Some(c) = catch {
+                        *decl_counts.entry(c.name.clone()).or_insert(0) += 1;
+                        walk_decls(&c.body.stmts, cands, decl_counts);
+                    }
+                    if let Some(b) = finally {
+                        walk_decls(&b.stmts, cands, decl_counts);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn scan_uses_expr(
+        e: &Expr,
+        cands: &HashMap<String, (usize, usize)>,
+        escaped: &mut HashSet<String>,
+        allowed_callee_ptrs: &mut HashSet<usize>,
+    ) {
+        match e {
+            Expr::Ident(n, _) => {
+                let ptr = e as *const Expr as usize;
+                if cands.contains_key(n) && !allowed_callee_ptrs.contains(&ptr) {
+                    escaped.insert(n.clone());
+                }
+            }
+            Expr::Call {
+                callee,
+                type_args,
+                args,
+                ..
+            } => {
+                if type_args.is_empty() {
+                    if let Expr::Ident(n, _) = callee.as_ref() {
+                        if let Some(&(_, arity)) = cands.get(n) {
+                            if args.len() == arity {
+                                allowed_callee_ptrs.insert(callee.as_ref() as *const Expr as usize);
+                            }
+                        }
+                    }
+                }
+                scan_uses_expr(callee, cands, escaped, allowed_callee_ptrs);
+                for a in args {
+                    scan_uses_expr(a, cands, escaped, allowed_callee_ptrs);
+                }
+            }
+            Expr::Fn(fp) => {
+                // If any other closure captures a candidate, it escapes.
+                for cn in capture_list(fp) {
+                    if cands.contains_key(&cn) {
+                        escaped.insert(cn);
+                    }
+                }
+            }
+            Expr::Assign { target, value, .. } => {
+                if let Expr::Ident(n, _) = target.as_ref() {
+                    if cands.contains_key(n) {
+                        escaped.insert(n.clone());
+                    }
+                }
+                scan_uses_expr(target, cands, escaped, allowed_callee_ptrs);
+                scan_uses_expr(value, cands, escaped, allowed_callee_ptrs);
+            }
+            Expr::Unary { expr, .. }
+            | Expr::Await(expr, _)
+            | Expr::Propagate(expr, _)
+            | Expr::NamedArg { value: expr, .. }
+            | Expr::Field { object: expr, .. }
+            | Expr::OptField { object: expr, .. }
+            | Expr::Spawn { callable: expr, .. } => {
+                scan_uses_expr(expr, cands, escaped, allowed_callee_ptrs);
+            }
+            Expr::Binary { l, r, .. }
+            | Expr::Logical { l, r, .. }
+            | Expr::Coalesce { l, r, .. }
+            | Expr::Index {
+                object: l,
+                index: r,
+                ..
+            } => {
+                scan_uses_expr(l, cands, escaped, allowed_callee_ptrs);
+                scan_uses_expr(r, cands, escaped, allowed_callee_ptrs);
+            }
+            Expr::Method { object, args, .. } => {
+                scan_uses_expr(object, cands, escaped, allowed_callee_ptrs);
+                for a in args {
+                    scan_uses_expr(a, cands, escaped, allowed_callee_ptrs);
+                }
+            }
+            Expr::New { args, .. } | Expr::List(args, _) | Expr::SuperCall { args, .. } => {
+                for a in args {
+                    scan_uses_expr(a, cands, escaped, allowed_callee_ptrs);
+                }
+            }
+            Expr::If {
+                cond, then, els, ..
+            } => {
+                scan_uses_expr(cond, cands, escaped, allowed_callee_ptrs);
+                scan_uses_stmts(&then.stmts, cands, escaped, allowed_callee_ptrs);
+                if let Some(b) = els {
+                    scan_uses_stmts(&b.stmts, cands, escaped, allowed_callee_ptrs);
+                }
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                scan_uses_expr(scrutinee, cands, escaped, allowed_callee_ptrs);
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        scan_uses_expr(g, cands, escaped, allowed_callee_ptrs);
+                    }
+                    scan_uses_stmts(&a.body.stmts, cands, escaped, allowed_callee_ptrs);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_uses_stmts(
+        stmts: &[Stmt],
+        cands: &HashMap<String, (usize, usize)>,
+        escaped: &mut HashSet<String>,
+        allowed_callee_ptrs: &mut HashSet<usize>,
+    ) {
+        for s in stmts {
+            match s {
+                Stmt::Let {
+                    name,
+                    value: Some(Expr::Fn(fp)),
+                    ..
+                } if cands
+                    .get(name)
+                    .is_some_and(|&(p, _)| p == (fp.as_ref() as *const FnProto as usize)) => {}
+                Stmt::Let { value: Some(e), .. }
+                | Stmt::Const { value: e, .. }
+                | Stmt::LetTuple { value: e, .. }
+                | Stmt::Expr(e)
+                | Stmt::Throw { value: e, .. }
+                | Stmt::Return { value: Some(e), .. }
+                | Stmt::Spawn { callable: e, .. } => {
+                    scan_uses_expr(e, cands, escaped, allowed_callee_ptrs);
+                }
+                Stmt::Yield { value, .. } => {
+                    scan_uses_expr(value, cands, escaped, allowed_callee_ptrs);
+                }
+                Stmt::If {
+                    cond,
+                    then,
+                    elifs,
+                    els,
+                    ..
+                } => {
+                    scan_uses_expr(cond, cands, escaped, allowed_callee_ptrs);
+                    scan_uses_stmts(&then.stmts, cands, escaped, allowed_callee_ptrs);
+                    for (c, b) in elifs {
+                        scan_uses_expr(c, cands, escaped, allowed_callee_ptrs);
+                        scan_uses_stmts(&b.stmts, cands, escaped, allowed_callee_ptrs);
+                    }
+                    if let Some(b) = els {
+                        scan_uses_stmts(&b.stmts, cands, escaped, allowed_callee_ptrs);
+                    }
+                }
+                Stmt::While { cond, body, .. } => {
+                    scan_uses_expr(cond, cands, escaped, allowed_callee_ptrs);
+                    scan_uses_stmts(&body.stmts, cands, escaped, allowed_callee_ptrs);
+                }
+                Stmt::ForIn { iter, body, .. } => {
+                    scan_uses_expr(iter, cands, escaped, allowed_callee_ptrs);
+                    scan_uses_stmts(&body.stmts, cands, escaped, allowed_callee_ptrs);
+                }
+                Stmt::ForC {
+                    init,
+                    cond,
+                    post,
+                    body,
+                    ..
+                } => {
+                    scan_uses_stmts(
+                        std::slice::from_ref(init),
+                        cands,
+                        escaped,
+                        allowed_callee_ptrs,
+                    );
+                    scan_uses_expr(cond, cands, escaped, allowed_callee_ptrs);
+                    scan_uses_expr(post, cands, escaped, allowed_callee_ptrs);
+                    scan_uses_stmts(&body.stmts, cands, escaped, allowed_callee_ptrs);
+                }
+                Stmt::Block(b) => {
+                    scan_uses_stmts(&b.stmts, cands, escaped, allowed_callee_ptrs);
+                }
+                Stmt::Try {
+                    body,
+                    catch,
+                    finally,
+                    ..
+                } => {
+                    scan_uses_stmts(&body.stmts, cands, escaped, allowed_callee_ptrs);
+                    if let Some(c) = catch {
+                        scan_uses_stmts(&c.body.stmts, cands, escaped, allowed_callee_ptrs);
+                    }
+                    if let Some(b) = finally {
+                        scan_uses_stmts(&b.stmts, cands, escaped, allowed_callee_ptrs);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    walk_decls(&proto.body.stmts, &mut cands, &mut decl_counts);
+    if cands.is_empty() {
+        return HashSet::new();
+    }
+    scan_uses_stmts(
+        &proto.body.stmts,
+        &cands,
+        &mut escaped,
+        &mut allowed_callee_ptrs,
+    );
+    let mut out = HashSet::new();
+    for (name, (ptr_id, _)) in cands {
+        if !param_names.contains(&name)
+            && !escaped.contains(&name)
+            && decl_counts.get(&name).copied().unwrap_or(0) == 1
+        {
+            out.insert(ptr_id);
+        }
+    }
+    out
 }
 
 fn collect_used_stdlib_groups(program: &Program) -> Vec<&'static str> {
@@ -15517,6 +17468,281 @@ fn stmt_contains_call_or_alloc(s: &Stmt) -> bool {
 
 fn block_contains_call_or_alloc(stmts: &[Stmt]) -> bool {
     stmts.iter().any(stmt_contains_call_or_alloc)
+}
+
+fn program_contains_spawn(program: &Program) -> bool {
+    fn expr_has_spawn(e: &Expr) -> bool {
+        match e {
+            Expr::Spawn { .. } => true,
+            Expr::Fn(p) => block_has_spawn(&p.body.stmts),
+            Expr::Unary { expr, .. }
+            | Expr::Await(expr, _)
+            | Expr::Propagate(expr, _)
+            | Expr::NamedArg { value: expr, .. }
+            | Expr::Field { object: expr, .. }
+            | Expr::OptField { object: expr, .. } => expr_has_spawn(expr),
+            Expr::Binary { l, r, .. }
+            | Expr::Logical { l, r, .. }
+            | Expr::Coalesce { l, r, .. }
+            | Expr::Index {
+                object: l,
+                index: r,
+                ..
+            }
+            | Expr::Assign {
+                target: l,
+                value: r,
+                ..
+            } => expr_has_spawn(l) || expr_has_spawn(r),
+            Expr::Call { callee, args, .. } => {
+                expr_has_spawn(callee) || args.iter().any(expr_has_spawn)
+            }
+            Expr::Method { object, args, .. } => {
+                expr_has_spawn(object) || args.iter().any(expr_has_spawn)
+            }
+            Expr::New { args, .. } | Expr::List(args, _) | Expr::SuperCall { args, .. } => {
+                args.iter().any(expr_has_spawn)
+            }
+            Expr::If {
+                cond, then, els, ..
+            } => {
+                expr_has_spawn(cond)
+                    || block_has_spawn(&then.stmts)
+                    || els.as_ref().is_some_and(|b| block_has_spawn(&b.stmts))
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                expr_has_spawn(scrutinee)
+                    || arms.iter().any(|arm| {
+                        arm.guard.as_ref().is_some_and(expr_has_spawn)
+                            || block_has_spawn(&arm.body.stmts)
+                    })
+            }
+            _ => false,
+        }
+    }
+    fn stmt_has_spawn(s: &Stmt) -> bool {
+        match s {
+            Stmt::Spawn { .. } => true,
+            Stmt::Let { value: Some(e), .. }
+            | Stmt::Const { value: e, .. }
+            | Stmt::LetTuple { value: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Throw { value: e, .. }
+            | Stmt::Return { value: Some(e), .. } => expr_has_spawn(e),
+            Stmt::Yield { value: e, .. } => expr_has_spawn(e),
+            Stmt::Fn(p) => block_has_spawn(&p.body.stmts),
+            Stmt::Class(c) => c.methods.iter().any(|m| block_has_spawn(&m.body.stmts)),
+            Stmt::If {
+                cond,
+                then,
+                elifs,
+                els,
+                ..
+            } => {
+                expr_has_spawn(cond)
+                    || block_has_spawn(&then.stmts)
+                    || elifs
+                        .iter()
+                        .any(|(c, b)| expr_has_spawn(c) || block_has_spawn(&b.stmts))
+                    || els.as_ref().is_some_and(|b| block_has_spawn(&b.stmts))
+            }
+            Stmt::While { cond, body, .. } => expr_has_spawn(cond) || block_has_spawn(&body.stmts),
+            Stmt::ForIn { iter, body, .. } => expr_has_spawn(iter) || block_has_spawn(&body.stmts),
+            Stmt::ForC {
+                init,
+                cond,
+                post,
+                body,
+                ..
+            } => {
+                stmt_has_spawn(init)
+                    || expr_has_spawn(cond)
+                    || expr_has_spawn(post)
+                    || block_has_spawn(&body.stmts)
+            }
+            Stmt::Block(b) => block_has_spawn(&b.stmts),
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+                ..
+            } => {
+                block_has_spawn(&body.stmts)
+                    || catch
+                        .as_ref()
+                        .is_some_and(|c| block_has_spawn(&c.body.stmts))
+                    || finally.as_ref().is_some_and(|f| block_has_spawn(&f.stmts))
+            }
+            _ => false,
+        }
+    }
+    fn block_has_spawn(stmts: &[Stmt]) -> bool {
+        stmts.iter().any(stmt_has_spawn)
+    }
+    block_has_spawn(&program.stmts)
+}
+
+/// Collect single-declaration top-level `let` / non-scalar `const` names eligible
+/// for direct static `[K x ValueV2]` LLVM storage (`AOT-4`).
+fn collect_static_global_names(
+    program: &Program,
+    top_consts: &HashMap<String, Expr>,
+) -> Vec<String> {
+    let mut decl_counts: HashMap<String, usize> = HashMap::new();
+    let mut class_names: HashSet<String> = HashSet::new();
+    for s in &program.stmts {
+        match s {
+            Stmt::Let { name, .. } | Stmt::Const { name, .. } => {
+                *decl_counts.entry(name.clone()).or_insert(0) += 1;
+            }
+            Stmt::Fn(p) => {
+                if let Some(n) = &p.name {
+                    *decl_counts.entry(n.clone()).or_insert(0) += 1;
+                }
+            }
+            Stmt::Class(c) => {
+                *decl_counts.entry(c.name.clone()).or_insert(0) += 1;
+                class_names.insert(c.name.clone());
+            }
+            Stmt::Interface(i) => {
+                *decl_counts.entry(i.name.clone()).or_insert(0) += 1;
+            }
+            Stmt::Enum(e) => {
+                *decl_counts.entry(e.name.clone()).or_insert(0) += 1;
+            }
+            Stmt::LetTuple { names, .. } => {
+                for n in names {
+                    *decl_counts.entry(n.clone()).or_insert(0) += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for s in &program.stmts {
+        match s {
+            Stmt::Let { name, value, .. } => {
+                if name == "main"
+                    || decl_counts.get(name).copied() != Some(1)
+                    || top_consts.contains_key(name)
+                {
+                    continue;
+                }
+                if let Some(Expr::Ident(target, _)) = value {
+                    if class_names.contains(target) {
+                        continue;
+                    }
+                }
+                out.push(name.clone());
+            }
+            Stmt::Const { name, value, .. } => {
+                if name == "main"
+                    || decl_counts.get(name).copied() != Some(1)
+                    || top_consts.contains_key(name)
+                {
+                    continue;
+                }
+                if let Expr::Ident(target, _) = value {
+                    if class_names.contains(target) {
+                        continue;
+                    }
+                }
+                out.push(name.clone());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Collect single-declaration, never-reassigned top-level functions eligible for
+/// direct `f_chk -> i8` LLVM calls (`name, max_arity, min_arity, needs_depth`).
+fn collect_top_direct_fn_specs(program: &Program) -> Vec<(String, usize, usize, bool)> {
+    fn block_has_yield(stmts: &[Stmt]) -> bool {
+        stmts.iter().any(|s| match s {
+            Stmt::Yield { .. } => true,
+            Stmt::If {
+                then, elifs, els, ..
+            } => {
+                block_has_yield(&then.stmts)
+                    || elifs.iter().any(|(_, b)| block_has_yield(&b.stmts))
+                    || els.as_ref().is_some_and(|b| block_has_yield(&b.stmts))
+            }
+            Stmt::While { body, .. } | Stmt::ForIn { body, .. } | Stmt::ForC { body, .. } => {
+                block_has_yield(&body.stmts)
+            }
+            Stmt::Block(b) => block_has_yield(&b.stmts),
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+                ..
+            } => {
+                block_has_yield(&body.stmts)
+                    || catch
+                        .as_ref()
+                        .is_some_and(|c| block_has_yield(&c.body.stmts))
+                    || finally.as_ref().is_some_and(|f| block_has_yield(&f.stmts))
+            }
+            _ => false,
+        })
+    }
+
+    let mut decl_counts: HashMap<String, usize> = HashMap::new();
+    for s in &program.stmts {
+        match s {
+            Stmt::Let { name, .. } | Stmt::Const { name, .. } => {
+                *decl_counts.entry(name.clone()).or_insert(0) += 1;
+            }
+            Stmt::Fn(p) => {
+                if let Some(n) = &p.name {
+                    *decl_counts.entry(n.clone()).or_insert(0) += 1;
+                }
+            }
+            Stmt::Class(c) => {
+                *decl_counts.entry(c.name.clone()).or_insert(0) += 1;
+            }
+            Stmt::Interface(i) => {
+                *decl_counts.entry(i.name.clone()).or_insert(0) += 1;
+            }
+            Stmt::Enum(e) => {
+                *decl_counts.entry(e.name.clone()).or_insert(0) += 1;
+            }
+            Stmt::LetTuple { names, .. } => {
+                for n in names {
+                    *decl_counts.entry(n.clone()).or_insert(0) += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    for s in &program.stmts {
+        let Stmt::Fn(f) = s else { continue };
+        let Some(ref name) = f.name else { continue };
+        if name == "main"
+            || !f.type_params.is_empty()
+            || f.is_extern
+            || f.is_async
+            || decl_counts.get(name).copied() != Some(1)
+            || block_has_yield(&f.body.stmts)
+        {
+            continue;
+        }
+        if program
+            .stmts
+            .iter()
+            .any(|st| stmt_mentions_assign_target(st, name))
+        {
+            continue;
+        }
+        let needs_depth = block_contains_call_or_alloc(&f.body.stmts);
+        out.push((name.clone(), f.params.len(), f.min_arity(), needs_depth));
+    }
+    out
 }
 
 /// Compile a checked program to an LLVM module.

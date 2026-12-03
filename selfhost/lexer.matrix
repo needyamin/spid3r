@@ -1087,11 +1087,17 @@ public fn lex_all(src) {
     return lex_all_depth(src, 0);
 }
 
+fn get_pos() -> int { return POS; }
+fn get_line() -> int { return LINE; }
+fn get_col() -> int { return COL; }
+
 // The interpolation-hole validator lexes with the capture's nesting depth
 // (Lexer::with_depth in the oracle) so pathological nesting is bounded.
 public fn lex_all_depth(src, depth) {
-    BS = bytes(src);
-    N = BS.len();
+    let bs = bytes(src);
+    let n = bs.len();
+    BS = bs;
+    N = n;
     POS = 0;
     LINE = 1;
     COL = 1;
@@ -1099,13 +1105,163 @@ public fn lex_all_depth(src, depth) {
     RECORD_COMMENTS = false;
     COMMENTS = [];
     LAST_TOK_START = 0;
+    let p = 0;
+    let line = 1;
+    let col = 1;
     // The oracle skips a UTF-8 BOM without moving line/col.
-    if N >= 3 and BS[0] == 239 and BS[1] == 187 and BS[2] == 191 {
+    if n >= 3 and bs[0] == 239 and bs[1] == 187 and bs[2] == 191 {
+        p = 3;
         POS = 3;
     }
+    let kws = KEYWORDS;
     let toks = [];
     while true {
+        while p < n {
+            let tc = bs[p];
+            if tc == 32 or tc == 9 or tc == 13 {
+                p += 1;
+                col += 1;
+            } else if tc == 10 {
+                p += 1;
+                line += 1;
+                col = 1;
+            } else if tc == 47 and p + 1 < n and bs[p + 1] == 47 {
+                while p < n and bs[p] != 10 {
+                    let cb = bs[p];
+                    p += 1;
+                    if (cb & 192) != 128 {
+                        col += 1;
+                    }
+                }
+            } else if (tc == 47 and p + 1 < n and bs[p + 1] == 42) or (tc == 35 and line == 1 and col == 1 and p + 1 < n and bs[p + 1] == 33) {
+                POS = p;
+                LINE = line;
+                COL = col;
+                skip_trivia();
+                p = get_pos();
+                line = get_line();
+                col = get_col();
+                break;
+            } else {
+                break;
+            }
+        }
+        if p >= n {
+            POS = p;
+            LINE = line;
+            COL = col;
+            LAST_TOK_START = p;
+            toks.push([K_EOF, null, line, col, 0]);
+            return toks;
+        }
+        let start = p;
+        let sl = line;
+        let sc = col;
+        let c = bs[start];
+        if (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 {
+            if not (c == 114 and ((start + 1 < n and bs[start + 1] == 34) or (start + 2 < n and bs[start + 1] == 35 and bs[start + 2] == 34))) {
+                p = start + 1;
+                while p < n {
+                    let b = bs[p];
+                    if (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95 {
+                        p += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let s = bs.slice(start, p).to_string().unwrap();
+                let tlen = p - start;
+                col = sc + tlen;
+                if kws.has(s) {
+                    toks.push([K_KW, s, sl, sc, tlen]);
+                } else {
+                    toks.push([K_IDENT, s, sl, sc, tlen]);
+                }
+                continue;
+            }
+        }
+        if c >= 48 and c <= 57 {
+            let dval = c - 48;
+            let dp = start + 1;
+            let plain_int = true;
+            if c == 48 and dp < n {
+                let nb = bs[dp];
+                if (nb >= 48 and nb <= 57) or nb == 120 or nb == 88 or nb == 98 or nb == 66 or nb == 111 or nb == 79 or nb == 95 or nb == 46 or nb == 101 or nb == 69 or nb == 110 {
+                    plain_int = false;
+                }
+            } else {
+                while dp < n {
+                    let nb = bs[dp];
+                    if nb >= 48 and nb <= 57 {
+                        if dp - start >= 18 {
+                            plain_int = false;
+                            break;
+                        }
+                        dval = dval * 10 + (nb - 48);
+                        dp += 1;
+                    } else if nb == 95 or nb == 101 or nb == 69 or nb == 110 or (nb == 46 and dp + 1 < n and bs[dp + 1] >= 48 and bs[dp + 1] <= 57) {
+                        plain_int = false;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if plain_int {
+                let tlen = dp - start;
+                p = dp;
+                col = sc + tlen;
+                toks.push([K_INT, dval, sl, sc, tlen]);
+                continue;
+            }
+        }
+        if c == 34 {
+            let sp = start + 1;
+            let plain_str = true;
+            while sp < n {
+                let sb = bs[sp];
+                if sb == 34 {
+                    break;
+                }
+                if sb == 92 or sb == 123 or sb == 10 or sb >= 128 {
+                    plain_str = false;
+                    break;
+                }
+                sp += 1;
+            }
+            if plain_str and sp < n and bs[sp] == 34 {
+                let s = bs.slice(start + 1, sp).to_string().unwrap();
+                let tlen = (sp + 1) - start;
+                p = sp + 1;
+                col = sc + tlen;
+                toks.push([K_STR, s, sl, sc, tlen]);
+                continue;
+            }
+        }
+        let sk = -1;
+        if c == 40 { sk = K_LPAREN; }
+        else if c == 41 { sk = K_RPAREN; }
+        else if c == 59 { sk = K_SEMI; }
+        else if c == 44 { sk = K_COMMA; }
+        else if c == 123 { sk = K_LBRACE; }
+        else if c == 125 { sk = K_RBRACE; }
+        else if c == 46 { sk = K_DOT; }
+        else if c == 91 { sk = K_LBRACKET; }
+        else if c == 93 { sk = K_RBRACKET; }
+        else if c == 58 { sk = K_COLON; }
+        if sk >= 0 {
+            p = start + 1;
+            col = sc + 1;
+            toks.push([sk, null, sl, sc, 1]);
+            continue;
+        }
+        POS = p;
+        LINE = line;
+        COL = col;
         let t = next_token();
+        p = get_pos();
+        line = get_line();
+        col = get_col();
         toks.push(t);
         if t[0] == K_EOF {
             return toks;

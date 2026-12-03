@@ -1917,8 +1917,8 @@ impl Interp {
         match obj {
             Value::Instance(inst) => {
                 let ib = inst.lock().unwrap();
-                match ib.fields.get(name) {
-                    Some(v) => Ok(v.clone()),
+                match ib.class.slot_index.get(name) {
+                    Some(&slot) => Ok(ib.slots[slot].clone()),
                     None => Err(self.rt(
                         span,
                         format!("instance of {} has no field '{}'", ib.class.name, name),
@@ -1926,9 +1926,8 @@ impl Interp {
                 }
             }
             Value::Map(m) => {
-                let key = crate::value::MapKey::Str(name.into());
                 let guard = m.lock().unwrap();
-                match guard.find(&key) {
+                match guard.find_str(name) {
                     Some(i) => Ok(guard.entries[i].1.clone()),
                     None => {
                         Err(self.rt(span, crate::value::collections::missing_map_key_str(name)))
@@ -1943,9 +1942,9 @@ impl Interp {
         match obj {
             Value::Instance(inst) => {
                 let mut ib = inst.lock().unwrap();
-                match ib.fields.get_mut(name) {
+                match ib.class.slot_index.get(name).copied() {
                     Some(slot) => {
-                        *slot = v;
+                        ib.slots[slot] = v;
                         Ok(())
                     }
                     None => Err(self.rt(
@@ -2283,15 +2282,10 @@ impl Interp {
         )
     }
 
-    /// Walk the class chain looking for a method.
+    /// O(1) lookup in the flattened MRO method table (`TR-1`).
+    #[inline]
     fn find_method(class: &Arc<crate::value::ClassData>, name: &str) -> Option<Arc<FunctionData>> {
-        if let Some((_, fd)) = class.methods.get(name) {
-            return Some(fd.clone());
-        }
-        match &class.parent {
-            Some(p) => Self::find_method(p, name),
-            None => None,
-        }
+        class.flat_methods.get(name).map(|(_, fd)| fd.clone())
     }
 
     pub fn new_instance(
@@ -2300,22 +2294,10 @@ impl Interp {
         args: Vec<Value>,
         span: &Span,
     ) -> Result<Value, Flow> {
-        let mut fields = HashMap::new();
-        // fields from the whole chain, defaulting to null
-        let mut cur: Option<Arc<crate::value::ClassData>> = Some(class.clone());
-        let mut chain: Vec<Arc<crate::value::ClassData>> = Vec::new();
-        while let Some(c) = cur {
-            cur = c.parent.clone();
-            chain.push(c);
-        }
-        for c in chain.iter().rev() {
-            for (fname, _) in &c.fields {
-                fields.insert(fname.clone(), Value::Null);
-            }
-        }
+        let slots = vec![Value::Null; class.slot_names.len()];
         let instance = crate::value::new_ref(InstanceData {
             class: class.clone(),
-            fields,
+            slots,
         });
         let obj = Value::Instance(instance.clone());
         // run the constructor (child first, then up the chain)
@@ -2593,6 +2575,16 @@ impl Interp {
             .lock()
             .unwrap()
             .push((TraceCallee::Method(class.clone(), fd.clone()), span.clone()));
+        if let Some(rfn) = fast::get_or_resolve(&fd) {
+            let result = if args.is_empty() {
+                self.exec_resolved_fn_1(&fd, &rfn, recv, span)
+            } else {
+                self.exec_resolved_fn_with_self(&fd, &rfn, recv, args, span)
+            };
+            self.call_stack.lock().unwrap().pop();
+            self.depth.fetch_sub(1, Ordering::Relaxed);
+            return result;
+        }
         let obj = recv;
         let mut vars =
             FxHashMap::with_capacity_and_hasher(fd.proto.params.len(), Default::default());

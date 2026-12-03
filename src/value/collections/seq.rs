@@ -251,6 +251,44 @@ impl VecData {
         true
     }
 
+    /// Safe slice view over the unboxed dense `i64` mirror (materializes lazily
+    /// when every element is `Value::Int`, invalidated automatically on mutation).
+    #[inline]
+    pub fn ensure_dense_i64_slice(&mut self) -> Option<&[i64]> {
+        if self.dense_i64.is_none() {
+            let mut buf = Vec::with_capacity(self.items.len());
+            for it in &self.items {
+                if let Value::Int(n) = *it {
+                    buf.push(n);
+                } else {
+                    return None;
+                }
+            }
+            self.dense_f64 = None;
+            self.dense_i64 = Some(buf);
+        }
+        self.dense_i64.as_deref()
+    }
+
+    /// Safe slice view over the unboxed dense `f64` mirror (materializes lazily
+    /// when every element is `Value::Float`, invalidated automatically on mutation).
+    #[inline]
+    pub fn ensure_dense_f64_slice(&mut self) -> Option<&[f64]> {
+        if self.dense_f64.is_none() {
+            let mut buf = Vec::with_capacity(self.items.len());
+            for it in &self.items {
+                if let Value::Float(f) = *it {
+                    buf.push(f);
+                } else {
+                    return None;
+                }
+            }
+            self.dense_i64 = None;
+            self.dense_f64 = Some(buf);
+        }
+        self.dense_f64.as_deref()
+    }
+
     /// Ensure an unboxed dense `i64` mirror of `items` exists when every
     /// element is `Value::Int`, returning `(ptr, len, gen)`.
     pub fn ensure_dense_i64(&mut self) -> Option<(*const i64, usize, u64)> {
@@ -2620,14 +2658,20 @@ pub fn track_reachable_untracked(root: &Value) {
                     if g.gc_tracked {
                         None
                     } else {
-                        g.gc_tracked = true;
-                        Some(
-                            g.as_slice()
-                                .iter()
-                                .filter(|x| !is_non_recursive_scalar(x))
-                                .cloned()
-                                .collect::<Vec<_>>(),
-                        )
+                        let children: Vec<Value> = g
+                            .as_slice()
+                            .iter()
+                            .filter(|x| !is_non_recursive_scalar(x))
+                            .cloned()
+                            .collect();
+                        if children.is_empty() {
+                            // Out-degree 0: scalar-only leaf list cannot form or hold a cycle;
+                            // `needs_track_for` will promote it if a container is ever inserted.
+                            None
+                        } else {
+                            g.gc_tracked = true;
+                            Some(children)
+                        }
                     }
                 };
                 if let Some(children) = extra {
@@ -2641,14 +2685,19 @@ pub fn track_reachable_untracked(root: &Value) {
                     if g.gc_tracked {
                         None
                     } else {
-                        g.gc_tracked = true;
-                        Some(
-                            g.entries
-                                .iter()
-                                .filter(|(_, x)| !is_non_recursive_scalar(x))
-                                .map(|(_, x)| x.clone())
-                                .collect::<Vec<_>>(),
-                        )
+                        let children: Vec<Value> = g
+                            .entries
+                            .iter()
+                            .filter(|(_, x)| !is_non_recursive_scalar(x))
+                            .map(|(_, x)| x.clone())
+                            .collect();
+                        if children.is_empty() {
+                            // Out-degree 0: scalar-only leaf map cannot form or hold a cycle.
+                            None
+                        } else {
+                            g.gc_tracked = true;
+                            Some(children)
+                        }
                     }
                 };
                 if let Some(children) = extra {
@@ -2665,15 +2714,33 @@ pub fn track_reachable_untracked(root: &Value) {
     }
 }
 
-/// Ensure a non-scalar container inserted into another container is GC-tracked.
+/// Ensure a non-scalar container inserted into another container is GC-tracked
+/// if it contains any non-scalar children (scalar-only leaves have out-degree 0
+/// and cannot participate in reference cycles).
 #[inline]
 pub fn track_if_untracked(val: &Value) {
     match val {
-        Value::List(d) | Value::VecDyn(d) if !crate::value::lock_ref(d).gc_tracked => {
-            track_reachable_untracked(val);
+        Value::List(d) | Value::VecDyn(d) => {
+            let needs = if let Some(g) = d.try_borrow_single_thread() {
+                !g.gc_tracked && g.as_slice().iter().any(|x| !is_non_recursive_scalar(x))
+            } else {
+                let g = crate::value::lock_ref(d);
+                !g.gc_tracked && g.as_slice().iter().any(|x| !is_non_recursive_scalar(x))
+            };
+            if needs {
+                track_reachable_untracked(val);
+            }
         }
-        Value::Map(m) if !crate::value::lock_ref(m).gc_tracked => {
-            track_reachable_untracked(val);
+        Value::Map(m) => {
+            let needs = if let Some(g) = m.try_borrow_single_thread() {
+                !g.gc_tracked && g.entries.iter().any(|(_, x)| !is_non_recursive_scalar(x))
+            } else {
+                let g = crate::value::lock_ref(m);
+                !g.gc_tracked && g.entries.iter().any(|(_, x)| !is_non_recursive_scalar(x))
+            };
+            if needs {
+                track_reachable_untracked(val);
+            }
         }
         // OptionData / ResultData are immutable and track their non-scalar
         // inner value at construction (`Value::some` / `Value::ok` /
@@ -2685,7 +2752,7 @@ pub fn track_if_untracked(val: &Value) {
 
 // --------------------------------------------------------------------- set
 
-/// Canonical hash for `SetData` scalar side-index (`Int`, `Str`, `Bool` only).
+/// Canonical non-zero hash for `SetData` scalar open-addressed index (`Int`, `Str`, `Bool` only).
 /// `Float` is excluded because ±0.0 and `2.0 == 2` cross-equality would
 /// require canonicalizing numeric values across types; `has_float` triggers
 /// linear fallback when querying `Int` against a set containing `Float`s.
@@ -2693,34 +2760,41 @@ pub fn track_if_untracked(val: &Value) {
 fn scalar_set_hash(v: &Value) -> Option<u64> {
     use std::hash::Hasher;
     let mut h = super::FxHasher::default();
-    match v {
+    let raw = match v {
         Value::Int(i) => {
             h.write_u8(1);
             h.write_u64(*i as u64);
-            Some(h.finish())
+            h.finish()
         }
         Value::Str(s) => {
             h.write_u8(2);
             h.write(s.as_bytes());
-            Some(h.finish())
+            h.finish()
         }
         Value::Bool(b) => {
             h.write_u8(3);
             h.write_u8(*b as u8);
-            Some(h.finish())
+            h.finish()
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    // Reserve 0 in `SetData::hashes` for non-scalar entries.
+    Some(raw | ((raw == 0) as u64))
 }
 
+const SET_EMPTY_SLOT: u32 = u32::MAX;
+
 /// Unique membership, insertion order kept for display and iteration.
+/// Uses a flat power-of-two open-addressed index (`SH-3`) with zero per-entry
+/// `Vec` heap allocations.
 #[derive(Debug, Default)]
 pub struct SetData {
     pub items: Vec<Value>,
-    /// Side-index over `Int`/`Str`/`Bool` items -> positions in `items`.
-    /// Every hit is confirmed via `values_equal`; misses fall back to linear
-    /// scan when `Float` cross-equality may apply (`has_float`).
-    index: super::FxHashMap<u64, Vec<usize>>,
+    /// Flat open-addressed table mapping hash slots -> indices into `items`
+    /// (`SET_EMPTY_SLOT` for unoccupied slots).
+    table: Vec<u32>,
+    /// Cached non-zero scalar hashes parallel to `items` (`0` for non-scalar items).
+    hashes: Vec<u64>,
     has_float: bool,
 }
 
@@ -2733,15 +2807,58 @@ impl Drop for SetData {
 
 impl SetData {
     pub fn from_items(items: Vec<Value>) -> SetData {
+        let cap = items.len();
         let mut s = SetData {
-            items: Vec::with_capacity(items.len()),
-            index: super::FxHashMap::default(),
+            items: Vec::with_capacity(cap),
+            table: Vec::new(),
+            hashes: Vec::with_capacity(cap),
             has_float: false,
         };
+        if cap > 0 {
+            let table_cap = ((cap * 10) / 7 + 1).next_power_of_two().max(16);
+            s.table.resize(table_cap, SET_EMPTY_SLOT);
+        }
         for item in items {
             s.push_unchecked(item);
         }
         s
+    }
+
+    #[inline]
+    fn rebuild_table(&mut self, new_cap: usize) {
+        debug_assert!(new_cap.is_power_of_two());
+        self.table.clear();
+        self.table.resize(new_cap, SET_EMPTY_SLOT);
+        let mask = new_cap - 1;
+        for (idx, &h) in self.hashes.iter().enumerate() {
+            if h == 0 {
+                continue;
+            }
+            let mut slot = (h as usize) & mask;
+            while self.table[slot] != SET_EMPTY_SLOT {
+                slot = (slot + 1) & mask;
+            }
+            self.table[slot] = idx as u32;
+        }
+    }
+
+    #[inline]
+    fn insert_hash_slot(&mut self, idx: usize, h: u64) {
+        if h == 0 || idx >= SET_EMPTY_SLOT as usize {
+            return;
+        }
+        let need_grow = self.table.is_empty() || (self.items.len() * 10) >= (self.table.len() * 7);
+        if need_grow {
+            let new_cap = (self.table.len().saturating_mul(2)).max(16);
+            self.rebuild_table(new_cap);
+            return;
+        }
+        let mask = self.table.len() - 1;
+        let mut slot = (h as usize) & mask;
+        while self.table[slot] != SET_EMPTY_SLOT {
+            slot = (slot + 1) & mask;
+        }
+        self.table[slot] = idx as u32;
     }
 
     pub(crate) fn push_unchecked(&mut self, v: Value) {
@@ -2749,43 +2866,42 @@ impl SetData {
         if matches!(v, Value::Float(_)) {
             self.has_float = true;
         }
-        if let Some(h) = scalar_set_hash(&v) {
-            self.index.entry(h).or_default().push(idx);
-        }
+        let h = scalar_set_hash(&v).unwrap_or(0);
         self.items.push(v);
+        self.hashes.push(h);
+        if h != 0 {
+            self.insert_hash_slot(idx, h);
+        }
     }
 
     pub(crate) fn remove_at(&mut self, i: usize) {
         let removed = self.items.remove(i);
-        if let Some(h) = scalar_set_hash(&removed) {
-            if let Some(bucket) = self.index.get_mut(&h) {
-                if let Some(pos) = bucket.iter().position(|&idx| idx == i) {
-                    bucket.swap_remove(pos);
-                }
-                if bucket.is_empty() {
-                    self.index.remove(&h);
-                }
-            }
-        }
-        for bucket in self.index.values_mut() {
-            for pos in bucket.iter_mut() {
-                if *pos > i {
-                    *pos -= 1;
-                }
-            }
-        }
+        self.hashes.remove(i);
         if matches!(removed, Value::Float(_)) {
             self.has_float = self.items.iter().any(|x| matches!(x, Value::Float(_)));
         }
+        if !self.table.is_empty() {
+            let cap = self.table.len();
+            self.rebuild_table(cap);
+        }
     }
 
+    #[inline]
     pub fn find(&self, v: &Value) -> Option<usize> {
         if let Some(h) = scalar_set_hash(v) {
-            if let Some(bucket) = self.index.get(&h) {
-                for &idx in bucket {
-                    if values_equal(&self.items[idx], v) {
+            if !self.table.is_empty() {
+                let mask = self.table.len() - 1;
+                let mut slot = (h as usize) & mask;
+                loop {
+                    let entry = self.table[slot];
+                    if entry == SET_EMPTY_SLOT {
+                        break;
+                    }
+                    let idx = entry as usize;
+                    if self.hashes[idx] == h && values_equal(&self.items[idx], v) {
                         return Some(idx);
                     }
+                    slot = (slot + 1) & mask;
                 }
             }
             if !(matches!(v, Value::Int(_)) && self.has_float) {
@@ -2793,6 +2909,40 @@ impl SetData {
             }
         }
         self.items.iter().position(|x| values_equal(x, v))
+    }
+
+    /// Zero-allocation string membership probe matching `scalar_set_hash(&Value::Str)`.
+    #[inline]
+    pub fn contains_str_bytes(&self, raw: &[u8]) -> bool {
+        if self.table.is_empty() {
+            return self
+                .items
+                .iter()
+                .any(|x| matches!(x, Value::Str(s) if s.as_bytes() == raw));
+        }
+        use std::hash::Hasher;
+        let mut h = super::FxHasher::default();
+        h.write_u8(2);
+        h.write(raw);
+        let h_raw = h.finish();
+        let hash = h_raw | ((h_raw == 0) as u64);
+        let mask = self.table.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        loop {
+            let entry = self.table[slot];
+            if entry == SET_EMPTY_SLOT {
+                return false;
+            }
+            let idx = entry as usize;
+            if self.hashes[idx] == hash {
+                if let Value::Str(s) = &self.items[idx] {
+                    if s.as_bytes() == raw {
+                        return true;
+                    }
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
     }
 
     pub fn method(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
@@ -2808,7 +2958,8 @@ impl SetData {
             "clear" => {
                 want(name, args, 0)?;
                 self.items.clear();
-                self.index.clear();
+                self.table.clear();
+                self.hashes.clear();
                 self.has_float = false;
                 Ok(Value::Null)
             }
@@ -2906,31 +3057,31 @@ pub fn set_op(op: &str, self_items: Vec<Value>, other_items: Vec<Value>) -> Resu
             Ok(Value::Set(new_ref(s)))
         }
         "intersection" | "intersect" => {
+            let other = SetData::from_items(other_items);
             let items: Vec<Value> = self_items
                 .iter()
-                .filter(|v| other_items.iter().any(|w| values_equal(v, w)))
+                .filter(|v| other.find(v).is_some())
                 .map(deep_clone)
                 .collect();
             Ok(Value::Set(new_ref(SetData::from_items(items))))
         }
         "difference" => {
+            let other = SetData::from_items(other_items);
             let items: Vec<Value> = self_items
                 .iter()
-                .filter(|v| !other_items.iter().any(|w| values_equal(v, w)))
+                .filter(|v| other.find(v).is_none())
                 .map(deep_clone)
                 .collect();
             Ok(Value::Set(new_ref(SetData::from_items(items))))
         }
         "is_subset" => {
-            let res = self_items
-                .iter()
-                .all(|x| other_items.iter().any(|y| values_equal(x, y)));
+            let other = SetData::from_items(other_items);
+            let res = self_items.iter().all(|x| other.find(x).is_some());
             Ok(Value::Bool(res))
         }
         "is_superset" => {
-            let res = other_items
-                .iter()
-                .all(|y| self_items.iter().any(|x| values_equal(x, y)));
+            let lhs = SetData::from_items(self_items);
+            let res = other_items.iter().all(|y| lhs.find(y).is_some());
             Ok(Value::Bool(res))
         }
         _ => Err(unknown(op, "set")),

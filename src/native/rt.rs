@@ -47,8 +47,100 @@ use crate::vm::{vm_eval_binary, vm_eval_unary};
 // global variable table (natives + user globals + classes)
 // ----------------------------------------------------------------------------
 
-fn globals() -> &'static Mutex<crate::value::collections::FxHashMap<String, Value>> {
-    static G: OnceLock<Mutex<crate::value::collections::FxHashMap<String, Value>>> =
+struct GlobalCell {
+    val: crate::value::FastMutex<Value>,
+    /// Pinned `*mut Value` for immutable callable/class globals (`Cfn`/`Native`/`CClass`)
+    /// so hot calls avoid both cloning and heap allocation (`AOT-4`).
+    pinned: std::sync::atomic::AtomicPtr<Value>,
+    /// Single-thread cached heap `Box<Value>` for mutable non-scalar globals (`Bytes`,
+    /// `List`, `Map`, `Str`, `Set`, etc.) so reads avoid per-read `AOT_HEAP` box
+    /// allocations; overwritten boxes are retired into `AOT_HEAP` for GC reclamation.
+    st_box: std::sync::atomic::AtomicPtr<Value>,
+}
+
+// SAFETY: `val` is synchronized by `FastMutex`, `pinned` points to a leaked
+// immutable `Box<Value>` accessed via `Acquire`/`Release` atomics, and `st_box`
+// is only read lock-free while `is_single_thread_process()` is true.
+unsafe impl Sync for GlobalCell {}
+
+impl GlobalCell {
+    fn make_pinned(v: &Value) -> *mut Value {
+        if matches!(v, Value::Cfn(_) | Value::Native(_) | Value::CClass(_)) {
+            Box::into_raw(Box::new(v.clone()))
+        } else {
+            std::ptr::null_mut()
+        }
+    }
+
+    fn make_st_box(v: &Value) -> *mut Value {
+        if !crate::value::is_single_thread_process() {
+            return std::ptr::null_mut();
+        }
+        match v {
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) => std::ptr::null_mut(),
+            Value::Str(s) if s.len() <= 15 => std::ptr::null_mut(),
+            Value::Cfn(_) | Value::Native(_) | Value::CClass(_) => std::ptr::null_mut(),
+            _ => Box::into_raw(Box::new(v.clone())),
+        }
+    }
+
+    fn new_static(v: Value) -> &'static GlobalCell {
+        let pinned = Self::make_pinned(&v);
+        let st_box = Self::make_st_box(&v);
+        Box::leak(Box::new(GlobalCell {
+            val: crate::value::FastMutex::new(v),
+            pinned: std::sync::atomic::AtomicPtr::new(pinned),
+            st_box: std::sync::atomic::AtomicPtr::new(st_box),
+        }))
+    }
+
+    #[inline(always)]
+    fn read_v2(&self) -> ValueV2 {
+        let pin = self.pinned.load(std::sync::atomic::Ordering::Acquire);
+        if !pin.is_null() {
+            return ValueV2::from_heap_ptr(pin);
+        }
+        if crate::value::is_single_thread_process() {
+            let sb = self.st_box.load(std::sync::atomic::Ordering::Relaxed);
+            if !sb.is_null() {
+                return ValueV2::from_heap_ptr(sb);
+            }
+        }
+        if let Some(v) = self.val.try_borrow_single_thread() {
+            return value_ref_to_v2(v);
+        }
+        let g = self.val.lock().unwrap();
+        value_ref_to_v2(&g)
+    }
+
+    #[inline]
+    fn clone_value(&self) -> Value {
+        if let Some(v) = self.val.try_borrow_single_thread() {
+            return v.clone();
+        }
+        self.val.lock().unwrap().clone()
+    }
+
+    #[inline]
+    fn set(&self, v: Value) {
+        let new_pin = Self::make_pinned(&v);
+        let new_st_box = Self::make_st_box(&v);
+        self.val.with_mut(|slot| {
+            *slot = v;
+        });
+        self.pinned
+            .store(new_pin, std::sync::atomic::Ordering::Release);
+        let old_st = self
+            .st_box
+            .swap(new_st_box, std::sync::atomic::Ordering::AcqRel);
+        if !old_st.is_null() && crate::value::is_single_thread_process() {
+            AOT_HEAP.with(|h| h.borrow_mut().live.push(old_st));
+        }
+    }
+}
+
+fn globals() -> &'static Mutex<crate::value::collections::FxHashMap<String, &'static GlobalCell>> {
+    static G: OnceLock<Mutex<crate::value::collections::FxHashMap<String, &'static GlobalCell>>> =
         OnceLock::new();
     G.get_or_init(|| Mutex::new(crate::value::collections::FxHashMap::default()))
 }
@@ -212,7 +304,9 @@ impl AotStrRope {
 
 thread_local! {
     static CALL_SLAB_ALLOCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static CALL_ALLOC_STACK: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Sparse `(depth, prev_allocs)` stack pushed only when `prev_allocs != 0` (`AOT-3`).
+    static CALL_ALLOC_STACK: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static CALL_ALLOC_STACK_LEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// All reclaimable heap `Box<Value>` pointers allocated on this thread plus
     /// recycled dead boxes (`free`) reused in LIFO order by `alloc_heap_v2`.
     static AOT_HEAP: RefCell<AotHeapState> = const { RefCell::new(AotHeapState::new()) };
@@ -222,6 +316,8 @@ thread_local! {
     static AOT_ROPE: RefCell<AotStrRope> = RefCell::new(AotStrRope::new());
     /// Active compiled function frame root arrays: `(base_ptr, num_slots)`.
     static ROOT_FRAMES: RefCell<Vec<(*const ValueV2, usize)>> = const { RefCell::new(Vec::new()) };
+    /// Permanent static module-global `ValueV2` root arrays registered by `entry` (`AOT-4`).
+    static STATIC_ROOTS: RefCell<Vec<(*const ValueV2, usize)>> = const { RefCell::new(Vec::new()) };
     /// Pinned static string literal cache keyed by `(ptr_addr, byte_len)`.
     static STATIC_STR_CACHE: RefCell<crate::value::collections::FxHashMap<(usize, usize), *mut Value>> =
         RefCell::new(crate::value::collections::FxHashMap::default());
@@ -244,7 +340,7 @@ pub fn slab_alloc_stats() -> SlabAllocStats {
 
 #[inline]
 fn is_rope_epoch_rooted(ep: u32) -> bool {
-    ROOT_FRAMES.with(|rf| {
+    let in_frames = ROOT_FRAMES.with(|rf| {
         let frames = rf.borrow();
         if frames.is_empty() {
             // Direct Rust unit tests/callbacks without frame registration archive safely.
@@ -255,6 +351,24 @@ fn is_rope_epoch_rooted(ep: u32) -> bool {
                 continue;
             }
             // SAFETY: registered frame roots point to live stack `[len x ValueV2]`.
+            let slice = unsafe { std::slice::from_raw_parts(base, len) };
+            for v in slice {
+                if v.is_rope() && v.rope_epoch() == ep {
+                    return true;
+                }
+            }
+        }
+        false
+    });
+    if in_frames {
+        return true;
+    }
+    STATIC_ROOTS.with(|sr| {
+        for &(base, len) in sr.borrow().iter() {
+            if base.is_null() || len == 0 {
+                continue;
+            }
+            // SAFETY: static module global arrays live for `'static` program lifetime.
             let slice = unsafe { std::slice::from_raw_parts(base, len) };
             for v in slice {
                 if v.is_rope() && v.rope_epoch() == ep {
@@ -521,12 +635,27 @@ pub extern "C" fn spid3r_frame_enter(slots: *const ValueV2, len: usize) {
     ROOT_FRAMES.with(|rf| rf.borrow_mut().push((slots, len)));
 }
 
+/// Register a permanent static `[len x ValueV2]` module-global root array (`AOT-4`).
+#[no_mangle]
+pub extern "C" fn spid3r_root_static(slots: *const ValueV2, len: usize) {
+    if !slots.is_null() && len > 0 {
+        STATIC_ROOTS.with(|sr| sr.borrow_mut().push((slots, len)));
+    }
+}
+
 /// Unregister the current compiled function's frame roots on return/unwind.
 #[no_mangle]
 pub extern "C" fn spid3r_frame_exit() {
     ROOT_FRAMES.with(|rf| {
         rf.borrow_mut().pop();
     });
+    let used = CALL_SLAB_ALLOCS.with(|c| c.get());
+    if used != 0 {
+        LAST_CALL_SLAB_ALLOCS.store(used, std::sync::atomic::Ordering::Relaxed);
+        MAX_CALL_SLAB_ALLOCS.fetch_max(used, std::sync::atomic::Ordering::Relaxed);
+        COMPLETED_CALL_SLAB_ALLOCS.fetch_add(used, std::sync::atomic::Ordering::Relaxed);
+        CALL_SLAB_ALLOCS.with(|c| c.set(0));
+    }
 }
 
 /// RAII guard for Rust-to-compiled root frames so `ROOT_FRAMES` stays strictly
@@ -556,6 +685,30 @@ fn sweep_aot_heap_now() {
     let mut live_small_len = 0usize;
     let mut live_large: Option<crate::value::collections::FxHashSet<usize>> = None;
     let mut live_epochs = crate::value::collections::FxHashSet::default();
+    let mut mark_slice = |slice: &[ValueV2]| {
+        for v in slice {
+            if v.is_heap() {
+                let addr = v.as_heap_ptr() as usize;
+                if let Some(set) = &mut live_large {
+                    set.insert(addr);
+                } else if !live_small[..live_small_len].contains(&addr) {
+                    if live_small_len < live_small.len() {
+                        live_small[live_small_len] = addr;
+                        live_small_len += 1;
+                    } else {
+                        let mut set = crate::value::collections::FxHashSet::default();
+                        for &p in &live_small {
+                            set.insert(p);
+                        }
+                        set.insert(addr);
+                        live_large = Some(set);
+                    }
+                }
+            } else if has_rope_history && v.is_rope() {
+                live_epochs.insert(v.rope_epoch());
+            }
+        }
+    };
     ROOT_FRAMES.with(|rf| {
         for &(base, len) in rf.borrow().iter() {
             if base.is_null() || len == 0 {
@@ -564,28 +717,17 @@ fn sweep_aot_heap_now() {
             // SAFETY: each active frame registered its stack-allocated
             // `[len x ValueV2]` array on entry and pops it before returning.
             let slice = unsafe { std::slice::from_raw_parts(base, len) };
-            for v in slice {
-                if v.is_heap() {
-                    let addr = v.as_heap_ptr() as usize;
-                    if let Some(set) = &mut live_large {
-                        set.insert(addr);
-                    } else if !live_small[..live_small_len].contains(&addr) {
-                        if live_small_len < live_small.len() {
-                            live_small[live_small_len] = addr;
-                            live_small_len += 1;
-                        } else {
-                            let mut set = crate::value::collections::FxHashSet::default();
-                            for &p in &live_small {
-                                set.insert(p);
-                            }
-                            set.insert(addr);
-                            live_large = Some(set);
-                        }
-                    }
-                } else if has_rope_history && v.is_rope() {
-                    live_epochs.insert(v.rope_epoch());
-                }
+            mark_slice(slice);
+        }
+    });
+    STATIC_ROOTS.with(|sr| {
+        for &(base, len) in sr.borrow().iter() {
+            if base.is_null() || len == 0 {
+                continue;
             }
+            // SAFETY: static module global arrays live for `'static` program lifetime.
+            let slice = unsafe { std::slice::from_raw_parts(base, len) };
+            mark_slice(slice);
         }
     });
     let live_slice = &live_small[..live_small_len];
@@ -730,6 +872,13 @@ pub extern "C" fn spid3r_cancel_check() -> u8 {
     } else {
         0
     }
+}
+
+/// Raise the standard F-9 call depth overflow error from inline AOT depth guards.
+#[cold]
+#[no_mangle]
+pub extern "C" fn spid3r_throw_stack_overflow() {
+    rt_throw_v2("stack overflow: call depth limit reached");
 }
 
 /// Non-zero when a `throw` is pending. Generated code calls this after every
@@ -908,11 +1057,13 @@ fn builtin_object_class() -> &'static std::sync::Arc<crate::value::CompiledClass
             name: "Object".to_string(),
             parent: None,
             fields: Vec::new(),
+            slot_names: Vec::new(),
+            slot_index: crate::value::collections::FxHashMap::default(),
             methods: HashMap::new(),
             ctor: None,
             class_id: 0,
             vtable: Vec::new(),
-            vtable_slots: HashMap::new(),
+            vtable_slots: crate::value::collections::FxHashMap::default(),
         })
     })
 }
@@ -943,8 +1094,6 @@ fn register_lazy_group(defs_fn: LazyDefsFn, guard_lookup: Option<LazyGuardFn>) {
         guard_lookup,
         resolved: None,
     });
-    drop(groups);
-    GLOBAL_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 fn resolve_lazy_stdlib_native(name: &str) -> Option<std::sync::Arc<crate::value::NativeFn>> {
@@ -1981,25 +2130,32 @@ pub extern "C" fn spid3r_cstr_free(p: *mut c_char) {
 // extern "C" trampolines — globals
 // ----------------------------------------------------------------------------
 
-static GLOBAL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
 #[repr(C)]
 pub struct GlobalCacheSlot {
     pub gen: std::sync::atomic::AtomicU64,
     pub val: std::sync::atomic::AtomicPtr<Value>,
 }
 
+fn lookup_or_materialize_global_cell(key: &str) -> Option<&'static GlobalCell> {
+    if let Some(&cell) = globals().lock().unwrap().get(key) {
+        return Some(cell);
+    }
+    let lazy_val = if key == "none" {
+        Some(Value::Option(None))
+    } else if key == "Object" {
+        Some(Value::CClass(builtin_object_class().clone()))
+    } else {
+        resolve_lazy_stdlib_native(key).map(Value::Native)
+    }?;
+    let mut g = globals().lock().unwrap();
+    let cell = *g
+        .entry(key.to_string())
+        .or_insert_with(|| GlobalCell::new_static(lazy_val));
+    Some(cell)
+}
+
 fn fetch_global_value_str(key: &str) -> Option<Value> {
-    if let Some(v) = globals().lock().unwrap().get(key).cloned() {
-        return Some(v);
-    }
-    if key == "none" {
-        return Some(Value::Option(None));
-    }
-    if key == "Object" {
-        return Some(Value::CClass(builtin_object_class().clone()));
-    }
-    resolve_lazy_stdlib_native(key).map(Value::Native)
+    lookup_or_materialize_global_cell(key).map(|cell| cell.clone_value())
 }
 
 fn fetch_global_value(name: *const c_char) -> Value {
@@ -2009,12 +2165,17 @@ fn fetch_global_value(name: *const c_char) -> Value {
 
 #[no_mangle]
 pub extern "C" fn spid3r_global_get(out: *mut ValueV2, name: *const c_char) {
-    write_out(out, from_value_v2(fetch_global_value(name)));
+    let key = cstr_ref(name);
+    let v = match lookup_or_materialize_global_cell(key.as_ref()) {
+        Some(cell) => cell.read_v2(),
+        None => ValueV2::NULL,
+    };
+    write_out(out, v);
 }
 
-/// Generation-guarded cached global lookup (`{ i64 gen, ptr val }` slot).
-/// Fast path hits with zero mutexes, zero HashMap lookups, and zero heap
-/// allocations (returning a pinned `ValueV2` directly).
+/// Per-global direct cell cached lookup (`AOT-4`). Resolves the permanent
+/// `&'static GlobalCell` once per site; subsequent reads hit with zero global
+/// `Mutex`, zero `HashMap`, zero `GLOBAL_GEN` thrash, and zero `Box::into_raw` leaks.
 #[no_mangle]
 pub extern "C" fn spid3r_global_cached(
     out: *mut ValueV2,
@@ -2022,64 +2183,68 @@ pub extern "C" fn spid3r_global_cached(
     slot: *mut GlobalCacheSlot,
 ) {
     use std::sync::atomic::Ordering;
-    let cur_gen = GLOBAL_GEN.load(Ordering::Acquire);
     // SAFETY: `slot` is a compiler-emitted static `GlobalCacheSlot`.
     let s = unsafe { &*slot };
-    if s.gen.load(Ordering::Acquire) == cur_gen {
-        let ptr = s.val.load(Ordering::Acquire);
-        if !ptr.is_null() {
-            // SAFETY: `ptr` was allocated via `Box::into_raw` and stays pinned.
-            let v2 = match unsafe { &*ptr } {
-                Value::Null => ValueV2::NULL,
-                Value::Bool(b) => ValueV2::from_bool(*b),
-                Value::Int(n) => ValueV2::from_int(*n),
-                Value::Float(f) => ValueV2::from_float(*f),
-                _ => ValueV2::from_heap_ptr(ptr),
-            };
-            write_out(out, v2);
-            return;
-        }
+    let cell_ptr = s.val.load(Ordering::Acquire) as *const GlobalCell;
+    if !cell_ptr.is_null() {
+        // SAFETY: `cell_ptr` is a `'static` `GlobalCell` stored by `spid3r_global_cached` / `spid3r_global_set_cached`.
+        write_out(out, unsafe { (&*cell_ptr).read_v2() });
+        return;
     }
-    static CACHE_MISS_LOCK: Mutex<()> = Mutex::new(());
-    let _guard = CACHE_MISS_LOCK.lock().unwrap();
-    let gen_before = GLOBAL_GEN.load(Ordering::Acquire);
-    let val = fetch_global_value(name);
-    let v2 = match &val {
-        Value::Null => ValueV2::NULL,
-        Value::Bool(b) => ValueV2::from_bool(*b),
-        Value::Int(n) => ValueV2::from_int(*n),
-        Value::Float(f) => ValueV2::from_float(*f),
-        _ => {
-            let boxed = Box::into_raw(Box::new(val.clone()));
-            if GLOBAL_GEN.load(Ordering::Acquire) == gen_before {
-                s.val.store(boxed, Ordering::Release);
-                s.gen.store(gen_before, Ordering::Release);
-            }
-            write_out(out, ValueV2::from_heap_ptr(boxed));
-            return;
+    let key = cstr_ref(name);
+    if let Some(cell) = lookup_or_materialize_global_cell(key.as_ref()) {
+        s.val
+            .store(cell as *const GlobalCell as *mut Value, Ordering::Release);
+        write_out(out, cell.read_v2());
+        return;
+    }
+    write_out(out, ValueV2::NULL);
+}
+
+/// Per-global direct cell cached write (`AOT-4`): updates the permanent
+/// `GlobalCell` in place with zero global `Mutex`, zero `HashMap`, and zero leaks.
+#[no_mangle]
+pub extern "C" fn spid3r_global_set_cached(
+    name: *const c_char,
+    slot: *mut GlobalCacheSlot,
+    v: *const ValueV2,
+) {
+    use std::sync::atomic::Ordering;
+    let val = to_owned_v2(v);
+    // SAFETY: `slot` is a compiler-emitted static `GlobalCacheSlot`.
+    let s = unsafe { &*slot };
+    let cell_ptr = s.val.load(Ordering::Acquire) as *const GlobalCell;
+    if !cell_ptr.is_null() {
+        // SAFETY: `cell_ptr` is a `'static` `GlobalCell`.
+        unsafe { (&*cell_ptr).set(val) };
+        return;
+    }
+    let key = cstr_ref(name);
+    let cell = {
+        let mut g = globals().lock().unwrap();
+        if let Some(&existing) = g.get(key.as_ref()) {
+            existing.set(val);
+            existing
+        } else {
+            let c = GlobalCell::new_static(val);
+            g.insert(key.into_owned(), c);
+            c
         }
     };
-    let boxed = Box::into_raw(Box::new(val));
-    if GLOBAL_GEN.load(Ordering::Acquire) == gen_before {
-        s.val.store(boxed, Ordering::Release);
-        s.gen.store(gen_before, Ordering::Release);
-    }
-    write_out(out, v2);
+    s.val
+        .store(cell as *const GlobalCell as *mut Value, Ordering::Release);
 }
 
 #[no_mangle]
 pub extern "C" fn spid3r_global_set(name: *const c_char, v: *const ValueV2) {
     let key = cstr_ref(name);
     let val = to_owned_v2(v);
-    {
-        let mut g = globals().lock().unwrap();
-        if let Some(slot) = g.get_mut(key.as_ref()) {
-            *slot = val;
-        } else {
-            g.insert(key.into_owned(), val);
-        }
+    let mut g = globals().lock().unwrap();
+    if let Some(&cell) = g.get(key.as_ref()) {
+        cell.set(val);
+    } else {
+        g.insert(key.into_owned(), GlobalCell::new_static(val));
     }
-    GLOBAL_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 /// Define a global if it does not exist yet (used for top-level `let`).
@@ -2087,16 +2252,9 @@ pub extern "C" fn spid3r_global_set(name: *const c_char, v: *const ValueV2) {
 pub extern "C" fn spid3r_global_def(name: *const c_char, v: *const ValueV2) {
     let key = cstr_ref(name);
     let val = to_owned_v2(v);
-    let mut changed = false;
-    {
-        let mut g = globals().lock().unwrap();
-        if !g.contains_key(key.as_ref()) {
-            g.insert(key.into_owned(), val);
-            changed = true;
-        }
-    }
-    if changed {
-        GLOBAL_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    let mut g = globals().lock().unwrap();
+    if !g.contains_key(key.as_ref()) {
+        g.insert(key.into_owned(), GlobalCell::new_static(val));
     }
 }
 
@@ -2361,36 +2519,64 @@ thread_local! {
 /// produce (F-9) — a native stack overflow would otherwise kill the process
 /// silently, and `abort` made the error uncatchable by `try`/`catch`.
 fn enter_call() -> bool {
-    let ok = CALL_DEPTH.with(|d| {
+    let depth = CALL_DEPTH.with(|d| {
         let n = d.get() + 1;
         if n > crate::vm::MAX_CALL_DEPTH {
-            return false;
+            return 0;
         }
         d.set(n);
-        true
+        n
     });
-    if ok {
-        let prev = CALL_SLAB_ALLOCS.with(|c| {
-            let p = c.get();
-            c.set(0);
-            p
-        });
-        CALL_ALLOC_STACK.with(|s| s.borrow_mut().push(prev));
+    if depth == 0 {
+        return false;
     }
-    ok
+    let prev = CALL_SLAB_ALLOCS.with(|c| {
+        let p = c.get();
+        if p != 0 {
+            c.set(0);
+        }
+        p
+    });
+    if prev != 0 {
+        CALL_ALLOC_STACK.with(|s| s.borrow_mut().push((depth, prev)));
+        CALL_ALLOC_STACK_LEN.with(|l| l.set(l.get() + 1));
+    }
+    true
 }
 
 fn leave_call() {
-    CALL_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    let leaving_depth = CALL_DEPTH.with(|d| {
+        let cur = d.get();
+        d.set(cur.saturating_sub(1));
+        cur
+    });
     let used = CALL_SLAB_ALLOCS.with(|c| {
         let u = c.get();
-        let prev = CALL_ALLOC_STACK.with(|s| s.borrow_mut().pop().unwrap_or(0));
-        c.set(prev);
+        let prev = if CALL_ALLOC_STACK_LEN.with(|l| l.get()) != 0 {
+            CALL_ALLOC_STACK.with(|s| {
+                let mut v = s.borrow_mut();
+                if v.last().is_some_and(|&(d, _)| d == leaving_depth) {
+                    CALL_ALLOC_STACK_LEN.with(|l| l.set(l.get().saturating_sub(1)));
+                    v.pop().map(|(_, p)| p).unwrap_or(0)
+                } else {
+                    0
+                }
+            })
+        } else {
+            0
+        };
+        if u != prev {
+            c.set(prev);
+        }
         u
     });
-    LAST_CALL_SLAB_ALLOCS.store(used, std::sync::atomic::Ordering::Relaxed);
-    MAX_CALL_SLAB_ALLOCS.fetch_max(used, std::sync::atomic::Ordering::Relaxed);
-    COMPLETED_CALL_SLAB_ALLOCS.fetch_add(used, std::sync::atomic::Ordering::Relaxed);
+    if used != 0 {
+        LAST_CALL_SLAB_ALLOCS.store(used, std::sync::atomic::Ordering::Relaxed);
+        MAX_CALL_SLAB_ALLOCS.fetch_max(used, std::sync::atomic::Ordering::Relaxed);
+        COMPLETED_CALL_SLAB_ALLOCS.fetch_add(used, std::sync::atomic::Ordering::Relaxed);
+    } else if LAST_CALL_SLAB_ALLOCS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        LAST_CALL_SLAB_ALLOCS.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Build a `Value::Cfn` for a compiled function (called from closures).
@@ -2441,6 +2627,256 @@ fn make_fn_inner(
 // extern "C" trampolines — builtin constructors, methods, indexing, fields
 // ----------------------------------------------------------------------------
 
+/// Direct list literal constructor (`[a, b, ...]`) without `"list"` string dispatch
+/// or intermediate `cstr` heap allocation. Uses untracked `Arc` when all elements are
+/// non-recursive scalars (matching `collections::construct("list", ...)`).
+#[no_mangle]
+pub extern "C" fn spid3r_list_new(out: *mut ValueV2, argc: usize, argv: *const *const ValueV2) {
+    let mut items = Vec::with_capacity(argc);
+    let mut all_scalar = true;
+    for i in 0..argc {
+        // SAFETY: AOT codegen passes `argc` initialized `*const ValueV2` argument pointers.
+        let p = unsafe { *argv.add(i) };
+        let v = to_owned_v2(p);
+        if all_scalar && !crate::value::collections::seq::is_non_recursive_scalar(&v) {
+            all_scalar = false;
+        }
+        items.push(v);
+    }
+    let list = if all_scalar {
+        Value::List(crate::value::new_untracked_ref(
+            crate::value::collections::VecData::from_items_untracked(items),
+        ))
+    } else {
+        Value::List(crate::value::new_ref(
+            crate::value::collections::VecData::from_items(items),
+        ))
+    };
+    write_out(out, alloc_heap_v2(list));
+}
+
+/// Direct `.has(key)` fast path for `Set` and `Map` avoiding `args_vec` allocation
+/// and generic method name dispatch (`SH-3` / `AOT-7`).
+#[no_mangle]
+pub extern "C" fn spid3r_has(out: *mut ValueV2, obj: *const ValueV2, key: *const ValueV2) {
+    let ov = read_v2(obj);
+    let kv = read_v2(key);
+    if let Some(heap) = deref_heap(ov) {
+        match heap {
+            Value::Set(s) => {
+                if kv.is_sso() {
+                    #[cfg(target_endian = "little")]
+                    let raw = {
+                        let sso_len = kv.sso_len();
+                        // SAFETY: little-endian `ValueV2` SSO stores `sso_len <= 15` UTF-8 bytes at offset 1.
+                        unsafe {
+                            std::slice::from_raw_parts(
+                                (&kv as *const ValueV2 as *const u8).add(1),
+                                sso_len,
+                            )
+                        }
+                    };
+                    #[cfg(not(target_endian = "little"))]
+                    let mut sso_buf = [0u8; 16];
+                    #[cfg(not(target_endian = "little"))]
+                    let raw = {
+                        let sso_len = kv.write_sso_bytes(&mut sso_buf);
+                        &sso_buf[1..1 + sso_len]
+                    };
+                    let found = if let Some(guard) = s.try_borrow_single_thread() {
+                        guard.contains_str_bytes(raw)
+                    } else {
+                        crate::value::with_ref(s, |guard| guard.contains_str_bytes(raw))
+                    };
+                    write_out(out, ValueV2::from_bool(found));
+                    return;
+                }
+                if let Some(Value::Str(ks)) = deref_heap(kv) {
+                    let raw = ks.as_bytes();
+                    let found = if let Some(guard) = s.try_borrow_single_thread() {
+                        guard.contains_str_bytes(raw)
+                    } else {
+                        crate::value::with_ref(s, |guard| guard.contains_str_bytes(raw))
+                    };
+                    write_out(out, ValueV2::from_bool(found));
+                    return;
+                }
+                let key_val = v2_to_value(kv);
+                let found = if let Some(guard) = s.try_borrow_single_thread() {
+                    guard.find(&key_val).is_some()
+                } else {
+                    crate::value::with_ref(s, |guard| guard.find(&key_val).is_some())
+                };
+                write_out(out, ValueV2::from_bool(found));
+                return;
+            }
+            Value::Map(m) => {
+                if kv.is_sso() {
+                    #[cfg(target_endian = "little")]
+                    let (raw, h) = {
+                        let sso_len = kv.sso_len();
+                        // SAFETY: little-endian `ValueV2` SSO stores `sso_len <= 15` UTF-8 bytes at offset 1.
+                        let raw = unsafe {
+                            std::slice::from_raw_parts(
+                                (&kv as *const ValueV2 as *const u8).add(1),
+                                sso_len,
+                            )
+                        };
+                        (raw, collections::fx_hash_sso_tag_le(kv.tag, raw))
+                    };
+                    #[cfg(not(target_endian = "little"))]
+                    let mut sso_buf = [0u8; 16];
+                    #[cfg(not(target_endian = "little"))]
+                    let (raw, h) = {
+                        let sso_len = kv.write_sso_bytes(&mut sso_buf);
+                        let raw = &sso_buf[1..1 + sso_len];
+                        (raw, collections::fx_hash_bytes(raw))
+                    };
+                    let found = if let Some(guard) = m.try_borrow_single_thread() {
+                        guard.get_str_bytes_with_hash(raw, h).is_some()
+                    } else {
+                        crate::value::with_ref(m, |guard| {
+                            guard.get_str_bytes_with_hash(raw, h).is_some()
+                        })
+                    };
+                    write_out(out, ValueV2::from_bool(found));
+                    return;
+                }
+                if let Some(Value::Str(ks)) = deref_heap(kv) {
+                    let raw = ks.as_bytes();
+                    let h = collections::fx_hash_bytes(raw);
+                    let found = if let Some(guard) = m.try_borrow_single_thread() {
+                        guard.get_str_bytes_with_hash(raw, h).is_some()
+                    } else {
+                        crate::value::with_ref(m, |guard| {
+                            guard.get_str_bytes_with_hash(raw, h).is_some()
+                        })
+                    };
+                    write_out(out, ValueV2::from_bool(found));
+                    return;
+                }
+                if kv.tag == ValueV2::TAG_INT {
+                    let mk = crate::value::collections::MapKey::Int(kv.payload as i64);
+                    let found = if let Some(guard) = m.try_borrow_single_thread() {
+                        guard.find(&mk).is_some()
+                    } else {
+                        crate::value::with_ref(m, |guard| guard.find(&mk).is_some())
+                    };
+                    write_out(out, ValueV2::from_bool(found));
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+    let arg_ptrs = [key];
+    spid3r_method(out, obj, c"has".as_ptr(), 1, arg_ptrs.as_ptr());
+}
+
+/// Fused `bytes.slice(start, end).to_string().unwrap()` fast path avoiding
+/// intermediate `Bytes` and `Result` heap allocations (`AOT-6`).
+/// Returns `0` on success, `1` if an exception was thrown.
+#[no_mangle]
+pub extern "C" fn spid3r_bytes_slice_str_unwrap(
+    out: *mut ValueV2,
+    obj: *const ValueV2,
+    start: *const ValueV2,
+    end: *const ValueV2,
+) -> i8 {
+    let ov = read_v2(obj);
+    let sv = read_v2(start);
+    let ev = read_v2(end);
+    if sv.tag == ValueV2::TAG_INT && ev.tag == ValueV2::TAG_INT {
+        if let Some(Value::Bytes(b)) = deref_heap(ov) {
+            let s_raw = sv.payload as i64;
+            let e_raw = ev.payload as i64;
+            let fast = if let Some(guard) = b.try_borrow_single_thread() {
+                let len = guard.len() as i64;
+                let s_idx = if s_raw < 0 {
+                    (len + s_raw).max(0)
+                } else {
+                    s_raw.min(len)
+                } as usize;
+                let e_idx = if e_raw < 0 {
+                    (len + e_raw).max(0)
+                } else {
+                    e_raw.min(len)
+                } as usize;
+                let sub = if s_idx >= e_idx {
+                    &[][..]
+                } else {
+                    &guard[s_idx..e_idx]
+                };
+                std::str::from_utf8(sub)
+                    .ok()
+                    .map(|st| alloc_rope_from_str(st, st.is_ascii()))
+            } else {
+                crate::value::with_ref(b, |guard| {
+                    let len = guard.len() as i64;
+                    let s_idx = if s_raw < 0 {
+                        (len + s_raw).max(0)
+                    } else {
+                        s_raw.min(len)
+                    } as usize;
+                    let e_idx = if e_raw < 0 {
+                        (len + e_raw).max(0)
+                    } else {
+                        e_raw.min(len)
+                    } as usize;
+                    let sub = if s_idx >= e_idx {
+                        &[][..]
+                    } else {
+                        &guard[s_idx..e_idx]
+                    };
+                    std::str::from_utf8(sub)
+                        .ok()
+                        .map(|st| alloc_rope_from_str(st, st.is_ascii()))
+                })
+            };
+            if let Some(res) = fast {
+                write_out(out, res);
+                return 0;
+            }
+        }
+    }
+    // Exact semantic fallback for non-Bytes receivers, non-int indices, or invalid UTF-8.
+    let mut rooted = [ValueV2::NULL; 2];
+    let base = rooted.as_mut_ptr();
+    let _frame = FrameRootGuard::new(base, 2);
+    let slice_args = [start, end];
+    spid3r_method(base, obj, c"slice".as_ptr(), 2, slice_args.as_ptr());
+    if spid3r_threw() != 0 {
+        write_out(out, ValueV2::NULL);
+        return 1;
+    }
+    let empty_args: [*const ValueV2; 0] = [];
+    // SAFETY: `base` and `base.add(1)` are initialized slots in `rooted`.
+    unsafe {
+        spid3r_method(
+            base.add(1),
+            base as *const ValueV2,
+            c"to_string".as_ptr(),
+            0,
+            empty_args.as_ptr(),
+        );
+    }
+    if spid3r_threw() != 0 {
+        write_out(out, ValueV2::NULL);
+        return 1;
+    }
+    // SAFETY: `base.add(1)` holds the rooted `to_string()` return value.
+    unsafe {
+        spid3r_method(
+            out,
+            base.add(1) as *const ValueV2,
+            c"unwrap".as_ptr(),
+            0,
+            empty_args.as_ptr(),
+        );
+    }
+    spid3r_threw() as i8
+}
+
 /// `list(...)`, `map(...)`, `stack(...)` ... via the shared collections layer.
 #[no_mangle]
 pub extern "C" fn spid3r_construct(
@@ -2474,6 +2910,56 @@ pub extern "C" fn spid3r_method(
     });
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn invoke_cfn_raw(
+    obj: *const ValueV2,
+    code: unsafe extern "C" fn(*mut ValueV2, *mut c_void, usize, *const *const ValueV2),
+    env: *mut c_void,
+    arity: usize,
+    min_arity: usize,
+    name: *const c_char,
+    argc: usize,
+    argv: *const *const ValueV2,
+) -> ValueV2 {
+    if argc + 1 < min_arity || argc + 1 > arity {
+        let name_s = cstr_ref(name);
+        let want = if min_arity == arity {
+            format!("{} argument(s)", arity - 1)
+        } else {
+            format!("{} to {} argument(s)", min_arity - 1, arity - 1)
+        };
+        return rt_throw_v2(&format!("method {} expects {}, got {}", name_s, want, argc));
+    }
+    if !enter_call() {
+        return rt_throw_v2("stack overflow: call depth limit reached");
+    }
+    let mut out = ValueV2::NULL;
+    // Stack buffer avoids heap Vec allocation on the 99.9% hot path (`AOT-3`).
+    if argc < 16 {
+        let mut stack_args: [*const ValueV2; 16] = [std::ptr::null(); 16];
+        stack_args[0] = obj;
+        for i in 0..argc {
+            // SAFETY: index `i < argc` is strictly within the caller-supplied FFI argv slice.
+            stack_args[1 + i] = unsafe { *argv.add(i) };
+        }
+        // SAFETY: compiled function pointer, closure env, out-slot, and stack argv slice satisfy the AOT ABI.
+        unsafe { (code)(&mut out, env, argc + 1, stack_args.as_ptr()) };
+    } else {
+        let mut call_args: Vec<*const ValueV2> = Vec::with_capacity(argc + 1);
+        call_args.push(obj);
+        for i in 0..argc {
+            // SAFETY: index `i < argc` is strictly within the caller-supplied FFI argv slice.
+            let p = unsafe { *argv.add(i) };
+            call_args.push(p);
+        }
+        // SAFETY: compiled function pointer, closure env, out-slot, and argv slice satisfy the AOT ABI.
+        unsafe { (code)(&mut out, env, argc + 1, call_args.as_ptr()) };
+    }
+    leave_call();
+    out
+}
+
 fn invoke_cfn(
     obj: *const ValueV2,
     cfn: &CompiledFn,
@@ -2489,28 +2975,37 @@ fn invoke_cfn(
         };
         return rt_throw_v2(&format!("method {} expects {}, got {}", name, want, argc));
     }
-    let env = cfn.env;
-    let code = cfn.code;
-    let mut call_args: Vec<*const ValueV2> = Vec::with_capacity(argc + 1);
-    call_args.push(obj);
-    for i in 0..argc {
-        // SAFETY: index i is strictly less than the caller-supplied count for the valid FFI pointer array.
-        let p = unsafe { *argv.add(i) };
-        call_args.push(p);
-    }
     if !enter_call() {
         return rt_throw_v2("stack overflow: call depth limit reached");
     }
     let mut out = ValueV2::NULL;
-    // SAFETY: compiled function pointer, closure env, out-slot, and argv slice satisfy the AOT calling convention.
-    unsafe { (code)(&mut out, env, argc + 1, call_args.as_ptr()) };
+    if argc < 16 {
+        let mut stack_args: [*const ValueV2; 16] = [std::ptr::null(); 16];
+        stack_args[0] = obj;
+        for i in 0..argc {
+            // SAFETY: index `i < argc` is strictly within the caller-supplied FFI argv slice.
+            stack_args[1 + i] = unsafe { *argv.add(i) };
+        }
+        // SAFETY: compiled function pointer, closure env, out-slot, and stack argv slice satisfy the AOT ABI.
+        unsafe { (cfn.code)(&mut out, cfn.env, argc + 1, stack_args.as_ptr()) };
+    } else {
+        let mut call_args: Vec<*const ValueV2> = Vec::with_capacity(argc + 1);
+        call_args.push(obj);
+        for i in 0..argc {
+            // SAFETY: index `i < argc` is strictly within the caller-supplied FFI argv slice.
+            let p = unsafe { *argv.add(i) };
+            call_args.push(p);
+        }
+        // SAFETY: compiled function pointer, closure env, out-slot, and argv slice satisfy the AOT ABI.
+        unsafe { (cfn.code)(&mut out, cfn.env, argc + 1, call_args.as_ptr()) };
+    }
     leave_call();
     out
 }
 
-/// Slot-based devirtualized method dispatch (`self.m(...)`). Falls back to
-/// `spid3r_method_inner` when `slot < 0` or the receiver's runtime class ID
-/// differs from `expected_class_id` (e.g. a subclass instance).
+/// Slot-based devirtualized method dispatch (`self.m(...)` / typed receivers, `AOT-2`).
+/// Falls back to `spid3r_method_inner` when `slot < 0` or the receiver's runtime class
+/// ID differs from `expected_class_id` (e.g. a subclass instance).
 #[no_mangle]
 pub extern "C" fn spid3r_method_slot(
     out: *mut ValueV2,
@@ -2525,17 +3020,28 @@ pub extern "C" fn spid3r_method_slot(
         cancel_guard({
             if slot >= 0 && expected_class_id != 0 {
                 if let Some(Value::CInstance(inst)) = deref_heap(read_v2(obj)) {
-                    let cfn = {
+                    let hit = if let Some(g) = inst.try_borrow_single_thread() {
+                        if g.class.class_id == expected_class_id {
+                            g.class
+                                .vtable
+                                .get(slot as usize)
+                                .map(|c| (c.code, c.env, c.arity, c.min_arity))
+                        } else {
+                            None
+                        }
+                    } else {
                         let g = inst.lock().unwrap();
                         if g.class.class_id == expected_class_id {
-                            g.class.vtable.get(slot as usize).cloned()
+                            g.class
+                                .vtable
+                                .get(slot as usize)
+                                .map(|c| (c.code, c.env, c.arity, c.min_arity))
                         } else {
                             None
                         }
                     };
-                    if let Some(cfn) = cfn {
-                        let name_s = cstr_ref(name);
-                        return invoke_cfn(obj, &cfn, name_s.as_ref(), argc, argv);
+                    if let Some((code, env, arity, min_arity)) = hit {
+                        return invoke_cfn_raw(obj, code, env, arity, min_arity, name, argc, argv);
                     }
                 }
             }
@@ -2551,19 +3057,34 @@ fn spid3r_method_inner(
     argv: *const *const ValueV2,
 ) -> ValueV2 {
     let ov = read_v2(obj);
-    let name = cstr_ref(name);
+    let name_ref = cstr_ref(name);
     if let Some(object) = deref_heap(ov) {
+        if let Value::CInstance(inst) = object {
+            // Fast single-thread O(1) lookup via MRO-flattened `vtable_slots` without Arc::clone (`AOT-2`).
+            if let Some(g) = inst.try_borrow_single_thread() {
+                if let Some(&slot) = g.class.vtable_slots.get(name_ref.as_ref()) {
+                    let cfn = &g.class.vtable[slot];
+                    let (code, env, arity, min_arity) =
+                        (cfn.code, cfn.env, cfn.arity, cfn.min_arity);
+                    return invoke_cfn_raw(obj, code, env, arity, min_arity, name, argc, argv);
+                }
+            }
+        }
         let maybe_class = match object {
             Value::CInstance(inst) => Some(inst.lock().unwrap().class.clone()),
             Value::CClass(c) => Some(c.clone()),
             _ => None,
         };
         if let Some(class) = maybe_class {
-            if let Some((_, cfn)) = find_method_cclass(&class, name.as_ref()) {
-                return invoke_cfn(obj, &cfn, name.as_ref(), argc, argv);
+            if let Some(&slot) = class.vtable_slots.get(name_ref.as_ref()) {
+                let cfn = &class.vtable[slot];
+                return invoke_cfn(obj, cfn, name_ref.as_ref(), argc, argv);
+            }
+            if let Some((_, cfn)) = find_method_cclass(&class, name_ref.as_ref()) {
+                return invoke_cfn(obj, &cfn, name_ref.as_ref(), argc, argv);
             }
             // LB-22: built-in runtime class identity method when not overridden.
-            if name.as_ref() == "class_name" {
+            if name_ref.as_ref() == "class_name" {
                 if argc != 0 {
                     return rt_throw_v2(&format!(
                         "method class_name expects 0 argument(s), got {}",
@@ -2572,14 +3093,17 @@ fn spid3r_method_inner(
                 }
                 return from_value_v2(Value::Str(class.name.as_str().into()));
             }
-            return rt_throw_v2(&format!("class {} has no method '{}'", class.name, name));
+            return rt_throw_v2(&format!(
+                "class {} has no method '{}'",
+                class.name, name_ref
+            ));
         }
         // SAFETY: AOT codegen passes a valid argv array of length argc containing initialized ValueV2 pointers.
         let args = unsafe { args_vec(argc, argv) };
         return match collections::call_method_host(
             &mut NativeCallbackHost,
             object,
-            name.as_ref(),
+            name_ref.as_ref(),
             args,
         ) {
             Ok(v) => from_value_v2(v),
@@ -2592,8 +3116,9 @@ fn spid3r_method_inner(
     if ov.is_sso() || ov.is_rope() {
         // SAFETY: AOT codegen passes a valid argv array of length argc containing initialized ValueV2 pointers.
         let args = unsafe { args_vec(argc, argv) };
-        if let Some(res) = with_str_v2(ov, |s| collections::string_method(s, name.as_ref(), &args))
-        {
+        if let Some(res) = with_str_v2(ov, |s| {
+            collections::string_method(s, name_ref.as_ref(), &args)
+        }) {
             return match res {
                 Ok(v) => from_value_v2(v),
                 Err(msg) => match crate::sched::take_error_thrown() {
@@ -2606,7 +3131,12 @@ fn spid3r_method_inner(
     let owned_obj = v2_to_value(ov);
     // SAFETY: AOT codegen passes a valid argv array of length argc containing initialized ValueV2 pointers.
     let args = unsafe { args_vec(argc, argv) };
-    match collections::call_method_host(&mut NativeCallbackHost, &owned_obj, name.as_ref(), args) {
+    match collections::call_method_host(
+        &mut NativeCallbackHost,
+        &owned_obj,
+        name_ref.as_ref(),
+        args,
+    ) {
         Ok(v) => from_value_v2(v),
         Err(msg) => match crate::sched::take_error_thrown() {
             Some(v) => rt_throw_value_v2(v),
@@ -2649,8 +3179,8 @@ fn spid3r_super_call_inner(
     }
     let class = {
         let g = globals().lock().unwrap();
-        match g.get(&parent) {
-            Some(Value::CClass(c)) => c.clone(),
+        match g.get(&parent).map(|cell| cell.clone_value()) {
+            Some(Value::CClass(c)) => c,
             Some(_) => return rt_throw_v2(&format!("'{}' is not a class", parent)),
             None => return rt_throw_v2(&format!("unknown class '{}'", parent)),
         }
@@ -3077,6 +3607,19 @@ fn index_get_hot(out: *mut ValueV2, obj: *const ValueV2, idx: *const ValueV2) ->
                 }
                 return index_get_map_sso_locked(out, m, raw, h);
             }
+            Value::Bytes(b) if iv.tag == ValueV2::TAG_INT => {
+                let i = iv.payload as i64;
+                if let Some(guard) = b.try_borrow_single_thread() {
+                    let len = guard.len();
+                    let resolved = if i < 0 { len as i64 + i } else { i };
+                    return if resolved >= 0 && (resolved as usize) < len {
+                        write_out(out, ValueV2::from_int(guard[resolved as usize] as i64));
+                        0
+                    } else {
+                        throw_index_oob(i, len)
+                    };
+                }
+            }
             Value::List(d) | Value::VecDyn(d) if iv.tag == ValueV2::TAG_INT => {
                 let i = iv.payload as i64;
                 if let Some(guard) = d.try_borrow_single_thread() {
@@ -3146,6 +3689,51 @@ fn index_get_reuse_fallback(out: *mut ValueV2, obj: *const ValueV2, idx: *const 
 #[no_mangle]
 pub extern "C" fn spid3r_index_get(out: *mut ValueV2, obj: *const ValueV2, idx: *const ValueV2) {
     let _ = index_get_hot(out, obj, idx);
+}
+
+#[cold]
+#[inline(never)]
+fn index_get_i64_slow(out: *mut ValueV2, obj: *const ValueV2, idx: i64) -> i8 {
+    let iv = ValueV2::from_int(idx);
+    index_get_hot(out, obj, &iv)
+}
+
+/// Direct unboxed-`i64` index lookup returning throw flag (`0` ok, `1` threw),
+/// avoiding stack `ValueV2` boxing on integer-indexed `List`/`Bytes`/`Vector`.
+#[no_mangle]
+pub extern "C" fn spid3r_index_get_i64_chk(out: *mut ValueV2, obj: *const ValueV2, idx: i64) -> i8 {
+    let ov = read_v2(obj);
+    if let Some(object) = deref_heap(ov) {
+        match object {
+            Value::List(d) | Value::VecDyn(d) => {
+                if let Some(guard) = d.try_borrow_single_thread() {
+                    let items = guard.as_slice();
+                    let len = items.len();
+                    let resolved = if idx < 0 { len as i64 + idx } else { idx };
+                    return if resolved >= 0 && (resolved as usize) < len {
+                        write_out(out, value_ref_to_v2(&items[resolved as usize]));
+                        0
+                    } else {
+                        throw_index_oob(idx, len)
+                    };
+                }
+            }
+            Value::Bytes(b) => {
+                if let Some(guard) = b.try_borrow_single_thread() {
+                    let len = guard.len();
+                    let resolved = if idx < 0 { len as i64 + idx } else { idx };
+                    return if resolved >= 0 && (resolved as usize) < len {
+                        write_out(out, ValueV2::from_int(guard[resolved as usize] as i64));
+                        0
+                    } else {
+                        throw_index_oob(idx, len)
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    index_get_i64_slow(out, obj, idx)
 }
 
 /// Phase 2: index lookup returning the throw flag (`0` ok, `1` threw) so
@@ -3469,6 +4057,55 @@ pub extern "C" fn spid3r_list_len(out: *mut ValueV2, obj: *const ValueV2) {
     });
 }
 
+/// Fused `dst.push([a, b, ...])` pushing a fresh list literal directly into `dst`
+/// without allocating an intermediate `AOT_HEAP` `Box<Value>` or `Arc::clone`.
+#[no_mangle]
+pub extern "C" fn spid3r_list_push_new_list(
+    out: *mut ValueV2,
+    obj: *const ValueV2,
+    argc: usize,
+    argv: *const *const ValueV2,
+) {
+    let mut items = Vec::with_capacity(argc);
+    let mut all_scalar = true;
+    for i in 0..argc {
+        // SAFETY: AOT codegen passes `argc` initialized `*const ValueV2` argument pointers.
+        let p = unsafe { *argv.add(i) };
+        let v = to_owned_v2(p);
+        if all_scalar && !crate::value::collections::seq::is_non_recursive_scalar(&v) {
+            all_scalar = false;
+        }
+        items.push(v);
+    }
+    let inner = if all_scalar {
+        Value::List(crate::value::new_untracked_ref(
+            crate::value::collections::VecData::from_items_untracked(items),
+        ))
+    } else {
+        Value::List(crate::value::new_ref(
+            crate::value::collections::VecData::from_items(items),
+        ))
+    };
+    if let Some(Value::List(d) | Value::VecDyn(d)) = deref_heap(read_v2(obj)) {
+        if !all_scalar {
+            collections::seq::track_if_untracked(&inner);
+        }
+        let track_self = {
+            let mut g = crate::value::lock_ref(d);
+            let nt = g.needs_track_for(&inner);
+            g.push_item(inner);
+            nt
+        };
+        if track_self {
+            crate::value::gc::track(d.clone());
+        }
+        write_out(out, ValueV2::NULL);
+        return;
+    }
+    let val_v2 = alloc_heap_v2(inner);
+    spid3r_list_push(out, obj, &val_v2);
+}
+
 #[no_mangle]
 pub extern "C" fn spid3r_list_push(out: *mut ValueV2, obj: *const ValueV2, val: *const ValueV2) {
     if let Some(Value::List(d) | Value::VecDyn(d)) = deref_heap(read_v2(obj)) {
@@ -3604,7 +4241,8 @@ pub extern "C" fn spid3r_str_lit_i64(
 /// Phase 2: descriptor element passed by generated code to [`spid3r_str_build`].
 /// `kind == 0`: static UTF-8 `(ptr, len)`;
 /// `kind == 1`: raw `i64` value `(val, 0)`;
-/// `kind == 2`: `*const ValueV2` handle `(ptr, 0)`.
+/// `kind == 2`: `*const ValueV2` handle `(ptr, 0)` (must be string);
+/// `kind == 3`: `*const ValueV2` handle `(ptr, 0)` converted via `string(v)` inline.
 #[repr(C)]
 pub struct StrPart {
     pub kind: u64,
@@ -3632,6 +4270,15 @@ fn str_build_slow_fallback(out: *mut ValueV2, parts: &[StrPart]) {
         match p.kind {
             0 => spid3r_value_str(slot, p.a as usize as *const u8, p.b as usize),
             1 => spid3r_str_from_i64(slot, p.a as i64),
+            3 => {
+                let v = read_v2(p.a as usize as *const ValueV2);
+                if v.tag == ValueV2::TAG_INT {
+                    spid3r_str_from_i64(slot, v.payload as i64);
+                } else {
+                    let s = crate::value::display_value(&v2_to_value(v));
+                    write_out(slot, alloc_rope_from_str(&s, s.is_ascii()));
+                }
+            }
             _ => {
                 let v = read_v2(p.a as usize as *const ValueV2);
                 // SAFETY: `slot` is an initialized element of `rooted`.
@@ -3742,6 +4389,37 @@ pub extern "C" fn spid3r_str_build(out: *mut ValueV2, parts: *const StrPart, cou
                             // SAFETY: digits are pure ASCII.
                             let s = unsafe { std::str::from_utf8_unchecked(digits) };
                             rope.slots[slot_idx].buf.push_str(s);
+                        }
+                        3 => {
+                            let v = read_v2(p.a as usize as *const ValueV2);
+                            if v.tag == ValueV2::TAG_INT {
+                                let mut nbuf = [0u8; 24];
+                                let digits = format_i64_stack(v.payload as i64, &mut nbuf);
+                                if rope.slots[slot_idx].buf.len().saturating_add(digits.len())
+                                    > u32::MAX as usize
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                                // SAFETY: digits are pure ASCII.
+                                let s = unsafe { std::str::from_utf8_unchecked(digits) };
+                                rope.slots[slot_idx].buf.push_str(s);
+                            } else if v.tag == ValueV2::TAG_BOOL {
+                                let s = if v.payload != 0 { "true" } else { "false" };
+                                rope.slots[slot_idx].buf.push_str(s);
+                            } else if v.tag == ValueV2::TAG_NULL {
+                                rope.slots[slot_idx].buf.push_str("null");
+                            } else {
+                                let s = crate::value::display_value(&v2_to_value(v));
+                                if rope.slots[slot_idx].buf.len().saturating_add(s.len())
+                                    > u32::MAX as usize
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                                rope.slots[slot_idx].ascii &= s.is_ascii();
+                                rope.slots[slot_idx].buf.push_str(&s);
+                            }
                         }
                         _ => {
                             let v = read_v2(p.a as usize as *const ValueV2);
@@ -3903,6 +4581,44 @@ pub extern "C" fn spid3r_str_build(out: *mut ValueV2, parts: *const StrPart, cou
                     ob.push_str(unsafe { std::str::from_utf8_unchecked(&stack_buf[..stack_len]) });
                     ob.push_str(unsafe { std::str::from_utf8_unchecked(digits) });
                     overflow = Some(ob);
+                }
+            }
+            3 => {
+                let v = read_v2(p.a as usize as *const ValueV2);
+                let mut push_s = |s: &str, is_asc: bool| {
+                    all_ascii &= is_asc;
+                    let bytes = s.as_bytes();
+                    if let Some(ref mut ob) = overflow {
+                        ob.push_str(s);
+                    } else if stack_len + bytes.len() <= stack_buf.len() {
+                        stack_buf[stack_len..stack_len + bytes.len()].copy_from_slice(bytes);
+                        stack_len += bytes.len();
+                    } else {
+                        let mut ob = String::with_capacity(stack_len + bytes.len() + 64);
+                        // SAFETY: accumulated prefix consists solely of valid UTF-8 parts.
+                        ob.push_str(unsafe {
+                            std::str::from_utf8_unchecked(&stack_buf[..stack_len])
+                        });
+                        ob.push_str(s);
+                        overflow = Some(ob);
+                    }
+                };
+                if v.tag == ValueV2::TAG_INT {
+                    let mut nbuf = [0u8; 24];
+                    let digits = format_i64_stack(v.payload as i64, &mut nbuf);
+                    // SAFETY: digits are pure ASCII.
+                    push_s(unsafe { std::str::from_utf8_unchecked(digits) }, true);
+                } else if v.tag == ValueV2::TAG_BOOL {
+                    push_s(if v.payload != 0 { "true" } else { "false" }, true);
+                } else if v.tag == ValueV2::TAG_NULL {
+                    push_s("null", true);
+                } else if with_str_v2(v, |s| {
+                    push_s(s, v.tag == ValueV2::TAG_ROPE_ASCII || s.is_ascii());
+                })
+                .is_none()
+                {
+                    let s = crate::value::display_value(&v2_to_value(v));
+                    push_s(&s, s.is_ascii());
                 }
             }
             _ => {
@@ -4183,13 +4899,35 @@ pub extern "C" fn spid3r_field_get(out: *mut ValueV2, obj: *const ValueV2, name:
     let v = if let Some(object) = deref_heap(ov) {
         match object {
             Value::CInstance(inst) => {
-                let inst = inst.lock().unwrap();
-                match inst.fields.get(name.as_ref()) {
-                    Some(v) => value_ref_to_v2(v),
-                    None => rt_throw_v2(&format!(
-                        "instance of {} has no field '{}'",
-                        inst.class.name, name
-                    )),
+                if let Some(g) = inst.try_borrow_single_thread() {
+                    match g
+                        .class
+                        .slot_index
+                        .get(name.as_ref())
+                        .copied()
+                        .and_then(|i| g.slots.get(i))
+                    {
+                        Some(v) => value_ref_to_v2(v),
+                        None => rt_throw_v2(&format!(
+                            "instance of {} has no field '{}'",
+                            g.class.name, name
+                        )),
+                    }
+                } else {
+                    let g = inst.lock().unwrap();
+                    match g
+                        .class
+                        .slot_index
+                        .get(name.as_ref())
+                        .copied()
+                        .and_then(|i| g.slots.get(i))
+                    {
+                        Some(v) => value_ref_to_v2(v),
+                        None => rt_throw_v2(&format!(
+                            "instance of {} has no field '{}'",
+                            g.class.name, name
+                        )),
+                    }
                 }
             }
             Value::VInstance(inst) => {
@@ -4209,10 +4947,17 @@ pub extern "C" fn spid3r_field_get(out: *mut ValueV2, obj: *const ValueV2, name:
                 }
             }
             Value::Map(m) => {
-                let guard = crate::value::lock_ref(m);
-                match guard.find_str(name.as_ref()) {
-                    Some(i) => value_ref_to_v2(&guard.entries[i].1),
-                    None => rt_throw_v2(&collections::missing_map_key_str(name.as_ref())),
+                if let Some(g) = m.try_borrow_single_thread() {
+                    match g.find_str(name.as_ref()) {
+                        Some(i) => value_ref_to_v2(&g.entries[i].1),
+                        None => rt_throw_v2(&collections::missing_map_key_str(name.as_ref())),
+                    }
+                } else {
+                    let guard = crate::value::lock_ref(m);
+                    match guard.find_str(name.as_ref()) {
+                        Some(i) => value_ref_to_v2(&guard.entries[i].1),
+                        None => rt_throw_v2(&collections::missing_map_key_str(name.as_ref())),
+                    }
                 }
             }
             other => rt_throw_v2(&crate::value::no_field_error(other, name.as_ref())),
@@ -4224,25 +4969,513 @@ pub extern "C" fn spid3r_field_get(out: *mut ValueV2, obj: *const ValueV2, name:
     write_out(out, v);
 }
 
+/// 3-word inline cache descriptor for known-class field slot reads/writes (`AOT-1`).
+/// Passing `&mut FieldSlotIc` keeps `spid3r_field_ic_get`/`spid3r_field_ic_set` within
+/// 3 integer register args on Windows x64 and eliminates per-site lazy-init branches in IR.
+#[repr(C)]
+pub struct FieldSlotIc {
+    pub cid_ptr: *const u64,
+    pub slot: i64,
+    pub name: *const c_char,
+}
+
+#[cold]
+#[inline(never)]
+fn field_ic_get_slow(out: *mut ValueV2, obj: *const ValueV2, ic: *mut FieldSlotIc) -> i8 {
+    // SAFETY: `ic` is a compiler-emitted static `FieldSlotIc` with valid `cid_ptr` and NUL-terminated `name`.
+    let (cid, slot, name) = unsafe {
+        let ic_ref = &mut *ic;
+        let cid = if ic_ref.cid_ptr.is_null() {
+            0
+        } else {
+            *ic_ref.cid_ptr
+        };
+        if ic_ref.slot == -2 && cid != 0 {
+            ic_ref.slot = spid3r_class_field_slot_of(cid, ic_ref.name);
+        }
+        (cid, ic_ref.slot, ic_ref.name)
+    };
+    if slot >= 0 && cid != 0 {
+        if let Some(Value::CInstance(inst)) = deref_heap(read_v2(obj)) {
+            let g = inst.lock().unwrap();
+            if g.class_id == cid {
+                if let Some(v) = g.slots.get(slot as usize) {
+                    write_out(out, value_ref_to_v2(v));
+                    return 0;
+                }
+            }
+        }
+    }
+    spid3r_field_get(out, obj, name);
+    spid3r_threw() as i8
+}
+
+/// 3-register shrink-wrapped inline-cached slot field read (`AOT-1`).
+#[no_mangle]
+pub extern "C" fn spid3r_field_ic_get(
+    out: *mut ValueV2,
+    obj: *const ValueV2,
+    ic: *mut FieldSlotIc,
+) -> i8 {
+    // SAFETY: `ic` is a compiler-emitted static `FieldSlotIc`.
+    let slot = unsafe { (*ic).slot };
+    if slot >= 0 {
+        if let Some(Value::CInstance(inst)) = deref_heap(read_v2(obj)) {
+            if let Some(g) = inst.try_borrow_single_thread() {
+                // SAFETY: `cid_ptr` points to the compiler-emitted static class-id global.
+                let cid = unsafe { *(*ic).cid_ptr };
+                if g.class_id == cid {
+                    if let Some(v) = g.slots.get(slot as usize) {
+                        write_out(out, value_ref_to_v2(v));
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+    field_ic_get_slow(out, obj, ic)
+}
+
+#[cold]
+#[inline(never)]
+fn field_ic_set_slow(obj: *const ValueV2, ic: *mut FieldSlotIc, v: *const ValueV2) -> i8 {
+    // SAFETY: `ic` is a compiler-emitted static `FieldSlotIc` with valid `cid_ptr` and NUL-terminated `name`.
+    let (cid, slot, name) = unsafe {
+        let ic_ref = &mut *ic;
+        let cid = if ic_ref.cid_ptr.is_null() {
+            0
+        } else {
+            *ic_ref.cid_ptr
+        };
+        if ic_ref.slot == -2 && cid != 0 {
+            ic_ref.slot = spid3r_class_field_slot_of(cid, ic_ref.name);
+        }
+        (cid, ic_ref.slot, ic_ref.name)
+    };
+    if slot >= 0 && cid != 0 {
+        if let Some(Value::CInstance(inst)) = deref_heap(read_v2(obj)) {
+            let val = to_owned_v2(v);
+            let mut handled = false;
+            inst.with_mut(|g| {
+                if g.class_id == cid {
+                    if let Some(cell) = g.slots.get_mut(slot as usize) {
+                        *cell = val;
+                        handled = true;
+                    }
+                }
+            });
+            if handled {
+                return 0;
+            }
+        }
+    }
+    spid3r_field_set(obj, name, v);
+    spid3r_threw() as i8
+}
+
+/// 3-register shrink-wrapped inline-cached slot field write (`AOT-1`).
+#[no_mangle]
+pub extern "C" fn spid3r_field_ic_set(
+    obj: *const ValueV2,
+    ic: *mut FieldSlotIc,
+    v: *const ValueV2,
+) -> i8 {
+    // SAFETY: `ic` is a compiler-emitted static `FieldSlotIc`.
+    let slot = unsafe { (*ic).slot };
+    if slot >= 0 {
+        if let Some(Value::CInstance(inst)) = deref_heap(read_v2(obj)) {
+            let nv = read_v2(v);
+            let sv = match nv.tag {
+                ValueV2::TAG_INT => Some(Value::Int(nv.payload as i64)),
+                ValueV2::TAG_FLOAT => Some(Value::Float(f64::from_bits(nv.payload))),
+                ValueV2::TAG_BOOL => Some(Value::Bool(nv.payload != 0)),
+                ValueV2::TAG_NULL => Some(Value::Null),
+                _ => None,
+            };
+            if let Some(sv) = sv {
+                // SAFETY: `cid_ptr` points to the compiler-emitted static class-id global.
+                let cid = unsafe { *(*ic).cid_ptr };
+                let ok = inst.try_with_mut_nonreentrant_single_thread(|g| {
+                    if g.class_id == cid {
+                        if let Some(cell) = g.slots.get_mut(slot as usize) {
+                            if matches!(
+                                cell,
+                                Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Null
+                            ) {
+                                *cell = sv;
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                });
+                if ok == Some(true) {
+                    return 0;
+                }
+            }
+        }
+    }
+    field_ic_set_slow(obj, ic, v)
+}
+
+#[cold]
+#[inline(never)]
+fn field_ic_binop_slow(
+    out: *mut ValueV2,
+    obj: *const ValueV2,
+    ic: *mut FieldSlotIc,
+    rhs: *const ValueV2,
+    op_code: i64,
+) -> i8 {
+    let mut rooted = [ValueV2::NULL; 2];
+    let base = rooted.as_mut_ptr();
+    let _frame = FrameRootGuard::new(base, 2);
+    if spid3r_field_ic_get(base, obj, ic) != 0 {
+        write_out(out, ValueV2::NULL);
+        return 1;
+    }
+    // SAFETY: `base` and `base.add(1)` are valid rooted slots in `rooted`.
+    unsafe {
+        spid3r_binop(base.add(1), base as *const ValueV2, rhs, op_code);
+    }
+    if spid3r_threw() != 0 {
+        write_out(out, ValueV2::NULL);
+        return 1;
+    }
+    // SAFETY: `base.add(1)` holds the rooted result of `spid3r_binop`.
+    let res_ptr = unsafe { base.add(1) as *const ValueV2 };
+    if spid3r_field_ic_set(obj, ic, res_ptr) != 0 {
+        write_out(out, ValueV2::NULL);
+        return 1;
+    }
+    write_out(out, read_v2(res_ptr));
+    0
+}
+
+/// Single-lookup compound integer update (`obj.f += rhs`, `obj.f = obj.f + rhs`)
+/// on known-class compiled instances (`AOT-1`). Preserves checked `i64` overflow
+/// and falls back to exact `get + binop + set` semantics for non-ints/overloads.
+#[no_mangle]
+pub extern "C" fn spid3r_field_ic_binop(
+    out: *mut ValueV2,
+    obj: *const ValueV2,
+    ic: *mut FieldSlotIc,
+    rhs: *const ValueV2,
+    op_code: i64,
+) -> i8 {
+    // SAFETY: `ic` is a compiler-emitted static `FieldSlotIc`.
+    let slot = unsafe { (*ic).slot };
+    if slot >= 0 {
+        let rv = read_v2(rhs);
+        if rv.tag == ValueV2::TAG_INT {
+            if let Some(Value::CInstance(inst)) = deref_heap(read_v2(obj)) {
+                // SAFETY: `cid_ptr` points to the compiler-emitted static class-id global.
+                let cid = unsafe { *(*ic).cid_ptr };
+                let r = rv.payload as i64;
+                let res = inst.try_with_mut_nonreentrant_single_thread(|g| {
+                    if g.class_id == cid {
+                        if let Some(Value::Int(cur)) = g.slots.get_mut(slot as usize) {
+                            let next = match op_code {
+                                0 => cur.checked_add(r),
+                                1 => cur.checked_sub(r),
+                                2 => cur.checked_mul(r),
+                                _ => None,
+                            };
+                            if let Some(n) = next {
+                                *cur = n;
+                                return Some(n);
+                            }
+                        }
+                    }
+                    None
+                });
+                if let Some(Some(n)) = res {
+                    write_out(out, ValueV2::from_int(n));
+                    return 0;
+                }
+            }
+        }
+    }
+    field_ic_binop_slow(out, obj, ic, rhs, op_code)
+}
+
+/// Direct slot-indexed field read for compiled instances (`AOT-1`).
+/// Returns `0` on success, `1` if an exception was thrown (avoiding a separate
+/// `spid3r_threw()` FFI call on the hot path).
+#[no_mangle]
+pub extern "C" fn spid3r_field_get_slot(
+    out: *mut ValueV2,
+    obj: *const ValueV2,
+    expected_class_id: u64,
+    slot: i64,
+    name: *const c_char,
+) -> i8 {
+    if slot >= 0 && expected_class_id != 0 {
+        if let Some(Value::CInstance(inst)) = deref_heap(read_v2(obj)) {
+            if let Some(g) = inst.try_borrow_single_thread() {
+                if g.class.class_id == expected_class_id {
+                    if let Some(v) = g.slots.get(slot as usize) {
+                        write_out(out, value_ref_to_v2(v));
+                        return 0;
+                    }
+                }
+            } else {
+                let g = inst.lock().unwrap();
+                if g.class.class_id == expected_class_id {
+                    if let Some(v) = g.slots.get(slot as usize) {
+                        write_out(out, value_ref_to_v2(v));
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+    spid3r_field_get(out, obj, name);
+    spid3r_threw() as i8
+}
+
 #[no_mangle]
 pub extern "C" fn spid3r_field_set(obj: *const ValueV2, name: *const c_char, v: *const ValueV2) {
     let ov = read_v2(obj);
     let name = cstr_ref(name);
     let val = to_owned_v2(v);
     if let Some(Value::CInstance(inst)) = deref_heap(ov) {
-        let mut inst = inst.lock().unwrap();
-        if let Some(slot) = inst.fields.get_mut(name.as_ref()) {
-            *slot = val;
-        } else {
+        inst.with_mut(|g| {
+            if let Some(&slot) = g.class.slot_index.get(name.as_ref()) {
+                if let Some(cell) = g.slots.get_mut(slot) {
+                    *cell = val;
+                    return;
+                }
+            }
             rt_throw_v2(&format!(
                 "instance of {} has no field '{}'",
-                inst.class.name, name
+                g.class.name, name
             ));
-        }
+        });
         return;
     }
     let owned = v2_to_value(ov);
     rt_throw_v2(&crate::value::no_field_error(&owned, name.as_ref()));
+}
+
+/// Direct slot-indexed field write for compiled instances (`AOT-1`).
+/// Returns `0` on success, `1` if an exception was thrown.
+#[no_mangle]
+pub extern "C" fn spid3r_field_set_slot(
+    obj: *const ValueV2,
+    expected_class_id: u64,
+    slot: i64,
+    name: *const c_char,
+    v: *const ValueV2,
+) -> i8 {
+    if slot >= 0 && expected_class_id != 0 {
+        if let Some(Value::CInstance(inst)) = deref_heap(read_v2(obj)) {
+            let nv = read_v2(v);
+            let scalar_val = match nv.tag {
+                ValueV2::TAG_INT => Some(Value::Int(nv.payload as i64)),
+                ValueV2::TAG_FLOAT => Some(Value::Float(f64::from_bits(nv.payload))),
+                ValueV2::TAG_BOOL => Some(Value::Bool(nv.payload != 0)),
+                ValueV2::TAG_NULL => Some(Value::Null),
+                _ => None,
+            };
+            if let Some(sv) = scalar_val {
+                let fast_done = inst.try_with_mut_nonreentrant_single_thread(|g| {
+                    if g.class.class_id == expected_class_id {
+                        if let Some(cell) = g.slots.get_mut(slot as usize) {
+                            if matches!(
+                                cell,
+                                Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Null
+                            ) {
+                                *cell = sv;
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                });
+                if fast_done == Some(true) {
+                    return 0;
+                }
+            }
+            let val = v2_to_value(nv);
+            let mut handled = false;
+            inst.with_mut(|g| {
+                if g.class.class_id == expected_class_id {
+                    if let Some(cell) = g.slots.get_mut(slot as usize) {
+                        *cell = val;
+                        handled = true;
+                    }
+                }
+            });
+            if handled {
+                return 0;
+            }
+        }
+    }
+    spid3r_field_set(obj, name, v);
+    spid3r_threw() as i8
+}
+
+/// Pre-hashed dot-field read (`AOT-5`): hits `Value::Map` with compile-time
+/// `fx_hash_str(name)` and zero lock/hashing, falling back to `spid3r_field_get`
+/// for instances or errors.
+#[no_mangle]
+pub extern "C" fn spid3r_field_get_h(
+    out: *mut ValueV2,
+    obj: *const ValueV2,
+    key_ptr: *const u8,
+    key_len: usize,
+    hash: u64,
+) {
+    let ov = read_v2(obj);
+    if let Some(Value::Map(m)) = deref_heap(ov) {
+        let key_bytes = if key_len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: `key_ptr` is a compiler-emitted NUL-terminated static UTF-8 literal of `key_len` bytes.
+            unsafe { std::slice::from_raw_parts(key_ptr, key_len) }
+        };
+        if let Some(guard) = m.try_borrow_single_thread() {
+            match guard.get_str_bytes_with_hash(key_bytes, hash) {
+                Some(v) => write_out(out, value_ref_to_v2(v)),
+                None => {
+                    let _ = throw_missing_key_bytes(key_bytes);
+                    write_out(out, ValueV2::NULL);
+                }
+            }
+            return;
+        }
+        let v = crate::value::with_ref(m, |guard| {
+            match guard.get_str_bytes_with_hash(key_bytes, hash) {
+                Some(v) => value_ref_to_v2(v),
+                None => {
+                    let _ = throw_missing_key_bytes(key_bytes);
+                    ValueV2::NULL
+                }
+            }
+        });
+        write_out(out, v);
+        return;
+    }
+    spid3r_field_get(out, obj, key_ptr as *const c_char);
+}
+
+/// Direct `.pop()` trampoline for boxed lists (`AOT-6`), falling back to
+/// `spid3r_method` for stacks/queues/deques/classes.
+#[no_mangle]
+pub extern "C" fn spid3r_list_pop(out: *mut ValueV2, obj: *const ValueV2) {
+    let ov = read_v2(obj);
+    if let Some(Value::List(d) | Value::VecDyn(d)) = deref_heap(ov) {
+        let popped = d.with_mut(|v| v.pop_item());
+        match popped {
+            Some(v) => write_out(out, from_value_v2(v)),
+            None => write_out(out, rt_throw_v2("pop on an empty list")),
+        }
+        return;
+    }
+    spid3r_method(out, obj, c"pop".as_ptr(), 0, std::ptr::null());
+}
+
+/// Direct `m.set(k, v)` trampoline for maps (`AOT-7`), avoiding `Vec<Value>`
+/// boxing and generic `spid3r_method` dispatch.
+#[no_mangle]
+pub extern "C" fn spid3r_map_set(
+    out: *mut ValueV2,
+    obj: *const ValueV2,
+    key: *const ValueV2,
+    val: *const ValueV2,
+) {
+    let ov = read_v2(obj);
+    if let Some(Value::Map(m)) = deref_heap(ov) {
+        let kv = read_v2(key);
+        let mk_res = if kv.tag == ValueV2::TAG_INT {
+            Ok(crate::value::MapKey::Int(kv.payload as i64))
+        } else if kv.tag == ValueV2::TAG_BOOL {
+            Ok(crate::value::MapKey::Bool(kv.payload != 0))
+        } else if let Some(s) = with_str_v2(kv, |s| crate::value::MapKey::Str(s.into())) {
+            Ok(s)
+        } else {
+            let owned_k = v2_to_value(kv);
+            crate::value::as_map_key(&owned_k)
+        };
+        let owned_v = to_owned_v2(val);
+        let res = match mk_res {
+            Ok(k) => m.with_mut(|g| {
+                if let Some(e) = g.mutation_error(Some(&k), "assign") {
+                    return Err(e);
+                }
+                g.try_set_key(k, owned_v)
+            }),
+            Err(e) => Err(e),
+        };
+        match res {
+            Ok(()) => write_out(out, ValueV2::NULL),
+            Err(msg) => write_out(out, rt_throw_v2(&msg)),
+        }
+        return;
+    }
+    let args = [key, val];
+    spid3r_method(out, obj, c"set".as_ptr(), 2, args.as_ptr());
+}
+
+/// Direct `m.get(k)` trampoline for maps (`AOT-7`), probing string keys directly
+/// via `with_str_v2` without allocating a `String` or `Vec<Value>`.
+#[no_mangle]
+pub extern "C" fn spid3r_map_get(out: *mut ValueV2, obj: *const ValueV2, key: *const ValueV2) {
+    let ov = read_v2(obj);
+    if let Some(Value::Map(m)) = deref_heap(ov) {
+        let kv = read_v2(key);
+        if let Some(res) = with_str_v2(kv, |s| {
+            if let Some(g) = m.try_borrow_single_thread() {
+                match g.find_str(s) {
+                    Some(i) => Ok(value_ref_to_v2(&g.entries[i].1)),
+                    None => Err(collections::missing_map_key_str(s)),
+                }
+            } else {
+                crate::value::with_ref(m, |g| match g.find_str(s) {
+                    Some(i) => Ok(value_ref_to_v2(&g.entries[i].1)),
+                    None => Err(collections::missing_map_key_str(s)),
+                })
+            }
+        }) {
+            match res {
+                Ok(v) => write_out(out, v),
+                Err(msg) => write_out(out, rt_throw_v2(&msg)),
+            }
+            return;
+        }
+        let mk_res = if kv.tag == ValueV2::TAG_INT {
+            Ok(crate::value::MapKey::Int(kv.payload as i64))
+        } else if kv.tag == ValueV2::TAG_BOOL {
+            Ok(crate::value::MapKey::Bool(kv.payload != 0))
+        } else {
+            let owned_k = v2_to_value(kv);
+            crate::value::as_map_key(&owned_k)
+        };
+        let res = match mk_res {
+            Ok(k) => {
+                if let Some(g) = m.try_borrow_single_thread() {
+                    match g.find(&k) {
+                        Some(i) => Ok(value_ref_to_v2(&g.entries[i].1)),
+                        None => Err(collections::missing_map_key_key(&k)),
+                    }
+                } else {
+                    crate::value::with_ref(m, |g| match g.find(&k) {
+                        Some(i) => Ok(value_ref_to_v2(&g.entries[i].1)),
+                        None => Err(collections::missing_map_key_key(&k)),
+                    })
+                }
+            }
+            Err(e) => Err(e),
+        };
+        match res {
+            Ok(v) => write_out(out, v),
+            Err(msg) => write_out(out, rt_throw_v2(&msg)),
+        }
+        return;
+    }
+    let args = [key];
+    spid3r_method(out, obj, c"get".as_ptr(), 1, args.as_ptr());
 }
 
 #[no_mangle]
@@ -4456,15 +5689,21 @@ pub extern "C" fn spid3r_class_register(
             _ => abort(&format!("unknown class '{}'", pname)),
         }
     };
+    let (slot_names, slot_index) = match &parent {
+        Some(p) => (p.slot_names.clone(), p.slot_index.clone()),
+        None => (Vec::new(), crate::value::collections::FxHashMap::default()),
+    };
     let class = std::sync::Arc::new(crate::value::CompiledClass {
         name,
         parent,
         fields: Vec::new(),
+        slot_names,
+        slot_index,
         methods: HashMap::new(),
         ctor: None,
         class_id: 0,
         vtable: Vec::new(),
-        vtable_slots: HashMap::new(),
+        vtable_slots: crate::value::collections::FxHashMap::default(),
     });
     // Classes live for process lifetime; allocate pinned so they are never swept.
     write_out(out, alloc_pinned_v2(Value::CClass(class)));
@@ -4489,7 +5728,8 @@ pub extern "C" fn spid3r_class_publish(class: *const ValueV2) -> u64 {
     {
         let c = class_mut(class);
         let mut vtable: Vec<std::sync::Arc<CompiledFn>> = Vec::new();
-        let mut slots: HashMap<String, usize> = HashMap::new();
+        let mut slots: crate::value::collections::FxHashMap<String, usize> =
+            crate::value::collections::FxHashMap::default();
         let mut chain: Vec<&crate::value::CompiledClass> = Vec::new();
         let mut cur = c.parent.as_deref();
         while let Some(p) = cur {
@@ -4545,6 +5785,19 @@ pub extern "C" fn spid3r_class_slot_of(class_id: u64, name: *const c_char) -> i6
         .unwrap_or(-1)
 }
 
+#[no_mangle]
+pub extern "C" fn spid3r_class_field_slot_of(class_id: u64, name: *const c_char) -> i64 {
+    if class_id == 0 {
+        return -1;
+    }
+    let name = cstr_ref(name);
+    let g = class_tables().lock().unwrap();
+    g.get(&class_id)
+        .and_then(|c| c.slot_index.get(name.as_ref()).copied())
+        .map(|s| s as i64)
+        .unwrap_or(-1)
+}
+
 fn class_mut<'a>(class: *const ValueV2) -> &'a mut crate::value::CompiledClass {
     let cv = read_v2(class);
     if !cv.is_heap() {
@@ -4570,7 +5823,13 @@ pub extern "C" fn spid3r_class_add_field(class: *const ValueV2, name: *const c_c
     } else {
         crate::ast::Vis::Public
     };
-    class_mut(class).fields.push((name, vis));
+    let c = class_mut(class);
+    if !c.slot_index.contains_key(&name) {
+        let idx = c.slot_names.len();
+        c.slot_index.insert(name.clone(), idx);
+        c.slot_names.push(name.clone());
+    }
+    c.fields.push((name, vis));
 }
 
 #[no_mangle]
@@ -4622,21 +5881,11 @@ pub fn construct_cinstance(
     class: std::sync::Arc<crate::value::CompiledClass>,
     args: Vec<Value>,
 ) -> ValueV2 {
-    let mut fields: HashMap<String, Value> = HashMap::new();
-    let mut chain: Vec<std::sync::Arc<crate::value::CompiledClass>> = Vec::new();
-    let mut cur = Some(class.clone());
-    while let Some(c) = cur {
-        cur = c.parent.clone();
-        chain.push(c);
-    }
-    for c in chain.iter().rev() {
-        for (fname, _) in &c.fields {
-            fields.insert(fname.clone(), Value::Null);
-        }
-    }
+    let slots = vec![Value::Null; class.slot_names.len()];
     let instance = new_ref(CompiledInstanceData {
+        class_id: class.class_id,
         class: class.clone(),
-        fields,
+        slots,
     });
     let obj = Value::CInstance(instance);
     let obj_v2 = alloc_heap_v2(obj);
@@ -4711,6 +5960,28 @@ fn join_display(args: &[Value]) -> String {
 
 #[no_mangle]
 pub extern "C" fn spid3r_print(argc: usize, argv: *const *const ValueV2) {
+    if argc == 1 {
+        // SAFETY: `argc == 1` guarantees `argv` holds at least one valid `*const ValueV2`.
+        let v = read_v2(unsafe { *argv });
+        if let Some(Value::Str(s)) = deref_heap(v) {
+            let _ = std::io::stdout().lock().write_all(s.as_bytes());
+            return;
+        }
+        if v.is_rope()
+            && with_rope_str(v, |s| {
+                let _ = std::io::stdout().lock().write_all(s.as_bytes());
+            })
+            .is_some()
+        {
+            return;
+        }
+        if v.is_sso() {
+            let mut buf = [0u8; 16];
+            let len = v.write_sso_bytes(&mut buf);
+            let _ = std::io::stdout().lock().write_all(&buf[1..1 + len]);
+            return;
+        }
+    }
     // SAFETY: AOT codegen passes a valid argv array of length argc containing initialized ValueV2 pointers.
     let args = unsafe { args_vec(argc, argv) };
     print!("{}", join_display(&args));
@@ -4759,7 +6030,7 @@ fn run_program(entry: extern "C" fn(*mut ValueV2)) -> i32 {
     entry(&mut entry_out);
     let main = {
         let g = globals().lock().unwrap();
-        g.get("main").cloned()
+        g.get("main").map(|cell| cell.clone_value())
     };
     let code = match main {
         Some(Value::Cfn(f)) => {
@@ -4942,13 +6213,18 @@ pub extern "C" fn spid3r_struct_box(
             })))
         }
         Value::CClass(cls) => {
-            let mut fields = HashMap::new();
+            let mut slots = vec![Value::Null; cls.slot_names.len()];
             for (fname, val) in pairs {
-                fields.insert(fname, val);
+                if let Some(&idx) = cls.slot_index.get(&fname) {
+                    if let Some(slot) = slots.get_mut(idx) {
+                        *slot = val;
+                    }
+                }
             }
             alloc_heap_v2(Value::CInstance(new_ref(CompiledInstanceData {
+                class_id: cls.class_id,
                 class: cls,
-                fields,
+                slots,
             })))
         }
         other => rt_throw_v2(&format!(
@@ -5301,10 +6577,38 @@ fn write_list_view<T>(
     0
 }
 
-/// Phase 1: obtain a contiguous `i64` slice view for a homogeneous integer list.
-/// Returns `1` on success and `0` when fallback to generic indexing is required.
+/// Phase 1: obtain a contiguous `i64` slice view for a homogeneous integer list
+/// (`1`), or a contiguous `u8` byte slice view for `Value::Bytes` (`2`).
+/// Returns `0` when fallback to generic indexing is required.
 #[no_mangle]
 pub extern "C" fn spid3r_list_view_i64(obj: *const ValueV2, out: *mut ListView) -> i8 {
+    if !out.is_null() && !obj.is_null() && !crate::value::is_multithreaded() {
+        let ov = read_v2(obj);
+        if let Some(Value::Bytes(b)) = deref_heap(ov) {
+            let view = if let Some(guard) = b.try_borrow_single_thread() {
+                i64::try_from(guard.len()).ok().map(|len_i64| ListView {
+                    ptr: guard.as_ptr() as *const c_void,
+                    len: len_i64,
+                    gen: 1,
+                })
+            } else {
+                crate::value::with_ref(b, |guard| {
+                    i64::try_from(guard.len()).ok().map(|len_i64| ListView {
+                        ptr: guard.as_ptr() as *const c_void,
+                        len: len_i64,
+                        gen: 1,
+                    })
+                })
+            };
+            if let Some(lv) = view {
+                // SAFETY: caller provides a valid stack-allocated `ListView` destination.
+                unsafe {
+                    out.write(lv);
+                }
+                return 2;
+            }
+        }
+    }
     write_list_view(obj, out, collections::VecData::ensure_dense_i64)
 }
 

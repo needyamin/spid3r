@@ -106,6 +106,7 @@ public fn new_codegen() {
     st["hybrid_off"] = false;
     st["top_consts"] = map();
     st["top_ints"] = map();
+    st["global_caches"] = map();
     st["raw_fns"] = map();
     st["raw_compiled"] = map();
     st["raw_has_depth"] = map();
@@ -345,6 +346,13 @@ fn call2p(st, name, a, b) {
     let out = cg_alloc_v2_slot(st);
     let f = tramp(st, name, [st["ptr"], st["ptr"], st["ptr"]], null);
     emit_call(st, f, [out, a, b], "");
+    return out;
+}
+
+fn call3p(st, name, a, b, c) {
+    let out = cg_alloc_v2_slot(st);
+    let f = tramp(st, name, [st["ptr"], st["ptr"], st["ptr"], st["ptr"]], null);
+    emit_call(st, f, [out, a, b, c], "");
     return out;
 }
 
@@ -618,12 +626,142 @@ fn cg_compile_expr_i64(st, e) {
         }
     }
     if t == "Call" and e[1][0] == "Ident" {
-        let rv = cg_try_compile_raw_call(st, e[1][1], e[2]);
+        let cn = e[1][1];
+        if e[2].len() == 2 and cg_is_unshadowed_bitop(st, cn) {
+            return cg_emit_i64_bitop(st, cn, e[2][0], e[2][1]);
+        }
+        let rv = cg_try_compile_raw_call(st, cn, e[2]);
         if rv != null {
             return rv[0];
         }
     }
     throw ["internal error: compile_expr_i64 on a non-int expression", 0, 0, 0, "native"];
+}
+
+fn cg_is_bitop_name(n) {
+    return n == "bit_and" or n == "bit_or" or n == "bit_xor" or n == "shl" or n == "shr";
+}
+
+fn cg_is_unshadowed_bitop(st, n) {
+    if not cg_is_bitop_name(n) {
+        return false;
+    }
+    if cg_lookup(st, n) != null {
+        return false;
+    }
+    if st["top_consts"].has(n) or st["raw_fns"].has(n) or st["externs"].has(n) {
+        return false;
+    }
+    return true;
+}
+
+fn cg_emit_i64_bitop(st, name, lhs_e, rhs_e) {
+    let a = cg_compile_expr_i64(st, lhs_e);
+    let b = cg_compile_expr_i64(st, rhs_e);
+    if name == "bit_and" {
+        return LLVMBuildAnd(st["builder"], a, b, "band");
+    }
+    if name == "bit_or" {
+        return LLVMBuildOr(st["builder"], a, b, "bor");
+    }
+    if name == "bit_xor" {
+        return LLVMBuildXor(st["builder"], a, b, "bxor");
+    }
+    if rhs_e[0] == "Int" and rhs_e[1] >= 0 and rhs_e[1] < 64 {
+        if name == "shl" {
+            return LLVMBuildShl(st["builder"], a, b, "shl");
+        }
+        return LLVMBuildAShr(st["builder"], a, b, "shr");
+    }
+    let ok = LLVMBuildICmp(st["builder"], ICMP_ULT, b, i64c(st, 64), "sh.ok");
+    let fast_bb = new_block(st, "sh.fast");
+    let slow_bb = new_block(st, "sh.slow");
+    let cont_bb = new_block(st, "sh.cont");
+    LLVMBuildCondBr(st["builder"], ok, fast_bb, slow_bb);
+
+    LLVMPositionBuilderAtEnd(st["builder"], fast_bb);
+    let res = null;
+    if name == "shl" {
+        res = LLVMBuildShl(st["builder"], a, b, "shl");
+    } else {
+        res = LLVMBuildAShr(st["builder"], a, b, "shr");
+    }
+    let fast_end = cur_block(st);
+    br_to(st, cont_bb);
+
+    LLVMPositionBuilderAtEnd(st["builder"], slow_bb);
+    let va = v_int_from_i64(st, a);
+    let vb = v_int_from_i64(st, b);
+    let callee = compile_ident(st, name);
+    let arr = argv_array(st, [va, vb]);
+    let _ = build_call_value(st, callee, 2, arr);
+    throw_guard(st);
+    let slow_end = cur_block(st);
+    br_to(st, cont_bb);
+
+    LLVMPositionBuilderAtEnd(st["builder"], cont_bb);
+    let phi = LLVMBuildPhi(st["builder"], st["i64"], "sh.v");
+    add_incoming(st, phi, [res, i64c(st, 0)], [fast_end, slow_end]);
+    return phi;
+}
+
+fn cg_emit_v2_bitop(st, name, lhs_e, rhs_e) {
+    let a = cg_compile_expr(st, lhs_e);
+    let b = cg_compile_expr(st, rhs_e);
+    let out = cg_alloc_v2_slot(st);
+    let lt_p = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], a, carr([i64c(st, 0), i32c(st, 0)]), 2, "v2bit.ltp");
+    let rt_p = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], b, carr([i64c(st, 0), i32c(st, 0)]), 2, "v2bit.rtp");
+    let lt = LLVMBuildLoad2(st["builder"], st["i64"], lt_p, "v2bit.lt");
+    let rt = LLVMBuildLoad2(st["builder"], st["i64"], rt_p, "v2bit.rt");
+    let li = LLVMBuildICmp(st["builder"], ICMP_EQ, lt, i64c(st, 2), "v2bit.li");
+    let ri = LLVMBuildICmp(st["builder"], ICMP_EQ, rt, i64c(st, 2), "v2bit.ri");
+    let both = LLVMBuildAnd(st["builder"], li, ri, "v2bit.bi");
+    let fast_bb = new_block(st, "v2bit.fast");
+    let slow_bb = new_block(st, "v2bit.slow");
+    let cont_bb = new_block(st, "v2bit.cont");
+    LLVMBuildCondBr(st["builder"], both, fast_bb, slow_bb);
+
+    LLVMPositionBuilderAtEnd(st["builder"], fast_bb);
+    let lp_p = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], a, carr([i64c(st, 0), i32c(st, 1)]), 2, "v2bit.lpp");
+    let rp_p = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], b, carr([i64c(st, 0), i32c(st, 1)]), 2, "v2bit.rpp");
+    let lhs = LLVMBuildLoad2(st["builder"], st["i64"], lp_p, "v2bit.lp");
+    let rhs = LLVMBuildLoad2(st["builder"], st["i64"], rp_p, "v2bit.rp");
+    if name == "bit_and" or name == "bit_or" or name == "bit_xor" {
+        let res = null;
+        if name == "bit_and" {
+            res = LLVMBuildAnd(st["builder"], lhs, rhs, "v2bit.and");
+        } else if name == "bit_or" {
+            res = LLVMBuildOr(st["builder"], lhs, rhs, "v2bit.or");
+        } else {
+            res = LLVMBuildXor(st["builder"], lhs, rhs, "v2bit.xor");
+        }
+        cg_store_v2_inline(st, out, 2, res);
+        br_to(st, cont_bb);
+    } else {
+        let ok = LLVMBuildICmp(st["builder"], ICMP_ULT, rhs, i64c(st, 64), "v2bit.shok");
+        let sh_bb = new_block(st, "v2bit.sh");
+        LLVMBuildCondBr(st["builder"], ok, sh_bb, slow_bb);
+        LLVMPositionBuilderAtEnd(st["builder"], sh_bb);
+        let res = null;
+        if name == "shl" {
+            res = LLVMBuildShl(st["builder"], lhs, rhs, "v2bit.shl");
+        } else {
+            res = LLVMBuildAShr(st["builder"], lhs, rhs, "v2bit.shr");
+        }
+        cg_store_v2_inline(st, out, 2, res);
+        br_to(st, cont_bb);
+    }
+
+    LLVMPositionBuilderAtEnd(st["builder"], slow_bb);
+    let callee = compile_ident(st, name);
+    let arr = argv_array(st, [a, b]);
+    let f_call = tramp(st, "spid3r_call", [st["ptr"], st["ptr"], st["i64"], st["ptr"]], null);
+    emit_call(st, f_call, [out, callee, i64c(st, 2), arr], "");
+    throw_guard(st);
+    br_to(st, cont_bb);
+
+    LLVMPositionBuilderAtEnd(st["builder"], cont_bb);
+    return out;
 }
 
 // Ident-only form of is_int_expr (the oracle's self.is_int_expr at the
@@ -665,7 +803,11 @@ fn is_int_expr_now(st, e) {
         }
     }
     if t == "Call" and e[1][0] == "Ident" {
-        return cg_can_direct_raw_call(st, e[1][1], e[2]) == "int";
+        let cn = e[1][1];
+        if e[2].len() == 2 and cg_is_unshadowed_bitop(st, cn) and is_int_expr_now(st, e[2][0]) and is_int_expr_now(st, e[2][1]) {
+            return true;
+        }
+        return cg_can_direct_raw_call(st, cn, e[2]) == "int";
     }
     return false;
 }
@@ -1998,9 +2140,30 @@ fn read_upvalue(st, index) {
     return call1p(st, "spid3r_cell_get", slot);
 }
 
+fn cg_global_cache_slot(st, name) {
+    let caches = st["global_caches"];
+    if caches.has(name) {
+        return caches[name];
+    }
+    let slot_ty = LLVMStructTypeInContext(st["ctx"], carr([st["i64"], st["ptr"]]), 2, 0);
+    let gv = LLVMAddGlobal(st["module"], slot_ty, tmp_name(st, "gcache"));
+    LLVMSetInitializer(gv, LLVMConstNull(slot_ty));
+    LLVMSetLinkage(gv, LINKAGE_INTERNAL);
+    caches[name] = gv;
+    return gv;
+}
+
 fn global_value(st, name) {
     let np = str_global(st, name);
-    return call1p(st, "spid3r_global_get", np);
+    let slot = cg_global_cache_slot(st, name);
+    return call2p(st, "spid3r_global_cached", np, slot);
+}
+
+fn cg_global_set(st, name, v) {
+    let np = str_global(st, name);
+    let slot = cg_global_cache_slot(st, name);
+    call_void3p(st, "spid3r_global_set_cached", np, slot, v);
+    return;
 }
 
 fn build_call_value(st, callee, argc, argv) {
@@ -2279,6 +2442,15 @@ fn compile_expr_inner(st, e) {
         if e[1] == "push" and vals.len() == 1 {
             return call2p(st, "spid3r_list_push", obj, vals[0]);
         }
+        if e[1] == "pop" and vals.len() == 0 {
+            return call1p(st, "spid3r_list_pop", obj);
+        }
+        if e[1] == "set" and vals.len() == 2 {
+            return call3p(st, "spid3r_map_set", obj, vals[0], vals[1]);
+        }
+        if e[1] == "get" and vals.len() == 1 {
+            return call2p(st, "spid3r_map_get", obj, vals[0]);
+        }
         let np = str_global(st, e[1]);
         let arr = argv_array(st, vals);
         let out = cg_alloc_v2_slot(st);
@@ -2464,8 +2636,7 @@ fn cg_compile_assign(st, target, op, value) {
             call_void2p(st, "spid3r_cell_set", cell, v);
             return v;
         }
-        let np = str_global(st, name);
-        call_void2p(st, "spid3r_global_set", np, v);
+        cg_global_set(st, name, v);
         return v;
     }
     if ttag == "Index" {
@@ -2545,6 +2716,12 @@ fn compile_call(st, e) {
         let n = callee[1];
         if st["externs"].has(n) {
             return compile_extern_call(st, n, args);
+        }
+        if args.len() == 2 and cg_is_unshadowed_bitop(st, n) {
+            if is_int_expr_now(st, args[0]) and is_int_expr_now(st, args[1]) {
+                return v_int_from_i64(st, cg_emit_i64_bitop(st, n, args[0], args[1]));
+            }
+            return cg_emit_v2_bitop(st, n, args[0], args[1]);
         }
         if is_constructor_name(n) {
             let vals = [];
@@ -3783,6 +3960,9 @@ fn register_class(st, c) {
             emit_call(st, f, [cls, mp, i64c(st, arity), i64c(st, ma), code_ptr], "");
         }
     }
+    // mint class_id + MRO-flattened vtable right before publishing globally (AOT-1/AOT-2)
+    let pub_fn = tramp(st, "spid3r_class_publish", [st["ptr"]], st["i64"]);
+    emit_call(st, pub_fn, [cls], "pub_cid");
     // publish the fully built class under its mangled name
     call_void2p(st, "spid3r_global_set", name_ptr, cls);
     return;

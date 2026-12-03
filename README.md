@@ -97,7 +97,7 @@ One checked front end (`lexer → parser → semantic → lower`) powers four di
 | Backend | Binary / Target | Role |
 | :--- | :--- | :--- |
 | **`tree`** | `spid3r run --engine tree` | AST interpreter & differential semantic reference oracle |
-| **`vm`** | `spvm` / `yamcvm` | 65-opcode bytecode VM executing `.matrixc` |
+| **`vm`** | `spvm` / `yamcvm` | 65-opcode Tier-0 decoded VM + lazy **Tier-1 LLVM 23 ORC v2 LLJIT** (`--jit=off\|auto\|eager`, Loop-OSR) |
 | **`native`** | `yamc` / `spid3r build` / `spid3r-self` | LLVM 23 AOT native compiler + **YamGC** (RC + cycle GC) |
 | **`wasm`** | `spid3r bundle --target wasm` (`wasm32`) | **Spid3r WebAssembly Runtime (`wasm32`)** for browsers, Node.js & Workers |
 
@@ -119,7 +119,7 @@ spkm gui                         # launches Spid3r Package Manager GUI
 ```
 
 - **`spkm-gui`:** Instant Global Workspace (`~/.spkm/global`), in-app Folder Browser, 0 ms search, background verification, clickable **Full Info** registry links, and automatic rollback.
-- **`spid3r-control`:** Desktop Control Panel for `spid3r.ini` (`45/45` keys), Safety capability switches, Language Workbench, and one-click **Package Manager** / **Spid3r Shell** launchers.
+- **`spid3r-control`:** Desktop Control Panel for `spid3r.ini` (`49/49` keys across `13` sections including `[jit]`), Safety capability switches, Language Workbench, and one-click **Package Manager** / **Spid3r Shell** launchers.
 
 | Code Route | Trust & Integrity |
 | :--- | :--- |

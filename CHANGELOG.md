@@ -2,6 +2,20 @@
 
 All notable user-visible and security-relevant changes to the Spid3r language toolchain are documented in this file.
 
+## v1.5.6
+
+### Cross-Engine Performance & Tier-1 LLVM 23 ORC v2 LLJIT (`--jit[=off|auto|eager]`)
+- **Lazy Tier-1 LLVM 23 ORC v2 LLJIT & Loop-OSR (`src/vm/jit.rs`, `src/native/llvm.rs::orc`):**
+  - Added an opt-in/auto-tiered LLVM 23 ORC v2 LLJIT backend for `spid3r run` and `spid3r exec` (`--jit[=off|auto|eager]` and `spid3r.ini` `[jit]` keys: `enabled = auto`, `threshold_calls = 60000`, `threshold_osr = 2000000`, `code_cache_mb = 64` — `49` keys across `13` sections) with **zero new Cargo dependencies** and **zero new `unsafe` files** (`check_unsafe_safety.py` remains at `14` allowlisted files).
+  - Supports hot-function compilation, **Loop-OSR** inside arbitrary functions (including `main()` with outer non-scalar locals and continuous re-entry across safepoint slices), speculative monomorphic global function inlining (`CallGlobal1`), speculative monomorphic 0-arg leaf method inlining (`InvokeLocal0` with atomic commit on return and exact rollback on overflow), checked `i64` overflow intrinsics, exact `JitDeoptPoint` slot/IP recovery back to Tier-0, and automatic disablement under `--sandbox`, `--debug`, `--prof`, `--coverage`, `--no-opt`, `wasm32`, or absent `LLVM-C.dll` (via Windows `LoadLibraryW` delay-load guard).
+  - Warm steady-state speedups (identical stdout across `tree`/`vm`/`vm-jit`): `fib(30)` **40×** (`240 → 6 ms`), `osr_bump(2M)` **21.3×** (`85 → 4 ms`), `osr_sum(20M)` **12.4×** (`136 → 11 ms`), `osr_eq(2M)` **7.83×** (`47 → 6 ms`), with **zero** CLI cold-start regression (`9.75 ms`).
+- **Native AOT & Self-Hosted Compiler Breakthroughs:**
+  - Slot-indexed `CompiledInstanceData` with inline `class_id`, shrink-wrapped `FieldSlotIc` + store-to-load forwarding, generalized `spid3r_method_slot` + static devirtualization, loop-capable zero-alloc `leaf_no_frame`, direct static `@__sp_static_globals` slots + leak-free `GlobalCell` (mirrored in `selfhost/codegen.matrix`), direct top-level function calls (`top_direct_fns`), pre-hashed AST map dot-access, unannotated `UList`/`.pop()`/`Value::Bytes` fast paths, and `selfhost/lexer.matrix` / `selfhost/lexer_json.matrix` speedups: `aot.methods` improved **12.4×** (`32.69 → 2.64 ms`), `selfhost.lex` improved **4.90×** (`784.39 → 160.00 ms`), and `selfhost.parse` (`1074.23 ms`) now runs faster than Stage-0 Rust (`1142.03 ms`).
+- **Shared Runtime, Tree Oracle & Tier-0 Bytecode VM:**
+  - 7-byte inline SSO union inside 8-byte `ThinArcStr` (`size_of::<Value>() == 16` and `size_of::<Option<Value>>() == 16` preserved on `x86_64` and `wasm32`), flat open-addressed `SetData` with zero-alloc `contains_str_bytes`, inline bitwise lowering across Tree/AOT/selfhost, and out-degree-0 scalar GC tracking skips.
+  - Slot-indexed `InstanceData` + lock-free `FieldIc`/`MethodIcEntry`, zero-alloc non-escaping `InlineClosure` in `fast.rs`, and contiguous flat `RExpr` arena in the Tree oracle (`tree.closures` **15.6×**, `tree.methods` **3.22×**).
+  - Consolidated Tier-0 decoded VM with 4-entry `FieldPic` & `InvokePicSlot`, `FeedbackVector` (`AtomicU32` hotness counters), general zero-frame `exec_leaf_method_0`, guarded dense `VecData::ensure_dense_i64_slice` / `ensure_dense_f64_slice` batched loops (`dense_dot_f64(2M)` = `2.0 ms`), and a fix for a pre-existing pure-leaf poll-limit livelock on >1,024-iteration leaf loops.
+
 ## v1.5.5
 
 ### Package Manager (`spkm` / `spkm-gui`), Control Panel & Developer Experience

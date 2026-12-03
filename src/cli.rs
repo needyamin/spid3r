@@ -419,11 +419,12 @@ USAGE:
       Component CLIs: yamc (AOT/YamLLVM) · yamcvm (bytecode) · spvm (VM) · spkg (packages)
 
 COMMANDS:
-    run [--engine tree|vm] [--prof] [--coverage] [--no-opt] [--budget N]
+    run [--engine tree|vm] [--jit[=off|auto|eager]] [--prof] [--coverage] [--no-opt] [--budget N]
         [--max-steps N] [--max-call-depth N] [--sandbox] <file.matrix>
-                                           Compile and run; --prof (vm) prints
-                                           per-opcode execution counts;
-                                           --coverage records line coverage;
+                                           Compile and run; --jit enables the
+                                           optional Tier-1 LLVM ORC v2 JIT (vm);
+                                           --prof (vm) prints per-opcode execution
+                                           counts; --coverage records line coverage;
                                            --no-opt disables bytecode optimizations
                                            and VM runtime fusion peeks;
                                            --budget caps the work for untrusted
@@ -1817,6 +1818,7 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
     let mut max_steps: Option<u64> = None;
     let mut max_call_depth: Option<usize> = None;
     let mut sandbox = false;
+    let mut jit_override: Option<crate::vm::JitMode> = None;
     let mut script_args: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -1836,6 +1838,19 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
             "--prof" => prof = true,
             "--coverage" => coverage = true,
             "--sandbox" => sandbox = true,
+            "--jit" => jit_override = Some(crate::vm::JitMode::Auto),
+            a if a.starts_with("--jit=") => {
+                let raw = a.strip_prefix("--jit=").unwrap();
+                match crate::vm::JitMode::parse(raw) {
+                    Some(m) => jit_override = Some(m),
+                    None => {
+                        return Err(usage(&format!(
+                            "unknown --jit mode '{}' (expected off, auto, or eager)",
+                            raw
+                        )))
+                    }
+                }
+            }
             "--help" | "-h" => {
                 if let Some(help_text) = subcommand_help("run") {
                     print!("{}", help_text);
@@ -2022,6 +2037,13 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
     if max_call_depth.is_none() {
         max_call_depth = crate::budget::configured_max_call_depth(&cfg);
     }
+    let mut jit_cfg = crate::vm::JitConfig::from_snapshot(&cfg);
+    if let Some(m) = jit_override {
+        jit_cfg.mode = m;
+    }
+    if sandbox || no_opt || prof || coverage {
+        jit_cfg.mode = crate::vm::JitMode::Off;
+    }
     if is_bytecode {
         if engine_set && engine != "vm" {
             return Err(usage(
@@ -2043,6 +2065,7 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
         if no_opt {
             vm.set_opt_enabled(false);
         }
+        vm.set_jit_config(jit_cfg);
         vm.set_budget(budget.map(crate::budget::Budget::new));
         if let Some(n) = max_call_depth {
             vm.set_max_call_depth(n);
@@ -2163,6 +2186,7 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
                     }
                 };
                 let mut vm = Vm::new(file_name, dirs);
+                vm.set_jit_config(jit_cfg);
                 vm.set_budget(budget.map(crate::budget::Budget::new));
                 if let Some(n) = max_call_depth {
                     vm.set_max_call_depth(n);
@@ -2945,6 +2969,7 @@ fn compile_file(file: &str, out: Option<&str>, opts: CompileOptions) -> Result<i
 /// before the VM installs its globals (one shared gate for both commands).
 fn cmd_exec(args: &[String]) -> Result<i32, Diagnostic> {
     let mut sandbox = false;
+    let mut jit_override: Option<crate::vm::JitMode> = None;
     let mut file: Option<String> = None;
     let mut script_args: Vec<String> = Vec::new();
     let mut i = 0;
@@ -2955,6 +2980,19 @@ fn cmd_exec(args: &[String]) -> Result<i32, Diagnostic> {
                 break;
             }
             "--sandbox" => sandbox = true,
+            "--jit" => jit_override = Some(crate::vm::JitMode::Auto),
+            a if a.starts_with("--jit=") => {
+                let raw = a.strip_prefix("--jit=").unwrap();
+                match crate::vm::JitMode::parse(raw) {
+                    Some(m) => jit_override = Some(m),
+                    None => {
+                        return Err(usage(&format!(
+                            "unknown --jit mode '{}' (expected off, auto, or eager)",
+                            raw
+                        )))
+                    }
+                }
+            }
             "--help" | "-h" => {
                 println!("{}", subcommand_help("exec").unwrap_or(HELP));
                 return Ok(EXIT_OK);
@@ -2989,6 +3027,14 @@ fn cmd_exec(args: &[String]) -> Result<i32, Diagnostic> {
     let file_arc: Arc<str> = Arc::from(file.as_str());
     let dirs = modules::default_module_dirs();
     let mut vm = Vm::new(file_arc, dirs);
+    let mut jit_cfg = crate::vm::JitConfig::from_snapshot(&cfg);
+    if let Some(m) = jit_override {
+        jit_cfg.mode = m;
+    }
+    if sandbox {
+        jit_cfg.mode = crate::vm::JitMode::Off;
+    }
+    vm.set_jit_config(jit_cfg);
     vm.set_budget(crate::budget::configured_max_steps(&cfg).map(crate::budget::Budget::new));
     if let Some(n) = crate::budget::configured_max_call_depth(&cfg) {
         vm.set_max_call_depth(n);

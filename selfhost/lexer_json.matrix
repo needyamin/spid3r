@@ -32,33 +32,68 @@ public fn tokens_json(file, toks) {
     let out = [
         "{\"file\":" + jstr(file) + ",\"count\":" + string(toks.len()) + ",\"tokens\":["
     ];
+    let k_names = KIND_NAMES;
+    let kn_len = k_names.len();
+    let k_open = [];
+    let k_val_str = [];
+    let k_val_raw = [];
+    let ki = 0;
+    while ki < kn_len {
+        let nm = k_names[ki];
+        k_open.push(",{\"kind\":\"" + nm + "\",\"line\":");
+        k_val_str.push(",{\"kind\":\"" + nm + "\",\"value\":\"");
+        k_val_raw.push(",{\"kind\":\"" + nm + "\",\"value\":");
+        ki += 1;
+    }
     let n = toks.len();
     let i = 0;
+    let chunk = "";
+    let ccount = 0;
     while i < n {
         let t = toks[i];
         let kind = t[0];
-        let pfx = "{\"kind\":\"";
-        if i > 0 {
-            pfx = ",{\"kind\":\"";
-        }
-        let name = KIND_NAMES[kind];
-        let tail = ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
-        if kind == K_IDENT or kind == K_KW {
-            out.push(pfx + name + "\",\"value\":\"" + t[1] + "\"" + tail);
+        if i == 0 {
+            let name = k_names[kind];
+            if kind == K_IDENT or kind == K_KW {
+                chunk = "{\"kind\":\"" + name + "\",\"value\":\"" + t[1] + "\",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+            } else if kind == K_INT {
+                chunk = "{\"kind\":\"" + name + "\",\"value\":" + string(t[1]) + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+            } else if kind == K_STR or kind == K_BIGINT {
+                chunk = "{\"kind\":\"" + name + "\",\"value\":" + jstr(t[1]) + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+            } else if kind == K_FLOAT {
+                chunk = "{\"kind\":\"" + name + "\",\"value\":" + rust_float(t[1]) + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+            } else if kind == K_INTERP {
+                OUT = [];
+                pieces_json(t[1]);
+                chunk = "{\"kind\":\"" + name + "\",\"pieces\":" + OUT.join("") + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+            } else {
+                chunk = "{\"kind\":\"" + name + "\",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+            }
+        } else if kind == K_IDENT or kind == K_KW {
+            chunk = chunk + k_val_str[kind] + t[1] + "\",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
         } else if kind == K_INT {
-            out.push(pfx + name + "\",\"value\":" + string(t[1]) + tail);
+            chunk = chunk + k_val_raw[kind] + string(t[1]) + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
         } else if kind == K_STR or kind == K_BIGINT {
-            out.push(pfx + name + "\",\"value\":" + jstr(t[1]) + tail);
+            chunk = chunk + k_val_raw[kind] + jstr(t[1]) + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
         } else if kind == K_FLOAT {
-            out.push(pfx + name + "\",\"value\":" + rust_float(t[1]) + tail);
+            chunk = chunk + k_val_raw[kind] + rust_float(t[1]) + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
         } else if kind == K_INTERP {
             OUT = [];
             pieces_json(t[1]);
-            out.push(pfx + name + "\",\"pieces\":" + OUT.join("") + tail);
+            chunk = chunk + ",{\"kind\":\"" + k_names[kind] + "\",\"pieces\":" + OUT.join("") + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
         } else {
-            out.push(pfx + name + "\"" + tail);
+            chunk = chunk + k_open[kind] + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+        }
+        ccount += 1;
+        if ccount == 256 {
+            out.push(chunk);
+            chunk = "";
+            ccount = 0;
         }
         i += 1;
+    }
+    if ccount > 0 {
+        out.push(chunk);
     }
     out.push("]}\n");
     return out.join("");

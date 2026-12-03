@@ -62,6 +62,23 @@ pub(crate) fn inline_len_impl() -> crate::vm::NativeImpl {
     n_len
 }
 
+/// Canonical bitwise builtin implementations for zero-alloc inline dispatch (`SH-2`).
+pub(crate) fn inline_bit_and_impl() -> crate::vm::NativeImpl {
+    n_bit_and
+}
+pub(crate) fn inline_bit_or_impl() -> crate::vm::NativeImpl {
+    n_bit_or
+}
+pub(crate) fn inline_bit_xor_impl() -> crate::vm::NativeImpl {
+    n_bit_xor
+}
+pub(crate) fn inline_shl_impl() -> crate::vm::NativeImpl {
+    n_shl
+}
+pub(crate) fn inline_shr_impl() -> crate::vm::NativeImpl {
+    n_shr
+}
+
 /// Freestanding-only subset (`spid3r build --freestanding`).
 pub fn freestanding_defs() -> Vec<NativeDef> {
     vec![

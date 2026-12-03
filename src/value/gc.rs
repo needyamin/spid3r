@@ -426,12 +426,12 @@ impl GcTrace for RefBoxData {
 
 impl GcTrace for InstanceData {
     fn gc_trace(&self, f: &mut dyn FnMut(&Value)) {
-        for v in self.fields.values() {
+        for v in &self.slots {
             f(v);
         }
     }
     fn gc_clear(&mut self) {
-        self.fields.clear();
+        self.slots.clear();
     }
 }
 
@@ -448,12 +448,12 @@ impl GcTrace for VmInstanceData {
 
 impl GcTrace for CompiledInstanceData {
     fn gc_trace(&self, f: &mut dyn FnMut(&Value)) {
-        for v in self.fields.values() {
+        for v in &self.slots {
             f(v);
         }
     }
     fn gc_clear(&mut self) {
-        self.fields.clear();
+        self.slots.clear();
     }
 }
 

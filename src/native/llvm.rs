@@ -370,6 +370,1205 @@ pub fn emit_object_with_cpu(
         .map_err(|e| format!("cannot emit '{triple}' object: {e:?}"))
 }
 
+/// Tier-1 LLVM 23 ORC v2 LLJIT FFI adapter (`Phase 3`).
+///
+/// All `LLVMOrc*` C-API bindings, the Windows `LoadLibraryW("LLVM-C.dll")`
+/// delay-load guard, bounded `LLVMOrcResourceTracker` management, and the
+/// single `unsafe` JIT call trampoline live here inside the audited
+/// `src/native/llvm.rs` boundary (`AGENTS.md` §3). Callers (`src/vm/jit.rs`,
+/// `src/vm/mod.rs`) use only safe Rust types.
+pub mod orc {
+    use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+    use std::ptr;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    type Opaque = *mut c_void;
+    type LLVMErrorRef = Opaque;
+    type LLVMContextRef = Opaque;
+    type LLVMModuleRef = Opaque;
+    type LLVMBuilderRef = Opaque;
+    type LLVMTypeRef = Opaque;
+    type LLVMValueRef = Opaque;
+    type LLVMBasicBlockRef = Opaque;
+    type LLVMTargetRef = Opaque;
+    type LLVMTargetMachineRef = Opaque;
+    type LLVMPassBuilderOptionsRef = Opaque;
+    type LLVMOrcLLJITBuilderRef = Opaque;
+    type LLVMOrcLLJITRef = Opaque;
+    type LLVMOrcJITDylibRef = Opaque;
+    type LLVMOrcResourceTrackerRef = Opaque;
+    type LLVMOrcThreadSafeContextRef = Opaque;
+    type LLVMOrcThreadSafeModuleRef = Opaque;
+    type LLVMOrcJITTargetMachineBuilderRef = Opaque;
+    type LLVMOrcExecutorAddress = u64;
+
+    /// Execution status returned by a Tier-1 JIT-compiled function.
+    pub const JIT_STATUS_RETURN: u64 = 0;
+    pub const JIT_STATUS_DEOPT: u64 = 1;
+
+    /// Tagged scalar encoding across the Tier-1 JIT ABI boundary.
+    pub const JIT_TAG_NULL: i64 = 0;
+    pub const JIT_TAG_BOOL: i64 = 1;
+    pub const JIT_TAG_INT: i64 = 2;
+    pub const JIT_TAG_FLOAT: i64 = 3;
+
+    /// Fixed-layout result written by every Tier-1 JIT entry function.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct JitExecResult {
+        pub status: u64,
+        pub ret_tag: i64,
+        pub ret_bits: i64,
+        pub deopt_id: u64,
+    }
+
+    /// Standard Tier-1 JIT entry signature:
+    /// `(in_tags, in_vals, out_tags, out_vals, poll_ptr, poll_limit, depth, max_depth, out_res)`.
+    type JitEntryFn = unsafe extern "C" fn(
+        *const i64,
+        *const i64,
+        *mut i64,
+        *mut i64,
+        *mut u64,
+        u64,
+        u64,
+        u64,
+        *mut JitExecResult,
+    );
+
+    #[cfg(windows)]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+    }
+
+    unsafe extern "C" {
+        fn LLVMGetErrorMessage(err: LLVMErrorRef) -> *mut c_char;
+        fn LLVMDisposeErrorMessage(msg: *mut c_char);
+
+        fn LLVMOrcCreateLLJITBuilder() -> LLVMOrcLLJITBuilderRef;
+        fn LLVMOrcCreateLLJIT(
+            result: *mut LLVMOrcLLJITRef,
+            builder: LLVMOrcLLJITBuilderRef,
+        ) -> LLVMErrorRef;
+        fn LLVMOrcLLJITGetMainJITDylib(j: LLVMOrcLLJITRef) -> LLVMOrcJITDylibRef;
+        fn LLVMOrcJITDylibCreateResourceTracker(
+            jd: LLVMOrcJITDylibRef,
+        ) -> LLVMOrcResourceTrackerRef;
+        fn LLVMOrcResourceTrackerRemove(rt: LLVMOrcResourceTrackerRef) -> LLVMErrorRef;
+        fn LLVMOrcReleaseResourceTracker(rt: LLVMOrcResourceTrackerRef);
+        fn LLVMOrcCreateNewThreadSafeContextFromLLVMContext(
+            ctx: LLVMContextRef,
+        ) -> LLVMOrcThreadSafeContextRef;
+        fn LLVMOrcDisposeThreadSafeContext(ts_ctx: LLVMOrcThreadSafeContextRef);
+        fn LLVMOrcCreateNewThreadSafeModule(
+            m: LLVMModuleRef,
+            ts_ctx: LLVMOrcThreadSafeContextRef,
+        ) -> LLVMOrcThreadSafeModuleRef;
+        fn LLVMOrcLLJITAddLLVMIRModuleWithRT(
+            j: LLVMOrcLLJITRef,
+            rt: LLVMOrcResourceTrackerRef,
+            tsm: LLVMOrcThreadSafeModuleRef,
+        ) -> LLVMErrorRef;
+        fn LLVMOrcLLJITLookup(
+            j: LLVMOrcLLJITRef,
+            result: *mut LLVMOrcExecutorAddress,
+            name: *const c_char,
+        ) -> LLVMErrorRef;
+        fn LLVMOrcJITTargetMachineBuilderDetectHost(
+            result: *mut LLVMOrcJITTargetMachineBuilderRef,
+        ) -> LLVMErrorRef;
+        fn LLVMOrcLLJITBuilderSetJITTargetMachineBuilder(
+            builder: LLVMOrcLLJITBuilderRef,
+            jtmb: LLVMOrcJITTargetMachineBuilderRef,
+        );
+
+        fn LLVMContextCreate() -> LLVMContextRef;
+        fn LLVMContextDispose(ctx: LLVMContextRef);
+        fn LLVMModuleCreateWithNameInContext(
+            module_id: *const c_char,
+            ctx: LLVMContextRef,
+        ) -> LLVMModuleRef;
+        fn LLVMDisposeModule(m: LLVMModuleRef);
+        fn LLVMCreateBuilderInContext(ctx: LLVMContextRef) -> LLVMBuilderRef;
+        fn LLVMDisposeBuilder(builder: LLVMBuilderRef);
+
+        fn LLVMVoidTypeInContext(ctx: LLVMContextRef) -> LLVMTypeRef;
+        fn LLVMInt1TypeInContext(ctx: LLVMContextRef) -> LLVMTypeRef;
+        fn LLVMInt64TypeInContext(ctx: LLVMContextRef) -> LLVMTypeRef;
+        fn LLVMDoubleTypeInContext(ctx: LLVMContextRef) -> LLVMTypeRef;
+        fn LLVMPointerTypeInContext(ctx: LLVMContextRef, address_space: c_uint) -> LLVMTypeRef;
+        fn LLVMStructTypeInContext(
+            ctx: LLVMContextRef,
+            element_types: *mut LLVMTypeRef,
+            element_count: c_uint,
+            packed: c_int,
+        ) -> LLVMTypeRef;
+        fn LLVMFunctionType(
+            return_type: LLVMTypeRef,
+            param_types: *mut LLVMTypeRef,
+            param_count: c_uint,
+            is_var_arg: c_int,
+        ) -> LLVMTypeRef;
+
+        fn LLVMAddFunction(
+            m: LLVMModuleRef,
+            name: *const c_char,
+            fn_ty: LLVMTypeRef,
+        ) -> LLVMValueRef;
+        fn LLVMGetParam(fn_val: LLVMValueRef, index: c_uint) -> LLVMValueRef;
+        fn LLVMAppendBasicBlockInContext(
+            ctx: LLVMContextRef,
+            fn_val: LLVMValueRef,
+            name: *const c_char,
+        ) -> LLVMBasicBlockRef;
+        fn LLVMPositionBuilderAtEnd(builder: LLVMBuilderRef, block: LLVMBasicBlockRef);
+        fn LLVMGetInsertBlock(builder: LLVMBuilderRef) -> LLVMBasicBlockRef;
+        fn LLVMGetBasicBlockTerminator(block: LLVMBasicBlockRef) -> LLVMValueRef;
+
+        fn LLVMConstInt(int_ty: LLVMTypeRef, n: u64, sign_extend: c_int) -> LLVMValueRef;
+        fn LLVMConstReal(real_ty: LLVMTypeRef, n: f64) -> LLVMValueRef;
+
+        fn LLVMBuildAlloca(
+            builder: LLVMBuilderRef,
+            ty: LLVMTypeRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildLoad2(
+            builder: LLVMBuilderRef,
+            ty: LLVMTypeRef,
+            pointer_val: LLVMValueRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildStore(
+            builder: LLVMBuilderRef,
+            val: LLVMValueRef,
+            ptr: LLVMValueRef,
+        ) -> LLVMValueRef;
+        fn LLVMBuildInBoundsGEP2(
+            builder: LLVMBuilderRef,
+            ty: LLVMTypeRef,
+            pointer: LLVMValueRef,
+            indices: *mut LLVMValueRef,
+            num_indices: c_uint,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+
+        fn LLVMBuildAdd(
+            b: LLVMBuilderRef,
+            lhs: LLVMValueRef,
+            rhs: LLVMValueRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildSub(
+            b: LLVMBuilderRef,
+            lhs: LLVMValueRef,
+            rhs: LLVMValueRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildMul(
+            b: LLVMBuilderRef,
+            lhs: LLVMValueRef,
+            rhs: LLVMValueRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildSDiv(
+            b: LLVMBuilderRef,
+            lhs: LLVMValueRef,
+            rhs: LLVMValueRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildSRem(
+            b: LLVMBuilderRef,
+            lhs: LLVMValueRef,
+            rhs: LLVMValueRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildAnd(
+            b: LLVMBuilderRef,
+            lhs: LLVMValueRef,
+            rhs: LLVMValueRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildOr(
+            b: LLVMBuilderRef,
+            lhs: LLVMValueRef,
+            rhs: LLVMValueRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildXor(
+            b: LLVMBuilderRef,
+            lhs: LLVMValueRef,
+            rhs: LLVMValueRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildShl(
+            b: LLVMBuilderRef,
+            lhs: LLVMValueRef,
+            rhs: LLVMValueRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildAShr(
+            b: LLVMBuilderRef,
+            lhs: LLVMValueRef,
+            rhs: LLVMValueRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+
+        fn LLVMBuildFAdd(
+            b: LLVMBuilderRef,
+            lhs: LLVMValueRef,
+            rhs: LLVMValueRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildFSub(
+            b: LLVMBuilderRef,
+            lhs: LLVMValueRef,
+            rhs: LLVMValueRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildFMul(
+            b: LLVMBuilderRef,
+            lhs: LLVMValueRef,
+            rhs: LLVMValueRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildFDiv(
+            b: LLVMBuilderRef,
+            lhs: LLVMValueRef,
+            rhs: LLVMValueRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildFRem(
+            b: LLVMBuilderRef,
+            lhs: LLVMValueRef,
+            rhs: LLVMValueRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildFNeg(b: LLVMBuilderRef, v: LLVMValueRef, name: *const c_char) -> LLVMValueRef;
+        fn LLVMBuildSIToFP(
+            b: LLVMBuilderRef,
+            val: LLVMValueRef,
+            dest_ty: LLVMTypeRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildBitCast(
+            b: LLVMBuilderRef,
+            val: LLVMValueRef,
+            dest_ty: LLVMTypeRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildZExt(
+            b: LLVMBuilderRef,
+            val: LLVMValueRef,
+            dest_ty: LLVMTypeRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildICmp(
+            b: LLVMBuilderRef,
+            op: c_uint,
+            lhs: LLVMValueRef,
+            rhs: LLVMValueRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildFCmp(
+            b: LLVMBuilderRef,
+            op: c_uint,
+            lhs: LLVMValueRef,
+            rhs: LLVMValueRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildBr(b: LLVMBuilderRef, dest: LLVMBasicBlockRef) -> LLVMValueRef;
+        fn LLVMBuildCondBr(
+            b: LLVMBuilderRef,
+            cond: LLVMValueRef,
+            then_bb: LLVMBasicBlockRef,
+            else_bb: LLVMBasicBlockRef,
+        ) -> LLVMValueRef;
+        fn LLVMBuildRetVoid(b: LLVMBuilderRef) -> LLVMValueRef;
+        fn LLVMBuildRet(b: LLVMBuilderRef, v: LLVMValueRef) -> LLVMValueRef;
+        fn LLVMBuildCall2(
+            b: LLVMBuilderRef,
+            fn_ty: LLVMTypeRef,
+            callee: LLVMValueRef,
+            args: *mut LLVMValueRef,
+            num_args: c_uint,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildExtractValue(
+            b: LLVMBuilderRef,
+            agg_val: LLVMValueRef,
+            index: c_uint,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+
+        fn LLVMVerifyModule(
+            m: LLVMModuleRef,
+            action: c_uint,
+            out_message: *mut *mut c_char,
+        ) -> c_int;
+        fn LLVMDisposeMessage(msg: *mut c_char);
+
+        fn LLVMGetDefaultTargetTriple() -> *mut c_char;
+        fn LLVMGetTargetFromTriple(
+            triple: *const c_char,
+            t: *mut LLVMTargetRef,
+            err_msg: *mut *mut c_char,
+        ) -> c_int;
+        fn LLVMCreateTargetMachine(
+            t: LLVMTargetRef,
+            triple: *const c_char,
+            cpu: *const c_char,
+            features: *const c_char,
+            level: c_uint,
+            reloc: c_uint,
+            code_model: c_uint,
+        ) -> LLVMTargetMachineRef;
+        fn LLVMCreatePassBuilderOptions() -> LLVMPassBuilderOptionsRef;
+        fn LLVMDisposePassBuilderOptions(opts: LLVMPassBuilderOptionsRef);
+        fn LLVMRunPasses(
+            m: LLVMModuleRef,
+            passes: *const c_char,
+            tm: LLVMTargetMachineRef,
+            opts: LLVMPassBuilderOptionsRef,
+        ) -> LLVMErrorRef;
+    }
+
+    /// LLVM `LLVMIntPredicate` codes for `LLVMBuildICmp`.
+    #[repr(u32)]
+    #[derive(Clone, Copy, Debug)]
+    pub enum ICmp {
+        Eq = 32,
+        Ne = 33,
+        Ugt = 34,
+        Uge = 35,
+        Ult = 36,
+        Ule = 37,
+        Sgt = 38,
+        Sge = 39,
+        Slt = 40,
+        Sle = 41,
+    }
+
+    /// LLVM `LLVMRealPredicate` codes for `LLVMBuildFCmp`.
+    #[repr(u32)]
+    #[derive(Clone, Copy, Debug)]
+    pub enum FCmp {
+        Oeq = 1,
+        Ogt = 2,
+        Oge = 3,
+        Olt = 4,
+        Ole = 5,
+        One = 6,
+        Ord = 7,
+        Une = 14,
+    }
+
+    /// Safe opaque handle to an LLVM IR value inside an active `OrcIrBuilder`.
+    #[derive(Clone, Copy, Debug)]
+    pub struct IrVal(LLVMValueRef);
+
+    /// Safe opaque handle to an LLVM IR type inside an active `OrcIrBuilder`.
+    #[derive(Clone, Copy, Debug)]
+    pub struct IrType(LLVMTypeRef);
+
+    /// Safe opaque handle to an LLVM IR basic block inside an active `OrcIrBuilder`.
+    #[derive(Clone, Copy, Debug)]
+    pub struct IrBlock(LLVMBasicBlockRef);
+
+    static LLVM_DLL_READY: OnceLock<Result<(), String>> = OnceLock::new();
+
+    /// Probe whether `LLVM-C.dll` (Windows) / linked LLVM 23 shared library
+    /// (Unix/macOS) is loadable in this process. Never called when `--jit=off`,
+    /// preserving zero cold-start overhead.
+    pub fn is_available() -> bool {
+        ensure_llvm_loaded().is_ok()
+    }
+
+    fn ensure_llvm_loaded() -> Result<(), String> {
+        LLVM_DLL_READY
+            .get_or_init(|| {
+                #[cfg(windows)]
+                {
+                    let dll: Vec<u16> = "LLVM-C.dll\0".encode_utf16().collect();
+                    // SAFETY: `dll` is a NUL-terminated UTF-16 string; `GetModuleHandleW`
+                    // and `LoadLibraryW` are standard Win32 dynamic loader APIs.
+                    let handle = unsafe {
+                        let existing = GetModuleHandleW(dll.as_ptr());
+                        if !existing.is_null() {
+                            existing
+                        } else {
+                            LoadLibraryW(dll.as_ptr())
+                        }
+                    };
+                    if handle.is_null() {
+                        return Err("LLVM-C.dll not found on PATH".to_string());
+                    }
+                    Ok(())
+                }
+                #[cfg(not(windows))]
+                {
+                    Ok(())
+                }
+            })
+            .clone()
+    }
+
+    unsafe fn take_llvm_error(err: LLVMErrorRef) -> Option<String> {
+        if err.is_null() {
+            return None;
+        }
+        // SAFETY: Caller guarantees `err` is a non-null `LLVMErrorRef` owned by this call.
+        unsafe {
+            let ptr = LLVMGetErrorMessage(err);
+            let msg = if ptr.is_null() {
+                "unknown LLVM ORC error".to_string()
+            } else {
+                let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+                LLVMDisposeErrorMessage(ptr);
+                s
+            };
+            Some(msg)
+        }
+    }
+
+    struct OrcSession {
+        lljit: LLVMOrcLLJITRef,
+        main_jd: LLVMOrcJITDylibRef,
+        tm: LLVMTargetMachineRef,
+        used_bytes: usize,
+    }
+
+    // SAFETY: `OrcSession` is stored inside a process-wide `Mutex<OrcSession>` so
+    // all ORC mutations and `TargetMachine` uses are strictly serialized.
+    unsafe impl Send for OrcSession {}
+
+    static ORC_SESSION: OnceLock<Result<Mutex<OrcSession>, String>> = OnceLock::new();
+    static NEXT_SYMBOL_ID: AtomicU64 = AtomicU64::new(1);
+
+    fn get_session() -> Result<&'static Mutex<OrcSession>, String> {
+        ensure_llvm_loaded()?;
+        let res = ORC_SESSION.get_or_init(|| {
+            // Initialize native host target once (Windows uses our shims above;
+            // Unix/macOS uses inkwell's `Target::initialize_native`).
+            let init_cfg = super::InitializationConfig {
+                asm_parser: true,
+                asm_printer: true,
+                base: true,
+                disassembler: false,
+                info: true,
+                machine_code: true,
+            };
+            super::Target::initialize_native(&init_cfg)
+                .map_err(|e| format!("LLVM native target init failed: {e}"))?;
+
+            // SAFETY: Native target is initialized and `LLVM-C.dll` is loaded;
+            // all returned LLVM handles are checked for null/error before use.
+            unsafe {
+                let mut jtmb: LLVMOrcJITTargetMachineBuilderRef = ptr::null_mut();
+                if let Some(e) =
+                    take_llvm_error(LLVMOrcJITTargetMachineBuilderDetectHost(&mut jtmb))
+                {
+                    return Err(format!("ORC host detect failed: {e}"));
+                }
+                let builder = LLVMOrcCreateLLJITBuilder();
+                if builder.is_null() {
+                    return Err("LLVMOrcCreateLLJITBuilder returned null".to_string());
+                }
+                LLVMOrcLLJITBuilderSetJITTargetMachineBuilder(builder, jtmb);
+                let mut lljit: LLVMOrcLLJITRef = ptr::null_mut();
+                if let Some(e) = take_llvm_error(LLVMOrcCreateLLJIT(&mut lljit, builder)) {
+                    return Err(format!("LLVMOrcCreateLLJIT failed: {e}"));
+                }
+                let main_jd = LLVMOrcLLJITGetMainJITDylib(lljit);
+                if main_jd.is_null() {
+                    return Err("LLVMOrcLLJITGetMainJITDylib returned null".to_string());
+                }
+
+                // Reusable host TargetMachine for the lightweight Tier-1 IR pass pipeline.
+                let triple = LLVMGetDefaultTargetTriple();
+                let mut target: LLVMTargetRef = ptr::null_mut();
+                let mut err_msg: *mut c_char = ptr::null_mut();
+                let rc = LLVMGetTargetFromTriple(triple, &mut target, &mut err_msg);
+                if rc != 0 {
+                    let msg = if !err_msg.is_null() {
+                        let s = CStr::from_ptr(err_msg).to_string_lossy().into_owned();
+                        LLVMDisposeMessage(err_msg);
+                        s
+                    } else {
+                        "unknown target triple".to_string()
+                    };
+                    LLVMDisposeMessage(triple);
+                    return Err(format!("LLVMGetTargetFromTriple failed: {msg}"));
+                }
+                let cpu = c"generic";
+                let feats = c"";
+                let tm = LLVMCreateTargetMachine(
+                    target,
+                    triple,
+                    cpu.as_ptr(),
+                    feats.as_ptr(),
+                    2, // LLVMCodeGenLevelDefault
+                    0, // LLVMRelocDefault
+                    0, // LLVMCodeModelDefault
+                );
+                LLVMDisposeMessage(triple);
+                if tm.is_null() {
+                    return Err("LLVMCreateTargetMachine returned null".to_string());
+                }
+                Ok(Mutex::new(OrcSession {
+                    lljit,
+                    main_jd,
+                    tm,
+                    used_bytes: 0,
+                }))
+            }
+        });
+        res.as_ref().map_err(|e| e.clone())
+    }
+
+    /// A live Tier-1 JIT-compiled native function backed by an ORC v2
+    /// `ResourceTracker`. Dropping the last `Arc<OrcJitFn>` removes and releases
+    /// its JITted code cleanly and returns its budget to `code_cache_mb`.
+    pub struct OrcJitFn {
+        addr: LLVMOrcExecutorAddress,
+        rt: LLVMOrcResourceTrackerRef,
+        est_bytes: usize,
+    }
+
+    // SAFETY: Compiled machine code emitted by ORC v2 is read-only executable
+    // memory once materialized, and `Drop` synchronizes teardown under `ORC_SESSION`.
+    unsafe impl Send for OrcJitFn {}
+    // SAFETY: Concurrent callers read the same immutable JIT machine code with
+    // disjoint per-call stack buffers.
+    unsafe impl Sync for OrcJitFn {}
+
+    impl std::fmt::Debug for OrcJitFn {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("OrcJitFn")
+                .field("addr", &format_args!("0x{:x}", self.addr))
+                .field("est_bytes", &self.est_bytes)
+                .finish()
+        }
+    }
+
+    impl Drop for OrcJitFn {
+        fn drop(&mut self) {
+            if self.rt.is_null() {
+                return;
+            }
+            if let Ok(sess_lock) = get_session() {
+                if let Ok(mut sess) = sess_lock.lock() {
+                    // SAFETY: `self.rt` is owned exclusively by this `OrcJitFn` and
+                    // was created on `sess.main_jd`; removing + releasing it frees the
+                    // JITted machine code cleanly once the last `Arc<OrcJitFn>` drops.
+                    unsafe {
+                        let err = LLVMOrcResourceTrackerRemove(self.rt);
+                        let _ = take_llvm_error(err);
+                        LLVMOrcReleaseResourceTracker(self.rt);
+                    }
+                    sess.used_bytes = sess.used_bytes.saturating_sub(self.est_bytes);
+                    self.rt = ptr::null_mut();
+                }
+            }
+        }
+    }
+
+    impl OrcJitFn {
+        /// Invoke the compiled Tier-1 function safely using caller-provided stack
+        /// buffers for arguments, deopt slot spill, and poll/depth tracking.
+        #[allow(clippy::too_many_arguments)]
+        #[inline]
+        pub fn call(
+            &self,
+            in_tags: &[i64],
+            in_vals: &[i64],
+            out_tags: &mut [i64],
+            out_vals: &mut [i64],
+            poll_counter: &mut u64,
+            poll_limit: u64,
+            depth: u64,
+            max_depth: u64,
+        ) -> JitExecResult {
+            let mut res = JitExecResult::default();
+            // SAFETY: `self.addr` was resolved from LLVM ORC v2 for a verified IR
+            // function with the exact `JitEntryFn` C ABI signature; `self.rt` keeps
+            // the executable memory alive for the entire lifetime of `&self`, and all
+            // slice pointers are valid for the exact slot counts encoded at compile time.
+            unsafe {
+                let func: JitEntryFn = std::mem::transmute(self.addr as usize);
+                func(
+                    in_tags.as_ptr(),
+                    in_vals.as_ptr(),
+                    out_tags.as_mut_ptr(),
+                    out_vals.as_mut_ptr(),
+                    poll_counter as *mut u64,
+                    poll_limit,
+                    depth,
+                    max_depth,
+                    &mut res as *mut JitExecResult,
+                );
+            }
+            res
+        }
+    }
+
+    /// Safe builder over an owned `LLVMContextRef` + `LLVMModuleRef` + `LLVMBuilderRef`.
+    /// Consumed by [`compile_module`] which verifies, optimizes, and transfers
+    /// ownership into ORC v2 LLJIT.
+    pub struct OrcIrBuilder {
+        ctx: LLVMContextRef,
+        module: LLVMModuleRef,
+        builder: LLVMBuilderRef,
+        ty_void: LLVMTypeRef,
+        ty_i1: LLVMTypeRef,
+        ty_i64: LLVMTypeRef,
+        ty_f64: LLVMTypeRef,
+        ty_ptr: LLVMTypeRef,
+        ty_i64_i1: LLVMTypeRef,
+        sadd_ovf: Option<(LLVMTypeRef, LLVMValueRef)>,
+        ssub_ovf: Option<(LLVMTypeRef, LLVMValueRef)>,
+        smul_ovf: Option<(LLVMTypeRef, LLVMValueRef)>,
+    }
+
+    impl Drop for OrcIrBuilder {
+        fn drop(&mut self) {
+            // SAFETY: Disposes any LLVM handles not yet transferred to ORC v2 on error.
+            unsafe {
+                if !self.builder.is_null() {
+                    LLVMDisposeBuilder(self.builder);
+                    self.builder = ptr::null_mut();
+                }
+                if !self.module.is_null() {
+                    LLVMDisposeModule(self.module);
+                    self.module = ptr::null_mut();
+                }
+                if !self.ctx.is_null() {
+                    LLVMContextDispose(self.ctx);
+                    self.ctx = ptr::null_mut();
+                }
+            }
+        }
+    }
+
+    impl OrcIrBuilder {
+        fn new(module_name: &str) -> Result<Self, String> {
+            ensure_llvm_loaded()?;
+            let cname = CString::new(module_name).map_err(|_| "invalid module name".to_string())?;
+            // SAFETY: `LLVM-C.dll` is loaded and `cname` is NUL-terminated.
+            unsafe {
+                let ctx = LLVMContextCreate();
+                if ctx.is_null() {
+                    return Err("LLVMContextCreate returned null".to_string());
+                }
+                let module = LLVMModuleCreateWithNameInContext(cname.as_ptr(), ctx);
+                if module.is_null() {
+                    LLVMContextDispose(ctx);
+                    return Err("LLVMModuleCreateWithNameInContext returned null".to_string());
+                }
+                let builder = LLVMCreateBuilderInContext(ctx);
+                if builder.is_null() {
+                    LLVMDisposeModule(module);
+                    LLVMContextDispose(ctx);
+                    return Err("LLVMCreateBuilderInContext returned null".to_string());
+                }
+                let ty_void = LLVMVoidTypeInContext(ctx);
+                let ty_i1 = LLVMInt1TypeInContext(ctx);
+                let ty_i64 = LLVMInt64TypeInContext(ctx);
+                let ty_f64 = LLVMDoubleTypeInContext(ctx);
+                let ty_ptr = LLVMPointerTypeInContext(ctx, 0);
+                let mut fields = [ty_i64, ty_i1];
+                let ty_i64_i1 = LLVMStructTypeInContext(ctx, fields.as_mut_ptr(), 2, 0);
+                Ok(Self {
+                    ctx,
+                    module,
+                    builder,
+                    ty_void,
+                    ty_i1,
+                    ty_i64,
+                    ty_f64,
+                    ty_ptr,
+                    ty_i64_i1,
+                    sadd_ovf: None,
+                    ssub_ovf: None,
+                    smul_ovf: None,
+                })
+            }
+        }
+
+        pub fn ty_void(&self) -> IrType {
+            IrType(self.ty_void)
+        }
+        pub fn ty_i1(&self) -> IrType {
+            IrType(self.ty_i1)
+        }
+        pub fn ty_i64(&self) -> IrType {
+            IrType(self.ty_i64)
+        }
+        pub fn ty_f64(&self) -> IrType {
+            IrType(self.ty_f64)
+        }
+        pub fn ty_ptr(&self) -> IrType {
+            IrType(self.ty_ptr)
+        }
+
+        pub fn fn_type(&self, ret: IrType, params: &[IrType]) -> IrType {
+            let mut raw: Vec<LLVMTypeRef> = params.iter().map(|t| t.0).collect();
+            // SAFETY: All `LLVMTypeRef`s belong to `self.ctx`.
+            unsafe {
+                IrType(LLVMFunctionType(
+                    ret.0,
+                    raw.as_mut_ptr(),
+                    raw.len() as c_uint,
+                    0,
+                ))
+            }
+        }
+
+        pub fn add_function(&self, name: &str, fn_ty: IrType) -> IrVal {
+            let cname = CString::new(name).unwrap_or_else(|_| CString::new("jit_fn").unwrap());
+            // SAFETY: `self.module` and `fn_ty` belong to `self.ctx`.
+            unsafe { IrVal(LLVMAddFunction(self.module, cname.as_ptr(), fn_ty.0)) }
+        }
+
+        pub fn get_param(&self, func: IrVal, idx: u32) -> IrVal {
+            // SAFETY: `func` is an `LLVMValueRef` function in `self.module`.
+            unsafe { IrVal(LLVMGetParam(func.0, idx)) }
+        }
+
+        pub fn append_block(&self, func: IrVal, name: &str) -> IrBlock {
+            let cname = CString::new(name).unwrap_or_else(|_| CString::new("bb").unwrap());
+            // SAFETY: `func` belongs to `self.ctx`.
+            unsafe {
+                IrBlock(LLVMAppendBasicBlockInContext(
+                    self.ctx,
+                    func.0,
+                    cname.as_ptr(),
+                ))
+            }
+        }
+
+        pub fn position_at_end(&self, bb: IrBlock) {
+            // SAFETY: `bb` belongs to `self.ctx`.
+            unsafe { LLVMPositionBuilderAtEnd(self.builder, bb.0) }
+        }
+
+        pub fn current_block(&self) -> IrBlock {
+            // SAFETY: Queries the active insert block of `self.builder`.
+            unsafe { IrBlock(LLVMGetInsertBlock(self.builder)) }
+        }
+
+        pub fn current_block_terminated(&self) -> bool {
+            // SAFETY: Queries terminator of active insert block in `self.builder`.
+            unsafe {
+                let bb = LLVMGetInsertBlock(self.builder);
+                !bb.is_null() && !LLVMGetBasicBlockTerminator(bb).is_null()
+            }
+        }
+
+        pub fn const_i1(&self, v: bool) -> IrVal {
+            // SAFETY: `self.ty_i1` belongs to `self.ctx`.
+            unsafe { IrVal(LLVMConstInt(self.ty_i1, u64::from(v), 0)) }
+        }
+
+        pub fn const_i64(&self, v: i64) -> IrVal {
+            // SAFETY: `self.ty_i64` belongs to `self.ctx`.
+            unsafe { IrVal(LLVMConstInt(self.ty_i64, v as u64, 1)) }
+        }
+
+        pub fn const_f64(&self, v: f64) -> IrVal {
+            // SAFETY: `self.ty_f64` belongs to `self.ctx`.
+            unsafe { IrVal(LLVMConstReal(self.ty_f64, v)) }
+        }
+
+        pub fn alloca_i64(&self, name: &str) -> IrVal {
+            let cname = CString::new(name).unwrap_or_else(|_| CString::new("s").unwrap());
+            // SAFETY: Builder is positioned inside an active basic block.
+            unsafe { IrVal(LLVMBuildAlloca(self.builder, self.ty_i64, cname.as_ptr())) }
+        }
+
+        pub fn load_i64(&self, ptr: IrVal) -> IrVal {
+            // SAFETY: `ptr` is an LLVM pointer value in `self.ctx`.
+            unsafe {
+                IrVal(LLVMBuildLoad2(
+                    self.builder,
+                    self.ty_i64,
+                    ptr.0,
+                    c"".as_ptr(),
+                ))
+            }
+        }
+
+        pub fn store(&self, val: IrVal, ptr: IrVal) {
+            // SAFETY: `val` and `ptr` belong to `self.ctx`.
+            unsafe {
+                LLVMBuildStore(self.builder, val.0, ptr.0);
+            }
+        }
+
+        pub fn gep_i64(&self, base_ptr: IrVal, idx: i64) -> IrVal {
+            let mut idx_val = self.const_i64(idx).0;
+            // SAFETY: `base_ptr` is an i64 pointer in `self.ctx`.
+            unsafe {
+                IrVal(LLVMBuildInBoundsGEP2(
+                    self.builder,
+                    self.ty_i64,
+                    base_ptr.0,
+                    &mut idx_val,
+                    1,
+                    c"".as_ptr(),
+                ))
+            }
+        }
+
+        fn ensure_ovf_intrinsic(&mut self, which: u8) -> (LLVMTypeRef, LLVMValueRef) {
+            let slot = match which {
+                0 => &mut self.sadd_ovf,
+                1 => &mut self.ssub_ovf,
+                _ => &mut self.smul_ovf,
+            };
+            if let Some(pair) = *slot {
+                return pair;
+            }
+            let name = match which {
+                0 => c"llvm.sadd.with.overflow.i64",
+                1 => c"llvm.ssub.with.overflow.i64",
+                _ => c"llvm.smul.with.overflow.i64",
+            };
+            let mut params = [self.ty_i64, self.ty_i64];
+            // SAFETY: Declares standard LLVM checked signed overflow intrinsic on `self.module`.
+            let pair = unsafe {
+                let fty = LLVMFunctionType(self.ty_i64_i1, params.as_mut_ptr(), 2, 0);
+                let fval = LLVMAddFunction(self.module, name.as_ptr(), fty);
+                (fty, fval)
+            };
+            *slot = Some(pair);
+            pair
+        }
+
+        pub fn checked_sadd(&mut self, a: IrVal, b: IrVal) -> (IrVal, IrVal) {
+            let (fty, fval) = self.ensure_ovf_intrinsic(0);
+            let mut args = [a.0, b.0];
+            // SAFETY: `args` match `(i64, i64) -> { i64, i1 }`.
+            unsafe {
+                let agg =
+                    LLVMBuildCall2(self.builder, fty, fval, args.as_mut_ptr(), 2, c"".as_ptr());
+                let res = LLVMBuildExtractValue(self.builder, agg, 0, c"".as_ptr());
+                let ovf = LLVMBuildExtractValue(self.builder, agg, 1, c"".as_ptr());
+                (IrVal(res), IrVal(ovf))
+            }
+        }
+
+        pub fn checked_ssub(&mut self, a: IrVal, b: IrVal) -> (IrVal, IrVal) {
+            let (fty, fval) = self.ensure_ovf_intrinsic(1);
+            let mut args = [a.0, b.0];
+            // SAFETY: `args` match `(i64, i64) -> { i64, i1 }`.
+            unsafe {
+                let agg =
+                    LLVMBuildCall2(self.builder, fty, fval, args.as_mut_ptr(), 2, c"".as_ptr());
+                let res = LLVMBuildExtractValue(self.builder, agg, 0, c"".as_ptr());
+                let ovf = LLVMBuildExtractValue(self.builder, agg, 1, c"".as_ptr());
+                (IrVal(res), IrVal(ovf))
+            }
+        }
+
+        pub fn checked_smul(&mut self, a: IrVal, b: IrVal) -> (IrVal, IrVal) {
+            let (fty, fval) = self.ensure_ovf_intrinsic(2);
+            let mut args = [a.0, b.0];
+            // SAFETY: `args` match `(i64, i64) -> { i64, i1 }`.
+            unsafe {
+                let agg =
+                    LLVMBuildCall2(self.builder, fty, fval, args.as_mut_ptr(), 2, c"".as_ptr());
+                let res = LLVMBuildExtractValue(self.builder, agg, 0, c"".as_ptr());
+                let ovf = LLVMBuildExtractValue(self.builder, agg, 1, c"".as_ptr());
+                (IrVal(res), IrVal(ovf))
+            }
+        }
+
+        pub fn add(&self, a: IrVal, b: IrVal) -> IrVal {
+            // SAFETY: `a`, `b` are i64 values in `self.ctx`.
+            unsafe { IrVal(LLVMBuildAdd(self.builder, a.0, b.0, c"".as_ptr())) }
+        }
+        pub fn sub(&self, a: IrVal, b: IrVal) -> IrVal {
+            // SAFETY: `a`, `b` are i64 values in `self.ctx`.
+            unsafe { IrVal(LLVMBuildSub(self.builder, a.0, b.0, c"".as_ptr())) }
+        }
+        pub fn mul(&self, a: IrVal, b: IrVal) -> IrVal {
+            // SAFETY: `a`, `b` are i64 values in `self.ctx`.
+            unsafe { IrVal(LLVMBuildMul(self.builder, a.0, b.0, c"".as_ptr())) }
+        }
+        pub fn sdiv(&self, a: IrVal, b: IrVal) -> IrVal {
+            // SAFETY: Caller emits zero and `i64::MIN / -1` guards prior to `sdiv`.
+            unsafe { IrVal(LLVMBuildSDiv(self.builder, a.0, b.0, c"".as_ptr())) }
+        }
+        pub fn srem(&self, a: IrVal, b: IrVal) -> IrVal {
+            // SAFETY: Caller emits zero (and `i64::MIN % -1` -> 0) guards prior to `srem`.
+            unsafe { IrVal(LLVMBuildSRem(self.builder, a.0, b.0, c"".as_ptr())) }
+        }
+        pub fn bit_and(&self, a: IrVal, b: IrVal) -> IrVal {
+            // SAFETY: `a`, `b` are integer values in `self.ctx`.
+            unsafe { IrVal(LLVMBuildAnd(self.builder, a.0, b.0, c"".as_ptr())) }
+        }
+        pub fn bit_or(&self, a: IrVal, b: IrVal) -> IrVal {
+            // SAFETY: `a`, `b` are integer values in `self.ctx`.
+            unsafe { IrVal(LLVMBuildOr(self.builder, a.0, b.0, c"".as_ptr())) }
+        }
+        pub fn bit_xor(&self, a: IrVal, b: IrVal) -> IrVal {
+            // SAFETY: `a`, `b` are integer values in `self.ctx`.
+            unsafe { IrVal(LLVMBuildXor(self.builder, a.0, b.0, c"".as_ptr())) }
+        }
+        pub fn shl(&self, a: IrVal, b: IrVal) -> IrVal {
+            // SAFETY: Caller guards `0 <= b < 64` prior to `shl`.
+            unsafe { IrVal(LLVMBuildShl(self.builder, a.0, b.0, c"".as_ptr())) }
+        }
+        pub fn ashr(&self, a: IrVal, b: IrVal) -> IrVal {
+            // SAFETY: Caller guards `0 <= b < 64` prior to `ashr`.
+            unsafe { IrVal(LLVMBuildAShr(self.builder, a.0, b.0, c"".as_ptr())) }
+        }
+
+        pub fn fadd(&self, a: IrVal, b: IrVal) -> IrVal {
+            // SAFETY: `a`, `b` are f64 values in `self.ctx`.
+            unsafe { IrVal(LLVMBuildFAdd(self.builder, a.0, b.0, c"".as_ptr())) }
+        }
+        pub fn fsub(&self, a: IrVal, b: IrVal) -> IrVal {
+            // SAFETY: `a`, `b` are f64 values in `self.ctx`.
+            unsafe { IrVal(LLVMBuildFSub(self.builder, a.0, b.0, c"".as_ptr())) }
+        }
+        pub fn fmul(&self, a: IrVal, b: IrVal) -> IrVal {
+            // SAFETY: `a`, `b` are f64 values in `self.ctx`.
+            unsafe { IrVal(LLVMBuildFMul(self.builder, a.0, b.0, c"".as_ptr())) }
+        }
+        pub fn fdiv(&self, a: IrVal, b: IrVal) -> IrVal {
+            // SAFETY: `a`, `b` are f64 values in `self.ctx`.
+            unsafe { IrVal(LLVMBuildFDiv(self.builder, a.0, b.0, c"".as_ptr())) }
+        }
+        pub fn frem(&self, a: IrVal, b: IrVal) -> IrVal {
+            // SAFETY: `a`, `b` are f64 values in `self.ctx`.
+            unsafe { IrVal(LLVMBuildFRem(self.builder, a.0, b.0, c"".as_ptr())) }
+        }
+        pub fn fneg(&self, a: IrVal) -> IrVal {
+            // SAFETY: `a` is an f64 value in `self.ctx`.
+            unsafe { IrVal(LLVMBuildFNeg(self.builder, a.0, c"".as_ptr())) }
+        }
+        pub fn sitofp(&self, a: IrVal) -> IrVal {
+            // SAFETY: `a` is an i64 value in `self.ctx`.
+            unsafe {
+                IrVal(LLVMBuildSIToFP(
+                    self.builder,
+                    a.0,
+                    self.ty_f64,
+                    c"".as_ptr(),
+                ))
+            }
+        }
+        pub fn bitcast_f64_to_i64(&self, a: IrVal) -> IrVal {
+            // SAFETY: `f64` and `i64` have identical 64-bit size.
+            unsafe {
+                IrVal(LLVMBuildBitCast(
+                    self.builder,
+                    a.0,
+                    self.ty_i64,
+                    c"".as_ptr(),
+                ))
+            }
+        }
+        pub fn bitcast_i64_to_f64(&self, a: IrVal) -> IrVal {
+            // SAFETY: `i64` and `f64` have identical 64-bit size.
+            unsafe {
+                IrVal(LLVMBuildBitCast(
+                    self.builder,
+                    a.0,
+                    self.ty_f64,
+                    c"".as_ptr(),
+                ))
+            }
+        }
+        pub fn zext_i1_to_i64(&self, a: IrVal) -> IrVal {
+            // SAFETY: `a` is an i1 value in `self.ctx`.
+            unsafe { IrVal(LLVMBuildZExt(self.builder, a.0, self.ty_i64, c"".as_ptr())) }
+        }
+
+        pub fn icmp(&self, op: ICmp, a: IrVal, b: IrVal) -> IrVal {
+            // SAFETY: `a`, `b` are matching integer values in `self.ctx`.
+            unsafe {
+                IrVal(LLVMBuildICmp(
+                    self.builder,
+                    op as c_uint,
+                    a.0,
+                    b.0,
+                    c"".as_ptr(),
+                ))
+            }
+        }
+        pub fn fcmp(&self, op: FCmp, a: IrVal, b: IrVal) -> IrVal {
+            // SAFETY: `a`, `b` are f64 values in `self.ctx`.
+            unsafe {
+                IrVal(LLVMBuildFCmp(
+                    self.builder,
+                    op as c_uint,
+                    a.0,
+                    b.0,
+                    c"".as_ptr(),
+                ))
+            }
+        }
+        pub fn br(&self, dest: IrBlock) {
+            // SAFETY: `dest` belongs to the active function.
+            unsafe {
+                LLVMBuildBr(self.builder, dest.0);
+            }
+        }
+        pub fn cond_br(&self, cond: IrVal, then_bb: IrBlock, else_bb: IrBlock) {
+            // SAFETY: `cond` is i1 and both blocks belong to the active function.
+            unsafe {
+                LLVMBuildCondBr(self.builder, cond.0, then_bb.0, else_bb.0);
+            }
+        }
+        pub fn ret_void(&self) {
+            // SAFETY: Active function returns void.
+            unsafe {
+                LLVMBuildRetVoid(self.builder);
+            }
+        }
+        pub fn ret(&self, val: IrVal) {
+            // SAFETY: `val` matches active function's return type.
+            unsafe {
+                LLVMBuildRet(self.builder, val.0);
+            }
+        }
+        pub fn call(&self, fn_ty: IrType, callee: IrVal, args: &[IrVal]) -> IrVal {
+            let mut raw: Vec<LLVMValueRef> = args.iter().map(|v| v.0).collect();
+            // SAFETY: `callee` and `args` match `fn_ty` in `self.ctx`.
+            unsafe {
+                IrVal(LLVMBuildCall2(
+                    self.builder,
+                    fn_ty.0,
+                    callee.0,
+                    raw.as_mut_ptr(),
+                    raw.len() as c_uint,
+                    c"".as_ptr(),
+                ))
+            }
+        }
+    }
+
+    /// Build, verify, optimize (`function(mem2reg,instcombine,simplifycfg,gvn)`),
+    /// and materialize one Tier-1 JIT function into LLVM 23 ORC v2 LLJIT.
+    pub fn compile_module(
+        base_name: &str,
+        est_bytes: usize,
+        code_cache_mb: usize,
+        build: impl FnOnce(&mut OrcIrBuilder, &str) -> Result<(), String>,
+    ) -> Result<Arc<OrcJitFn>, String> {
+        let sess_lock = get_session()?;
+        let cap_bytes = code_cache_mb.max(1).saturating_mul(1024 * 1024);
+        let id = NEXT_SYMBOL_ID.fetch_add(1, Ordering::Relaxed);
+        let sym_name = format!("__spid3r_jit_{id}");
+        let mod_name = format!("jit_{base_name}_{id}");
+
+        let mut ir = OrcIrBuilder::new(&mod_name)?;
+        build(&mut ir, &sym_name)?;
+
+        // Verify the module before running passes or handing it to ORC.
+        // SAFETY: `ir.module` is a valid module in `ir.ctx`; `LLVMReturnStatusAction = 2`.
+        let verify_err = unsafe {
+            let mut msg: *mut c_char = ptr::null_mut();
+            let rc = LLVMVerifyModule(ir.module, 2, &mut msg);
+            if rc != 0 {
+                let s = if !msg.is_null() {
+                    let text = CStr::from_ptr(msg).to_string_lossy().into_owned();
+                    LLVMDisposeMessage(msg);
+                    text
+                } else {
+                    "LLVMVerifyModule failed".to_string()
+                };
+                Some(s)
+            } else {
+                if !msg.is_null() {
+                    LLVMDisposeMessage(msg);
+                }
+                None
+            }
+        };
+        if let Some(msg) = verify_err {
+            return Err(format!("JIT IR verify failed: {msg}"));
+        }
+
+        let mut sess = sess_lock
+            .lock()
+            .map_err(|_| "ORC session mutex poisoned".to_string())?;
+        if sess.used_bytes.saturating_add(est_bytes) > cap_bytes {
+            return Err("JIT code cache limit reached".to_string());
+        }
+
+        // Run the lightweight ~1 ms Tier-1 pass pipeline verified in Spike S1.
+        // SAFETY: `ir.module` is verified and `sess.tm` is valid under the session lock.
+        let pass_err = unsafe {
+            let opts = LLVMCreatePassBuilderOptions();
+            let err = LLVMRunPasses(
+                ir.module,
+                c"function(mem2reg),cgscc(inline),function(mem2reg,instcombine,simplifycfg,gvn)"
+                    .as_ptr(),
+                sess.tm,
+                opts,
+            );
+            LLVMDisposePassBuilderOptions(opts);
+            take_llvm_error(err)
+        };
+        if let Some(e) = pass_err {
+            return Err(format!("JIT pass pipeline failed: {e}"));
+        }
+
+        // Dispose builder before transferring (ctx, module) ownership into ORC TSM.
+        // SAFETY: `ir.builder` is disposed, and ownership of `ir.ctx` and `ir.module`
+        // moves into `LLVMOrcCreateNewThreadSafeModule` so `ir`'s Drop will not double-free.
+        unsafe {
+            LLVMDisposeBuilder(ir.builder);
+            ir.builder = ptr::null_mut();
+            let ctx = ir.ctx;
+            let module = ir.module;
+            ir.ctx = ptr::null_mut();
+            ir.module = ptr::null_mut();
+
+            let ts_ctx = LLVMOrcCreateNewThreadSafeContextFromLLVMContext(ctx);
+            let tsm = LLVMOrcCreateNewThreadSafeModule(module, ts_ctx);
+            LLVMOrcDisposeThreadSafeContext(ts_ctx);
+
+            let rt = LLVMOrcJITDylibCreateResourceTracker(sess.main_jd);
+            if rt.is_null() {
+                return Err("LLVMOrcJITDylibCreateResourceTracker returned null".to_string());
+            }
+            if let Some(e) = take_llvm_error(LLVMOrcLLJITAddLLVMIRModuleWithRT(sess.lljit, rt, tsm))
+            {
+                LLVMOrcReleaseResourceTracker(rt);
+                return Err(format!("LLVMOrcLLJITAddLLVMIRModuleWithRT failed: {e}"));
+            }
+            let csym = CString::new(sym_name.as_str()).unwrap();
+            let mut addr: LLVMOrcExecutorAddress = 0;
+            if let Some(e) =
+                take_llvm_error(LLVMOrcLLJITLookup(sess.lljit, &mut addr, csym.as_ptr()))
+            {
+                let _ = take_llvm_error(LLVMOrcResourceTrackerRemove(rt));
+                LLVMOrcReleaseResourceTracker(rt);
+                return Err(format!("LLVMOrcLLJITLookup failed: {e}"));
+            }
+            if addr == 0 {
+                let _ = take_llvm_error(LLVMOrcResourceTrackerRemove(rt));
+                LLVMOrcReleaseResourceTracker(rt);
+                return Err("LLVMOrcLLJITLookup returned zero address".to_string());
+            }
+            sess.used_bytes = sess.used_bytes.saturating_add(est_bytes);
+            Ok(Arc::new(OrcJitFn {
+                addr,
+                rt,
+                est_bytes,
+            }))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use inkwell::attributes::Attribute;
@@ -383,5 +1582,56 @@ mod tests {
                 "LLVM enum attribute kind id for '{name}' must be non-zero"
             );
         }
+    }
+
+    #[test]
+    fn orc_lljit_compiles_executes_and_tears_down_cleanly() {
+        if !super::orc::is_available() {
+            return;
+        }
+        let jit = super::orc::compile_module("smoke", 4096, 64, |b, sym| {
+            let ptr_ty = b.ty_ptr();
+            let i64_ty = b.ty_i64();
+            let fty = b.fn_type(
+                b.ty_void(),
+                &[
+                    ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, i64_ty, i64_ty, i64_ty, ptr_ty,
+                ],
+            );
+            let f = b.add_function(sym, fty);
+            let entry = b.append_block(f, "entry");
+            b.position_at_end(entry);
+            let in_vals = b.get_param(f, 1);
+            let out_res = b.get_param(f, 8);
+            let x = b.load_i64(b.gep_i64(in_vals, 0));
+            let (sum, _ovf) = b.checked_sadd(x, b.const_i64(41));
+            b.store(
+                b.const_i64(super::orc::JIT_STATUS_RETURN as i64),
+                b.gep_i64(out_res, 0),
+            );
+            b.store(b.const_i64(super::orc::JIT_TAG_INT), b.gep_i64(out_res, 1));
+            b.store(sum, b.gep_i64(out_res, 2));
+            b.store(b.const_i64(0), b.gep_i64(out_res, 3));
+            b.ret_void();
+            Ok(())
+        })
+        .expect("ORC LLJIT smoke compile should succeed");
+
+        let mut out_tags = [0i64; 4];
+        let mut out_vals = [0i64; 4];
+        let mut poll = 0u64;
+        let res = jit.call(
+            &[super::orc::JIT_TAG_INT],
+            &[1],
+            &mut out_tags,
+            &mut out_vals,
+            &mut poll,
+            1000,
+            0,
+            1000,
+        );
+        assert_eq!(res.status, super::orc::JIT_STATUS_RETURN);
+        assert_eq!(res.ret_tag, super::orc::JIT_TAG_INT);
+        assert_eq!(res.ret_bits, 42);
     }
 }

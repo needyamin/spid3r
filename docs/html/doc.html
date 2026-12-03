@@ -1680,13 +1680,13 @@
       <div class="breadcrumb">
         <a href="doc.html">Spid3r Documentation</a>
         <span>/</span>
-        <span>Developer Reference (v<span data-spid3r-version="plain">1.5.5</span>)</span>
+        <span>Developer Reference (v<span data-spid3r-version="plain">1.5.6</span>)</span>
       </div>
 
       <header class="page-header">
         <h1 class="page-title">Spid3r Language &amp; Developer Reference</h1>
         <p class="page-subtitle">
-          Concise, complete manual for <strong>Spid3r v<span data-spid3r-version="plain">1.5.5</span></strong> — zero-dependency core VM,
+          Concise, complete manual for <strong>Spid3r v<span data-spid3r-version="plain">1.5.6</span></strong> — zero-dependency core VM,
           <strong>YamLLVM</strong> native AOT, <strong>YamGC</strong> memory management, 26 embedded stdlib modules,
           268 native builtins, and interactive browser WASM examples.
         </p>
@@ -1852,7 +1852,7 @@ fn main() {
     println("Hello, World!");
 
     let language = "Spid3r";
-    let version = "1.5.5";
+    let version = "1.5.6";
     println("Welcome to " + language + " v" + version + "!");
     return 0;
 }</div>
@@ -1939,7 +1939,7 @@ fn main() {
             <tbody>
               <tr>
                 <td><code>spid3r run &lt;file&gt;</code> · <code>sp run</code></td>
-                <td><code>--engine vm|tree</code>, <code>--prof</code>, <code>--budget N</code>, <code>--max-call-depth N</code>, <code>--coverage</code>, <code>--no-opt</code>, <code>--sandbox</code></td>
+                <td><code>--engine vm|tree</code>, <code>--jit[=off|auto|eager]</code>, <code>--prof</code>, <code>--budget N</code>, <code>--max-call-depth N</code>, <code>--coverage</code>, <code>--no-opt</code>, <code>--sandbox</code></td>
                 <td>Execute <code>.matrix</code>/<code>.mt</code> or precompiled v3 <code>.matrixc</code> directly (default: <code>spvm</code> bytecode VM; exits <code>4</code> on tamper).</td>
               </tr>
               <tr>
@@ -1954,7 +1954,7 @@ fn main() {
               </tr>
               <tr>
                 <td><code>spid3r exec</code> · <code>spvm</code> · <code>disasm</code></td>
-                <td><code>--sandbox</code> on <code>exec</code>; exits <code>4</code> on tamper</td>
+                <td><code>--jit[=off|auto|eager]</code>, <code>--sandbox</code> on <code>exec</code>; exits <code>4</code> on tamper</td>
                 <td>Run or disassemble compiled <code>.matrixc</code> bytecode instantaneously.</td>
               </tr>
               <tr>
@@ -3231,7 +3231,7 @@ fn main() {
       <section class="chapter" id="runtime-config">
         <h2 class="chapter-title"><span class="ch-num">14b.</span> Runtime Configuration &amp; Local Control</h2>
         <p class="chapter-lead">
-          One local INI file (<code>spid3r.ini</code> — <strong>45 keys across 12 sections</strong>) governs execution limits, network guards, security filters, paths, and caching, inspectable via <code>spid3r config</code>, <code>spid3r control</code>, <code>spid3r-control.exe</code>, and <code>spid3rinfo()</code>.
+          One local INI file (<code>spid3r.ini</code> — <strong>49 keys across 13 sections</strong>) governs execution limits, Tier-1 JIT thresholds, network guards, security filters, paths, and caching, inspectable via <code>spid3r config</code>, <code>spid3r control</code>, <code>spid3r-control.exe</code>, and <code>spid3rinfo()</code>.
         </p>
 
         <h3 class="section-h3" id="ini">The <code>spid3r.ini</code> Schema</h3>
@@ -3240,7 +3240,7 @@ fn main() {
             <thead>
               <tr>
                 <th>Section</th>
-                <th>Keys (45 Total)</th>
+                <th>Keys (49 Total)</th>
                 <th>Purpose</th>
               </tr>
             </thead>
@@ -3280,6 +3280,11 @@ fn main() {
                 <td><code>registry</code>, <code>allow_*_git</code>, <code>trust_pk</code> · <code>cache_dir</code>, <code>state_dir</code>, <code>sqlite_path</code> · <code>bytecode_dir</code></td>
                 <td>Registry URLs/signing keys, runtime extraction/SQLite paths, and SHA-256 <code>.matrixc</code> cache.</td>
               </tr>
+              <tr>
+                <td><code>[jit]</code></td>
+                <td><code>enabled</code>, <code>threshold_calls</code>, <code>threshold_osr</code>, <code>code_cache_mb</code></td>
+                <td>Tier-1 LLVM 23 ORC v2 LLJIT policy (<code>off</code>|<code>auto</code>|<code>eager</code>, default <code>auto</code>), hot-call/loop-OSR thresholds, and bounded machine-code cache cap (auto-disabled under <code>--sandbox</code>, <code>--debug</code>, <code>--prof</code>, <code>--coverage</code>, <code>--no-opt</code>, <code>wasm32</code>, or absent <code>LLVM-C.dll</code>).</td>
+              </tr>
             </tbody>
           </table>
         </div>
@@ -3309,7 +3314,13 @@ keepalive_ms = 5000
 
 [security]
 basedir =
-disable_natives =</div>
+disable_natives =
+
+[jit]
+enabled = auto
+threshold_calls = 60000
+threshold_osr = 2000000
+code_cache_mb = 64</div>
         </div>
 
         <h3 class="section-h3" id="control-panel">Spid3r Control Panel (<code>spid3r-control</code>)</h3>
@@ -3319,7 +3330,7 @@ disable_natives =</div>
         <ul>
           <li><strong>Overview &amp; Launchers:</strong> Live toolchain, <code>spid3r.ini</code>, and safety KPIs plus one-click launchers for <strong>Package Manager</strong> (<code>spkm-gui</code>) and <strong>Spid3r Shell</strong> (pre-configured with <code>spid3r</code> and <code>spkm</code> on <code>PATH</code>).</li>
           <li><strong>Language Workbench:</strong> Instant in-app <strong>Folder Browser</strong>, <code>.matrix</code>/<code>.mt</code> scanner, built-in source editor (<code>Ctrl+S</code>), and allow-listed <code>run</code> / <code>check</code> / <code>fmt</code> / <code>compile</code> / <code>build</code> / <code>test</code> / <code>REPL</code> / <code>Debug</code> / <code>GUI</code> execution.</li>
-          <li><strong>Safety, Config &amp; Logs:</strong> Visual capability toggles with single-pass atomic <strong>Restrict All</strong>, 0&nbsp;ms in-memory search across all 45 <code>spid3r.ini</code> keys, and a filterable live audit log viewer.</li>
+          <li><strong>Safety, Config &amp; Logs:</strong> Visual capability toggles with single-pass atomic <strong>Restrict All</strong>, 0&nbsp;ms in-memory search across all 49 <code>spid3r.ini</code> keys, and a filterable live audit log viewer.</li>
           <li><strong>GUI Host Mode:</strong> <code>spid3r-control --gui &lt;app.matrixc&gt;</code> runs packaged GUI apps (including <code>spkm-gui.matrixc</code>), and <code>spid3r-control --compile &lt;src&gt; -o &lt;out&gt;</code> compiles GUI sources even when the CLI binary is built headless on Linux.</li>
         </ul>
 
@@ -3384,7 +3395,7 @@ disable_natives =</div>
               <tr>
                 <td><strong>Bytecode VM (<code>spvm</code>)</strong></td>
                 <td><code>spid3r run</code> · <code>exec</code></td>
-                <td>65-opcode chunks compiled to 16-byte pre-decoded records (<code>src/vm/decode.rs</code>) with fused superinstructions &amp; leaf call fast paths.</td>
+                <td>65-opcode chunks compiled to 16-byte pre-decoded Tier-0 records (<code>src/vm/decode.rs</code>) with 4-entry field/method PICs, dense <code>i64</code>/<code>f64</code> list views, and lazy <strong>Tier-1 LLVM 23 ORC v2 LLJIT</strong> (<code>src/vm/jit.rs</code>, Loop-OSR + speculative inlining + exact <code>JitDeoptPoint</code> recovery).</td>
               </tr>
               <tr>
                 <td><strong>Tree Oracle</strong></td>
@@ -3426,7 +3437,7 @@ disable_natives =</div>
           A <strong><code>Chunk</code></strong> packs 65 opcodes, constant pools, nested <code>Arc</code> prototypes, and source spans inside a SHA-256-verified v3 <code>.matrixc</code> container (exits <code>4</code> on tamper; forward <code>1.x</code> compatible). <strong>Frames</strong> preserve lexical module globals and cap recursion at <strong>1,000</strong> catchable frames, while <code>try</code>/<code>catch</code>/<code>finally</code> restores operand-stack depth cleanly.
         </p>
         <p id="vm-optimizer">
-          The <strong>optimizer</strong> applies oracle-identical constant folding, peepholes, dead-code elimination, and <code>while</code> loop rotation, backed by pre-decoded <code>DecodedOp</code> dispatch (including <code>for-in</code>, list push, <code>tuple</code>/<code>matrix</code> indexing, and integer/float arithmetic), zero-upvalue frame pooling, monomorphic map caching, and rollback-safe <code>O(N)</code> linear string append (single- and multi-part chains) across <code>tree</code>, <code>vm</code>, and LLVM AOT (<code>--no-opt</code> disables optimization + runtime superinstructions cleanly). Both Stage-0 Rust and Stage-1/2 self-hosted LLVM AOT apply guarded unannotated <code>(int...) -&gt; int|bool</code> specialization at proven-integer call sites with catchable recursion-depth guards.
+          The <strong>optimizer</strong> applies oracle-identical constant folding, peepholes, dead-code elimination, and <code>while</code> loop rotation, backed by pre-decoded <code>DecodedOp</code> Tier-0 dispatch (with 4-entry field/method PICs, dense <code>i64</code>/<code>f64</code> list fast paths, zero-upvalue frame pooling, monomorphic map caching, and rollback-safe <code>O(N)</code> linear string append) plus lazy <strong>Tier-1 LLVM 23 ORC v2 LLJIT</strong> (<code>--jit[=off|auto|eager]</code>, hot-function compilation, Loop-OSR, speculative monomorphic function/method inlining, checked overflow intrinsics, and exact <code>JitDeoptPoint</code> bailout back to Tier-0; <code>--no-opt</code> disables optimization, superinstructions, and JIT cleanly). Both Stage-0 Rust and Stage-1/2 self-hosted LLVM AOT apply slot-indexed instance fields, static devirtualization, guarded unannotated <code>(int...) -&gt; int|bool</code> specialization, and inline bitwise lowering with catchable recursion-depth guards.
         </p>
         <p id="vm-budget">
           Embedders enforce step limits (<code>--budget N</code>) and script-level native capability filters (<code>--sandbox</code>, <code>[security]</code>, <code>Engine::deny</code>). Native AOT binaries always execute with full OS user authority.

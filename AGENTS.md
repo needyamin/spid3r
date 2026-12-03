@@ -1,6 +1,6 @@
 # Spid3r — Strict Agent Rules & Language Scope Constitution
 
-Project: **Spid3r**, a general-purpose programming language (`.matrix` sources) with a Rust Stage-0 implementation (v1.5.5, LLVM 23.1.0 AOT backend) and a self-hosted compiler (`selfhost/`, `spid3r-self`).
+Project: **Spid3r**, a general-purpose programming language (`.matrix` sources) with a Rust Stage-0 implementation (v1.5.6, LLVM 23.1.0 AOT backend) and a self-hosted compiler (`selfhost/`, `spid3r-self`).
 Architecture decisions: `docs/selfhost/SELFHOST.md` (SH-1…SH-8). Removed non-language subsystems: `removed.txt`.
 
 ---
@@ -13,7 +13,7 @@ Spid3r follows the **core programming language model of PHP, Python, and Java**:
 
 | Category | Allowed in Core (PHP / Python / Java standard) |
 | :--- | :--- |
-| **Language & Compilers** | Lexer, parser, AST, type checker/semantic pass, generics & monomorphization, lowering, bytecode compiler, VM, tree-walk oracle, LLVM AOT backend, WebAssembly (`wasm32`) target, self-hosted compiler (`selfhost/`). |
+| **Language & Compilers** | Lexer, parser, AST, type checker/semantic pass, generics & monomorphization, lowering, bytecode compiler, VM (Tier-0 decoded interpreter + optional Tier-1 LLVM 23 ORC v2 LLJIT), tree-walk oracle, LLVM AOT backend, WebAssembly (`wasm32`) target, self-hosted compiler (`selfhost/`). |
 | **Runtime & Memory** | Deterministic RC + cycle GC, concurrency (`spawn`, channels, mutex), C FFI (`extern fn`), structured errors (`try`/`catch`, `Result`, `Option`), local `spid3r.ini` configuration & capability filters (`--sandbox`, `Engine::deny`). |
 | **Standard Library (`stdlib/`, `src/stdlib/`)** | Core data structures, math, strings, Unicode, datetime/IANA tz, regex, filesystem/paths, OS/process/env, TCP/UDP/HTTP/WebSocket/TLS networking, JSON/CSV/TOML/YAML/XML/MsgPack/CBOR/Protobuf/compression, SQLite/PostgreSQL/MySQL drivers, SMTP/FTP, testing (`assert`, `mock`, `testkit`), and standard hashing (`sha256`, `sha512`, `hmac`, `pbkdf2`, `argon2`, `bcrypt`, `ed25519`). |
 | **Developer Tooling** | CLI (`run`, `check`, `compile`, `build`, `exec`, `disasm`, `test`, `bench`, `fmt`, `doc`, `lsp`, `repl`, `debug`, `bundle`, `pack`, `unpack`), package manager (`init`, `install`, `add`, `remove`, `tree`, `verify`, `search`, `publish`), `spid3rinfo()`, local `spid3r control` / `spid3r-control` panel, and optional desktop `gui` (`wry`/`tao`). |
@@ -38,7 +38,7 @@ Spid3r follows the **core programming language model of PHP, Python, and Java**:
 3. **Use real, current numbers (verify if changed):**
    - `26` embedded `.matrix` stdlib modules (`stdlib/`)
    - `268` built-in native stdlib functions (`src/stdlib/`)
-   - `45` `spid3r.ini` schema keys across `12` sections (`src/config/schema.rs`)
+   - `49` `spid3r.ini` schema keys across `13` sections (`src/config/schema.rs`)
    - `3` optional Cargo features: `gui`, `native`, `tls` (zero external deps with `--no-default-features`)
    - `136` frozen selfhost corpus programs (`137` files in `selfhost/corpus/MANIFEST.sha256`)
 4. **No fake passes, no silent stubs:** Never mark a task/test as passing without running it. Never write fake/stub implementations to satisfy a test. If something fails or is blocked, report it honestly (`FAIL` / `OPEN`) and stop.
@@ -48,11 +48,27 @@ Spid3r follows the **core programming language model of PHP, Python, and Java**:
 
 ## 1. Current State
 
-- Core toolchain: Stage 0 (`src/`, Rust v1.5.5) + Stage 1/2/3 self-hosted compiler (`selfhost/`, `spid3r-self`, LLVM 23.1.0 AOT).
+- Core toolchain: Stage 0 (`src/`, Rust v1.5.6) + Stage 1/2/3 self-hosted compiler (`selfhost/`, `spid3r-self`, LLVM 23.1.0 AOT).
 - Phases 0–9 + 10.2 + 11.1–11.9 closed; `10.1` release workflow awaits owner `workflow_dispatch`/tag.
 - Post-Phase 11 work completed: generics (`DP-1`), WS/HTTP/tar fuzzing (`R12.2`), Tracks 1–6 speed parity, local `spid3r.ini` (`45/45` keys) + `spid3r-control.exe`, and removal of the 6 non-language subsystems listed in `removed.txt`.
 - Stale ledger rows in `docs/selfhost/SELFHOST.md` are never deleted (append-only ledger; add a correction note instead).
 - Never commit untracked build artifacts in `selfhost/` (`main_native.exe`, `llvm_min.exe`, `spid3r_main.o`).
+
+### 1.1 Active Owner-Approved Plan: Cross-Engine Performance & Tiered JIT (`plan.html`)
+
+The owner has approved executing the 5-phase performance & tiered JIT roadmap documented in `plan.html` (git-ignored local tracker; **preserve 100% of existing features, semantics, security boundaries, and compatibility**):
+
+- **Pre-Approved Architecture & Surface Decisions (satisfies §0.2 #7, §0.3 #5, §3):**
+  1. **Zero new Cargo dependencies & zero new `unsafe` files:** Use **LLVM 23 ORC v2 LLJIT** via ~25 thin `LLVMOrc*` C-API bindings inside existing audited `src/native/llvm.rs` (keeping the 14-file `unsafe` allowlist and `--no-default-features` / `wasm32` builds intact).
+  2. **CLI & `spid3r.ini` JIT controls (Phase 3/4):** Add `--jit[=off|auto|eager]` and `[jit]` keys (`enabled`, `threshold_calls`, `threshold_osr`, `code_cache_mb`) — default `off` in Phase 3, `auto` in Phase 4 once all gates pass; always auto-disabled under `--sandbox`, `--debug`, `--prof`, `--coverage`, `--no-opt`, `wasm32`, or absent `LLVM-C.dll` (via Windows `LoadLibraryW` guard). *Update `0.3 #3` key/section counts only when Phase 3 actually lands those keys.*
+  3. **Native Bitwise AST & Bytecode (`SH-2`):** Add `BinOp::{BitAnd, BitOr, BitXor, Shl, Shr}` + VM opcodes and mirror in `selfhost/` (SH-3) for clean cross-engine lowering.
+  4. **Phased Order (Spikes First, Never Skip Gates):**
+     - **Pre-Phase 0:** Spikes `S1` (Windows `LLVM-C.dll` delay-load & ORC latency), `S2` (`ThinArcStr` 8B SSO 16B `Value`/`Option<Value>` layout on `x86_64` & `wasm32`), `S3` (Linux/macOS ARM64 `MAP_JIT` / `LLVMOrcResourceTracker`), `S4` (clean 2-pass `phase0_bench.py` baselines).
+     - **Phase 1 (Shared + AOT + Selfhost):** `SH-1..SH-4` (`ThinArcStr` SSO, inline bitwise, flat `SetData`, `FastMutex` audit) + `AOT-1..AOT-8` (slot-indexed `CompiledInstanceData`, generalized `spid3r_method_slot` + devirt, stack `invoke_cfn`, leaf frame elim, per-global static slots mirrored in `selfhost/codegen.matrix`, pre-hashed AST map dot-access, unannotated `UList`/`.pop()`, direct `m.set`/`m.get`, non-escaping closures). Target: `aot.methods < 3.5 ms`, `selfhost.lex < 180 ms`.
+     - **Phase 2 (Tree Oracle + VM Tier-0):** `TR-1..TR-3` (slot-indexed `InstanceData` + method IC, closures in `fast.rs`, flat arena `RExpr`) + `VM-1..VM-5` (`DecodedOp::Equal|NotEqual`, decode remaining fallbacks, consolidate 3 VM loops into 1 canonical Tier-0 loop, 2–4 entry PICs + `FeedbackVector`, 16-bit hotness counters). Target: `compute/equality` VM `< 3.0 ms`, cold start `≤ 8.5 ms`.
+     - **Phase 3 (Tier-1 ORC v2 LLJIT MVP):** `LLVMOrc*` adapter in `src/native/llvm.rs`, `JIT-1` bytecode → LLVM IR lowering with checked overflow (`llvm.sadd/ssub/smul.with.overflow.i64`), exact `JitDeoptPoint` side-table recovery to `Vm::run_decoded_loop`, and GR-4 teeth proof.
+     - **Phase 4 (Loop-OSR, Speculative Inlining & Full Release Gate):** `JIT-2` loop-OSR, monomorphic leaf method/closure inlining + `VecData.dense_i64`/`dense_f64` fast loads, full heavy verification (`gate.sh`, `difftest.sh` across `tree`/`vm`/`vm-jit`/`aot`, Stage 1/2/3 selfhost parity, 2-pass Phase-0 benchmarks) + mandatory doc sync (`doc.html`, `benchmark.html`, `README.md`, `SECURITY.md`).
+- **Progress Tracking:** Work one phase at a time, keep fast-loop checks during active coding and heavy gates at end-of-session (GR-3), and report updated phase checklist status after each completed step.
 
 ---
 
@@ -76,6 +92,7 @@ Spid3r follows the **core programming language model of PHP, Python, and Java**:
 
 - **Unsafe boundary:** Do not add new `unsafe` outside the 14 audited FFI/host-shim modules (`src/native/{ir,link,llvm,rt}.rs`, `src/repl/mod.rs`, `src/runtime_info/mod.rs`, `src/stdlib/{db,entropy,eventloop,file,net,shutdown}.rs`, `src/value/mod.rs`, `src/value/collections/seq.rs`), enforced by `tools/ci/check_unsafe_safety.py` in `tools/ci/gate.sh`. Every `unsafe` block requires a written `// SAFETY:` comment.
 - **Trust model:** `ptr`/`usize` FFI (`extern fn`) is T5 trusted code. `--sandbox` and `spid3r.ini` `[security]` switches are application-level policy filters for script engines (`tree`/`vm`) only — AOT executables run with full user authority by design (`docs/FFI.md`). Never claim `--sandbox` is an OS kernel sandbox.
+- **Tier-1 JIT safety boundary:** Tier-1 ORC v2 LLJIT compiles only verified in-memory `DecodedChunk`s (no unverified disk code cache), emits zero raw OS syscalls (routes privileged calls through the existing capability-filtered VM host bridge), preserves `overflow-checks = true` via LLVM overflow intrinsics, and deopts cleanly to Tier-0 `Vm::run_decoded_loop` at safepoints for `--budget`, `WallClock`, `MemLimit`, `--max-call-depth`, `--sandbox`, and `obs != 0` (debugger/profiler/coverage). All `LLVMOrc*` FFI stays inside audited `src/native/llvm.rs`.
 - **Integrity:** `.matrixc` bytecode and `spid3r_lang` staticlibs verify SHA-256 digests (`exit 4` on tamper).
 - **No network in compiler:** Compiler operations (`check`, `compile`, `build`, `fmt`, `doc`) perform zero network access.
 - **Exit codes:** `0` ok · `1` compile/runtime/config-pin error · `2` usage/driver error (`error[usage]`: unknown command, invalid flags, or missing input file) · `4` corrupt/tampered `.matrixc` or runtime staticlib.
@@ -85,7 +102,7 @@ Spid3r follows the **core programming language model of PHP, Python, and Java**:
 ## 4. Architecture Cheat-Sheet
 
 ```text
-Stage 0  spid3r (Rust, src/)             oracle + bootstrap + VM/tree/REPL/LSP/debug/GUI
+Stage 0  spid3r (Rust, src/)             oracle + bootstrap + VM (Tier 0 + lazy Tier-1 ORC v2 LLJIT -> deopt) + tree/REPL/LSP/debug/GUI
 Stage 1  spid3r-self   = selfhost/main.matrix built by Stage 0 AOT
 Stage 2  spid3r-self-2 = Stage 1 compiling selfhost/main.matrix (bit-identical fixed point)
 ```

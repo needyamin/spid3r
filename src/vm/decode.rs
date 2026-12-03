@@ -9,6 +9,7 @@
 //! records with direct `pc` jump targets and general multi-opcode fusions.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::value::Value;
@@ -170,10 +171,19 @@ pub enum DecodedOp {
     EvalStrTemplate,
     /// `GetGlobal gidx; GetLocal arg; Call 1` (`a = gidx`, `b = arg_slot`, `ext = byte_len`).
     CallGlobal1,
+    /// `GetGlobal gidx; GetLocal arg; Call 1; Constant rhs; Equal|NotEqual; JumpIfFalse|JumpIfTrue target`
+    /// (`a = gidx`, `b = arg_slot`, `c = rhs_cidx`, `d = target_pc`,
+    /// `aux = (is_jtrue: bit0) | (is_ne: bit1)`,
+    /// `ext = parsed_i64_ic_idx | (u16::MAX - 1 for non-canonical Str)`).
+    CallGlobal1CmpConstJump,
     /// `GetLocal slot; Const int_c; Add` (leaves result on stack; `a = slot`, `b = ic_idx`).
     AddLocalConstPush,
     /// `GetLocal slot; Const int_c; Sub` (leaves result on stack; `a = slot`, `b = ic_idx`).
     SubLocalConstPush,
+    /// `GetLocal slot; Const int_c; Mul|Div|Mod` (leaves result on stack; `a = slot`, `b = ic_idx`, `c = type_fb`, `aux = BinKind`).
+    BinLocalConstPush,
+    /// `Const int_c; Add|Sub|Mul|Div|Mod` on top of stack (`a = ic_idx`, `c = type_fb`, `aux = BinKind`).
+    BinConstPush,
     /// `GetLocal xs; GetLocal v; Invoke "push" 1; Pop` (`a = xs_slot`, `b = v_slot`).
     ListPushLocal2,
     /// `Invoke "push" 1; Pop` on stack `[xs, v] -> []`.
@@ -244,8 +254,38 @@ pub enum DecodedOp {
     Not,
     Neg,
     Dup,
+    /// `Dup2` (`a b -> a b a b`).
+    Dup2,
     Rotate,
     Pop,
+    /// `None` (pushes `Value::Option(None)`).
+    NoneVal,
+    /// `Truthy` (pops top, pushes `Value::Bool(truthy(top))`).
+    Truthy,
+    /// `GetLocal obj_slot; FieldGet name_cidx` (`a = obj_slot`, `b = name_cidx`, `c = field_pic_idx`).
+    FieldGetLocal,
+    /// `FieldGet name_cidx` (`a = name_cidx`, `b = field_pic_idx`).
+    FieldGet,
+    /// `FieldGetSoft name_cidx` (`a = name_cidx`, `b = field_pic_idx`).
+    FieldGetSoft,
+    /// `FieldSet name_cidx` (`a = name_cidx`, `b = field_pic_idx`).
+    FieldSet,
+    /// `FieldSet name_cidx; Pop` (`a = name_cidx`, `b = field_pic_idx`).
+    FieldSetPop,
+    /// `GetLocal obj_slot; Rotate 2; FieldSet name_cidx; Pop` (`a = obj_slot`, `b = name_cidx`, `c = field_pic_idx`).
+    FieldSetLocalPop,
+    /// `GetLocal obj_slot; Invoke name_cidx 0` (`a = obj_slot`, `b = name_cidx`, `c = invoke_site_idx`, `ext = byte_len`).
+    InvokeLocal0,
+    /// `Invoke name_cidx argc` (`a = name_cidx`, `b = invoke_site_idx`, `aux = argc`, `ext = byte_len`).
+    Invoke,
+    /// `GetUpvalue idx` (`a = upval_idx`).
+    GetUpvalue,
+    /// `SetUpvalue idx` (`a = upval_idx`).
+    SetUpvalue,
+    /// `SetGlobal gidx` (`a = gidx`).
+    SetGlobal,
+    /// `Construct name_cidx argc` (`a = name_cidx`, `aux = argc`).
+    Construct,
     /// Delegate this original bytecode instruction at `orig_ip` to `run_loop`.
     Fallback,
 }
@@ -289,7 +329,201 @@ pub struct StrTemplate {
     pub parts: Vec<StrPartKind>,
 }
 
-#[derive(Clone, Debug)]
+/// Observed operand/result type bits stored in `FeedbackVector::type_feedback` (`VM-4`).
+/// Consumed by Phase 3/4 Tier-1 ORC v2 LLJIT to specialize hot numeric/string paths.
+pub const FB_TYPE_INT: u8 = 1 << 0;
+pub const FB_TYPE_FLOAT: u8 = 1 << 1;
+pub const FB_TYPE_STR: u8 = 1 << 2;
+pub const FB_TYPE_BOOL: u8 = 1 << 3;
+pub const FB_TYPE_OTHER: u8 = 1 << 4;
+
+/// Maximum polymorphic inline cache degree before megamorphic fallback (`VM-4`).
+pub const PIC_MAX_ENTRIES: usize = 4;
+
+/// Lock-free, ABA-free 4-entry Polymorphic Inline Cache for `VmInstanceData`
+/// field slots (`VM-4`). `class_ids[i] == 0` means empty; `u64::MAX` means
+/// a writer is currently publishing `slots[i]`.
+pub struct FieldPic {
+    class_ids: [AtomicU64; PIC_MAX_ENTRIES],
+    slots: [AtomicU32; PIC_MAX_ENTRIES],
+}
+
+impl FieldPic {
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            class_ids: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+            slots: [
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+                AtomicU32::new(0),
+            ],
+        }
+    }
+
+    #[inline(always)]
+    pub fn lookup(&self, class_id: u64) -> Option<usize> {
+        for i in 0..PIC_MAX_ENTRIES {
+            let cid = self.class_ids[i].load(Ordering::Acquire);
+            if cid == class_id {
+                return Some(self.slots[i].load(Ordering::Relaxed) as usize);
+            }
+            if cid == 0 {
+                return None;
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn record(&self, class_id: u64, slot: usize) {
+        if class_id == 0 || class_id == u64::MAX || slot > u32::MAX as usize {
+            return;
+        }
+        for i in 0..PIC_MAX_ENTRIES {
+            let cid = self.class_ids[i].load(Ordering::Acquire);
+            if cid == class_id {
+                return;
+            }
+            if cid == 0
+                && self.class_ids[i]
+                    .compare_exchange(0, u64::MAX, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                self.slots[i].store(slot as u32, Ordering::Relaxed);
+                self.class_ids[i].store(class_id, Ordering::Release);
+                return;
+            }
+        }
+    }
+}
+
+impl Default for FieldPic {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for FieldPic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FieldPic").finish()
+    }
+}
+
+/// Per-`DecodedChunk` feedback vector & 16-bit saturating hotness counters
+/// (`VM-4` / `VM-5`), ready to drive Phase 3/4 Tier-1 ORC v2 LLJIT triggers
+/// and speculative specializations without locks or GC cycles.
+pub struct FeedbackVector {
+    /// Saturating 32-bit invocation counter (`VM-5` / `Phase 4`).
+    pub call_count: AtomicU32,
+    /// Saturating 32-bit loop back-edge counter (`VM-5` / `Phase 4`).
+    pub loop_backedges: AtomicU32,
+    /// Lock-free 4-entry polymorphic field slot caches indexed by instruction operand.
+    pub field_pics: Vec<FieldPic>,
+    /// Per-site observed operand type bitmasks (`FB_TYPE_*`).
+    pub type_feedback: Vec<AtomicU8>,
+    /// Number of `DecodedOp::Invoke` sites in this chunk.
+    pub invoke_sites: u16,
+}
+
+impl FeedbackVector {
+    #[inline]
+    pub fn new(field_pic_count: usize, type_fb_count: usize, invoke_sites: u16) -> Self {
+        let mut field_pics = Vec::with_capacity(field_pic_count);
+        for _ in 0..field_pic_count {
+            field_pics.push(FieldPic::new());
+        }
+        let mut type_feedback = Vec::with_capacity(type_fb_count);
+        for _ in 0..type_fb_count {
+            type_feedback.push(AtomicU8::new(0));
+        }
+        Self {
+            call_count: AtomicU32::new(0),
+            loop_backedges: AtomicU32::new(0),
+            field_pics,
+            type_feedback,
+            invoke_sites,
+        }
+    }
+
+    /// Cheap saturating increment of function call count (no RMW bus lock).
+    #[inline(always)]
+    pub fn bump_call(&self) -> u32 {
+        let cur = self.call_count.load(Ordering::Relaxed);
+        if cur < u32::MAX {
+            let next = cur + 1;
+            self.call_count.store(next, Ordering::Relaxed);
+            next
+        } else {
+            cur
+        }
+    }
+
+    /// Cheap saturating increment of loop back-edge count (no RMW bus lock).
+    #[inline(always)]
+    pub fn bump_backedge(&self) -> u32 {
+        let cur = self.loop_backedges.load(Ordering::Relaxed);
+        if cur < u32::MAX {
+            let next = cur + 1;
+            self.loop_backedges.store(next, Ordering::Relaxed);
+            next
+        } else {
+            cur
+        }
+    }
+
+    /// Record an observed operand type bit (`FB_TYPE_*`) at `slot` with a
+    /// predicted-not-taken store guard once warmed up.
+    #[inline(always)]
+    pub fn record_type(&self, slot: u16, bit: u8) {
+        if slot == u16::MAX {
+            return;
+        }
+        if let Some(cell) = self.type_feedback.get(slot as usize) {
+            let cur = cell.load(Ordering::Relaxed);
+            if (cur & bit) == 0 {
+                cell.store(cur | bit, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn calls(&self) -> u32 {
+        self.call_count.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn backedges(&self) -> u32 {
+        self.loop_backedges.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn type_mask(&self, slot: u16) -> u8 {
+        self.type_feedback
+            .get(slot as usize)
+            .map_or(0, |c| c.load(Ordering::Relaxed))
+    }
+}
+
+impl std::fmt::Debug for FeedbackVector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FeedbackVector")
+            .field("calls", &self.calls())
+            .field("backedges", &self.backedges())
+            .field("field_pics", &self.field_pics.len())
+            .field("type_feedback", &self.type_feedback.len())
+            .field("invoke_sites", &self.invoke_sites)
+            .finish()
+    }
+}
+
+#[derive(Debug)]
 pub struct DecodedChunk {
     pub insts: Vec<DecodedInst>,
     pub ip_to_pc: Vec<u32>,
@@ -297,6 +531,31 @@ pub struct DecodedChunk {
     pub str_templates: Vec<StrTemplate>,
     pub str_keys: Vec<(crate::value::collections::KeyStr, u64)>,
     pub is_pure_leaf: bool,
+    /// True when the chunk is a call-free leaf method touching only locals,
+    /// constants, arithmetic/comparisons, branches, and instance fields (`VM-3`).
+    pub is_method_leaf: bool,
+    pub feedback: FeedbackVector,
+    /// Lazily-populated Tier-1 LLVM ORC v2 LLJIT compiled entry (`Phase 3`).
+    pub jit: std::sync::OnceLock<super::jit::JitCacheSlot>,
+    /// Lazily-populated Tier-1 Loop-OSR entries keyed by loop header decoded `pc` (`Phase 4`).
+    pub osr_entries: Vec<(u32, std::sync::OnceLock<super::jit::OsrCacheSlot>)>,
+}
+
+impl DecodedChunk {
+    /// Look up the lazy OSR cache slot for a decoded loop header `pc`.
+    #[inline]
+    pub fn osr_slot(
+        &self,
+        header_pc: usize,
+    ) -> Option<&std::sync::OnceLock<super::jit::OsrCacheSlot>> {
+        let h = header_pc as u32;
+        for (pc, slot) in &self.osr_entries {
+            if *pc == h {
+                return Some(slot);
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -405,7 +664,7 @@ impl DecodedChunk {
                 0
             };
             let a_u8 = if oplen >= 1 { code[off + 1] } else { 0 };
-            let b_u8 = if op == OpCode::Invoke && oplen >= 3 {
+            let b_u8 = if matches!(op, OpCode::Invoke | OpCode::Construct) && oplen >= 3 {
                 code[off + 3]
             } else {
                 0
@@ -461,6 +720,37 @@ impl DecodedChunk {
         let mut str_keys: Vec<(crate::value::collections::KeyStr, u64)> = Vec::new();
         let mut str_append_steps: HashMap<usize, u16> = HashMap::new();
         let mut str_append_finishes: HashMap<usize, u16> = HashMap::new();
+        let mut field_pic_count: usize = 0;
+        let mut type_fb_count: usize = 0;
+        let mut invoke_sites: u16 = 0;
+
+        let mut alloc_field_pic = || -> u16 {
+            if field_pic_count < u16::MAX as usize {
+                let id = field_pic_count as u16;
+                field_pic_count += 1;
+                id
+            } else {
+                u16::MAX
+            }
+        };
+        let mut alloc_type_fb = || -> u16 {
+            if type_fb_count < u16::MAX as usize {
+                let id = type_fb_count as u16;
+                type_fb_count += 1;
+                id
+            } else {
+                u16::MAX
+            }
+        };
+        let mut alloc_invoke_site = || -> u16 {
+            if invoke_sites < u16::MAX {
+                let id = invoke_sites;
+                invoke_sites += 1;
+                id
+            } else {
+                u16::MAX
+            }
+        };
 
         let mut k = 0usize;
         while k < raw.len() {
@@ -995,6 +1285,83 @@ impl DecodedChunk {
                 continue;
             }
 
+            // 11a. CallGlobal1CmpConstJump (6 instructions):
+            //      GetGlobal g; GetLocal arg; Call 1; Constant str_c; Equal|NotEqual; JumpIfFalse|JumpIfTrue target
+            if k + 5 < raw.len()
+                && raw[k].op == OpCode::GetGlobal
+                && raw[k + 1].op == OpCode::GetLocal
+                && raw[k + 2].op == OpCode::Call
+                && raw[k + 2].a_u8 == 1
+                && raw[k + 3].op == OpCode::Constant
+                && matches!(raw[k + 4].op, OpCode::Equal | OpCode::NotEqual)
+                && matches!(raw[k + 5].op, OpCode::JumpIfFalse | OpCode::JumpIfTrue)
+                && no_internal_targets(&raw[k..], 6, &targets)
+            {
+                if let Some(Value::Str(rhs_s)) = chunk.constants.get(raw[k + 3].a_u16 as usize) {
+                    if let Some(target_off) = raw[k + 5].jump_target() {
+                        let parsed_ext = match rhs_s.as_ref().parse::<i64>() {
+                            Ok(n) if n.to_string() == rhs_s.as_ref() => {
+                                if let Some(pos) = int_consts.iter().position(|&v| v == n) {
+                                    if pos < (u16::MAX as usize - 1) {
+                                        pos as u16
+                                    } else {
+                                        u16::MAX
+                                    }
+                                } else if int_consts.len() < (u16::MAX as usize - 1) {
+                                    let idx = int_consts.len() as u16;
+                                    int_consts.push(n);
+                                    idx
+                                } else {
+                                    u16::MAX
+                                }
+                            }
+                            _ => u16::MAX - 1,
+                        };
+                        if parsed_ext != u16::MAX {
+                            let is_jtrue = raw[k + 5].op == OpCode::JumpIfTrue;
+                            let is_ne = raw[k + 4].op == OpCode::NotEqual;
+                            pending_jumps.push((pc, target_off));
+                            insts.push(DecodedInst {
+                                orig_ip,
+                                op: DecodedOp::CallGlobal1CmpConstJump,
+                                aux: (is_jtrue as u8) | ((is_ne as u8) << 1),
+                                a: raw[k].a_u16,
+                                b: raw[k + 1].a_u8 as u16,
+                                c: raw[k + 3].a_u16,
+                                d: 0,
+                                ext: parsed_ext,
+                            });
+                            k += 6;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // 11a2. FieldSetLocalPop (4 instructions): GetLocal obj; Rotate 2; FieldSet name; Pop
+            if k + 3 < raw.len()
+                && raw[k].op == OpCode::GetLocal
+                && raw[k + 1].op == OpCode::Rotate
+                && raw[k + 1].a_u8 == 2
+                && raw[k + 2].op == OpCode::FieldSet
+                && raw[k + 3].op == OpCode::Pop
+                && no_internal_targets(&raw[k..], 4, &targets)
+            {
+                let pic_idx = alloc_field_pic();
+                insts.push(DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::FieldSetLocalPop,
+                    aux: 0,
+                    a: raw[k].a_u8 as u16,
+                    b: raw[k + 2].a_u16,
+                    c: pic_idx,
+                    d: 0,
+                    ext: 0,
+                });
+                k += 4;
+                continue;
+            }
+
             // 11b. CallGlobal1 (3 instructions): GetGlobal g; GetLocal arg; Call 1
             if k + 2 < raw.len()
                 && raw[k].op == OpCode::GetGlobal
@@ -1018,26 +1385,44 @@ impl DecodedChunk {
                 continue;
             }
 
-            // 11c. AddLocalConstPush / SubLocalConstPush (3 instructions): GetLocal s; Const ic; Add|Sub
+            // 11c. AddLocalConstPush / SubLocalConstPush / BinLocalConstPush (3 instructions):
+            //      GetLocal s; Const ic; Add|Sub|Mul|Div|Mod
             if k + 2 < raw.len()
                 && raw[k].op == OpCode::GetLocal
                 && raw[k + 1].op == OpCode::Constant
-                && matches!(raw[k + 2].op, OpCode::Add | OpCode::Sub)
+                && matches!(
+                    raw[k + 2].op,
+                    OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Mod
+                )
                 && no_internal_targets(&raw[k..], 3, &targets)
             {
                 if let Some(ic) = get_ic(raw[k + 1].a_u16) {
-                    let op = if raw[k + 2].op == OpCode::Add {
-                        DecodedOp::AddLocalConstPush
-                    } else {
-                        DecodedOp::SubLocalConstPush
+                    let (op, aux, fb) = match raw[k + 2].op {
+                        OpCode::Add => (DecodedOp::AddLocalConstPush, 0, 0),
+                        OpCode::Sub => (DecodedOp::SubLocalConstPush, 0, 0),
+                        OpCode::Mul => (
+                            DecodedOp::BinLocalConstPush,
+                            BinKind::Mul as u8,
+                            alloc_type_fb(),
+                        ),
+                        OpCode::Div => (
+                            DecodedOp::BinLocalConstPush,
+                            BinKind::Div as u8,
+                            alloc_type_fb(),
+                        ),
+                        _ => (
+                            DecodedOp::BinLocalConstPush,
+                            BinKind::Mod as u8,
+                            alloc_type_fb(),
+                        ),
                     };
                     insts.push(DecodedInst {
                         orig_ip,
                         op,
-                        aux: 0,
+                        aux,
                         a: raw[k].a_u8 as u16,
                         b: ic,
-                        c: 0,
+                        c: fb,
                         d: 0,
                         ext: 0,
                     });
@@ -1154,6 +1539,49 @@ impl DecodedChunk {
                     k += 2;
                     continue;
                 }
+                if raw[k].op == OpCode::GetLocal
+                    && raw[k + 1].op == OpCode::Invoke
+                    && raw[k + 1].b_u8 == 0
+                {
+                    let site_idx = alloc_invoke_site();
+                    let byte_len = (raw[k].len + raw[k + 1].len) as u16;
+                    insts.push(DecodedInst {
+                        orig_ip,
+                        op: DecodedOp::InvokeLocal0,
+                        aux: 0,
+                        a: raw[k].a_u8 as u16,
+                        b: raw[k + 1].a_u16,
+                        c: site_idx,
+                        d: 0,
+                        ext: byte_len,
+                    });
+                    k += 2;
+                    continue;
+                }
+                if raw[k].op == OpCode::Constant
+                    && matches!(
+                        raw[k + 1].op,
+                        OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Mod
+                    )
+                {
+                    if let Some(ic) = get_ic(raw[k].a_u16) {
+                        if let Some(bk) = bin_of(raw[k + 1].op) {
+                            let fb = alloc_type_fb();
+                            insts.push(DecodedInst {
+                                orig_ip,
+                                op: DecodedOp::BinConstPush,
+                                aux: bk as u8,
+                                a: ic,
+                                b: 0,
+                                c: fb,
+                                d: 0,
+                                ext: 0,
+                            });
+                            k += 2;
+                            continue;
+                        }
+                    }
+                }
                 if raw[k].op == OpCode::False && raw[k + 1].op == OpCode::Return {
                     insts.push(DecodedInst {
                         orig_ip,
@@ -1238,6 +1666,36 @@ impl DecodedChunk {
                         aux: 0,
                         a: 0,
                         b: 0,
+                        c: 0,
+                        d: 0,
+                        ext: 0,
+                    });
+                    k += 2;
+                    continue;
+                }
+                if raw[k].op == OpCode::GetLocal && raw[k + 1].op == OpCode::FieldGet {
+                    let pic_idx = alloc_field_pic();
+                    insts.push(DecodedInst {
+                        orig_ip,
+                        op: DecodedOp::FieldGetLocal,
+                        aux: 0,
+                        a: raw[k].a_u8 as u16,
+                        b: raw[k + 1].a_u16,
+                        c: pic_idx,
+                        d: 0,
+                        ext: 0,
+                    });
+                    k += 2;
+                    continue;
+                }
+                if raw[k].op == OpCode::FieldSet && raw[k + 1].op == OpCode::Pop {
+                    let pic_idx = alloc_field_pic();
+                    insts.push(DecodedInst {
+                        orig_ip,
+                        op: DecodedOp::FieldSetPop,
+                        aux: 0,
+                        a: raw[k].a_u16,
+                        b: pic_idx,
                         c: 0,
                         d: 0,
                         ext: 0,
@@ -1407,7 +1865,7 @@ impl DecodedChunk {
                     aux: 0,
                     a: 0,
                     b: 0,
-                    c: 0,
+                    c: alloc_type_fb(),
                     d: 0,
                     ext: 0,
                 },
@@ -1417,7 +1875,7 @@ impl DecodedChunk {
                     aux: 0,
                     a: 0,
                     b: 0,
-                    c: 0,
+                    c: alloc_type_fb(),
                     d: 0,
                     ext: 0,
                 },
@@ -1427,7 +1885,7 @@ impl DecodedChunk {
                     aux: 0,
                     a: 0,
                     b: 0,
-                    c: 0,
+                    c: alloc_type_fb(),
                     d: 0,
                     ext: 0,
                 },
@@ -1437,7 +1895,7 @@ impl DecodedChunk {
                     aux: 0,
                     a: 0,
                     b: 0,
-                    c: 0,
+                    c: alloc_type_fb(),
                     d: 0,
                     ext: 0,
                 },
@@ -1447,7 +1905,7 @@ impl DecodedChunk {
                     aux: 0,
                     a: 0,
                     b: 0,
-                    c: 0,
+                    c: alloc_type_fb(),
                     d: 0,
                     ext: 0,
                 },
@@ -1457,7 +1915,7 @@ impl DecodedChunk {
                     aux: 0,
                     a: 0,
                     b: 0,
-                    c: 0,
+                    c: alloc_type_fb(),
                     d: 0,
                     ext: 0,
                 },
@@ -1467,7 +1925,7 @@ impl DecodedChunk {
                     aux: 0,
                     a: 0,
                     b: 0,
-                    c: 0,
+                    c: alloc_type_fb(),
                     d: 0,
                     ext: 0,
                 },
@@ -1477,7 +1935,7 @@ impl DecodedChunk {
                     aux: 0,
                     a: 0,
                     b: 0,
-                    c: 0,
+                    c: alloc_type_fb(),
                     d: 0,
                     ext: 0,
                 },
@@ -1487,7 +1945,7 @@ impl DecodedChunk {
                     aux: 0,
                     a: 0,
                     b: 0,
-                    c: 0,
+                    c: alloc_type_fb(),
                     d: 0,
                     ext: 0,
                 },
@@ -1497,7 +1955,7 @@ impl DecodedChunk {
                     aux: 0,
                     a: 0,
                     b: 0,
-                    c: 0,
+                    c: alloc_type_fb(),
                     d: 0,
                     ext: 0,
                 },
@@ -1507,7 +1965,7 @@ impl DecodedChunk {
                     aux: 0,
                     a: 0,
                     b: 0,
-                    c: 0,
+                    c: alloc_type_fb(),
                     d: 0,
                     ext: 0,
                 },
@@ -1541,6 +1999,36 @@ impl DecodedChunk {
                     d: 0,
                     ext: 0,
                 },
+                OpCode::SetGlobal => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::SetGlobal,
+                    aux: 0,
+                    a: raw[k].a_u16,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
+                OpCode::GetUpvalue => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::GetUpvalue,
+                    aux: 0,
+                    a: raw[k].a_u8 as u16,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
+                OpCode::SetUpvalue => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::SetUpvalue,
+                    aux: 0,
+                    a: raw[k].a_u8 as u16,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
                 OpCode::Call => DecodedInst {
                     orig_ip,
                     op: DecodedOp::Call,
@@ -1551,13 +2039,63 @@ impl DecodedChunk {
                     d: 0,
                     ext: raw[k].len as u16,
                 },
+                OpCode::Invoke => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::Invoke,
+                    aux: raw[k].b_u8,
+                    a: raw[k].a_u16,
+                    b: alloc_invoke_site(),
+                    c: 0,
+                    d: 0,
+                    ext: raw[k].len as u16,
+                },
+                OpCode::FieldGet => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::FieldGet,
+                    aux: 0,
+                    a: raw[k].a_u16,
+                    b: alloc_field_pic(),
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
+                OpCode::FieldGetSoft => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::FieldGetSoft,
+                    aux: 0,
+                    a: raw[k].a_u16,
+                    b: alloc_field_pic(),
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
+                OpCode::FieldSet => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::FieldSet,
+                    aux: 0,
+                    a: raw[k].a_u16,
+                    b: alloc_field_pic(),
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
+                OpCode::Construct => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::Construct,
+                    aux: raw[k].b_u8,
+                    a: raw[k].a_u16,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
                 OpCode::IndexGet => DecodedInst {
                     orig_ip,
                     op: DecodedOp::IndexGet,
                     aux: 0,
                     a: 0,
                     b: 0,
-                    c: 0,
+                    c: alloc_type_fb(),
                     d: 0,
                     ext: 0,
                 },
@@ -1601,6 +2139,26 @@ impl DecodedChunk {
                     d: 0,
                     ext: 0,
                 },
+                OpCode::None => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::NoneVal,
+                    aux: 0,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
+                OpCode::Truthy => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::Truthy,
+                    aux: 0,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
                 OpCode::Not => DecodedInst {
                     orig_ip,
                     op: DecodedOp::Not,
@@ -1624,6 +2182,16 @@ impl DecodedChunk {
                 OpCode::Dup => DecodedInst {
                     orig_ip,
                     op: DecodedOp::Dup,
+                    aux: 0,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    ext: 0,
+                },
+                OpCode::Dup2 => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::Dup2,
                     aux: 0,
                     a: 0,
                     b: 0,
@@ -1697,6 +2265,8 @@ impl DecodedChunk {
                         | DecodedOp::SubLocalConst
                         | DecodedOp::AddLocalConstPush
                         | DecodedOp::SubLocalConstPush
+                        | DecodedOp::BinLocalConstPush
+                        | DecodedOp::BinConstPush
                         | DecodedOp::IncCmpJumpLocal
                         | DecodedOp::IncMulCmpJumpLocal
                         | DecodedOp::CmpJumpLocal2
@@ -1739,6 +2309,93 @@ impl DecodedChunk {
                 )
             });
 
+        let is_method_leaf = !insts.is_empty()
+            && !is_pure_leaf
+            && insts.iter().all(|ins| {
+                matches!(
+                    ins.op,
+                    DecodedOp::AddLocalConst
+                        | DecodedOp::SubLocalConst
+                        | DecodedOp::AddLocalConstPush
+                        | DecodedOp::SubLocalConstPush
+                        | DecodedOp::BinLocalConstPush
+                        | DecodedOp::BinConstPush
+                        | DecodedOp::IncCmpJumpLocal
+                        | DecodedOp::IncMulCmpJumpLocal
+                        | DecodedOp::CmpJumpLocal2
+                        | DecodedOp::CmpJumpLocalConst
+                        | DecodedOp::MulCmpJumpLocal3
+                        | DecodedOp::ModEqZeroJump
+                        | DecodedOp::BinOpLocal2Set
+                        | DecodedOp::FieldGetLocal
+                        | DecodedOp::FieldGet
+                        | DecodedOp::FieldSet
+                        | DecodedOp::FieldSetPop
+                        | DecodedOp::FieldSetLocalPop
+                        | DecodedOp::ReturnFalse
+                        | DecodedOp::ReturnTrue
+                        | DecodedOp::ReturnLocal
+                        | DecodedOp::Return
+                        | DecodedOp::GetLocal
+                        | DecodedOp::SetLocal
+                        | DecodedOp::SetLocalPop
+                        | DecodedOp::Const
+                        | DecodedOp::IntConst
+                        | DecodedOp::ConstSetLocal
+                        | DecodedOp::Jump
+                        | DecodedOp::JumpIfFalse
+                        | DecodedOp::JumpIfTrue
+                        | DecodedOp::Loop
+                        | DecodedOp::Add
+                        | DecodedOp::Sub
+                        | DecodedOp::Mul
+                        | DecodedOp::Div
+                        | DecodedOp::Mod
+                        | DecodedOp::Equal
+                        | DecodedOp::NotEqual
+                        | DecodedOp::Less
+                        | DecodedOp::LessEq
+                        | DecodedOp::Greater
+                        | DecodedOp::GreaterEq
+                        | DecodedOp::True
+                        | DecodedOp::False
+                        | DecodedOp::Null
+                        | DecodedOp::Not
+                        | DecodedOp::Neg
+                        | DecodedOp::Dup
+                        | DecodedOp::Rotate
+                        | DecodedOp::Pop
+                )
+            });
+
+        let mut osr_headers: Vec<u32> = Vec::new();
+        for (pc, ins) in insts.iter().enumerate() {
+            if matches!(
+                ins.op,
+                DecodedOp::Jump
+                    | DecodedOp::JumpIfFalse
+                    | DecodedOp::JumpIfTrue
+                    | DecodedOp::Loop
+                    | DecodedOp::IncCmpJumpLocal
+                    | DecodedOp::IncMulCmpJumpLocal
+                    | DecodedOp::CmpJumpLocal2
+                    | DecodedOp::CmpJumpLocalConst
+                    | DecodedOp::MulCmpJumpLocal3
+                    | DecodedOp::ModEqZeroJump
+                    | DecodedOp::CallGlobal1CmpConstJump
+            ) {
+                let t = ins.d as usize;
+                if t <= pc && !osr_headers.contains(&(t as u32)) && osr_headers.len() < 16 {
+                    osr_headers.push(t as u32);
+                }
+            }
+        }
+        osr_headers.sort_unstable();
+        let osr_entries = osr_headers
+            .into_iter()
+            .map(|h| (h, std::sync::OnceLock::new()))
+            .collect();
+
         Some(Arc::new(DecodedChunk {
             insts,
             ip_to_pc,
@@ -1746,6 +2403,10 @@ impl DecodedChunk {
             str_templates,
             str_keys,
             is_pure_leaf,
+            is_method_leaf,
+            feedback: FeedbackVector::new(field_pic_count, type_fb_count, invoke_sites),
+            jit: std::sync::OnceLock::new(),
+            osr_entries,
         }))
     }
 }
@@ -2077,5 +2738,140 @@ fn main() {
         let r_noopt = vm_noopt.run_compiled(Arc::new(raw_f)).unwrap();
         assert_eq!(r_opt, r_noopt);
         assert_eq!(r_opt, 197 + 100 + 1);
+    }
+
+    #[test]
+    fn field_pic_and_feedback_vector_counters() {
+        let pic = FieldPic::new();
+        assert_eq!(pic.lookup(10), None);
+        pic.record(10, 0);
+        pic.record(20, 3);
+        pic.record(30, 1);
+        pic.record(40, 2);
+        // Duplicate and 5th-class (megamorphic) inserts must not corrupt slots 0..4.
+        pic.record(20, 99);
+        pic.record(50, 7);
+        assert_eq!(pic.lookup(10), Some(0));
+        assert_eq!(pic.lookup(20), Some(3));
+        assert_eq!(pic.lookup(30), Some(1));
+        assert_eq!(pic.lookup(40), Some(2));
+        assert_eq!(pic.lookup(50), None);
+
+        let fb = FeedbackVector::new(1, 2, 1);
+        assert_eq!(fb.calls(), 0);
+        assert_eq!(fb.backedges(), 0);
+        assert_eq!(fb.bump_call(), 1);
+        assert_eq!(fb.bump_backedge(), 1);
+        fb.call_count.store(u32::MAX, Ordering::Relaxed);
+        assert_eq!(fb.bump_call(), u32::MAX);
+        fb.loop_backedges.store(u32::MAX, Ordering::Relaxed);
+        assert_eq!(fb.bump_backedge(), u32::MAX);
+        fb.record_type(0, FB_TYPE_INT);
+        fb.record_type(0, FB_TYPE_STR);
+        assert_eq!(fb.type_mask(0), FB_TYPE_INT | FB_TYPE_STR);
+        assert_eq!(fb.type_mask(1), 0);
+    }
+
+    #[test]
+    fn phase2_polymorphic_methods_closures_equality_parity_and_feedback() {
+        let src = r#"
+class A {
+    public let v;
+    fn new(x) { self.v = x; }
+    public fn step(self, d) { self.v = self.v + d; return self.v; }
+}
+class B {
+    public let pad;
+    public let v;
+    fn new(x) { self.pad = 0; self.v = x; }
+    public fn step(self, d) { self.v = self.v + d * 2; return self.v; }
+}
+class C {
+    public let a;
+    public let b;
+    public let v;
+    fn new(x) { self.a = 0; self.b = 0; self.v = x; }
+    public fn step(self, d) { self.v = self.v + d * 3; return self.v; }
+}
+class D {
+    public let v;
+    fn new(x) { self.v = x; }
+    public fn step(self, d) { self.v = self.v + d * 4; return self.v; }
+}
+class E {
+    public let v;
+    fn new(x) { self.v = x; }
+    public fn step(self, d) { self.v = self.v + d * 5; return self.v; }
+}
+
+fn call_poly(objs) {
+    let total = 0;
+    let i = 0;
+    while i < objs.len() {
+        let o = objs[i];
+        total = total + o.step(2) + o.v;
+        i += 1;
+    }
+    return total;
+}
+
+fn main() {
+    let objs = [new A(1), new B(1), new C(1), new D(1), new E(1)];
+    let s1 = call_poly(objs);
+    let s2 = call_poly(objs);
+    let hits = 0;
+    let i = 0;
+    while i < 50 {
+        if string(i) == "42" { hits += 1; }
+        let f = fn(x) { return x + i; };
+        if f(1) == i + 1 { hits += 1; }
+        i += 1;
+    }
+    let k = 10;
+    let esc = fn(x) { k = k + x; return k; };
+    let e1 = esc(5);
+    let e2 = esc(7);
+    return s1 + s2 + hits + e1 + e2;
+}
+"#;
+        let prog = parser::parse_file(src, Arc::from("p2_parity.matrix")).unwrap();
+        semantic::check_file(&prog, true, "p2_parity.matrix").unwrap();
+
+        let tree_res = crate::interpreter::Interp::new(Arc::from("p2_parity.matrix"), Vec::new())
+            .run_program(&prog)
+            .unwrap();
+        let (opt_f, _) = compile_program(&prog, "p2_parity.matrix", &[]).unwrap();
+        let (raw_f, _) = compile_program_unoptimized(&prog, "p2_parity.matrix", &[]).unwrap();
+        let opt_arc = Arc::new(opt_f);
+
+        let mut vm_opt = Vm::new(Arc::from("p2_parity.matrix"), Vec::new());
+        let mut vm_noopt = Vm::new(Arc::from("p2_parity.matrix"), Vec::new());
+        vm_noopt.set_opt_enabled(false);
+        let r_opt = vm_opt.run_compiled(opt_arc.clone()).unwrap();
+        let r_noopt = vm_noopt.run_compiled(Arc::new(raw_f)).unwrap();
+        assert_eq!(r_opt, r_noopt);
+        assert_eq!(r_opt, tree_res);
+
+        // Verify hotness counters, field PICs, and type feedback were recorded on `call_poly`.
+        let poly_fn = opt_arc
+            .chunk
+            .functions
+            .iter()
+            .find(|f| f.name.as_deref() == Some("call_poly"))
+            .unwrap();
+        let dec = poly_fn.chunk.decoded.get().unwrap().as_ref().unwrap();
+        assert!(dec.feedback.calls() >= 2, "expected call_poly calls >= 2");
+        assert!(
+            dec.feedback.backedges() >= 10,
+            "expected call_poly backedges >= 10, got {}",
+            dec.feedback.backedges()
+        );
+        assert!(
+            !dec.feedback.field_pics.is_empty(),
+            "expected field PICs in call_poly"
+        );
+        let saw_int = (0..dec.feedback.type_feedback.len())
+            .any(|i| (dec.feedback.type_mask(i as u16) & FB_TYPE_INT) != 0);
+        assert!(saw_int, "expected FB_TYPE_INT feedback in call_poly");
     }
 }

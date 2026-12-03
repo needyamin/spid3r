@@ -10,7 +10,7 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `1.5.x` (`v1.5.5`, current) | Yes |
+| `1.5.x` (`v1.5.6`, current) | Yes |
 | `<= 1.1.x` | No |
 
 ---
@@ -51,7 +51,8 @@ Include `spid3r --version`, OS/architecture, minimal reproducer, and expected vs
 | Area | Controls |
 | :--- | :--- |
 | **Script Sandboxing** | `--sandbox`, `Engine::new().deny_all()`, and `spid3r.ini` `[security]` switches filter `tree`/`vm` capabilities (not an OS kernel sandbox) and block `spid3rinfo()`, `config_set()`, `chdir()`, and DB natives. |
-| **Centralized Policy (`spid3r.ini`)** | `45/45` keys across `12` sections (`security.*`, `memory.*`, `runtime.*`, `net.*`). `security.basedir` denies dangling symlinks/junctions fail-closed, and `spid3r config validate` emits an advisory if `security.basedir` is set while `security.deny_process = false`. Set `SPID3R_INI=/path/to/spid3r.ini` to fail closed (`exit 1`) if missing/malformed. |
+| **Centralized Policy (`spid3r.ini`)** | `49/49` keys across `13` sections (`security.*`, `memory.*`, `runtime.*`, `net.*`, `jit.*`). `security.basedir` denies dangling symlinks/junctions fail-closed, and `spid3r config validate` emits an advisory if `security.basedir` is set while `security.deny_process = false`. Set `SPID3R_INI=/path/to/spid3r.ini` to fail closed (`exit 1`) if missing/malformed. |
+| **Tier-1 ORC v2 LLJIT (`--jit`)** | Compiles only validated in-memory `DecodedChunk`s (no disk code cache), emits zero raw OS syscalls, preserves `overflow-checks = true` via LLVM overflow intrinsics, and deopts cleanly to Tier-0 at safepoints (`--budget`, `WallClock`, `MemLimit`, `--max-call-depth`). Auto-disabled under `--sandbox`, `--debug`, `--prof`, `--coverage`, `--no-opt`, `wasm32`, or absent `LLVM-C.dll` (`LoadLibraryW` delay-load guard). All `LLVMOrc*` FFI stays inside audited `src/native/llvm.rs` (`src/vm/jit.rs` has zero `unsafe`). |
 | **Native AOT & FFI** | `dl_open`/`dl_sym`/`dl_call` require `--allow-dlopen` at build time; vendored `[ffi]` packages re-verify `spider.lock` hashes before linking (`--no-auto-ffi` to opt out). |
 | **Supply Chain & Integrity** | Compiler commands (`check`, `compile`, `build`, `fmt`, `doc`) make zero network calls. `spkg`/`spkm` run zero install scripts, verify Ed25519 metadata (`packages.trust_pk`), lock `SPID3R_REGISTRY_TOKEN` to same-origin `https://`, and export CycloneDX 1.5 SBOMs. Set `SPID3R_VERIFY_ON_RUN=1` and `SPID3R_RUNTIME_REQUIRE_PIN=1` for strict fail-closed checks. |
 | **GUI & Subprocesses** | `spid3r-control` pins navigation to `spid3r://` with a closed IPC allowlist; GUI child commands apply `CREATE_NO_WINDOW` on Windows. |

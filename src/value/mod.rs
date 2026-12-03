@@ -27,25 +27,109 @@ struct ThinStrHeader {
     len: usize,
 }
 
+#[cfg(target_endian = "little")]
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct ThinStrHeapArm {
+    ptr: std::ptr::NonNull<ThinStrHeader>,
+    #[cfg(target_pointer_width = "32")]
+    _pad: u32,
+}
+
+/// 8-byte union backing `ThinArcStr` on little-endian targets (`SH-1`):
+/// - Heap arm (`len >= 8`): aligned `NonNull<ThinStrHeader>` (align >= 4 on `wasm32`,
+///   >= 8 on 64-bit, so byte 0 LSB is always `0`).
+/// - Inline SSO arm (`len <= 7`): `inline[0] = ((len as u8) << 1) | 1` (LSB == `1`),
+///   `inline[1..1 + len]` holds UTF-8 bytes, trailing bytes are zeroed.
+#[cfg(target_endian = "little")]
+#[repr(C)]
+union ThinStrRepr {
+    heap: ThinStrHeapArm,
+    inline: [u8; 8],
+}
+
+#[cfg(not(target_endian = "little"))]
 static EMPTY_THIN_STR: ThinStrHeader = ThinStrHeader {
     strong: std::sync::atomic::AtomicUsize::new(usize::MAX / 2),
     len: 0,
 };
 
-/// Compact 8-byte atomically reference-counted immutable UTF-8 string.
-/// Stores refcount + length + UTF-8 bytes in one heap allocation (empty string
-/// uses a zero-allocation static sentinel).
+/// Compact 8-byte immutable UTF-8 string with 7-byte inline SSO (`SH-1`).
+/// Strings of 0..=7 UTF-8 bytes live inline with zero heap allocation and zero
+/// atomic refcounting; strings >= 8 bytes store refcount + length + UTF-8 bytes
+/// in a single heap allocation while keeping `Value` and `Option<Value>` 16 bytes.
 pub struct ThinArcStr {
+    #[cfg(target_endian = "little")]
+    repr: ThinStrRepr,
+    #[cfg(not(target_endian = "little"))]
     ptr: std::ptr::NonNull<ThinStrHeader>,
 }
 
-// SAFETY: `ThinStrHeader.strong` is mutated only via atomic operations, and
-// the byte slice after the header is immutable for the allocation's lifetime
-// (`EMPTY_THIN_STR` is `'static`).
+// SAFETY: Heap allocations mutate `ThinStrHeader.strong` only via atomic ops and
+// keep their UTF-8 payload immutable for the allocation's lifetime; inline SSO
+// bytes are plain `Copy` values with no interior mutability.
 unsafe impl Send for ThinArcStr {}
 // SAFETY: Same synchronization and immutability invariant as `Send`.
 unsafe impl Sync for ThinArcStr {}
 
+#[cfg(target_endian = "little")]
+impl ThinArcStr {
+    pub const MAX_INLINE_LEN: usize = 7;
+
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self {
+            repr: ThinStrRepr {
+                inline: [1, 0, 0, 0, 0, 0, 0, 0],
+            },
+        }
+    }
+
+    #[inline(always)]
+    fn is_inline(&self) -> bool {
+        // SAFETY: Both union arms initialize byte 0; aligned `ThinStrHeader` pointers
+        // always have LSB == 0, while inline SSO sets LSB == 1.
+        unsafe { (self.repr.inline[0] & 1) != 0 }
+    }
+
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        match (self.is_inline(), other.is_inline()) {
+            (true, true) => {
+                // SAFETY: Both values are active in the `inline` arm with zeroed trailing bytes.
+                unsafe { self.repr.inline == other.repr.inline }
+            }
+            (false, false) => {
+                // SAFETY: Both values are active in the `heap` arm.
+                unsafe { self.repr.heap.ptr == other.repr.heap.ptr }
+            }
+            _ => false,
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_str(&self) -> &str {
+        if self.is_inline() {
+            // SAFETY: `is_inline()` guarantees `inline` arm is active with length 0..=7
+            // and valid UTF-8 bytes stored at `inline[1..1 + len]`.
+            unsafe {
+                let len = (self.repr.inline[0] >> 1) as usize;
+                std::str::from_utf8_unchecked(&self.repr.inline[1..1 + len])
+            }
+        } else {
+            // SAFETY: Non-inline `heap.ptr` points to an initialized `ThinStrHeader`
+            // with `strong >= 1` followed by `hdr.len` valid UTF-8 bytes.
+            unsafe {
+                let ptr = self.repr.heap.ptr;
+                let hdr = ptr.as_ref();
+                let data = (ptr.as_ptr() as *const u8).add(std::mem::size_of::<ThinStrHeader>());
+                std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, hdr.len))
+            }
+        }
+    }
+}
+
+#[cfg(not(target_endian = "little"))]
 impl ThinArcStr {
     #[inline]
     pub fn empty() -> Self {
@@ -89,37 +173,85 @@ impl Default for ThinArcStr {
 impl Clone for ThinArcStr {
     #[inline]
     fn clone(&self) -> Self {
-        if self.is_empty_static() {
-            return Self { ptr: self.ptr };
+        #[cfg(target_endian = "little")]
+        {
+            if self.is_inline() {
+                // SAFETY: `is_inline()` guarantees the `inline` arm is active.
+                return Self {
+                    repr: ThinStrRepr {
+                        inline: unsafe { self.repr.inline },
+                    },
+                };
+            }
+            // SAFETY: Non-inline `heap.ptr` points to a live allocation whose `strong` >= 1.
+            let heap = unsafe { self.repr.heap };
+            // SAFETY: `heap.ptr` points to a live `ThinStrHeader`.
+            let prev = unsafe { heap.ptr.as_ref().strong.fetch_add(1, Ordering::Relaxed) };
+            if prev >= isize::MAX as usize {
+                std::process::abort();
+            }
+            Self {
+                repr: ThinStrRepr { heap },
+            }
         }
-        // SAFETY: `self.ptr` points to a live allocation whose `strong` refcount >= 1.
-        let prev = unsafe { self.ptr.as_ref().strong.fetch_add(1, Ordering::Relaxed) };
-        if prev >= isize::MAX as usize {
-            std::process::abort();
+        #[cfg(not(target_endian = "little"))]
+        {
+            if self.is_empty_static() {
+                return Self { ptr: self.ptr };
+            }
+            // SAFETY: `self.ptr` points to a live allocation whose `strong` refcount >= 1.
+            let prev = unsafe { self.ptr.as_ref().strong.fetch_add(1, Ordering::Relaxed) };
+            if prev >= isize::MAX as usize {
+                std::process::abort();
+            }
+            Self { ptr: self.ptr }
         }
-        Self { ptr: self.ptr }
     }
 }
 
 impl Drop for ThinArcStr {
     #[inline]
     fn drop(&mut self) {
-        if self.is_empty_static() {
-            return;
-        }
-        // SAFETY: `self.ptr` was allocated via `std::alloc::alloc` in `From<&str>`
-        // with `strong >= 1`. Acquire fence synchronizes with prior `Release` drops.
-        unsafe {
-            if self.ptr.as_ref().strong.fetch_sub(1, Ordering::Release) != 1 {
+        #[cfg(target_endian = "little")]
+        {
+            if self.is_inline() {
                 return;
             }
-            std::sync::atomic::fence(Ordering::Acquire);
-            let total = std::mem::size_of::<ThinStrHeader>() + self.ptr.as_ref().len;
-            let layout = std::alloc::Layout::from_size_align_unchecked(
-                total,
-                std::mem::align_of::<ThinStrHeader>(),
-            );
-            std::alloc::dealloc(self.ptr.as_ptr() as *mut u8, layout);
+            // SAFETY: Non-inline `heap.ptr` was allocated via `std::alloc::alloc` in `From<&str>`
+            // with `strong >= 1`. Acquire fence synchronizes with prior `Release` drops.
+            unsafe {
+                let ptr = self.repr.heap.ptr;
+                if ptr.as_ref().strong.fetch_sub(1, Ordering::Release) != 1 {
+                    return;
+                }
+                std::sync::atomic::fence(Ordering::Acquire);
+                let total = std::mem::size_of::<ThinStrHeader>() + ptr.as_ref().len;
+                let layout = std::alloc::Layout::from_size_align_unchecked(
+                    total,
+                    std::mem::align_of::<ThinStrHeader>(),
+                );
+                std::alloc::dealloc(ptr.as_ptr() as *mut u8, layout);
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            if self.is_empty_static() {
+                return;
+            }
+            // SAFETY: `self.ptr` was allocated via `std::alloc::alloc` in `From<&str>`
+            // with `strong >= 1`. Acquire fence synchronizes with prior `Release` drops.
+            unsafe {
+                if self.ptr.as_ref().strong.fetch_sub(1, Ordering::Release) != 1 {
+                    return;
+                }
+                std::sync::atomic::fence(Ordering::Acquire);
+                let total = std::mem::size_of::<ThinStrHeader>() + self.ptr.as_ref().len;
+                let layout = std::alloc::Layout::from_size_align_unchecked(
+                    total,
+                    std::mem::align_of::<ThinStrHeader>(),
+                );
+                std::alloc::dealloc(self.ptr.as_ptr() as *mut u8, layout);
+            }
         }
     }
 }
@@ -150,7 +282,26 @@ impl std::borrow::Borrow<str> for ThinArcStr {
 impl PartialEq for ThinArcStr {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.ptr == other.ptr || self.as_str() == other.as_str()
+        #[cfg(target_endian = "little")]
+        {
+            match (self.is_inline(), other.is_inline()) {
+                (true, true) => {
+                    // SAFETY: Both values are inline with zeroed unused trailing bytes.
+                    unsafe { self.repr.inline == other.repr.inline }
+                }
+                (false, false) => {
+                    // SAFETY: Both values are heap-allocated (`len >= 8`).
+                    let same_ptr = unsafe { self.repr.heap.ptr == other.repr.heap.ptr };
+                    same_ptr || self.as_str() == other.as_str()
+                }
+                // Inline strings have len <= 7 while heap strings always have len >= 8.
+                _ => false,
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            self.ptr == other.ptr || self.as_str() == other.as_str()
+        }
     }
 }
 
@@ -214,6 +365,16 @@ impl From<&str> for ThinArcStr {
     #[inline]
     fn from(s: &str) -> Self {
         let len = s.len();
+        #[cfg(target_endian = "little")]
+        if len <= Self::MAX_INLINE_LEN {
+            let mut buf = [0u8; 8];
+            buf[0] = ((len as u8) << 1) | 1;
+            buf[1..1 + len].copy_from_slice(s.as_bytes());
+            return Self {
+                repr: ThinStrRepr { inline: buf },
+            };
+        }
+        #[cfg(not(target_endian = "little"))]
         if len == 0 {
             return Self::empty();
         }
@@ -230,16 +391,31 @@ impl From<&str> for ThinArcStr {
             std::alloc::handle_alloc_error(layout);
         }
         let hdr = raw as *mut ThinStrHeader;
-        // SAFETY: `raw` is non-null, properly aligned for `ThinStrHeader`, and sized
-        // for `ThinStrHeader` + `len` bytes.
+        // SAFETY: `raw` is non-null, properly aligned for `ThinStrHeader` (LSB == 0),
+        // and sized for `ThinStrHeader` + `len` bytes.
         unsafe {
             hdr.write(ThinStrHeader {
                 strong: std::sync::atomic::AtomicUsize::new(1),
                 len,
             });
             std::ptr::copy_nonoverlapping(s.as_ptr(), raw.add(hdr_size), len);
-            Self {
-                ptr: std::ptr::NonNull::new_unchecked(hdr),
+            #[cfg(target_endian = "little")]
+            {
+                Self {
+                    repr: ThinStrRepr {
+                        heap: ThinStrHeapArm {
+                            ptr: std::ptr::NonNull::new_unchecked(hdr),
+                            #[cfg(target_pointer_width = "32")]
+                            _pad: 0,
+                        },
+                    },
+                }
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                Self {
+                    ptr: std::ptr::NonNull::new_unchecked(hdr),
+                }
             }
         }
     }
@@ -372,9 +548,17 @@ pub struct FastMutexGuard<'a, T> {
 impl<T> FastMutex<T> {
     #[inline]
     pub fn new(value: T) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        let owner_tid = if SINGLE_THREAD_PROCESS.load(Ordering::Relaxed) {
+            0
+        } else {
+            current_tid()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let owner_tid = 0;
         Self {
             mt_lock: Mutex::new(()),
-            owner_tid: current_tid(),
+            owner_tid,
             st_locked: AtomicBool::new(false),
             data: UnsafeCell::new(value),
         }
@@ -399,6 +583,31 @@ impl<T> FastMutex<T> {
             // SAFETY: wasm32 target is single-threaded and `!st_locked` guarantees
             // no overlapping mutable borrow.
             return Some(unsafe { &*self.data.get() });
+        }
+        None
+    }
+
+    /// Lock-free `&mut T` access for strictly non-reentrant leaf updates (such as
+    /// overwriting a scalar field with a scalar value where no `Drop`, allocation,
+    /// or Spid3r callback can occur) in standalone single-thread AOT mode (`AOT-1`).
+    #[inline(always)]
+    pub fn try_with_mut_nonreentrant_single_thread<R>(
+        &self,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> Option<R> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if SINGLE_THREAD_PROCESS.load(Ordering::Relaxed) && !self.st_locked.load(Ordering::Relaxed)
+        {
+            // SAFETY: `SINGLE_THREAD_PROCESS` guarantees no other threads exist,
+            // `!st_locked` guarantees no active borrow on this thread, and `f` is a
+            // leaf non-reentrant closure that cannot invoke user code or drop containers.
+            return Some(f(unsafe { &mut *self.data.get() }));
+        }
+        #[cfg(target_arch = "wasm32")]
+        if !self.st_locked.load(Ordering::Relaxed) {
+            // SAFETY: wasm32 is single-threaded, `!st_locked` guarantees no active
+            // borrow, and `f` is non-reentrant.
+            return Some(f(unsafe { &mut *self.data.get() }));
         }
         None
     }
@@ -443,6 +652,15 @@ impl<T> FastMutex<T> {
 
     #[inline(always)]
     pub fn lock(&self) -> LockResult<FastMutexGuard<'_, T>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if SINGLE_THREAD_PROCESS.load(Ordering::Relaxed) && !self.st_locked.load(Ordering::Relaxed)
+        {
+            self.st_locked.store(true, Ordering::Relaxed);
+            return Ok(FastMutexGuard {
+                cell: self,
+                mt_guard: None,
+            });
+        }
         if !is_multithreaded()
             && self.owner_tid == current_tid()
             && self.owner_tid != u32::MAX
@@ -455,6 +673,30 @@ impl<T> FastMutex<T> {
             });
         }
         self.lock_slow()
+    }
+
+    /// Mutable borrow helper with zero-TLS single-thread fast path (`SH-4`),
+    /// avoiding `FastMutexGuard` construction on non-reentrant leaf mutations.
+    #[inline(always)]
+    pub fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        #[cfg(not(target_arch = "wasm32"))]
+        if SINGLE_THREAD_PROCESS.load(Ordering::Relaxed) && !self.st_locked.load(Ordering::Relaxed)
+        {
+            self.st_locked.store(true, Ordering::Relaxed);
+            let _unlock = StUnlock(&self.st_locked);
+            // SAFETY: `SINGLE_THREAD_PROCESS` guarantees no other threads exist and
+            // `st_locked` guards against reentrant borrows on this thread.
+            return f(unsafe { &mut *self.data.get() });
+        }
+        #[cfg(target_arch = "wasm32")]
+        if !self.st_locked.load(Ordering::Relaxed) {
+            self.st_locked.store(true, Ordering::Relaxed);
+            let _unlock = StUnlock(&self.st_locked);
+            // SAFETY: wasm32 is single-threaded and `st_locked` guards against reentrancy.
+            return f(unsafe { &mut *self.data.get() });
+        }
+        let mut guard = self.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut *guard)
     }
 
     #[cold]
@@ -747,6 +989,8 @@ pub struct VmFunc {
 
 /// A class compiled to bytecode. Mirrors `ClassData` but methods are `VmFunc`.
 pub struct VmClass {
+    /// Monotonic unique class identity for ABA-free PIC matching (`VM-4`).
+    pub id: u64,
     pub name: String,
     pub parent: Option<Arc<VmClass>>,
     pub fields: Vec<(String, Vis)>,
@@ -761,8 +1005,12 @@ pub struct VmClass {
     pub slot_names: Vec<String>,
     pub slot_index: std::collections::HashMap<String, usize>,
     pub methods: std::collections::HashMap<String, (Vis, Arc<VmFunc>)>,
+    /// MRO-flattened method lookup table (child overrides parent) (`VM-4`).
+    pub flat_methods: collections::FxHashMap<String, (Vis, Arc<VmFunc>)>,
     pub ctor: Option<Arc<VmFunc>>,
 }
+
+static NEXT_VM_CLASS_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl VmClass {
     /// The one way to build a `VmClass`: the slot tables must agree with
@@ -775,14 +1023,22 @@ impl VmClass {
         methods: std::collections::HashMap<String, (Vis, Arc<VmFunc>)>,
         ctor: Option<Arc<VmFunc>>,
     ) -> Arc<VmClass> {
+        let id = NEXT_VM_CLASS_ID.fetch_add(1, Ordering::Relaxed);
         let mut slot_names: Vec<String> = Vec::new();
         let mut slot_index: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
+        let mut flat_methods: collections::FxHashMap<String, (Vis, Arc<VmFunc>)> =
+            Default::default();
         if let Some(p) = &parent {
             slot_names.extend(p.slot_names.iter().cloned());
             for (i, n) in slot_names.iter().enumerate() {
                 slot_index.insert(n.clone(), i);
             }
+            flat_methods.extend(
+                p.flat_methods
+                    .iter()
+                    .map(|(k, (vis, f))| (k.clone(), (*vis, f.clone()))),
+            );
         }
         for (n, _) in &fields {
             // A shadowed name keeps its outermost slot: the instance holds one
@@ -796,15 +1052,20 @@ impl VmClass {
             slot_index.insert(n.clone(), slot_names.len());
             slot_names.push(n.clone());
         }
+        for (mname, (vis, f)) in &methods {
+            flat_methods.insert(mname.clone(), (*vis, f.clone()));
+        }
         // A-13 (VM side): the class is a registry cell so its method cells are
         // traversable, mirroring `new_class` for the tree's `ClassData`.
         gc::track_immutable(Arc::new(VmClass {
+            id,
             name,
             parent,
             fields,
             slot_names,
             slot_index,
             methods,
+            flat_methods,
             ctor,
         }))
     }
@@ -969,13 +1230,23 @@ pub struct NativeClosureData {
 pub type NativeClosureFn = dyn Fn(&NativeCtx, Vec<Value>) -> Result<Value, String> + Send + Sync;
 
 pub struct ClassData {
+    /// Monotonic unique class identity for ABA-free field/method IC matching (`TR-1`).
+    pub id: u64,
     pub name: String,
     pub parent: Option<Arc<ClassData>>,
     pub interfaces: Vec<String>,
     pub fields: Vec<(String, crate::ast::Vis)>,
+    /// Flattened MRO field slot names (parents first, child shadowing keeps slot) (`TR-1`).
+    pub slot_names: Vec<String>,
+    /// Field name -> slot index into `InstanceData::slots` (`TR-1`).
+    pub slot_index: collections::FxHashMap<String, usize>,
     pub methods: std::collections::HashMap<String, (crate::ast::Vis, Arc<FunctionData>)>,
+    /// Flattened MRO method table (child overrides parent) for O(1) method lookup (`TR-1`).
+    pub flat_methods: collections::FxHashMap<String, (crate::ast::Vis, Arc<FunctionData>)>,
     pub ctor: Option<Arc<FunctionData>>,
 }
+
+static NEXT_TREE_CLASS_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl GcTrace for ClassData {
     /// A class's methods and constructor are closure cells, and the parent is
@@ -1008,27 +1279,56 @@ pub fn new_class(
     methods: std::collections::HashMap<String, (Vis, Arc<FunctionData>)>,
     ctor: Option<Arc<FunctionData>>,
 ) -> Arc<ClassData> {
+    let id = NEXT_TREE_CLASS_ID.fetch_add(1, Ordering::Relaxed);
+    let mut slot_names: Vec<String> = Vec::new();
+    let mut slot_index: collections::FxHashMap<String, usize> = Default::default();
+    let mut flat_methods: collections::FxHashMap<String, (Vis, Arc<FunctionData>)> =
+        Default::default();
+    if let Some(p) = &parent {
+        slot_names.extend(p.slot_names.iter().cloned());
+        slot_index.extend(p.slot_index.iter().map(|(k, &v)| (k.clone(), v)));
+        flat_methods.extend(
+            p.flat_methods
+                .iter()
+                .map(|(k, (vis, fd))| (k.clone(), (*vis, fd.clone()))),
+        );
+    }
+    for (fname, _) in &fields {
+        if !slot_index.contains_key(fname) {
+            let idx = slot_names.len();
+            slot_names.push(fname.clone());
+            slot_index.insert(fname.clone(), idx);
+        }
+    }
+    for (mname, (vis, fd)) in &methods {
+        flat_methods.insert(mname.clone(), (*vis, fd.clone()));
+    }
     gc::track_immutable(Arc::new(ClassData {
+        id,
         name,
         parent,
         interfaces,
         fields,
+        slot_names,
+        slot_index,
         methods,
+        flat_methods,
         ctor,
     }))
 }
 
 pub struct InstanceData {
     pub class: Arc<ClassData>,
-    pub fields: std::collections::HashMap<String, Value>,
+    /// Slot-indexed field storage matching `class.slot_names` (`TR-1`).
+    pub slots: Vec<Value>,
 }
 
 impl Drop for InstanceData {
     fn drop(&mut self) {
         // A-17: `class Node { next }` chains are the most idiomatic deep
-        // structure in a dynamic language; drain the field map iteratively
+        // structure in a dynamic language; drain slots iteratively
         // instead of recursing once per link.
-        crate::value::collections::drop_iteratively(self.fields.drain().map(|(_, v)| v).collect());
+        crate::value::collections::drop_iteratively(std::mem::take(&mut self.slots));
     }
 }
 
@@ -1274,6 +1574,10 @@ pub struct CompiledClass {
     pub name: String,
     pub parent: Option<Arc<CompiledClass>>,
     pub fields: Vec<(String, crate::ast::Vis)>,
+    /// MRO-flattened field slot names (parents first; shadowed fields keep outermost slot).
+    pub slot_names: Vec<String>,
+    /// Field name -> slot index in `CompiledInstanceData::slots` (`AOT-1`).
+    pub slot_index: crate::value::collections::FxHashMap<String, usize>,
     pub methods: std::collections::HashMap<String, (crate::ast::Vis, Arc<CompiledFn>)>,
     pub ctor: Option<Arc<CompiledFn>>,
     /// Stable runtime class ID minted at publication (`0` before publication).
@@ -1281,19 +1585,21 @@ pub struct CompiledClass {
     /// MRO-flattened method slot table populated at publication.
     pub vtable: Vec<Arc<CompiledFn>>,
     /// Method name -> slot index in `vtable`.
-    pub vtable_slots: std::collections::HashMap<String, usize>,
+    pub vtable_slots: crate::value::collections::FxHashMap<String, usize>,
 }
 
-/// An instance of a natively compiled class.
+/// An instance of a natively compiled class (`AOT-1`: slot-indexed `Vec<Value>`
+/// with inline `class_id` to avoid chasing `Arc<CompiledClass>` on hot reads/writes).
 pub struct CompiledInstanceData {
     pub class: Arc<CompiledClass>,
-    pub fields: std::collections::HashMap<String, Value>,
+    pub class_id: u64,
+    pub slots: Vec<Value>,
 }
 
 impl Drop for CompiledInstanceData {
     fn drop(&mut self) {
-        // A-17: same iterative teardown as `InstanceData`.
-        crate::value::collections::drop_iteratively(self.fields.drain().map(|(_, v)| v).collect());
+        // A-17: same iterative teardown as `VmInstanceData`.
+        crate::value::collections::drop_iteratively(std::mem::take(&mut self.slots));
     }
 }
 
@@ -1672,6 +1978,12 @@ pub enum Value {
     /// An instance of a natively compiled class.
     CInstance(Ref<CompiledInstanceData>),
 }
+
+// Compile-time layout invariants (`SH-1` / Spike S2): `ThinArcStr` stays 8 bytes
+// and both `Value` and `Option<Value>` stay 16 bytes on x86_64 and wasm32.
+const _: () = assert!(std::mem::size_of::<ThinArcStr>() == 8);
+const _: () = assert!(std::mem::size_of::<Value>() == 16);
+const _: () = assert!(std::mem::size_of::<Option<Value>>() == 16);
 
 impl Value {
     #[inline]
@@ -2535,67 +2847,9 @@ fn format_bounded_str(s: &str, inst_depth: usize) -> String {
 /// the same source could print `P {alpha: 1, beta: 2}` and
 /// `P {beta: 2, alpha: 1}` on two runs of the same binary. Ordering by the
 /// class's declaration list makes the output a function of the source instead
-/// of the hasher seed.
-///
-/// `order` is the full inheritance chain, parents first. A name that appears
-/// more than once in it — a subclass shadowing a parent's field — is rendered
-/// once, at its outermost position: the runtime keeps one value per name, so
-/// printing it twice reported one field as two. Anything present in the map
-/// but absent from `order` is appended in name order so a field can never be
-/// silently dropped from the output.
-fn format_instance_ordered(
-    cname: &str,
-    order: &[&str],
-    fields: &[(String, Value)],
-    seen: &mut collections::FxHashSet<u64>,
-    inst_depth: usize,
-) -> String {
-    if inst_depth >= INSTANCE_MAX_DEPTH {
-        return format!("<{} ...>", cname);
-    }
-    if fields.is_empty() {
-        return format!("{} {{}}", cname);
-    }
-    let next_depth = inst_depth + 1;
-    let mut ordered: Vec<(&str, &Value)> = Vec::with_capacity(fields.len());
-    let mut rendered: collections::FxHashSet<&str> = collections::FxHashSet::default();
-    for name in order {
-        if rendered.insert(name) {
-            if let Some((_, v)) = fields.iter().find(|(k, _)| k == name) {
-                ordered.push((*name, v));
-            }
-        }
-    }
-    if ordered.len() < fields.len() {
-        let mut extra: Vec<(&str, &Value)> = fields
-            .iter()
-            .map(|(k, v)| (k.as_str(), v))
-            .filter(|(k, _)| !rendered.contains(k))
-            .collect();
-        extra.sort_by(|a, b| a.0.cmp(b.0));
-        ordered.extend(extra);
-    }
-    let total = ordered.len();
-    let shown = total.min(INSTANCE_MAX_FIELDS);
-    let mut parts: Vec<String> = Vec::with_capacity(shown + usize::from(total > shown));
-    for (k, v) in ordered.into_iter().take(shown) {
-        parts.push(format!(
-            "{}: {}",
-            k,
-            display_value_inner(v, seen, next_depth)
-        ));
-    }
-    if total > shown {
-        parts.push(format!("... {} more fields", total - shown));
-    }
-    format!("{} {{{}}}", cname, parts.join(", "))
-}
-
-/// The VM counterpart of [`format_instance_ordered`]: instances hold their
-/// fields as slots laid out by the class (`slots[i]` is `class.slot_names[i]`,
-/// already parents-first and shadow-free), so the display walks the two
-/// arrays side by side instead of going through a map. Slots beyond the name
-/// table cannot exist, but are appended rather than dropped if they ever do.
+/// Render a class instance's fields in deterministic MRO order (`slots[i]` is
+/// `class.slot_names[i]`, already parents-first and shadow-free), bounded by
+/// `INSTANCE_MAX_DEPTH` and `INSTANCE_MAX_FIELDS` (LB-30).
 fn format_instance_slots(
     cname: &str,
     names: &[String],
@@ -3100,28 +3354,11 @@ fn display_value_inner(
         Value::Class(c) => format!("<class {}>", c.name),
         Value::VClass(c) => format!("<vclass {}>", c.name),
         Value::Instance(i) => {
-            let (class, fields): (Arc<ClassData>, Vec<(String, Value)>) = {
+            let (class, slots) = {
                 let i = i.lock().unwrap();
-                (
-                    i.class.clone(),
-                    i.fields
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect(),
-                )
+                (i.class.clone(), i.slots.clone())
             };
-            let mut chain: Vec<Arc<ClassData>> = Vec::new();
-            let mut cur = Some(class.clone());
-            while let Some(c) = cur {
-                cur = c.parent.clone();
-                chain.push(c);
-            }
-            let order: Vec<&str> = chain
-                .iter()
-                .rev()
-                .flat_map(|c| c.fields.iter().map(|(f, _)| f.as_str()))
-                .collect();
-            format_instance_ordered(&class.name, &order, &fields, seen, inst_depth)
+            format_instance_slots(&class.name, &class.slot_names, &slots, seen, inst_depth)
         }
         Value::VInstance(i) => {
             let (class, slots) = {
@@ -3147,28 +3384,11 @@ fn display_value_inner(
         },
         Value::CClass(c) => format!("<class {}>", c.name),
         Value::CInstance(i) => {
-            let (class, fields): (Arc<CompiledClass>, Vec<(String, Value)>) = {
+            let (class, slots) = {
                 let i = i.lock().unwrap();
-                (
-                    i.class.clone(),
-                    i.fields
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect(),
-                )
+                (i.class.clone(), i.slots.clone())
             };
-            let mut chain: Vec<Arc<CompiledClass>> = Vec::new();
-            let mut cur = Some(class.clone());
-            while let Some(c) = cur {
-                cur = c.parent.clone();
-                chain.push(c);
-            }
-            let order: Vec<&str> = chain
-                .iter()
-                .rev()
-                .flat_map(|c| c.fields.iter().map(|(f, _)| f.as_str()))
-                .collect();
-            format_instance_ordered(&class.name, &order, &fields, seen, inst_depth)
+            format_instance_slots(&class.name, &class.slot_names, &slots, seen, inst_depth)
         }
     };
     if let Some(id) = ref_id(v) {
@@ -3525,20 +3745,17 @@ fn deep_clone_inner(v: &Value, memo: &mut collections::FxHashMap<u64, Value>) ->
             Value::RefBox(nd)
         }
         Value::Instance(i) => {
-            let (class, fields) = {
+            let (class, slots) = {
                 let i = i.lock().unwrap();
-                (i.class.clone(), i.fields.clone())
+                (i.class.clone(), i.slots.clone())
             };
             let nd = new_ref(InstanceData {
                 class,
-                fields: std::collections::HashMap::new(),
+                slots: Vec::new(),
             });
             register!(Value::Instance(nd.clone()));
-            let fields: std::collections::HashMap<String, Value> = fields
-                .iter()
-                .map(|(k, vv)| (k.clone(), deep_clone_inner(vv, memo)))
-                .collect();
-            nd.lock().unwrap().fields = fields;
+            let slots: Vec<Value> = slots.iter().map(|vv| deep_clone_inner(vv, memo)).collect();
+            nd.lock().unwrap().slots = slots;
             Value::Instance(nd)
         }
         Value::VInstance(i) => {
@@ -3556,20 +3773,18 @@ fn deep_clone_inner(v: &Value, memo: &mut collections::FxHashMap<u64, Value>) ->
             Value::VInstance(nd)
         }
         Value::CInstance(i) => {
-            let (class, fields) = {
+            let (class, slots) = {
                 let i = i.lock().unwrap();
-                (i.class.clone(), i.fields.clone())
+                (i.class.clone(), i.slots.clone())
             };
             let nd = new_ref(CompiledInstanceData {
+                class_id: class.class_id,
                 class,
-                fields: std::collections::HashMap::new(),
+                slots: Vec::new(),
             });
             register!(Value::CInstance(nd.clone()));
-            let fields: std::collections::HashMap<String, Value> = fields
-                .iter()
-                .map(|(k, vv)| (k.clone(), deep_clone_inner(vv, memo)))
-                .collect();
-            nd.lock().unwrap().fields = fields;
+            let slots: Vec<Value> = slots.iter().map(|vv| deep_clone_inner(vv, memo)).collect();
+            nd.lock().unwrap().slots = slots;
             Value::CInstance(nd)
         }
         // identity types: the clone aliases, matching reference semantics
@@ -3851,45 +4066,39 @@ mod tests {
     /// bounding huge nested lists, strings, and deep instance chains.
     #[test]
     fn lb30_instance_display_is_bounded_and_preserves_small_instances() {
-        let small_cls = Arc::new(ClassData {
-            name: "Point".to_string(),
-            parent: None,
-            interfaces: Vec::new(),
-            fields: vec![
+        let small_cls = new_class(
+            "Point".to_string(),
+            None,
+            Vec::new(),
+            vec![
                 ("x".to_string(), crate::ast::Vis::Public),
                 ("y".to_string(), crate::ast::Vis::Public),
             ],
-            methods: std::collections::HashMap::new(),
-            ctor: None,
-        });
-        let mut small_fields = std::collections::HashMap::new();
-        small_fields.insert("x".to_string(), Value::Int(1));
-        small_fields.insert("y".to_string(), Value::Int(2));
+            std::collections::HashMap::new(),
+            None,
+        );
         let small = Value::Instance(Arc::new(FastMutex::new(InstanceData {
             class: small_cls,
-            fields: small_fields,
+            slots: vec![Value::Int(1), Value::Int(2)],
         })));
         assert_eq!(display_value(&small), "Point {x: 1, y: 2}");
 
-        let big_cls = Arc::new(ClassData {
-            name: "Big".to_string(),
-            parent: None,
-            interfaces: Vec::new(),
-            fields: vec![
+        let big_cls = new_class(
+            "Big".to_string(),
+            None,
+            Vec::new(),
+            vec![
                 ("data".to_string(), crate::ast::Vis::Public),
                 ("note".to_string(), crate::ast::Vis::Public),
             ],
-            methods: std::collections::HashMap::new(),
-            ctor: None,
-        });
+            std::collections::HashMap::new(),
+            None,
+        );
         let huge_list = collections::make_list((0..50_000).map(Value::Int).collect());
         let huge_str = Value::Str(ThinArcStr::from("a".repeat(500).as_str()));
-        let mut big_fields = std::collections::HashMap::new();
-        big_fields.insert("data".to_string(), huge_list);
-        big_fields.insert("note".to_string(), huge_str);
         let big = Value::Instance(Arc::new(FastMutex::new(InstanceData {
             class: big_cls,
-            fields: big_fields,
+            slots: vec![huge_list, huge_str],
         })));
         let rendered = display_value(&big);
         assert!(

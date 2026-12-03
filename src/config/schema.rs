@@ -632,6 +632,43 @@ pub static KEYS: &[KeySpec] = &[
         None,
         "Bytecode cache for `spid3r run`: .matrixc containers keyed by the source's SHA-256; empty = disabled."
     ),
+    // [jit]
+    key_startup!(
+        "jit",
+        "enabled",
+        ConfigValue::Enum(&["off", "auto", "eager"]),
+        "auto",
+        None,
+        None,
+        "Tier-1 LLVM ORC v2 JIT mode for the bytecode VM (off|auto|eager). Auto-disabled under --sandbox, --debug, --prof, --coverage, --no-opt, or wasm32."
+    ),
+    key_startup!(
+        "jit",
+        "threshold_calls",
+        ConfigValue::Int,
+        "60000",
+        Some(1),
+        Some(10_000_000),
+        "Function call count threshold before Tier-1 JIT compiles a hot chunk in auto mode."
+    ),
+    key_startup!(
+        "jit",
+        "threshold_osr",
+        ConfigValue::Int,
+        "2000000",
+        Some(1),
+        Some(10_000_000),
+        "Loop back-edge count threshold before Tier-1 loop-OSR triggers in auto mode."
+    ),
+    key_startup!(
+        "jit",
+        "code_cache_mb",
+        ConfigValue::Int,
+        "64",
+        Some(1),
+        Some(1024),
+        "Maximum resident Tier-1 JIT machine code cache size in MiB."
+    ),
 ];
 
 /// Dotted default map (`spid3r.engine` -> `"vm"`).
@@ -693,6 +730,14 @@ pub static DEFAULTS: &[(&str, ConfigValue, &str)] = {
         ("paths.state_dir", ConfigValue::Str, ""),
         ("paths.sqlite_path", ConfigValue::Str, ""),
         ("cache.bytecode_dir", ConfigValue::Str, ""),
+        (
+            "jit.enabled",
+            ConfigValue::Enum(&["off", "auto", "eager"]),
+            "auto",
+        ),
+        ("jit.threshold_calls", ConfigValue::Int, "60000"),
+        ("jit.threshold_osr", ConfigValue::Int, "2000000"),
+        ("jit.code_cache_mb", ConfigValue::Int, "64"),
         ("security.deny_filesystem", ConfigValue::Bool, "false"),
         ("security.deny_process", ConfigValue::Bool, "false"),
         ("security.deny_network", ConfigValue::Bool, "false"),
@@ -908,6 +953,12 @@ allow_local_git = false      ; allow bare-path and file:// git dependencies
 # bytecode_dir =             ; bytecode cache for `spid3r run`: .matrixc containers
                              ; keyed by the source's SHA-256; empty = disabled
 
+[jit]
+enabled = auto               ; off|auto|eager — Tier-1 LLVM ORC v2 JIT (VM engine)
+threshold_calls = 60000      ; hot-function call threshold (auto mode)
+threshold_osr = 2000000      ; hot-loop OSR back-edge threshold (auto mode)
+code_cache_mb = 64           ; maximum JIT code cache budget in MiB
+
 # [env.production]
 # max_workers = 128
 
@@ -973,7 +1024,7 @@ mod tests {
     fn every_schema_default_coerces_and_default_ini_mentions_every_key() {
         assert_eq!(
             KEYS.len(),
-            45,
+            49,
             "update the schema key baseline deliberately"
         );
         for key in KEYS {

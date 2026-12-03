@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Spid3r Enterprise Benchmark &amp; Architecture Report</title>
-  <meta name="description" content="Checksum-verified enterprise performance report for Spid3r v1.5.5 across YamLLVM AOT, spvm bytecode VM, AST tree oracle, Node.js, PHP, Python, and Rust.">
+  <meta name="description" content="Checksum-verified enterprise performance report for Spid3r v1.5.6 across YamLLVM AOT, spvm bytecode VM + Tier-1 ORC v2 LLJIT, AST tree oracle, Node.js, PHP, Python, and Rust.">
   <link rel="icon" type="image/png" href="../../src/assets/spid3r.png">
   <script>
     (function () {
@@ -287,7 +287,7 @@
     <a href="doc.html" class="brand">
       <img src="../../src/assets/spid3r.png" alt="Spid3r Logo">
       <div>Spid<span class="accent">3</span>r <span class="sub">Benchmarks</span></div>
-      <span class="chip" data-spid3r-version="v" style="padding:2px 9px;font-size:11px;">v1.5.5</span>
+      <span class="chip" data-spid3r-version="v" style="padding:2px 9px;font-size:11px;">v1.5.6</span>
     </a>
     <nav class="topbar-nav">
       <a href="#sec-arch" class="nav-tab">Architecture</a>
@@ -374,9 +374,9 @@
           </tr>
           <tr>
             <td class="name"><strong>Spid3r VM (<code>spvm</code>)</strong><small><code>spid3r run</code> · <code>exec</code> · <code>yamcvm</code></small></td>
-            <td>16-byte pre-decoded 65-opcode bytecode with fused superinstructions, frame pooling &amp; leaf call fast path</td>
-            <td>Fast-start automation, untrusted script policy gating, portable v3 <code>.matrixc</code> artifacts</td>
-            <td>SHA-256 verified bytecode (exit 4 on tamper); <code>--sandbox</code>, <code>--budget N</code>, <code>spid3r.ini</code></td>
+            <td>16-byte pre-decoded Tier-0 bytecode with 4-entry PICs, dense <code>i64</code>/<code>f64</code> list views &amp; lazy <strong>Tier-1 LLVM 23 ORC v2 LLJIT</strong> (<code>--jit=off|auto|eager</code>, Loop-OSR, speculative inlining)</td>
+            <td>Fast-start automation, hot compute scripts, untrusted script policy gating, portable v3 <code>.matrixc</code> artifacts</td>
+            <td>SHA-256 verified bytecode (exit 4 on tamper); <code>--sandbox</code> auto-disables JIT; exact safepoint deopt for <code>--budget N</code> &amp; <code>spid3r.ini</code></td>
           </tr>
           <tr>
             <td class="name"><strong>Tree Oracle &amp; Embed</strong><small><code>--engine tree</code> · <code>Engine</code></small></td>
@@ -406,7 +406,7 @@
         <h3>Honest Structural Tradeoffs</h3>
         <ul>
           <li><b>Checked AOT safety:</b> Preserves signed <code>i64</code> overflow trapping, safepoint cancellation polling, and mutex-safe containers — unlike unchecked C/Rust raw loops.</li>
-          <li><b>No speculative JIT yet:</b> V8 / JVM / Rust <code>-O</code> outpace dynamic method-dispatch and polymorphic object loops where inline hidden classes apply.</li>
+          <li><b>Lazy Tier-1 ORC v2 LLJIT tradeoff:</b> One-time cold <code>LLVM-C.dll</code> + ORC LLJIT initialization takes ~13&ndash;14&nbsp;ms per process, so default <code>--jit=auto</code> thresholds (<code>60,000</code> calls / <code>2,000,000</code> back-edges) keep short scripts &amp; cold start at zero overhead while accelerating sustained compute 5&times;&ndash;40&times; (use <code>--jit=eager</code> for immediate tier-up).</li>
           <li><b>Standard hashing &amp; OS TLS:</b> Built-in hashing/KDF/Ed25519 primitives pass RFC vectors (awaiting external audit <code>R12.1</code>); transport TLS delegates strictly to OS <code>native-tls</code>.</li>
         </ul>
       </div>
@@ -784,7 +784,7 @@
     <h2 id="sec-selfhost"><span class="num">04</span>Self-Hosted Compiler Throughput (<code>spid3r-self</code>)</h2>
     <p class="section-lead">
       Live Stage-0 (Rust) vs Stage-1 (<code>spid3r-self</code> AOT) throughput over checksummed inputs in
-      <code>benchmarks/selfhost/</code> (spid3r 1.5.5 (language 1.5.5)). Stage 2 and Stage 3 achieve a bit-identical object fixed
+      <code>benchmarks/selfhost/</code> (spid3r 1.5.6 (language 1.5.6)). Stage 2 and Stage 3 achieve a bit-identical object fixed
       point across all 136 frozen corpus programs. Source dataset: <code>benchmarks/json/selfhost-latest.json</code>
       (ADVISORY_ONLY).
     </p>
@@ -802,43 +802,110 @@
         </thead>
         <tbody>
         <tr>
-          <td class="name"><code>lex</code><small>Lexer throughput</small></td>
-          <td class="mono">18.181 MB/s</td>
-          <td class="mono">1.583 MB/s</td>
-          <td class="mono"><span class="badge warn">11.5&times; slower</span></td>
-          <td class="mono"><span class="badge pass">6.60&times; faster</span><small class="dim">P-2 was 0.240 MB/s</small></td>
+          <td class="name"><code>lex</code><small>Lexer throughput (1.04 MB)</small></td>
+          <td class="mono">16.650 MB/s<small class="dim">62.26 ms</small></td>
+          <td class="mono">6.479 MB/s<small class="dim">160.00 ms</small></td>
+          <td class="mono"><span class="badge info">2.57&times; slower</span></td>
+          <td class="mono"><span class="badge pass">27.0&times; faster</span><small class="dim">P-2 was 0.240 MB/s</small></td>
           <td class="mono">&ge; 0.192 MB/s</td>
         </tr><tr>
-          <td class="name"><code>parse</code><small>Parser throughput</small></td>
-          <td class="mono">100.2 prog/s</td>
-          <td class="mono">107.8 prog/s</td>
-          <td class="mono"><span class="badge pass">1.08&times; faster</span></td>
-          <td class="mono"><span class="badge pass">1.50&times; faster</span><small class="dim">P-2 was 72.0 prog/s</small></td>
+          <td class="name"><code>parse</code><small>Parser throughput (120 progs)</small></td>
+          <td class="mono">105.1 prog/s<small class="dim">1142.03 ms</small></td>
+          <td class="mono">111.7 prog/s<small class="dim">1074.23 ms</small></td>
+          <td class="mono"><span class="badge pass">1.06&times; faster</span></td>
+          <td class="mono"><span class="badge pass">1.55&times; faster</span><small class="dim">P-2 was 72.0 prog/s</small></td>
           <td class="mono">&ge; 57.6 prog/s</td>
         </tr><tr>
-          <td class="name"><code>check</code><small>Semantic check</small></td>
-          <td class="mono">100.2 prog/s</td>
-          <td class="mono">85.5 prog/s</td>
-          <td class="mono"><span class="badge info">1.2&times; slower</span></td>
-          <td class="mono"><span class="badge pass">1.58&times; faster</span><small class="dim">P-2 was 54.0 prog/s</small></td>
+          <td class="name"><code>check</code><small>Semantic check (120 progs)</small></td>
+          <td class="mono">100.2 prog/s<small class="dim">1197.96 ms</small></td>
+          <td class="mono">97.2 prog/s<small class="dim">1234.38 ms</small></td>
+          <td class="mono"><span class="badge info">1.03&times; slower</span></td>
+          <td class="mono"><span class="badge pass">1.80&times; faster</span><small class="dim">P-2 was 54.0 prog/s</small></td>
           <td class="mono">&ge; 43.2 prog/s</td>
         </tr><tr>
           <td class="name"><code>self_compile</code><small>Self-compile (17 mods)</small></td>
-          <td class="mono">0.2501 MB/s</td>
-          <td class="mono">0.0629 MB/s</td>
-          <td class="mono"><span class="badge warn">4.0&times; slower</span></td>
-          <td class="mono"><span class="badge pass">1.30&times; faster</span><small class="dim">P-2 was 0.0482 MB/s</small></td>
+          <td class="mono">0.2203 MB/s<small class="dim">3500.57 ms</small></td>
+          <td class="mono">0.0713 MB/s<small class="dim">10811.05 ms</small></td>
+          <td class="mono"><span class="badge warn">3.09&times; slower</span></td>
+          <td class="mono"><span class="badge pass">1.48&times; faster</span><small class="dim">P-2 was 0.0482 MB/s</small></td>
           <td class="mono">&ge; 0.0386 MB/s</td>
         </tr><tr>
-          <td class="name"><code>corpus_build</code><small>Corpus AOT batch</small></td>
-          <td class="mono">992.1 ms</td>
-          <td class="mono">1101.3 ms</td>
-          <td class="mono"><span class="badge info">1.11&times; slower</span></td>
-          <td class="mono"><span class="badge pass">2.00&times; faster</span><small class="dim">P-2 was 2205.9 ms</small></td>
+          <td class="name"><code>corpus_build</code><small>Corpus AOT batch (6 progs)</small></td>
+          <td class="mono">993.15 ms</td>
+          <td class="mono">1091.29 ms</td>
+          <td class="mono"><span class="badge info">1.10&times; slower</span></td>
+          <td class="mono"><span class="badge pass">2.02&times; faster</span><small class="dim">P-2 was 2205.9 ms</small></td>
           <td class="mono">&le; 2757.4 ms</td>
         </tr>
         </tbody>
       </table>
+    </div>
+    <div class="panel">
+      <h3>Cross-Engine &amp; Tier-1 ORC v2 LLJIT / Loop-OSR Highlights (Pinned Core 0, Verified Parity)</h3>
+      <div class="table-wrap" style="margin-bottom:0">
+        <table>
+          <thead>
+            <tr>
+              <th>Workload</th>
+              <th>Baseline / Tier-0 (<code>--jit=off</code>)</th>
+              <th>Optimized / Tier-1 (<code>auto</code> &middot; <code>eager</code>)</th>
+              <th>Speedup</th>
+              <th>Key Optimization</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="name"><code>aot.methods</code><small>200K object method calls (2-pass)</small></td>
+              <td class="mono">32.69&nbsp;ms</td>
+              <td class="mono"><b>2.64&nbsp;ms</b> (AOT)</td>
+              <td class="mono"><span class="badge pass">12.4&times; faster</span></td>
+              <td>Slot-indexed <code>CompiledInstanceData</code> + static devirt + <code>FieldSlotIc</code></td>
+            </tr>
+            <tr>
+              <td class="name"><code>tree.closures</code><small>40K closures (2-pass)</small></td>
+              <td class="mono">48.20&nbsp;ms</td>
+              <td class="mono"><b>3.09&nbsp;ms</b> (Tree)</td>
+              <td class="mono"><span class="badge pass">15.6&times; faster</span></td>
+              <td>Non-escaping <code>InlineClosure</code> in <code>fast.rs</code> + flat <code>RExpr</code> arena</td>
+            </tr>
+            <tr>
+              <td class="name"><code>fib(30)</code><small>Warm Tier-1 ORC v2 LLJIT</small></td>
+              <td class="mono">240.0&nbsp;ms</td>
+              <td class="mono"><b>25.0&nbsp;ms</b> (auto) &middot; <b>6.0&nbsp;ms</b> (eager)</td>
+              <td class="mono"><span class="badge pass">40.0&times; faster</span></td>
+              <td>Hot-function LLVM 23 ORC v2 LLJIT with checked overflow &amp; depth guard</td>
+            </tr>
+            <tr>
+              <td class="name"><code>osr_bump(2M)</code><small>Warm Loop-OSR + <code>c.bump()</code></small></td>
+              <td class="mono">85.0&nbsp;ms</td>
+              <td class="mono"><b>4.0&nbsp;ms</b> (auto &amp; eager)</td>
+              <td class="mono"><span class="badge pass">21.3&times; faster</span></td>
+              <td>Loop-OSR + speculative monomorphic leaf method inlining &amp; atomic rollback</td>
+            </tr>
+            <tr>
+              <td class="name"><code>osr_sum(20M)</code><small>Warm continuous Loop-OSR</small></td>
+              <td class="mono">136.0&nbsp;ms</td>
+              <td class="mono"><b>27.0&nbsp;ms</b> (auto) &middot; <b>11.0&nbsp;ms</b> (eager)</td>
+              <td class="mono"><span class="badge pass">12.4&times; faster</span></td>
+              <td>Continuous Loop-OSR re-entry across safepoint poll slices</td>
+            </tr>
+            <tr>
+              <td class="name"><code>osr_eq(2M)</code><small>Warm Loop-OSR (<code>% 97</code> + <code>string</code>)</small></td>
+              <td class="mono">47.0&nbsp;ms</td>
+              <td class="mono"><b>6.0&nbsp;ms</b> (auto &amp; eager)</td>
+              <td class="mono"><span class="badge pass">7.83&times; faster</span></td>
+              <td>Loop-OSR lowering <code>% 97</code> + canonical <code>string(a) == &quot;42&quot;</code></td>
+            </tr>
+            <tr>
+              <td class="name"><code>dense_dot_f64(2M)</code><small>2M packed <code>f64</code> FMAs in VM</small></td>
+              <td class="mono">2.0&nbsp;ms (Tier-0 dense)</td>
+              <td class="mono"><b>2.0&nbsp;ms</b> (all modes)</td>
+              <td class="mono"><span class="badge info">1.0G FMA/s</span></td>
+              <td>Guarded <code>VecData::ensure_dense_f64_slice</code> / <code>dense_i64</code> batched loops</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
     <details>
       <summary>Historical Phase 11 P-2 frozen baseline (<code>benchmarks/json/selfhost-baseline.json</code>) &mdash; Pre-Optimization Reference (ADVISORY_ONLY)</summary>

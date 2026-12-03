@@ -20,7 +20,7 @@ async function runQATests() {
     const ver = sp.version();
     console.log("✓ Version Query:", ver);
     assert.strictEqual(ver.version, pkgVersion);
-    assert.strictEqual(ver.language_version, "1.5.5");
+    assert.strictEqual(ver.language_version, "1.5.6");
 
     // 2. Syntax & Semantic Checker tests
     console.log("Running Checker QA...");
