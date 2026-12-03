@@ -10,16 +10,6 @@ By default, `.matrix` / `.mt` programs run with **full user process authority** 
 
 ![Trust boundary: no gate by default, opt-in capability gate via --sandbox, spid3r.ini, or Engine::deny](docs/diagrams/security.svg)
 
----
-
-## 📌 Supported Versions
-
-| Version | Supported |
-| :--- | :--- |
-| `1.5.x` (`v1.5.6`, current) | ✅ Yes |
-| `<= 1.1.x` | ❌ No |
-
----
 
 ## 📬 Reporting a Vulnerability
 
@@ -30,13 +20,6 @@ By default, `.matrix` / `.mt` programs run with **full user process authority** 
 > - **Email:** `needyamin@gmail.com` (subject: `[SECURITY] Spid3r vulnerability report`)
 
 Please include: `spid3r --version` · OS/architecture · a minimal reproducer · expected vs. actual behavior.
-
-| Target | Commitment |
-| :--- | :--- |
-| **Acknowledgment** | within **7 days** |
-| **Critical fix / mitigation** | within **30 days** |
-
----
 
 ## 🎯 Scope & Threat Model
 
