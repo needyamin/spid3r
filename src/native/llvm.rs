@@ -851,18 +851,19 @@ pub mod orc {
     fn get_session() -> Result<&'static Mutex<OrcSession>, String> {
         ensure_llvm_loaded()?;
         let res = ORC_SESSION.get_or_init(|| {
-            // Initialize native host target once (Windows uses our shims above;
-            // Unix/macOS uses inkwell's `Target::initialize_native`).
+            // Initialize x86 and aarch64 targets directly (matching `emit_object_with_cpu`)
+            // rather than `Target::initialize_native`, whose `LLVM_InitializeNative*`
+            // C wrappers fail to link on `x86_64-apple-darwin` under `llvm23-1-no-llvm-linking`.
             let init_cfg = super::InitializationConfig {
-                asm_parser: true,
+                asm_parser: false,
                 asm_printer: true,
                 base: true,
                 disassembler: false,
                 info: true,
                 machine_code: true,
             };
-            super::Target::initialize_native(&init_cfg)
-                .map_err(|e| format!("LLVM native target init failed: {e}"))?;
+            super::Target::initialize_x86(&init_cfg);
+            super::Target::initialize_aarch64(&init_cfg);
 
             // SAFETY: Native target is initialized and `LLVM-C.dll` is loaded;
             // all returned LLVM handles are checked for null/error before use.
