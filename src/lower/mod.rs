@@ -137,7 +137,9 @@ fn stmt_needs_lowering(s: &Stmt) -> bool {
         Stmt::Fn(f) => fn_needs_lowering(f),
         Stmt::Class(c) => !c.interfaces.is_empty() || c.methods.iter().any(fn_needs_lowering),
         Stmt::Let { name, value, .. } => {
-            name == "_" || value.as_ref().map(expr_needs_lowering).unwrap_or(false)
+            name == "_"
+                || matches!(value, Some(Expr::Fn(f)) if fn_mentions_free_ident(f, name))
+                || value.as_ref().map(expr_needs_lowering).unwrap_or(false)
         }
         Stmt::Const { name, value, .. } => name == "_" || expr_needs_lowering(value),
         // Both always need lowering: they expand into ordinary statements.
@@ -571,15 +573,35 @@ impl Lower {
                 }
                 match value {
                     Some(v) => {
+                        let is_rec_fn = matches!(v, Expr::Fn(f) if fn_mentions_free_ident(f, name));
                         let (value, pre) = self.expr(v);
                         let mut out = pre;
-                        out.push(Stmt::Let {
-                            vis: *vis,
-                            name: name.clone(),
-                            ty: ty.clone(),
-                            value: Some(value),
-                            span: span.clone(),
-                        });
+                        if is_rec_fn {
+                            // P4-LANG: split self-recursive `let f = fn(...) { ... f(...) ... }`
+                            // into `let f = null; f = fn(...) { ... };` so every backend allocates
+                            // the mutable binding cell before capturing `f`.
+                            out.push(Stmt::Let {
+                                vis: *vis,
+                                name: name.clone(),
+                                ty: None,
+                                value: Some(Expr::Null(span.clone())),
+                                span: span.clone(),
+                            });
+                            out.push(Stmt::Expr(Expr::Assign {
+                                target: Box::new(Expr::Ident(name.clone(), span.clone())),
+                                op: AssignOp::Assign,
+                                value: Box::new(value),
+                                span: span.clone(),
+                            }));
+                        } else {
+                            out.push(Stmt::Let {
+                                vis: *vis,
+                                name: name.clone(),
+                                ty: ty.clone(),
+                                value: Some(value),
+                                span: span.clone(),
+                            });
+                        }
                         out
                     }
                     None => vec![s.clone()],
@@ -2181,4 +2203,216 @@ fn replace_yields(stmts: Vec<Stmt>) -> Vec<Stmt> {
             other => other,
         })
         .collect()
+}
+
+/// P4-LANG: whether `f`'s body mentions `target` as an identifier not shadowed
+/// by one of `f`'s own parameters.
+fn fn_mentions_free_ident(f: &crate::ast::FnProto, target: &str) -> bool {
+    if f.params.iter().any(|p| p.name == target) {
+        return false;
+    }
+    stmts_mention_ident(&f.body.stmts, target)
+}
+
+fn stmts_mention_ident(stmts: &[Stmt], target: &str) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Let { name, value, .. } => {
+                if value
+                    .as_ref()
+                    .is_some_and(|v| expr_mentions_ident(v, target))
+                {
+                    return true;
+                }
+                if name == target {
+                    return false;
+                }
+            }
+            Stmt::Const { name, value, .. } => {
+                if expr_mentions_ident(value, target) {
+                    return true;
+                }
+                if name == target {
+                    return false;
+                }
+            }
+            Stmt::LetTuple { names, value, .. } => {
+                if expr_mentions_ident(value, target) {
+                    return true;
+                }
+                if names.iter().any(|n| n == target) {
+                    return false;
+                }
+            }
+            Stmt::Expr(e) | Stmt::Throw { value: e, .. } => {
+                if expr_mentions_ident(e, target) {
+                    return true;
+                }
+            }
+            Stmt::Yield { value: e, .. } => {
+                if expr_mentions_ident(e, target) {
+                    return true;
+                }
+            }
+            Stmt::Return { value: Some(e), .. } => {
+                if expr_mentions_ident(e, target) {
+                    return true;
+                }
+            }
+            Stmt::If {
+                cond,
+                then,
+                elifs,
+                els,
+                ..
+            } => {
+                if expr_mentions_ident(cond, target)
+                    || stmts_mention_ident(&then.stmts, target)
+                    || elifs.iter().any(|(c, b)| {
+                        expr_mentions_ident(c, target) || stmts_mention_ident(&b.stmts, target)
+                    })
+                    || els
+                        .as_ref()
+                        .is_some_and(|b| stmts_mention_ident(&b.stmts, target))
+                {
+                    return true;
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                if expr_mentions_ident(cond, target) || stmts_mention_ident(&body.stmts, target) {
+                    return true;
+                }
+            }
+            Stmt::ForIn {
+                var,
+                var2,
+                iter,
+                body,
+                ..
+            } => {
+                if expr_mentions_ident(iter, target) {
+                    return true;
+                }
+                if var != target
+                    && var2.as_deref() != Some(target)
+                    && stmts_mention_ident(&body.stmts, target)
+                {
+                    return true;
+                }
+            }
+            Stmt::ForC {
+                init,
+                cond,
+                post,
+                body,
+                ..
+            } => {
+                if stmts_mention_ident(std::slice::from_ref(init), target)
+                    || expr_mentions_ident(cond, target)
+                    || expr_mentions_ident(post, target)
+                    || stmts_mention_ident(&body.stmts, target)
+                {
+                    return true;
+                }
+            }
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+                ..
+            } => {
+                if stmts_mention_ident(&body.stmts, target)
+                    || catch.as_ref().is_some_and(|c| {
+                        c.name != target && stmts_mention_ident(&c.body.stmts, target)
+                    })
+                    || finally
+                        .as_ref()
+                        .is_some_and(|b| stmts_mention_ident(&b.stmts, target))
+                {
+                    return true;
+                }
+            }
+            Stmt::Block(b) => {
+                if stmts_mention_ident(&b.stmts, target) {
+                    return true;
+                }
+            }
+            Stmt::Fn(f) => {
+                if f.name.as_deref() == Some(target) {
+                    return false;
+                }
+                if fn_mentions_free_ident(f, target) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn expr_mentions_ident(e: &Expr, target: &str) -> bool {
+    match e {
+        Expr::Ident(n, _) => n == target,
+        Expr::Unary { expr, .. } | Expr::Await(expr, _) | Expr::Propagate(expr, _) => {
+            expr_mentions_ident(expr, target)
+        }
+        Expr::Binary { l, r, .. }
+        | Expr::Logical { l, r, .. }
+        | Expr::Coalesce { l, r, .. }
+        | Expr::Assign {
+            target: l,
+            value: r,
+            ..
+        }
+        | Expr::Index {
+            object: l,
+            index: r,
+            ..
+        } => expr_mentions_ident(l, target) || expr_mentions_ident(r, target),
+        Expr::Call { callee, args, .. } => {
+            expr_mentions_ident(callee, target)
+                || args.iter().any(|a| expr_mentions_ident(a, target))
+        }
+        Expr::Method { object, args, .. } => {
+            expr_mentions_ident(object, target)
+                || args.iter().any(|a| expr_mentions_ident(a, target))
+        }
+        Expr::Field { object, .. } | Expr::OptField { object, .. } => {
+            expr_mentions_ident(object, target)
+        }
+        Expr::List(items, _) => items.iter().any(|x| expr_mentions_ident(x, target)),
+        Expr::If {
+            cond, then, els, ..
+        } => {
+            expr_mentions_ident(cond, target)
+                || stmts_mention_ident(&then.stmts, target)
+                || els
+                    .as_ref()
+                    .is_some_and(|b| stmts_mention_ident(&b.stmts, target))
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_mentions_ident(scrutinee, target)
+                || arms.iter().any(|a| {
+                    a.guard
+                        .as_ref()
+                        .is_some_and(|g| expr_mentions_ident(g, target))
+                        || stmts_mention_ident(&a.body.stmts, target)
+                })
+        }
+        Expr::New { args, .. } | Expr::SuperCall { args, .. } => {
+            args.iter().any(|a| expr_mentions_ident(a, target))
+        }
+        Expr::Spawn { callable, .. } => expr_mentions_ident(callable, target),
+        Expr::NamedArg { value, .. } => expr_mentions_ident(value, target),
+        Expr::Fn(f) => fn_mentions_free_ident(f, target),
+        Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Str(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Null(_)
+        | Expr::Super { .. } => false,
+    }
 }

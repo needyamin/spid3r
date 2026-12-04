@@ -635,6 +635,9 @@ fn link_default_icon() {
 // canonicalizes; a relative path is anchored at the working directory).
 fn link_abs_fwd(p) {
     let q = p.replace("\\", "/");
+    if q.len() >= 4 and q.slice(0, 4) == "//?/" {
+        q = q.slice(4, q.len());
+    }
     let drive = q.len() >= 2 and q[1] == ":";
     if q.len() > 0 and (q[0] == "/" or drive) {
         return q;
@@ -643,7 +646,11 @@ fn link_abs_fwd(p) {
     if cr.is_err() {
         return q;
     }
-    return cr.unwrap().replace("\\", "/") + "/" + q;
+    let base = cr.unwrap().replace("\\", "/");
+    if base.len() >= 4 and base.slice(0, 4) == "//?/" {
+        base = base.slice(4, base.len());
+    }
+    return base + "/" + q;
 }
 
 // compile_windows_resources: returns the path of the compiled .res, or null

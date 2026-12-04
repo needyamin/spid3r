@@ -1696,8 +1696,8 @@
       <section class="chapter" id="intro">
         <h2 class="chapter-title"><span class="ch-num">01.</span> Introduction to Spid3r</h2>
         <p class="chapter-lead">
-          <strong>Spid3r</strong> pairs familiar C/JS-style syntax with memory safety, generics, native BLAS-style linear algebra,
-          M:N channels, and multi-target delivery from one <code>.matrix</code> (or <code>.mt</code>) codebase.
+          <strong>Spid3r</strong> pairs familiar C/JS-style syntax with memory-corruption safety (bounds checks, checked <code>int64</code> overflow, null-safety, cycle-collected RC), generics, native BLAS-style linear algebra,
+          channels &amp; synchronization primitives, and multi-target delivery from one <code>.matrix</code> (or <code>.mt</code>) codebase.
         </p>
 
         <div class="feature-grid">
@@ -1944,8 +1944,8 @@ fn main() {
               </tr>
               <tr>
                 <td><code>spid3r check &lt;file&gt;</code></td>
-                <td><code>--deny-warnings</code>, respects <code>NO_COLOR</code></td>
-                <td>Multi-error parse + full semantic check without execution.</td>
+                <td><code>--json</code>, <code>--deny-warnings</code>, <code>--allow LINT</code>, respects <code>NO_COLOR</code></td>
+                <td>Multi-error parse + full semantic check without execution (<code>--json</code> emits diagnostic JSON objects or <code>{"ok":true,"diagnostics":[]}</code> on clean files).</td>
               </tr>
               <tr>
                 <td><code>spid3r compile</code> · <code>yamcvm</code></td>
@@ -1954,7 +1954,7 @@ fn main() {
               </tr>
               <tr>
                 <td><code>spid3r exec</code> · <code>spvm</code> · <code>disasm</code></td>
-                <td><code>--jit[=off|auto|eager]</code>, <code>--sandbox</code>, <code>--untrusted</code>, <code>--budget N</code>, <code>--max-call-depth N</code>, <code>--no-opt</code> on <code>exec</code>; exits <code>4</code> on tamper</td>
+                <td><code>--payload &lt;exe&gt;</code>, <code>--jit[=off|auto|eager]</code>, <code>--sandbox</code>, <code>--untrusted</code>, <code>--budget N</code>, <code>--max-call-depth N</code>, <code>--no-opt</code> on <code>exec</code>; exits <code>4</code> on tamper</td>
                 <td>Run or disassemble compiled <code>.matrixc</code> bytecode instantaneously.</td>
               </tr>
               <tr>
@@ -2339,7 +2339,7 @@ yamc app.matrix -o App.exe --release --icon app.ico \
               <tr>
                 <td><strong>Comparison &amp; Logic</strong></td>
                 <td><code>== != &lt; &lt;= &gt; &gt;=</code> · <code>and/&amp;&amp;</code>, <code>or/||</code>, <code>not/!</code></td>
-                <td>Short-circuit evaluation returning <code>bool</code> across all four engines.</td>
+                <td>Short-circuit evaluation returning <code>bool</code> across all four engines. <strong>Truthiness:</strong> only <code>false</code>, <code>null</code>, <code>none</code>, <code>""</code>, <code>0</code>, and <code>0.0</code> are falsy; all other values (including empty lists <code>[]</code> and maps) are truthy (use <code>.is_empty()</code> / <code>.len() &gt; 0</code>, and <code>.contains()</code> / <code>.has()</code> for membership).</td>
               </tr>
               <tr>
                 <td><strong>Null Safety &amp; Overloading</strong></td>
@@ -2972,7 +2972,7 @@ fn main() {
               <tr id="numpy">
                 <td><strong>NumPy I/O</strong></td>
                 <td><code>save_npy(path, A)</code> · <code>load_npy(path)</code></td>
-                <td>Reads and writes standard binary <code>.npy</code> v1.0 dense arrays.</td>
+                <td>Reads and writes standard binary <code>.npy</code> v1.0 dense arrays (accepts <code>matrix</code>, <code>vector</code>, or 1D/2D numeric <code>list</code>).</td>
               </tr>
             </tbody>
           </table>
@@ -3020,9 +3020,10 @@ fn main() {
         <ul>
           <li><strong><code>spawn</code> &amp; <code>.join()</code>:</strong> <code>let t = spawn fn() { ... };</code> runs work concurrently and returns a join handle.</li>
           <li><strong><code>async</code> / <code>await</code>:</strong> Cooperative task syntax yielding clean values across the scheduler.</li>
-          <li id="channels"><strong>Channels:</strong> <code>let ch = channel();</code> creates an unbounded FIFO queue with <code>send(v)</code>, <code>recv()</code>, <code>try_recv()</code>, and <code>close()</code>.</li>
+          <li id="channels"><strong>Channels:</strong> <code>let ch = channel();</code> creates an unbounded FIFO queue with <code>send(v)</code>, <code>recv()</code>, <code>try_recv()</code>, <code>close()</code>, and <code>is_closed()</code>.</li>
           <li id="mutex"><strong>Mutex &amp; Shared Refs:</strong> <code>mutex(init)</code> guards shared state via <code>lock()</code>/<code>unlock()</code>; <code>ref(v)</code> shares mutable boxes safely.</li>
           <li id="atomic-int"><strong>Atomic Int:</strong> <code>atomic_int(init)</code> (defaults to <code>0</code>) provides lock-free <code>load()</code>, <code>store(v)</code>, <code>add(d)</code>, <code>sub(d)</code>, and <code>cas(exp, new)</code>.</li>
+          <li><strong>Shared Mutable State:</strong> Per-operation locking guarantees memory-corruption safety across OS threads, but multi-step read-modify-write across <code>spawn</code> tasks requires <code>atomic_int()</code>, <code>mutex()</code>, or <code>channel()</code>; <code>spid3r check</code> warns via <code>shared-mutable-capture</code> (<code>E1399</code>) on unsynchronized captured mutations.</li>
         </ul>
 
         <div class="w3-card-example" id="ex-concurrency">
@@ -3073,12 +3074,12 @@ fn main() {
               <tr>
                 <td><strong>Console &amp; Runtime</strong></td>
                 <td><code>print</code>, <code>println</code>, <code>eprint</code>, <code>read_line</code>, <code>type_of</code>, <code>len</code>, <code>range</code>, <code>view_of</code>, <code>join</code>, <code>format</code>, <code>to_fixed</code>, <code>to_sci</code>, <code>now_ms</code>/<code>now_us</code>/<code>now_ns</code>, <code>unix_ms</code>, <code>env</code>, <code>env_set</code>, <code>args</code>, <code>spid3rinfo</code>, <code>config_get</code>/<code>set</code></td>
-                <td>Cross-engine I/O, formatting, zero-copy views, monotonic/wall clocks, introspection (<code>type_of</code> returns class names for instances).</td>
+                <td>Cross-engine I/O, formatting, zero-copy views, monotonic/wall clocks, introspection (<code>type_of</code> returns class names for instances and <code>"bigint"</code> for <code>bigint</code> values).</td>
               </tr>
               <tr id="stdlib-fs">
                 <td><strong>Filesystem &amp; Paths</strong></td>
                 <td><code>read_file</code>, <code>write_file</code>, <code>write_file_atomic</code>, <code>file_exists</code>, <code>is_file</code>, <code>is_dir</code>, <code>list_dir</code>, <code>remove_file</code>, <code>exe_path</code>, <code>file_open</code>/<code>read</code>/<code>write</code>/<code>seek</code>/<code>fsync</code>/<code>lock</code>, <code>path_join</code></td>
-                <td>Returns <code>ok(...)</code>/<code>err(...)</code> results; <code>write_file*</code> accept <code>{eol, executable}</code> opts; enforces <code>security.basedir</code>.</td>
+                <td>Returns <code>ok(...)</code>/<code>err(...)</code> results; <code>write_file</code> accepts <code>{eol, executable, append}</code> opts (<code>write_file_atomic</code> accepts <code>{eol, executable}</code>); enforces <code>security.basedir</code>.</td>
               </tr>
               <tr>
                 <td><strong>Process, Poll &amp; Signals</strong></td>
@@ -3147,8 +3148,8 @@ fn main() {
               </tr>
               <tr id="stdlib-time">
                 <td><strong>DateTime</strong></td>
-                <td><code>datetime_parts(sec)</code>, <code>format_datetime(sec, fmt)</code></td>
-                <td>Civil calendar breakdown and UTC <code>strftime</code> formatting.</td>
+                <td><code>unix_time()</code>, <code>unix_ms()</code>, <code>datetime_parts(ts)</code>, <code>format_datetime(ts, fmt)</code></td>
+                <td>Epoch seconds/ms (`now_ms`/`now_us`/`now_ns` are monotonic uptime clocks), civil calendar breakdown, and timezone-aware <code>strftime</code> formatting (auto-normalizes millisecond timestamps <code>|ts| &ge; 1e11</code>).</td>
               </tr>
             </tbody>
           </table>
@@ -3445,7 +3446,7 @@ code_cache_mb = 64</div>
           <figcaption>Tiered VM execution: fast-start Tier-0 decoded loop, lazy delay-loaded Tier-1 LLVM 23 ORC v2 LLJIT (<code>JIT-1</code> + <code>JIT-2</code> Loop-OSR &amp; inlining), and exact <code>JitDeoptPoint</code> bailout — full specification in <a href="../JIT.md"><code>docs/JIT.md</code></a>.</figcaption>
         </figure>
         <p id="vm-budget">
-          Embedders enforce step limits (<code>--budget N</code>) and script-level native capability filters (<code>--sandbox</code>, <code>[security]</code>, <code>Engine::deny</code>). Native AOT binaries always execute with full OS user authority.
+          Embedders host Spid3r via Rust <code>spid3r_lang::embed::Engine</code> or the JS/WASM SDK (<code>web/spid3r.js</code> + <code>spid3r.wasm</code>) and enforce step limits (<code>--budget N</code>) and script-level native capability filters (<code>--sandbox</code>, <code>--untrusted</code>, <code>[security]</code>, <code>Engine::deny</code>). Note: <code>spid3r_lang.lib</code> is the internal AOT runtime staticlib (not a public C embedding header — see <a href="../EMBEDDING.md"><code>docs/EMBEDDING.md</code></a>), and Native AOT binaries always execute with full OS user authority.
         </p>
         <figure class="diagram">
           <img src="../diagrams/security.svg"
@@ -3465,7 +3466,7 @@ code_cache_mb = 64</div>
 
         <h3 class="section-h3" id="wasm-arch">Spid3r WebAssembly Runtime (<code>wasm32</code>)</h3>
         <p>
-          <code>web/spid3r.wasm</code> compiles the zero-dependency <code>spvm</code> + <code>tree</code> engines into a standard 32-bit WebAssembly module (reported as <strong>Spid3r WebAssembly (<code>wasm32</code>)</strong> / <code>spid3r-wasm32</code> in runtime info, and targeted via <code>spid3r bundle --target wasm</code>, <code>wasm32</code>, or <code>spid3r-wasm</code>):
+          <code>web/spid3r.wasm</code> compiles the zero-dependency <code>spvm</code> + <code>tree</code> engines into a standard 32-bit WebAssembly module (reported as <strong>Spid3r WebAssembly (<code>wasm32</code>)</strong> / <code>spid3r-wasm32</code> in runtime info, and targeted via <code>spid3r bundle --target wasm</code>, <code>wasm32</code>, or <code>spid3r-wasm</code>). Rather than per-program AOT-to-WASM compilation, the bundle embeds the <strong>wasm-compiled Spid3r VM</strong> alongside <code>web/spid3r.js</code> so <code>.matrix</code> source runs natively in browsers, Node.js, Deno, and Workers with zero host imports:
         </p>
         <div class="callout">
           <div class="callout-header">📌 Why Cargo Uses <code>wasm32-unknown-unknown</code> Internally</div>

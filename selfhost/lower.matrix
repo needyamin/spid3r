@@ -98,6 +98,9 @@ fn stmt_needs_lowering(s) {
             return true;
         }
         if s[4] != null {
+            if s[4][0] == "Fn" and lo_fn_mentions_free_ident(s[4][1], s[2]) {
+                return true;
+            }
             return expr_needs_lowering(s[4]);
         }
         return false;
@@ -674,9 +677,15 @@ fn lower_stmt(st, s) {
             return [];
         }
         if s[4] != null {
+            let is_rec_fn = s[4][0] == "Fn" and lo_fn_mentions_free_ident(s[4][1], s[2]);
             let pair = lower_expr(st, s[4]);
             let pre = pair[1];
-            pre.push(n_let(s[1], s[2], s[3], pair[0], s[5]));
+            if is_rec_fn {
+                pre.push(n_let(s[1], s[2], null, n_null(s[5]), s[5]));
+                pre.push(n_expr_stmt(n_assign("Assign", n_ident(s[2], s[5]), pair[0], s[5])));
+            } else {
+                pre.push(n_let(s[1], s[2], s[3], pair[0], s[5]));
+            }
             return pre;
         }
         return [s];
@@ -1697,4 +1706,201 @@ fn replace_yields(stmts) {
         }
     }
     return out;
+}
+
+// P4-LANG: whether `f`'s body mentions `target` not shadowed by `f`'s parameters.
+fn lo_fn_mentions_free_ident(f, target) {
+    for p in f[5] {
+        if p[1] == target {
+            return false;
+        }
+    }
+    return lo_stmts_mention_ident(f[7][1], target);
+}
+
+fn lo_stmts_mention_ident(stmts, target) {
+    for s in stmts {
+        let tag = s[0];
+        if tag == "Let" {
+            if s[4] != null and lo_expr_mentions_ident(s[4], target) {
+                return true;
+            }
+            if s[2] == target {
+                return false;
+            }
+        } else if tag == "Const" {
+            if lo_expr_mentions_ident(s[4], target) {
+                return true;
+            }
+            if s[2] == target {
+                return false;
+            }
+        } else if tag == "LetTuple" {
+            if lo_expr_mentions_ident(s[3], target) {
+                return true;
+            }
+            for n in s[2] {
+                if n == target {
+                    return false;
+                }
+            }
+        } else if tag == "ExprStmt" or tag == "Throw" or tag == "Yield" {
+            if lo_expr_mentions_ident(s[1], target) {
+                return true;
+            }
+        } else if tag == "Return" {
+            if s[1] != null and lo_expr_mentions_ident(s[1], target) {
+                return true;
+            }
+        } else if tag == "If" {
+            if lo_expr_mentions_ident(s[1], target) or lo_stmts_mention_ident(s[2][1], target) {
+                return true;
+            }
+            for e in s[3] {
+                if lo_expr_mentions_ident(e[1], target) or lo_stmts_mention_ident(e[2][1], target) {
+                    return true;
+                }
+            }
+            if s[4] != null and lo_stmts_mention_ident(s[4][1], target) {
+                return true;
+            }
+        } else if tag == "While" {
+            if lo_expr_mentions_ident(s[1], target) or lo_stmts_mention_ident(s[2][1], target) {
+                return true;
+            }
+        } else if tag == "ForIn" {
+            if lo_expr_mentions_ident(s[3], target) {
+                return true;
+            }
+            if s[1] != target and s[2] != target and lo_stmts_mention_ident(s[4][1], target) {
+                return true;
+            }
+        } else if tag == "ForC" {
+            if lo_stmts_mention_ident([s[1]], target) or lo_expr_mentions_ident(s[2], target) or lo_expr_mentions_ident(s[3], target) or lo_stmts_mention_ident(s[4][1], target) {
+                return true;
+            }
+        } else if tag == "Try" {
+            if lo_stmts_mention_ident(s[1][1], target) {
+                return true;
+            }
+            if s[2] != null and s[2][1] != target and lo_stmts_mention_ident(s[2][2][1], target) {
+                return true;
+            }
+            if s[3] != null and lo_stmts_mention_ident(s[3][1], target) {
+                return true;
+            }
+        } else if tag == "BlockStmt" {
+            if lo_stmts_mention_ident(s[1][1], target) {
+                return true;
+            }
+        } else if tag == "Fn" {
+            if s[1][4] == target {
+                return false;
+            }
+            if lo_fn_mentions_free_ident(s[1], target) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn lo_expr_mentions_ident(e, target) {
+    let tag = e[0];
+    if tag == "Ident" {
+        return e[1] == target;
+    }
+    if tag == "Unary" or tag == "OptField" or tag == "FieldE" or tag == "NamedArg" {
+        return lo_expr_mentions_ident(e[2], target);
+    }
+    if tag == "Await" or tag == "Propagate" or tag == "Spawn" {
+        return lo_expr_mentions_ident(e[1], target);
+    }
+    if tag == "Binary" or tag == "Logical" or tag == "Assign" {
+        return lo_expr_mentions_ident(e[2], target) or lo_expr_mentions_ident(e[3], target);
+    }
+    if tag == "Index" or tag == "Coalesce" or tag == "Range" {
+        return lo_expr_mentions_ident(e[1], target) or lo_expr_mentions_ident(e[2], target);
+    }
+    if tag == "Call" {
+        if lo_expr_mentions_ident(e[1], target) {
+            return true;
+        }
+        for a in e[2] {
+            if lo_expr_mentions_ident(a, target) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if tag == "Method" {
+        if lo_expr_mentions_ident(e[2], target) {
+            return true;
+        }
+        for a in e[3] {
+            if lo_expr_mentions_ident(a, target) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if tag == "List" or tag == "Tuple" {
+        for it in e[1] {
+            if lo_expr_mentions_ident(it, target) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if tag == "Map" {
+        for kv in e[1] {
+            if lo_expr_mentions_ident(kv[0], target) or lo_expr_mentions_ident(kv[1], target) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if tag == "ListComp" {
+        if lo_expr_mentions_ident(e[3], target) {
+            return true;
+        }
+        if e[2] != target {
+            if lo_expr_mentions_ident(e[1], target) {
+                return true;
+            }
+            if e[4] != null and lo_expr_mentions_ident(e[4], target) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if tag == "IfE" {
+        return lo_expr_mentions_ident(e[1], target) or lo_stmts_mention_ident(e[2][1], target) or lo_stmts_mention_ident(e[3][1], target);
+    }
+    if tag == "Match" {
+        if lo_expr_mentions_ident(e[1], target) {
+            return true;
+        }
+        for a in e[2] {
+            if a[2] != null and lo_expr_mentions_ident(a[2], target) {
+                return true;
+            }
+            if lo_stmts_mention_ident(a[3][1], target) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if tag == "New" {
+        for a in e[2] {
+            if lo_expr_mentions_ident(a, target) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if tag == "Fn" {
+        return lo_fn_mentions_free_ident(e[1], target);
+    }
+    return false;
 }

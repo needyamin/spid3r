@@ -28,14 +28,15 @@
 
 ---
 
-Spid3r (`.matrix` / `.mt`) is a general-purpose programming language with **identical semantics across four execution backends** — AST interpreter, bytecode VM, LLVM native AOT, and WebAssembly. One language, checked once, runs everywhere from the terminal to the browser.
+Spid3r (`.matrix` / `.mt`) is a general-purpose programming language with **identical semantics across four execution backends** — AST interpreter, tiered bytecode VM, LLVM native AOT, and a WebAssembly (`wasm32`) runtime bundle. One language, checked once, runs everywhere from the terminal to the browser.
 
 | | |
 |---|---|
 | **One frontend** | A single checked pipeline (`lexer → parser → semantic → lower`) feeds all four backends — differential-tested against each other. |
-| **Four backends** | Interpret instantly, run on a tiered JIT VM, compile to native AOT, or bundle to `wasm32` for browsers and Workers. |
+| **Four backends** | Interpret instantly, run on a tiered JIT VM, compile to native AOT, or bundle the wasm-compiled VM (`wasm32`) for browsers, Node.js, and Workers. |
+| **Memory-corruption-safe** | Bounds-checked containers, checked `int64` overflow, null-safety (`T?`, `?.`), and cycle-collected RC — with `atomic_int()`, `mutex()`, and `channel()` (+ `shared-mutable-capture` lint) for safe concurrent shared state. |
 | **Batteries included** | `26` stdlib modules · `268` native functions · `20+` built-in containers — HTTP/WS/TLS, SQLite/PostgreSQL/MySQL, JSON/TOML/YAML/XML/CSV/MsgPack/CBOR/Protobuf, regex, crypto, BLAS vectors & matrices. |
-| **Zero dependencies** | The core VM & interpreter build with `cargo` and nothing else. |
+| **Zero dependencies** | The core VM, interpreter, and Rust embedding crate (`spid3r_lang::embed`) build with `cargo` and nothing else. |
 
 ---
 
@@ -99,7 +100,7 @@ One checked front end powers four differential-tested backends:
 | **`tree`** | `spid3r run --engine tree` | Slot-indexed AST interpreter (`fast.rs`) & differential semantic reference oracle |
 | **`vm`** | `spvm` / `yamcvm` | 65-opcode Tier-0 decoded VM (4-entry PICs, dense `i64`/`f64` views) + lazy **Tier-1 LLVM 23 ORC v2 LLJIT** (`--jit=off\|auto\|eager`, Loop-OSR) |
 | **`native`** | `yamc` / `spid3r build` / `spid3r-self` | LLVM 23 AOT native compiler (slot-indexed instances, static devirt, unboxed lists) + **YamGC** (16B RC/7B SSO + 32-type cycle GC) |
-| **`wasm`** | `spid3r bundle --target wasm` (`wasm32`) | **Spid3r WebAssembly Runtime (`wasm32`)** for browsers, Node.js & Workers |
+| **`wasm`** | `spid3r bundle --target wasm` (`wasm32`) | **Wasm-compiled Spid3r VM (`spid3r.wasm`, `wasm32`)** + JS SDK (`web/spid3r.js`) for browsers, Node.js & Workers |
 
 ### 🧠 Tiered VM Execution (Tier-0 + Lazy Tier-1 ORC v2 LLJIT)
 

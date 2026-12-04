@@ -5386,6 +5386,49 @@ pub extern "C" fn spid3r_map_set(
     val: *const ValueV2,
 ) {
     let ov = read_v2(obj);
+    if let Some(Value::List(l) | Value::VecDyn(l)) = deref_heap(ov) {
+        let kv = read_v2(key);
+        if kv.tag == ValueV2::TAG_INT {
+            let idx = kv.payload as i64;
+            if idx < 0 {
+                write_out(
+                    out,
+                    rt_throw_v2(&format!(
+                        "list.set expects a non-negative integer, got {}",
+                        idx
+                    )),
+                );
+                return;
+            }
+            let owned_v = to_owned_v2(val);
+            let non_scalar = !collections::seq::is_non_recursive_scalar(&owned_v);
+            if non_scalar {
+                collections::seq::track_if_untracked(&owned_v);
+            }
+            let mut need_track = false;
+            let res = l.with_mut(|g| {
+                let u = idx as usize;
+                if u < g.len() {
+                    if non_scalar && !g.gc_tracked {
+                        g.gc_tracked = true;
+                        need_track = true;
+                    }
+                    g.set_item(u, owned_v);
+                    Ok(())
+                } else {
+                    Err(format!("index {} out of bounds for length {}", u, g.len()))
+                }
+            });
+            if need_track {
+                crate::value::gc::track(l.clone());
+            }
+            match res {
+                Ok(()) => write_out(out, ValueV2::NULL),
+                Err(msg) => write_out(out, rt_throw_v2(&msg)),
+            }
+            return;
+        }
+    }
     if let Some(Value::Map(m)) = deref_heap(ov) {
         let kv = read_v2(key);
         let mk_res = if kv.tag == ValueV2::TAG_INT {
@@ -5423,6 +5466,42 @@ pub extern "C" fn spid3r_map_set(
 #[no_mangle]
 pub extern "C" fn spid3r_map_get(out: *mut ValueV2, obj: *const ValueV2, key: *const ValueV2) {
     let ov = read_v2(obj);
+    if let Some(Value::List(l) | Value::VecDyn(l)) = deref_heap(ov) {
+        let kv = read_v2(key);
+        if kv.tag == ValueV2::TAG_INT {
+            let idx = kv.payload as i64;
+            if idx < 0 {
+                write_out(
+                    out,
+                    rt_throw_v2(&format!(
+                        "list.get expects a non-negative integer, got {}",
+                        idx
+                    )),
+                );
+                return;
+            }
+            let u = idx as usize;
+            let res: Result<ValueV2, String> = if let Some(g) = l.try_borrow_single_thread() {
+                let items = g.as_slice();
+                items
+                    .get(u)
+                    .map(value_ref_to_v2)
+                    .ok_or_else(|| format!("index {} out of bounds for length {}", u, items.len()))
+            } else {
+                crate::value::with_ref(l, |g| {
+                    let items = g.as_slice();
+                    items.get(u).map(value_ref_to_v2).ok_or_else(|| {
+                        format!("index {} out of bounds for length {}", u, items.len())
+                    })
+                })
+            };
+            match res {
+                Ok(v) => write_out(out, v),
+                Err(msg) => write_out(out, rt_throw_v2(&msg)),
+            }
+            return;
+        }
+    }
     if let Some(Value::Map(m)) = deref_heap(ov) {
         let kv = read_v2(key);
         if let Some(res) = with_str_v2(kv, |s| {

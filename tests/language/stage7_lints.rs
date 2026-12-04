@@ -240,10 +240,11 @@ fn an_abstract_declaration_does_not_warn_about_self() {
     );
 }
 
-/// The lint still fires for a *concrete* method that ignores its receiver -
-/// exempting the declaration must not exempt real code.
+/// Phase 4 / N25: `self` is mandatory syntax on every method signature, so
+/// stateless concrete methods must not emit a false-positive `unused variable 'self'`
+/// warning. Unused *regular* parameters on the same method still warn.
 #[test]
-fn a_concrete_method_that_ignores_self_still_warns() {
+fn a_concrete_method_that_ignores_self_does_not_warn() {
     let path = write(
         "concrete_self",
         "class A {\n\
@@ -255,11 +256,11 @@ fn a_concrete_method_that_ignores_self_still_warns() {
          return new A().hi();\n\
          }\n",
     );
-    let (code, _, err) = check(&path, &[]);
-    assert_eq!(code, 0, "{}", err);
+    let (code, _, err) = check(&path, &["--deny-warnings"]);
+    assert_eq!(code, 0, "unexpected warning for stateless method:\n{}", err);
     assert!(
-        err.contains("unused variable 'self'"),
-        "expected the lint to survive:\n{}",
+        !err.contains("unused variable 'self'"),
+        "self should not trigger unused-variable warning:\n{}",
         err
     );
 }

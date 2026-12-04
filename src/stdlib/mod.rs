@@ -923,17 +923,19 @@ fn n_read_file(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     }
 }
 
-/// Optional write options for `write_file` / `write_file_atomic` (`LB-54`):
-/// `{ "eol": "crlf" | "lf" | "native", "executable": true | false }`.
+/// Optional write options for `write_file` / `write_file_atomic` (`LB-54` / `P4-LANG`):
+/// `{ "eol": "crlf" | "lf" | "native", "executable": true | false, "append": true | false }`.
 struct WriteFileOpts {
     eol: Option<String>,
     executable: bool,
+    append: bool,
 }
 
 fn parse_write_file_opts(opt: Option<&Value>, who: &str) -> Result<WriteFileOpts, String> {
     let mut out = WriteFileOpts {
         eol: None,
         executable: false,
+        append: false,
     };
     let Some(v) = opt else {
         return Ok(out);
@@ -969,6 +971,16 @@ fn parse_write_file_opts(opt: Option<&Value>, who: &str) -> Result<WriteFileOpts
                         other => {
                             return Err(format!(
                                 "{}: opts['executable'] must be a bool, found {}",
+                                who,
+                                crate::value::type_name(other)
+                            ))
+                        }
+                    },
+                    "append" => match val {
+                        Value::Bool(b) => out.append = *b,
+                        other => {
+                            return Err(format!(
+                                "{}: opts['append'] must be a bool, found {}",
                                 who,
                                 crate::value::type_name(other)
                             ))
@@ -1046,8 +1058,17 @@ fn n_write_file(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     let payload = normalize_eol(contents, opts.eol.as_deref());
     // Documented contract: returns `ok(null)` / `err(msg)` rather than
     // throwing or returning a bare null.
-    match std::fs::write(&path, payload).and_then(|()| apply_executable_bit(&path, opts.executable))
-    {
+    let write_res = if opts.append {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| f.write_all(payload.as_bytes()))
+    } else {
+        std::fs::write(&path, payload)
+    };
+    match write_res.and_then(|()| apply_executable_bit(&path, opts.executable)) {
         Ok(()) => collections::construct("ok", vec![Value::Null]),
         Err(e) => collections::construct(
             "err",
@@ -1121,6 +1142,9 @@ fn n_write_file_atomic(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, Stri
     let path = want_str(&args[0], "write_file_atomic")?;
     let contents = want_str(&args[1], "write_file_atomic")?;
     let opts = parse_write_file_opts(args.get(2), "write_file_atomic")?;
+    if opts.append {
+        return Err("write_file_atomic: 'append' is only supported on write_file".to_string());
+    }
     let payload = normalize_eol(contents, opts.eol.as_deref());
     let tmp = format!("{}.tmp", path);
     let fail = |what: String, e: std::io::Error| {
@@ -2296,11 +2320,25 @@ fn run_payload_impl(args: Vec<Value>, strict: bool) -> Result<Value, String> {
         })?;
     }
 
-    // Hidden: a launcher built with `--subsystem windows` owns no console, and
-    // a console child would make Windows allocate a fresh console window.
+    // R9: Distinguish pure console bytecode payloads from GUI payloads.
+    // A payload carrying only `.matrixc` bytecode with no `.html` asset and no
+    // `gui_*` native references runs via `runtime exec --payload <exe>` with
+    // inherited console stdio so standalone CLI `--bytecode --bundle-runtime`
+    // binaries work without requiring `--features gui` or opening a WebView.
+    let console_bytecode = payload_is_console_bytecode(&self_exe);
     let mut command = std::process::Command::new(&runtime);
-    command.arg("gui").arg("--payload").arg(&self_exe);
-    apply_spawn_flags(&mut command, true);
+    if console_bytecode {
+        command.arg("exec").arg("--payload").arg(&self_exe);
+        let passthrough: Vec<String> = std::env::args().skip(1).collect();
+        if !passthrough.is_empty() {
+            command.arg("--").args(passthrough);
+        }
+    } else {
+        command.arg("gui").arg("--payload").arg(&self_exe);
+        // Hidden: a launcher built with `--subsystem windows` owns no console, and
+        // a console child would make Windows allocate a fresh console window.
+        apply_spawn_flags(&mut command, true);
+    }
     let status = command.status().map_err(|e| {
         let msg = format!("run_payload: cannot start '{}': {}", runtime.display(), e);
         crate::logging::record("run_payload", &msg);
@@ -2320,6 +2358,83 @@ fn run_payload_impl(args: Vec<Value>, strict: bool) -> Result<Value, String> {
         );
     }
     Ok(Value::Int(status.code().unwrap_or(-1) as i64))
+}
+
+fn chunk_references_gui(chunk: &crate::vm::bytecode::Chunk) -> bool {
+    const GUI_NAMES: &[&str] = &[
+        "gui_eval",
+        "gui_set_html",
+        "gui_on",
+        "gui_emit",
+        "gui_set_title",
+        "gui_set_size",
+        "gui_set_min_size",
+        "gui_maximize",
+        "gui_minimize",
+        "gui_set_fullscreen",
+        "gui_set_theme",
+        "gui_set_bg_color",
+        "gui_close",
+        "gui_open_url",
+        "gui_devtools",
+        "gui_clipboard_read",
+        "gui_clipboard_write",
+        "gui_file_dialog",
+        "gui_save_dialog",
+        "gui_folder_dialog",
+        "gui_notify",
+        "gui_tray",
+        "gui_set_icon",
+    ];
+    for c in &chunk.constants {
+        if let Value::Str(s) = c {
+            if GUI_NAMES.contains(&s.as_ref()) {
+                return true;
+            }
+        }
+    }
+    for f in &chunk.functions {
+        if chunk_references_gui(&f.chunk) {
+            return true;
+        }
+    }
+    for m in &chunk.modules {
+        if chunk_references_gui(&m.func.chunk) {
+            return true;
+        }
+    }
+    false
+}
+
+fn payload_is_console_bytecode(exe: &std::path::Path) -> bool {
+    let Ok(Some(entries)) =
+        crate::native::payload::read_filtered(exe, |name| name != RUNTIME_ENTRY)
+    else {
+        return false;
+    };
+    let mut saw_bytecode = false;
+    for (name, bytes) in &entries {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".html")
+            || lower.ends_with(".htm")
+            || lower.ends_with(".matrix")
+            || lower.ends_with(".mt")
+        {
+            return false;
+        }
+        if lower.ends_with(".matrixc") {
+            saw_bytecode = true;
+            match crate::vm::bytecode::deserialize_vmfunc(bytes) {
+                Ok(func) => {
+                    if chunk_references_gui(&func.chunk) {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+    saw_bytecode
 }
 
 /// Hard cap on the bytes read from a child's stdout or stderr. A program that
@@ -3835,6 +3950,25 @@ fn n_type_of(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             std::borrow::Cow::Owned(crate::value::lock_ref(inst).class.name.clone())
         }
         Value::CInstance(inst) => std::borrow::Cow::Owned(inst.lock().unwrap().class.name.clone()),
+        Value::Map(m) => {
+            let guard = m.lock().unwrap();
+            let has_sign = guard
+                .entries
+                .iter()
+                .any(|(k, _)| matches!(k, crate::value::MapKey::Str(s) if s.as_str() == "sign"));
+            let has_limbs = guard
+                .entries
+                .iter()
+                .any(|(k, _)| matches!(k, crate::value::MapKey::Str(s) if s.as_str() == "limbs"));
+            let has_display = guard.entries.iter().any(
+                |(k, _)| matches!(k, crate::value::MapKey::Str(s) if s.as_str() == "__display__"),
+            );
+            if has_sign && has_limbs && has_display {
+                std::borrow::Cow::Borrowed("bigint")
+            } else {
+                std::borrow::Cow::Borrowed("map")
+            }
+        }
         other => std::borrow::Cow::Borrowed(crate::value::type_name(other)),
     };
     Ok(Value::Str(name.as_ref().into()))
@@ -6041,8 +6175,65 @@ fn n_save_npy(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
                 Err(e) => Ok(Value::err(Value::Str(e.into()))),
             }
         }
+        Value::List(l) | Value::VecDyn(l) => {
+            // R15: accept plain 1D numeric lists `[1, 2.5, 3]` and rectangular
+            // 2D numeric lists `[[1, 2], [3, 4]]` in addition to `vector`/`matrix`.
+            let items = l.lock().unwrap().clone_items();
+            let as_f64 = |v: &Value| -> Result<f64, String> {
+                match v {
+                    Value::Int(i) => Ok(*i as f64),
+                    Value::Float(f) => Ok(*f),
+                    other => Err(format!(
+                        "save_npy list elements must be int or float, found {}",
+                        crate::value::type_name(other)
+                    )),
+                }
+            };
+            let (shape, data): (Vec<usize>, Vec<f64>) =
+                if matches!(items.first(), Some(Value::List(_) | Value::VecDyn(_))) {
+                    let rows = items.len();
+                    let mut cols: Option<usize> = None;
+                    let mut flat = Vec::new();
+                    for row_val in &items {
+                        let row = match row_val {
+                            Value::List(r) | Value::VecDyn(r) => r.lock().unwrap().clone_items(),
+                            other => {
+                                return Err(format!(
+                                    "save_npy 2D list rows must all be lists, found {}",
+                                    crate::value::type_name(other)
+                                ))
+                            }
+                        };
+                        match cols {
+                            None => cols = Some(row.len()),
+                            Some(c) if c != row.len() => {
+                                return Err(format!(
+                            "save_npy 2D list must be rectangular (expected {} columns, got {})",
+                            c,
+                            row.len()
+                        ))
+                            }
+                            _ => {}
+                        }
+                        for cell in &row {
+                            flat.push(as_f64(cell)?);
+                        }
+                    }
+                    (vec![rows, cols.unwrap_or(0)], flat)
+                } else {
+                    let mut flat = Vec::with_capacity(items.len());
+                    for cell in &items {
+                        flat.push(as_f64(cell)?);
+                    }
+                    (vec![items.len()], flat)
+                };
+            match collections::misc::save_npy_file(&path, &shape, &data) {
+                Ok(()) => Ok(Value::ok(Value::Null)),
+                Err(e) => Ok(Value::err(Value::Str(e.into()))),
+            }
+        }
         other => Err(format!(
-            "save_npy expects a matrix or vector, found {}",
+            "save_npy expects a matrix, vector, or numeric list, found {}",
             crate::value::type_name(other)
         )),
     }
@@ -6262,8 +6453,26 @@ fn n_unix_ms(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     Ok(Value::Int(datetime::unix_ms()))
 }
 
+/// Normalize a Unix timestamp to seconds (`R5`).
+///
+/// `datetime_parts` and `format_datetime` take Unix seconds (`unix_time()`),
+/// which stays below `1e11` through year `5138`. Callers frequently pass
+/// `unix_ms()` (`~1.7e12`) directly, which previously formatted as year `58895`;
+/// converting values with `|ts| >= 1e11` from milliseconds to seconds fixes
+/// that mismatch while leaving every second-resolution timestamp untouched.
+#[inline]
+fn normalize_unix_timestamp_secs(ts: i64) -> i64 {
+    const MS_THRESHOLD: i64 = 100_000_000_000;
+    if ts.saturating_abs() >= MS_THRESHOLD {
+        ts.div_euclid(1000)
+    } else {
+        ts
+    }
+}
+
 fn n_datetime_parts(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
-    let sec = want_int(&one("datetime_parts", &args)?, "datetime_parts")?;
+    let sec =
+        normalize_unix_timestamp_secs(want_int(&one("datetime_parts", &args)?, "datetime_parts")?);
     // The configured default timezone (`runtime.timezone`) shifts the parts;
     // UTC (the default) keeps the exact pre-configuration behavior.
     let (offset, _abbr) = tz::default_zone(sec).unwrap_or((0, "UTC".to_string()));
@@ -6315,7 +6524,7 @@ fn n_format_datetime(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String
             args.len()
         ));
     }
-    let sec = want_int(&args[0], "format_datetime")?;
+    let sec = normalize_unix_timestamp_secs(want_int(&args[0], "format_datetime")?);
     let fmt = want_str(&args[1], "format_datetime")?;
     // The configured default timezone localizes the output; `%z`/`%Z` name
     // the zone in effect (UTC keeps `+0000`/`UTC`).

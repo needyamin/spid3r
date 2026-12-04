@@ -141,6 +141,63 @@ fn send_cmd(cmd: LoopCmd) {
     wake_pipe();
 }
 
+/// True when the event loop currently has at least one armed socket or timer
+/// watcher. Consulted by the scheduler deadlock watchdog so waiting for a
+/// pending timer/socket callback is never misclassified as a deadlock (`R4`).
+pub(crate) fn has_active_watchers() -> bool {
+    CONTROL
+        .get()
+        .is_some_and(|ctl| ctl.watcher_count.load(Ordering::SeqCst) > 0)
+}
+
+/// Inspect the accepted `(min_arity, max_arity)` of an event-loop callback, or
+/// return `None` for variadic/native callables (`R2/R3`). Rejects non-callables
+/// and functions requiring more than 1 argument at registration time.
+fn validate_event_cb(what: &str, cb: &Value) -> Result<bool, String> {
+    let arity = match cb {
+        Value::Function(f) => {
+            if f.proto.is_variadic {
+                None
+            } else {
+                let max = f.proto.params.len();
+                let min = f
+                    .proto
+                    .params
+                    .iter()
+                    .filter(|p| p.default.is_none())
+                    .count();
+                Some((min, max))
+            }
+        }
+        Value::VFunc(f) => Some((f.min_arity, f.arity)),
+        Value::Cfn(c) => Some((c.min_arity, c.arity)),
+        Value::Native(_) | Value::NativeClosure(_) => None,
+        other => {
+            return Err(format!(
+                "{} expects a callable callback, got {}",
+                what,
+                crate::value::type_name(other)
+            ));
+        }
+    };
+    if let Some((min, max)) = arity {
+        if min > 1 {
+            return Err(format!(
+                "{} callback must accept 0 or 1 argument(s), got function requiring {}",
+                what, min
+            ));
+        }
+        return Ok(max == 0);
+    }
+    Ok(false)
+}
+
+/// Returns `true` when `cb` accepts strictly 0 arguments (`fn() { ... }`).
+#[cfg(not(target_arch = "wasm32"))]
+fn callback_takes_zero_args(cb: &Value) -> bool {
+    validate_event_cb("event_loop", cb).unwrap_or(false)
+}
+
 /// Remove a cancelled timer from the event-loop watcher map without spawning
 /// the loop thread if the event loop has never been started.
 pub(crate) fn unwatch_timer(id: i64) {
@@ -169,7 +226,12 @@ fn dispatch_socket_cb(id: i64, cb: Value, invoker: CallbackInvoker, is_write: bo
         .clone()
         .unwrap_or_else(sched::Scheduler::shared);
     sched.spawn_job(Box::new(move || {
-        let res = invoker(cb, vec![Value::Int(id)]);
+        let cb_args = if callback_takes_zero_args(&cb) {
+            Vec::new()
+        } else {
+            vec![Value::Int(id)]
+        };
+        let res = invoker(cb, cb_args);
         send_cmd(if is_write {
             LoopCmd::RearmWritable(id)
         } else {
@@ -196,15 +258,22 @@ fn dispatch_timer_cb(id: i64, cb: Value, invoker: CallbackInvoker) {
         .unwrap()
         .clone()
         .unwrap_or_else(sched::Scheduler::shared);
-    sched.spawn_job(Box::new(move || match invoker(cb, vec![Value::Int(id)]) {
-        Ok(v) => sched::TaskOutcome {
-            result: Ok(v),
-            thrown: None,
-        },
-        Err(e) => sched::TaskOutcome {
-            result: Err(e),
-            thrown: None,
-        },
+    sched.spawn_job(Box::new(move || {
+        let cb_args = if callback_takes_zero_args(&cb) {
+            Vec::new()
+        } else {
+            vec![Value::Int(id)]
+        };
+        match invoker(cb, cb_args) {
+            Ok(v) => sched::TaskOutcome {
+                result: Ok(v),
+                thrown: None,
+            },
+            Err(e) => sched::TaskOutcome {
+                result: Err(e),
+                thrown: None,
+            },
+        }
     }));
 }
 
@@ -744,6 +813,7 @@ fn n_on_readable(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     if !net::is_open(id) {
         return Err(format!("on_readable: handle {} is not open", id));
     }
+    validate_event_cb("on_readable", &args[1])?;
     let invoker = current_invoker()?;
     send_cmd(LoopCmd::WatchReadable {
         id,
@@ -759,6 +829,7 @@ fn n_on_writable(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     if !net::is_open(id) {
         return Err(format!("on_writable: handle {} is not open", id));
     }
+    validate_event_cb("on_writable", &args[1])?;
     let invoker = current_invoker()?;
     send_cmd(LoopCmd::WatchWritable {
         id,
@@ -774,6 +845,7 @@ fn n_on_timer(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     if !timer::is_pending(id) {
         return Err(format!("on_timer: timer {} is not pending", id));
     }
+    validate_event_cb("on_timer", &args[1])?;
     let invoker = current_invoker()?;
     send_cmd(LoopCmd::WatchTimer {
         id,

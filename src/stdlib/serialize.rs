@@ -80,6 +80,29 @@ fn mp_put_int(out: &mut Vec<u8>, v: i64) {
     }
 }
 
+/// Hidden dunder hooks attached to stdlib numeric maps (`bigint`, `decimal`,
+/// `complex`, `rational`) — mirrors `Value::Map` display filtering so those
+/// maps serialize cleanly through MsgPack and CBOR.
+fn is_hidden_dunder_entry(k: &MapKey, val: &Value) -> bool {
+    let MapKey::Str(s) = k else {
+        return false;
+    };
+    let name = s.as_str();
+    if name == "__display__" {
+        return true;
+    }
+    name.starts_with("__")
+        && name.ends_with("__")
+        && matches!(
+            val,
+            Value::Function(_)
+                | Value::VFunc(_)
+                | Value::Cfn(_)
+                | Value::Native(_)
+                | Value::NativeClosure(_)
+        )
+}
+
 fn msgpack_encode_into(v: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), String> {
     if depth > MAX_DEPTH {
         return Err(too_deep());
@@ -125,7 +148,12 @@ fn msgpack_encode_into(v: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(),
             }
         }
         Value::Map(m) => {
-            let pairs = entries_of(m);
+            // Skip hidden operator/display dunder hooks (e.g. bigint/decimal/complex maps)
+            // so structured numeric stdlib values encode cleanly without failing on function hooks.
+            let pairs: Vec<(MapKey, Value)> = entries_of(m)
+                .into_iter()
+                .filter(|(k, val)| !is_hidden_dunder_entry(k, val))
+                .collect();
             let n = pairs.len();
             if n < 16 {
                 out.push(0x80 | n as u8);
@@ -400,7 +428,10 @@ fn cbor_encode_into(v: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), St
             }
         }
         Value::Map(m) => {
-            let pairs = entries_of(m);
+            let pairs: Vec<(MapKey, Value)> = entries_of(m)
+                .into_iter()
+                .filter(|(k, val)| !is_hidden_dunder_entry(k, val))
+                .collect();
             cbor_head(out, 5, pairs.len() as u64);
             for (k, val) in pairs.iter() {
                 match k {

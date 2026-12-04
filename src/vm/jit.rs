@@ -308,6 +308,29 @@ fn bitwise_kind_of_name(name: &str) -> Option<u8> {
     }
 }
 
+/// Maximum decoded instructions in a single function eligible for Tier-1 JIT
+/// compilation (`J2/J5`: raised from 512 to 2048 so medium hot functions promote
+/// while keeping ORC compile time bounded).
+#[cfg(feature = "native")]
+const MAX_JIT_INSTS: usize = 2048;
+
+#[cfg(feature = "native")]
+fn jit_trace_enabled() -> bool {
+    if std::env::var_os("SPID3R_JIT_TRACE").is_some_and(|v| !v.is_empty() && v != "0") {
+        return true;
+    }
+    crate::config::snapshot().bool_of("debug.enabled")
+}
+
+#[cfg(feature = "native")]
+fn jit_trace(msg: impl std::fmt::Display) {
+    if jit_trace_enabled() {
+        let line = format!("[jit] {}", msg);
+        crate::logging::record("jit", &line);
+        eprintln!("{}", line);
+    }
+}
+
 #[cfg(feature = "native")]
 fn analyze_chunk(
     chunk: &Chunk,
@@ -315,7 +338,15 @@ fn analyze_chunk(
     fn_name: Option<&str>,
     arity: usize,
 ) -> Option<Analysis> {
-    if arity > MAX_JIT_ARITY || dec.insts.is_empty() || dec.insts.len() > 512 {
+    if arity > MAX_JIT_ARITY || dec.insts.is_empty() || dec.insts.len() > MAX_JIT_INSTS {
+        if dec.insts.len() > MAX_JIT_INSTS {
+            jit_trace(format_args!(
+                "skip fn '{}': {} insts exceeds MAX_JIT_INSTS ({})",
+                fn_name.unwrap_or("<anon>"),
+                dec.insts.len(),
+                MAX_JIT_INSTS
+            ));
+        }
         return None;
     }
 
@@ -2241,7 +2272,7 @@ pub fn compile_chunk(
 
     let mut deopt_points: Vec<JitDeoptPoint> = Vec::new();
 
-    let native = orc::compile_module(base_name, est_bytes, code_cache_mb, |b, sym| {
+    let native = match orc::compile_module(base_name, est_bytes, code_cache_mb, |b, sym| {
         let ptr_ty = b.ty_ptr();
         let i64_ty = b.ty_i64();
         let fty = b.fn_type(
@@ -2272,8 +2303,21 @@ pub fn compile_chunk(
             return Err("unsupported opcode encountered during JIT lowering".to_string());
         }
         Ok(())
-    })
-    .ok()?;
+    }) {
+        Ok(native) => {
+            jit_trace(format_args!(
+                "compiled fn '{}' ({} insts, {} deopt points)",
+                base_name,
+                n,
+                deopt_points.len()
+            ));
+            native
+        }
+        Err(e) => {
+            jit_trace(format_args!("fallback fn '{}': {}", base_name, e));
+            return None;
+        }
+    };
 
     Some(Arc::new(CompiledJitFn {
         native,
@@ -3004,7 +3048,7 @@ where
         .unwrap_or_default();
     let mut deopt_points: Vec<JitDeoptPoint> = Vec::new();
 
-    let native = orc::compile_module("osr", est_bytes, code_cache_mb, |b, sym| {
+    let native = match orc::compile_module("osr", est_bytes, code_cache_mb, |b, sym| {
         let ptr_ty = b.ty_ptr();
         let i64_ty = b.ty_i64();
         let fty = b.fn_type(
@@ -3080,8 +3124,21 @@ where
             return Err("unsupported opcode encountered during OSR lowering".to_string());
         }
         Ok(())
-    })
-    .ok()?;
+    }) {
+        Ok(native) => {
+            jit_trace(format_args!(
+                "compiled OSR loop @pc={} ({} insts, {} deopt points)",
+                header_pc,
+                end_pc_excl - header_pc,
+                deopt_points.len()
+            ));
+            native
+        }
+        Err(e) => {
+            jit_trace(format_args!("fallback OSR loop @pc={}: {}", header_pc, e));
+            return None;
+        }
+    };
 
     Some(Arc::new(CompiledOsrLoop {
         native,

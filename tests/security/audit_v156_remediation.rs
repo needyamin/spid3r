@@ -635,32 +635,337 @@ fn main() {
 }
 
 // ============================================================================
-// Phase 2 — Runtime & Concurrency (un-ignore as fixed)
+// Phase 2 — Time, Concurrency & Packaging Runtime (ACTIVE)
 // ============================================================================
 
 #[test]
-#[ignore = "Phase 2 (N4): unjoined throwing task error silently swallowed"]
+fn phase2_r5_format_datetime_and_datetime_parts_normalize_unix_ms() {
+    let td = TempDir::new("r5_time");
+    let prog = td.write(
+        "time_check.matrix",
+        r#"fn main() {
+    let s = unix_time();
+    let ms = unix_ms();
+    let y_sec = format_datetime(s, "%Y-%m-%d");
+    let y_ms = format_datetime(ms, "%Y-%m-%d");
+    assert_eq(y_sec, y_ms);
+    assert_eq(datetime_parts(s)["year"], datetime_parts(ms)["year"]);
+    assert_eq(format_datetime(0, "%Y-%m-%d"), "1970-01-01");
+    assert_eq(format_datetime(1761000000, "%F %T"), "2025-10-20 22:40:00");
+    assert_eq(format_datetime(1761000000000, "%F %T"), "2025-10-20 22:40:00");
+    println("ok");
+    return 0;
+}
+"#,
+    );
+    for engine in ["vm", "tree"] {
+        let out = run_spid3r(
+            &["run", "--engine", engine, prog.to_str().unwrap()],
+            None,
+            &[],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "engine={engine} failed: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+    }
+}
+
+#[test]
+fn phase2_r4_deadlock_abort_fires_on_spawned_recv_and_join() {
+    let td = TempDir::new("r4_deadlock");
+    let ini = td.write("deadlock.ini", "[spid3r]\ndeadlock_abort = true\n");
+    let prog = td.write(
+        "deadlock.matrix",
+        r#"fn main() {
+    let ch = channel();
+    println("before_deadlock");
+    let t = spawn(fn() {
+        let v = ch.recv();
+        println(v);
+    });
+    t.join();
+    println("unreachable");
+    return 0;
+}
+"#,
+    );
+    for engine in ["vm", "tree"] {
+        let started = std::time::Instant::now();
+        let out = run_spid3r(
+            &["run", "--engine", engine, prog.to_str().unwrap()],
+            None,
+            &[("SPID3R_INI", ini.to_str().unwrap())],
+        );
+        let elapsed = started.elapsed();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "engine={engine} expected exit 1; stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            stderr.contains("deadlock"),
+            "engine={engine} expected deadlock diagnostic on stderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("before_deadlock"),
+            "engine={engine} expected stdout flushed before deadlock abort:\n{stdout}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "engine={engine} deadlock abort took too long: {elapsed:?}"
+        );
+    }
+}
+
+#[test]
 fn phase2_n4_unjoined_task_throw_reported_to_stderr() {
     let td = TempDir::new("n4_throw");
     let prog = td.write(
         "unjoined.matrix",
         "fn main() { spawn(fn() { throw \"boom\"; }); println(\"main_done\"); return 0; }\n",
     );
-    let out = run_spid3r(&["run", prog.to_str().unwrap()], None, &[]);
+    for engine in ["vm", "tree"] {
+        let out = run_spid3r(
+            &["run", "--engine", engine, prog.to_str().unwrap()],
+            None,
+            &[],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("boom") && stderr.contains("unhandled error in unjoined task"),
+            "engine={engine} expected unjoined throw on stderr, got: {stderr}"
+        );
+    }
+
+    // A task whose error IS observed via try/catch around t.join() must NOT
+    // trigger an unhandled unjoined-task message.
+    let joined_prog = td.write(
+        "joined.matrix",
+        r#"fn main() {
+    let t = spawn(fn() { throw "handled_boom"; });
+    try { t.join(); } catch e { println("caught:" + string(e)); }
+    return 0;
+}
+"#,
+    );
+    let out = run_spid3r(&["run", joined_prog.to_str().unwrap()], None, &[]);
+    assert!(out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("boom"),
-        "expected unjoined throw on stderr, got: {stderr}"
+        !stderr.contains("unhandled error in unjoined task"),
+        "joined task error must not be reported as unhandled:\n{stderr}"
+    );
+}
+
+#[test]
+fn phase2_r2_r3_event_loop_supports_zero_arg_and_rejects_bad_arity() {
+    let td = TempDir::new("r2_r3_zero_arg");
+    let prog = td.write(
+        "zero_arg_timer.matrix",
+        r#"fn main() {
+    let c = atomic_int(0);
+    let id = after_ms(10);
+    on_timer(id, fn() {
+        c.fetch_add(1);
+        event_loop_stop();
+    });
+    event_loop_run();
+    println(c.load());
+    return 0;
+}
+"#,
+    );
+    for engine in ["vm", "tree"] {
+        let out = run_spid3r(
+            &["run", "--engine", engine, prog.to_str().unwrap()],
+            None,
+            &[],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "engine={engine} failed: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1");
+    }
+
+    // 2-arg callback must fail loudly at registration time instead of silently failing later.
+    let bad_prog = td.write(
+        "two_arg_timer.matrix",
+        r#"fn main() {
+    let id = after_ms(10);
+    on_timer(id, fn(a, b) { println(a); println(b); });
+    event_loop_run();
+    return 0;
+}
+"#,
+    );
+    let bad_out = run_spid3r(&["run", bad_prog.to_str().unwrap()], None, &[]);
+    assert_eq!(bad_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad_out.stderr).contains("0 or 1 argument"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_out.stderr)
+    );
+}
+
+#[test]
+fn phase2_r18_spawn_shared_mutable_capture_lint() {
+    let td = TempDir::new("r18_lint");
+    let racy = td.write(
+        "racy.matrix",
+        r#"fn main() {
+    let m = {"n": 0};
+    let t = spawn(fn() {
+        m["n"] = m["n"] + 1;
+    });
+    t.join();
+    println(m["n"]);
+    return 0;
+}
+"#,
+    );
+    let warn_out = run_spid3r(
+        &["check", "--deny-warnings", racy.to_str().unwrap()],
+        None,
+        &[],
+    );
+    assert_eq!(
+        warn_out.status.code(),
+        Some(1),
+        "racy spawn capture must trigger shared-mutable-capture warning under --deny-warnings"
+    );
+    let warn_err = String::from_utf8_lossy(&warn_out.stderr);
+    assert!(
+        warn_err.contains("mutated inside 'spawn'") && warn_err.contains("atomic_int()"),
+        "stderr: {warn_err}"
+    );
+
+    // Suppressible via `--allow shared-mutable-capture`.
+    let allowed = run_spid3r(
+        &[
+            "check",
+            "--deny-warnings",
+            "--allow",
+            "shared-mutable-capture",
+            racy.to_str().unwrap(),
+        ],
+        None,
+        &[],
+    );
+    assert!(
+        allowed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+
+    // Synchronized primitives (`atomic_int`, `mutex`, `channel`) must NOT trigger the warning.
+    let safe = td.write(
+        "safe.matrix",
+        r#"fn main() {
+    let a = atomic_int(0);
+    let mu = mutex(0);
+    let ch = channel();
+    let t = spawn(fn() {
+        a.fetch_add(1);
+        mu.set(1);
+        ch.send(42);
+    });
+    t.join();
+    println(a.load() + mu.lock() + ch.recv());
+    mu.unlock();
+    return 0;
+}
+"#,
+    );
+    let safe_out = run_spid3r(
+        &["check", "--deny-warnings", safe.to_str().unwrap()],
+        None,
+        &[],
+    );
+    assert!(
+        safe_out.status.success(),
+        "synchronized primitives must not warn:\n{}",
+        String::from_utf8_lossy(&safe_out.stderr)
+    );
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn phase2_r13b_build_bytecode_rejects_flag_as_value() {
+    let td = TempDir::new("r13b_flag");
+    let prog = td.write("hi.matrix", "fn main() { println(1); return 0; }\n");
+    let out = run_spid3r(
+        &[
+            "build",
+            prog.to_str().unwrap(),
+            "--bytecode",
+            "--bundle-runtime",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("got flag '--bundle-runtime'"),
+        "expected clear flag-value guard error:\n{stderr}"
+    );
+}
+
+#[test]
+fn phase2_r9_exec_payload_runs_embedded_console_bytecode() {
+    let td = TempDir::new("r9_exec_payload");
+    let prog = td.write(
+        "cli_app.matrix",
+        "fn main() { println(\"payload_ok:\" + args().join(\",\")); return 0; }\n",
+    );
+    let bc = td.path.join("cli_app.matrixc");
+    let c = run_spid3r(
+        &[
+            "compile",
+            prog.to_str().unwrap(),
+            "-o",
+            bc.to_str().unwrap(),
+        ],
+        None,
+        &[],
+    );
+    assert!(c.status.success());
+
+    // Build a synthetic host file with an embedded `.matrixc` payload trailer
+    // and verify `spid3r exec --payload` executes it cleanly with arg forwarding.
+    let fake_exe = td.path.join("cli_app.exe");
+    std::fs::write(&fake_exe, b"MZ_STUB_HOST").unwrap();
+    let bc_bytes = std::fs::read(&bc).unwrap();
+    spid3r_lang::native::payload::append(&fake_exe, &[("main.matrixc".to_string(), bc_bytes)])
+        .unwrap();
+
+    let out = run_spid3r(
+        &[
+            "exec",
+            "--payload",
+            fake_exe.to_str().unwrap(),
+            "--",
+            "alpha",
+            "beta",
+        ],
+        None,
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "payload_ok:alpha,beta"
     );
 }
 
 // ============================================================================
-// Phase 3 — Tier-1 JIT Stability (un-ignore as fixed)
+// Phase 3 — Tier-1 JIT Stability & Cross-Engine Performance (ACTIVE)
 // ============================================================================
 
 #[cfg(feature = "native")]
 #[test]
-#[ignore = "Phase 3 (J1): LLVM instcombine fixpoint abort on while (k*k)%101 under --jit=eager"]
 fn phase3_j1_jit_while_k_sq_mod_101_does_not_abort() {
     let td = TempDir::new("j1_jit");
     let prog = td.write(
@@ -677,19 +982,144 @@ fn phase3_j1_jit_while_k_sq_mod_101_does_not_abort() {
 }
 "#,
     );
-    let out = run_spid3r(&["run", "--jit=eager", prog.to_str().unwrap()], None, &[]);
+    let out = run_spid3r(
+        &["run", "--jit=eager", prog.to_str().unwrap()],
+        None,
+        &[("SPID3R_JIT_TRACE", "1")],
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stderr: {stderr}");
     assert_eq!(stdout.trim(), "250000195");
+    assert!(
+        stderr.contains("[jit]"),
+        "expected JIT trace output when SPID3R_JIT_TRACE=1:\n{stderr}"
+    );
+}
+
+#[test]
+fn phase3_j2_run_help_documents_jit_flag() {
+    let out = run_spid3r(&["run", "--help"], None, &[]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("--jit[=off|auto|eager]"),
+        "expected --jit option in `spid3r run --help`:\n{stdout}"
+    );
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn phase3_op1_aot_unboxed_list_get_set_parity_and_bounds() {
+    let td = TempDir::new("op1_list_get_set");
+    let prog = td.write(
+        "list_get_set.matrix",
+        r#"fn sum_boxed(xs: list<int>) -> int {
+    let s = 0;
+    let i = 0;
+    while i < xs.len() {
+        s = s + xs.get(i);
+        i = i + 1;
+    }
+    return s;
+}
+fn main() {
+    let xs = [];
+    for i in 0..10 {
+        xs.push(i * 2);
+    }
+    xs.set(3, 99);
+    let u_sum = 0;
+    for i in 0..xs.len() {
+        u_sum = u_sum + xs.get(i);
+    }
+    let neg_err = false;
+    try { let _ = xs.get(-1); } catch e { neg_err = true; }
+    let oob_err = false;
+    try { let _ = xs.get(99); } catch e { oob_err = true; }
+    let set_neg_err = false;
+    try { xs.set(-1, 5); } catch e { set_neg_err = true; }
+
+    let fs = [1.5, 2.5, 3.0];
+    fs.set(1, 4.5);
+    let f_sum = fs.get(0) + fs.get(1) + fs.get(2);
+
+    let bx = [10, 20, 30];
+    bx.set(1, 25);
+    let b_sum = sum_boxed(bx);
+
+    println(string(u_sum) + "|" + string(f_sum) + "|" + string(b_sum) + "|" + string(neg_err) + "|" + string(oob_err) + "|" + string(set_neg_err));
+    return 0;
+}
+"#,
+    );
+    let expected = "183|9.0|65|true|true|true";
+    for engine in ["vm", "tree", "native"] {
+        let out = run_spid3r(
+            &["run", "--engine", engine, prog.to_str().unwrap()],
+            None,
+            &[],
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "engine={engine} failed: {stderr}");
+        assert_eq!(stdout, expected, "engine={engine} mismatch");
+    }
+}
+
+#[test]
+fn phase3_r15_ifft_accepts_fft_map_and_save_npy_accepts_lists() {
+    let td = TempDir::new("r15_signal_npy");
+    let npy1 = td.path.join("vec1d.npy");
+    let npy2 = td.path.join("mat2d.npy");
+    let prog = td.write(
+        "signal_npy.matrix",
+        &format!(
+            r#"fn main() {{
+    let x = [1.0, 2.0, 3.0, 4.0];
+    let f = fft(x);
+    let inv = ifft(f);
+    assert(abs(inv["re"][0] - 1.0) < 0.0001);
+    assert(abs(inv["re"][1] - 2.0) < 0.0001);
+    assert(abs(inv["re"][2] - 3.0) < 0.0001);
+    assert(abs(inv["re"][3] - 4.0) < 0.0001);
+
+    let r1 = save_npy("{p1}", [1, 2.5, 3]);
+    assert(r1.is_ok());
+    let l1 = load_npy("{p1}").unwrap();
+    assert_eq(l1.len(), 3);
+
+    let r2 = save_npy("{p2}", [[1, 2], [3, 4]]);
+    assert(r2.is_ok());
+    let l2 = load_npy("{p2}").unwrap();
+    assert_eq(l2.rows(), 2);
+    assert_eq(l2.cols(), 2);
+
+    println("ok");
+    return 0;
+}}
+"#,
+            p1 = npy1.to_string_lossy().replace('\\', "/"),
+            p2 = npy2.to_string_lossy().replace('\\', "/")
+        ),
+    );
+    for engine in ["vm", "tree"] {
+        let out = run_spid3r(
+            &["run", "--engine", engine, prog.to_str().unwrap()],
+            None,
+            &[],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "engine={engine} failed: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+    }
 }
 
 // ============================================================================
-// Phase 4 — Semantic Checker & CLI Parity (un-ignore as fixed)
+// Phase 4 — Semantic Checker, CLI Parity & Non-Breaking DX
 // ============================================================================
 
 #[test]
-#[ignore = "Phase 4 (N12): class extends Interface passes check"]
 fn phase4_n12_class_extends_interface_fails_check() {
     let td = TempDir::new("n12_iface");
     let prog = td.write(
@@ -697,11 +1127,15 @@ fn phase4_n12_class_extends_interface_fails_check() {
         "interface G { public fn greet(self) -> string; }\nclass C extends G { public fn greet(self) -> string { return \"hi\"; } }\nfn main() { return 0; }\n",
     );
     let out = run_spid3r(&["check", prog.to_str().unwrap()], None, &[]);
-    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("cannot extend interface") && stderr.contains("implements G"),
+        "expected implements hint, got: {stderr}"
+    );
 }
 
 #[test]
-#[ignore = "Phase 4 (N10): for-in over int passes check"]
 fn phase4_n10_for_in_non_iterable_fails_check() {
     let td = TempDir::new("n10_forin");
     let prog = td.write(
@@ -709,11 +1143,15 @@ fn phase4_n10_for_in_non_iterable_fails_check() {
         "fn main() { for i in 10 { println(i); } return 0; }\n",
     );
     let out = run_spid3r(&["check", prog.to_str().unwrap()], None, &[]);
-    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("non-iterable"),
+        "expected non-iterable diagnostic, got: {stderr}"
+    );
 }
 
 #[test]
-#[ignore = "Phase 4 (N25): unused variable 'self' false positive on methods"]
 fn phase4_n25_unused_self_not_warned() {
     let td = TempDir::new("n25_self");
     let prog = td.write(
@@ -730,7 +1168,42 @@ fn phase4_n25_unused_self_not_warned() {
 }
 
 #[test]
-#[ignore = "Phase 4 (N18): check --json prints empty stdout on clean file"]
+fn phase4_n24_result_in_interpolation_and_println_warns() {
+    let td = TempDir::new("n24_res");
+    let p_interp = td.write(
+        "interp.matrix",
+        "fn main() {\n    let r = cwd();\n    let s = \"dir={r}\";\n    println(s);\n    return 0;\n}\n",
+    );
+    let out1 = run_spid3r(
+        &["check", "--deny-warnings", p_interp.to_str().unwrap()],
+        None,
+        &[],
+    );
+    let err1 = String::from_utf8_lossy(&out1.stderr);
+    assert_eq!(out1.status.code(), Some(1), "expected warning: {err1}");
+    assert!(
+        err1.contains("interpolating a result"),
+        "expected interpolation warning, got: {err1}"
+    );
+
+    let p_print = td.write(
+        "print_res.matrix",
+        "fn main() {\n    let r = cwd();\n    println(r);\n    return 0;\n}\n",
+    );
+    let out2 = run_spid3r(
+        &["check", "--deny-warnings", p_print.to_str().unwrap()],
+        None,
+        &[],
+    );
+    let err2 = String::from_utf8_lossy(&out2.stderr);
+    assert_eq!(out2.status.code(), Some(1), "expected warning: {err2}");
+    assert!(
+        err2.contains("passing a result directly to println()"),
+        "expected println result warning, got: {err2}"
+    );
+}
+
+#[test]
 fn phase4_n18_check_json_clean_emits_valid_json() {
     let td = TempDir::new("n18_json");
     let prog = td.write("clean.matrix", "fn main() { return 0; }\n");
@@ -741,4 +1214,110 @@ fn phase4_n18_check_json_clean_emits_valid_json() {
         stdout.trim().starts_with('{') && stdout.contains("\"ok\""),
         "expected JSON document on stdout, got: {stdout:?}"
     );
+}
+
+#[test]
+fn phase4_f14b_binary_file_exits_compile_error_code_1() {
+    let td = TempDir::new("f14b_bin");
+    let bin_path = td.path.join("garbage.matrix");
+    std::fs::write(&bin_path, [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
+    let out = run_spid3r(&["check", bin_path.to_str().unwrap()], None, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "non-UTF-8 source should exit 1 (lexer error), stderr: {stderr}"
+    );
+    assert!(stderr.contains("not valid UTF-8"), "stderr: {stderr}");
+}
+
+#[test]
+fn phase4_lang_dx_diagnostics_and_features() {
+    let td = TempDir::new("p4_lang");
+
+    // 1. Levenshtein "did you mean" suggestion on unknown name
+    let typo = td.write("typo.matrix", "fn main() { printlne(\"hi\"); return 0; }\n");
+    let out_typo = run_spid3r(&["check", typo.to_str().unwrap()], None, &[]);
+    let err_typo = String::from_utf8_lossy(&out_typo.stderr);
+    assert_eq!(out_typo.status.code(), Some(1));
+    assert!(
+        err_typo.contains("did you mean 'println'?"),
+        "expected Levenshtein hint, got: {err_typo}"
+    );
+
+    // 2. spawn work() hint when calling non-callable return type
+    let bad_spawn = td.write(
+        "bad_spawn.matrix",
+        "fn work() -> int { return 1; }\nfn main() { let t = spawn work(); t.join(); return 0; }\n",
+    );
+    let out_spawn = run_spid3r(&["check", bad_spawn.to_str().unwrap()], None, &[]);
+    let err_spawn = String::from_utf8_lossy(&out_spawn.stderr);
+    assert_eq!(out_spawn.status.code(), Some(1));
+    assert!(
+        err_spawn.contains("spawn expects a function or closure")
+            && err_spawn.contains("spawn fn()"),
+        "expected spawn closure hint, got: {err_spawn}"
+    );
+
+    // 3. channel.close() / is_closed(), bigint type_of + CBOR/MsgPack,
+    //    write_file append, and recursive let fn — verified across VM & tree
+    let append_path = td.path.join("log.txt");
+    let prog = td.write(
+        "dx_rt.matrix",
+        &format!(
+            r#"import "bigint" as bi;
+fn main() {{
+    // channel.close() & is_closed()
+    let ch = channel();
+    assert_eq(ch.is_closed(), false);
+    ch.send(42);
+    ch.close();
+    assert_eq(ch.is_closed(), true);
+    assert_eq(ch.recv(), 42);
+    assert_eq(ch.recv(), null);
+    let send_failed = false;
+    try {{
+        ch.send(99);
+    }} catch (e) {{
+        send_failed = true;
+    }}
+    assert(send_failed);
+
+    // bigint type_of + CBOR / MsgPack encoding
+    let n = bi.from_string("12345678901234567890");
+    assert_eq(type_of(n), "bigint");
+    let cb = cbor_encode(n);
+    assert(len(cb) > 0);
+    let mp = msgpack_encode(n);
+    assert(len(mp) > 0);
+
+    // write_file append option
+    assert(write_file("{p}", "a\n").is_ok());
+    assert(write_file("{p}", "b\n", map("append", true)).is_ok());
+    assert_eq(read_file("{p}").unwrap(), "a\nb\n");
+
+    // recursive let fn
+    let fact = fn(k) {{
+        if k <= 1 {{ return 1; }}
+        return k * fact(k - 1);
+    }};
+    assert_eq(fact(5), 120);
+
+    println("ok");
+    return 0;
+}}
+"#,
+            p = append_path.to_string_lossy().replace('\\', "/")
+        ),
+    );
+    for engine in ["vm", "tree"] {
+        let out = run_spid3r(
+            &["run", "--engine", engine, prog.to_str().unwrap()],
+            None,
+            &[],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "engine={engine} failed: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+    }
 }

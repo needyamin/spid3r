@@ -1739,6 +1739,13 @@ public fn check_program(st, prog) {
             }
             if s[5] != null {
                 let parent = s[5];
+                if interfaces_of(st).has(parent) {
+                    chk_err(
+                        st,
+                        s[10],
+                        "class '" + s[2] + "' cannot extend interface '" + parent + "' (use 'implements " + parent + "' instead)"
+                    );
+                }
                 if parent != "Object" and not seen.has(parent) and not classes_of(st).has(parent) {
                     chk_err(st, s[10], "parent class '" + parent + "' is not declared");
                 }
@@ -2184,6 +2191,15 @@ fn check_stmt(st, s) {
     }
     if tag == "ForIn" {
         check_expr(st, s[3]);
+        let it = chk_type_of(st, s[3]);
+        let it_tag = it[0];
+        if it_tag == "Int" or it_tag == "Float" or it_tag == "Bool" or it_tag == "Null" or it_tag == "Fn" {
+            chk_err(
+                st,
+                nsp(s[3]),
+                "cannot iterate over non-iterable type '" + ty_name(it) + "' in for-in loop"
+            );
+        }
         push_scope(st);
         chk_alloc_local_slots(st, 2, stmt_span(s));
         declare(
@@ -2665,7 +2681,7 @@ fn check_class_stmt(st, s) {
                 c[2]],
                 false,
                 "local",
-                false,
+                true,
                 null]
             );
             let names = map();
@@ -2702,7 +2718,7 @@ fn check_class_stmt(st, s) {
                 c[2]],
                 false,
                 "local",
-                false,
+                true,
                 null]
             );
             let names = map();
@@ -2783,6 +2799,16 @@ fn check_let(st, s, is_const) {
             cls = s[3][1];
         }
     }
+    let pre_rec = not is_const and s[2] != "_" and s[4] != null and s[4][0] == "Fn" and lookup(st, s[2]) == null and not funcs_of(st).has(s[2]);
+    if pre_rec {
+        let pre_ty = null;
+        if s[3] != null {
+            pre_ty = resolve_type(st, s[3]);
+        } else {
+            pre_ty = fn_value_type(st, s[4]);
+        }
+        declare(st, s[2], s[5], [false, cls, pre_ty, false, "local", false, null]);
+    }
     if s[4] != null {
         check_expr(st, s[4]);
     }
@@ -2808,7 +2834,9 @@ fn check_let(st, s, is_const) {
     } else if s[4] != null {
         tyo = fn_value_type(st, s[4]);
     }
-    declare(st, s[2], s[5], [is_const, cls, tyo, false, "local", false, null]);
+    if not pre_rec {
+        declare(st, s[2], s[5], [is_const, cls, tyo, false, "local", false, null]);
+    }
     if s[4] != null {
         let vt = chk_type_of(st, s[4]);
         if is_const {

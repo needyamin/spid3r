@@ -110,6 +110,7 @@ pub enum Lint {
     BuiltinShadow,
     VoidMethodResult,
     ResultInString,
+    SharedMutableCapture,
 }
 
 impl Lint {
@@ -125,6 +126,7 @@ impl Lint {
             Lint::BuiltinShadow => "builtin-shadow",
             Lint::VoidMethodResult => "void-method-result",
             Lint::ResultInString => "result-in-string",
+            Lint::SharedMutableCapture => "shared-mutable-capture",
         }
     }
 }
@@ -279,6 +281,7 @@ impl Diagnostic {
                 Lint::BuiltinShadow => "E1396",
                 Lint::VoidMethodResult => "E1397",
                 Lint::ResultInString => "E1398",
+                Lint::SharedMutableCapture => "E1399",
                 Lint::None => {
                     if self.message.contains("unknown name") {
                         "E1301"

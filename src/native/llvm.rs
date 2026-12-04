@@ -1505,12 +1505,14 @@ pub mod orc {
         }
 
         // Run the lightweight ~1 ms Tier-1 pass pipeline verified in Spike S1.
+        // J1: use `instcombine<no-verify-fixpoint>` so LLVM 23 never calls
+        // `report_fatal_error` on non-convergent checked-overflow/modulo IR.
         // SAFETY: `ir.module` is verified and `sess.tm` is valid under the session lock.
         let pass_err = unsafe {
             let opts = LLVMCreatePassBuilderOptions();
             let err = LLVMRunPasses(
                 ir.module,
-                c"function(mem2reg),cgscc(inline),function(mem2reg,instcombine,simplifycfg,gvn)"
+                c"function(mem2reg),cgscc(inline),function(mem2reg,instcombine<no-verify-fixpoint>,simplifycfg,gvn)"
                     .as_ptr(),
                 sess.tm,
                 opts,

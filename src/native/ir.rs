@@ -2702,12 +2702,21 @@ fn is_pure_int_expr_with_strs(
         }
         Expr::Method {
             object, name, args, ..
-        } if args.is_empty() => {
+        } => {
             if let Expr::Ident(n, _) = &**object {
-                match ulists.get(n) {
-                    Some(UnboxedElem::I64) => name == "len" || name == "pop",
-                    Some(UnboxedElem::F64) => name == "len",
-                    None => name == "len" && str_vars.contains(n),
+                if args.is_empty() {
+                    match ulists.get(n) {
+                        Some(UnboxedElem::I64) => name == "len" || name == "pop",
+                        Some(UnboxedElem::F64) => name == "len",
+                        None => name == "len" && str_vars.contains(n),
+                    }
+                } else if args.len() == 1 && name == "get" {
+                    ulists.get(n) == Some(&UnboxedElem::I64)
+                        && is_pure_int_expr_with_strs(
+                            &args[0], int_vars, ulists, str_vars, raw_fns, shadowed,
+                        )
+                } else {
+                    false
                 }
             } else {
                 false
@@ -3269,6 +3278,12 @@ fn is_pure_float_expr(
         } if args.is_empty() && name == "pop" => {
             matches!(&**object, Expr::Ident(n, _) if ulists.get(n) == Some(&UnboxedElem::F64))
         }
+        Expr::Method {
+            object, name, args, ..
+        } if args.len() == 1 && name == "get" => {
+            matches!(&**object, Expr::Ident(n, _) if ulists.get(n) == Some(&UnboxedElem::F64))
+                && is_pure_int_expr(&args[0], int_vars, ulists)
+        }
         _ => false,
     }
 }
@@ -3381,7 +3396,7 @@ fn ulist_mutated_in_stmts(stmts: &[Stmt], name: &str) -> bool {
                 ..
             } => {
                 if matches!(&**object, Expr::Ident(v, _) if v == name)
-                    && matches!(mname.as_str(), "push" | "pop")
+                    && matches!(mname.as_str(), "push" | "pop" | "set")
                 {
                     return true;
                 }
@@ -3732,6 +3747,11 @@ fn analyze_unboxed_lists(
                             && args.len() == 1
                             && (!inferred_ints.contains(vname)
                                 || is_pure_int_expr(&args[0], int_locals, &HashMap::new())))
+                            || (name == "get" && args.len() == 1)
+                            || (name == "set"
+                                && args.len() == 2
+                                && (!inferred_ints.contains(vname)
+                                    || is_pure_int_expr(&args[1], int_locals, &HashMap::new())))
                             || ((name == "len" || name == "pop") && args.is_empty()))
                     {
                         allowed_id_ptr.insert(&**object as *const Expr as usize);
@@ -5327,6 +5347,14 @@ impl<'ctx> Ir<'ctx> {
                             }
                             _ => {}
                         }
+                    } else if args.len() == 1 && name == "get" {
+                        if matches!(
+                            self.lookup(vname),
+                            Some(VarLoc::UListI64(_)) | Some(VarLoc::RowViewI64 { .. })
+                        ) && self.is_int_expr(&args[0])
+                        {
+                            return true;
+                        }
                     }
                 }
                 false
@@ -5462,6 +5490,17 @@ impl<'ctx> Ir<'ctx> {
                 }
                 false
             }
+            Expr::Method {
+                object, name, args, ..
+            } if args.len() == 1 && name == "get" => {
+                if let Expr::Ident(vname, _) = &**object {
+                    return matches!(
+                        self.lookup(vname),
+                        Some(VarLoc::UListF64(_)) | Some(VarLoc::RowViewF64 { .. })
+                    ) && self.is_int_expr(&args[0]);
+                }
+                false
+            }
             Expr::Call {
                 callee,
                 type_args,
@@ -5534,10 +5573,42 @@ impl<'ctx> Ir<'ctx> {
             .into_int_value()
     }
 
+    /// Emit a cold negative-index guard on `list.get` / `list.set` slow paths
+    /// so `xs.get(-1)` throws identically to `VecData::method` instead of
+    /// wrapping like `xs[-1]` (`OP1`).
+    fn emit_nonneg_index_guard(&mut self, idx: inkwell::values::IntValue<'ctx>, method: &str) {
+        let is_neg = self
+            .builder
+            .build_int_compare(IntPredicate::SLT, idx, self.i64c(0), "ul.neg")
+            .unwrap();
+        let neg_bb = self.new_block("ul.neg_err");
+        let oob_bb = self.new_block("ul.oob");
+        self.builder
+            .build_conditional_branch(is_neg, neg_bb, oob_bb)
+            .unwrap();
+        self.builder.position_at_end(neg_bb);
+        let msg = format!("{method} expects a non-negative integer");
+        let s = self.v_str(&msg);
+        let tf = self.tramp("spid3r_throw", &[self.ptr_ty().into()], None);
+        self.emit_call(tf, &[s.into()], "");
+        self.throw_guard();
+        self.br_to(oob_bb);
+        self.builder.position_at_end(oob_bb);
+    }
+
     fn emit_ulist_i64_get_inline(
         &mut self,
         ul_ptr: PointerValue<'ctx>,
         idx: inkwell::values::IntValue<'ctx>,
+    ) -> IrResult<inkwell::values::IntValue<'ctx>> {
+        self.emit_ulist_i64_get_inline_mode(ul_ptr, idx, true)
+    }
+
+    fn emit_ulist_i64_get_inline_mode(
+        &mut self,
+        ul_ptr: PointerValue<'ctx>,
+        idx: inkwell::values::IntValue<'ctx>,
+        allow_neg: bool,
     ) -> IrResult<inkwell::values::IntValue<'ctx>> {
         let len = self.emit_ulist_len(ul_ptr);
         let inb_raw = self
@@ -5578,6 +5649,9 @@ impl<'ctx> Ir<'ctx> {
         self.br_to(cont_bb);
 
         self.builder.position_at_end(slow_bb);
+        if !allow_neg {
+            self.emit_nonneg_index_guard(idx, "list.get");
+        }
         let f = self.tramp(
             "spid3r_ulist_i64_get",
             &[self.ptr_ty().into(), self.i64_ty().into()],
@@ -5599,6 +5673,16 @@ impl<'ctx> Ir<'ctx> {
         ul_ptr: PointerValue<'ctx>,
         idx: inkwell::values::IntValue<'ctx>,
         val: inkwell::values::IntValue<'ctx>,
+    ) {
+        self.emit_ulist_i64_set_inline_mode(ul_ptr, idx, val, true);
+    }
+
+    fn emit_ulist_i64_set_inline_mode(
+        &mut self,
+        ul_ptr: PointerValue<'ctx>,
+        idx: inkwell::values::IntValue<'ctx>,
+        val: inkwell::values::IntValue<'ctx>,
+        allow_neg: bool,
     ) {
         let len = self.emit_ulist_len(ul_ptr);
         let inb_raw = self
@@ -5634,6 +5718,9 @@ impl<'ctx> Ir<'ctx> {
         self.br_to(cont_bb);
 
         self.builder.position_at_end(slow_bb);
+        if !allow_neg {
+            self.emit_nonneg_index_guard(idx, "list.set");
+        }
         let f = self.tramp(
             "spid3r_ulist_i64_set",
             &[
@@ -5654,6 +5741,15 @@ impl<'ctx> Ir<'ctx> {
         &mut self,
         ul_ptr: PointerValue<'ctx>,
         idx: inkwell::values::IntValue<'ctx>,
+    ) -> IrResult<inkwell::values::FloatValue<'ctx>> {
+        self.emit_ulist_f64_get_inline_mode(ul_ptr, idx, true)
+    }
+
+    fn emit_ulist_f64_get_inline_mode(
+        &mut self,
+        ul_ptr: PointerValue<'ctx>,
+        idx: inkwell::values::IntValue<'ctx>,
+        allow_neg: bool,
     ) -> IrResult<inkwell::values::FloatValue<'ctx>> {
         let f64_t = self.ctx.f64_type();
         let len = self.emit_ulist_len(ul_ptr);
@@ -5695,6 +5791,9 @@ impl<'ctx> Ir<'ctx> {
         self.br_to(cont_bb);
 
         self.builder.position_at_end(slow_bb);
+        if !allow_neg {
+            self.emit_nonneg_index_guard(idx, "list.get");
+        }
         let f = self.tramp(
             "spid3r_ulist_f64_get",
             &[self.ptr_ty().into(), self.i64_ty().into()],
@@ -5720,6 +5819,16 @@ impl<'ctx> Ir<'ctx> {
         ul_ptr: PointerValue<'ctx>,
         idx: inkwell::values::IntValue<'ctx>,
         val: inkwell::values::FloatValue<'ctx>,
+    ) {
+        self.emit_ulist_f64_set_inline_mode(ul_ptr, idx, val, true);
+    }
+
+    fn emit_ulist_f64_set_inline_mode(
+        &mut self,
+        ul_ptr: PointerValue<'ctx>,
+        idx: inkwell::values::IntValue<'ctx>,
+        val: inkwell::values::FloatValue<'ctx>,
+        allow_neg: bool,
     ) {
         let f64_t = self.ctx.f64_type();
         let len = self.emit_ulist_len(ul_ptr);
@@ -5756,6 +5865,9 @@ impl<'ctx> Ir<'ctx> {
         self.br_to(cont_bb);
 
         self.builder.position_at_end(slow_bb);
+        if !allow_neg {
+            self.emit_nonneg_index_guard(idx, "list.set");
+        }
         let f = self.tramp(
             "spid3r_ulist_f64_set",
             &[self.ptr_ty().into(), self.i64_ty().into(), f64_t.into()],
@@ -8889,6 +9001,47 @@ impl<'ctx> Ir<'ctx> {
                 }
                 panic!("compile_expr_f64 called on non-float index")
             }
+            Expr::Method {
+                object, name, args, ..
+            } if name == "get" && args.len() == 1 => {
+                if let Expr::Ident(vname, _) = &**object {
+                    match self.lookup(vname) {
+                        Some(VarLoc::UListF64(slot)) => {
+                            let ptr = self
+                                .builder
+                                .build_load(self.ptr_ty(), slot, "ul")
+                                .unwrap()
+                                .into_pointer_value();
+                            let idx = self.compile_expr_i64(&args[0])?;
+                            return self.emit_ulist_f64_get_inline_mode(ptr, idx, false);
+                        }
+                        Some(VarLoc::RowViewF64 {
+                            data,
+                            len,
+                            orig_slot,
+                            is_ulist,
+                        }) => {
+                            let idx = self.compile_expr_i64(&args[0])?;
+                            let bce_hit = self.is_row_bce_hit(vname, &args[0]);
+                            if !bce_hit {
+                                self.emit_nonneg_index_guard(idx, "list.get");
+                            }
+                            return self.emit_row_view_f64_get(
+                                bce_hit, data, len, orig_slot, is_ulist, idx,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                if self.is_int_expr(e) {
+                    let iv = self.compile_expr_i64(e)?;
+                    return Ok(self
+                        .builder
+                        .build_signed_int_to_float(iv, f64_t, "i2f")
+                        .unwrap());
+                }
+                panic!("compile_expr_f64 called on non-float get method")
+            }
             Expr::Method { object, name, .. } if name == "pop" => {
                 if let Expr::Ident(vname, _) = &**object {
                     if let Some(VarLoc::UListF64(slot)) = self.lookup(vname) {
@@ -9611,9 +9764,39 @@ impl<'ctx> Ir<'ctx> {
                 }
                 panic!("compile_expr_i64 called on non-int index")
             }
-            Expr::Method { object, name, .. } => {
+            Expr::Method {
+                object, name, args, ..
+            } => {
                 if let Expr::Ident(vname, _) = &**object {
                     match (self.lookup(vname), name.as_str()) {
+                        (Some(VarLoc::UListI64(slot)), "get") if args.len() == 1 => {
+                            let ptr = self
+                                .builder
+                                .build_load(self.ptr_ty(), slot, "ul")
+                                .unwrap()
+                                .into_pointer_value();
+                            let idx = self.compile_expr_i64(&args[0])?;
+                            return self.emit_ulist_i64_get_inline_mode(ptr, idx, false);
+                        }
+                        (
+                            Some(VarLoc::RowViewI64 {
+                                data,
+                                len,
+                                orig_slot,
+                                is_ulist,
+                                is_bytes,
+                            }),
+                            "get",
+                        ) if args.len() == 1 => {
+                            let idx = self.compile_expr_i64(&args[0])?;
+                            let bce_hit = self.is_row_bce_hit(vname, &args[0]);
+                            if !bce_hit {
+                                self.emit_nonneg_index_guard(idx, "list.get");
+                            }
+                            return self.emit_row_view_i64_get(
+                                bce_hit, data, len, orig_slot, is_ulist, is_bytes, idx,
+                            );
+                        }
                         (Some(VarLoc::UListI64(slot)), "len")
                         | (Some(VarLoc::UListF64(slot)), "len") => {
                             let ptr = self
@@ -12469,6 +12652,89 @@ impl<'ctx> Ir<'ctx> {
                             self.builder
                                 .build_call(f, &[ptr.into(), fv.into()], "")
                                 .unwrap();
+                            return Ok(self.v_null());
+                        }
+                        (Some(VarLoc::UListI64(slot)), "get") if args.len() == 1 => {
+                            let ptr = self
+                                .builder
+                                .build_load(self.ptr_ty(), slot, "ul")
+                                .unwrap()
+                                .into_pointer_value();
+                            let idx = if self.is_int_expr(&args[0]) {
+                                self.compile_expr_i64(&args[0])?
+                            } else {
+                                let bv = self.compile_expr(&args[0])?;
+                                self.call1p_to_i64("spid3r_to_i64", bv)
+                            };
+                            let iv = self.emit_ulist_i64_get_inline_mode(ptr, idx, false)?;
+                            return Ok(self.v_int_from_i64(iv));
+                        }
+                        (Some(VarLoc::UListI64(slot)), "set") if args.len() == 2 => {
+                            let ptr = self
+                                .builder
+                                .build_load(self.ptr_ty(), slot, "ul")
+                                .unwrap()
+                                .into_pointer_value();
+                            let idx = if self.is_int_expr(&args[0]) {
+                                self.compile_expr_i64(&args[0])?
+                            } else {
+                                let bv = self.compile_expr(&args[0])?;
+                                self.call1p_to_i64("spid3r_to_i64", bv)
+                            };
+                            let iv = if self.is_int_expr(&args[1]) {
+                                self.compile_expr_i64(&args[1])?
+                            } else {
+                                let bv = self.compile_expr(&args[1])?;
+                                self.call1p_to_i64("spid3r_to_i64", bv)
+                            };
+                            self.emit_ulist_i64_set_inline_mode(ptr, idx, iv, false);
+                            return Ok(self.v_null());
+                        }
+                        (Some(VarLoc::UListF64(slot)), "get") if args.len() == 1 => {
+                            let ptr = self
+                                .builder
+                                .build_load(self.ptr_ty(), slot, "ul")
+                                .unwrap()
+                                .into_pointer_value();
+                            let idx = if self.is_int_expr(&args[0]) {
+                                self.compile_expr_i64(&args[0])?
+                            } else {
+                                let bv = self.compile_expr(&args[0])?;
+                                self.call1p_to_i64("spid3r_to_i64", bv)
+                            };
+                            let fv = self.emit_ulist_f64_get_inline_mode(ptr, idx, false)?;
+                            return Ok(self.v_float_from_f64(fv));
+                        }
+                        (Some(VarLoc::UListF64(slot)), "set") if args.len() == 2 => {
+                            let f64_t = self.ctx.f64_type();
+                            let ptr = self
+                                .builder
+                                .build_load(self.ptr_ty(), slot, "ul")
+                                .unwrap()
+                                .into_pointer_value();
+                            let idx = if self.is_int_expr(&args[0]) {
+                                self.compile_expr_i64(&args[0])?
+                            } else {
+                                let bv = self.compile_expr(&args[0])?;
+                                self.call1p_to_i64("spid3r_to_i64", bv)
+                            };
+                            let fv = if self.is_float_expr(&args[1]) || self.is_int_expr(&args[1]) {
+                                self.compile_expr_f64(&args[1])?
+                            } else {
+                                let bv = self.compile_expr(&args[1])?;
+                                let tof = self.tramp(
+                                    "spid3r_to_f64",
+                                    &[self.ptr_ty().into()],
+                                    Some(f64_t.into()),
+                                );
+                                let call_r =
+                                    self.builder.build_call(tof, &[bv.into()], "f64").unwrap();
+                                match call_r.try_as_basic_value() {
+                                    inkwell::values::ValueKind::Basic(v) => v.into_float_value(),
+                                    _ => unreachable!(),
+                                }
+                            };
+                            self.emit_ulist_f64_set_inline_mode(ptr, idx, fv, false);
                             return Ok(self.v_null());
                         }
                         (Some(VarLoc::UListF64(slot)), "pop") if args.is_empty() => {

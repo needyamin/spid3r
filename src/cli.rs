@@ -437,7 +437,8 @@ COMMANDS:
       [--deny-warnings] [--allow LINT]     Lints: unused-variable, unused-parameter,
                                            unused-import, unreachable-code,
                                            bitwise-xor-literal, builtin-shadow,
-                                           void-method-result, result-in-string
+                                           void-method-result, result-in-string,
+                                           shared-mutable-capture
     compile <file.matrix> [-o out] [--dump] [--no-opt]
                                            Write bytecode (.matrixc); --dump prints it;
                                            --no-opt disables bytecode optimizations
@@ -994,6 +995,9 @@ USAGE:
 OPTIONS:
     --engine <e>           Execution engine: tree, vm (default), or native
     --native               Compile and run via cached AOT native executable
+    --jit[=off|auto|eager] Configure Tier-1 LLVM ORC v2 LLJIT mode on the VM
+                           (default: auto / spid3r.ini [jit]; auto-disabled
+                           under --sandbox, --prof, --coverage, --no-opt)
     --prof                 Print per-opcode VM execution counts (requires --engine vm)
     --no-opt               Disable bytecode optimizer + VM runtime peeks
                                (VM engine; inline caches stay on)
@@ -1024,7 +1028,7 @@ USAGE:
 OPTIONS:
     --json                 Emit diagnostics as JSON objects
     --deny-warnings        Treat warnings as errors
-    --allow <lint>         Silence a specific lint (unused-variable, unused-parameter, unused-import, unreachable-code)
+    --allow <lint>         Silence a specific lint (unused-variable, unused-parameter, unused-import, unreachable-code, shared-mutable-capture)
     -h, --help             Print help information
 "),
         "compile" => Some("\
@@ -1177,8 +1181,11 @@ spid3r exec - Run bytecode on the virtual machine
 
 USAGE:
     spid3r exec [options] <file.matrixc> [-- args...]
+    spid3r exec [options] --payload <app.exe> [-- args...]
 
 OPTIONS:
+    --payload <exe>        Execute the compiled .matrixc program embedded in <exe>
+                           by `spid3r build --bytecode`
     --sandbox              Deny file-system, network, process and environment
                            access from the program: the covered builtins fail
                            with the catchable error 'sandboxed: ... denied'
@@ -1493,8 +1500,16 @@ fn read_source(path: &str) -> Result<(String, Arc<str>), Diagnostic> {
     if !p.is_file() {
         return Err(usage(&format!("'{}' is not a file", path)));
     }
-    let src =
-        std::fs::read_to_string(p).map_err(|e| usage(&format!("cannot read '{}': {}", path, e)))?;
+    let src = std::fs::read_to_string(p).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            Diagnostic::new(
+                Phase::Lexer,
+                format!("'{}' is not valid UTF-8 source text", path),
+            )
+        } else {
+            usage(&format!("cannot read '{}': {}", path, e))
+        }
+    })?;
     let file: Arc<str> = Arc::from(path);
     Ok((src, file))
 }
@@ -2724,11 +2739,14 @@ fn check_single_file(
             ),
         ));
     }
-    // C-01: under `--json` stdout must be machine-readable and nothing else —
-    // the human `file: ok` summary line made a clean file unparseable and
-    // mixed text into an otherwise-JSONL stream. The summary stays on the
-    // default (human) output only.
-    if !json {
+    // N18: under `--json` stdout must always be valid machine-readable JSON:
+    // diagnostics emit one JSON object per line, and a clean file (0 errors,
+    // 0 warnings) emits `{"ok":true,"diagnostics":[]}` instead of empty stdout.
+    if json {
+        if reported == 0 {
+            println!("{{\"ok\":true,\"diagnostics\":[]}}");
+        }
+    } else {
         println!("{}: ok", file);
     }
     Ok(EXIT_OK)
@@ -3068,10 +3086,11 @@ fn cmd_exec(args: &[String]) -> Result<i32, Diagnostic> {
     let mut max_call_depth: Option<usize> = None;
     let mut jit_override: Option<crate::vm::JitMode> = None;
     let mut file: Option<String> = None;
+    let mut payload_exe: Option<String> = None;
     let mut script_args: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        if file.is_some() {
+        if file.is_some() || payload_exe.is_some() {
             match args[i].as_str() {
                 "--" => {
                     script_args.extend(args[i + 1..].iter().cloned());
@@ -3087,6 +3106,20 @@ fn cmd_exec(args: &[String]) -> Result<i32, Diagnostic> {
             }
         }
         match args[i].as_str() {
+            "--payload" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| usage("--payload needs an executable path"))?;
+                if v.starts_with("--") {
+                    return Err(usage(&format!(
+                        "--payload expects an executable path, got flag '{}'",
+                        v
+                    )));
+                }
+                payload_exe = Some(v);
+            }
             "--sandbox" => sandbox = true,
             "--untrusted" => {
                 sandbox = true;
@@ -3206,9 +3239,58 @@ fn cmd_exec(args: &[String]) -> Result<i32, Diagnostic> {
         return Err(usage("specify only one of --budget and --max-steps"));
     }
     let mut budget = budget.or(max_steps);
-    let file = file.ok_or_else(|| usage("exec needs a file: spid3r exec <file.matrixc>"))?;
-    let bytes =
-        std::fs::read(&file).map_err(|e| usage(&format!("cannot read '{}': {}", file, e)))?;
+    let (file, bytes) = match (payload_exe, file) {
+        (Some(exe), None) => {
+            let entries = match crate::native::payload::read_filtered(Path::new(&exe), |name| {
+                name.ends_with(".matrixc")
+            }) {
+                Ok(Some(e)) => e,
+                Ok(None) => {
+                    return Err(usage(&format!(
+                        "'{}' has no embedded payload (rebuild with `spid3r build --bytecode`)",
+                        exe
+                    )))
+                }
+                Err(e) => {
+                    eprintln!(
+                        "error[corrupt]: embedded payload in '{}' is invalid: {}",
+                        exe, e
+                    );
+                    return Ok(EXIT_BYTECODE);
+                }
+            };
+            let chosen = entries
+                .iter()
+                .find(|(n, _)| n == "main.matrixc")
+                .or_else(|| {
+                    if entries.len() == 1 {
+                        entries.first()
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| {
+                    usage(&format!(
+                        "'{}' does not contain a unique embedded .matrixc program",
+                        exe
+                    ))
+                })?;
+            (format!("{}!{}", exe, chosen.0), chosen.1.clone())
+        }
+        (None, Some(f)) => {
+            let bytes =
+                std::fs::read(&f).map_err(|e| usage(&format!("cannot read '{}': {}", f, e)))?;
+            (f, bytes)
+        }
+        (Some(_), Some(_)) => {
+            return Err(usage(
+                "--payload and a bytecode file are mutually exclusive",
+            ));
+        }
+        (None, None) => {
+            return Err(usage("exec needs a file: spid3r exec <file.matrixc>"));
+        }
+    };
     let script = match deserialize_vmfunc(&bytes) {
         Ok(s) => s,
         Err(d) => {

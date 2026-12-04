@@ -481,27 +481,46 @@ pub fn cmd_build(args: &[String]) -> Result<i32, Diagnostic> {
             "--emit-obj" => emit_obj = true,
             "--bytecode" => {
                 i += 1;
-                bytecode = Some(PathBuf::from(
-                    args.get(i)
-                        .cloned()
-                        .ok_or_else(|| err("--bytecode needs a .matrixc file"))?,
-                ));
+                let v = args
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| err("--bytecode needs a .matrixc file"))?;
+                if v.starts_with("--") {
+                    return Err(err(format!(
+                        "--bytecode expects a *.matrixc file path, got flag '{}' \
+                         (usage: --bytecode <app.matrixc>)",
+                        v
+                    )));
+                }
+                bytecode = Some(PathBuf::from(v));
             }
             "--embed" => {
                 i += 1;
-                embed.push(
-                    args.get(i)
-                        .cloned()
-                        .ok_or_else(|| err("--embed needs a file or directory"))?,
-                );
+                let v = args
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| err("--embed needs a file or directory"))?;
+                if v.starts_with("--") {
+                    return Err(err(format!(
+                        "--embed expects a file or directory path, got flag '{}'",
+                        v
+                    )));
+                }
+                embed.push(v);
             }
             "--staging" => {
                 i += 1;
-                staging.push(
-                    args.get(i)
-                        .cloned()
-                        .ok_or_else(|| err("--staging needs a file or directory"))?,
-                );
+                let v = args
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| err("--staging needs a file or directory"))?;
+                if v.starts_with("--") {
+                    return Err(err(format!(
+                        "--staging expects a file or directory path, got flag '{}'",
+                        v
+                    )));
+                }
+                staging.push(v);
             }
             other if other.starts_with('-') => {
                 return Err(err(format!("unknown option '{}'", other)));

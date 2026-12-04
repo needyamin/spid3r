@@ -105,42 +105,74 @@ static UNTIMED_PARKED: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 /// RAII marker for one untimed park; the count is held for the whole wait so
 /// the 50 ms wake-ups inside `recv` do not open a sampling gap.
 pub struct UntimedPark {
-    /// `false` when the park belongs to a scheduler worker: that thread is
-    /// already accounted for by its own pool's `busy` counter, and counting it
-    /// here made one pool's parked task look like a process-wide deadlock to
-    /// another pool's watchdog.
+    /// When `Some(pool)`, this park belongs to a worker in that pool and
+    /// accounts against `pool.worker_untimed` (so isolated test pools stay
+    /// isolated from the shared pool's watchdog while still detecting
+    /// worker+main deadlocks like `spawn(ch.recv) + t.join()`, `R4`).
+    /// When `None`, this park belongs to a non-worker thread (main/embedder)
+    /// and accounts against `UNTIMED_PARKED`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pool: Option<Arc<SchedInner>>,
+    #[cfg(target_arch = "wasm32")]
     counted: bool,
 }
 
 impl Drop for UntimedPark {
     fn drop(&mut self) {
-        if self.counted {
-            UNTIMED_PARKED.fetch_sub(1, Ordering::SeqCst);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match &self.pool {
+                Some(pool) => {
+                    pool.worker_untimed.fetch_sub(1, Ordering::SeqCst);
+                }
+                None => {
+                    UNTIMED_PARKED.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if self.counted {
+                UNTIMED_PARKED.fetch_sub(1, Ordering::SeqCst);
+            }
         }
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 thread_local! {
-    /// True on a scheduler worker thread (set by [`worker_loop`]).
-    static IS_SCHED_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The scheduler pool owning this worker thread (set by [`worker_loop`]).
+    static CURRENT_POOL: std::cell::RefCell<Option<Arc<SchedInner>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Declare that the current thread is about to park in a wait only another
 /// task can end. Drop the guard when the wait is over.
 ///
-/// A scheduler worker's park is not counted: `UNTIMED_PARKED` is process-wide
-/// while `busy`/`live`/`queued` belong to one pool, so mixing them let a task
-/// parked in an isolated pool satisfy the *shared* pool's deadlock condition —
-/// and the watchdog then called `process::exit(1)` on a healthy program. What
-/// the watchdog is looking for is a wait by a thread that no task can ever
-/// wake (the main program or an embedder thread), which is exactly what is
-/// left after workers are excluded.
+/// Worker parks are tracked per-pool (`pool.worker_untimed`), while caller/main
+/// parks are tracked in `UNTIMED_PARKED`. Keeping worker parks scoped to their
+/// own pool preserves isolation between independent pools while letting the
+/// watchdog detect deadlocks where every live worker in the pool AND the main
+/// caller are simultaneously blocked in untimed waits (`R4`).
 pub fn enter_untimed_park() -> UntimedPark {
-    let counted = !IS_SCHED_WORKER.with(|w| w.get());
-    if counted {
-        UNTIMED_PARKED.fetch_add(1, Ordering::SeqCst);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let pool = CURRENT_POOL.with(|c| c.borrow().clone());
+        match &pool {
+            Some(p) => {
+                p.worker_untimed.fetch_add(1, Ordering::SeqCst);
+            }
+            None => {
+                UNTIMED_PARKED.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        UntimedPark { pool }
     }
-    UntimedPark { counted }
+    #[cfg(target_arch = "wasm32")]
+    {
+        UNTIMED_PARKED.fetch_add(1, Ordering::SeqCst);
+        UntimedPark { counted: true }
+    }
 }
 
 /// Threads (other than scheduler workers) currently parked in an untimed wait.
@@ -247,23 +279,52 @@ pub fn clear_error_thrown() {
     LAST_ERROR_THROWN.with(|c| c.set(None));
 }
 
+struct ChannelState {
+    queue: VecDeque<Value>,
+    closed: bool,
+}
+
 /// Unbounded message queue between tasks.
 pub struct ChannelData {
-    queue: Mutex<VecDeque<Value>>,
+    state: Mutex<ChannelState>,
     cv: Condvar,
 }
 
 impl ChannelData {
     pub fn new() -> Self {
         ChannelData {
-            queue: Mutex::new(VecDeque::new()),
+            state: Mutex::new(ChannelState {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
             cv: Condvar::new(),
         }
     }
 
     pub fn send(&self, v: Value) {
-        self.queue.lock().unwrap().push_back(v);
+        let _ = self.send_checked(v);
+    }
+
+    pub fn send_checked(&self, v: Value) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap();
+        if st.closed {
+            return Err("channel.send: cannot send on a closed channel".to_string());
+        }
+        st.queue.push_back(v);
         self.cv.notify_one();
+        Ok(())
+    }
+
+    /// Close the channel: future `send()` calls fail and all parked `recv()`
+    /// waiters wake immediately (returning `null` once buffered items drain).
+    pub fn close(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.closed = true;
+        self.cv.notify_all();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.state.lock().unwrap().closed
     }
 
     /// Blocks until a message arrives. Parks the worker; it does not spin.
@@ -273,18 +334,19 @@ impl ChannelData {
         self.recv_checked().unwrap_or(Value::Null)
     }
 
-    /// Receive a value, but give up when the running task is cancelled.
+    /// Receive a value, but give up when the running task is cancelled or the
+    /// channel is closed and drained.
     /// The wait is time-sliced so a cancelled task wakes up promptly even
     /// while it is parked on an empty channel.
     pub fn recv_checked(&self) -> Result<Value, String> {
-        let mut q = self.queue.lock().unwrap();
-        if q.is_empty() {
+        let mut st = self.state.lock().unwrap();
+        if st.queue.is_empty() && !st.closed {
             // Nothing can ever arrive without another task to send it, so the
             // wait is untimed: register it and make sure the deadlock
             // watchdog is running (a program that never spawns still has one).
             ensure_deadlock_watchdog();
             let _untimed = enter_untimed_park();
-            while q.is_empty() {
+            while st.queue.is_empty() && !st.closed {
                 if current_task_cancelled() {
                     return Err("task cancelled".to_string());
                 }
@@ -295,46 +357,49 @@ impl ChannelData {
                 let _blocked = enter_blocked();
                 let (guard, _timeout) = self
                     .cv
-                    .wait_timeout(q, std::time::Duration::from_millis(50))
+                    .wait_timeout(st, std::time::Duration::from_millis(50))
                     .unwrap();
-                q = guard;
+                st = guard;
             }
         }
         // SEC-V2: close the exit race where a sender wakes the channel right as
         // (or after) the wall-clock deadline expires — fail without consuming
         // the queued item, passing any wakeup along.
         if let Some(msg) = crate::budget::active_wall_message() {
-            drop(q);
+            drop(st);
             self.cv.notify_one();
             return Err(msg);
         }
-        Ok(q.pop_front().unwrap())
+        match st.queue.pop_front() {
+            Some(v) => Ok(v),
+            None => Ok(Value::Null),
+        }
     }
 
     pub fn try_recv(&self) -> Option<Value> {
-        self.queue.lock().unwrap().pop_front()
+        self.state.lock().unwrap().queue.pop_front()
     }
 
     pub fn len(&self) -> usize {
-        self.queue.lock().unwrap().len()
+        self.state.lock().unwrap().queue.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.queue.lock().unwrap().is_empty()
+        self.state.lock().unwrap().queue.is_empty()
     }
 
     /// Drain all queued values without recursing (used by iterative teardown).
     pub(crate) fn take_all(&self) -> Vec<Value> {
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *q).into_iter().collect()
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut st.queue).into_iter().collect()
     }
 }
 
 impl Drop for ChannelData {
     fn drop(&mut self) {
         let items: Vec<Value> = {
-            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *q).into_iter().collect()
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut st.queue).into_iter().collect()
         };
         if !items.is_empty() {
             crate::value::collections::drop_iteratively(items);
@@ -538,6 +603,9 @@ pub(crate) struct TaskState {
     /// cancellation point (instruction/statement boundary in the tree and VM
     /// engines, runtime-call boundary in the native one).
     cancelled: std::sync::atomic::AtomicBool,
+    /// Set by `TaskHandle::join()` so program exit knows whether an error from
+    /// this task was already observed by the caller (`N4`).
+    joined: std::sync::atomic::AtomicBool,
 }
 
 impl TaskHandle {
@@ -588,6 +656,9 @@ impl TaskHandle {
     /// same value instead of blocking forever on the emptied slot. The wait is
     /// reported as blocked (see [`enter_blocked`]).
     pub fn join(&self) -> Result<Value, String> {
+        self.state
+            .joined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut r = self.state.result.lock().unwrap();
         if r.is_none() {
             // The joined task is the only thing that can end this wait, so it
@@ -694,6 +765,12 @@ struct SchedInner {
     watch_cv: Condvar,
     next_id: Mutex<usize>,
     live: Mutex<usize>,
+    /// Workers in this pool currently parked in untimed waits (`recv`/`mutex.lock`/`join`).
+    #[cfg(not(target_arch = "wasm32"))]
+    worker_untimed: AtomicUsize,
+    /// Tasks that completed with `Err` before being joined; drained at exit so
+    /// unjoined throwing tasks are reported on stderr instead of silently lost (`N4`).
+    failed_tasks: Mutex<Vec<(usize, Arc<TaskState>)>>,
     /// Signalled whenever `live` reaches zero, so program exit can wait for
     /// outstanding tasks without polling (audit A-3: join on exit).
     #[cfg(not(target_arch = "wasm32"))]
@@ -721,12 +798,15 @@ const DEFAULT_QUEUE_CAP: usize = 65536;
 #[cfg(not(target_arch = "wasm32"))]
 const RETIRE_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Watchdog sampling period and how many consecutive stalled samples count as
-/// a stall worth reporting (~3 s).
+/// Watchdog sampling period (`500 ms`) and consecutive sample counts:
+/// - `WATCHDOG_DEADLOCK_TICKS` (3 ticks = ~1.5 s) aborts deadlocks promptly (< 2 s, `R4`)
+/// - `WATCHDOG_STALL_TICKS` (6 ticks = ~3 s) reports worker-ceiling saturation.
 #[cfg(not(target_arch = "wasm32"))]
-const WATCHDOG_TICK: std::time::Duration = std::time::Duration::from_secs(1);
+const WATCHDOG_TICK: std::time::Duration = std::time::Duration::from_millis(500);
 #[cfg(not(target_arch = "wasm32"))]
-const WATCHDOG_STALL_TICKS: u32 = 3;
+const WATCHDOG_DEADLOCK_TICKS: u32 = 3;
+#[cfg(not(target_arch = "wasm32"))]
+const WATCHDOG_STALL_TICKS: u32 = 6;
 
 /// Start the process-wide pool's deadlock watchdog the first time a task
 /// parks in a wait only another task can end. A program that never spawns
@@ -848,6 +928,8 @@ impl Scheduler {
             watch_cv: Condvar::new(),
             next_id: Mutex::new(1),
             live: Mutex::new(0),
+            worker_untimed: AtomicUsize::new(0),
+            failed_tasks: Mutex::new(Vec::new()),
             idle: Condvar::new(),
         });
         let sched = Arc::new(Scheduler { inner });
@@ -900,6 +982,7 @@ impl Scheduler {
                 stopping: AtomicBool::new(false),
                 next_id: Mutex::new(1),
                 live: Mutex::new(0),
+                failed_tasks: Mutex::new(Vec::new()),
             }),
         })
     }
@@ -980,6 +1063,7 @@ impl Scheduler {
             result: Mutex::new(None),
             cv: Condvar::new(),
             cancelled: std::sync::atomic::AtomicBool::new(false),
+            joined: std::sync::atomic::AtomicBool::new(false),
         });
         let handle = Arc::new(TaskHandle {
             id,
@@ -999,9 +1083,16 @@ impl Scheduler {
                     thrown: None,
                 },
             };
+            let is_err = stored.result.is_err();
             {
                 let mut r = state.result.lock().unwrap();
                 *r = Some(stored);
+            }
+            if is_err && !state.joined.load(Ordering::SeqCst) {
+                let mut ft = self.inner.failed_tasks.lock().unwrap();
+                if ft.len() < 1024 {
+                    ft.push((id, state.clone()));
+                }
             }
             task_finished(&self.inner);
             handle
@@ -1023,10 +1114,17 @@ impl Scheduler {
                         thrown: None,
                     },
                 };
+                let is_err = stored.result.is_err();
                 {
                     let mut r = state.result.lock().unwrap();
                     *r = Some(stored);
                     state.cv.notify_all();
+                }
+                if is_err && !state.joined.load(Ordering::SeqCst) {
+                    let mut ft = self.inner.failed_tasks.lock().unwrap();
+                    if ft.len() < 1024 {
+                        ft.push((id, state.clone()));
+                    }
                 }
                 task_finished(&self.inner);
                 return handle;
@@ -1049,10 +1147,17 @@ impl Scheduler {
                         thrown: None,
                     },
                 };
+                let is_err = stored.result.is_err();
                 {
                     let mut r = state.result.lock().unwrap();
                     *r = Some(stored);
                     state.cv.notify_all();
+                }
+                if is_err && !state.joined.load(Ordering::SeqCst) {
+                    let mut ft = inner.failed_tasks.lock().unwrap();
+                    if ft.len() < 1024 {
+                        ft.push((id, state.clone()));
+                    }
                 }
                 // Decrement `live` and wake anyone draining at program exit.
                 task_finished(&inner);
@@ -1371,6 +1476,33 @@ pub fn join_tasks_at_exit() -> usize {
             left, ms
         );
     }
+    // N4: surface errors from unjoined tasks that threw/failed instead of
+    // silently swallowing them at program exit.
+    let failed = {
+        let mut ft = sched
+            .inner
+            .failed_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *ft)
+    };
+    let mut reported = false;
+    for (id, st) in failed {
+        if st.joined.load(Ordering::SeqCst) || st.cancelled.load(Ordering::SeqCst) {
+            continue;
+        }
+        let msg = {
+            let r = st.result.lock().unwrap_or_else(|e| e.into_inner());
+            r.as_ref().and_then(|o| o.result.as_ref().err().cloned())
+        };
+        if let Some(msg) = msg {
+            eprintln!("spid3r: unhandled error in unjoined task #{}: {}", id, msg);
+            reported = true;
+        }
+    }
+    if reported {
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+    }
     left
 }
 
@@ -1380,10 +1512,16 @@ pub fn join_tasks_at_exit() -> usize {
 /// Returns when [`Scheduler::shutdown`] sets the stopping flag.
 #[cfg(not(target_arch = "wasm32"))]
 fn worker_loop(inner: Arc<SchedInner>, base: usize) {
-    // Marks this thread as a worker so `enter_untimed_park` does not count a
-    // parked task against the process-wide deadlock watchdog (see that
-    // function for why that was a false positive).
-    IS_SCHED_WORKER.with(|w| w.set(true));
+    // Bind this thread to its owning pool so `enter_untimed_park` tracks
+    // worker parks per-pool (`R4`) without leaking across isolated pools.
+    struct PoolGuard;
+    impl Drop for PoolGuard {
+        fn drop(&mut self) {
+            CURRENT_POOL.with(|c| *c.borrow_mut() = None);
+        }
+    }
+    CURRENT_POOL.with(|c| *c.borrow_mut() = Some(inner.clone()));
+    let _pool_guard = PoolGuard;
     loop {
         let job = {
             let mut q = inner.queue.lock().unwrap();
@@ -1477,29 +1615,34 @@ fn watchdog_loop(inner: Arc<SchedInner>) {
         } else {
             stalled = 0;
         }
-        // Deadlock: the only live context is a park that no task can end.
-        // `busy == 0 && live == 0 && queued == 0` means no task exists that
-        // could send, unlock, or finish; `untimed > 0` means someone is
-        // waiting for exactly that. A worker parked untimed is `busy`, so
-        // this can only be the main program (or an embedder thread) — which
-        // is precisely the hang with no possible waker.
+        // Deadlock (`R4`): nothing is queued, no event-loop timer/socket watcher
+        // is armed, at least one main/caller thread is parked in an untimed wait
+        // (`recv`/`mutex.lock`/`join`), AND every live/busy worker in this pool
+        // is also parked in an untimed wait (`busy == w_untimed && live == w_untimed`).
+        // Timed waits (`sleep_ms`, socket I/O) never increment `worker_untimed`
+        // or `UNTIMED_PARKED`, so sleeping/serving tasks never false-positive.
         let untimed = untimed_parked();
         let live = *inner.live.lock().unwrap();
-        if queued == 0 && busy == 0 && live == 0 && untimed > 0 {
+        let w_untimed = inner.worker_untimed.load(Ordering::SeqCst);
+        let has_watchers = crate::stdlib::eventloop::has_active_watchers();
+        if queued == 0 && !has_watchers && untimed > 0 && busy == w_untimed && live == w_untimed {
             deadlocked += 1;
-            if deadlocked == WATCHDOG_STALL_TICKS {
+            if deadlocked == WATCHDOG_DEADLOCK_TICKS {
                 let msg = format!(
-                    "spid3r: fatal: deadlock - {} thread(s) blocked in a channel/mutex/join \
-                     wait and no task is running, queued, or able to run; nothing can ever \
-                     wake them",
-                    untimed
+                    "spid3r: fatal: deadlock - {} caller thread(s) and {} worker task(s) \
+                     blocked in a channel/mutex/join wait and no task, timer, or I/O watcher \
+                     can run; nothing can ever wake them",
+                    untimed, w_untimed
                 );
+                let _ = std::io::Write::flush(&mut std::io::stdout());
                 if deadlock_abort_enabled() {
                     eprintln!("{}", msg);
+                    let _ = std::io::Write::flush(&mut std::io::stderr());
                     std::process::exit(1);
                 }
                 if !deadlock_warned {
                     eprintln!("{} (SPID3R_DEADLOCK_ABORT=0: continuing to wait)", msg);
+                    let _ = std::io::Write::flush(&mut std::io::stderr());
                     deadlock_warned = true;
                 }
                 deadlocked = 0;
@@ -1691,6 +1834,7 @@ mod wall_race_tests {
             })),
             cv: Condvar::new(),
             cancelled: AtomicBool::new(false),
+            joined: AtomicBool::new(false),
         });
         let handle = TaskHandle { id: 1, state };
         let err = handle.join().unwrap_err();

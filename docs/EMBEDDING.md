@@ -1,7 +1,19 @@
-# Embedding Spid3r in Rust applications (API v0)
+# Embedding Spid3r (Rust `spid3r_lang::embed`, JS/WASM SDK & C Interop Notes)
+
+Spid3r provides two supported host-embedding surfaces and one internal AOT compiler staticlib:
+
+| Surface | Target Host | Entry Point | Notes |
+|---|---|---|---|
+| **Rust Embedding API (v0)** | Rust apps | `spid3r_lang::embed::Engine` | Zero external Cargo deps (`--no-default-features`); semver-tracked builder API with `register`, `set_global`, `deny`/`deny_all`, and `budget`. |
+| **JavaScript / WASM SDK** | Browsers, Node.js, Deno, Workers | `web/spid3r.js` + `web/spid3r.wasm` | Wasm-compiled Spid3r VM (`wasm32`) exposing `Spid3r.init` / `initSync`, `eval`, `check`, `format`, `registerModule`, and `evalSession`. |
+| **AOT Runtime Staticlib** | Internal (`spid3r build` / `yamc` / `spid3r-self`) | `spid3r_lang.lib` / `libspid3r_lang.a` | **Internal AOT runtime** (`135` `extern "C"` exports, SHA-256 pinned via `runtime-manifest.json`; see [docs/selfhost/RUNTIME_ABI.md](selfhost/RUNTIME_ABI.md)). **Not** a public C embedding SDK (no public `spid3r.h` header). |
+
+---
+
+## 1. Embedding in Rust Applications (`spid3r_lang::embed`, API v0)
 
 Spid3r's core is a zero-dependency Rust library. `spid3r_lang::embed` is the
-supported surface for hosting it as a scripting layer, sized for Rust. The API
+supported surface for hosting it as a scripting layer in Rust. The API
 is semver-tracked from this document forward; breaking changes to
 `spid3r_lang::embed` will bump the crate minor version.
 
@@ -84,7 +96,43 @@ Every accessor returns `Option`; nothing guesses.
   `add_module_dir` roots (searched by `semantic::public_names_of_in` at check
   time and by the loader at run time — one shared search order).
 
-## Verification
+## 2. Embedding in JavaScript / WebAssembly (`web/spid3r.js` + `web/spid3r.wasm`)
+
+`spid3r bundle --target wasm` (and the repository's `web/` artifacts) ship the **wasm-compiled Spid3r VM** (`spid3r.wasm`, `wasm32-unknown-unknown`, zero WASI/JS host imports) paired with `web/spid3r.js`:
+
+```js
+const fs = require("fs");
+const Spid3r = require("./web/spid3r.js");
+
+const rt = Spid3r.initSync(fs.readFileSync("./web/spid3r.wasm"));
+rt.registerModule("helper", 'public fn double(x) { return x * 2; }');
+
+const res = rt.eval('import "helper"; fn main() { println(double(21)); return 0; }', "vm");
+// => { ok: true, exit_code: 0, stdout: "42\n" }
+```
+
+Available `Spid3rRuntime` methods:
+- `eval(source, engine = "vm")` — run `.matrix` source on `"vm"` or `"tree"`, returning `{ ok, exit_code, stdout, error?, line?, col? }`.
+- `check(source)` — lex, parse, and semantic-check without executing.
+- `format(source)` — run canonical formatter.
+- `registerModule(name, source)` / `clearModules()` — manage in-memory `import "<name>"` virtual modules.
+- `evalSession(source, engine = "vm")` / `resetSession()` — stateful multi-turn evaluation.
+- `version()` — runtime and language version metadata.
+
+---
+
+## 3. C / C++ Host Integration & `spid3r_lang.lib` Clarification
+
+Installed distributions ship `spid3r_lang.lib` (Windows MSVC) or `libspid3r_lang.a` (Linux/macOS) alongside `runtime-manifest.json`. That archive exports `135` `extern "C"` symbols (`124` runtime trampolines + `11` split-staticlib registrars) specifically for **LLVM AOT binaries produced by `spid3r build`, `yamc`, and `spid3r-self`** (see [docs/selfhost/RUNTIME_ABI.md](selfhost/RUNTIME_ABI.md)). It is **not** a stable public C embedding API and does not ship a public `spid3r.h` header.
+
+For C or C++ applications, use one of three supported patterns:
+1. **Thin Rust C-ABI wrapper (recommended for in-process embedding):** Create a small Rust `staticlib`/`cdylib` crate depending on `spid3r_lang` (`--no-default-features`) that owns an `embed::Engine`, exposes only your domain-specific `extern "C"` entry points, and generates a matching header (e.g. with `cbindgen`).
+2. **Call C libraries from Spid3r AOT (`extern fn`):** Compile your application entry point with `spid3r build --link-lib <yourlib>` and call C functions directly via Spid3r's C FFI ([docs/FFI.md](FFI.md)).
+3. **Subprocess CLI integration:** Invoke `spid3r run --sandbox` / `spid3r run --untrusted` / `spid3r check --json` as an isolated child process.
+
+---
+
+## Verification & Follow-Ups
 
 * `tests/embed_tests.rs` — 10 integration tests (exit codes, capture, host
   callbacks incl. collection callbacks, stdlib override, shadowing, module
@@ -93,6 +141,6 @@ Every accessor returns `Option`; nothing guesses.
 * `src/embed.rs` `#[cfg(test)]` — 9 unit tests (stateful closure counters,
   catchable host errors, `type_of` parity, partial output on failure).
 
-Known follow-ups (see plan.html R7 residuals): a compiled-bytecode (VM)
-embedding path; per-run script args (removing the process-global static);
-native closures in the AOT runtime's install path.
+Known follow-ups: a compiled-bytecode (VM) path for `embed::Engine`, per-run
+script args (removing the process-global static), and native closures in the
+AOT runtime's install path.

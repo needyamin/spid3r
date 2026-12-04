@@ -2088,7 +2088,7 @@ fn channel_method(c: &Arc<ChannelData>, name: &str, args: Vec<Value>) -> Result<
     match name {
         "send" => {
             want(name, &args, 1)?;
-            c.send(args.into_iter().next().unwrap());
+            c.send_checked(args.into_iter().next().unwrap())?;
             Ok(Value::Null)
         }
         "recv" => {
@@ -2102,6 +2102,15 @@ fn channel_method(c: &Arc<ChannelData>, name: &str, args: Vec<Value>) -> Result<
                 Some(v) => Value::some(v),
                 None => Value::Option(None),
             })
+        }
+        "close" => {
+            want(name, &args, 0)?;
+            c.close();
+            Ok(Value::Null)
+        }
+        "is_closed" => {
+            want(name, &args, 0)?;
+            Ok(Value::Bool(c.is_closed()))
         }
         "len" => {
             want(name, &args, 0)?;

@@ -132,19 +132,39 @@ fn n_fft(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     Ok(result_map(re, im))
 }
 
-/// `ifft(re, im)` -> `{re, im, n}`. `im` may be omitted (all zeros).
+/// `ifft(re, im)` or `ifft(fft_map)` -> `{re, im, n}`. `im` may be omitted (all zeros),
+/// and a map returned by `fft(...)` (carrying `"re"` and optional `"im"`) is accepted directly (`R15`).
 fn n_ifft(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     if args.is_empty() || args.len() > 2 {
         return Err(format!(
-            "ifft expects 1 or 2 arguments (re, im), got {}",
+            "ifft expects 1 or 2 arguments (re, im) or an fft result map, got {}",
             args.len()
         ));
     }
-    let mut re = numbers(&args[0], "ifft")?;
-    let mut im = if args.len() == 2 {
-        numbers(&args[1], "ifft")?
+    let (mut re, mut im) = if args.len() == 1 {
+        if let Value::Map(m) = &args[0] {
+            let (re_val, im_val) = {
+                let g = m.lock().unwrap();
+                let re_v = g
+                    .find_str("re")
+                    .map(|i| g.entries[i].1.clone())
+                    .ok_or_else(|| "ifft map argument is missing 're' key".to_string())?;
+                let im_v = g.find_str("im").map(|i| g.entries[i].1.clone());
+                (re_v, im_v)
+            };
+            let re_nums = numbers(&re_val, "ifft")?;
+            let im_nums = match im_val {
+                Some(v) => numbers(&v, "ifft")?,
+                None => vec![0.0; re_nums.len()],
+            };
+            (re_nums, im_nums)
+        } else {
+            let re_nums = numbers(&args[0], "ifft")?;
+            let im_nums = vec![0.0; re_nums.len()];
+            (re_nums, im_nums)
+        }
     } else {
-        vec![0.0; re.len()]
+        (numbers(&args[0], "ifft")?, numbers(&args[1], "ifft")?)
     };
     if re.len() != im.len() {
         return Err(format!(

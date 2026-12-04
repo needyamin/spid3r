@@ -144,8 +144,8 @@ fn main() {
         println("spid3r-self 1.5.6 — Spid3r self-hosted compiler (YamLLVM AOT) & dev tools");
         println("Commands:");
         println("  build <file.matrix> [-o <out>] [--release] [--target <triple>]");
-        println("  compile <file.matrix> [out]      (write .matrixc bytecode)");
-        println("  native <file.matrix> [out]       (compile & link native binary)");
+        println("  compile <file.matrix> [-o <out> | out] (write .matrixc bytecode)");
+        println("  native <file.matrix> [-o <out> | out]  (compile & link native binary)");
         println("  check <file.matrix> [--json] [--deny-warnings] [--allow LINT]");
         println("  test [--filter SUBSTR] [--list]");
         println("  fmt [--check] [files...]");
@@ -328,6 +328,36 @@ fn main() {
             return 0;
         }
         path = chk_paths[0];
+    } else if mode == "native" or mode == "compile" {
+        let ai = 1;
+        while ai < a.len() {
+            let arg = a[ai];
+            if arg == "-o" {
+                ai += 1;
+                if ai >= a.len() {
+                    eprint("error[usage]: -o needs a path\n");
+                    return 2;
+                }
+                build_out = a[ai];
+            } else if arg.len() > 0 and arg[0] == "-" {
+                eprint("error[usage]: unknown option '" + arg + "'\n");
+                return 2;
+            } else if path == null {
+                path = arg;
+            } else if build_out == null {
+                build_out = arg;
+            } else {
+                eprint(
+                    "usage: main " + mode + " <file.matrix> [-o <out> | out]\n"
+                );
+                return 2;
+            }
+            ai += 1;
+        }
+        if path == null {
+            eprint("usage: main " + mode + " <file.matrix> [-o <out> | out]\n");
+            return 2;
+        }
     } else {
         if a.len() > 3 {
             eprint(
@@ -786,7 +816,11 @@ fn main() {
             }
             return 1;
         }
-        if not chk_json {
+        if chk_json {
+            if reported == 0 {
+                println("{\"ok\":true,\"diagnostics\":[]}");
+            }
+        } else {
             println(path + ": ok");
         }
         return 0;
@@ -896,7 +930,11 @@ fn sh_check_one_file(path, chk_json, chk_deny_warnings, chk_allow) {
     if chk_deny_warnings and reported > 0 {
         return 1;
     }
-    if not chk_json {
+    if chk_json {
+        if reported == 0 {
+            println("{\"ok\":true,\"diagnostics\":[]}");
+        }
+    } else {
         println(path + ": ok");
     }
     return 0;

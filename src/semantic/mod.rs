@@ -1281,6 +1281,83 @@ impl Checker {
         Diagnostic::at(Phase::Semantic, span.clone(), msg)
     }
 
+    fn levenshtein_bounded(a: &str, b: &str, max_dist: usize) -> Option<usize> {
+        let a_chars: Vec<char> = a.chars().collect();
+        let b_chars: Vec<char> = b.chars().collect();
+        let (n, m) = (a_chars.len(), b_chars.len());
+        if n.abs_diff(m) > max_dist {
+            return None;
+        }
+        let mut prev: Vec<usize> = (0..=m).collect();
+        let mut curr = vec![0usize; m + 1];
+        for (i, &ca) in a_chars.iter().enumerate() {
+            curr[0] = i + 1;
+            let mut row_min = curr[0];
+            for (j, &cb) in b_chars.iter().enumerate() {
+                let cost = usize::from(ca != cb);
+                let del = prev[j + 1] + 1;
+                let ins = curr[j] + 1;
+                let sub = prev[j] + cost;
+                let v = del.min(ins).min(sub);
+                curr[j + 1] = v;
+                if v < row_min {
+                    row_min = v;
+                }
+            }
+            if row_min > max_dist {
+                return None;
+            }
+            std::mem::swap(&mut prev, &mut curr);
+        }
+        (prev[m] <= max_dist).then_some(prev[m])
+    }
+
+    fn suggest_similar_name(&self, name: &str) -> Option<String> {
+        if name.len() < 2 {
+            return None;
+        }
+        let max_dist = if name.len() <= 3 { 1 } else { 2 };
+        let mut best: Option<(usize, String)> = None;
+        let mut consider = |cand: &str| {
+            if cand == name || cand.starts_with("__") {
+                return;
+            }
+            if let Some(d) = Self::levenshtein_bounded(name, cand, max_dist) {
+                let better = match &best {
+                    None => true,
+                    Some((bd, bs)) => d < *bd || (d == *bd && cand < bs.as_str()),
+                };
+                if better {
+                    best = Some((d, cand.to_string()));
+                }
+            }
+        };
+        for scope in self.scopes.iter().rev() {
+            for k in scope.keys() {
+                consider(k);
+            }
+        }
+        for k in self.funcs.keys() {
+            consider(k);
+        }
+        for k in self.classes.keys() {
+            consider(k);
+        }
+        for k in self.enums.keys() {
+            consider(k);
+        }
+        for k in self.interfaces.keys() {
+            consider(k);
+        }
+        for &k in BUILTIN_FUNCTIONS {
+            consider(k);
+        }
+        for &k in BUILTIN_CONSTRUCTORS {
+            consider(k);
+        }
+        best.map(|(_, s)| s)
+    }
+
     fn unknown_name(&self, span: &Span, name: &str) -> Diagnostic {
         if let Some((mod_display, kind)) = self.unexported_module_names.get(name) {
             self.err(
@@ -1291,7 +1368,11 @@ impl Checker {
                 ),
             )
         } else {
-            self.err(span, format!("unknown name '{}'", name))
+            let mut diag = self.err(span, format!("unknown name '{}'", name));
+            if let Some(suggestion) = self.suggest_similar_name(name) {
+                diag = diag.with_help(format!("did you mean '{}'?", suggestion));
+            }
+            diag
         }
     }
 
@@ -1640,6 +1721,15 @@ impl Checker {
                     }
                 }
                 if let Some(parent) = &c.parent {
+                    if self.interfaces.contains_key(parent) {
+                        return Err(self.err(
+                            &c.span,
+                            format!(
+                                "class '{}' cannot extend interface '{}' (use 'implements {}' instead)",
+                                c.name, parent, parent
+                            ),
+                        ));
+                    }
                     if parent != "Object"
                         && !seen.contains(parent)
                         && !self.classes.contains_key(parent)
@@ -3057,6 +3147,7 @@ impl Checker {
                                 class: Some(c.name.clone()),
                                 ty: Some(Ty::Class(c.name.clone())),
                                 is_import: false,
+                                used: true,
                                 ..Default::default()
                             },
                         )?;
@@ -3080,6 +3171,8 @@ impl Checker {
                             )?;
                         }
                     } else {
+                        // N25: `self` is mandatory syntax on every method signature, so
+                        // stateless methods must not trigger a false-positive `unused variable 'self'`.
                         self.declare(
                             "self",
                             &m.span,
@@ -3088,6 +3181,7 @@ impl Checker {
                                 class: Some(c.name.clone()),
                                 ty: Some(Ty::Class(c.name.clone())),
                                 is_import: false,
+                                used: true,
                                 ..Default::default()
                             },
                         )?;
@@ -3159,6 +3253,29 @@ impl Checker {
                         }
                     }),
                 };
+                // P4-LANG: allow self-recursive `let f = fn(...) { ... f(...) ... }`
+                // when `f` is not already bound in an outer scope or top-level function.
+                let pre_declared_rec_fn = name != "_"
+                    && matches!(value, Some(Expr::Fn(_)))
+                    && self.lookup(name).is_none()
+                    && !self.funcs.contains_key(name);
+                if pre_declared_rec_fn {
+                    let pre_ty = ty
+                        .as_ref()
+                        .map(|t| self.resolve_type(t))
+                        .or_else(|| value.as_ref().and_then(|v| self.fn_value_type(v)));
+                    self.declare(
+                        name,
+                        span,
+                        VarInfo {
+                            is_const: false,
+                            class: class.clone(),
+                            ty: pre_ty,
+                            is_import: false,
+                            ..Default::default()
+                        },
+                    )?;
+                }
                 if let Some(e) = value {
                     self.check_expr(e)?;
                 }
@@ -3182,31 +3299,37 @@ impl Checker {
                 // then-import direction is diagnosed at the import itself).
                 if let Some(v) = self.scopes.last().and_then(|s| s.get(name)) {
                     if v.is_import {
-                        return Err(self.err(
-                            span,
-                            format!("local '{}' shadows an imported binding", name),
-                        ));
+                        return Err(self
+                            .err(
+                                span,
+                                format!("local '{}' shadows an imported binding", name),
+                            )
+                            .with_help(
+                                "use `import \"mod\" as alias;` or rename the local binding",
+                            ));
                     }
                 }
                 let declared_ty = ty
                     .as_ref()
                     .map(|t| self.resolve_type(t))
                     .or_else(|| value.as_ref().and_then(|v| self.fn_value_type(v)));
-                self.declare(
-                    name,
-                    span,
-                    VarInfo {
-                        is_const: false,
-                        class,
-                        // F5: an unannotated let keeps the value's function
-                        // SIGNATURE when it binds a function value, so calls
-                        // through the new name are checked; everything else
-                        // stays dynamically typed (Any).
-                        ty: declared_ty.clone(),
-                        is_import: false,
-                        ..Default::default()
-                    },
-                )?;
+                if !pre_declared_rec_fn {
+                    self.declare(
+                        name,
+                        span,
+                        VarInfo {
+                            is_const: false,
+                            class,
+                            // F5: an unannotated let keeps the value's function
+                            // SIGNATURE when it binds a function value, so calls
+                            // through the new name are checked; everything else
+                            // stays dynamically typed (Any).
+                            ty: declared_ty.clone(),
+                            is_import: false,
+                            ..Default::default()
+                        },
+                    )?;
+                }
                 if let Some(v) = value {
                     let vt = self.type_of(v);
                     if ty.is_none() {
@@ -3259,10 +3382,14 @@ impl Checker {
                 // F12: same-scope import collision, as in Stmt::Let.
                 if let Some(v) = self.scopes.last().and_then(|s| s.get(name)) {
                     if v.is_import {
-                        return Err(self.err(
-                            span,
-                            format!("local '{}' shadows an imported binding", name),
-                        ));
+                        return Err(self
+                            .err(
+                                span,
+                                format!("local '{}' shadows an imported binding", name),
+                            )
+                            .with_help(
+                                "use `import \"mod\" as alias;` or rename the local binding",
+                            ));
                     }
                 }
                 self.declare(
@@ -3348,6 +3475,16 @@ impl Checker {
                 ..
             } => {
                 self.check_expr(iter)?;
+                let it = self.type_of(iter);
+                if matches!(it, Ty::Int | Ty::Float | Ty::Bool | Ty::Null | Ty::Fn(_)) {
+                    return Err(self.err(
+                        iter.span(),
+                        format!(
+                            "cannot iterate over non-iterable type '{}' in for-in loop",
+                            it.name()
+                        ),
+                    ));
+                }
                 self.push_scope();
                 // VM allocates 2 hidden iterator slots (`__for_items`, `__for_idx`)
                 // alongside the loop variable(s) (N-2).
@@ -3497,6 +3634,7 @@ impl Checker {
                 // reports a clear error when the value is not callable, and a
                 // static check would reject `spawn obj.handler` and
                 // `spawn some_closure` for no good reason.
+                self.check_spawn_shared_mutations(callable);
                 self.check_expr(callable)
             }
             Stmt::Try {
@@ -4819,6 +4957,44 @@ impl Checker {
                             "passing a result directly to len() fails at runtime; call .unwrap() or check .is_ok() first",
                         ));
                     }
+                    // N24: string interpolation `{res}` desugars to synthetic `string(res)` with
+                    // `callee_span == span`; warn when interpolating a Result or Option.
+                    if name == "string" && args.len() == 1 && callee_span == span {
+                        let warn_kind = match self.type_of(&args[0]) {
+                            Ty::Coll(ref k, _) if k == "result" => {
+                                Some(("a", "result", "'ok(...)'/'err(...)'"))
+                            }
+                            Ty::Coll(ref k, _) if k == "option" => {
+                                Some(("an", "option", "'some(...)'/'none'"))
+                            }
+                            _ => None,
+                        };
+                        if let Some((art, kind, lit)) = warn_kind {
+                            self.warnings.push(Diagnostic::warning(
+                                Lint::ResultInString,
+                                span.clone(),
+                                format!(
+                                    "interpolating {} {} into a string produces {} literally; call .unwrap() or .unwrap_or(...) first",
+                                    art, kind, lit
+                                ),
+                            ));
+                        }
+                    }
+                    // N24: `println(res)` / `print(res)` prints `ok(...)`/`err(...)` literally.
+                    if name == "println" || name == "print" {
+                        for a in args {
+                            if matches!(self.type_of(a), Ty::Coll(ref k, _) if k == "result") {
+                                self.warnings.push(Diagnostic::warning(
+                                    Lint::ResultInString,
+                                    span.clone(),
+                                    format!(
+                                        "passing a result directly to {}() prints 'ok(...)'/'err(...)' literally; call .unwrap() or .unwrap_or(...) first",
+                                        name
+                                    ),
+                                ));
+                            }
+                        }
+                    }
                     // A call is a READ of the callee: `f()` uses `f`. Without
                     // this the unused-variable lint fired on every closure held
                     // in a variable and then called.
@@ -5261,13 +5437,357 @@ impl Checker {
                 }
                 Ok(())
             }
-            Expr::Spawn { callable, .. } => self.check_expr(callable),
+            Expr::Spawn { callable, span } => {
+                self.check_spawn_shared_mutations(callable);
+                self.check_expr(callable)?;
+                if matches!(**callable, Expr::Call { .. }) {
+                    let ty = self.type_of(callable);
+                    if matches!(
+                        ty,
+                        Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Null | Ty::Coll(_, _)
+                    ) {
+                        return Err(self
+                            .err(
+                                span,
+                                format!("spawn expects a function or closure, got {}", ty.name()),
+                            )
+                            .with_help("wrap the call in a closure: `spawn fn() { ... }`"));
+                    }
+                }
+                Ok(())
+            }
             Expr::Await(inner, span) => {
                 if !self.in_async {
                     return Err(self.err(span, "await is only allowed inside an async function"));
                 }
                 self.check_expr(inner)
             }
+        }
+    }
+
+    /// R18: Warn when a `spawn` closure mutates an unsynchronized variable
+    /// captured from an enclosing scope (e.g. `total = total + 1`, `m["k"] = v`,
+    /// or `xs.push(v)`). Container operations are individually mutex-protected
+    /// against memory corruption, but multi-step read-modify-write sequences
+    /// race across OS threads unless synchronized with `atomic_int()`,
+    /// `mutex()`, or `channel()`.
+    fn check_spawn_shared_mutations(&mut self, callable: &Expr) {
+        let Expr::Fn(proto) = callable else {
+            return;
+        };
+        let mut locals: HashSet<String> = proto.params.iter().map(|p| p.name.clone()).collect();
+        let mut mutations: Vec<(String, Span)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        fn collect_block_locals(b: &Block, locals: &mut HashSet<String>) {
+            for s in &b.stmts {
+                match s {
+                    Stmt::Let { name, .. } | Stmt::Const { name, .. } => {
+                        locals.insert(name.clone());
+                    }
+                    Stmt::LetTuple { names, .. } => {
+                        for n in names {
+                            locals.insert(n.clone());
+                        }
+                    }
+                    Stmt::ForIn {
+                        var, var2, body, ..
+                    } => {
+                        locals.insert(var.clone());
+                        if let Some(v2) = var2 {
+                            locals.insert(v2.clone());
+                        }
+                        collect_block_locals(body, locals);
+                    }
+                    Stmt::ForC { init, body, .. } => {
+                        if let Stmt::Let { name, .. } | Stmt::Const { name, .. } = &**init {
+                            locals.insert(name.clone());
+                        }
+                        collect_block_locals(body, locals);
+                    }
+                    Stmt::If {
+                        then, elifs, els, ..
+                    } => {
+                        collect_block_locals(then, locals);
+                        for (_, eb) in elifs {
+                            collect_block_locals(eb, locals);
+                        }
+                        if let Some(el) = els {
+                            collect_block_locals(el, locals);
+                        }
+                    }
+                    Stmt::While { body, .. } => collect_block_locals(body, locals),
+                    Stmt::Block(inner) => collect_block_locals(inner, locals),
+                    Stmt::Try {
+                        body,
+                        catch,
+                        finally,
+                        ..
+                    } => {
+                        collect_block_locals(body, locals);
+                        if let Some(c) = catch {
+                            locals.insert(c.name.clone());
+                            collect_block_locals(&c.body, locals);
+                        }
+                        if let Some(fb) = finally {
+                            collect_block_locals(fb, locals);
+                        }
+                    }
+                    Stmt::Fn(f) => {
+                        if let Some(ref n) = f.name {
+                            locals.insert(n.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn scan_expr(
+            checker: &Checker,
+            e: &Expr,
+            locals: &HashSet<String>,
+            seen: &mut HashSet<String>,
+            out: &mut Vec<(String, Span)>,
+        ) {
+            match e {
+                Expr::Assign {
+                    target,
+                    value,
+                    span,
+                    ..
+                } => {
+                    let root_name = match &**target {
+                        Expr::Ident(n, _) => Some(n.as_str()),
+                        Expr::Index { object, .. } => {
+                            if let Expr::Ident(n, _) = &**object {
+                                Some(n.as_str())
+                            } else {
+                                None
+                            }
+                        }
+                        Expr::Field { object, .. } => {
+                            if let Expr::Ident(n, _) = &**object {
+                                Some(n.as_str())
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(n) = root_name {
+                        if !locals.contains(n)
+                            && checker.lookup(n).is_some()
+                            && seen.insert(n.to_string())
+                        {
+                            out.push((n.to_string(), span.clone()));
+                        }
+                    }
+                    scan_expr(checker, target, locals, seen, out);
+                    scan_expr(checker, value, locals, seen, out);
+                }
+                Expr::Method {
+                    object,
+                    name,
+                    args,
+                    span,
+                } => {
+                    if let Expr::Ident(n, _) = &**object {
+                        if !locals.contains(n) && checker.lookup(n).is_some() {
+                            let is_unsync_mut = matches!(
+                                name.as_str(),
+                                "push"
+                                    | "pop"
+                                    | "remove"
+                                    | "delete"
+                                    | "clear"
+                                    | "insert"
+                                    | "append"
+                                    | "sort"
+                                    | "sort_by"
+                                    | "reverse"
+                                    | "add"
+                            ) || (name == "set"
+                                && matches!(
+                                    checker.declared_or_narrowed_ty(n),
+                                    Ty::Coll(ref k, _)
+                                        if matches!(
+                                            k.as_str(),
+                                            "map"
+                                                | "list"
+                                                | "vec"
+                                                | "set"
+                                                | "queue"
+                                                | "stack"
+                                                | "deque"
+                                        )
+                                ));
+                            if is_unsync_mut && seen.insert(n.clone()) {
+                                out.push((n.clone(), span.clone()));
+                            }
+                        }
+                    }
+                    scan_expr(checker, object, locals, seen, out);
+                    for a in args {
+                        scan_expr(checker, a, locals, seen, out);
+                    }
+                }
+                Expr::Call { callee, args, .. } => {
+                    scan_expr(checker, callee, locals, seen, out);
+                    for a in args {
+                        scan_expr(checker, a, locals, seen, out);
+                    }
+                }
+                Expr::Binary { l, r, .. }
+                | Expr::Logical { l, r, .. }
+                | Expr::Coalesce { l, r, .. } => {
+                    scan_expr(checker, l, locals, seen, out);
+                    scan_expr(checker, r, locals, seen, out);
+                }
+                Expr::Unary { expr, .. }
+                | Expr::Await(expr, _)
+                | Expr::Propagate(expr, _)
+                | Expr::Field { object: expr, .. }
+                | Expr::OptField { object: expr, .. }
+                | Expr::NamedArg { value: expr, .. } => {
+                    scan_expr(checker, expr, locals, seen, out);
+                }
+                Expr::Index { object, index, .. } => {
+                    scan_expr(checker, object, locals, seen, out);
+                    scan_expr(checker, index, locals, seen, out);
+                }
+                Expr::List(items, _) => {
+                    for it in items {
+                        scan_expr(checker, it, locals, seen, out);
+                    }
+                }
+                Expr::If {
+                    cond, then, els, ..
+                } => {
+                    scan_expr(checker, cond, locals, seen, out);
+                    scan_block(checker, then, locals, seen, out);
+                    if let Some(el) = els {
+                        scan_block(checker, el, locals, seen, out);
+                    }
+                }
+                Expr::Match {
+                    scrutinee, arms, ..
+                } => {
+                    scan_expr(checker, scrutinee, locals, seen, out);
+                    for arm in arms {
+                        if let Some(g) = &arm.guard {
+                            scan_expr(checker, g, locals, seen, out);
+                        }
+                        scan_block(checker, &arm.body, locals, seen, out);
+                    }
+                }
+                Expr::New { args, .. } => {
+                    for a in args {
+                        scan_expr(checker, a, locals, seen, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn scan_block(
+            checker: &Checker,
+            b: &Block,
+            locals: &HashSet<String>,
+            seen: &mut HashSet<String>,
+            out: &mut Vec<(String, Span)>,
+        ) {
+            for s in &b.stmts {
+                match s {
+                    Stmt::Expr(e) => {
+                        scan_expr(checker, e, locals, seen, out);
+                    }
+                    Stmt::Yield { value, .. } => {
+                        scan_expr(checker, value, locals, seen, out);
+                    }
+                    Stmt::Block(inner) => {
+                        scan_block(checker, inner, locals, seen, out);
+                    }
+                    Stmt::Let { value: Some(e), .. }
+                    | Stmt::Const { value: e, .. }
+                    | Stmt::LetTuple { value: e, .. }
+                    | Stmt::Return { value: Some(e), .. }
+                    | Stmt::Throw { value: e, .. } => {
+                        scan_expr(checker, e, locals, seen, out);
+                    }
+                    Stmt::If {
+                        cond,
+                        then,
+                        elifs,
+                        els,
+                        ..
+                    } => {
+                        scan_expr(checker, cond, locals, seen, out);
+                        scan_block(checker, then, locals, seen, out);
+                        for (ec, eb) in elifs {
+                            scan_expr(checker, ec, locals, seen, out);
+                            scan_block(checker, eb, locals, seen, out);
+                        }
+                        if let Some(el) = els {
+                            scan_block(checker, el, locals, seen, out);
+                        }
+                    }
+                    Stmt::While { cond, body, .. } => {
+                        scan_expr(checker, cond, locals, seen, out);
+                        scan_block(checker, body, locals, seen, out);
+                    }
+                    Stmt::ForIn { iter, body, .. } => {
+                        scan_expr(checker, iter, locals, seen, out);
+                        scan_block(checker, body, locals, seen, out);
+                    }
+                    Stmt::ForC {
+                        init,
+                        cond,
+                        post,
+                        body,
+                        ..
+                    } => {
+                        if let Stmt::Let { value: Some(e), .. } | Stmt::Expr(e) = &**init {
+                            scan_expr(checker, e, locals, seen, out);
+                        }
+                        scan_expr(checker, cond, locals, seen, out);
+                        scan_expr(checker, post, locals, seen, out);
+                        scan_block(checker, body, locals, seen, out);
+                    }
+                    Stmt::Try {
+                        body,
+                        catch,
+                        finally,
+                        ..
+                    } => {
+                        scan_block(checker, body, locals, seen, out);
+                        if let Some(c) = catch {
+                            scan_block(checker, &c.body, locals, seen, out);
+                        }
+                        if let Some(fb) = finally {
+                            scan_block(checker, fb, locals, seen, out);
+                        }
+                    }
+                    Stmt::Spawn { callable, .. } => {
+                        scan_expr(checker, callable, locals, seen, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        collect_block_locals(&proto.body, &mut locals);
+        scan_block(self, &proto.body, &locals, &mut seen, &mut mutations);
+        for (name, span) in mutations {
+            self.warnings.push(Diagnostic::warning(
+                Lint::SharedMutableCapture,
+                span,
+                format!(
+                    "captured variable '{}' is mutated inside 'spawn' without synchronization; \
+                     use atomic_int(), mutex(), or channel() to avoid data races",
+                    name
+                ),
+            ));
         }
     }
 

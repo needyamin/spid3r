@@ -269,8 +269,8 @@ fn b4_default_bundle_stays_light() {
 
 // ---------------------------------------------------------------- C-01
 
-/// `check --json` emits machine-readable stdout only: nothing at all for a
-/// clean file, one JSON object per diagnostic otherwise.
+/// `check --json` emits machine-readable stdout only: `{"ok":true,"diagnostics":[]}`
+/// for a clean file (N18), one JSON object per diagnostic otherwise.
 #[test]
 fn c01_check_json_is_parseable() {
     let dir = scratch("c01_json");
@@ -286,8 +286,8 @@ fn c01_check_json_is_parseable() {
     assert_eq!(code, 0);
     assert_eq!(
         stdout.trim(),
-        "",
-        "clean file must print no summary under --json: {stdout}"
+        "{\"ok\":true,\"diagnostics\":[]}",
+        "clean file must emit valid JSON under --json: {stdout}"
     );
 
     let warn = dir.join("warn.matrix");
