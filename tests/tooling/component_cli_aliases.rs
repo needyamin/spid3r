@@ -160,7 +160,11 @@ fn yamcvm_and_spvm_bytecode_and_source_workflows() {
         vec![bc.to_string_lossy().into_owned()],
         vec!["exec".to_string(), bc.to_string_lossy().into_owned()],
         vec!["--sandbox".to_string(), bc.to_string_lossy().into_owned()],
-        vec![bc.to_string_lossy().into_owned(), "--sandbox".to_string()],
+        vec![
+            "exec".to_string(),
+            "--sandbox".to_string(),
+            bc.to_string_lossy().into_owned(),
+        ],
     ] {
         let out = Command::new(spvm_bin()).args(&args_list).output().unwrap();
         assert!(
@@ -171,6 +175,12 @@ fn yamcvm_and_spvm_bytecode_and_source_workflows() {
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "sum=42:0");
     }
+    // Phase 1 / R1: toolchain flags after the bytecode file fail closed with exit 2.
+    let bad_order = Command::new(spvm_bin())
+        .args([bc.to_str().unwrap(), "--sandbox"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_order.status.code(), Some(2));
 
     // Disassembly via both `yamcvm disasm` and `spvm disasm`
     for bin in [yamcvm_bin(), spvm_bin()] {

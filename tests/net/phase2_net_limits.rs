@@ -98,10 +98,11 @@ fn spawn_cmd(
     log: &str,
 ) -> Child {
     let mut cmd = Command::new(bin());
-    cmd.arg("run").arg(path);
+    cmd.arg("run");
     if let Some(e) = engine {
         cmd.arg("--engine").arg(e);
     }
+    cmd.arg(path);
     if let Some(i) = ini {
         cmd.env("SPID3R_INI", i);
     }

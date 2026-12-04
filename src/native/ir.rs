@@ -5347,14 +5347,15 @@ impl<'ctx> Ir<'ctx> {
                             }
                             _ => {}
                         }
-                    } else if args.len() == 1 && name == "get" {
-                        if matches!(
+                    } else if args.len() == 1
+                        && name == "get"
+                        && matches!(
                             self.lookup(vname),
                             Some(VarLoc::UListI64(_)) | Some(VarLoc::RowViewI64 { .. })
-                        ) && self.is_int_expr(&args[0])
-                        {
-                            return true;
-                        }
+                        )
+                        && self.is_int_expr(&args[0])
+                    {
+                        return true;
                     }
                 }
                 false

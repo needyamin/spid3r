@@ -119,7 +119,7 @@ public fn from_string(s) {
 /// `2 * n` still cannot work; write `bi.from_int(2) * n`.
 fn coerce(x, who) {
     let t = type_of(x);
-    if t == "map" and x.has("limbs") {
+    if (t == "bigint" or t == "map") and x.has("limbs") {
         return x;
     }
     if t == "int" {

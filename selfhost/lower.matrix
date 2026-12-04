@@ -1715,7 +1715,7 @@ fn lo_fn_mentions_free_ident(f, target) {
             return false;
         }
     }
-    return lo_stmts_mention_ident(f[7][1], target);
+    return lo_stmts_mention_ident(f[8][1], target);
 }
 
 fn lo_stmts_mention_ident(stmts, target) {

@@ -73,8 +73,14 @@ fn run_with(env: &[(&str, &str)], args: &[&str]) -> (i32, String, String) {
 fn engine_args(engine: &str, args: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     if engine == "vm" {
-        out.push("--engine".to_string());
-        out.push("vm".to_string());
+        // Phase 1 / R1: `--engine` must appear before the script file.
+        if out.first().map(|s| s.as_str()) == Some("run") {
+            out.insert(1, "--engine".to_string());
+            out.insert(2, "vm".to_string());
+        } else {
+            out.push("--engine".to_string());
+            out.push("vm".to_string());
+        }
     }
     out
 }
