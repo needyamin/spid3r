@@ -200,10 +200,10 @@ pub fn audit_project(root: &Path, offline: bool) -> Result<AuditReport, String> 
             }
             if pks.is_empty() && registry_checked.insert(entry.name.clone()) {
                 report.findings.push(AuditFinding {
-                    severity: "info",
+                    severity: "medium",
                     package: entry.name.clone(),
                     kind: "trust-pk-unset",
-                    detail: "packages.trust_pk is unset; Ed25519 signature enforcement is off"
+                    detail: "packages.trust_pk is unset for custom/local registry; Ed25519 signature enforcement is off (set packages.trust_pk or SPID3R_TRUST_PK; official registry pins DEFAULT_OFFICIAL_TRUST_PK automatically)"
                         .to_string(),
                 });
             }

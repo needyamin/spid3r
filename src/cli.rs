@@ -458,10 +458,10 @@ COMMANDS:
                                            Package into a distribution (add
                                            --self-contained to embed the runtime,
                                            desktop target only)
-    exec <file.matrixc> [--sandbox]        Run bytecode on the virtual machine
-                                           (--sandbox denies file-system,
-                                           network, process and environment
-                                           access)
+    exec <file.matrixc> [options]          Run bytecode on the virtual machine
+                                           (--sandbox, --untrusted, --budget N,
+                                           --max-steps N, --max-call-depth N,
+                                           --no-opt, --jit[=MODE])
     disasm <file.matrixc>                  Print the human-readable bytecode
                                            disassembly
     tokens <file.matrix> [--json]          Stage-0 oracle dump: the token stream
@@ -1010,6 +1010,9 @@ OPTIONS:
     --sandbox              Deny file-system, network, process and environment
                            access from the program: the covered builtins fail
                            with the catchable error 'sandboxed: ... denied'
+    --untrusted            Safe preset for untrusted code: enables --sandbox
+                           plus default --budget 10000000 and
+                           --max-call-depth 256 (disallows --native)
     -h, --help             Print help information
 "),
         "check" => Some("\
@@ -1123,7 +1126,13 @@ OPTIONS:
     --persist              Keep the webview profile on disk. `--payload` is
                            ephemeral by default so embedded assets are never
                            cached; this restores localStorage persistence
-    --dry-run              Replay the GUI bridge and print queued JavaScript without opening a window
+    --sandbox              Deny file-system, network, process and environment
+                           access from the GUI program
+    --budget <n>           Cap execution steps (alias: --max-steps <n>)
+    --max-call-depth <n>   Cap the call stack depth
+    --dry-run              Replay the GUI bridge and print queued JavaScript
+                           without opening a window (arms --sandbox so disk,
+                           network, process, and env side effects are denied)
     -h, --help             Print help information
 
 ARGS:
@@ -1167,12 +1176,21 @@ OPTIONS:
 spid3r exec - Run bytecode on the virtual machine
 
 USAGE:
-    spid3r exec [--sandbox] <file.matrixc>
+    spid3r exec [options] <file.matrixc> [-- args...]
 
 OPTIONS:
     --sandbox              Deny file-system, network, process and environment
                            access from the program: the covered builtins fail
                            with the catchable error 'sandboxed: ... denied'
+    --untrusted            Safe preset for untrusted bytecode: enables --sandbox
+                           plus default --budget 10000000 and
+                           --max-call-depth 256
+    --budget <n>           Stop after roughly N steps with the fatal error
+                           'execution budget exhausted' (--max-steps is an alias)
+    --max-steps <n>        Alias for --budget <n>
+    --max-call-depth <n>   Cap the call stack depth (default 1000)
+    --no-opt               Disable VM runtime peeks and Tier-1 JIT
+    --jit[=off|auto|eager] Configure Tier-1 JIT mode (auto-disabled under --sandbox)
     -h, --help             Print help information
 "),
         "disasm" => Some("\
@@ -1215,7 +1233,9 @@ USAGE:
 OPTIONS:
     --engine <tree|vm>     Benchmark tree or vm engine
     --runs <n>             Number of iterations (best of N)
-    --compare              Compare tree vs vm
+    --compare              Compare tree vs vm (timing + deterministic output)
+    --ignore-stdout        Skip stdout comparison between runs/engines
+    --no-opt               Disable bytecode optimizer and Tier-1 JIT
     --gate                 Fail if performance gates regress
     -h, --help             Print help information
 "),
@@ -1798,6 +1818,38 @@ pub(crate) fn check_vendor_integrity_for(target_file: Option<&str>) -> Result<()
     Ok(())
 }
 
+/// Safe default step budget and call depth applied by `--untrusted` when the
+/// caller (and `spid3r.ini`) did not supply tighter explicit caps.
+const UNTRUSTED_DEFAULT_BUDGET: u64 = 10_000_000;
+const UNTRUSTED_DEFAULT_MAX_CALL_DEPTH: usize = 256;
+
+/// Returns true if `a` looks like a Spid3r `run` toolchain flag rather than a
+/// user script's own CLI argument. Passing these after `<file>` without `--`
+/// is almost always a mistake (e.g. `spid3r run prog.matrix --sandbox` would
+/// otherwise silently skip sandboxing and pass `--sandbox` into `args()`).
+fn is_known_run_option(a: &str) -> bool {
+    matches!(
+        a,
+        "--native"
+            | "--no-opt"
+            | "--prof"
+            | "--coverage"
+            | "--coverage-out"
+            | "--sandbox"
+            | "--untrusted"
+            | "--jit"
+            | "--budget"
+            | "--max-steps"
+            | "--max-call-depth"
+            | "--engine"
+    ) || a.starts_with("--jit=")
+        || a.starts_with("--budget=")
+        || a.starts_with("--max-steps=")
+        || a.starts_with("--max-call-depth=")
+        || a.starts_with("--coverage-out=")
+        || a.starts_with("--engine=")
+}
+
 fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
     // D4.1: the bytecode VM is the default engine. The tree interpreter stays
     // available as the oracle via `--engine tree`; README.md's CLI table has
@@ -1818,13 +1870,29 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
     let mut max_steps: Option<u64> = None;
     let mut max_call_depth: Option<usize> = None;
     let mut sandbox = false;
+    let mut untrusted = false;
     let mut jit_override: Option<crate::vm::JitMode> = None;
     let mut script_args: Vec<String> = Vec::new();
+    let mut after_double_dash = false;
     let mut i = 0;
     while i < args.len() {
         if file.is_some() {
-            // Positionals and flags after the script path are the program's own
-            // arguments (installed for `args()` below).
+            if !after_double_dash {
+                let a = args[i].as_str();
+                if a == "--" {
+                    after_double_dash = true;
+                    i += 1;
+                    continue;
+                }
+                if is_known_run_option(a) {
+                    return Err(usage(&format!(
+                        "option '{}' must appear before the script file (or pass '--' before script arguments)",
+                        a
+                    )));
+                }
+            }
+            // Positionals and user flags after the script path are the program's
+            // own arguments (installed for `args()` below).
             script_args.push(args[i].clone());
             i += 1;
             continue;
@@ -1838,6 +1906,10 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
             "--prof" => prof = true,
             "--coverage" => coverage = true,
             "--sandbox" => sandbox = true,
+            "--untrusted" => {
+                sandbox = true;
+                untrusted = true;
+            }
             "--jit" => jit_override = Some(crate::vm::JitMode::Auto),
             a if a.starts_with("--jit=") => {
                 let raw = a.strip_prefix("--jit=").unwrap();
@@ -2031,11 +2103,30 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
     warn_suspicious_ini_keys(&cfg);
     check_vendor_integrity_for(Some(&file))?;
     let run_limits = crate::budget::run_limits(&cfg);
+    if untrusted && engine == "native" {
+        return Err(usage(
+            "--untrusted cannot be combined with --native / --engine native (AOT executables run with full host privileges)",
+        ));
+    }
     if budget.is_none() {
         budget = crate::budget::configured_max_steps(&cfg);
     }
+    if untrusted {
+        budget = Some(
+            budget
+                .map(|n| n.min(UNTRUSTED_DEFAULT_BUDGET))
+                .unwrap_or(UNTRUSTED_DEFAULT_BUDGET),
+        );
+    }
     if max_call_depth.is_none() {
         max_call_depth = crate::budget::configured_max_call_depth(&cfg);
+    }
+    if untrusted {
+        max_call_depth = Some(
+            max_call_depth
+                .map(|n| n.min(UNTRUSTED_DEFAULT_MAX_CALL_DEPTH))
+                .unwrap_or(UNTRUSTED_DEFAULT_MAX_CALL_DEPTH),
+        );
     }
     let mut jit_cfg = crate::vm::JitConfig::from_snapshot(&cfg);
     if let Some(m) = jit_override {
@@ -2643,7 +2734,7 @@ fn check_single_file(
     Ok(EXIT_OK)
 }
 
-fn cmd_check_with(args: &[String], json: bool) -> Result<i32, Diagnostic> {
+fn cmd_check_with(args: &[String], mut json: bool) -> Result<i32, Diagnostic> {
     // `--dump-lowered` prints what the backends actually receive. With an
     // identity lowering pass that is the same tree, but it is the only way to
     // see a desugaring rule's output without reading engine code.
@@ -2655,6 +2746,7 @@ fn cmd_check_with(args: &[String], json: bool) -> Result<i32, Diagnostic> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--json" => json = true,
             "--dump-lowered" => dump = true,
             "--dump-registry-json" => dump_registry = true,
             "--deny-warnings" => deny_warnings = true,
@@ -2969,17 +3061,121 @@ fn compile_file(file: &str, out: Option<&str>, opts: CompileOptions) -> Result<i
 /// before the VM installs its globals (one shared gate for both commands).
 fn cmd_exec(args: &[String]) -> Result<i32, Diagnostic> {
     let mut sandbox = false;
+    let mut untrusted = false;
+    let mut no_opt = false;
+    let mut budget: Option<u64> = None;
+    let mut max_steps: Option<u64> = None;
+    let mut max_call_depth: Option<usize> = None;
     let mut jit_override: Option<crate::vm::JitMode> = None;
     let mut file: Option<String> = None;
     let mut script_args: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--" if file.is_some() => {
-                script_args.extend(args[i + 1..].iter().cloned());
-                break;
+        if file.is_some() {
+            match args[i].as_str() {
+                "--" => {
+                    script_args.extend(args[i + 1..].iter().cloned());
+                    break;
+                }
+                a if a.starts_with("--") => {
+                    return Err(usage(&format!(
+                        "option '{}' must appear before the bytecode file (or pass '--' before script arguments)",
+                        a
+                    )));
+                }
+                _ => return Err(usage("exec takes exactly one file")),
             }
+        }
+        match args[i].as_str() {
             "--sandbox" => sandbox = true,
+            "--untrusted" => {
+                sandbox = true;
+                untrusted = true;
+            }
+            "--no-opt" => no_opt = true,
+            "--budget" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => match v.parse::<u64>() {
+                        Ok(n) => budget = Some(n),
+                        Err(_) => {
+                            return Err(usage(&format!(
+                                "--budget expects a non-negative step count, got '{}'",
+                                v
+                            )))
+                        }
+                    },
+                    None => return Err(usage("--budget needs a step count")),
+                }
+            }
+            a if a.starts_with("--budget=") => {
+                let v = a.strip_prefix("--budget=").unwrap();
+                match v.parse::<u64>() {
+                    Ok(n) => budget = Some(n),
+                    Err(_) => {
+                        return Err(usage(&format!(
+                            "--budget expects a non-negative step count, got '{}'",
+                            v
+                        )))
+                    }
+                }
+            }
+            "--max-steps" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => match v.parse::<u64>() {
+                        Ok(n) => max_steps = Some(n),
+                        Err(_) => {
+                            return Err(usage(&format!(
+                                "--max-steps expects a non-negative step count, got '{}'",
+                                v
+                            )))
+                        }
+                    },
+                    None => return Err(usage("--max-steps needs a step count")),
+                }
+            }
+            a if a.starts_with("--max-steps=") => {
+                let v = a.strip_prefix("--max-steps=").unwrap();
+                match v.parse::<u64>() {
+                    Ok(n) => max_steps = Some(n),
+                    Err(_) => {
+                        return Err(usage(&format!(
+                            "--max-steps expects a non-negative step count, got '{}'",
+                            v
+                        )))
+                    }
+                }
+            }
+            "--max-call-depth" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => match v.parse::<usize>() {
+                        Ok(n) if n >= 1 => max_call_depth = Some(n),
+                        Ok(_) => return Err(usage("--max-call-depth must be at least 1")),
+                        Err(_) => {
+                            return Err(usage(&format!(
+                                "--max-call-depth expects a depth, got '{}'",
+                                v
+                            )))
+                        }
+                    },
+                    None => return Err(usage("--max-call-depth needs a depth")),
+                }
+            }
+            a if a.starts_with("--max-call-depth=") => {
+                let v = a.strip_prefix("--max-call-depth=").unwrap();
+                match v.parse::<usize>() {
+                    Ok(n) if n >= 1 => max_call_depth = Some(n),
+                    Ok(_) => return Err(usage("--max-call-depth must be at least 1")),
+                    Err(_) => {
+                        return Err(usage(&format!(
+                            "--max-call-depth expects a depth, got '{}'",
+                            v
+                        )))
+                    }
+                }
+            }
             "--jit" => jit_override = Some(crate::vm::JitMode::Auto),
             a if a.starts_with("--jit=") => {
                 let raw = a.strip_prefix("--jit=").unwrap();
@@ -2997,15 +3193,19 @@ fn cmd_exec(args: &[String]) -> Result<i32, Diagnostic> {
                 println!("{}", subcommand_help("exec").unwrap_or(HELP));
                 return Ok(EXIT_OK);
             }
+            other if other.starts_with("--") => {
+                return Err(usage(&format!("unknown option '{}'", other)));
+            }
             other => {
-                if file.is_some() {
-                    return Err(usage("exec takes exactly one file"));
-                }
                 file = Some(other.to_string());
             }
         }
         i += 1;
     }
+    if budget.is_some() && max_steps.is_some() {
+        return Err(usage("specify only one of --budget and --max-steps"));
+    }
+    let mut budget = budget.or(max_steps);
     let file = file.ok_or_else(|| usage("exec needs a file: spid3r exec <file.matrixc>"))?;
     let bytes =
         std::fs::read(&file).map_err(|e| usage(&format!("cannot read '{}': {}", file, e)))?;
@@ -3024,19 +3224,42 @@ fn cmd_exec(args: &[String]) -> Result<i32, Diagnostic> {
     warn_suspicious_ini_keys(&cfg);
     check_vendor_integrity_for(Some(&file))?;
     let run_limits = crate::budget::run_limits(&cfg);
+    if budget.is_none() {
+        budget = crate::budget::configured_max_steps(&cfg);
+    }
+    if untrusted {
+        budget = Some(
+            budget
+                .map(|n| n.min(UNTRUSTED_DEFAULT_BUDGET))
+                .unwrap_or(UNTRUSTED_DEFAULT_BUDGET),
+        );
+    }
+    if max_call_depth.is_none() {
+        max_call_depth = crate::budget::configured_max_call_depth(&cfg);
+    }
+    if untrusted {
+        max_call_depth = Some(
+            max_call_depth
+                .map(|n| n.min(UNTRUSTED_DEFAULT_MAX_CALL_DEPTH))
+                .unwrap_or(UNTRUSTED_DEFAULT_MAX_CALL_DEPTH),
+        );
+    }
     let file_arc: Arc<str> = Arc::from(file.as_str());
     let dirs = modules::default_module_dirs();
     let mut vm = Vm::new(file_arc, dirs);
+    if no_opt {
+        vm.set_opt_enabled(false);
+    }
     let mut jit_cfg = crate::vm::JitConfig::from_snapshot(&cfg);
     if let Some(m) = jit_override {
         jit_cfg.mode = m;
     }
-    if sandbox {
+    if sandbox || no_opt {
         jit_cfg.mode = crate::vm::JitMode::Off;
     }
     vm.set_jit_config(jit_cfg);
-    vm.set_budget(crate::budget::configured_max_steps(&cfg).map(crate::budget::Budget::new));
-    if let Some(n) = crate::budget::configured_max_call_depth(&cfg) {
+    vm.set_budget(budget.map(crate::budget::Budget::new));
+    if let Some(n) = max_call_depth {
         vm.set_max_call_depth(n);
     }
     vm.set_wall_clock(run_limits.0.clone());
@@ -3697,7 +3920,11 @@ fn load_runtime_manifest(path: &Path) -> Result<RuntimeManifestInfo, i32> {
     };
     let guard = m.lock().unwrap();
     let staticlib_name = get_str(&guard, "staticlib_name").unwrap_or_default();
-    let sha_raw = get_str(&guard, "sha256").unwrap_or_default();
+    // Release manifests emit `staticlib_sha256` (matching selfhost/link.matrix);
+    // keep `sha256` as a legacy fallback for older hand-authored manifests.
+    let sha_raw = get_str(&guard, "staticlib_sha256")
+        .or_else(|| get_str(&guard, "sha256"))
+        .unwrap_or_default();
     let version = get_str(&guard, "version").unwrap_or_default();
     let (git_commit, llvm_version) = match guard
         .find(&crate::value::MapKey::Str("provenance".into()))
@@ -4926,9 +5153,23 @@ fn cmd_config(args: &[String]) -> Result<i32, Diagnostic> {
             let Some(key) = rest.first() else {
                 return Err(usage("config get KEY"));
             };
-            match crate::config::get(key) {
+            let cfg = crate::config::snapshot();
+            if matches!(cfg.pin_status, crate::config::PinStatus::Malformed(_, _)) {
+                eprintln!(
+                    "error[config]: {}",
+                    crate::config::pin_problems(&cfg).join("; ")
+                );
+                return Ok(EXIT_USER_ERROR);
+            }
+            if crate::config::pin_failed(&cfg) {
+                eprintln!(
+                    "warning[config]: {}",
+                    crate::config::pin_problems(&cfg).join("; ")
+                );
+            }
+            match cfg.get(key) {
                 Some(v) => {
-                    println!("{}", crate::runtime_info::redact_value(key, &v));
+                    println!("{}", crate::runtime_info::redact_value(key, v));
                     Ok(EXIT_OK)
                 }
                 None => {
@@ -4958,6 +5199,13 @@ fn cmd_config(args: &[String]) -> Result<i32, Diagnostic> {
         }
         "list" => {
             let cfg = crate::config::snapshot();
+            if crate::config::pin_failed(&cfg) {
+                eprintln!(
+                    "error[config]: {}",
+                    crate::config::pin_problems(&cfg).join("; ")
+                );
+                return Ok(EXIT_USER_ERROR);
+            }
             // Group keys by their dotted prefix (agent.*, logging.*, ...)
             // and print one organized block per section.
             let mut groups: std::collections::BTreeMap<String, Vec<(String, String)>> =
@@ -5010,6 +5258,13 @@ fn cmd_config(args: &[String]) -> Result<i32, Diagnostic> {
         }
         "reload" => {
             let cfg = crate::config::reload();
+            if crate::config::pin_failed(&cfg) {
+                eprintln!(
+                    "error[config]: {}",
+                    crate::config::pin_problems(&cfg).join("; ")
+                );
+                return Ok(EXIT_USER_ERROR);
+            }
             println!(
                 "reloaded {}",
                 cfg.path
@@ -5722,6 +5977,79 @@ fn bench_floor(stem: &str) -> Option<u64> {
 
 /// `spid3r bench [--engine tree|vm] [--runs N] [--compare] [files...]`
 ///
+/// Built-in fallback micro-benchmark sources embedded in the binary so
+/// `spid3r bench` works out of the box on installed builds and standalone
+/// executables even outside the source repository (Phase 0 / F9).
+const EMBEDDED_BENCHMARKS: &[(&str, &str)] = &[
+    (
+        "arith.matrix",
+        include_str!("../benchmarks/spid3r/arith.matrix"),
+    ),
+    (
+        "closures.matrix",
+        include_str!("../benchmarks/spid3r/closures.matrix"),
+    ),
+    (
+        "equality.matrix",
+        include_str!("../benchmarks/spid3r/equality.matrix"),
+    ),
+    (
+        "json.matrix",
+        include_str!("../benchmarks/spid3r/json.matrix"),
+    ),
+    (
+        "list.matrix",
+        include_str!("../benchmarks/spid3r/list.matrix"),
+    ),
+    (
+        "map.matrix",
+        include_str!("../benchmarks/spid3r/map.matrix"),
+    ),
+    (
+        "methods.matrix",
+        include_str!("../benchmarks/spid3r/methods.matrix"),
+    ),
+    (
+        "set.matrix",
+        include_str!("../benchmarks/spid3r/set.matrix"),
+    ),
+    (
+        "strings.matrix",
+        include_str!("../benchmarks/spid3r/strings.matrix"),
+    ),
+    (
+        "tasks.matrix",
+        include_str!("../benchmarks/spid3r/tasks.matrix"),
+    ),
+];
+
+/// Strip volatile self-timing lines (e.g. `TIME_US 12345`) when checking
+/// output stability across runs and engines so checksum-verified compute
+/// benchmarks (`RESULT ...` + `TIME_US ...`) do not false-fail `--compare`.
+fn normalize_bench_output(out: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("TIME_US ") {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+        }
+        kept.push(line);
+    }
+    kept.join("\n")
+}
+
+struct BenchTempDir(Option<PathBuf>);
+
+impl Drop for BenchTempDir {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 /// Times each benchmark file by running it in a fresh subprocess (best of N
 /// runs), checks the printed checksum is stable across runs, and with
 /// `--compare` also verifies tree and vm produce identical output - a
@@ -5731,12 +6059,21 @@ fn cmd_bench(args: &[String]) -> Result<i32, Diagnostic> {
     let mut engine_set = false;
     let mut runs: usize = 3;
     let mut compare = false;
+    let mut ignore_stdout = false;
     let mut no_opt = false;
     let mut gate = false;
     let mut files: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--help" | "-h" => {
+                if let Some(help_text) = subcommand_help("bench") {
+                    print!("{}", help_text);
+                } else {
+                    print!("{}", HELP);
+                }
+                return Ok(EXIT_OK);
+            }
             "--engine" => {
                 i += 1;
                 match args.get(i) {
@@ -5746,6 +6083,15 @@ fn cmd_bench(args: &[String]) -> Result<i32, Diagnostic> {
                     }
                     Some(e) => return Err(usage(&format!("unknown engine '{}'", e))),
                     None => return Err(usage("--engine needs a value")),
+                }
+            }
+            a if a.starts_with("--engine=") => {
+                let e = a.strip_prefix("--engine=").unwrap();
+                if e == "tree" || e == "vm" {
+                    engine = e;
+                    engine_set = true;
+                } else {
+                    return Err(usage(&format!("unknown engine '{}'", e)));
                 }
             }
             "--runs" => {
@@ -5759,7 +6105,18 @@ fn cmd_bench(args: &[String]) -> Result<i32, Diagnostic> {
                 }
                 runs = n;
             }
+            a if a.starts_with("--runs=") => {
+                let v = a.strip_prefix("--runs=").unwrap();
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|_| usage("--runs needs a number"))?;
+                if n == 0 {
+                    return Err(usage("--runs must be at least 1"));
+                }
+                runs = n;
+            }
             "--compare" => compare = true,
+            "--ignore-stdout" => ignore_stdout = true,
             "--no-opt" => no_opt = true,
             "--gate" => gate = true,
             a if a.starts_with("--") => return Err(usage(&format!("unknown option '{}'", a))),
@@ -5775,30 +6132,6 @@ fn cmd_bench(args: &[String]) -> Result<i32, Diagnostic> {
             _ => {}
         }
     }
-    if files.is_empty() {
-        let dir = if Path::new("benchmarks/spid3r").is_dir() {
-            PathBuf::from("benchmarks/spid3r")
-        } else {
-            PathBuf::from("benchmarks")
-        };
-        if !dir.is_dir() {
-            return Err(Diagnostic::new(
-                Phase::Usage,
-                "no benchmarks/ directory found, or pass benchmark files explicitly",
-            ));
-        }
-        let mut found: Vec<String> = std::fs::read_dir(&dir)
-            .map_err(|e| usage(&format!("cannot read benchmarks/: {}", e)))?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| is_source_path(p))
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
-        found.sort();
-        files = found;
-    }
-    if files.is_empty() {
-        return Err(usage("no benchmark files found"));
-    }
 
     let bin = std::env::current_exe().map_err(|e| {
         Diagnostic::new(
@@ -5806,6 +6139,58 @@ fn cmd_bench(args: &[String]) -> Result<i32, Diagnostic> {
             format!("cannot locate the spid3r binary: {}", e),
         )
     })?;
+
+    let mut _embedded_guard = BenchTempDir(None);
+    if files.is_empty() {
+        let mut candidates: Vec<PathBuf> = vec![
+            PathBuf::from("benchmarks/spid3r"),
+            PathBuf::from("benchmarks"),
+        ];
+        if let Some(exe_dir) = bin.parent() {
+            candidates.push(exe_dir.join("benchmarks").join("spid3r"));
+            candidates.push(exe_dir.join("benchmarks"));
+        }
+        let disk_dir = candidates.into_iter().find(|p| {
+            p.is_dir()
+                && std::fs::read_dir(p)
+                    .ok()
+                    .map(|rd| rd.filter_map(|e| e.ok()).any(|e| is_source_path(&e.path())))
+                    .unwrap_or(false)
+        });
+        if let Some(dir) = disk_dir {
+            let mut found: Vec<String> = std::fs::read_dir(&dir)
+                .map_err(|e| usage(&format!("cannot read benchmarks/: {}", e)))?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| is_source_path(p))
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            found.sort();
+            files = found;
+        } else {
+            // Standalone / installed fallback: materialize the embedded suite
+            // into a private temporary folder cleaned up on exit.
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp =
+                std::env::temp_dir().join(format!("spid3r_bench_{}_{}", std::process::id(), nonce));
+            std::fs::create_dir_all(&tmp)
+                .map_err(|e| usage(&format!("cannot stage embedded benchmarks: {}", e)))?;
+            let mut staged = Vec::with_capacity(EMBEDDED_BENCHMARKS.len());
+            for (name, src) in EMBEDDED_BENCHMARKS {
+                let p = tmp.join(name);
+                std::fs::write(&p, src)
+                    .map_err(|e| usage(&format!("cannot stage '{}': {}", name, e)))?;
+                staged.push(p.to_string_lossy().to_string());
+            }
+            _embedded_guard = BenchTempDir(Some(tmp));
+            files = staged;
+        }
+    }
+    if files.is_empty() {
+        return Err(usage("no benchmark files found"));
+    }
 
     println!(
         "spid3r bench - engine {}, best of {} run{}{}",
@@ -5820,6 +6205,7 @@ fn cmd_bench(args: &[String]) -> Result<i32, Diagnostic> {
     );
     let mut failures = 0;
     let mut rates: Vec<(String, Option<f64>)> = Vec::new();
+    let mut cmp_rows: Vec<(String, std::time::Duration, std::time::Duration)> = Vec::new();
     for f in &files {
         let stem = Path::new(f)
             .file_stem()
@@ -5827,7 +6213,7 @@ fn cmd_bench(args: &[String]) -> Result<i32, Diagnostic> {
             .unwrap_or_else(|| f.clone());
         let run = |eng: &str| -> Result<(std::time::Duration, String), String> {
             let mut best: Option<std::time::Duration> = None;
-            let mut last_out = String::new();
+            let mut last_out: Option<String> = None;
             for _ in 0..runs {
                 let t0 = std::time::Instant::now();
                 let mut args = vec!["run", "--engine", eng];
@@ -5837,17 +6223,25 @@ fn cmd_bench(args: &[String]) -> Result<i32, Diagnostic> {
                 args.push(f);
                 let out = run_capture(&bin, &args)?;
                 let dt = t0.elapsed();
-                if last_out.is_empty() {
-                    last_out = out;
-                } else if last_out != out {
-                    return Err("output differs between runs (unstable benchmark)".to_string());
+                if !ignore_stdout {
+                    let norm = normalize_bench_output(&out);
+                    match &last_out {
+                        None => last_out = Some(norm),
+                        Some(prev) if prev == &norm => {}
+                        Some(_) => {
+                            return Err(
+                                "output differs between runs (unstable benchmark; pass --ignore-stdout to bypass)"
+                                    .to_string(),
+                            );
+                        }
+                    }
                 }
                 best = Some(match best {
                     Some(b) if b <= dt => b,
                     _ => dt,
                 });
             }
-            Ok((best.unwrap(), last_out))
+            Ok((best.unwrap(), last_out.unwrap_or_default()))
         };
         let (time, out) = match run(engine) {
             Ok(x) => x,
@@ -5860,7 +6254,9 @@ fn cmd_bench(args: &[String]) -> Result<i32, Diagnostic> {
         if compare {
             let other = if engine == "vm" { "tree" } else { "vm" };
             match run(other) {
-                Ok((_, out2)) if out2 == out => {}
+                Ok((other_time, out2)) if ignore_stdout || out2 == out => {
+                    cmp_rows.push((stem.clone(), time, other_time));
+                }
                 Ok((_, out2)) => {
                     println!(
                         "{:<12} FAILED: {} and {} outputs differ ({} vs {})",
@@ -5896,6 +6292,29 @@ fn cmd_bench(args: &[String]) -> Result<i32, Diagnostic> {
             time_s,
             rate
         );
+    }
+    if compare && !cmp_rows.is_empty() {
+        let other = if engine == "vm" { "tree" } else { "vm" };
+        println!();
+        println!("engine comparison ({} vs {}):", engine, other);
+        println!(
+            "{:<12} {:>14} {:>14} {:>10}",
+            "benchmark", engine, other, "ratio"
+        );
+        for (stem, t1, t2) in &cmp_rows {
+            let ratio = if t1.as_secs_f64() > 0.0 {
+                t2.as_secs_f64() / t1.as_secs_f64()
+            } else {
+                1.0
+            };
+            println!(
+                "  {:<10} {:>14} {:>14} {:>9.2}x",
+                stem,
+                format!("{:.3?}", t1),
+                format!("{:.3?}", t2),
+                ratio
+            );
+        }
     }
     if failures > 0 {
         println!("{} benchmark(s) failed", failures);

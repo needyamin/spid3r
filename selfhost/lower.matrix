@@ -880,6 +880,7 @@ fn lower_enum_decl(st, e) {
         for f in v[2] {
             body.push(set_index("__m", f, n_ident(f, sp), sp));
         }
+        body.push(n_expr_stmt(n_method("__spid3r_seal_enum", n_ident("__m", sp), [], sp)));
         body.push(n_return(n_ident("__m", sp), sp));
         let params = [];
         for f in v[2] {
@@ -985,10 +986,11 @@ fn pattern_test(st, p, base, sp) {
     if tag == "PatLit" {
         return [n_binary("Eq", base, p[1], sp), []];
     }
-    // PatVariant: base["__tag"] == "Name", then per-field sub-tests.
+    // PatVariant: type_of(base) == "map" and base.__spid3r_is_enum("Name"), then per-field sub-tests.
     let vspan = p[3];
-    let tagx = n_index(base, n_str("__tag", vspan), vspan);
-    let cond = n_binary("Eq", tagx, n_str(p[1], vspan), vspan);
+    let is_map = n_binary("Eq", n_call(n_ident("type_of", vspan), [base], vspan), n_str("map", vspan), vspan);
+    let is_variant = n_method("__spid3r_is_enum", base, [n_str(p[1], vspan)], vspan);
+    let cond = n_logical("And", is_map, is_variant, vspan);
     let fields = null;
     if st[2].has(p[1]) {
         fields = st[2][p[1]];

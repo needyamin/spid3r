@@ -1176,6 +1176,15 @@ impl Lower {
                     &span,
                 ));
             }
+            // Seal this map as a genuine enum variant (`S1`): plain maps and
+            // `json_parse(...)` results never carry the sealed flag and cannot
+            // spoof enum variants in `match`.
+            body.push(Stmt::Expr(Expr::Method {
+                object: Box::new(Expr::Ident("__m".to_string(), span.clone())),
+                name: "__spid3r_seal_enum".to_string(),
+                args: Vec::new(),
+                span: span.clone(),
+            }));
             body.push(Stmt::Return {
                 value: Some(Expr::Ident("__m".to_string(), span.clone())),
                 span: span.clone(),
@@ -1420,16 +1429,30 @@ impl Lower {
                 args,
                 span: vspan,
             } => {
-                // `base["__tag"] == "Name"`
-                let tag = Expr::Index {
-                    object: Box::new(base.clone()),
-                    index: Box::new(Expr::Str("__tag".to_string(), vspan.clone())),
+                // `type_of(base) == "map" and base.__spid3r_is_enum("Name")`
+                // Guards both non-map scrutinees and forged plain maps carrying
+                // a spoofed `"__tag"` key (`S1`).
+                let is_map = Expr::Binary {
+                    op: BinOp::Eq,
+                    l: Box::new(Expr::Call {
+                        callee: Box::new(Expr::Ident("type_of".to_string(), vspan.clone())),
+                        type_args: Vec::new(),
+                        args: vec![base.clone()],
+                        span: vspan.clone(),
+                    }),
+                    r: Box::new(Expr::Str("map".to_string(), vspan.clone())),
                     span: vspan.clone(),
                 };
-                let mut cond = Expr::Binary {
-                    op: BinOp::Eq,
-                    l: Box::new(tag),
-                    r: Box::new(Expr::Str(name.clone(), vspan.clone())),
+                let is_variant = Expr::Method {
+                    object: Box::new(base.clone()),
+                    name: "__spid3r_is_enum".to_string(),
+                    args: vec![Expr::Str(name.clone(), vspan.clone())],
+                    span: vspan.clone(),
+                };
+                let mut cond = Expr::Logical {
+                    op: crate::ast::LogOp::And,
+                    l: Box::new(is_map),
+                    r: Box::new(is_variant),
                     span: vspan.clone(),
                 };
                 let fields = self.variants.get(name).cloned();

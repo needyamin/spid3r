@@ -3525,13 +3525,14 @@ fn deep_clone_inner(v: &Value, memo: &mut collections::FxHashMap<u64, Value>) ->
             handle
         }
         Value::Map(d) => {
-            let (entries, namespace, ns_name, frozen) = {
+            let (entries, namespace, ns_name, frozen, enum_variant) = {
                 let guard = d.lock().unwrap();
                 (
                     guard.entries.clone(),
                     guard.namespace,
                     guard.namespace_name.clone(),
                     guard.frozen.as_deref().cloned().unwrap_or_default(),
+                    guard.enum_variant,
                 )
             };
             let nd = new_ref(c::MapData::default());
@@ -3541,11 +3542,14 @@ fn deep_clone_inner(v: &Value, memo: &mut collections::FxHashMap<u64, Value>) ->
                 .map(|(k, vv)| (k.clone(), deep_clone_inner(vv, memo)))
                 .collect();
             // A cloned module namespace stays a namespace (read-only, with
-            // the same frozen constants and alias name).
+            // the same frozen constants and alias name); a cloned enum variant
+            // preserves its sealed variant identity.
             *nd.lock().unwrap() = if namespace {
                 c::MapData::named_namespace(ns_name, cloned, frozen)
             } else {
-                c::MapData::from_entries(cloned)
+                let mut m = c::MapData::from_entries(cloned);
+                m.enum_variant = enum_variant;
+                m
             };
             Value::Map(nd)
         }

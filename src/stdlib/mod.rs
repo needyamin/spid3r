@@ -6703,6 +6703,9 @@ fn n_config_set(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
 fn n_config_reload(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     collections::want("config_reload", &args, 0)?;
     let cfg = crate::config::reload();
+    if crate::config::pin_failed(&cfg) {
+        return Err(crate::config::pin_problems(&cfg).join("; "));
+    }
     Ok(Value::Str(
         cfg.path
             .map(|p| p.display().to_string())

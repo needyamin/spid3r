@@ -445,7 +445,7 @@ path = "tests/tooling/pkg_tests.rs"
 name = "bundle_tests"
 path = "tests/tooling/bundle_tests.rs"
 
-# tests/security/ - Hardening, audits, fuzzing, and security phase gates (12)
+# tests/security/ - Hardening, audits, fuzzing, and security phase gates (13)
 [[test]]
 name = "artifact_hardening"
 path = "tests/security/artifact_hardening.rs"
@@ -458,6 +458,9 @@ path = "tests/security/audit_fixes.rs"
 [[test]]
 name = "audit_regressions"
 path = "tests/security/audit_regressions.rs"
+[[test]]
+name = "audit_v156_remediation"
+path = "tests/security/audit_v156_remediation.rs"
 [[test]]
 name = "audit_2026_review_tests"
 path = "tests/security/audit_2026_review_tests.rs"

@@ -78,9 +78,9 @@ fn run_with(env: &[(&str, &str)], remove: &[&str], args: &[&str]) -> (i32, Strin
 
 fn run_with_engine(engine: &str, env: &[(&str, &str)], args: &[&str]) -> (i32, String, String) {
     let mut argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    if engine == "vm" {
-        argv.push("--engine".to_string());
-        argv.push("vm".to_string());
+    if argv.first().map(|s| s.as_str()) == Some("run") {
+        argv.insert(1, "--engine".to_string());
+        argv.insert(2, engine.to_string());
     }
     let refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
     run_with(env, &[], &refs)

@@ -1502,6 +1502,11 @@ pub struct MapData {
     /// shadows a built-in map method (`mu.get()` is the module's `get`, not
     /// `map.get`).
     pub namespace: bool,
+    /// True when this map is a sealed enum variant constructed by a lowered
+    /// `enum` constructor (`S1`). Plain map literals and `json_parse(...)`
+    /// never set this flag, so forged `{"__tag": ...}` maps cannot spoof enum
+    /// variants in `match`, and sealed variants are immutable.
+    pub enum_variant: bool,
     /// Optional module alias name for a module namespace (`import "m" as core`
     /// records `"core"` so missing-member errors name the module; LB-25).
     pub namespace_name: Option<String>,
@@ -1547,6 +1552,7 @@ impl MapData {
             slots: Vec::new(),
             dense_sso_i64: None,
             namespace: false,
+            enum_variant: false,
             namespace_name: None,
             gc_tracked: true,
             frozen: None,
@@ -1575,6 +1581,7 @@ impl MapData {
             slots: Vec::new(),
             dense_sso_i64: None,
             namespace: false,
+            enum_variant: false,
             namespace_name: None,
             gc_tracked: false,
             frozen: None,
@@ -1600,6 +1607,7 @@ impl MapData {
             slots: Vec::new(),
             dense_sso_i64: None,
             namespace: false,
+            enum_variant: false,
             namespace_name: None,
             gc_tracked: true,
             frozen: None,
@@ -1802,6 +1810,16 @@ impl MapData {
     /// mutation is allowed. A namespace is a read-only view of a module's
     /// exports; its constants are frozen even in principle.
     pub fn mutation_error(&self, k: Option<&super::MapKey>, what: &str) -> Option<String> {
+        if self.enum_variant {
+            return Some(match k {
+                Some(k) => format!(
+                    "enum variant is immutable: cannot {} '{}'",
+                    what,
+                    k.display()
+                ),
+                None => "enum variant is immutable".to_string(),
+            });
+        }
         if !self.namespace {
             return None;
         }
@@ -2285,12 +2303,36 @@ impl MapData {
             }
             "clone" => {
                 want(name, args, 0)?;
-                Ok(Value::Map(new_ref(MapData::from_entries(
+                let mut cloned = MapData::from_entries(
                     self.entries
                         .iter()
                         .map(|(k, v)| (k.clone(), deep_clone(v)))
                         .collect(),
-                ))))
+                );
+                cloned.enum_variant = self.enum_variant;
+                Ok(Value::Map(new_ref(cloned)))
+            }
+            "__spid3r_seal_enum" => {
+                want(name, args, 0)?;
+                if self.namespace {
+                    return Err("cannot seal module namespace as enum variant".to_string());
+                }
+                self.enum_variant = true;
+                Ok(Value::Null)
+            }
+            "__spid3r_is_enum" => {
+                want(name, args, 1)?;
+                if !self.enum_variant || self.namespace {
+                    return Ok(Value::Bool(false));
+                }
+                let expected = match &args[0] {
+                    Value::Str(s) => s.as_ref(),
+                    _ => return Ok(Value::Bool(false)),
+                };
+                let matched = self.find_str("__tag").is_some_and(
+                    |i| matches!(&self.entries[i].1, Value::Str(t) if t.as_ref() == expected),
+                );
+                Ok(Value::Bool(matched))
             }
             _ => Err(unknown(name, "map")),
         }
@@ -2313,6 +2355,8 @@ pub fn is_builtin_map_method(name: &str) -> bool {
             | "len"
             | "is_empty"
             | "clear"
+            | "__spid3r_seal_enum"
+            | "__spid3r_is_enum"
     )
 }
 

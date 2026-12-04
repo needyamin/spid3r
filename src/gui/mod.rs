@@ -101,6 +101,10 @@ pub fn cmd_gui(args: &[String]) -> Result<i32, Diagnostic> {
     let mut dry_run = false;
     let mut persist = false;
     let mut engine_vm = false;
+    let mut sandbox = false;
+    let mut budget: Option<u64> = None;
+    let mut max_steps: Option<u64> = None;
+    let mut max_call_depth: Option<usize> = None;
     let mut win_opts = WindowOptions::default();
     // Everything after the program file: what the program sees in `args()`.
     // Flags and their values are consumed below and never leak into it — a GUI
@@ -191,6 +195,90 @@ pub fn cmd_gui(args: &[String]) -> Result<i32, Diagnostic> {
             "--zoom" => win_opts.zoom = true,
             "--dry-run" => dry_run = true,
             "--persist" => persist = true,
+            "--sandbox" => sandbox = true,
+            "--budget" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => match v.parse::<u64>() {
+                        Ok(n) => budget = Some(n),
+                        Err(_) => {
+                            return Err(usage(format!(
+                                "--budget expects a non-negative step count, got '{}'",
+                                v
+                            )))
+                        }
+                    },
+                    None => return Err(usage("--budget needs a step count")),
+                }
+            }
+            a if a.starts_with("--budget=") => {
+                let v = a.strip_prefix("--budget=").unwrap();
+                match v.parse::<u64>() {
+                    Ok(n) => budget = Some(n),
+                    Err(_) => {
+                        return Err(usage(format!(
+                            "--budget expects a non-negative step count, got '{}'",
+                            v
+                        )))
+                    }
+                }
+            }
+            "--max-steps" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => match v.parse::<u64>() {
+                        Ok(n) => max_steps = Some(n),
+                        Err(_) => {
+                            return Err(usage(format!(
+                                "--max-steps expects a non-negative step count, got '{}'",
+                                v
+                            )))
+                        }
+                    },
+                    None => return Err(usage("--max-steps needs a step count")),
+                }
+            }
+            a if a.starts_with("--max-steps=") => {
+                let v = a.strip_prefix("--max-steps=").unwrap();
+                match v.parse::<u64>() {
+                    Ok(n) => max_steps = Some(n),
+                    Err(_) => {
+                        return Err(usage(format!(
+                            "--max-steps expects a non-negative step count, got '{}'",
+                            v
+                        )))
+                    }
+                }
+            }
+            "--max-call-depth" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => match v.parse::<usize>() {
+                        Ok(n) if n >= 1 => max_call_depth = Some(n),
+                        Ok(_) => return Err(usage("--max-call-depth must be at least 1")),
+                        Err(_) => {
+                            return Err(usage(format!(
+                                "--max-call-depth expects a depth, got '{}'",
+                                v
+                            )))
+                        }
+                    },
+                    None => return Err(usage("--max-call-depth needs a depth")),
+                }
+            }
+            a if a.starts_with("--max-call-depth=") => {
+                let v = a.strip_prefix("--max-call-depth=").unwrap();
+                match v.parse::<usize>() {
+                    Ok(n) if n >= 1 => max_call_depth = Some(n),
+                    Ok(_) => return Err(usage("--max-call-depth must be at least 1")),
+                    Err(_) => {
+                        return Err(usage(format!(
+                            "--max-call-depth expects a depth, got '{}'",
+                            v
+                        )))
+                    }
+                }
+            }
             "--payload" => {
                 i += 1;
                 payload = Some(
@@ -272,7 +360,28 @@ pub fn cmd_gui(args: &[String]) -> Result<i32, Diagnostic> {
         (None, None) => return Err(usage("gui needs a source file: spid3r gui file.matrix")),
     };
 
+    if budget.is_some() && max_steps.is_some() {
+        return Err(usage("specify only one of --budget and --max-steps"));
+    }
+    let mut budget = budget.or(max_steps);
+
     crate::stdlib::set_script_args(script_args);
+
+    // `--dry-run` replays the GUI bridge headlessly without opening a window.
+    // Arm the stdlib sandbox automatically in dry-run mode (as well as when
+    // `--sandbox` is passed explicitly) so evaluating a program in dry-run
+    // cannot write files, spawn processes, hit the network, or mutate env vars.
+    if sandbox || dry_run {
+        crate::stdlib::arm_sandbox();
+    }
+    let cfg = crate::config::snapshot();
+    let run_limits = crate::budget::run_limits(&cfg);
+    if budget.is_none() {
+        budget = crate::budget::configured_max_steps(&cfg);
+    }
+    if max_call_depth.is_none() {
+        max_call_depth = crate::budget::configured_max_call_depth(&cfg);
+    }
 
     bridge::reset();
     let dirs = modules::default_module_dirs();
@@ -288,6 +397,12 @@ pub fn cmd_gui(args: &[String]) -> Result<i32, Diagnostic> {
         })?;
         let mut vm = crate::vm::Vm::new(loaded.file_id.clone(), dirs);
         vm.set_defer_task_drain(true);
+        vm.set_budget(budget.map(crate::budget::Budget::new));
+        if let Some(n) = max_call_depth {
+            vm.set_max_call_depth(n);
+        }
+        vm.set_wall_clock(run_limits.0.clone());
+        vm.set_mem_limit(run_limits.1.clone());
         install_vm(&mut vm);
         // Phase 1: the program builds the UI. Handlers are registered and the
         // initial JavaScript is queued; nothing touches the window yet.
@@ -320,10 +435,22 @@ pub fn cmd_gui(args: &[String]) -> Result<i32, Diagnostic> {
             fid: Arc<str>,
             disp: &str,
             dirs: Vec<std::path::PathBuf>,
+            budget: Option<u64>,
+            max_call_depth: Option<usize>,
+            run_limits: (
+                Option<crate::budget::WallClock>,
+                Option<crate::budget::MemLimit>,
+            ),
         ) -> Result<(Arc<Interp>, i32), Diagnostic> {
             let program = gui_parse_check(src, fid.clone(), disp)?;
             let mut interp = Interp::new(fid, dirs);
             interp.set_defer_task_drain(true);
+            interp.set_budget(budget.map(crate::budget::Budget::new));
+            if let Some(n) = max_call_depth {
+                interp.set_max_call_depth(n);
+            }
+            interp.set_wall_clock(run_limits.0);
+            interp.set_mem_limit(run_limits.1);
             let interp = Arc::new(interp);
             interp.install_extra_natives(GUI_NATIVES);
             let code = interp.run_program(&program)?;
@@ -346,6 +473,12 @@ pub fn cmd_gui(args: &[String]) -> Result<i32, Diagnostic> {
             };
             let mut vm = crate::vm::Vm::new(loaded.file_id.clone(), dirs);
             vm.set_defer_task_drain(true);
+            vm.set_budget(budget.map(crate::budget::Budget::new));
+            if let Some(n) = max_call_depth {
+                vm.set_max_call_depth(n);
+            }
+            vm.set_wall_clock(run_limits.0.clone());
+            vm.set_mem_limit(run_limits.1.clone());
             install_vm(&mut vm);
             let code = vm.run_program(&program)?;
             (Runtime::Vm(Rc::new(RefCell::new(vm))), code)
@@ -354,16 +487,34 @@ pub fn cmd_gui(args: &[String]) -> Result<i32, Diagnostic> {
             let fid_c = loaded.file_id.clone();
             let disp_c = loaded.display.clone();
             let dirs_c = dirs.clone();
+            let limits_c = run_limits.clone();
             let (interp, code) = match std::thread::Builder::new()
                 .name("spid3r-gui-init".to_string())
                 .stack_size(512 * 1024 * 1024)
-                .spawn(move || gui_run_tree(&src_c, fid_c, &disp_c, dirs_c))
-            {
+                .spawn(move || {
+                    gui_run_tree(
+                        &src_c,
+                        fid_c,
+                        &disp_c,
+                        dirs_c,
+                        budget,
+                        max_call_depth,
+                        limits_c,
+                    )
+                }) {
                 Ok(h) => match h.join() {
                     Ok(res) => res?,
                     Err(p) => std::panic::resume_unwind(p),
                 },
-                Err(_) => gui_run_tree(&src, loaded.file_id.clone(), &loaded.display, dirs)?,
+                Err(_) => gui_run_tree(
+                    &src,
+                    loaded.file_id.clone(),
+                    &loaded.display,
+                    dirs,
+                    budget,
+                    max_call_depth,
+                    run_limits,
+                )?,
             };
             (Runtime::Tree(interp), code)
         }

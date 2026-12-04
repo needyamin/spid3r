@@ -331,6 +331,7 @@ pub enum PinStatus {
     Loaded,
     Missing(PathBuf),
     Unreadable(PathBuf),
+    Malformed(PathBuf, Vec<String>),
 }
 
 /// Resolved configuration: typed values plus the raw document they came from.
@@ -395,10 +396,15 @@ pub fn load() -> Config {
         Some(p) => match std::fs::read_to_string(p) {
             Ok(text) => {
                 let (d, probs) = parse_ini(&text);
+                let syntax_probs = probs.clone();
                 notes = probs;
                 loaded_path = Some(p.clone());
                 if explicit_pin.is_some() {
-                    pin_status = PinStatus::Loaded;
+                    if syntax_probs.is_empty() {
+                        pin_status = PinStatus::Loaded;
+                    } else {
+                        pin_status = PinStatus::Malformed(p.clone(), syntax_probs);
+                    }
                 }
                 (d, std::fs::metadata(p).and_then(|m| m.modified()).ok())
             }
@@ -414,7 +420,7 @@ pub fn load() -> Config {
         None => (IniDoc::default(), None),
     };
     if let Some(pin) = explicit_pin {
-        if !matches!(&pin_status, PinStatus::Loaded) && !pin.exists() {
+        if !matches!(&pin_status, PinStatus::Loaded | PinStatus::Malformed(_, _)) && !pin.exists() {
             pin_status = PinStatus::Missing(pin);
         }
     }
@@ -747,13 +753,18 @@ pub fn pin_problems(cfg: &Config) -> Vec<String> {
             "SPID3R_INI: pinned file '{}' could not be read; compiled defaults are active",
             path.display()
         )],
+        PinStatus::Malformed(path, probs) => vec![format!(
+            "SPID3R_INI: pinned file '{}' has syntax error(s): {}; compiled defaults are active",
+            path.display(),
+            probs.join("; ")
+        )],
     }
 }
 
 pub fn pin_failed(cfg: &Config) -> bool {
     matches!(
         cfg.pin_status,
-        PinStatus::Missing(_) | PinStatus::Unreadable(_)
+        PinStatus::Missing(_) | PinStatus::Unreadable(_) | PinStatus::Malformed(_, _)
     )
 }
 
@@ -764,7 +775,9 @@ pub fn execution_refusal() -> Option<String> {
 
 pub fn pin_target(cfg: &Config) -> Option<&Path> {
     match &cfg.pin_status {
-        PinStatus::Missing(path) | PinStatus::Unreadable(path) => Some(path.as_path()),
+        PinStatus::Missing(path) | PinStatus::Unreadable(path) | PinStatus::Malformed(path, _) => {
+            Some(path.as_path())
+        }
         PinStatus::Unpinned | PinStatus::Loaded => None,
     }
 }

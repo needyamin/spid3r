@@ -45,10 +45,25 @@ const SENSITIVE_SUBSTR: &[&str] = &[
     "shared",
     "credential",
     "authorization",
+    "bearer",
+    "oauth",
+    "auth_",
+    "_auth",
+    "-auth",
     "cookie",
+    "session",
+    "signing",
+    "dsn",
+    "database_url",
     "api_key",
     "apikey",
+    "access_key",
+    "client_secret",
     "private",
+    "privkey",
+    "jwt",
+    "_pat",
+    "-pat",
 ];
 
 /// True when a key looks like it carries a credential.
@@ -60,6 +75,7 @@ const SENSITIVE_SUBSTR: &[&str] = &[
 pub fn is_sensitive_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     SENSITIVE_SUBSTR.iter().any(|s| k.contains(s))
+        || matches!(k.as_str(), "auth" | "pat" | "dsn")
         || k.ends_with("key")
         || k.ends_with("_key")
         || k.ends_with("-key")
@@ -132,9 +148,17 @@ pub fn looks_like_secret(value: &str) -> bool {
         "sk_test_",
         "xoxb-",
         "xoxp-",
+        "xoxe-",
         "akia",
         "asia",
         "aiza",
+        "npm_",
+        "pypi-",
+        "hf_",
+        "shpat_",
+        "whsec_",
+        "sg.",
+        "sq0",
     ];
     if SECRET_PREFIXES.iter().any(|p| lower.starts_with(p)) && !v.contains(char::is_whitespace) {
         return true;

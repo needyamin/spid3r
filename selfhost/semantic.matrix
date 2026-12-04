@@ -3684,6 +3684,9 @@ fn check_method(st, e) {
         }
         return;
     }
+    if name.starts_with("__spid3r_") {
+        chk_err(st, sp, "cannot call internal runtime method '" + name + "'");
+    }
     check_expr(st, object);
     for a in args {
         check_arg(st, a);

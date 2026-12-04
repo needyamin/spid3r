@@ -818,6 +818,9 @@ pub fn call_method_host(
     // `mu.get()` must call the module's `get`, not `map.get` (which would
     // demand a key argument and fail).
     if let Value::Map(d) = obj {
+        if name == "__spid3r_seal_enum" || name == "__spid3r_is_enum" {
+            return d.lock().unwrap().method(name, &args);
+        }
         let exported = {
             let guard = d.lock().unwrap();
             if !guard.namespace {

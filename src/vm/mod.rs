@@ -3780,7 +3780,10 @@ impl Vm {
                                 let mname = name.as_ref();
                                 // VM-3: Single-lock map method dispatch using
                                 // `crate::value::lock_ref` and `find_str`.
-                                let is_ns = crate::value::lock_ref(m).namespace;
+                                let is_ns = {
+                                    let g = crate::value::lock_ref(m);
+                                    g.namespace || g.enum_variant
+                                };
                                 if is_ns {
                                     let args = self.pop_n(argc);
                                     let obj = self.pop_top();
@@ -5122,7 +5125,7 @@ impl Vm {
                         let did_set = match frame.slots.last() {
                             Some(Value::Map(m)) => {
                                 let mut guard = crate::value::lock_ref(m);
-                                if !guard.namespace {
+                                if !guard.namespace && !guard.enum_variant {
                                     let nt = non_scalar && guard.needs_track_for(&val);
                                     if guard
                                         .try_set_key(
@@ -9751,7 +9754,7 @@ impl Vm {
                             let mut need_track_map = false;
                             let written = {
                                 let mut g = crate::value::lock_ref(m);
-                                if g.namespace {
+                                if g.namespace || g.enum_variant {
                                     false
                                 } else {
                                     let v = if keep_val {
@@ -10948,7 +10951,7 @@ impl Vm {
                                 fallback!();
                             };
                             let mname = name.as_ref();
-                            let is_ns = m.with_ref(|g| g.namespace);
+                            let is_ns = m.with_ref(|g| g.namespace || g.enum_variant);
                             if is_ns {
                                 fallback!();
                             }

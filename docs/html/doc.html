@@ -1939,7 +1939,7 @@ fn main() {
             <tbody>
               <tr>
                 <td><code>spid3r run &lt;file&gt;</code> · <code>sp run</code></td>
-                <td><code>--engine vm|tree</code>, <code>--jit[=off|auto|eager]</code>, <code>--prof</code>, <code>--budget N</code>, <code>--max-call-depth N</code>, <code>--coverage</code>, <code>--no-opt</code>, <code>--sandbox</code></td>
+                <td><code>--engine vm|tree</code>, <code>--jit[=off|auto|eager]</code>, <code>--prof</code>, <code>--budget N</code>, <code>--max-call-depth N</code>, <code>--coverage</code>, <code>--no-opt</code>, <code>--sandbox</code>, <code>--untrusted</code> (flags must precede <code>&lt;file&gt;</code>; pass <code>--</code> before script args)</td>
                 <td>Execute <code>.matrix</code>/<code>.mt</code> or precompiled v3 <code>.matrixc</code> directly (default: <code>spvm</code> bytecode VM; exits <code>4</code> on tamper).</td>
               </tr>
               <tr>
@@ -1954,7 +1954,7 @@ fn main() {
               </tr>
               <tr>
                 <td><code>spid3r exec</code> · <code>spvm</code> · <code>disasm</code></td>
-                <td><code>--jit[=off|auto|eager]</code>, <code>--sandbox</code> on <code>exec</code>; exits <code>4</code> on tamper</td>
+                <td><code>--jit[=off|auto|eager]</code>, <code>--sandbox</code>, <code>--untrusted</code>, <code>--budget N</code>, <code>--max-call-depth N</code>, <code>--no-opt</code> on <code>exec</code>; exits <code>4</code> on tamper</td>
                 <td>Run or disassemble compiled <code>.matrixc</code> bytecode instantaneously.</td>
               </tr>
               <tr>
@@ -1964,7 +1964,7 @@ fn main() {
               </tr>
               <tr>
                 <td><code>spid3r gui &lt;file&gt;</code></td>
-                <td><code>--width</code>/<code>--height</code>, <code>--theme</code>, <code>--devtools</code>, <code>--payload &lt;exe&gt;</code>, <code>--entry &lt;name&gt;</code></td>
+                <td><code>--width</code>/<code>--height</code>, <code>--theme</code>, <code>--devtools</code>, <code>--payload &lt;exe&gt;</code>, <code>--entry &lt;name&gt;</code>, <code>--sandbox</code>, <code>--budget N</code>, <code>--dry-run</code> (auto-arms <code>--sandbox</code>)</td>
                 <td>Native WebView desktop app (secure <code>spid3r.app</code> origin, memory-served payloads, built-in HTML fallback).</td>
               </tr>
               <tr>
@@ -1979,8 +1979,8 @@ fn main() {
               </tr>
               <tr>
                 <td><code>spid3r test</code> · <code>bench</code></td>
-                <td><code>test --filter</code>, <code>bench --compare --gate</code></td>
-                <td>Differential 3-engine test runner and timing suite with regression gate.</td>
+                <td><code>test --filter</code>, <code>bench --compare --ignore-stdout --no-opt --gate</code></td>
+                <td>Differential 3-engine test runner and timing suite (with built-in embedded fallback on installed builds, <code>TIME_US</code> normalization, per-engine comparison, and regression gate).</td>
               </tr>
               <tr id="cli-info">
                 <td><code>spid3r info</code> · <code>control</code> · <code>spid3r-control</code></td>

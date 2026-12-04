@@ -4157,11 +4157,9 @@ impl Checker {
             | (Ty::Null, Ty::Coll(_, _)) => true,
             (Ty::Class(c), Ty::Class(p)) => c == p || self.is_subclass(c, p),
             (Ty::Class(c), Ty::Interface(i)) => self.implements(c, i),
-            (Ty::Class(c), Ty::Coll(m, _)) | (Ty::Coll(m, _), Ty::Class(c))
-                if m == "map" && self.enums.contains_key(c) =>
-            {
-                true
-            }
+            // An enum variant may be inspected as a read-only map, but a plain
+            // map must NEVER be assignable to a nominal enum type (`S1`).
+            (Ty::Class(c), Ty::Coll(m, _)) if m == "map" && self.enums.contains_key(c) => true,
             (Ty::Coll(a, ea), Ty::Coll(b, eb)) => {
                 if a != b {
                     return false;
@@ -4966,6 +4964,12 @@ impl Checker {
                         self.check_arg(a)?;
                     }
                     return Ok(());
+                }
+                if name.starts_with("__spid3r_") {
+                    return Err(self.err(
+                        span,
+                        format!("cannot call internal runtime method '{}'", name),
+                    ));
                 }
                 self.check_expr(object)?;
                 for a in args {
