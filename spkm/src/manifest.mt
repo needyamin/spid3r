@@ -113,6 +113,13 @@ public fn parse_text(text: string, path: string) {
         }
     }
 
+    let icon = pkg_field(pkg, "icon");
+    if len(icon) > 0 {
+        if not valid_icon_path(icon) {
+            return err("[package] icon '" + icon + "' must be a relative raster image path (.png/.jpg/.jpeg/.webp/.gif) inside the package repo (external URLs and '..' are disallowed)");
+        }
+    }
+
     return ok(map(
         "path", path,
         "name", name,
@@ -121,6 +128,7 @@ public fn parse_text(text: string, path: string) {
         "description", pkg_field(pkg, "description"),
         "license", pkg_field(pkg, "license"),
         "spid3r", pkg_field(pkg, "spid3r"),
+        "icon", icon,
         "categories", categories,
         "targets", targets,
         "bins", bins,
@@ -135,6 +143,21 @@ fn pkg_field(pkg: map, key: string) -> string {
         return util.clean_str(pkg[key]);
     }
     return "";
+}
+
+public fn valid_icon_path(icon: string) -> bool {
+    let s = string(icon).trim();
+    if len(s) == 0 or len(s) > 160 {
+        return false;
+    }
+    if s.contains("://") or s.contains("..") or s.contains("\\") or s.contains(":") {
+        return false;
+    }
+    if s.starts_with("/") or s.starts_with(".") {
+        return false;
+    }
+    let low = s.lower();
+    return low.ends_with(".png") or low.ends_with(".jpg") or low.ends_with(".jpeg") or low.ends_with(".webp") or low.ends_with(".gif");
 }
 
 public fn valid_pkg_name(name: string) -> bool {

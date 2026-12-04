@@ -17,7 +17,6 @@ Spid3r follows the **core programming language model of PHP, Python, and Java**:
 | **Runtime & Memory** | Deterministic RC + cycle GC, concurrency (`spawn`, channels, mutex), C FFI (`extern fn`), structured errors (`try`/`catch`, `Result`, `Option`), local `spid3r.ini` configuration & capability filters (`--sandbox`, `Engine::deny`). |
 | **Standard Library (`stdlib/`, `src/stdlib/`)** | Core data structures, math, strings, Unicode, datetime/IANA tz, regex, filesystem/paths, OS/process/env, TCP/UDP/HTTP/WebSocket/TLS networking, JSON/CSV/TOML/YAML/XML/MsgPack/CBOR/Protobuf/compression, SQLite/PostgreSQL/MySQL drivers, SMTP/FTP, testing (`assert`, `mock`, `testkit`), and standard hashing (`sha256`, `sha512`, `hmac`, `pbkdf2`, `argon2`, `bcrypt`, `ed25519`). |
 | **Developer Tooling** | CLI (`run`, `check`, `compile`, `build`, `exec`, `disasm`, `test`, `bench`, `fmt`, `doc`, `lsp`, `repl`, `debug`, `bundle`, `pack`, `unpack`), package manager (`init`, `install`, `add`, `remove`, `tree`, `verify`, `search`, `publish`), `spid3rinfo()`, local `spid3r control` / `spid3r-control` panel, and optional desktop `gui` (`wry`/`tao`). |
-| **Kept by Owner Decision** | `spid3r_web/` (separate web framework directory — never couple compiler/VM/selfhost parity to it). |
 
 ### 0.2 What is STRICTLY FORBIDDEN (NOT Part of a Programming Language)
 

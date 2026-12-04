@@ -144,6 +144,7 @@ fn send_cmd(cmd: LoopCmd) {
 /// True when the event loop currently has at least one armed socket or timer
 /// watcher. Consulted by the scheduler deadlock watchdog so waiting for a
 /// pending timer/socket callback is never misclassified as a deadlock (`R4`).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn has_active_watchers() -> bool {
     CONTROL
         .get()

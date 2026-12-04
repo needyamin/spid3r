@@ -134,6 +134,7 @@ public fn show(client: map, root: string, name: string) {
         "latest", fld(info, "latest"),
         "description", fld(info, "description"),
         "license", fld(info, "license"),
+        "icon", fld(info, "icon"),
         "categories", lst(info, "categories"),
         "targets", lst(info, "targets"),
         "versions", versions,

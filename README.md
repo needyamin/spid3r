@@ -126,7 +126,7 @@ spkm verify && spkm audit        # checks vendor/ integrity & advisories
 spkm gui                         # launches Spid3r Package Manager GUI
 ```
 
-- **`spkm-gui`:** Instant Global Workspace (`~/.spkm/global`), in-app Folder Browser, 0 ms search, background verification, clickable **Full Info** registry links, and automatic rollback.
+- **`spkm-gui`:** Instant Global Workspace (`~/.spkm/global`), in-app Folder Browser, 0 ms cached offline startup (`ETag`/`304`, `HTTP 429` cooldown, mirror failover), optional in-repo developer package icons (`[package] icon`, `≤ 64 KiB` raster with default-icon fallback), background verification, clickable **Full Info** registry links, and automatic rollback.
 - **`spid3r-control`:** Desktop Control Panel for `spid3r.ini` (`49/49` keys across `13` sections including `[jit]`), Safety capability switches, Language Workbench, and one-click **Package Manager** / **Spid3r Shell** launchers.
 
 | Code Route | Trust & Integrity |

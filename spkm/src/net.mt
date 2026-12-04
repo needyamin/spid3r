@@ -213,14 +213,80 @@ public fn tls_available() -> bool {
     return string(feats["tls"]).lower() == "enabled";
 }
 
-/// GET a URL, returning map(status, body, body_bytes, url).
-/// Follows up to 5 redirects (validating each hop), retries transient
-/// failures. Fail-closed on guards.
+/// Case-insensitive header lookup on a response header map.
+fn header_get(hdrs: map, want_lower: string) -> string {
+    if hdrs.has(want_lower) {
+        return util.clean_str(hdrs[want_lower]);
+    }
+    let ks = hdrs.keys();
+    let i = 0;
+    while i < len(ks) {
+        let k = string(ks[i]);
+        if k.lower() == want_lower {
+            return util.clean_str(hdrs[k]);
+        }
+        i += 1;
+    }
+    return "";
+}
+
+/// Parse HTTP Retry-After seconds (integer form); falls back to 60s.
+public fn parse_retry_after(raw: string) -> int {
+    let s = string(raw).trim();
+    if len(s) == 0 {
+        return 60;
+    }
+    let n = util.to_int_or(s, -1);
+    if n >= 0 {
+        if n > 600 {
+            return 600;
+        }
+        return n;
+    }
+    return 60;
+}
+
+/// Classify a net.mt error string into "rate_limited", "offline", or "http_error".
+public fn classify_error(msg: string) -> string {
+    let s = string(msg).lower();
+    if s.contains("rate_limited") or s.contains("http 429") {
+        return "rate_limited";
+    }
+    if s.contains("offline:") or s.contains("fetch failed") or s.contains("connect") or s.contains("dns") or s.contains("timed out") or s.contains("timeout") {
+        return "offline";
+    }
+    return "http_error";
+}
+
+/// Extract retry_after seconds embedded in a "rate_limited(retry_after=N): ..." error.
+public fn extract_retry_after(msg: string) -> int {
+    let s = string(msg);
+    let idx = s.index_of("retry_after=");
+    if idx < 0 {
+        return 60;
+    }
+    let rest = s.slice(idx + 12, len(s));
+    let end = rest.index_of(")");
+    if end <= 0 {
+        return 60;
+    }
+    return parse_retry_after(rest.slice(0, end));
+}
+
+/// GET a URL, returning map(status, body, body_bytes, url, etag, last_modified, not_modified).
+/// Follows up to 5 redirects (validating each hop), honors 304 Not Modified,
+/// retries transient 5xx/network failures with exponential backoff, and honors
+/// HTTP 429 Retry-After (short delays retried; long delays return rate_limited
+/// immediately for mirror/cache failover).
 public fn get(url: string) {
-    return get_with_origin(url, "");
+    return get_conditional(url, "", map());
 }
 
 public fn get_with_origin(url: string, allowed_origin: string) {
+    return get_conditional(url, allowed_origin, map());
+}
+
+public fn get_conditional(url: string, allowed_origin: string, req_headers: map) {
     let v = validate_url_with_origin(url, allowed_origin);
     if v.is_err() {
         return v;
@@ -230,64 +296,119 @@ public fn get_with_origin(url: string, allowed_origin: string) {
         return err("this build has no TLS stack (zero-dependency core): https fetches need the installed spid3r toolchain (`spid3r run`), or a toolchain rebuilt with --features tls");
     }
     let current = string(v.unwrap());
+    let initial_origin = origin_of(current).lower();
     let hops = 0;
     let attempt = 0;
     let last_err = "";
+    let fetch_opts = map("follow_redirects", false);
     while attempt < 3 {
-        let res = http_fetch("GET", current);
+        let send_hdrs = map("User-Agent", util.USER_AGENT);
+        if req_headers != null and origin_of(current).lower() == initial_origin {
+            let rks = req_headers.keys();
+            let hi = 0;
+            while hi < len(rks) {
+                let hk = string(rks[hi]);
+                let hv = util.clean_str(req_headers[hk]);
+                if len(hv) > 0 {
+                    send_hdrs.set(hk, hv);
+                }
+                hi += 1;
+            }
+        }
+        let res = http_fetch("GET", current, send_hdrs, null, fetch_opts);
         if res.is_ok() {
             let cap = res.unwrap();
             let status = int(cap["status"]);
+            let resp_hdrs = map();
+            if cap.has("headers") {
+                if cap["headers"] != null {
+                    resp_hdrs = cap["headers"];
+                }
+            }
             if status == 301 or status == 302 or status == 303 or status == 307 or status == 308 {
-                if cap.has("headers") {
-                    let hdrs = cap["headers"];
-                    if hdrs.has("location") {
-                        let loc = util.clean_str(hdrs["location"]);
-                        if len(loc) == 0 {
-                            return err("redirect without location for " + current);
-                        }
-                        // resolve relative locations against the current URL
-                        if not loc.contains("://") {
-                            let base_orig = origin_of(current);
-                            if loc.starts_with("/") and base_orig.ends_with("/") {
-                                loc = base_orig.slice(0, len(base_orig) - 1) + loc;
-                            } else {
-                                loc = base_orig + loc;
-                            }
-                        }
-                        let guard = validate_url_with_origin(loc, allowed_origin);
-                        if guard.is_err() {
-                            return err("redirect target refused: " + string(guard.unwrap_err()));
-                        }
-                        current = string(guard.unwrap());
-                        hops += 1;
-                        if hops > 5 {
-                            return err("too many redirects for " + string(url));
-                        }
-                        attempt = 0;
-                        continue;
+                let loc = header_get(resp_hdrs, "location");
+                if len(loc) == 0 {
+                    return err("HTTP " + string(status) + " without location for " + current);
+                }
+                if not loc.contains("://") {
+                    let base_orig = origin_of(current);
+                    if loc.starts_with("/") and base_orig.ends_with("/") {
+                        loc = base_orig.slice(0, len(base_orig) - 1) + loc;
+                    } else {
+                        loc = base_orig + loc;
                     }
                 }
-                return err("HTTP " + string(status) + " without location for " + current);
+                let guard = validate_url_with_origin(loc, allowed_origin);
+                if guard.is_err() {
+                    return err("redirect target refused: " + string(guard.unwrap_err()));
+                }
+                current = string(guard.unwrap());
+                hops += 1;
+                if hops > 5 {
+                    return err("too many redirects for " + string(url));
+                }
+                attempt = 0;
+                continue;
+            }
+            let etag = header_get(resp_hdrs, "etag");
+            let last_mod = header_get(resp_hdrs, "last-modified");
+            if status == 304 {
+                return ok(map(
+                    "status", 304,
+                    "not_modified", true,
+                    "etag", etag,
+                    "last_modified", last_mod,
+                    "headers", resp_hdrs,
+                    "url", current
+                ));
             }
             if status >= 200 and status < 300 {
                 return ok(map(
                     "status", status,
+                    "not_modified", false,
                     "body", string(cap["body"]),
                     "body_bytes", cap["body_bytes"],
+                    "etag", etag,
+                    "last_modified", last_mod,
+                    "headers", resp_hdrs,
                     "url", current
                 ));
             }
-            if status >= 500 and attempt < 2 {
+            if status == 429 {
+                let ra = parse_retry_after(header_get(resp_hdrs, "retry-after"));
+                if ra <= 8 and attempt < 2 {
+                    let wait_ms = ra * 1000;
+                    if wait_ms < 250 {
+                        wait_ms = 250 * (attempt + 1);
+                    }
+                    sleep_ms(wait_ms);
+                    attempt += 1;
+                    continue;
+                }
+                return err("rate_limited(retry_after=" + string(ra) + "): HTTP 429 for " + current);
+            }
+            if (status == 502 or status == 503 or status == 504 or status >= 500) and attempt < 2 {
+                let wait_ms = 250;
+                if attempt == 1 {
+                    wait_ms = 750;
+                }
+                sleep_ms(wait_ms);
                 attempt += 1;
                 continue;
             }
-            return err("HTTP " + string(status) + " for " + current);
+            return err("http_error(" + string(status) + "): HTTP " + string(status) + " for " + current);
         }
         last_err = string(res.unwrap_err());
+        if attempt < 2 {
+            let wait_ms = 250;
+            if attempt == 1 {
+                wait_ms = 750;
+            }
+            sleep_ms(wait_ms);
+        }
         attempt += 1;
     }
-    return err("fetch failed after retries: " + last_err + " (" + string(url) + ")");
+    return err("offline: fetch failed after retries: " + last_err + " (" + string(url) + ")");
 }
 
 public fn origin_of(url: string) -> string {

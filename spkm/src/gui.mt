@@ -34,6 +34,9 @@ let g_trust_len: int = 0;
 
 let g_catalog: list = list();
 let g_catalog_loaded: bool = false;
+let g_net_state: string = "connecting";  // connecting | cached | online | mirror | offline | rate_limited
+let g_net_note: string = "";
+let g_icon_cache: map = map();           // pkg_name -> verified data:image/...;base64,...
 let g_query: string = "";
 let g_filter: string = "all";          // all | installed | updates
 let g_selected: string = "";
@@ -575,10 +578,11 @@ fn get_css() -> string {
     c.push(".list-card{flex:1;min-width:0;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);overflow-y:auto;display:flex;flex-direction:column}");
     c.push(".pkg-row{display:flex;align-items:center;gap:12px;padding:11px 15px;border-bottom:1px solid var(--line-soft);cursor:pointer;transition:background .1s}");
     c.push(".pkg-row:last-child{border-bottom:0}.pkg-row:hover{background:#f7fafc}.pkg-row.sel{background:var(--blue-soft)}");
-    c.push(".pkg-ico{width:36px;height:36px;border-radius:9px;display:flex;align-items:center;justify-content:center;flex-shrink:0;background:var(--bg);border:1px solid var(--line);color:var(--muted)}");
+    c.push(".pkg-ico{width:36px;height:36px;border-radius:9px;display:flex;align-items:center;justify-content:center;flex-shrink:0;overflow:hidden;background:var(--bg);border:1px solid var(--line);color:var(--muted)}");
     c.push(".pkg-ico.inst{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent)}");
     c.push(".pkg-ico.upd{background:var(--warn-soft);border-color:var(--warn-line);color:var(--warn)}");
     c.push(".pkg-ico.bad{background:var(--bad-soft);border-color:var(--bad-line);color:var(--bad)}");
+    c.push(".pkg-ico.has-img{padding:0;background:#fff}.pkg-ico img.pkg-img{width:100%;height:100%;object-fit:cover;display:block}");
     c.push(".pkg-ico svg{width:17px;height:17px}");
     c.push(".pkg-info{flex:1;min-width:0}.pkg-head{display:flex;align-items:center;gap:7px;flex-wrap:wrap}");
     c.push(".pkg-nm{font:700 13.5px/1.2 var(--mono);color:var(--ink)}.pkg-ver{font:600 11.5px/1.2 var(--mono);color:var(--blue)}");
@@ -590,7 +594,7 @@ fn get_css() -> string {
     c.push(".vsplit::after{content:'';width:2px;height:36px;border-radius:2px;background:var(--line)}");
     c.push(".side{width:clamp(260px,var(--sw,330px),44vw);flex-shrink:0;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);overflow-y:auto;padding:16px}");
     c.push(".side-hero{display:flex;align-items:center;gap:12px;margin-bottom:10px}");
-    c.push(".side-emblem{width:44px;height:44px;border-radius:11px;background:linear-gradient(135deg,#dafbe1,#bfeecb);border:1px solid var(--accent-line);color:var(--accent);display:flex;align-items:center;justify-content:center;flex-shrink:0}.side-emblem svg{width:22px;height:22px}");
+    c.push(".side-emblem{width:44px;height:44px;border-radius:11px;overflow:hidden;background:linear-gradient(135deg,#dafbe1,#bfeecb);border:1px solid var(--accent-line);color:var(--accent);display:flex;align-items:center;justify-content:center;flex-shrink:0}.side-emblem.has-img{padding:0;background:#fff}.side-emblem img.pkg-img{width:100%;height:100%;object-fit:cover;display:block}.side-emblem svg{width:22px;height:22px}.ico-fb{width:100%;height:100%;display:none;align-items:center;justify-content:center}");
     c.push(".side h2{margin:0;font:700 16px/1.15 var(--mono);color:var(--ink)}.side p{color:var(--muted);font-size:12.5px;line-height:1.45;margin:6px 0 12px}");
     c.push(".kv{display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px solid var(--line-soft);font:11.5px var(--mono)}");
     c.push(".kv span:first-child{color:var(--dim)}.kv span:last-child{text-align:right;word-break:break-all}");
@@ -711,6 +715,18 @@ fn row_action(r: map) -> string {
     return parts.join("");
 }
 
+/// Render a package icon box: uses the developer's cached raster icon if
+/// available, otherwise falls back identically to the default ICO_PKG icon.
+fn render_pkg_icon(name: string, icls: string) -> string {
+    if g_icon_cache.has(name) {
+        let uri = string(g_icon_cache[name]);
+        if len(uri) > 0 {
+            return "<div class=\"" + icls + " has-img\"><img class=\"pkg-img\" src=\"" + esc(uri) + "\" alt=\"\" onerror=\"this.style.display='none';this.nextElementSibling.style.display='flex';this.parentNode.classList.remove('has-img')\" /><span class=\"ico-fb\">" + ICO_PKG + "</span></div>";
+        }
+    }
+    return "<div class=\"" + icls + "\">" + ICO_PKG + "</div>";
+}
+
 fn render_detail() -> string {
     if len(g_selected) == 0 {
         return "<div class=\"side\" style=\"display:flex\"><div class=\"empty\">" + ICO_PKG + "<div>Select a package</div></div></div>";
@@ -718,7 +734,7 @@ fn render_detail() -> string {
     let d = g_detail;
     let out = list();
     out.push("<div class=\"side\">");
-    out.push("<div class=\"side-hero\"><div class=\"side-emblem\">" + ICO_PKG + "</div><div><h2>" + esc(g_selected) + "</h2>");
+    out.push("<div class=\"side-hero\">" + render_pkg_icon(g_selected, "side-emblem") + "<div><h2>" + esc(g_selected) + "</h2>");
     let latest = m_str(d, "latest", "");
     let inst = m_str(d, "installed", "");
     if len(inst) > 0 {
@@ -1013,7 +1029,7 @@ fn shell_html() -> string {
             }
             let desc = string(r["desc"]);
             body.push("<div class=\"" + rcls + "\" data-pkg=\"" + esc(name) + "\" data-name=\"" + esc(name.lower()) + "\" data-desc=\"" + esc(desc.lower()) + "\" onclick=\"" + emit_cmd("inspect:" + name) + "\">");
-            body.push("<div class=\"" + icls + "\">" + ICO_PKG + "</div>");
+            body.push(render_pkg_icon(name, icls));
             body.push("<div class=\"pkg-info\"><div class=\"pkg-head\"><span class=\"pkg-nm\">" + esc(name) + "</span>");
             if len(ver) > 0 {
                 body.push("<span class=\"pkg-ver\">v" + esc(ver) + "</span>");
@@ -1095,6 +1111,19 @@ fn shell_html() -> string {
     out.push("<button class=\"btn go sm\"" + dis + " onclick=\"var el=document.getElementById('q');window.spid3r.emit('input-value',JSON.stringify({op:'add-input',value:el?el.value:''}))\">" + ICO_PLUS + "Install</button></div>");
     out.push("<div class=\"grow\"></div>");
     out.push(ibtn(ICO_REFRESH, "Refresh", "sync", "sm"));
+    if g_net_state == "rate_limited" {
+        out.push("<span class=\"tag warn\" title=\"" + esc(g_net_note) + "\"><span class=\"dot\"></span>Rate-Limited · Cached</span>");
+    } elif g_net_state == "offline" {
+        let olbl = "Offline";
+        if g_catalog_loaded and len(g_catalog) > 0 {
+            olbl = "Offline · Cached";
+        }
+        out.push("<span class=\"tag warn\" title=\"" + esc(g_net_note) + "\"><span class=\"dot\"></span>" + olbl + "</span>");
+    } elif g_net_state == "mirror" {
+        out.push("<span class=\"tag blue\" title=\"" + esc(g_net_note) + "\"><span class=\"dot\"></span>Mirror</span>");
+    } elif g_net_state == "cached" {
+        out.push("<span class=\"tag blue\" title=\"Showing cached index while refreshing…\"><span class=\"dot\"></span>Cached</span>");
+    }
     let sig = "Unverified";
     let sig_cls = "tag up";
     if g_trust_len == 64 {
@@ -1276,9 +1305,20 @@ fn run_op(client: map, client_open: bool, root: string, catalog_snap: list, op: 
 
     if op == "boot" or op == "sync" {
         let vstat = scan_vendor_statuses(root);
-        let res = registry.catalog(c);
+        let force_ref = op == "sync";
+        if force_ref {
+            cachemod.reset_session_refresh();
+        }
+        let res = registry.catalog_with_meta(c, force_ref);
         if res.is_err() {
-            let out = map("op", "registry", "ok", false, "error", string(res.unwrap_err()), "vendor_status", vstat);
+            let emsg = string(res.unwrap_err());
+            let estate = util.o_str(c, "net_state", "offline");
+            let out = map(
+                "op", "registry", "ok", false, "error", emsg,
+                "vendor_status", vstat,
+                "net_state", estate,
+                "net_note", emsg
+            );
             if opened_now {
                 out.set("client", c);
                 out.set("trust_len", trust_len);
@@ -1286,11 +1326,45 @@ fn run_op(client: map, client_open: bool, root: string, catalog_snap: list, op: 
             }
             return out;
         }
-        let cat = res.unwrap();
+        let meta = res.unwrap();
+        let cat = meta["items"];
+        let nstate = util.o_str(meta, "net_state", "online");
+        let nnote = util.o_str(meta, "reason", "");
+        if nstate == "mirror" {
+            nnote = "Active mirror: " + util.o_str(meta, "active_base", "");
+        }
+        // Fetch/load verified same-origin icons for packages that declare one
+        let icons = map();
+        let ii = 0;
+        while ii < len(cat) {
+            let p = cat[ii];
+            let icon_rel = util.o_str(p, "icon", "");
+            if len(icon_rel) > 0 {
+                let uri = registry.fetch_icon(c, icon_rel);
+                if len(uri) > 0 {
+                    icons.set(string(p["name"]), uri);
+                }
+            }
+            ii += 1;
+        }
+        let status_txt = string(len(cat)) + " package(s) loaded";
+        if util.o_bool(meta, "stale", false) {
+            if nstate == "rate_limited" {
+                status_txt = status_txt + " (rate-limited — showing cached catalog)";
+            } else {
+                status_txt = status_txt + " (offline — showing cached catalog)";
+            }
+        } elif nstate == "mirror" {
+            status_txt = status_txt + " (via mirror " + util.o_str(meta, "active_base", "") + ")";
+        }
         let out = map(
             "op", "registry", "ok", true,
-            "text", string(len(cat)) + " package(s) loaded",
-            "catalog", cat, "vendor_status", vstat
+            "text", status_txt,
+            "catalog", cat,
+            "icons", icons,
+            "net_state", nstate,
+            "net_note", nnote,
+            "vendor_status", vstat
         );
         if opened_now {
             out.set("client", c);
@@ -1785,6 +1859,44 @@ fn on_ready(_payload: string) {
             push_log("[ok] ready (Global Workspace: " + g_root + ")");
         }
     }
+    // Instant stale-while-revalidate startup: paint any cached catalog + icons
+    // from disk in 0 ms before the background network sync finishes.
+    let boot_raw = registry.DEFAULT_REGISTRY;
+    let e_spkm = env("SPKM_REGISTRY");
+    if e_spkm.is_some() and len(util.clean_str(e_spkm.unwrap())) > 0 {
+        boot_raw = util.clean_str(e_spkm.unwrap());
+    } else {
+        let e_spid = env("SPID3R_REGISTRY");
+        if e_spid.is_some() and len(util.clean_str(e_spid.unwrap())) > 0 {
+            boot_raw = util.clean_str(e_spid.unwrap());
+        }
+    }
+    let boot_eps = registry.parse_endpoints(boot_raw);
+    let bi = 0;
+    while bi < len(boot_eps) and not g_catalog_loaded {
+        let bep = string(boot_eps[bi]);
+        let cr = cachemod.read_cached_text(bep, "catalog.txt");
+        if cr.is_ok() {
+            let snap = registry.parse_catalog_text(string(cr.unwrap()["text"]));
+            if len(snap) > 0 {
+                g_catalog = snap;
+                g_catalog_loaded = true;
+                g_net_state = "cached";
+                let ki = 0;
+                while ki < len(snap) {
+                    let irel = util.o_str(snap[ki], "icon", "");
+                    if len(irel) > 0 {
+                        let iuri = cachemod.read_cached_icon_data_uri(bep, irel);
+                        if len(iuri) > 0 {
+                            g_icon_cache.set(string(snap[ki]["name"]), iuri);
+                        }
+                    }
+                    ki += 1;
+                }
+            }
+        }
+        bi += 1;
+    }
     refresh_page();
     start_op("boot", "");
     return true;
@@ -2129,6 +2241,25 @@ fn on_poll(_payload: string) {
         if item.has("catalog") {
             g_catalog = item["catalog"];
             g_catalog_loaded = true;
+        }
+        if item.has("icons") {
+            let icm = item["icons"];
+            let iks = icm.keys();
+            let ii = 0;
+            while ii < len(iks) {
+                let ik = string(iks[ii]);
+                let iv = string(icm[ik]);
+                if len(iv) > 0 {
+                    g_icon_cache.set(ik, iv);
+                }
+                ii += 1;
+            }
+        }
+        if item.has("net_state") {
+            g_net_state = m_str(item, "net_state", g_net_state);
+        }
+        if item.has("net_note") {
+            g_net_note = m_str(item, "net_note", "");
         }
         if item.has("selected") {
             g_selected = string(item["selected"]);

@@ -651,6 +651,20 @@ fn cmd_why(pos: list, opts: map) -> int {
     return 0;
 }
 
+fn warn_if_degraded(client: map) {
+    if as_json or bool(client["offline"]) {
+        return;
+    }
+    let st = util.o_str(client, "net_state", "online");
+    if st == "rate_limited" {
+        eprint("note: registry rate-limited (HTTP 429) — using cached index (pass --offline to silence)\n");
+    } elif st == "offline" {
+        eprint("note: registry unreachable — using cached index (pass --offline to silence)\n");
+    } elif st == "mirror" {
+        eprint("note: primary registry unavailable — using mirror " + util.o_str(client, "active_base", "") + "\n");
+    }
+}
+
 fn cmd_show(pos: list, opts: map) -> int {
     if len(pos) < 2 {
         return fail("usage: spkm show <package>", 2);
@@ -664,10 +678,12 @@ fn cmd_show(pos: list, opts: map) -> int {
     if client_res.is_err() {
         return fail(string(client_res.unwrap_err()), 1);
     }
-    let res = catalog.show(client_res.unwrap(), root, string(pos[1]));
+    let client = client_res.unwrap();
+    let res = catalog.show(client, root, string(pos[1]));
     if res.is_err() {
         return fail(string(res.unwrap_err()), 1);
     }
+    warn_if_degraded(client);
     let info = res.unwrap();
     if as_json {
         println(json_write(info));
@@ -704,10 +720,12 @@ fn cmd_search(pos: list, opts: map) -> int {
     if client_res.is_err() {
         return fail(string(client_res.unwrap_err()), 1);
     }
-    let res = catalog.search(client_res.unwrap(), string(pos[1]));
+    let client = client_res.unwrap();
+    let res = catalog.search(client, string(pos[1]));
     if res.is_err() {
         return fail(string(res.unwrap_err()), 1);
     }
+    warn_if_degraded(client);
     let results = res.unwrap();
     if as_json {
         println(json_write(results));

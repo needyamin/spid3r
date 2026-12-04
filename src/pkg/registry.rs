@@ -20,6 +20,8 @@ use super::vendor::{configured_trust_pks_for_endpoint, verify_ed25519_against_an
 const MAX_REDIRECTS: usize = 5;
 const MAX_MIGRATION_HOPS: usize = 2;
 const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
+const METADATA_TTL_SECS: u64 = 300;
+const MAX_HTTP_ATTEMPTS: usize = 3;
 
 type FetchResponse = (u16, Vec<(String, String)>, Vec<u8>);
 
@@ -175,54 +177,319 @@ fn fetch_registry_metadata_bytes(url: &str) -> Result<FetchResponse, String> {
     Ok(resp)
 }
 
-/// Fetch raw HTTP(S) bytes from a registry URL, sending `User-Agent: spkg/...`
-/// and optional `Authorization: Bearer <SPID3R_REGISTRY_TOKEN>` (HTTPS only,
-/// stripped automatically on any cross-origin redirect), following up to 5 HTTP
-/// redirects (`301 | 302 | 303 | 307 | 308`).
+fn header_val<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty())
+}
+
+fn parse_retry_after_secs(headers: &[(String, String)]) -> u64 {
+    header_val(headers, "retry-after")
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|n| n.clamp(1, 600))
+        .unwrap_or(60)
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Fetch raw HTTP(S) bytes from a registry URL, sending `User-Agent: spkg/...`,
+/// optional extra headers (e.g. `If-None-Match` / `If-Modified-Since` on the
+/// initial origin), and optional `Authorization: Bearer <SPID3R_REGISTRY_TOKEN>`
+/// (HTTPS only, stripped on cross-origin redirect). Retries transient `5xx`/network
+/// errors with exponential backoff and honors short `HTTP 429 Retry-After` delays.
 pub fn fetch_registry_bytes(url: &str) -> Result<FetchResponse, String> {
+    fetch_registry_bytes_with_headers(url, &[])
+}
+
+pub fn fetch_registry_bytes_with_headers(
+    url: &str,
+    extra_headers: &[(String, String)],
+) -> Result<FetchResponse, String> {
     let initial_origin = url_origin(url);
     let token = configured_registry_token();
     let mut current = url.to_string();
-    for hop in 0..=MAX_REDIRECTS {
+    let mut hops = 0usize;
+    let mut attempt = 0usize;
+    let mut last_err = String::new();
+    while attempt < MAX_HTTP_ATTEMPTS {
         let mut headers = vec![("User-Agent".to_string(), format!("spkg/{}", crate::VERSION))];
+        let same_origin = url_origin(&current) == initial_origin;
+        if same_origin {
+            for (k, v) in extra_headers {
+                if !v.trim().is_empty() {
+                    headers.push((k.clone(), v.clone()));
+                }
+            }
+        }
         if let Some(ref tok) = token {
             let cur_lower = current.to_ascii_lowercase();
-            if cur_lower.starts_with("https://") && url_origin(&current) == initial_origin {
+            if cur_lower.starts_with("https://") && same_origin {
                 headers.push(("Authorization".to_string(), format!("Bearer {}", tok)));
             }
         }
-        let resp = crate::stdlib::net::fetch_bytes("GET", &current, &headers, &[])?;
-        let status = resp.0;
-        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
-            return Ok(resp);
+        match crate::stdlib::net::fetch_bytes("GET", &current, &headers, &[]) {
+            Ok(resp) => {
+                let status = resp.0;
+                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    if hops >= MAX_REDIRECTS {
+                        return Err(format!("registry: too many redirects fetching '{}'", url));
+                    }
+                    let location = header_val(&resp.1, "location")
+                        .map(ToString::to_string)
+                        .ok_or_else(|| {
+                            format!(
+                                "registry: HTTP {} redirect without Location header for '{}'",
+                                status, current
+                            )
+                        })?;
+                    let next = resolve_redirect_url(&current, &location)?;
+                    if current.to_ascii_lowercase().starts_with("https://")
+                        && next.to_ascii_lowercase().starts_with("http://")
+                    {
+                        return Err(format!(
+                            "registry: refusing insecure HTTPS -> HTTP redirect from '{}' to '{}'",
+                            current, next
+                        ));
+                    }
+                    current = next;
+                    hops += 1;
+                    attempt = 0;
+                    continue;
+                }
+                if status == 429 {
+                    let ra = parse_retry_after_secs(&resp.1);
+                    if ra <= 8 && attempt + 1 < MAX_HTTP_ATTEMPTS {
+                        std::thread::sleep(std::time::Duration::from_secs(ra.max(1)));
+                        attempt += 1;
+                        continue;
+                    }
+                    return Ok(resp);
+                }
+                if matches!(status, 500 | 502 | 503 | 504) && attempt + 1 < MAX_HTTP_ATTEMPTS {
+                    let delay_ms = if attempt == 0 { 250 } else { 750 };
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    attempt += 1;
+                    continue;
+                }
+                return Ok(resp);
+            }
+            Err(e) => {
+                last_err = e;
+                if attempt + 1 < MAX_HTTP_ATTEMPTS {
+                    let delay_ms = if attempt == 0 { 250 } else { 750 };
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                attempt += 1;
+            }
         }
-        if hop == MAX_REDIRECTS {
-            return Err(format!("registry: too many redirects fetching '{}'", url));
-        }
-        let location = resp
-            .1
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-            .map(|(_, v)| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| {
-                format!(
-                    "registry: HTTP {} redirect without Location header for '{}'",
-                    status, current
-                )
-            })?;
-        let next = resolve_redirect_url(&current, &location)?;
-        if current.to_ascii_lowercase().starts_with("https://")
-            && next.to_ascii_lowercase().starts_with("http://")
-        {
-            return Err(format!(
-                "registry: refusing insecure HTTPS -> HTTP redirect from '{}' to '{}'",
-                current, next
-            ));
-        }
-        current = next;
     }
-    Err(format!("registry: too many redirects fetching '{}'", url))
+    Err(last_err)
+}
+
+#[derive(Default)]
+struct CachedMeta {
+    etag: String,
+    last_modified: String,
+    fetched_at: u64,
+}
+
+fn read_cached_meta(path: &Path) -> CachedMeta {
+    let mp = PathBuf::from(format!("{}.meta", path.display()));
+    let Ok(txt) = std::fs::read_to_string(&mp) else {
+        return CachedMeta::default();
+    };
+    let mut out = CachedMeta::default();
+    for line in txt.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "etag" => out.etag = v.trim().to_string(),
+                "last_modified" => out.last_modified = v.trim().to_string(),
+                "fetched_at" => out.fetched_at = v.trim().parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn write_cached_meta(path: &Path, meta: &CachedMeta) {
+    let mp = PathBuf::from(format!("{}.meta", path.display()));
+    let body = format!(
+        "etag={}\nlast_modified={}\nfetched_at={}\n",
+        meta.etag.replace(['\r', '\n'], ""),
+        meta.last_modified.replace(['\r', '\n'], ""),
+        meta.fetched_at
+    );
+    let _ = std::fs::write(&mp, body);
+}
+
+fn cooldown_remaining_secs(cache_root: &Path) -> u64 {
+    let cp = cache_root.join(".cooldown");
+    let Ok(txt) = std::fs::read_to_string(&cp) else {
+        return 0;
+    };
+    let until = txt.trim().parse::<u64>().unwrap_or(0);
+    until.saturating_sub(unix_now_secs())
+}
+
+fn record_cooldown_secs(cache_root: &Path, retry_after: u64) {
+    let secs = retry_after.clamp(15, 600);
+    let _ = std::fs::write(
+        cache_root.join(".cooldown"),
+        format!("{}\n", unix_now_secs() + secs),
+    );
+}
+
+fn clear_cooldown_file(cache_root: &Path) {
+    let cp = cache_root.join(".cooldown");
+    if cp.is_file() {
+        let _ = std::fs::remove_file(&cp);
+    }
+}
+
+/// Fetch a mutable registry metadata file (`catalog.txt`, etc.) with disk cache,
+/// TTL freshness, ETag / `If-None-Match` (`304 Not Modified`), `429` cooldown
+/// circuit breaker, and graceful stale-cache fallback.
+/// Returns `Ok((bytes, used_stale_cache, reason))`.
+fn fetch_cached_metadata_file(
+    base: &str,
+    rel_path: &str,
+    label: &str,
+    ttl_secs: u64,
+) -> Result<(Vec<u8>, bool, String), String> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cache_dir = registry_cache_root(&cwd, base);
+    let cache_path = cache_dir.join(rel_path);
+    let has_cached = cache_path.is_file();
+    let meta = read_cached_meta(&cache_path);
+    let now = unix_now_secs();
+
+    if has_cached
+        && ttl_secs > 0
+        && meta.fetched_at > 0
+        && now.saturating_sub(meta.fetched_at) < ttl_secs
+    {
+        if let Ok(bytes) = std::fs::read(&cache_path) {
+            return Ok((bytes, false, String::new()));
+        }
+    }
+
+    let rem = cooldown_remaining_secs(&cache_dir);
+    if rem > 0 {
+        let reason = format!("rate-limited (HTTP 429 cooldown {}s remaining)", rem);
+        if has_cached {
+            if let Ok(bytes) = std::fs::read(&cache_path) {
+                return Ok((bytes, true, reason));
+            }
+        }
+        return Err(format!("registry '{}': {}", base, reason));
+    }
+
+    let url = format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        rel_path.trim_start_matches('/')
+    );
+    let mut extra_hdrs = Vec::new();
+    if has_cached {
+        if !meta.etag.is_empty() {
+            extra_hdrs.push(("If-None-Match".to_string(), meta.etag.clone()));
+        }
+        if !meta.last_modified.is_empty() {
+            extra_hdrs.push(("If-Modified-Since".to_string(), meta.last_modified.clone()));
+        }
+    }
+
+    match fetch_registry_bytes_with_headers(&url, &extra_hdrs) {
+        Ok((304, resp_hdrs, _)) if has_cached => {
+            clear_cooldown_file(&cache_dir);
+            if let Ok(bytes) = std::fs::read(&cache_path) {
+                let updated = CachedMeta {
+                    etag: header_val(&resp_hdrs, "etag")
+                        .map(ToString::to_string)
+                        .unwrap_or(meta.etag),
+                    last_modified: header_val(&resp_hdrs, "last-modified")
+                        .map(ToString::to_string)
+                        .unwrap_or(meta.last_modified),
+                    fetched_at: unix_now_secs(),
+                };
+                write_cached_meta(&cache_path, &updated);
+                return Ok((bytes, false, String::new()));
+            }
+            Err(format!(
+                "registry: failed reading cached '{}'",
+                cache_path.display()
+            ))
+        }
+        Ok((200, resp_hdrs, bytes)) => {
+            if bytes.len() > MAX_METADATA_BYTES {
+                return Err(format!(
+                    "registry: metadata response from '{}' exceeds {} byte cap ({} bytes)",
+                    url,
+                    MAX_METADATA_BYTES,
+                    bytes.len()
+                ));
+            }
+            verify_optional_metadata_sig(&url, &bytes, label)?;
+            clear_cooldown_file(&cache_dir);
+            if let Some(parent) = cache_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::write(&cache_path, &bytes).is_ok() {
+                let updated = CachedMeta {
+                    etag: header_val(&resp_hdrs, "etag").unwrap_or("").to_string(),
+                    last_modified: header_val(&resp_hdrs, "last-modified")
+                        .unwrap_or("")
+                        .to_string(),
+                    fetched_at: unix_now_secs(),
+                };
+                write_cached_meta(&cache_path, &updated);
+            }
+            Ok((bytes, false, String::new()))
+        }
+        Ok((404, _, _)) => Ok((Vec::new(), false, "404".to_string())),
+        Ok((429, resp_hdrs, _)) => {
+            let ra = parse_retry_after_secs(&resp_hdrs);
+            record_cooldown_secs(&cache_dir, ra);
+            let reason = format!("HTTP 429 rate-limited (Retry-After {}s)", ra);
+            if has_cached {
+                if let Ok(bytes) = std::fs::read(&cache_path) {
+                    return Ok((bytes, true, reason));
+                }
+            }
+            Err(format!("registry: failed to fetch {} ({})", url, reason))
+        }
+        Ok((status, _, _)) => {
+            let reason = format!("HTTP {}", status);
+            if has_cached && status >= 500 {
+                if let Ok(bytes) = std::fs::read(&cache_path) {
+                    return Ok((bytes, true, reason));
+                }
+            }
+            Err(format!(
+                "registry: failed to fetch {} (HTTP {})",
+                url, status
+            ))
+        }
+        Err(e) => {
+            if has_cached {
+                if let Ok(bytes) = std::fs::read(&cache_path) {
+                    return Ok((bytes, true, format!("offline ({})", e)));
+                }
+            }
+            Err(format!(
+                "registry: cannot reach remote catalog '{}' ({}): {}",
+                base, url, e
+            ))
+        }
+    }
 }
 
 fn verify_optional_metadata_sig(url: &str, body: &[u8], label: &str) -> Result<(), String> {
@@ -713,35 +980,45 @@ pub fn fetch_cached_versions(
     ))
 }
 
-/// Search `<base>/catalog.txt` across a remote endpoint, optionally filtering by category.
+/// Search `<base>/catalog.txt` across a remote endpoint with ETag/`304` disk
+/// caching and graceful stale-cache fallback on offline/429 errors.
 pub fn search_remote_catalog(
     registry_url: &str,
     query: &str,
     category: Option<&str>,
 ) -> Result<Vec<(String, String)>, String> {
-    let (effective, _) = resolve_migrated_base(registry_url)?;
+    let (hits, stale, reason) = search_remote_catalog_with_meta(registry_url, query, category)?;
+    if stale && !reason.is_empty() {
+        eprintln!(
+            "note: registry '{}' unavailable ({}) — using cached catalog",
+            registry_url, reason
+        );
+    }
+    Ok(hits)
+}
+
+type CatalogSearchHits = Vec<(String, String)>;
+
+fn search_remote_catalog_with_meta(
+    registry_url: &str,
+    query: &str,
+    category: Option<&str>,
+) -> Result<(CatalogSearchHits, bool, String), String> {
+    let effective = match resolve_migrated_base(registry_url) {
+        Ok((eff, _)) => eff,
+        Err(_) => registry_url.to_string(),
+    };
     let base = build_registry_base(&effective, None)?;
     let catalog_url = format!("{}/catalog.txt", base);
-    let (status, _, bytes) = fetch_registry_metadata_bytes(&catalog_url).map_err(|e| {
-        format!(
-            "registry: cannot reach remote catalog '{}' ({}): {}",
-            base, catalog_url, e
-        )
-    })?;
-    if status == 404 {
-        return Ok(Vec::new());
-    }
-    if status != 200 {
-        return Err(format!(
-            "registry: failed to fetch {} (HTTP {})",
-            catalog_url, status
-        ));
-    }
-    verify_optional_metadata_sig(
-        &catalog_url,
-        &bytes,
+    let (bytes, stale, reason) = fetch_cached_metadata_file(
+        &base,
+        "catalog.txt",
         &format!("registry catalog '{}'", catalog_url),
+        METADATA_TTL_SECS,
     )?;
+    if bytes.is_empty() && reason == "404" {
+        return Ok((Vec::new(), false, String::new()));
+    }
 
     let trimmed_q = query.trim();
     let needle = if trimmed_q == "*" {
@@ -801,24 +1078,51 @@ pub fn search_remote_catalog(
         }
         hits.push((name.to_string(), origin));
     }
-    Ok(hits)
+    Ok((hits, stale, reason))
 }
 
-/// Search across configured remote registry mirrors and merge matches.
+/// Search across configured remote registry mirrors (including `registry.toml`
+/// advertised mirrors), preferring fresh responses and falling back to stale
+/// disk cache if all remote mirrors are offline or rate-limited.
 pub fn search_remote_across_mirrors(
     endpoints: &[String],
     query: &str,
     category: Option<&str>,
 ) -> Result<Vec<(String, String)>, String> {
     let mut last_err = None;
+    let mut stale_fallback: Option<(CatalogSearchHits, String, String)> = None;
     for ep in endpoints {
         if !is_remote_url(ep) {
             continue;
         }
-        match search_remote_catalog(ep, query, category) {
-            Ok(hits) => return Ok(hits),
-            Err(e) => last_err = Some(e),
+        let mut candidates = vec![ep.clone()];
+        if let Ok((eff, adv)) = resolve_migrated_base(ep) {
+            candidates.clear();
+            candidates.push(eff);
+            for m in adv {
+                if !candidates.contains(&m) {
+                    candidates.push(m);
+                }
+            }
         }
+        for cand in candidates {
+            match search_remote_catalog_with_meta(&cand, query, category) {
+                Ok((hits, false, _)) => return Ok(hits),
+                Ok((hits, true, reason)) => {
+                    if stale_fallback.is_none() {
+                        stale_fallback = Some((hits, cand, reason));
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+    }
+    if let Some((hits, ep, reason)) = stale_fallback {
+        eprintln!(
+            "note: registry '{}' unavailable ({}) — using cached catalog",
+            ep, reason
+        );
+        return Ok(hits);
     }
     if let Some(e) = last_err {
         return Err(e);
@@ -1445,5 +1749,145 @@ mod tests {
         assert_eq!(rel.tarball_sha256, "deadbeef");
         assert_eq!(rel.source_repo, "https://github.com/needyamin/demo");
         assert_eq!(rel.source_tag, "v0.1.0");
+    }
+
+    #[test]
+    fn cached_metadata_etag_304_and_offline_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{}", port);
+
+        // Serve 1st request (200 + ETag) and 2nd request (verifies If-None-Match -> 304).
+        let srv = std::thread::spawn(move || {
+            let mut saw_inm = false;
+            for req_idx in 0..2 {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req_idx == 0 {
+                        let body = b"# catalog\ndemo\t1.0.0\t1.0.0\tCached demo\tutils\twindows\tMIT\tdemo/icon.png\n";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"cat-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(body);
+                    } else {
+                        if req
+                            .to_ascii_lowercase()
+                            .contains("if-none-match: \"cat-v1\"")
+                        {
+                            saw_inm = true;
+                        }
+                        let resp = b"HTTP/1.1 304 Not Modified\r\nETag: \"cat-v1\"\r\nConnection: close\r\n\r\n";
+                        let _ = s.write_all(resp);
+                    }
+                }
+            }
+            saw_inm
+        });
+
+        let (b1, stale1, _) =
+            fetch_cached_metadata_file(&base, "catalog.txt", "catalog.txt", 300).unwrap();
+        assert!(!stale1);
+        assert!(String::from_utf8_lossy(&b1).contains("demo/icon.png"));
+
+        // Force TTL expiry so next call revalidates with If-None-Match -> 304 Not Modified.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cdir = registry_cache_root(&cwd, &base);
+        let cpath = cdir.join("catalog.txt");
+        write_cached_meta(
+            &cpath,
+            &CachedMeta {
+                etag: "\"cat-v1\"".to_string(),
+                last_modified: String::new(),
+                fetched_at: 0,
+            },
+        );
+        let (b2, stale2, _) =
+            fetch_cached_metadata_file(&base, "catalog.txt", "catalog.txt", 300).unwrap();
+        assert!(!stale2);
+        assert_eq!(b2, b1);
+        assert!(
+            srv.join().unwrap(),
+            "server should have received If-None-Match header on revalidation"
+        );
+
+        // Server is now stopped (offline); expire TTL again -> stale disk cache fallback succeeds!
+        write_cached_meta(
+            &cpath,
+            &CachedMeta {
+                etag: "\"cat-v1\"".to_string(),
+                last_modified: String::new(),
+                fetched_at: 0,
+            },
+        );
+        let (b3, stale3, reason3) =
+            fetch_cached_metadata_file(&base, "catalog.txt", "catalog.txt", 300).unwrap();
+        assert!(stale3, "offline read should report stale cache fallback");
+        assert!(!reason3.is_empty());
+        assert_eq!(b3, b1);
+        let _ = std::fs::remove_dir_all(&cdir);
+    }
+
+    #[test]
+    fn rate_limit_429_fails_over_to_mirror_and_sets_cooldown() {
+        let l_primary = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p_primary = l_primary.local_addr().unwrap().port();
+        let l_mirror = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p_mirror = l_mirror.local_addr().unwrap().port();
+
+        let h_primary = std::thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut s, _)) = l_primary.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let resp = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 12\r\nConnection: close\r\n\r\nrate limited";
+                    let _ = s.write_all(resp);
+                }
+            }
+        });
+        let h_mirror = std::thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut s, _)) = l_mirror.accept() {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /catalog.txt") {
+                        let body = b"# catalog\nmirrorpkg\t2.0.0\t2.0.0\tServed from mirror\tnet\twindows\tMIT\tmirrorpkg/icon.png\n";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(body);
+                    } else {
+                        let resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = s.write_all(resp);
+                    }
+                }
+            }
+        });
+
+        let primary_url = format!("http://127.0.0.1:{}", p_primary);
+        let mirror_url = format!("http://127.0.0.1:{}", p_mirror);
+        let endpoints = vec![primary_url.clone(), mirror_url.clone()];
+        let hits = search_remote_across_mirrors(&endpoints, "mirrorpkg", None)
+            .expect("should fail over from 429 primary to healthy mirror");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "mirrorpkg");
+        assert!(hits[0].1.contains("2.0.0"));
+
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let primary_cdir = registry_cache_root(&cwd, &primary_url);
+        assert!(
+            cooldown_remaining_secs(&primary_cdir) > 0,
+            "429 Retry-After should record cooldown for primary"
+        );
+        let _ = std::fs::remove_dir_all(&primary_cdir);
+        let _ = std::fs::remove_dir_all(registry_cache_root(&cwd, &mirror_url));
+        drop(h_primary);
+        drop(h_mirror);
     }
 }

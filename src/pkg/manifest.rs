@@ -92,6 +92,9 @@ pub struct PackageInfo {
     pub homepage: Option<String>,
     pub repository: Option<String>,
     pub spid3r: Option<String>,
+    /// Optional relative path to an in-repo raster package icon (`<= 64 KiB`,
+    /// `.png`/`.jpg`/`.jpeg`/`.webp`/`.gif`). External URLs are disallowed.
+    pub icon: Option<String>,
     pub authors: Vec<String>,
     pub keywords: Vec<String>,
     pub categories: Vec<String>,
@@ -368,6 +371,7 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
     let mut homepage: Option<String> = None;
     let mut repository: Option<String> = None;
     let mut spid3r_req: Option<String> = None;
+    let mut icon: Option<String> = None;
     let mut authors: Vec<String> = Vec::new();
     let mut keywords: Vec<String> = Vec::new();
     let mut categories: Vec<String> = Vec::new();
@@ -482,6 +486,11 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
                             })?;
                             spid3r_req = Some(v);
                         }
+                        "icon" => {
+                            let norm = validate_icon_rel_path(&v)
+                                .map_err(|e| format!("{}: package.icon {}", where_, e))?;
+                            icon = Some(norm);
+                        }
                         other => {
                             return Err(format!("{}: unknown package key '{}'", where_, other))
                         }
@@ -578,6 +587,7 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
             homepage,
             repository,
             spid3r: spid3r_req,
+            icon,
             authors,
             keywords,
             categories,
@@ -704,6 +714,61 @@ fn parse_inline_table(v: &str) -> Option<BTreeMap<String, String>> {
     Some(out)
 }
 
+/// Maximum allowed package icon size in bytes (64 KiB) to keep thin-index registries lean.
+pub const MAX_PACKAGE_ICON_BYTES: usize = 65_536;
+
+/// Validate an in-repo relative raster package icon path (e.g. `"assets/icon.png"`).
+/// Disallows external URLs (`http://`, `https://`, `data:`), traversal (`..`),
+/// absolute paths, and non-raster extensions (`.svg`, `.html`, etc.).
+pub fn validate_icon_rel_path(raw: &str) -> Result<String, String> {
+    let s = raw.trim().replace('\\', "/");
+    if s.is_empty() || s.len() > 160 {
+        return Err("must be a non-empty relative path (<= 160 chars)".to_string());
+    }
+    if s.contains("://") || s.contains(':') || s.starts_with('/') || s.starts_with('.') {
+        return Err(
+            "must be a relative path inside the package repo (external URLs and leading '/' are disallowed)"
+                .to_string(),
+        );
+    }
+    if s.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+        return Err("must not contain empty segments, '.', or '..'".to_string());
+    }
+    let low = s.to_ascii_lowercase();
+    let ok_ext = low.ends_with(".png")
+        || low.ends_with(".jpg")
+        || low.ends_with(".jpeg")
+        || low.ends_with(".webp")
+        || low.ends_with(".gif");
+    if !ok_ext {
+        return Err(
+            "must be a raster image (.png, .jpg, .jpeg, .webp, or .gif; SVG/scripts are disallowed)"
+                .to_string(),
+        );
+    }
+    Ok(s)
+}
+
+/// Detect raster image MIME type strictly from magic bytes (`<= MAX_PACKAGE_ICON_BYTES`).
+pub fn detect_raster_icon_mime(data: &[u8]) -> Option<&'static str> {
+    if data.len() < 12 || data.len() > MAX_PACKAGE_ICON_BYTES {
+        return None;
+    }
+    if data.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if data.starts_with(b"GIF8") {
+        return Some("image/gif");
+    }
+    if data.starts_with(b"RIFF") && &data[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,5 +837,39 @@ mod tests {
         assert!(
             parse_manifest("[package]\nname = \"evil\"\n[bin]\nbad = \"src/main.exe\"\n").is_err()
         );
+    }
+
+    #[test]
+    fn icon_field_accepts_local_raster_and_rejects_urls_svg_traversal() {
+        let ok = parse_manifest(
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nicon = \"assets/icon.png\"\n",
+        )
+        .expect("local raster icon parses");
+        assert_eq!(ok.package.unwrap().icon.as_deref(), Some("assets/icon.png"));
+
+        for bad in [
+            "https://evil.example/icon.png",
+            "http://evil.example/icon.png",
+            "data:image/png;base64,AAAA",
+            "../outside.png",
+            "/etc/passwd.png",
+            "assets/icon.svg",
+            "assets/icon.html",
+        ] {
+            let raw = format!("[package]\nname = \"demo\"\nicon = \"{}\"\n", bad);
+            assert!(
+                parse_manifest(&raw).is_err(),
+                "icon '{}' should be rejected",
+                bad
+            );
+        }
+
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+        let jpg = [0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F', 0, 1];
+        let webp = *b"RIFF\x0c\x00\x00\x00WEBP";
+        assert_eq!(detect_raster_icon_mime(&png), Some("image/png"));
+        assert_eq!(detect_raster_icon_mime(&jpg), Some("image/jpeg"));
+        assert_eq!(detect_raster_icon_mime(&webp), Some("image/webp"));
+        assert_eq!(detect_raster_icon_mime(b"<svg><script/></svg>"), None);
     }
 }

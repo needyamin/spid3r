@@ -8,6 +8,8 @@ import "src/hash" as hash;
 import "src/tar" as tar;
 import "src/graph" as graph;
 import "src/util" as util;
+import "src/cache" as cache;
+import "src/registry" as registry;
 
 let failures = 0;
 let passed = 0;
@@ -151,6 +153,63 @@ fn test_graph_transitive() {
     check_true("tree shows transitive gamma", rendered.contains("gamma 0.5.2"));
 }
 
+fn test_icons_resilience_and_catalog() {
+    // 1. Manifest icon validation: accepts local raster, rejects external URLs, traversal, SVG
+    let m_ok = manifest.parse_text("[package]\nname = \"demo\"\nversion = \"0.1.0\"\nentry = \"src/main.mt\"\nicon = \"assets/icon.png\"\n", "spider.toml");
+    check_true("manifest accepts local raster icon", m_ok.is_ok());
+    if m_ok.is_ok() {
+        check_eq("manifest icon field", m_ok.unwrap()["icon"], "assets/icon.png");
+    }
+    let m_url = manifest.parse_text("[package]\nname = \"demo\"\nversion = \"0.1.0\"\nentry = \"src/main.mt\"\nicon = \"https://evil.example/a.png\"\n", "spider.toml");
+    check_true("manifest rejects external icon URL", m_url.is_err() and string(m_url.unwrap_err()).contains("icon"));
+    let m_svg = manifest.parse_text("[package]\nname = \"demo\"\nversion = \"0.1.0\"\nentry = \"src/main.mt\"\nicon = \"assets/icon.svg\"\n", "spider.toml");
+    check_true("manifest rejects SVG icon", m_svg.is_err() and string(m_svg.unwrap_err()).contains("icon"));
+    let m_trav = manifest.parse_text("[package]\nname = \"demo\"\nversion = \"0.1.0\"\nentry = \"src/main.mt\"\nicon = \"../secret.png\"\n", "spider.toml");
+    check_true("manifest rejects traversal icon path", m_trav.is_err() and string(m_trav.unwrap_err()).contains("icon"));
+
+    // 2. Catalog 7-column backward compatibility & 8-column icon sanitization
+    let cat_txt = "# name\tlatest\tversions\tdescription\tcategories\ttargets\tlicense\ticon\n"
+        + "legacy_pkg\t1.0.0\t1.0.0\tOld 7-col\tutils\twindows\tMIT\n"
+        + "icon_pkg\t0.2.0\t0.1.0,0.2.0\tHas icon\tgui\twindows\tMIT\ticon_pkg/icon.png\n"
+        + "evil_pkg\t0.1.0\t0.1.0\tBad icon\tnet\tlinux\tMIT\thttps://evil.example/x.png\n";
+    let entries = registry.parse_catalog_text(cat_txt);
+    check_eq("catalog parsed 3 entries", len(entries), 3);
+    check_eq("legacy 7-col icon empty", entries[0]["icon"], "");
+    check_eq("8-col valid icon kept", entries[1]["icon"], "icon_pkg/icon.png");
+    check_eq("8-col external URL stripped", entries[2]["icon"], "");
+
+    // 3. Multi-mirror endpoint parsing & deduplication
+    let eps = registry.parse_endpoints("https://primary.example/packages/ , https://mirror1.example/packages, https://primary.example/packages");
+    check_eq("parse_endpoints deduplicates", len(eps), 2);
+    check_eq("endpoint 0 normalized", eps[0], "https://primary.example/packages");
+    check_eq("endpoint 1 normalized", eps[1], "https://mirror1.example/packages");
+
+    // 4. Raster magic-byte detection & relative icon path checks
+    let png_bytes = list(137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13);
+    let jpg_bytes = list(255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1);
+    let webp_bytes = list(82, 73, 70, 70, 12, 0, 0, 0, 87, 69, 66, 80);
+    let bad_bytes = list(60, 115, 118, 103, 62, 60, 47, 115, 118, 103, 62, 10);
+    check_eq("detect PNG mime", cache.detect_raster_mime(png_bytes), "image/png");
+    check_eq("detect JPEG mime", cache.detect_raster_mime(jpg_bytes), "image/jpeg");
+    check_eq("detect WebP mime", cache.detect_raster_mime(webp_bytes), "image/webp");
+    check_eq("reject SVG magic bytes", cache.detect_raster_mime(bad_bytes), "");
+    check_true("valid icon rel path", cache.valid_icon_rel_path("demo/icon.png"));
+    check_true("reject svg rel path", not cache.valid_icon_rel_path("demo/icon.svg"));
+    check_true("reject url rel path", not cache.valid_icon_rel_path("https://a.test/icon.png"));
+
+    // 5. Cooldown circuit breaker roundtrip
+    let cd_id = "selftest_cd_" + string(now_ms());
+    cache.clear_cooldown(cd_id);
+    check_eq("cooldown initially 0", cache.cooldown_remaining(cd_id), 0);
+    cache.record_cooldown(cd_id, 45);
+    check_true("cooldown active after record", cache.cooldown_remaining(cd_id) > 0);
+    cache.clear_cooldown(cd_id);
+    check_eq("cooldown cleared", cache.cooldown_remaining(cd_id), 0);
+    try {
+        file_delete(cache.registry_dir(cd_id));
+    } catch (_e) {}
+}
+
 fn main() {
     test_semver();
     test_manifest();
@@ -158,6 +217,7 @@ fn main() {
     test_net_validate();
     test_tar_and_hash();
     test_graph_transitive();
+    test_icons_resilience_and_catalog();
     println("spkm self-test: " + string(passed) + " passed, " + string(failures) + " failed");
     if failures > 0 {
         return 1;

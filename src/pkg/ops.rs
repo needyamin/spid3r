@@ -733,6 +733,47 @@ pub fn publish_to_dir_with_target(
                 .map_err(|e| format!("cannot write wheel tar: {}", e))?;
         }
 
+        if let Some(icon_rel) = manifest.package.as_ref().and_then(|p| p.icon.as_ref()) {
+            let icon_src = root.join(icon_rel);
+            let icon_meta = std::fs::symlink_metadata(&icon_src)
+                .map_err(|e| format!("package.icon '{}': {}", icon_rel, e))?;
+            if icon_meta.file_type().is_symlink() || !icon_meta.is_file() {
+                return Err(format!(
+                    "package.icon '{}' must be a regular file inside the package",
+                    icon_rel
+                ));
+            }
+            let icon_bytes = std::fs::read(&icon_src)
+                .map_err(|e| format!("cannot read package.icon '{}': {}", icon_rel, e))?;
+            if icon_bytes.len() > super::manifest::MAX_PACKAGE_ICON_BYTES {
+                return Err(format!(
+                    "package.icon '{}' exceeds {} byte cap ({} bytes)",
+                    icon_rel,
+                    super::manifest::MAX_PACKAGE_ICON_BYTES,
+                    icon_bytes.len()
+                ));
+            }
+            if super::manifest::detect_raster_icon_mime(&icon_bytes).is_none() {
+                return Err(format!(
+                    "package.icon '{}' failed raster magic-byte validation (expected PNG/JPEG/WebP/GIF)",
+                    icon_rel
+                ));
+            }
+            let ext = std::path::Path::new(icon_rel)
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| "png".to_string());
+            for old_ext in ["png", "jpg", "jpeg", "webp", "gif"] {
+                let old = pkg_dir.join(format!("icon.{}", old_ext));
+                if old.is_file() {
+                    let _ = std::fs::remove_file(&old);
+                }
+            }
+            std::fs::write(pkg_dir.join(format!("icon.{}", ext)), &icon_bytes)
+                .map_err(|e| format!("cannot write registry package icon: {}", e))?;
+        }
+
         let mut versions: Vec<Version> = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&pkg_dir) {
             for entry in rd.filter_map(|e| e.ok()) {
@@ -855,7 +896,7 @@ pub fn write_registry_catalog(dir: &Path) -> Result<(), String> {
     packages.sort();
 
     let mut out = String::from(
-        "# Spid3r Package Registry Catalog\n# name\tlatest\tversions\tdescription\tcategories\ttargets\tlicense\n",
+        "# Spid3r Package Registry Catalog\n# name\tlatest\tversions\tdescription\tcategories\ttargets\tlicense\ticon\n",
     );
     for pkg_name in packages {
         let pkg_dir = dir.join(&pkg_name);
@@ -927,15 +968,23 @@ pub fn write_registry_catalog(dir: &Path) -> Result<(), String> {
                 String::new(),
             ),
         };
+        let mut icon_rel = String::new();
+        for ext in ["png", "webp", "jpg", "jpeg", "gif"] {
+            if pkg_dir.join(format!("icon.{}", ext)).is_file() {
+                icon_rel = format!("{}/icon.{}", pkg_name, ext);
+                break;
+            }
+        }
         out.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             pkg_name,
             latest,
             ver_csv.join(","),
             desc,
             cats,
             targets,
-            license
+            license,
+            icon_rel
         ));
     }
 
@@ -1578,6 +1627,43 @@ mod tests {
         let dirty = verify(&dir).unwrap();
         assert!(!dirty.ok());
         assert_eq!(dirty.issues[0].kind, "hash");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_copies_validated_icon_and_writes_catalog_column_8() {
+        let dir = scratch("pub_icon");
+        let pkg = dir.join("pkg");
+        let reg = dir.join("reg");
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        std::fs::create_dir_all(pkg.join("assets")).unwrap();
+        std::fs::create_dir_all(&reg).unwrap();
+        let tiny_png: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0,
+            0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1F, 0x15, 0xC4, 0x89,
+        ];
+        std::fs::write(pkg.join("assets/icon.png"), tiny_png).unwrap();
+        std::fs::write(
+            pkg.join("spider.toml"),
+            "[package]\nname = \"iconbox\"\nversion = \"0.1.0\"\nentry = \"src/lib.matrix\"\ndescription = \"Icon test\"\nicon = \"assets/icon.png\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("src/lib.matrix"),
+            "public fn ok() -> int { return 1; }\n",
+        )
+        .unwrap();
+
+        publish_to_dir_with_target(&pkg, &reg, None).expect("publish with icon");
+        let published_icon = reg.join("iconbox").join("icon.png");
+        assert!(published_icon.is_file(), "published icon.png missing");
+        assert_eq!(std::fs::read(&published_icon).unwrap(), tiny_png);
+        let catalog = std::fs::read_to_string(reg.join("catalog.txt")).unwrap();
+        assert!(
+            catalog.contains("\ticonbox/icon.png"),
+            "catalog should include 8th icon column: {}",
+            catalog
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
