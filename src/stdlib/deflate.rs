@@ -237,9 +237,19 @@ fn inflate_limit_error(limit: usize) -> String {
 }
 
 /// Decompress a raw DEFLATE stream (no gzip/zlib header), bounded by `limit`.
-pub fn inflate_raw_with_limit(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+/// Decompress a raw DEFLATE stream (no gzip/zlib header), bounded by `limit`,
+/// invoking `on_bytes` periodically (every 64 KiB + input + remainder) so the
+/// runtime can charge work-proportional execution budget (V5) while `build.rs`
+/// remains standalone.
+pub fn inflate_raw_with_limit_and_hook(
+    data: &[u8],
+    limit: usize,
+    mut on_bytes: impl FnMut(usize) -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
+    on_bytes(data.len())?;
     let mut br = BitReader::new(data);
     let mut out: Vec<u8> = Vec::new();
+    let mut budget_charged_out: usize = 0;
     loop {
         let last = br.bits(1)?;
         let kind = br.bits(2)?;
@@ -260,21 +270,51 @@ pub fn inflate_raw_with_limit(data: &[u8], limit: usize) -> Result<Vec<u8>, Stri
                     return Err(inflate_limit_error(limit));
                 }
                 out.extend_from_slice(chunk);
+                if out.len().saturating_sub(budget_charged_out) >= 64 * 1024 {
+                    let delta = out.len() - budget_charged_out;
+                    on_bytes(delta)?;
+                    budget_charged_out = out.len();
+                }
             }
             1 => {
                 let (lit, dist) = fixed_tables();
-                inflate_block(&mut br, &mut out, &lit, &dist, limit)?;
+                inflate_block(
+                    &mut br,
+                    &mut out,
+                    &lit,
+                    &dist,
+                    limit,
+                    &mut budget_charged_out,
+                    &mut on_bytes,
+                )?;
             }
             2 => {
                 let (lit, dist) = dynamic_tables(&mut br)?;
-                inflate_block(&mut br, &mut out, &lit, &dist, limit)?;
+                inflate_block(
+                    &mut br,
+                    &mut out,
+                    &lit,
+                    &dist,
+                    limit,
+                    &mut budget_charged_out,
+                    &mut on_bytes,
+                )?;
             }
             _ => return Err("deflate: reserved block type".to_string()),
         }
         if last == 1 {
+            let rem = out.len().saturating_sub(budget_charged_out);
+            if rem > 0 {
+                on_bytes(rem)?;
+            }
             return Ok(out);
         }
     }
+}
+
+/// Decompress a raw DEFLATE stream (no gzip/zlib header), bounded by `limit`.
+pub fn inflate_raw_with_limit(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+    inflate_raw_with_limit_and_hook(data, limit, |_| Ok(()))
 }
 
 /// Decompress a raw DEFLATE stream (no gzip/zlib header).
@@ -338,8 +378,15 @@ fn inflate_block(
     lit: &Huffman,
     dist: &Huffman,
     limit: usize,
+    budget_charged_out: &mut usize,
+    on_bytes: &mut impl FnMut(usize) -> Result<(), String>,
 ) -> Result<(), String> {
     loop {
+        if out.len().saturating_sub(*budget_charged_out) >= 64 * 1024 {
+            let delta = out.len() - *budget_charged_out;
+            on_bytes(delta)?;
+            *budget_charged_out = out.len();
+        }
         let sym = lit.decode(br)?;
         if sym < 256 {
             if out.len() >= limit {

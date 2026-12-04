@@ -870,7 +870,7 @@ Every container is constructed by its builtin (`list(…)`, `stack()`, `map(…)
 | `queue()` | FIFO: `push` (back) `pop` (front) `peek contains to_list` (+ `len is_empty clear clone`) |
 | `deque()` | double-ended: `push_front push_back pop_front pop_back peek_front peek_back contains to_list` (+ `len is_empty clear clone`) |
 | `linked_list()`, `singly_linked_list()`, `doubly_linked_list()` | `push_back push_front pop_front pop_back peek_front peek_back get contains remove to_list` (+ `len is_empty clear clone`) |
-| `map(…)` | insertion-ordered: `set get remove delete has items contains keys values` (+ `len is_empty clear clone`); `m[k] = v` is an alias for `set` |
+| `map(…)` | insertion-ordered: `set get remove delete has items contains keys values` (+ `len is_empty clear clone`); `m[k] = v` is an alias for `set`. `string(m)` / `display()` renders all user keys verbatim — including `__`-prefixed data keys such as `"__secret"` — hiding only known callable operator hooks (`__add__`..`__str__`). |
 | `hash_table(…)` | `set get remove contains bucket_count load_factor keys` (+ `len is_empty clear clone`) |
 | `set(…)` | `remove contains union difference to_list` (+ `len is_empty clear clone`; `add` via the shared host) |
 | `bag(…)` | multiset: `remove count_of contains` (+ `len is_empty clear clone`) |

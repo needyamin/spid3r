@@ -75,6 +75,30 @@ for f in selfhost/corpus/examples/*.matrix \
   pass=$((pass + 1))
 done
 
+# R9-8: Large-file streaming parity check (exercises multi-chunk 64 KiB
+# streaming flushes in `selfhost/lexer_json.matrix::emit_tokens_json`).
+LARGE_SRC="$OUT/large_stream_parity.matrix"
+python3 - "$LARGE_SRC" <<'PY' 2>/dev/null || python - "$LARGE_SRC" <<'PY'
+import sys
+with open(sys.argv[1], "w", encoding="utf-8", newline="\n") as fh:
+    fh.write("fn main() {\n")
+    line = "    let alpha_beta = 12345 + 67890;\n"
+    for _ in range(2500):
+        fh.write(line)
+    fh.write("    return 0;\n}\n")
+PY
+"$BIN" tokens "$LARGE_SRC" --json </dev/null > "$OUT/o.out" 2> "$OUT/o.err"
+ocode=$?
+"$BIN" run --engine "$ENGINE" "$SELFHOST" tokens "$LARGE_SRC" </dev/null > "$OUT/s.out" 2> "$OUT/s.err"
+scode=$?
+if [ "$ocode" != 0 ] || [ "$scode" != 0 ] || ! cmp -s "$OUT/o.out" "$OUT/s.out"; then
+  echo "PARITY FAIL (R9-8 large-file streaming): oracle=$ocode selfhost=$scode"
+  head -2 "$OUT/s.err" | sed 's/^/    /'
+  fail=$((fail + 1))
+else
+  pass=$((pass + 1))
+fi
+
 echo "selfhost lexer parity: $pass passed, $fail failed, $divergent known-divergent"
 if [ "$fail" -ne 0 ]; then
   exit 1

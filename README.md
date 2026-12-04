@@ -7,7 +7,7 @@
 [![Version](https://img.shields.io/badge/version-1.5.6-6f42c1)](https://github.com/needyamin/spid3r/releases)
 [![Backends](https://img.shields.io/badge/backends-4-3366cc)](#%EF%B8%8F-architecture--backends)
 [![Dependencies](https://img.shields.io/badge/core%20deps-0-brightgreen)](#-install)
-[![Stdlib](https://img.shields.io/badge/stdlib-26%20modules%20·%20268%20natives-brightgreen)](#-quick-start--language)
+[![Stdlib](https://img.shields.io/badge/stdlib-26%20modules%20·%20270%20natives-brightgreen)](#-quick-start--language)
 [![License](https://img.shields.io/badge/license-GPL--3.0%20%2B%20runtime%20exception-blue)](LICENSE.md)
 
 **[Install](#-install) · [Quick Start](#-quick-start--language) · [Architecture](#%EF%B8%8F-architecture--backends) · [Packages](#-packages-spkm--spkg--control-panel-gui) · [Toolchain](#%EF%B8%8F-toolchain-clis) · [Docs](#-documentation)**
@@ -35,7 +35,7 @@ Spid3r (`.matrix` / `.mt`) is a general-purpose programming language with **iden
 | **One frontend** | A single checked pipeline (`lexer → parser → semantic → lower`) feeds all four backends — differential-tested against each other. |
 | **Four backends** | Interpret instantly, run on a tiered JIT VM, compile to native AOT, or bundle the wasm-compiled VM (`wasm32`) for browsers, Node.js, and Workers. |
 | **Memory-corruption-safe** | Bounds-checked containers, checked `int64` overflow, null-safety (`T?`, `?.`), and cycle-collected RC — with `atomic_int()`, `mutex()`, and `channel()` (+ `shared-mutable-capture` lint) for safe concurrent shared state. |
-| **Batteries included** | `26` stdlib modules · `268` native functions · `20+` built-in containers — HTTP/WS/TLS, SQLite/PostgreSQL/MySQL, JSON/TOML/YAML/XML/CSV/MsgPack/CBOR/Protobuf, regex, crypto, BLAS vectors & matrices. |
+| **Batteries included** | `26` stdlib modules · `270` native functions · `20+` built-in containers — HTTP/WS/TLS, SQLite/PostgreSQL/MySQL, JSON/TOML/YAML/XML/CSV/MsgPack/CBOR/Protobuf, regex, crypto, BLAS vectors & matrices. |
 | **Zero dependencies** | The core VM, interpreter, and Rust embedding crate (`spid3r_lang::embed`) build with `cargo` and nothing else. |
 
 ---
@@ -85,7 +85,7 @@ fn main() {
 spid3r run hello.matrix   # or: sp run hello.mt
 ```
 
-**In the box:** null-safety (`T?`, `?.`), classes, interfaces, enums + exhaustive `match`, generics, `try`/`catch`, and `spawn`/channels — with all `268` natives compiled in.
+**In the box:** null-safety (`T?`, `?.`), classes, interfaces, enums + exhaustive `match`, generics, `try`/`catch`, and `spawn`/channels — with all `270` natives compiled in.
 
 ---
 
@@ -109,7 +109,7 @@ One checked front end powers four differential-tested backends:
 Scripts start immediately on the **Tier-0** decoded VM with zero LLVM load overhead. When hot functions (`60,000` calls) or loops (`2,000,000` OSR back-edges) cross threshold under default `--jit=auto` (or immediately with `--jit=eager`), Spid3r compiles verified in-memory chunks via delay-loaded **LLVM 23 ORC v2 LLJIT** (`64 MiB` cache cap, checked overflow IR, speculative monomorphic inlining) and deoptimizes cleanly via `JitDeoptPoint` back to Tier-0 on overflow, guard misses, or resource limits — auto-disabled under `--sandbox`, `--debug`, `--prof`, `--coverage`, `--no-opt`, or `wasm32`.
 
 > **📖 Deep dive:** [docs/JIT.md](docs/JIT.md) ·
-> **Self-Hosting:** Stage 1→2→3 self-hosted compiler (`spid3r-self` in `selfhost/`) drives `build`, `compile`, `check`, `test`, `fmt`, and artifact verification against the SHA-256-pinned `spid3r_lang` runtime (`135` C-ABI exports, `268` natives — [docs/selfhost/](docs/selfhost/README.md)).
+> **Self-Hosting:** Stage 1→2→3 self-hosted compiler (`spid3r-self` in `selfhost/`) drives `build`, `compile`, `check`, `test`, `fmt`, and artifact verification against the SHA-256-pinned `spid3r_lang` runtime (`135` C-ABI exports, `270` natives — [docs/selfhost/](docs/selfhost/README.md)).
 
 ---
 
@@ -131,7 +131,7 @@ spkm gui                         # launches Spid3r Package Manager GUI
 
 | Code Route | Trust & Integrity |
 | :--- | :--- |
-| **Embedded stdlib** | Immutable, compiled-in (`26` modules, `268` natives) |
+| **Embedded stdlib** | Immutable, compiled-in (`26` modules, `270` natives) |
 | **Vendored packages** | Zero install scripts · SHA-256 `spider.lock` + Ed25519 (`verify` / `audit` / `--frozen`) |
 | **Native FFI (`extern fn`)** | Trusted C ABI + pre-link `spider.lock` hash verification (AOT only) |
 

@@ -37,7 +37,7 @@ const BUILTIN_CONSTRUCTORS = [
 "some", "none", "ok", "err",
 ];
 
-const BUILTIN_FUNCTIONS = [
+const BUILTIN_FUNCTIONS_1 = [
 "print", "println", "assert", "assert_eq", "weak", "deref", "eprint", "read_line",
 "read_file", "write_file", "write_file_atomic", "file_exists", "file_delete",
 "remove_file", "rename", "copy_file", "list_dir", "is_dir", "is_file", "file_size",
@@ -62,6 +62,9 @@ const BUILTIN_FUNCTIONS = [
 "string", "bool", "bit_and", "bit_or", "bit_xor", "shl", "shr", "random_int",
 "json_parse", "json_write", "spid3rinfo", "config_get", "config_set",
 "config_reload", "type_of", "is_failure", "gc_collect", "gc_live_cells",
+];
+
+const BUILTIN_FUNCTIONS_2 = [
 "tcp_listen", "tcp_accept", "tcp_accept_timeout", "tls_listen", "tls_accept", "uds_listen", "uds_connect", "tcp_connect", "tcp_read",
 "tcp_read_exact", "tcp_write_bytes", "tcp_write", "tcp_close", "tcp_local_addr",
 "tcp_peer_addr", "tcp_set_timeout", "tcp_poll", "after_ms", "every_ms", "timer_cancel", "timer_pending", "timer_check", "event_loop_run", "event_loop_stop", "on_readable", "on_writable", "on_timer", "event_loop_unwatch", "tcp_recv_to_file", "tcp_send_file",
@@ -80,7 +83,7 @@ const BUILTIN_FUNCTIONS = [
 "unicode_is_normalized", "unicode_casefold", "unicode_strip_marks",
 "unicode_combining_class", "unicode_version", "db_open",
 "json_stringify", "exec_shell", "join", "range", "view_of", "format", "to_fixed", "to_sci",
-"float_bits", "bits_float", "float32_bits", "bits_float32",
+"float_bits", "bits_float", "float32_bits", "bits_float32", "log_escape", "ansi_strip",
 ];
 
 let CONS_MAP = null;
@@ -93,7 +96,10 @@ fn builtin_maps() {
             m1[x] = 1;
         }
         let m2 = map();
-        for x in BUILTIN_FUNCTIONS {
+        for x in BUILTIN_FUNCTIONS_1 {
+            m2[x] = 1;
+        }
+        for x in BUILTIN_FUNCTIONS_2 {
             m2[x] = 1;
         }
         CONS_MAP = m1;
@@ -142,7 +148,8 @@ fn builtin_return_type(name) {
         return ["Bool"];
     }
     if name == "string" or name == "join" or name == "format" or name == "to_fixed"
-    or name == "to_sci" or name == "json_write" or name == "json_stringify" {
+    or name == "to_sci" or name == "json_write" or name == "json_stringify"
+    or name == "log_escape" or name == "ansi_strip" {
         return ["Str"];
     }
     if name == "range" {

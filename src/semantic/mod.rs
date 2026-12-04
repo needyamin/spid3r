@@ -1022,6 +1022,8 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "bits_float",
     "float32_bits",
     "bits_float32",
+    "log_escape",
+    "ansi_strip",
 ];
 
 /// GUI natives (`spid3r gui`). Only known when the toolchain is built with the
@@ -1073,9 +1075,8 @@ fn builtin_return_type(name: &str) -> Option<Ty> {
         | "bits_float" | "bits_float32" => Ty::Float,
         "is_nan" | "is_inf" | "is_ok" | "is_err" => Ty::Bool,
         "secure_compare" | "ed25519_verify" => Ty::Bool,
-        "string" | "join" | "format" | "to_fixed" | "to_sci" | "json_write" | "json_stringify" => {
-            Ty::Str
-        }
+        "string" | "join" | "format" | "to_fixed" | "to_sci" | "json_write" | "json_stringify"
+        | "log_escape" | "ansi_strip" => Ty::Str,
         "range" => Ty::Coll("list".to_string(), Some(Box::new(Ty::Int))),
         "bit_and" | "bit_or" | "bit_xor" | "shl" | "shr" => Ty::Int,
         "sha256" | "sha512" | "hmac_sha256" | "pbkdf2_sha256" | "ed25519_sign" => Ty::Str,
@@ -4196,6 +4197,10 @@ impl Checker {
                 ) && matches!(name.as_str(), "sort" | "sort_by" | "reverse")
                 {
                     return Ty::Null;
+                } else if name == "len" {
+                    return Ty::Int;
+                } else if matches!(name.as_str(), "is_empty" | "has" | "contains") {
+                    return Ty::Bool;
                 }
                 Ty::Any
             }
@@ -4257,6 +4262,91 @@ impl Checker {
             Expr::Assign { value, .. } => self.type_of(value),
             Expr::Await(inner, _) => self.type_of(inner),
             Expr::Spawn { .. } => Ty::Any,
+        }
+    }
+
+    /// Best-effort return type of a callback passed to `mutex.with(cb)` (R9-3).
+    /// Returns `Ty::Any` when the return type is unknown or ambiguous so dynamic
+    /// callbacks never trigger false-positive warnings.
+    fn infer_callback_ret_ty(&self, cb: &Expr) -> Ty {
+        match cb {
+            Expr::Fn(proto) => {
+                if let Some(rt) = &proto.ret {
+                    return self.resolve_type(rt);
+                }
+                let mut rets = Vec::new();
+                self.collect_return_tys(&proto.body, &mut rets);
+                if rets.is_empty() {
+                    // A callback with no `return` statement implicitly returns `null`.
+                    return Ty::Null;
+                }
+                let first = rets[0].clone();
+                if matches!(first, Ty::Any) {
+                    return Ty::Any;
+                }
+                if rets.iter().all(|t| t == &first) {
+                    first
+                } else {
+                    Ty::Any
+                }
+            }
+            Expr::Ident(fn_name, _) => {
+                if let Some(fi) = self.funcs.get(fn_name) {
+                    if let Some(rt) = &fi.ret {
+                        return self.resolve_type(rt);
+                    }
+                }
+                if let Some(v) = self.lookup(fn_name) {
+                    if let Some(Ty::Fn(Some(sig))) = &v.ty {
+                        if let Some(ret) = &sig.ret {
+                            return ret.clone();
+                        }
+                    }
+                }
+                Ty::Any
+            }
+            _ => Ty::Any,
+        }
+    }
+
+    fn collect_return_tys(&self, block: &Block, out: &mut Vec<Ty>) {
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Return { value, .. } => {
+                    let ty = value.as_ref().map(|e| self.type_of(e)).unwrap_or(Ty::Null);
+                    out.push(ty);
+                }
+                Stmt::If {
+                    then, elifs, els, ..
+                } => {
+                    self.collect_return_tys(then, out);
+                    for (_, b) in elifs {
+                        self.collect_return_tys(b, out);
+                    }
+                    if let Some(b) = els {
+                        self.collect_return_tys(b, out);
+                    }
+                }
+                Stmt::While { body, .. } | Stmt::ForIn { body, .. } => {
+                    self.collect_return_tys(body, out);
+                }
+                Stmt::Block(b) => self.collect_return_tys(b, out),
+                Stmt::Try {
+                    body,
+                    catch,
+                    finally,
+                    ..
+                } => {
+                    self.collect_return_tys(body, out);
+                    if let Some(c) = catch {
+                        self.collect_return_tys(&c.body, out);
+                    }
+                    if let Some(f) = finally {
+                        self.collect_return_tys(f, out);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -4995,6 +5085,62 @@ impl Checker {
                             }
                         }
                     }
+                    // V4: warn on structured log-style println/eprintln calls that
+                    // pass a non-literal string expression without `log_escape(...)`
+                    // or `ansi_strip(...)`.
+                    if (name == "println" || name == "eprintln") && !args.is_empty() {
+                        fn is_log_prefix_lit(e: &Expr) -> bool {
+                            match e {
+                                Expr::Str(s, _) => {
+                                    let up = s.trim_start().to_ascii_uppercase();
+                                    up.starts_with("[INFO]")
+                                        || up.starts_with("[WARN]")
+                                        || up.starts_with("[ERROR]")
+                                        || up.starts_with("[AUTH]")
+                                        || up.starts_with("[AUDIT]")
+                                        || up.starts_with("USER:")
+                                        || up.starts_with("ADMIN:")
+                                }
+                                Expr::Binary {
+                                    op: BinOp::Add, l, ..
+                                } => is_log_prefix_lit(l),
+                                _ => false,
+                            }
+                        }
+                        fn is_sanitized_log_expr(e: &Expr) -> bool {
+                            match e {
+                                Expr::Str(_, _)
+                                | Expr::Int(_, _)
+                                | Expr::Float(_, _)
+                                | Expr::Bool(_, _)
+                                | Expr::Null(_) => true,
+                                Expr::Call { callee, .. } => matches!(
+                                    callee.as_ref(),
+                                    Expr::Ident(n, _) if n == "log_escape" || n == "ansi_strip"
+                                ),
+                                Expr::Binary {
+                                    op: BinOp::Add,
+                                    l,
+                                    r,
+                                    ..
+                                } => is_sanitized_log_expr(l) && is_sanitized_log_expr(r),
+                                _ => false,
+                            }
+                        }
+                        if is_log_prefix_lit(&args[0]) {
+                            let has_unsanitized = args.iter().any(|a| !is_sanitized_log_expr(a));
+                            if has_unsanitized {
+                                self.warnings.push(Diagnostic::warning(
+                                    Lint::UnsanitizedLogOutput,
+                                    span.clone(),
+                                    format!(
+                                        "{}() emits raw newlines and ANSI escapes verbatim; wrap untrusted values with log_escape(...) or ansi_strip(...) to prevent log/terminal injection",
+                                        name
+                                    ),
+                                ));
+                            }
+                        }
+                    }
                     // A call is a READ of the callee: `f()` uses `f`. Without
                     // this the unused-variable lint fired on every closure held
                     // in a variable and then called.
@@ -5312,6 +5458,31 @@ impl Checker {
                             span.clone(),
                             format!("the result of {}() is always null{}", name, hint),
                         ));
+                    }
+                    // R9-3: `mutex.with(fn)` overwrites the mutex's stored value with
+                    // the callback's return value. Warn when the callback returns a
+                    // visibly different type than the mutex's tracked element type
+                    // (e.g. `m.with(fn(x) { return x.len(); })` on `mutex([...])`),
+                    // suggesting read-only `mutex.query(fn)`.
+                    if name == "with" && args.len() == 1 {
+                        if let Ty::Coll(ref kind, Some(ref inner_ty)) = recv_ty {
+                            if kind == "mutex" && !matches!(inner_ty.as_ref(), Ty::Any) {
+                                let ret_ty = self.infer_callback_ret_ty(&args[0]);
+                                if !matches!(ret_ty, Ty::Any)
+                                    && !self.assignable(&ret_ty, inner_ty.as_ref())
+                                {
+                                    self.warnings.push(Diagnostic::warning(
+                                        Lint::MutexWithTypeMismatch,
+                                        span.clone(),
+                                        format!(
+                                            "mutex.with() callback returns {} which will overwrite the mutex's {} value (use mutex.query() for read-only access, or return the updated value)",
+                                            ret_ty.name(),
+                                            inner_ty.name()
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
                 Ok(())

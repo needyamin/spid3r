@@ -1688,7 +1688,7 @@
         <p class="page-subtitle">
           Concise, complete manual for <strong>Spid3r v<span data-spid3r-version="plain">1.5.6</span></strong> — zero-dependency core VM,
           <strong>YamLLVM</strong> native AOT, <strong>YamGC</strong> memory management, 26 embedded stdlib modules,
-          268 native builtins, and interactive browser WASM examples.
+          270 native builtins, and interactive browser WASM examples.
         </p>
       </header>
 
@@ -1711,7 +1711,7 @@
           </div>
           <div class="feature-card">
             <h4>🧰 Batteries Included</h4>
-            <p>26 embedded stdlib modules, 268 native builtins (SQLite, PostgreSQL, MySQL, HTTP/WS, JSON/CSV/MsgPack/CBOR/Protobuf), 20+ containers &amp; BLAS.</p>
+            <p>26 embedded stdlib modules, 270 native builtins (SQLite, PostgreSQL, MySQL, HTTP/WS, JSON/CSV/MsgPack/CBOR/Protobuf), 20+ containers &amp; BLAS.</p>
           </div>
           <div class="feature-card">
             <h4>🔁 Self-Hosted AOT</h4>
@@ -1757,7 +1757,7 @@
               <tr>
                 <td><strong>Runtime &amp; GC</strong></td>
                 <td><code>spid3r_lang</code> · <strong>YamGC</strong></td>
-                <td>135 C-ABI AOT exports (124 trampolines + 11 split-staticlib registrars), 268 natives, 16-byte RC values (7-byte SSO), 32-type cycle collector, and bounded <code>AOT_HEAP</code> arenas.</td>
+                <td>135 C-ABI AOT exports (124 trampolines + 11 split-staticlib registrars), 270 natives, 16-byte RC values (7-byte SSO), 32-type cycle collector, and bounded <code>AOT_HEAP</code> arenas.</td>
               </tr>
             </tbody>
           </table>
@@ -2048,7 +2048,7 @@ fn main() {
               <tr>
                 <td><strong>T0</strong></td>
                 <td>Embedded stdlib</td>
-                <td>26 compiled-in <code>.matrix</code> modules + 268 native builtins.</td>
+                <td>26 compiled-in <code>.matrix</code> modules + 270 native builtins.</td>
               </tr>
               <tr>
                 <td><strong>T1</strong></td>
@@ -2341,7 +2341,7 @@ yamc app.matrix -o App.exe --release --icon app.ico \
               <tr>
                 <td><strong>Comparison &amp; Logic</strong></td>
                 <td><code>== != &lt; &lt;= &gt; &gt;=</code> · <code>and/&amp;&amp;</code>, <code>or/||</code>, <code>not/!</code></td>
-                <td>Short-circuit evaluation returning <code>bool</code> across all four engines. <strong>Truthiness:</strong> only <code>false</code>, <code>null</code>, <code>none</code>, <code>""</code>, <code>0</code>, and <code>0.0</code> are falsy; all other values (including empty lists <code>[]</code> and maps) are truthy (use <code>.is_empty()</code> / <code>.len() &gt; 0</code>, and <code>.contains()</code> / <code>.has()</code> for membership).</td>
+                <td>Short-circuit evaluation returning <code>bool</code> across all four engines. <strong>Truthiness:</strong> only <code>false</code>, <code>null</code>, <code>none</code>, <code>""</code>, <code>0</code>, and <code>0.0</code> are falsy; all other values (including empty lists <code>[]</code> and maps) are truthy (use <code>.is_empty()</code> / <code>.len() &gt; 0</code>, and <code>.contains()</code> / <code>.has()</code> for membership). <strong>Strict string-to-bool cast:</strong> <code>string as bool</code> / <code>bool(string)</code> parses strictly <code>"true"</code> / <code>"false"</code> (case-insensitive) and errors on any other string.</td>
               </tr>
               <tr>
                 <td><strong>Null Safety &amp; Overloading</strong></td>
@@ -3023,7 +3023,7 @@ fn main() {
           <li><strong><code>spawn</code> &amp; <code>.join()</code>:</strong> <code>let t = spawn fn() { ... };</code> runs work concurrently and returns a join handle.</li>
           <li><strong><code>async</code> / <code>await</code>:</strong> Cooperative task syntax yielding clean values across the scheduler.</li>
           <li id="channels"><strong>Channels:</strong> <code>let ch = channel();</code> creates an unbounded FIFO queue with <code>send(v)</code>, <code>recv()</code>, <code>try_recv()</code>, <code>close()</code>, and <code>is_closed()</code>.</li>
-          <li id="mutex"><strong>Mutex &amp; Shared Refs:</strong> <code>mutex(init)</code> guards shared state via <code>lock()</code>/<code>unlock()</code>; <code>ref(v)</code> shares mutable boxes safely.</li>
+          <li id="mutex"><strong>Mutex &amp; Shared Refs:</strong> <code>mutex(init)</code> guards shared state via <code>lock()</code>/<code>unlock()</code>, read-only <code>query(fn(v) { ... })</code> (returns callback result without overwriting the mutex), and read-modify-write <code>with(fn(v) { ... })</code> (<strong>warning:</strong> replaces the stored value with the callback's return value; <code>spid3r check</code> warns via <code>mutex-with-type-mismatch</code> / <code>E1401</code> if types differ); <code>ref(v)</code> shares mutable boxes safely.</li>
           <li id="atomic-int"><strong>Atomic Int:</strong> <code>atomic_int(init)</code> (defaults to <code>0</code>) provides lock-free <code>load()</code>, <code>store(v)</code>, <code>add(d)</code>, <code>sub(d)</code>, and <code>cas(exp, new)</code>.</li>
           <li><strong>Shared Mutable State:</strong> Per-operation locking guarantees memory-corruption safety across OS threads, but multi-step read-modify-write across <code>spawn</code> tasks requires <code>atomic_int()</code>, <code>mutex()</code>, or <code>channel()</code>; <code>spid3r check</code> warns via <code>shared-mutable-capture</code> (<code>E1399</code>) on unsynchronized captured mutations.</li>
         </ul>
@@ -3059,7 +3059,7 @@ fn main() {
       <section class="chapter" id="stdlib">
         <h2 class="chapter-title"><span class="ch-num">14.</span> Standard Library &amp; System API</h2>
         <p class="chapter-lead">
-          <strong>268</strong> compiled-in native builtins plus <strong>26</strong> embedded <code>.matrix</code> modules — available across CLI, VM, AOT, and WASM (OS/network builtins omit cleanly in browser sandboxes).
+          <strong>270</strong> compiled-in native builtins plus <strong>26</strong> embedded <code>.matrix</code> modules — available across CLI, VM, AOT, and WASM (OS/network builtins omit cleanly in browser sandboxes). Use <code>log_escape(s)</code> and <code>ansi_strip(s)</code> to neutralize newlines and ANSI escape sequences before logging untrusted strings with <code>println</code>/<code>eprintln</code>.
         </p>
 
         <h3 class="section-h3" id="stdlib-console">System, Filesystem, Networking &amp; Databases</h3>
@@ -3371,7 +3371,7 @@ code_cache_mb = 64</div>
           <div class="deep-body">
             <h4 id="operator-config-limits" style="font-size: 1rem; font-weight: 600; margin: 10px 0 8px;">Limits, Diagnostics &amp; Cross-Platform Notes</h4>
             <p>
-              <code>wall_clock_limit_ms</code> triggers a fatal uncatchable timeout on <code>tree</code> and <code>vm</code> engines; <code>memory_limit_mb</code> raises a catchable error. Keys containing <code>password</code>, <code>token</code>, <code>secret</code>, <code>credential</code>, <code>cookie</code>, or <code>*_key</code> auto-redact as <code>[redacted sha256:&lt;12&gt;]</code> unless <code>--no-redact</code> is passed locally. <code>StartupOnly</code> keys (like <code>engine</code> or <code>sqlite_path</code>) require restart while live keys update via <code>config_reload()</code> or <code>SIGHUP</code>.
+              <code>wall_clock_limit_ms</code> triggers a fatal uncatchable timeout on <code>tree</code> and <code>vm</code> engines; <code>memory_limit_mb</code> raises a catchable error across tracked containers, large strings/buffers, and spawn-storm backpressure (default <code>512 MiB</code> under <code>--sandbox</code>/<code>--untrusted</code> when unset; plan for ~2.2× OS RSS amplification). <code>--budget</code> also charges work-proportional steps (1 step per 4 KiB) across heavy native builtins. Keys containing <code>password</code>, <code>token</code>, <code>secret</code>, <code>credential</code>, <code>cookie</code>, or <code>*_key</code> auto-redact as <code>[redacted sha256:&lt;12&gt;]</code> unless <code>--no-redact</code> is passed locally. <code>StartupOnly</code> keys (like <code>engine</code> or <code>sqlite_path</code>) require restart while live keys update via <code>config_reload()</code> or <code>SIGHUP</code>.
             </p>
           </div>
         </details>
@@ -3416,7 +3416,7 @@ code_cache_mb = 64</div>
 
         <h3 class="section-h3" id="selfhost-arch">Self-Hosted Compiler Architecture</h3>
         <p>
-          <code>selfhost/</code> hosts the self-hosted compiler and dev CLI (<code>spid3r-self</code>) built with zero Cargo/Rust calls after Stage 0 bootstrap, validated bit-identically (Stage 1 → 2 → 3) across the <strong>136-program</strong> frozen corpus and coupled cleanly to Rust's <strong>135 C-ABI exports</strong> (124 runtime trampolines + 11 split-staticlib registrars) and 268 natives.
+          <code>selfhost/</code> hosts the self-hosted compiler and dev CLI (<code>spid3r-self</code>) built with zero Cargo/Rust calls after Stage 0 bootstrap, validated bit-identically (Stage 1 → 2 → 3) across the <strong>136-program</strong> frozen corpus and coupled cleanly to Rust's <strong>135 C-ABI exports</strong> (124 runtime trampolines + 11 split-staticlib registrars) and 270 natives.
         </p>
 
         <figure class="diagram">
@@ -3431,7 +3431,7 @@ code_cache_mb = 64</div>
         </figure>
         <figure class="diagram">
           <img src="../selfhost/diagrams/rust-vs-selfhost-boundary.svg"
-            alt="Ownership boundary between pure self-hosted compiler/CLI builds (zero cargo/rustc), the SHA-256-pinned spid3r_lang runtime staticlib ABI (135 C-ABI exports and 268 stdlib natives in src/native/rt.rs), and permanently retained Rust Stage 0 oracle, runtime, Tier-0/Tier-1 ORC JIT VM, and non-AOT tooling.">
+            alt="Ownership boundary between pure self-hosted compiler/CLI builds (zero cargo/rustc), the SHA-256-pinned spid3r_lang runtime staticlib ABI (135 C-ABI exports and 270 stdlib natives in src/native/rt.rs), and permanently retained Rust Stage 0 oracle, runtime, Tier-0/Tier-1 ORC JIT VM, and non-AOT tooling.">
           <figcaption>Stage 0 Rust vs self-hosted Spid3r boundary over the SHA-256-verified <code>spid3r_lang</code> ABI.</figcaption>
         </figure>
 

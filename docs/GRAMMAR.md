@@ -81,7 +81,7 @@ Pratt parser. Precedence, tightest first:
 
 1. calls, indexing, field access, method calls (postfix)
 2. unary `not`, unary `-`
-3. `as` casts (`x as int` — binds tighter than `*`, Rust-style)
+3. `as` casts (`x as int`, `x as float`, `x as string`, `x as bool` — binds tighter than `*`, Rust-style; `string as bool` / `bool(string)` strictly accepts trimmed case-insensitive `"true"` or `"false"` and errors on any other string, unlike `if` truthiness)
 4. `*` `/` `%`
 5. `+` `-`
 6. comparisons `==` `!=` `<` `<=` `>` `>=`

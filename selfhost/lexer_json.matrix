@@ -99,6 +99,81 @@ public fn tokens_json(file, toks) {
     return out.join("");
 }
 
+// Streaming emitter (`R9-8`): writes the exact same token-stream JSON directly
+// to stdout in bounded chunks (~64 KiB) instead of materializing a single
+// giant string via `out.join("")`, eliminating the 256 MB single-allocation
+// OOM on 1M-line / 20+ MB source files while preserving byte-for-byte parity
+// with `spid3r tokens <file> --json`.
+public fn emit_tokens_json(file, toks) {
+    print("{\"file\":" + jstr(file) + ",\"count\":" + string(toks.len()) + ",\"tokens\":[");
+    let k_names = KIND_NAMES;
+    let kn_len = k_names.len();
+    let k_open = [];
+    let k_val_str = [];
+    let k_val_raw = [];
+    let ki = 0;
+    while ki < kn_len {
+        let nm = k_names[ki];
+        k_open.push(",{\"kind\":\"" + nm + "\",\"line\":");
+        k_val_str.push(",{\"kind\":\"" + nm + "\",\"value\":\"");
+        k_val_raw.push(",{\"kind\":\"" + nm + "\",\"value\":");
+        ki += 1;
+    }
+    let n = toks.len();
+    let i = 0;
+    let frags = [];
+    let buf_bytes = 0;
+    while i < n {
+        let t = toks[i];
+        let kind = t[0];
+        let piece = "";
+        if i == 0 {
+            let name = k_names[kind];
+            if kind == K_IDENT or kind == K_KW {
+                piece = "{\"kind\":\"" + name + "\",\"value\":\"" + t[1] + "\",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+            } else if kind == K_INT {
+                piece = "{\"kind\":\"" + name + "\",\"value\":" + string(t[1]) + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+            } else if kind == K_STR or kind == K_BIGINT {
+                piece = "{\"kind\":\"" + name + "\",\"value\":" + jstr(t[1]) + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+            } else if kind == K_FLOAT {
+                piece = "{\"kind\":\"" + name + "\",\"value\":" + rust_float(t[1]) + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+            } else if kind == K_INTERP {
+                OUT = [];
+                pieces_json(t[1]);
+                piece = "{\"kind\":\"" + name + "\",\"pieces\":" + OUT.join("") + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+            } else {
+                piece = "{\"kind\":\"" + name + "\",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+            }
+        } else if kind == K_IDENT or kind == K_KW {
+            piece = k_val_str[kind] + t[1] + "\",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+        } else if kind == K_INT {
+            piece = k_val_raw[kind] + string(t[1]) + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+        } else if kind == K_STR or kind == K_BIGINT {
+            piece = k_val_raw[kind] + jstr(t[1]) + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+        } else if kind == K_FLOAT {
+            piece = k_val_raw[kind] + rust_float(t[1]) + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+        } else if kind == K_INTERP {
+            OUT = [];
+            pieces_json(t[1]);
+            piece = ",{\"kind\":\"" + k_names[kind] + "\",\"pieces\":" + OUT.join("") + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+        } else {
+            piece = k_open[kind] + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+        }
+        frags.push(piece);
+        buf_bytes += piece.len();
+        if buf_bytes >= 65536 {
+            print(frags.join(""));
+            frags = [];
+            buf_bytes = 0;
+        }
+        i += 1;
+    }
+    if frags.len() > 0 {
+        print(frags.join(""));
+    }
+    print("]}\n");
+}
+
 fn pieces_json(pieces) {
     emit("[");
     let n = pieces.len();

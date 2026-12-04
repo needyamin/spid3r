@@ -176,6 +176,8 @@ pub fn core_defs() -> Vec<NativeDef> {
         ("bits_float", n_bits_float),
         ("float32_bits", n_float32_bits),
         ("bits_float32", n_bits_float32),
+        ("log_escape", n_log_escape),
+        ("ansi_strip", n_ansi_strip),
     ]
 }
 
@@ -518,6 +520,8 @@ pub fn is_known_builtin_name(name: &str) -> bool {
             | "bits_float"
             | "float32_bits"
             | "bits_float32"
+            | "log_escape"
+            | "ansi_strip"
     ) || stdlib_group_for_name(name).is_some()
 }
 
@@ -3202,6 +3206,7 @@ fn n_random_normal(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
 /// can be hashed without a lossy trip through a string.
 fn n_sha256(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     let data = want_b64_input(&one("sha256", &args)?, "sha256")?;
+    crate::budget::charge_active_budget_bytes(data.len())?;
     Ok(Value::Str(
         crate::pkg::hex_encode(&sha256_bytes(&data)).into(),
     ))
@@ -3212,6 +3217,7 @@ fn n_sha256(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
 /// the hash every Ed25519 operation is built on.
 fn n_sha512(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     let data = want_b64_input(&one("sha512", &args)?, "sha512")?;
+    crate::budget::charge_active_budget_bytes(data.len())?;
     Ok(Value::Str(crate::pkg::sha512_hex(&data).into()))
 }
 
@@ -3332,6 +3338,7 @@ fn n_hmac_sha256(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     }
     let key = want_b64_input(&args[0], "hmac_sha256")?;
     let msg = want_b64_input(&args[1], "hmac_sha256")?;
+    crate::budget::charge_active_budget_bytes(key.len().saturating_add(msg.len()))?;
     Ok(Value::Str(
         crate::pkg::hex_encode(&hmac_sha256_bytes(&key, &msg)).into(),
     ))
@@ -3394,6 +3401,7 @@ fn n_pbkdf2_sha256(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
             ));
         }
     };
+    crate::budget::charge_active_budget_work((iters as i64) / 4)?;
     Ok(Value::Str(
         crate::pkg::hex_encode(&pbkdf2_sha256_bytes(password.as_bytes(), &salt, iters)).into(),
     ))
@@ -3583,6 +3591,7 @@ fn n_base64_encode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
         ));
     }
     let data = want_b64_input(&args[0], "base64_encode")?;
+    crate::budget::charge_active_budget_bytes(data.len())?;
     Ok(Value::Str(base64_encode_bytes(&data, B64_STD, true).into()))
 }
 
@@ -3594,6 +3603,7 @@ fn n_base64_url_encode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, Stri
         ));
     }
     let data = want_b64_input(&args[0], "base64_url_encode")?;
+    crate::budget::charge_active_budget_bytes(data.len())?;
     Ok(Value::Str(
         base64_encode_bytes(&data, B64_URL, false).into(),
     ))
@@ -3607,6 +3617,7 @@ fn n_base64_decode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
         ));
     }
     let text = want_str(&args[0], "base64_decode")?;
+    crate::budget::charge_active_budget_bytes(text.len())?;
     let data = base64_decode_str(&text, B64_STD, "base64_decode")?;
     Ok(Value::Bytes(new_ref(data)))
 }
@@ -3619,6 +3630,7 @@ fn n_base64_url_decode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, Stri
         ));
     }
     let text = want_str(&args[0], "base64_url_decode")?;
+    crate::budget::charge_active_budget_bytes(text.len())?;
     let data = base64_decode_str(&text, B64_URL, "base64_url_decode")?;
     Ok(Value::Bytes(new_ref(data)))
 }
@@ -3635,6 +3647,7 @@ fn n_hex_encode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         return Err(format!("hex_encode expects 1 argument, got {}", args.len()));
     }
     let data = want_b64_input(&args[0], "hex_encode")?;
+    crate::budget::charge_active_budget_bytes(data.len())?;
     let mut out = String::with_capacity(data.len() * 2);
     for b in &data {
         out.push(HEX_LOWER[(b >> 4) as usize] as char);
@@ -3649,6 +3662,7 @@ fn n_hex_decode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         return Err(format!("hex_decode expects 1 argument, got {}", args.len()));
     }
     let text = want_str(&args[0], "hex_decode")?;
+    crate::budget::charge_active_budget_bytes(text.len())?;
     let bytes = text.as_bytes();
     if bytes.len() % 2 != 0 {
         return Err(format!("hex_decode: odd length ({})", bytes.len()));
@@ -3920,7 +3934,138 @@ fn n_shr(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
 
 fn n_bool(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     let v = one("bool", &args)?;
-    Ok(Value::Bool(crate::value::truthy(&v)))
+    match &v {
+        // V1: `string as bool` / `bool(string)` must never use truthiness (where
+        // `"false"` would evaluate to `true` and bypass auth/flag checks). Parse
+        // strictly `"true"` / `"false"` (case-insensitive, trimmed) and fail closed
+        // on any other string with an actionable hint.
+        Value::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" => Ok(Value::Bool(true)),
+            "false" => Ok(Value::Bool(false)),
+            _ => Err(format!(
+                "bool: cannot convert string '{}' to bool (expected \"true\" or \"false\"; use len(s) > 0 to test non-empty string)",
+                s.as_ref()
+            )),
+        },
+        _ => Ok(Value::Bool(crate::value::truthy(&v))),
+    }
+}
+
+/// `log_escape(s)` — escape newlines, carriage returns, ESC, C0/C1 control
+/// bytes, Unicode line/paragraph separators, and BiDi override/isolate
+/// characters so untrusted strings cannot forge log lines or inject terminal
+/// escape sequences (`V4`).
+fn n_log_escape(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    let v = one("log_escape", &args)?;
+    let s = match v {
+        Value::Str(s) => s,
+        other => {
+            return Err(format!(
+                "log_escape expects a string, found {}",
+                crate::value::type_name(&other)
+            ));
+        }
+    };
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x1b' => out.push_str("\\x1b"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c if (0x80..=0x9f).contains(&(c as u32))
+                || c == '\u{2028}'
+                || c == '\u{2029}'
+                || ('\u{202a}'..='\u{202e}').contains(&c)
+                || ('\u{2066}'..='\u{2069}').contains(&c) =>
+            {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{{{:04x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    Ok(Value::Str(out.into()))
+}
+
+/// `ansi_strip(s)` — remove ANSI/VT100 terminal escape sequences (CSI, 8-bit
+/// CSI, OSC, and 2-byte ESC sequences) plus stray ESC bytes (`V4`).
+fn n_ansi_strip(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    let v = one("ansi_strip", &args)?;
+    let s = match v {
+        Value::Str(s) => s,
+        other => {
+            return Err(format!(
+                "ansi_strip expects a string, found {}",
+                crate::value::type_name(&other)
+            ));
+        }
+    };
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    // CSI: ESC [ <param 0x30..=0x3F>* <interm 0x20..=0x2F>* <final 0x40..=0x7E>
+                    i += 1;
+                    while i < bytes.len() && (0x20..=0x3f).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                }
+                b']' => {
+                    // OSC: ESC ] ... (BEL | ESC \)
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                0x40..=0x7e => {
+                    // 2-byte ESC sequence (e.g. ESC c reset)
+                    i += 1;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        // 8-bit C1 CSI (`U+009B` = UTF-8 `0xC2 0x9B`).
+        if b == 0xc2 && i + 1 < bytes.len() && bytes[i + 1] == 0x9b {
+            i += 2;
+            while i < bytes.len() && (0x20..=0x3f).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    let clean = String::from_utf8(out)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    Ok(Value::Str(clean.into()))
 }
 
 /// `is_failure(v)` — is this a `none` or an `err`?
@@ -4104,7 +4249,10 @@ fn n_json_parse(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         return Err(format!("json_parse expects 1 argument, got {}", args.len()));
     }
     match &args[0] {
-        Value::Str(s) => json_parse_str(s.as_ref()),
+        Value::Str(s) => {
+            crate::budget::charge_active_budget_bytes(s.len())?;
+            json_parse_str(s.as_ref())
+        }
         other => Err(format!(
             "json_parse expects string, found {}",
             crate::value::type_name(other)
@@ -4114,9 +4262,16 @@ fn n_json_parse(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
 
 /// Serialize `v` directly into caller-owned reusable byte buffer `out`.
 pub fn json_write_into_bytes(v: &Value, out: &mut Vec<u8>) -> Result<(), String> {
+    let est = json_write_capacity(v);
+    crate::budget::charge_active_budget_bytes(est)?;
     out.clear();
-    out.reserve(json_write_capacity(v));
-    write_json(v, out, 0)
+    out.reserve(est);
+    write_json(v, out, 0)?;
+    let extra = out.len().saturating_sub(est);
+    if extra >= crate::budget::BUDGET_BYTES_PER_STEP {
+        crate::budget::charge_active_budget_bytes(extra)?;
+    }
+    Ok(())
 }
 
 /// Serialize `v` directly into a reusable thread-local `Vec<u8>` buffer and
@@ -4226,8 +4381,14 @@ fn n_json_write(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     if indent == 0 && !allow_nan {
         return Ok(Value::Str(json_write_arc(&args[0])?));
     }
-    let mut out = Vec::with_capacity(json_write_capacity(&args[0]).saturating_mul(2));
+    let est = json_write_capacity(&args[0]).saturating_mul(2);
+    crate::budget::charge_active_budget_bytes(est)?;
+    let mut out = Vec::with_capacity(est);
     write_json_pretty(&args[0], &mut out, 0, indent, allow_nan)?;
+    let extra = out.len().saturating_sub(est);
+    if extra >= crate::budget::BUDGET_BYTES_PER_STEP {
+        crate::budget::charge_active_budget_bytes(extra)?;
+    }
     let s = String::from_utf8(out).map_err(|_| "json_write: invalid UTF-8 output".to_string())?;
     Ok(Value::Str(s.into()))
 }
@@ -5663,7 +5824,7 @@ mod json_byte_parity_tests {
             }
         }
         let all = builtin_defs();
-        assert_eq!(all.len(), 268);
+        assert_eq!(all.len(), 270);
         assert_eq!(seen.len(), all.len());
         for &(name, _) in &all {
             assert!(

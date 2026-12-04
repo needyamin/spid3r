@@ -411,7 +411,7 @@ fn main() {
     }
 
     if mode == "tokens" {
-        print(tokens_json(path, toks));
+        emit_tokens_json(path, toks);
         return 0;
     }
 

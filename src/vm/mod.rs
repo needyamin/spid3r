@@ -3766,7 +3766,7 @@ impl Vm {
                                     self.frames[nf].slots[recv_idx] = Value::Null;
                                     continue;
                                 }
-                                if mname == "with" && argc == 1 {
+                                if (mname == "with" || mname == "query") && argc == 1 {
                                     let args = self.pop_n(argc);
                                     let obj = self.pop_top();
                                     match self.host_callback_method(&obj, &name, args) {
@@ -4695,6 +4695,7 @@ impl Vm {
                         vm.max_depth = max_depth;
                         vm.opt_enabled = opt_enabled;
                         vm.extra_natives = extra_natives;
+                        let _inv_guard = crate::stdlib::eventloop::push_invoker(vm.make_invoker());
                         // Carry the thrown value across the task boundary so
                         // `join`/`await` rethrow is structural: `catch` on the
                         // joining side rebinds the original value (audit A-9).
@@ -7057,7 +7058,9 @@ impl Vm {
         }
         let mut pc_u = pc as usize;
         if pc_u == 0 {
-            cur_dec.feedback.bump_call();
+            cur_dec
+                .feedback
+                .bump_call_capped(self.jit_config.threshold_calls.max(1024));
             if self.jit_effectively_enabled()
                 && !self
                     .handlers
@@ -7148,15 +7151,26 @@ impl Vm {
                 ($target:expr) => {{
                     let target = $target;
                     if target <= pc_u {
-                        cur_dec.feedback.bump_backedge();
                         *cancel_poll = cancel_poll.saturating_add(1);
+                        let is_mt = crate::value::is_multithreaded();
+                        let osr_cap = self.jit_config.threshold_osr.max(1024);
+                        if !is_mt || cur_dec.feedback.backedges() < 64 {
+                            cur_dec.feedback.add_backedges_capped(1, osr_cap);
+                        } else if (*cancel_poll & 63) == 0 {
+                            cur_dec.feedback.add_backedges_capped(64, osr_cap);
+                        }
                         if *cancel_poll >= poll_limit {
                             let next_ip = cur_dec.insts[target].orig_ip as usize;
                             self.frames[nf].ip = next_ip;
                             self.frames[nf].inst_ip = next_ip;
                             return None;
                         }
-                        if self.jit_config.mode != jit::JitMode::Off && self.pending_str.is_none() {
+                        if self.jit_config.mode != jit::JitMode::Off
+                            && self.pending_str.is_none()
+                            && (!is_mt
+                                || (*cancel_poll & 63) == 0
+                                || self.jit_config.mode == jit::JitMode::Eager)
+                        {
                             if let Some(osr_res) = self.try_exec_osr_loop(
                                 nf,
                                 &cur_dec,
@@ -8815,7 +8829,9 @@ impl Vm {
                                 fallback!();
                             }
                             if let Some(callee_dec) = cached_entry.decoded.as_ref() {
-                                callee_dec.feedback.bump_call();
+                                callee_dec
+                                    .feedback
+                                    .bump_call_capped(self.jit_config.threshold_calls.max(1024));
                                 if self.jit_effectively_enabled()
                                     && matches!(
                                         arg_val,
@@ -8964,7 +8980,9 @@ impl Vm {
                                 None
                             };
                             if let Some((mut rec, rec_dec)) = rec_hit {
-                                rec_dec.feedback.bump_call();
+                                rec_dec
+                                    .feedback
+                                    .bump_call_capped(self.jit_config.threshold_calls.max(1024));
                                 self.frames[nf].ip = ret_ip;
                                 self.frames[nf].inst_ip = inst.orig_ip as usize;
                                 self.frames[nf].ret_pc = (pc_u + 1) as u32;
@@ -8979,7 +8997,9 @@ impl Vm {
                                 let Some(callee_dec) = cached_entry.decoded.clone() else {
                                     fallback!();
                                 };
-                                callee_dec.feedback.bump_call();
+                                callee_dec
+                                    .feedback
+                                    .bump_call_capped(self.jit_config.threshold_calls.max(1024));
                                 let fd_c = fd.clone();
                                 let frame_globals = expected_globals.clone();
                                 self.frames[nf].ip = ret_ip;
@@ -9375,7 +9395,9 @@ impl Vm {
                                 Some(d) => d,
                                 None => fallback!(),
                             };
-                            callee_dec.feedback.bump_call();
+                            callee_dec
+                                .feedback
+                                .bump_call_capped(self.jit_config.threshold_calls.max(1024));
                             if self.jit_effectively_enabled()
                                 && fd.upvalues.is_empty()
                                 && argc <= jit::MAX_JIT_ARITY
@@ -10675,7 +10697,9 @@ impl Vm {
                             if *cancel_poll >= poll_limit {
                                 fallback!();
                             }
-                            callee_dec.feedback.bump_call();
+                            callee_dec
+                                .feedback
+                                .bump_call_capped(self.jit_config.threshold_calls.max(1024));
                             // General zero-frame leaf method path (`VM-3`): works for ANY
                             // 0-arg leaf method on ANY class without cloning `self` Arc.
                             if callee_dec.is_method_leaf && fd.upvalues.is_empty() {
@@ -10877,7 +10901,9 @@ impl Vm {
                             if *cancel_poll >= poll_limit {
                                 fallback!();
                             }
-                            callee_dec.feedback.bump_call();
+                            callee_dec
+                                .feedback
+                                .bump_call_capped(self.jit_config.threshold_calls.max(1024));
                             let ret_ip = inst.orig_ip as usize + inst.ext as usize;
                             let expected_globals = fd.globals.as_ref().unwrap_or(&self.globals);
                             let rec_hit = if fd.upvalues.is_empty()
@@ -11829,8 +11855,12 @@ impl Vm {
             ($target:expr) => {{
                 let target = $target;
                 if target <= pc_u {
-                    dec.feedback.bump_backedge();
                     *local_poll = local_poll.saturating_add(1);
+                    if !crate::value::is_multithreaded() || dec.feedback.backedges() < 64 {
+                        dec.feedback.add_backedges_capped(1, 2_000_000);
+                    } else if (*local_poll & 63) == 0 {
+                        dec.feedback.add_backedges_capped(64, 2_000_000);
+                    }
                     if *local_poll >= poll_limit {
                         return None;
                     }

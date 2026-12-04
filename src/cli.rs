@@ -709,7 +709,18 @@ pub fn run_tool(tool: CliTool, args: Vec<String>) -> i32 {
     let spawned = std::thread::Builder::new()
         .name(format!("spid3r-{}", cmd_for_thread))
         .stack_size(512 * 1024 * 1024)
-        .spawn(move || dispatch(cmd_for_thread, rest_clone, json));
+        .spawn(move || {
+            struct CliThreadCleanup;
+            impl Drop for CliThreadCleanup {
+                fn drop(&mut self) {
+                    crate::sched::clear_error_thrown();
+                    crate::value::collections::seq::clear_thread_local_pools();
+                    crate::value::gc::flush_local_registry();
+                }
+            }
+            let _cleanup = CliThreadCleanup;
+            dispatch(cmd_for_thread, rest_clone, json)
+        });
     match spawned {
         Ok(handle) => match handle.join() {
             Ok(outcome) => {
@@ -719,7 +730,19 @@ pub fn run_tool(tool: CliTool, args: Vec<String>) -> i32 {
                 crate::sched::shutdown();
                 outcome_code(outcome, json, &cmd)
             }
-            Err(panic) => std::panic::resume_unwind(panic),
+            Err(panic) => {
+                let msg = if let Some(s) = panic.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = panic.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unknown panic payload".to_string()
+                };
+                eprintln!("spid3r: internal panic in '{}': {}", cmd, msg);
+                let _ = std::io::Write::flush(&mut std::io::stderr());
+                crate::sched::shutdown();
+                EXIT_USER_ERROR
+            }
         },
         // Thread creation failed (extremely unlikely): run inline as before.
         Err(_) => {
@@ -935,6 +958,7 @@ fn outcome_code(outcome: Result<i32, Diagnostic>, json: bool, cmd: &str) -> i32 
                 // `render_stderr` adds the source snippet, help/note lines, and
                 // ANSI colors when stderr is a TTY and NO_COLOR is unset.
                 eprintln!("{}", d.render_stderr());
+                let _ = std::io::Write::flush(&mut std::io::stderr());
             }
             if d.phase == Phase::Usage {
                 EXIT_USAGE
@@ -1833,10 +1857,12 @@ pub(crate) fn check_vendor_integrity_for(target_file: Option<&str>) -> Result<()
     Ok(())
 }
 
-/// Safe default step budget and call depth applied by `--untrusted` when the
-/// caller (and `spid3r.ini`) did not supply tighter explicit caps.
+/// Safe default step budget, call depth, and heap ceiling applied by
+/// `--untrusted` / `--sandbox` when the caller (and `spid3r.ini`) did not
+/// supply explicit caps. Normal CLI runs stay unlimited (`0`).
 const UNTRUSTED_DEFAULT_BUDGET: u64 = 10_000_000;
 const UNTRUSTED_DEFAULT_MAX_CALL_DEPTH: usize = 256;
+const SANDBOX_DEFAULT_MEMORY_LIMIT_MB: u64 = 512;
 
 /// Returns true if `a` looks like a Spid3r `run` toolchain flag rather than a
 /// user script's own CLI argument. Passing these after `<file>` without `--`
@@ -2117,7 +2143,12 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
     }
     warn_suspicious_ini_keys(&cfg);
     check_vendor_integrity_for(Some(&file))?;
-    let run_limits = crate::budget::run_limits(&cfg);
+    let mut run_limits = crate::budget::run_limits(&cfg);
+    if sandbox && run_limits.1.is_none() {
+        run_limits.1 = Some(crate::budget::MemLimit::new(
+            SANDBOX_DEFAULT_MEMORY_LIMIT_MB,
+        ));
+    }
     if untrusted && engine == "native" {
         return Err(usage(
             "--untrusted cannot be combined with --native / --engine native (AOT executables run with full host privileges)",
@@ -2823,6 +2854,7 @@ fn cmd_check_with(args: &[String], mut json: bool) -> Result<i32, Diagnostic> {
                     println!("{}", d.to_json());
                 } else {
                     eprintln!("{}", d.render_stderr());
+                    let _ = std::io::Write::flush(&mut std::io::stderr());
                 }
                 failed = true;
             }
@@ -3305,7 +3337,12 @@ fn cmd_exec(args: &[String]) -> Result<i32, Diagnostic> {
     let cfg = crate::config::snapshot();
     warn_suspicious_ini_keys(&cfg);
     check_vendor_integrity_for(Some(&file))?;
-    let run_limits = crate::budget::run_limits(&cfg);
+    let mut run_limits = crate::budget::run_limits(&cfg);
+    if sandbox && run_limits.1.is_none() {
+        run_limits.1 = Some(crate::budget::MemLimit::new(
+            SANDBOX_DEFAULT_MEMORY_LIMIT_MB,
+        ));
+    }
     if budget.is_none() {
         budget = crate::budget::configured_max_steps(&cfg);
     }

@@ -111,6 +111,8 @@ pub enum Lint {
     VoidMethodResult,
     ResultInString,
     SharedMutableCapture,
+    UnsanitizedLogOutput,
+    MutexWithTypeMismatch,
 }
 
 impl Lint {
@@ -127,6 +129,8 @@ impl Lint {
             Lint::VoidMethodResult => "void-method-result",
             Lint::ResultInString => "result-in-string",
             Lint::SharedMutableCapture => "shared-mutable-capture",
+            Lint::UnsanitizedLogOutput => "unsanitized-log-output",
+            Lint::MutexWithTypeMismatch => "mutex-with-type-mismatch",
         }
     }
 }
@@ -282,6 +286,8 @@ impl Diagnostic {
                 Lint::VoidMethodResult => "E1397",
                 Lint::ResultInString => "E1398",
                 Lint::SharedMutableCapture => "E1399",
+                Lint::UnsanitizedLogOutput => "E1400",
+                Lint::MutexWithTypeMismatch => "E1401",
                 Lint::None => {
                     if self.message.contains("unknown name") {
                         "E1301"

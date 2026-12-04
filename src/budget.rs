@@ -61,6 +61,34 @@ impl Budget {
         charged.is_ok()
     }
 
+    /// Charge `steps` units of bulk native work against the budget.
+    /// Unlike single-step [`charge`], if fewer than `steps` remain the counter
+    /// is drained to zero and `false` is returned immediately so a native call
+    /// cannot execute an unbounded multi-megabyte operation on a tiny remaining
+    /// budget (V5).
+    #[inline]
+    pub fn charge_work(&self, steps: i64) -> bool {
+        let steps = steps.max(1);
+        let mut cur = self.remaining.load(Ordering::Relaxed);
+        loop {
+            if cur < steps {
+                if cur > 0 {
+                    self.remaining.store(0, Ordering::Relaxed);
+                }
+                return false;
+            }
+            match self.remaining.compare_exchange_weak(
+                cur,
+                cur - steps,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     /// Units left (never below zero; a concurrent over-charge may read as a
     /// small negative number, which callers treat as exhausted).
     pub fn remaining(&self) -> i64 {
@@ -234,6 +262,10 @@ fn active_budget_slot() -> &'static Mutex<Option<Budget>> {
 
 static ACTIVE_MEM_CAP_MB: AtomicI64 = AtomicI64::new(0);
 static ACTIVE_WALL_ARMED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_BUDGET_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Bytes of native bulk work equivalent to one `--budget` step (4 KiB/step, V5).
+pub const BUDGET_BYTES_PER_STEP: usize = 4096;
 
 /// Default safety ceiling on a single string/bytes/container allocation (256 MiB)
 /// when neither `memory.allocation_cap_mb` nor `runtime.memory_limit_mb` is set,
@@ -260,10 +292,12 @@ pub struct ActiveLimitGuard {
 impl ActiveLimitGuard {
     pub fn enter(budget: Option<Budget>, wall: Option<&WallClock>, mem: Option<&MemLimit>) -> Self {
         let prev_budget = budget.map(|b| {
-            active_budget_slot()
+            let prev = active_budget_slot()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .replace(b)
+                .replace(b);
+            ACTIVE_BUDGET_ARMED.store(true, Ordering::Release);
+            prev
         });
         let prev_wall = wall.map(|w| {
             let mut slot = active_wall().lock().unwrap_or_else(|e| e.into_inner());
@@ -308,6 +342,7 @@ impl ActiveLimitGuard {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        ACTIVE_BUDGET_ARMED.store(false, Ordering::Release);
         let prev_wall = {
             let mut slot = active_wall().lock().unwrap_or_else(|e| e.into_inner());
             ACTIVE_WALL_ARMED.store(false, Ordering::Release);
@@ -333,9 +368,11 @@ impl ActiveLimitGuard {
 impl Drop for ActiveLimitGuard {
     fn drop(&mut self) {
         if let Some(prev) = self.prev_budget.take() {
+            let armed = prev.is_some();
             *active_budget_slot()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = prev;
+            ACTIVE_BUDGET_ARMED.store(armed, Ordering::Release);
         }
         if let Some((prev, restore_depth)) = self.prev_wall.take() {
             let mut slot = active_wall().lock().unwrap_or_else(|e| e.into_inner());
@@ -363,9 +400,11 @@ impl Drop for ActiveLimitGuard {
 
 /// Register the currently executing engine's step budget (for blocking natives).
 pub fn set_active_budget(budget: Option<Budget>) {
+    let armed = budget.is_some();
     *active_budget_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = budget;
+    ACTIVE_BUDGET_ARMED.store(armed, Ordering::Release);
 }
 
 /// Register the currently executing engine's heap limit handle.
@@ -376,6 +415,9 @@ pub fn set_active_mem_limit(limit: Option<&MemLimit>) {
 
 /// Returns `false` if an active step budget exists and is exhausted.
 pub fn charge_active_budget(steps: i64) -> bool {
+    if !ACTIVE_BUDGET_ARMED.load(Ordering::Acquire) {
+        return true;
+    }
     let guard = active_budget_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -383,6 +425,42 @@ pub fn charge_active_budget(steps: i64) -> bool {
         Some(b) => b.charge(steps),
         None => true,
     }
+}
+
+/// Charge `steps` units of bulk native work against the active step budget.
+/// Returns `Err("execution budget exhausted")` if the budget cannot cover the
+/// work; fast-paths out with one atomic load when no budget is armed (V5).
+#[inline]
+pub fn charge_active_budget_work(steps: i64) -> Result<(), String> {
+    if steps <= 0 || !ACTIVE_BUDGET_ARMED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let guard = active_budget_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some(b) if !b.charge_work(steps) => Err("execution budget exhausted".to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// Work-proportional native budget charging: 1 step per 4 KiB
+/// (`BUDGET_BYTES_PER_STEP`). Fast-paths out when no budget is armed or when
+/// `bytes < 4096` (V5).
+#[inline]
+pub fn charge_active_budget_bytes(bytes: usize) -> Result<(), String> {
+    if bytes < BUDGET_BYTES_PER_STEP || !ACTIVE_BUDGET_ARMED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let steps = (bytes / BUDGET_BYTES_PER_STEP).min(i64::MAX as usize) as i64;
+    charge_active_budget_work(steps)
+}
+
+/// Returns `true` when `msg` is the canonical fatal budget exhaustion error
+/// that `Result`-returning natives must propagate instead of wrapping in `err(...)`.
+#[inline]
+pub fn is_budget_exhausted_err(msg: &str) -> bool {
+    msg == "execution budget exhausted"
 }
 
 /// Returns `true` if an active wall-clock deadline has expired.
@@ -472,6 +550,25 @@ pub fn allocation_cap_bytes() -> Option<usize> {
     }
 }
 
+/// Lock-free read of the currently active `runtime.memory_limit_mb` cap
+/// (`0` = unlimited). Used by GC tracking and scheduler backpressure (V6/V7).
+#[inline]
+pub fn active_mem_cap_mb() -> i64 {
+    ACTIVE_MEM_CAP_MB.load(Ordering::Relaxed)
+}
+
+/// Lock-free read of the currently active `runtime.memory_limit_mb` cap in
+/// bytes, or `None` when unlimited.
+#[inline]
+pub fn active_mem_cap_bytes() -> Option<usize> {
+    let mb = ACTIVE_MEM_CAP_MB.load(Ordering::Relaxed);
+    if mb > 0 {
+        Some((mb as usize).saturating_mul(1024 * 1024))
+    } else {
+        None
+    }
+}
+
 /// Effective byte ceiling for a single allocation under the current
 /// `memory.allocation_cap_mb`, `runtime.memory_limit_mb`, and host-abort guard.
 pub fn effective_single_allocation_cap() -> usize {
@@ -510,8 +607,10 @@ pub fn check_single_allocation(bytes: usize) -> Result<(), String> {
     if mem_mb > 0 {
         let cap_bytes = (mem_mb as usize).saturating_mul(1024 * 1024);
         if bytes > cap_bytes
-            || crate::value::gc::cached_memory_usage_bytes().saturating_add(bytes) > cap_bytes
+            || crate::value::gc::live_memory_for_alloc(bytes, cap_bytes).saturating_add(bytes)
+                > cap_bytes
         {
+            crate::value::gc::note_oom_on_current_thread();
             return Err(format!(
                 "out of memory: script exceeded memory_limit_mb ({})",
                 mem_mb
@@ -544,6 +643,7 @@ pub fn concat_strings_checked(a: &str, b: &str) -> Result<String, String> {
         .len()
         .checked_add(b.len())
         .ok_or_else(|| "out of memory: string size overflow".to_string())?;
+    charge_active_budget_bytes(total)?;
     check_alloc_fast(total)?;
     let mut s = String::new();
     s.try_reserve_exact(total)
@@ -561,9 +661,11 @@ pub fn append_string_checked(buf: &mut String, rhs: &str) -> Result<(), String> 
         .checked_add(rhs.len())
         .ok_or_else(|| "out of memory: string size overflow".to_string())?;
     if total <= buf.capacity() {
+        charge_active_budget_bytes(rhs.len())?;
         buf.push_str(rhs);
         return Ok(());
     }
+    charge_active_budget_bytes(total)?;
     check_alloc_fast(total)?;
     buf.try_reserve(rhs.len())
         .map_err(|_| format!("out of memory: cannot grow string to {} bytes", total))?;

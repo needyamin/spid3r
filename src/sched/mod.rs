@@ -157,7 +157,7 @@ thread_local! {
 pub fn enter_untimed_park() -> UntimedPark {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let pool = CURRENT_POOL.with(|c| c.borrow().clone());
+        let pool = CURRENT_POOL.try_with(|c| c.borrow().clone()).ok().flatten();
         match &pool {
             Some(p) => {
                 p.worker_untimed.fetch_add(1, Ordering::SeqCst);
@@ -180,14 +180,27 @@ pub fn untimed_parked() -> usize {
     UNTIMED_PARKED.load(Ordering::SeqCst)
 }
 
+/// Monotonic progress counter bumped whenever an event that can unblock an
+/// untimed waiter occurs (`channel.send`/`close`, `mutex.unlock`, or a joined
+/// task completing). Used by `watchdog_loop` so armed repeating timers that
+/// never wake blocked waiters cannot silence deadlock detection (`V2`).
+static WAIT_WAKE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn note_wait_progress() {
+    WAIT_WAKE_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Identity of the execution context that is running on this thread: the
 /// spawned task's state pointer, or `usize::MAX` for the main program. Used by
 /// `MutexData` to detect a task re-locking a mutex it already holds.
 pub(crate) fn current_owner_id() -> usize {
-    CURRENT_TASK.with(|c| match c.borrow().as_ref() {
-        Some(state) => Arc::as_ptr(state) as usize,
-        None => usize::MAX,
-    })
+    CURRENT_TASK
+        .try_with(|c| match c.borrow().as_ref() {
+            Some(state) => Arc::as_ptr(state) as usize,
+            None => usize::MAX,
+        })
+        .unwrap_or(usize::MAX)
 }
 
 /// Declare that the current thread is about to park in a blocking wait
@@ -239,36 +252,40 @@ thread_local! {
 
 /// Install the cancellation state for the task running on this thread.
 pub(crate) fn set_current_task(state: Option<Arc<TaskState>>) {
-    CURRENT_TASK.with(|c| *c.borrow_mut() = state);
+    let _ = CURRENT_TASK.try_with(|c| *c.borrow_mut() = state);
 }
 
 /// Has the task running on this thread been cancelled? False for the main
 /// task and for any thread that is not running a spawned task.
 pub fn current_task_cancelled() -> bool {
-    CURRENT_TASK.with(|c| {
-        c.borrow()
-            .as_ref()
-            .map(|s| s.cancelled.load(std::sync::atomic::Ordering::SeqCst))
-            .unwrap_or(false)
-    })
+    CURRENT_TASK
+        .try_with(|c| {
+            c.borrow()
+                .as_ref()
+                .map(|s| s.cancelled.load(std::sync::atomic::Ordering::SeqCst))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
 }
 
 /// True when executing inside a worker job launched by `spawn`.
 pub fn in_spawned_task() -> bool {
-    CURRENT_TASK.with(|c| c.borrow().is_some())
+    CURRENT_TASK
+        .try_with(|c| c.borrow().is_some())
+        .unwrap_or(false)
 }
 
 /// Stash the thrown value behind the String error the current operation is
 /// about to return (no-op when the error is not a user throw).
 pub fn stash_error_thrown(v: Option<Value>) {
     if let Some(v) = v {
-        LAST_ERROR_THROWN.with(|c| c.set(Some(v)));
+        let _ = LAST_ERROR_THROWN.try_with(|c| c.set(Some(v)));
     }
 }
 
 /// Take the stashed thrown value, if any, at the engine's error seam.
 pub fn take_error_thrown() -> Option<Value> {
-    LAST_ERROR_THROWN.with(|c| c.take())
+    LAST_ERROR_THROWN.try_with(|c| c.take()).ok().flatten()
 }
 
 /// Drop any stashed thrown value. Called when method dispatch starts, so a
@@ -276,7 +293,17 @@ pub fn take_error_thrown() -> Option<Value> {
 /// (and therefore never consumed by an engine seam) cannot attach itself to an
 /// unrelated later error on the same thread.
 pub fn clear_error_thrown() {
-    LAST_ERROR_THROWN.with(|c| c.set(None));
+    let _ = LAST_ERROR_THROWN.try_with(|c| c.set(None));
+}
+
+fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        format!("task panicked: {}", s)
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        format!("task panicked: {}", s)
+    } else {
+        "task panicked".to_string()
+    }
 }
 
 struct ChannelState {
@@ -311,6 +338,7 @@ impl ChannelData {
             return Err("channel.send: cannot send on a closed channel".to_string());
         }
         st.queue.push_back(v);
+        note_wait_progress();
         self.cv.notify_one();
         Ok(())
     }
@@ -320,6 +348,7 @@ impl ChannelData {
     pub fn close(&self) {
         let mut st = self.state.lock().unwrap();
         st.closed = true;
+        note_wait_progress();
         self.cv.notify_all();
     }
 
@@ -510,6 +539,7 @@ impl MutexData {
         state.locked = false;
         state.owner = None;
         drop(state);
+        note_wait_progress();
         self.cv.notify_one();
     }
 
@@ -691,7 +721,13 @@ impl TaskHandle {
         if let Some(msg) = crate::budget::active_wall_message() {
             return Err(msg);
         }
-        r.as_ref().unwrap().result.clone()
+        let out = r.as_ref().unwrap().result.clone();
+        if let Err(ref msg) = out {
+            if msg.contains("memory_limit_mb") {
+                crate::value::gc::note_oom_on_current_thread();
+            }
+        }
+        out
     }
 
     /// The user value the task threw, when it failed by throwing. `join`
@@ -750,6 +786,10 @@ struct SchedInner {
     /// them (finished ones are pruned as new workers start).
     #[cfg(not(target_arch = "wasm32"))]
     handles: Mutex<Vec<JoinHandle<()>>>,
+    /// Join handle of the stall/deadlock watchdog thread so `shutdown` joins
+    /// it deterministically before process teardown (`R9-9`).
+    #[cfg(not(target_arch = "wasm32"))]
+    watchdog_handle: Mutex<Option<JoinHandle<()>>>,
     /// Set by `shutdown`: workers stop taking jobs and exit.
     stopping: AtomicBool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -819,6 +859,14 @@ fn ensure_deadlock_watchdog() {
 
 #[cfg(target_arch = "wasm32")]
 fn ensure_deadlock_watchdog() {}
+
+/// Outcome of [`Scheduler::enqueue`] (N-8 wall-clock expiry / V7 memory cap).
+#[cfg(not(target_arch = "wasm32"))]
+enum EnqueueStatus {
+    Queued,
+    WallExpired,
+    MemLimitExceeded(i64),
+}
 
 /// Worker pool. One instance is shared by the whole process (see
 /// [`Scheduler::shared`]); tests can build an isolated one.
@@ -920,6 +968,7 @@ impl Scheduler {
             base,
             max_workers,
             handles: Mutex::new(Vec::new()),
+            watchdog_handle: Mutex::new(None),
             stopping: AtomicBool::new(false),
             workers_started: AtomicBool::new(false),
             watchdog_started: AtomicBool::new(false),
@@ -1031,10 +1080,13 @@ impl Scheduler {
     fn spawn_watchdog(inner: &Arc<SchedInner>) {
         crate::value::mark_multithreaded();
         let loop_inner = inner.clone();
-        let _ = thread::Builder::new()
+        if let Ok(h) = thread::Builder::new()
             .name("spid3r-watchdog".to_string())
             .stack_size(256 * 1024)
-            .spawn(move || watchdog_loop(loop_inner));
+            .spawn(move || watchdog_loop(loop_inner))
+        {
+            *inner.watchdog_handle.lock().unwrap() = Some(h);
+        }
     }
 
     pub fn pool_size(&self) -> usize {
@@ -1078,8 +1130,8 @@ impl Scheduler {
             set_current_task(None);
             let stored: TaskOutcome = match result {
                 Ok(r) => r,
-                Err(_) => TaskOutcome {
-                    result: Err("task panicked".to_string()),
+                Err(p) => TaskOutcome {
+                    result: Err(format_panic_payload(p)),
                     thrown: None,
                 },
             };
@@ -1107,10 +1159,12 @@ impl Scheduler {
                 set_current_task(Some(state.clone()));
                 let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                 set_current_task(None);
+                clear_error_thrown();
+                crate::value::gc::flush_local_registry();
                 let stored: TaskOutcome = match out {
                     Ok(o) => o,
-                    Err(_) => TaskOutcome {
-                        result: Err("task panicked".to_string()),
+                    Err(p) => TaskOutcome {
+                        result: Err(format_panic_payload(p)),
                         thrown: None,
                     },
                 };
@@ -1118,6 +1172,9 @@ impl Scheduler {
                 {
                     let mut r = state.result.lock().unwrap();
                     *r = Some(stored);
+                    if state.joined.load(Ordering::SeqCst) {
+                        note_wait_progress();
+                    }
                     state.cv.notify_all();
                 }
                 if is_err && !state.joined.load(Ordering::SeqCst) {
@@ -1139,11 +1196,16 @@ impl Scheduler {
                 set_current_task(Some(state.clone()));
                 let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
                 set_current_task(None);
+                clear_error_thrown();
+                // Flush thread-local GC registrations BEFORE releasing `active`
+                // so `gc_quiescent()` cannot become true while surviving cells
+                // from this task are still buffered locally (`R9-1`).
+                crate::value::gc::flush_local_registry();
                 drop(active);
                 let stored: TaskOutcome = match out {
                     Ok(o) => o,
-                    Err(_) => TaskOutcome {
-                        result: Err("task panicked".to_string()),
+                    Err(p) => TaskOutcome {
+                        result: Err(format_panic_payload(p)),
                         thrown: None,
                     },
                 };
@@ -1151,6 +1213,9 @@ impl Scheduler {
                 {
                     let mut r = state.result.lock().unwrap();
                     *r = Some(stored);
+                    if state.joined.load(Ordering::SeqCst) {
+                        note_wait_progress();
+                    }
                     state.cv.notify_all();
                 }
                 if is_err && !state.joined.load(Ordering::SeqCst) {
@@ -1167,54 +1232,145 @@ impl Scheduler {
                 }
             });
             let cancel_state = handle.state.clone();
-            if self.enqueue(wrapped) {
-                self.grow_for_queue();
-            } else {
-                // N-8: wall-clock expired while queue was at capacity; fail the
-                // unqueued task cleanly without exceeding `queue_cap`.
-                let msg = crate::budget::active_wall_message()
-                    .unwrap_or_else(|| "wall-clock limit exceeded".to_string());
-                {
-                    let mut r = cancel_state
-                        .result
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    *r = Some(TaskOutcome {
-                        result: Err(msg),
-                        thrown: None,
-                    });
-                    cancel_state.cv.notify_all();
+            match self.enqueue(wrapped) {
+                EnqueueStatus::Queued => {
+                    self.grow_for_queue();
                 }
-                task_finished(&self.inner);
+                EnqueueStatus::WallExpired => {
+                    // N-8: wall-clock expired while queue was at capacity; fail the
+                    // unqueued task cleanly without exceeding `queue_cap`.
+                    let msg = crate::budget::active_wall_message()
+                        .unwrap_or_else(|| "wall-clock limit exceeded".to_string());
+                    {
+                        let mut r = cancel_state
+                            .result
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *r = Some(TaskOutcome {
+                            result: Err(msg),
+                            thrown: None,
+                        });
+                        cancel_state.cv.notify_all();
+                    }
+                    task_finished(&self.inner);
+                }
+                EnqueueStatus::MemLimitExceeded(cap_mb) => {
+                    // V7: spawn-storm exceeded `runtime.memory_limit_mb` while
+                    // backpressured; fail the unqueued task cleanly with the
+                    // catchable OOM diagnostic instead of growing memory unboundedly.
+                    let msg = format!(
+                        "out of memory: script exceeded memory_limit_mb ({})",
+                        cap_mb
+                    );
+                    {
+                        let mut r = cancel_state
+                            .result
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *r = Some(TaskOutcome {
+                            result: Err(msg),
+                            thrown: None,
+                        });
+                        cancel_state.cv.notify_all();
+                    }
+                    task_finished(&self.inner);
+                }
             }
             handle
         }
     }
 
     /// Queue a job, applying backpressure when the queue is at its bound
-    /// (audit A-3: a spawn storm must not grow memory without limit). The
-    /// producer grows the pool first — the queued jobs may all be blocked, in
-    /// which case extra workers are the only way to drain — and then parks
-    /// until a worker takes a job. Workers signal `space_cv` while holding the
-    /// queue lock, so a producer cannot miss the wakeup. Returns `false` if
-    /// the wall-clock deadline expired while the queue was full (N-8).
+    /// (audit A-3) OR when live heap approaches `runtime.memory_limit_mb`
+    /// (V7: spawn-storm memory backpressure).
+    ///
+    /// When `runtime.memory_limit_mb` is active:
+    /// - Effective queue depth is bounded proportionally to the memory cap so a
+    ///   spawn storm cannot park thousands of closures in RAM ahead of workers.
+    /// - Above the 75% soft watermark, the producer parks briefly so in-flight
+    ///   workers can finish and release temporary allocations before admitting
+    ///   more tasks.
+    /// - If live memory still exceeds 100% of `cap_bytes` after backpressure,
+    ///   returns `EnqueueStatus::MemLimitExceeded(cap_mb)` so the task fails
+    ///   cleanly with the catchable OOM diagnostic.
     #[cfg(not(target_arch = "wasm32"))]
-    fn enqueue(&self, job: Job) -> bool {
+    fn enqueue(&self, job: Job) -> EnqueueStatus {
         let mut job = Some(job);
-        {
+        let mem_cap_mb = crate::budget::active_mem_cap_mb();
+        let mem_cap_bytes =
+            (mem_cap_mb > 0).then(|| (mem_cap_mb as usize).saturating_mul(1024 * 1024));
+        let effective_queue_cap = match mem_cap_mb {
+            mb if mb > 0 => self
+                .inner
+                .queue_cap
+                .min((mb as usize).saturating_mul(2).max(16)),
+            _ => self.inner.queue_cap,
+        };
+
+        // V7: check memory watermark before fast-path enqueue when a heap cap is armed.
+        if let Some(cap_bytes) = mem_cap_bytes {
+            let soft_watermark = cap_bytes.saturating_mul(3) / 4;
+            let live = crate::value::gc::cached_memory_usage_bytes();
+            if live < soft_watermark {
+                let mut q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+                if q.len() < effective_queue_cap {
+                    q.push_back(job.take().expect("job"));
+                    drop(q);
+                    self.inner.cv.notify_one();
+                    return EnqueueStatus::Queued;
+                }
+            }
+        } else {
             let mut q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
-            if q.len() < self.inner.queue_cap {
+            if q.len() < effective_queue_cap {
                 q.push_back(job.take().expect("job"));
                 drop(q);
                 self.inner.cv.notify_one();
-                return true;
+                return EnqueueStatus::Queued;
             }
         }
+
         self.grow_for_queue();
         let mut q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
         let mut sliced = false;
-        while q.len() >= self.inner.queue_cap {
-            if !sliced && !crate::budget::active_wall_armed() {
+        let mut mem_wait_rounds = 0u32;
+        loop {
+            if crate::budget::active_wall_exceeded() {
+                return EnqueueStatus::WallExpired;
+            }
+            let mem_pressure = if let Some(cap_bytes) = mem_cap_bytes {
+                let soft_watermark = cap_bytes.saturating_mul(3) / 4;
+                let est = crate::value::gc::cached_memory_usage_bytes();
+                if est >= soft_watermark {
+                    // Drop queue lock briefly while rescanning memory so workers
+                    // can keep draining tasks and releasing buffers.
+                    drop(q);
+                    let live = crate::value::gc::live_memory_for_alloc(0, cap_bytes);
+                    q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    if live > cap_bytes && (q.is_empty() || mem_wait_rounds >= 10) {
+                        return EnqueueStatus::MemLimitExceeded(mem_cap_mb);
+                    }
+                    live >= soft_watermark && mem_wait_rounds < 10
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if q.len() < effective_queue_cap && !mem_pressure {
+                break;
+            }
+
+            if mem_pressure {
+                mem_wait_rounds += 1;
+                let (guard, _timeout) = self
+                    .inner
+                    .space_cv
+                    .wait_timeout(q, std::time::Duration::from_millis(15))
+                    .unwrap_or_else(|e| e.into_inner());
+                q = guard;
+            } else if !sliced && !crate::budget::active_wall_armed() {
                 q = self
                     .inner
                     .space_cv
@@ -1224,7 +1380,7 @@ impl Scheduler {
                 sliced = true;
                 if crate::budget::active_wall_exceeded() {
                     // Wall-clock already expired; do not push past `queue_cap` (N-8).
-                    return false;
+                    return EnqueueStatus::WallExpired;
                 }
                 let (guard, _timeout) = self
                     .inner
@@ -1237,7 +1393,7 @@ impl Scheduler {
         q.push_back(job.take().expect("job"));
         drop(q);
         self.inner.cv.notify_one();
-        true
+        EnqueueStatus::Queued
     }
 
     /// Grow the pool so every outstanding job has a worker (audit A-3). A
@@ -1409,6 +1565,10 @@ impl Scheduler {
             for h in handles {
                 let _ = h.join();
             }
+            let wh = self.inner.watchdog_handle.lock().unwrap().take();
+            if let Some(h) = wh {
+                let _ = h.join();
+            }
             true
         }
     }
@@ -1517,10 +1677,13 @@ fn worker_loop(inner: Arc<SchedInner>, base: usize) {
     struct PoolGuard;
     impl Drop for PoolGuard {
         fn drop(&mut self) {
-            CURRENT_POOL.with(|c| *c.borrow_mut() = None);
+            let _ = CURRENT_POOL.try_with(|c| *c.borrow_mut() = None);
+            clear_error_thrown();
+            crate::value::collections::seq::clear_thread_local_pools();
+            crate::value::gc::flush_local_registry();
         }
     }
-    CURRENT_POOL.with(|c| *c.borrow_mut() = Some(inner.clone()));
+    let _ = CURRENT_POOL.try_with(|c| *c.borrow_mut() = Some(inner.clone()));
     let _pool_guard = PoolGuard;
     loop {
         let job = {
@@ -1584,6 +1747,7 @@ fn watchdog_loop(inner: Arc<SchedInner>) {
     let mut stalled: u32 = 0;
     let mut deadlocked: u32 = 0;
     let mut deadlock_warned = false;
+    let mut last_wake_epoch = WAIT_WAKE_EPOCH.load(Ordering::Relaxed);
     loop {
         {
             let tick = inner.watch.lock().unwrap();
@@ -1615,25 +1779,54 @@ fn watchdog_loop(inner: Arc<SchedInner>) {
         } else {
             stalled = 0;
         }
-        // Deadlock (`R4`): nothing is queued, no event-loop timer/socket watcher
-        // is armed, at least one main/caller thread is parked in an untimed wait
-        // (`recv`/`mutex.lock`/`join`), AND every live/busy worker in this pool
-        // is also parked in an untimed wait (`busy == w_untimed && live == w_untimed`).
-        // Timed waits (`sleep_ms`, socket I/O) never increment `worker_untimed`
-        // or `UNTIMED_PARKED`, so sleeping/serving tasks never false-positive.
+        // Deadlock (`R4` + `V2`):
+        //   - No external socket/I/O watchers (`!io_watchers`): an idle server
+        //     waiting for network clients is never deadlocked.
+        //   - At least one main/caller thread is parked in an untimed wait
+        //     (`recv`/`mutex.lock`/`join`, `untimed > 0`).
+        //   - Every non-event-loop/non-timer worker is also parked in an untimed
+        //     wait (`non_timer_busy == w_untimed && non_timer_live == w_untimed`).
+        //   - If repeating timers (`timer_watchers`) are armed, check `WAIT_WAKE_EPOCH`:
+        //     a timer that never sends to a channel, unlocks a mutex, or completes
+        //     a joined task makes zero wait-unblocking progress and must NOT
+        //     silence the deadlock watchdog (`V2`).
         let untimed = untimed_parked();
         let live = *inner.live.lock().unwrap();
         let w_untimed = inner.worker_untimed.load(Ordering::SeqCst);
-        let has_watchers = crate::stdlib::eventloop::has_active_watchers();
-        if queued == 0 && !has_watchers && untimed > 0 && busy == w_untimed && live == w_untimed {
+        let io_watchers = crate::stdlib::eventloop::has_io_watchers();
+        let timer_watchers = crate::stdlib::eventloop::has_timer_watchers();
+        let el_workers = crate::stdlib::eventloop::spawned_loop_runners();
+        let timer_cbs = crate::stdlib::eventloop::active_timer_callbacks();
+        let non_timer_busy = busy.saturating_sub(el_workers + timer_cbs);
+        let non_timer_live = live.saturating_sub(el_workers + timer_cbs);
+        let cur_wake_epoch = WAIT_WAKE_EPOCH.load(Ordering::Relaxed);
+        let progress_made = cur_wake_epoch != last_wake_epoch;
+        if progress_made {
+            last_wake_epoch = cur_wake_epoch;
+        }
+        let workers_stuck = if timer_watchers {
+            non_timer_busy == w_untimed && non_timer_live == w_untimed
+        } else {
+            busy == w_untimed && live == w_untimed
+        };
+        if queued == 0 && !io_watchers && untimed > 0 && workers_stuck && !progress_made {
             deadlocked += 1;
             if deadlocked == WATCHDOG_DEADLOCK_TICKS {
-                let msg = format!(
-                    "spid3r: fatal: deadlock - {} caller thread(s) and {} worker task(s) \
-                     blocked in a channel/mutex/join wait and no task, timer, or I/O watcher \
-                     can run; nothing can ever wake them",
-                    untimed, w_untimed
-                );
+                let msg = if timer_watchers {
+                    format!(
+                        "spid3r: fatal: deadlock - {} caller thread(s) and {} worker task(s) \
+                         blocked in a channel/mutex/join wait and armed timer(s) made no \
+                         wait-unblocking progress; nothing can ever wake them",
+                        untimed, w_untimed
+                    )
+                } else {
+                    format!(
+                        "spid3r: fatal: deadlock - {} caller thread(s) and {} worker task(s) \
+                         blocked in a channel/mutex/join wait and no task, timer, or I/O watcher \
+                         can run; nothing can ever wake them",
+                        untimed, w_untimed
+                    )
+                };
                 let _ = std::io::Write::flush(&mut std::io::stdout());
                 if deadlock_abort_enabled() {
                     eprintln!("{}", msg);

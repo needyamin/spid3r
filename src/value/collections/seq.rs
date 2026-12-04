@@ -70,12 +70,30 @@ impl VecData {
 
     #[inline]
     pub fn needs_track_for(&mut self, v: &Value) -> bool {
-        if !self.gc_tracked && !is_non_recursive_scalar(v) {
+        if !self.gc_tracked
+            && (!is_non_recursive_scalar(v)
+                || (self.items.len() >= 256 && crate::budget::active_mem_cap_mb() > 0))
+        {
             self.gc_tracked = true;
             true
         } else {
             false
         }
+    }
+
+    /// Approximate backing heap capacity in bytes for `runtime.memory_limit_mb`
+    /// accounting (V6).
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        self.items
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Value>())
+            .saturating_add(self.dense_i64.as_ref().map_or(0, |v| {
+                v.capacity().saturating_mul(std::mem::size_of::<i64>())
+            }))
+            .saturating_add(self.dense_f64.as_ref().map_or(0, |v| {
+                v.capacity().saturating_mul(std::mem::size_of::<f64>())
+            }))
     }
 
     #[inline]
@@ -451,6 +469,11 @@ impl VecData {
             }
             "sort" => {
                 want(name, args, 0)?;
+                let n = self.items.len();
+                if n >= 128 {
+                    let work = n.saturating_mul(n.ilog2().max(1) as usize) / 512;
+                    crate::budget::charge_active_budget_work(work.max(1) as i64)?;
+                }
                 let mut vals = self.take_items();
                 let all_num = vals
                     .iter()
@@ -489,11 +512,14 @@ impl VecData {
             "join" => {
                 want(name, args, 1)?;
                 let sep = want_str(&args[0], "list.join")?;
+                crate::budget::charge_active_budget_bytes(self.items.len().saturating_mul(8))?;
                 // F-6: non-string elements are auto-stringified with the same
                 // canonical representation as `print`/`string()`/interpolation
                 // (display_value), so `[1, 2].join("-")` is "1-2". All-string
                 // lists are byte-for-byte what they always were.
-                Ok(Value::Str(join_parts(&self.items, &sep)?.into()))
+                let joined = join_parts(&self.items, &sep)?;
+                crate::budget::charge_active_budget_bytes(joined.len())?;
+                Ok(Value::Str(joined.into()))
             }
             "append" => {
                 want(name, args, 1)?;
@@ -522,6 +548,11 @@ impl VecData {
             }
             "sorted" => {
                 want(name, args, 0)?;
+                let n = self.items.len();
+                if n >= 128 {
+                    let work = n.saturating_mul(n.ilog2().max(1) as usize) / 512;
+                    crate::budget::charge_active_budget_work(work.max(1) as i64)?;
+                }
                 let mut vals = self.items.clone();
                 let all_num = vals
                     .iter()
@@ -822,11 +853,14 @@ pub fn vec_detached(
         "join" => {
             want(name, args, 1)?;
             let sep = want_str(&args[0], "list.join")?;
+            crate::budget::charge_active_budget_bytes(items.len().saturating_mul(8))?;
             // F-6: auto-stringify via the shared `join_parts` helper. join runs
             // detached from the list's lock because an element may be (or
             // reach) the receiver and `display_value` takes container locks of
             // its own (audit A-7 rationale).
-            Ok(Value::Str(join_parts(items, &sep)?.into()))
+            let joined = join_parts(items, &sep)?;
+            crate::budget::charge_active_budget_bytes(joined.len())?;
+            Ok(Value::Str(joined.into()))
         }
         "unique" => {
             // LB-36: order-preserving deduplication for homogeneous string/scalar/general lists.
@@ -1617,7 +1651,10 @@ impl MapData {
 
     #[inline]
     pub fn needs_track_for(&mut self, v: &Value) -> bool {
-        if !self.gc_tracked && !is_non_recursive_scalar(v) {
+        if !self.gc_tracked
+            && (!is_non_recursive_scalar(v)
+                || (self.entries.len() >= 256 && crate::budget::active_mem_cap_mb() > 0))
+        {
             self.gc_tracked = true;
             true
         } else {
@@ -2380,15 +2417,18 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Borrow both thread-local untracked container pools once for a parse call.
+/// Borrow both thread-local untracked container pools once for a parse or drop call.
+/// Uses `try_with` so iterative teardown (`Drop`) triggered during thread exit
+/// / TLS destruction never panics with `AccessError` (`R9-9`).
 #[inline]
 pub fn with_container_pools<R>(
     f: impl FnOnce(&mut Vec<crate::value::Ref<MapData>>, &mut Vec<crate::value::Ref<VecData>>) -> R,
 ) -> R {
-    MAP_POOL.with(|mcell| {
-        LIST_POOL.with(|lcell| {
-            let mut fb_m = Vec::new();
-            let mut fb_l = Vec::new();
+    let mut f = Some(f);
+    let mut fb_m = Vec::new();
+    let mut fb_l = Vec::new();
+    if let Ok(res) = MAP_POOL.try_with(|mcell| {
+        if let Ok(res) = LIST_POOL.try_with(|lcell| {
             let mut mg = mcell.try_borrow_mut();
             let mut lg = lcell.try_borrow_mut();
             let mp = match &mut mg {
@@ -2399,9 +2439,45 @@ pub fn with_container_pools<R>(
                 Ok(v) => &mut **v,
                 Err(_) => &mut fb_l,
             };
-            f(mp, lp)
-        })
-    })
+            (f.take().unwrap())(mp, lp)
+        }) {
+            return res;
+        }
+        let mut mg = mcell.try_borrow_mut();
+        let mp = match &mut mg {
+            Ok(v) => &mut **v,
+            Err(_) => &mut fb_m,
+        };
+        (f.take().unwrap())(mp, &mut fb_l)
+    }) {
+        return res;
+    }
+    if let Ok(res) = LIST_POOL.try_with(|lcell| {
+        let mut lg = lcell.try_borrow_mut();
+        let lp = match &mut lg {
+            Ok(v) => &mut **v,
+            Err(_) => &mut fb_l,
+        };
+        (f.take().unwrap())(&mut fb_m, lp)
+    }) {
+        return res;
+    }
+    (f.take().unwrap())(&mut fb_m, &mut fb_l)
+}
+
+/// Clear this thread's recycled container pools before thread exit so pooled
+/// values drop cleanly while all TLS slots are still alive (`R9-9`).
+pub fn clear_thread_local_pools() {
+    let _ = MAP_POOL.try_with(|cell| {
+        if let Ok(mut pool) = cell.try_borrow_mut() {
+            pool.clear();
+        }
+    });
+    let _ = LIST_POOL.try_with(|cell| {
+        if let Ok(mut pool) = cell.try_borrow_mut() {
+            pool.clear();
+        }
+    });
 }
 
 /// Pop a uniquely-owned untracked `MapData` `Arc` directly from `pool` (or allocate one).
@@ -2520,7 +2596,7 @@ fn effective_list_pool_cap() -> usize {
 #[inline]
 pub fn push_pooled_map(arc: crate::value::Ref<MapData>) {
     let cap = effective_map_pool_cap();
-    MAP_POOL.with(|cell| {
+    let _ = MAP_POOL.try_with(|cell| {
         if let Ok(mut pool) = cell.try_borrow_mut() {
             if pool.len() < cap {
                 pool.push(arc);
@@ -2532,7 +2608,7 @@ pub fn push_pooled_map(arc: crate::value::Ref<MapData>) {
 #[inline]
 pub fn push_pooled_list(arc: crate::value::Ref<VecData>) {
     let cap = effective_list_pool_cap();
-    LIST_POOL.with(|cell| {
+    let _ = LIST_POOL.try_with(|cell| {
         if let Ok(mut pool) = cell.try_borrow_mut() {
             if pool.len() < cap {
                 pool.push(arc);
@@ -2544,7 +2620,10 @@ pub fn push_pooled_list(arc: crate::value::Ref<VecData>) {
 /// Check out a recycled untracked `MapData` `Arc` and its pre-allocated `entries` buffer.
 #[inline]
 pub fn checkout_pooled_map() -> (crate::value::Ref<MapData>, Vec<(super::MapKey, Value)>) {
-    let pooled = MAP_POOL.with(|cell| cell.try_borrow_mut().ok().and_then(|mut p| p.pop()));
+    let pooled = MAP_POOL
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+        .ok()
+        .flatten();
     if let Some(mut arc) = pooled {
         if let Some(fm) = std::sync::Arc::get_mut(&mut arc) {
             fm.reset_owner_tid();
@@ -2626,7 +2705,10 @@ pub fn return_pooled_map(
 /// Check out a recycled untracked `VecData` `Arc` and its pre-allocated `items` buffer.
 #[inline]
 pub fn checkout_pooled_list() -> (crate::value::Ref<VecData>, Vec<Value>) {
-    let pooled = LIST_POOL.with(|cell| cell.try_borrow_mut().ok().and_then(|mut p| p.pop()));
+    let pooled = LIST_POOL
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+        .ok()
+        .flatten();
     if let Some(mut arc) = pooled {
         if let Some(fm) = std::sync::Arc::get_mut(&mut arc) {
             fm.reset_owner_tid();
@@ -3687,5 +3769,39 @@ mod tests {
         recycle_aborted_map_arc(&mut pool, arc2);
         let popped = pool.pop().expect("pooled map");
         assert!(crate::value::lock_ref(&popped).dense_sso_i64.is_none());
+    }
+
+    #[test]
+    fn tls_teardown_drop_of_pooled_and_nested_containers_never_panics() {
+        // R9-9 regression: spawning threads that hold nested Value::List/Map inside
+        // their own TLS alongside populated MAP_POOL/LIST_POOL and exiting without
+        // manual clearing must never panic with TLS AccessError regardless of
+        // platform TLS destructor order.
+        thread_local! {
+            static EXTRA_TLS_HOLDER: std::cell::RefCell<Option<Value>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let mut handles = Vec::new();
+        for _ in 0..24 {
+            handles.push(std::thread::spawn(|| {
+                let (m_arc, mut m_entries) = checkout_pooled_map();
+                let (l_arc, mut l_items) = checkout_pooled_list();
+                l_items.push(Value::Int(1));
+                let inner_list = commit_pooled_list(l_arc, l_items);
+                m_entries.push((super::super::MapKey::Str("k".into()), inner_list));
+                let outer_map = commit_pooled_map(m_arc, m_entries, [0; SMALL_MAP_MAX]);
+
+                // Populate both pools so both TLS slots have active destructors.
+                let (m2, _) = checkout_pooled_map();
+                return_pooled_map(m2, Vec::new());
+                let (l2, _) = checkout_pooled_list();
+                push_pooled_list(l2);
+
+                EXTRA_TLS_HOLDER.with(|h| *h.borrow_mut() = Some(outer_map));
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread exit TLS teardown must never panic");
+        }
     }
 }

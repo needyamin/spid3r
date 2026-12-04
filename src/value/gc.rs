@@ -31,9 +31,9 @@
 //! per call (see the "VM mirror" note in GC.md).
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::value::collections::{
@@ -45,6 +45,7 @@ use crate::value::{CompiledInstanceData, InstanceData, Value, VmInstanceData};
 
 type TraceFn = fn(&Arc<dyn Any + Send + Sync>, &mut dyn FnMut(&Value), &mut dyn FnMut(usize));
 type ClearFn = fn(&Arc<dyn Any + Send + Sync>);
+type ApproxBytesFn = fn(&Arc<dyn Any + Send + Sync>) -> usize;
 
 struct Entry {
     /// Identity = the cell allocation's address (`Arc::as_ptr` of the cell).
@@ -52,30 +53,81 @@ struct Entry {
     weak: Weak<dyn Any + Send + Sync>,
     trace: TraceFn,
     clear: ClearFn,
+    approx_bytes: ApproxBytesFn,
 }
 
 static REGISTRY: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 
 const LOCAL_REGISTRY_CAP: usize = 8192;
+/// Per-thread batch size when multithreaded (`R9-1`): avoids taking global
+/// `REGISTRY.lock()` and hammering `ALLOCS` on every container allocation
+/// across concurrent worker threads, while keeping per-thread memory tight
+/// and pruning short-lived dead entries locally before flushing.
+const MT_LOCAL_REGISTRY_CAP: usize = 512;
 
-thread_local! {
-    /// Single-thread registration buffer (Track 3 RT-1): avoids locking
-    /// global `REGISTRY` on short-lived containers while `!is_multithreaded()`.
-    static LOCAL_REGISTRY: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+struct LocalRegBuf {
+    entries: Vec<Entry>,
+    allocs: usize,
 }
 
-/// Flush any pending single-thread entries from this thread's `LOCAL_REGISTRY`
-/// into the shared `REGISTRY`, discarding entries whose cells already died.
-pub fn flush_local_registry() {
-    let drained = LOCAL_REGISTRY.with(|local| {
-        let mut v = local.borrow_mut();
-        if v.is_empty() {
-            Vec::new()
-        } else {
-            v.retain(|e| e.weak.strong_count() > 0);
-            std::mem::take(&mut *v)
+impl LocalRegBuf {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            allocs: 0,
         }
-    });
+    }
+
+    fn drain_live(&mut self) -> (Vec<Entry>, usize) {
+        let allocs = std::mem::take(&mut self.allocs);
+        if self.entries.is_empty() {
+            return (Vec::new(), allocs);
+        }
+        self.entries.retain(|e| e.weak.strong_count() > 0);
+        let drained = std::mem::take(&mut self.entries);
+        (drained, allocs)
+    }
+}
+
+impl Drop for LocalRegBuf {
+    fn drop(&mut self) {
+        // Safe during thread exit / TLS teardown: accesses ONLY process-wide
+        // statics (`REGISTRY`, `ALLOCS`), never another `thread_local!`.
+        let (drained, allocs) = self.drain_live();
+        if allocs > 0 {
+            ALLOCS.fetch_add(allocs, Ordering::Relaxed);
+        }
+        if !drained.is_empty() {
+            let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            reg.extend(drained);
+            prune_registry_locked(&mut reg);
+        }
+    }
+}
+
+thread_local! {
+    /// Per-thread registration buffer (`RT-1` + `R9-1`): avoids locking global
+    /// `REGISTRY` and contending on `ALLOCS` on every container allocation in
+    /// both single-threaded and multithreaded execution.
+    static LOCAL_REGISTRY: RefCell<LocalRegBuf> = const { RefCell::new(LocalRegBuf::new()) };
+}
+
+/// Flush any pending entries and allocation counts from this thread's
+/// `LOCAL_REGISTRY` into the shared `REGISTRY` / `ALLOCS`, discarding entries
+/// whose cells already died. Safe to call during TLS teardown (`try_with`).
+pub fn flush_local_registry() {
+    let Ok((drained, allocs)) = LOCAL_REGISTRY.try_with(|local| {
+        if let Ok(mut buf) = local.try_borrow_mut() {
+            buf.drain_live()
+        } else {
+            (Vec::new(), 0)
+        }
+    }) else {
+        return;
+    };
+    if allocs > 0 {
+        ALLOCS.fetch_add(allocs, Ordering::Relaxed);
+    }
     if drained.is_empty() {
         return;
     }
@@ -113,37 +165,66 @@ pub fn maybe_prune_dead_entries() {
 
 #[inline]
 fn register_entry(entry: Entry) {
-    if !crate::value::is_multithreaded() {
-        let overflow = LOCAL_REGISTRY.with(|local| {
-            let mut v = local.borrow_mut();
-            if v.capacity() == 0 {
-                v.reserve(LOCAL_REGISTRY_CAP);
+    let mt = crate::value::is_multithreaded();
+    let cap = if mt {
+        MT_LOCAL_REGISTRY_CAP
+    } else {
+        LOCAL_REGISTRY_CAP
+    };
+    let mut entry_opt = Some(entry);
+    let flushed = LOCAL_REGISTRY.try_with(|local| {
+        if let Ok(mut buf) = local.try_borrow_mut() {
+            if buf.entries.capacity() == 0 {
+                buf.entries.reserve(cap);
             }
-            v.push(entry);
-            if v.len() >= LOCAL_REGISTRY_CAP {
-                v.retain(|e| e.weak.strong_count() > 0);
-                if v.len() >= LOCAL_REGISTRY_CAP * 3 / 4 {
-                    Some(std::mem::take(&mut *v))
+            if let Some(e) = entry_opt.take() {
+                buf.entries.push(e);
+            }
+            buf.allocs += 1;
+            let mut flush_allocs = 0usize;
+            if !mt {
+                // Single-threaded mode: keep ALLOCS exact for tests/threshold checks
+                // with zero cross-core contention.
+                flush_allocs = std::mem::take(&mut buf.allocs);
+            } else if buf.allocs >= MT_LOCAL_REGISTRY_CAP {
+                flush_allocs = std::mem::take(&mut buf.allocs);
+            }
+            let batch = if buf.entries.len() >= cap {
+                buf.entries.retain(|e| e.weak.strong_count() > 0);
+                if buf.entries.len() >= cap * 3 / 4 {
+                    Some(std::mem::take(&mut buf.entries))
                 } else {
                     None
                 }
             } else {
                 None
-            }
-        });
-        if let Some(batch) = overflow {
-            let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-            reg.extend(batch);
-            prune_registry_locked(&mut reg);
+            };
+            Some((batch, flush_allocs))
+        } else {
+            None
         }
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
-        return;
+    });
+    match flushed {
+        Ok(Some((batch, flush_allocs))) => {
+            if flush_allocs > 0 {
+                ALLOCS.fetch_add(flush_allocs, Ordering::Relaxed);
+            }
+            if let Some(batch) = batch {
+                let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+                reg.extend(batch);
+                prune_registry_locked(&mut reg);
+            }
+        }
+        _ => {
+            // TLS already destroyed or re-entrantly borrowed: register directly.
+            if let Some(e) = entry_opt {
+                let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+                reg.push(e);
+                prune_registry_locked(&mut reg);
+            }
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
     }
-    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    reg.push(entry);
-    prune_registry_locked(&mut reg);
-    drop(reg);
-    ALLOCS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// A container cell whose children can be enumerated (for marking) and cleared
@@ -162,6 +243,12 @@ pub trait GcTrace {
     }
     /// Empty the cell's contents so the cycle's internal strong refs are dropped.
     fn gc_clear(&mut self);
+    /// Extra backing heap bytes owned directly by this cell (e.g. `Vec<u8>`,
+    /// dense numeric buffers, vector/matrix payloads) beyond traced child
+    /// `Value`s. Used by `runtime.memory_limit_mb` accounting (V6).
+    fn gc_extra_bytes(&self) -> usize {
+        0
+    }
 }
 
 impl GcTrace for VecData {
@@ -172,6 +259,9 @@ impl GcTrace for VecData {
     }
     fn gc_clear(&mut self) {
         self.clear_items();
+    }
+    fn gc_extra_bytes(&self) -> usize {
+        self.heap_bytes()
     }
 }
 
@@ -246,6 +336,11 @@ impl GcTrace for MapData {
     fn gc_clear(&mut self) {
         // `index` holds no Values; it is dropped with the map.
         self.entries.clear();
+    }
+    fn gc_extra_bytes(&self) -> usize {
+        self.entries
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(crate::value::MapKey, Value)>())
     }
 }
 
@@ -377,6 +472,11 @@ impl GcTrace for MatrixData {
         self.rows = 0;
         self.cols = 0;
     }
+    fn gc_extra_bytes(&self) -> usize {
+        self.data
+            .capacity()
+            .saturating_mul(std::mem::size_of::<f64>())
+    }
 }
 
 impl GcTrace for VectorData {
@@ -384,12 +484,20 @@ impl GcTrace for VectorData {
     fn gc_clear(&mut self) {
         self.data.clear();
     }
+    fn gc_extra_bytes(&self) -> usize {
+        self.data
+            .capacity()
+            .saturating_mul(std::mem::size_of::<f64>())
+    }
 }
 
 impl GcTrace for Vec<u8> {
     fn gc_trace(&self, _f: &mut dyn FnMut(&Value)) {}
     fn gc_clear(&mut self) {
         self.clear();
+    }
+    fn gc_extra_bytes(&self) -> usize {
+        self.capacity()
     }
 }
 
@@ -478,6 +586,25 @@ fn clear_erased<T: GcTrace + Send + 'static>(arc: &Arc<dyn Any + Send + Sync>) {
     }
 }
 
+/// Non-blocking approximate size walk for a tracked cell: uses `try_lock()` so
+/// `rescan_memory()` can run safely across active worker threads without ever
+/// blocking or deadlocking on a container lock held by another task (V6/V7).
+fn approx_bytes_erased<T: GcTrace + Send + 'static>(arc: &Arc<dyn Any + Send + Sync>) -> usize {
+    if let Some(m) = arc.downcast_ref::<crate::value::FastMutex<T>>() {
+        if let Ok(g) = m.try_lock() {
+            let bytes = Cell::new(64usize.saturating_add(g.gc_extra_bytes()));
+            g.gc_trace(&mut |v: &Value| {
+                bytes.set(bytes.get().saturating_add(child_bytes(v)));
+            });
+            g.gc_trace_cells(&mut |_: usize| {
+                bytes.set(bytes.get().saturating_add(8));
+            });
+            return bytes.get();
+        }
+    }
+    64
+}
+
 /// Register a cell for cycle tracking and hand it back. Called at construction
 /// sites (so the registry holds a *weak* handle; it never keeps a cell alive).
 pub fn track<T: GcTrace + Send + 'static>(
@@ -486,12 +613,33 @@ pub fn track<T: GcTrace + Send + 'static>(
     let id = Arc::as_ptr(&cell) as *const () as usize;
     let weak: Weak<dyn Any + Send + Sync> =
         Arc::downgrade(&cell) as Weak<crate::value::FastMutex<T>>;
-    register_entry(Entry {
+    let entry = Entry {
         id,
         weak,
         trace: trace_erased::<T>,
         clear: clear_erased::<T>,
-    });
+        approx_bytes: approx_bytes_erased::<T>,
+    };
+    // When `runtime.memory_limit_mb` is active and a newly created container
+    // already holds a large payload (`>= 64 KiB`, e.g. `bytes(10_000_000)` or
+    // `matrix(...)`), register it directly into the shared `REGISTRY` instead
+    // of buffering in `LOCAL_REGISTRY`, and bump `PENDING_ALLOC_BYTES` so
+    // `check_memory_cap` / `check_single_allocation` observe it immediately
+    // across all worker threads (V6/V7).
+    if crate::budget::active_mem_cap_mb() > 0 {
+        let extra = cell.try_lock().map_or(0, |g| g.gc_extra_bytes());
+        if extra >= 64 * 1024 {
+            {
+                let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+                reg.push(entry);
+                prune_registry_locked(&mut reg);
+            }
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            PENDING_ALLOC_BYTES.fetch_add(extra, Ordering::Relaxed);
+            return cell;
+        }
+    }
+    register_entry(entry);
     cell
 }
 
@@ -513,6 +661,19 @@ pub fn track_immutable<T: GcTrace + Send + Sync + 'static>(cell: Arc<T>) -> Arc<
             c.gc_trace_cells(cells);
         }
     }
+    fn approx_bytes_immutable<T: GcTrace + 'static>(arc: &Arc<dyn Any + Send + Sync>) -> usize {
+        if let Some(c) = arc.downcast_ref::<T>() {
+            let bytes = Cell::new(64usize.saturating_add(c.gc_extra_bytes()));
+            c.gc_trace(&mut |v: &Value| {
+                bytes.set(bytes.get().saturating_add(child_bytes(v)));
+            });
+            c.gc_trace_cells(&mut |_: usize| {
+                bytes.set(bytes.get().saturating_add(8));
+            });
+            return bytes.get();
+        }
+        64
+    }
     fn no_clear(_arc: &Arc<dyn Any + Send + Sync>) {}
 
     let id = Arc::as_ptr(&cell) as *const () as usize;
@@ -522,6 +683,7 @@ pub fn track_immutable<T: GcTrace + Send + Sync + 'static>(cell: Arc<T>) -> Arc<
         weak,
         trace: trace_immutable::<T>,
         clear: no_clear,
+        approx_bytes: approx_bytes_immutable::<T>,
     });
     cell
 }
@@ -707,22 +869,69 @@ pub fn collect() -> usize {
 /// visible to the registry and are therefore not counted — see docs/GC.md.
 static MEM_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+/// Threshold (4 KiB) above which `ThinArcStr` heap allocations are tracked
+/// instantaneously in `LIVE_LARGE_BYTES` across all threads with zero overhead
+/// for small strings (V6/V7).
+pub const LARGE_ALLOC_THRESHOLD: usize = 4096;
+
+/// Instantaneous live bytes across all threads for large heap strings
+/// (`len >= LARGE_ALLOC_THRESHOLD`). Incremented on allocation and decremented
+/// on final drop, so multi-task retained allocations and spawn storms cannot
+/// slip between registry rescans (V6/V7).
+static LIVE_LARGE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Large tracked container bytes allocated since the last `rescan_memory()`.
+static PENDING_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Prevents concurrent threads from piling up inside `rescan_memory()`.
+static RESCAN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// Record a newly allocated large heap object (`len >= LARGE_ALLOC_THRESHOLD`).
+#[inline]
+pub fn note_large_alloc(bytes: usize) {
+    LIVE_LARGE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Record the final deallocation of a large heap object tracked by `note_large_alloc`.
+#[inline]
+pub fn note_large_free(bytes: usize) {
+    let mut cur = LIVE_LARGE_BYTES.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(bytes);
+        match LIVE_LARGE_BYTES.compare_exchange_weak(
+            cur,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 /// Monotonic ms (sched::now_ms origin) of the last full rescan.
 static LAST_MEM_SCAN_MS: AtomicI64 = AtomicI64::new(i64::MIN);
 
-/// Minimum ms between full heap rescans: the engines' limit checks run at
-/// every statement boundary and every post-native-call guard, and each check
-/// must stay O(1) amortized. The cap is soft, so a rescan interval's worth of
-/// overshoot is acceptable (and the interval keeps a push-loop's O(N) rescan
-/// from turning into O(N²) total work).
-const MEM_RESCAN_INTERVAL_MS: i64 = 25;
+/// Minimum ms between full heap rescans (tightened from 25 ms to 5 ms in V6 so
+/// rapid retained-allocation loops trip `runtime.memory_limit_mb` promptly
+/// while keeping amortized statement-boundary cost O(1)).
+const MEM_RESCAN_INTERVAL_MS: i64 = 5;
 
 /// Approximate inline byte size of a value's *own* storage, not counting
-/// separately-tracked cells it references. Strings count their byte length;
-/// scalars are inline; every tracked cell contributes a slot only.
+/// separately-tracked cells it references. Small strings (`< 4 KiB`) count
+/// their byte length here; large strings (`>= 4 KiB`) are already accounted
+/// instantaneously in `LIVE_LARGE_BYTES` to avoid double counting.
 fn child_bytes(v: &Value) -> usize {
     match v {
-        Value::Str(s) => s.len() + 24,
+        Value::Str(s) => {
+            let len = s.len();
+            if len < LARGE_ALLOC_THRESHOLD {
+                len + 24
+            } else {
+                8
+            }
+        }
         Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Null => 0,
         // Tracked cells (including Arc-backed Option/Result): slot cost only;
         // contents are counted at their own registry entry without recursion.
@@ -731,8 +940,23 @@ fn child_bytes(v: &Value) -> usize {
 }
 
 /// One full pass over the registry: prune dead handles, sum the approximate
-/// size of every live cell, cache the result. O(live cells).
+/// size of every live cell (via non-blocking `try_lock()`), and cache the
+/// result. Safe to run concurrently with active worker threads (V6/V7).
 fn rescan_memory() {
+    if RESCAN_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    struct RescanGuard;
+    impl Drop for RescanGuard {
+        fn drop(&mut self) {
+            RESCAN_IN_PROGRESS.store(false, Ordering::Release);
+        }
+    }
+    let _guard = RescanGuard;
+
     flush_local_registry();
     let now = crate::sched::now_ms();
     let mut total = 0usize;
@@ -744,54 +968,86 @@ fn rescan_memory() {
             let Some(arc) = e.weak.upgrade() else {
                 continue;
             };
-            // A Cell because the two trace callbacks are simultaneous
-            // `&mut dyn FnMut` borrows.
-            let bytes = std::cell::Cell::new(64usize); // cell overhead (Arc + Mutex + header)
-            (e.trace)(
-                &arc,
-                &mut |v: &Value| bytes.set(bytes.get() + child_bytes(v)),
-                &mut |_: usize| bytes.set(bytes.get() + 8),
-            );
-            total += bytes.get();
+            total = total.saturating_add((e.approx_bytes)(&arc));
         }
     }
     MEM_BYTES.store(total, Ordering::Relaxed);
+    PENDING_ALLOC_BYTES.store(0, Ordering::Relaxed);
     LAST_MEM_SCAN_MS.store(now, Ordering::Relaxed);
 }
 
-/// Lock-free read of the last cached tracked-heap byte estimate.
+/// Lock-free read of the current estimated tracked + large-string heap bytes.
 ///
-/// Safe to call while holding any container `Mutex` (unlike
-/// [`memory_usage_bytes`], which may trigger `rescan_memory()` and lock
-/// every tracked container in `REGISTRY`).
+/// Safe to call while holding any container `Mutex`.
 #[inline]
 pub fn cached_memory_usage_bytes() -> usize {
-    MEM_BYTES.load(Ordering::Relaxed)
+    MEM_BYTES
+        .load(Ordering::Relaxed)
+        .saturating_add(LIVE_LARGE_BYTES.load(Ordering::Relaxed))
+        .saturating_add(PENDING_ALLOC_BYTES.load(Ordering::Relaxed))
 }
 
-/// Total heap used by tracked script values, in bytes (approximate).
-/// Recomputed at most once per [`MEM_RESCAN_INTERVAL_MS`], and only while
-/// this thread is the only one executing Spid3r code (the same gate the
-/// cycle collector uses); otherwise the cached value is returned.
+/// Live-memory check used by `budget::check_single_allocation` before large
+/// allocations. Refreshes the registry scan when pending container allocations
+/// are large or when the cached estimate would trip `cap_bytes` (so recently
+/// freed containers never cause false-positive OOMs while retained allocations
+/// trip promptly across worker threads).
+pub fn live_memory_for_alloc(requested_bytes: usize, cap_bytes: usize) -> usize {
+    let est = cached_memory_usage_bytes();
+    let pending = PENDING_ALLOC_BYTES.load(Ordering::Relaxed);
+    let now = crate::sched::now_ms();
+    let last = LAST_MEM_SCAN_MS.load(Ordering::Relaxed);
+    let need_refresh = est.saturating_add(requested_bytes) > cap_bytes
+        || pending >= 1024 * 1024
+        || (requested_bytes >= 256 * 1024 && now.saturating_sub(last) >= MEM_RESCAN_INTERVAL_MS);
+    if need_refresh {
+        rescan_memory();
+    }
+    MEM_BYTES
+        .load(Ordering::Relaxed)
+        .saturating_add(LIVE_LARGE_BYTES.load(Ordering::Relaxed))
+}
+
+/// Total heap used by tracked script values and large strings, in bytes
+/// (approximate). Recomputed at most once per [`MEM_RESCAN_INTERVAL_MS`] (or
+/// immediately when pending large allocations accumulate), safely across both
+/// single-threaded and multi-task runs (V6/V7).
 pub fn memory_usage_bytes() -> usize {
     let now = crate::sched::now_ms();
     let last = LAST_MEM_SCAN_MS.load(Ordering::Relaxed);
-    if now.saturating_sub(last) >= MEM_RESCAN_INTERVAL_MS && crate::sched::gc_quiescent() {
+    if now.saturating_sub(last) >= MEM_RESCAN_INTERVAL_MS
+        || PENDING_ALLOC_BYTES.load(Ordering::Relaxed) >= 1024 * 1024
+    {
         rescan_memory();
     }
-    MEM_BYTES.load(Ordering::Relaxed)
+    MEM_BYTES
+        .load(Ordering::Relaxed)
+        .saturating_add(LIVE_LARGE_BYTES.load(Ordering::Relaxed))
 }
 
-/// Monotonic ms when an OOM diagnostic was last raised.
-static LAST_OOM_MS: AtomicI64 = AtomicI64::new(i64::MIN);
+thread_local! {
+    /// Per-thread monotonic ms when an OOM diagnostic was last raised at a
+    /// statement boundary. Keeping grace thread-local prevents one worker's
+    /// OOM from granting a process-wide free pass to concurrent spawn-storm
+    /// tasks (V7).
+    static TLS_LAST_OOM_MS: Cell<i64> = const { Cell::new(i64::MIN) };
+}
 
-/// After an OOM diagnostic is raised, the cap check stays silent for this
-/// long so a program that *caught* the error can run its recovery statements
-/// (typically dropping the offending container). Enforcement resumes on the
-/// next fresh rescan: if the heap really is still over the cap, the next
-/// allocation-heavy operation re-raises — the error stays catchable and the
-/// loop bounded, exactly like PHP's catchable memory limit.
-const OOM_GRACE_MS: i64 = 250;
+/// After an OOM diagnostic is raised at a statement boundary, that thread's
+/// statement-boundary check stays silent briefly so a `catch` handler can
+/// drop the offending container (`l = null`). New large allocations in
+/// `check_single_allocation` are never exempted.
+const OOM_GRACE_MS: i64 = 50;
+
+/// Mark that the current thread just raised or received a catchable OOM error
+/// (from `check_single_allocation` or `TaskHandle::join`), giving its `catch`
+/// block the brief per-thread statement-boundary grace window to release
+/// retained references (V6/V7).
+#[inline]
+pub fn note_oom_on_current_thread() {
+    let now = crate::sched::now_ms();
+    let _ = TLS_LAST_OOM_MS.try_with(|c| c.set(now));
+}
 
 /// The catchable OOM diagnostic when the heap estimate exceeds `cap_mb`
 /// (MiB), else `None`. The message is part of the engines' contract:
@@ -801,13 +1057,23 @@ pub fn check_memory_cap(cap_mb: i64) -> Option<String> {
         return None;
     }
     let now = crate::sched::now_ms();
-    if now.saturating_sub(LAST_OOM_MS.load(Ordering::Relaxed)) < OOM_GRACE_MS {
-        // Grace window after a raised OOM: let the catch handler run.
+    let in_grace = TLS_LAST_OOM_MS
+        .try_with(|c| now.saturating_sub(c.get()) < OOM_GRACE_MS)
+        .unwrap_or(false);
+    if in_grace {
+        // Grace window after a raised OOM on this thread: let the catch handler run.
         return None;
     }
-    let used = memory_usage_bytes();
-    if used > cap_mb as usize * 1024 * 1024 {
-        LAST_OOM_MS.store(now, Ordering::Relaxed);
+    let cap_bytes = (cap_mb as usize).saturating_mul(1024 * 1024);
+    // Fast path: if instantaneous large-string bytes alone already exceed the
+    // cap, trip immediately without waiting for a registry rescan interval.
+    let used = if LIVE_LARGE_BYTES.load(Ordering::Relaxed) > cap_bytes {
+        LIVE_LARGE_BYTES.load(Ordering::Relaxed)
+    } else {
+        memory_usage_bytes()
+    };
+    if used > cap_bytes {
+        let _ = TLS_LAST_OOM_MS.try_with(|c| c.set(now));
         Some(format!(
             "out of memory: script exceeded memory_limit_mb ({})",
             cap_mb
@@ -873,5 +1139,43 @@ pub fn maybe_collect() {
     };
     if due && auto_enabled() && crate::sched::gc_quiescent() {
         collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::value::collections::seq::VecData;
+
+    #[test]
+    fn multithreaded_batched_cycles_are_collected_after_worker_flush() {
+        crate::value::mark_multithreaded();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            handles.push(std::thread::spawn(|| {
+                let mut weaks = Vec::new();
+                for _ in 0..32 {
+                    let a = crate::value::new_ref(VecData::from_items(Vec::new()));
+                    let b = crate::value::new_ref(VecData::from_items(Vec::new()));
+                    crate::value::lock_ref(&a).push_item(Value::List(b.clone()));
+                    crate::value::lock_ref(&b).push_item(Value::List(a.clone()));
+                    weaks.push(Arc::downgrade(&a));
+                    weaks.push(Arc::downgrade(&b));
+                }
+                // Thread exits and `LocalRegBuf::drop` flushes surviving weak entries.
+                weaks
+            }));
+        }
+        let mut all_weaks = Vec::new();
+        for h in handles {
+            all_weaks.extend(h.join().expect("worker thread must not panic"));
+        }
+        // Every cyclic list is still alive before collection, then reclaimed by collect().
+        assert!(all_weaks.iter().any(|w| w.strong_count() > 0));
+        let _ = collect();
+        assert!(
+            all_weaks.iter().all(|w| w.strong_count() == 0),
+            "every multithreaded batched cycle must be reclaimed by gc::collect()"
+        );
     }
 }

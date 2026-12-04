@@ -307,13 +307,37 @@ fn alloc_local_slots(n: usize) -> Vec<Value> {
 fn free_local_slots(mut v: Vec<Value>) {
     v.clear();
     if v.capacity() <= 256 {
-        SLOT_POOL.with(|pool| {
-            let mut p = pool.borrow_mut();
-            if p.len() < 64 {
-                p.push(v);
+        let _ = SLOT_POOL.try_with(|pool| {
+            if let Ok(mut p) = pool.try_borrow_mut() {
+                if p.len() < 64 {
+                    p.push(v);
+                }
             }
         });
     }
+}
+
+/// Clear all thread-local tree-interpreter caches before a runner/worker
+/// thread exits so cached `Value`s drop while all TLS slots are still alive (`R9-9`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn clear_thread_local_caches() {
+    let _ = GLOBAL_CACHE.try_with(|cache| {
+        if let Ok(mut c) = cache.try_borrow_mut() {
+            for slot in c.iter_mut() {
+                *slot = None;
+            }
+        }
+    });
+    let _ = SLOT_POOL.try_with(|pool| {
+        if let Ok(mut p) = pool.try_borrow_mut() {
+            p.clear();
+        }
+    });
+    let _ = RESOLVED_CACHE.try_with(|cache| {
+        if let Ok(mut c) = cache.try_borrow_mut() {
+            c.clear();
+        }
+    });
 }
 
 #[inline]
@@ -2475,6 +2499,33 @@ impl Interp {
                         vals.push(self.eval_r_atom(ctx, a, slots, env)?);
                     }
                     return self.call_class_method(class, obj.clone(), name.as_ref(), vals, span);
+                }
+                // Zero-allocation fast path for 1-arg `list.push(v)` (`R9-1`):
+                // avoids per-push heap `Vec<Value>` alloc/free heap-lock contention
+                // across concurrent worker threads.
+                if name.as_ref() == "push" && args.len() == 1 {
+                    if let Value::List(d) | Value::VecDyn(d) = &obj {
+                        let v = self.eval_r_atom(ctx, args[0], slots, env)?;
+                        let non_scalar =
+                            !crate::value::collections::seq::is_non_recursive_scalar(&v);
+                        if non_scalar {
+                            crate::value::collections::seq::track_if_untracked(&v);
+                        }
+                        let push_res = {
+                            let mut g = crate::value::lock_ref(d);
+                            let nt = non_scalar && g.needs_track_for(&v);
+                            g.try_push_item(v).map(|()| nt)
+                        };
+                        return match push_res {
+                            Ok(track_self) => {
+                                if track_self {
+                                    crate::value::gc::track(d.clone());
+                                }
+                                Ok(Value::Null)
+                            }
+                            Err(msg) => Err(self.rt(span, msg)),
+                        };
+                    }
                 }
                 let mut vals = Vec::with_capacity(args.len());
                 for &a in args {

@@ -225,12 +225,16 @@ impl Drop for ThinArcStr {
                     return;
                 }
                 std::sync::atomic::fence(Ordering::Acquire);
-                let total = std::mem::size_of::<ThinStrHeader>() + ptr.as_ref().len;
+                let len = ptr.as_ref().len;
+                let total = std::mem::size_of::<ThinStrHeader>() + len;
                 let layout = std::alloc::Layout::from_size_align_unchecked(
                     total,
                     std::mem::align_of::<ThinStrHeader>(),
                 );
                 std::alloc::dealloc(ptr.as_ptr() as *mut u8, layout);
+                if len >= crate::value::gc::LARGE_ALLOC_THRESHOLD {
+                    crate::value::gc::note_large_free(total);
+                }
             }
         }
         #[cfg(not(target_endian = "little"))]
@@ -245,12 +249,16 @@ impl Drop for ThinArcStr {
                     return;
                 }
                 std::sync::atomic::fence(Ordering::Acquire);
-                let total = std::mem::size_of::<ThinStrHeader>() + self.ptr.as_ref().len;
+                let len = self.ptr.as_ref().len;
+                let total = std::mem::size_of::<ThinStrHeader>() + len;
                 let layout = std::alloc::Layout::from_size_align_unchecked(
                     total,
                     std::mem::align_of::<ThinStrHeader>(),
                 );
                 std::alloc::dealloc(self.ptr.as_ptr() as *mut u8, layout);
+                if len >= crate::value::gc::LARGE_ALLOC_THRESHOLD {
+                    crate::value::gc::note_large_free(total);
+                }
             }
         }
     }
@@ -390,6 +398,9 @@ impl From<&str> for ThinArcStr {
         if raw.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
+        if len >= crate::value::gc::LARGE_ALLOC_THRESHOLD {
+            crate::value::gc::note_large_alloc(total);
+        }
         let hdr = raw as *mut ThinStrHeader;
         // SAFETY: `raw` is non-null, properly aligned for `ThinStrHeader` (LSB == 0),
         // and sized for `ThinStrHeader` + `len` bytes.
@@ -483,11 +494,13 @@ thread_local! {
 #[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 fn current_tid() -> u32 {
-    let tid = CUR_TID.get();
-    if tid != 0 {
-        return tid;
+    match CUR_TID.try_with(|c| c.get()) {
+        Ok(tid) if tid != 0 => tid,
+        Ok(_) => assign_tid_slow(),
+        // TLS already torn down during thread exit (`R9-9`): return sentinel so
+        // `FastMutex` takes the safe `mt_lock` path instead of panicking.
+        Err(_) => u32::MAX,
     }
-    assign_tid_slow()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -504,7 +517,7 @@ fn assign_tid_slow() -> u32 {
             Err(next) => cur = next,
         }
     };
-    CUR_TID.set(assigned);
+    let _ = CUR_TID.try_with(|c| c.set(assigned));
     assigned
 }
 
@@ -2043,6 +2056,42 @@ pub fn is_callable(v: &Value) -> bool {
     )
 }
 
+/// Returns `true` only for known internal operator-hook dunder keys whose value
+/// is callable (e.g. `__add__`..`__str__` attached by stdlib numeric maps).
+/// Ordinary user map keys starting with `__` (such as `__secret`) return
+/// `false` so they are never silently hidden by `display()` / `string()` (V8).
+fn is_hidden_operator_hook(key: &str, v: &Value) -> bool {
+    is_callable(v)
+        && matches!(
+            key,
+            "__add__"
+                | "__sub__"
+                | "__mul__"
+                | "__div__"
+                | "__mod__"
+                | "__neg__"
+                | "__radd__"
+                | "__rsub__"
+                | "__rmul__"
+                | "__rdiv__"
+                | "__rmod__"
+                | "__iadd__"
+                | "__isub__"
+                | "__imul__"
+                | "__idiv__"
+                | "__imod__"
+                | "__eq__"
+                | "__ne__"
+                | "__lt__"
+                | "__le__"
+                | "__gt__"
+                | "__ge__"
+                | "__getitem__"
+                | "__setitem__"
+                | "__str__"
+        )
+}
+
 /// Stable pointer identity for reference types (used by `==`).
 pub fn ptr_id<T>(rc: &Arc<FastMutex<T>>) -> u64 {
     Arc::as_ptr(rc) as usize as u64
@@ -2422,19 +2471,22 @@ fn enter_value_recursion() -> Option<impl Drop> {
     struct Guard;
     impl Drop for Guard {
         fn drop(&mut self) {
-            VALUE_RECURSION_DEPTH.with(|d| {
+            let _ = VALUE_RECURSION_DEPTH.try_with(|d| {
                 d.set(d.get().saturating_sub(1));
             });
         }
     }
-    VALUE_RECURSION_DEPTH.with(|d| {
-        if d.get() >= MAX_VALUE_DEPTH {
-            None
-        } else {
-            d.set(d.get() + 1);
-            Some(Guard)
-        }
-    })
+    VALUE_RECURSION_DEPTH
+        .try_with(|d| {
+            if d.get() >= MAX_VALUE_DEPTH {
+                None
+            } else {
+                d.set(d.get() + 1);
+                Some(Guard)
+            }
+        })
+        .ok()
+        .flatten()
 }
 
 /// Deep structural equality. Primitives compare by value (int/float compare
@@ -3049,7 +3101,11 @@ fn display_value_inner(
                     let mut vis = Vec::new();
                     let mut om = 0usize;
                     for (k, v) in &g.entries {
-                        if k.display().starts_with("__") {
+                        // V8: only hide known internal operator-hook callables
+                        // (e.g. `__add__`..`__str__` on numeric stdlib maps);
+                        // user data keys starting with `__` (such as `__secret`)
+                        // must always remain visible in `display()` / `string()`.
+                        if is_hidden_operator_hook(&k.display(), v) {
                             continue;
                         }
                         if elem_cap.is_none_or(|cap| vis.len() < cap) {
@@ -3064,8 +3120,6 @@ fn display_value_inner(
             if let Some(s) = display_override {
                 format_bounded_str(&s, inst_depth)
             } else {
-                // Keys starting with `__` are internal (operator methods such as
-                // `__add__`); they are not part of the value's visible shape.
                 let mut parts: Vec<String> = visible
                     .iter()
                     .map(|(k, v)| {

@@ -1579,11 +1579,21 @@ impl VectorData {
             }
             "sort" => {
                 want(name, args, 0)?;
+                let n = self.data.len();
+                if n >= 128 {
+                    let work = n.saturating_mul(n.ilog2().max(1) as usize) / 512;
+                    crate::budget::charge_active_budget_work(work.max(1) as i64)?;
+                }
                 self.data.sort_by(|a, b| a.total_cmp(b));
                 Ok(Value::Null)
             }
             "argsort" => {
                 want(name, args, 0)?;
+                let n = self.data.len();
+                if n >= 128 {
+                    let work = n.saturating_mul(n.ilog2().max(1) as usize) / 512;
+                    crate::budget::charge_active_budget_work(work.max(1) as i64)?;
+                }
                 let mut indices: Vec<usize> = (0..self.data.len()).collect();
                 indices.sort_by(|&i, &j| self.data[i].total_cmp(&self.data[j]));
                 Ok(make_list(

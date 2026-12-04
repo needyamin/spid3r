@@ -571,6 +571,7 @@ pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
                         if nu > 16_777_216 {
                             return Err(format!("bytes size {} is too large (max 16777216)", nu));
                         }
+                        crate::budget::charge_active_budget_bytes(nu)?;
                         crate::budget::check_single_allocation(nu)?;
                         Ok(Value::Bytes(new_ref(vec![0u8; nu])))
                     }
@@ -624,6 +625,7 @@ pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
                         fill
                     ));
                 }
+                crate::budget::charge_active_budget_bytes(nu)?;
                 crate::budget::check_single_allocation(nu)?;
                 Ok(Value::Bytes(new_ref(vec![fill as u8; nu])))
             } else {
@@ -1593,6 +1595,7 @@ pub fn string_method(s: &str, name: &str, args: &[Value]) -> Result<Value, Strin
             want(name, args, 2)?;
             let from = want_str(&args[0], "string.replace")?;
             let to = want_str(&args[1], "string.replace")?;
+            crate::budget::charge_active_budget_bytes(s.len())?;
             if to.len() > from.len() {
                 let delta = to.len() - from.len();
                 let count = s.matches(&from).count();
@@ -1601,6 +1604,7 @@ pub fn string_method(s: &str, name: &str, args: &[Value]) -> Result<Value, Strin
                     .and_then(|d| s.len().checked_add(d))
                     .ok_or_else(|| "out of memory: replace result size overflow".to_string())?;
                 crate::budget::check_alloc_fast(out_bytes)?;
+                crate::budget::charge_active_budget_bytes(out_bytes.saturating_sub(s.len()))?;
             }
             Ok(Value::Str(s.replace(&from, &to).into()))
         }
@@ -1617,6 +1621,7 @@ pub fn string_method(s: &str, name: &str, args: &[Value]) -> Result<Value, Strin
                 .checked_mul(count)
                 .filter(|&b| b <= MAX_STR_BYTES)
                 .ok_or_else(|| "repeat result exceeds maximum string size".to_string())?;
+            crate::budget::charge_active_budget_bytes(total_bytes)?;
             crate::budget::check_single_allocation(total_bytes)?;
             Ok(Value::Str(s.repeat(count).into()))
         }
@@ -2152,6 +2157,12 @@ fn mutex_method(
             let next = host.call_callback(&args[0], vec![current])?;
             m.set_locked(next.clone());
             Ok(next)
+        }
+        "query" => {
+            want(name, args, 1)?;
+            let current = m.lock()?;
+            let _guard = crate::sched::MutexGuardToken::new(Arc::clone(m));
+            host.call_callback(&args[0], vec![current])
         }
         _ => Err(unknown(name, "mutex")),
     }

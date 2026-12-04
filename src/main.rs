@@ -11,6 +11,8 @@ fn main() -> std::process::ExitCode {
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     let code = spid3r_lang::cli::run(args);
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let _ = std::io::Write::flush(&mut std::io::stderr());
     // Return ExitCode instead of calling std::process::exit: on Windows with
     // +crt-static, process::exit invokes ExitProcess directly without running
     // CRT atexit hooks, which leaves LLVM PGO .profraw dumps at 0 bytes.

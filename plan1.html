@@ -1,0 +1,972 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Spid3r — Combined Audit &amp; Remediation Master Plan (plan1.html)</title>
+  <meta name="description" content="Code-verified, phase-by-phase master remediation plan combining Language Report report.html (Rounds 8 + 9) and checklist.html against src/, selfhost/, and AGENTS.md invariants.">
+  <script>
+    (function () {
+      var t = null;
+      try { t = localStorage.getItem('spid3r-plan1-theme'); } catch (_) {}
+      if (!t) {
+        t = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+      }
+      document.documentElement.setAttribute('data-theme', t);
+    })();
+  </script>
+  <style>
+    :root {
+      --font-body: 'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-mono: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+
+      --bg-base: #0b0f17;
+      --bg-surface: #111722;
+      --bg-card: #151e2e;
+      --bg-card-alt: #1b2538;
+      --bg-code: #080c14;
+      --border-line: #1f2b3f;
+      --border-strong: #334155;
+
+      --fg-primary: #f1f5f9;
+      --fg-secondary: #94a3b8;
+      --fg-muted: #64748b;
+
+      --green: #04AA6D;
+      --green-soft: rgba(4, 170, 109, 0.14);
+      --green-border: rgba(4, 170, 109, 0.42);
+      --cyan: #38bdf8;
+      --cyan-soft: rgba(56, 189, 248, 0.12);
+      --cyan-border: rgba(56, 189, 248, 0.35);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.13);
+      --amber-border: rgba(251, 191, 36, 0.38);
+      --rose: #fb7185;
+      --rose-soft: rgba(251, 113, 133, 0.14);
+      --rose-border: rgba(251, 113, 133, 0.42);
+      --indigo: #818cf8;
+      --indigo-soft: rgba(129, 140, 248, 0.14);
+      --indigo-border: rgba(129, 140, 248, 0.40);
+
+      --radius: 12px;
+      --radius-sm: 8px;
+      --max-width: 1180px;
+    }
+
+    html[data-theme="light"] {
+      --bg-base: #f6f8fc;
+      --bg-surface: #ffffff;
+      --bg-card: #ffffff;
+      --bg-card-alt: #f1f5f9;
+      --bg-code: #f1f5f9;
+      --border-line: #e2e8f0;
+      --border-strong: #cbd5e1;
+
+      --fg-primary: #0f172a;
+      --fg-secondary: #475569;
+      --fg-muted: #64748b;
+
+      --green: #048a57;
+      --green-soft: #e7f6ef;
+      --green-border: #86d4b3;
+      --cyan: #0284c7;
+      --cyan-soft: #e0f2fe;
+      --cyan-border: #7dd3fc;
+      --amber: #b45309;
+      --amber-soft: #fef3c7;
+      --amber-border: #fcd34d;
+      --rose: #be123c;
+      --rose-soft: #ffe4e6;
+      --rose-border: #fda4af;
+      --indigo: #4338ca;
+      --indigo-soft: #eef2ff;
+      --indigo-border: #c7d2fe;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font: 14.5px/1.62 var(--font-body);
+      background: var(--bg-base);
+      color: var(--fg-primary);
+    }
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      font-family: var(--font-mono);
+      font-size: 12.2px;
+      background: var(--bg-code);
+      border: 1px solid var(--border-line);
+      border-radius: 5px;
+      padding: 1px 5px;
+    }
+    pre {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      background: var(--bg-code);
+      border: 1px solid var(--border-line);
+      border-radius: var(--radius-sm);
+      padding: 11px 13px;
+      overflow-x: auto;
+      margin: 8px 0;
+      white-space: pre-wrap;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 200;
+      min-height: 56px;
+      background: rgba(11, 15, 23, 0.92);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border-line);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 20px;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    html[data-theme="light"] .topbar { background: rgba(255, 255, 255, 0.94); }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 1rem; letter-spacing: -0.02em; }
+    .brand .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 4px var(--green-soft); }
+    .nav { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+    .nav a {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--fg-secondary);
+      padding: 5px 8px;
+      border-radius: 6px;
+      white-space: nowrap;
+    }
+    .nav a:hover { background: var(--bg-card-alt); color: var(--fg-primary); text-decoration: none; }
+    .actions { display: flex; align-items: center; gap: 8px; }
+    .btn {
+      height: 31px;
+      padding: 0 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-card);
+      color: var(--fg-primary);
+      font: 600 12px/1 var(--font-body);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .btn:hover { border-color: var(--cyan); color: var(--cyan); }
+    .btn-danger { border-color: var(--rose-border); background: var(--rose-soft); color: var(--rose); }
+    .btn-danger:hover { border-color: var(--rose); color: var(--rose); }
+
+    .wrap { max-width: var(--max-width); margin: 0 auto; padding: 26px 20px 90px; }
+
+    .hero {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-line);
+      border-radius: var(--radius);
+      padding: 22px 24px;
+      margin-bottom: 20px;
+    }
+    .hero h1 { margin: 0 0 6px; font-size: 1.65rem; letter-spacing: -0.03em; }
+    .hero .sub { color: var(--fg-secondary); font-size: 13.5px; margin: 0 0 14px; }
+
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+    .badge {
+      border-radius: 999px;
+      padding: 4px 11px;
+      font-size: 12px;
+      font-weight: 700;
+      border: 1px solid var(--border-line);
+      background: var(--bg-card-alt);
+      color: var(--fg-secondary);
+    }
+    .b-rose { background: var(--rose-soft); border-color: var(--rose-border); color: var(--rose); }
+    .b-amber { background: var(--amber-soft); border-color: var(--amber-border); color: var(--amber); }
+    .b-cyan { background: var(--cyan-soft); border-color: var(--cyan-border); color: var(--cyan); }
+    .b-green { background: var(--green-soft); border-color: var(--green-border); color: var(--green); }
+    .b-indigo { background: var(--indigo-soft); border-color: var(--indigo-border); color: var(--indigo); }
+
+    .globalbar { margin-top: 12px; }
+    .gbar {
+      height: 14px;
+      background: var(--bg-card-alt);
+      border: 1px solid var(--border-line);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .gbar i {
+      display: block;
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--green), #2dd4bf);
+      transition: width 0.25s ease;
+    }
+    .gmeta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-top: 8px;
+      font-size: 13px;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .gnum { font-weight: 800; }
+
+    .filters { display: flex; flex-wrap: wrap; gap: 6px; margin: 16px 0 6px; }
+    .fbtn {
+      padding: 5px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border-line);
+      background: var(--bg-card);
+      color: var(--fg-secondary);
+      font: 600 12px/1 var(--font-body);
+      cursor: pointer;
+    }
+    .fbtn.active, .fbtn:hover { background: var(--cyan-soft); border-color: var(--cyan-border); color: var(--cyan); }
+
+    .callout {
+      border-radius: var(--radius-sm);
+      padding: 13px 16px;
+      margin: 14px 0;
+      font-size: 13.5px;
+      border: 1px solid var(--border-line);
+      background: var(--bg-card);
+    }
+    .callout.c-cyan { background: var(--cyan-soft); border-color: var(--cyan-border); }
+    .callout.c-amber { background: var(--amber-soft); border-color: var(--amber-border); }
+    .callout.c-green { background: var(--green-soft); border-color: var(--green-border); }
+    .callout.c-rose { background: var(--rose-soft); border-color: var(--rose-border); }
+
+    .phase-head {
+      margin: 34px 0 10px;
+      padding: 10px 14px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-line);
+      border-left: 5px solid var(--indigo);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .ph-rose { border-left-color: var(--rose); }
+    .ph-amber { border-left-color: var(--amber); }
+    .ph-cyan { border-left-color: var(--cyan); }
+    .ph-green { border-left-color: var(--green); }
+    .ph-indigo { border-left-color: var(--indigo); }
+    .phase-title { font-size: 1.08rem; font-weight: 800; letter-spacing: -0.02em; }
+    .phase-sub { font-size: 12.5px; color: var(--fg-secondary); margin-top: 2px; }
+    .phase-prog { display: flex; align-items: center; gap: 10px; min-width: 190px; }
+    .sbar { flex: 1; height: 9px; background: var(--bg-card-alt); border-radius: 999px; overflow: hidden; border: 1px solid var(--border-line); }
+    .sbar i { display: block; height: 100%; width: 0%; background: var(--green); transition: width 0.25s; }
+    .snum { font: 700 12px/1 var(--font-mono); color: var(--fg-secondary); white-space: nowrap; }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-line);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      margin: 12px 0;
+    }
+    .card.hidden { display: none; }
+    .fhead {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-weight: 800;
+      font-size: 14.5px;
+      margin-bottom: 6px;
+    }
+    .id-pill {
+      font: 800 11.5px/1 var(--font-mono);
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: var(--bg-card-alt);
+      border: 1px solid var(--border-strong);
+      color: var(--fg-primary);
+    }
+    .sev {
+      font: 800 11px/1 var(--font-mono);
+      padding: 3px 8px;
+      border-radius: 999px;
+      text-transform: uppercase;
+    }
+    .sv-p0 { background: var(--rose-soft); color: var(--rose); border: 1px solid var(--rose-border); }
+    .sv-p1 { background: var(--rose-soft); color: var(--rose); border: 1px solid var(--rose-border); }
+    .sv-p2 { background: var(--amber-soft); color: var(--amber); border: 1px solid var(--amber-border); }
+    .sv-p3 { background: var(--cyan-soft); color: var(--cyan); border: 1px solid var(--cyan-border); }
+    .sv-road { background: var(--indigo-soft); color: var(--indigo); border: 1px solid var(--indigo-border); }
+    .sv-ext { background: var(--green-soft); color: var(--green); border: 1px solid var(--green-border); }
+
+    .meta-row {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 8px;
+      margin: 8px 0 10px;
+      font-size: 12.8px;
+      color: var(--fg-secondary);
+      background: var(--bg-card-alt);
+      border: 1px solid var(--border-line);
+      border-radius: var(--radius-sm);
+      padding: 9px 12px;
+    }
+    .meta-row b { color: var(--fg-primary); }
+
+    .items { list-style: none; margin: 4px 0 0; padding: 0; }
+    .items li {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      margin: 3px 0;
+      transition: background 0.15s;
+    }
+    .items li:hover { background: var(--bg-card-alt); }
+    .items input[type="checkbox"] {
+      width: 17px;
+      height: 17px;
+      margin-top: 2px;
+      accent-color: var(--green);
+      cursor: pointer;
+      flex: 0 0 auto;
+    }
+    .items label { cursor: pointer; font-size: 13.8px; line-height: 1.5; flex: 1; }
+    .items li.done label { color: var(--fg-muted); text-decoration: line-through; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 13px; margin: 10px 0; }
+    th, td { border: 1px solid var(--border-line); padding: 8px 10px; text-align: left; vertical-align: top; }
+    th { background: var(--bg-card-alt); color: var(--fg-secondary); font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.04em; }
+
+    .prompt-box {
+      margin-top: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--bg-code);
+      border: 1px dashed var(--border-strong);
+      border-radius: var(--radius-sm);
+      padding: 8px 12px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--fg-secondary);
+    }
+
+    footer {
+      margin-top: 44px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border-line);
+      color: var(--fg-muted);
+      font-size: 12.5px;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+  </style>
+</head>
+<body>
+
+<nav class="topbar">
+  <div class="brand">
+    <span class="dot"></span>
+    <span>SPID3R · plan1.html</span>
+  </div>
+  <div class="nav">
+    <a href="#summary">Audit Map</a>
+    <a href="#phase-0">P0 · Runtime/GC</a>
+    <a href="#phase-1">P1 · Logic Trust</a>
+    <a href="#phase-2">P2 · Ceilings/Selfhost</a>
+    <a href="#phase-3">P3 · Hygiene/Docs</a>
+    <a href="#phase-4">P4 · H0 1.6.0</a>
+    <a href="#phase-5">P5 · H1 Audits</a>
+    <a href="#phase-6">P6 · Ecosystem (H2/H3)</a>
+    <a href="#phase-7">P7 · Final Deep Gates</a>
+  </div>
+  <div class="actions">
+    <button class="btn" id="themeBtn" type="button">Toggle Theme</button>
+    <button class="btn btn-danger" id="resetBtn" type="button">Reset Ticks</button>
+  </div>
+</nav>
+
+<div class="wrap">
+
+  <header class="hero" id="summary">
+    <h1>SPID3R — Combined Audit &amp; Remediation Master Plan (<code>plan1.html</code>)</h1>
+    <p class="sub">
+      Unified, deduplicated, and <b>code-verified</b> phase-by-phase plan combining <code>report.html</code> (Round 8 + Round 9 findings: <code>V1–V15</code>, <code>R9-1–R9-9</code>) and <code>checklist.html</code> (Roadmap <code>H0–H3</code> + Standing Monitors), cross-checked directly against <code>src/</code>, <code>selfhost/</code>, and <code>AGENTS.md</code>.
+    </p>
+    <div class="badges">
+      <span class="badge b-green">0 Memory-Safety P0s (800 codec blobs → 0 crashes)</span>
+      <span class="badge b-rose">1 × P0-candidate (R9-1) + 6 × P1 (V1–V4, R9-2, R9-9)</span>
+      <span class="badge b-amber">6 × P2 (V5–V8, R9-3, R9-8)</span>
+      <span class="badge b-cyan">11 × P3 / Docs (V9–V15, R9-4–R9-7)</span>
+      <span class="badge b-indigo">H0 + H1 Core · H2/H3 External Packages</span>
+    </div>
+
+    <div class="globalbar">
+      <div class="gbar"><i id="gfill"></i></div>
+      <div class="gmeta">
+        <span class="gnum" id="gnum">0 / 0 steps done (0%)</span>
+        <span style="color:var(--fg-muted);font-size:12.5px">Progress saves automatically in browser <code>localStorage</code>. Execute one phase at a time (say <code>"Phase 0 /goal"</code>, <code>"Phase 1 /goal"</code>, etc.).</span>
+      </div>
+    </div>
+
+    <div class="filters" role="group" aria-label="Filter cards by severity">
+      <button class="fbtn active" data-filter="all" type="button">All Cards</button>
+      <button class="fbtn" data-filter="p01" type="button">P0 / P1 Blockers</button>
+      <button class="fbtn" data-filter="p2" type="button">P2 Ceilings</button>
+      <button class="fbtn" data-filter="p3" type="button">P3 Hygiene &amp; Docs</button>
+      <button class="fbtn" data-filter="road" type="button">Roadmap (H0–H3 &amp; Monitors)</button>
+    </div>
+  </header>
+
+  <div class="callout c-green">
+    <b>Execution &amp; Verification Cadence (matching <code>plan.html</code> Phase 6 &amp; <code>AGENTS.md</code> GR-3):</b>
+    <ul style="margin:6px 0 0;padding-left:20px">
+      <li><b>Fast Loop during Phases 1–5 (active coding):</b> Run <b>targeted checks only</b> — <code>cargo fmt --check</code>, targeted <code>cargo test --features native --lib/--test &lt;relevant&gt;</code>, and the exact finding repro probes (<code>tree</code>/<code>vm</code>/<code>native</code>). Do <b>NOT</b> run slow full-workspace <code>cargo test</code>, <code>--release</code> builds, <code>tools/ci/gate.sh</code>, <code>tools/ci/difftest.sh</code>, <code>wasm32</code> release builds, or Stage 1/2/3 selfhost parity during Phases 1–5.</li>
+      <li><b>All Deep Standing Gates at the End (Phase 7):</b> Run the complete 9-point deep verification &amp; install-parity gate (<code>G1–G9</code>) <b>once at the very end after all coding phases are complete</b> (before final sign-off / commit / release).</li>
+    </ul>
+  </div>
+
+  <div class="callout c-cyan">
+    <b>Codebase Verification Corrections (preventing wasted work &amp; scope drift):</b>
+    <ul style="margin:6px 0 0;padding-left:20px">
+      <li><b><code>R9-1</code> exact bottleneck located:</b> In <code>src/value/gc.rs:115–147</code>, <code>LOCAL_REGISTRY</code> (8192-entry thread-local batching) is disabled whenever <code>is_multithreaded()</code> is true — every allocation on every worker grabs global <code>REGISTRY.lock()</code> + global <code>ALLOCS.fetch_add(1)</code>. Keeping batched TLS buffers active in multithreaded mode directly fixes the 8-task convoy.</li>
+      <li><b><code>V6</code> config key already exists:</b> <code>runtime.memory_limit_mb</code> is already implemented in <code>src/config/schema.rs:688</code> and enforced by <code>src/value/gc.rs:799</code> (currently defaults to <code>0</code> = unlimited). Reuse <code>runtime.memory_limit_mb</code> instead of adding a duplicate <code>memory.heap_cap_mb</code> key (preserving 49 schema keys unless you explicitly approve a default change).</li>
+      <li><b><code>V1</code> exact cast path located:</b> <code>src/parser/mod.rs:2253–2285</code> lowers <code>x as bool</code> into a call to <code>bool(x)</code> (<code>src/stdlib/mod.rs:3921–3924</code>), which calls <code>truthy(&amp;v)</code> where any non-empty string (including <code>"false"</code>) is <code>true</code>.</li>
+      <li><b><code>AGENTS.md §0.2 #4</code> Scope Constitution:</b> Dataframes (<code>H2</code>) and ML/ONNX/Autodiff (<code>H3</code>) are <b>strictly forbidden in core <code>stdlib</code></b> — they are placed in <b>Phase 6</b> as external packages installed via <code>spkm add</code> / <code>spid3r-spkg.github.io</code>.</li>
+    </ul>
+  </div>
+
+  <!-- =================================================================== -->
+  <!-- PHASE 0 -->
+  <!-- =================================================================== -->
+  <section id="phase-0">
+    <div class="phase-head ph-green">
+      <div>
+        <div class="phase-title">Phase 0 — Runtime Stability, Shutdown Races &amp; Multithreaded GC Scaling <span class="badge b-green" style="margin-left:8px">DONE · VERIFIED</span></div>
+        <div class="phase-sub">Completed: <code>R9-1</code> (VM 8-task scaling 0.83× → <b>6.23×–6.64×</b>; 960M-push storm 60s+ timeout → <b>4.36 s</b> / 220M pushes/s; Tree 1.48× → <b>5.82×</b>), <code>R9-9</code> (<code>selfhost fmt</code> 4/20 exit 127 → <b>100/100 PASS</b>), <code>R9-2</code> (100× storm soak → <b>100/100 PASS</b>).</div>
+      </div>
+      <div class="phase-prog"><div class="sbar"><i id="bar-p0"></i></div><span class="snum" id="num-p0">0/0</span></div>
+    </div>
+
+    <div class="card" data-sev="p01">
+      <div class="fhead">
+        <span class="id-pill">R9-1</span>
+        <span class="sev sv-p0">P0-Candidate</span>
+        <span>Eliminate multithreaded GC allocation lockstep convoy (8 tasks ≤ 1× speedup)</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Verified Root Cause:</b> <code>src/value/gc.rs:115–147</code> bypasses thread-local <code>LOCAL_REGISTRY</code> whenever <code>is_multithreaded() == true</code>, forcing every container alloc on every worker to lock global <code>REGISTRY</code> + contend on <code>ALLOCS</code>.</div>
+        <div><b>Target Files:</b> <code>src/value/gc.rs</code>, <code>src/sched/mod.rs</code>, <code>tests/</code></div>
+      </div>
+      <ul class="items" data-sec="p0">
+        <li><input type="checkbox" id="p0_1" checked><label for="p0_1">Keep per-thread <code>LOCAL_REGISTRY</code> batching (e.g. 512–1024 entries) + thread-local alloc counter enabled when <code>is_multithreaded() == true</code>; flush to global <code>REGISTRY</code> / <code>ALLOCS</code> only on batch fill, task completion, or GC quiescence. <i>(Done: <code>src/value/gc.rs</code> + <code>FeedbackVector</code> capped/batched counters in <code>src/vm/decode.rs</code> &amp; <code>src/vm/mod.rs</code> + 1-arg <code>list.push</code> fast path in <code>src/interpreter/fast.rs</code>)</i></label></li>
+        <li><input type="checkbox" id="p0_2" checked><label for="p0_2">Ensure <code>flush_local_registry()</code> runs safely on worker task boundaries and before <code>gc::collect()</code> so zero live cycle roots are missed. <i>(Done: flushed before <code>drop(active)</code> in <code>src/sched/mod.rs</code> + <code>LocalRegBuf::drop</code>)</i></label></li>
+        <li><input type="checkbox" id="p0_3" checked><label for="p0_3">Re-benchmark the 1/2/4/8-task allocation ladder — verify ≥ 4× aggregate scaling at 8 tasks and confirm the 8×120×1M storm completes well under 60 s. <i>(Verified: VM 6.23×–6.64×, Tree 5.82×, 960M storm = <b>4.36 s</b>)</i></label></li>
+        <li><input type="checkbox" id="p0_4" checked><label for="p0_4">Add regression test verifying multi-task cycle collection correctness and no leak after batched flushes. <i>(Verified: <code>gc::tests::multithreaded_batched_cycles_are_collected_after_worker_flush</code>)</i></label></li>
+      </ul>
+    </div>
+
+    <div class="card" data-sev="p01">
+      <div class="fhead">
+        <span class="id-pill">R9-2 + R9-9</span>
+        <span class="sev sv-p1">P1</span>
+        <span>Fix intermittent TLS-destruction panic (exit 127) &amp; silent early death (exit 1) at shutdown</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Verified Root Cause:</b> 15 <code>thread_local!</code> cells (<code>src/value/gc.rs:61</code>, <code>src/sched/mod.rs:143,226</code>, <code>src/stdlib/eventloop.rs:33</code>, <code>src/value/mod.rs:479,2415</code>, etc.) can be accessed via <code>.with()</code> from late-exiting worker threads or <code>Drop</code> impls during process teardown → Rust <code>AccessError</code> (exit 127) or silent exit 1.</div>
+        <div><b>Target Files:</b> <code>src/value/gc.rs</code>, <code>src/sched/mod.rs</code>, <code>src/stdlib/eventloop.rs</code>, <code>src/main.rs</code></div>
+      </div>
+      <ul class="items" data-sec="p0">
+        <li><input type="checkbox" id="p0_5" checked><label for="p0_5">Audit all <code>thread_local!</code> <code>.with(...)</code> calls reachable from <code>Drop</code>, worker exits, or shutdown hooks; replace with <code>.try_with(...)</code> so TLS teardown never panics. <i>(Done: <code>seq.rs</code> <code>MAP_POOL</code>/<code>LIST_POOL</code>, <code>value/mod.rs</code> <code>CUR_TID</code>/<code>VALUE_RECURSION_DEPTH</code>, <code>gc.rs</code>, <code>sched/mod.rs</code>, <code>eventloop.rs</code>, <code>fast.rs</code>)</i></label></li>
+        <li><input type="checkbox" id="p0_6" checked><label for="p0_6">Enforce deterministic thread shutdown/join barrier in <code>src/sched/mod.rs</code> and <code>src/stdlib/eventloop.rs</code> so no worker or event-loop thread outlives main-thread TLS destruction. <i>(Done: watchdog <code>JoinHandle</code> joined in <code>Scheduler::shutdown()</code> + explicit TLS cache cleanup before thread exit)</i></label></li>
+        <li><input type="checkbox" id="p0_7" checked><label for="p0_7">Audit &amp; instrument every non-zero <code>process::exit</code> and worker panic/abort path — guarantee an explicit stderr diagnostic is always flushed before exit (zero silent deaths). <i>(Done: panic payload extraction in <code>sched/mod.rs</code> + stderr/stdout flushes in <code>cli.rs</code> &amp; <code>main.rs</code>)</i></label></li>
+        <li><input type="checkbox" id="p0_8" checked><label for="p0_8">Acceptance soak: run 100 iterations of selfhost <code>fmt</code> + 100 iterations of multi-task allocation storm → 0/100 exit 127, 0/100 silent exit 1. <i>(Verified: <b>100/100</b> selfhost fmt + <b>100/100</b> storm soak + <code>seq::tests::tls_teardown_drop_of_pooled_and_nested_containers_never_panics</code>)</i></label></li>
+      </ul>
+      <div class="prompt-box">
+        <span>Next-session command: <code>Phase 0 /goal — fix R9-1, R9-2, and R9-9 from plan1.html</code></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- =================================================================== -->
+  <!-- PHASE 1 -->
+  <!-- =================================================================== -->
+  <section id="phase-1">
+    <div class="phase-head ph-green">
+      <div>
+        <div class="phase-title">Phase 1 — Round 8 P1 Ship-Blocker Logic-Trust &amp; Concurrency Fixes <span class="badge b-green" style="margin-left:8px">DONE · VERIFIED</span></div>
+        <div class="phase-sub">Completed: <code>V1</code> (strict <code>string as bool</code> across tree/vm/native/wasm/selfhost), <code>V2</code> (progress-aware deadlock watchdog catching timer-evaded deadlocks in ~1.5 s), <code>V3</code> (spawned-task eventloop invoker + isolated <code>on_timer</code>/<code>timer_check</code>), <code>V4</code> (<code>log_escape</code>, <code>ansi_strip</code>, <code>unsanitized-log-output</code> lint <code>E1400</code>, <code>SECURITY.md</code>).</div>
+      </div>
+      <div class="phase-prog"><div class="sbar"><i id="bar-p1"></i></div><span class="snum" id="num-p1">0/0</span></div>
+    </div>
+
+    <div class="card" data-sev="p01">
+      <div class="fhead">
+        <span class="id-pill">V1</span>
+        <span class="sev sv-p1">P1</span>
+        <span>Fix <code>"false" as bool</code> → <code>true</code> string-to-bool cast hole</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Verified Root Cause:</b> <code>src/parser/mod.rs:2253–2285</code> lowers <code>expr as bool</code> to <code>bool(expr)</code> (<code>src/stdlib/mod.rs:3921</code>), which uses truthiness (any non-empty string is <code>true</code>).</div>
+        <div><b>Target Files:</b> <code>src/parser/mod.rs</code>, <code>src/semantic/mod.rs</code>, <code>src/stdlib/mod.rs</code>, <code>src/native/ir.rs</code>, <code>selfhost/</code>, <code>docs/GRAMMAR.md</code></div>
+      </div>
+      <ul class="items" data-sec="p1">
+        <li><input type="checkbox" id="p1_1" checked><label for="p1_1">Decide &amp; lock strict policy: either make <code>string as bool</code> accept only <code>"true"</code> / <code>"false"</code> (case-insensitive, erroring on anything else) OR reject <code>string as bool</code> at check time with a did-you-mean hint to a strict parser helper. <i>(Done: strict case-insensitive trimmed <code>"true"</code>/<code>"false"</code> in <code>n_bool</code>, erroring with <code>len(s) &gt; 0</code> hint on all other strings)</i></label></li>
+        <li><input type="checkbox" id="p1_2" checked><label for="p1_2">Implement consistently across all 4 backends (<code>tree</code>, <code>vm</code>, <code>native</code>/AOT, <code>wasm</code>) and mirror in <code>selfhost/</code> (SH-3). <i>(Verified: all engines + selfhost share <code>n_bool</code>)</i></label></li>
+        <li><input type="checkbox" id="p1_3" checked><label for="p1_3">Add differential acceptance test: <code>"false" as bool</code> yields <code>false</code> or errors cleanly; admin-gate probe fails closed on every engine. <i>(Verified: <code>plan1_p1_v1_strict_string_to_bool_cast_fails_closed</code> on vm/tree/native)</i></label></li>
+        <li><input type="checkbox" id="p1_4" checked><label for="p1_4">Document exact <code>as bool</code> semantics in <code>docs/GRAMMAR.md</code> and <code>docs/html/doc.html</code>. <i>(Done + <code>SECURITY.md</code>)</i></label></li>
+      </ul>
+    </div>
+
+    <div class="card" data-sev="p01">
+      <div class="fhead">
+        <span class="id-pill">V2</span>
+        <span class="sev sv-p1">P1</span>
+        <span>Fix deadlock watchdog evasion when any repeating timer is armed</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Verified Root Cause:</b> <code>src/sched/mod.rs:1627–1628</code> skips deadlock abort unconditionally whenever <code>has_active_watchers()</code> is true — any <code>every_ms()</code> heartbeat silences the watchdog forever even when all tasks are stuck in <code>recv()</code>/<code>join()</code>.</div>
+        <div><b>Target Files:</b> <code>src/sched/mod.rs</code>, <code>src/stdlib/eventloop.rs</code>, <code>src/stdlib/timer.rs</code></div>
+      </div>
+      <ul class="items" data-sec="p1">
+        <li><input type="checkbox" id="p1_5" checked><label for="p1_5">Track progress of untimed-parked waiters (generation counter on channel send/close, mutex unlock, task completion) separately from raw timer tick activity. <i>(Done: <code>WAIT_WAKE_EPOCH</code> + separate <code>io_watcher_count</code>/<code>timer_watcher_count</code>)</i></label></li>
+        <li><input type="checkbox" id="p1_6" checked><label for="p1_6">Fire fatal deadlock abort when tasks remain in untimed waits with zero runnable work AND only non-waking timers keep firing for N consecutive watchdog cycles (while keeping I/O socket servers alive). <i>(Done: <code>src/sched/mod.rs</code> + <code>src/stdlib/eventloop.rs</code>)</i></label></li>
+        <li><input type="checkbox" id="p1_7" checked><label for="p1_7">Acceptance test: V2 probe (blocked <code>recv()</code> + live <code>every_ms(200)</code>) aborts ≤ 2 s with fatal diagnostic and exit 1. <i>(Verified: <code>plan1_p1_v2_deadlock_watchdog_aborts_despite_armed_heartbeat_timer</code>)</i></label></li>
+        <li><input type="checkbox" id="p1_8" checked><label for="p1_8">Regression test: legitimate heartbeat server / socket listener with active timer callbacks does NOT false-abort. <i>(Verified: legit timer producer + <code>event_loop_tests</code>)</i></label></li>
+      </ul>
+    </div>
+
+    <div class="card" data-sev="p01">
+      <div class="fhead">
+        <span class="id-pill">V3</span>
+        <span class="sev sv-p1">P1</span>
+        <span>Fix task-pool starvation when main waits on <code>after_ms(N)</code></span>
+      </div>
+      <div class="meta-row">
+        <div><b>Verified Root Cause:</b> Spawned 11-iteration task makes zero progress (<code>cnt: 0 done: false</code>) during <code>after_ms(3000)</code> wait while <code>sleep_ms(3000)</code> lets workers finish. Check <code>src/stdlib/timer.rs</code>, <code>src/stdlib/eventloop.rs:881–932</code>, and <code>src/sched/mod.rs</code>.</div>
+        <div><b>Target Files:</b> <code>src/stdlib/eventloop.rs</code>, <code>src/stdlib/timer.rs</code>, <code>src/sched/mod.rs</code>, <code>docs/CONCURRENCY.md</code></div>
+      </div>
+      <ul class="items" data-sec="p1">
+        <li><input type="checkbox" id="p1_9" checked><label for="p1_9">Reproduce V3 probe locally (<code>spawn</code> 11-iter worker + <code>after_ms(3000)</code>) to isolate exact lock/park path starving the worker pool. <i>(Found: spawned tasks lacked active eventloop invoker &amp; <code>timer_check()</code> could steal watched <code>on_timer</code> timers)</i></label></li>
+        <li><input type="checkbox" id="p1_10" checked><label for="p1_10">Ensure timer waits park only the calling task without holding scheduler/event-loop locks or stalling worker queue draining. <i>(Done: <code>push_invoker</code> on all spawned tasks + watched/unwatched timer separation in <code>src/stdlib/timer.rs</code>)</i></label></li>
+        <li><input type="checkbox" id="p1_11" checked><label for="p1_11">Acceptance test: V3 probe prints <code>cnt: 10 done: true</code> consistently on both <code>tree</code> and <code>vm</code>. <i>(Verified: <code>plan1_p1_v3_timer_park_and_spawned_on_timer_do_not_starve</code>)</i></label></li>
+        <li><input type="checkbox" id="p1_12" checked><label for="p1_12">Document <code>after_ms</code> vs <code>sleep_ms</code> park semantics in <code>docs/CONCURRENCY.md</code>. <i>(Done)</i></label></li>
+      </ul>
+    </div>
+
+    <div class="card" data-sev="p01">
+      <div class="fhead">
+        <span class="id-pill">V4</span>
+        <span class="sev sv-p1">P1</span>
+        <span>Output hygiene — prevent log/terminal injection via <code>println</code></span>
+      </div>
+      <div class="meta-row">
+        <div><b>Verified Evidence:</b> <code>println("USER:", u)</code> emits raw CR/LF and ANSI CSI escapes verbatim; <code>SECURITY.md</code> has no output-encoding section or sanitizer helpers.</div>
+        <div><b>Target Files:</b> <code>stdlib/</code> (pure `.matrix` helpers to preserve 268 native count, or owner-approved natives), <code>src/semantic/mod.rs</code>, <code>SECURITY.md</code>, <code>docs/html/doc.html</code></div>
+      </div>
+      <ul class="items" data-sec="p1">
+        <li><input type="checkbox" id="p1_13" checked><label for="p1_13">Add <code>log_escape(s)</code> (escapes <code>\r</code>, <code>\n</code>, C0/C1 control bytes, ESC) and <code>ansi_strip(s)</code> (strips ANSI CSI/OSC sequences) helpers. <i>(Done: core natives 268 → 270, mirrored in <code>selfhost/semantic.matrix</code>)</i></label></li>
+        <li><input type="checkbox" id="p1_14" checked><label for="p1_14">Add optional semantic lint warning when untrusted/interpolated values flow directly into log-style <code>println</code> calls. <i>(Done: <code>Lint::UnsanitizedLogOutput</code> / <code>E1400</code>)</i></label></li>
+        <li><input type="checkbox" id="p1_15" checked><label for="p1_15">Add an <b>Output Encoding &amp; Log Injection</b> section to <code>SECURITY.md</code> documenting raw-passthrough contract + helpers. <i>(Done + synced <code>docs/html/doc.html</code>, <code>README.md</code>, <code>RUNTIME_ABI.md</code>)</i></label></li>
+        <li><input type="checkbox" id="p1_16" checked><label for="p1_16">Acceptance test: V4 probe piped through <code>log_escape()</code> / <code>ansi_strip()</code> produces single-line, control-free output. <i>(Verified: <code>plan1_p1_v4_log_escape_ansi_strip_and_unsanitized_log_lint</code>)</i></label></li>
+      </ul>
+      <div class="prompt-box">
+        <span>Next-session command: <code>Phase 1 /goal — fix V1, V2, V3, and V4 from plan1.html</code></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- =================================================================== -->
+  <!-- PHASE 2 -->
+  <!-- =================================================================== -->
+  <section id="phase-2">
+    <div class="phase-head ph-amber">
+      <div>
+        <div class="phase-title">Phase 2 — Resource Ceilings, Concurrency Ergonomics &amp; Self-Host Streaming (P2) <span class="badge b-green" style="margin-left:8px;vertical-align:middle">DONE · VERIFIED (FAST LOOP)</span></div>
+        <div class="phase-sub">Harden multi-tenant embedding ceilings (V5, V6, V7), remove map display blindness (V8), fix <code>mutex.with</code> footgun (R9-3), and stream selfhost lexer JSON (R9-8).</div>
+      </div>
+      <div class="phase-prog"><div class="sbar"><i id="bar-p2"></i></div><span class="snum" id="num-p2">0/0</span></div>
+    </div>
+
+    <div class="card" data-sev="p2">
+      <div class="fhead">
+        <span class="id-pill">V5</span>
+        <span class="sev sv-p2">P2</span>
+        <span>Charge heavy native builtins under <code>--budget</code></span>
+      </div>
+      <div class="meta-row">
+        <div><b>Verified Evidence:</b> <code>spid3r run --budget 10</code> executes a single <code>gzip_compress(60MB)</code> call to completion (exit 0) because natives don't charge <code>crate::budget::charge_active_budget</code>.</div>
+        <div><b>Target Files:</b> <code>src/budget.rs</code>, <code>src/stdlib/compress.rs</code>, <code>src/stdlib/mod.rs</code>, <code>src/stdlib/json.rs</code>, <code>SECURITY.md</code></div>
+      </div>
+      <ul class="items" data-sec="p2">
+        <li><input type="checkbox" id="p2_1" checked><label for="p2_1">Add work-proportional budget charging (e.g., 1 step per 4 KiB input/output) in heavy native builtins (<code>gzip_*</code>, <code>zlib_*</code>, <code>deflate_*</code>, <code>json_*</code>, <code>cbor_*</code>, <code>regex_*</code>, <code>sort</code>, large string/bytes ops). <i>(Done: lock-free <code>ACTIVE_BUDGET_ARMED</code> + <code>Budget::charge_work</code> + <code>charge_active_budget_bytes</code> at 4 KiB/step across compression/deflate/zip, JSON, CBOR/MsgPack/PB, regex, hashing/KDF/base64/hex, sort, string/bytes ops)</i></label></li>
+        <li><input type="checkbox" id="p2_2" checked><label for="p2_2">Acceptance test: <code>--budget 10</code> + <code>gzip_compress(60MB)</code> fails with fatal <code>execution budget exhausted</code> on both <code>tree</code> and <code>vm</code>. <i>(Verified: <code>plan1_p2_v5_budget_charges_heavy_natives</code> — gzip file, 60MB repeat+gzip, and json_parse all halt with exit 1 on both engines)</i></label></li>
+        <li><input type="checkbox" id="p2_3" checked><label for="p2_3">Document exact native budget accounting + recommended wall-clock pairing in <code>SECURITY.md</code>. <i>(Done: synced <code>SECURITY.md</code> &amp; <code>docs/html/doc.html</code>)</i></label></li>
+      </ul>
+    </div>
+
+    <div class="card" data-sev="p2">
+      <div class="fhead">
+        <span class="id-pill">V6 + V7</span>
+        <span class="sev sv-p2">P2</span>
+        <span>Enforce total heap ceiling (<code>runtime.memory_limit_mb</code>) &amp; spawn-storm backpressure</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Verified Fact:</b> <code>runtime.memory_limit_mb</code> already exists in <code>src/config/schema.rs:688</code> + <code>src/value/gc.rs:799</code> (default <code>0</code> = unlimited). Reuse it — do NOT add duplicate <code>memory.heap_cap_mb</code>!</div>
+        <div><b>Target Files:</b> <code>src/value/gc.rs</code>, <code>src/sched/mod.rs</code>, <code>src/config/schema.rs</code>, <code>SECURITY.md</code></div>
+      </div>
+      <ul class="items" data-sec="p2">
+        <li><input type="checkbox" id="p2_4" checked><label for="p2_4">Tighten <code>gc::check_memory_cap()</code> cadence (remove coarse scan lag during rapid retained-allocation or multi-task spawn bursts) so <code>runtime.memory_limit_mb</code> trips promptly across all worker threads. <i>(Done: instantaneous <code>LIVE_LARGE_BYTES</code> on <code>ThinArcStr</code> ≥4 KiB, <code>GcTrace::gc_extra_bytes</code> for <code>Bytes</code>/<code>VecData</code>/<code>MapData</code>/<code>Vector</code>/<code>Matrix</code>, non-blocking <code>try_lock()</code> rescan at 5 ms cadence across active threads, per-thread 50 ms OOM catch grace)</i></label></li>
+        <li><input type="checkbox" id="p2_5" checked><label for="p2_5">Add spawn-storm allocation watermark / backpressure in <code>src/sched/mod.rs</code> (respecting <code>runtime.memory_limit_mb</code> and bounding in-flight memory per worker pool). <i>(Done: <code>EnqueueStatus</code> + 75% soft memory watermark parking + cap-bounded queue depth + clean catchable OOM above 100%)</i></label></li>
+        <li><input type="checkbox" id="p2_6" checked><label for="p2_6">Auto-apply safe default <code>runtime.memory_limit_mb = 512</code> under <code>--sandbox</code> / <code>--untrusted</code> when unset while keeping normal CLI scripts unlimited (<code>0</code>). <i>(Done in <code>src/cli.rs</code>; overridable via <code>spid3r.ini</code> / <code>SPID3R_RUNTIME_MEMORY_LIMIT_MB</code>)</i></label></li>
+        <li><input type="checkbox" id="p2_7" checked><label for="p2_7">Acceptance tests: retained-alloc probe + spawn-storm burst abort/throw catchably under cap; publish measured ~2.2× RSS amplification guidance in <code>SECURITY.md</code>. <i>(Verified: <code>plan1_p2_v6_v7_memory_limit_enforced_across_retained_and_spawn_bursts</code> on both <code>tree</code> &amp; <code>vm</code>; <code>SECURITY.md</code> &amp; <code>docs/html/doc.html</code> updated)</i></label></li>
+      </ul>
+    </div>
+
+    <div class="card" data-sev="p2">
+      <div class="fhead">
+        <span class="id-pill">V8</span>
+        <span class="sev sv-p2">P2</span>
+        <span>Stop hiding user <code>__</code>-prefixed map keys in <code>display()</code> / <code>string()</code></span>
+      </div>
+      <div class="meta-row">
+        <div><b>Verified Root Cause:</b> <code>src/value/mod.rs:3052</code> skips every key where <code>k.display().starts_with("__")</code>, making <code>map("__secret", "top", "y", 2)</code> display as <code>map{y: 2}</code> (audit-log blindness).</div>
+        <div><b>Target Files:</b> <code>src/value/mod.rs</code>, <code>docs/STANDARD_LIBRARY.md</code>, <code>tests/</code></div>
+      </div>
+      <ul class="items" data-sec="p2">
+        <li><input type="checkbox" id="p2_8" checked><label for="p2_8">Narrow the hidden-key exemption in <code>src/value/mod.rs</code> strictly to known internal operator-hook callable entries (<code>__add__</code>..<code>__str__</code>) so user <code>__</code>-prefixed data keys like <code>__secret</code> are always visible. <i>(Done: <code>is_hidden_operator_hook()</code> checks both known operator name and <code>is_callable(v)</code>)</i></label></li>
+        <li><input type="checkbox" id="p2_9" checked><label for="p2_9">Acceptance test on <code>tree</code>, <code>vm</code>, and <code>native</code>: <code>string(map("__x", 1, "y", 2, "__secret", "top"))</code> displays all 3 keys; update <code>docs/STANDARD_LIBRARY.md</code>. <i>(Verified: <code>plan1_p2_v8_double_underscore_map_keys_visible_in_display</code> on <code>vm</code>, <code>tree</code>, and <code>native</code> AOT)</i></label></li>
+      </ul>
+    </div>
+
+    <div class="card" data-sev="p2">
+      <div class="fhead">
+        <span class="id-pill">R9-3</span>
+        <span class="sev sv-p2">P2</span>
+        <span>Add read-only <code>mutex.query(fn)</code> &amp; lint <code>mutex.with(fn)</code> overwrite footgun</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Verified Evidence:</b> <code>m.with(fn(x){ return x.len(); })</code> silently overwrites the mutex's list with an <code>int</code> (data corruption in snapshot-read loops).</div>
+        <div><b>Target Files:</b> <code>src/stdlib/mod.rs</code>, <code>src/vm/mod.rs</code>, <code>src/interpreter/</code>, <code>src/native/</code>, <code>src/semantic/mod.rs</code>, <code>docs/CONCURRENCY.md</code></div>
+      </div>
+      <ul class="items" data-sec="p2">
+        <li><input type="checkbox" id="p2_10" checked><label for="p2_10">Implement <code>mutex.query(fn)</code> across <code>tree</code>, <code>vm</code>, and <code>native</code>: acquires lock, invokes callback with value, returns callback result WITHOUT overwriting mutex contents. <i>(Done in <code>src/value/collections/mod.rs</code> + <code>src/vm/mod.rs</code>; verified across <code>vm</code>, <code>tree</code>, and <code>native</code> AOT)</i></label></li>
+        <li><input type="checkbox" id="p2_11" checked><label for="p2_11">Add semantic lint warning when a <code>mutex.with()</code> callback returns a visibly different type than the mutex's tracked content type (suggesting <code>mutex.query()</code>). <i>(Done: <code>Lint::MutexWithTypeMismatch</code> / <code>mutex-with-type-mismatch</code> / <code>E1401</code>; verified in <code>plan1_p2_r9_3_mutex_query_readonly_and_with_type_mismatch_lint</code>)</i></label></li>
+        <li><input type="checkbox" id="p2_12" checked><label for="p2_12">Update <code>docs/CONCURRENCY.md §3</code> and <code>docs/html/doc.html</code> with loud warning on <code>with()</code> + <code>query()</code> examples. <i>(Done)</i></label></li>
+      </ul>
+    </div>
+
+    <div class="card" data-sev="p2">
+      <div class="fhead">
+        <span class="id-pill">R9-8</span>
+        <span class="sev sv-p2">P2</span>
+        <span>Stream self-host lexer JSON output to fix 256 MB OOM on 1M-line files</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Verified Root Cause:</b> <code>selfhost/lexer_json.matrix:99</code> builds a single 279 MB string via <code>return out.join("")</code>, exceeding the 256 MB single-allocation cap on a 21.8 MB / 1M-line file that the Rust oracle streams in exit 0.</div>
+        <div><b>Target Files:</b> <code>selfhost/lexer_json.matrix</code>, <code>selfhost/main.matrix</code>, <code>tools/selfhost/</code></div>
+      </div>
+      <ul class="items" data-sec="p2">
+        <li><input type="checkbox" id="p2_13" checked><label for="p2_13">Add streaming emitter in <code>selfhost/lexer_json.matrix</code> flushing buffered chunks (every 64 KiB via <code>print(...)</code>) instead of materializing one giant <code>out.join("")</code> string. <i>(Done: <code>emit_tokens_json()</code> wired in <code>selfhost/main.matrix</code>; also split <code>BUILTIN_FUNCTIONS</code> in <code>selfhost/semantic.matrix</code> to stay under the 255-element VM list-literal limit)</i></label></li>
+        <li><input type="checkbox" id="p2_14" checked><label for="p2_14">Verify streaming output byte-for-byte against Rust oracle on a synthetic 1M-line source file via targeted check. <i>(Verified: 1,000,000-line file → 369,222,199-byte JSON streamed with exit 0 and identical SHA-256 <code>30b48dca…bf8de1</code> vs Rust oracle; full Stage 1/2/3 bootstrap parity deferred to <b>Phase 7</b>)</i></label></li>
+        <li><input type="checkbox" id="p2_15" checked><label for="p2_15">Add large-file lexer parity check to the selfhost differential harness. <i>(Done: added to <code>tools/selfhost/selfhost_lex_parity.sh</code> + <code>plan1_p2_r9_8_selfhost_lexer_json_streams_large_files_byte_identical</code>)</i></label></li>
+      </ul>
+      <div class="prompt-box">
+        <span>Next-session command: <code>Phase 3 /goal — fix V9, V10, V11, and V12 from plan1.html</code></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- =================================================================== -->
+  <!-- PHASE 3 -->
+  <!-- =================================================================== -->
+  <section id="phase-3">
+    <div class="phase-head ph-cyan">
+      <div>
+        <div class="phase-title">Phase 3 — Hygiene, Edge-Case Hardening &amp; Documentation Fixes (P3)</div>
+        <div class="phase-sub">Clear all 11 P3 hygiene and documentation discrepancies (V9–V15 and R9-4–R9-7) in one clean sweep.</div>
+      </div>
+      <div class="phase-prog"><div class="sbar"><i id="bar-p3"></i></div><span class="snum" id="num-p3">0/0</span></div>
+    </div>
+
+    <div class="card" data-sev="p3">
+      <div class="fhead">
+        <span class="id-pill">V9–V11 · R9-5</span>
+        <span class="sev sv-p3">P3 Code Fixes</span>
+        <span>Bounded channels, Windows reserved devices, CSV formula neutralization &amp; ring_buffer cap</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Target Files:</b> <code>src/value/collections/</code>, <code>src/stdlib/file.rs</code>, <code>src/stdlib/csv.rs</code>, <code>src/stdlib/mod.rs</code></div>
+        <div><b>Verification:</b> Targeted unit tests on <code>tree</code> + <code>vm</code> + Windows device check</div>
+      </div>
+      <ul class="items" data-sec="p3">
+        <li><input type="checkbox" id="p3_1"><label for="p3_1"><b>V9:</b> Honor <code>channel(n)</code> bounded capacity (block/backpressure on send when full, <code>try_send</code> returns false/err; 0 = sync/rendezvous or explicitly documented unbounded) and align <code>docs/CONCURRENCY.md</code> + examples.</label></li>
+        <li><input type="checkbox" id="p3_2"><label for="p3_2"><b>V10:</b> Reject Windows reserved device filenames (<code>CON</code>, <code>PRN</code>, <code>AUX</code>, <code>NUL</code>, <code>COM1–COM9</code>, <code>LPT1–LPT9</code>) in <code>src/stdlib/file.rs</code> so <code>write_file("com1", ...)</code> returns a clean <code>err(...)</code> instead of silent data loss.</label></li>
+        <li><input type="checkbox" id="p3_3"><label for="p3_3"><b>V11:</b> Add optional CSV formula-injection neutralization (<code>sanitize = true</code> escaping leading <code>=</code>, <code>+</code>, <code>-</code>, <code>@</code>, <code>\t</code>, <code>\r</code>) in <code>src/stdlib/csv.rs</code> + document in <code>SECURITY.md</code>.</label></li>
+        <li><input type="checkbox" id="p3_4"><label for="p3_4"><b>R9-5:</b> Enforce a documented max capacity cap (<code>16,777,216</code>, matching <code>matrix</code>/<code>bytes</code>) in <code>ring_buffer(cap)</code> constructor so <code>ring_buffer(i64max)</code> returns a clean error.</label></li>
+      </ul>
+    </div>
+
+    <div class="card" data-sev="p3">
+      <div class="fhead">
+        <span class="id-pill">V12–V15 · R9-4,6,7</span>
+        <span class="sev sv-p3">P3 Docs &amp; Spec</span>
+        <span>Exact contract documentation updates &amp; stale audit-claim corrections</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Target Files:</b> <code>SECURITY.md</code>, <code>docs/STANDARD_LIBRARY.md</code>, <code>docs/GRAMMAR.md</code>, <code>docs/GC.md</code>, <code>docs/AUDIT_REPORT.md</code>, <code>docs/html/doc.html</code></div>
+        <div><b>Verification:</b> <code>node tools/docs/verify_doc_claims.js</code> &amp; <code>verify_dev_snippets.js</code></div>
+      </div>
+      <ul class="items" data-sec="p3">
+        <li><input type="checkbox" id="p3_5"><label for="p3_5"><b>V12:</b> Document Windows NTFS Alternate Data Streams (<code>file.txt:ads</code>) behavior in FS docs &amp; <code>SECURITY.md</code> (sandbox-confined to basedir, writable, invisible to <code>list_dir</code>/<code>file_size</code>).</label></li>
+        <li><input type="checkbox" id="p3_6"><label for="p3_6"><b>V13:</b> Document raw-byte map key comparison (NFC vs NFD distinct) and point to <code>unicode_normalize</code> / <code>unicode_equal</code> for canonical keys.</label></li>
+        <li><input type="checkbox" id="p3_7"><label for="p3_7"><b>V14:</b> Document static-only checking of container type annotations (<code>list&lt;int&gt;</code>) clearly in <code>docs/GRAMMAR.md</code> and <code>docs/html/doc.html</code> (or tighten runtime check if requested).</label></li>
+        <li><input type="checkbox" id="p3_8"><label for="p3_8"><b>V15:</b> Update <code>SECURITY.md</code> TOCTOU paragraph — replace the stale "200,000-iteration race produced 0 escapes" sentence with honest inherent-TOCTOU guidance citing the measured <code>966/6000</code> junction-swap race.</label></li>
+        <li><input type="checkbox" id="p3_9"><label for="p3_9"><b>R9-4:</b> Document (or unify) container slice bounds behavior (<code>bytes.slice</code>/<code>vector.slice</code> clamp vs <code>list.slice</code>/<code>str.slice</code> throw) in <code>docs/DATA_STRUCTURES.md</code> &amp; <code>docs/STANDARD_LIBRARY.md</code>.</label></li>
+        <li><input type="checkbox" id="p3_10"><label for="p3_10"><b>R9-6:</b> Refresh <code>AUDIT_REPORT.md §6</code> so it accurately reflects <code>GC.md</code> v1.2 (all container types including tree/graph/heap/matrix ARE traced by the cycle GC).</label></li>
+        <li><input type="checkbox" id="p3_11"><label for="p3_11"><b>R9-7:</b> Tighten <code>gc_collect()</code> quiescence gate or document timing-dependence while spawned tasks are tearing down.</label></li>
+      </ul>
+      <div class="prompt-box">
+        <span>Next-session command: <code>Phase 3 /goal — fix V9–V15 and R9-4–R9-7 from plan1.html</code></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- =================================================================== -->
+  <!-- PHASE 4 -->
+  <!-- =================================================================== -->
+  <section id="phase-4">
+    <div class="phase-head ph-indigo">
+      <div>
+        <div class="phase-title">Phase 4 — Horizon H0: Ship v1.6.0 (Release Gate, Language Tail, Fuzzing &amp; Docs)</div>
+        <div class="phase-sub">From <code>checklist.html §D</code> — lock install-parity, clear remaining P1/P2 language tail, run fuzzers, and bring the docs ledger to 100%.</div>
+      </div>
+      <div class="phase-prog"><div class="sbar"><i id="bar-p4"></i></div><span class="snum" id="num-p4">0/0</span></div>
+    </div>
+
+    <div class="card" data-sev="road">
+      <div class="fhead">
+        <span class="id-pill">H0</span>
+        <span class="sev sv-road">Release 1.6.0</span>
+        <span>Finish core backlog &amp; lock the release quality pipeline</span>
+      </div>
+      <ul class="items" data-sec="p4">
+        <li><input type="checkbox" id="p4_1"><label for="p4_1"><b>Install-parity gate:</b> Wire build → fresh install → 16-point acceptance matrix into the release pipeline (no DONE without install-verified timestamp).</label></li>
+        <li><input type="checkbox" id="p4_2"><label for="p4_2"><b>ID-keyed CHANGELOG:</b> Publish release changelog keyed to finding IDs (V1–V15, R9-1–R9-9) with repo-vs-install verification status.</label></li>
+        <li><input type="checkbox" id="p4_3"><label for="p4_3"><b>Core P1/P2 language tail:</b> <code>channel.close()</code> / EOF semantics · <code>protected</code> or documented inheritance rules · named args on user functions · <code>check --json</code> always-emit · truthiness table · snapshot iteration policy · spawn docs reconciliation.</label></li>
+        <li><input type="checkbox" id="p4_4"><label for="p4_4"><b>Performance tail (OP-series):</b> Measured V8-gap optimizations in impact order, gated with <code>bench --compare</code> before/after evidence (GR-2).</label></li>
+        <li><input type="checkbox" id="p4_5"><label for="p4_5"><b>Continuous machine fuzzing:</b> Run <code>fuzz/</code> targets 24h+ each on lexer, parser, JSON, CBOR, and regex; fix any discovered crashes; re-fuzz clean.</label></li>
+        <li><input type="checkbox" id="p4_6"><label for="p4_6"><b>Docs truth sweep:</b> Diff remaining ~30 unverified doc files against actual binary behavior until docs-verification ledger hits 100%.</label></li>
+        <li><input type="checkbox" id="p4_7"><label for="p4_7"><b>H0 Readiness Check:</b> 0 open P0/P1 + fuzz-clean parsers + docs ledger 100% (final full <code>gate.sh</code> / <code>difftest.sh</code> / Stage 1–3 selfhost / fresh-install verification runs once in <b>Phase 7</b>).</label></li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- =================================================================== -->
+  <!-- PHASE 5 -->
+  <!-- =================================================================== -->
+  <section id="phase-5">
+    <div class="phase-head ph-indigo">
+      <div>
+        <div class="phase-title">Phase 5 — Horizon H1: Enterprise Credibility &amp; Platform Audits</div>
+        <div class="phase-sub">From <code>checklist.html §E</code> — audit previously unaudited surfaces and prove cross-platform parity.</div>
+      </div>
+      <div class="phase-prog"><div class="sbar"><i id="bar-p5"></i></div><span class="snum" id="num-p5">0/0</span></div>
+    </div>
+
+    <div class="card" data-sev="road">
+      <div class="fhead">
+        <span class="id-pill">H1</span>
+        <span class="sev sv-road">Credibility</span>
+        <span>Audit FFI, live networking, multi-OS installers, WASM differential, LSP/debugger &amp; supply chain</span>
+      </div>
+      <ul class="items" data-sec="p5">
+        <li><input type="checkbox" id="p5_1"><label for="p5_1"><b>FFI deep audit:</b> Boundary memory safety, ABI mismatches, vendored linkage, differential tests per <code>extern fn</code> pattern, and ASan/UBSan in CI.</label></li>
+        <li><input type="checkbox" id="p5_2"><label for="p5_2"><b>Live network suite:</b> Loopback HTTP/TCP/WS/SMTP/FTP stress suite — TLS, redirects, partial reads, and 1,000-connection load test.</label></li>
+        <li><input type="checkbox" id="p5_3"><label for="p5_3"><b>Platform matrix:</b> macOS + Linux installers, Windows MSIX/Store packaging, long-path/Unicode FS edge tests in CI matrix.</label></li>
+        <li><input type="checkbox" id="p5_4"><label for="p5_4"><b>WASM differential:</b> Full corpus <code>wasm32</code> vs <code>vm</code> vs <code>tree</code> vs <code>AOT</code>; hostile-wasm bundles; size/startup budgets.</label></li>
+        <li><input type="checkbox" id="p5_5"><label for="p5_5"><b>LSP + debugger conformance:</b> JSON-RPC edge cases, VS Code extension integration, debug stepping semantics differential.</label></li>
+        <li><input type="checkbox" id="p5_6"><label for="p5_6"><b>Supply chain:</b> <code>cargo audit</code> in CI, live <code>spkm</code>/<code>spkg</code> registry trust &amp; mirror failover soak, CVE release gate, crypto vs NIST test vectors.</label></li>
+        <li><input type="checkbox" id="p5_7"><label for="p5_7"><b>Exit artifact:</b> Signed "Enterprise readiness" evidence table.</label></li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- =================================================================== -->
+  <!-- PHASE 6 -->
+  <!-- =================================================================== -->
+  <section id="phase-6">
+    <div class="phase-head ph-green">
+      <div>
+        <div class="phase-title">Phase 6 — External Ecosystem Packages (H2 Research &amp; H3 ML — Out of Core)</div>
+        <div class="phase-sub">From <code>checklist.html §F &amp; §G</code> — built as external packages via <code>spkm add</code> / <code>spid3r-spkg.github.io</code> (NOT core <code>stdlib</code>).</div>
+      </div>
+      <div class="phase-prog"><div class="sbar"><i id="bar-p6"></i></div><span class="snum" id="num-p6">0/0</span></div>
+    </div>
+
+    <div class="callout c-amber">
+      <b>Constitution Guard (<code>AGENTS.md §0.2 #4</code>):</b> DataFrames, plotting frameworks, notebook UX, and ML/ONNX/Autodiff engines are <b>strictly forbidden inside core <code>src/stdlib/</code></b> (just as Python keeps <code>pandas</code>, <code>matplotlib</code>, <code>numpy</code>, and <code>pytorch</code> external on PyPI). Build these as separate repositories published to <code>spid3r-spkg.github.io</code> using Spid3r's existing C FFI (<code>extern fn</code>), BLAS vectors/matrices, and <code>gui</code> primitives.
+    </div>
+
+    <div class="card" data-sev="road">
+      <div class="fhead">
+        <span class="id-pill">H2 · External</span>
+        <span class="sev sv-ext">External Packages</span>
+        <span>Research ecosystem packages (3–9 months)</span>
+      </div>
+      <ul class="items" data-sec="p6">
+        <li><input type="checkbox" id="p6_1"><label for="p6_1"><code>spid3r-linalg</code>: BLAS/LAPACK FFI bindings, seeded RNG distributions, complex numbers, statistics.</label></li>
+        <li><input type="checkbox" id="p6_2"><label for="p6_2"><code>spid3r-dataframe</code>: Group-by / join / pivot + Parquet I/O via vendored C/Rust FFI lib.</label></li>
+        <li><input type="checkbox" id="p6_3"><label for="p6_3"><code>spid3r-plot</code>: SVG/HTML charts (line, scatter, hist, heatmap; PNG/SVG export) powered by Spid3r GUI.</label></li>
+        <li><input type="checkbox" id="p6_4"><label for="p6_4"><code>spid3r-notebook</code>: Cell-based interactive REPL with persisted state, inline rendering, and export.</label></li>
+        <li><input type="checkbox" id="p6_5"><label for="p6_5"><code>spid3r-pybridge</code>: FFI interop with NumPy/Pandas + <code>.npy</code>/<code>.npz</code>/<code>.parquet</code> interchange.</label></li>
+        <li><input type="checkbox" id="p6_6"><label for="p6_6"><b>H2 Exit Test:</b> End-to-end load → dataframe → linalg/FFT → plot → export workflow installed cleanly via <code>spkm add</code>.</label></li>
+      </ul>
+    </div>
+
+    <div class="card" data-sev="road">
+      <div class="fhead">
+        <span class="id-pill">H3 · External</span>
+        <span class="sev sv-ext">External Packages</span>
+        <span>ML ecosystem packages (9–18 months)</span>
+      </div>
+      <ul class="items" data-sec="p6">
+        <li><input type="checkbox" id="p6_7"><label for="p6_7"><code>spid3r-onnx</code> (Strategy A): Wrap ONNX Runtime via <code>extern fn</code> for immediate CPU/GPU inference.</label></li>
+        <li><input type="checkbox" id="p6_8"><label for="p6_8"><code>spid3r-tensor</code> + <code>spid3r-autograd</code> (Strategy B): Broadcast-checked tensor package, reverse-mode autodiff, GPU backend trait, dataloaders, mixed precision.</label></li>
+        <li><input type="checkbox" id="p6_9"><label for="p6_9"><b>Gating Benchmarks:</b> Publish matmul GB/s, training step, and dataloader throughput vs PyTorch before claiming ML readiness.</label></li>
+        <li><input type="checkbox" id="p6_10"><label for="p6_10"><b>H3 Exit Tests:</b> Fine-tune an ONNX model with ORT acceleration (A) and train a small CNN with in-language gradients (B).</label></li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- =================================================================== -->
+  <!-- PHASE 7 -->
+  <!-- =================================================================== -->
+  <section id="phase-7">
+    <div class="phase-head ph-green">
+      <div>
+        <div class="phase-title">Phase 7 — Final End-of-Session Deep Standing Gates &amp; Install Parity (Like <code>plan.html</code> Phase 6)</div>
+        <div class="phase-sub">Run <b>once at the very end</b> after all coding tasks are done — full repo gates, Stage 1/2/3 selfhost parity, <code>wasm32</code> release parity, all Round 8 + 9 regression probes, and fresh-install acceptance.</div>
+      </div>
+      <div class="phase-prog"><div class="sbar"><i id="bar-p7"></i></div><span class="snum" id="num-p7">0/0</span></div>
+    </div>
+
+    <div class="card" data-sev="road">
+      <div class="fhead">
+        <span class="id-pill">G1–G9</span>
+        <span class="sev sv-road">Final Deep Gate</span>
+        <span>Complete release sign-off checklist (run after all coding phases complete)</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Scope:</b> Consolidates every slow/heavy gate deferred during Phases 1–5 (<code>GR-3</code>) plus all standing monitors from <code>checklist.html §H</code> and <code>report.html §5</code>.</div>
+        <div><b>Target Tools:</b> <code>tools/ci/</code>, <code>tools/selfhost/</code>, <code>tools/wasm/</code>, <code>tools/docs/</code>, <code>tools/release/</code>, <code>tools/bench/</code></div>
+      </div>
+      <ul class="items" data-sec="p7">
+        <li><input type="checkbox" id="p7_1"><label for="p7_1"><b>G1 · Lint &amp; Feature Matrix:</b> <code>cargo fmt --check</code>, <code>cargo clippy --all-targets --features native -- -D warnings</code>, <code>cargo clippy --target wasm32-unknown-unknown --lib --no-default-features -- -D warnings</code>, and <code>cargo check --no-default-features --all-targets</code>.</label></li>
+        <li><input type="checkbox" id="p7_2"><label for="p7_2"><b>G2 · Full Rust Workspace Test Suite:</b> <code>cargo test --features native</code> (all unit tests, integration suites, and doc-tests — 0 failures).</label></li>
+        <li><input type="checkbox" id="p7_3"><label for="p7_3"><b>G3 · Unsafe &amp; Security Boundary Gate:</b> <code>python tools/ci/check_unsafe_safety.py</code> (14 allowlisted files, every <code>unsafe</code> paired with <code>// SAFETY:</code>).</label></li>
+        <li><input type="checkbox" id="p7_4"><label for="p7_4"><b>G4 · Full CI Gate &amp; Cross-Engine Differential:</b> <code>tools/ci/gate.sh</code> (<code>default</code>, <code>gui</code>, <code>native</code>, <code>native+gui</code>, release build) &amp; <code>tools/ci/difftest.sh</code> (<code>ALL EXAMPLES MATCH</code>).</label></li>
+        <li><input type="checkbox" id="p7_5"><label for="p7_5"><b>G5 · Stage 1/2/3 Selfhost Parity:</b> <code>MANIFEST.sha256</code> verify, semantic &amp; lowering parity, 3-way bootstrap object/metadata match, Stage 2/3 <code>native -o</code> match, and <code>R9-8</code> 1M-line large-file lexer parity.</label></li>
+        <li><input type="checkbox" id="p7_6"><label for="p7_6"><b>G6 · WebAssembly Release &amp; Embedded Check:</b> <code>cargo build --target wasm32-unknown-unknown --release --lib --no-default-features</code> + <code>test_wasm_runtime.js</code>, <code>test_playground_presets.js</code>, and <code>test_wasm_embedded.js --against ...</code>.</label></li>
+        <li><input type="checkbox" id="p7_7"><label for="p7_7"><b>G7 · Documentation &amp; Snippet Verification:</b> <code>node tools/docs/verify_doc_claims.js</code> (0 failures) &amp; <code>node tools/docs/verify_dev_snippets.js</code> (0 errors).</label></li>
+        <li><input type="checkbox" id="p7_8"><label for="p7_8"><b>G8 · Adversarial Probe &amp; Soak Re-Verification:</b> Re-run all Round 8 probes (<code>V1–V15</code>), all Round 9 probes (<code>R9-1–R9-9</code>), and 100× <code>selfhost fmt</code> + multi-task storm soaks against final <code>target\release\spid3r.exe</code> — confirm <b>ALL HELD</b>.</label></li>
+        <li><input type="checkbox" id="p7_9"><label for="p7_9"><b>G9 · Fresh-Install Parity, Benchmarks &amp; Host Audit:</b> Isolated <code>runtime_artifact.sh package</code> + <code>spid3r verify-runtime</code> + 16-point acceptance matrix + <code>spid3r bench --compare</code> / <code>tools/bench/phase0_bench.py</code> (GR-2) + host-level check (8.3 volumes, WebView2/WebKit, <code>Engine::deny</code>, cross-process TOCTOU).</label></li>
+      </ul>
+      <div class="prompt-box">
+        <span>Final-session command: <code>Phase 7 /goal — run all G1–G9 final deep gates &amp; install parity from plan1.html</code></span>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span><code>plan1.html</code> · Generated 2026-12-04 · Combined from <code>Language Report/report.html</code> (Rounds 8+9) + <code>Language Report/checklist.html</code></span>
+    <span>Code-verified against <code>spid3r</code> HEAD <code>67160de</code> · Checkbox state persisted locally</span>
+  </footer>
+
+</div>
+
+<script>
+(function () {
+  var KEY = 'spid3r_plan1_checks_v1';
+  var THEME_KEY = 'spid3r-plan1-theme';
+  var boxes = [].slice.call(document.querySelectorAll('.items input[type="checkbox"]'));
+  var cards = [].slice.call(document.querySelectorAll('.card[data-sev]'));
+  var fbtns = [].slice.call(document.querySelectorAll('.fbtn'));
+  var state = {};
+
+  try { state = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (_) { state = {}; }
+  function save() { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (_) {} }
+
+  function refresh() {
+    var secs = {};
+    boxes.forEach(function (b) {
+      var ul = b.closest('.items');
+      var sec = ul ? ul.getAttribute('data-sec') : 'other';
+      secs[sec] = secs[sec] || [0, 0];
+      secs[sec][1]++;
+      if (b.checked) secs[sec][0]++;
+      var li = b.closest('li');
+      if (li) li.classList.toggle('done', b.checked);
+    });
+    var done = 0, total = 0;
+    Object.keys(secs).forEach(function (s) {
+      var d = secs[s][0], t = secs[s][1];
+      done += d; total += t;
+      var bar = document.getElementById('bar-' + s);
+      var num = document.getElementById('num-' + s);
+      if (bar) bar.style.width = (t ? (100 * d / t) : 0) + '%';
+      if (num) num.textContent = d + '/' + t;
+    });
+    var pct = total ? Math.round(100 * done / total) : 0;
+    document.getElementById('gfill').style.width = (total ? (100 * done / total) : 0) + '%';
+    document.getElementById('gnum').textContent = done + ' / ' + total + ' steps done (' + pct + '%)';
+  }
+
+  boxes.forEach(function (b) {
+    // Always honor HTML `checked` attributes set by completed phases so
+    // empty/stale browser localStorage never unchecks finished items.
+    b.checked = b.defaultChecked || !!state[b.id];
+    b.addEventListener('change', function () {
+      state[b.id] = b.checked;
+      save();
+      refresh();
+    });
+  });
+
+  fbtns.forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var f = btn.getAttribute('data-filter');
+      fbtns.forEach(function (x) { x.classList.toggle('active', x === btn); });
+      cards.forEach(function (c) {
+        var sev = c.getAttribute('data-sev');
+        c.classList.toggle('hidden', f !== 'all' && sev !== f);
+      });
+    });
+  });
+
+  document.getElementById('themeBtn').addEventListener('click', function () {
+    var cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', cur);
+    try { localStorage.setItem(THEME_KEY, cur); } catch (_) {}
+  });
+
+  document.getElementById('resetBtn').addEventListener('click', function () {
+    if (!confirm('Reset manual checkboxes in plan1.html?')) return;
+    state = {};
+    save();
+    boxes.forEach(function (b) { b.checked = b.defaultChecked; });
+    refresh();
+  });
+
+  refresh();
+})();
+</script>
+</body>
+</html>

@@ -712,6 +712,7 @@ fn n_msgpack_encode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String>
     }
     let mut out = Vec::new();
     msgpack_encode_into(&args[0], &mut out, 0)?;
+    crate::budget::charge_active_budget_bytes(out.len())?;
     Ok(Value::Bytes(new_ref(out)))
 }
 
@@ -723,9 +724,11 @@ fn n_msgpack_decode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String>
         ));
     }
     let data = bytes_arg(&args[0], "msgpack_decode")?;
+    crate::budget::charge_active_budget_bytes(data.len())?;
     let mut r = Reader::new(&data);
     match msgpack_decode_from(&mut r, 0) {
         Ok(v) => Ok(Value::ok(v)),
+        Err(e) if crate::budget::is_budget_exhausted_err(&e) => Err(e),
         Err(e) => Ok(Value::err(Value::Str(e.into()))),
     }
 }
@@ -739,6 +742,7 @@ fn n_cbor_encode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     }
     let mut out = Vec::new();
     cbor_encode_into(&args[0], &mut out, 0)?;
+    crate::budget::charge_active_budget_bytes(out.len())?;
     Ok(Value::Bytes(new_ref(out)))
 }
 
@@ -750,9 +754,11 @@ fn n_cbor_decode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         ));
     }
     let data = bytes_arg(&args[0], "cbor_decode")?;
+    crate::budget::charge_active_budget_bytes(data.len())?;
     let mut r = Reader::new(&data);
     match cbor_decode_from(&mut r, 0) {
         Ok(v) => Ok(Value::ok(v)),
+        Err(e) if crate::budget::is_budget_exhausted_err(&e) => Err(e),
         Err(e) => Ok(Value::err(Value::Str(e.into()))),
     }
 }
@@ -781,6 +787,7 @@ fn n_pb_encode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         };
         pb_encode_field(&mut out, field, v, 0)?;
     }
+    crate::budget::charge_active_budget_bytes(out.len())?;
     Ok(Value::Bytes(new_ref(out)))
 }
 
@@ -789,6 +796,7 @@ fn n_pb_decode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         return Err(format!("pb_decode expects 1 argument, got {}", args.len()));
     }
     let data = bytes_arg(&args[0], "pb_decode")?;
+    crate::budget::charge_active_budget_bytes(data.len())?;
     let mut r = Reader::new(&data);
     let mut pairs: Vec<(MapKey, Value)> = Vec::new();
     match pb_decode_into(&mut r, &mut pairs, 0) {

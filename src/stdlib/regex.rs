@@ -837,12 +837,14 @@ fn regex_compile(pattern: &str) -> Result<Nfa, String> {
 }
 
 pub fn regex_match(pattern: &str, text: &str) -> Result<bool, String> {
+    crate::budget::charge_active_budget_bytes(text.len())?;
     let nfa = regex_compile(pattern)?;
     let chars: Vec<char> = text.chars().collect();
     Ok(nfa.search(&chars, 0)?.is_some())
 }
 
 pub fn regex_find(pattern: &str, text: &str) -> Result<Option<String>, String> {
+    crate::budget::charge_active_budget_bytes(text.len())?;
     let nfa = regex_compile(pattern)?;
     let chars: Vec<char> = text.chars().collect();
     Ok(nfa
@@ -851,6 +853,7 @@ pub fn regex_find(pattern: &str, text: &str) -> Result<Option<String>, String> {
 }
 
 pub fn regex_find_all(pattern: &str, text: &str) -> Result<Vec<String>, String> {
+    crate::budget::charge_active_budget_bytes(text.len())?;
     let nfa = regex_compile(pattern)?;
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
@@ -864,6 +867,7 @@ pub fn regex_find_all(pattern: &str, text: &str) -> Result<Vec<String>, String> 
             if let Some(msg) = crate::budget::active_wall_message() {
                 return Err(msg);
             }
+            crate::budget::charge_active_budget_work(1)?;
         }
         match nfa.search(&chars, pos)? {
             Some((s, e)) => {
@@ -877,6 +881,7 @@ pub fn regex_find_all(pattern: &str, text: &str) -> Result<Vec<String>, String> 
 }
 
 pub fn regex_replace(pattern: &str, text: &str, replacement: &str) -> Result<String, String> {
+    crate::budget::charge_active_budget_bytes(text.len())?;
     let nfa = regex_compile(pattern)?;
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::new();
@@ -888,6 +893,7 @@ pub fn regex_replace(pattern: &str, text: &str, replacement: &str) -> Result<Str
             if let Some(msg) = crate::budget::active_wall_message() {
                 return Err(msg);
             }
+            crate::budget::charge_active_budget_work(1)?;
         }
         match nfa.search(&chars, pos)? {
             Some((s, e)) => {

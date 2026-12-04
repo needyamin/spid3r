@@ -39,7 +39,11 @@ pub struct InvokerGuard(Option<CallbackInvoker>);
 
 impl Drop for InvokerGuard {
     fn drop(&mut self) {
-        CURRENT_INVOKER.with(|c| *c.borrow_mut() = self.0.take());
+        let _ = CURRENT_INVOKER.try_with(|c| {
+            if let Ok(mut slot) = c.try_borrow_mut() {
+                *slot = self.0.take();
+            }
+        });
     }
 }
 
@@ -111,6 +115,13 @@ struct LoopControl {
     cv: Condvar,
     stopped: AtomicBool,
     watcher_count: AtomicUsize,
+    #[cfg(not(target_arch = "wasm32"))]
+    io_watcher_count: AtomicUsize,
+    #[cfg(not(target_arch = "wasm32"))]
+    timer_watcher_count: AtomicUsize,
+    spawned_loop_runners: AtomicUsize,
+    #[cfg(not(target_arch = "wasm32"))]
+    active_timer_callbacks: AtomicUsize,
     sched: Mutex<Option<Arc<sched::Scheduler>>>,
 }
 
@@ -129,6 +140,13 @@ fn control() -> &'static LoopControl {
             cv: Condvar::new(),
             stopped: AtomicBool::new(false),
             watcher_count: AtomicUsize::new(0),
+            #[cfg(not(target_arch = "wasm32"))]
+            io_watcher_count: AtomicUsize::new(0),
+            #[cfg(not(target_arch = "wasm32"))]
+            timer_watcher_count: AtomicUsize::new(0),
+            spawned_loop_runners: AtomicUsize::new(0),
+            #[cfg(not(target_arch = "wasm32"))]
+            active_timer_callbacks: AtomicUsize::new(0),
             sched: Mutex::new(None),
         }
     })
@@ -141,14 +159,40 @@ fn send_cmd(cmd: LoopCmd) {
     wake_pipe();
 }
 
-/// True when the event loop currently has at least one armed socket or timer
-/// watcher. Consulted by the scheduler deadlock watchdog so waiting for a
-/// pending timer/socket callback is never misclassified as a deadlock (`R4`).
+/// True when the event loop currently has at least one armed socket/I/O watcher
+/// (`on_readable`/`on_writable`). Consulted by the deadlock watchdog (`V2`).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn has_active_watchers() -> bool {
+pub(crate) fn has_io_watchers() -> bool {
     CONTROL
         .get()
-        .is_some_and(|ctl| ctl.watcher_count.load(Ordering::SeqCst) > 0)
+        .is_some_and(|ctl| ctl.io_watcher_count.load(Ordering::SeqCst) > 0)
+}
+
+/// True when the event loop currently has at least one armed timer watcher
+/// (`on_timer`). Consulted by the deadlock watchdog (`V2`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn has_timer_watchers() -> bool {
+    CONTROL
+        .get()
+        .is_some_and(|ctl| ctl.timer_watcher_count.load(Ordering::SeqCst) > 0)
+}
+
+/// Number of spawned scheduler worker tasks currently parked inside `event_loop_run()`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn spawned_loop_runners() -> usize {
+    CONTROL
+        .get()
+        .map(|ctl| ctl.spawned_loop_runners.load(Ordering::SeqCst))
+        .unwrap_or(0)
+}
+
+/// Number of timer callbacks currently executing on the scheduler pool.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn active_timer_callbacks() -> usize {
+    CONTROL
+        .get()
+        .map(|ctl| ctl.active_timer_callbacks.load(Ordering::SeqCst))
+        .unwrap_or(0)
 }
 
 /// Inspect the accepted `(min_arity, max_arity)` of an event-loop callback, or
@@ -253,13 +297,24 @@ fn dispatch_socket_cb(id: i64, cb: Value, invoker: CallbackInvoker, is_write: bo
 
 #[cfg(not(target_arch = "wasm32"))]
 fn dispatch_timer_cb(id: i64, cb: Value, invoker: CallbackInvoker) {
-    let sched = control()
+    let ctl = control();
+    let sched = ctl
         .sched
         .lock()
         .unwrap()
         .clone()
         .unwrap_or_else(sched::Scheduler::shared);
+    ctl.active_timer_callbacks.fetch_add(1, Ordering::SeqCst);
     sched.spawn_job(Box::new(move || {
+        struct TimerCbGuard;
+        impl Drop for TimerCbGuard {
+            fn drop(&mut self) {
+                if let Some(c) = CONTROL.get() {
+                    c.active_timer_callbacks.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
+        let _guard = TimerCbGuard;
         let cb_args = if callback_takes_zero_args(&cb) {
             Vec::new()
         } else {
@@ -288,8 +343,12 @@ fn prune_stale_watchers(w: &mut Watchers) {
 #[cfg(not(target_arch = "wasm32"))]
 fn sync_watcher_count(w: &mut Watchers) {
     prune_stale_watchers(w);
-    let n = w.read.len() + w.write.len() + w.timers.len();
+    let io_n = w.read.len() + w.write.len();
+    let timer_n = w.timers.len();
+    let n = io_n + timer_n;
     let ctl = control();
+    ctl.io_watcher_count.store(io_n, Ordering::SeqCst);
+    ctl.timer_watcher_count.store(timer_n, Ordering::SeqCst);
     ctl.watcher_count.store(n, Ordering::SeqCst);
     if n == 0 {
         ctl.cv.notify_all();
@@ -363,7 +422,7 @@ fn drain_cmds(rx: &Receiver<LoopCmd>, w: &mut Watchers) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn fire_due_timers(w: &mut Watchers) {
-    let fired = timer::pop_expired(sched::now_ms());
+    let fired = timer::pop_expired_watched(sched::now_ms());
     for tid in fired {
         if let Some((cb, invoker)) = w.timers.get(&tid).cloned() {
             if !timer::is_pending(tid) {
@@ -848,6 +907,7 @@ fn n_on_timer(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     }
     validate_event_cb("on_timer", &args[1])?;
     let invoker = current_invoker()?;
+    timer::mark_watched(id);
     send_cmd(LoopCmd::WatchTimer {
         id,
         cb: args[1].clone(),
@@ -886,6 +946,21 @@ fn n_event_loop_run(ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
     // Park inside `enter_blocked()` (never `enter_untimed_park`) so GC
     // quiescence and the deadlock watchdog are never blocked while the loop
     // waits for stop or process shutdown.
+    struct RunnerGuard(bool);
+    impl Drop for RunnerGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                if let Some(c) = CONTROL.get() {
+                    c.spawned_loop_runners.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+    let in_worker = sched::in_spawned_task();
+    if in_worker {
+        ctl.spawned_loop_runners.fetch_add(1, Ordering::SeqCst);
+    }
+    let _runner_guard = RunnerGuard(in_worker);
     let _blocked = sched::enter_blocked();
     let mut r = ctl.running.lock().unwrap();
     *r = true;

@@ -21,6 +21,7 @@ use super::{want_int, NativeDef};
 struct TimerEntry {
     deadline_ms: i64,
     interval_ms: Option<i64>,
+    watched: bool,
 }
 
 #[derive(Default)]
@@ -45,6 +46,7 @@ fn schedule(delay_ms: i64, interval_ms: Option<i64>) -> i64 {
         TimerEntry {
             deadline_ms,
             interval_ms,
+            watched: false,
         },
     );
     g.heap.push(Reverse((deadline_ms, id)));
@@ -53,6 +55,14 @@ fn schedule(delay_ms: i64, interval_ms: Option<i64>) -> i64 {
 
 pub fn is_pending(id: i64) -> bool {
     state().lock().unwrap().entries.contains_key(&id)
+}
+
+/// Mark a pending timer as owned by `on_timer()` on the event loop so manual
+/// `timer_check()` calls in other tasks never steal or drop its callback (`V3`).
+pub fn mark_watched(id: i64) {
+    if let Some(e) = state().lock().unwrap().entries.get_mut(&id) {
+        e.watched = true;
+    }
 }
 
 /// Earliest active timer deadline in `sched::now_ms()` units, if any.
@@ -70,11 +80,13 @@ pub fn next_deadline_ms() -> Option<i64> {
     None
 }
 
-/// Pop and return all timer IDs whose deadline is `<= now`, in `(deadline, id)`
-/// order. One-shot timers are removed; interval timers are rescheduled for
-/// `now + period_ms`.
-pub fn pop_expired(now: i64) -> Vec<i64> {
+/// Pop and return expired timer IDs filtered by `want_watched`:
+/// - `Some(true)`: event-loop `on_timer` callbacks only
+/// - `Some(false)`: manual `timer_check()` timers only
+/// - `None`: all timers
+fn pop_expired_filtered(now: i64, want_watched: Option<bool>) -> Vec<i64> {
     let mut fired = Vec::new();
+    let mut deferred = Vec::new();
     let mut g = state().lock().unwrap();
     while let Some(&Reverse((dl, id))) = g.heap.peek() {
         if dl > now {
@@ -87,6 +99,12 @@ pub fn pop_expired(now: i64) -> Vec<i64> {
         if entry.deadline_ms != dl {
             continue; // stale heap entry
         }
+        if let Some(w) = want_watched {
+            if entry.watched != w {
+                deferred.push(Reverse((dl, id)));
+                continue;
+            }
+        }
         fired.push(id);
         if let Some(period) = entry.interval_ms {
             let next_dl = now.saturating_add(period);
@@ -98,7 +116,26 @@ pub fn pop_expired(now: i64) -> Vec<i64> {
             g.entries.remove(&id);
         }
     }
+    for item in deferred {
+        g.heap.push(item);
+    }
     fired
+}
+
+/// Pop expired timers registered with `on_timer()` (event loop path).
+pub fn pop_expired_watched(now: i64) -> Vec<i64> {
+    pop_expired_filtered(now, Some(true))
+}
+
+/// Pop expired timers NOT registered with `on_timer()` (`timer_check()` path).
+pub fn pop_expired_unwatched(now: i64) -> Vec<i64> {
+    pop_expired_filtered(now, Some(false))
+}
+
+/// Pop all expired timers (retained for compatibility).
+#[allow(dead_code)]
+pub fn pop_expired(now: i64) -> Vec<i64> {
+    pop_expired_filtered(now, None)
 }
 
 pub fn native_defs() -> Vec<NativeDef> {
@@ -148,7 +185,7 @@ fn n_timer_pending(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
 
 fn n_timer_check(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     collections::want("timer_check", &args, 0)?;
-    let fired = pop_expired(sched::now_ms());
+    let fired = pop_expired_unwatched(sched::now_ms());
     let vals: Vec<Value> = fired.into_iter().map(Value::Int).collect();
     collections::construct("list", vals)
 }

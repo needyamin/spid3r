@@ -455,9 +455,17 @@ impl FeedbackVector {
     /// Cheap saturating increment of function call count (no RMW bus lock).
     #[inline(always)]
     pub fn bump_call(&self) -> u32 {
+        self.bump_call_capped(u32::MAX)
+    }
+
+    /// Saturating call-count increment that becomes a pure read-only load once
+    /// `cap` is reached, preventing cross-core MESI cache-line ping-pong on
+    /// hot shared functions (`R9-1`).
+    #[inline(always)]
+    pub fn bump_call_capped(&self, cap: u32) -> u32 {
         let cur = self.call_count.load(Ordering::Relaxed);
-        if cur < u32::MAX {
-            let next = cur + 1;
+        if cur < cap {
+            let next = cur.saturating_add(1).min(cap);
             self.call_count.store(next, Ordering::Relaxed);
             next
         } else {
@@ -468,9 +476,17 @@ impl FeedbackVector {
     /// Cheap saturating increment of loop back-edge count (no RMW bus lock).
     #[inline(always)]
     pub fn bump_backedge(&self) -> u32 {
+        self.add_backedges_capped(1, u32::MAX)
+    }
+
+    /// Batched saturating loop back-edge increment that becomes a pure
+    /// read-only load once `cap` is reached, eliminating cross-core MESI
+    /// cache-line contention in parallel loops (`R9-1`).
+    #[inline(always)]
+    pub fn add_backedges_capped(&self, delta: u32, cap: u32) -> u32 {
         let cur = self.loop_backedges.load(Ordering::Relaxed);
-        if cur < u32::MAX {
-            let next = cur + 1;
+        if cur < cap {
+            let next = cur.saturating_add(delta).min(cap);
             self.loop_backedges.store(next, Ordering::Relaxed);
             next
         } else {

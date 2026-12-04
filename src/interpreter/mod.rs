@@ -344,8 +344,20 @@ impl Interp {
         {
             let result = std::thread::scope(|s| {
                 let handle = std::thread::Builder::new()
+                    .name("spid3r-tree-run".to_string())
                     .stack_size(RUN_STACK_BYTES)
-                    .spawn_scoped(s, || self.run_program_inner(program))
+                    .spawn_scoped(s, || {
+                        struct ThreadTlsCleanup;
+                        impl Drop for ThreadTlsCleanup {
+                            fn drop(&mut self) {
+                                fast::clear_thread_local_caches();
+                                crate::value::collections::seq::clear_thread_local_pools();
+                                crate::value::gc::flush_local_registry();
+                            }
+                        }
+                        let _tls_cleanup = ThreadTlsCleanup;
+                        self.run_program_inner(program)
+                    })
                     .expect("failed to start the spid3r program thread");
                 match handle.join() {
                     Ok(result) => result,
@@ -1145,6 +1157,8 @@ impl Interp {
                     interp.set_wall_clock(wall_clock);
                     interp.set_mem_limit(mem_limit);
                     interp.max_call_depth = max_depth;
+                    let _inv_guard = crate::stdlib::eventloop::push_invoker(interp.make_invoker());
+                    let _inv_guard = crate::stdlib::eventloop::push_invoker(interp.make_invoker());
                     // A panic in the task releases the task's mutexes (see
                     // `GuardSweep`).
                     let _guard_sweep = GuardSweep {
@@ -1596,6 +1610,8 @@ impl Interp {
                     interp.set_wall_clock(wall_clock);
                     interp.set_mem_limit(mem_limit);
                     interp.max_call_depth = max_depth;
+                    let _inv_guard = crate::stdlib::eventloop::push_invoker(interp.make_invoker());
+                    let _inv_guard = crate::stdlib::eventloop::push_invoker(interp.make_invoker());
                     // A panic in the task releases the task's mutexes (see
                     // `GuardSweep`).
                     let _guard_sweep = GuardSweep {

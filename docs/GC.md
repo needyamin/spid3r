@@ -81,7 +81,12 @@ the shared worker pool. **Gate collection on "no live/queued tasks"** (the
 scheduler's live count is 0 and nothing is queued). When the program is
 single-threaded at the safe point, the counts are stable and the algorithm is
 sound. Programs that use `spawn` simply don't collect until they quiesce (a
-documented, safe restriction — the leak persists while tasks run).
+documented, safe restriction — the leak persists while tasks run). To avoid
+multithreaded lockstep contention during parallel allocation bursts (`R9-1`),
+each worker thread batches tracked-cell registrations and allocation counts in
+its thread-local `LOCAL_REGISTRY` buffer (pruning dead short-lived entries
+locally) and flushes surviving entries into the global `REGISTRY` on batch
+fill, task completion (before releasing `active`), or thread exit.
 
 ## Implementation plan
 

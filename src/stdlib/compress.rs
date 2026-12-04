@@ -11,7 +11,9 @@
 //! Natives: `deflate`/`inflate` (raw), `gzip_compress`/`gunzip`,
 //! `zlib_compress`/`unzlib`, plus the checksums `crc32`/`adler32`.
 
-pub use super::deflate::{deflate_raw, inflate_raw, inflate_raw_with_limit};
+pub use super::deflate::{
+    deflate_raw, inflate_raw, inflate_raw_with_limit, inflate_raw_with_limit_and_hook,
+};
 use crate::value::{new_ref, NativeCtx, Value};
 
 // ------------------------------------------------------------------ checksums
@@ -108,7 +110,11 @@ pub fn gunzip_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
         return Err("gunzip: truncated header".to_string());
     }
     let body = &data[pos..];
-    let out = inflate_raw_with_limit(body, effective_inflate_limit())?;
+    let out = inflate_raw_with_limit_and_hook(
+        body,
+        effective_inflate_limit(),
+        crate::budget::charge_active_budget_bytes,
+    )?;
     // Trailer: CRC32 + ISIZE, little endian, last 8 bytes.
     if data.len() >= 8 {
         let tail = &data[data.len() - 8..];
@@ -157,7 +163,11 @@ pub fn unzlib_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
     if flg & 0x20 != 0 {
         return Err("unzlib: preset dictionaries are not supported".to_string());
     }
-    let out = inflate_raw_with_limit(&data[2..], effective_inflate_limit())?;
+    let out = inflate_raw_with_limit_and_hook(
+        &data[2..],
+        effective_inflate_limit(),
+        crate::budget::charge_active_budget_bytes,
+    )?;
     if data.len() >= 4 {
         let tail = &data[data.len() - 4..];
         let want = u32::from_be_bytes([tail[0], tail[1], tail[2], tail[3]]);
@@ -388,7 +398,11 @@ fn zip_read_with_limit(data: &[u8], total_limit: usize) -> Result<Vec<ZipEntry>,
                 }
                 body.to_vec()
             }
-            8 => inflate_raw_with_limit(body, entry_limit)?,
+            8 => inflate_raw_with_limit_and_hook(
+                body,
+                entry_limit,
+                crate::budget::charge_active_budget_bytes,
+            )?,
             other => {
                 return Err(format!(
                     "zip: entry '{}' uses unsupported method {}",
@@ -445,10 +459,11 @@ fn ok_bytes(data: Vec<u8>) -> Value {
     Value::Bytes(new_ref(data))
 }
 
-fn ok_result(r: Result<Vec<u8>, String>) -> Value {
+fn ok_result(r: Result<Vec<u8>, String>) -> Result<Value, String> {
     match r {
-        Ok(d) => Value::ok(Value::Bytes(new_ref(d))),
-        Err(e) => Value::err(Value::Str(e.into())),
+        Ok(d) => Ok(Value::ok(Value::Bytes(new_ref(d)))),
+        Err(e) if crate::budget::is_budget_exhausted_err(&e) => Err(e),
+        Err(e) => Ok(Value::err(Value::Str(e.into()))),
     }
 }
 
@@ -457,6 +472,7 @@ fn n_crc32(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         return Err(format!("crc32 expects 1 argument, got {}", args.len()));
     }
     let data = input_bytes(&args[0], "crc32")?;
+    crate::budget::charge_active_budget_bytes(data.len())?;
     Ok(Value::Int(crc32_bytes(&data) as i64))
 }
 
@@ -465,6 +481,7 @@ fn n_adler32(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         return Err(format!("adler32 expects 1 argument, got {}", args.len()));
     }
     let data = input_bytes(&args[0], "adler32")?;
+    crate::budget::charge_active_budget_bytes(data.len())?;
     Ok(Value::Int(adler32_bytes(&data) as i64))
 }
 
@@ -473,7 +490,10 @@ fn n_deflate(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         return Err(format!("deflate expects 1 argument, got {}", args.len()));
     }
     let data = input_bytes(&args[0], "deflate")?;
-    Ok(ok_bytes(deflate_raw(&data)))
+    crate::budget::charge_active_budget_bytes(data.len())?;
+    let out = deflate_raw(&data);
+    crate::budget::charge_active_budget_bytes(out.len())?;
+    Ok(ok_bytes(out))
 }
 
 fn n_inflate(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
@@ -481,10 +501,11 @@ fn n_inflate(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         return Err(format!("inflate expects 1 argument, got {}", args.len()));
     }
     let data = input_bytes(&args[0], "inflate")?;
-    Ok(ok_result(inflate_raw_with_limit(
+    ok_result(inflate_raw_with_limit_and_hook(
         &data,
         effective_inflate_limit(),
-    )))
+        crate::budget::charge_active_budget_bytes,
+    ))
 }
 
 fn n_gzip_compress(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
@@ -495,7 +516,10 @@ fn n_gzip_compress(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
         ));
     }
     let data = input_bytes(&args[0], "gzip_compress")?;
-    Ok(ok_bytes(gzip_compress_bytes(&data)))
+    crate::budget::charge_active_budget_bytes(data.len())?;
+    let out = gzip_compress_bytes(&data);
+    crate::budget::charge_active_budget_bytes(out.len())?;
+    Ok(ok_bytes(out))
 }
 
 fn n_gunzip(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
@@ -503,7 +527,8 @@ fn n_gunzip(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         return Err(format!("gunzip expects 1 argument, got {}", args.len()));
     }
     let data = input_bytes(&args[0], "gunzip")?;
-    Ok(ok_result(gunzip_bytes(&data)))
+    crate::budget::charge_active_budget_bytes(data.len())?;
+    ok_result(gunzip_bytes(&data))
 }
 
 fn n_zlib_compress(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
@@ -514,7 +539,10 @@ fn n_zlib_compress(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
         ));
     }
     let data = input_bytes(&args[0], "zlib_compress")?;
-    Ok(ok_bytes(zlib_compress_bytes(&data)))
+    crate::budget::charge_active_budget_bytes(data.len())?;
+    let out = zlib_compress_bytes(&data);
+    crate::budget::charge_active_budget_bytes(out.len())?;
+    Ok(ok_bytes(out))
 }
 
 fn n_unzlib(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
@@ -522,7 +550,8 @@ fn n_unzlib(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         return Err(format!("unzlib expects 1 argument, got {}", args.len()));
     }
     let data = input_bytes(&args[0], "unzlib")?;
-    Ok(ok_result(unzlib_bytes(&data)))
+    crate::budget::charge_active_budget_bytes(data.len())?;
+    ok_result(unzlib_bytes(&data))
 }
 
 fn map_field(
@@ -573,6 +602,7 @@ fn n_zip_create(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             Some(v) => input_bytes(&v, "zip_create")?,
             None => return Err("zip_create: each entry needs a 'data' value".to_string()),
         };
+        crate::budget::charge_active_budget_bytes(data.len())?;
         entries.push(ZipEntry { name, data });
     }
     Ok(ok_bytes(zip_create(&entries)?))
@@ -584,6 +614,7 @@ fn n_zip_read(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         return Err(format!("zip_read expects 1 argument, got {}", args.len()));
     }
     let data = input_bytes(&args[0], "zip_read")?;
+    crate::budget::charge_active_budget_bytes(data.len())?;
     match zip_read(&data) {
         Ok(entries) => {
             let pairs: Vec<(crate::value::MapKey, Value)> = entries
@@ -599,6 +630,7 @@ fn n_zip_read(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
                 crate::value::collections::seq::MapData::from_entries(pairs),
             ))))
         }
+        Err(e) if crate::budget::is_budget_exhausted_err(&e) => Err(e),
         Err(e) => Ok(Value::err(Value::Str(e.into()))),
     }
 }
@@ -609,6 +641,7 @@ fn n_zip_list(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         return Err(format!("zip_list expects 1 argument, got {}", args.len()));
     }
     let data = input_bytes(&args[0], "zip_list")?;
+    crate::budget::charge_active_budget_bytes(data.len())?;
     match zip_read(&data) {
         Ok(entries) => {
             let items: Vec<Value> = entries
@@ -617,6 +650,7 @@ fn n_zip_list(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
                 .collect();
             Ok(Value::ok(crate::value::collections::seq::make_list(items)))
         }
+        Err(e) if crate::budget::is_budget_exhausted_err(&e) => Err(e),
         Err(e) => Ok(Value::err(Value::Str(e.into()))),
     }
 }

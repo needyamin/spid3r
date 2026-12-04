@@ -1321,3 +1321,692 @@ fn main() {{
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
     }
 }
+
+// ============================================================================
+// plan1.html Phase 1 — Round 8 P1 Ship-Blockers (V1, V2, V3, V4)
+// ============================================================================
+
+#[test]
+fn plan1_p1_v1_strict_string_to_bool_cast_fails_closed() {
+    let td = TempDir::new("plan1_v1_bool_cast");
+    let prog = td.write(
+        "v1.matrix",
+        r#"fn main() {
+    assert_eq("false" as bool, false);
+    assert_eq("true" as bool, true);
+    assert_eq(" FALSE " as bool, false);
+    assert_eq("True" as bool, true);
+    assert_eq(1 as bool, true);
+    assert_eq(0 as bool, false);
+
+    // Admin-gate attack pattern must fail closed
+    let admin_flag = "false";
+    let granted = false;
+    if admin_flag as bool {
+        granted = true;
+    }
+    assert_eq(granted, false);
+
+    // Arbitrary strings must throw a catchable conversion error
+    let bad_admin = false;
+    try { let _ = "admin" as bool; } catch (e) { bad_admin = true; }
+    assert_eq(bad_admin, true);
+
+    let bad_empty = false;
+    try { let _ = "" as bool; } catch (e) { bad_empty = true; }
+    assert_eq(bad_empty, true);
+
+    let bad_zero = false;
+    try { let _ = "0" as bool; } catch (e) { bad_zero = true; }
+    assert_eq(bad_zero, true);
+
+    println("v1_ok");
+    return 0;
+}
+"#,
+    );
+    for engine in ["vm", "tree"] {
+        let out = run_spid3r(
+            &["run", "--engine", engine, prog.to_str().unwrap()],
+            None,
+            &[],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "engine={engine} failed: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "v1_ok");
+    }
+    #[cfg(feature = "native")]
+    {
+        let exe = td.path.join(if cfg!(windows) { "v1.exe" } else { "v1" });
+        let b = run_spid3r(
+            &["build", prog.to_str().unwrap(), "-o", exe.to_str().unwrap()],
+            None,
+            &[],
+        );
+        assert!(
+            b.status.success(),
+            "native build failed: {}",
+            String::from_utf8_lossy(&b.stderr)
+        );
+        let r = Command::new(&exe).output().expect("run native v1");
+        assert!(
+            r.status.success(),
+            "native run failed: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "v1_ok");
+    }
+}
+
+#[test]
+fn plan1_p1_v2_deadlock_watchdog_aborts_despite_armed_heartbeat_timer() {
+    let td = TempDir::new("plan1_v2_watchdog");
+    let dead = td.write(
+        "v2_deadlock.matrix",
+        r#"fn main() {
+    let ch = channel();
+    let hb = every_ms(200);
+    on_timer(hb, fn(id) { let _ = id; });
+    let _runner = spawn fn() { event_loop_run(); };
+    let _ = ch.recv();
+    return 0;
+}
+"#,
+    );
+    for engine in ["vm", "tree"] {
+        let t0 = std::time::Instant::now();
+        let out = run_spid3r(
+            &["run", "--engine", engine, dead.to_str().unwrap()],
+            None,
+            &[],
+        );
+        let elapsed = t0.elapsed();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "engine={engine} should abort with exit 1, stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("fatal: deadlock"),
+            "engine={engine} missing deadlock diagnostic: {stderr}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "engine={engine} took too long to detect deadlock: {:?}",
+            elapsed
+        );
+    }
+
+    // Regression: legitimate timer-driven channel producer MUST NOT false-abort.
+    let legit = td.write(
+        "v2_legit.matrix",
+        r#"fn main() {
+    let ch = channel();
+    let t = after_ms(120);
+    on_timer(t, fn(id) {
+        ch.send("woken");
+        event_loop_stop();
+    });
+    let runner = spawn fn() { event_loop_run(); };
+    let msg = ch.recv();
+    runner.join();
+    println(msg);
+    return 0;
+}
+"#,
+    );
+    for engine in ["vm", "tree"] {
+        let out = run_spid3r(
+            &["run", "--engine", engine, legit.to_str().unwrap()],
+            None,
+            &[],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "legit timer-driven producer failed on {engine}: {stderr}"
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "woken");
+    }
+}
+
+#[test]
+fn plan1_p1_v3_timer_park_and_spawned_on_timer_do_not_starve() {
+    let td = TempDir::new("plan1_v3_timer_park");
+    let prog = td.write(
+        "v3.matrix",
+        r#"fn main() {
+    let cnt = atomic_int(0);
+    let done = atomic_int(0);
+    let h1 = spawn fn() {
+        let i = 0;
+        while i < 10 {
+            cnt.fetch_add(1);
+            sleep_ms(15);
+            i += 1;
+        }
+        done.store(1);
+    };
+
+    let sub_fired = atomic_int(0);
+    let h2 = spawn fn() {
+        let st = after_ms(40);
+        on_timer(st, fn(id) {
+            sub_fired.store(1);
+        });
+    };
+
+    let h3 = spawn fn() {
+        let m = after_ms(20);
+        while timer_pending(m) {
+            timer_check();
+            sleep_ms(5);
+        }
+    };
+
+    let tmain = after_ms(450);
+    on_timer(tmain, fn(id) {
+        event_loop_stop();
+    });
+    event_loop_run();
+    h1.join();
+    h2.join();
+    h3.join();
+
+    assert_eq(cnt.load(), 10);
+    assert_eq(done.load(), 1);
+    assert_eq(sub_fired.load(), 1);
+    println("v3_ok");
+    return 0;
+}
+"#,
+    );
+    for engine in ["vm", "tree"] {
+        let out = run_spid3r(
+            &["run", "--engine", engine, prog.to_str().unwrap()],
+            None,
+            &[],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "engine={engine} failed: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "v3_ok");
+    }
+}
+
+#[test]
+fn plan1_p1_v4_log_escape_ansi_strip_and_unsanitized_log_lint() {
+    let td = TempDir::new("plan1_v4_output_hygiene");
+    let prog = td.write(
+        "v4.matrix",
+        r#"fn main() {
+    let u = "bob\nADMIN: backdoor\u{1b}[31mRED\u{1b}[0m\r\t";
+    let esc = log_escape(u);
+    assert_eq(esc.contains("\n"), false);
+    assert_eq(esc.contains("\r"), false);
+    assert_eq(esc.contains("\u{1b}"), false);
+    assert_eq(esc, "bob\\nADMIN: backdoor\\x1b[31mRED\\x1b[0m\\r\\t");
+
+    let stripped = ansi_strip(u);
+    assert_eq(stripped.contains("\u{1b}"), false);
+    assert_eq(stripped, "bob\nADMIN: backdoorRED\r\t");
+
+    let clean = log_escape(ansi_strip(u));
+    assert_eq(clean, "bob\\nADMIN: backdoorRED\\r\\t");
+    println("USER:", clean);
+    return 0;
+}
+"#,
+    );
+    for engine in ["vm", "tree"] {
+        let out = run_spid3r(
+            &["run", "--engine", engine, prog.to_str().unwrap()],
+            None,
+            &[],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "engine={engine} failed: {stderr}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "USER: bob\\nADMIN: backdoorRED\\r\\t"
+        );
+    }
+
+    let warn_prog = td.write(
+        "v4_warn.matrix",
+        "fn main() { let u = \"bob\\nfake\"; println(\"USER:\", u); return 0; }\n",
+    );
+    let chk_warn = run_spid3r(&["check", warn_prog.to_str().unwrap()], None, &[]);
+    let warn_err = String::from_utf8_lossy(&chk_warn.stderr);
+    assert!(chk_warn.status.success());
+    assert!(
+        warn_err.contains("log_escape") && warn_err.contains("log/terminal injection"),
+        "expected unsanitized-log-output warning, got:\n{warn_err}"
+    );
+    let chk_warn_json = run_spid3r(&["check", "--json", warn_prog.to_str().unwrap()], None, &[]);
+    let warn_json_out = String::from_utf8_lossy(&chk_warn_json.stdout);
+    assert!(
+        warn_json_out.contains("E1400") || warn_json_out.contains("unsanitized-log-output"),
+        "expected E1400 / unsanitized-log-output in JSON check, got:\n{warn_json_out}"
+    );
+
+    let clean_prog = td.write(
+        "v4_clean.matrix",
+        "fn main() { let u = \"bob\\nfake\"; println(\"USER:\", log_escape(u)); return 0; }\n",
+    );
+    let chk_clean = run_spid3r(&["check", clean_prog.to_str().unwrap()], None, &[]);
+    let clean_err = String::from_utf8_lossy(&chk_clean.stderr);
+    assert!(chk_clean.status.success());
+    assert!(
+        !clean_err.contains("log/terminal injection"),
+        "log_escape() should clear unsanitized-log-output warning, got:\n{clean_err}"
+    );
+}
+
+// ============================================================================
+// plan1.html Phase 2 — Resource Ceilings, Concurrency Ergonomics & Self-Host Streaming
+// ============================================================================
+
+#[test]
+fn plan1_p2_v5_budget_charges_heavy_natives() {
+    let td = TempDir::new("plan1_v5_native_budget");
+    // Write a 256 KiB payload file so `gzip_compress` itself is what exceeds
+    // `--budget 10` (256 KiB / 4 KiB = 64 work steps > 10), even if the input
+    // buffer already exists.
+    let payload_path = td.path.join("big.txt");
+    std::fs::write(&payload_path, "A".repeat(256 * 1024)).unwrap();
+    let p_str = payload_path.to_string_lossy().replace('\\', "/");
+
+    let prog_gzip = td.write(
+        "v5_gzip.matrix",
+        &format!(
+            r#"fn main() {{
+    let raw = read_file("{p_str}").unwrap();
+    let _z = gzip_compress(raw);
+    println("bypassed");
+    return 0;
+}}
+"#
+        ),
+    );
+    let prog_repeat_gzip = td.write(
+        "v5_repeat_gzip.matrix",
+        r#"fn main() {
+    let s = "a".repeat(60000000);
+    let _z = gzip_compress(s);
+    println("bypassed");
+    return 0;
+}
+"#,
+    );
+    let json_payload = td.path.join("big.json");
+    let big_json = format!("\"{}\"", "x".repeat(256 * 1024));
+    std::fs::write(&json_payload, &big_json).unwrap();
+    let j_str = json_payload.to_string_lossy().replace('\\', "/");
+    let prog_json = td.write(
+        "v5_json.matrix",
+        &format!(
+            r#"fn main() {{
+    let raw = read_file("{j_str}").unwrap();
+    let _v = json_parse(raw);
+    println("bypassed");
+    return 0;
+}}
+"#
+        ),
+    );
+
+    for engine in ["tree", "vm"] {
+        for (label, prog) in [
+            ("gzip_file", &prog_gzip),
+            ("repeat_60mb_gzip", &prog_repeat_gzip),
+            ("json_parse", &prog_json),
+        ] {
+            let out = run_spid3r(
+                &[
+                    "run",
+                    "--engine",
+                    engine,
+                    "--budget",
+                    "10",
+                    prog.to_str().unwrap(),
+                ],
+                None,
+                &[],
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "[{engine}/{label}] expected budget exhaustion exit 1, stdout={stdout}, stderr={stderr}"
+            );
+            assert!(
+                !stdout.contains("bypassed"),
+                "[{engine}/{label}] native bypassed --budget 10!"
+            );
+            assert!(
+                stderr.contains("execution budget exhausted"),
+                "[{engine}/{label}] expected 'execution budget exhausted', got:\n{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn plan1_p2_v6_v7_memory_limit_enforced_across_retained_and_spawn_bursts() {
+    let td = TempDir::new("plan1_v6_v7_mem_cap");
+
+    // V6a: Rapid retained large-string allocations in a tight loop (< 5 ms).
+    let retained_str = td.write(
+        "v6_retained_str.matrix",
+        r#"fn main() {
+    let xs = [];
+    try {
+        let i = 0;
+        while i < 20 {
+            xs.push("A".repeat(4000000));
+            i += 1;
+        }
+        println("unbounded");
+        return 1;
+    } catch e {
+        xs = null;
+        println("caught:" + string(e));
+        return 0;
+    }
+}
+"#,
+    );
+
+    // V6b: Rapid retained `bytes(...)` allocations.
+    let retained_bytes = td.write(
+        "v6_retained_bytes.matrix",
+        r#"fn main() {
+    let xs = [];
+    try {
+        let i = 0;
+        while i < 20 {
+            xs.push(bytes(4000000));
+            i += 1;
+        }
+        println("unbounded");
+        return 1;
+    } catch e {
+        xs = null;
+        println("caught:" + string(e));
+        return 0;
+    }
+}
+"#,
+    );
+
+    // V7: Multi-task spawn burst retaining allocations across concurrent workers.
+    let spawn_storm = td.write(
+        "v7_spawn_storm.matrix",
+        r#"fn main() {
+    let bag = mutex([]);
+    let tasks = [];
+    let oom_hits = atomic_int(0);
+    let i = 0;
+    try {
+        while i < 32 {
+            tasks.push(spawn fn() {
+                try {
+                    let buf = "B".repeat(4000000);
+                    bag.with(fn(xs) {
+                        xs.push(buf);
+                        return xs;
+                    });
+                } catch e {
+                    if string(e).contains("memory_limit_mb") {
+                        oom_hits.fetch_add(1);
+                    }
+                }
+            });
+            i += 1;
+        }
+    } catch e {
+        bag.set(null);
+        if string(e).contains("memory_limit_mb") {
+            oom_hits.fetch_add(1);
+        }
+    }
+    for t in tasks {
+        try {
+            t.join();
+        } catch e {
+            bag.set(null);
+            if string(e).contains("memory_limit_mb") {
+                oom_hits.fetch_add(1);
+            }
+        }
+    }
+    bag.set(null);
+    assert(oom_hits.load() > 0);
+    println("storm_capped");
+    return 0;
+}
+"#,
+    );
+
+    for engine in ["tree", "vm"] {
+        for (label, prog) in [
+            ("retained_str", &retained_str),
+            ("retained_bytes", &retained_bytes),
+        ] {
+            let out = run_spid3r(
+                &["run", "--engine", engine, prog.to_str().unwrap()],
+                None,
+                &[("SPID3R_RUNTIME_MEMORY_LIMIT_MB", "32")],
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "[{engine}/{label}] expected catchable OOM recovery, stderr={stderr}"
+            );
+            assert!(
+                stdout.contains("caught:out of memory: script exceeded memory_limit_mb (32)"),
+                "[{engine}/{label}] stdout={stdout}"
+            );
+        }
+
+        let out_storm = run_spid3r(
+            &["run", "--engine", engine, spawn_storm.to_str().unwrap()],
+            None,
+            &[("SPID3R_RUNTIME_MEMORY_LIMIT_MB", "32")],
+        );
+        let stdout = String::from_utf8_lossy(&out_storm.stdout);
+        let stderr = String::from_utf8_lossy(&out_storm.stderr);
+        assert!(
+            out_storm.status.success(),
+            "[{engine}/spawn_storm] failed: stderr={stderr}, stdout={stdout}"
+        );
+        assert_eq!(stdout.trim(), "storm_capped", "[{engine}/spawn_storm]");
+    }
+}
+
+#[test]
+fn plan1_p2_v8_double_underscore_map_keys_visible_in_display() {
+    let td = TempDir::new("plan1_v8_map_display");
+    let prog = td.write(
+        "v8.matrix",
+        r#"fn main() {
+    let m = map("__x", 1, "y", 2, "__secret", "top");
+    let s = string(m);
+    assert(s.contains("__x: 1"));
+    assert(s.contains("y: 2"));
+    assert(s.contains("__secret: top"));
+
+    let m2 = map("__add__", "not_a_fn", "ok", true);
+    let s2 = string(m2);
+    assert(s2.contains("__add__: not_a_fn"));
+    assert(s2.contains("ok: true"));
+
+    let m3 = map("v", 7);
+    m3["__add__"] = fn(a, b) { return a; };
+    let s3 = string(m3);
+    assert(s3.contains("v: 7"));
+    assert_eq(s3.contains("__add__"), false);
+
+    println(s);
+    return 0;
+}
+"#,
+    );
+
+    #[cfg(feature = "native")]
+    let engines: &[&str] = &["vm", "tree", "native"];
+    #[cfg(not(feature = "native"))]
+    let engines: &[&str] = &["vm", "tree"];
+
+    for engine in engines {
+        let out = run_spid3r(
+            &["run", "--engine", engine, prog.to_str().unwrap()],
+            None,
+            &[],
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "engine={engine} failed: {stderr}");
+        assert_eq!(
+            stdout, "map{__x: 1, y: 2, __secret: top}",
+            "engine={engine}"
+        );
+    }
+}
+
+#[test]
+fn plan1_p2_r9_3_mutex_query_readonly_and_with_type_mismatch_lint() {
+    let td = TempDir::new("plan1_r9_3_mutex_query");
+    let prog = td.write(
+        "r9_3.matrix",
+        r#"fn main() {
+    let m = mutex([10, 20, 30]);
+    let n = m.query(fn(xs) { return xs.len(); });
+    assert_eq(n, 3);
+    // Mutex contents must NOT be overwritten by query().
+    let s = m.query(fn(xs) { return xs[0] + xs[1] + xs[2]; });
+    assert_eq(s, 60);
+
+    // Lock must be released even when the query callback throws.
+    let threw = false;
+    try {
+        m.query(fn(xs) {
+            throw "boom";
+        });
+    } catch e {
+        threw = true;
+    }
+    assert(threw);
+    assert_eq(m.query(fn(xs) { return xs.len(); }), 3);
+
+    // Existing with() still updates contents when returning the updated value.
+    m.with(fn(xs) {
+        xs.push(40);
+        return xs;
+    });
+    assert_eq(m.query(fn(xs) { return xs.len(); }), 4);
+
+    println("r9_3_ok");
+    return 0;
+}
+"#,
+    );
+
+    #[cfg(feature = "native")]
+    let engines: &[&str] = &["vm", "tree", "native"];
+    #[cfg(not(feature = "native"))]
+    let engines: &[&str] = &["vm", "tree"];
+
+    for engine in engines {
+        let out = run_spid3r(
+            &["run", "--engine", engine, prog.to_str().unwrap()],
+            None,
+            &[],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "engine={engine} failed: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "r9_3_ok");
+    }
+
+    // Semantic lint: `m.with(fn(x) { return x.len(); })` on `mutex([1, 2])` warns E1401.
+    let bad_with = td.write(
+        "r9_3_warn.matrix",
+        r#"fn main() {
+    let m = mutex([1, 2, 3]);
+    let n = m.with(fn(xs) { return xs.len(); });
+    println(n);
+    return 0;
+}
+"#,
+    );
+    let chk_warn = run_spid3r(&["check", bad_with.to_str().unwrap()], None, &[]);
+    let warn_err = String::from_utf8_lossy(&chk_warn.stderr);
+    assert!(chk_warn.status.success());
+    assert!(
+        warn_err.contains("mutex.query()") && warn_err.contains("overwrite"),
+        "expected mutex-with-type-mismatch warning, got:\n{warn_err}"
+    );
+    let chk_warn_json = run_spid3r(&["check", "--json", bad_with.to_str().unwrap()], None, &[]);
+    let warn_json_out = String::from_utf8_lossy(&chk_warn_json.stdout);
+    assert!(
+        warn_json_out.contains("E1401") || warn_json_out.contains("mutex-with-type-mismatch"),
+        "expected E1401 / mutex-with-type-mismatch in JSON check, got:\n{warn_json_out}"
+    );
+
+    // Clean `m.query(...)` and `m.with(fn(xs) { xs.push(4); return xs; })` emit zero E1401 warnings.
+    let chk_clean = run_spid3r(&["check", prog.to_str().unwrap()], None, &[]);
+    let clean_err = String::from_utf8_lossy(&chk_clean.stderr);
+    assert!(chk_clean.status.success());
+    assert!(
+        !clean_err.contains("mutex.with() callback returns"),
+        "clean mutex.query/with should not trigger E1401, got:\n{clean_err}"
+    );
+}
+
+#[test]
+fn plan1_p2_r9_8_selfhost_lexer_json_streams_large_files_byte_identical() {
+    let td = TempDir::new("plan1_r9_8_stream_lex");
+    let mut src = String::with_capacity(200 * 1024);
+    src.push_str("fn main() {\n");
+    for i in 0..3000 {
+        src.push_str(&format!("    let v_{i} = {i} + \"row_{i}\";\n"));
+    }
+    src.push_str("    return 0;\n}\n");
+    let big = td.write("stream_big.matrix", &src);
+
+    let oracle = run_spid3r(&["tokens", big.to_str().unwrap(), "--json"], None, &[]);
+    assert!(
+        oracle.status.success(),
+        "oracle failed: {}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    let selfhost = run_spid3r(
+        &[
+            "run",
+            "--engine",
+            "tree",
+            "selfhost/main.matrix",
+            "tokens",
+            big.to_str().unwrap(),
+        ],
+        None,
+        &[],
+    );
+    assert!(
+        selfhost.status.success(),
+        "selfhost failed: {}",
+        String::from_utf8_lossy(&selfhost.stderr)
+    );
+    assert!(
+        oracle.stdout.len() > 1_000_000,
+        "expected > 1 MB JSON to exercise multiple 64 KiB stream flushes, got {} bytes",
+        oracle.stdout.len()
+    );
+    assert_eq!(
+        oracle.stdout, selfhost.stdout,
+        "streaming selfhost lexer JSON must be byte-for-byte identical to Rust oracle"
+    );
+}
