@@ -601,3 +601,36 @@ jobs:
       - name: Self-host semantic parity over the frozen corpus (Phase 3)
         timeout-minutes: 15
         run: bash tools/selfhost/selfhost_semantic_parity.sh target/release/spid3r tree
+
+  # Phase 5 (p5_6): Supply-chain CVE gate (`cargo audit`) over Cargo.lock.
+  security-audit:
+    name: Supply-Chain Security Audit (cargo-audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Run cargo audit
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  # Phase 5 (p5_1): AddressSanitizer check on core runtime, memory, and crypto surfaces.
+  asan-runtime:
+    name: AddressSanitizer Runtime & Memory Audit (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Install nightly Rust with rust-src
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Run targeted memory/concurrency/crypto tests under ASan
+        env:
+          RUSTFLAGS: "-Zsanitizer=address"
+          ASAN_OPTIONS: "detect_leaks=0"
+        run: |
+          cargo +nightly test --no-default-features --target x86_64-unknown-linux-gnu \
+            --test r12_fuzz_smoke --test fuzz_tests --test crypto_builtins --test stage2_concurrency

@@ -2779,7 +2779,7 @@ fn main() {
         <ul>
           <li><strong>Type Params &amp; Bounds:</strong> Multi-parameter generics <code>&lt;K, V&gt;</code> with built-in or interface bounds: <code>&lt;T: Numeric&gt;</code>, <code>Comparable</code>, <code>Printable</code>, or <code>&lt;T: Drawable + Comparable&gt;</code>.</li>
           <li><strong>Explicit or Inferred:</strong> Call sites accept <code>identity&lt;int&gt;(42)</code> and <code>new Box&lt;string&gt;("hi")</code>, or infer types automatically.</li>
-          <li><strong>YamLLVM Unboxing:</strong> AOT specializes up to 64 scalar monomorphizations (<code>spid3r_mono_*</code>) and lowers homogeneous <code>list&lt;int&gt;</code> / <code>list&lt;float&gt;</code> to unboxed <code>i64</code>/<code>f64</code> buffers with loop-hoisted views and BCE.</li>
+          <li><strong>YamLLVM Unboxing &amp; Erased Container Annotations:</strong> Parameterized container annotations (<code>list&lt;int&gt;</code>, <code>map&lt;string, int&gt;</code>) are checked <strong>statically</strong> and erased at runtime (<code>V14</code>). AOT specializes up to 64 scalar monomorphizations (<code>spid3r_mono_*</code>) and lowers homogeneous <code>list&lt;int&gt;</code> / <code>list&lt;float&gt;</code> to unboxed <code>i64</code>/<code>f64</code> buffers with loop-hoisted views and BCE.</li>
         </ul>
 
         <div class="w3-card-example" id="ex-generics">
@@ -3022,7 +3022,7 @@ fn main() {
         <ul>
           <li><strong><code>spawn</code> &amp; <code>.join()</code>:</strong> <code>let t = spawn fn() { ... };</code> runs work concurrently and returns a join handle.</li>
           <li><strong><code>async</code> / <code>await</code>:</strong> Cooperative task syntax yielding clean values across the scheduler.</li>
-          <li id="channels"><strong>Channels:</strong> <code>let ch = channel();</code> creates an unbounded FIFO queue with <code>send(v)</code>, <code>recv()</code>, <code>try_recv()</code>, <code>close()</code>, and <code>is_closed()</code>.</li>
+          <li id="channels"><strong>Channels:</strong> <code>channel()</code> / <code>channel(0)</code> creates an unbounded FIFO queue; <code>channel(n)</code> (<code>1 &lt;= n &lt;= 16,777,216</code>) creates a <strong>bounded</strong> channel that applies backpressure on <code>send(v)</code> when full (<code>V9</code>). Supports <code>send(v)</code>, <code>try_send(v)</code>, <code>recv()</code>, <code>try_recv()</code>, <code>capacity()</code>, <code>close()</code>, and <code>is_closed()</code>.</li>
           <li id="mutex"><strong>Mutex &amp; Shared Refs:</strong> <code>mutex(init)</code> guards shared state via <code>lock()</code>/<code>unlock()</code>, read-only <code>query(fn(v) { ... })</code> (returns callback result without overwriting the mutex), and read-modify-write <code>with(fn(v) { ... })</code> (<strong>warning:</strong> replaces the stored value with the callback's return value; <code>spid3r check</code> warns via <code>mutex-with-type-mismatch</code> / <code>E1401</code> if types differ); <code>ref(v)</code> shares mutable boxes safely.</li>
           <li id="atomic-int"><strong>Atomic Int:</strong> <code>atomic_int(init)</code> (defaults to <code>0</code>) provides lock-free <code>load()</code>, <code>store(v)</code>, <code>add(d)</code>, <code>sub(d)</code>, and <code>cas(exp, new)</code>.</li>
           <li><strong>Shared Mutable State:</strong> Per-operation locking guarantees memory-corruption safety across OS threads, but multi-step read-modify-write across <code>spawn</code> tasks requires <code>atomic_int()</code>, <code>mutex()</code>, or <code>channel()</code>; <code>spid3r check</code> warns via <code>shared-mutable-capture</code> (<code>E1399</code>) on unsynchronized captured mutations.</li>
@@ -3135,7 +3135,7 @@ fn main() {
               </tr>
               <tr id="stdlib-formats">
                 <td><strong>JSON &amp; CSV</strong></td>
-                <td><code>json_parse</code>, <code>json_write</code>/<code>json_stringify</code>, <code>parse_csv</code>, <code>write_csv</code></td>
+                <td><code>json_parse</code>, <code>json_write</code>/<code>json_stringify</code>, <code>parse_csv</code>, <code>write_csv</code> (supports <code>{ "sanitize": true }</code> for CSV formula neutralization, <code>V11</code>); <code>len(str)</code> counts Unicode characters — use <code>str.byte_len()</code> / <code>len(bytes(s))</code> for UTF-8 byte lengths, and <code>b.to_string()</code> to decode <code>bytes</code> (<code>LANG-F3</code>)</td>
                 <td>SWAR-accelerated RFC 8259 JSON parser/writer (pretty indent &amp; <code>allow_nan</code> opts) and RFC 4180 CSV.</td>
               </tr>
               <tr id="stdlib-compression">

@@ -192,6 +192,17 @@ jobs:
               test "$(/tmp/sp-test/bin/spvm /tmp/hello.mt)" = "ok"
             '
 
+      - name: Run 16-point install-parity acceptance gate on extracted tarball
+        shell: bash
+        run: |
+          set -eu
+          PARITY_DIR="$RUNNER_TEMP/install-parity-check"
+          rm -rf "$PARITY_DIR"
+          mkdir -p "$PARITY_DIR"
+          tar -xzf "spid3r-${{ matrix.target }}.tar.gz" -C "$PARITY_DIR"
+          python3 tools/ci/install_parity_gate.py --bin "$PARITY_DIR/spid3r"
+          rm -rf "$PARITY_DIR"
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
         with:
@@ -346,6 +357,15 @@ jobs:
           if (-not $msix) { Write-Error "::error::no Spid3r-*.msix was produced"; exit 1 }
           if ($msix.Length -lt 15MB) { Write-Error "::error::MSIX is $($msix.Length) bytes — the native/LLVM payload is missing"; exit 1 }
           Write-Host "Store MSIX: $($msix.Name) ($([math]::Round($msix.Length/1MB,1)) MB)"
+          # Install-parity gate (plan1.html Phase 4 / H0): silent-install NSIS setup to a fresh dir and run 16-point acceptance matrix.
+          $instDir = Join-Path $env:RUNNER_TEMP "spid3r-fresh-install"
+          if (Test-Path $instDir) { Remove-Item -Recurse -Force $instDir }
+          $proc = Start-Process -FilePath $exe.FullName -ArgumentList "/S", "/D=$instDir" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { Write-Error "::error::NSIS silent install failed with exit $($proc.ExitCode)"; exit 1 }
+          $installedBin = Join-Path $instDir "spid3r.exe"
+          python tools/ci/install_parity_gate.py --bin $installedBin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Recurse -Force $instDir -ErrorAction SilentlyContinue
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v7

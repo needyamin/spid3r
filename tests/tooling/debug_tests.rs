@@ -287,3 +287,42 @@ fn repl_evaluates_expressions_until_a_command() {
         out
     );
 }
+
+/// Phase 5 (`p5_5`): Debugger stepping semantics differential — stepping
+/// through a program with breakpoints (`next`/`step`/`continue`) must produce
+/// the exact same program output as running directly via `spid3r run`.
+#[test]
+fn plan1_p5_debugger_stepping_matches_direct_run() {
+    let s = Session::new("step_diff");
+    let prog = s.write(
+        "prog.matrix",
+        r#"fn fib(n) {
+    if n <= 1 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+fn main() {
+    let a = fib(6);
+    let b = a * 2;
+    println("RESULT=" + string(a) + ":" + string(b));
+    return 0;
+}
+"#,
+    );
+    let direct = Command::new(bin())
+        .args(["run", "--engine", "vm", &prog])
+        .output()
+        .expect("direct run");
+    assert!(direct.status.success());
+    let direct_stdout = String::from_utf8_lossy(&direct.stdout).trim().to_string();
+    assert_eq!(direct_stdout, "RESULT=8:16");
+
+    let cmds = s.write("cmds.txt", "next\nstep\nnext\ncontinue\n");
+    let (code, dbg_out, dbg_err) = s.run(&prog, &["--break", "8", "--commands", &cmds]);
+    assert_eq!(code, 0, "debugger stderr: {dbg_err}");
+    assert!(
+        dbg_out.contains(&direct_stdout),
+        "debugger output must contain identical program output ({direct_stdout}):\n{dbg_out}"
+    );
+}

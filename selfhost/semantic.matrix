@@ -2025,6 +2025,17 @@ fn block_has_value(b) {
     if tag == "BlockStmt" {
         return block_has_value(last[1]);
     }
+    if tag == "If" and last[4] != null {
+        if not block_has_value(last[2]) or not block_has_value(last[4]) {
+            return false;
+        }
+        for eb in last[3] {
+            if not block_has_value(eb[2]) {
+                return false;
+            }
+        }
+        return true;
+    }
     return false;
 }
 
@@ -2040,6 +2051,13 @@ fn block_value_type(st, b) {
     }
     if tag == "BlockStmt" {
         return block_value_type(st, last[1]);
+    }
+    if tag == "If" and last[4] != null {
+        let t = block_value_type(st, last[2]);
+        for eb in last[3] {
+            t = common_type(t, block_value_type(st, eb[2]));
+        }
+        return common_type(t, block_value_type(st, last[4]));
     }
     return ["Any"];
 }
@@ -4088,25 +4106,58 @@ fn chk_type_of(st, e) {
         return ["Any"];
     }
     if tag == "Method" {
-        let c = receiver_class(st, e[2]);
-        if c != null {
-            let mi = method_sig(st, c, e[1]);
-            if mi != null {
-                if mi[4] != null {
-                    return resolve_type(st, mi[4]);
-                }
-            } else if e[1] == "class_name" {
-                return ["Str"];
-            }
+        // BUG-37: walk fluent method chains iteratively from root receiver
+        // outward in O(n) time instead of O(2^n) double recursion.
+        let chain = [e[1]];
+        let root = e[2];
+        while root[0] == "Method" {
+            chain.push(root[1]);
+            root = root[2];
+        }
+        let cur_cls = null;
+        let cur_ty = ["Any"];
+        if root[0] == "Ident" {
+            cur_cls = receiver_class(st, root);
+            cur_ty = chk_type_of(st, root);
         } else {
-            let ot = chk_type_of(st, e[2]);
-            if ot[0] == "Coll" and (ot[1] == "list" or ot[1] == "vector") {
-                if e[1] == "sort" or e[1] == "sort_by" or e[1] == "reverse" {
-                    return ["Null"];
-                }
+            cur_ty = chk_type_of(st, root);
+            if cur_ty[0] == "Class" and chk_class_info(st, cur_ty[1]) != null {
+                cur_cls = cur_ty[1];
             }
         }
-        return ["Any"];
+        let ci = chain.len() - 1;
+        while ci >= 0 {
+            let mname = chain[ci];
+            if cur_cls != null {
+                let mi = method_sig(st, cur_cls, mname);
+                if mi != null {
+                    if mi[4] != null {
+                        cur_ty = resolve_type(st, mi[4]);
+                    } else {
+                        cur_ty = ["Any"];
+                    }
+                } else if mname == "class_name" {
+                    cur_ty = ["Str"];
+                } else {
+                    cur_ty = ["Any"];
+                }
+            } else if cur_ty[0] == "Coll" and (cur_ty[1] == "list" or cur_ty[1] == "vector") and (mname == "sort" or mname == "sort_by" or mname == "reverse") {
+                cur_ty = ["Null"];
+            } else if mname == "len" or mname == "byte_len" {
+                cur_ty = ["Int"];
+            } else if mname == "is_empty" or mname == "has" or mname == "contains" {
+                cur_ty = ["Bool"];
+            } else {
+                cur_ty = ["Any"];
+            }
+            if cur_ty[0] == "Class" and chk_class_info(st, cur_ty[1]) != null {
+                cur_cls = cur_ty[1];
+            } else {
+                cur_cls = null;
+            }
+            ci -= 1;
+        }
+        return cur_ty;
     }
     if tag == "Index" {
         let t = chk_type_of(st, e[1]);

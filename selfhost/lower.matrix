@@ -1233,6 +1233,47 @@ fn value_block(st, b, temp) {
                 stmts.push(x);
             }
             stmts.push(n_expr_stmt(n_assign("Assign", n_ident(temp, span), value, span)));
+        } else if i == last and s[0] == "BlockStmt" {
+            stmts.push(n_block_stmt(value_block(st, s[1], temp)));
+        } else if i == last and s[0] == "If" {
+            let cpair = lower_expr(st, s[1]);
+            let cond = cpair[0];
+            for x in cpair[1] {
+                stmts.push(x);
+            }
+            let then_b = value_block(st, s[2], temp);
+            let tail_els = null;
+            if s[4] != null {
+                tail_els = value_block(st, s[4], temp);
+            }
+            let elifs_in = s[3];
+            let need_fold = false;
+            for eb in elifs_in {
+                if expr_needs_lowering(eb[1]) {
+                    need_fold = true;
+                }
+            }
+            let lowered_elifs = [];
+            if not need_fold {
+                for eb in elifs_in {
+                    let ep = lower_expr(st, eb[1]);
+                    lowered_elifs.push(["Elif", ep[0], value_block(st, eb[2], temp)]);
+                }
+            } else {
+                let ei = elifs_in.len() - 1;
+                while ei >= 0 {
+                    let eb = elifs_in[ei];
+                    let ep = lower_expr(st, eb[1]);
+                    let inner = [];
+                    for x in ep[1] {
+                        inner.push(x);
+                    }
+                    inner.push(n_if(ep[0], value_block(st, eb[2], temp), [], tail_els, s[5]));
+                    tail_els = n_block(inner, s[5]);
+                    ei -= 1;
+                }
+            }
+            stmts.push(n_if(cond, then_b, lowered_elifs, tail_els, s[5]));
         } else {
             for ns in lower_stmt(st, s) {
                 stmts.push(ns);

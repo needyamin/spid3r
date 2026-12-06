@@ -220,3 +220,58 @@ fn filesystem_capability_denies_new_fs_natives() {
     assert_eq!(out.exit_code, 0);
     assert_eq!(out.output, "no list\nno size\n");
 }
+
+/// Phase 5 (`p5_3`): Cross-platform Unicode filename & deep nested path FS
+/// edge tests (multi-script CJK/Arabic/emoji/spaces + deep directory nesting).
+#[test]
+fn plan1_p5_unicode_and_deep_path_fs_edge_cases() {
+    use spid3r_lang::embed::Engine;
+
+    let base = std::env::temp_dir().join(format!("spid3r_p5_unicode_fs_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let deep = base
+        .join("日本語_dir")
+        .join("مرحبا_subdir")
+        .join("nested_segment_alpha_0123456789")
+        .join("nested_segment_beta_0123456789")
+        .join("spaces and 🚀 emoji");
+    std::fs::create_dir_all(&deep).expect("create deep unicode dirs");
+
+    let f1 = deep.join("файл_测试_🚀.txt");
+    let f2 = deep.join("copied_ملف.txt");
+    let f3 = deep.join("renamed_ملف.txt");
+    let dir_s = deep.to_string_lossy().replace('\\', "/");
+    let f1_s = f1.to_string_lossy().replace('\\', "/");
+    let f2_s = f2.to_string_lossy().replace('\\', "/");
+    let f3_s = f3.to_string_lossy().replace('\\', "/");
+
+    let script = format!(
+        r#"fn main() {{
+    let payload = "Hello 世界 مرحبا 🚀\n";
+    assert(write_file("{f1_s}", payload).is_ok());
+    assert(file_exists("{f1_s}"));
+    assert_eq(read_file("{f1_s}").unwrap(), payload);
+    assert_eq(file_size("{f1_s}").unwrap(), payload.byte_len());
+
+    assert(copy_file("{f1_s}", "{f2_s}").is_ok());
+    assert(rename("{f2_s}", "{f3_s}").is_ok());
+    assert_eq(file_exists("{f2_s}"), false);
+    assert(file_exists("{f3_s}"));
+    assert_eq(read_file("{f3_s}").unwrap(), payload);
+
+    let entries = list_dir("{dir_s}").unwrap();
+    assert_eq(entries.len(), 2);
+
+    assert(file_delete("{f1_s}").is_ok());
+    assert(file_delete("{f3_s}").is_ok());
+    println("unicode_fs_ok");
+    return 0;
+}}
+"#
+    );
+
+    let out = Engine::new().run("unicode_fs", &script).expect("run");
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(out.exit_code, 0, "out={:?}", out);
+    assert_eq!(out.output.trim(), "unicode_fs_ok");
+}

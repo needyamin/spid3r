@@ -122,15 +122,20 @@ filesystem-scoped, not confined.
 enforcement point:
 
 - **TOCTOU is inherent.** The check runs before the native opens the path;
-  a file swapped in (or a link replaced) between the check and the open — by
-  another process **or by one of the script's own spawned tasks** (`spawn`
-  runs on OS threads, so the racer needs no second process) — is not
-  covered. An empirical 200 000-iteration toggle race produced 0 escapes:
-  the check-and-open window is microseconds, the toggling period is
-  milliseconds, and no observed run landed inside it. That is an
-  observation, not a guarantee — only OS-level isolation closes the window.
-  (Backlog: resolve-then-open the canonical path inside the guarded native
-  to shrink the window; not implemented.)
+  a file swapped in (or a link/junction replaced) between the check and the
+  open — by another process **or by one of the script's own spawned tasks**
+  (`spawn` runs on OS threads, so the racer needs no second process) — is not
+  covered. Under a tight Windows junction-swap race, escapes are empirically
+  reproducible (measured `966/6000` iterations, `V15`). Only OS-level isolation
+  (containers, chroot, AppContainer, or unprivileged OS users) closes this
+  window.
+- **Windows reserved device names & NTFS ADS (`V10`, `V12`).** File natives
+  reject Windows reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`,
+  `COM1`–`COM9`, `LPT1`–`LPT9`, including extensions such as `com1.txt`) with
+  `err(...)`. On Windows NTFS, Alternate Data Streams (`file.txt:ads`) remain
+  confined to `security.basedir` when configured, are writable whenever normal
+  filesystem writes are allowed, and are invisible to `list_dir` and
+  `file_size`.
 - The check sees the path the script passed, canonicalized. A hard link
   that already points outside the basedir is indistinguishable from any
   other file at its location.

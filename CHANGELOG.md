@@ -2,6 +2,32 @@
 
 All notable user-visible and security-relevant changes to the Spid3r language toolchain are documented in this file.
 
+## v1.6.0 (Unreleased — Pending Phase 7 Release Gate)
+
+ID-keyed security, concurrency, compiler, and documentation remediation ledger (`plan1.html` Phases 0–4).
+
+| ID | Category | Change | Repo Status | Install Status |
+| :--- | :--- | :--- | :--- | :--- |
+| `R9-1` | Concurrency / Perf | Per-thread `LocalRegBuf` GC batching (`src/value/gc.rs`), capped VM hotness counter writes (`src/vm/decode.rs`), and zero-alloc `fast.rs` `list.push` (`8`-task VM scaling `0.83× → 6.23×–6.64×`, 960M-push storm `>60 s → 4.36 s`) | Verified (`gc::tests`, soak) | Pending Phase 7 (`G9`) |
+| `R9-2` / `R9-9` | Runtime Stability | `.try_with()` on all teardown-reachable TLS, pre-exit TLS cleanup guards, watchdog `JoinHandle` join on shutdown, panic payload extraction (`100/100` `selfhost fmt` & storm soaks) | Verified (`tls_teardown_*`) | Pending Phase 7 (`G9`) |
+| `V1` | Security / Semantics | Strict string-to-bool cast (`bool(s)` / `s as bool` parses only trimmed case-insensitive `"true"`/`"false"`, throws on other strings across all engines) | Verified (`plan1_p1_v1_*`) | Pending Phase 7 (`G9`) |
+| `V2` | Concurrency / Safety | `WAIT_WAKE_EPOCH` progress tracking + separated `io`/`timer` watcher counts so repeating `every_ms` timers cannot mask deadlocked `recv`/`join`/`mutex` waits | Verified (`plan1_p1_v2_*`) | Pending Phase 7 (`G9`) |
+| `V3` | Event Loop / Timers | Installed `eventloop::push_invoker` on all script-engine `spawn_job` sites and separated watched (`on_timer`) vs unwatched (`timer_check`) timers | Verified (`plan1_p1_v3_*`) | Pending Phase 7 (`G9`) |
+| `V4` | Security / Output | Added `log_escape(s)` and `ansi_strip(s)` core natives (`268 → 270`), `Lint::UnsanitizedLogOutput` (`E1400`), and `SECURITY.md` output-encoding guidance | Verified (`plan1_p1_v4_*`) | Pending Phase 7 (`G9`) |
+| `V5` | Resource Limits | Work-proportional `--budget` charging (**1 step / 4 KiB**) across compression/deflate/zip, JSON, CBOR/MsgPack/PB, regex, hashing/KDF/base64/hex, sort, and large string/`bytes` ops | Verified (`plan1_p2_v5_*`) | Pending Phase 7 (`G9`) |
+| `V6` / `V7` | Heap & Spawn Caps | Instantaneous `LIVE_LARGE_BYTES` on `ThinArcStr` (`>= 4 KiB`), `GcTrace::gc_extra_bytes`, 5 ms non-blocking multi-thread rescans, `Scheduler::enqueue` 75% memory watermark backpressure, and `512 MiB` default cap under `--sandbox`/`--untrusted` | Verified (`plan1_p2_v6_v7_*`) | Pending Phase 7 (`G9`) |
+| `V8` | Security / Display | Narrowed hidden `__`-key map display filter strictly to known callable operator hooks (`__add__`..`__str__`), keeping user `__`-prefixed data keys visible across all engines | Verified (`plan1_p2_v8_*`) | Pending Phase 7 (`G9`) |
+| `R9-3` | Concurrency DX | Added read-only `mutex.query(fn)` across `tree`/`vm`/`native` and `Lint::MutexWithTypeMismatch` (`E1401`) warning when `mutex.with()` overwrites with a mismatched type | Verified (`plan1_p2_r9_3_*`) | Pending Phase 7 (`G9`) |
+| `R9-8` | Self-Host Compiler | Streaming 64 KiB chunked `emit_tokens_json` in `selfhost/lexer_json.matrix` (`1M`-line file → 369 MB JSON streamed with exit 0, SHA-256 byte-identical to Rust oracle) | Verified (`plan1_p2_r9_8_*` + 1M-line check) | Pending Phase 7 (`G9`) |
+| `V9` | Concurrency | Bounded `channel(n)` (`1 <= n <= 16,777,216`) with blocking backpressure on `send()`, `try_send()`, and `capacity()` | Verified (`plan1_p3_v9_*`) | Pending Phase 7 (`G9`) |
+| `V10` | Windows FS Safety | Rejected Windows reserved DOS device filenames (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`) across file and CSV natives | Verified (`plan1_p3_v10_*`) | Pending Phase 7 (`G9`) |
+| `V11` | Security / CSV | Added opt-in CSV formula-injection neutralization (`write_csv(..., { "sanitize": true })`) escaping leading `=`, `+`, `-`, `@`, `\t`, `\r` | Verified (`plan1_p3_v10_*`) | Pending Phase 7 (`G9`) |
+| `R9-5` / `R9-7` | Containers / GC | Capped `ring_buffer(cap)` at `16,777,216`; added `<= 5 ms` teardown yield window in `gc_collect()` | Verified (`plan1_p3_v10_*`, `stage2_concurrency`) | Pending Phase 7 (`G9`) |
+| `BUG-37` | Compiler (P1) | Eliminated $O(2^N)$ fluent-chain hang in `type_of`/`chk_type_of` via iterative $O(N)$ method-chain walk in Rust and `selfhost/semantic.matrix` | Verified (`plan1_p3_bug37_*`) | Pending Phase 7 (`G9`) |
+| `BUG-42` / `BUG-43` | Semantic Lints | Verified `self` unused-warning parity across Rust + selfhost; exempted library-module `public fn` exports from `Lint::BuiltinShadow` | Verified (`plan1_p3_bug42_bug43_*`) | Pending Phase 7 (`G9`) |
+| `LANG-F2` / `F3` | Language / Stdlib | Supported nested value-producing `if ... else ...` in `if`-expression/`match`-arm branches (Rust + `selfhost/`); added `str.byte_len()` | Verified (`plan1_p3_lang_f2_*`, `plan1_p3_v10_*`) | Pending Phase 7 (`G9`) |
+| `V12`–`V15`, `R9-4`/`6`, `LANG-F1`/`F4` | Docs & Contracts | Documented Windows NTFS ADS, raw-byte NFC/NFD map keys, static-only erased container annotations, honest `966/6000` TOCTOU race, slice bounds, YamGC v1.2 full tracing, `zip_create` contract, WebView2 local media pattern, truthiness/inheritance/snapshot contracts, and 16-point `install_parity_gate.py` + `fuzz_json`/`fuzz_regex` | Verified (`verify_doc_claims.js` 40/40, `install_parity_gate.py` 16/16) | Pending Phase 7 (`G9`) |
+
 ## v1.5.6
 
 ### Cross-Engine Performance & Tier-1 LLVM 23 ORC v2 LLJIT (`--jit[=off|auto|eager]`)

@@ -258,6 +258,7 @@ fnLit          = [ "async" ] "fn" "(" [ params ] ")" block ;
   or passing the wrong number of arguments. The AOT backend does not support
   `super` yet (`--engine vm` runs it).
 - `self` may appear only as a parameter name and inside method bodies.
+- **Gradual / erased container type annotations (`V14`):** Parameterized container annotations such as `list<int>`, `map<string, int>`, or `option<string>` are checked **statically** by the semantic pass (`spid3r check`) and erased at runtime (collections remain dynamically typed at runtime, and unannotated callers or dynamic `any` values are not runtime-checked on container mutation). Validate untrusted dynamic payloads explicitly before inserting if runtime enforcement is required.
 
 ## Numeric edge cases
 

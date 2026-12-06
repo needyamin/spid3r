@@ -311,21 +311,36 @@ struct ChannelState {
     closed: bool,
 }
 
-/// Unbounded message queue between tasks.
+/// Message queue between tasks. `cap == None` is unbounded (`channel()` /
+/// `channel(0)`); `cap == Some(n)` is bounded to `n` buffered items (`channel(n)`,
+/// V9), applying backpressure on `send()` when full.
 pub struct ChannelData {
     state: Mutex<ChannelState>,
     cv: Condvar,
+    space_cv: Condvar,
+    cap: Option<usize>,
 }
 
 impl ChannelData {
     pub fn new() -> Self {
+        Self::with_capacity(None)
+    }
+
+    pub fn with_capacity(cap: Option<usize>) -> Self {
         ChannelData {
             state: Mutex::new(ChannelState {
                 queue: VecDeque::new(),
                 closed: false,
             }),
             cv: Condvar::new(),
+            space_cv: Condvar::new(),
+            cap: cap.filter(|&n| n > 0),
         }
+    }
+
+    /// Configured buffer capacity (`0` means unbounded).
+    pub fn capacity(&self) -> usize {
+        self.cap.unwrap_or(0)
     }
 
     pub fn send(&self, v: Value) {
@@ -337,19 +352,67 @@ impl ChannelData {
         if st.closed {
             return Err("channel.send: cannot send on a closed channel".to_string());
         }
+        if let Some(cap) = self.cap {
+            if st.queue.len() >= cap && !st.closed {
+                ensure_deadlock_watchdog();
+                let _untimed = enter_untimed_park();
+                while st.queue.len() >= cap && !st.closed {
+                    if current_task_cancelled() {
+                        return Err("task cancelled".to_string());
+                    }
+                    if let Some(msg) = crate::budget::active_wall_message() {
+                        return Err(msg);
+                    }
+                    let _blocked = enter_blocked();
+                    let (guard, _timeout) = self
+                        .space_cv
+                        .wait_timeout(st, std::time::Duration::from_millis(50))
+                        .unwrap();
+                    st = guard;
+                }
+            }
+            if let Some(msg) = crate::budget::active_wall_message() {
+                drop(st);
+                self.space_cv.notify_one();
+                return Err(msg);
+            }
+            if st.closed {
+                return Err("channel.send: cannot send on a closed channel".to_string());
+            }
+        }
         st.queue.push_back(v);
         note_wait_progress();
         self.cv.notify_one();
         Ok(())
     }
 
+    /// Non-blocking send (V9): returns `Ok(true)` if enqueued, `Ok(false)` if
+    /// the channel is bounded and currently full, or `Err(...)` if closed.
+    pub fn try_send(&self, v: Value) -> Result<bool, String> {
+        let mut st = self.state.lock().unwrap();
+        if st.closed {
+            return Err("channel.try_send: cannot send on a closed channel".to_string());
+        }
+        if let Some(cap) = self.cap {
+            if st.queue.len() >= cap {
+                return Ok(false);
+            }
+        }
+        st.queue.push_back(v);
+        note_wait_progress();
+        self.cv.notify_one();
+        Ok(true)
+    }
+
     /// Close the channel: future `send()` calls fail and all parked `recv()`
-    /// waiters wake immediately (returning `null` once buffered items drain).
+    /// and `send()` waiters wake immediately (returning `null` once buffered
+    /// items drain).
     pub fn close(&self) {
         let mut st = self.state.lock().unwrap();
         st.closed = true;
         note_wait_progress();
         self.cv.notify_all();
+        self.space_cv.notify_all();
     }
 
     pub fn is_closed(&self) -> bool {
@@ -400,13 +463,25 @@ impl ChannelData {
             return Err(msg);
         }
         match st.queue.pop_front() {
-            Some(v) => Ok(v),
+            Some(v) => {
+                if self.cap.is_some() {
+                    note_wait_progress();
+                    self.space_cv.notify_one();
+                }
+                Ok(v)
+            }
             None => Ok(Value::Null),
         }
     }
 
     pub fn try_recv(&self) -> Option<Value> {
-        self.state.lock().unwrap().queue.pop_front()
+        let mut st = self.state.lock().unwrap();
+        let v = st.queue.pop_front();
+        if v.is_some() && self.cap.is_some() {
+            note_wait_progress();
+            self.space_cv.notify_one();
+        }
+        v
     }
 
     pub fn len(&self) -> usize {

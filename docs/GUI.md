@@ -394,12 +394,20 @@ checked with `--engine vm` before shipping.
 - The window itself is not covered by automated tests — only the bridge
   (unit tests in `src/gui/bridge.rs`) and the end-to-end replay
   (`--dry-run`) are.
+- **Local media playback under WebView2 (`LANG-F4`):** Desktop WebView2 apps
+  are served from the virtual `https://spid3r.app` origin (`src/gui/window.rs`),
+  which enforces cross-origin / private-network rules for large `<video>`,
+  `<audio>`, and `<embed>` PDF assets. To stream local media files with byte
+  range seeking, either convert small files to JS `Blob` URLs over the IPC
+  bridge or serve them from a per-session tokenized `127.0.0.1` HTTP Range
+  server sending `Cross-Origin-Resource-Policy: cross-origin` and
+  `Access-Control-Allow-Private-Network: true` (plus `Access-Control-Allow-Origin: https://spid3r.app`).
 
 ## Control panel (spid3r-control)
 
 `spid3r-control.exe` is the desktop panel over the same op layer as `spid3r control`. Tabs: Overview, **Language**, Safety, Configuration, and **Logs**.
 
 - **Overview**: live `spid3r.ini` reload and schema validation.
-- **Safety & Configuration**: manages all 45 schema keys across all 12 `spid3r.ini` sections with `live`/`startup` badges, per-key and bulk reset, and enforced capability switches (`security.deny_*`).
+- **Safety & Configuration**: manages all 49 schema keys across all 13 `spid3r.ini` sections with `live`/`startup` badges, per-key and bulk reset, and enforced capability switches (`security.deny_*`).
 - **Language**: drives the toolchain by launching the real `spid3r` binary found beside the panel (or on PATH) as a child process, with a 120 s limit and 256 KiB output cap per stream. Interactive tools (`repl`, `debug`, `gui`) open in their own console/window; `lsp` remains stdio-only. The same ops are reachable from the CLI via `spid3r control --op lang_exec --params '{"cmd":"check","file":"a.matrix"}'`.
 

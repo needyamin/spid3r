@@ -261,11 +261,22 @@ pub fn infer_csv_value(field: &str) -> Value {
 }
 
 pub fn format_csv_field(val: &Value, delimiter: char) -> String {
-    let s = match val {
+    format_csv_field_opts(val, delimiter, false)
+}
+
+/// Format a CSV cell with optional formula-injection neutralization (`sanitize = true`,
+/// V11): string cells beginning with `=`, `+`, `-`, `@`, `\t`, or `\r` are prefixed
+/// with a single quote (`'`) so spreadsheet applications do not evaluate them as
+/// formulas. Numeric `Int`/`Float` cells remain unescaped numbers.
+pub fn format_csv_field_opts(val: &Value, delimiter: char, sanitize: bool) -> String {
+    let mut s = match val {
         Value::Null => String::new(),
         Value::Str(s) => s.to_string(),
         other => crate::value::display_value(other),
     };
+    if sanitize && matches!(val, Value::Str(_)) && s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        s.insert(0, '\'');
+    }
     if s.contains(delimiter) || s.contains('"') || s.contains('\n') || s.contains('\r') {
         let escaped = s.replace('"', "\"\"");
         format!("\"{}\"", escaped)
@@ -275,11 +286,28 @@ pub fn format_csv_field(val: &Value, delimiter: char) -> String {
 }
 
 pub fn write_csv_file(path: &str, headers: &[Value], rows: &[Value]) -> Result<Value, String> {
+    write_csv_file_opts(path, headers, rows, ',', false)
+}
+
+pub fn write_csv_file_opts(
+    path: &str,
+    headers: &[Value],
+    rows: &[Value],
+    delimiter: char,
+    sanitize: bool,
+) -> Result<Value, String> {
+    if let Err(msg) = super::file::check_reserved_windows_device(path, "write_csv") {
+        return Ok(Value::err(Value::Str(msg.into())));
+    }
+    let delim_str = delimiter.to_string();
     let mut out = String::new();
 
     // Headers
-    let header_strs: Vec<String> = headers.iter().map(|h| format_csv_field(h, ',')).collect();
-    out.push_str(&header_strs.join(","));
+    let header_strs: Vec<String> = headers
+        .iter()
+        .map(|h| format_csv_field_opts(h, delimiter, sanitize))
+        .collect();
+    out.push_str(&header_strs.join(&delim_str));
     out.push('\n');
 
     // Rows
@@ -296,9 +324,9 @@ pub fn write_csv_file(path: &str, headers: &[Value], rows: &[Value]) -> Result<V
         };
         let line: Vec<String> = row_items
             .iter()
-            .map(|cell| format_csv_field(cell, ','))
+            .map(|cell| format_csv_field_opts(cell, delimiter, sanitize))
             .collect();
-        out.push_str(&line.join(","));
+        out.push_str(&line.join(&delim_str));
         out.push('\n');
     }
 

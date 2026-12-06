@@ -78,6 +78,58 @@ pub fn native_defs() -> Vec<NativeDef> {
     ]
 }
 
+/// Reject Windows reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`–`COM9`, `LPT1`–`LPT9`, `CONIN$`, `CONOUT$`) anywhere in `path` (case-
+/// insensitive, ignoring trailing spaces/dots, extensions like `com1.txt`, and
+/// NTFS ADS suffixes like `nul:stream`), so `write_file("com1", ...)` returns a
+/// clean `err(...)` instead of silently discarding data or hanging (V10).
+pub(crate) fn check_reserved_windows_device(path: &str, who: &str) -> Result<(), String> {
+    for raw_comp in path.split(['/', '\\']) {
+        if raw_comp.is_empty() {
+            continue;
+        }
+        // Strip Windows drive prefix (e.g. `C:`) or NTFS alternate data stream (`name:ads`).
+        let no_ads = match raw_comp.find(':') {
+            Some(1) if raw_comp.as_bytes()[0].is_ascii_alphabetic() => {
+                // Drive letter prefix like `C:` or `C:con`
+                let rest = &raw_comp[2..];
+                rest.split(':').next().unwrap_or("")
+            }
+            Some(pos) => &raw_comp[..pos],
+            None => raw_comp,
+        };
+        let trimmed = no_ads.trim_end_matches([' ', '.']);
+        let stem = trimmed.split('.').next().unwrap_or("");
+        if is_windows_device_stem(stem) {
+            return Err(format!(
+                "{} '{}': reserved Windows device name is not allowed",
+                who, path
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_windows_device_stem(stem: &str) -> bool {
+    match stem.len() {
+        3 => {
+            stem.eq_ignore_ascii_case("CON")
+                || stem.eq_ignore_ascii_case("PRN")
+                || stem.eq_ignore_ascii_case("AUX")
+                || stem.eq_ignore_ascii_case("NUL")
+        }
+        4 => {
+            let b = stem.as_bytes();
+            let last = b[3];
+            (b'1'..=b'9').contains(&last)
+                && (stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT"))
+        }
+        6 => stem.eq_ignore_ascii_case("CONIN$"),
+        7 => stem.eq_ignore_ascii_case("CONOUT$"),
+        _ => false,
+    }
+}
+
 /// `file_open(path, mode?)` -> `ok(handle)` / `err(msg)`.
 /// Supported modes: `"r"`, `"w"`, `"a"`, `"r+"`, `"w+"`, `"a+"` (and `"b"` variants).
 pub(crate) fn n_file_open(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
@@ -90,6 +142,9 @@ pub(crate) fn n_file_open(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, S
         ));
     }
     let path = want_str(&args[0], WHO)?;
+    if let Err(msg) = check_reserved_windows_device(&path, WHO) {
+        return err(msg);
+    }
     let mode = match args.get(1) {
         None | Some(Value::Null) => "r".to_string(),
         Some(v) => want_str(v, WHO)?,

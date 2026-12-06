@@ -1,0 +1,28 @@
+# Spid3r Enterprise Readiness Evidence Table (`plan1.html` Phase 5 / H1)
+
+> **Date (UTC):** 2026-12-05
+> **Baseline:** `spid3r` Stage 0 (`v1.5.6`, pending `v1.6.0` Phase 7 release gate) · LLVM `23.1.0` · `270` built-in stdlib natives · `49` `spid3r.ini` keys across `13` sections · `14` allowlisted `unsafe` files (`450` `unsafe` blocks, `469` `// SAFETY:` comments).
+> **Policy (GR-1):** Every pass count below was executed and observed on this repository; multi-OS / CI-only runs that require Linux/macOS GitHub Actions runners are marked **CI-Wired (Pending Runner Execution)** rather than claimed locally.
+
+---
+
+## 1. Audited Surface Matrix (`p5_1` – `p5_6`)
+
+| Area | Scope Audited | Local Verified Evidence | CI / Release Pipeline Gate | Honest Remaining / Open Items |
+| :--- | :--- | :--- | :--- | :--- |
+| **`p5_1` FFI Deep Audit** | `extern fn` scalar/ptr/usize ABI, non-handle ptr throw, missing symbol build fail, POD struct-by-value & C varargs, non-POD rejection, callback thunks & catchability, `--allow-dlopen` gating, vendored FFI linkage | `tests/native/ffi.rs` (**11/11 PASS**, `3.47 s`) + `tests/tooling/pkg_tests.rs` vendored FFI lock verification | `.github/workflows/ci.yml` (`aot` job + new **`asan-runtime`** Linux nightly AddressSanitizer job) | Linux ASan/UBSan execution runs on GitHub Actions (`asan-runtime`); independent third-party FFI ABI fuzzing remains future work. |
+| **`p5_2` Live Network Suite** | Loopback TCP, HTTP/1.1 + redirects + split/partial chunked reads, 1,000-connection loopback TCP echo stress, TLS client/server (`native-tls`) + cert rejection + WSS handshake, SMTP & FTP loopback | `net_tests` (**8/8 PASS**, incl. `plan1_p5_loopback_1000_connection_tcp_http_redirect_and_partial_read_stress`), `tls_fetch` (**5/5 PASS**), `tls_server` (**7/7 PASS**), `mail_ftp_tests` (**4/4 PASS**) | `.github/workflows/ci.yml` (`core` matrix across Windows/Linux/macOS) | Known parallel-load flake in `phase2_net_limits.rs` (connection reset under contention) documented in `AGENTS.md §5`. |
+| **`p5_3` Platform Matrix & Packaging** | Windows NSIS script compilation, Store MSIX manifest & packaging validation, WebView2 SHA-256 pinning, VS Code formatter VSIX SHA-256 pin, multi-script Unicode (CJK/Arabic/emoji/spaces) & deep nested path FS operations | `artifact_hardening` (**16/16 PASS**, `41.67 s`), `fs_path_pack` (**8/8 PASS**, incl. `plan1_p5_unicode_and_deep_path_fs_edge_cases`) | `.github/workflows/ci.yml` (`core` + `gui` on Ubuntu/macOS/Windows) + `.github/workflows/release.yml` (tarballs + NSIS + MSIX + 16-point `install_parity_gate.py`) | macOS & Linux release installer execution runs on GitHub Actions `release.yml` (`workflow_dispatch` / tag). |
+| **`p5_4` WASM Differential & Hostile Inputs** | `wasm32` zero-dep clippy, 13-program differential corpus across WASM `tree` vs `vm` (`0.02 s` batch), virtual modules & persistent sessions, hostile inputs (deep nesting, `ring_buffer`/`bytes` caps, strict `bool()`, parse errors) | `wasm_tests` (**10/10 PASS**, `0.02 s`) + `cargo clippy --target wasm32-unknown-unknown --lib --no-default-features -- -D warnings` (**PASS**) | `.github/workflows/ci.yml` (`wasm` job: release build, browser runtime & playground presets, embedded WASM drift check) | Full `wasm32` release binary rebuild & `web/spid3r.wasm` refresh runs in **Phase 7 (`G6`)**. |
+| **`p5_5` LSP & Debugger Conformance** | LSP JSON-RPC lifecycle, UTF-16 positions, diagnostics, hover, definition, document symbols, completion, formatting, unknown methods, references, rename, semantic tokens, code actions, parser recovery; debugger breakpoints, `step`/`next`/`continue`/`watch`/REPL, stepping-vs-direct-run differential | `lsp_tests` (**30/30 PASS**, `0.06 s`), `debug_tests` (**13/13 PASS**, incl. `plan1_p5_debugger_stepping_matches_direct_run`) | `.github/workflows/ci.yml` (`core` matrix) | Live VS Code GUI extension host E2E requires desktop editor runner. |
+| **`p5_6` Supply Chain & Crypto Vectors** | NIST FIPS 180-4 (SHA-256 & SHA-512), RFC 4231 (HMAC-SHA256), PBKDF2-HMAC-SHA256, RFC 8032 (Ed25519 Tests 1–3) + tamper/malformed rejection; `spkg`/`spkm` frozen lockfiles, Ed25519 trust PK, mirror failover, cache resilience, tar traversal/PAX rejection, wheel verification | `crypto_builtins` (**8/8 PASS**, incl. `plan1_p5_nist_and_rfc_crypto_vectors`), `pkg_manager` (**15/15 PASS**), `pkg_tests` (**66/66 PASS**) | `.github/workflows/ci.yml` (new **`security-audit`** `cargo audit` CVE gate job) | Pure-Rust crypto primitives still await independent third-party security audit (`R12.1`, tracked in `SECURITY.md`). |
+
+---
+
+## 2. Standing Invariants & Tooling Receipts
+
+- **16-Point Install-Parity Gate (`tools/ci/install_parity_gate.py`):** **16/16 PASS** on `target/debug/spid3r.exe` (`sha256: d70e3e5b59c4069cdf6ccdcfd283534c3101688785c85a67a956fbb2f30ed18b`, wired into `.github/workflows/release.yml`).
+- **Unsafe / `// SAFETY:` Gate (`tools/ci/check_unsafe_safety.py`):** **PASS** (`14` allowlisted files, `450` `unsafe` blocks, `469` `// SAFETY:` comments).
+- **Formatting & Lints:** `cargo fmt --check`, host `cargo clippy --all-targets --features native -- -D warnings`, and `wasm32` `cargo clippy --target wasm32-unknown-unknown --lib --no-default-features -- -D warnings` — **all PASS**.
+- **Documentation Verification:** `node tools/docs/verify_doc_claims.js` (**40/40 PASS**), `node tools/docs/verify_dev_snippets.js` (**21/21 PASS**).
+- **Phase 5 Audit Test Total (this run):** **201 / 201 PASS** across 13 integration test binaries (`artifact_hardening` 16, `crypto_builtins` 8, `debug_tests` 13, `ffi` 11, `fs_path_pack` 8, `lsp_tests` 30, `mail_ftp_tests` 4, `net_tests` 8, `pkg_manager` 15, `pkg_tests` 66, `tls_fetch` 5, `tls_server` 7, `wasm_tests` 10).

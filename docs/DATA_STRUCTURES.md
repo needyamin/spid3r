@@ -35,7 +35,7 @@ let okv  = ok(1);  let errv = err("bad");   // result
 | `deque()` | Double-ended queue. `push_front`/`push_back`, `pop_front`/`pop_back`, `peek_front`, `len`. |
 | `tuple(a, b, …)` | Fixed, immutable-length grouping; indexable by `t[i]`. |
 | `bytes(...)` | Contiguous 8-bit byte buffer (`0..255`). Indexable by `b[i]`. Methods: `len`, `get`, `set`, `push`, `slice`, `to_list`, `to_string`, `to_hex`, `from_hex`, `to_base64`, `from_base64`, `copy`. |
-| `ring_buffer(n)` | Fixed-capacity circular queue; overwrites the oldest when full. |
+| `ring_buffer(n)` | Fixed-capacity circular queue (`1 <= n <= 16,777,216`, matching `bytes`/`matrix`); overwrites the oldest when full (`R9-5`). |
 
 ## Sorting with a comparator
 
@@ -331,7 +331,12 @@ A contiguous buffer of 8-bit unsigned integers (`u8`), capped at 16,777,216 byte
   - `b.len()` / `len(b)`: Number of bytes (`int`).
   - `b.get(i)` / `b.set(i, val)`: Element access (0..255).
   - `b.push(val)`: Appends a byte.
-  - `b.slice(start, end)`: Returns a new sub-buffer.
+  - `b.slice(start, end)`: Returns a new sub-buffer (clamps out-of-range bounds cleanly).
+
+## Slice Bounds & Map Key Comparison Contracts
+
+- **Slice bounds (`R9-4`):** `bytes.slice(start, end)` and `vector.slice(start, end)` **clamp** out-of-range indices (and `vector.slice` supports negative indices), whereas `list.slice(start, end)` and `string.slice(start, end)` **throw** a catchable out-of-bounds error when `start > end` or `end > len`.
+- **Map key comparison (`V13`):** String map keys compare by exact UTF-8 bytes (so NFC `"é"` and NFD `"e\u{0301}"` are distinct keys). Normalize user-supplied keys with `unicode_normalize(k, "NFC")` (or compare via `unicode_equal` in `stdlib/unicode.matrix`) when canonical Unicode equivalence is required.
   - `b.to_list()`: Returns a `list` of integer bytes.
   - `b.to_string()`: Returns `ok(utf8_str)` or `err(msg)`.
   - `b.to_hex()`: Hex string (`"48656c6c6f"`).

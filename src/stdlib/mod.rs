@@ -918,6 +918,9 @@ fn n_read_file(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             ),
         };
     }
+    if let Err(msg) = file::check_reserved_windows_device(&path, "read_file") {
+        return collections::construct("err", vec![Value::Str(msg.into())]);
+    }
     // Documented contract (docs/STANDARD_LIBRARY.md): file operations return
     // a `result` (`ok(text)` / `err(msg)`) instead of throwing, so callers
     // can branch on `is_ok`/`is_err` without a `try` block.
@@ -1059,6 +1062,9 @@ fn n_write_file(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     let path = want_str(&args[0], "write_file")?;
     let contents = want_str(&args[1], "write_file")?;
     let opts = parse_write_file_opts(args.get(2), "write_file")?;
+    if let Err(msg) = file::check_reserved_windows_device(&path, "write_file") {
+        return collections::construct("err", vec![Value::Str(msg.into())]);
+    }
     let payload = normalize_eol(contents, opts.eol.as_deref());
     // Documented contract: returns `ok(null)` / `err(msg)` rather than
     // throwing or returning a bare null.
@@ -1102,6 +1108,11 @@ fn n_rename(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     }
     let from = want_str(&args[0], "rename")?;
     let to = want_str(&args[1], "rename")?;
+    if let Err(msg) = file::check_reserved_windows_device(&from, "rename")
+        .and_then(|()| file::check_reserved_windows_device(&to, "rename"))
+    {
+        return collections::construct("err", vec![Value::Str(msg.into())]);
+    }
     match std::fs::rename(&from, &to) {
         Ok(()) => collections::construct("ok", vec![Value::Null]),
         Err(e) => collections::construct(
@@ -1121,6 +1132,11 @@ fn n_copy_file(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     }
     let from = want_str(&args[0], "copy_file")?;
     let to = want_str(&args[1], "copy_file")?;
+    if let Err(msg) = file::check_reserved_windows_device(&from, "copy_file")
+        .and_then(|()| file::check_reserved_windows_device(&to, "copy_file"))
+    {
+        return collections::construct("err", vec![Value::Str(msg.into())]);
+    }
     match std::fs::copy(&from, &to) {
         Ok(_) => collections::construct("ok", vec![Value::Null]),
         Err(e) => collections::construct(
@@ -1146,6 +1162,9 @@ fn n_write_file_atomic(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, Stri
     let path = want_str(&args[0], "write_file_atomic")?;
     let contents = want_str(&args[1], "write_file_atomic")?;
     let opts = parse_write_file_opts(args.get(2), "write_file_atomic")?;
+    if let Err(msg) = file::check_reserved_windows_device(&path, "write_file_atomic") {
+        return collections::construct("err", vec![Value::Str(msg.into())]);
+    }
     if opts.append {
         return Err("write_file_atomic: 'append' is only supported on write_file".to_string());
     }
@@ -4127,6 +4146,21 @@ fn n_gc_collect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     // make a live cell look like garbage (audit A-4). Collect only when the
     // caller is the only thread executing Spid3r code: tasks parked in
     // recv/join/mutex/sleep cannot mutate anything, so they do not block it.
+    // R9-7: allow a tiny (<= 5 ms) teardown yield window so a task that is in
+    // its final microseconds of exiting does not cause a spurious refusal,
+    // while genuinely active worker tasks still fail promptly.
+    if !crate::sched::gc_quiescent() {
+        for _ in 0..5 {
+            std::thread::yield_now();
+            if crate::sched::gc_quiescent() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            if crate::sched::gc_quiescent() {
+                break;
+            }
+        }
+    }
     if !crate::sched::gc_quiescent() {
         return Err(format!(
             "gc_collect: {} other thread(s) are running; join or finish them before collecting",
@@ -6282,6 +6316,9 @@ pub(crate) fn read_file_string_capped(path: &str, who: &str) -> Result<String, S
 
 fn n_read_bytes(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     let path = want_str(&one("read_bytes", &args)?, "read_bytes")?;
+    if let Err(msg) = file::check_reserved_windows_device(&path, "read_bytes") {
+        return Ok(Value::err(Value::Str(msg.into())));
+    }
     match read_file_bytes_capped(&path, "read_bytes") {
         Ok(data) => Ok(Value::ok(Value::Bytes(new_ref(data)))),
         Err(e) => Ok(Value::err(Value::Str(e.into()))),
@@ -6296,6 +6333,9 @@ fn n_write_bytes(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         ));
     }
     let path = want_str(&args[0], "write_bytes")?;
+    if let Err(msg) = file::check_reserved_windows_device(&path, "write_bytes") {
+        return Ok(Value::err(Value::Str(msg.into())));
+    }
     match &args[1] {
         Value::Bytes(b) => {
             let data = b.lock().unwrap().clone();
@@ -6484,9 +6524,9 @@ fn n_read_csv(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
 }
 
 fn n_write_csv(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
-    if args.len() != 3 {
+    if !(3..=4).contains(&args.len()) {
         return Err(format!(
-            "write_csv expects 3 arguments (path, headers, rows), got {}",
+            "write_csv expects 3 or 4 arguments (path, headers, rows, opts?), got {}",
             args.len()
         ));
     }
@@ -6511,7 +6551,59 @@ fn n_write_csv(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             ));
         }
     };
-    csv::write_csv_file(&path, &headers, &rows)
+    let mut delimiter = ',';
+    let mut sanitize = false;
+    if let Some(opt_val) = args.get(3) {
+        match opt_val {
+            Value::Null => {}
+            Value::Map(m) => {
+                let g = m.lock().unwrap();
+                for (k, v) in &g.entries {
+                    match k.display().as_str() {
+                        "sanitize" => match v {
+                            Value::Bool(b) => sanitize = *b,
+                            other => {
+                                return Err(format!(
+                                    "write_csv: opts['sanitize'] must be a bool, found {}",
+                                    crate::value::type_name(other)
+                                ));
+                            }
+                        },
+                        "delimiter" => match v {
+                            Value::Str(s) => {
+                                let mut chars = s.chars();
+                                match (chars.next(), chars.next()) {
+                                    (Some(c), None) => delimiter = c,
+                                    _ => {
+                                        return Err(
+                                            "write_csv: opts['delimiter'] must be a single character"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                            }
+                            other => {
+                                return Err(format!(
+                                    "write_csv: opts['delimiter'] must be a string, found {}",
+                                    crate::value::type_name(other)
+                                ));
+                            }
+                        },
+                        other => {
+                            return Err(format!("write_csv: unknown option '{}'", other));
+                        }
+                    }
+                }
+            }
+            other => {
+                return Err(format!(
+                    "write_csv opts expects a map, found {}",
+                    crate::value::type_name(other)
+                ));
+            }
+        }
+    }
+    csv::write_csv_file_opts(&path, &headers, &rows, delimiter, sanitize)
 }
 
 // ------------------------------------------------------------------ regex

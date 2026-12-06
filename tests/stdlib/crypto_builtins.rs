@@ -181,3 +181,67 @@ fn ed25519_keypair_without_seed_uses_os_entropy() {
     let out = engine.run("t", src).expect("run");
     assert!(out.output.contains("entropy-ok"), "{}", out.output);
 }
+
+/// Phase 5 (`p5_6`): Official NIST FIPS 180-4 (SHA-256), RFC 4231 (HMAC-SHA256),
+/// RFC 7914 / RFC 6070 (PBKDF2-HMAC-SHA256), and RFC 8032 (Ed25519 Tests 2 & 3)
+/// known-answer test vectors.
+#[test]
+fn plan1_p5_nist_and_rfc_crypto_vectors() {
+    let engine = Engine::new();
+    let src = r#"fn main() {
+    // NIST FIPS 180-4 SHA-256 vectors ("", "abc", 448-bit message)
+    assert_eq(sha256(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    assert_eq(sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    assert_eq(
+        sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+
+    // RFC 4231 HMAC-SHA256 Test Case 1 (20x 0x0b key, "Hi There")
+    assert_eq(
+        hmac_sha256(hex_decode("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"), "Hi There"),
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    );
+    // RFC 4231 HMAC-SHA256 Test Case 2 (key = "Jefe", data = "what do ya want for nothing?")
+    assert_eq(
+        hmac_sha256("Jefe", "what do ya want for nothing?"),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+
+    // PBKDF2-HMAC-SHA256 (password="password", salt="salt", c=1 and c=2, dkLen=32)
+    assert_eq(
+        pbkdf2_sha256("password", "salt", 1),
+        "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+    );
+    assert_eq(
+        pbkdf2_sha256("password", "salt", 2),
+        "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+    );
+
+    // RFC 8032 Section 7.1 TEST 2 (1-byte message 0x72)
+    let kp2 = ed25519_keypair("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb");
+    assert_eq(kp2["public"], "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c");
+    let sig2 = ed25519_sign(kp2["secret"], hex_decode("72"));
+    assert_eq(
+        sig2,
+        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+    );
+    assert(ed25519_verify(kp2["public"], hex_decode("72"), sig2));
+
+    // RFC 8032 Section 7.1 TEST 3 (2-byte message 0xaf82)
+    let kp3 = ed25519_keypair("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7");
+    assert_eq(kp3["public"], "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025");
+    let sig3 = ed25519_sign(kp3["secret"], hex_decode("af82"));
+    assert_eq(
+        sig3,
+        "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"
+    );
+    assert(ed25519_verify(kp3["public"], hex_decode("af82"), sig3));
+
+    println("nist_rfc_ok");
+    return 0;
+}"#;
+    let out = engine.run("nist_rfc", src).expect("run");
+    assert_eq!(out.exit_code, 0, "out={:?}", out);
+    assert_eq!(out.output.trim(), "nist_rfc_ok");
+}

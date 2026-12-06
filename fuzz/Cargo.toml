@@ -55,3 +55,17 @@ path = "fuzz_targets/fuzz_http_ws.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_json"
+path = "fuzz_targets/fuzz_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_regex"
+path = "fuzz_targets/fuzz_regex.rs"
+test = false
+doc = false
+bench = false

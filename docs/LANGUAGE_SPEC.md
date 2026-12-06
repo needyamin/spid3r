@@ -11,8 +11,8 @@ Spid3r is a general-purpose, gradually and statically checkable programming lang
 
 Core surface inventory (verified against the repository):
 - **26** embedded `.matrix` standard library modules (`stdlib/`)
-- **268** built-in native standard library functions (`src/stdlib/`) split into core primitives (`core_defs`), freestanding subset (`freestanding_defs`), and **10** opt-in subsystem groups (`json`, `fs`, `net`, `db`, `media`, `tz`, `unicode`, `crypto`, `data`, `info`)
-- **45** `spid3r.ini` configuration keys across **12** sections (`src/config/schema.rs`)
+- **270** built-in native standard library functions (`src/stdlib/`) split into core primitives (`core_defs`), freestanding subset (`freestanding_defs`), and **10** opt-in subsystem groups (`json`, `fs`, `net`, `db`, `media`, `tz`, `unicode`, `crypto`, `data`, `info`)
+- **49** `spid3r.ini` configuration keys across **13** sections (`src/config/schema.rs`)
 - **3** optional Cargo features (`gui`, `native`, `tls`); core builds cleanly with zero external crate dependencies (`--no-default-features`)
 - **136** frozen parity corpus programs (`selfhost/corpus/`, pinned by `MANIFEST.sha256`)
 
@@ -43,6 +43,14 @@ Generics follow the specification in [GENERICS_DESIGN.md](GENERICS_DESIGN.md):
 - Both **erased dynamic syntax** (`fn first<T>(xs)`, `new Box(7)`) and **explicit/inferred type arguments** (`foo<int>(x)`, `new Box<int>(7)`) are accepted, with optional constraint bounds on `TypeParam`.
 - Tree and VM execute generics polymorphically over runtime `Value`s with identical semantics.
 - In LLVM AOT (`src/native/ir.rs`), scalar/known instantiations monomorphize up to bounded depth and fall back seamlessly to the generic `Value` entry whenever `any` or heterogeneous types appear.
+
+### 2.4 Core Language Contracts (Truthiness, Inheritance, Named Args, Iteration & Concurrency)
+- **Truthiness Table (`src/value/mod.rs::truthy`):** In boolean control-flow positions (`if`, `while`, `not`, `and`, `or`), the following values are **falsy**: `false`, `null`, `0` (`int`), `0.0` (`float`), `""` (empty `string`), and `none()` (`Option::None`). Every other value is **truthy** — including `true`, non-zero numbers (and `nan()`), non-empty strings, `some(v)` (even `some(0)` or `some(false)`), `ok(v)`/`err(e)`, and **all containers even when empty** (`[]`, `map()`, `set()`, `bytes()`, `tuple()`). By contrast, explicit string-to-boolean conversion `bool(s)` / `s as bool` (`V1`) is strict: it accepts only trimmed case-insensitive `"true"` or `"false"` and throws on any other string.
+- **Visibility & Inheritance Rules:** Class members support `public` and `private` visibility (default is `private`, including methods overriding a parent method); there is intentionally no `protected` keyword. Subclasses access inherited `public` members and invoke parent constructors/methods via `super(args)` / `super.name(args)`.
+- **Named Arguments:** User-defined functions support trailing defaults and named arguments at call sites (`f(b: 10, a: 1)`), lowered to positional order before execution; method calls are positional-only (passing named arguments on a method call is a semantic error).
+- **Snapshot Iteration Policy:** `for x in coll` (`iter_values`) and higher-order container callbacks (`map`, `filter`, `reduce`, `for_each`, `sort_by`, etc.) take a snapshot of the container's elements before executing the loop body or callback, so mutating the container inside the body or across concurrent tasks never deadlocks the container mutex or invalidates iteration.
+- **`channel.close()` / EOF & `spawn` Reconciliation:** `spawn fn() { ... }` executes on the bounded OS thread pool (`spid3r-worker`, 32 MiB stack, promoting `FastMutex` to OS locking on first spawn, with `queue_cap` and `runtime.memory_limit_mb` backpressure — see [CONCURRENCY.md](CONCURRENCY.md)). `channel()` / `channel(0)` is unbounded and `channel(n)` (`1 <= n <= 16,777,216`) is bounded (`V9`); calling `ch.close()` causes subsequent `send`/`try_send` calls to throw while `recv()` drains any buffered items and then returns `null` (EOF).
+- **Diagnostic JSON Contract (`check --json`):** `spid3r check --json <file>` always emits valid structured JSON on stdout — including `{"ok": true, "diagnostics": []}` on completely clean files.
 
 ---
 

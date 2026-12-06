@@ -199,7 +199,7 @@ cmd_package() {
   },
   "interface": {
     "trampolines": $tramp_count,
-    "stdlib_natives": 268
+    "stdlib_natives": 270
   },
   "created_at_utc": "$(json_escape "$created_at")"
 }

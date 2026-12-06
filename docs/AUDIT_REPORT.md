@@ -164,8 +164,8 @@ embedded table. (`src/modules/mod.rs`, `src/vm/mod.rs`, `src/vm/compiler.rs`)
 ## 6. Remaining known limitations (by design)
 
 - Lexer float literals require decimal form (`1.5`, not scientific notation `1.5e3`), and `-9223372036854775808` (`i64::MIN`) cannot be written as a positive literal before unary negation.
-- Cycle collector (`src/value/gc.rs`) traces `list`, `vec`, `set`, `map`, and class instances; cycles through `tree`, `graph`, `heap`, or `matrix` containers require `weak`/`deref`.
-- Native AOT backend (`--features native`, requires external LLVM 18) rejects classes declared inside functions and higher-order collection callbacks (`list.map(f)`).
+- Cycle collector (`src/value/gc.rs`) — **superseded by YamGC v1.2 ([docs/GC.md](GC.md), `R9-6`)**: all container and instance types (`list`/`vec`, `stack`, `queue`, `deque`, `linked_list`, `set`, `map`, `tuple`, `binary_tree`, `bst`, `heap`, `priority_queue`, `graph`, `hash_table`, `trie`, `matrix`, `vector`, `bytes`, `ring_buffer`, `bag`, `ref`, `option`/`result`, closures, and class instances) are now tracked and cycle-collected automatically.
+- Native AOT backend (`--features native`) — **updated for LLVM 23.1.0**: higher-order collection callbacks (`list.map(f)`, `mutex.with(f)`, `mutex.query(f)`) and closures are now supported via `CallbackHost`; classes declared inside functions remain a documented AOT limitation.
 - Tar archive reader/writer (`src/pkg/mod.rs`) supports POSIX ustar `prefix`
   long names (<= 255 bytes), GNU `@LongLink` headers for longer names, and
   header checksum verification.

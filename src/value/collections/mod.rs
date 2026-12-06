@@ -668,6 +668,15 @@ pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
             if cap < 1 {
                 return Err("ring_buffer capacity must be at least 1".to_string());
             }
+            // R9-5: align ceiling with `bytes` and `matrix` (16,777,216 elements)
+            // so `ring_buffer(i64max)` returns a clean catchable error.
+            const MAX_RING_CAP: i64 = 16_777_216;
+            if cap > MAX_RING_CAP {
+                return Err(format!(
+                    "ring_buffer capacity {} is too large (max {})",
+                    cap, MAX_RING_CAP
+                ));
+            }
             Ok(Value::Ring(new_ref(misc::RingData {
                 cap: cap as usize,
                 items: VecDeque::new(),
@@ -677,7 +686,38 @@ pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
         "ref" => Ok(Value::RefBox(new_ref(misc::RefBoxData {
             value: one(name, &args)?,
         }))),
-        "channel" => Ok(Value::Channel(Arc::new(ChannelData::new()))),
+        "channel" => {
+            // V9: `channel()` or `channel(0)` is unbounded; `channel(n)` with
+            // `n >= 1` creates a bounded channel applying backpressure on send.
+            const MAX_CHANNEL_CAP: i64 = 16_777_216;
+            let cap = match args.as_slice() {
+                [] => None,
+                [v] => {
+                    let n = want_int(v, "channel")?;
+                    if n < 0 {
+                        return Err("channel capacity must be non-negative".to_string());
+                    }
+                    if n > MAX_CHANNEL_CAP {
+                        return Err(format!(
+                            "channel capacity {} is too large (max {})",
+                            n, MAX_CHANNEL_CAP
+                        ));
+                    }
+                    if n == 0 {
+                        None
+                    } else {
+                        Some(n as usize)
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "channel expects 0 or 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+            };
+            Ok(Value::Channel(Arc::new(ChannelData::with_capacity(cap))))
+        }
         "mutex" => Ok(Value::MutexVal(Arc::new(MutexData::new(one(name, &args)?)))),
         "atomic_int" => {
             let init = match args.as_slice() {
@@ -1645,6 +1685,11 @@ pub fn string_method(s: &str, name: &str, args: &[Value]) -> Result<Value, Strin
                     .collect(),
             ))
         }
+        "byte_len" => {
+            // LANG-F3: exact UTF-8 byte length (unlike `len(s)` which counts Unicode scalar values).
+            want(name, args, 0)?;
+            Ok(Value::Int(s.len() as i64))
+        }
         "utf8_bytes" | "to_bytes" => {
             // LB-06: encode string to raw UTF-8 bytes.
             want(name, args, 0)?;
@@ -2095,6 +2140,15 @@ fn channel_method(c: &Arc<ChannelData>, name: &str, args: Vec<Value>) -> Result<
             want(name, &args, 1)?;
             c.send_checked(args.into_iter().next().unwrap())?;
             Ok(Value::Null)
+        }
+        "try_send" => {
+            want(name, &args, 1)?;
+            let sent = c.try_send(args.into_iter().next().unwrap())?;
+            Ok(Value::Bool(sent))
+        }
+        "capacity" => {
+            want(name, &args, 0)?;
+            Ok(Value::Int(c.capacity() as i64))
         }
         "recv" => {
             want(name, &args, 0)?;

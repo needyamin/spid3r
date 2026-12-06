@@ -1877,17 +1877,70 @@ impl Lower {
         let last = b.stmts.len().saturating_sub(1);
         for (i, s) in b.stmts.iter().enumerate() {
             if i == last {
-                if let Stmt::Expr(e) = s {
-                    let (value, pre) = self.expr(e);
-                    let span = value.span().clone();
-                    stmts.extend(pre);
-                    stmts.push(Stmt::Expr(Expr::Assign {
-                        target: Box::new(Expr::Ident(temp.to_string(), span.clone())),
-                        op: AssignOp::Assign,
-                        value: Box::new(value),
+                match s {
+                    Stmt::Expr(e) => {
+                        let (value, pre) = self.expr(e);
+                        let span = value.span().clone();
+                        stmts.extend(pre);
+                        stmts.push(Stmt::Expr(Expr::Assign {
+                            target: Box::new(Expr::Ident(temp.to_string(), span.clone())),
+                            op: AssignOp::Assign,
+                            value: Box::new(value),
+                            span,
+                        }));
+                        continue;
+                    }
+                    Stmt::Block(inner) => {
+                        stmts.push(Stmt::Block(self.value_block(inner, temp)));
+                        continue;
+                    }
+                    // LANG-F2: trailing `if ... else ...` inside an `if`-expression
+                    // or `match`-arm block assigns `temp` in each leaf branch.
+                    Stmt::If {
+                        cond,
+                        then,
+                        elifs,
+                        els,
                         span,
-                    }));
-                    continue;
+                    } => {
+                        let (cond, mut pre) = self.expr(cond);
+                        let then = self.value_block(then, temp);
+                        let mut tail_els = els.as_ref().map(|eb| self.value_block(eb, temp));
+                        let mut lowered_elifs: Vec<(Expr, Block)> = Vec::new();
+                        if elifs.iter().all(|(c, _)| !expr_needs_lowering(c)) {
+                            for (c, eb) in elifs {
+                                let (lc, _) = self.expr(c);
+                                lowered_elifs.push((lc, self.value_block(eb, temp)));
+                            }
+                        } else {
+                            for (c, eb) in elifs.iter().rev() {
+                                let (lc, lpre) = self.expr(c);
+                                let lb = self.value_block(eb, temp);
+                                let mut inner = lpre;
+                                inner.push(Stmt::If {
+                                    cond: lc,
+                                    then: lb,
+                                    elifs: Vec::new(),
+                                    els: tail_els.take(),
+                                    span: span.clone(),
+                                });
+                                tail_els = Some(Block {
+                                    stmts: inner,
+                                    span: span.clone(),
+                                });
+                            }
+                        }
+                        pre.push(Stmt::If {
+                            cond,
+                            then,
+                            elifs: lowered_elifs,
+                            els: tail_els,
+                            span: span.clone(),
+                        });
+                        stmts.extend(pre);
+                        continue;
+                    }
+                    _ => {}
                 }
             }
             stmts.extend(self.stmt(s));

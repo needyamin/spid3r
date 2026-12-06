@@ -1236,6 +1236,19 @@ fn block_has_value(b: &Block) -> bool {
         Some(Stmt::Expr(_)) | Some(Stmt::Return { .. }) | Some(Stmt::Throw { .. }) => true,
         // A nested block that itself has a value.
         Some(Stmt::Block(inner)) => block_has_value(inner),
+        // LANG-F2: a nested `if ... else ...` statement whose branches all
+        // produce values (or diverge via return/throw) produces a value when
+        // used as the trailing statement of an `if`-expression / `match` arm.
+        Some(Stmt::If {
+            then,
+            elifs,
+            els: Some(els),
+            ..
+        }) => {
+            block_has_value(then)
+                && elifs.iter().all(|(_, eb)| block_has_value(eb))
+                && block_has_value(els)
+        }
         _ => false,
     }
 }
@@ -1245,6 +1258,26 @@ fn block_value_type(c: &Checker, b: &Block) -> Ty {
     match b.stmts.last() {
         Some(Stmt::Expr(e)) => c.type_of(e),
         Some(Stmt::Block(inner)) => block_value_type(c, inner),
+        Some(Stmt::If {
+            then,
+            elifs,
+            els: Some(els),
+            ..
+        }) => {
+            let t = block_value_type(c, then);
+            let mut all_same = true;
+            for (_, eb) in elifs {
+                if block_value_type(c, eb) != t {
+                    all_same = false;
+                    break;
+                }
+            }
+            if all_same && block_value_type(c, els) == t {
+                t
+            } else {
+                Ty::Any
+            }
+        }
         _ => Ty::Any,
     }
 }
@@ -2977,7 +3010,12 @@ impl Checker {
                 }
                 if self.scopes.len() == 1 {
                     if let Some(name) = &f.name {
-                        if Self::is_builtin_name(name) {
+                        // BUG-43: exported `public fn` in non-entry library modules
+                        // (e.g. `ui.list`, `state.set`) form a namespaced module API
+                        // rather than shadowing bare top-level builtins in an entry file.
+                        let is_library_export = f.vis == Vis::Public
+                            && (!self.is_main || !self.funcs.contains_key("main"));
+                        if !is_library_export && Self::is_builtin_name(name) {
                             self.warnings.push(Diagnostic::warning(
                                 Lint::BuiltinShadow,
                                 f.span.clone(),
@@ -3772,6 +3810,20 @@ impl Checker {
         }
     }
 
+    /// Single-pass helper returning `(receiver_class, static_type)` without
+    /// evaluating `self.type_of(e)` twice on chained receivers (`BUG-37`).
+    fn receiver_class_and_type(&self, e: &Expr) -> (Option<String>, Ty) {
+        if let Expr::Ident(_, _) = e {
+            return (self.receiver_class(e), self.type_of(e));
+        }
+        let ty = self.type_of(e);
+        let cls = match &ty {
+            Ty::Class(c) if self.class_info(c).is_some() => Some(c.clone()),
+            _ => None,
+        };
+        (cls, ty)
+    }
+
     /// Static type of a function value. Carries the parameter/return
     /// signature so call checking works through let-bound functions, nested
     /// declarations, and lambdas — not only direct calls (F5).
@@ -4180,29 +4232,54 @@ impl Checker {
                 Ty::Any
             }
             Expr::Method { object, name, .. } => {
-                if let Some(c) = self.receiver_class(object) {
-                    if let Some(mi) = self.method_sig(&c, name) {
-                        return mi
-                            .ret
-                            .as_ref()
-                            .map(|t| self.resolve_type(t))
-                            .unwrap_or(Ty::Any);
-                    }
-                    if name == "class_name" {
-                        return Ty::Str;
-                    }
-                } else if matches!(
-                    self.type_of(object),
-                    Ty::Coll(ref kind, _) if matches!(kind.as_str(), "list" | "vector")
-                ) && matches!(name.as_str(), "sort" | "sort_by" | "reverse")
+                // BUG-37: walk fluent method chains (`a().b().c()...`) iteratively
+                // from the root receiver outward in O(n) time and O(1) recursion
+                // depth, calling `type_of` on the root receiver ONCE instead of
+                // triggering O(2^n) double recursion (`receiver_class` + `type_of`).
+                let mut chain: Vec<&str> = vec![name.as_str()];
+                let mut root = object.as_ref();
+                while let Expr::Method {
+                    object: inner,
+                    name: mname,
+                    ..
+                } = root
                 {
-                    return Ty::Null;
-                } else if name == "len" {
-                    return Ty::Int;
-                } else if matches!(name.as_str(), "is_empty" | "has" | "contains") {
-                    return Ty::Bool;
+                    chain.push(mname.as_str());
+                    root = inner.as_ref();
                 }
-                Ty::Any
+                let (mut cur_cls, mut cur_ty) = self.receiver_class_and_type(root);
+                while let Some(mname) = chain.pop() {
+                    if let Some(c) = cur_cls {
+                        if let Some(mi) = self.method_sig(&c, mname) {
+                            cur_ty = mi
+                                .ret
+                                .as_ref()
+                                .map(|t| self.resolve_type(t))
+                                .unwrap_or(Ty::Any);
+                        } else if mname == "class_name" {
+                            cur_ty = Ty::Str;
+                        } else {
+                            cur_ty = Ty::Any;
+                        }
+                    } else if matches!(
+                        cur_ty,
+                        Ty::Coll(ref kind, _) if matches!(kind.as_str(), "list" | "vector")
+                    ) && matches!(mname, "sort" | "sort_by" | "reverse")
+                    {
+                        cur_ty = Ty::Null;
+                    } else if matches!(mname, "len" | "byte_len") {
+                        cur_ty = Ty::Int;
+                    } else if matches!(mname, "is_empty" | "has" | "contains") {
+                        cur_ty = Ty::Bool;
+                    } else {
+                        cur_ty = Ty::Any;
+                    }
+                    cur_cls = match &cur_ty {
+                        Ty::Class(c) if self.class_info(c).is_some() => Some(c.clone()),
+                        _ => None,
+                    };
+                }
+                cur_ty
             }
             Expr::Index { object, .. } => {
                 if let Ty::Coll(_, Some(e)) = self.type_of(object) {
@@ -5351,8 +5428,9 @@ impl Checker {
                     }
                 }
                 // When the receiver class is statically known, check it — for
-                // ANY receiver expression (F6), not only bare Idents.
-                let recv_class = self.receiver_class(object);
+                // ANY receiver expression (F6), not only bare Idents. Compute
+                // `(recv_class, recv_ty)` once so fluent chains stay O(n) (BUG-37).
+                let (recv_class, recv_ty) = self.receiver_class_and_type(object);
                 if let Some(cls) = recv_class {
                     match self.method_decl(&cls, name) {
                         Some((m, decl_cls)) => {
@@ -5426,7 +5504,6 @@ impl Checker {
                         }
                     }
                 } else {
-                    let recv_ty = self.type_of(object);
                     // LB-21: reject method calls on primitive scalars at check time,
                     // matching the runtime error wording.
                     if matches!(recv_ty, Ty::Int | Ty::Float | Ty::Bool | Ty::Null) {

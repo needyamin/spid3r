@@ -2010,3 +2010,377 @@ fn plan1_p2_r9_8_selfhost_lexer_json_streams_large_files_byte_identical() {
         "streaming selfhost lexer JSON must be byte-for-byte identical to Rust oracle"
     );
 }
+
+// ============================================================================
+// plan1.html Phase 3 — Hygiene, Edge-Case Hardening & Compiler DX
+// ============================================================================
+
+#[test]
+fn plan1_p3_v9_bounded_channel_backpressure_and_try_send() {
+    let td = TempDir::new("plan1_v9_bounded_channel");
+    let prog = td.write(
+        "v9.matrix",
+        r#"fn main() {
+    let u = channel();
+    assert_eq(u.capacity(), 0);
+    let u0 = channel(0);
+    assert_eq(u0.capacity(), 0);
+
+    let bad = false;
+    try { let _ = channel(-1); } catch e { bad = true; }
+    assert(bad);
+
+    let ch = channel(2);
+    assert_eq(ch.capacity(), 2);
+    assert_eq(ch.try_send(10), true);
+    assert_eq(ch.try_send(20), true);
+    assert_eq(ch.try_send(30), false);
+    assert_eq(ch.recv(), 10);
+    assert_eq(ch.try_send(30), true);
+    assert_eq(ch.recv(), 20);
+    assert_eq(ch.recv(), 30);
+
+    // Concurrent bounded backpressure: producer sends 12 items into cap=2 channel.
+    let p = spawn fn() {
+        let i = 1;
+        while i <= 12 {
+            ch.send(i);
+            i += 1;
+        }
+        ch.close();
+    };
+    let sum = 0;
+    while true {
+        let v = ch.recv();
+        if v == null {
+            break;
+        }
+        sum += v;
+    }
+    p.join();
+    assert_eq(sum, 78);
+
+    // try_send on closed channel throws.
+    let closed_err = false;
+    try { ch.try_send(99); } catch e { closed_err = true; }
+    assert(closed_err);
+
+    println("v9_ok");
+    return 0;
+}
+"#,
+    );
+
+    #[cfg(feature = "native")]
+    let engines: &[&str] = &["vm", "tree", "native"];
+    #[cfg(not(feature = "native"))]
+    let engines: &[&str] = &["vm", "tree"];
+
+    for engine in engines {
+        let out = run_spid3r(
+            &["run", "--engine", engine, prog.to_str().unwrap()],
+            None,
+            &[],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "engine={engine} failed: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "v9_ok");
+    }
+}
+
+#[test]
+fn plan1_p3_v10_v11_r9_5_reserved_devices_csv_sanitize_and_ring_buffer_cap() {
+    let td = TempDir::new("plan1_v10_v11_r9_5");
+    let csv_san = td.path.join("san.csv");
+    let csv_raw = td.path.join("raw.csv");
+    let p_san = csv_san.to_string_lossy().replace('\\', "/");
+    let p_raw = csv_raw.to_string_lossy().replace('\\', "/");
+
+    let prog = td.write(
+        "p3_hygiene.matrix",
+        &format!(
+            r#"fn main() {{
+    // V10: Windows reserved DOS device names rejected cleanly as err(...)
+    let r1 = write_file("com1", "hello");
+    assert(r1.is_err());
+    let r2 = write_file("CON.txt", "hello");
+    assert(r2.is_err());
+    let r3 = write_file("sub/nul", "hello");
+    assert(r3.is_err());
+    let r4 = write_file_atomic("lpt1", "hello");
+    assert(r4.is_err());
+    let r5 = file_open("aux", "w");
+    assert(r5.is_err());
+    let r6 = write_csv("prn.csv", ["a"], [["b"]]);
+    assert(r6.is_err());
+
+    // V11: CSV formula neutralization opt-in (`sanitize: true`)
+    let rows = [
+        ["=SUM(A1:A2)", "+cmd|'/C calc'!A0", -42],
+        ["@evil", "-1+1", 3.14]
+    ];
+    assert(write_csv("{p_san}", ["a", "b", "num"], rows, map("sanitize", true)).is_ok());
+    let san_text = read_file("{p_san}").unwrap();
+    assert(san_text.contains("'=SUM(A1:A2)"));
+    assert(san_text.contains("'+cmd|'/C calc'!A0"));
+    assert(san_text.contains("'@evil"));
+    assert(san_text.contains("'-1+1"));
+    assert(san_text.contains(",-42"));
+    assert(san_text.contains(",3.14"));
+
+    // Default sanitize=false remains backwards-compatible
+    assert(write_csv("{p_raw}", ["a", "b", "num"], rows).is_ok());
+    let raw_text = read_file("{p_raw}").unwrap();
+    assert(raw_text.contains("=SUM(A1:A2)"));
+    assert_eq(raw_text.contains("'=SUM(A1:A2)"), false);
+
+    // R9-5: ring_buffer capacity ceiling (16,777,216)
+    let rb_err1 = false;
+    try {{ let _ = ring_buffer(9223372036854775807); }} catch e {{ rb_err1 = string(e).contains("too large"); }}
+    assert(rb_err1);
+    let rb_err2 = false;
+    try {{ let _ = ring_buffer(16777217); }} catch e {{ rb_err2 = string(e).contains("too large"); }}
+    assert(rb_err2);
+    let rb_ok = ring_buffer(4);
+    assert_eq(rb_ok.capacity(), 4);
+
+    // LANG-F3: len(str) chars vs str.byte_len() UTF-8 bytes
+    let emoji = "hi🚀";
+    assert_eq(len(emoji), 3);
+    assert_eq(emoji.byte_len(), 6);
+    assert_eq(len(bytes(emoji)), 6);
+
+    println("p3_hygiene_ok");
+    return 0;
+}}
+"#
+        ),
+    );
+
+    for engine in ["vm", "tree"] {
+        let out = run_spid3r(
+            &["run", "--engine", engine, prog.to_str().unwrap()],
+            None,
+            &[],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "engine={engine} failed: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "p3_hygiene_ok");
+    }
+}
+
+#[test]
+fn plan1_p3_bug37_50_link_fluent_chain_checks_instantly() {
+    let td = TempDir::new("plan1_bug37_fluent_chain");
+    let mut src = String::from(
+        "class App {\n    public fn handler(self, path, cb) { return self; }\n}\nfn main() {\n    let app = App()",
+    );
+    for i in 0..50 {
+        src.push_str(&format!(
+            "\n        .handler(\"/r{i}\", fn(req) {{ return req; }})"
+        ));
+    }
+    src.push_str(";\n    println(app);\n    return 0;\n}\n");
+    let prog = td.write("fluent50.matrix", &src);
+
+    let t0 = std::time::Instant::now();
+    let out = run_spid3r(&["check", prog.to_str().unwrap()], None, &[]);
+    let elapsed = t0.elapsed();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "Rust check failed: {stderr}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "BUG-37 regression: 50-link fluent chain took {:?}",
+        elapsed
+    );
+
+    let t1 = std::time::Instant::now();
+    let sh = run_spid3r(
+        &[
+            "run",
+            "--engine",
+            "tree",
+            "selfhost/main.matrix",
+            "check",
+            prog.to_str().unwrap(),
+        ],
+        None,
+        &[],
+    );
+    let sh_elapsed = t1.elapsed();
+    let sh_err = String::from_utf8_lossy(&sh.stderr);
+    assert!(sh.status.success(), "Selfhost check failed: {sh_err}");
+    assert!(
+        sh_elapsed < std::time::Duration::from_secs(10),
+        "BUG-37 selfhost regression: 50-link fluent chain took {:?}",
+        sh_elapsed
+    );
+}
+
+#[test]
+fn plan1_p3_bug42_bug43_self_receiver_and_library_builtin_shadow() {
+    let td = TempDir::new("plan1_bug42_bug43");
+
+    // BUG-42: stateless class method with unused `self` passes both Rust and selfhost.
+    let self_prog = td.write(
+        "stateless_self.matrix",
+        r#"class Helper {
+    public fn ping(self) -> string {
+        return "pong";
+    }
+}
+fn main() {
+    let h = Helper();
+    println(h.ping());
+    return 0;
+}
+"#,
+    );
+    let chk_self = run_spid3r(
+        &["check", "--deny-warnings", self_prog.to_str().unwrap()],
+        None,
+        &[],
+    );
+    assert!(
+        chk_self.status.success(),
+        "BUG-42 Rust check failed: {}",
+        String::from_utf8_lossy(&chk_self.stderr)
+    );
+    let sh_self = run_spid3r(
+        &[
+            "run",
+            "--engine",
+            "tree",
+            "selfhost/main.matrix",
+            "check",
+            self_prog.to_str().unwrap(),
+        ],
+        None,
+        &[],
+    );
+    assert!(
+        sh_self.status.success(),
+        "BUG-42 selfhost check failed: {}",
+        String::from_utf8_lossy(&sh_self.stderr)
+    );
+
+    // BUG-43: library module exporting `public fn list()` / `public fn set()` passes --deny-warnings.
+    let state_mod = td.write(
+        "State.matrix",
+        r#"public fn list() {
+    return [1, 2, 3];
+}
+public fn set(k, v) {
+    return map(k, v);
+}
+"#,
+    );
+    let chk_mod = run_spid3r(
+        &["check", "--deny-warnings", state_mod.to_str().unwrap()],
+        None,
+        &[],
+    );
+    assert!(
+        chk_mod.status.success(),
+        "BUG-43 library module check failed: {}",
+        String::from_utf8_lossy(&chk_mod.stderr)
+    );
+
+    let entry = td.write(
+        "app_entry.matrix",
+        r#"import "State" as state;
+fn main() {
+    let xs = state.list();
+    let m = state.set("a", xs.len());
+    println(m["a"]);
+    return 0;
+}
+"#,
+    );
+    let chk_entry = run_spid3r(
+        &["check", "--deny-warnings", entry.to_str().unwrap()],
+        None,
+        &[],
+    );
+    assert!(
+        chk_entry.status.success(),
+        "BUG-43 importing entry check failed: {}",
+        String::from_utf8_lossy(&chk_entry.stderr)
+    );
+}
+
+#[test]
+fn plan1_p3_lang_f2_nested_if_expression_in_branch() {
+    let td = TempDir::new("plan1_lang_f2_nested_if");
+    let prog = td.write(
+        "nested_if.matrix",
+        r#"fn pick(a, b, c) {
+    let res = if a {
+        if b {
+            "ab"
+        } else if c {
+            "ac"
+        } else {
+            "a_only"
+        }
+    } else {
+        if c {
+            "c_only"
+        } else {
+            "none"
+        }
+    };
+    return res;
+}
+fn main() {
+    println(
+        pick(true, true, false) + "|" +
+        pick(true, false, true) + "|" +
+        pick(true, false, false) + "|" +
+        pick(false, false, true) + "|" +
+        pick(false, false, false)
+    );
+    return 0;
+}
+"#,
+    );
+
+    // Selfhost check must also accept nested if-expressions.
+    let sh_chk = run_spid3r(
+        &[
+            "run",
+            "--engine",
+            "tree",
+            "selfhost/main.matrix",
+            "check",
+            prog.to_str().unwrap(),
+        ],
+        None,
+        &[],
+    );
+    assert!(
+        sh_chk.status.success(),
+        "LANG-F2 selfhost check failed: {}",
+        String::from_utf8_lossy(&sh_chk.stderr)
+    );
+
+    #[cfg(feature = "native")]
+    let engines: &[&str] = &["vm", "tree", "native"];
+    #[cfg(not(feature = "native"))]
+    let engines: &[&str] = &["vm", "tree"];
+
+    for engine in engines {
+        let out = run_spid3r(
+            &["run", "--engine", engine, prog.to_str().unwrap()],
+            None,
+            &[],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "engine={engine} failed: {stderr}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "ab|ac|a_only|c_only|none",
+            "engine={engine}"
+        );
+    }
+}

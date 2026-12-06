@@ -353,3 +353,87 @@ fn fetch_bytes_roundtrips_binary_tarball_payload() {
 
     srv.join().unwrap();
 }
+
+/// Phase 5 (`p5_2`): Live loopback network stress suite — 1,000 loopback TCP
+/// connections plus HTTP 302 redirect following and split/partial TCP reads.
+#[test]
+fn plan1_p5_loopback_1000_connection_tcp_http_redirect_and_partial_read_stress() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // 1. 1,000-connection loopback TCP echo server (threaded accept loop).
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback tcp");
+    let tcp_addr = tcp_listener.local_addr().unwrap();
+    let tcp_srv = std::thread::spawn(move || {
+        for _ in 0..1000 {
+            let (mut stream, _) = tcp_listener.accept().expect("accept");
+            let mut buf = [0u8; 64];
+            if let Ok(n) = stream.read(&mut buf) {
+                let _ = stream.write_all(&buf[..n]);
+            }
+        }
+    });
+
+    let tcp_script = format!(
+        r#"fn main() {{
+    let ok_count = 0;
+    let i = 0;
+    while i < 1000 {{
+        let c = tcp_connect("{tcp_addr}").unwrap();
+        let msg = "ping-" + string(i);
+        tcp_write(c, msg).unwrap();
+        let reply = tcp_read(c, 64).unwrap();
+        tcp_close(c);
+        assert_eq(reply, msg);
+        ok_count += 1;
+        i += 1;
+    }}
+    assert_eq(ok_count, 1000);
+    return 0;
+}}
+"#
+    );
+    assert_eq!(run_vm(&tcp_script).unwrap(), 0);
+    tcp_srv.join().unwrap();
+
+    // 2. HTTP 302 redirect + split/partial chunked response reads.
+    let http_listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback http");
+    let http_addr = http_listener.local_addr().unwrap();
+    let http_srv = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = http_listener.accept().expect("accept http");
+            let mut req_buf = [0u8; 1024];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            if req.starts_with("GET /old ") {
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{http_addr}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else {
+                // Deliver headers and body in split partial writes to exercise partial reads.
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.flush();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let _ = stream.write_all(b"6\r\nhello \r\n");
+                let _ = stream.flush();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let _ = stream.write_all(b"5\r\nworld\r\n0\r\n\r\n");
+            }
+        }
+    });
+
+    let http_script = format!(
+        r#"fn main() {{
+    let r = http_fetch("GET", "http://{http_addr}/old").unwrap();
+    assert_eq(r["status"], 200);
+    assert_eq(r["body"], "hello world");
+    return 0;
+}}
+"#
+    );
+    assert_eq!(run_vm(&http_script).unwrap(), 0);
+    http_srv.join().unwrap();
+}

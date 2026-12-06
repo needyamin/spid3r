@@ -209,7 +209,7 @@ public keys (order 1/2/4/8), which is stricter than RFC 8032.
 | `deflate(bytes)` / `inflate(bytes)` | Raw DEFLATE (RFC 1951) streaming compression / decompression (`ok(bytes)`). |
 | `gzip_compress(bytes)` / `gunzip(bytes)` | GZIP format (RFC 1952) with CRC-32 integrity checking (`ok(bytes)`). |
 | `zlib_compress(bytes)` / `unzlib(bytes)` | ZLIB format (RFC 1950) with Adler-32 checksum (`ok(bytes)`). |
-| `zip_create(list_of_file_maps)` | Create in-memory `.zip` archive buffer (`bytes`). Each item is `map("name", "...", "data", bytes_or_str)`. |
+| `zip_create(list_of_file_maps)` | Create in-memory `.zip` archive buffer: returns raw **`bytes`** directly and **throws** on invalid input (`LANG-F1`), whereas `zip_read` and `zip_list` return `Result` (`ok(...)` / `err(msg)`). Each item is `map("name", "...", "data", bytes_or_str)`. |
 | `zip_list(zip_bytes)` | List filenames inside zip archive: `ok(list_of_names)` or `err(msg)`. |
 | `zip_read(zip_bytes)` | Extract files from archive into a map of `name -> bytes`: `ok(map)` or `err(msg)`. |
 
@@ -297,7 +297,7 @@ Built directly on `std::net` with zero third-party dependencies. Sockets are rep
 
 | Function | Description |
 |---|---|
-| `len(x)` | Length of a collection or string. |
+| `len(x)` | Length of a collection or string. For `string`, `len(s)` counts **Unicode scalar values** (characters), not UTF-8 bytes — use `s.byte_len()` or `len(bytes(s))` for HTTP `Content-Length` and binary framing (`LANG-F3`). Note also that `string(b)` on `bytes` formats `"bytes(N)"`; use `b.to_string()` to decode UTF-8 bytes to text. |
 | `type_of(x)` | The type name of a value (`int`, `list`, …). |
 
 ## Binary I/O & NumPy `.npy`
@@ -315,7 +315,7 @@ Built directly on `std::net` with zero third-party dependencies. Sockets are rep
 |---|---|
 | `parse_csv(text, opts?)` | Parse CSV string into `ok(map("headers", list, "rows", list_of_lists))`. Quoted fields, leading-zero identifiers (`"007"`), scientific-notation IDs (`"1e5"`), trailing-zero decimals (`"1.50"`), and `"-0"` are preserved as strings; unquoted lossless scalars infer `int`/`float`/`bool`/`null`. `opts` supports `"delimiter"`, `"has_header"`, and `"infer_types"` (set `false` to keep every cell as `string`). |
 | `read_csv(path, opts?)` | Read and parse CSV file at `path`. |
-| `write_csv(path, headers, rows)` | Write RFC-4180 formatted CSV data to `path`. |
+| `write_csv(path, headers, rows, opts?)` | Write RFC-4180 formatted CSV data to `path`. Optional 4th argument `opts` map supports `"delimiter"` (1-char string, default `","`) and `"sanitize"` (`bool`, default `false`; when `true`, prefixes string cells starting with `=`, `+`, `-`, `@`, `\t`, or `\r` with `'` to neutralize spreadsheet formula injection — `V11`). |
 
 ## Regular Expressions (Thompson NFA)
 
@@ -367,7 +367,7 @@ algorithmic Hangul). Surrogates are not representable in Spid3r strings, so they
 
 | Function | Description |
 |---|---|
-| `unicode_normalize(text, form)` | `form` is `"NFC"`, `"NFD"`, `"NFKC"` or `"NFKD"` (case-insensitive). |
+| `unicode_normalize(text, form)` | `form` is `"NFC"`, `"NFD"`, `"NFKC"` or `"NFKD"` (case-insensitive). Use this to canonicalize string keys before inserting into a `map` (map keys compare exact UTF-8 bytes, so NFC and NFD are distinct — `V13`). |
 | `unicode_is_normalized(text, form)` | True when `text` is already in that form. |
 | `unicode_casefold(text)` | Full case folding (UCD `CaseFolding.txt`, C+F): `"ß"` -> `"ss"`, `"İ"` -> `"i"` + U+0307. |
 | `unicode_strip_marks(text)` | NFD with every combining mark removed — the search-folding primitive. |
@@ -870,7 +870,7 @@ Every container is constructed by its builtin (`list(…)`, `stack()`, `map(…)
 | `queue()` | FIFO: `push` (back) `pop` (front) `peek contains to_list` (+ `len is_empty clear clone`) |
 | `deque()` | double-ended: `push_front push_back pop_front pop_back peek_front peek_back contains to_list` (+ `len is_empty clear clone`) |
 | `linked_list()`, `singly_linked_list()`, `doubly_linked_list()` | `push_back push_front pop_front pop_back peek_front peek_back get contains remove to_list` (+ `len is_empty clear clone`) |
-| `map(…)` | insertion-ordered: `set get remove delete has items contains keys values` (+ `len is_empty clear clone`); `m[k] = v` is an alias for `set`. `string(m)` / `display()` renders all user keys verbatim — including `__`-prefixed data keys such as `"__secret"` — hiding only known callable operator hooks (`__add__`..`__str__`). |
+| `map(…)` | insertion-ordered: `set get remove delete has items contains keys values` (+ `len is_empty clear clone`); `m[k] = v` is an alias for `set`. `string(m)` / `display()` renders all user keys verbatim — including `__`-prefixed data keys such as `"__secret"` — hiding only known callable operator hooks (`__add__`..`__str__`). String keys compare by raw UTF-8 bytes (`V13`; normalize with `unicode_normalize(k, "NFC")` for canonical lookup). Note on slicing (`R9-4`): `list.slice` / `string.slice` throw on out-of-bounds indices while `bytes.slice` / `vector.slice` clamp. On Windows, file natives reject reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, `V10`), and NTFS Alternate Data Streams (`file.txt:ads`) stay confined to `security.basedir` but are invisible to `list_dir`/`file_size` (`V12`). |
 | `hash_table(…)` | `set get remove contains bucket_count load_factor keys` (+ `len is_empty clear clone`) |
 | `set(…)` | `remove contains union difference to_list` (+ `len is_empty clear clone`; `add` via the shared host) |
 | `bag(…)` | multiset: `remove count_of contains` (+ `len is_empty clear clone`) |

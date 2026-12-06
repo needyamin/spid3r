@@ -117,3 +117,114 @@ fn test_wasm_virtual_modules_and_persistent_session() {
     assert_eq!(spid3r_session_reset_json(), "{\"ok\":true}");
     assert_eq!(spid3r_clear_modules_json(), "{\"ok\":true}");
 }
+
+/// Phase 5 (`p5_4`): Differential corpus parity across WASM `tree` and `vm`
+/// engines + eval latency budget verification.
+#[test]
+fn plan1_p5_wasm_corpus_differential_vs_tree_and_vm() {
+    let cases: &[(&str, &str, &str)] = &[
+        ("arith", "println(1 + 2 * 3 - 4);", "3"),
+        ("bitwise", "println((0xFF & 0x0F) | (1 << 4));", "31"),
+        (
+            "closure",
+            "fn mk(a) { return fn(b) { return a + b; }; } let f = mk(10); println(f(32));",
+            "42",
+        ),
+        (
+            "class_inherit",
+            "class A { public fn v(self) -> int { return 5; } }\nclass B extends A { public fn v(self) -> int { return super.v() + 7; } }\nprintln(B().v());",
+            "12",
+        ),
+        (
+            "enum_match",
+            "enum Shape { Circle(r), Square(s) }\nlet x = Shape.Square(6);\nlet area = match (x) { Shape.Circle(r) => r * r, Shape.Square(s) => s * s };\nprintln(area);",
+            "36",
+        ),
+        (
+            "try_catch",
+            "let r = \"\"; try { throw \"err1\"; } catch e { r = string(e); } println(r);",
+            "err1",
+        ),
+        (
+            "collections",
+            "let xs = [3, 1, 2]; xs.sort(); let m = map(\"__k\", 1, \"a\", 2); println(string(xs) + \"|\" + string(m));",
+            "[1, 2, 3]|map{__k: 1, a: 2}",
+        ),
+        (
+            "json_roundtrip",
+            "let v = json_parse(\"{\\\"x\\\":[1,2,3]}\"); println(json_write(v));",
+            "{\\\"x\\\":[1,2,3]}",
+        ),
+        (
+            "regex",
+            "println(string(regex_match(\"^[a-z]+[0-9]+$\", \"abc123\")));",
+            "true",
+        ),
+        (
+            "nested_if",
+            "let v = if true { if false { \"a\" } else { \"b\" } } else { \"c\" }; println(v);",
+            "b",
+        ),
+        (
+            "strict_bool",
+            "let bad = false; try { let _ = bool(\"nope\"); } catch e { bad = true; } println(string(bool(\"false\")) + \"|\" + string(bad));",
+            "false|true",
+        ),
+        (
+            "log_escape",
+            "println(log_escape(ansi_strip(\"hi\\n\\u{1b}[31mred\\u{1b}[0m\")));",
+            "hi\\\\nred",
+        ),
+        (
+            "byte_len",
+            "println(string(len(\"hi🚀\")) + \"|\" + string(\"hi🚀\".byte_len()));",
+            "3|6",
+        ),
+    ];
+
+    let t0 = std::time::Instant::now();
+    for (name, src, expected) in cases {
+        let rt = spid3r_eval_json(src, "tree");
+        let rv = spid3r_eval_json(src, "vm");
+        assert!(rt.contains("\"ok\":true"), "[{name}/tree] {rt}");
+        assert!(rv.contains("\"ok\":true"), "[{name}/vm] {rv}");
+        assert!(
+            rt.contains(expected),
+            "[{name}/tree] expected {expected} in {rt}"
+        );
+        assert!(
+            rv.contains(expected),
+            "[{name}/vm] expected {expected} in {rv}"
+        );
+    }
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "WASM 13-program differential batch exceeded latency budget: {:?}",
+        elapsed
+    );
+}
+
+/// Phase 5 (`p5_4`): Hostile WASM script inputs fail closed cleanly without panicking.
+#[test]
+fn plan1_p5_hostile_wasm_inputs_fail_closed() {
+    let hostile: &[(&str, &str)] = &[
+        (
+            "deep_nesting",
+            &format!("let x = {}1{};", "(".repeat(128), ")".repeat(128)),
+        ),
+        ("ring_cap", "let _ = ring_buffer(9223372036854775807);"),
+        ("bytes_cap", "let _ = bytes(999999999);"),
+        ("bad_bool", "let _ = bool(\"admin\");"),
+        ("parse_err", "fn ((( { }"),
+    ];
+    for (name, src) in hostile {
+        for engine in ["tree", "vm"] {
+            let res = spid3r_eval_json(src, engine);
+            assert!(
+                res.contains("\"ok\":false"),
+                "[{name}/{engine}] hostile input must fail cleanly, got: {res}"
+            );
+        }
+    }
+}
