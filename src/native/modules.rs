@@ -321,7 +321,7 @@ fn rewrite_top_stmt(
             if let Some(name) = &p.name {
                 p2.name = Some(format!("{}{}", prefix, name));
             }
-            Stmt::Fn(p2)
+            Stmt::Fn(Box::new(p2))
         }
         Stmt::Let {
             vis,
@@ -384,7 +384,7 @@ fn rewrite_fn_proto(
             let default = param
                 .default
                 .as_ref()
-                .map(|d| rewrite_expr(d, prefix, top_names, scopes));
+                .map(|d| Box::new(rewrite_expr(d, prefix, top_names, scopes)));
             param_scope.insert(param.name.clone());
             crate::ast::Param {
                 default,
@@ -433,7 +433,7 @@ fn rewrite_stmt_in_scope(
                     cur.insert(name.clone());
                 }
             }
-            Stmt::Fn(rewrite_fn_proto(p, prefix, top_names, scopes))
+            Stmt::Fn(Box::new(rewrite_fn_proto(p, prefix, top_names, scopes)))
         }
         Stmt::Let {
             vis,
@@ -482,8 +482,8 @@ fn rewrite_stmt_in_scope(
             els,
             span,
         } => Stmt::If {
-            cond: rewrite_expr(cond, prefix, top_names, scopes),
-            then: rewrite_block(then, prefix, top_names, scopes),
+            cond: Box::new(rewrite_expr(cond, prefix, top_names, scopes)),
+            then: Box::new(rewrite_block(then, prefix, top_names, scopes)),
             elifs: elifs
                 .iter()
                 .map(|(c, b)| {
@@ -495,12 +495,12 @@ fn rewrite_stmt_in_scope(
                 .collect(),
             els: els
                 .as_ref()
-                .map(|b| rewrite_block(b, prefix, top_names, scopes)),
+                .map(|b| Box::new(rewrite_block(b, prefix, top_names, scopes))),
             span: span.clone(),
         },
         Stmt::While { cond, body, span } => Stmt::While {
-            cond: rewrite_expr(cond, prefix, top_names, scopes),
-            body: rewrite_block(body, prefix, top_names, scopes),
+            cond: Box::new(rewrite_expr(cond, prefix, top_names, scopes)),
+            body: Box::new(rewrite_block(body, prefix, top_names, scopes)),
             span: span.clone(),
         },
         Stmt::ForIn {
@@ -522,8 +522,8 @@ fn rewrite_stmt_in_scope(
             Stmt::ForIn {
                 var: var.clone(),
                 var2: var2.clone(),
-                iter,
-                body,
+                iter: Box::new(iter),
+                body: Box::new(body),
                 span: span.clone(),
             }
         }
@@ -542,9 +542,9 @@ fn rewrite_stmt_in_scope(
             scopes.pop();
             Stmt::ForC {
                 init,
-                cond,
-                post,
-                body,
+                cond: Box::new(cond),
+                post: Box::new(post),
+                body: Box::new(body),
                 span: span.clone(),
             }
         }
@@ -583,9 +583,9 @@ fn rewrite_stmt_in_scope(
                 .as_ref()
                 .map(|f| rewrite_block(f, prefix, top_names, scopes));
             Stmt::Try {
-                body,
-                catch,
-                finally,
+                body: Box::new(body),
+                catch: catch.map(Box::new),
+                finally: finally.map(Box::new),
                 span: span.clone(),
             }
         }
@@ -773,10 +773,10 @@ fn rewrite_expr(
             span,
         } => Expr::If {
             cond: Box::new(rewrite_expr(cond, prefix, top_names, scopes)),
-            then: rewrite_block(then, prefix, top_names, scopes),
+            then: Box::new(rewrite_block(then, prefix, top_names, scopes)),
             els: els
                 .as_ref()
-                .map(|b| rewrite_block(b, prefix, top_names, scopes)),
+                .map(|b| Box::new(rewrite_block(b, prefix, top_names, scopes))),
             span: span.clone(),
         },
         Expr::Match {

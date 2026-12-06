@@ -97,6 +97,7 @@ public fn new_codegen() {
     st["loops"] = [];
     st["exc"] = [];
     st["fstack"] = [];
+    st["forin_slots"] = [];
     st["tmp"] = 0;
     st["fn_counter"] = 0;
     st["str_counter"] = 0;
@@ -255,6 +256,36 @@ fn cg_finish_v2_frame(st, func) {
     emit_call(st, f_enter, [real_arr, i64c(st, count)], "");
     LLVMReplaceAllUsesWith(ph, real_arr);
     LLVMInstructionEraseFromParent(ph);
+    if cur != 0 {
+        LLVMPositionBuilderAtEnd(st["builder"], cur);
+    }
+    return;
+}
+
+fn cg_free_forin_slot(st, slot) {
+    let it = LLVMBuildLoad2(st["builder"], st["ptr"], slot, "forin.cln");
+    LLVMBuildStore(st["builder"], null_ptr(st), slot);
+    call_void1p(st, "spid3r_forin_end", it);
+    return;
+}
+
+fn cg_emit_forin_cleanup_in_block(st, bb) {
+    let slots = st["forin_slots"];
+    if slots.len() == 0 {
+        return;
+    }
+    let cur = cur_block(st);
+    let first = LLVMGetFirstInstruction(bb);
+    if first != 0 {
+        LLVMPositionBuilderBefore(st["builder"], first);
+    } else {
+        LLVMPositionBuilderAtEnd(st["builder"], bb);
+    }
+    let i = 0;
+    while i < slots.len() {
+        cg_free_forin_slot(st, slots[i]);
+        i += 1;
+    }
     if cur != 0 {
         LLVMPositionBuilderAtEnd(st["builder"], cur);
     }
@@ -1459,6 +1490,23 @@ fn alloca_entry_ty(st, ty, name) {
         LLVMPositionBuilderAtEnd(st["builder"], entry);
     }
     let slot = LLVMBuildAlloca(st["builder"], ty, name);
+    if cur != 0 {
+        LLVMPositionBuilderAtEnd(st["builder"], cur);
+    }
+    return slot;
+}
+
+fn cg_alloca_entry_null_ptr(st, name) {
+    let entry = LLVMGetFirstBasicBlock(cur_fn(st));
+    let cur = cur_block(st);
+    let first = LLVMGetFirstInstruction(entry);
+    if first != 0 {
+        LLVMPositionBuilderBefore(st["builder"], first);
+    } else {
+        LLVMPositionBuilderAtEnd(st["builder"], entry);
+    }
+    let slot = LLVMBuildAlloca(st["builder"], st["ptr"], name);
+    LLVMBuildStore(st["builder"], null_ptr(st), slot);
     if cur != 0 {
         LLVMPositionBuilderAtEnd(st["builder"], cur);
     }
@@ -3441,7 +3489,9 @@ fn compile_forin(st, s) {
         }
     }
     let obj = cg_compile_expr(st, s[3]);
-    let iter_slot = alloca_entry(st, "forin.iter");
+    let iter_slot = cg_alloca_entry_null_ptr(st, "forin.iter");
+    st["forin_slots"].push(iter_slot);
+    cg_free_forin_slot(st, iter_slot);
     let it = call1p(st, "spid3r_forin_start", obj);
     throw_guard(st);
     LLVMBuildStore(st["builder"], it, iter_slot);
@@ -3473,8 +3523,7 @@ fn compile_forin(st, s) {
     cg_pop_scope(st);
     br_to(st, head_bb);
     LLVMPositionBuilderAtEnd(st["builder"], end_bb);
-    let it3 = LLVMBuildLoad2(st["builder"], st["ptr"], iter_slot, "forin.it2");
-    call_void1p(st, "spid3r_forin_end", it3);
+    cg_free_forin_slot(st, iter_slot);
     return;
 }
 
@@ -3592,8 +3641,15 @@ fn cg_compile_try(st, body, cx, fin) {
         st["fstack"].push([finally_entry, pend_exit, pend_ret, pend_thrown, st["loops"].len()]);
     }
     st["exc"].push(handler_bb);
+    let forin_mark = st["forin_slots"].len();
     cg_compile_block(st, body[1]);
     let _e = st["exc"].pop();
+    let try_forin = [];
+    let fi_idx = forin_mark;
+    while fi_idx < st["forin_slots"].len() {
+        try_forin.push(st["forin_slots"][fi_idx]);
+        fi_idx += 1;
+    }
     if has_finally {
         let _f = st["fstack"].pop();
         br_to(st, finally_entry);
@@ -3603,6 +3659,11 @@ fn cg_compile_try(st, body, cx, fin) {
 
     // exception handler: the throw flag is set by a guarded op
     LLVMPositionBuilderAtEnd(st["builder"], handler_bb);
+    let tf_i = 0;
+    while tf_i < try_forin.len() {
+        cg_free_forin_slot(st, try_forin[tf_i]);
+        tf_i += 1;
+    }
     if has_catch {
         let thrown = take_thrown(st);
         if has_finally {
@@ -3708,6 +3769,8 @@ fn cg_compile_function(st, proto, caps, name_hint, self_offset) {
 
     let saved_v2_ph = st["v2_frame_ph"];
     let saved_v2_cnt = st["v2_frame_cnt"];
+    let saved_forin_slots = st["forin_slots"];
+    st["forin_slots"] = [];
     cg_begin_v2_frame(st);
 
     let out_ptr = LLVMGetParam(f, 0);
@@ -3822,7 +3885,9 @@ fn cg_compile_function(st, proto, caps, name_hint, self_offset) {
     cg_copy_v2(st, ret_slot, nv);
     LLVMBuildBr(st["builder"], ret_bb);
 
+    cg_emit_forin_cleanup_in_block(st, ret_bb);
     cg_finish_v2_frame(st, f);
+    st["forin_slots"] = saved_forin_slots;
     st["v2_frame_ph"] = saved_v2_ph;
     st["v2_frame_cnt"] = saved_v2_cnt;
 
@@ -4126,6 +4191,8 @@ fn build_entry(st, prog) {
     let out_ptr = LLVMGetParam(entry, 0);
     let saved_v2_ph = st["v2_frame_ph"];
     let saved_v2_cnt = st["v2_frame_cnt"];
+    let saved_forin_slots = st["forin_slots"];
+    st["forin_slots"] = [];
     cg_begin_v2_frame(st);
     let saved_exc = st["exc"];
     let saved_scopes = st["scopes"];
@@ -4183,11 +4250,17 @@ fn build_entry(st, prog) {
     }
     cg_pop_scope(st);
     ensure_open(st);
+    let efi = 0;
+    while efi < st["forin_slots"].len() {
+        cg_free_forin_slot(st, st["forin_slots"][efi]);
+        efi += 1;
+    }
     cg_store_v2_inline(st, out_ptr, 0, i64c(st, 0));
     let f_exit = tramp(st, "spid3r_frame_exit", [], null);
     emit_call(st, f_exit, [], "");
     LLVMBuildRetVoid(st["builder"]);
     cg_finish_v2_frame(st, entry);
+    st["forin_slots"] = saved_forin_slots;
     st["v2_frame_ph"] = saved_v2_ph;
     st["v2_frame_cnt"] = saved_v2_cnt;
     st["exc"] = saved_exc;
@@ -5546,6 +5619,8 @@ fn cg_try_compile_raw_call(st, name, args) {
         st["loops"] = [];
         st["exc"] = [propagate_bb];
         st["fstack"] = [];
+        let saved_forin_slots = st["forin_slots"];
+        st["forin_slots"] = [];
         st["is_entry"] = false;
         st["int_locals"] = int_locals;
         st["float_locals"] = float_locals;
@@ -5626,7 +5701,9 @@ fn cg_try_compile_raw_call(st, name, args) {
         let agg2 = LLVMBuildInsertValue(st["builder"], agg1, ex_i1, 1, "rr1");
         LLVMBuildRet(st["builder"], agg2);
 
+        cg_emit_forin_cleanup_in_block(st, ret_bb);
         cg_finish_v2_frame_if_used(st, fv, ret_bb);
+        st["forin_slots"] = saved_forin_slots;
         st["v2_frame_ph"] = saved_v2_ph;
         st["v2_frame_cnt"] = saved_v2_cnt;
 

@@ -724,7 +724,7 @@ fn module_exports_inner(
                     if direct {
                         out.names.push((c.name.clone(), false));
                     }
-                    out.classes.push(c.clone());
+                    out.classes.push((**c).clone());
                 } else if direct {
                     out.unexported
                         .push((c.name.clone(), mod_display.clone(), "class"));
@@ -735,7 +735,7 @@ fn module_exports_inner(
                     if direct {
                         out.names.push((i.name.clone(), false));
                     }
-                    out.interfaces.push(i.clone());
+                    out.interfaces.push((**i).clone());
                 } else if direct {
                     out.unexported
                         .push((i.name.clone(), mod_display.clone(), "interface"));
@@ -752,7 +752,7 @@ fn module_exports_inner(
                             out.names.push((v.name.clone(), false));
                         }
                     }
-                    out.enums.push(e.clone());
+                    out.enums.push((**e).clone());
                 } else if direct {
                     if !self_named {
                         out.unexported
@@ -846,7 +846,7 @@ pub fn module_info_with_funcs_in(
                 if let Some(n) = &f.name {
                     if f.vis == crate::ast::Vis::Public {
                         names.push((n.clone(), false));
-                        funcs.push(f.clone());
+                        funcs.push((**f).clone());
                     } else {
                         unexported.push((n.clone(), mod_display.clone(), "fn"));
                     }

@@ -17,10 +17,10 @@ pub enum Vis {
 #[derive(Clone, Debug)]
 pub struct Param {
     pub name: String,
-    pub ty: Option<TypeExpr>,
+    pub ty: Option<Box<TypeExpr>>,
     /// A constant default value (`b = 10`), validated by the semantic checker
     /// (literals only, trailing-only parameters). `None` = required parameter.
-    pub default: Option<Expr>,
+    pub default: Option<Box<Expr>>,
     pub span: Span,
 }
 
@@ -47,7 +47,7 @@ pub struct FnProto {
     pub is_variadic: bool,
     pub name: Option<String>,
     pub params: Vec<Param>,
-    pub ret: Option<TypeExpr>,
+    pub ret: Option<Box<TypeExpr>>,
     /// Generic parameter names (`fn first<T>(xs)`).
     pub type_params: Vec<String>,
     /// Optional constraint bounds parallel to `type_params` (`<T: Comparable>`).
@@ -181,21 +181,21 @@ pub enum Stmt {
         alias: Option<String>,
         span: Span,
     },
-    Fn(FnProto),
-    Class(ClassDecl),
-    Interface(InterfaceDecl),
+    Fn(Box<FnProto>),
+    Class(Box<ClassDecl>),
+    Interface(Box<InterfaceDecl>),
     /// `enum Shape { Empty, Circle(radius), Rect(w, h) }`
     ///
     /// A sum type: the variants are the constructors. `crate::lower` turns the
     /// declaration into one constructor function per variant (a map with a
     /// `__tag` key), so construction is an ordinary call and needs no engine
     /// support.
-    Enum(EnumDecl),
+    Enum(Box<EnumDecl>),
     Let {
         /// `public` marks the binding as a module export.
         vis: Vis,
         name: String,
-        ty: Option<TypeExpr>,
+        ty: Option<Box<TypeExpr>>,
         value: Option<Expr>,
         span: Span,
     },
@@ -203,7 +203,7 @@ pub enum Stmt {
         /// `public` marks the binding as a module export.
         vis: Vis,
         name: String,
-        ty: Option<TypeExpr>,
+        ty: Option<Box<TypeExpr>>,
         value: Expr,
         span: Span,
     },
@@ -218,15 +218,15 @@ pub enum Stmt {
         span: Span,
     },
     If {
-        cond: Expr,
-        then: Block,
+        cond: Box<Expr>,
+        then: Box<Block>,
         elifs: Vec<(Expr, Block)>,
-        els: Option<Block>,
+        els: Option<Box<Block>>,
         span: Span,
     },
     While {
-        cond: Expr,
-        body: Block,
+        cond: Box<Expr>,
+        body: Box<Block>,
         span: Span,
     },
     ForIn {
@@ -234,15 +234,15 @@ pub enum Stmt {
         /// `for (k, v) in map` — the value for each key. Lowered to a lookup in
         /// the body, so the engines still only see a one-variable loop.
         var2: Option<String>,
-        iter: Expr,
-        body: Block,
+        iter: Box<Expr>,
+        body: Box<Block>,
         span: Span,
     },
     ForC {
         init: Box<Stmt>,
-        cond: Expr,
-        post: Expr,
-        body: Block,
+        cond: Box<Expr>,
+        post: Box<Expr>,
+        body: Box<Block>,
         span: Span,
     },
     Return {
@@ -269,9 +269,9 @@ pub enum Stmt {
         span: Span,
     },
     Try {
-        body: Block,
-        catch: Option<CatchClause>,
-        finally: Option<Block>,
+        body: Box<Block>,
+        catch: Option<Box<CatchClause>>,
+        finally: Option<Box<Block>>,
         span: Span,
     },
     Throw {
@@ -415,8 +415,8 @@ pub enum Expr {
     /// an expression; the missing `else` yields `null`.
     If {
         cond: Box<Expr>,
-        then: Block,
-        els: Option<Block>,
+        then: Box<Block>,
+        els: Option<Box<Block>>,
         span: Span,
     },
     /// `obj?.field` — `null` when `obj` is `null`, otherwise `obj.field`.

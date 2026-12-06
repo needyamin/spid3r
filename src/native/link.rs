@@ -100,7 +100,7 @@ fn has_gui_natives(program: &Program) -> bool {
             } => {
                 check_expr(cond)
                     || check_block(then)
-                    || els.as_ref().map(check_block).unwrap_or(false)
+                    || els.as_deref().map(check_block).unwrap_or(false)
             }
             crate::ast::Expr::Match {
                 scrutinee, arms, ..
@@ -134,7 +134,7 @@ fn has_gui_natives(program: &Program) -> bool {
                 check_expr(cond)
                     || check_block(then)
                     || elifs.iter().any(|(c, b)| check_expr(c) || check_block(b))
-                    || els.as_ref().map(check_block).unwrap_or(false)
+                    || els.as_deref().map(check_block).unwrap_or(false)
             }
             crate::ast::Stmt::While { cond, body, .. } => check_expr(cond) || check_block(body),
             crate::ast::Stmt::ForIn { iter, body, .. } => check_expr(iter) || check_block(body),
@@ -163,7 +163,7 @@ fn has_gui_natives(program: &Program) -> bool {
                         .as_ref()
                         .map(|c| check_block(&c.body))
                         .unwrap_or(false)
-                    || finally.as_ref().map(check_block).unwrap_or(false)
+                    || finally.as_deref().map(check_block).unwrap_or(false)
             }
             _ => false,
         }
@@ -2208,6 +2208,10 @@ fn link_plain(
         args.push("-Wl,--start-group".to_string());
         args.push(lib.display().to_string());
         args.push("-Wl,--end-group".to_string());
+        // SRV-LINK1: drop unreferenced optional/LLVM shared libs from DT_NEEDED
+        // so standalone Linux AOT binaries do not map ~50 MiB libLLVM.so at startup
+        // or require LLVM installed in slim production containers.
+        args.push("-Wl,--as-needed".to_string());
         args.push("-lstdc++".to_string());
     } else {
         args.push(lib.display().to_string());
@@ -2244,6 +2248,45 @@ fn link_plain(
             args.push("-Wl,--gc-sections".to_string());
         }
     }
+    if !extra.is_empty() {
+        if !cfg!(windows) && !cfg!(target_os = "macos") {
+            args.push("-Wl,--no-as-needed".to_string());
+        }
+        for e in extra {
+            args.push(e.to_string());
+        }
+        if !cfg!(windows) && !cfg!(target_os = "macos") {
+            args.push("-Wl,--as-needed".to_string());
+        }
+    }
+    if cfg!(target_os = "linux") {
+        let old_dtags = "-Wl,--disable-new-dtags".to_string();
+        if !args.contains(&old_dtags) {
+            args.push(old_dtags);
+        }
+        let origin_rpath = "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/../lib".to_string();
+        if !args.contains(&origin_rpath) {
+            args.push(origin_rpath);
+        }
+    }
+    // SRV-LINK1: try linking WITHOUT libLLVM / llvm-config flags first.
+    // Standard AOT executables have zero live references to LLVM symbols
+    // (the runtime's JIT handle is type-erased and `--gc-sections` drops dead
+    // compiler code), whereas passing `-lLLVM-23` to GNU ld records a stale
+    // `DT_NEEDED: libLLVM.so.23.1` (~50 MiB RSS + 10 transitive libs) because
+    // GNU ld evaluates `--as-needed` before `--gc-sections`. Only binaries that
+    // actually call LLVM-C via `extern fn` (like `selfhost/main.matrix`) need
+    // the fallback LLVM link below.
+    let first_err = match run_linker(&exe, &args) {
+        Ok(()) => return Ok(()),
+        Err(e) => {
+            let msg = format!("{e}");
+            if !msg.contains("LLVM") && !msg.contains("llvm") {
+                return Err(e);
+            }
+            e
+        }
+    };
     // Query llvm-config for any additional system libs and ldflags if present.
     if !cfg!(windows) {
         for cmd in ["llvm-config-23", "llvm-config", "llvm-config-24"] {
@@ -2261,18 +2304,6 @@ fn link_plain(
                     break;
                 }
             }
-        }
-    }
-    // the staticlib also contains the compiler's inkwell bindings; the LLVM
-    // shared library resolves them (dead-stripped away in the output).
-    if cfg!(target_os = "linux") {
-        let old_dtags = "-Wl,--disable-new-dtags".to_string();
-        if !args.contains(&old_dtags) {
-            args.push(old_dtags);
-        }
-        let origin_rpath = "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/../lib".to_string();
-        if !args.contains(&origin_rpath) {
-            args.push(origin_rpath);
         }
     }
     if let Some(dir) = find_llvm_lib_dir() {
@@ -2311,9 +2342,7 @@ fn link_plain(
     for name in fallback_names {
         llvm_candidates.push(vec![name.to_string()]);
     }
-    for e in extra {
-        args.push(e.to_string());
-    }
+    let _ = first_err;
     // Each group is one complete attempt: the first is whatever `llvm-config`
     // says this machine needs, the rest are spellings tried when that library
     // is simply absent (Debian ships `libLLVM-23.so`, Homebrew `libLLVM.dylib`,

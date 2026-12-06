@@ -123,10 +123,15 @@ fn to_response(value) {
 
 fn split_path(path) {
     let out = list();
-    for part in path.split("/") {
+    let raw = path.split("/");
+    let i = 0;
+    let n = len(raw);
+    while i < n {
+        let part = raw[i];
         if part != "" {
             out.push(part);
         }
+        i += 1;
     }
     return out;
 }
@@ -257,11 +262,15 @@ public class HttpServer {
             req["params"] = map();
         }
         if len(self.middleware) > 0 {
-            for mw in self.middleware {
+            let mi = 0;
+            let mn = len(self.middleware);
+            while mi < mn {
+                let mw = self.middleware[mi];
                 let early = mw(req);
                 if early != null {
                     return to_response(early);
                 }
+                mi += 1;
             }
         }
         let method = req["method"];
@@ -286,7 +295,10 @@ public class HttpServer {
         }
         let path_matched = false;
         let parts = split_path(path);
-        for r in self.routes {
+        let ri = 0;
+        let rn = len(self.routes);
+        while ri < rn {
+            let r = self.routes[ri];
             let m = match_parts(r["parts"], parts);
             if m.is_some() {
                 path_matched = true;
@@ -297,6 +309,7 @@ public class HttpServer {
                     return to_response(h(req));
                 }
             }
+            ri += 1;
         }
         if path_matched {
             return http_text(405, "405 Method Not Allowed");
@@ -429,11 +442,138 @@ fn bump(counter, delta) {
     return g["n"];
 }
 
+fn bump_active(counter, delta) {
+    let g = counter.lock();
+    g["active"] = g["active"] + delta;
+    let a = g["active"];
+    counter.unlock();
+    return a;
+}
+
+fn active_count(counter) {
+    let g = counter.lock();
+    let a = g["active"];
+    counter.unlock();
+    return a;
+}
+
 fn inflight_count(counter) {
     let g = counter.lock();
     let n = g["n"];
     counter.unlock();
     return n;
+}
+
+fn idle_pool_add(idle_pool, conn, served, deadline_ms) {
+    let g = idle_pool.lock();
+    g["entries"].push([conn, served, deadline_ms]);
+    idle_pool.unlock();
+    return true;
+}
+
+/// Single-thread kernel `poll(2)` / `WSAPoll` multiplexer (`SRV-NET1`) for
+/// parked idle keep-alive and silent newly-accepted sockets. Releases OS
+/// worker threads while clients are quiet so hundreds of idle sockets cannot
+/// exhaust `SPID3R_MAX_WORKERS`.
+fn idle_pool_loop(idle_pool, dispatch, opts, counter, watch_signals) {
+    while true {
+        let g = idle_pool.lock();
+        let stop = g["stop"];
+        let entries = g["entries"];
+        let n = len(entries);
+        if n == 0 {
+            idle_pool.unlock();
+            if stop or (watch_signals and shutdown_requested()) {
+                break;
+            }
+            sleep_ms(5);
+            continue;
+        }
+        let ids = list();
+        let i = 0;
+        while i < n {
+            ids.push(entries[i][0]);
+            i += 1;
+        }
+        idle_pool.unlock();
+
+        let pr = tcp_poll(ids, 10);
+        let ready = map();
+        if pr.is_ok() {
+            let rlist = pr.unwrap()["readable"];
+            let ri = 0;
+            let rn = len(rlist);
+            while ri < rn {
+                ready[string(rlist[ri])] = true;
+                ri += 1;
+            }
+        }
+        let now = now_ms();
+        let shutting_down = stop or (watch_signals and shutdown_requested());
+
+        let to_dispatch = list();
+        let to_close = list();
+        let g2 = idle_pool.lock();
+        let cur = g2["entries"];
+        let keep = list();
+        let ci = 0;
+        let cn = len(cur);
+        while ci < cn {
+            let e = cur[ci];
+            let cid = e[0];
+            let dl = e[2];
+            if shutting_down {
+                to_close.push(cid);
+            } elif ready.has(string(cid)) {
+                to_dispatch.push(e);
+            } elif dl > 0 and now >= dl {
+                to_close.push(cid);
+            } else {
+                keep.push(e);
+            }
+            ci += 1;
+        }
+        g2["entries"] = keep;
+        let rem = len(keep);
+        let stopped_now = g2["stop"];
+        idle_pool.unlock();
+
+        let xi = 0;
+        let xn = len(to_close);
+        while xi < xn {
+            tcp_close(to_close[xi]);
+            bump(counter, -1);
+            xi += 1;
+        }
+        let di = 0;
+        let dn = len(to_dispatch);
+        while di < dn {
+            let entry = to_dispatch[di];
+            let rconn = entry[0];
+            let rserved = entry[1];
+            bump_active(counter, 1);
+            spawn fn() {
+                let parked = handle_connection_ex(
+                    rconn,
+                    dispatch,
+                    opts,
+                    idle_pool,
+                    rserved,
+                    true
+                );
+                bump_active(counter, -1);
+                if not parked {
+                    bump(counter, -1);
+                }
+                return 0;
+            };
+            di += 1;
+        }
+        if (stopped_now or shutting_down) and rem == 0 {
+            break;
+        }
+    }
+    return 0;
 }
 
 /// The production accept loop, shared by `HttpServer` and `WebApp`.
@@ -455,8 +595,13 @@ fn inflight_count(counter) {
 /// `spid3r.ini` [net] keys, so they are re-read for every accepted connection.
 ///
 /// Returns the number of accepted connections.
-fn serve_worker_loop(listener, dispatch, opts, counter, watch_signals, is_tls, max_connections) {
+fn serve_worker_loop(listener, dispatch, opts, counter, idle_pool, watch_signals, is_tls, max_connections) {
     let accepted = 0;
+    let active_cap = int(opt(opts, "max_active_workers", 160));
+    let fast_direct_cap = 48;
+    if active_cap < fast_direct_cap {
+        fast_direct_cap = active_cap;
+    }
     while max_connections < 0 or accepted < max_connections {
         if watch_signals and shutdown_requested() {
             tcp_close(listener);
@@ -477,6 +622,7 @@ fn serve_worker_loop(listener, dispatch, opts, counter, watch_signals, is_tls, m
             } catch (e) {
                 if string(e).contains("is a TLS listener") {
                     is_tls = true;
+                    idle_pool = null;
                     c = tls_accept(listener, 50);
                 } else {
                     throw e;
@@ -500,11 +646,36 @@ fn serve_worker_loop(listener, dispatch, opts, counter, watch_signals, is_tls, m
         let conn = c.unwrap();
         accepted += 1;
         bump(counter, 1);
-        spawn fn() {
-            handle_connection(conn, dispatch, opts);
-            bump(counter, -1);
-            return 0;
-        };
+        let park_direct = false;
+        if idle_pool != null {
+            let cur_act = active_count(counter);
+            if cur_act >= active_cap {
+                park_direct = true;
+            } elif cur_act >= fast_direct_cap {
+                let pr = tcp_poll([conn], 0);
+                if pr.is_ok() and len(pr.unwrap()["readable"]) == 0 {
+                    park_direct = true;
+                }
+            }
+        }
+        if park_direct {
+            let io_to = opt_cfg_int(opts, "timeout_ms", "net.timeout_ms", 30000);
+            let dl = 0;
+            if io_to > 0 {
+                dl = now_ms() + io_to;
+            }
+            idle_pool_add(idle_pool, conn, 0, dl);
+        } else {
+            bump_active(counter, 1);
+            spawn fn() {
+                let parked = handle_connection_ex(conn, dispatch, opts, idle_pool, 0, false);
+                bump_active(counter, -1);
+                if not parked {
+                    bump(counter, -1);
+                }
+                return 0;
+            };
+        }
     }
     return accepted;
 }
@@ -527,21 +698,41 @@ public fn serve_listener(listener, dispatch, opts, max_connections) {
         }
     }
 
-    let counter = mutex(map("n", 0));
+    let counter = mutex(map("n", 0, "active", 0));
+    let use_idle_pool = (not is_tls) and opt(opts, "idle_poll", max_connections < 0);
+    let idle_pool = null;
+    let idle_task = null;
+    if use_idle_pool {
+        idle_pool = mutex(map("entries", list(), "stop", false));
+        idle_task = spawn fn() {
+            return idle_pool_loop(idle_pool, dispatch, opts, counter, watch_signals);
+        };
+    }
+
     let wtasks = list();
     let wi = 1;
     while wi < workers {
         wtasks.push(spawn fn() {
-            return serve_worker_loop(listener, dispatch, opts, counter, watch_signals, is_tls, max_connections);
+            return serve_worker_loop(listener, dispatch, opts, counter, idle_pool, watch_signals, is_tls, max_connections);
         });
         wi += 1;
     }
-    let accepted = serve_worker_loop(listener, dispatch, opts, counter, watch_signals, is_tls, max_connections);
+    let accepted = serve_worker_loop(listener, dispatch, opts, counter, idle_pool, watch_signals, is_tls, max_connections);
     for wt in wtasks {
         accepted += wt.join();
     }
     if watch_signals and shutdown_requested() {
         tcp_close(listener);
+    }
+
+    // Signal idle multiplexer to close parked idle sockets on shutdown.
+    if idle_pool != null {
+        let g = idle_pool.lock();
+        g["stop"] = true;
+        idle_pool.unlock();
+        if idle_task != null {
+            let _ir = idle_task.join();
+        }
     }
 
     // Drain: give in-flight requests a bounded window to finish.
@@ -692,6 +883,13 @@ fn with_chunked_header(headers) {
 ///   max_body_bytes       <- net.max_body     (413 above it)
 ///   max_headers          <- net.max_headers  (431 above it)
 fn handle_connection(conn, dispatch, opts) {
+    let _p = handle_connection_ex(conn, dispatch, opts, null, 0, false);
+    return true;
+}
+
+/// Returns `true` if `conn` was handed off to `idle_pool` (still open, do NOT
+/// close or decrement `counter`), or `false` if `conn` was closed.
+fn handle_connection_ex(conn, dispatch, opts, idle_pool, start_served, resumed) {
     let keep_alive = opt(opts, "keep_alive", true);
     let idle = opt_cfg_int(opts, "idle_timeout_ms", "net.keepalive_ms", 5000);
     let io_timeout = opt_cfg_int(opts, "timeout_ms", "net.timeout_ms", 30000);
@@ -701,9 +899,14 @@ fn handle_connection(conn, dispatch, opts) {
     let access_log = opt(opts, "access_log", true);
     let on_error = opt(opts, "on_error", null);
     let watch_signals = opt(opts, "watch_signals", true);
-    tcp_set_timeout(conn, io_timeout);
-    let cur_timeout = io_timeout;
-    let served = 0;
+    let fast_handoff_ms = 40;
+    let init_timeout = io_timeout;
+    if idle_pool != null and not resumed and start_served == 0 and (io_timeout == 0 or io_timeout > fast_handoff_ms) {
+        init_timeout = fast_handoff_ms;
+    }
+    tcp_set_timeout(conn, init_timeout);
+    let cur_timeout = init_timeout;
+    let served = start_served;
     while served < max_reqs {
         let start = 0;
         if access_log {
@@ -712,6 +915,28 @@ fn handle_connection(conn, dispatch, opts) {
         let read = http_read_request(conn);
         if read.is_err() {
             let emsg = string(read.unwrap_err());
+            // Zero-byte timeout on the short fast-handoff window: park the
+            // quiet socket in `idle_pool` and release this OS worker thread.
+            if idle_pool != null and emsg.contains("timed out before any data") and cur_timeout == fast_handoff_ms {
+                let rem_ms = 0;
+                if served == 0 {
+                    if io_timeout > fast_handoff_ms {
+                        rem_ms = io_timeout - fast_handoff_ms;
+                    }
+                } else {
+                    if idle > fast_handoff_ms {
+                        rem_ms = idle - fast_handoff_ms;
+                    }
+                }
+                if rem_ms > 0 or (served == 0 and io_timeout == 0) {
+                    let dl = 0;
+                    if rem_ms > 0 {
+                        dl = now_ms() + rem_ms;
+                    }
+                    idle_pool_add(idle_pool, conn, served, dl);
+                    return true;
+                }
+            }
             if emsg.contains("body exceeds") {
                 http_write_response(
                     conn,
@@ -881,13 +1106,18 @@ fn handle_connection(conn, dispatch, opts) {
         if not more {
             break;
         }
-        // Idle timeout between requests: a keep-alive connection that goes
-        // quiet is closed instead of holding a worker forever.
-        if cur_timeout != idle {
-            tcp_set_timeout(conn, idle);
-            cur_timeout = idle;
+        // Idle timeout between requests: when `idle_pool` is enabled, wait up
+        // to `fast_handoff_ms` (40 ms) on this hot worker for back-to-back
+        // keep-alive traffic before parking the quiet socket on the poller.
+        let next_idle = idle;
+        if idle_pool != null and idle > fast_handoff_ms {
+            next_idle = fast_handoff_ms;
+        }
+        if cur_timeout != next_idle {
+            tcp_set_timeout(conn, next_idle);
+            cur_timeout = next_idle;
         }
     }
     tcp_close(conn);
-    return true;
+    return false;
 }

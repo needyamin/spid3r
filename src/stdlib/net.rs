@@ -398,16 +398,16 @@ impl Write for ConnStream {
 /// holds bytes the probe read ahead, so polling never loses data - the next
 /// `tcp_read` hands them over first.
 ///
-/// `writer` is an independent write half (a `try_clone` of the TcpStream)
-/// for plain sockets. WebSocket frame writes go through it so `ws_send`
-/// and `ws_close` never block behind a task parked in `ws_recv` (the read
-/// holds `stream`'s mutex for the whole blocking read). ALL ws frame
-/// writers share this one mutex, so frames still never interleave. `None`
-/// for TLS, where the stream cannot be cloned — there, writes stay
-/// serialized with reads (documented limitation).
+/// `writer` is a lazily-cloned independent write half (`try_clone` of the
+/// underlying plain/UDS socket), created ONLY when a connection upgrades to
+/// WebSocket (`SRV-NET1`: avoids duplicating OS file descriptors on every
+/// ordinary HTTP/TCP connection, doubling FD capacity and saving syscalls).
+/// WebSocket frame writes go through it so `ws_send` and `ws_close` never
+/// block behind a task parked in `ws_recv`. `None` (uninitialized) for plain
+/// HTTP/TCP and TLS sockets.
 struct Conn {
     stream: Mutex<ConnStream>,
-    writer: Option<Mutex<ConnStream>>,
+    writer: OnceLock<Mutex<ConnStream>>,
     pending: Mutex<Vec<u8>>,
     read_buf: Mutex<Vec<u8>>,
     write_buf: Mutex<Vec<u8>>,
@@ -422,16 +422,9 @@ struct Conn {
 
 impl Conn {
     fn new(stream: TcpStream) -> Conn {
-        // try_clone duplicates the descriptor/socket: reads and writes on
-        // the two halves are independent OS operations. If the clone fails
-        // (fd exhaustion), fall back to the shared stream lock.
-        let writer = stream
-            .try_clone()
-            .ok()
-            .map(|clone| Mutex::new(ConnStream::Plain(clone)));
         Conn {
             stream: Mutex::new(ConnStream::Plain(stream)),
-            writer,
+            writer: OnceLock::new(),
             pending: Mutex::new(Vec::new()),
             read_buf: Mutex::new(Vec::with_capacity(CONN_BUF_INIT_CAP)),
             write_buf: Mutex::new(Vec::with_capacity(CONN_BUF_INIT_CAP)),
@@ -444,7 +437,7 @@ impl Conn {
     fn new_tls(stream: native_tls::TlsStream<TcpStream>) -> Conn {
         Conn {
             stream: Mutex::new(ConnStream::Tls(Box::new(stream))),
-            writer: None,
+            writer: OnceLock::new(),
             pending: Mutex::new(Vec::new()),
             read_buf: Mutex::new(Vec::with_capacity(CONN_BUF_INIT_CAP)),
             write_buf: Mutex::new(Vec::with_capacity(CONN_BUF_INIT_CAP)),
@@ -455,13 +448,9 @@ impl Conn {
 
     #[cfg(unix)]
     fn new_uds(stream: std::os::unix::net::UnixStream) -> Conn {
-        let writer = stream
-            .try_clone()
-            .ok()
-            .map(|clone| Mutex::new(ConnStream::Uds(clone)));
         Conn {
             stream: Mutex::new(ConnStream::Uds(stream)),
-            writer,
+            writer: OnceLock::new(),
             pending: Mutex::new(Vec::new()),
             read_buf: Mutex::new(Vec::with_capacity(CONN_BUF_INIT_CAP)),
             write_buf: Mutex::new(Vec::with_capacity(CONN_BUF_INIT_CAP)),
@@ -469,14 +458,34 @@ impl Conn {
             ws_server_side: AtomicBool::new(false),
         }
     }
+
+    /// Lazily duplicate the plain/UDS socket descriptor on WebSocket upgrade
+    /// so `ws_send` / `ws_close` can write concurrently with a blocked `ws_recv`
+    /// without wasting a second FD on ordinary HTTP/TCP connections (`SRV-NET1`).
+    fn enable_duplex_writer(&self) {
+        if self.writer.get().is_some() {
+            return;
+        }
+        let cloned = {
+            let guard = self.stream.lock().unwrap();
+            match &*guard {
+                ConnStream::Plain(s) => s.try_clone().ok().map(ConnStream::Plain),
+                #[cfg(unix)]
+                ConnStream::Uds(s) => s.try_clone().ok().map(ConnStream::Uds),
+                #[cfg(feature = "tls")]
+                ConnStream::Tls(_) => None,
+            }
+        };
+        if let Some(w) = cloned {
+            let _ = self.writer.set(Mutex::new(w));
+        }
+    }
 }
 
-/// Lock the connection's write half: the cloned writer for plain sockets,
-/// the shared stream for TLS (where no clone exists). Every WebSocket
-/// frame write goes through this so concurrent writers serialize on one
-/// mutex while the reader's lock stays free.
+/// Lock the connection's write half: the lazily cloned writer for upgraded
+/// plain/UDS WebSockets, or the shared stream otherwise.
 fn write_half(conn: &Conn) -> std::sync::MutexGuard<'_, ConnStream> {
-    match &conn.writer {
+    match conn.writer.get() {
         Some(w) => w.lock().unwrap(),
         None => conn.stream.lock().unwrap(),
     }
@@ -1756,14 +1765,30 @@ fn n_tcp_poll(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         let mut readable: Vec<i64> = Vec::new();
         let mut writable: Vec<i64> = Vec::new();
 
+        // Any stream that already has buffered bytes in `pending` is immediately
+        // readable without waiting on kernel poll.
+        let mut pre_readable: Vec<i64> = Vec::new();
+        for (id, sock) in &socks {
+            if let Sock::Stream(c) | Sock::Ws(c) = sock {
+                if !c.pending.lock().unwrap().is_empty() {
+                    pre_readable.push(*id);
+                }
+            }
+        }
+        let poll_timeout = if pre_readable.is_empty() {
+            timeout_ms as i32
+        } else {
+            0
+        };
+
         // Kernel readiness first: one blocking call, woken by the OS the moment a
         // socket becomes ready. The probe loop below only runs when the platform
         // call is unavailable or fails.
         let mut used_kernel = false;
-        if let Some(results) = kernel_poll(&socks, timeout_ms as i32, check_writable) {
+        if let Some(results) = kernel_poll(&socks, poll_timeout, check_writable) {
             used_kernel = true;
             for (id, r, w) in results {
-                if r {
+                if r || pre_readable.contains(&id) {
                     readable.push(id);
                 }
                 if w {
@@ -2310,6 +2335,7 @@ fn n_ws_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     if !accept_ok {
         return Err("ws_connect: the server's Sec-WebSocket-Accept does not match".to_string());
     }
+    conn.enable_duplex_writer();
     ok(Value::Int(register(Sock::Ws(conn))))
 }
 
@@ -2356,6 +2382,7 @@ fn n_ws_accept(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     // From here on this connection is a server-side WebSocket: its frames
     // go out UNMASKED (RFC 6455 §5.1).
     conn.ws_server_side.store(true, Ordering::Relaxed);
+    conn.enable_duplex_writer();
     ok(Value::Int(register(Sock::Ws(conn))))
 }
 
@@ -3244,7 +3271,17 @@ fn read_request_with_buf(
             let _blocked = crate::sched::enter_blocked();
             stream.read(&mut chunk[..room])
         }
-        .map_err(|e| io_msg(WHO, &e))?;
+        .map_err(|e| {
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) && buf.is_empty()
+            {
+                format!("{}: timed out before any data", WHO)
+            } else {
+                io_msg(WHO, &e)
+            }
+        })?;
         if n == 0 {
             return Err(if buf.is_empty() {
                 format!("{}: connection closed before any data", WHO)

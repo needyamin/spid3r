@@ -149,8 +149,9 @@ fn prune_registry_locked(reg: &mut Vec<Entry>) {
 }
 
 /// Best-effort non-blocking prune and capacity shrink of dead weak entries
-/// in `REGISTRY` after thread-local AOT sweeps release short-lived containers.
-pub fn maybe_prune_dead_entries() {
+/// in `REGISTRY` after thread-local sweeps release short-lived containers.
+/// Returns `Some(live_len)` when the lock was acquired, `None` if contended.
+pub fn maybe_prune_dead_entries() -> Option<usize> {
     if let Ok(mut reg) = REGISTRY.try_lock() {
         if reg.len() >= 4096 || (reg.capacity() > 16384 && reg.len() < reg.capacity() / 4) {
             reg.retain(|e| e.weak.strong_count() > 0);
@@ -159,6 +160,26 @@ pub fn maybe_prune_dead_entries() {
                 reg.shrink_to(target);
             }
             PRUNE_AT.store(reg.len().saturating_mul(2).max(8192), Ordering::Relaxed);
+        }
+        return Some(reg.len());
+    }
+    None
+}
+
+/// Prune dead weak entries and, if live (potentially cyclic) entries exceed
+/// `MT_STW_NEXT`, trigger a bounded cooperative STW cycle sweep (`SRV-GC1`).
+pub fn maybe_collect_mt_highwater() {
+    if !auto_enabled() {
+        return;
+    }
+    flush_local_registry();
+    if let Some(live_len) = maybe_prune_dead_entries() {
+        if live_len >= MT_STW_NEXT.load(Ordering::Relaxed) {
+            if crate::sched::gc_quiescent() {
+                collect();
+            } else {
+                let _ = crate::sched::try_stw_collect(collect);
+            }
         }
     }
 }
@@ -855,7 +876,9 @@ pub fn collect() -> usize {
     // many more cells have been allocated, scaled to what survived this pass,
     // so collections double in interval on a growing heap (O(log N) of them
     // for a linear build) while churny garbage keeps the 1024 baseline.
-    NEXT_GC.store(n.saturating_sub(freed).max(1024), Ordering::Relaxed);
+    let surviving = n.saturating_sub(freed);
+    NEXT_GC.store(surviving.max(1024), Ordering::Relaxed);
+    MT_STW_NEXT.store(surviving.saturating_mul(2).max(32_768), Ordering::Relaxed);
     drop(reg);
     // Refresh the heap estimate immediately only when `runtime.memory_limit_mb`
     // is armed; otherwise mark stale so `collect()` avoids a second full pass
@@ -1109,6 +1132,13 @@ static NEXT_GC: AtomicUsize = AtomicUsize::new(1024);
 /// plus the 8192 baseline (F-4).
 static PRUNE_AT: AtomicUsize = AtomicUsize::new(8192);
 
+/// High-water live-cell watermark for triggering a cooperative STW cycle-GC
+/// barrier while multiple worker threads are busy (`SRV-GC1`). Acyclic
+/// multithreaded traffic prunes down to a small live set and never crosses
+/// this threshold (zero STW pauses), whereas continuous cyclic garbage trips
+/// it and is reclaimed mid-load instead of growing unbounded until quiescence.
+static MT_STW_NEXT: AtomicUsize = AtomicUsize::new(32_768);
+
 /// Is automatic collection enabled? **On by default**; `SPID3R_GC=0`/`false`
 /// or `spid3r.gc = false` in `spid3r.ini` disables it.
 pub(crate) fn auto_enabled() -> bool {
@@ -1133,13 +1163,15 @@ pub(crate) fn gc_threshold() -> usize {
     })
 }
 
-/// Called at interpreter statement boundaries. Collects once at least
-/// `NEXT_GC` tracked cells have been allocated since the last collection
-/// (or when `memory.gc_threshold > 0` and `ALLOCS >= gc_threshold()`),
-/// and only while this thread is the only one executing Spid3r code
-/// (`sched::gc_quiescent`).
+/// Called at interpreter/VM statement & safepoint boundaries. Collects once at
+/// least `NEXT_GC` tracked cells have been allocated since the last collection
+/// (or when `memory.gc_threshold > 0` and `ALLOCS >= gc_threshold()`). When
+/// multiple worker threads are active, prunes dead weak handles first and
+/// triggers a bounded cooperative STW sweep only if live (potentially cyclic)
+/// cells exceed `MT_STW_NEXT` (`SRV-GC1`).
 #[inline]
 pub fn maybe_collect() {
+    crate::sched::gc_safepoint_poll();
     let allocs = ALLOCS.load(Ordering::Relaxed);
     let thresh = gc_threshold();
     let due = if thresh > 0 {
@@ -1151,11 +1183,17 @@ pub fn maybe_collect() {
         if crate::sched::gc_quiescent() {
             collect();
         } else {
-            // MEM-1: while worker threads are active, full cycle mark-sweep
-            // must wait for quiescence, so flush local entries and prune dead
-            // weak handles instead of letting REGISTRY grow unchecked.
+            // MEM-1 + SRV-GC1: flush this worker's batch, prune dead acyclic
+            // weak handles, and reset `ALLOCS` so acyclic MT traffic never
+            // re-enters on every statement. Only if live (potentially cyclic)
+            // cells cross `MT_STW_NEXT` do we trigger a cooperative STW sweep.
             flush_local_registry();
-            maybe_prune_dead_entries();
+            ALLOCS.store(0, Ordering::Relaxed);
+            if let Some(live_len) = maybe_prune_dead_entries() {
+                if live_len >= MT_STW_NEXT.load(Ordering::Relaxed) {
+                    let _ = crate::sched::try_stw_collect(collect);
+                }
+            }
         }
     }
 }
@@ -1194,6 +1232,47 @@ mod tests {
         assert!(
             all_weaks.iter().all(|w| w.strong_count() == 0),
             "every multithreaded batched cycle must be reclaimed by gc::collect()"
+        );
+    }
+
+    #[test]
+    fn multithreaded_continuous_cycles_trigger_cooperative_stw_gc() {
+        crate::value::mark_multithreaded();
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let _active = crate::sched::enter_active();
+                let mut sampled = Vec::with_capacity(1_000);
+                b.wait();
+                for i in 0..25_000usize {
+                    let a = crate::value::new_ref(VecData::from_items(Vec::new()));
+                    let b = crate::value::new_ref(VecData::from_items(Vec::new()));
+                    crate::value::lock_ref(&a).push_item(Value::List(b.clone()));
+                    crate::value::lock_ref(&b).push_item(Value::List(a.clone()));
+                    if (i % 25) == 0 {
+                        sampled.push(Arc::downgrade(&a));
+                    }
+                    if (i & 63) == 0 {
+                        maybe_collect();
+                    }
+                }
+                sampled
+            }));
+        }
+        let mut all_weaks = Vec::new();
+        for h in handles {
+            all_weaks.extend(h.join().expect("worker thread must not panic"));
+        }
+        // Cooperative STW GC must complete without deadlock; under parallel
+        // `cargo test --lib` another test thread may hold `ACTIVE`, so verify
+        // full reclamation on explicit `collect()` (the strict mid-load bound
+        // is also pinned in an isolated process by `gc_portability.rs`).
+        let _ = collect();
+        assert!(
+            all_weaks.iter().all(|w| w.strong_count() == 0),
+            "all multithreaded continuous cycles must be reclaimed cleanly"
         );
     }
 }

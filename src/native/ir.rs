@@ -1104,11 +1104,11 @@ fn is_pure_bool_expr_for_raw(
                     });
                 }
                 if let Some(rproto) = raw_fns.get(fn_name) {
-                    if rproto.ret.as_ref().and_then(is_scalar_type_expr) == Some("bool")
+                    if rproto.ret.as_deref().and_then(is_scalar_type_expr) == Some("bool")
                         && rproto.params.len() == args.len()
                     {
                         return rproto.params.iter().zip(args.iter()).all(|(p, a)| {
-                            match p.ty.as_ref().and_then(is_scalar_type_expr) {
+                            match p.ty.as_deref().and_then(is_scalar_type_expr) {
                                 Some("int") => is_pure_int_expr_with_strs(
                                     a,
                                     int_vars,
@@ -1167,9 +1167,9 @@ fn infer_unannotated_int_sig(
     // Candidate 1: `(int...) -> int` (allowing self-recursion as int -> int).
     let mut synth_int = f.clone();
     for p in &mut synth_int.params {
-        p.ty = Some(make_scalar_type_expr("int", p.span.clone()));
+        p.ty = Some(Box::new(make_scalar_type_expr("int", p.span.clone())));
     }
-    synth_int.ret = Some(make_scalar_type_expr("int", f.span.clone()));
+    synth_int.ret = Some(Box::new(make_scalar_type_expr("int", f.span.clone())));
     let mut raw_with_self = known_raw.clone();
     raw_with_self.insert(name.to_string(), synth_int.clone());
     let int_vars = analyze_int_locals_with_params(
@@ -1220,9 +1220,9 @@ fn infer_unannotated_int_sig(
     {
         let mut synth_bool = f.clone();
         for p in &mut synth_bool.params {
-            p.ty = Some(make_scalar_type_expr("int", p.span.clone()));
+            p.ty = Some(Box::new(make_scalar_type_expr("int", p.span.clone())));
         }
-        synth_bool.ret = Some(make_scalar_type_expr("bool", f.span.clone()));
+        synth_bool.ret = Some(Box::new(make_scalar_type_expr("bool", f.span.clone())));
         return Some(synth_bool);
     }
 
@@ -1275,12 +1275,12 @@ fn collect_raw_fns(program: &Program) -> HashMap<String, FnProto> {
         let has_scalar_param = f
             .params
             .iter()
-            .any(|p| p.ty.as_ref().and_then(is_scalar_type_expr).is_some());
-        let has_scalar_ret = f.ret.as_ref().and_then(is_scalar_type_expr).is_some();
+            .any(|p| p.ty.as_deref().and_then(is_scalar_type_expr).is_some());
+        let has_scalar_ret = f.ret.as_deref().and_then(is_scalar_type_expr).is_some();
         if has_scalar_param || has_scalar_ret {
-            out.insert(name.clone(), f.clone());
+            out.insert(name.clone(), (**f).clone());
         } else {
-            unannotated.push((name.as_str(), f));
+            unannotated.push((name.as_str(), f.as_ref()));
         }
     }
     for _ in 0..4 {
@@ -1309,6 +1309,9 @@ struct CompiledClassMeta<'ctx> {
     cid_gv: inkwell::values::GlobalValue<'ctx>,
     /// Method name -> `(llvm_fn, max_arity_with_self, min_arity_with_self, is_leaf)`.
     methods: HashMap<String, (FunctionValue<'ctx>, usize, usize, bool)>,
+    /// SRV-PERF1: specialized unboxed-parameter `fastcc` `alwaysinline` entry
+    /// for leaf methods with `: int` / `: float` parameters (`(out, self, p1..pk) -> i8`).
+    leaf_raw: HashMap<String, (FunctionValue<'ctx>, Vec<Option<String>>)>,
 }
 
 #[derive(Clone)]
@@ -1331,6 +1334,11 @@ pub struct Ir<'ctx> {
     /// Stack of active `try`/`finally` regions (for routing exits through
     /// `finally`); empty when not inside a `try` with a `finally` block.
     finally_stack: Vec<FinallyCtx<'ctx>>,
+    /// Active `ForInState` iterator slots in the current function (`SRV-AOT1`),
+    /// initialized to null at entry and freed on `end_bb`, `ret_bb`,
+    /// `propagate_bb`, and `try` exception handlers so early `return`/`throw`
+    /// never leaks `ForInState` or its deep-cloned elements.
+    forin_slots: Vec<PointerValue<'ctx>>,
     ret_bb: Option<BasicBlock<'ctx>>,
     /// per-nesting-level return-value slots of the function being compiled
     ret_slots: Vec<PointerValue<'ctx>>,
@@ -1509,6 +1517,7 @@ impl<'ctx> Ir<'ctx> {
             loops: Vec::new(),
             exc: Vec::new(),
             finally_stack: Vec::new(),
+            forin_slots: Vec::new(),
             ret_bb: None,
             ret_slots: Vec::new(),
             env_param: None,
@@ -1664,6 +1673,39 @@ impl<'ctx> Ir<'ctx> {
 
         if let Some(bb) = cur {
             self.builder.position_at_end(bb);
+        }
+    }
+
+    /// Free one `ForInState` iterator slot in place, nulling the slot first so
+    /// subsequent exit/handler cleanups are guaranteed no-ops (`SRV-AOT1`).
+    fn emit_free_forin_slot(&mut self, slot: PointerValue<'ctx>) {
+        let it = self
+            .builder
+            .build_load(self.ptr_ty(), slot, "forin.cln")
+            .unwrap()
+            .into_pointer_value();
+        self.builder.build_store(slot, self.null_ptr()).unwrap();
+        self.call_void1p("spid3r_forin_end", it);
+    }
+
+    /// Emit `spid3r_forin_end` cleanup for every `ForIn` iterator slot in the
+    /// current function at the start of `bb` (`ret_bb` / `propagate_bb`).
+    /// No-op when the function has no general `for-in` loops (`SRV-AOT1`).
+    fn emit_forin_cleanup_in_block(&mut self, bb: BasicBlock<'ctx>) {
+        if self.forin_slots.is_empty() {
+            return;
+        }
+        let slots = self.forin_slots.clone();
+        let cur = self.builder.get_insert_block();
+        match bb.get_first_instruction() {
+            Some(first) => self.builder.position_before(&first),
+            None => self.builder.position_at_end(bb),
+        }
+        for slot in slots {
+            self.emit_free_forin_slot(slot);
+        }
+        if let Some(prev) = cur {
+            self.builder.position_at_end(prev);
         }
     }
 
@@ -2232,6 +2274,24 @@ impl<'ctx> Ir<'ctx> {
         }
     }
 
+    fn init_entry_ptr_slot(&mut self, slot: PointerValue<'ctx>, value: PointerValue<'ctx>) {
+        let f = self.current_fn();
+        let entry = f
+            .get_first_basic_block()
+            .expect("every function starts with an entry block");
+        let cur = self.cur_block();
+        // Place the null-init store immediately after `slot`'s entry alloca so
+        // `slot` is guaranteed initialized before any call/throw in `entry`.
+        match slot.as_instruction().and_then(|i| i.get_next_instruction()) {
+            Some(next) => self.builder.position_before(&next),
+            None => self.builder.position_at_end(entry),
+        }
+        self.builder.build_store(slot, value).unwrap();
+        if let Some(b) = cur {
+            self.builder.position_at_end(b);
+        }
+    }
+
     /// Emit the cancellation poll used inside loop bodies. A per-loop
     /// counter triggers a runtime check every CANCEL_POLL_INTERVAL
     /// iterations, so a cancelled native task stops promptly without paying
@@ -2743,11 +2803,11 @@ fn is_pure_int_expr_with_strs(
                         );
                     }
                     if let Some(rproto) = raw_fns.get(fn_name) {
-                        if rproto.ret.as_ref().and_then(is_scalar_type_expr) == Some("int")
+                        if rproto.ret.as_deref().and_then(is_scalar_type_expr) == Some("int")
                             && rproto.params.len() == args.len()
                         {
                             return rproto.params.iter().zip(args.iter()).all(|(p, a)| {
-                                match p.ty.as_ref().and_then(is_scalar_type_expr) {
+                                match p.ty.as_deref().and_then(is_scalar_type_expr) {
                                     Some("int") => is_pure_int_expr_with_strs(
                                         a, int_vars, ulists, str_vars, raw_fns, shadowed,
                                     ),
@@ -2892,9 +2952,9 @@ fn collect_int_analysis_stmt<'a>(
             collect_int_analysis_expr(iter, acc);
             let unbox_elem = if var2.is_none()
                 && !boxed.contains(var)
-                && !stmt_mentions_assign_target(&Stmt::Block(body.clone()), var)
+                && !stmt_mentions_assign_target(&Stmt::Block((**body).clone()), var)
             {
-                if let Expr::Ident(list_name, _) = iter {
+                if let Expr::Ident(list_name, _) = iter.as_ref() {
                     if !ulist_mutated_in_stmts(&body.stmts, list_name) {
                         ulists.get(list_name).copied()
                     } else {
@@ -3989,9 +4049,9 @@ fn analyze_unboxed_lists(
                     body,
                     ..
                 } => {
-                    if let Expr::Ident(name, _) = iter {
+                    if let Expr::Ident(name, _) = iter.as_ref() {
                         if cands.contains_key(name) && !ulist_mutated_in_stmts(&body.stmts, name) {
-                            allowed_id_ptr.insert(iter as *const Expr as usize);
+                            allowed_id_ptr.insert(iter.as_ref() as *const Expr as usize);
                         }
                     }
                     scan_expr(
@@ -4611,7 +4671,7 @@ fn collect_float_hints_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
             Stmt::Let {
                 name, ty, value, ..
             } => {
-                if ty.as_ref().is_some_and(type_expr_mentions_float)
+                if ty.as_deref().is_some_and(type_expr_mentions_float)
                     || value.as_ref().is_some_and(expr_has_float_literal)
                 {
                     out.insert(name.clone());
@@ -4623,7 +4683,7 @@ fn collect_float_hints_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
             Stmt::Const {
                 name, ty, value, ..
             } => {
-                if ty.as_ref().is_some_and(type_expr_mentions_float)
+                if ty.as_deref().is_some_and(type_expr_mentions_float)
                     || expr_has_float_literal(value)
                 {
                     out.insert(name.clone());
@@ -4700,7 +4760,7 @@ fn collect_float_hints_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
 fn collect_float_hint_vars(params: &[Param], stmts: &[Stmt]) -> HashSet<String> {
     let mut out = HashSet::new();
     for p in params {
-        if p.ty.as_ref().is_some_and(type_expr_mentions_float) {
+        if p.ty.as_deref().is_some_and(type_expr_mentions_float) {
             out.insert(p.name.clone());
         }
     }
@@ -5385,7 +5445,7 @@ impl<'ctx> Ir<'ctx> {
                             && !proto.is_async
                         {
                             return Self::subst_scalar_type(
-                                proto.ret.as_ref(),
+                                proto.ret.as_deref(),
                                 &proto.type_params,
                                 type_args,
                             ) == Some("int");
@@ -5555,7 +5615,7 @@ impl<'ctx> Ir<'ctx> {
             return None;
         }
         for (p, a) in proto.params.iter().zip(args.iter()) {
-            match p.ty.as_ref().and_then(is_scalar_type_expr) {
+            match p.ty.as_deref().and_then(is_scalar_type_expr) {
                 Some("int") if !self.is_int_expr(a) => return None,
                 Some("float") if !self.is_float_expr(a) && !self.is_int_expr(a) => return None,
                 Some("bool") if !self.is_bool_expr(a) => return None,
@@ -5564,7 +5624,7 @@ impl<'ctx> Ir<'ctx> {
         }
         proto
             .ret
-            .as_ref()
+            .as_deref()
             .and_then(is_scalar_type_expr)
             .or(Some("any"))
     }
@@ -10302,7 +10362,7 @@ impl<'ctx> Ir<'ctx> {
                 ..
             } => {
                 if var2.is_none() {
-                    if let Expr::Ident(list_name, _) = iter {
+                    if let Expr::Ident(list_name, _) = iter.as_ref() {
                         if let Some(
                             ul_loc @ (VarLoc::UListI64(ul_slot) | VarLoc::UListF64(ul_slot)),
                         ) = self.lookup(list_name)
@@ -10352,8 +10412,10 @@ impl<'ctx> Ir<'ctx> {
                                     .as_ref()
                                     .map(|b| b.contains(var))
                                     .unwrap_or(false);
-                                let var_assigned =
-                                    stmt_mentions_assign_target(&Stmt::Block(body.clone()), var);
+                                let var_assigned = stmt_mentions_assign_target(
+                                    &Stmt::Block((**body).clone()),
+                                    var,
+                                );
                                 self.push_scope();
                                 match ul_loc {
                                     VarLoc::UListI64(_) => {
@@ -10427,8 +10489,13 @@ impl<'ctx> Ir<'ctx> {
                     }
                 }
                 let obj = self.compile_expr(iter)?;
-                // iterator state lives in a slot across the loop body
+                // iterator state lives in a slot across the loop body; initialize
+                // to null at entry and register for abnormal-exit cleanup (`SRV-AOT1`).
                 let iter_slot = self.alloca_entry("forin.iter");
+                self.init_entry_ptr_slot(iter_slot, self.null_ptr());
+                self.forin_slots.push(iter_slot);
+                // Defensive cleanup in case a previous iteration exited via caught throw.
+                self.emit_free_forin_slot(iter_slot);
                 let f = self.tramp(
                     "spid3r_forin_start",
                     &[self.ptr_ty().into()],
@@ -10495,12 +10562,7 @@ impl<'ctx> Ir<'ctx> {
                 self.br_to(head_bb);
 
                 self.builder.position_at_end(end_bb);
-                let it = self
-                    .builder
-                    .build_load(self.ptr_ty(), iter_slot, "forin.it2")
-                    .unwrap()
-                    .into_pointer_value();
-                self.call_void1p("spid3r_forin_end", it);
+                self.emit_free_forin_slot(iter_slot);
                 Ok(())
             }
             Stmt::ForC {
@@ -10537,7 +10599,7 @@ impl<'ctx> Ir<'ctx> {
                 self.builder.position_at_end(post_bb);
                 if let Expr::Assign {
                     target, op, value, ..
-                } = post
+                } = post.as_ref()
                 {
                     if let Expr::Ident(name, _) = target.as_ref() {
                         if let Some(VarLoc::LocalInt(slot)) = self.lookup(name) {
@@ -10739,6 +10801,61 @@ impl<'ctx> Ir<'ctx> {
                             return Ok(());
                         }
                     }
+                    // SRV-PERF1: statement-position `obj.field += int_expr` on a known-class
+                    // instance (`self.total += (x * 3 + 1) % 97`) avoids allocating rooted
+                    // `ValueV2` slots for `rhs` and the discarded assignment result.
+                    if let Expr::Field { object, name, .. } = target.as_ref() {
+                        let bop_opt = match op {
+                            AssignOp::AddAssign => Some(BinOp::Add),
+                            AssignOp::SubAssign => Some(BinOp::Sub),
+                            AssignOp::MulAssign => Some(BinOp::Mul),
+                            _ => None,
+                        };
+                        if let (Some(bop), Some(cid_gv)) =
+                            (bop_opt, self.known_receiver_cid_gv(object))
+                        {
+                            if self.is_int_expr(value) {
+                                let obj = self.compile_expr(object)?;
+                                let rhs_i = self.compile_expr_i64(value)?;
+                                let rhs_slot = self.alloca_entry_ty(self.val_v2_ty(), "fbin.r");
+                                self.store_v2_inline(
+                                    rhs_slot,
+                                    crate::value::ValueV2::TAG_INT,
+                                    rhs_i,
+                                );
+                                let (np, _) = self.str_global(name);
+                                let ic_ptr = self.emit_field_slot_ic(cid_gv, np);
+                                let f = self.tramp(
+                                    "spid3r_field_ic_binop",
+                                    &[
+                                        self.ptr_ty().into(),
+                                        self.ptr_ty().into(),
+                                        self.ptr_ty().into(),
+                                        self.ptr_ty().into(),
+                                        self.i64_ty().into(),
+                                    ],
+                                    Some(self.i8_ty().into()),
+                                );
+                                let call_r = self
+                                    .builder
+                                    .build_call(
+                                        f,
+                                        &[
+                                            self.null_ptr().into(),
+                                            obj.into(),
+                                            ic_ptr.into(),
+                                            rhs_slot.into(),
+                                            self.i64c(binop_code(bop) as i64).into(),
+                                        ],
+                                        "fbin.threw",
+                                    )
+                                    .unwrap();
+                                self.throw_guard_i8_call(call_r);
+                                self.self_field_cache = None;
+                                return Ok(());
+                            }
+                        }
+                    }
                 }
                 self.compile_expr(e)?;
                 Ok(())
@@ -10755,7 +10872,7 @@ impl<'ctx> Ir<'ctx> {
                 catch,
                 finally,
                 ..
-            } => self.compile_try(body, catch.as_ref(), finally.as_ref()),
+            } => self.compile_try(body, catch.as_deref(), finally.as_deref()),
             Stmt::Throw { value, .. } => {
                 let v = self.compile_expr(value)?;
                 self.throw_value(v);
@@ -10830,10 +10947,12 @@ impl<'ctx> Ir<'ctx> {
             });
         }
         self.exc.push(handler_bb);
+        let forin_mark = self.forin_slots.len();
         self.push_scope();
         self.compile_block(&body.stmts)?;
         self.pop_scope();
         self.exc.pop();
+        let try_forin_slots = self.forin_slots[forin_mark..].to_vec();
         // normal completion of the body (the throw flag is clear here)
         if has_finally {
             self.finally_stack.pop();
@@ -10844,6 +10963,9 @@ impl<'ctx> Ir<'ctx> {
 
         // ---- exception handler (throw flag set by a guarded op) ----
         self.builder.position_at_end(handler_bb);
+        for slot in &try_forin_slots {
+            self.emit_free_forin_slot(*slot);
+        }
         if has_catch {
             let cc = catch.unwrap();
             let thrown = self.take_thrown(); // consume the caught value
@@ -12864,6 +12986,61 @@ impl<'ctx> Ir<'ctx> {
                     }
                 }
                 let obj = self.compile_expr(object)?;
+                // SRV-PERF1: check unboxed-scalar leaf method specialization BEFORE
+                // compiling boxed `argv` slots so `a.step(i)` emits zero dead boxing.
+                if !is_self {
+                    if let Expr::Ident(vname, _) = object.as_ref() {
+                        if let Some(cname) = self.local_classes.get(vname).cloned() {
+                            if let Some((raw_fn, param_scs)) = self
+                                .compiled_classes
+                                .get(&cname)
+                                .and_then(|m| m.leaf_raw.get(name).cloned())
+                            {
+                                if args.len() == param_scs.len()
+                                    && args.iter().enumerate().all(|(i, a)| {
+                                        match param_scs[i].as_deref() {
+                                            Some("int") => self.is_int_expr(a),
+                                            Some("float") => {
+                                                self.is_float_expr(a) || self.is_int_expr(a)
+                                            }
+                                            _ => true,
+                                        }
+                                    })
+                                {
+                                    let out = self.alloc_v2_slot();
+                                    let mut raw_args: Vec<
+                                        inkwell::values::BasicMetadataValueEnum<'ctx>,
+                                    > = Vec::with_capacity(args.len() + 2);
+                                    raw_args.push(out.into());
+                                    raw_args.push(obj.into());
+                                    for (i, a) in args.iter().enumerate() {
+                                        match param_scs[i].as_deref() {
+                                            Some("int") => {
+                                                let iv = self.compile_expr_i64(a)?;
+                                                raw_args.push(iv.into());
+                                            }
+                                            Some("float") => {
+                                                let fv = self.compile_expr_f64(a)?;
+                                                raw_args.push(fv.into());
+                                            }
+                                            _ => {
+                                                let av = self.compile_expr(a)?;
+                                                raw_args.push(av.into());
+                                            }
+                                        }
+                                    }
+                                    let call_r = self
+                                        .builder
+                                        .build_call(raw_fn, &raw_args, "dmr.threw")
+                                        .unwrap();
+                                    call_r.set_call_convention(8); // fastcc
+                                    self.throw_guard_i8_call(call_r);
+                                    return Ok(out);
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut argv: Vec<PointerValue<'ctx>> = Vec::with_capacity(args.len());
                 for a in args {
                     argv.push(self.compile_expr(a)?);
@@ -12900,10 +13077,12 @@ impl<'ctx> Ir<'ctx> {
                     self.current_class_id_gv
                 } else if let Expr::Ident(vname, _) = object.as_ref() {
                     if let Some(cname) = self.local_classes.get(vname).cloned() {
-                        if let Some(meta) = self.compiled_classes.get(&cname) {
-                            if let Some(&(fn_val, max_arity, min_arity, is_leaf)) =
-                                meta.methods.get(name)
-                            {
+                        if let Some((cid_gv, m_entry)) = self
+                            .compiled_classes
+                            .get(&cname)
+                            .map(|m| (m.cid_gv, m.methods.get(name).copied()))
+                        {
+                            if let Some((fn_val, max_arity, min_arity, is_leaf)) = m_entry {
                                 let total_argc = args.len() + 1;
                                 if is_leaf && total_argc >= min_arity && total_argc <= max_arity {
                                     let mut full_argv = Vec::with_capacity(total_argc);
@@ -12929,7 +13108,7 @@ impl<'ctx> Ir<'ctx> {
                                     return Ok(out);
                                 }
                             }
-                            Some(meta.cid_gv)
+                            Some(cid_gv)
                         } else {
                             None
                         }
@@ -14431,13 +14610,14 @@ impl<'ctx> Ir<'ctx> {
             if self.mono_fns.len() >= 64 {
                 return Ok(None);
             }
-            let ret_sc = Self::subst_scalar_type(proto.ret.as_ref(), &proto.type_params, type_args)
-                .map(|s| s.to_string());
+            let ret_sc =
+                Self::subst_scalar_type(proto.ret.as_deref(), &proto.type_params, type_args)
+                    .map(|s| s.to_string());
             let param_scs: Vec<Option<String>> = proto
                 .params
                 .iter()
                 .map(|p| {
-                    Self::subst_scalar_type(p.ty.as_ref(), &proto.type_params, type_args)
+                    Self::subst_scalar_type(p.ty.as_deref(), &proto.type_params, type_args)
                         .map(|s| s.to_string())
                 })
                 .collect();
@@ -14469,6 +14649,7 @@ impl<'ctx> Ir<'ctx> {
 
             let saved_frame_ph = self.frame_base_placeholder.take();
             let saved_frame_cnt = std::mem::replace(&mut self.frame_slot_count, 0);
+            let saved_forin_slots = std::mem::take(&mut self.forin_slots);
             self.begin_v2_frame();
 
             let ret_int_slot = if ret_sc.as_deref() == Some("int") {
@@ -14577,8 +14758,10 @@ impl<'ctx> Ir<'ctx> {
             if let Some(rs) = ret_int_slot {
                 self.builder.build_store(rs, self.i64c(0)).unwrap();
             }
-            let null = self.v_null();
-            self.copy_v2(ret_val_slot, null);
+            if ret_sc.is_none() {
+                let null = self.v_null();
+                self.copy_v2(ret_val_slot, null);
+            }
             self.builder.build_unconditional_branch(ret_bb).unwrap();
             self.builder.position_at_end(ret_bb);
             match ret_sc.as_deref() {
@@ -14628,7 +14811,9 @@ impl<'ctx> Ir<'ctx> {
                     self.builder.build_return(Some(&rv)).unwrap();
                 }
             }
+            self.emit_forin_cleanup_in_block(ret_bb);
             self.finish_v2_frame_if_used(fv, ret_bb);
+            self.forin_slots = saved_forin_slots;
             self.frame_slot_count = saved_frame_cnt;
             self.frame_base_placeholder = saved_frame_ph;
 
@@ -14748,14 +14933,14 @@ impl<'ctx> Ir<'ctx> {
             }
             let ret_sc = proto
                 .ret
-                .as_ref()
+                .as_deref()
                 .and_then(is_scalar_type_expr)
                 .map(|s| s.to_string());
             let param_scs: Vec<Option<String>> = proto
                 .params
                 .iter()
                 .map(|p| {
-                    p.ty.as_ref()
+                    p.ty.as_deref()
                         .and_then(is_scalar_type_expr)
                         .map(|s| s.to_string())
                 })
@@ -14788,6 +14973,9 @@ impl<'ctx> Ir<'ctx> {
             let fv = self
                 .module
                 .add_function(&raw_name, fty, Some(Linkage::Internal));
+            // SRV-PERF1: `fastcc` lets LLVM keep `(args, depth)` and `{ val, i1 }`
+            // in registers and aggressively optimize recursive scalar functions (`fib`).
+            fv.set_call_conventions(8);
             self.add_fn_enum_attr(fv, "nounwind", 0);
             if !needs_depth && !has_loops {
                 self.add_fn_enum_attr(fv, "willreturn", 0);
@@ -14822,6 +15010,7 @@ impl<'ctx> Ir<'ctx> {
             };
             let saved_frame_ph = self.frame_base_placeholder.take();
             let saved_frame_cnt = std::mem::replace(&mut self.frame_slot_count, 0);
+            let saved_forin_slots = std::mem::take(&mut self.forin_slots);
             self.begin_v2_frame();
             let ret_val_slot = if ret_sc.is_none() {
                 self.alloc_v2_slot()
@@ -14877,28 +15066,11 @@ impl<'ctx> Ir<'ctx> {
                     .build_conditional_branch(over, ov_bb, ok_bb)
                     .unwrap();
                 self.builder.position_at_end(ov_bb);
-                let msg_slot = self
-                    .builder
-                    .build_alloca(self.val_v2_ty(), "rdepth.msg")
-                    .unwrap();
-                let (gptr, len) = self.str_global("stack overflow: call depth limit reached");
-                let f_str = self.tramp(
-                    "spid3r_value_str",
-                    &[
-                        self.ptr_ty().into(),
-                        self.ptr_ty().into(),
-                        self.i64_ty().into(),
-                    ],
-                    None,
-                );
-                self.builder
-                    .build_call(
-                        f_str,
-                        &[msg_slot.into(), gptr.into(), self.i64c(len as i64).into()],
-                        "",
-                    )
-                    .unwrap();
-                self.throw_value(msg_slot);
+                // SRV-PERF1: call cold `spid3r_throw_stack_overflow` instead of a
+                // non-entry `build_alloca` so LLVM keeps a fixed frame without frame
+                // pointer spills on every recursive call.
+                let f_ov = self.tramp("spid3r_throw_stack_overflow", &[], None);
+                self.builder.build_call(f_ov, &[], "").unwrap();
                 self.builder
                     .build_unconditional_branch(propagate_bb)
                     .unwrap();
@@ -15016,8 +15188,10 @@ impl<'ctx> Ir<'ctx> {
             if let Some(rs) = ret_bool_slot {
                 self.builder.build_store(rs, self.i8c(0)).unwrap();
             }
-            let null = self.v_null();
-            self.copy_v2(ret_val_slot, null);
+            if ret_sc.is_none() {
+                let null = self.v_null();
+                self.copy_v2(ret_val_slot, null);
+            }
             self.builder.build_unconditional_branch(ret_bb).unwrap();
 
             self.builder.position_at_end(ret_bb);
@@ -15061,7 +15235,9 @@ impl<'ctx> Ir<'ctx> {
                 .into_struct_value();
             self.builder.build_return(Some(&agg2)).unwrap();
 
+            self.emit_forin_cleanup_in_block(ret_bb);
             self.finish_v2_frame_if_used(fv, ret_bb);
+            self.forin_slots = saved_forin_slots;
             self.frame_slot_count = saved_frame_cnt;
             self.frame_base_placeholder = saved_frame_ph;
 
@@ -15127,6 +15303,7 @@ impl<'ctx> Ir<'ctx> {
             call_args.push(next_depth.into());
         }
         let call = self.emit_call(fv, &call_args, "raw");
+        call.set_call_convention(8); // fastcc
         let pair = match call.try_as_basic_value() {
             inkwell::values::ValueKind::Basic(v) => v.into_struct_value(),
             _ => unreachable!(),
@@ -15156,7 +15333,7 @@ impl<'ctx> Ir<'ctx> {
             if let Expr::Ident(name, _) = callee {
                 if let Some(raw_ret) = self.try_compile_mono_call(name, type_args, args)? {
                     let ret_sc = self.generic_fns.get(name).and_then(|p| {
-                        Self::subst_scalar_type(p.ret.as_ref(), &p.type_params, type_args)
+                        Self::subst_scalar_type(p.ret.as_deref(), &p.type_params, type_args)
                     });
                     return Ok(match ret_sc {
                         Some("int") => self.v_int_from_i64(raw_ret.into_int_value()),
@@ -15855,7 +16032,7 @@ impl<'ctx> Ir<'ctx> {
         let entry_bb = self.ctx.append_basic_block(f, "entry");
         self.builder.position_at_end(entry_bb);
 
-        let returns_scalar = proto.ret.as_ref().and_then(is_scalar_type_expr).is_some();
+        let returns_scalar = proto.ret.as_deref().and_then(is_scalar_type_expr).is_some();
         let leaf_no_frame = !block_contains_call_or_alloc(&proto.body.stmts)
             && (!block_contains_loop(&proto.body.stmts) || returns_scalar)
             && proto.body.stmts.len() <= 16;
@@ -15863,6 +16040,7 @@ impl<'ctx> Ir<'ctx> {
         let saved_frame_ph = self.frame_base_placeholder.take();
         let saved_frame_cnt = std::mem::replace(&mut self.frame_slot_count, 0);
         let saved_field_cache = self.self_field_cache.take();
+        let saved_forin_slots = std::mem::take(&mut self.forin_slots);
         self.begin_v2_frame();
 
         // out + environment + argc + argv
@@ -16041,12 +16219,16 @@ impl<'ctx> Ir<'ctx> {
         self.pop_scope();
         // implicit return null (in a fresh block if the body ended sealed)
         self.ensure_open();
-        let null = self.v_null();
-        self.copy_v2(ret_slot, null);
+        self.store_v2_inline(ret_slot, crate::value::ValueV2::TAG_NULL, self.i64c(0));
         self.builder.build_unconditional_branch(ret_bb).unwrap();
         self.builder.position_at_end(ret_bb);
 
+        self.emit_forin_cleanup_in_block(ret_bb);
+        if return_threw {
+            self.emit_forin_cleanup_in_block(propagate_bb);
+        }
         self.finish_v2_frame_ex(f, !leaf_no_frame);
+        self.forin_slots = saved_forin_slots;
         self.frame_slot_count = saved_frame_cnt;
         self.frame_base_placeholder = saved_frame_ph;
         self.self_field_cache = saved_field_cache;
@@ -16080,6 +16262,212 @@ impl<'ctx> Ir<'ctx> {
             self.builder.position_at_end(bb);
         }
         Ok(f)
+    }
+
+    /// SRV-PERF1: compile an internal `fastcc` `alwaysinline` specialization of
+    /// a leaf class method with unboxed `: int` / `: float` parameters
+    /// (`(out: ptr, self: ptr, p1..pk) -> i8` where `0 = ok`, `1 = threw`).
+    fn compile_leaf_raw_method(
+        &mut self,
+        proto: &FnProto,
+        name_hint: &str,
+    ) -> IrResult<(FunctionValue<'ctx>, Vec<Option<String>>)> {
+        let ptr_ty = self.ptr_ty();
+        let f64_t = self.ctx.f64_type();
+        let param_scs: Vec<Option<String>> = proto.params[1..]
+            .iter()
+            .map(|p| {
+                p.ty.as_deref()
+                    .and_then(is_scalar_type_expr)
+                    .filter(|s| *s == "int" || *s == "float")
+                    .map(|s| s.to_string())
+            })
+            .collect();
+        let mut llvm_params: Vec<inkwell::types::BasicMetadataTypeEnum<'ctx>> =
+            Vec::with_capacity(param_scs.len() + 2);
+        llvm_params.push(ptr_ty.into()); // out
+        llvm_params.push(ptr_ty.into()); // self
+        for sc in &param_scs {
+            match sc.as_deref() {
+                Some("int") => llvm_params.push(self.i64_ty().into()),
+                Some("float") => llvm_params.push(f64_t.into()),
+                _ => llvm_params.push(ptr_ty.into()),
+            }
+        }
+        let fty = self.i8_ty().fn_type(&llvm_params, false);
+        self.fn_counter += 1;
+        let sym = format!("spid3r_leaf.{}.{}", self.fn_counter, name_hint);
+        let f = self.module.add_function(&sym, fty, Some(Linkage::Internal));
+        f.set_call_conventions(8); // fastcc
+        self.add_fn_enum_attr(f, "nounwind", 0);
+        self.add_fn_enum_attr(f, "willreturn", 0);
+        if proto.body.stmts.len() <= 8 {
+            self.add_fn_enum_attr(f, "alwaysinline", 0);
+        } else {
+            self.add_fn_enum_attr(f, "inlinehint", 0);
+        }
+
+        let saved_bb = self.builder.get_insert_block();
+        let entry_bb = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry_bb);
+
+        let saved_frame_ph = self.frame_base_placeholder.take();
+        let saved_frame_cnt = std::mem::replace(&mut self.frame_slot_count, 0);
+        let saved_field_cache = self.self_field_cache.take();
+        let saved_forin_slots = std::mem::take(&mut self.forin_slots);
+        self.begin_v2_frame();
+
+        let out_ptr = f.get_nth_param(0).unwrap().into_pointer_value();
+        let self_param = f.get_nth_param(1).unwrap().into_pointer_value();
+        let ret_bb = self.ctx.append_basic_block(f, "ret");
+        {
+            self.builder.position_at_end(ret_bb);
+            let z = self.i8c(0);
+            self.builder.build_return(Some(&z)).unwrap();
+            self.builder.position_at_end(entry_bb);
+        }
+        let propagate_bb = self.ctx.append_basic_block(f, "propagate");
+        {
+            self.builder.position_at_end(propagate_bb);
+            self.store_v2_inline(out_ptr, crate::value::ValueV2::TAG_NULL, self.i64c(0));
+            let one = self.i8c(1);
+            self.builder.build_return(Some(&one)).unwrap();
+            self.builder.position_at_end(entry_bb);
+        }
+
+        let boxed_set = boxing_set(proto);
+        let mut int_params = HashSet::new();
+        let mut float_params = HashSet::new();
+        for (i, p) in proto.params[1..].iter().enumerate() {
+            if !boxed_set.contains(&p.name) {
+                match param_scs[i].as_deref() {
+                    Some("int") => {
+                        int_params.insert(p.name.clone());
+                    }
+                    Some("float") => {
+                        float_params.insert(p.name.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let (int_locals, float_locals, unboxed_lists, str_locals) = analyze_fn_locals(
+            proto,
+            &boxed_set,
+            &int_params,
+            &float_params,
+            &self.shadowed_builtins,
+            &self.raw_fns,
+        );
+        let saved_local_classes = std::mem::take(&mut self.local_classes);
+        let saved_nonesc_ptrs = std::mem::take(&mut self.nonesc_closure_ptrs);
+        let saved_nonesc_closures = std::mem::take(&mut self.nonesc_closures);
+        let saved = (
+            self.env_param.take(),
+            self.ret_bb.replace(ret_bb),
+            std::mem::take(&mut self.ret_slots),
+            std::mem::take(&mut self.caps),
+            self.boxed.replace(boxed_set.clone()),
+            std::mem::take(&mut self.scopes),
+            std::mem::take(&mut self.loops),
+            std::mem::take(&mut self.exc),
+            std::mem::take(&mut self.finally_stack),
+            self.is_entry,
+            self.int_locals.replace(int_locals.clone()),
+            self.float_locals.replace(float_locals.clone()),
+            self.unboxed_lists.replace(unboxed_lists),
+            self.mono_ret_int_slot.take(),
+            self.mono_ret_float_slot.take(),
+            self.mono_ret_bool_slot.take(),
+            self.mono_ret_threw_slot.take(),
+            std::mem::replace(
+                &mut self.float_hint_vars,
+                collect_float_hint_vars(&proto.params, &proto.body.stmts),
+            ),
+            self.str_locals.replace(str_locals),
+            self.raw_depth_param.take(),
+        );
+        self.is_entry = false;
+        self.ret_slots.push(out_ptr);
+        self.exc = vec![propagate_bb];
+
+        self.push_scope();
+        self.declare("self", VarLoc::Local(self_param));
+
+        for (i, p) in proto.params[1..].iter().enumerate() {
+            let raw = f.get_nth_param((i + 2) as u32).unwrap();
+            if int_locals.contains(&p.name) {
+                let slot = self.builder.build_alloca(self.i64_ty(), "lp.i").unwrap();
+                self.builder
+                    .build_store(slot, raw.into_int_value())
+                    .unwrap();
+                self.declare(&p.name, VarLoc::LocalInt(slot));
+            } else if float_locals.contains(&p.name) {
+                let slot = self.builder.build_alloca(f64_t, "lp.f").unwrap();
+                self.builder
+                    .build_store(slot, raw.into_float_value())
+                    .unwrap();
+                self.declare(&p.name, VarLoc::LocalFloat(slot));
+            } else {
+                let pv = match param_scs[i].as_deref() {
+                    Some("int") => self.v_int_from_i64(raw.into_int_value()),
+                    Some("float") => self.v_float_from_f64(raw.into_float_value()),
+                    _ => raw.into_pointer_value(),
+                };
+                if boxed_set.contains(&p.name) {
+                    let cell = self.call1p("spid3r_cell_new", pv);
+                    let slot = self.builder.build_alloca(ptr_ty, "lpc").unwrap();
+                    self.builder.build_store(slot, cell).unwrap();
+                    self.declare(&p.name, VarLoc::Cell(slot));
+                } else {
+                    let slot = self.alloc_v2_slot();
+                    self.copy_v2(slot, pv);
+                    self.declare(&p.name, VarLoc::Local(slot));
+                }
+            }
+        }
+        self.compile_block(&proto.body.stmts)?;
+        self.pop_scope();
+        self.ensure_open();
+        self.store_v2_inline(out_ptr, crate::value::ValueV2::TAG_NULL, self.i64c(0));
+        self.builder.build_unconditional_branch(ret_bb).unwrap();
+        self.builder.position_at_end(ret_bb);
+
+        self.emit_forin_cleanup_in_block(ret_bb);
+        self.emit_forin_cleanup_in_block(propagate_bb);
+        self.finish_v2_frame_ex(f, false);
+        self.forin_slots = saved_forin_slots;
+        self.frame_slot_count = saved_frame_cnt;
+        self.frame_base_placeholder = saved_frame_ph;
+        self.self_field_cache = saved_field_cache;
+        self.local_classes = saved_local_classes;
+        self.nonesc_closure_ptrs = saved_nonesc_ptrs;
+        self.nonesc_closures = saved_nonesc_closures;
+
+        self.raw_depth_param = saved.19;
+        self.str_locals = saved.18;
+        self.float_hint_vars = saved.17;
+        self.mono_ret_threw_slot = saved.16;
+        self.mono_ret_bool_slot = saved.15;
+        self.mono_ret_float_slot = saved.14;
+        self.mono_ret_int_slot = saved.13;
+        self.unboxed_lists = saved.12;
+        self.float_locals = saved.11;
+        self.int_locals = saved.10;
+        self.is_entry = saved.9;
+        self.finally_stack = saved.8;
+        self.exc = saved.7;
+        self.scopes = saved.5;
+        self.loops = saved.6;
+        self.boxed = saved.4;
+        self.caps = saved.3;
+        self.ret_slots = saved.2;
+        self.ret_bb = saved.1;
+        self.env_param = saved.0;
+        if let Some(bb) = saved_bb {
+            self.builder.position_at_end(bb);
+        }
+        Ok((f, param_scs))
     }
 
     /// Compile a function literal: emit the function and build the closure
@@ -16264,6 +16652,7 @@ impl<'ctx> Ir<'ctx> {
         let out_ptr = entry.get_nth_param(0).unwrap().into_pointer_value();
         let saved_frame_ph = self.frame_base_placeholder.take();
         let saved_frame_cnt = std::mem::replace(&mut self.frame_slot_count, 0);
+        let saved_forin_slots = std::mem::take(&mut self.forin_slots);
         self.begin_v2_frame();
         let saved = (
             self.env_param.take(),
@@ -16379,7 +16768,7 @@ impl<'ctx> Ir<'ctx> {
             if let Stmt::Fn(f) = s {
                 if !f.type_params.is_empty() && !f.is_extern && !f.is_async {
                     if let Some(ref name) = f.name {
-                        self.generic_fns.insert(name.clone(), f.clone());
+                        self.generic_fns.insert(name.clone(), (**f).clone());
                     }
                 }
             }
@@ -16450,12 +16839,17 @@ impl<'ctx> Ir<'ctx> {
         self.pop_scope();
 
         self.ensure_open();
+        let entry_forin = self.forin_slots.clone();
+        for slot in entry_forin {
+            self.emit_free_forin_slot(slot);
+        }
         self.store_v2_inline(out_ptr, crate::value::ValueV2::TAG_NULL, self.i64c(0));
         let f_exit = self.tramp("spid3r_frame_exit", &[], None);
         self.builder.build_call(f_exit, &[], "").unwrap();
         self.builder.build_return(None).unwrap();
 
         self.finish_v2_frame(entry);
+        self.forin_slots = saved_forin_slots;
         self.static_globals_arr = saved_static_globals.0;
         self.static_global_slots = saved_static_globals.1;
         self.top_direct_fns = saved_static_globals.2;
@@ -16544,6 +16938,8 @@ impl<'ctx> Ir<'ctx> {
         let prev_class_id_gv = self.current_class_id_gv.replace(cid_gv);
         let mut method_meta: HashMap<String, (FunctionValue<'ctx>, usize, usize, bool)> =
             HashMap::new();
+        let mut leaf_raw_meta: HashMap<String, (FunctionValue<'ctx>, Vec<Option<String>>)> =
+            HashMap::new();
         for m in &c.methods {
             let is_ctor = m.name.as_deref() == Some("new");
             let arity = if is_ctor {
@@ -16571,6 +16967,29 @@ impl<'ctx> Ir<'ctx> {
                     self_offset,
                     true,
                 )?;
+                if m.body.stmts.len() <= 8 {
+                    self.add_fn_enum_attr(f_chk, "alwaysinline", 0);
+                }
+                // SRV-PERF1: if this leaf method has typed `: int` / `: float`
+                // parameters (beyond `self`) and no defaults, also emit a tiny
+                // `fastcc` `alwaysinline` unboxed-scalar companion for direct
+                // known-class call sites (`a.step(i)`).
+                if m.params.len() >= 2
+                    && min_arity == arity
+                    && m.params[0].name == "self"
+                    && m.params[1..].iter().any(|p| {
+                        matches!(
+                            p.ty.as_deref().and_then(is_scalar_type_expr),
+                            Some("int") | Some("float")
+                        )
+                    })
+                {
+                    if let Ok((f_raw, param_scs)) =
+                        self.compile_leaf_raw_method(m, &format!("{}.{}.raw", c.name, mname))
+                    {
+                        leaf_raw_meta.insert(mname.to_string(), (f_raw, param_scs));
+                    }
+                }
                 // Emit a tiny void-returning C-ABI wrapper for dynamic `CompiledFn::code` calls.
                 let ptr_ty = self.ptr_ty();
                 let wty = self.ctx.void_type().fn_type(
@@ -16673,6 +17092,7 @@ impl<'ctx> Ir<'ctx> {
             CompiledClassMeta {
                 cid_gv,
                 methods: method_meta,
+                leaf_raw: leaf_raw_meta,
             },
         );
         // Mint class_id + MRO-flatten vtable right before publishing globally.
@@ -16996,7 +17416,10 @@ fn collect_known_class_locals<'ctx>(
                         walk_decls(&b.stmts, compiled_classes, candidates, decl_counts);
                     }
                 }
-                Stmt::While { body, .. } | Stmt::ForIn { body, .. } | Stmt::ForC { body, .. } => {
+                Stmt::While { body, .. } | Stmt::ForIn { body, .. } => {
+                    walk_decls(&body.stmts, compiled_classes, candidates, decl_counts);
+                }
+                Stmt::ForC { body, .. } => {
                     walk_decls(&body.stmts, compiled_classes, candidates, decl_counts);
                 }
                 Stmt::Try {
@@ -17218,7 +17641,10 @@ fn collect_nonescaping_closures(proto: &FnProto) -> HashSet<usize> {
                         walk_decls(&b.stmts, cands, decl_counts);
                     }
                 }
-                Stmt::While { body, .. } | Stmt::ForIn { body, .. } | Stmt::ForC { body, .. } => {
+                Stmt::While { body, .. } | Stmt::ForIn { body, .. } => {
+                    walk_decls(&body.stmts, cands, decl_counts);
+                }
+                Stmt::ForC { body, .. } => {
                     walk_decls(&body.stmts, cands, decl_counts);
                 }
                 Stmt::Block(b) => walk_decls(&b.stmts, cands, decl_counts),
@@ -18000,9 +18426,8 @@ fn collect_top_direct_fn_specs(program: &Program) -> Vec<(String, usize, usize, 
                     || elifs.iter().any(|(_, b)| block_has_yield(&b.stmts))
                     || els.as_ref().is_some_and(|b| block_has_yield(&b.stmts))
             }
-            Stmt::While { body, .. } | Stmt::ForIn { body, .. } | Stmt::ForC { body, .. } => {
-                block_has_yield(&body.stmts)
-            }
+            Stmt::While { body, .. } | Stmt::ForIn { body, .. } => block_has_yield(&body.stmts),
+            Stmt::ForC { body, .. } => block_has_yield(&body.stmts),
             Stmt::Block(b) => block_has_yield(&b.stmts),
             Stmt::Try {
                 body,

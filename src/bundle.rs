@@ -494,7 +494,7 @@ fn uses_gui_natives(program: &crate::ast::Program) -> bool {
             } => {
                 check_expr(cond)
                     || check_block(then)
-                    || els.as_ref().map(check_block).unwrap_or(false)
+                    || els.as_deref().map(check_block).unwrap_or(false)
             }
             crate::ast::Expr::Match {
                 scrutinee, arms, ..
@@ -528,7 +528,7 @@ fn uses_gui_natives(program: &crate::ast::Program) -> bool {
                 check_expr(cond)
                     || check_block(then)
                     || elifs.iter().any(|(c, b)| check_expr(c) || check_block(b))
-                    || els.as_ref().map(check_block).unwrap_or(false)
+                    || els.as_deref().map(check_block).unwrap_or(false)
             }
             crate::ast::Stmt::While { cond, body, .. } => check_expr(cond) || check_block(body),
             crate::ast::Stmt::ForIn { iter, body, .. } => check_expr(iter) || check_block(body),
@@ -557,7 +557,7 @@ fn uses_gui_natives(program: &crate::ast::Program) -> bool {
                         .as_ref()
                         .map(|c| check_block(&c.body))
                         .unwrap_or(false)
-                    || finally.as_ref().map(check_block).unwrap_or(false)
+                    || finally.as_deref().map(check_block).unwrap_or(false)
             }
             _ => false,
         }

@@ -323,7 +323,7 @@ fn stmt_json(s: &Stmt, out: &mut String) {
                 vis_str(*vis),
                 jstr(name)
             ));
-            opt_type_json(ty.as_ref(), out);
+            opt_type_json(ty.as_deref(), out);
             out.push_str(",\"value\":");
             opt_expr_json(value.as_ref(), out);
             span_out(span, out);
@@ -340,7 +340,7 @@ fn stmt_json(s: &Stmt, out: &mut String) {
                 vis_str(*vis),
                 jstr(name)
             ));
-            opt_type_json(ty.as_ref(), out);
+            opt_type_json(ty.as_deref(), out);
             out.push_str(",\"value\":");
             expr_json(value, out);
             span_out(span, out);
@@ -388,7 +388,7 @@ fn stmt_json(s: &Stmt, out: &mut String) {
                 out.push('}');
             }
             out.push_str("],\"els\":");
-            opt_block_json(els.as_ref(), out);
+            opt_block_json(els.as_deref(), out);
             span_out(span, out);
         }
         Stmt::While { cond, body, span } => {
@@ -476,7 +476,8 @@ fn stmt_json(s: &Stmt, out: &mut String) {
             out.push_str(",\"catch\":");
             match catch {
                 None => out.push_str("null"),
-                Some(CatchClause { name, body, span }) => {
+                Some(c) => {
+                    let CatchClause { name, body, span } = c.as_ref();
                     out.push_str(&format!("{{\"name\":{},\"body\":", jstr(name)));
                     block_json(body, out);
                     out.push(',');
@@ -485,7 +486,7 @@ fn stmt_json(s: &Stmt, out: &mut String) {
                 }
             }
             out.push_str(",\"finally\":");
-            opt_block_json(finally.as_ref(), out);
+            opt_block_json(finally.as_deref(), out);
             span_out(span, out);
         }
         Stmt::Throw { value, span } => {
@@ -567,7 +568,7 @@ fn fn_proto_json(f: &FnProto, out: &mut String) {
     out.push_str(",\"params\":");
     params_json(&f.params, out);
     out.push_str(",\"ret\":");
-    opt_type_json(f.ret.as_ref(), out);
+    opt_type_json(f.ret.as_deref(), out);
     out.push_str(",\"type_params\":[");
     str_list(&f.type_params, out);
     out.push_str("],\"body\":");
@@ -587,9 +588,9 @@ fn params_json(params: &[Param], out: &mut String) {
             "{{\"node\":\"Param\",\"name\":{},\"ty\":",
             jstr(&p.name)
         ));
-        opt_type_json(p.ty.as_ref(), out);
+        opt_type_json(p.ty.as_deref(), out);
         out.push_str(",\"default\":");
-        opt_expr_json(p.default.as_ref(), out);
+        opt_expr_json(p.default.as_deref(), out);
         out.push(',');
         span_fields(&p.span, out);
         out.push('}');
@@ -839,7 +840,7 @@ fn expr_json(e: &Expr, out: &mut String) {
             out.push_str(",\"then\":");
             block_json(then, out);
             out.push_str(",\"els\":");
-            opt_block_json(els.as_ref(), out);
+            opt_block_json(els.as_deref(), out);
             span_out(span, out);
         }
         Expr::OptField { object, name, span } => {

@@ -147,11 +147,59 @@ pub struct OsrHoistedInstance {
     pub fields: Vec<OsrHoistedField>,
 }
 
+/// Type-erased native JIT handle (`SRV-LINK1`): breaks the static `Drop` edge
+/// from `Value::VFunc` -> `DecodedChunk` -> `OrcJitFn` -> `LLVMOrc*`, so
+/// standalone Linux AOT executables never pull `libLLVM.so.*` into `DT_NEEDED`
+/// when `Vm` / Tier-1 JIT code is dead-stripped by `--gc-sections`.
+#[cfg(feature = "native")]
+pub trait JitCodeHandle: std::fmt::Debug + Send + Sync {
+    #[allow(clippy::too_many_arguments)]
+    fn call(
+        &self,
+        in_tags: &[i64],
+        in_vals: &[i64],
+        out_tags: &mut [i64],
+        out_vals: &mut [i64],
+        poll_counter: &mut u64,
+        poll_limit: u64,
+        depth: u64,
+        max_depth: u64,
+    ) -> crate::native::llvm::orc::JitExecResult;
+}
+
+#[cfg(feature = "native")]
+impl JitCodeHandle for crate::native::llvm::orc::OrcJitFn {
+    #[inline]
+    fn call(
+        &self,
+        in_tags: &[i64],
+        in_vals: &[i64],
+        out_tags: &mut [i64],
+        out_vals: &mut [i64],
+        poll_counter: &mut u64,
+        poll_limit: u64,
+        depth: u64,
+        max_depth: u64,
+    ) -> crate::native::llvm::orc::JitExecResult {
+        crate::native::llvm::orc::OrcJitFn::call(
+            self,
+            in_tags,
+            in_vals,
+            out_tags,
+            out_vals,
+            poll_counter,
+            poll_limit,
+            depth,
+            max_depth,
+        )
+    }
+}
+
 /// Compiled Tier-1 Loop-OSR native entry + deopt/exit side-table (`Phase 4`).
 #[cfg(feature = "native")]
 #[derive(Debug)]
 pub struct CompiledOsrLoop {
-    pub native: Arc<crate::native::llvm::orc::OrcJitFn>,
+    pub native: Arc<dyn JitCodeHandle>,
     pub header_pc: usize,
     pub header_depth: usize,
     pub max_slots: usize,
@@ -186,7 +234,7 @@ pub enum OsrCacheSlot {
 #[cfg(feature = "native")]
 #[derive(Debug)]
 pub struct CompiledJitFn {
-    pub native: Arc<crate::native::llvm::orc::OrcJitFn>,
+    pub native: Arc<dyn JitCodeHandle>,
     pub arity: usize,
     pub max_slots: usize,
     pub deopt_points: Vec<JitDeoptPoint>,
@@ -2293,6 +2341,10 @@ pub fn compile_chunk(
 
     let mut deopt_points: Vec<JitDeoptPoint> = Vec::new();
 
+    // Release active GC participation during LLVM ORC IR/machine-code compile
+    // (pure Rust/LLVM work with zero Spid3r Value/Arc mutation) so a compiling
+    // worker never delays cooperative STW cycle collection on sibling threads.
+    let _gc_blocked = crate::sched::enter_blocked();
     let native = match orc::compile_module(base_name, est_bytes, code_cache_mb, |b, sym| {
         let ptr_ty = b.ty_ptr();
         let i64_ty = b.ty_i64();
@@ -3083,6 +3135,7 @@ where
         .unwrap_or_default();
     let mut deopt_points: Vec<JitDeoptPoint> = Vec::new();
 
+    let _gc_blocked = crate::sched::enter_blocked();
     let native = match orc::compile_module("osr", est_bytes, code_cache_mb, |b, sym| {
         let ptr_ty = b.ty_ptr();
         let i64_ty = b.ty_i64();

@@ -599,7 +599,7 @@ fn compile_stmt(compilers: &mut Vec<Compiler>, ci: usize, stmt: &Stmt) -> Result
             elifs,
             els,
             ..
-        } => compile_if(compilers, ci, cond, then, elifs, els)?,
+        } => compile_if(compilers, ci, cond, then, elifs, els.as_deref())?,
         Stmt::While { cond, body, .. } => compile_while(compilers, ci, cond, body)?,
         Stmt::ForIn {
             var, iter, body, ..
@@ -642,7 +642,7 @@ fn compile_stmt(compilers: &mut Vec<Compiler>, ci: usize, stmt: &Stmt) -> Result
             catch,
             finally,
             ..
-        } => compile_try(compilers, ci, body, catch, finally)?,
+        } => compile_try(compilers, ci, body, catch.as_deref(), finally.as_deref())?,
         Stmt::Throw { value, span } => {
             compile_expr(compilers, ci, value)?;
             compilers[ci].chunk.set_span(span.clone());
@@ -698,7 +698,7 @@ fn compile_if(
     cond: &Expr,
     then: &Block,
     elifs: &[(Expr, Block)],
-    els: &Option<Block>,
+    els: Option<&Block>,
 ) -> Result<(), Diagnostic> {
     compile_expr(compilers, ci, cond)?;
     let mut exit_jumps: Vec<usize> = Vec::new();
@@ -896,8 +896,8 @@ fn compile_try(
     compilers: &mut Vec<Compiler>,
     ci: usize,
     body: &Block,
-    catch: &Option<CatchClause>,
-    finally: &Option<Block>,
+    catch: Option<&CatchClause>,
+    finally: Option<&Block>,
 ) -> Result<(), Diagnostic> {
     let try_pos = compilers[ci].chunk.here();
     let has_catch = catch.is_some();
@@ -908,7 +908,7 @@ fn compile_try(
         loop_depth: compilers[ci].loops.len(),
         locals_base: compilers[ci].locals.len(),
         scope_depth: compilers[ci].scope_depth,
-        finally: finally.clone(),
+        finally: finally.cloned(),
     };
     compilers[ci].tries.push(try_info);
 

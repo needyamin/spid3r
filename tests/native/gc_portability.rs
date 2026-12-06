@@ -1324,3 +1324,151 @@ alias_seen=55.0 copy_isolated=99.0 copy0=-1.0
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Phase 6.6 (`SRV-AOT1`): early `return` or `throw` inside a `for-in` loop
+/// must call `spid3r_forin_end` on every exit path (never leaking `ForInState`
+/// or its cloned containers), and `HttpServer.dispatch` must not leak across
+/// repeated dynamic route requests.
+#[test]
+fn phase66_srv_aot1_forin_early_return_and_throw_do_not_leak() {
+    let dir = std::env::temp_dir().join(format!("spid3r_p66_aot1_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("forin_leak.mt");
+    std::fs::write(
+        &src,
+        r#"import "http";
+
+fn early_ret(routes) {
+    for r in routes {
+        return r["k"];
+    }
+    return 0;
+}
+
+fn early_throw(routes) {
+    for r in routes {
+        throw "boom";
+    }
+    return 0;
+}
+
+fn main() {
+    let routes = [map("k", 1), map("k", 2)];
+    let i = 0;
+    while i < 5000 {
+        let _x = early_ret(routes);
+        try {
+            let _y = early_throw(routes);
+        } catch (e) {
+            let _m = e;
+        }
+        i += 1;
+    }
+    let after_forin = gc_live_cells();
+
+    let app = new HttpServer();
+    app.get("/users/:id", fn(req) {
+        return http_json(200, map("id", req["params"]["id"], "ok", true));
+    });
+    let j = 0;
+    while j < 5000 {
+        let req = map("method", "GET", "path", "/users/42", "headers", map(), "body", "", "body_bytes", bytes(0));
+        let _res = app.dispatch(req);
+        j += 1;
+    }
+    let after_http = gc_live_cells();
+    println("forin=" + string(after_forin) + " http=" + string(after_http));
+    if after_forin < 1000 and after_http < 1000 {
+        println("OK");
+    } else {
+        println("LEAK");
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let exe = dir.join(if cfg!(windows) {
+        "forin_leak.exe"
+    } else {
+        "forin_leak"
+    });
+    let (bc, _, berr) = run(Command::new(bin()).args([
+        "build",
+        src.to_str().unwrap(),
+        "-o",
+        exe.to_str().unwrap(),
+    ]));
+    assert_eq!(bc, 0, "srv_aot1 AOT build failed:\n{berr}");
+    let (ac, aout, aerr) = run(&mut Command::new(&exe));
+    assert_eq!(ac, 0, "srv_aot1 AOT run failed:\n{aerr}");
+    assert!(
+        aout.contains("OK"),
+        "srv_aot1 AOT leaked ForInState/HTTP cells:\n{aout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Phase 6.6 (`SRV-GC1`): continuous multi-threaded cyclic allocation must
+/// trigger cooperative STW collection mid-load in an isolated process, keeping
+/// `gc_live_cells()` bounded well below the 640,000 cells created.
+#[test]
+fn phase66_srv_gc1_multithreaded_continuous_cycles_bounded_mid_load() {
+    let dir = std::env::temp_dir().join(format!("spid3r_p66_srv_gc1_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create srv_gc1 workdir");
+
+    let src = dir.join("mt_cyc.matrix");
+    std::fs::write(
+        &src,
+        r#"async fn recv(c) { return await c; }
+fn worker(rounds: int) -> int {
+    let i = 0;
+    while i < rounds {
+        let a = [i];
+        let b = [a];
+        a.push(b);
+        i += 1;
+    }
+    return i;
+}
+fn main() {
+    let ch = channel();
+    let w = 0;
+    while w < 8 {
+        spawn fn() { ch.send(worker(40000)); };
+        w += 1;
+    }
+    let k = 0;
+    while k < 8 {
+        recv(ch);
+        k += 1;
+    }
+    let live_before = gc_live_cells();
+    let swept = gc_collect();
+    let live_after = gc_live_cells();
+    println("before=" + string(live_before) + " swept=" + string(swept) + " after=" + string(live_after));
+    if live_before < 350000 and live_after < 50 {
+        println("OK");
+    } else {
+        println("UNBOUNDED");
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let (vc, vout, verr) =
+        run(Command::new(bin()).args(["run", "--engine", "vm", src.to_str().unwrap()]));
+    assert_eq!(vc, 0, "srv_gc1 VM run failed:\n{verr}");
+    assert!(
+        vout.contains("OK"),
+        "srv_gc1 VM failed to bound MT cyclic cells mid-load:\n{vout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

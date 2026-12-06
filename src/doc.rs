@@ -102,7 +102,7 @@ pub fn fn_signature(f: &ast::FnProto) -> String {
         .params
         .iter()
         .map(|p| {
-            let t = type_str(&p.ty);
+            let t = p.ty.as_deref().map(format_type_expr).unwrap_or_default();
             if t.is_empty() {
                 p.name.clone()
             } else {
@@ -265,7 +265,10 @@ fn scan_stmts_failure(
                     scan_stmts_failure(&b.stmts, has_throw, has_result, has_option);
                 }
             }
-            Stmt::While { body, .. } | Stmt::ForC { body, .. } | Stmt::ForIn { body, .. } => {
+            Stmt::While { body, .. } | Stmt::ForIn { body, .. } => {
+                scan_stmts_failure(&body.stmts, has_throw, has_result, has_option);
+            }
+            Stmt::ForC { body, .. } => {
                 scan_stmts_failure(&body.stmts, has_throw, has_result, has_option);
             }
             Stmt::Try {
@@ -537,7 +540,7 @@ pub fn extract_module_docs(
                     let param_str: Vec<String> = params
                         .iter()
                         .map(|p| {
-                            let t = type_str(&p.ty);
+                            let t = p.ty.as_deref().map(format_type_expr).unwrap_or_default();
                             if t.is_empty() {
                                 p.name.clone()
                             } else {
@@ -631,7 +634,12 @@ pub fn extract_module_docs(
                     kind: "const",
                     name: name.clone(),
                     vis: vis_str(*vis),
-                    signature: format!("{}const {}{}", vis_prefix(*vis), name, opt_colon_type(ty)),
+                    signature: format!(
+                        "{}const {}{}",
+                        vis_prefix(*vis),
+                        name,
+                        opt_colon_type(&ty.as_deref().cloned())
+                    ),
                     doc: doc_above(span, &lexed.comments),
                     failure_mode: None,
                     line: span.line,
@@ -652,7 +660,12 @@ pub fn extract_module_docs(
                     kind: "let",
                     name: name.clone(),
                     vis: vis_str(*vis),
-                    signature: format!("{}let {}{}", vis_prefix(*vis), name, opt_colon_type(ty)),
+                    signature: format!(
+                        "{}let {}{}",
+                        vis_prefix(*vis),
+                        name,
+                        opt_colon_type(&ty.as_deref().cloned())
+                    ),
                     doc: doc_above(span, &lexed.comments),
                     failure_mode: None,
                     line: span.line,

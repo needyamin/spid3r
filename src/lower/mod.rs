@@ -156,7 +156,7 @@ fn stmt_needs_lowering(s: &Stmt) -> bool {
                 || elifs
                     .iter()
                     .any(|(c, b)| expr_needs_lowering(c) || block_needs_lowering(b))
-                || els.as_ref().map(block_needs_lowering).unwrap_or(false)
+                || els.as_deref().map(block_needs_lowering).unwrap_or(false)
         }
         Stmt::While { cond, body, .. } => expr_needs_lowering(cond) || block_needs_lowering(body),
         // `for (k, v)` must be rewritten even when nothing else needs lowering:
@@ -198,7 +198,10 @@ fn stmt_needs_lowering(s: &Stmt) -> bool {
                     .as_ref()
                     .map(|c| block_needs_lowering(&c.body))
                     .unwrap_or(false)
-                || finally.as_ref().map(block_needs_lowering).unwrap_or(false)
+                || finally
+                    .as_deref()
+                    .map(block_needs_lowering)
+                    .unwrap_or(false)
         }
         Stmt::Throw { value, .. } => expr_needs_lowering(value),
     }
@@ -511,7 +514,7 @@ impl Lower {
             match slot {
                 Some(v) => out.push(v),
                 None => match &p.default {
-                    Some(d) => out.push(d.clone()),
+                    Some(d) => out.push((**d).clone()),
                     None => {
                         ok = false;
                         break;
@@ -542,11 +545,11 @@ impl Lower {
                 self.stmt(&Stmt::Expr(call))
             }
             Stmt::Fn(f) => {
-                let mut out = vec![Stmt::Fn(self.fn_proto(f))];
+                let mut out = vec![Stmt::Fn(Box::new(self.fn_proto(f)))];
                 out.retain(|_| true);
                 out
             }
-            Stmt::Class(c) => vec![Stmt::Class(self.class_decl(c))],
+            Stmt::Class(c) => vec![Stmt::Class(Box::new(self.class_decl(c)))],
             Stmt::Enum(e) => self.enum_decl(e),
             Stmt::Interface(_)
             | Stmt::Import { .. }
@@ -664,7 +667,7 @@ impl Lower {
                 elifs,
                 els,
                 span,
-            } => self.if_stmt(cond, then, elifs, els.as_ref(), span),
+            } => self.if_stmt(cond, then, elifs, els.as_deref(), span),
             Stmt::While { cond, body, span } => self.while_stmt(cond, body, span),
             Stmt::ForIn {
                 var,
@@ -710,8 +713,8 @@ impl Lower {
                     let for_map = Stmt::ForIn {
                         var: var.clone(),
                         var2: None,
-                        iter: Expr::Ident(src.clone(), span.clone()),
-                        body: body_map,
+                        iter: Box::new(Expr::Ident(src.clone(), span.clone())),
+                        body: Box::new(body_map),
                         span: span.clone(),
                     };
 
@@ -740,8 +743,8 @@ impl Lower {
                     let for_seq = Stmt::ForIn {
                         var: item,
                         var2: None,
-                        iter: Expr::Ident(src.clone(), span.clone()),
-                        body: body_seq,
+                        iter: Box::new(Expr::Ident(src.clone(), span.clone())),
+                        body: Box::new(body_seq),
                         span: span.clone(),
                     };
 
@@ -771,19 +774,19 @@ impl Lower {
                     };
 
                     pre.push(Stmt::If {
-                        cond,
-                        then: Block {
+                        cond: Box::new(cond),
+                        then: Box::new(Block {
                             stmts: vec![for_map],
                             span: span.clone(),
-                        },
+                        }),
                         elifs: Vec::new(),
-                        els: Some(Block {
+                        els: Some(Box::new(Block {
                             stmts: vec![
                                 let_stmt(&idx, Expr::Int(0, span.clone()), span.clone()),
                                 for_seq,
                             ],
                             span: span.clone(),
-                        }),
+                        })),
                         span: span.clone(),
                     });
                     return pre;
@@ -791,8 +794,8 @@ impl Lower {
                 pre.push(Stmt::ForIn {
                     var: var.clone(),
                     var2: None,
-                    iter,
-                    body,
+                    iter: Box::new(iter),
+                    body: Box::new(body),
                     span: span.clone(),
                 });
                 pre
@@ -835,13 +838,15 @@ impl Lower {
                 finally,
                 span,
             } => vec![Stmt::Try {
-                body: self.block(body),
-                catch: catch.as_ref().map(|c| crate::ast::CatchClause {
-                    name: c.name.clone(),
-                    body: self.block(&c.body),
-                    span: c.span.clone(),
+                body: Box::new(self.block(body)),
+                catch: catch.as_ref().map(|c| {
+                    Box::new(crate::ast::CatchClause {
+                        name: c.name.clone(),
+                        body: self.block(&c.body),
+                        span: c.span.clone(),
+                    })
                 }),
-                finally: finally.as_ref().map(|b| self.block(b)),
+                finally: finally.as_ref().map(|b| Box::new(self.block(b))),
                 span: span.clone(),
             }],
             Stmt::Throw { value, span } => {
@@ -929,7 +934,7 @@ impl Lower {
                 } else {
                     let (d_low, mut pre) = self.expr(&d);
                     let sp = p.span.clone();
-                    p.default = Some(Expr::Null(sp.clone()));
+                    p.default = Some(Box::new(Expr::Null(sp.clone())));
                     pre.push(Stmt::Expr(Expr::Assign {
                         target: Box::new(Expr::Ident(p.name.clone(), sp.clone())),
                         op: crate::ast::AssignOp::Assign,
@@ -937,16 +942,16 @@ impl Lower {
                         span: sp.clone(),
                     }));
                     init_stmts.push(Stmt::If {
-                        cond: Expr::Binary {
+                        cond: Box::new(Expr::Binary {
                             op: crate::ast::BinOp::Eq,
                             l: Box::new(Expr::Ident(p.name.clone(), sp.clone())),
                             r: Box::new(Expr::Null(sp.clone())),
                             span: sp.clone(),
-                        },
-                        then: Block {
+                        }),
+                        then: Box::new(Block {
                             stmts: pre,
                             span: sp.clone(),
-                        },
+                        }),
                         elifs: Vec::new(),
                         els: None,
                         span: sp,
@@ -1019,10 +1024,10 @@ impl Lower {
                 // Everything after this arm nests inside the else block.
                 let mut inner: Vec<Stmt> = lpre;
                 inner.push(Stmt::If {
-                    cond: lc,
-                    then: lb,
+                    cond: Box::new(lc),
+                    then: Box::new(lb),
                     elifs: Vec::new(),
-                    els: tail_els.take(),
+                    els: tail_els.take().map(Box::new),
                     span: span.clone(),
                 });
                 tail_els = Some(Block {
@@ -1033,10 +1038,10 @@ impl Lower {
         }
 
         pre.push(Stmt::If {
-            cond,
-            then,
+            cond: Box::new(cond),
+            then: Box::new(then),
             elifs: lowered_elifs,
-            els: tail_els,
+            els: tail_els.map(Box::new),
             span: span.clone(),
         });
         pre
@@ -1049,33 +1054,33 @@ impl Lower {
         let (cond, pre) = self.expr(cond);
         if pre.is_empty() {
             return vec![Stmt::While {
-                cond,
-                body: self.block(body),
+                cond: Box::new(cond),
+                body: Box::new(self.block(body)),
                 span: span.clone(),
             }];
         }
         let mut stmts = pre;
         stmts.push(Stmt::If {
-            cond: Expr::Unary {
+            cond: Box::new(Expr::Unary {
                 op: UnOp::Not,
                 expr: Box::new(cond),
                 span: span.clone(),
-            },
-            then: Block {
+            }),
+            then: Box::new(Block {
                 stmts: vec![Stmt::Break { span: span.clone() }],
                 span: span.clone(),
-            },
+            }),
             elifs: Vec::new(),
             els: None,
             span: span.clone(),
         });
         stmts.extend(self.block(body).stmts);
         vec![Stmt::While {
-            cond: Expr::Bool(true, span.clone()),
-            body: Block {
+            cond: Box::new(Expr::Bool(true, span.clone())),
+            body: Box::new(Block {
                 stmts,
                 span: body.span.clone(),
-            },
+            }),
             span: span.clone(),
         }]
     }
@@ -1103,9 +1108,9 @@ impl Lower {
                     stmts: Vec::new(),
                     span: span.clone(),
                 })),
-                cond,
-                post,
-                body: lowered_body,
+                cond: Box::new(cond),
+                post: Box::new(post),
+                body: Box::new(lowered_body),
                 span: span.clone(),
             });
             return out;
@@ -1113,15 +1118,15 @@ impl Lower {
 
         let mut loop_body: Vec<Stmt> = cond_pre;
         loop_body.push(Stmt::If {
-            cond: Expr::Unary {
+            cond: Box::new(Expr::Unary {
                 op: UnOp::Not,
                 expr: Box::new(cond),
                 span: span.clone(),
-            },
-            then: Block {
+            }),
+            then: Box::new(Block {
                 stmts: vec![Stmt::Break { span: span.clone() }],
                 span: span.clone(),
-            },
+            }),
             elifs: Vec::new(),
             els: None,
             span: span.clone(),
@@ -1132,11 +1137,11 @@ impl Lower {
 
         let mut out = init_stmts;
         out.push(Stmt::While {
-            cond: Expr::Bool(true, span.clone()),
-            body: Block {
+            cond: Box::new(Expr::Bool(true, span.clone())),
+            body: Box::new(Block {
                 stmts: loop_body,
                 span: body.span.clone(),
-            },
+            }),
             span: span.clone(),
         });
         out
@@ -1211,7 +1216,7 @@ impl Lower {
                 value: Some(Expr::Ident("__m".to_string(), span.clone())),
                 span: span.clone(),
             });
-            out.push(Stmt::Fn(FnProto {
+            out.push(Stmt::Fn(Box::new(FnProto {
                 vis: e.vis,
                 is_async: false,
                 is_extern: false,
@@ -1235,7 +1240,7 @@ impl Lower {
                     span: span.clone(),
                 },
                 span: span.clone(),
-            }));
+            })));
         }
         // Bind the enum namespace map (`const Color = map("Red", Red(), "Rgb", Rgb);`)
         // so qualified variant access (`Color.Red`, `Color.Rgb(1, 2, 3)`) works
@@ -1320,11 +1325,11 @@ impl Lower {
                     let (g, gpre) = self.expr(g);
                     inner.extend(gpre);
                     inner.push(Stmt::If {
-                        cond: g,
-                        then: Block {
+                        cond: Box::new(g),
+                        then: Box::new(Block {
                             stmts: guarded,
                             span: span.clone(),
-                        },
+                        }),
                         elifs: Vec::new(),
                         els: None,
                         span: span.clone(),
@@ -1344,11 +1349,11 @@ impl Lower {
                 span: span.clone(),
             };
             pre.push(Stmt::If {
-                cond,
-                then: Block {
+                cond: Box::new(cond),
+                then: Box::new(Block {
                     stmts: inner,
                     span: span.clone(),
-                },
+                }),
                 elifs: Vec::new(),
                 els: None,
                 span: span.clone(),
@@ -1356,12 +1361,12 @@ impl Lower {
         }
 
         pre.push(Stmt::If {
-            cond: Expr::Unary {
+            cond: Box::new(Expr::Unary {
                 op: UnOp::Not,
                 expr: Box::new(Expr::Ident(done.clone(), span.clone())),
                 span: span.clone(),
-            },
-            then: Block {
+            }),
+            then: Box::new(Block {
                 stmts: vec![Stmt::Throw {
                     value: Expr::Str(
                         "no match arm matched the value (the match is not exhaustive)".to_string(),
@@ -1370,7 +1375,7 @@ impl Lower {
                     span: span.clone(),
                 }],
                 span: span.clone(),
-            },
+            }),
             elifs: Vec::new(),
             els: None,
             span: span.clone(),
@@ -1396,19 +1401,19 @@ impl Lower {
         let v = self.fresh();
         pre.push(let_null(&v, value, vspan.clone()));
         pre.push(Stmt::If {
-            cond: Expr::Call {
+            cond: Box::new(Expr::Call {
                 callee: Box::new(Expr::Ident("is_failure".to_string(), span.clone())),
                 type_args: Vec::new(),
                 args: vec![Expr::Ident(v.clone(), vspan.clone())],
                 span: span.clone(),
-            },
-            then: Block {
+            }),
+            then: Box::new(Block {
                 stmts: vec![Stmt::Return {
                     value: Some(Expr::Ident(v.clone(), vspan.clone())),
                     span: span.clone(),
                 }],
                 span: span.clone(),
-            },
+            }),
             elifs: Vec::new(),
             els: None,
             span: span.clone(),
@@ -1544,7 +1549,7 @@ impl Lower {
                 then,
                 els,
                 span,
-            } => self.if_expr(cond, then, els.as_ref(), span),
+            } => self.if_expr(cond, then, els.as_deref(), span),
             Expr::Coalesce { l, r, span } => self.coalesce(l, r, span),
             // `?.` is a first-class op (F-4): the node survives; only its
             // receiver is lowered here.
@@ -1861,10 +1866,10 @@ impl Lower {
         let then = self.value_block(then, &t);
         let els = els.map(|b| self.value_block(b, &t));
         pre.push(Stmt::If {
-            cond,
-            then,
+            cond: Box::new(cond),
+            then: Box::new(then),
             elifs: Vec::new(),
-            els,
+            els: els.map(Box::new),
             span: span.clone(),
         });
         (Expr::Ident(t, span.clone()), pre)
@@ -1918,10 +1923,10 @@ impl Lower {
                                 let lb = self.value_block(eb, temp);
                                 let mut inner = lpre;
                                 inner.push(Stmt::If {
-                                    cond: lc,
-                                    then: lb,
+                                    cond: Box::new(lc),
+                                    then: Box::new(lb),
                                     elifs: Vec::new(),
-                                    els: tail_els.take(),
+                                    els: tail_els.take().map(Box::new),
                                     span: span.clone(),
                                 });
                                 tail_els = Some(Block {
@@ -1931,10 +1936,10 @@ impl Lower {
                             }
                         }
                         pre.push(Stmt::If {
-                            cond,
-                            then,
+                            cond: Box::new(cond),
+                            then: Box::new(then),
                             elifs: lowered_elifs,
-                            els: tail_els,
+                            els: tail_els.map(Box::new),
                             span: span.clone(),
                         });
                         stmts.extend(pre);
@@ -1966,16 +1971,16 @@ impl Lower {
             span: span.clone(),
         }));
         pre.push(Stmt::If {
-            cond: Expr::Binary {
+            cond: Box::new(Expr::Binary {
                 op: BinOp::Eq,
                 l: Box::new(Expr::Ident(t.clone(), lspan.clone())),
                 r: Box::new(Expr::Null(lspan.clone())),
                 span: lspan.clone(),
-            },
-            then: Block {
+            }),
+            then: Box::new(Block {
                 stmts: then_stmts,
                 span: span.clone(),
-            },
+            }),
             elifs: Vec::new(),
             els: None,
             span: span.clone(),
@@ -2039,11 +2044,11 @@ impl Lower {
             span: span.clone(),
         }));
         pre.push(Stmt::If {
-            cond,
-            then: Block {
+            cond: Box::new(cond),
+            then: Box::new(Block {
                 stmts: then_stmts,
                 span: span.clone(),
-            },
+            }),
             elifs: Vec::new(),
             els: None,
             span: span.clone(),
@@ -2144,10 +2149,9 @@ fn contains_yield(stmts: &[Stmt]) -> bool {
                     .map(|b| contains_yield(&b.stmts))
                     .unwrap_or(false)
         }
-        Stmt::While { body, .. }
-        | Stmt::ForIn { body, .. }
-        | Stmt::ForC { body, .. }
-        | Stmt::Block(body) => contains_yield(&body.stmts),
+        Stmt::While { body, .. } | Stmt::ForIn { body, .. } => contains_yield(&body.stmts),
+        Stmt::Block(body) => contains_yield(&body.stmts),
+        Stmt::ForC { body, .. } => contains_yield(&body.stmts),
         Stmt::Try {
             body,
             catch,
@@ -2187,10 +2191,10 @@ fn replace_yields(stmts: Vec<Stmt>) -> Vec<Stmt> {
                 span,
             } => Stmt::If {
                 cond,
-                then: crate::ast::Block {
+                then: Box::new(crate::ast::Block {
                     stmts: replace_yields(then.stmts),
                     span: then.span,
-                },
+                }),
                 elifs: elifs
                     .into_iter()
                     .map(|(c, b)| {
@@ -2203,18 +2207,20 @@ fn replace_yields(stmts: Vec<Stmt>) -> Vec<Stmt> {
                         )
                     })
                     .collect(),
-                els: els.map(|b| crate::ast::Block {
-                    stmts: replace_yields(b.stmts),
-                    span: b.span,
+                els: els.map(|b| {
+                    Box::new(crate::ast::Block {
+                        stmts: replace_yields(b.stmts),
+                        span: b.span,
+                    })
                 }),
                 span,
             },
             Stmt::While { cond, body, span } => Stmt::While {
                 cond,
-                body: crate::ast::Block {
+                body: Box::new(crate::ast::Block {
                     stmts: replace_yields(body.stmts),
                     span: body.span,
-                },
+                }),
                 span,
             },
             Stmt::ForIn {
@@ -2227,10 +2233,10 @@ fn replace_yields(stmts: Vec<Stmt>) -> Vec<Stmt> {
                 var,
                 var2,
                 iter,
-                body: crate::ast::Block {
+                body: Box::new(crate::ast::Block {
                     stmts: replace_yields(body.stmts),
                     span: body.span,
-                },
+                }),
                 span,
             },
             Stmt::ForC {
@@ -2243,10 +2249,10 @@ fn replace_yields(stmts: Vec<Stmt>) -> Vec<Stmt> {
                 init,
                 cond,
                 post,
-                body: crate::ast::Block {
+                body: Box::new(crate::ast::Block {
                     stmts: replace_yields(body.stmts),
                     span: body.span,
-                },
+                }),
                 span,
             },
             Stmt::Block(b) => Stmt::Block(crate::ast::Block {

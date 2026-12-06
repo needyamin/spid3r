@@ -381,7 +381,7 @@ fn fn_signature(f: &ast::FnProto) -> String {
         .params
         .iter()
         .map(|p| {
-            let t = type_str(&p.ty);
+            let t = p.ty.as_deref().map(|t| t.name.clone()).unwrap_or_default();
             if t.is_empty() {
                 p.name.clone()
             } else {
@@ -533,8 +533,20 @@ fn collect_locals_stmt(s: &Stmt, extent: Extent, decls: &mut Vec<Decl>) {
         });
     };
     match s {
-        Stmt::Let { name, ty, span, .. } => add(name, SymKind::Let, span, type_str(ty), decls),
-        Stmt::Const { name, ty, span, .. } => add(name, SymKind::Const, span, type_str(ty), decls),
+        Stmt::Let { name, ty, span, .. } => add(
+            name,
+            SymKind::Let,
+            span,
+            type_str(&ty.as_deref().cloned()),
+            decls,
+        ),
+        Stmt::Const { name, ty, span, .. } => add(
+            name,
+            SymKind::Const,
+            span,
+            type_str(&ty.as_deref().cloned()),
+            decls,
+        ),
         Stmt::LetTuple { names, span, .. } => {
             for n in names {
                 add(n, SymKind::Let, span, String::new(), decls);
@@ -569,7 +581,10 @@ fn collect_locals_stmt(s: &Stmt, extent: Extent, decls: &mut Vec<Decl>) {
         Stmt::If {
             then, elifs, els, ..
         } => {
-            for b in [then].into_iter().chain(elifs.iter().map(|(_, b)| b)) {
+            for b in [then.as_ref()]
+                .into_iter()
+                .chain(elifs.iter().map(|(_, b)| b))
+            {
                 let be = block_extent(b);
                 for s in &b.stmts {
                     collect_locals_stmt(s, be, decls);
@@ -582,7 +597,13 @@ fn collect_locals_stmt(s: &Stmt, extent: Extent, decls: &mut Vec<Decl>) {
                 }
             }
         }
-        Stmt::While { body, .. } | Stmt::Block(body) => {
+        Stmt::While { body, .. } => {
+            let be = block_extent(body);
+            for s in &body.stmts {
+                collect_locals_stmt(s, be, decls);
+            }
+        }
+        Stmt::Block(body) => {
             let be = block_extent(body);
             for s in &body.stmts {
                 collect_locals_stmt(s, be, decls);
@@ -648,7 +669,7 @@ fn build_index(program: &Program, comments: &[Comment], file_extent: Extent) -> 
                         kind: SymKind::Parameter,
                         def_span: p.span.clone(),
                         extent: be,
-                        detail: type_str(&p.ty),
+                        detail: p.ty.as_deref().map(|t| t.name.clone()).unwrap_or_default(),
                         doc: None,
                     });
                 }
@@ -681,7 +702,7 @@ fn build_index(program: &Program, comments: &[Comment], file_extent: Extent) -> 
                             kind: SymKind::Parameter,
                             def_span: p.span.clone(),
                             extent: be,
-                            detail: type_str(&p.ty),
+                            detail: p.ty.as_deref().map(|t| t.name.clone()).unwrap_or_default(),
                             doc: None,
                         });
                     }
@@ -723,7 +744,7 @@ fn build_index(program: &Program, comments: &[Comment], file_extent: Extent) -> 
                 kind: SymKind::Let,
                 def_span: span.clone(),
                 extent: file_extent,
-                detail: type_str(ty),
+                detail: type_str(&ty.as_deref().cloned()),
                 doc: None,
             }),
             Stmt::Const { name, ty, span, .. } => decls.push(Decl {
@@ -731,7 +752,7 @@ fn build_index(program: &Program, comments: &[Comment], file_extent: Extent) -> 
                 kind: SymKind::Const,
                 def_span: span.clone(),
                 extent: file_extent,
-                detail: type_str(ty),
+                detail: type_str(&ty.as_deref().cloned()),
                 doc: None,
             }),
             Stmt::LetTuple { names, span, .. } => {

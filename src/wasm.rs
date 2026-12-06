@@ -111,7 +111,7 @@ pub fn spid3r_eval_json(src: &str, engine: &str) -> String {
         let sp = crate::diagnostics::Span::new(file_id.clone(), 0, 0, 0);
         program
             .stmts
-            .push(crate::ast::Stmt::Fn(crate::ast::FnProto {
+            .push(crate::ast::Stmt::Fn(Box::new(crate::ast::FnProto {
                 vis: crate::ast::Vis::Private,
                 is_async: false,
                 is_extern: false,
@@ -126,7 +126,7 @@ pub fn spid3r_eval_json(src: &str, engine: &str) -> String {
                     span: sp.clone(),
                 },
                 span: sp,
-            }));
+            })));
     }
 
     if let Err(d) = semantic::check_file(&program, true, "<browser>") {

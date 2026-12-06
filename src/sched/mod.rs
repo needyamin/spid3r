@@ -67,18 +67,149 @@ pub struct TaskOutcome {
 /// their own stacks (external references), so those values stay roots.
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
+/// Cooperative STW cycle-GC coordination (`SRV-GC1`): when cyclic garbage
+/// crosses the multi-threaded high-water threshold while `ACTIVE > 1`, one
+/// thread sets `GC_STOP_REQUESTED`, waits briefly for other active Spid3r
+/// threads to reach their next safepoint (or blocking wait), runs `gc::collect`,
+/// and wakes all parked threads. Fast path is 1 relaxed atomic load (`false`).
+#[cfg(not(target_arch = "wasm32"))]
+static GC_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn gc_barrier() -> &'static (Mutex<bool>, Condvar) {
+    static BARRIER: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+    BARRIER.get_or_init(|| (Mutex::new(false), Condvar::new()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn notify_gc_barrier() {
+    let (mu, cv) = gc_barrier();
+    let _g = mu.lock().unwrap_or_else(|e| e.into_inner());
+    cv.notify_all();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn wait_gc_resume_cold() {
+    let (mu, cv) = gc_barrier();
+    let mut g = mu.lock().unwrap_or_else(|e| e.into_inner());
+    while GC_STOP_REQUESTED.load(Ordering::SeqCst) {
+        g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn gc_safepoint_park_cold() {
+    // Flush thread-local GC registrations before parking so the coordinator
+    // sees every live weak handle from this worker.
+    crate::value::gc::flush_local_registry();
+    let _blocked = enter_blocked();
+    notify_gc_barrier();
+    wait_gc_resume_cold();
+    // Note: `_blocked` drops after `GC_STOP_REQUESTED` becomes `false` (or if
+    // another STW immediately began, `BlockedGuard::drop` handles it safely).
+}
+
+/// Low-overhead safepoint poll called from VM / Tree / AOT periodic safepoints
+/// (`SRV-GC1`). Fast path is a single relaxed atomic load.
+#[inline(always)]
+pub fn gc_safepoint_poll() {
+    #[cfg(not(target_arch = "wasm32"))]
+    if GC_STOP_REQUESTED.load(Ordering::Relaxed) {
+        gc_safepoint_park_cold();
+    }
+}
+
+/// Request a bounded cooperative STW barrier so `collect_fn` can run safely
+/// while multiple worker threads are busy (`SRV-GC1`). Returns `true` if
+/// `collect_fn` ran, `false` if another thread was already collecting or a
+/// worker did not reach a safepoint within the bounded wait window (deadlock-free).
+pub fn try_stw_collect(collect_fn: impl FnOnce() -> usize) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if gc_quiescent() {
+            let _ = collect_fn();
+            true
+        } else {
+            false
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if GC_STOP_REQUESTED
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            // Another thread won the coordinator race: park cooperatively.
+            gc_safepoint_park_cold();
+            return false;
+        }
+        struct StwReleaseGuard;
+        impl Drop for StwReleaseGuard {
+            fn drop(&mut self) {
+                let (mu, cv) = gc_barrier();
+                let mut g = mu.lock().unwrap_or_else(|e| e.into_inner());
+                *g = false;
+                GC_STOP_REQUESTED.store(false, Ordering::SeqCst);
+                cv.notify_all();
+            }
+        }
+        let _release = StwReleaseGuard;
+        {
+            let (mu, _) = gc_barrier();
+            let mut g = mu.lock().unwrap_or_else(|e| e.into_inner());
+            *g = true;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(25);
+        loop {
+            if ACTIVE.load(Ordering::SeqCst) <= 1 {
+                break;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait = (deadline - now).min(std::time::Duration::from_millis(2));
+            let (mu, cv) = gc_barrier();
+            let g = mu.lock().unwrap_or_else(|e| e.into_inner());
+            if ACTIVE.load(Ordering::SeqCst) <= 1 {
+                break;
+            }
+            let _ = cv.wait_timeout(g, wait).unwrap_or_else(|e| e.into_inner());
+        }
+        let _ = collect_fn();
+        true
+    }
+}
+
 /// Marks the current thread as executing Spid3r code until dropped.
 pub struct ActiveGuard(());
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
         ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        #[cfg(not(target_arch = "wasm32"))]
+        if GC_STOP_REQUESTED.load(Ordering::SeqCst) {
+            notify_gc_barrier();
+        }
     }
 }
 
 /// Declare that the current thread starts executing Spid3r code.
 pub fn enter_active() -> ActiveGuard {
+    #[cfg(not(target_arch = "wasm32"))]
+    if GC_STOP_REQUESTED.load(Ordering::SeqCst) {
+        wait_gc_resume_cold();
+    }
     ACTIVE.fetch_add(1, Ordering::SeqCst);
+    #[cfg(not(target_arch = "wasm32"))]
+    if GC_STOP_REQUESTED.load(Ordering::SeqCst) {
+        gc_safepoint_park_cold();
+    }
     ActiveGuard(())
 }
 
@@ -90,7 +221,15 @@ pub struct BlockedGuard {
 impl Drop for BlockedGuard {
     fn drop(&mut self) {
         if self.counted {
+            #[cfg(not(target_arch = "wasm32"))]
+            if GC_STOP_REQUESTED.load(Ordering::SeqCst) {
+                wait_gc_resume_cold();
+            }
             ACTIVE.fetch_add(1, Ordering::SeqCst);
+            #[cfg(not(target_arch = "wasm32"))]
+            if GC_STOP_REQUESTED.load(Ordering::SeqCst) {
+                gc_safepoint_park_cold();
+            }
         }
     }
 }
@@ -218,7 +357,13 @@ pub fn enter_blocked() -> BlockedGuard {
             return BlockedGuard { counted: false };
         };
         match ACTIVE.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return BlockedGuard { counted: true },
+            Ok(_) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if GC_STOP_REQUESTED.load(Ordering::SeqCst) {
+                    notify_gc_barrier();
+                }
+                return BlockedGuard { counted: true };
+            }
             Err(observed) => current = observed,
         }
     }

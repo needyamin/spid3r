@@ -1,23 +1,151 @@
 //! Diagnostics: spans, phases, and the single error type every phase returns.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::ops::Deref;
+use std::sync::{Arc, OnceLock, RwLock};
+
+/// Compact 4-byte interned source-file reference (`SRV-PERF1`).
+///
+/// Shrinks `Span` from 32 bytes (`Arc<str>` fat pointer + 3 × `u32`) to 16
+/// bytes (`Copy`), eliminating atomic refcount traffic across millions of
+/// tokens and AST nodes while preserving `&str` deref and `Display`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct FileRef(u32);
+
+struct FileInterner {
+    by_id: Vec<&'static str>,
+    by_name: HashMap<&'static str, u32>,
+}
+
+fn file_interner() -> &'static RwLock<FileInterner> {
+    static INTERNER: OnceLock<RwLock<FileInterner>> = OnceLock::new();
+    INTERNER.get_or_init(|| {
+        let mut by_name = HashMap::new();
+        by_name.insert("", 0u32);
+        RwLock::new(FileInterner {
+            by_id: vec![""],
+            by_name,
+        })
+    })
+}
+
+impl FileRef {
+    pub fn intern(name: &str) -> Self {
+        if name.is_empty() {
+            return FileRef(0);
+        }
+        let lock = file_interner();
+        if let Ok(r) = lock.read() {
+            if let Some(&id) = r.by_name.get(name) {
+                return FileRef(id);
+            }
+        }
+        let mut w = lock.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = w.by_name.get(name) {
+            return FileRef(id);
+        }
+        let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+        let id = w.by_id.len() as u32;
+        w.by_id.push(leaked);
+        w.by_name.insert(leaked, id);
+        FileRef(id)
+    }
+
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        if self.0 == 0 {
+            return "";
+        }
+        let r = file_interner().read().unwrap_or_else(|e| e.into_inner());
+        r.by_id.get(self.0 as usize).copied().unwrap_or("")
+    }
+}
+
+impl Deref for FileRef {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for FileRef {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for FileRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Debug for FileRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl From<&str> for FileRef {
+    fn from(s: &str) -> Self {
+        FileRef::intern(s)
+    }
+}
+
+impl From<String> for FileRef {
+    fn from(s: String) -> Self {
+        FileRef::intern(&s)
+    }
+}
+
+impl From<Arc<str>> for FileRef {
+    fn from(s: Arc<str>) -> Self {
+        FileRef::intern(&s)
+    }
+}
+
+impl From<&Arc<str>> for FileRef {
+    fn from(s: &Arc<str>) -> Self {
+        FileRef::intern(s)
+    }
+}
+
+impl PartialEq<str> for FileRef {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for FileRef {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for FileRef {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
 
 /// A location in a source file. `col` and `len` are measured in **characters**
 /// (not bytes), so a caret lands on the right glyph on a line containing
 /// non-ASCII text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Span {
-    pub file: Arc<str>,
+    pub file: FileRef,
     pub line: u32,
     pub col: u32,
     pub len: u32,
 }
 
 impl Span {
-    pub fn new(file: Arc<str>, line: u32, col: u32, len: u32) -> Self {
+    pub fn new(file: impl Into<FileRef>, line: u32, col: u32, len: u32) -> Self {
         Span {
-            file,
+            file: file.into(),
             line,
             col,
             len,

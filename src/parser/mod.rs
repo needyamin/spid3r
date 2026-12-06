@@ -50,6 +50,9 @@ pub struct Parser {
     /// Accumulated parser diagnostics when `recovering` is true (capped at
     /// `MAX_PARSE_DIAGS`).
     diags: Vec<crate::diagnostics::Diagnostic>,
+    /// True during speculative lookahead (`try_parse_call_type_args`) where
+    /// `self.pos` may roll back, so tokens must be cloned rather than moved.
+    speculative: bool,
 }
 
 pub fn parse(toks: Vec<Token>) -> SpidResult<Program> {
@@ -73,6 +76,7 @@ pub fn parse(toks: Vec<Token>) -> SpidResult<Program> {
         in_match_guard: false,
         recovering: false,
         diags: Vec::new(),
+        speculative: false,
     };
     p.parse_program()
 }
@@ -100,6 +104,7 @@ pub fn parse_recovering(toks: Vec<Token>) -> (Program, Vec<crate::diagnostics::D
         in_match_guard: false,
         recovering: true,
         diags: Vec::new(),
+        speculative: false,
     };
     match p.parse_program() {
         Ok(prog) => (prog, p.diags),
@@ -137,6 +142,7 @@ pub(crate) fn hole_is_expression(raw: &str, depth: u32) -> bool {
         in_match_guard: false,
         recovering: false,
         diags: Vec::new(),
+        speculative: false,
     };
     match sub.parse_expr() {
         Ok(expr) => {
@@ -177,6 +183,7 @@ pub fn parse_expression(src: &str, file: std::sync::Arc<str>) -> SpidResult<Expr
         in_match_guard: false,
         recovering: false,
         diags: Vec::new(),
+        speculative: false,
     };
     let e = p.parse_expr()?;
     if !p.at(&TokenKind::Eof) {
@@ -290,15 +297,40 @@ impl Parser {
         ))
     }
 
+    /// Take the owned string out of an `Ident` token in place (zero clone) so
+    /// consumed token strings do not stay duplicated inside `self.toks` during
+    /// large-file parsing (`SRV-PERF1`).
     fn expect_ident(&mut self) -> SpidResult<(String, Span)> {
-        match self.kind().clone() {
+        let p = self.pos.min(self.toks.len().saturating_sub(1));
+        if self.speculative {
+            return match self.toks[p].kind.clone() {
+                TokenKind::Ident(s) => {
+                    let sp = self.toks[p].span.clone();
+                    self.pos += 1;
+                    Ok((s, sp))
+                }
+                TokenKind::Kw(Keyword::SelfKw) => {
+                    let sp = self.toks[p].span.clone();
+                    self.pos += 1;
+                    Ok(("self".to_string(), sp))
+                }
+                _ => Err(err_at(
+                    Phase::Parser,
+                    self.span(),
+                    format!("expected an identifier, found {}", describe(self.kind())),
+                )),
+            };
+        }
+        match &mut self.toks[p].kind {
             TokenKind::Ident(s) => {
-                let sp = self.span();
+                let name = std::mem::take(s);
+                let sp = self.toks[p].span.clone();
+                self.toks[p].kind = TokenKind::Eof;
                 self.pos += 1;
-                Ok((s, sp))
+                Ok((name, sp))
             }
             TokenKind::Kw(Keyword::SelfKw) => {
-                let sp = self.span();
+                let sp = self.toks[p].span.clone();
                 self.pos += 1;
                 Ok(("self".to_string(), sp))
             }
@@ -402,11 +434,20 @@ impl Parser {
     fn parse_program(&mut self) -> SpidResult<Program> {
         let mut stmts = Vec::new();
         let mut seen_non_import = false;
+        self.parse_program_into(&mut stmts, &mut seen_non_import)?;
+        Ok(finalize_program(stmts, self.saw_yield, self.saw_bigint_lit))
+    }
+
+    fn parse_program_into(
+        &mut self,
+        stmts: &mut Vec<Stmt>,
+        seen_non_import: &mut bool,
+    ) -> SpidResult<()> {
         while !self.at(&TokenKind::Eof) {
             let item_start = self.pos;
             let step: SpidResult<()> = (|| {
                 if self.at(&TokenKind::At) {
-                    seen_non_import = true;
+                    *seen_non_import = true;
                     let decs = self.parse_decorators()?;
                     let decl = self.parse_declaration()?;
                     let name = match &decl {
@@ -439,12 +480,12 @@ impl Parser {
                     return Ok(());
                 }
                 if self.at_kw(Keyword::Import) {
-                    if seen_non_import {
+                    if *seen_non_import {
                         return Err(self.err_here("import must appear before other declarations"));
                     }
                     stmts.push(self.parse_import()?);
                 } else {
-                    seen_non_import = true;
+                    *seen_non_import = true;
                     stmts.push(self.parse_declaration()?);
                 }
                 Ok(())
@@ -459,39 +500,7 @@ impl Parser {
                 }
             }
         }
-        if self.saw_yield {
-            stmts.insert(
-                0,
-                Stmt::Import {
-                    path: "gen".to_string(),
-                    alias: Some("__gen".to_string()),
-                    span: Span {
-                        file: std::sync::Arc::from("<yield>"),
-                        line: 0,
-                        col: 0,
-                        len: 0,
-                    },
-                },
-            );
-        }
-        if self.saw_bigint_lit {
-            // A big-integer literal needs the bigint module. Inject the
-            // import first so the module loader sees it like any other.
-            stmts.insert(
-                0,
-                Stmt::Import {
-                    path: "bigint".to_string(),
-                    alias: Some("__bigint".to_string()),
-                    span: Span {
-                        file: std::sync::Arc::from("<bigint-literal>"),
-                        line: 0,
-                        col: 0,
-                        len: 0,
-                    },
-                },
-            );
-        }
-        Ok(Program { stmts })
+        Ok(())
     }
 
     /// `@name` or `@name(args)`, one or more in a row.
@@ -613,24 +622,28 @@ impl Parser {
             self.pos += 1;
             if self.at_kw(Keyword::Fn) {
                 let pre_vis = if had_vis { Some(vis) } else { None };
-                return Ok(Stmt::Fn(self.parse_fn(false, pre_vis, true)?));
+                return Ok(Stmt::Fn(Box::new(self.parse_fn(false, pre_vis, true)?)));
             }
             self.pos = save;
         }
         match self.kind() {
-            TokenKind::Kw(Keyword::Fn) | TokenKind::Kw(Keyword::Async) => Ok(Stmt::Fn(
+            TokenKind::Kw(Keyword::Fn) | TokenKind::Kw(Keyword::Async) => Ok(Stmt::Fn(Box::new(
                 self.parse_fn(false, if had_vis { Some(vis) } else { None }, false)?,
-            )),
-            TokenKind::Kw(Keyword::Class) => Ok(Stmt::Class(self.parse_class(vis, false)?)),
+            ))),
+            TokenKind::Kw(Keyword::Class) => {
+                Ok(Stmt::Class(Box::new(self.parse_class(vis, false)?)))
+            }
             TokenKind::Kw(Keyword::Abstract) => {
                 self.pos += 1;
                 if !self.at_kw(Keyword::Class) {
                     return Err(self.err_here("`abstract` must be followed by `class`"));
                 }
-                Ok(Stmt::Class(self.parse_class(vis, true)?))
+                Ok(Stmt::Class(Box::new(self.parse_class(vis, true)?)))
             }
-            TokenKind::Kw(Keyword::Interface) => Ok(Stmt::Interface(self.parse_interface(vis)?)),
-            TokenKind::Kw(Keyword::Enum) => Ok(Stmt::Enum(self.parse_enum(vis)?)),
+            TokenKind::Kw(Keyword::Interface) => {
+                Ok(Stmt::Interface(Box::new(self.parse_interface(vis)?)))
+            }
+            TokenKind::Kw(Keyword::Enum) => Ok(Stmt::Enum(Box::new(self.parse_enum(vis)?))),
             TokenKind::Kw(Keyword::Let) | TokenKind::Kw(Keyword::Const) => {
                 let s = self.parse_statement()?;
                 // attach the visibility the declaration carried
@@ -752,7 +765,7 @@ impl Parser {
             is_variadic,
             name,
             params,
-            ret,
+            ret: ret.map(Box::new),
             type_params,
             type_bounds,
             body,
@@ -821,8 +834,8 @@ impl Parser {
                 }
                 params.push(Param {
                     name,
-                    ty,
-                    default,
+                    ty: ty.map(Box::new),
+                    default: default.map(Box::new),
                     span: sp,
                 });
                 if !self.eat(&TokenKind::Comma) {
@@ -1034,7 +1047,7 @@ impl Parser {
                         is_variadic: false,
                         name: Some(mname),
                         params,
-                        ret,
+                        ret: ret.map(Box::new),
                         type_params: Vec::new(),
                         type_bounds: Vec::new(),
                         body: Block {
@@ -1053,7 +1066,7 @@ impl Parser {
                         is_variadic: false,
                         name: Some(mname),
                         params,
-                        ret,
+                        ret: ret.map(Box::new),
                         type_params: Vec::new(),
                         type_bounds: Vec::new(),
                         body,
@@ -1182,7 +1195,7 @@ impl Parser {
                     is_variadic: false,
                     name: Some(mname),
                     params,
-                    ret,
+                    ret: ret.map(Box::new),
                     type_params: Vec::new(),
                     type_bounds: Vec::new(),
                     body,
@@ -1297,14 +1310,18 @@ impl Parser {
             }
             TokenKind::Kw(Keyword::Let) => self.parse_let(true),
             TokenKind::Kw(Keyword::Const) => self.parse_const(),
-            TokenKind::Kw(Keyword::Fn) if matches!(self.peek_kind(1), TokenKind::Ident(_)) => {
-                Ok(Stmt::Fn(self.parse_fn(false, Some(Vis::Private), false)?))
-            }
+            TokenKind::Kw(Keyword::Fn) if matches!(self.peek_kind(1), TokenKind::Ident(_)) => Ok(
+                Stmt::Fn(Box::new(self.parse_fn(false, Some(Vis::Private), false)?)),
+            ),
             TokenKind::Kw(Keyword::Async)
                 if matches!(self.peek_kind(1), TokenKind::Kw(Keyword::Fn))
                     && matches!(self.peek_kind(2), TokenKind::Ident(_)) =>
             {
-                Ok(Stmt::Fn(self.parse_fn(false, Some(Vis::Private), false)?))
+                Ok(Stmt::Fn(Box::new(self.parse_fn(
+                    false,
+                    Some(Vis::Private),
+                    false,
+                )?)))
             }
             TokenKind::Kw(Keyword::If) => self.parse_if(),
             TokenKind::Kw(Keyword::While) => self.parse_while(),
@@ -1429,7 +1446,7 @@ impl Parser {
         Ok(Stmt::Let {
             vis: Vis::Private,
             name,
-            ty,
+            ty: ty.map(Box::new),
             value,
             span: sp,
         })
@@ -1449,7 +1466,7 @@ impl Parser {
         Ok(Stmt::Const {
             vis: Vis::Private,
             name,
-            ty,
+            ty: ty.map(Box::new),
             value,
             span: sp,
         })
@@ -1591,8 +1608,8 @@ impl Parser {
         let span = join(sp, end_span);
         Ok(Expr::If {
             cond: Box::new(cond),
-            then,
-            els,
+            then: Box::new(then),
+            els: els.map(Box::new),
             span,
         })
     }
@@ -1782,10 +1799,10 @@ impl Parser {
             .unwrap_or_else(|| then.span.clone());
         let span = join(sp, end_span);
         Ok(Stmt::If {
-            cond,
-            then,
+            cond: Box::new(cond),
+            then: Box::new(then),
             elifs,
-            els,
+            els: els.map(Box::new),
             span,
         })
     }
@@ -1795,7 +1812,11 @@ impl Parser {
         let cond = self.parse_expr()?;
         let body = self.parse_block()?;
         let span = join(sp, body.span.clone());
-        Ok(Stmt::While { cond, body, span })
+        Ok(Stmt::While {
+            cond: Box::new(cond),
+            body: Box::new(body),
+            span,
+        })
     }
 
     fn parse_for(&mut self) -> SpidResult<Stmt> {
@@ -1829,8 +1850,8 @@ impl Parser {
             return Ok(Stmt::ForIn {
                 var,
                 var2,
-                iter,
-                body,
+                iter: Box::new(iter),
+                body: Box::new(body),
                 span,
             });
         }
@@ -1844,9 +1865,9 @@ impl Parser {
         let span = join(sp, body.span.clone());
         Ok(Stmt::ForC {
             init: Box::new(init),
-            cond,
-            post,
-            body,
+            cond: Box::new(cond),
+            post: Box::new(post),
+            body: Box::new(body),
             span,
         })
     }
@@ -1899,9 +1920,9 @@ impl Parser {
             .unwrap_or_else(|| body.span.clone());
         let span = join(sp, end_span);
         Ok(Stmt::Try {
-            body,
-            catch,
-            finally,
+            body: Box::new(body),
+            catch: catch.map(Box::new),
+            finally: finally.map(Box::new),
             span,
         })
     }
@@ -2248,12 +2269,16 @@ impl Parser {
         }
         let saved_pos = self.pos;
         let saved_toks_len = self.toks.len();
+        let saved_spec = self.speculative;
+        self.speculative = true;
         self.pos += 1;
         if let Ok(targs) = self.parse_type_arg_list() {
             if !targs.is_empty() && self.at(&TokenKind::LParen) {
+                self.speculative = saved_spec;
                 return Some(targs);
             }
         }
+        self.speculative = saved_spec;
         if self.toks.len() > saved_toks_len {
             // Undo any `>>` split performed inside `expect_type_gt`.
             let split_at = self.pos.saturating_sub(1);
@@ -2497,9 +2522,18 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> SpidResult<Expr> {
-        let sp = self.span();
-        let kind = self.kind().clone();
+        let p = self.pos.min(self.toks.len().saturating_sub(1));
+        let sp = self.toks[p].span.clone();
         self.expr_depth = 1;
+        // SRV-PERF1: move owned payloads (`Ident`, `Str`, `BigIntLit`, `InterpStr`)
+        // out of `self.toks[p]` instead of cloning them on every primary expression.
+        let kind = match &mut self.toks[p].kind {
+            TokenKind::Ident(_)
+            | TokenKind::Str(_)
+            | TokenKind::BigIntLit(_)
+            | TokenKind::InterpStr(_) => std::mem::replace(&mut self.toks[p].kind, TokenKind::Eof),
+            other => other.clone(),
+        };
         match kind {
             TokenKind::Int(v) => {
                 self.pos += 1;
@@ -2733,7 +2767,7 @@ impl Parser {
             is_variadic: false,
             name: None,
             params,
-            ret,
+            ret: ret.map(Box::new),
             type_params: Vec::new(),
             type_bounds: Vec::new(),
             body,
@@ -3035,6 +3069,7 @@ impl Parser {
                                 in_match_guard: false,
                                 recovering: false,
                                 diags: Vec::new(),
+                                speculative: false,
                             };
                             match sub.parse_expr() {
                                 Ok(e) if sub.at(&TokenKind::Eof) => {
@@ -3105,19 +3140,135 @@ fn join(a: Span, b: Span) -> Span {
     }
 }
 
+fn finalize_program(mut stmts: Vec<Stmt>, saw_yield: bool, saw_bigint_lit: bool) -> Program {
+    if saw_yield {
+        stmts.insert(
+            0,
+            Stmt::Import {
+                path: "gen".to_string(),
+                alias: Some("__gen".to_string()),
+                span: Span::new("<yield>", 0, 0, 0),
+            },
+        );
+    }
+    if saw_bigint_lit {
+        // A big-integer literal needs the bigint module. Inject the
+        // import first so the module loader sees it like any other.
+        stmts.insert(
+            0,
+            Stmt::Import {
+                path: "bigint".to_string(),
+                alias: Some("__bigint".to_string()),
+                span: Span::new("<bigint-literal>", 0, 0, 0),
+            },
+        );
+    }
+    Program { stmts }
+}
+
+/// Byte threshold above which `parse_file` / `parse_file_recovering` stream
+/// tokens in top-level chunks (`SRV-PERF1`) to avoid holding a full file's
+/// `Vec<Token>` simultaneously with the AST.
+const CHUNKED_PARSE_MIN_BYTES: usize = 65_536;
+const CHUNKED_PARSE_TARGET_TOKENS: usize = 4_096;
+
 pub fn parse_file(src: &str, file: Arc<str>) -> SpidResult<Program> {
-    let toks = crate::lexer::Lexer::new(src, file).tokenize()?;
-    parse(toks)
+    if src.len() < CHUNKED_PARSE_MIN_BYTES {
+        let toks = crate::lexer::Lexer::new(src, file).tokenize()?;
+        return parse(toks);
+    }
+    let mut lexer = crate::lexer::Lexer::new(src, file);
+    let mut carry = None;
+    let mut stmts = Vec::new();
+    let mut seen_non_import = false;
+    let mut saw_yield = false;
+    let mut saw_bigint_lit = false;
+    loop {
+        let (toks, done) =
+            lexer.tokenize_top_level_chunk(CHUNKED_PARSE_TARGET_TOKENS, &mut carry)?;
+        let mut p = Parser {
+            toks,
+            saw_bigint_lit: false,
+            saw_yield: false,
+            pos: 0,
+            depth: 0,
+            expr_depth: 0,
+            value_block_depth: 0,
+            in_match_guard: false,
+            recovering: false,
+            diags: Vec::new(),
+            speculative: false,
+        };
+        p.parse_program_into(&mut stmts, &mut seen_non_import)?;
+        saw_yield |= p.saw_yield;
+        saw_bigint_lit |= p.saw_bigint_lit;
+        if done {
+            break;
+        }
+    }
+    Ok(finalize_program(stmts, saw_yield, saw_bigint_lit))
 }
 
 pub fn parse_file_recovering(
     src: &str,
     file: Arc<str>,
 ) -> (Program, Vec<crate::diagnostics::Diagnostic>) {
-    match crate::lexer::Lexer::new(src, file).tokenize() {
-        Ok(toks) => parse_recovering(toks),
-        Err(d) => (Program { stmts: Vec::new() }, vec![d]),
+    if src.len() < CHUNKED_PARSE_MIN_BYTES {
+        return match crate::lexer::Lexer::new(src, file).tokenize() {
+            Ok(toks) => parse_recovering(toks),
+            Err(d) => (Program { stmts: Vec::new() }, vec![d]),
+        };
     }
+    let mut lexer = crate::lexer::Lexer::new(src, file);
+    let mut carry = None;
+    let mut stmts = Vec::new();
+    let mut seen_non_import = false;
+    let mut saw_yield = false;
+    let mut saw_bigint_lit = false;
+    let mut diags: Vec<crate::diagnostics::Diagnostic> = Vec::new();
+    loop {
+        let (toks, done) =
+            match lexer.tokenize_top_level_chunk(CHUNKED_PARSE_TARGET_TOKENS, &mut carry) {
+                Ok(pair) => pair,
+                Err(d) => {
+                    if diags.len() < MAX_PARSE_DIAGS {
+                        diags.push(d);
+                    }
+                    return (Program { stmts: Vec::new() }, diags);
+                }
+            };
+        let mut p = Parser {
+            toks,
+            saw_bigint_lit: false,
+            saw_yield: false,
+            pos: 0,
+            depth: 0,
+            expr_depth: 0,
+            value_block_depth: 0,
+            in_match_guard: false,
+            recovering: true,
+            diags: std::mem::take(&mut diags),
+            speculative: false,
+        };
+        match p.parse_program_into(&mut stmts, &mut seen_non_import) {
+            Ok(()) => {
+                diags = p.diags;
+                saw_yield |= p.saw_yield;
+                saw_bigint_lit |= p.saw_bigint_lit;
+            }
+            Err(d) => {
+                diags = p.diags;
+                if diags.len() < MAX_PARSE_DIAGS {
+                    diags.push(d);
+                }
+                return (Program { stmts: Vec::new() }, diags);
+            }
+        }
+        if done || diags.len() >= MAX_PARSE_DIAGS {
+            break;
+        }
+    }
+    (finalize_program(stmts, saw_yield, saw_bigint_lit), diags)
 }
 
 #[cfg(test)]

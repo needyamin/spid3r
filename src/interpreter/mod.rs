@@ -853,7 +853,8 @@ impl Interp {
             },
             Stmt::Fn(proto) => {
                 if let Some(name) = &proto.name {
-                    let f = Value::Function(crate::value::new_function(proto.clone(), env.clone()));
+                    let f =
+                        Value::Function(crate::value::new_function((**proto).clone(), env.clone()));
                     environment::define(env, name, f);
                     if self.is_module && proto.vis == Vis::Public {
                         self.public_names.lock().unwrap().insert(name.clone());
@@ -2643,7 +2644,7 @@ fn find_aot_intrinsic_in_program(program: &Program) -> Option<&'static str> {
                 cond, then, els, ..
             } => check_expr(cond)
                 .or_else(|| check_block(then))
-                .or_else(|| els.as_ref().and_then(check_block)),
+                .or_else(|| els.as_deref().and_then(check_block)),
             Stmt::While { cond, body, .. } => check_expr(cond).or_else(|| check_block(body)),
             Stmt::ForIn { iter, body, .. } => check_expr(iter).or_else(|| check_block(body)),
             Stmt::Block(b) => check_block(b),
@@ -2656,7 +2657,7 @@ fn find_aot_intrinsic_in_program(program: &Program) -> Option<&'static str> {
                 ..
             } => check_block(body)
                 .or_else(|| catch.as_ref().and_then(|c| check_block(&c.body)))
-                .or_else(|| finally.as_ref().and_then(check_block)),
+                .or_else(|| finally.as_deref().and_then(check_block)),
             _ => None,
         }
     }

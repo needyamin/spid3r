@@ -833,7 +833,7 @@ fn sweep_aot_heap_now() {
             next
         });
         if (tick & 15) == 0 {
-            crate::value::gc::maybe_prune_dead_entries();
+            crate::value::gc::maybe_collect_mt_highwater();
         }
     }
 }
@@ -916,6 +916,7 @@ pub extern "C" fn spid3r_throw(v: *const ValueV2) {
 /// instead of running to completion.
 #[no_mangle]
 pub extern "C" fn spid3r_cancel_check() -> u8 {
+    crate::sched::gc_safepoint_poll();
     spid3r_gc_safepoint();
     if crate::sched::current_task_cancelled() {
         rt_throw_v2("task cancelled");
@@ -5273,13 +5274,23 @@ pub extern "C" fn spid3r_field_ic_binop(
                     None
                 });
                 if let Some(Some(n)) = res {
-                    write_out(out, ValueV2::from_int(n));
+                    if !out.is_null() {
+                        write_out(out, ValueV2::from_int(n));
+                    }
                     return 0;
                 }
             }
         }
     }
-    field_ic_binop_slow(out, obj, ic, rhs, op_code)
+    if out.is_null() {
+        let mut tmp = ValueV2 {
+            tag: ValueV2::TAG_NULL,
+            payload: 0,
+        };
+        field_ic_binop_slow(&mut tmp, obj, ic, rhs, op_code)
+    } else {
+        field_ic_binop_slow(out, obj, ic, rhs, op_code)
+    }
 }
 
 /// Direct slot-indexed field read for compiled instances (`AOT-1`).

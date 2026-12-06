@@ -2092,7 +2092,7 @@ fn main() {
 
         <h3 class="section-h3" id="native-compilation">Native Compilation (AOT)</h3>
         <p>
-          <code>spid3r build</code> / <code>yamc</code> (Stage 0) and <code>spid3r-self build</code> (self-hosted) emit standalone machine code via <strong>YamLLVM</strong>, dead-stripping unused runtime groups and defaulting <code>--release</code> to <code>x86-64-v3</code> on AVX2 hosts.
+          <code>spid3r build</code> / <code>yamc</code> (Stage 0) and <code>spid3r-self build</code> (self-hosted) emit standalone machine code via <strong>YamLLVM</strong>, dead-stripping unused runtime groups and defaulting <code>--release</code> to <code>x86-64-v3</code> on AVX2 hosts. On Linux, standalone user AOT binaries link without <code>libLLVM.so</code> (only base OS libs + OpenSSL when TLS is enabled, ~5&nbsp;MiB idle RSS) and run directly in bare slim containers such as <code>debian:trixie-slim</code> with no LLVM installed.
         </p>
 
         <h3 class="section-h3" id="desktop-executables">Desktop Executables: Custom Icon, No Terminal</h3>
@@ -3458,7 +3458,7 @@ code_cache_mb = 64</div>
 
         <h3 class="section-h3" id="gc">YamGC: Reference Counting, Cycle Sweep &amp; AOT Arenas</h3>
         <p>
-          <strong>YamGC</strong> pairs immediate reference counting on compact <strong>16-byte <code>Value</code></strong> cells (8-byte <code>ThinArcStr</code> with 7-byte inline SSO, flat open-addressed <code>SetData</code>, out-degree-0 scalar GC skip, and lock-free single-threaded <code>FastMutex</code>) with a rootless mark-sweep cycle collector (triggered every 1,024 tracked allocations across 32 <code>GcTrace</code> impls + <code>REGISTRY</code> pruning) and bounded thread-local <code>ValueV2</code> / <code>AOT_HEAP</code> + <code>STATIC_ROOTS</code> frame-root sweeps on Native AOT (<code>gc_collect()</code>, <code>gc_live_cells()</code>, <code>SPID3R_GC=0</code>).
+          <strong>YamGC</strong> pairs immediate reference counting on compact <strong>16-byte <code>Value</code></strong> cells (8-byte <code>ThinArcStr</code> with 7-byte inline SSO, flat open-addressed <code>SetData</code>, out-degree-0 scalar GC skip, and lock-free single-threaded <code>FastMutex</code>) with a rootless mark-sweep cycle collector (triggered every 1,024 tracked allocations across 32 <code>GcTrace</code> impls + <code>REGISTRY</code> pruning + cooperative STW high-water sweeps under sustained multi-threaded cyclic load) and bounded thread-local <code>ValueV2</code> / <code>AOT_HEAP</code> + <code>STATIC_ROOTS</code> frame-root and <code>for-in</code> exit-path sweeps on Native AOT (<code>gc_collect()</code>, <code>gc_live_cells()</code>, <code>SPID3R_GC=0</code>).
         </p>
         <figure class="diagram">
           <img src="../diagrams/memory.svg"

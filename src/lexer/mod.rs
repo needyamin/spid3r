@@ -1,6 +1,6 @@
 //! The Spid3r lexer. Every token carries file, line, and column.
 
-use crate::diagnostics::{err_at, Span, SpidResult};
+use crate::diagnostics::{err_at, FileRef, Span, SpidResult};
 use crate::lexer::token as tok_mod;
 use tok_mod::{Keyword, Token, TokenKind};
 
@@ -8,7 +8,7 @@ pub mod token;
 
 pub struct Lexer<'a> {
     src: &'a [u8],
-    file: std::sync::Arc<str>,
+    file: FileRef,
     pos: usize,
     line: u32,
     col: u32,
@@ -65,7 +65,7 @@ impl<'a> Lexer<'a> {
         };
         Lexer {
             src: bytes,
-            file,
+            file: FileRef::from(file),
             pos: start,
             line: 1,
             col: 1,
@@ -88,6 +88,102 @@ impl<'a> Lexer<'a> {
             if is_eof {
                 return Ok(out);
             }
+        }
+    }
+
+    /// SRV-PERF1: stream tokens in top-level statement-bounded chunks so
+    /// parsing a 100K-line file never holds the entire `Vec<Token>` (~146 MiB)
+    /// in memory simultaneously with the constructed AST.
+    ///
+    /// Returns `(chunk_tokens_terminated_by_eof, reached_true_eof)`.
+    pub(crate) fn tokenize_top_level_chunk(
+        &mut self,
+        target_tokens: usize,
+        carry: &mut Option<Token>,
+    ) -> SpidResult<(Vec<Token>, bool)> {
+        self.collect_comments = false;
+        let mut out = Vec::with_capacity(target_tokens.saturating_add(64));
+        let mut brace_depth: usize = 0;
+        let mut paren_depth: usize = 0;
+        let mut bracket_depth: usize = 0;
+        let mut prev_was_stmt_end = false;
+
+        let update_depths = |kind: &TokenKind,
+                             bd: &mut usize,
+                             pd: &mut usize,
+                             kd: &mut usize,
+                             stmt_end: &mut bool| {
+            match kind {
+                TokenKind::LBrace => *bd += 1,
+                TokenKind::RBrace => *bd = bd.saturating_sub(1),
+                TokenKind::LParen => *pd += 1,
+                TokenKind::RParen => *pd = pd.saturating_sub(1),
+                TokenKind::LBracket => *kd += 1,
+                TokenKind::RBracket => *kd = kd.saturating_sub(1),
+                _ => {}
+            }
+            *stmt_end = matches!(kind, TokenKind::Semi | TokenKind::RBrace);
+        };
+
+        if let Some(first) = carry.take() {
+            let is_eof = first.kind == TokenKind::Eof;
+            update_depths(
+                &first.kind,
+                &mut brace_depth,
+                &mut paren_depth,
+                &mut bracket_depth,
+                &mut prev_was_stmt_end,
+            );
+            out.push(first);
+            if is_eof {
+                return Ok((out, true));
+            }
+        }
+
+        loop {
+            let tok = self.next_token()?;
+            if tok.kind == TokenKind::Eof {
+                out.push(tok);
+                return Ok((out, true));
+            }
+            if out.len() >= target_tokens
+                && brace_depth == 0
+                && paren_depth == 0
+                && bracket_depth == 0
+                && prev_was_stmt_end
+                && matches!(
+                    tok.kind,
+                    TokenKind::Kw(
+                        Keyword::Fn
+                            | Keyword::Let
+                            | Keyword::Const
+                            | Keyword::Class
+                            | Keyword::Interface
+                            | Keyword::Enum
+                            | Keyword::Import
+                            | Keyword::Public
+                            | Keyword::Private
+                            | Keyword::Abstract
+                            | Keyword::Async
+                    )
+                )
+            {
+                let eof_span = tok.span.clone();
+                *carry = Some(tok);
+                out.push(Token {
+                    kind: TokenKind::Eof,
+                    span: eof_span,
+                });
+                return Ok((out, false));
+            }
+            update_depths(
+                &tok.kind,
+                &mut brace_depth,
+                &mut paren_depth,
+                &mut bracket_depth,
+                &mut prev_was_stmt_end,
+            );
+            out.push(tok);
         }
     }
 
@@ -175,7 +271,7 @@ impl<'a> Lexer<'a> {
                 }
                 Some(b'/') if self.peek_at(1) == Some(b'*') => {
                     let (line, col) = (self.line, self.col);
-                    let start = Span::new(self.file.clone(), self.line, self.col, 2);
+                    let start = Span::new(self.file, self.line, self.col, 2);
                     let begin = self.pos;
                     self.bump();
                     self.bump();
@@ -212,12 +308,12 @@ impl<'a> Lexer<'a> {
         let col = self.col;
         let start_pos = self.pos;
         self.last_tok_start = start_pos;
-        let file = self.file.clone();
-        let mk_span = |len: u32| Span::new(file.clone(), line, col, len);
+        let file = self.file;
+        let mk_span = |len: u32| Span::new(file, line, col, len);
         let lex_err = |msg: String| {
             err_at(
                 crate::diagnostics::Phase::Lexer,
-                Span::new(file.clone(), line, col, 1),
+                Span::new(file, line, col, 1),
                 msg,
             )
         };
@@ -227,7 +323,7 @@ impl<'a> Lexer<'a> {
             None => {
                 return Ok(Token {
                     kind: TokenKind::Eof,
-                    span: Span::new(self.file.clone(), line, col, 0),
+                    span: Span::new(self.file, line, col, 0),
                 })
             }
         };
@@ -417,7 +513,7 @@ impl<'a> Lexer<'a> {
                         .iter()
                         .filter(|b| (*b & 0xC0) != 0x80)
                         .count() as u32;
-                    let span = Span::new(self.file.clone(), line, col, len);
+                    let span = Span::new(self.file, line, col, len);
                     let kind = parse_radix_int(raw, radix, full, &span)?;
                     return Ok(Token { kind, span });
                 }
@@ -459,7 +555,7 @@ impl<'a> Lexer<'a> {
             if let Some(why) = separator_error(text) {
                 return Err(err_at(
                     crate::diagnostics::Phase::Lexer,
-                    Span::new(self.file.clone(), line, col, text.chars().count() as u32),
+                    Span::new(self.file, line, col, text.chars().count() as u32),
                     format!("invalid numeric literal '{}': {}", text, why),
                 ));
             }
@@ -470,7 +566,7 @@ impl<'a> Lexer<'a> {
             .iter()
             .filter(|b| (*b & 0xC0) != 0x80)
             .count() as u32;
-        let span = Span::new(self.file.clone(), line, col, len);
+        let span = Span::new(self.file, line, col, len);
         let stripped: String = if text.contains('_') {
             text.chars().filter(|c| *c != '_').collect()
         } else {
@@ -670,7 +766,7 @@ impl<'a> Lexer<'a> {
                 None => {
                     return Err(err_at(
                         crate::diagnostics::Phase::Lexer,
-                        Span::new(self.file.clone(), line, col, 1),
+                        Span::new(self.file, line, col, 1),
                         "unterminated string literal",
                     ))
                 }
@@ -690,7 +786,7 @@ impl<'a> Lexer<'a> {
                     };
                     return Ok(Token {
                         kind,
-                        span: Span::new(self.file.clone(), line, col, len),
+                        span: Span::new(self.file, line, col, len),
                     });
                 }
                 // `{name}` is an interpolation hole. Anything else starting with
@@ -734,7 +830,7 @@ impl<'a> Lexer<'a> {
                         None => {
                             return Err(err_at(
                                 crate::diagnostics::Phase::Lexer,
-                                Span::new(self.file.clone(), line, col, 1),
+                                Span::new(self.file, line, col, 1),
                                 "unterminated string literal",
                             ))
                         }
@@ -753,7 +849,7 @@ impl<'a> Lexer<'a> {
                         _ => {
                             return Err(err_at(
                                 crate::diagnostics::Phase::Lexer,
-                                Span::new(self.file.clone(), bs_line, bs_col, 2),
+                                Span::new(self.file, bs_line, bs_col, 2),
                                 format!("unknown escape '\\{}'", e as char),
                             ))
                         }
@@ -769,7 +865,7 @@ impl<'a> Lexer<'a> {
                         Err(_) => {
                             return Err(err_at(
                                 crate::diagnostics::Phase::Lexer,
-                                Span::new(self.file.clone(), line, col, 1),
+                                Span::new(self.file, line, col, 1),
                                 "invalid UTF-8 in string literal",
                             ))
                         }
@@ -794,7 +890,7 @@ impl<'a> Lexer<'a> {
     fn unicode_escape(&mut self, bs_line: u32, bs_col: u32, s: &mut String) -> SpidResult<()> {
         // Clone the file handle up front: the closure must own it, otherwise it
         // would hold an immutable borrow of `self` across the `&mut self` scans.
-        let file = self.file.clone();
+        let file = self.file;
         let u_err = |msg: String| {
             err_at(
                 crate::diagnostics::Phase::Lexer,
@@ -885,7 +981,7 @@ impl<'a> Lexer<'a> {
                 None => {
                     return Err(err_at(
                         crate::diagnostics::Phase::Lexer,
-                        Span::new(self.file.clone(), bs_line, bs_col, 2),
+                        Span::new(self.file, bs_line, bs_col, 2),
                         "\\uXXXX escape needs 4 hex digits".to_string(),
                     ))
                 }
@@ -910,7 +1006,7 @@ impl<'a> Lexer<'a> {
             let Some(c) = self.bump() else {
                 return Err(err_at(
                     crate::diagnostics::Phase::Lexer,
-                    Span::new(self.file.clone(), line, col, 1),
+                    Span::new(self.file, line, col, 1),
                     "unterminated raw string literal",
                 ));
             };
@@ -923,7 +1019,7 @@ impl<'a> Lexer<'a> {
                             .map_err(|_| {
                                 err_at(
                                     crate::diagnostics::Phase::Lexer,
-                                    Span::new(self.file.clone(), line, col, 1),
+                                    Span::new(self.file, line, col, 1),
                                     "invalid UTF-8 in raw string literal",
                                 )
                             })?
@@ -931,7 +1027,7 @@ impl<'a> Lexer<'a> {
                         let len = (self.pos - start_pos) as u32;
                         return Ok(Token {
                             kind: TokenKind::Str(s),
-                            span: Span::new(self.file.clone(), line, col, len.max(1)),
+                            span: Span::new(self.file, line, col, len.max(1)),
                         });
                     }
                 } else {
@@ -940,7 +1036,7 @@ impl<'a> Lexer<'a> {
                         .map_err(|_| {
                             err_at(
                                 crate::diagnostics::Phase::Lexer,
-                                Span::new(self.file.clone(), line, col, 1),
+                                Span::new(self.file, line, col, 1),
                                 "invalid UTF-8 in raw string literal",
                             )
                         })?
@@ -948,7 +1044,7 @@ impl<'a> Lexer<'a> {
                     let len = (self.pos - start_pos) as u32;
                     return Ok(Token {
                         kind: TokenKind::Str(s),
-                        span: Span::new(self.file.clone(), line, col, len.max(1)),
+                        span: Span::new(self.file, line, col, len.max(1)),
                     });
                 }
             }

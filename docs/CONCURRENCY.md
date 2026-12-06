@@ -56,20 +56,23 @@ When `main` returns while background tasks are still running, `join_tasks_at_exi
 
 ---
 
-## 5. GC Quiescence Protocol (`enter_active` / `enter_blocked`)
+## 5. GC Quiescence & Cooperative STW Protocol (`enter_active` / `enter_blocked`)
 
 Because Spid3r's cycle collector reads `Arc` strong counts without halting OS threads via platform signals:
 - Every active engine/task frame holds an `ActiveGuard` (`enter_active()`, incrementing `ACTIVE`).
 - Every blocking wait (`recv`, `join`, `mutex.lock`, `sleep_ms`, socket poll/read/accept) drops `ACTIVE` via `BlockedGuard` (`enter_blocked()`), leaving any held `Value`s protected on that thread's stack as external references.
-- Cycle collection proceeds strictly when `gc_quiescent()` holds (`ACTIVE == 1`, meaning no other thread is concurrently mutating/cloning/dropping tracked cells).
+- Routine single-threaded sweeps run immediately when `gc_quiescent()` holds (`ACTIVE == 1`).
+- Under sustained multi-threaded cyclic allocation (`ACTIVE > 1`), once live tracked cells cross the high-water watermark (`MT_STW_NEXT`, starting at `32,768` with amortized `2×` backoff), one thread invokes `sched::try_stw_collect` (`GC_STOP_REQUESTED` atomic flag, 25 ms bounded wait). Active threads park cooperatively at their next relaxed-atomic `gc_safepoint_poll()` check, the coordinator sweeps cycles, and all parked threads resume. Acyclic multi-threaded workloads prune dead registry entries without triggering STW pauses.
 
 ---
 
 ## 6. Event Loop & Concurrent HTTP Server Architecture
 
 - **Kernel Event Loop (`src/stdlib/eventloop.rs`) & Timer Park Semantics (`V3`):** A dedicated OS thread monitors readiness sets (`epoll` on Linux, `kqueue` on macOS, `WSAPoll` on Windows; 2 ms probe fallback on `wasm32`) and dispatches ready socket/timer callbacks onto `Scheduler` with level-triggered disarm-while-dispatching semantics, parking callers under `enter_blocked()`. Every spawned task automatically inherits an active event-loop callback invoker (`on_timer`, `on_readable`, `on_writable`), and timers registered with `on_timer()` are tracked separately from manual `timer_check()` polls so concurrent tasks never steal each other's timer callbacks. Use `sleep_ms(n)` to sleep the calling task directly without entering the event loop, or `after_ms(n)` + `on_timer(...)` + `event_loop_run()` for event-driven timer dispatch.
-- **TCP / HTTP Readiness & Buffer Recycling (`src/stdlib/net.rs`):**
+- **TCP / HTTP Readiness, 1 FD/Socket & Buffer Recycling (`src/stdlib/net.rs`):**
+  - Plain TCP/HTTP connections allocate **1 OS file descriptor per socket** (`Conn.writer` is a lazy `OnceLock` that calls `try_clone()` only when a socket upgrades via `ws_accept` / `ws_connect`).
   - `tcp_accept_timeout` and `tcp_poll` use `WSAPoll` / `poll(2)` under `enter_blocked()` to yield CPU and GC quiescence cleanly while waiting for client traffic.
   - Per-connection 4 KiB read/write `BufGuard` buffers recycle across HTTP/1.1 keep-alive requests (capped at a 64 KiB shrink watermark), combined with SWAR `\r\n\r\n` header framing and cached `ThinArcStr` HTTP method/version tokens to keep heap churn bounded under sustained keep-alive load.
-- **Multi-Worker `HttpServer` (`stdlib/http.matrix`):**
-  - `HttpServer.serve(-1)` spawns a configurable accept/worker pool via `opts["workers"]` (default **`4`** for unbounded non-TLS listeners, clamped to `[1, 16]`), with each accepted connection handled cleanly on the scheduler task pool alongside `O(1)` static route table dispatch (`static_routes` / `static_paths`), bounded idle/request timeouts, and graceful `drain_ms` shutdown.
+- **Multi-Worker `HttpServer` & Idle-Socket Multiplexing (`stdlib/http.matrix`):**
+  - `HttpServer.serve(-1)` spawns a configurable accept/worker pool via `opts["workers"]` (default **`4`** for unbounded non-TLS listeners, clamped to `[1, 16]`), with `O(1)` static route table dispatch (`static_routes` / `static_paths`), zero-clone indexed dynamic route/middleware loops, bounded idle/request timeouts, and graceful `drain_ms` shutdown.
+  - A single background `tcp_poll` idle multiplexer parks quiet keep-alive and silent/Slowloris sockets (after a short 40 ms fast-handoff window so active pipelined/keep-alive traffic stays on-thread at full speed), releasing OS worker threads back to `Scheduler` so hundreds of idle connections cannot exhaust `SPID3R_MAX_WORKERS = 256`.

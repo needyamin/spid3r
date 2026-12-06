@@ -82,8 +82,16 @@ component CLIs (`yamc` AOT compiler / **YamLLVM**, `yamcvm` bytecode compiler,
 into `target/release/` (`.exe` on Windows). On Linux, `build.rs` and
 `selfhost/link.matrix` set `-Wl,-rpath,$ORIGIN:$ORIGIN/../lib` and release
 tarballs bundle `libLLVM.so.23.1` under `lib/` (plus 0-byte `sp`, `yamc`,
-`yamcvm`, `spvm`, `spkg` -> `spid3r` symlinks) so installed binaries run on
-clean Linux hosts with no system `libllvm23`. On Windows, the NSIS installer
+`yamcvm`, `spvm`, `spkg` -> `spid3r` symlinks) so installed toolchain binaries
+run on clean Linux hosts with no system `libllvm23`. Standalone user AOT
+executables built by `spid3r build` / `spid3r-self build` on Linux try linking
+without `libLLVM` first (with `-Wl,--as-needed --gc-sections` and a type-erased
+JIT handle in `libspid3r_lang.a`), so user AOT apps link only base OS libraries
+(`libc`, `libm`, `libgcc_s`, plus `libssl`/`libcrypto` when TLS is enabled) and
+deploy directly into bare slim containers such as `debian:trixie-slim` with no
+LLVM installed (~5 MiB idle RSS); binaries that explicitly call LLVM-C via
+`extern fn` (like `spid3r-self`) fall back to linking `libLLVM` automatically.
+On Windows, the NSIS installer
 packs `sp.exe`, `yamc.exe`, `yamcvm.exe`, `spvm.exe`, and `spkg.exe` using
 solid LZMA deduplication over `spid3r.exe` (multicall `argv[0]` dispatch).
 

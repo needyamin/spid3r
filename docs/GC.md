@@ -76,12 +76,18 @@ Then:
 ### The one real hazard: concurrent mutation
 
 `strong_count` must be read while nothing else clones/drops the tracked cells.
-The interpreter and VM run a single thread per program, but `spawn` runs tasks on
-the shared worker pool. **Gate collection on "no live/queued tasks"** (the
-scheduler's live count is 0 and nothing is queued). When the program is
-single-threaded at the safe point, the counts are stable and the algorithm is
-sound. Programs that use `spawn` simply don't collect until they quiesce (a
-documented, safe restriction — the leak persists while tasks run). Explicit
+The interpreter and VM run a single thread per program, while `spawn` runs tasks on
+the shared worker pool. Normal periodic sweeps gate on `gc_quiescent()` (`ACTIVE == 1`,
+meaning no other thread is executing Spid3r code). When a continuously busy multi-core
+program allocates cyclic garbage without ever dropping to 1 active thread, YamGC
+triggers a **cooperative safepoint stop-the-world (STW) barrier** (`src/sched/mod.rs`
+`try_stw_collect` + `src/value/gc.rs` `MT_STW_NEXT`, starting at `32,768` live tracked
+cells with amortized `max(surviving * 2, 32,768)` backoff and a 25 ms safety timeout):
+active workers park at their next cheap relaxed-atomic safepoint poll (`gc_safepoint_poll`
+in VM/interpreter/AOT `spid3r_cancel_check`), blocked I/O/channel/mutex threads are already
+quiescent via `enter_blocked()`, the coordinator runs `gc::collect()`, and all parked
+threads resume immediately. Purely acyclic multi-threaded traffic prunes dead entries
+locally and resets allocation counters without triggering STW pauses. Explicit
 `gc_collect()` allows a brief (`<= 5 ms`) teardown yield window when spawned
 tasks are in their final microseconds of exiting (`R9-7`), then returns a
 catchable error if another worker thread is still actively executing Spid3r
@@ -90,7 +96,10 @@ calling `gc_collect()`). To avoid multithreaded lockstep contention during paral
 each worker thread batches tracked-cell registrations and allocation counts in
 its thread-local `LOCAL_REGISTRY` buffer (pruning dead short-lived entries
 locally) and flushes surviving entries into the global `REGISTRY` on batch
-fill, task completion (before releasing `active`), or thread exit.
+fill, task completion (before releasing `active`), or thread exit. On Native AOT,
+`ForIn` iterator handles (`spid3r_forin_start`/`spid3r_forin_end`) are also
+cleaned up across all early `return`, `throw`, and `finally` exits so loop
+snapshots never leak across long-running server workloads.
 
 ## Implementation plan
 

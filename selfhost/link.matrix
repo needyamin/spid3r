@@ -387,6 +387,7 @@ fn link_unix(obj_path, out_path, staticlib_path, triple, opt) {
         args.push("-Wl,--start-group");
         args.push(staticlib_path);
         args.push("-Wl,--end-group");
+        args.push("-Wl,--as-needed");
         args.push("-lstdc++");
     } else {
         args.push(staticlib_path);
@@ -412,6 +413,31 @@ fn link_unix(obj_path, out_path, staticlib_path, triple, opt) {
             args.push("-Wl,--strip-all");
         }
     }
+    if not is_macos {
+        let old_dtags = "-Wl,--disable-new-dtags";
+        if not link_contains_str(args, old_dtags) {
+            args.push(old_dtags);
+        }
+        let origin_rpath = "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/../lib";
+        if not link_contains_str(args, origin_rpath) {
+            args.push(origin_rpath);
+        }
+    }
+    // SRV-LINK1: try linking without LLVM first so standalone AOT apps drop libLLVM.so.
+    let r_nollvm = exec_capture(cc, args, null);
+    if r_nollvm.is_err() {
+        eprint("error[usage]: cannot run the linker '" + cc + "'\n");
+        return 2;
+    }
+    let out_nollvm = r_nollvm.unwrap();
+    if out_nollvm["code"] == 0 {
+        return 0;
+    }
+    let nollvm_msg = out_nollvm["stdout"].trim() + "\n" + out_nollvm["stderr"].trim();
+    if not nollvm_msg.contains("LLVM") and not nollvm_msg.contains("llvm") {
+        eprint("error[usage]: linking failed (" + cc + "):\n" + nollvm_msg.trim() + "\n");
+        return 2;
+    }
     for cmd in ["llvm-config-23", "llvm-config", "llvm-config-24"] {
         let lr = exec_capture(cmd, ["--ldflags", "--system-libs"], null);
         if lr.is_ok() {
@@ -424,16 +450,6 @@ fn link_unix(obj_path, out_path, staticlib_path, triple, opt) {
                 }
                 break;
             }
-        }
-    }
-    if not is_macos {
-        let old_dtags = "-Wl,--disable-new-dtags";
-        if not link_contains_str(args, old_dtags) {
-            args.push(old_dtags);
-        }
-        let origin_rpath = "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/../lib";
-        if not link_contains_str(args, origin_rpath) {
-            args.push(origin_rpath);
         }
     }
     let llvm_dir = find_llvm_lib_dir();

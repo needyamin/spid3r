@@ -17,10 +17,10 @@ use crate::diagnostics::{Diagnostic, Lint, Phase, Span, SpidResult};
 struct MethodInfo {
     vis: Vis,
     /// Parameter types, including `self` at index 0.
-    params: Vec<Option<TypeExpr>>,
+    params: Vec<Option<Box<TypeExpr>>>,
     /// Parameter names, including `self` at index 0.
     param_names: Vec<String>,
-    ret: Option<TypeExpr>,
+    ret: Option<Box<TypeExpr>>,
     /// Smallest accepted argument count *including* `self` (`self` is never
     /// defaulted, so it always contributes). Call sites pass one fewer.
     min_arity: usize,
@@ -40,10 +40,10 @@ struct FuncInfo {
     /// parser-enforced). `== arity` when no parameter has a default.
     min_arity: usize,
     is_variadic: bool,
-    params: Vec<Option<TypeExpr>>,
+    params: Vec<Option<Box<TypeExpr>>>,
     /// Parameter names in declaration order (for named arguments).
     param_names: Vec<String>,
-    ret: Option<TypeExpr>,
+    ret: Option<Box<TypeExpr>>,
     type_params: Vec<String>,
     type_bounds: Vec<Option<String>>,
 }
@@ -1442,13 +1442,13 @@ impl Checker {
                                 is_variadic: false,
                                 params: v.fields.iter().map(|_| None).collect(),
                                 param_names: v.fields.clone(),
-                                ret: Some(TypeExpr {
+                                ret: Some(Box::new(TypeExpr {
                                     name: e.name.clone(),
                                     args: Vec::new(),
                                     nullable: false,
                                     union: Vec::new(),
                                     span: v.span.clone(),
-                                }),
+                                })),
                                 type_params: Vec::new(),
                                 type_bounds: Vec::new(),
                             },
@@ -1659,13 +1659,13 @@ impl Checker {
                                         is_variadic: false,
                                         params: v.fields.iter().map(|_| None).collect(),
                                         param_names: v.fields.clone(),
-                                        ret: Some(TypeExpr {
+                                        ret: Some(Box::new(TypeExpr {
                                             name: e.name.clone(),
                                             args: Vec::new(),
                                             nullable: false,
                                             union: Vec::new(),
                                             span: v.span.clone(),
-                                        }),
+                                        })),
                                         type_params: Vec::new(),
                                         type_bounds: Vec::new(),
                                     });
@@ -1923,6 +1923,8 @@ impl Checker {
                 }
             }
         }
+        // Release Pass-1 duplicate-name set before walking bodies (`SRV-PERF1`).
+        drop(seen);
         // main
         if self.is_main && !self.funcs.contains_key("main") {
             return Err(Diagnostic::new(
@@ -2660,9 +2662,8 @@ impl Checker {
                     }
                     t
                 }
-                Stmt::While { body, .. } | Stmt::ForIn { body, .. } | Stmt::Block(body) => {
-                    self.infer_thrown_type(body)
-                }
+                Stmt::While { body, .. } | Stmt::ForIn { body, .. } => self.infer_thrown_type(body),
+                Stmt::Block(body) => self.infer_thrown_type(body),
                 _ => None,
             };
             if let Some(t) = sub {
@@ -4077,7 +4078,7 @@ impl Checker {
             Expr::Null(_) => Ty::Null,
             Expr::If {
                 cond, then, els, ..
-            } => self.branch_type(cond, then, els.as_ref()),
+            } => self.branch_type(cond, then, els.as_deref()),
             Expr::Match { arms, .. } => arms
                 .iter()
                 .map(|a| block_value_type(self, &a.body))
