@@ -1943,7 +1943,7 @@ impl Parser {
     }
 
     fn parse_assign(&mut self) -> SpidResult<Expr> {
-        let left = self.parse_coalesce_inline()?;
+        let left = self.parse_bin_prec(1)?;
         let ldepth = self.expr_depth;
         let op = match self.kind() {
             TokenKind::Assign => Some(AssignOp::Assign),
@@ -1995,247 +1995,90 @@ impl Parser {
         Ok(left)
     }
 
-    /// `a ?? b` — null coalescing, binding looser than `or` (as in C#) and
-    /// tighter than assignment. Left-associative.
-    ///
-    /// Folded into `parse_assign` rather than given its own function: every
-    /// level of nesting costs one stack frame per precedence level, and at the
-    /// depth cap the parser was already close to a 2 MB thread's limit.
-    fn parse_coalesce_inline(&mut self) -> SpidResult<Expr> {
-        let mut left = self.parse_or()?;
-        let mut depth = self.expr_depth;
-        while matches!(self.kind(), TokenKind::QuestionQuestion) {
-            self.pos += 1;
-            let right = self.parse_or()?;
-            depth = depth.max(self.expr_depth) + 1;
-            if depth > MAX_EXPR_CHAIN {
-                return Err(self.chain_depth_err());
-            }
-            let span = join(left.span().clone(), right.span().clone());
-            left = Expr::Coalesce {
-                l: Box::new(left),
-                r: Box::new(right),
-                span,
-            };
+    /// Precedence-climbing parser for all binary/logical/coalesce/bitwise/range
+    /// operators (`PARSE-1`). Replaces 10 separate recursive-descent precedence
+    /// functions with a single frame so 64 actual parenthesized expression levels
+    /// fit well inside a 2 MiB debug thread stack while keeping identical precedence,
+    /// left-associativity, non-chaining `..`, and `MAX_EXPR_CHAIN` bounds.
+    fn parse_bin_prec(&mut self, min_prec: u8) -> SpidResult<Expr> {
+        #[derive(Clone, Copy)]
+        enum InfixOp {
+            Coalesce,
+            Log(LogOp),
+            Bit(&'static str),
+            Bin(BinOp),
+            Range,
         }
-        self.expr_depth = depth;
-        Ok(left)
-    }
 
-    fn parse_or(&mut self) -> SpidResult<Expr> {
-        let mut left = self.parse_and()?;
+        let mut left = self.parse_unary()?;
         let mut depth = self.expr_depth;
-        while self.at_kw(Keyword::Or) || self.at(&TokenKind::PipePipe) {
-            self.pos += 1;
-            let right = self.parse_and()?;
-            depth = depth.max(self.expr_depth) + 1;
-            if depth > MAX_EXPR_CHAIN {
-                return Err(self.chain_depth_err());
-            }
-            let span = join(left.span().clone(), right.span().clone());
-            left = Expr::Logical {
-                op: LogOp::Or,
-                l: Box::new(left),
-                r: Box::new(right),
-                span,
-            };
+        if self.at_kw(Keyword::As) {
+            left = self.parse_as_tail(left, &mut depth)?;
         }
-        self.expr_depth = depth;
-        Ok(left)
-    }
-
-    fn parse_and(&mut self) -> SpidResult<Expr> {
-        let mut left = self.parse_bit_or()?;
-        let mut depth = self.expr_depth;
-        while self.at_kw(Keyword::And) || self.at(&TokenKind::AmpAmp) {
-            self.pos += 1;
-            let right = self.parse_bit_or()?;
-            depth = depth.max(self.expr_depth) + 1;
-            if depth > MAX_EXPR_CHAIN {
-                return Err(self.chain_depth_err());
-            }
-            let span = join(left.span().clone(), right.span().clone());
-            left = Expr::Logical {
-                op: LogOp::And,
-                l: Box::new(left),
-                r: Box::new(right),
-                span,
-            };
-        }
-        self.expr_depth = depth;
-        Ok(left)
-    }
-
-    // Bitwise operators follow C precedence: `|` < `^` < `&` < comparison <
-    // `<<`/`>>` < additive. Each level is a stdlib call, not a new opcode, so
-    // there is exactly one implementation for all three engines.
-
-    fn parse_bit_or(&mut self) -> SpidResult<Expr> {
-        let mut left = self.parse_bit_xor()?;
-        let mut depth = self.expr_depth;
-        while matches!(self.kind(), TokenKind::Pipe) {
-            self.pos += 1;
-            let right = self.parse_bit_xor()?;
-            depth = depth.max(self.expr_depth) + 1;
-            if depth > MAX_EXPR_CHAIN {
-                return Err(self.chain_depth_err());
-            }
-            left = bit_call("bit_or", left, right);
-        }
-        self.expr_depth = depth;
-        Ok(left)
-    }
-
-    fn parse_bit_xor(&mut self) -> SpidResult<Expr> {
-        let mut left = self.parse_bit_and()?;
-        let mut depth = self.expr_depth;
-        while matches!(self.kind(), TokenKind::Caret) {
-            self.pos += 1;
-            let right = self.parse_bit_and()?;
-            depth = depth.max(self.expr_depth) + 1;
-            if depth > MAX_EXPR_CHAIN {
-                return Err(self.chain_depth_err());
-            }
-            left = bit_call("bit_xor", left, right);
-        }
-        self.expr_depth = depth;
-        Ok(left)
-    }
-
-    fn parse_bit_and(&mut self) -> SpidResult<Expr> {
-        let mut left = self.parse_cmp()?;
-        let mut depth = self.expr_depth;
-        while matches!(self.kind(), TokenKind::Amp) {
-            self.pos += 1;
-            let right = self.parse_cmp()?;
-            depth = depth.max(self.expr_depth) + 1;
-            if depth > MAX_EXPR_CHAIN {
-                return Err(self.chain_depth_err());
-            }
-            left = bit_call("bit_and", left, right);
-        }
-        self.expr_depth = depth;
-        Ok(left)
-    }
-
-    fn parse_shift(&mut self) -> SpidResult<Expr> {
-        let mut left = self.parse_add()?;
-        let mut depth = self.expr_depth;
+        let mut saw_dotdot = false;
         loop {
-            let name = match self.kind() {
-                TokenKind::Shl => "shl",
-                TokenKind::Shr => "shr",
+            let (prec, op) = match self.kind() {
+                TokenKind::QuestionQuestion => (1, InfixOp::Coalesce),
+                TokenKind::Kw(Keyword::Or) | TokenKind::PipePipe => (2, InfixOp::Log(LogOp::Or)),
+                TokenKind::Kw(Keyword::And) | TokenKind::AmpAmp => (3, InfixOp::Log(LogOp::And)),
+                TokenKind::Pipe => (4, InfixOp::Bit("bit_or")),
+                TokenKind::Caret => (5, InfixOp::Bit("bit_xor")),
+                TokenKind::Amp => (6, InfixOp::Bit("bit_and")),
+                TokenKind::EqEq => (7, InfixOp::Bin(BinOp::Eq)),
+                TokenKind::BangEq => (7, InfixOp::Bin(BinOp::Ne)),
+                TokenKind::Lt => (7, InfixOp::Bin(BinOp::Lt)),
+                TokenKind::Le => (7, InfixOp::Bin(BinOp::Le)),
+                TokenKind::Gt => (7, InfixOp::Bin(BinOp::Gt)),
+                TokenKind::Ge => (7, InfixOp::Bin(BinOp::Ge)),
+                TokenKind::DotDot if !saw_dotdot => (8, InfixOp::Range),
+                TokenKind::Shl => (9, InfixOp::Bit("shl")),
+                TokenKind::Shr => (9, InfixOp::Bit("shr")),
+                TokenKind::Plus => (10, InfixOp::Bin(BinOp::Add)),
+                TokenKind::Minus => (10, InfixOp::Bin(BinOp::Sub)),
+                TokenKind::Star => (11, InfixOp::Bin(BinOp::Mul)),
+                TokenKind::Slash => (11, InfixOp::Bin(BinOp::Div)),
+                TokenKind::Percent => (11, InfixOp::Bin(BinOp::Mod)),
                 _ => break,
             };
+            if prec < min_prec {
+                break;
+            }
             self.pos += 1;
-            let right = self.parse_add()?;
+            let right = self.parse_bin_prec(prec + 1)?;
             depth = depth.max(self.expr_depth) + 1;
             if depth > MAX_EXPR_CHAIN {
                 return Err(self.chain_depth_err());
             }
-            left = bit_call(name, left, right);
-        }
-        self.expr_depth = depth;
-        Ok(left)
-    }
-
-    #[inline(never)]
-    fn parse_dotdot_tail(&mut self, left: Expr, depth: &mut usize) -> SpidResult<Expr> {
-        let right = self.parse_shift()?;
-        *depth = (*depth).max(self.expr_depth) + 1;
-        if *depth > MAX_EXPR_CHAIN {
-            return Err(self.chain_depth_err());
-        }
-        Ok(bit_call("range", left, right))
-    }
-
-    fn parse_cmp(&mut self) -> SpidResult<Expr> {
-        let mut left = self.parse_shift()?;
-        let mut depth = self.expr_depth;
-        if self.eat(&TokenKind::DotDot) {
-            left = self.parse_dotdot_tail(left, &mut depth)?;
-        }
-        loop {
-            let op = match self.kind() {
-                TokenKind::EqEq => BinOp::Eq,
-                TokenKind::BangEq => BinOp::Ne,
-                TokenKind::Lt => BinOp::Lt,
-                TokenKind::Le => BinOp::Le,
-                TokenKind::Gt => BinOp::Gt,
-                TokenKind::Ge => BinOp::Ge,
-                _ => break,
-            };
-            self.pos += 1;
-            let mut right = self.parse_shift()?;
-            let mut rdepth = self.expr_depth;
-            if self.eat(&TokenKind::DotDot) {
-                right = self.parse_dotdot_tail(right, &mut rdepth)?;
-            }
-            depth = depth.max(rdepth) + 1;
-            if depth > MAX_EXPR_CHAIN {
-                return Err(self.chain_depth_err());
-            }
-            let span = join(left.span().clone(), right.span().clone());
-            left = Expr::Binary {
-                op,
-                l: Box::new(left),
-                r: Box::new(right),
-                span,
-            };
-        }
-        self.expr_depth = depth;
-        Ok(left)
-    }
-
-    fn parse_add(&mut self) -> SpidResult<Expr> {
-        let mut left = self.parse_mul()?;
-        let mut depth = self.expr_depth;
-        loop {
-            let op = match self.kind() {
-                TokenKind::Plus => BinOp::Add,
-                TokenKind::Minus => BinOp::Sub,
-                _ => break,
-            };
-            self.pos += 1;
-            let right = self.parse_mul()?;
-            depth = depth.max(self.expr_depth) + 1;
-            if depth > MAX_EXPR_CHAIN {
-                return Err(self.chain_depth_err());
-            }
-            let span = join(left.span().clone(), right.span().clone());
-            left = Expr::Binary {
-                op,
-                l: Box::new(left),
-                r: Box::new(right),
-                span,
-            };
-        }
-        self.expr_depth = depth;
-        Ok(left)
-    }
-
-    fn parse_mul(&mut self) -> SpidResult<Expr> {
-        let mut left = self.parse_as()?;
-        let mut depth = self.expr_depth;
-        loop {
-            let op = match self.kind() {
-                TokenKind::Star => BinOp::Mul,
-                TokenKind::Slash => BinOp::Div,
-                TokenKind::Percent => BinOp::Mod,
-                _ => break,
-            };
-            self.pos += 1;
-            let right = self.parse_as()?;
-            depth = depth.max(self.expr_depth) + 1;
-            if depth > MAX_EXPR_CHAIN {
-                return Err(self.chain_depth_err());
-            }
-            let span = join(left.span().clone(), right.span().clone());
-            left = Expr::Binary {
-                op,
-                l: Box::new(left),
-                r: Box::new(right),
-                span,
+            saw_dotdot = matches!(op, InfixOp::Range);
+            left = match op {
+                InfixOp::Coalesce => {
+                    let span = join(left.span().clone(), right.span().clone());
+                    Expr::Coalesce {
+                        l: Box::new(left),
+                        r: Box::new(right),
+                        span,
+                    }
+                }
+                InfixOp::Log(lop) => {
+                    let span = join(left.span().clone(), right.span().clone());
+                    Expr::Logical {
+                        op: lop,
+                        l: Box::new(left),
+                        r: Box::new(right),
+                        span,
+                    }
+                }
+                InfixOp::Bit(name) => bit_call(name, left, right),
+                InfixOp::Range => bit_call("range", left, right),
+                InfixOp::Bin(bop) => {
+                    let span = join(left.span().clone(), right.span().clone());
+                    Expr::Binary {
+                        op: bop,
+                        l: Box::new(left),
+                        r: Box::new(right),
+                        span,
+                    }
+                }
             };
         }
         self.expr_depth = depth;
@@ -2250,9 +2093,8 @@ impl Parser {
     /// VM and AOT backend already share. Binds tighter than `*` (like Rust):
     /// `a + b as int` is `a + (b as int)`, and chains (`x as float as int`)
     /// are allowed.
-    fn parse_as(&mut self) -> SpidResult<Expr> {
-        let mut left = self.parse_unary()?;
-        let mut depth = self.expr_depth;
+    #[inline(never)]
+    fn parse_as_tail(&mut self, mut left: Expr, depth: &mut usize) -> SpidResult<Expr> {
         while self.at_kw(Keyword::As) {
             self.pos += 1;
             let ty = match self.kind() {
@@ -2269,8 +2111,8 @@ impl Parser {
                 }
             };
             self.pos += 1;
-            depth += 1;
-            if depth > MAX_EXPR_CHAIN {
+            *depth += 1;
+            if *depth > MAX_EXPR_CHAIN {
                 return Err(self.chain_depth_err());
             }
             let span = join(left.span().clone(), self.prev_span());
@@ -2281,7 +2123,6 @@ impl Parser {
                 span,
             };
         }
-        self.expr_depth = depth;
         Ok(left)
     }
 
@@ -2307,6 +2148,14 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> SpidResult<Expr> {
+        let is_unary = self.at_kw(Keyword::Await)
+            || self.at_kw(Keyword::Spawn)
+            || self.at_kw(Keyword::Not)
+            || self.at(&TokenKind::Tilde)
+            || self.at(&TokenKind::Minus);
+        if !is_unary {
+            return self.parse_postfix();
+        }
         if self.depth >= MAX_PARSE_DEPTH {
             return Err(err_at(
                 Phase::Parser,
@@ -3461,5 +3310,33 @@ mod audit_fix_tests {
             "expected N-4 depth cap error on if-expr, got: {}",
             err_if.message
         );
+    }
+
+    /// PARSE-1: parenthesized expressions count 1 nesting level per `(` instead of
+    /// double-counting inside `parse_unary`, so 60 nested parens parse cleanly on a
+    /// 2 MiB stack while 65 nested parens are cleanly rejected.
+    #[test]
+    fn parse1_paren_depth_counts_once_per_level() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let expr60 = format!("{}1{}", "(".repeat(60), ")".repeat(60));
+                let src60 = format!("fn main() {{ let x = {expr60}; return x; }}");
+                let f60: std::sync::Arc<str> = std::sync::Arc::from("paren60.matrix");
+                parse_file(&src60, f60).expect("60 nested parens must parse cleanly");
+
+                let expr65 = format!("{}1{}", "(".repeat(65), ")".repeat(65));
+                let src65 = format!("fn main() {{ let x = {expr65}; return x; }}");
+                let f65: std::sync::Arc<str> = std::sync::Arc::from("paren65.matrix");
+                let err = parse_file(&src65, f65).expect_err("65 nested parens must fail");
+                assert!(
+                    err.message.contains("nesting deeper than 64 levels"),
+                    "expected 64-level cap error, got: {}",
+                    err.message
+                );
+            })
+            .expect("spawn 2 MB test thread")
+            .join()
+            .expect("paren depth test must not overflow 2 MB stack");
     }
 }

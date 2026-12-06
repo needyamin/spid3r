@@ -3322,7 +3322,7 @@ disable_natives =
 [jit]
 enabled = auto
 threshold_calls = 60000
-threshold_osr = 2000000
+threshold_osr = 250000
 code_cache_mb = 64</div>
         </div>
 
@@ -3444,7 +3444,7 @@ code_cache_mb = 64</div>
         </p>
         <figure class="diagram">
           <img src="../diagrams/jit-architecture.svg"
-            alt="Spid3r Tiered VM Execution: v3 .matrixc Chunks lazily decode into 16-byte DecodedInst streams with FeedbackVector counters and 4-entry PICs. Execution starts on Tier-0 Vm::run_decoded_loop with zero LLVM load, promotes hot functions (60,000 calls) or hot loops (2,000,000 OSR back-edges) to delay-loaded Tier-1 LLVM 23 ORC v2 LLJIT (JIT-1 hot functions, JIT-2 Loop-OSR and speculative monomorphic inlining), and deoptimizes cleanly via JitDeoptPoint back to exact Tier-0 (orig_ip, slots) on overflow, div0, guard miss, or resource limits. Auto-disabled under --sandbox, --debug, --prof, --coverage, --no-opt, or wasm32.">
+            alt="Spid3r Tiered VM Execution: v3 .matrixc Chunks lazily decode into 16-byte DecodedInst streams with FeedbackVector counters and 4-entry PICs. Execution starts on Tier-0 Vm::run_decoded_loop with zero LLVM load, promotes hot functions (60,000 calls) or hot loops (250,000 OSR back-edges) to delay-loaded Tier-1 LLVM 23 ORC v2 LLJIT (JIT-1 hot functions, JIT-2 Loop-OSR and speculative monomorphic inlining for 0- and 1-arg leaf methods), and deoptimizes cleanly via JitDeoptPoint back to exact Tier-0 (orig_ip, slots) on overflow, div0, guard miss, or resource limits. Auto-disabled under --sandbox, --debug, --prof, --coverage, --no-opt, or wasm32.">
           <figcaption>Tiered VM execution: fast-start Tier-0 decoded loop, lazy delay-loaded Tier-1 LLVM 23 ORC v2 LLJIT (<code>JIT-1</code> + <code>JIT-2</code> Loop-OSR &amp; inlining), and exact <code>JitDeoptPoint</code> bailout — full specification in <a href="../JIT.md"><code>docs/JIT.md</code></a>.</figcaption>
         </figure>
         <p id="vm-budget">

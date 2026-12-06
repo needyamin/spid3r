@@ -1,0 +1,1264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Stress-Testing Spid3r v1.5.6: Capabilities, Benchmarks, Memory, and Five Hidden Bottlenecks</title>
+  <style>
+    :root {
+      --bg: #faf9f6;
+      --surface: #ffffff;
+      --surface-alt: #f3f1eb;
+      --ink: #191918;
+      --ink-muted: #595853;
+      --border: #e3e0d6;
+      --accent: #c2410c;
+      --accent-soft: #fff2eb;
+      --blue: #1d4ed8;
+      --blue-soft: #eff6ff;
+      --green: #15803d;
+      --green-soft: #f0fdf4;
+      --amber: #b45309;
+      --amber-soft: #fffbeb;
+      --red: #b91c1c;
+      --red-soft: #fef2f2;
+      --code-bg: #16181d;
+      --code-fg: #e6edf3;
+      --shadow: 0 4px 24px rgba(25, 25, 24, 0.06);
+      --font-serif: "Georgia", "Cambria", "Times New Roman", serif;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
+    }
+
+    html.dark {
+      --bg: #0e1014;
+      --surface: #151921;
+      --surface-alt: #1c212b;
+      --ink: #eceef2;
+      --ink-muted: #9ca3af;
+      --border: #272d3a;
+      --accent: #fb923c;
+      --accent-soft: rgba(251, 146, 60, 0.12);
+      --blue: #60a5fa;
+      --blue-soft: rgba(96, 165, 250, 0.12);
+      --green: #4ade80;
+      --green-soft: rgba(74, 222, 128, 0.12);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.12);
+      --red: #f87171;
+      --red-soft: rgba(248, 113, 113, 0.12);
+      --code-bg: #0b0d11;
+      --code-fg: #e6edf3;
+      --shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 17px;
+      line-height: 1.72;
+      -webkit-font-smoothing: antialiased;
+      transition: background 0.2s ease, color 0.2s ease;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      backdrop-filter: blur(10px);
+      background: color-mix(in srgb, var(--bg) 88%, transparent);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 0.7rem 1.25rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      font-size: 0.875rem;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.55rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      background: var(--accent);
+      display: inline-block;
+    }
+
+    .topbar-links {
+      display: flex;
+      align-items: center;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+
+    .topbar-links a {
+      color: var(--ink-muted);
+      text-decoration: none;
+      font-weight: 500;
+    }
+
+    .topbar-links a:hover {
+      color: var(--accent);
+    }
+
+    .theme-btn {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      color: var(--ink);
+      padding: 0.32rem 0.7rem;
+      border-radius: 6px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .theme-btn:hover {
+      border-color: var(--accent);
+    }
+
+    article.container {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 2.75rem 1.25rem 5rem;
+    }
+
+    header.hero {
+      margin-bottom: 2.5rem;
+      padding-bottom: 2rem;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .kicker {
+      display: inline-block;
+      font-size: 0.78rem;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 0.25rem 0.65rem;
+      border-radius: 999px;
+      margin-bottom: 1rem;
+    }
+
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(2rem, 4.2vw, 2.85rem);
+      line-height: 1.16;
+      letter-spacing: -0.025em;
+      margin: 0 0 1rem;
+      font-weight: 700;
+    }
+
+    .subtitle {
+      font-size: 1.18rem;
+      line-height: 1.55;
+      color: var(--ink-muted);
+      margin: 0 0 1.4rem;
+    }
+
+    .meta-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem 0.75rem;
+      font-size: 0.82rem;
+      color: var(--ink-muted);
+    }
+
+    .meta-pill {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.25rem 0.6rem;
+      font-family: var(--font-mono);
+      font-size: 0.77rem;
+    }
+
+    h2 {
+      font-family: var(--font-serif);
+      font-size: 1.72rem;
+      line-height: 1.25;
+      letter-spacing: -0.015em;
+      margin: 3rem 0 0.9rem;
+      padding-top: 0.5rem;
+      border-top: 1px solid var(--border);
+    }
+
+    h2:first-of-type {
+      border-top: none;
+      margin-top: 1.5rem;
+    }
+
+    h3 {
+      font-size: 1.16rem;
+      font-weight: 700;
+      margin: 1.9rem 0 0.6rem;
+      letter-spacing: -0.01em;
+    }
+
+    p { margin: 0 0 1.15rem; }
+
+    ul, ol {
+      margin: 0 0 1.25rem;
+      padding-left: 1.4rem;
+    }
+
+    li { margin-bottom: 0.45rem; }
+
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.87em;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      padding: 0.1em 0.35em;
+      border-radius: 4px;
+    }
+
+    pre {
+      background: var(--code-bg);
+      color: var(--code-fg);
+      padding: 1.1rem 1.25rem;
+      border-radius: 10px;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 0.84rem;
+      line-height: 1.55;
+      margin: 1.2rem 0 1.5rem;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    pre code {
+      background: none;
+      border: none;
+      padding: 0;
+      font-size: inherit;
+      color: inherit;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+      gap: 0.9rem;
+      margin: 1.5rem 0 2rem;
+    }
+
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1rem 1.1rem;
+      box-shadow: var(--shadow);
+    }
+
+    .kpi-label {
+      font-size: 0.76rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--ink-muted);
+      font-weight: 700;
+      margin-bottom: 0.35rem;
+    }
+
+    .kpi-val {
+      font-size: 1.55rem;
+      font-weight: 800;
+      font-family: var(--font-mono);
+      line-height: 1.15;
+      margin-bottom: 0.25rem;
+    }
+
+    .kpi-sub {
+      font-size: 0.8rem;
+      color: var(--ink-muted);
+      line-height: 1.35;
+    }
+
+    .kpi.good .kpi-val { color: var(--green); }
+    .kpi.warn .kpi-val { color: var(--amber); }
+    .kpi.bad .kpi-val { color: var(--red); }
+    .kpi.info .kpi-val { color: var(--blue); }
+
+    .callout {
+      border-left: 4px solid var(--accent);
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      border-right: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      border-radius: 0 10px 10px 0;
+      padding: 1rem 1.25rem;
+      margin: 1.4rem 0 1.6rem;
+    }
+
+    .callout.green { border-left-color: var(--green); background: var(--green-soft); }
+    .callout.amber { border-left-color: var(--amber); background: var(--amber-soft); }
+    .callout.red { border-left-color: var(--red); background: var(--red-soft); }
+    .callout.blue { border-left-color: var(--blue); background: var(--blue-soft); }
+
+    .callout-title {
+      font-weight: 700;
+      font-size: 0.92rem;
+      margin-bottom: 0.35rem;
+      letter-spacing: 0.01em;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      margin: 1.2rem 0 1.6rem;
+      box-shadow: var(--shadow);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.88rem;
+    }
+
+    th, td {
+      padding: 0.65rem 0.85rem;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    th {
+      background: var(--surface-alt);
+      font-weight: 700;
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--ink-muted);
+      white-space: nowrap;
+    }
+
+    tr:last-child td { border-bottom: none; }
+
+    td.num, th.num {
+      text-align: right;
+      font-family: var(--font-mono);
+      font-size: 0.84rem;
+      white-space: nowrap;
+    }
+
+    .win { color: var(--green); font-weight: 700; }
+    .slow { color: var(--red); font-weight: 700; }
+    .mid { color: var(--amber); font-weight: 700; }
+
+    .badge {
+      display: inline-block;
+      padding: 0.14rem 0.48rem;
+      border-radius: 5px;
+      font-size: 0.74rem;
+      font-weight: 700;
+      font-family: var(--font-mono);
+    }
+
+    .badge.pass { background: var(--green-soft); color: var(--green); }
+    .badge.warn { background: var(--amber-soft); color: var(--amber); }
+    .badge.fail { background: var(--red-soft); color: var(--red); }
+
+    .chart-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.2rem 1.35rem;
+      margin: 1.3rem 0 1.7rem;
+      box-shadow: var(--shadow);
+    }
+
+    .chart-title {
+      font-weight: 700;
+      font-size: 0.95rem;
+      margin-bottom: 0.2rem;
+    }
+
+    .chart-sub {
+      font-size: 0.82rem;
+      color: var(--ink-muted);
+      margin-bottom: 1rem;
+    }
+
+    .bar-group { margin-bottom: 0.95rem; }
+    .bar-group:last-child { margin-bottom: 0; }
+    .bar-group-lbl {
+      font-size: 0.84rem;
+      font-weight: 700;
+      margin-bottom: 0.35rem;
+      display: flex;
+      justify-content: space-between;
+    }
+
+    .bar-row {
+      display: grid;
+      grid-template-columns: 140px 1fr 115px;
+      align-items: center;
+      gap: 0.65rem;
+      margin-bottom: 0.28rem;
+      font-size: 0.8rem;
+    }
+
+    .bar-name {
+      color: var(--ink-muted);
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .bar-track {
+      height: 12px;
+      background: var(--surface-alt);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+    }
+
+    .bar-fill.aot { background: #16a34a; }
+    .bar-fill.vm { background: #2563eb; }
+    .bar-fill.jit { background: #7c3aed; }
+    .bar-fill.node { background: #d97706; }
+    .bar-fill.py { background: #64748b; }
+    .bar-fill.danger { background: #dc2626; }
+
+    .bar-num {
+      text-align: right;
+      font-family: var(--font-mono);
+      font-size: 0.77rem;
+      color: var(--ink);
+    }
+
+    .root-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.15rem 1.3rem;
+      margin: 1rem 0 1.25rem;
+      box-shadow: var(--shadow);
+    }
+
+    .root-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+      margin-bottom: 0.55rem;
+    }
+
+    .root-title {
+      font-weight: 800;
+      font-size: 1.02rem;
+    }
+
+    .root-loc {
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 0.15rem 0.5rem;
+      border-radius: 5px;
+    }
+
+    .toc {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1rem 1.25rem;
+      margin: 1.4rem 0 2rem;
+      font-size: 0.9rem;
+    }
+
+    .toc-title {
+      font-weight: 700;
+      font-size: 0.82rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--ink-muted);
+      margin-bottom: 0.5rem;
+    }
+
+    .toc-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 0.35rem 1rem;
+    }
+
+    .toc a {
+      color: var(--ink);
+      text-decoration: none;
+    }
+
+    .toc a:hover {
+      color: var(--accent);
+      text-decoration: underline;
+    }
+
+    footer {
+      margin-top: 3.5rem;
+      padding-top: 1.5rem;
+      border-top: 1px solid var(--border);
+      font-size: 0.85rem;
+      color: var(--ink-muted);
+    }
+
+    @media (max-width: 640px) {
+      .bar-row { grid-template-columns: 105px 1fr 90px; }
+      article.container { padding: 1.75rem 1rem 3.5rem; }
+    }
+  </style>
+</head>
+<body>
+  <nav class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span>Spid3r Engineering Evaluation</span>
+      </div>
+      <div class="topbar-links">
+        <a href="#engines">Engines</a>
+        <a href="#benchmarks">Cross-Language</a>
+        <a href="#frontend">Lexer &amp; Parser</a>
+        <a href="#memory">Memory &amp; GC</a>
+        <a href="#concurrency">Concurrency</a>
+        <a href="#bottlenecks">5 Bottlenecks</a>
+        <a href="#verdict">Verdict</a>
+        <button class="theme-btn" id="themeToggle" type="button">Dark mode</button>
+      </div>
+    </div>
+  </nav>
+
+  <article class="container">
+    <header class="hero">
+      <span class="kicker">Performance &amp; Systems Audit</span>
+      <h1>Stress-Testing Spid3r v1.5.6: Three Engines, Cycle GC, Scaling Limits, and Five Hidden Bottlenecks</h1>
+      <p class="subtitle">
+        Before pulling the trigger on Phase 7, we pushed Spid3r through cold starts, 100K-line source files, 3 MiB JSON payloads,
+        cycle-heavy heaps, multi-threaded contention, and cross-language compute duels against Node.js 26 and Python 3.15.
+        Here is the unfiltered data—wins, warts, and exact source-level root causes.
+      </p>
+      <div class="meta-strip">
+        <span class="meta-pill">spid3r 1.5.6 (commit 95b4d4f)</span>
+        <span class="meta-pill">LLVM 23.1.0 ORC v2 + AOT</span>
+        <span class="meta-pill">Node.js v26.11.1</span>
+        <span class="meta-pill">Python 3.15.0</span>
+        <span class="meta-pill">Measured Dec 6, 2026 · Windows Host</span>
+      </div>
+    </header>
+
+    <div class="kpi-grid">
+      <div class="kpi good">
+        <div class="kpi-label">AOT 2M List Loop</div>
+        <div class="kpi-val">18.0 ms</div>
+        <div class="kpi-sub">21.1 MiB RSS · 4.1x faster &amp; 5x less RAM than Node.js 26</div>
+      </div>
+      <div class="kpi good">
+        <div class="kpi-label">3.06 MiB JSON Roundtrip</div>
+        <div class="kpi-val">35.5 ms</div>
+        <div class="kpi-sub">AOT end-to-end (38.4 MiB RSS) vs 52.3 ms Node / 68.8 ms Python</div>
+      </div>
+      <div class="kpi info">
+        <div class="kpi-label">Stage-0 Lex Throughput</div>
+        <div class="kpi-val">22.8 MB/s</div>
+        <div class="kpi-sub">Startup-subtracted on 1.04 MB corpus (55 ms median, includes JSON)</div>
+      </div>
+      <div class="kpi bad">
+        <div class="kpi-label">AOT 8-Thread Heap Churn</div>
+        <div class="kpi-val">-9.4x</div>
+        <div class="kpi-sub">Collapses 44 ms (1T) &rarr; 414 ms (8T); VM stays flat at 44 ms</div>
+      </div>
+    </div>
+
+    <p>
+      Most language benchmarks focus on one happy-path Fibonacci loop and declare victory. That hides how a runtime behaves
+      when you feed it multi-megabyte source files, polymorphic method loops, pathological regexes, cyclic object graphs,
+      or eight concurrent threads fighting over an allocator.
+    </p>
+    <p>
+      Spid3r v1.5.6 ships an unusually ambitious architecture in a single <code>15.64 MiB</code> Rust binary:
+      a tree-walk semantic oracle (<code>tree</code>), a register/decoded bytecode VM with a lazy <strong>LLVM 23 ORC v2 LLJIT</strong> tier (<code>vm</code>),
+      and an ahead-of-time native LLVM compiler (<code>yamc</code> / <code>build --release</code>), all backed by deterministic
+      reference counting plus cycle collection (<code>YamGC</code>).
+    </p>
+    <p>
+      Before advancing the roadmap into Phase 7, I ran a comprehensive, read-only stress audit directly against
+      <code>target/release/spid3r.exe</code> built from commit <code>95b4d4f</code>. Every number below was measured on real
+      executions and mapped back to exact lines in the Rust codebase.
+    </p>
+
+    <div class="toc">
+      <div class="toc-title">Article Contents</div>
+      <div class="toc-grid">
+        <a href="#methodology">0. Methodology &amp; Build Config</a>
+        <a href="#engines">1. Three Engines &amp; Cold Startup</a>
+        <a href="#benchmarks">2. Cross-Language Heavy Compute</a>
+        <a href="#jit-deep-dive">3. Inside Tier-1 ORC v2 JIT vs AOT</a>
+        <a href="#frontend">4. Lexer, Parser &amp; Hard Caps</a>
+        <a href="#memory">5. Cycle GC, RSS &amp; OOM Guardrails</a>
+        <a href="#concurrency">6. Multi-Threaded Scaling Shock</a>
+        <a href="#bottlenecks">7. Five Root Causes from Source</a>
+        <a href="#verdict">8. Verdict Before Phase 7</a>
+      </div>
+    </div>
+
+    <h2 id="methodology">0. Methodology &amp; Environment</h2>
+    <p>
+      To avoid self-timing illusions (Spid3r’s internal <code>now_ms()</code> has 1 ms quantization), every benchmark was wrapped
+      in an external Python harness measuring monotonic wall-clock latency via <code>time.perf_counter_ns()</code> and peak OS
+      process memory via Win32 <code>GetProcessMemoryInfo</code> (<code>PeakWorkingSetSize</code>).
+    </p>
+    <ul>
+      <li><strong>Compiler profile:</strong> <code>cargo build --release --features native</code> (<code>opt-level = 3</code>, <code>lto = "thin"</code>, <code>codegen-units = 1</code>, <code>overflow-checks = true</code> in <a href="Cargo.toml">Cargo.toml</a>).</li>
+      <li><strong>Baselines tested:</strong> <code>spid3r 1.5.6</code> (<code>tree</code>, <code>vm --jit=off|auto|eager</code>, and <code>build --release</code> AOT binaries), <code>Node.js v26.11.1</code>, and <code>Python 3.15.0</code>.</li>
+      <li><strong>Host disclosure:</strong> Shared Windows desktop (unpinned host). Single-run stress tests are marked as single observations; compute tables report medians across 3–7 repeats after 1–2 warmups.</li>
+    </ul>
+
+    <h2 id="engines">1. Cold Startup, Binary Footprint, and the JIT Tax</h2>
+    <p>
+      How much does each engine cost just to boot up, parse a no-op <code>fn main() { return 0; }</code>, and exit?
+      Cold starts determine whether a language feels snappy for CLI tools and short scripts.
+    </p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Engine / Flag</th>
+            <th class="num">Median Wall</th>
+            <th class="num">Min Wall</th>
+            <th class="num">Peak RSS</th>
+            <th>Takeaway</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>aot exe (--release)</code></td>
+            <td class="num win">6.30 ms</td>
+            <td class="num">5.95 ms</td>
+            <td class="num win">4.0 MiB</td>
+            <td>Compiled binary is <code>0.73 MiB</code> (build took <code>212 ms</code>, peak <code>26.1 MiB</code>)</td>
+          </tr>
+          <tr>
+            <td><code>vm --jit=auto</code> (default)</td>
+            <td class="num">10.30 ms</td>
+            <td class="num">10.02 ms</td>
+            <td class="num">10.8 MiB</td>
+            <td>Lazily skips LLVM ORC init until hot thresholds trigger</td>
+          </tr>
+          <tr>
+            <td><code>vm --jit=off</code></td>
+            <td class="num">10.54 ms</td>
+            <td class="num">10.16 ms</td>
+            <td class="num">10.8 MiB</td>
+            <td>Pure decoded bytecode interpreter</td>
+          </tr>
+          <tr>
+            <td><code>tree</code> (semantic oracle)</td>
+            <td class="num">10.66 ms</td>
+            <td class="num">9.95 ms</td>
+            <td class="num">10.6 MiB</td>
+            <td>Zero bytecode compilation; practically tied with VM on trivial files</td>
+          </tr>
+          <tr>
+            <td><code>vm --jit=eager</code></td>
+            <td class="num mid">20.40 ms</td>
+            <td class="num">20.26 ms</td>
+            <td class="num mid">26.2 MiB</td>
+            <td>Initializing LLVM 23 ORC v2 LLJIT adds <strong>+10 ms &amp; +15.4 MiB</strong> upfront</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>
+      Even when running a no-op script, Spid3r’s AOT executables start in <strong>6.3 ms in 4 MiB of RAM</strong>, and its VM beats
+      cold Node.js startup (~35–40 ms) by more than 3&times;. Setting <code>--jit=auto</code> cleanly shields short-lived scripts from
+      LLVM’s 10 ms / 15.4 MiB initialization bill. Note also that Spid3r’s built-in <code>spid3r bench --compare</code> CLI currently only
+      compares <code>tree</code> vs <code>vm</code>; on 5 runs, the VM beats the tree interpreter by <code>2.16x</code> on <code>arith</code>
+      (<code>29.5 ms</code> vs <code>63.7 ms</code>), <code>2.08x</code> on <code>methods</code> (<code>19.2 ms</code> vs <code>40.0 ms</code>), and
+      <code>1.70x</code> on <code>list</code> (<code>16.6 ms</code> vs <code>28.1 ms</code>).
+    </p>
+
+    <h2 id="benchmarks">2. Heavy Workloads: Spid3r vs Node.js 26 &amp; Python 3.15</h2>
+    <p>
+      Microbenchmarks under 20 ms are mostly process-spawn noise against V8. To compare true execution speed and memory
+      efficiency, I scaled four compute and data-structure workloads to 2M iterations / 300K keys / 150K primes / <code>fib(36)</code>,
+      plus a <strong>3.06 MiB JSON parse+stringify payload</strong> (30,000 structured user objects) and a 10,000-character ReDoS pattern.
+    </p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Workload</th>
+            <th class="num">Tree</th>
+            <th class="num">VM (<code>auto</code>)</th>
+            <th class="num">VM (<code>eager</code>)</th>
+            <th class="num">Spid3r AOT</th>
+            <th class="num">Node.js 26</th>
+            <th class="num">Python 3.15</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong><code>fib(36)</code></strong> <small>(recursive int)</small></td>
+            <td class="num slow">7283.7 ms<br><small>11.0 MiB</small></td>
+            <td class="num">245.6 ms<br><small>30.4 MiB</small></td>
+            <td class="num">292.1 ms<br><small>30.3 MiB</small></td>
+            <td class="num">181.5 ms<br><small>4.6 MiB</small></td>
+            <td class="num win">109.8 ms<br><small>38.4 MiB</small></td>
+            <td class="num">689.2 ms<br><small>11.2 MiB</small></td>
+          </tr>
+          <tr>
+            <td><strong><code>prime_150k</code></strong> <small>(trial div)</small></td>
+            <td class="num">172.9 ms<br><small>11.1 MiB</small></td>
+            <td class="num">38.9 ms<br><small>30.4 MiB</small></td>
+            <td class="num">35.5 ms<br><small>31.7 MiB</small></td>
+            <td class="num win">12.9 ms<br><small>4.6 MiB</small></td>
+            <td class="num">43.8 ms<br><small>38.9 MiB</small></td>
+            <td class="num">116.5 ms<br><small>11.2 MiB</small></td>
+          </tr>
+          <tr>
+            <td><strong><code>list_2M</code></strong> <small>(2M push + read)</small></td>
+            <td class="num">211.3 ms<br><small>43.0 MiB</small></td>
+            <td class="num">67.1 ms<br><small>57.3 MiB</small></td>
+            <td class="num">71.4 ms<br><small>63.1 MiB</small></td>
+            <td class="num win">18.0 ms<br><small>21.1 MiB</small></td>
+            <td class="num">74.4 ms<br><small>105.7 MiB</small></td>
+            <td class="num slow">272.8 ms<br><small>100.1 MiB</small></td>
+          </tr>
+          <tr>
+            <td><strong><code>map_300k</code></strong> <small>(str key r/w)</small></td>
+            <td class="num">176.7 ms<br><small>34.6 MiB</small></td>
+            <td class="num">145.1 ms<br><small>35.1 MiB</small></td>
+            <td class="num">149.6 ms<br><small>40.8 MiB</small></td>
+            <td class="num win">84.0 ms<br><small>44.4 MiB</small></td>
+            <td class="num slow">238.8 ms<br><small>101.4 MiB</small></td>
+            <td class="num">107.7 ms<br><small>44.5 MiB</small></td>
+          </tr>
+          <tr>
+            <td><strong>3.06 MiB JSON</strong> <small>(30K objs)</small></td>
+            <td class="num">45.5 ms<br><small>43.8 MiB</small></td>
+            <td class="num">45.1 ms<br><small>44.0 MiB</small></td>
+            <td class="num">—</td>
+            <td class="num win">35.5 ms<br><small>38.4 MiB</small></td>
+            <td class="num">52.3 ms<br><small>50.6 MiB</small></td>
+            <td class="num">68.8 ms<br><small>37.2 MiB</small></td>
+          </tr>
+          <tr>
+            <td><strong>2M <code>a.step(i)</code> calls</strong> <small>(1-arg method)</small></td>
+            <td class="num">457.8 ms<br><small>11.2 MiB</small></td>
+            <td class="num slow">367.4 ms<br><small>11.4 MiB</small></td>
+            <td class="num slow">376.5 ms<br><small>17.7 MiB</small></td>
+            <td class="num win">23.2 ms<br><small>4.7 MiB</small></td>
+            <td class="num">—</td>
+            <td class="num">—</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="chart-card">
+      <div class="chart-title">Visual Speed Comparison (Lower Wall Time = Faster)</div>
+      <div class="chart-sub">External wall-clock milliseconds across heavy single-threaded workloads</div>
+
+      <div class="bar-group">
+        <div class="bar-group-lbl"><span>list_2M (2M integer push + 2M indexed sum)</span><span>Spid3r AOT wins by 4.1x over Node</span></div>
+        <div class="bar-row"><span class="bar-name">Spid3r AOT</span><div class="bar-track"><div class="bar-fill aot" style="width: 6.6%"></div></div><span class="bar-num">18.0 ms · 21M</span></div>
+        <div class="bar-row"><span class="bar-name">Spid3r VM (auto)</span><div class="bar-track"><div class="bar-fill vm" style="width: 24.6%"></div></div><span class="bar-num">67.1 ms · 57M</span></div>
+        <div class="bar-row"><span class="bar-name">Node.js 26</span><div class="bar-track"><div class="bar-fill node" style="width: 27.3%"></div></div><span class="bar-num">74.4 ms · 106M</span></div>
+        <div class="bar-row"><span class="bar-name">Python 3.15</span><div class="bar-track"><div class="bar-fill py" style="width: 100%"></div></div><span class="bar-num">272.8 ms · 100M</span></div>
+      </div>
+
+      <div class="bar-group">
+        <div class="bar-group-lbl"><span>map_300k (300,000 dynamic string keys insert + lookup)</span><span>Spid3r AOT wins on latency</span></div>
+        <div class="bar-row"><span class="bar-name">Spid3r AOT</span><div class="bar-track"><div class="bar-fill aot" style="width: 35.2%"></div></div><span class="bar-num">84.0 ms · 44M</span></div>
+        <div class="bar-row"><span class="bar-name">Python 3.15</span><div class="bar-track"><div class="bar-fill py" style="width: 45.1%"></div></div><span class="bar-num">107.7 ms · 45M</span></div>
+        <div class="bar-row"><span class="bar-name">Spid3r VM (auto)</span><div class="bar-track"><div class="bar-fill vm" style="width: 60.8%"></div></div><span class="bar-num">145.1 ms · 35M</span></div>
+        <div class="bar-row"><span class="bar-name">Node.js 26</span><div class="bar-track"><div class="bar-fill node" style="width: 100%"></div></div><span class="bar-num">238.8 ms · 101M</span></div>
+      </div>
+
+      <div class="bar-group">
+        <div class="bar-group-lbl"><span>fib(36) (pure scalar call overhead + recursion)</span><span>V8 TurboFan still leads</span></div>
+        <div class="bar-row"><span class="bar-name">Node.js 26</span><div class="bar-track"><div class="bar-fill node" style="width: 15.9%"></div></div><span class="bar-num">109.8 ms · 38M</span></div>
+        <div class="bar-row"><span class="bar-name">Spid3r AOT</span><div class="bar-track"><div class="bar-fill aot" style="width: 26.3%"></div></div><span class="bar-num">181.5 ms · 5M</span></div>
+        <div class="bar-row"><span class="bar-name">Spid3r VM (auto)</span><div class="bar-track"><div class="bar-fill vm" style="width: 35.6%"></div></div><span class="bar-num">245.6 ms · 30M</span></div>
+        <div class="bar-row"><span class="bar-name">Python 3.15</span><div class="bar-track"><div class="bar-fill py" style="width: 100%"></div></div><span class="bar-num">689.2 ms · 11M</span></div>
+      </div>
+    </div>
+
+    <h3>Highlights Where Spid3r Shines</h3>
+    <ul>
+      <li><strong>Unboxed Lists &amp; Maps:</strong> In AOT, <code>list_2M</code> ran in <strong>18.0 ms</strong> (<code>10 ms</code> internal) with <strong>21.1 MiB</strong> RSS—roughly <strong>5&times; less memory</strong> than Node.js 26 (<code>105.7 MiB</code>) and Python 3.15 (<code>100.1 MiB</code>), thanks to unboxed <code>UListI64</code> / contiguous storage lowering.</li>
+      <li><strong>Native JSON &amp; Regex Safety:</strong> Parsing and re-serializing <code>3.06 MiB</code> of JSON took <code>15 ms</code> parse + <code>7 ms</code> stringify in Spid3r (faster end-to-end than Node’s <code>52.3 ms</code> and Python’s <code>68.8 ms</code>). Meanwhile, matching the classic exponential ReDoS pattern <code>(a+)+b</code> against 10,000 <code>'a'</code> characters + <code>'c'</code> finished in <strong>0 ms internal (11.2 ms wall)</strong> because Spid3r’s stdlib uses a linear-time zero-dependency Thompson NFA (<a href="src/stdlib/regex.rs">src/stdlib/regex.rs</a>) with static <code>MAX_REGEX_DEPTH = 512</code> and <code>MAX_REPEAT = 1000</code> guards.</li>
+      <li><strong>Runtime Prime Sieve:</strong> On <code>prime_150k</code>, Spid3r AOT’s internal compute time was <code>6 ms</code> (<code>12.9 ms</code> wall), matching Node.js’s V8 internal time (<code>6.4 ms</code>) while beating Python 3.15 (<code>99.5 ms</code>) by <strong>16&times;</strong>.</li>
+    </ul>
+
+    <h2 id="jit-deep-dive">3. Inside Tier-1 ORC v2 JIT vs AOT: Huge Wins, Surprising Traps</h2>
+    <p>
+      Running the official JIT benchmark suite (<code>benchmarks/spid3r/jit/</code>) alongside a custom object-method stress test
+      and a mixed <code>fib(32) + 10M loop</code> harness exposes a stark split in how Spid3r’s optimizer behaves:
+    </p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Benchmark</th>
+            <th class="num">VM <code>--jit=off</code></th>
+            <th class="num">VM <code>--jit=auto</code></th>
+            <th class="num">VM <code>--jit=eager</code></th>
+            <th class="num">AOT (<code>--release</code>)</th>
+            <th>Observation</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>bitwise_mix</code> (10M iters)</td>
+            <td class="num slow">3443.7 ms</td>
+            <td class="num mid">739.0 ms</td>
+            <td class="num win">50.4 ms</td>
+            <td class="num mid">123.1 ms</td>
+            <td>JIT eager is <strong>68x</strong> faster than Tier-0 &amp; <strong>2.4x</strong> faster than AOT!</td>
+          </tr>
+          <tr>
+            <td><code>loop10M</code> (<code>(i*3)^(i&gt;&gt;2)</code>)</td>
+            <td class="num">834 ms <small>(int)</small></td>
+            <td class="num">179 ms <small>(int)</small></td>
+            <td class="num win">10 ms <small>(int)</small></td>
+            <td class="num mid">80 ms <small>(int)</small></td>
+            <td>AOT is <strong>8x slower</strong> than <code>--jit=eager</code> on bitwise loop!</td>
+          </tr>
+          <tr>
+            <td><code>loop_osr</code> (20M iters)</td>
+            <td class="num">381.9 ms</td>
+            <td class="num">77.9 ms</td>
+            <td class="num">38.1 ms</td>
+            <td class="num win">17.6 ms</td>
+            <td>Without bitwise ops, AOT beats JIT eager by 2.2x</td>
+          </tr>
+          <tr>
+            <td><code>method_inline</code> (3M 0-arg calls)</td>
+            <td class="num">141.9 ms</td>
+            <td class="num">113.2 ms</td>
+            <td class="num win">24.6 ms</td>
+            <td class="num">33.6 ms</td>
+            <td>Speculative <code>InvokeLocal0</code> inlining shines under <code>eager</code></td>
+          </tr>
+          <tr>
+            <td><code>poly_obj</code> (2M 1-arg <code>a.step(i)</code>)</td>
+            <td class="num">367.8 ms</td>
+            <td class="num slow">367.4 ms</td>
+            <td class="num slow">376.5 ms</td>
+            <td class="num win">23.2 ms</td>
+            <td>1-arg method gets <strong>0% JIT speedup</strong>; AOT is <strong>16x</strong> faster</td>
+          </tr>
+          <tr>
+            <td><code>hot_calls</code></td>
+            <td class="num">28.6 ms</td>
+            <td class="num mid">41.0 ms</td>
+            <td class="num">29.1 ms</td>
+            <td class="num win">7.1 ms</td>
+            <td><code>auto</code> crosses late and pays ORC compile cost with no gain</td>
+          </tr>
+          <tr>
+            <td><code>recursion</code></td>
+            <td class="num">247.6 ms</td>
+            <td class="num">39.6 ms</td>
+            <td class="num">30.5 ms</td>
+            <td class="num win">16.5 ms</td>
+            <td>Tier-1 JIT cuts VM recursion time by 6–8x</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="callout amber">
+      <div class="callout-title">Key Anomaly Discovered</div>
+      How can the VM’s <code>--jit=eager</code> beat LLVM <code>--release</code> AOT by <strong>8&times;</strong> on <code>loop10M</code>
+      (<code>10 ms</code> vs <code>80 ms</code>) and <strong>2.4&times;</strong> on <code>bitwise_mix</code>, yet stay completely flat at
+      <code>376.5 ms</code> (0% speedup) on a trivial 1-argument object method loop? Both have exact architectural causes documented in Section 7.
+    </div>
+
+    <h2 id="frontend">4. Lexer, Parser &amp; Semantic Scaling — Plus Hard Guardrails</h2>
+    <p>
+      To test whether front-end passes exhibit quadratic blowups on big codebases, I generated valid synthetic <code>.matrix</code> files
+      from 1,000 lines (<code>0.05 MB</code>) to 100,000 lines (<code>5.72 MB</code>) and timed both tokenization (<code>tokens --json</code>)
+      and full parse + semantic analysis (<code>check</code>).
+    </p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Workload</th>
+            <th class="num">File Size</th>
+            <th class="num"><code>tokens --json</code></th>
+            <th class="num">Lex RSS</th>
+            <th class="num"><code>check</code> Wall</th>
+            <th class="num">Check RSS</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>1K lines</td>
+            <td class="num">0.05 MB</td>
+            <td class="num">15.6 ms (3.5 MB/s)</td>
+            <td class="num">13.4 MiB</td>
+            <td class="num">16.8 ms (3.2 MB/s)</td>
+            <td class="num">14.6 MiB</td>
+          </tr>
+          <tr>
+            <td>10K lines</td>
+            <td class="num">0.56 MB</td>
+            <td class="num">63.3 ms (8.8 MB/s)</td>
+            <td class="num">44.2 MiB</td>
+            <td class="num">80.6 ms (6.9 MB/s)</td>
+            <td class="num">60.3 MiB</td>
+          </tr>
+          <tr>
+            <td>50K lines</td>
+            <td class="num">2.84 MB</td>
+            <td class="num">282.9 ms (10.0 MB/s)</td>
+            <td class="num">184.7 MiB</td>
+            <td class="num">384.4 ms (7.4 MB/s)</td>
+            <td class="num">263.0 MiB</td>
+          </tr>
+          <tr>
+            <td>100K lines</td>
+            <td class="num">5.72 MB</td>
+            <td class="num">582.3 ms (9.8 MB/s)</td>
+            <td class="num mid">360.4 MiB</td>
+            <td class="num">789.4 ms (7.2 MB/s)</td>
+            <td class="num slow">516.2 MiB</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>
+      Runtime complexity is strictly <strong>O(N)</strong>—no quadratic parser stalls appeared even at 100,000 lines or on
+      <strong>2,500 string interpolation holes</strong> (<code>85.6 KB</code> lexed in <code>18.4 ms</code> and checked in <code>25.4 ms</code>),
+      even though the lexer recursively invokes the parser to validate interpolation holes.
+      However, memory amplification in the front-end is heavy: checking a <code>5.72 MB</code> file peaks at <strong>516.2 MiB RSS (~90 bytes per source byte)</strong>
+      because tokens and boxed AST nodes carry per-node <code>Span</code> metadata and heap-allocated <code>String</code>/<code>Box</code> fields.
+      (On the official pinned 1.04 MB corpus via <code>tools/bench/lex_bench.py</code>, Stage-0 <code>tokens --json</code> hits <code>55 ms</code>
+      median = <strong>22.66–22.92 MB/s</strong> startup-subtracted.)
+    </p>
+
+    <h3>Probed Compiler &amp; Runtime Hard Limits</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Guardrail</th>
+            <th>Configured Constant</th>
+            <th>Observed Behavior Under Stress</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Parenthesis nesting</td>
+            <td><code>MAX_PARSE_DEPTH = 64</code></td>
+            <td>Passes <code>30</code> nested parens; fails at <strong><code>31</code></strong> (<code>nesting deeper than 64 levels</code>)</td>
+            <td><span class="badge warn">Half Cap</span></td>
+          </tr>
+          <tr>
+            <td>Fluent method chain</td>
+            <td><code>MAX_EXPR_CHAIN = 512</code></td>
+            <td><code>505</code> <code>.add(1)</code> chains pass (<code>48.1 ms</code>); <code>515</code> rejected cleanly</td>
+            <td><span class="badge pass">Exact</span></td>
+          </tr>
+          <tr>
+            <td>Locals per function</td>
+            <td>Bytecode <code>u8</code> slots</td>
+            <td>Hard compile error above <code>255</code> locals in one function</td>
+            <td><span class="badge warn">Hard Cap</span></td>
+          </tr>
+          <tr>
+            <td>Recursion depth</td>
+            <td><code>MAX_CALL_DEPTH = 1,000</code></td>
+            <td>Catchable via <code>try/catch</code> in Tree, VM, and <strong>AOT</strong> (<code>dive(50000)</code> caught, <code>rc=0</code>)</td>
+            <td><span class="badge pass">Safe</span></td>
+          </tr>
+          <tr>
+            <td>Tier-1 JIT function size</td>
+            <td><code>MAX_JIT_INSTS = 2048</code><br><code>MAX_JIT_SLOTS = 48</code>, arity <code>8</code></td>
+            <td>Functions beyond these limits silently stay in Tier-0 interpreter</td>
+            <td><span class="badge warn">Silent Bailout</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2 id="memory">5. Memory Management, Cycle GC &amp; OOM Limits</h2>
+    <p>
+      Spid3r uses 16-byte stack/register values (<code>Value</code> / <code>Option&lt;Value&gt;</code>, <a href="src/value/mod.rs#L1997-L1999">src/value/mod.rs:1997</a>),
+      8-byte <code>ThinArcStr</code> with 7-byte inline SSO in the VM/Tree (15-byte SSO in AOT’s <code>ValueV2</code>),
+      and reference counting backed by an external mark-sweep cycle collector (<code>gc.rs</code>).
+    </p>
+    <ul>
+      <li><strong>Pure cyclic churn (100K node pairs = 200K cyclic objects):</strong> Reclaimed incrementally as allocations ran. VM finished in <code>134.1 ms</code> at just <strong>11.6 MiB peak RSS</strong> (only 1,056 cells left before explicit <code>gc_collect()</code>, 4 after; pause <code>0 ms</code>). Tree took <code>165.9 ms</code> at <code>11.4 MiB</code>.</li>
+      <li><strong>Retained live heap (200K live 2-element lists + 50K cyclic pairs):</strong> Peak RSS jumped to <strong>103.8 MiB</strong>, and calling <code>gc_collect()</code> triggered a <strong>77 ms stop-the-world pause</strong> sweeping <code>20,624</code> cycles. Because the cycle collector is non-generational, full sweep latency scales directly with retained live container count.</li>
+      <li><strong>Thread-activity pause behavior:</strong> In <a href="src/value/gc.rs#L1132-L1143">src/value/gc.rs:1132</a>, <code>maybe_collect()</code> only triggers when <code>sched::gc_quiescent()</code> returns true—meaning automatic cycle collection defers while worker threads remain continuously active.</li>
+      <li><strong>Memory limits (<code>SPID3R_INI</code> vs CLI):</strong> There is no <code>--max-mem</code> CLI flag (exit code <code>2</code>). Configuring <code>[runtime] memory_limit_mb = 32</code> via <code>SPID3R_INI</code> triggered a clean, catchable OOM in <strong>VM</strong> (<code>45.4 MiB</code> RSS) and <strong>Tree</strong> (<code>44.9 MiB</code> RSS), but was <strong>completely ignored by AOT binaries</strong> (allocated 200K objects, <code>855.6 MiB</code> RSS). Meanwhile, <code>[memory] allocation_cap_mb = 32</code> does not bound cumulative script heap in any engine; it only caps single-shot I/O and decompression buffers.</li>
+    </ul>
+
+    <h2 id="concurrency">6. Multi-Threaded Scaling: Compute Scales, AOT Heap Collapses</h2>
+    <p>
+      Spid3r VM spawns <code>10,000</code> lightweight tasks over a channel cleanly in <code>175.1 ms</code> (<code>76.4 MiB</code> RSS).
+      To measure true multicore scaling and lock contention, I ran two workloads from 1 to 8 spawned threads:
+      (1) pure integer compute (<code>5M</code> loop iterations per thread) and (2) heavy object/string churn (<code>200K</code> list + string allocations per thread).
+    </p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Workload &amp; Threads</th>
+            <th class="num">VM <code>auto</code> Wall (int)</th>
+            <th class="num">VM <code>eager</code> Wall (int)</th>
+            <th class="num">AOT Wall (int)</th>
+            <th class="num">AOT RSS</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Compute 5M &times; <strong>1T</strong> (5M total)</td>
+            <td class="num mid">81.6 ms (66ms)</td>
+            <td class="num mid">82.3 ms (63ms)</td>
+            <td class="num win">10.5 ms (3ms)</td>
+            <td class="num">4.8 MiB</td>
+          </tr>
+          <tr>
+            <td>Compute 5M &times; <strong>2T</strong> (10M total)</td>
+            <td class="num">56.7 ms (41ms)</td>
+            <td class="num">57.9 ms (39ms)</td>
+            <td class="num win">10.1 ms (3ms)</td>
+            <td class="num">4.8 MiB</td>
+          </tr>
+          <tr>
+            <td>Compute 5M &times; <strong>4T</strong> (20M total)</td>
+            <td class="num">45.3 ms (30ms)</td>
+            <td class="num">46.0 ms (27ms)</td>
+            <td class="num win">10.2 ms (3ms)</td>
+            <td class="num">4.8 MiB</td>
+          </tr>
+          <tr>
+            <td>Compute 5M &times; <strong>8T</strong> (40M total)</td>
+            <td class="num win">40.4 ms (25ms)</td>
+            <td class="num win">40.6 ms (22ms)</td>
+            <td class="num win">10.8 ms (3ms)</td>
+            <td class="num">4.8 MiB</td>
+          </tr>
+          <tr>
+            <td>Heap Churn 200K &times; <strong>1T</strong></td>
+            <td class="num">48.3 ms (35ms)</td>
+            <td class="num">53.8 ms (41ms)</td>
+            <td class="num">52.0 ms (44ms)</td>
+            <td class="num">4.9 MiB</td>
+          </tr>
+          <tr>
+            <td>Heap Churn 200K &times; <strong>2T</strong></td>
+            <td class="num">53.0 ms (41ms)</td>
+            <td class="num">55.8 ms (38ms)</td>
+            <td class="num">65.8 ms (57ms)</td>
+            <td class="num">5.1 MiB</td>
+          </tr>
+          <tr>
+            <td>Heap Churn 200K &times; <strong>4T</strong></td>
+            <td class="num">52.8 ms (40ms)</td>
+            <td class="num">57.5 ms (39ms)</td>
+            <td class="num mid">170.1 ms (159ms)</td>
+            <td class="num">5.4 MiB</td>
+          </tr>
+          <tr>
+            <td>Heap Churn 200K &times; <strong>8T</strong></td>
+            <td class="num win">56.5 ms (44ms)</td>
+            <td class="num">59.9 ms (43ms)</td>
+            <td class="num slow">427.5 ms (414ms)</td>
+            <td class="num">6.2 MiB</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="chart-card">
+      <div class="chart-title">The 8-Thread Inversion: Heap Allocation Churn (200K lists + strings / thread)</div>
+      <div class="chart-sub">Internal compute milliseconds as thread count rises from 1 to 8</div>
+      <div class="bar-group">
+        <div class="bar-row"><span class="bar-name">AOT 1 thread</span><div class="bar-track"><div class="bar-fill aot" style="width: 10.6%"></div></div><span class="bar-num">44 ms</span></div>
+        <div class="bar-row"><span class="bar-name">AOT 2 threads</span><div class="bar-track"><div class="bar-fill aot" style="width: 13.8%"></div></div><span class="bar-num">57 ms</span></div>
+        <div class="bar-row"><span class="bar-name">AOT 4 threads</span><div class="bar-track"><div class="bar-fill node" style="width: 38.4%"></div></div><span class="bar-num">159 ms</span></div>
+        <div class="bar-row"><span class="bar-name">AOT 8 threads</span><div class="bar-track"><div class="bar-fill danger" style="width: 100%"></div></div><span class="bar-num">414 ms (-9.4x)</span></div>
+        <div class="bar-row"><span class="bar-name">VM 8 threads</span><div class="bar-track"><div class="bar-fill vm" style="width: 10.6%"></div></div><span class="bar-num">44 ms (flat!)</span></div>
+      </div>
+    </div>
+
+    <p>
+      Look closely at two weird phenomena in that table:
+      First, on pure compute, **AOT shows zero lock contention**—even doing 40M iterations across 8 threads took the exact same
+      <code>~10.5 ms</code> wall (<code>3 ms</code> internal) as 1 thread. Meanwhile, the **VM got faster** when adding threads
+      (<code>66 ms &rarr; 25 ms</code>!), even when passing <code>--jit=eager</code>!
+      Second, on heap allocation, the VM scaled smoothly to 8 threads (<code>35 &rarr; 44 ms</code>), whereas **AOT fell off a cliff**
+      (<code>44 &rarr; 414 ms</code>). Inspecting the Rust runtime reveals why both happened.
+    </p>
+
+    <h2 id="bottlenecks">7. Forensic Root-Cause Analysis: Five Bottlenecks Found in Source</h2>
+
+    <div class="root-card">
+      <div class="root-head">
+        <span class="root-title">1. AOT Multithreaded Heap Contention &amp; Pool Shrinking (-9.4x at 8T)</span>
+        <span class="root-loc">src/native/rt.rs:734-806 · src/value/gc.rs:153 · src/value/collections/seq.rs:2589</span>
+      </div>
+      <p>
+        In single-threaded AOT code, short-lived heap values recycle smoothly through TLS pools. The moment <code>spid3r_spawn</code> calls
+        <code>mark_multithreaded()</code>:
+      </p>
+      <ul>
+        <li><code>sweep_aot_heap_now()</code> shrinks the AOT box free-pool cap down to <code>64</code> and triggers sweeps every <code>256</code> live boxes (<code>heap_limit = 256</code>).</li>
+        <li>Excess <code>Box&lt;Value&gt;</code> allocations churn directly through Windows <code>HeapAlloc</code>/<code>HeapFree</code> across all 8 threads concurrently.</li>
+        <li>Every sweep calls <code>gc::maybe_prune_dead_entries()</code>, which acquires the global <code>REGISTRY.try_lock()</code> mutex, while <code>effective_list_pool_cap()</code> drops from <code>512</code> to <code>32</code>.</li>
+      </ul>
+      <p>
+        The VM never wraps locals in <code>AOT_HEAP</code> <code>Box&lt;Value&gt;</code> slots—values sit directly inside per-VM <code>Vec&lt;Value&gt;</code> frames—so 8 VM threads bypass that entire bottleneck.
+      </p>
+    </div>
+
+    <div class="root-card">
+      <div class="root-head">
+        <span class="root-title">2. AOT Bitwise De-Unboxing Fallback (2.4x–8x Slower Than JIT Eager)</span>
+        <span class="root-loc">src/native/ir.rs:2674-2754 vs src/native/ir.rs:5395</span>
+      </div>
+      <p>
+        Spid3r’s parser desugars bitwise operators (<code>&amp;</code>, <code>|</code>, <code>^</code>, <code>&lt;&lt;</code>, <code>&gt;&gt;</code>) into
+        <code>Expr::Call("bit_and" | "bit_or" | "bit_xor" | "shl" | "shr", ...)</code>. Although AOT codegen’s <code>is_int_expr()</code>
+        explicitly emits single LLVM bitwise instructions for those names (line 5395), the earlier promotion pass
+        <code>analyze_int_locals_with_params()</code> calls <code>is_pure_int_expr_with_strs()</code> (lines 2725–2753).
+      </p>
+      <p>
+        <code>is_pure_int_expr_with_strs()</code> only checks user <code>raw_fns</code> for <code>Expr::Call</code> and <strong>does not whitelist bitwise calls</strong>.
+        As a result, any integer variable updated with bitwise math fails <code>LocalInt</code> unboxing and falls back to heap-boxed
+        <code>*mut Value</code> slots on every loop iteration. Additionally, AOT still disables parameter unboxing in <code>analyze_int_locals</code>
+        (<a href="src/native/ir.rs#L9131">line 9131</a>).
+      </p>
+    </div>
+
+    <div class="root-card">
+      <div class="root-head">
+        <span class="root-title">3. Tier-1 JIT Bails Out on 1+ Argument Methods &amp; Non-Scalar Values</span>
+        <span class="root-loc">src/vm/jit.rs:242-250 · src/vm/jit.rs:27-29,315</span>
+      </div>
+      <p>
+        Tier-1 ORC v2 LLJIT achieves near-native speeds on pure scalar loops and recursive integer calls (<code>fib(36)</code> speeds up <strong>17.5&times;</strong>),
+        and handles 0-arg leaf methods via speculative ClassId-guarded <code>InvokeLocal0</code> inlining (<code>method_inline</code> speeds up 5.8&times;).
+        However, <code>encode_scalar()</code> rejects anything beyond <code>Null | Bool | Int | Float</code>, and 1+ argument methods (<code>a.step(i)</code>)
+        have no JIT inlining path—forcing the entire 2M-iteration loop into the Tier-0 interpreter (<code>367.4 ms</code> vs AOT’s <code>23.2 ms</code>).
+        Chunk caps (<code>MAX_JIT_INSTS = 2048</code>, <code>MAX_JIT_SLOTS = 48</code>, <code>MAX_JIT_ARITY = 8</code>) likewise freeze large functions in Tier-0.
+      </p>
+    </div>
+
+    <div class="root-card">
+      <div class="root-head">
+        <span class="root-title">4. High OSR Threshold + <code>spawn</code> Silently Drops <code>--jit=eager</code></span>
+        <span class="root-loc">src/vm/mod.rs:4681,796 · src/vm/mod.rs:6842-6858</span>
+      </div>
+      <p>
+        In <code>--jit=auto</code>, <code>threshold_osr = 2,000,000</code> and <code>threshold_calls = 60,000</code> mean single-threaded loops burn
+        2 million iterations in Tier-0 before LLVM compiles the loop—costing ~688 ms on <code>bitwise_mix</code> alone because Tier-0 dispatches
+        desugared bitwise operators as stdlib calls.
+      </p>
+      <p>
+        Worse, inside <code>OpCode::Spawn</code> (<a href="src/vm/mod.rs#L4681">src/vm/mod.rs:4681</a>), <code>Vm::with_shared()</code> initializes
+        <code>jit_config: jit::JitConfig::default()</code> (<a href="src/vm/mod.rs#L796">line 796</a>) instead of inheriting the parent VM’s
+        <code>self.jit_config</code>. Thus <strong>every spawned task silently ignores <code>--jit=eager</code> or <code>--jit=off</code></strong> and runs as <code>--jit=auto</code>!
+        And because all 8 workers share one <code>DecodedChunk</code>’s <code>feedback</code> counter, 8 threads hit the 2M OSR threshold 8&times; sooner per thread—explaining
+        why 8 VM workers finished 40M total iterations in <code>25 ms</code> while 1 thread doing 5M took <code>66 ms</code>!
+      </p>
+    </div>
+
+    <div class="root-card">
+      <div class="root-head">
+        <span class="root-title">5. Parser Depth Double-Counting &amp; Front-End AST Weight</span>
+        <span class="root-loc">src/parser/mod.rs:1939,2317 · src/lexer/token.rs:229</span>
+      </div>
+      <p>
+        The parser advertises <code>MAX_PARSE_DEPTH = 64</code>, yet <code>((((1))))</code> fails at <strong>31 nested parentheses</strong>.
+        Both <code>parse_expr()</code> and <code>parse_unary()</code> increment <code>self.depth += 1</code> on every pass through an expression level,
+        burning two depth credits per parenthesized layer. Meanwhile, per-token and boxed AST node allocations leave <code>spid3r check</code>
+        using ~90&times; the source file size at 100K lines (<code>516.2 MiB</code> for <code>5.72 MB</code>).
+      </p>
+    </div>
+
+    <h2 id="verdict">8. Bottom-Line Readiness Verdict Before Phase 7</h2>
+
+    <div class="callout green">
+      <div class="callout-title">Where Spid3r Is Already Strong Today</div>
+      For <strong>single-process CLI tools, compiled AOT services, dense integer/list/map data processing, 3 MiB+ JSON pipelines,
+      and untrusted regex handling</strong>, Spid3r v1.5.6 is fast, memory-frugal, and resilient—outperforming Node.js 26 and Python 3.15
+      in AOT compute while matching C-extension speeds on JSON and collections at a fraction of V8’s memory footprint.
+    </div>
+
+    <div class="callout red">
+      <div class="callout-title">What You Should Fix First Before Betting Heavy Phase 7 Workloads On It</div>
+      <ol style="margin-bottom: 0;">
+        <li><strong>AOT multithreaded heap scaling:</strong> Raise multithreaded <code>AOT_HEAP</code> pool caps / reduce <code>REGISTRY.try_lock()</code> frequency during <code>sweep_aot_heap_now()</code> to eliminate the 9.4&times; 8-thread contention collapse.</li>
+        <li><strong>AOT bitwise <code>LocalInt</code> unboxing:</strong> Whitelist <code>bit_and</code>, <code>bit_or</code>, <code>bit_xor</code>, <code>shl</code>, and <code>shr</code> inside <code>is_pure_int_expr_with_strs()</code> so AOT matches or beats JIT on hashing, crypto-free bit mixing, and binary codecs.</li>
+        <li><strong>Propagate <code>jit_config</code> into <code>spawn</code>:</strong> Pass <code>self.jit_config</code> into <code>Vm::with_shared</code> so spawned workers honor <code>--jit=eager|off|auto</code> and custom <code>spid3r.ini</code> thresholds.</li>
+        <li><strong>Parser depth &amp; JIT threshold tuning:</strong> Avoid double-incrementing <code>self.depth</code> in unary/expr so 64 levels means 64 parens, and consider lowering default <code>threshold_osr</code> / <code>threshold_calls</code> (and widening 1-arg method JIT inlining).</li>
+      </ol>
+    </div>
+
+    <footer>
+      <p>
+        Generated directly from observed benchmarks and source inspection of Spid3r commit <code>95b4d4f</code>
+        (<a href="src/native/ir.rs">src/native/ir.rs</a>, <a href="src/native/rt.rs">src/native/rt.rs</a>,
+        <a href="src/vm/mod.rs">src/vm/mod.rs</a>, <a href="src/vm/jit.rs">src/vm/jit.rs</a>,
+        <a href="src/value/gc.rs">src/value/gc.rs</a>, <a href="src/parser/mod.rs">src/parser/mod.rs</a>).
+        All comparisons reflect unedited binaries running under identical external measurement harnesses.
+      </p>
+    </footer>
+  </article>
+
+  <script>
+    (function () {
+      const btn = document.getElementById("themeToggle");
+      const root = document.documentElement;
+      const saved = localStorage.getItem("spid3r_eval_theme");
+      if (saved === "dark" || (!saved && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
+        root.classList.add("dark");
+        btn.textContent = "Light mode";
+      }
+      btn.addEventListener("click", function () {
+        const isDark = root.classList.toggle("dark");
+        btn.textContent = isDark ? "Light mode" : "Dark mode";
+        localStorage.setItem("spid3r_eval_theme", isDark ? "dark" : "light");
+      });
+    })();
+  </script>
+</body>
+</html>

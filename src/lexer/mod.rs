@@ -22,6 +22,9 @@ pub struct Lexer<'a> {
     /// re-lexes it, which can capture and validate again; the cap keeps a
     /// pathological `{a{a{a...}}}` from recursing without bound.
     interp_depth: u32,
+    /// When `false` (`tokenize()`), skip allocating comment strings and token
+    /// byte-range arrays that the parser never consumes (`PARSE-1`).
+    collect_comments: bool,
 }
 
 /// How deep interpolation-hole validation may nest before a capture is
@@ -70,17 +73,31 @@ impl<'a> Lexer<'a> {
             ranges: Vec::new(),
             last_tok_start: start,
             interp_depth,
+            collect_comments: false,
         }
     }
 
-    pub fn tokenize(self) -> SpidResult<Vec<Token>> {
-        Ok(self.tokenize_with_comments()?.tokens)
+    pub fn tokenize(mut self) -> SpidResult<Vec<Token>> {
+        self.collect_comments = false;
+        let est = (self.src.len() / 5).max(16);
+        let mut out = Vec::with_capacity(est);
+        loop {
+            let tok = self.next_token()?;
+            let is_eof = tok.kind == TokenKind::Eof;
+            out.push(tok);
+            if is_eof {
+                return Ok(out);
+            }
+        }
     }
 
     /// Tokens plus everything the formatter needs that the parser ignores:
     /// comments in source order and each token's byte range in the source.
     pub fn tokenize_with_comments(mut self) -> SpidResult<Lexed> {
-        let mut out = Vec::new();
+        self.collect_comments = true;
+        let est = (self.src.len() / 5).max(16);
+        let mut out = Vec::with_capacity(est);
+        self.ranges.reserve(est);
         loop {
             let tok = self.next_token()?;
             let is_eof = tok.kind == TokenKind::Eof;
@@ -135,9 +152,11 @@ impl<'a> Lexer<'a> {
                         }
                         self.bump();
                     }
-                    let raw = String::from_utf8_lossy(&self.src[begin..self.pos]);
-                    let text = raw.trim_end_matches('\r').to_string();
-                    self.comments.push(Comment { line, col, text });
+                    if self.collect_comments {
+                        let raw = String::from_utf8_lossy(&self.src[begin..self.pos]);
+                        let text = raw.trim_end_matches('\r').to_string();
+                        self.comments.push(Comment { line, col, text });
+                    }
                 }
                 Some(b'/') if self.peek_at(1) == Some(b'/') => {
                     let (line, col) = (self.line, self.col);
@@ -148,9 +167,11 @@ impl<'a> Lexer<'a> {
                         }
                         self.bump();
                     }
-                    let raw = String::from_utf8_lossy(&self.src[begin..self.pos]);
-                    let text = raw.trim_end_matches('\r').to_string();
-                    self.comments.push(Comment { line, col, text });
+                    if self.collect_comments {
+                        let raw = String::from_utf8_lossy(&self.src[begin..self.pos]);
+                        let text = raw.trim_end_matches('\r').to_string();
+                        self.comments.push(Comment { line, col, text });
+                    }
                 }
                 Some(b'/') if self.peek_at(1) == Some(b'*') => {
                     let (line, col) = (self.line, self.col);
@@ -173,8 +194,10 @@ impl<'a> Lexer<'a> {
                             "unterminated block comment",
                         ));
                     }
-                    let text = String::from_utf8_lossy(&self.src[begin..self.pos]).into_owned();
-                    self.comments.push(Comment { line, col, text });
+                    if self.collect_comments {
+                        let text = String::from_utf8_lossy(&self.src[begin..self.pos]).into_owned();
+                        self.comments.push(Comment { line, col, text });
+                    }
                 }
                 _ => return Ok(()),
             }

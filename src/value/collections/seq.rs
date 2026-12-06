@@ -2578,7 +2578,7 @@ pub fn recycle_aborted_list_arc(
 #[inline]
 fn effective_map_pool_cap() -> usize {
     if crate::value::is_multithreaded() {
-        64
+        256
     } else {
         MAP_POOL_CAP
     }
@@ -2586,11 +2586,7 @@ fn effective_map_pool_cap() -> usize {
 
 #[inline]
 fn effective_list_pool_cap() -> usize {
-    if crate::value::is_multithreaded() {
-        32
-    } else {
-        LIST_POOL_CAP
-    }
+    LIST_POOL_CAP
 }
 
 #[inline]

@@ -62,7 +62,7 @@ impl Default for JitConfig {
         Self {
             mode: JitMode::Auto,
             threshold_calls: 60_000,
-            threshold_osr: 2_000_000,
+            threshold_osr: 250_000,
             code_cache_mb: 64,
         }
     }
@@ -83,7 +83,7 @@ impl JitConfig {
             .get("jit.threshold_osr")
             .and_then(|s| s.trim().parse::<u32>().ok())
             .map(|n| n.max(1))
-            .unwrap_or(2_000_000);
+            .unwrap_or(250_000);
         let code_cache_mb = cfg
             .get("jit.code_cache_mb")
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -810,6 +810,8 @@ struct InlinedMethodPlan {
     method_dec: Arc<DecodedChunk>,
     depths: Vec<Option<usize>>,
     max_slots: usize,
+    /// Optional caller local slot passed as argument 1 (`InvokeLocal1`).
+    arg1_slot: Option<u16>,
     /// `(method_name_cidx, outer_hoisted_jit_slot)`
     field_map: Vec<(u16, u16)>,
 }
@@ -1899,8 +1901,8 @@ fn emit_ir_body(
                     continue;
                 }
             }
-            DecodedOp::InvokeLocal0 => {
-                // Speculative monomorphic 0-arg leaf method inlining (`Phase 4`).
+            DecodedOp::InvokeLocal0 | DecodedOp::InvokeLocal1 => {
+                // Speculative monomorphic 0- or 1-arg leaf method inlining (`Phase 4` + `PERF-JIT1`).
                 let deopt_bb = make_deopt_bb(b, orig_ip, depth, None);
                 b.position_at_end(bb);
                 let Some(plan) = inlined_methods.iter().find(|m| m.pc == pc) else {
@@ -1912,6 +1914,11 @@ fn emit_ir_body(
                     let hs = hf.jit_slot as usize;
                     b.store(b.load_i64(slot_tags[hs]), tmp_f_tags[k]);
                     b.store(b.load_i64(slot_vals[hs]), tmp_f_vals[k]);
+                }
+                if let Some(arg1) = plan.arg1_slot {
+                    let a1 = arg1 as usize;
+                    b.store(b.load_i64(slot_tags[a1]), m_slot_tags[1]);
+                    b.store(b.load_i64(slot_vals[a1]), m_slot_vals[1]);
                 }
                 let m_len = plan.method_dec.insts.len();
                 let m_done_bb = b.append_block(func, &format!("im_done_{pc}"));
@@ -1965,6 +1972,20 @@ fn emit_ir_body(
                             };
                             b.store(b.load_i64(m_slot_tags[md - 1]), tmp_f_tags[k]);
                             b.store(b.load_i64(m_slot_vals[md - 1]), tmp_f_vals[k]);
+                        }
+                        DecodedOp::FieldAugLocalPop if min.a == 0 => {
+                            let Some(k) = find_tmp_field(min.b) else {
+                                m_ok = false;
+                                break;
+                            };
+                            let bk = BinKind::from_u8(min.aux);
+                            guard_int(b, b.load_i64(tmp_f_tags[k]), deopt_bb);
+                            guard_int(b, b.load_i64(m_slot_tags[md - 1]), deopt_bb);
+                            let lv = b.load_i64(tmp_f_vals[k]);
+                            let rv = b.load_i64(m_slot_vals[md - 1]);
+                            let res = emit_i64_binop(b, bk, lv, rv, deopt_bb);
+                            b.store(b.const_i64(JIT_TAG_INT), tmp_f_tags[k]);
+                            b.store(res, tmp_f_vals[k]);
                         }
                         DecodedOp::IntConst => {
                             let c = plan.method_dec.int_consts[min.a as usize];
@@ -2333,9 +2354,10 @@ type LeafMethodAnalysis = (Vec<Option<usize>>, usize, Vec<(u16, u16)>);
 
 /// Analyze a 0-arg leaf method on `self` (slot 0) for speculative inlining inside an OSR loop.
 #[cfg(feature = "native")]
-fn analyze_leaf_method_0(
+fn analyze_leaf_method(
     method_chunk: &Chunk,
     method_dec: &DecodedChunk,
+    entry_arity: usize,
     field_resolver: &dyn Fn(&str) -> Option<u16>,
 ) -> Option<LeafMethodAnalysis> {
     let m_len = method_dec.insts.len();
@@ -2343,8 +2365,8 @@ fn analyze_leaf_method_0(
         return None;
     }
     let mut depths: Vec<Option<usize>> = vec![None; m_len];
-    let mut worklist: Vec<(usize, usize)> = vec![(0, 1)]; // slot 0 = self
-    let mut max_slots = 1usize;
+    let mut worklist: Vec<(usize, usize)> = vec![(0, entry_arity)]; // slot 0 = self, 1.. = args
+    let mut max_slots = entry_arity;
     let mut field_cidx_to_idx: Vec<(u16, u16)> = Vec::new();
 
     while let Some((pc, depth)) = worklist.pop() {
@@ -2373,8 +2395,8 @@ fn analyze_leaf_method_0(
                     field_cidx_to_idx.push((ins.b, fidx));
                 }
             }
-            DecodedOp::FieldSetLocalPop if ins.a == 0 => {
-                if depth < 2 {
+            DecodedOp::FieldSetLocalPop | DecodedOp::FieldAugLocalPop if ins.a == 0 => {
+                if depth <= entry_arity {
                     return None;
                 }
                 let name = match method_chunk.constants.get(ins.b as usize) {
@@ -2459,7 +2481,7 @@ fn analyze_leaf_method_0(
 
         let (pop, push) = match ins.op {
             DecodedOp::FieldGetLocal => (0, 1),
-            DecodedOp::FieldSetLocalPop => (1, 0),
+            DecodedOp::FieldSetLocalPop | DecodedOp::FieldAugLocalPop => (1, 0),
             _ => stack_effect(ins),
         };
         if depth < pop {
@@ -2658,7 +2680,7 @@ where
                     bitwise_call_pcs.push((pc, BitwiseCallSite { kind, gidx }));
                     push_guard(JitEntryGuard::BitwiseGlobal { gidx, kind });
                 }
-                DecodedOp::CallGlobal1 | DecodedOp::InvokeLocal0 => {
+                DecodedOp::CallGlobal1 | DecodedOp::InvokeLocal0 | DecodedOp::InvokeLocal1 => {
                     callee_stack.push(None);
                 }
                 DecodedOp::CallGlobal1CmpConstJump => {
@@ -2698,6 +2720,7 @@ where
     struct PendingMethod {
         pc: usize,
         obj_slot: u16,
+        arg1_slot: Option<u16>,
         class_id: u64,
         method: Arc<crate::value::VmFunc>,
         method_dec: Arc<DecodedChunk>,
@@ -2800,14 +2823,22 @@ where
                     });
                 }
             }
-            DecodedOp::InvokeLocal0 => {
+            DecodedOp::InvokeLocal0 | DecodedOp::InvokeLocal1 => {
                 if (ins.a as usize) >= header_depth {
                     return None;
                 }
+                let is_arg1 = ins.op == DecodedOp::InvokeLocal1;
+                let expected_arity = if is_arg1 { 2 } else { 1 };
+                if is_arg1 {
+                    if (ins.d as usize) >= depth {
+                        return None;
+                    }
+                    mark_r(ins.d as usize, &mut read_mask);
+                }
                 if !pending_methods.iter().any(|m| m.pc == pc) {
                     let (class_id, method, class) = lookup_invoke0(ins.a, ins.b)?;
-                    if method.arity != 1
-                        || method.min_arity != 1
+                    if method.arity != expected_arity
+                        || method.min_arity != expected_arity
                         || method.own_upvalues != 0
                         || !method.upvalues.is_empty()
                     {
@@ -2819,13 +2850,16 @@ where
                         .get_or_init(|| super::decode::DecodedChunk::compile(&method.chunk))
                         .as_ref()?
                         .clone();
-                    let (md, m_max, f_map) =
-                        analyze_leaf_method_0(&method.chunk, &method_dec, &|fname| {
-                            class.slot_index.get(fname).map(|&idx| idx as u16)
-                        })?;
+                    let (md, m_max, f_map) = analyze_leaf_method(
+                        &method.chunk,
+                        &method_dec,
+                        expected_arity,
+                        &|fname| class.slot_index.get(fname).map(|&idx| idx as u16),
+                    )?;
                     pending_methods.push(PendingMethod {
                         pc,
                         obj_slot: ins.a,
+                        arg1_slot: is_arg1.then_some(ins.d),
                         class_id,
                         method,
                         method_dec,
@@ -2940,7 +2974,7 @@ where
         }
 
         let (pop, push) = match ins.op {
-            DecodedOp::InvokeLocal0 => (0, 1),
+            DecodedOp::InvokeLocal0 | DecodedOp::InvokeLocal1 => (0, 1),
             _ => stack_effect(ins),
         };
         if depth < pop {
@@ -3030,6 +3064,7 @@ where
                 method_dec: pm.method_dec,
                 depths: pm.depths,
                 max_slots: pm.max_slots,
+                arg1_slot: pm.arg1_slot,
                 field_map: fmap,
             });
         }
@@ -3695,5 +3730,82 @@ fn main() {
         assert_eq!(tr2, off2);
         assert_eq!(tr2, auto2);
         assert_eq!(tr2, eag2);
+
+        // 3. PERF-JIT1: 1-arg leaf method with compound field assign (`self.total += ...`)
+        // compiles into OSR native code and rolls back cleanly on overflow.
+        let arg1_src = r#"
+class Acc {
+    public let total: int;
+    fn new() { self.total = 0; }
+    public fn step(self, x: int) {
+        self.total += (x * 3 + 1) % 97;
+    }
+}
+fn main() {
+    let a = new Acc();
+    let i = 0;
+    while i < 2000 {
+        a.step(i);
+        i += 1;
+    }
+    return a.total % 10000;
+}
+"#;
+        let (tr3, off3, auto3, eag3, _prog3) = run_all_modes(arg1_src, "perf_jit1_arg1.matrix");
+        assert_eq!(tr3, off3);
+        assert_eq!(tr3, auto3);
+        assert_eq!(tr3, eag3);
+        #[cfg(feature = "native")]
+        if is_available() {
+            let main_fn = _prog3
+                .chunk
+                .functions
+                .iter()
+                .find(|f| f.name.as_deref() == Some("main"))
+                .unwrap();
+            let main_dec = main_fn.chunk.decoded.get().unwrap().as_ref().unwrap();
+            let compiled_osr = main_dec
+                .osr_entries
+                .iter()
+                .filter(|(_, cell)| matches!(cell.get(), Some(OsrCacheSlot::Compiled(_))))
+                .count();
+            assert!(
+                compiled_osr >= 1,
+                "expected InvokeLocal1+FieldAugLocalPop loop to OSR-compile, got {compiled_osr}"
+            );
+        }
+
+        let arg1_ovf = r#"
+class AccMax {
+    public let total: int;
+    fn new() { self.total = 9223372036854775800; }
+    public fn step(self, x: int) {
+        self.total += x;
+    }
+}
+fn main() {
+    let a = new AccMax();
+    let i = 1;
+    let caught = 0;
+    try {
+        while i < 10 {
+            a.step(i);
+            i += 1;
+        }
+    } catch (e) {
+        caught = 1;
+    }
+    // 1+2+3=6 -> MAX-1, then +4 overflows at i=4 leaving total==MAX-1.
+    if caught == 1 && i == 4 && a.total == 9223372036854775806 {
+        return 88;
+    }
+    return 0;
+}
+"#;
+        let (tr4, off4, auto4, eag4, _) = run_all_modes(arg1_ovf, "perf_jit1_arg1_ovf.matrix");
+        assert_eq!(tr4, 88);
+        assert_eq!(tr4, off4);
+        assert_eq!(tr4, auto4);
+        assert_eq!(tr4, eag4);
     }
 }

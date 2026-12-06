@@ -59,121 +59,169 @@ fn vis_str(v: Vis) -> &'static str {
 
 // ------------------------------------------------------------------- tokens
 
+/// Stream JSON-escaped string directly into a writer (`PARSE-1`: avoids per-token String allocs).
+fn write_jstr<W: std::io::Write>(s: &str, w: &mut W) -> std::io::Result<()> {
+    w.write_all(b"\"")?;
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: Option<&[u8]> = match b {
+            b'"' => Some(b"\\\""),
+            b'\\' => Some(b"\\\\"),
+            b'\n' => Some(b"\\n"),
+            b'\r' => Some(b"\\r"),
+            b'\t' => Some(b"\\t"),
+            0..=0x1F => None,
+            _ => continue,
+        };
+        if start < i {
+            w.write_all(&bytes[start..i])?;
+        }
+        if let Some(e) = esc {
+            w.write_all(e)?;
+        } else {
+            write!(w, "\\u{:04x}", b)?;
+        }
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        w.write_all(&bytes[start..])?;
+    }
+    w.write_all(b"\"")
+}
+
+/// Stream the token stream JSON directly to a writer (`PARSE-1`: byte-identical to
+/// `tokens_to_json` without allocating a giant output String on multi-MB sources).
+pub fn write_tokens_json<W: std::io::Write>(
+    file: &str,
+    toks: &[Token],
+    w: &mut W,
+) -> std::io::Result<()> {
+    w.write_all(b"{\"file\":")?;
+    write_jstr(file, w)?;
+    write!(w, ",\"count\":{},\"tokens\":[", toks.len())?;
+    for (i, t) in toks.iter().enumerate() {
+        if i > 0 {
+            w.write_all(b",")?;
+        }
+        write_token_json(t, w)?;
+    }
+    w.write_all(b"]}\n")
+}
+
+fn write_token_json<W: std::io::Write>(t: &Token, w: &mut W) -> std::io::Result<()> {
+    w.write_all(b"{\"kind\":")?;
+    match &t.kind {
+        TokenKind::Int(n) => write!(w, "\"Int\",\"value\":{}", n)?,
+        TokenKind::BigIntLit(digits) => {
+            w.write_all(b"\"BigIntLit\",\"value\":")?;
+            write_jstr(digits, w)?;
+        }
+        TokenKind::Float(x) => write!(w, "\"Float\",\"value\":{}", x)?,
+        TokenKind::Str(s) => {
+            w.write_all(b"\"Str\",\"value\":")?;
+            write_jstr(s, w)?;
+        }
+        TokenKind::InterpStr(pieces) => {
+            w.write_all(b"\"InterpStr\",\"pieces\":[")?;
+            for (i, p) in pieces.iter().enumerate() {
+                if i > 0 {
+                    w.write_all(b",")?;
+                }
+                match p {
+                    InterpPiece::Lit(text) => {
+                        w.write_all(b"{\"lit\":")?;
+                        write_jstr(text, w)?;
+                        w.write_all(b"}")?;
+                    }
+                    InterpPiece::Path(path) => {
+                        w.write_all(b"{\"path\":[")?;
+                        for (j, seg) in path.iter().enumerate() {
+                            if j > 0 {
+                                w.write_all(b",")?;
+                            }
+                            write_jstr(seg, w)?;
+                        }
+                        w.write_all(b"]}")?;
+                    }
+                    InterpPiece::Hole(text) => {
+                        w.write_all(b"{\"hole\":")?;
+                        write_jstr(text, w)?;
+                        w.write_all(b"}")?;
+                    }
+                }
+            }
+            w.write_all(b"]")?;
+        }
+        TokenKind::Ident(name) => {
+            w.write_all(b"\"Ident\",\"value\":")?;
+            write_jstr(name, w)?;
+        }
+        TokenKind::Kw(k) => {
+            w.write_all(b"\"Kw\",\"value\":")?;
+            write_jstr(k.as_str(), w)?;
+        }
+        TokenKind::Plus => w.write_all(b"\"Plus\"")?,
+        TokenKind::Minus => w.write_all(b"\"Minus\"")?,
+        TokenKind::Star => w.write_all(b"\"Star\"")?,
+        TokenKind::Slash => w.write_all(b"\"Slash\"")?,
+        TokenKind::Percent => w.write_all(b"\"Percent\"")?,
+        TokenKind::EqEq => w.write_all(b"\"EqEq\"")?,
+        TokenKind::BangEq => w.write_all(b"\"BangEq\"")?,
+        TokenKind::Lt => w.write_all(b"\"Lt\"")?,
+        TokenKind::Le => w.write_all(b"\"Le\"")?,
+        TokenKind::Gt => w.write_all(b"\"Gt\"")?,
+        TokenKind::Ge => w.write_all(b"\"Ge\"")?,
+        TokenKind::Assign => w.write_all(b"\"Assign\"")?,
+        TokenKind::At => w.write_all(b"\"At\"")?,
+        TokenKind::PlusEq => w.write_all(b"\"PlusEq\"")?,
+        TokenKind::MinusEq => w.write_all(b"\"MinusEq\"")?,
+        TokenKind::StarEq => w.write_all(b"\"StarEq\"")?,
+        TokenKind::SlashEq => w.write_all(b"\"SlashEq\"")?,
+        TokenKind::PercentEq => w.write_all(b"\"PercentEq\"")?,
+        TokenKind::LParen => w.write_all(b"\"LParen\"")?,
+        TokenKind::RParen => w.write_all(b"\"RParen\"")?,
+        TokenKind::LBrace => w.write_all(b"\"LBrace\"")?,
+        TokenKind::RBrace => w.write_all(b"\"RBrace\"")?,
+        TokenKind::LBracket => w.write_all(b"\"LBracket\"")?,
+        TokenKind::RBracket => w.write_all(b"\"RBracket\"")?,
+        TokenKind::Comma => w.write_all(b"\"Comma\"")?,
+        TokenKind::Colon => w.write_all(b"\"Colon\"")?,
+        TokenKind::Semi => w.write_all(b"\"Semi\"")?,
+        TokenKind::Dot => w.write_all(b"\"Dot\"")?,
+        TokenKind::Arrow => w.write_all(b"\"Arrow\"")?,
+        TokenKind::Amp => w.write_all(b"\"Amp\"")?,
+        TokenKind::AmpAmp => w.write_all(b"\"AmpAmp\"")?,
+        TokenKind::Pipe => w.write_all(b"\"Pipe\"")?,
+        TokenKind::PipePipe => w.write_all(b"\"PipePipe\"")?,
+        TokenKind::Caret => w.write_all(b"\"Caret\"")?,
+        TokenKind::Tilde => w.write_all(b"\"Tilde\"")?,
+        TokenKind::DotDot => w.write_all(b"\"DotDot\"")?,
+        TokenKind::Shl => w.write_all(b"\"Shl\"")?,
+        TokenKind::Shr => w.write_all(b"\"Shr\"")?,
+        TokenKind::Question => w.write_all(b"\"Question\"")?,
+        TokenKind::QuestionDot => w.write_all(b"\"QuestionDot\"")?,
+        TokenKind::QuestionQuestion => w.write_all(b"\"QuestionQuestion\"")?,
+        TokenKind::FatArrow => w.write_all(b"\"FatArrow\"")?,
+        TokenKind::IntMinMagnitude => w.write_all(b"\"IntMinMagnitude\"")?,
+        TokenKind::Eof => w.write_all(b"\"Eof\"")?,
+    }
+    write!(
+        w,
+        ",\"line\":{},\"col\":{},\"len\":{}}}",
+        t.span.line, t.span.col, t.span.len
+    )
+}
+
 /// The token stream as JSON: `{"file":…,"count":…,"tokens":[…]}`. Payloads are
 /// the lexer's model values (a `Str` carries the decoded string, a `Float` its
 /// f64), not the source spelling — the payload is what every backend consumes,
 /// so the payload is the parity contract.
 pub fn tokens_to_json(file: &str, toks: &[Token]) -> String {
-    let mut out = String::with_capacity(64 + toks.len() * 48);
-    out.push_str("{\"file\":");
-    out.push_str(&jstr(file));
-    out.push_str(",\"count\":");
-    out.push_str(&toks.len().to_string());
-    out.push_str(",\"tokens\":[");
-    for (i, t) in toks.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        token_json(t, &mut out);
-    }
-    out.push_str("]}\n");
-    out
-}
-
-fn token_json(t: &Token, out: &mut String) {
-    out.push_str("{\"kind\":");
-    match &t.kind {
-        TokenKind::Int(n) => {
-            out.push_str(&format!("\"Int\",\"value\":{}", n));
-        }
-        TokenKind::BigIntLit(digits) => {
-            out.push_str(&format!("\"BigIntLit\",\"value\":{}", jstr(digits)));
-        }
-        TokenKind::Float(x) => {
-            out.push_str(&format!("\"Float\",\"value\":{}", x));
-        }
-        TokenKind::Str(s) => {
-            out.push_str(&format!("\"Str\",\"value\":{}", jstr(s)));
-        }
-        TokenKind::InterpStr(pieces) => {
-            out.push_str("\"InterpStr\",\"pieces\":[");
-            for (i, p) in pieces.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                match p {
-                    InterpPiece::Lit(text) => out.push_str(&format!("{{\"lit\":{}}}", jstr(text))),
-                    InterpPiece::Path(path) => {
-                        out.push_str("{\"path\":[");
-                        for (i, seg) in path.iter().enumerate() {
-                            if i > 0 {
-                                out.push(',');
-                            }
-                            out.push_str(&jstr(seg));
-                        }
-                        out.push_str("]}");
-                    }
-                    InterpPiece::Hole(text) => {
-                        out.push_str(&format!("{{\"hole\":{}}}", jstr(text)))
-                    }
-                }
-            }
-            out.push(']');
-        }
-        TokenKind::Ident(name) => {
-            out.push_str(&format!("\"Ident\",\"value\":{}", jstr(name)));
-        }
-        TokenKind::Kw(k) => {
-            out.push_str(&format!("\"Kw\",\"value\":{}", jstr(k.as_str())));
-        }
-        TokenKind::Plus => out.push_str("\"Plus\""),
-        TokenKind::Minus => out.push_str("\"Minus\""),
-        TokenKind::Star => out.push_str("\"Star\""),
-        TokenKind::Slash => out.push_str("\"Slash\""),
-        TokenKind::Percent => out.push_str("\"Percent\""),
-        TokenKind::EqEq => out.push_str("\"EqEq\""),
-        TokenKind::BangEq => out.push_str("\"BangEq\""),
-        TokenKind::Lt => out.push_str("\"Lt\""),
-        TokenKind::Le => out.push_str("\"Le\""),
-        TokenKind::Gt => out.push_str("\"Gt\""),
-        TokenKind::Ge => out.push_str("\"Ge\""),
-        TokenKind::Assign => out.push_str("\"Assign\""),
-        TokenKind::At => out.push_str("\"At\""),
-        TokenKind::PlusEq => out.push_str("\"PlusEq\""),
-        TokenKind::MinusEq => out.push_str("\"MinusEq\""),
-        TokenKind::StarEq => out.push_str("\"StarEq\""),
-        TokenKind::SlashEq => out.push_str("\"SlashEq\""),
-        TokenKind::PercentEq => out.push_str("\"PercentEq\""),
-        TokenKind::LParen => out.push_str("\"LParen\""),
-        TokenKind::RParen => out.push_str("\"RParen\""),
-        TokenKind::LBrace => out.push_str("\"LBrace\""),
-        TokenKind::RBrace => out.push_str("\"RBrace\""),
-        TokenKind::LBracket => out.push_str("\"LBracket\""),
-        TokenKind::RBracket => out.push_str("\"RBracket\""),
-        TokenKind::Comma => out.push_str("\"Comma\""),
-        TokenKind::Colon => out.push_str("\"Colon\""),
-        TokenKind::Semi => out.push_str("\"Semi\""),
-        TokenKind::Dot => out.push_str("\"Dot\""),
-        TokenKind::Arrow => out.push_str("\"Arrow\""),
-        TokenKind::Amp => out.push_str("\"Amp\""),
-        TokenKind::AmpAmp => out.push_str("\"AmpAmp\""),
-        TokenKind::Pipe => out.push_str("\"Pipe\""),
-        TokenKind::PipePipe => out.push_str("\"PipePipe\""),
-        TokenKind::Caret => out.push_str("\"Caret\""),
-        TokenKind::Tilde => out.push_str("\"Tilde\""),
-        TokenKind::DotDot => out.push_str("\"DotDot\""),
-        TokenKind::Shl => out.push_str("\"Shl\""),
-        TokenKind::Shr => out.push_str("\"Shr\""),
-        TokenKind::Question => out.push_str("\"Question\""),
-        TokenKind::QuestionDot => out.push_str("\"QuestionDot\""),
-        TokenKind::QuestionQuestion => out.push_str("\"QuestionQuestion\""),
-        TokenKind::FatArrow => out.push_str("\"FatArrow\""),
-        TokenKind::IntMinMagnitude => out.push_str("\"IntMinMagnitude\""),
-        TokenKind::Eof => out.push_str("\"Eof\""),
-    }
-    out.push(',');
-    span_fields(&t.span, out);
-    out.push('}');
+    let mut buf = Vec::with_capacity(64 + toks.len() * 48);
+    let _ = write_tokens_json(file, toks, &mut buf);
+    // SAFETY: `write_tokens_json` writes valid UTF-8 ASCII JSON and UTF-8 `&str` slices only.
+    String::from_utf8(buf).unwrap_or_default()
 }
 
 // ----------------------------------------------------------------- the AST

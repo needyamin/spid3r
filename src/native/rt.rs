@@ -324,6 +324,46 @@ thread_local! {
     /// Tracks recently allocated heap container count so `json_parse` reclaims dead
     /// trees into thread-local container pools before pool starvation occurs.
     static CONTAINER_ALLOC_PRESSURE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Throttle global `REGISTRY.try_lock()` pruning across concurrent AOT sweeps (`PERF-MT1`).
+    static MT_PRUNE_TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Thread-local cached `NativeCtx` (`PERF-MT1`): eliminates global `SCHED.lock()`
+    /// mutex serialization and `Arc<Scheduler>` refcount cache-line bouncing across
+    /// concurrent AOT worker threads calling stdlib natives.
+    static TLS_NATIVE_CTX: RefCell<Option<NativeCtx>> = const { RefCell::new(None) };
+}
+
+/// Borrow a thread-local `NativeCtx` without locking global `SCHED` or cloning
+/// `Arc<Scheduler>` per call (`PERF-MT1`). Re-entrant safe via shared `RefCell::borrow`.
+#[inline]
+fn with_native_ctx<R>(f: impl FnOnce(&NativeCtx) -> R) -> R {
+    let mut f = Some(f);
+    if let Ok(Some(val)) = TLS_NATIVE_CTX.try_with(|cell| {
+        let needs_init = match cell.try_borrow() {
+            Ok(b) => match b.as_ref() {
+                Some(ctx) => ctx.sched.is_stopped(),
+                None => true,
+            },
+            Err(_) => return None,
+        };
+        if needs_init {
+            if let Ok(mut b) = cell.try_borrow_mut() {
+                *b = Some(NativeCtx {
+                    sched: Scheduler::shared(),
+                });
+            } else {
+                return None;
+            }
+        }
+        let b = cell.borrow();
+        let ctx = b.as_ref().unwrap();
+        Some((f.take().unwrap())(ctx))
+    }) {
+        return val;
+    }
+    let ctx = NativeCtx {
+        sched: Scheduler::shared(),
+    };
+    (f.take().unwrap())(&ctx)
 }
 
 /// Snapshot of allocation accounting counters (current thread + process-wide).
@@ -732,7 +772,11 @@ fn sweep_aot_heap_now() {
     });
     let live_slice = &live_small[..live_small_len];
     let free_cap = if crate::value::is_multithreaded() {
-        64
+        // PERF-MT1: match default `heap_limit` (512) so tight allocation loops on
+        // worker threads recycle `Box<Value>` boxes entirely from TLS instead of
+        // hammering the OS allocator lock every sweep (`spid3r_spawn` trims to 64
+        // when each task completes).
+        512
     } else {
         ARENA_SLAB_LEN
     };
@@ -783,7 +827,14 @@ fn sweep_aot_heap_now() {
         });
     }
     if crate::value::is_multithreaded() {
-        crate::value::gc::maybe_prune_dead_entries();
+        let tick = MT_PRUNE_TICK.with(|c| {
+            let next = c.get().wrapping_add(1);
+            c.set(next);
+            next
+        });
+        if (tick & 15) == 0 {
+            crate::value::gc::maybe_prune_dead_entries();
+        }
     }
 }
 
@@ -802,7 +853,7 @@ pub extern "C" fn spid3r_gc_safepoint() {
         return;
     }
     let cfg_thresh = crate::value::gc::gc_threshold();
-    let heap_limit = if cfg_thresh > 0 { cfg_thresh } else { 256 };
+    let heap_limit = if cfg_thresh > 0 { cfg_thresh } else { 512 };
     let heap_due = AOT_HEAP.with(|h| h.borrow().live.len() >= heap_limit)
         || CONTAINER_ALLOC_PRESSURE.with(|c| c.get() >= 2048);
     let has_rope_history = AOT_ROPE.with(|r| !r.borrow().history.is_empty());
@@ -1875,6 +1926,18 @@ fn concat_str_v2(lv: ValueV2, rv: ValueV2) -> Option<ValueV2> {
     direct_total.flatten()
 }
 
+/// Check active `runtime.memory_limit_mb` in AOT throwing trampolines (`MEM-1`).
+/// Zero-cost single relaxed atomic load when unlimited (`cap == 0`).
+#[inline(always)]
+fn check_aot_mem_cap() -> Option<String> {
+    let cap = crate::budget::active_mem_cap_mb();
+    if cap == 0 {
+        None
+    } else {
+        crate::value::gc::check_memory_cap(cap)
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn spid3r_binop(out: *mut ValueV2, l: *const ValueV2, r: *const ValueV2, op: i64) {
     let (op, inplace_dunder) = match binop_and_inplace_from_u8(op as u8) {
@@ -1943,6 +2006,10 @@ pub extern "C" fn spid3r_binop(out: *mut ValueV2, l: *const ValueV2, r: *const V
             BinOp::Ge => ValueV2::from_bool(a >= b),
         };
         write_out(out, res);
+        return;
+    }
+    if let Some(msg) = check_aot_mem_cap() {
+        write_out(out, rt_throw_v2(&msg));
         return;
     }
     if op == BinOp::Add {
@@ -2299,6 +2366,26 @@ fn try_fast_native_call_1(
             write_out(out, cancel_guard(v));
             return true;
         }
+    } else if std::ptr::fn_addr_eq(n.func, crate::stdlib::inline_len_impl()) {
+        let arg0 = read_v2(arg0_ptr);
+        if let Some(len) = with_str_v2(arg0, |s| {
+            if s.is_ascii() {
+                s.len()
+            } else {
+                s.chars().count()
+            }
+        }) {
+            write_out(out, cancel_guard(ValueV2::from_int(len as i64)));
+            return true;
+        }
+        if let Some(val) = deref_heap(arg0) {
+            let res = match collections::len_of(val) {
+                Ok(n) => ValueV2::from_int(n as i64),
+                Err(msg) => rt_throw_v2(&msg),
+            };
+            write_out(out, cancel_guard(res));
+            return true;
+        }
     } else if n.name == "json_write" {
         if let Some(write_bytes_fn) = JSON_WRITE_BYTES_HOOK.get() {
             let arg0 = read_v2(arg0_ptr);
@@ -2438,10 +2525,8 @@ fn spid3r_call_non_cfn(fv: ValueV2, argc: usize, argv: *const *const ValueV2) ->
             let func = n.func;
             // SAFETY: AOT codegen passes a valid argv array of length argc containing initialized ValueV2 pointers.
             let args = unsafe { args_vec(argc, argv) };
-            let ctx = NativeCtx {
-                sched: Scheduler::shared(),
-            };
-            match func(&ctx, args) {
+            let res = with_native_ctx(|ctx| func(ctx, args));
+            match res {
                 Ok(v) => from_value_v2(v),
                 Err(msg) => rt_throw_v2(&msg),
             }
@@ -2450,10 +2535,8 @@ fn spid3r_call_non_cfn(fv: ValueV2, argc: usize, argv: *const *const ValueV2) ->
             let func = n.func.clone();
             // SAFETY: AOT codegen passes a valid argv array of length argc containing initialized ValueV2 pointers.
             let args = unsafe { args_vec(argc, argv) };
-            let ctx = NativeCtx {
-                sched: Scheduler::shared(),
-            };
-            match func(&ctx, args) {
+            let res = with_native_ctx(|ctx| func(ctx, args));
+            match res {
                 Ok(v) => from_value_v2(v),
                 Err(msg) => rt_throw_v2(&msg),
             }
@@ -2632,7 +2715,10 @@ fn make_fn_inner(
 /// non-recursive scalars (matching `collections::construct("list", ...)`).
 #[no_mangle]
 pub extern "C" fn spid3r_list_new(out: *mut ValueV2, argc: usize, argv: *const *const ValueV2) {
-    let mut items = Vec::with_capacity(argc);
+    let (arc, mut items) = crate::value::collections::seq::checkout_pooled_list();
+    if items.capacity() < argc {
+        items.reserve(argc - items.len());
+    }
     let mut all_scalar = true;
     for i in 0..argc {
         // SAFETY: AOT codegen passes `argc` initialized `*const ValueV2` argument pointers.
@@ -2644,10 +2730,9 @@ pub extern "C" fn spid3r_list_new(out: *mut ValueV2, argc: usize, argv: *const *
         items.push(v);
     }
     let list = if all_scalar {
-        Value::List(crate::value::new_untracked_ref(
-            crate::value::collections::VecData::from_items_untracked(items),
-        ))
+        crate::value::collections::seq::commit_pooled_list(arc, items)
     } else {
+        crate::value::collections::seq::push_pooled_list(arc);
         Value::List(crate::value::new_ref(
             crate::value::collections::VecData::from_items(items),
         ))
@@ -3357,18 +3442,8 @@ impl collections::CallbackHost for NativeCallbackHost {
                 drop(frame_vals);
                 res
             }
-            Value::Native(n) => {
-                let ctx = crate::value::NativeCtx {
-                    sched: crate::sched::Scheduler::shared(),
-                };
-                (n.func)(&ctx, args)
-            }
-            Value::NativeClosure(n) => {
-                let ctx = crate::value::NativeCtx {
-                    sched: crate::sched::Scheduler::shared(),
-                };
-                (n.func)(&ctx, args)
-            }
+            Value::Native(n) => with_native_ctx(|ctx| (n.func)(ctx, args)),
+            Value::NativeClosure(n) => with_native_ctx(|ctx| (n.func)(ctx, args)),
             Value::CClass(c) => {
                 let r = construct_cinstance(c.clone(), args);
                 if spid3r_threw() != 0 {
@@ -4109,6 +4184,7 @@ pub extern "C" fn spid3r_list_push_new_list(
 #[no_mangle]
 pub extern "C" fn spid3r_list_push(out: *mut ValueV2, obj: *const ValueV2, val: *const ValueV2) {
     if let Some(Value::List(d) | Value::VecDyn(d)) = deref_heap(read_v2(obj)) {
+        let cap_mb = crate::budget::active_mem_cap_mb();
         let owned = to_owned_v2(val);
         let non_scalar = !collections::seq::is_non_recursive_scalar(&owned);
         if non_scalar {
@@ -4116,12 +4192,19 @@ pub extern "C" fn spid3r_list_push(out: *mut ValueV2, obj: *const ValueV2, val: 
         }
         let track_self = {
             let mut g = crate::value::lock_ref(d);
-            let nt = non_scalar && g.needs_track_for(&owned);
+            let nt = (non_scalar && g.needs_track_for(&owned))
+                || (cap_mb > 0 && !g.gc_tracked && (g.len() & 255) == 0);
             g.push_item(owned);
             nt
         };
         if track_self {
             crate::value::gc::track(d.clone());
+        }
+        if cap_mb > 0 {
+            if let Some(msg) = crate::value::gc::check_memory_cap(cap_mb) {
+                write_out(out, rt_throw_v2(&msg));
+                return;
+            }
         }
         write_out(out, ValueV2::NULL);
         return;
@@ -5452,7 +5535,13 @@ pub extern "C" fn spid3r_map_set(
             Err(e) => Err(e),
         };
         match res {
-            Ok(()) => write_out(out, ValueV2::NULL),
+            Ok(()) => {
+                if let Some(msg) = check_aot_mem_cap() {
+                    write_out(out, rt_throw_v2(&msg));
+                } else {
+                    write_out(out, ValueV2::NULL);
+                }
+            }
             Err(msg) => write_out(out, rt_throw_v2(&msg)),
         }
         return;
@@ -6104,6 +6193,9 @@ pub extern "C" fn spid3r_rt_start_freestanding(entry: extern "C" fn(*mut ValueV2
 }
 
 fn run_program(entry: extern "C" fn(*mut ValueV2)) -> i32 {
+    let cfg = crate::config::snapshot();
+    let (_wall, mem_limit) = crate::budget::run_limits(&cfg);
+    let _limit_guard = crate::budget::ActiveLimitGuard::enter(None, None, mem_limit.as_ref());
     let _active = crate::sched::enter_active();
     let mut entry_out = ValueV2::NULL;
     entry(&mut entry_out);

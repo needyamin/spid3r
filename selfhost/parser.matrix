@@ -1553,6 +1553,9 @@ fn parse_as(st) {
 }
 
 fn parse_unary(st) {
+    if not (at_kw(st, "await") or at_kw(st, "spawn") or at_kw(st, "not") or at_c(st, K_TILDE) or at_c(st, K_MINUS)) {
+        return parse_postfix(st);
+    }
     if st[4] >= MAX_PARSE_DEPTH {
         perr(st, "nesting deeper than " + string(MAX_PARSE_DEPTH) + " levels");
     }

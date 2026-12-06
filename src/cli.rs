@@ -3502,7 +3502,11 @@ fn cmd_tokens(args: &[String]) -> Result<i32, Diagnostic> {
     let (src, file_name) = read_source(&file)?;
     let toks = crate::lexer::Lexer::new(&src, file_name.clone()).tokenize()?;
     if json {
-        print!("{}", crate::oracle::tokens_to_json(&file_name, &toks));
+        use std::io::Write;
+        let stdout = std::io::stdout();
+        let mut w = std::io::BufWriter::with_capacity(64 * 1024, stdout.lock());
+        let _ = crate::oracle::write_tokens_json(&file_name, &toks, &mut w);
+        let _ = w.flush();
     } else {
         println!("{} tokens", toks.len());
     }

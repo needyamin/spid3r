@@ -274,8 +274,14 @@ pub enum DecodedOp {
     FieldSetPop,
     /// `GetLocal obj_slot; Rotate 2; FieldSet name_cidx; Pop` (`a = obj_slot`, `b = name_cidx`, `c = field_pic_idx`).
     FieldSetLocalPop,
+    /// `GetLocal obj_slot; Dup; FieldGet name_cidx; Rotate 3; IAdd|ISub|IMul|IDiv|IMod; FieldSet name_cidx; Pop`
+    /// (`a = obj_slot`, `b = name_cidx`, `c = field_pic_idx`, `aux = BinKind as u8`).
+    FieldAugLocalPop,
     /// `GetLocal obj_slot; Invoke name_cidx 0` (`a = obj_slot`, `b = name_cidx`, `c = invoke_site_idx`, `ext = byte_len`).
     InvokeLocal0,
+    /// `GetLocal obj_slot; GetLocal arg1_slot; Invoke name_cidx 1`
+    /// (`a = obj_slot`, `b = name_cidx`, `c = invoke_site_idx`, `d = arg1_slot`, `ext = byte_len`).
+    InvokeLocal1,
     /// `Invoke name_cidx argc` (`a = name_cidx`, `b = invoke_site_idx`, `aux = argc`, `ext = byte_len`).
     Invoke,
     /// `GetUpvalue idx` (`a = upval_idx`).
@@ -1354,6 +1360,36 @@ impl DecodedChunk {
                 }
             }
 
+            // 11a1. FieldAugLocalPop (7 instructions):
+            //   GetLocal obj; Dup; FieldGet name; Rotate 3; IAdd|ISub|IMul|IDiv|IMod; FieldSet name; Pop
+            if k + 6 < raw.len()
+                && raw[k].op == OpCode::GetLocal
+                && raw[k + 1].op == OpCode::Dup
+                && raw[k + 2].op == OpCode::FieldGet
+                && raw[k + 3].op == OpCode::Rotate
+                && raw[k + 3].a_u8 == 3
+                && raw[k + 5].op == OpCode::FieldSet
+                && raw[k + 5].a_u16 == raw[k + 2].a_u16
+                && raw[k + 6].op == OpCode::Pop
+                && no_internal_targets(&raw[k..], 7, &targets)
+            {
+                if let Some(bk) = bin_of(raw[k + 4].op) {
+                    let pic_idx = alloc_field_pic();
+                    insts.push(DecodedInst {
+                        orig_ip,
+                        op: DecodedOp::FieldAugLocalPop,
+                        aux: bk as u8,
+                        a: raw[k].a_u8 as u16,
+                        b: raw[k + 2].a_u16,
+                        c: pic_idx,
+                        d: 0,
+                        ext: 0,
+                    });
+                    k += 7;
+                    continue;
+                }
+            }
+
             // 11a2. FieldSetLocalPop (4 instructions): GetLocal obj; Rotate 2; FieldSet name; Pop
             if k + 3 < raw.len()
                 && raw[k].op == OpCode::GetLocal
@@ -1395,6 +1431,30 @@ impl DecodedChunk {
                     b: raw[k + 1].a_u8 as u16,
                     c: 0,
                     d: 0,
+                    ext: byte_len,
+                });
+                k += 3;
+                continue;
+            }
+
+            // 11c. InvokeLocal1 (3 instructions): GetLocal obj; GetLocal arg1; Invoke name 1
+            if k + 2 < raw.len()
+                && raw[k].op == OpCode::GetLocal
+                && raw[k + 1].op == OpCode::GetLocal
+                && raw[k + 2].op == OpCode::Invoke
+                && raw[k + 2].b_u8 == 1
+                && no_internal_targets(&raw[k..], 3, &targets)
+            {
+                let site_idx = alloc_invoke_site();
+                let byte_len = (raw[k].len + raw[k + 1].len + raw[k + 2].len) as u16;
+                insts.push(DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::InvokeLocal1,
+                    aux: 1,
+                    a: raw[k].a_u8 as u16,
+                    b: raw[k + 2].a_u16,
+                    c: site_idx,
+                    d: raw[k + 1].a_u8 as u16,
                     ext: byte_len,
                 });
                 k += 3;
@@ -2348,6 +2408,7 @@ impl DecodedChunk {
                         | DecodedOp::FieldSet
                         | DecodedOp::FieldSetPop
                         | DecodedOp::FieldSetLocalPop
+                        | DecodedOp::FieldAugLocalPop
                         | DecodedOp::ReturnFalse
                         | DecodedOp::ReturnTrue
                         | DecodedOp::ReturnLocal

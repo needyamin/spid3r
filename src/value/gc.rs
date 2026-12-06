@@ -32,14 +32,14 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::value::collections::{
-    BagData, BinTreeData, BstData, DequeData, GraphData, HashTableData, HeapData, ListData,
-    MapData, MatrixData, PrioQueueData, QueueData, RefBoxData, RingData, SetData, StackData,
-    TrieData, VecData, VectorData,
+    BagData, BinTreeData, BstData, DequeData, FxHashMap, FxHashSet, GraphData, HashTableData,
+    HeapData, ListData, MapData, MatrixData, PrioQueueData, QueueData, RefBoxData, RingData,
+    SetData, StackData, TrieData, VecData, VectorData,
 };
 use crate::value::{CompiledInstanceData, InstanceData, Value, VmInstanceData};
 
@@ -742,7 +742,7 @@ fn for_each_cell_id(v: &Value, f: &mut dyn FnMut(usize)) {
 pub fn live_cells() -> usize {
     flush_local_registry();
     let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::with_capacity_and_hasher(reg.len(), Default::default());
     reg.retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
     reg.len()
 }
@@ -755,7 +755,7 @@ pub fn collect() -> usize {
     // Snapshot live entries (weak handles only — never upgrade during counting).
     let snapshot: Vec<(usize, Weak<dyn Any + Send + Sync>, TraceFn, ClearFn)> = {
         let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::with_capacity_and_hasher(reg.len(), Default::default());
         reg.retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
         reg.iter()
             .map(|e| (e.id, e.weak.clone(), e.trace, e.clear))
@@ -774,46 +774,49 @@ pub fn collect() -> usize {
         .map(|(_, w, _, _)| w.strong_count())
         .collect();
 
-    let mut index: HashMap<usize, usize> = HashMap::with_capacity(n);
+    let mut index: FxHashMap<usize, usize> =
+        FxHashMap::with_capacity_and_hasher(n, Default::default());
     for (i, (id, _, _, _)) in snapshot.iter().enumerate() {
         index.insert(*id, i);
     }
 
-    // Count internal edges and build the adjacency for marking.
+    // Count internal edges and build a flat CSR adjacency list (`MEM-1`: avoids
+    // 3×N per-cell heap Vec allocations during large-heap mark-sweep pauses).
     let mut internal = vec![0usize; n];
-    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for i in 0..n {
-        if let Some(arc) = snapshot[i].1.upgrade() {
-            let mut value_children: Vec<usize> = Vec::new();
-            let mut cell_children: Vec<usize> = Vec::new();
-            (snapshot[i].2)(
+    let mut edge_offsets: Vec<usize> = Vec::with_capacity(n + 1);
+    let mut edge_targets: Vec<usize> = Vec::with_capacity(n);
+    let mut scratch_val_cids: Vec<usize> = Vec::with_capacity(16);
+    let mut scratch_cell_cids: Vec<usize> = Vec::with_capacity(4);
+    edge_offsets.push(0);
+    for snap in &snapshot {
+        if let Some(arc) = snap.1.upgrade() {
+            scratch_val_cids.clear();
+            scratch_cell_cids.clear();
+            (snap.2)(
                 &arc,
                 &mut |v: &Value| {
-                    for_each_cell_id(v, &mut |cid| value_children.push(cid));
+                    for_each_cell_id(v, &mut |cid| scratch_val_cids.push(cid));
                 },
                 &mut |cid: usize| {
                     // Non-`Value` children (a closure's environment, a class's
                     // method cells) carry the same strong refs as `Value` ones.
-                    cell_children.push(cid);
+                    scratch_cell_cids.push(cid);
                 },
             );
-            let mut child_ids = value_children;
-            child_ids.extend(cell_children);
-            let mut kids: Vec<usize> = Vec::with_capacity(child_ids.len());
-            for cid in child_ids {
+            for &cid in scratch_val_cids.iter().chain(scratch_cell_cids.iter()) {
                 if let Some(&j) = index.get(&cid) {
                     internal[j] += 1;
-                    kids.push(j);
+                    edge_targets.push(j);
                 }
             }
-            edges[i] = kids;
         }
+        edge_offsets.push(edge_targets.len());
     }
 
     // Roots = cells held from outside the tracked set (external > 0). Mark all
     // cells reachable from a root through internal edges.
     let mut marked = vec![false; n];
-    let mut stack: Vec<usize> = Vec::new();
+    let mut stack: Vec<usize> = Vec::with_capacity(n.min(4096));
     for i in 0..n {
         if strong[i] > internal[i] {
             marked[i] = true;
@@ -821,7 +824,9 @@ pub fn collect() -> usize {
         }
     }
     while let Some(i) = stack.pop() {
-        for &j in &edges[i] {
+        let start = edge_offsets[i];
+        let end = edge_offsets[i + 1];
+        for &j in &edge_targets[start..end] {
             if !marked[j] {
                 marked[j] = true;
                 stack.push(j);
@@ -844,7 +849,7 @@ pub fn collect() -> usize {
 
     // Prune the cells that just died.
     let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::with_capacity_and_hasher(reg.len(), Default::default());
     reg.retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
     // Amortized re-arm (F-4): the next automatic collection waits until this
     // many more cells have been allocated, scaled to what survived this pass,
@@ -852,9 +857,14 @@ pub fn collect() -> usize {
     // for a linear build) while churny garbage keeps the 1024 baseline.
     NEXT_GC.store(n.saturating_sub(freed).max(1024), Ordering::Relaxed);
     drop(reg);
-    // The collection pass just walked every cell: refresh the heap estimate
-    // for `runtime.memory_limit_mb` at no extra walk cost.
-    rescan_memory();
+    // Refresh the heap estimate immediately only when `runtime.memory_limit_mb`
+    // is armed; otherwise mark stale so `collect()` avoids a second full pass
+    // over every live cell (`MEM-1`).
+    if crate::budget::active_mem_cap_mb() > 0 {
+        rescan_memory();
+    } else {
+        LAST_MEM_SCAN_MS.store(i64::MIN, Ordering::Relaxed);
+    }
     freed
 }
 
@@ -962,7 +972,7 @@ fn rescan_memory() {
     let mut total = 0usize;
     {
         let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::with_capacity_and_hasher(reg.len(), Default::default());
         reg.retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
         for e in reg.iter() {
             let Some(arc) = e.weak.upgrade() else {
@@ -1137,8 +1147,16 @@ pub fn maybe_collect() {
     } else {
         allocs >= NEXT_GC.load(Ordering::Relaxed)
     };
-    if due && auto_enabled() && crate::sched::gc_quiescent() {
-        collect();
+    if due && auto_enabled() {
+        if crate::sched::gc_quiescent() {
+            collect();
+        } else {
+            // MEM-1: while worker threads are active, full cycle mark-sweep
+            // must wait for quiescence, so flush local entries and prune dead
+            // weak handles instead of letting REGISTRY grow unchecked.
+            flush_local_registry();
+            maybe_prune_dead_entries();
+        }
     }
 }
 

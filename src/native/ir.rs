@@ -2730,6 +2730,18 @@ fn is_pure_int_expr_with_strs(
         } if type_args.is_empty() => {
             if let Expr::Ident(fn_name, _) = &**callee {
                 if !shadowed.contains(fn_name) {
+                    if args.len() == 2
+                        && matches!(
+                            fn_name.as_str(),
+                            "bit_and" | "bit_or" | "bit_xor" | "shl" | "shr"
+                        )
+                    {
+                        return is_pure_int_expr_with_strs(
+                            &args[0], int_vars, ulists, str_vars, raw_fns, shadowed,
+                        ) && is_pure_int_expr_with_strs(
+                            &args[1], int_vars, ulists, str_vars, raw_fns, shadowed,
+                        );
+                    }
                     if let Some(rproto) = raw_fns.get(fn_name) {
                         if rproto.ret.as_ref().and_then(is_scalar_type_expr) == Some("int")
                             && rproto.params.len() == args.len()
@@ -9166,6 +9178,23 @@ impl<'ctx> Ir<'ctx> {
                 ) && self.is_hybrid_int_expr(l)
                     && self.is_hybrid_int_expr(r)
             }
+            Expr::Call {
+                callee,
+                type_args,
+                args,
+                ..
+            } if type_args.is_empty() && args.len() == 2 => {
+                if let Expr::Ident(name, _) = &**callee {
+                    matches!(
+                        name.as_str(),
+                        "bit_and" | "bit_or" | "bit_xor" | "shl" | "shr"
+                    ) && self.is_unshadowed_builtin(name)
+                        && self.is_hybrid_int_expr(&args[0])
+                        && self.is_hybrid_int_expr(&args[1])
+                } else {
+                    false
+                }
+            }
             _ => false,
         }
     }
@@ -9186,6 +9215,11 @@ impl<'ctx> Ir<'ctx> {
             Expr::Binary { l, r, .. } => {
                 self.collect_hybrid_leaves(l, out);
                 self.collect_hybrid_leaves(r, out);
+            }
+            Expr::Call { args, .. } => {
+                for a in args {
+                    self.collect_hybrid_leaves(a, out);
+                }
             }
             _ => {}
         }
@@ -9252,6 +9286,20 @@ impl<'ctx> Ir<'ctx> {
                 let a = self.hybrid_i64(l, vals)?;
                 let b = self.hybrid_i64(r, vals)?;
                 self.emit_i64_binop(a, b, *op)
+            }
+            Expr::Call { callee, args, .. } if args.len() == 2 => {
+                if let Expr::Ident(name, _) = &**callee {
+                    let a = self.hybrid_i64(&args[0], vals)?;
+                    let b = self.hybrid_i64(&args[1], vals)?;
+                    let rhs_const = if let Expr::Int(k, _) = &args[1] {
+                        Some(*k)
+                    } else {
+                        None
+                    };
+                    self.emit_i64_bitop_vals(name, a, b, rhs_const)
+                } else {
+                    Err(self.err("internal: non-int call in hybrid arm"))
+                }
             }
             _ => Err(self.err("internal: non-int expr in hybrid arm")),
         }
@@ -11586,14 +11634,29 @@ impl<'ctx> Ir<'ctx> {
     ) -> IrResult<inkwell::values::IntValue<'ctx>> {
         let a = self.compile_expr_i64(lhs_expr)?;
         let b = self.compile_expr_i64(rhs_expr)?;
+        let rhs_const = if let Expr::Int(k, _) = rhs_expr {
+            Some(*k)
+        } else {
+            None
+        };
+        self.emit_i64_bitop_vals(name, a, b, rhs_const)
+    }
+
+    fn emit_i64_bitop_vals(
+        &mut self,
+        name: &str,
+        a: inkwell::values::IntValue<'ctx>,
+        b: inkwell::values::IntValue<'ctx>,
+        rhs_const: Option<i64>,
+    ) -> IrResult<inkwell::values::IntValue<'ctx>> {
         match name {
             "bit_and" => Ok(self.builder.build_and(a, b, "band").unwrap()),
             "bit_or" => Ok(self.builder.build_or(a, b, "bor").unwrap()),
             "bit_xor" => Ok(self.builder.build_xor(a, b, "bxor").unwrap()),
             "shl" | "shr" => {
                 // Constant in-range shift needs no runtime range check.
-                if let Expr::Int(k, _) = rhs_expr {
-                    if (0..64).contains(k) {
+                if let Some(k) = rhs_const {
+                    if (0..64).contains(&k) {
                         return Ok(if name == "shl" {
                             self.builder.build_left_shift(a, b, "shl").unwrap()
                         } else {

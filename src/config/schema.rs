@@ -655,7 +655,7 @@ pub static KEYS: &[KeySpec] = &[
         "jit",
         "threshold_osr",
         ConfigValue::Int,
-        "2000000",
+        "250000",
         Some(1),
         Some(10_000_000),
         "Loop back-edge count threshold before Tier-1 loop-OSR triggers in auto mode."
@@ -736,7 +736,7 @@ pub static DEFAULTS: &[(&str, ConfigValue, &str)] = {
             "auto",
         ),
         ("jit.threshold_calls", ConfigValue::Int, "60000"),
-        ("jit.threshold_osr", ConfigValue::Int, "2000000"),
+        ("jit.threshold_osr", ConfigValue::Int, "250000"),
         ("jit.code_cache_mb", ConfigValue::Int, "64"),
         ("security.deny_filesystem", ConfigValue::Bool, "false"),
         ("security.deny_process", ConfigValue::Bool, "false"),
@@ -956,7 +956,7 @@ allow_local_git = false      ; allow bare-path and file:// git dependencies
 [jit]
 enabled = auto               ; off|auto|eager — Tier-1 LLVM ORC v2 JIT (VM engine)
 threshold_calls = 60000      ; hot-function call threshold (auto mode)
-threshold_osr = 2000000      ; hot-loop OSR back-edge threshold (auto mode)
+threshold_osr = 250000       ; hot-loop OSR back-edge threshold (auto mode)
 code_cache_mb = 64           ; maximum JIT code cache budget in MiB
 
 # [env.production]

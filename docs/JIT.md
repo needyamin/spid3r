@@ -11,7 +11,7 @@ Spid3r's bytecode VM (`spvm`) combines a fast-starting **Tier-0 pre-decoded inte
 Tier-1 ORC v2 LLJIT is enabled in **`auto`** mode by default when built with `--features native` and `LLVM-C` is present at runtime:
 
 ```bash
-# Default (--jit=auto): Tier-0 start; tiers up hot functions (60,000 calls) & loops (2,000,000 back-edges)
+# Default (--jit=auto): Tier-0 start; tiers up hot functions (60,000 calls) & loops (250,000 back-edges)
 spid3r run app.matrix
 
 # Explicit eager tier-up: compiles eligible chunks/loops immediately on entry
@@ -26,7 +26,7 @@ spid3r exec --jit=auto app.matrixc
 
 | Flag | Mode | Behavior |
 | :--- | :--- | :--- |
-| `--jit=auto` / `--jit` | Default | Starts on Tier-0 (zero LLVM load); promotes chunks at `threshold_calls` (`60,000`) or loops at `threshold_osr` (`2,000,000`). |
+| `--jit=auto` / `--jit` | Default | Starts on Tier-0 (zero LLVM load); promotes chunks at `threshold_calls` (`60,000`) or loops at `threshold_osr` (`250,000`). |
 | `--jit=eager` | Eager | Compiles eligible chunks and OSR loops immediately (useful for long-running compute scripts or differential testing). |
 | `--jit=off` | Off | Never loads `LLVM-C` or compiles native code; runs strictly on Tier-0 `Vm::run_decoded_loop`. |
 
@@ -40,7 +40,7 @@ Four keys in `src/config/schema.rs` (part of Spid3r's `49` keys across `13` sect
 [jit]
 enabled = "auto"          ; off | auto | eager
 threshold_calls = 60000   ; function call count before Tier-1 compilation in auto mode
-threshold_osr = 2000000   ; loop back-edge count before Tier-1 Loop-OSR compilation in auto mode
+threshold_osr = 250000    ; loop back-edge count before Tier-1 Loop-OSR compilation in auto mode
 code_cache_mb = 64        ; maximum resident Tier-1 machine code cache size in MiB
 ```
 
@@ -124,7 +124,7 @@ Measured on Windows 11 (`Intel(R) Core(TM) Ultra 7 265K`, 20 threads), `spid3r 1
 
 ### Interpreting Compile Amortization
 - Each benchmark spawns a **fresh OS process**, so `--jit=auto` and `--jit=eager` timings include one-time `LLVM-C` loading + ORC JIT compilation (~10–20 ms).
-- Short `< 20 ms` scripts (`prime`, `arith`, `hot_calls`) finish on Tier-0 before JIT compilation pays back in a single process — which is why `--jit=auto` sets conservative thresholds (`60,000` calls / `2,000,000` OSR back-edges) so short scripts stay fast with zero LLVM startup overhead.
+- Short `< 20 ms` scripts (`prime`, `list`, `methods`, `hot_calls`) finish on Tier-0 before JIT compilation pays back in a single process — which is why `--jit=auto` sets balanced thresholds (`60,000` calls / `250,000` OSR back-edges) so short scripts stay fast with zero LLVM startup overhead while multi-million-iteration loops promote early.
 - On sustained numeric loops, bitwise kernels, recursion, and monomorphic leaf-method loops, Tier-1 delivers **4.7×–77.8×** speedups over Tier-0 and matches or exceeds AOT on tight register-hoisted loops.
 
 ### Reproduce Locally
