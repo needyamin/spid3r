@@ -110,11 +110,9 @@ pub fn gunzip_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
         return Err("gunzip: truncated header".to_string());
     }
     let body = &data[pos..];
-    let out = inflate_raw_with_limit_and_hook(
-        body,
-        effective_inflate_limit(),
-        crate::budget::charge_active_budget_bytes,
-    )?;
+    let limit = effective_inflate_limit_for_input(data.len());
+    let out =
+        inflate_raw_with_limit_and_hook(body, limit, crate::budget::charge_active_budget_bytes)?;
     // Trailer: CRC32 + ISIZE, little endian, last 8 bytes.
     if data.len() >= 8 {
         let tail = &data[data.len() - 8..];
@@ -163,9 +161,10 @@ pub fn unzlib_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
     if flg & 0x20 != 0 {
         return Err("unzlib: preset dictionaries are not supported".to_string());
     }
+    let limit = effective_inflate_limit_for_input(data.len());
     let out = inflate_raw_with_limit_and_hook(
         &data[2..],
-        effective_inflate_limit(),
+        limit,
         crate::budget::charge_active_budget_bytes,
     )?;
     if data.len() >= 4 {
@@ -292,10 +291,24 @@ pub fn zip_create(entries: &[ZipEntry]) -> Result<Vec<u8>, String> {
 /// unbounded memory across entries.
 const ZIP_TOTAL_OUTPUT: usize = 1024 * 1024 * 1024;
 
+/// Phase 3 compression-bomb guard: once decompressed output exceeds 1 MiB,
+/// reject expansion ratios above 100:1 so 100 MiB zero-bombs fail cleanly
+/// without exhausting container RAM while legitimate archives and small test
+/// buffers below 1 MiB remain unaffected.
+const RATIO_CHECK_MIN_OUTPUT: usize = 1024 * 1024;
+const MAX_DECOMPRESS_RATIO: usize = 100;
+
 /// Audit A-7: tie decompression output caps to `memory.allocation_cap_mb` and
 /// `runtime.memory_limit_mb`, bounded above by `deflate::MAX_OUTPUT` (256 MiB).
 fn effective_inflate_limit() -> usize {
     crate::budget::effective_single_allocation_cap().min(crate::stdlib::deflate::MAX_OUTPUT)
+}
+
+fn effective_inflate_limit_for_input(compressed_len: usize) -> usize {
+    let ratio_cap = compressed_len
+        .saturating_mul(MAX_DECOMPRESS_RATIO)
+        .max(RATIO_CHECK_MIN_OUTPUT);
+    effective_inflate_limit().min(ratio_cap)
 }
 
 pub fn zip_read(data: &[u8]) -> Result<Vec<ZipEntry>, String> {
@@ -307,6 +320,11 @@ fn zip_read_with_limit(data: &[u8], total_limit: usize) -> Result<Vec<ZipEntry>,
     if data.len() < 22 {
         return Err("zip: input is too short to be an archive".to_string());
     }
+    let ratio_cap = data
+        .len()
+        .saturating_mul(MAX_DECOMPRESS_RATIO)
+        .max(RATIO_CHECK_MIN_OUTPUT);
+    let effective_total = total_limit.min(ratio_cap);
     // The EOCD is at the end, possibly followed by a comment.
     let mut eocd = None;
     let mut i = data.len() - 22;
@@ -357,8 +375,15 @@ fn zip_read_with_limit(data: &[u8], total_limit: usize) -> Result<Vec<ZipEntry>,
         let name = String::from_utf8_lossy(&data[name_start..name_start + nlen]).to_string();
 
         // Pre-check declared uncompressed size against cumulative archive cap
-        // before allocating or inflating.
-        if total_inflated.saturating_add(usize_) > total_limit {
+        // and compression-ratio bomb cap before allocating or inflating.
+        let projected = total_inflated.saturating_add(usize_);
+        if projected > effective_total {
+            if projected > ratio_cap && projected <= total_limit {
+                return Err(format!(
+                    "zip: entry '{}' exceeds {}:1 compression ratio bomb limit ({} bytes from {} byte archive)",
+                    name, MAX_DECOMPRESS_RATIO, projected, data.len()
+                ));
+            }
             return Err(format!(
                 "zip: total decompressed size exceeds the {} byte limit",
                 total_limit
@@ -381,7 +406,8 @@ fn zip_read_with_limit(data: &[u8], total_limit: usize) -> Result<Vec<ZipEntry>,
             ));
         }
         let body = &data[start..start + csize];
-        let entry_limit = effective_inflate_limit().min(total_limit.saturating_sub(total_inflated));
+        let entry_limit =
+            effective_inflate_limit().min(effective_total.saturating_sub(total_inflated));
         let content = match method {
             0 => {
                 if csize != usize_ {
@@ -419,7 +445,13 @@ fn zip_read_with_limit(data: &[u8], total_limit: usize) -> Result<Vec<ZipEntry>,
             ));
         }
         total_inflated = total_inflated.saturating_add(content.len());
-        if total_inflated > total_limit {
+        if total_inflated > effective_total {
+            if total_inflated > ratio_cap && total_inflated <= total_limit {
+                return Err(format!(
+                    "zip: total decompressed size exceeds {}:1 compression ratio bomb limit ({} bytes from {} byte archive)",
+                    MAX_DECOMPRESS_RATIO, total_inflated, data.len()
+                ));
+            }
             return Err(format!(
                 "zip: total decompressed size exceeds the {} byte limit",
                 total_limit
@@ -849,5 +881,34 @@ mod tests {
             Ok(_) => panic!("stored csize/usize lie must fail"),
         };
         assert!(err.contains("size mismatch"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn zip_read_and_gunzip_reject_high_ratio_zero_bombs() {
+        // Multi-entry zip bomb: 8 x 2 MiB zeros = 16 MiB decompressed from ~16 KiB archive (~1000:1).
+        let entries: Vec<ZipEntry> = (0..8)
+            .map(|i| ZipEntry {
+                name: format!("zero_{i}.bin"),
+                data: vec![0u8; 2 * 1024 * 1024],
+            })
+            .collect();
+        let bomb = zip_create(&entries).unwrap();
+        assert!(
+            bomb.len() < 128 * 1024,
+            "expected compact zip bomb, got {} bytes",
+            bomb.len()
+        );
+        let err = match zip_read(&bomb) {
+            Err(e) => e,
+            Ok(_) => panic!("multi-entry zip bomb must be rejected"),
+        };
+        assert!(
+            err.contains("compression ratio bomb limit"),
+            "unexpected zip bomb error: {err}"
+        );
+
+        // Single-stream gzip zero bomb: 4 MiB zeros compresses to ~4 KiB (~1000:1).
+        let gz_bomb = gzip_compress_bytes(&vec![0u8; 4 * 1024 * 1024]);
+        assert!(gunzip_bytes(&gz_bomb).is_err(), "gzip zero bomb must fail");
     }
 }

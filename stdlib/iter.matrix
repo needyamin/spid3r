@@ -1,0 +1,409 @@
+// stdlib/iter.matrix - SPL-inspired standard protocol interfaces & lazy
+// iterator combinators interoperable with lists, fixed_arrays, sets, and
+// `stdlib/gen.matrix` generators.
+//
+//   import "iter" as it;
+//
+//   let res = it.iter([1, 2, 3, 4, 5, 6])
+//       .filter(fn(x) { return x % 2 == 0; })
+//       .map(fn(x) { return x * 10; })
+//       .skip(1)
+//       .take(2)
+//       .collect();   // [40, 60]
+
+import "gen" as g;
+
+/// Standard SPL-style protocol interfaces.
+public interface Countable {
+    fn len(self);
+}
+
+public interface Iterable {
+    fn iter(self);
+}
+
+public interface Closeable {
+    fn close(self);
+}
+
+public interface Serializable {
+    fn to_map(self);
+}
+
+fn is_generator(x) {
+    return type_of(x) == "map" and x.has("closed") and x.has("out") and x.has("ack");
+}
+
+/// Lazy single-pass iterator over a pull closure `next_fn() -> value | null`.
+public class Iter {
+    private let _next;
+    private let _close;
+    private let _done;
+
+    fn new (next_fn, close_fn = null) {
+        self._next = next_fn;
+        self._close = close_fn;
+        self._done = false;
+    }
+
+    /// Return the next item, or `null` when exhausted.
+    public fn next(self) {
+        if self._done {
+            return null;
+        }
+        let next_f = self._next;
+        let v = next_f();
+        if v == null {
+            self._done = true;
+            let close_f = self._close;
+            if close_f != null {
+                close_f();
+            }
+        }
+        return v;
+    }
+
+    public fn close(self) {
+        if not self._done {
+            self._done = true;
+            let close_f = self._close;
+            if close_f != null {
+                close_f();
+            }
+        }
+        return true;
+    }
+
+    public fn iter(self) {
+        return self;
+    }
+
+    public fn map(self, f) {
+        return map_iter(self, f);
+    }
+
+    public fn filter(self, pred) {
+        return filter_iter(self, pred);
+    }
+
+    public fn flat_map(self, f) {
+        return flat_map(self, f);
+    }
+
+    public fn take(self, n) {
+        return take(self, n);
+    }
+
+    public fn skip(self, n) {
+        return skip(self, n);
+    }
+
+    public fn chunk(self, size) {
+        return chunk(self, size);
+    }
+
+    public fn zip(self, other) {
+        return zip(self, other);
+    }
+
+    public fn enumerate(self, start = 0) {
+        return enumerate(self, start);
+    }
+
+    public fn fold(self, init, f) {
+        return fold(self, init, f);
+    }
+
+    public fn any(self, pred) {
+        return any(self, pred);
+    }
+
+    public fn all(self, pred) {
+        return all(self, pred);
+    }
+
+    public fn collect(self) {
+        return collect(self);
+    }
+}
+
+/// Wrap any list, fixed_array, set, generator (`stdlib/gen`), or `Iter` into an `Iter`.
+public fn iter(src) {
+    if is_generator(src) {
+        return new Iter(
+            fn() { return g.next(src); },
+            fn() { g.close(src); }
+        );
+    }
+    let t = type_of(src);
+    if t == "list" or t == "fixed_array" or t == "tuple" {
+        let idx = [0];
+        let n = len(src);
+        return new Iter(fn() {
+            let i = idx[0];
+            if i >= n {
+                return null;
+            }
+            idx[0] = i + 1;
+            return src[i];
+        });
+    }
+    if t == "set" or t == "ring_buffer" or t == "deque" {
+        let items = list();
+        for x in src {
+            items.push(x);
+        }
+        return iter(items);
+    }
+    // Existing Iter or any Iterable instance exposing `.iter()` / `.next()`.
+    try {
+        return src.iter();
+    } catch (_e) {
+        throw "iter(): unsupported source of type " + t;
+    }
+}
+
+fn map_iter(src, f) {
+    let it = iter(src);
+    return new Iter(
+        fn() {
+            let v = it.next();
+            if v == null {
+                return null;
+            }
+            return f(v);
+        },
+        fn() { it.close(); }
+    );
+}
+
+fn filter_iter(src, pred) {
+    let it = iter(src);
+    return new Iter(
+        fn() {
+            while true {
+                let v = it.next();
+                if v == null {
+                    return null;
+                }
+                if pred(v) {
+                    return v;
+                }
+            }
+        },
+        fn() { it.close(); }
+    );
+}
+
+/// Lazy map combinator.
+public fn map(src, f) {
+    return map_iter(src, f);
+}
+
+/// Lazy filter combinator.
+public fn filter(src, pred) {
+    return filter_iter(src, pred);
+}
+
+/// Lazy flat_map combinator: `f(v)` returns any iterable/list/Iter.
+public fn flat_map(src, f) {
+    let outer = iter(src);
+    let inner_box = list();
+    inner_box.push(null);
+    return new Iter(
+        fn() {
+            while true {
+                let cur = inner_box[0];
+                if cur != null {
+                    let v = cur.next();
+                    if v != null {
+                        return v;
+                    }
+                    inner_box[0] = null;
+                }
+                let next_outer = outer.next();
+                if next_outer == null {
+                    return null;
+                }
+                inner_box[0] = iter(f(next_outer));
+            }
+        },
+        fn() {
+            let cur = inner_box[0];
+            if cur != null {
+                cur.close();
+            }
+            outer.close();
+        }
+    );
+}
+
+/// Yield at most the first `n` items (closes upstream automatically).
+public fn take(src, n) {
+    let it = iter(src);
+    let rem = [n];
+    return new Iter(
+        fn() {
+            if rem[0] <= 0 {
+                it.close();
+                return null;
+            }
+            let v = it.next();
+            if v == null {
+                rem[0] = 0;
+                return null;
+            }
+            rem[0] = rem[0] - 1;
+            return v;
+        },
+        fn() { it.close(); }
+    );
+}
+
+/// Skip the first `n` items lazily.
+public fn skip(src, n) {
+    let it = iter(src);
+    let skipped = [false];
+    return new Iter(
+        fn() {
+            if not skipped[0] {
+                skipped[0] = true;
+                let i = 0;
+                while i < n {
+                    if it.next() == null {
+                        return null;
+                    }
+                    i = i + 1;
+                }
+            }
+            return it.next();
+        },
+        fn() { it.close(); }
+    );
+}
+
+/// Group consecutive items into lists of up to `size` items.
+public fn chunk(src, size) {
+    if size <= 0 {
+        throw "iter.chunk: size must be positive";
+    }
+    let it = iter(src);
+    return new Iter(
+        fn() {
+            let batch = list();
+            let i = 0;
+            while i < size {
+                let v = it.next();
+                if v == null {
+                    break;
+                }
+                batch.push(v);
+                i = i + 1;
+            }
+            if len(batch) == 0 {
+                return null;
+            }
+            return batch;
+        },
+        fn() { it.close(); }
+    );
+}
+
+/// Pair items from `a` and `b` into 2-element lists `[va, vb]` until either ends.
+public fn zip(a, b) {
+    let ia = iter(a);
+    let ib = iter(b);
+    return new Iter(
+        fn() {
+            let va = ia.next();
+            if va == null {
+                ib.close();
+                return null;
+            }
+            let vb = ib.next();
+            if vb == null {
+                ia.close();
+                return null;
+            }
+            return [va, vb];
+        },
+        fn() {
+            ia.close();
+            ib.close();
+        }
+    );
+}
+
+/// Pair each item with its 0-based (or `start`-based) index `[idx, val]`.
+public fn enumerate(src, start = 0) {
+    let it = iter(src);
+    let idx = [start];
+    return new Iter(
+        fn() {
+            let v = it.next();
+            if v == null {
+                return null;
+            }
+            let cur = idx[0];
+            idx[0] = cur + 1;
+            return [cur, v];
+        },
+        fn() { it.close(); }
+    );
+}
+
+/// Left-fold all items into an accumulator.
+public fn fold(src, init, f) {
+    let it = iter(src);
+    let acc = init;
+    while true {
+        let v = it.next();
+        if v == null {
+            return acc;
+        }
+        acc = f(acc, v);
+    }
+}
+
+/// Short-circuiting predicate check: true if any item satisfies `pred`.
+public fn any(src, pred) {
+    let it = iter(src);
+    while true {
+        let v = it.next();
+        if v == null {
+            return false;
+        }
+        if pred(v) {
+            it.close();
+            return true;
+        }
+    }
+}
+
+/// Short-circuiting predicate check: true if every item satisfies `pred`.
+public fn all(src, pred) {
+    let it = iter(src);
+    while true {
+        let v = it.next();
+        if v == null {
+            return true;
+        }
+        if not pred(v) {
+            it.close();
+            return false;
+        }
+    }
+}
+
+/// Materialize all remaining items into a `list`.
+public fn collect(src) {
+    let it = iter(src);
+    let out = list();
+    while true {
+        let v = it.next();
+        if v == null {
+            return out;
+        }
+        out.push(v);
+    }
+}

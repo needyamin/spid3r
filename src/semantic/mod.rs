@@ -802,6 +802,8 @@ const BUILTIN_CONSTRUCTORS: &[&str] = &[
     "ring_buffer",
     "bag",
     "ref",
+    "weak_map",
+    "fixed_array",
     "channel",
     "mutex",
     "atomic_int",
@@ -833,6 +835,7 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "is_file",
     "file_size",
     "file_mtime",
+    "fs_stat",
     "cwd",
     "chdir",
     "exe_path",
@@ -971,6 +974,8 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "tcp_accept_timeout",
     "tls_listen",
     "tls_accept",
+    "tls_connect",
+    "tls_upgrade",
     "uds_listen",
     "uds_connect",
     "tcp_connect",
@@ -1056,6 +1061,8 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "regex_find",
     "regex_find_all",
     "regex_replace",
+    "regex_split",
+    "regex_captures",
     // datetime
     "unix_time",
     "now_ms",
@@ -1143,11 +1150,11 @@ fn builtin_return_type(name: &str) -> Option<Ty> {
         "is_failure" => Ty::Bool,
         // LB-04 / LB-09: operational I/O, process, and codec builtins return Result.
         "read_file" | "write_file" | "write_file_atomic" | "read_bytes" | "write_bytes"
-        | "rename" | "copy_file" | "file_size" | "file_mtime" | "list_dir" | "file_delete"
-        | "remove_file" | "dir_create" | "dir_remove" | "cwd" | "exe_path" | "chdir"
-        | "env_set" | "spawn_process" | "exec_capture" | "exec_shell" | "random_bytes"
-        | "read_csv" | "parse_csv" | "deflate" | "inflate" | "gzip_compress" | "gunzip"
-        | "zlib_compress" | "unzlib" | "zip_list" | "zip_read" | "msgpack_decode"
+        | "rename" | "copy_file" | "file_size" | "file_mtime" | "fs_stat" | "list_dir"
+        | "file_delete" | "remove_file" | "dir_create" | "dir_remove" | "cwd" | "exe_path"
+        | "chdir" | "env_set" | "spawn_process" | "exec_capture" | "exec_shell"
+        | "random_bytes" | "read_csv" | "parse_csv" | "deflate" | "inflate" | "gzip_compress"
+        | "gunzip" | "zlib_compress" | "unzlib" | "zip_list" | "zip_read" | "msgpack_decode"
         | "cbor_decode" | "pb_decode" | "png_decode" | "wav_decode" | "tz_info" | "jwt_verify" => {
             Ty::Coll("result".to_string(), None)
         }
@@ -2753,7 +2760,10 @@ impl Checker {
         let needs_int = match ot {
             Ty::Str => true,
             Ty::Coll(kind, _) => {
-                matches!(kind.as_str(), "list" | "tuple" | "bytes" | "ring_buffer")
+                matches!(
+                    kind.as_str(),
+                    "list" | "tuple" | "bytes" | "ring_buffer" | "fixed_array"
+                )
             }
             _ => false,
         };
@@ -4017,8 +4027,9 @@ impl Checker {
             "list" | "vec" | "stack" | "queue" | "deque" | "linked_list" | "singly_linked_list"
             | "doubly_linked_list" | "map" | "set" | "tuple" | "binary_tree" | "bst" | "heap"
             | "priority_queue" | "graph" | "hash_table" | "trie" | "matrix" | "vector"
-            | "bytes" | "ring_buffer" | "bag" | "ref" | "option" | "result" | "task"
-            | "channel" | "mutex" | "atomic_int" | "some" | "none" | "ok" | "err" => {
+            | "bytes" | "ring_buffer" | "bag" | "ref" | "weak_map" | "fixed_array" | "option"
+            | "result" | "task" | "channel" | "mutex" | "atomic_int" | "some" | "none" | "ok"
+            | "err" => {
                 let elem = t.args.first().map(|a| Box::new(self.resolve_type(a)));
                 Ty::Coll(lower, elem)
             }
@@ -4991,6 +5002,8 @@ impl Checker {
             "ring_buffer",
             "bag",
             "ref",
+            "weak_map",
+            "fixed_array",
             "option",
             "result",
             "task",

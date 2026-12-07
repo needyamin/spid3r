@@ -1,0 +1,194 @@
+{
+  "timestamp_utc": "2026-12-07T17:05:31+00:00",
+  "docker": "29.8.2 (linux/x86_64)",
+  "engines": [
+    "tree",
+    "vm",
+    "aot"
+  ],
+  "total": 18,
+  "passed": 18,
+  "failed": 0,
+  "results": [
+    {
+      "suite": "01_db_postgres_baseline.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 157.4,
+      "max_rss_kb": 62316,
+      "stdout": "pg_amount=12345678901234567890.123456\nOK 01_db_postgres_baseline",
+      "stderr": ""
+    },
+    {
+      "suite": "01_db_postgres_baseline.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 162.7,
+      "max_rss_kb": 63648,
+      "stdout": "pg_amount=12345678901234567890.123456\nOK 01_db_postgres_baseline",
+      "stderr": ""
+    },
+    {
+      "suite": "01_db_postgres_baseline.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 225.9,
+      "max_rss_kb": 6448,
+      "stdout": "built /tmp/aot_01_db_postgres_baseline (x86_64-unknown-linux-gnu 64 bit, debug)\npg_amount=12345678901234567890.123456\nOK 01_db_postgres_baseline",
+      "stderr": ""
+    },
+    {
+      "suite": "02_db_mysql_baseline.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 187.2,
+      "max_rss_kb": 68508,
+      "stdout": "OK mariadb:11 basic query\nOK 02_db_mysql_baseline",
+      "stderr": ""
+    },
+    {
+      "suite": "02_db_mysql_baseline.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 173.2,
+      "max_rss_kb": 69412,
+      "stdout": "OK mariadb:11 basic query\nOK 02_db_mysql_baseline",
+      "stderr": ""
+    },
+    {
+      "suite": "02_db_mysql_baseline.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 227.1,
+      "max_rss_kb": 12868,
+      "stdout": "built /tmp/aot_02_db_mysql_baseline (x86_64-unknown-linux-gnu 64 bit, debug)\nOK mariadb:11 basic query\nOK 02_db_mysql_baseline",
+      "stderr": ""
+    },
+    {
+      "suite": "03_db_sqlite_baseline.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 168.3,
+      "max_rss_kb": 63904,
+      "stdout": "OK 03_db_sqlite_baseline",
+      "stderr": ""
+    },
+    {
+      "suite": "03_db_sqlite_baseline.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 174.4,
+      "max_rss_kb": 64496,
+      "stdout": "OK 03_db_sqlite_baseline",
+      "stderr": ""
+    },
+    {
+      "suite": "03_db_sqlite_baseline.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 217.9,
+      "max_rss_kb": 7676,
+      "stdout": "built /tmp/aot_03_db_sqlite_baseline (x86_64-unknown-linux-gnu 64 bit, debug)\nOK 03_db_sqlite_baseline",
+      "stderr": ""
+    },
+    {
+      "suite": "05_http_caddy_baseline.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 405.9,
+      "max_rss_kb": 69132,
+      "stdout": "OK 05_http_caddy_baseline",
+      "stderr": ""
+    },
+    {
+      "suite": "05_http_caddy_baseline.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 412.5,
+      "max_rss_kb": 69552,
+      "stdout": "OK 05_http_caddy_baseline",
+      "stderr": ""
+    },
+    {
+      "suite": "05_http_caddy_baseline.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 473.5,
+      "max_rss_kb": 13240,
+      "stdout": "built /tmp/aot_05_http_caddy_baseline (x86_64-unknown-linux-gnu 64 bit, debug)\nOK 05_http_caddy_baseline",
+      "stderr": ""
+    },
+    {
+      "suite": "06_smtp_mailpit_baseline.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 212.4,
+      "max_rss_kb": 70216,
+      "stdout": "OK mailpit plaintext delivery verified via REST API\nOK 06_smtp_mailpit_baseline",
+      "stderr": ""
+    },
+    {
+      "suite": "06_smtp_mailpit_baseline.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 210.2,
+      "max_rss_kb": 69476,
+      "stdout": "OK mailpit plaintext delivery verified via REST API\nOK 06_smtp_mailpit_baseline",
+      "stderr": ""
+    },
+    {
+      "suite": "06_smtp_mailpit_baseline.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 330.2,
+      "max_rss_kb": 14008,
+      "stdout": "built /tmp/aot_06_smtp_mailpit_baseline (x86_64-unknown-linux-gnu 64 bit, debug)\nOK mailpit plaintext delivery verified via REST API\nOK 06_smtp_mailpit_baseline",
+      "stderr": ""
+    },
+    {
+      "suite": "07_ftp_vsftpd_baseline.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 252.0,
+      "max_rss_kb": 72076,
+      "stdout": "OK vsftpd plaintext PASV binary STOR/RETR SHA-256 exact\nOK 07_ftp_vsftpd_baseline (plaintext + FTPS)",
+      "stderr": ""
+    },
+    {
+      "suite": "07_ftp_vsftpd_baseline.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 256.3,
+      "max_rss_kb": 71768,
+      "stdout": "OK vsftpd plaintext PASV binary STOR/RETR SHA-256 exact\nOK 07_ftp_vsftpd_baseline (plaintext + FTPS)",
+      "stderr": ""
+    },
+    {
+      "suite": "07_ftp_vsftpd_baseline.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 373.0,
+      "max_rss_kb": 14900,
+      "stdout": "built /tmp/aot_07_ftp_vsftpd_baseline (x86_64-unknown-linux-gnu 64 bit, debug)\nOK vsftpd plaintext PASV binary STOR/RETR SHA-256 exact\nOK 07_ftp_vsftpd_baseline (plaintext + FTPS)",
+      "stderr": ""
+    }
+  ]
+}

@@ -1,0 +1,614 @@
+{
+  "schema": "spid3r-stdlib-docker-latest-v1",
+  "generated_utc": "2026-12-07T19:42:22+00:00",
+  "suitability_scorecard": {
+    "schema": "spid3r-stdlib-suitability-v1",
+    "generated_utc": "2026-12-07T19:22:20+00:00",
+    "docker_engine": "29.8.2 (linux/x86_64)",
+    "total_score": 100.0,
+    "max_score": 100,
+    "target_score": 95,
+    "verdict": "PRODUCTION_READY",
+    "critical_failures": 0,
+    "suite_summary": {
+      "total": 39,
+      "passed": 39,
+      "failed": 0
+    },
+    "stress_summary": {
+      "total": 4,
+      "passed": 4,
+      "failed": 0
+    },
+    "dimensions": [
+      {
+        "id": 1,
+        "dimension": "Real DB Wire Fidelity",
+        "weight": 20,
+        "score": 20.0,
+        "checks_passed": 13,
+        "checks_total": 13,
+        "status": "PASS",
+        "evidence": "Postgres 16 (SCRAM+TLS+Extended Query+NUMERIC/BYTEA), MySQL 8.4 (caching_sha2_password TLS+Binary Prepared Stmts), MariaDB 11, SQLite WAL, DbPool + live restart recovery"
+      },
+      {
+        "id": 2,
+        "dimension": "Web / Proxy / FastCGI",
+        "weight": 15,
+        "score": 15.0,
+        "checks_passed": 6,
+        "checks_total": 6,
+        "status": "PASS",
+        "evidence": "Nginx 1.27 fastcgi_pass (GET + 128 KiB multi-chunk POST) + proxy_pass WebApp/middleware/session/multipart/static + Caddy 2 TLS 1.3 + WebSocket + UDS + UDP"
+      },
+      {
+        "id": 3,
+        "dimension": "Mail & FTP Real Wire",
+        "weight": 10,
+        "score": 10.0,
+        "checks_passed": 6,
+        "checks_total": 6,
+        "status": "PASS",
+        "evidence": "Mailpit plaintext + STARTTLS + UTF-8 + MIME attachment verified via REST API; vsftpd PASV + RFC 4217 FTPS (AUTH TLS/PROT P) + binary SHA-256 exact"
+      },
+      {
+        "id": 4,
+        "dimension": "Filesystem, OS & Security",
+        "weight": 15,
+        "score": 15.0,
+        "checks_passed": 9,
+        "checks_total": 9,
+        "status": "PASS",
+        "evidence": "Multi-proc flock(), write_file_atomic, basedir symlink jail, Linux SIGTERM/SIGINT, 500 spawns (0 zombies), SQLi/XXE/10K-depth/100:1 zip/ReDoS/traversal rejection"
+      },
+      {
+        "id": 5,
+        "dimension": "Codecs, Crypto & TZ Interop",
+        "weight": 10,
+        "score": 10.0,
+        "checks_passed": 6,
+        "checks_total": 6,
+        "status": "PASS",
+        "evidence": "Byte-exact interop vs Linux gzip, Python zlib/zipfile, live PHP 8.3 (bcrypt/hmac/pbkdf2/tz), OpenSSL 3.5 (argon2id/hmac), Linux /usr/share/zoneinfo DST"
+      },
+      {
+        "id": 6,
+        "dimension": "Heavy Soak & Chaos Stability",
+        "weight": 15,
+        "score": 15.0,
+        "checks_passed": 10,
+        "checks_total": 10,
+        "status": "PASS",
+        "evidence": "240-req HTTP+Postgres+Session soak (0 errs, bounded FD/GC), 32-worker DbPool, 64 WS, 100K weak_map GC churn, Toxiproxy chaos, 64 MiB/128 MiB no-swap cgroups (0 OOMKills)"
+      },
+      {
+        "id": 7,
+        "dimension": "Cross-Engine Parity",
+        "weight": 10,
+        "score": 10.0,
+        "checks_passed": 39,
+        "checks_total": 39,
+        "status": "PASS",
+        "evidence": "100% identical pass parity across tree, vm, and native AOT (39/39 checks across 13 suites) + wasm32-unknown-unknown build verified"
+      },
+      {
+        "id": 8,
+        "dimension": "Developer Ergonomics (SPL)",
+        "weight": 5,
+        "score": 5.0,
+        "checks_passed": 3,
+        "checks_total": 3,
+        "status": "PASS",
+        "evidence": "stdlib/errors, stdlib/fs, stdlib/db (DSN+DbPool), stdlib/iter (+4 SPL interfaces), weak_map, fixed_array, regex_split/regex_captures, immutable DateTime/Duration"
+      }
+    ],
+    "transparent_tradeoffs": [
+      {
+        "area": "HTTP/2 & HTTP/3 (QUIC)",
+        "status": "Out of core stdlib scope (HTTP/1.1 + FastCGI + Reverse Proxy)",
+        "mitigation": "Deploy behind Nginx 1.27 or Caddy 2 (verified in suites 04 & 05) which terminate HTTP/2/HTTP/3 TLS and speak HTTP/1.1 or FastCGI to Spid3r."
+      },
+      {
+        "area": "gRPC / Async DB Pipelining",
+        "status": "Not built into core stdlib (sync-over-pool + raw protobuf wire provided)",
+        "mitigation": "Use `stdlib/db.matrix` `DbPool` over lightweight spawned tasks + `pb_encode`/`pb_decode` for schema-less wire framing."
+      },
+      {
+        "area": "Client mTLS & Custom CA Pinning per Socket",
+        "status": "Uses OS trust store (`native-tls`, `SSL_CERT_FILE` / `ca_cert` in `http_fetch`)",
+        "mitigation": "Works with standard Linux/Windows/macOS CA bundles and container trust anchors; per-socket client certificates remain future work."
+      },
+      {
+        "area": "MySQL `caching_sha2_password` without TLS",
+        "status": "Requires TLS (`ssl=require`/`prefer`) or cached fast-path (no RSA key exchange)",
+        "mitigation": "Intentional per `AGENTS.md \u00a70.2 #5` (zero hand-rolled RSA / zero new Cargo deps); fails loudly with actionable guidance on `--no-default-features`."
+      }
+    ]
+  },
+  "head_to_head_fullstack_benchmark": {
+    "schema": "spid3r-stdlib-head-to-head-v1",
+    "generated_utc": "2026-12-07T19:42:22+00:00",
+    "endpoint": "GET /item?name=precision-check (HTTP -> Postgres 16 parameterized SELECT -> JSON -> gzip)",
+    "methodology": {
+      "cgroup_memory": "256m",
+      "cgroup_cpus": "2",
+      "swap_disabled": true,
+      "connections": 16,
+      "loadgen_threads": 2,
+      "warmup_s": 3,
+      "pass_duration_s": 5,
+      "passes": 5,
+      "loadgen_image": "spid3r-bench-loadgen:latest"
+    },
+    "runtimes": [
+      {
+        "runtime": "spid3r-aot",
+        "cgroup_memory": "256m",
+        "cgroup_cpus": "2",
+        "swap_disabled": true,
+        "cold_start_ms": 6.2,
+        "gzip_response_bytes": 108,
+        "median_rps": 12508.4,
+        "mad_over_median_pct": 1.51,
+        "two_pass_agreement_pct": 0.85,
+        "median_p50_ms": 1.165,
+        "median_p95_ms": 2.365,
+        "median_p99_ms": 3.025,
+        "peak_rss_mib": 8.19,
+        "total_ok_2xx": 313156,
+        "total_errors": 0,
+        "passes": [
+          {
+            "rps": 12304.5,
+            "ok_2xx": 61524,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 17288244,
+            "elapsed_s": 5.0,
+            "p50_ms": 1.165,
+            "p95_ms": 2.375,
+            "p99_ms": 3.025,
+            "max_ms": 5.569
+          },
+          {
+            "rps": 12508.4,
+            "ok_2xx": 62546,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 17575426,
+            "elapsed_s": 5.0,
+            "p50_ms": 1.155,
+            "p95_ms": 2.325,
+            "p99_ms": 2.935,
+            "max_ms": 6.577
+          },
+          {
+            "rps": 12319.8,
+            "ok_2xx": 61600,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 17309600,
+            "elapsed_s": 5.0,
+            "p50_ms": 1.165,
+            "p95_ms": 2.365,
+            "p99_ms": 3.045,
+            "max_ms": 9.515
+          },
+          {
+            "rps": 12512.8,
+            "ok_2xx": 62571,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 17582451,
+            "elapsed_s": 5.001,
+            "p50_ms": 1.115,
+            "p95_ms": 2.265,
+            "p99_ms": 2.795,
+            "max_ms": 4.704
+          },
+          {
+            "rps": 12981.9,
+            "ok_2xx": 64915,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 18241115,
+            "elapsed_s": 5.0,
+            "p50_ms": 1.245,
+            "p95_ms": 2.415,
+            "p99_ms": 3.045,
+            "max_ms": 6.407
+          }
+        ]
+      },
+      {
+        "runtime": "spid3r-vm",
+        "cgroup_memory": "256m",
+        "cgroup_cpus": "2",
+        "swap_disabled": true,
+        "cold_start_ms": 5.8,
+        "gzip_response_bytes": 107,
+        "median_rps": 12163.5,
+        "mad_over_median_pct": 0.51,
+        "two_pass_agreement_pct": 1.04,
+        "median_p50_ms": 1.405,
+        "median_p95_ms": 2.795,
+        "median_p99_ms": 3.495,
+        "peak_rss_mib": 10.7,
+        "total_ok_2xx": 304104,
+        "total_errors": 0,
+        "passes": [
+          {
+            "rps": 12248.8,
+            "ok_2xx": 61246,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 17148880,
+            "elapsed_s": 5.0,
+            "p50_ms": 1.195,
+            "p95_ms": 2.425,
+            "p99_ms": 2.875,
+            "max_ms": 7.299
+          },
+          {
+            "rps": 12225.6,
+            "ok_2xx": 61129,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 17116120,
+            "elapsed_s": 5.0,
+            "p50_ms": 1.405,
+            "p95_ms": 2.795,
+            "p99_ms": 3.455,
+            "max_ms": 5.739
+          },
+          {
+            "rps": 12110.0,
+            "ok_2xx": 60551,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 16954280,
+            "elapsed_s": 5.0,
+            "p50_ms": 1.405,
+            "p95_ms": 2.815,
+            "p99_ms": 3.535,
+            "max_ms": 7.009
+          },
+          {
+            "rps": 12163.5,
+            "ok_2xx": 60818,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 17029040,
+            "elapsed_s": 5.0,
+            "p50_ms": 1.395,
+            "p95_ms": 2.795,
+            "p99_ms": 3.495,
+            "max_ms": 6.809
+          },
+          {
+            "rps": 12071.7,
+            "ok_2xx": 60360,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 16900800,
+            "elapsed_s": 5.0,
+            "p50_ms": 1.425,
+            "p95_ms": 2.825,
+            "p99_ms": 3.495,
+            "max_ms": 5.128
+          }
+        ]
+      },
+      {
+        "runtime": "php-8.3-fpm",
+        "cgroup_memory": "256m",
+        "cgroup_cpus": "2",
+        "swap_disabled": true,
+        "cold_start_ms": 6.2,
+        "gzip_response_bytes": 107,
+        "median_rps": 6616.1,
+        "mad_over_median_pct": 1.06,
+        "two_pass_agreement_pct": 0.64,
+        "median_p50_ms": 0.655,
+        "median_p95_ms": 1.715,
+        "median_p99_ms": 70.5,
+        "peak_rss_mib": 29.25,
+        "total_ok_2xx": 164977,
+        "total_errors": 0,
+        "passes": [
+          {
+            "rps": 6461.5,
+            "ok_2xx": 32326,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 10085712,
+            "elapsed_s": 5.003,
+            "p50_ms": 0.655,
+            "p95_ms": 1.875,
+            "p99_ms": 70.5,
+            "max_ms": 75.467
+          },
+          {
+            "rps": 6686.0,
+            "ok_2xx": 33530,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 10461360,
+            "elapsed_s": 5.015,
+            "p50_ms": 0.655,
+            "p95_ms": 1.635,
+            "p99_ms": 70.5,
+            "max_ms": 74.426
+          },
+          {
+            "rps": 6537.8,
+            "ok_2xx": 32690,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 10199280,
+            "elapsed_s": 5.0,
+            "p50_ms": 0.655,
+            "p95_ms": 1.715,
+            "p99_ms": 70.5,
+            "max_ms": 74.245
+          },
+          {
+            "rps": 6616.1,
+            "ok_2xx": 33081,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 10321272,
+            "elapsed_s": 5.0,
+            "p50_ms": 0.655,
+            "p95_ms": 1.715,
+            "p99_ms": 70.5,
+            "max_ms": 74.348
+          },
+          {
+            "rps": 6619.6,
+            "ok_2xx": 33350,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 10405200,
+            "elapsed_s": 5.038,
+            "p50_ms": 0.655,
+            "p95_ms": 1.775,
+            "p99_ms": 70.5,
+            "max_ms": 74.504
+          }
+        ]
+      },
+      {
+        "runtime": "nodejs",
+        "cgroup_memory": "256m",
+        "cgroup_cpus": "2",
+        "swap_disabled": true,
+        "cold_start_ms": 8.7,
+        "gzip_response_bytes": 104,
+        "median_rps": 7768.1,
+        "mad_over_median_pct": 1.0,
+        "two_pass_agreement_pct": 0.25,
+        "median_p50_ms": 2.025,
+        "median_p95_ms": 2.795,
+        "median_p99_ms": 3.405,
+        "peak_rss_mib": 20.89,
+        "total_ok_2xx": 193797,
+        "total_errors": 0,
+        "passes": [
+          {
+            "rps": 7846.1,
+            "ok_2xx": 39232,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 11181120,
+            "elapsed_s": 5.0,
+            "p50_ms": 1.995,
+            "p95_ms": 2.765,
+            "p99_ms": 3.405,
+            "max_ms": 13.531
+          },
+          {
+            "rps": 7651.8,
+            "ok_2xx": 38261,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 10904385,
+            "elapsed_s": 5.0,
+            "p50_ms": 2.055,
+            "p95_ms": 2.825,
+            "p99_ms": 3.505,
+            "max_ms": 7.728
+          },
+          {
+            "rps": 7768.1,
+            "ok_2xx": 38843,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 11070255,
+            "elapsed_s": 5.0,
+            "p50_ms": 2.025,
+            "p95_ms": 2.795,
+            "p99_ms": 3.365,
+            "max_ms": 9.77
+          },
+          {
+            "rps": 7812.3,
+            "ok_2xx": 39062,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 11132670,
+            "elapsed_s": 5.0,
+            "p50_ms": 2.015,
+            "p95_ms": 2.765,
+            "p99_ms": 3.215,
+            "max_ms": 11.654
+          },
+          {
+            "rps": 7679.6,
+            "ok_2xx": 38399,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 10943715,
+            "elapsed_s": 5.0,
+            "p50_ms": 2.045,
+            "p95_ms": 2.835,
+            "p99_ms": 3.435,
+            "max_ms": 9.391
+          }
+        ]
+      },
+      {
+        "runtime": "python-uvicorn",
+        "cgroup_memory": "256m",
+        "cgroup_cpus": "2",
+        "swap_disabled": true,
+        "cold_start_ms": 7.1,
+        "gzip_response_bytes": 112,
+        "median_rps": 3980.3,
+        "mad_over_median_pct": 0.22,
+        "two_pass_agreement_pct": 0.09,
+        "median_p50_ms": 4.085,
+        "median_p95_ms": 4.985,
+        "median_p99_ms": 5.765,
+        "peak_rss_mib": 58.81,
+        "total_ok_2xx": 99108,
+        "total_errors": 0,
+        "passes": [
+          {
+            "rps": 3996.1,
+            "ok_2xx": 19984,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 5235808,
+            "elapsed_s": 5.001,
+            "p50_ms": 3.945,
+            "p95_ms": 4.555,
+            "p99_ms": 5.225,
+            "max_ms": 8.333
+          },
+          {
+            "rps": 3971.4,
+            "ok_2xx": 19858,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 5202796,
+            "elapsed_s": 5.0,
+            "p50_ms": 3.955,
+            "p95_ms": 4.715,
+            "p99_ms": 5.645,
+            "max_ms": 8.534
+          },
+          {
+            "rps": 3980.3,
+            "ok_2xx": 19904,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 5214848,
+            "elapsed_s": 5.001,
+            "p50_ms": 4.085,
+            "p95_ms": 4.985,
+            "p99_ms": 5.765,
+            "max_ms": 7.439
+          },
+          {
+            "rps": 3980.5,
+            "ok_2xx": 19904,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 5214848,
+            "elapsed_s": 5.0,
+            "p50_ms": 4.415,
+            "p95_ms": 5.415,
+            "p99_ms": 5.975,
+            "max_ms": 8.59
+          },
+          {
+            "rps": 3890.7,
+            "ok_2xx": 19458,
+            "status_other": 0,
+            "errors": 0,
+            "bytes_rx": 5097996,
+            "elapsed_s": 5.001,
+            "p50_ms": 4.455,
+            "p95_ms": 5.605,
+            "p99_ms": 6.575,
+            "max_ms": 10.428
+          }
+        ]
+      }
+    ]
+  },
+  "real_server_lab_summary": {
+    "total": 39,
+    "passed": 39,
+    "failed": 0,
+    "engines": [
+      "tree",
+      "vm",
+      "aot"
+    ],
+    "docker": "29.8.2 (linux/x86_64)"
+  },
+  "cgroup_and_chaos_stress": {
+    "generated_utc": "2026-12-07T19:19:17+00:00",
+    "summary": {
+      "total": 4,
+      "passed": 4,
+      "failed": 0
+    },
+    "checks": [
+      {
+        "name": "aot_soak_full_stack_64m",
+        "memory_cap": "64m",
+        "cpus": "2",
+        "swap_disabled": true,
+        "status": "PASS",
+        "exit_code": 0,
+        "oom_killed": false,
+        "wall_ms": 1229.9,
+        "max_rss_kb": 15536,
+        "stdout_tail": "OK Part 1: Full-stack soak 240 HTTP+Postgres+Session reqs (0 errs, fd 10->15, gc_live 23->162)\nOK Part 2: 32 concurrent DbPool workers (128/128 queries over 8-conn pool)\nOK Part 3: 64 concurrent WebSocket sessions (text + binary + clean close)\nOK Part 4: 100K weak_map/fixed_array GC churn (42ms total, final GC pause 0ms, live=0)\nOK 12_soak_full_stack\n",
+        "stderr_tail": "\tCommand being timed: \"/cargo-target/p5_bins/soak_aot\"\n\tUser time (seconds): 0.16\n\tSystem time (seconds): 0.03\n\tPercent of CPU this job got: 27%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:00.73\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 15536\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 2089\n\tVoluntary context switches: 2368\n\tInvoluntary context switches: 49\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 1352\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n"
+      },
+      {
+        "name": "aot_chaos_security_64m",
+        "memory_cap": "64m",
+        "cpus": "2",
+        "swap_disabled": true,
+        "status": "PASS",
+        "exit_code": 0,
+        "oom_killed": false,
+        "wall_ms": 3691.7,
+        "max_rss_kb": 25816,
+        "stdout_tail": "OK Toxiproxy chaos (jitter + outage + DbPool auto-recovery in 6ms)\nOK Slowloris half-open header resilience (16/16 legitimate requests survived)\nOK Hostile security battery (SQLi, XXE, 10K JSON/XML/YAML/TOML bombs, 100:1 ZIP/Gzip bombs, ReDoS, traversal)\nOK 13_chaos_toxiproxy_security\n",
+        "stderr_tail": "\tCommand being timed: \"/cargo-target/p5_bins/chaos_aot\"\n\tUser time (seconds): 2.42\n\tSystem time (seconds): 0.03\n\tPercent of CPU this job got: 75%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:03.26\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 25816\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 7394\n\tVoluntary context switches: 258\n\tInvoluntary context switches: 13\n\tSwaps: 0\n\tFile system inputs: 17\n\tFile system outputs: 56\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n"
+      },
+      {
+        "name": "vm_soak_full_stack_128m",
+        "memory_cap": "128m",
+        "cpus": "4",
+        "swap_disabled": true,
+        "status": "PASS",
+        "exit_code": 0,
+        "oom_killed": false,
+        "wall_ms": 1218.9,
+        "max_rss_kb": 83684,
+        "stdout_tail": "OK Part 1: Full-stack soak 240 HTTP+Postgres+Session reqs (0 errs, fd 10->15, gc_live 231->363)\nOK Part 2: 32 concurrent DbPool workers (128/128 queries over 8-conn pool)\nOK Part 3: 64 concurrent WebSocket sessions (text + binary + clean close)\nOK Part 4: 100K weak_map/fixed_array GC churn (56ms total, final GC pause 0ms, live=0)\nOK 12_soak_full_stack\n",
+        "stderr_tail": "\tCommand being timed: \"/cargo-target/release/spid3r run --engine vm /workspace/tools/docker/stdlib_lab/suites/12_soak_full_stack.matrix\"\n\tUser time (seconds): 0.21\n\tSystem time (seconds): 0.07\n\tPercent of CPU this job got: 35%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:00.79\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 83684\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 8293\n\tVoluntary context switches: 3277\n\tInvoluntary context switches: 62\n\tSwaps: 0\n\tFile system inputs: 20\n\tFile system outputs: 1352\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n"
+      },
+      {
+        "name": "postgres_live_restart_recovery",
+        "memory_cap": "unbounded",
+        "cpus": "default",
+        "swap_disabled": false,
+        "status": "PASS",
+        "exit_code": 0,
+        "oom_killed": false,
+        "wall_ms": 4879.6,
+        "max_rss_kb": null,
+        "stdout_tail": "BEFORE_OK\nSAW_TRANSIENT_ERR: db_connect(postgres): pg_connect 'postgres:5432': Connection refused (os error 111)\nOK_LIVE_RESTART_RECOVERED (4265ms)\n",
+        "stderr_tail": ""
+      }
+    ]
+  }
+}

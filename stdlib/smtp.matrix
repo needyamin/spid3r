@@ -784,11 +784,6 @@ public class SmtpClient {
         self.greeting = "";
         self.closed = false;
         let tls = opt(opts, "tls", false);
-        if tls == true {
-            throw "TLS requested, but this build has no TLS stream native: http_fetch "
-            + "does https internally, while a tcp_connect handle cannot be wrapped "
-            + "and STARTTLS cannot be negotiated. Refusing to downgrade to cleartext.";
-        }
         let r = tcp_connect(host + ":" + string(port));
         if r.is_err() {
             throw r.unwrap_err();
@@ -805,7 +800,20 @@ public class SmtpClient {
         // A failed handshake must not leak the socket: close it here, because
         // the caller only ever sees the thrown message.
         try {
-            self.hello(opt(opts, "helo", "localhost"));
+            let helo_name = opt(opts, "helo", "localhost");
+            self.hello(helo_name);
+            if tls == true {
+                if not self.caps.has("STARTTLS") {
+                    throw "server does not advertise STARTTLS; refusing to downgrade to cleartext";
+                }
+                self.command("STARTTLS", [220]);
+                let up = tls_upgrade(self.conn, self.host);
+                if up.is_err() {
+                    throw up.unwrap_err();
+                }
+                self.buf = "";
+                self.hello(helo_name);
+            }
         } catch (e) {
             self.close();
             throw e;

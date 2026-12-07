@@ -1,0 +1,30 @@
+{
+    auto_https off
+    admin off
+}
+
+:8443 {
+    tls /certs/caddy.crt /certs/caddy.key
+
+    handle /health {
+        respond "caddy-https-ok" 200
+    }
+
+    handle /redirect-1 {
+        redir * /redirect-2 302
+    }
+
+    handle /redirect-2 {
+        redir * /final 301
+    }
+
+    handle /final {
+        header X-Lab-Route "final"
+        respond "redirect-chain-ok" 200
+    }
+
+    handle /gzip {
+        encode gzip
+        respond "gzip-payload-0123456789-abcdefghijklmnopqrstuvwxyz-repeated-repeated-repeated" 200
+    }
+}

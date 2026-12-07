@@ -1997,6 +1997,8 @@ pub enum Value {
     Ring(Ref<crate::value::collections::RingData>),
     Bag(Ref<crate::value::collections::BagData>),
     RefBox(Ref<crate::value::collections::RefBoxData>),
+    WeakMap(Ref<crate::value::collections::WeakMapData>),
+    FixedArray(Ref<crate::value::collections::FixedArrayData>),
     Option(Option<Arc<OptionData>>),
     Result(Arc<ResultData>),
 
@@ -2189,6 +2191,8 @@ pub enum WeakKind {
     Ring,
     Bag,
     RefBox,
+    WeakMap,
+    FixedArray,
     Instance,
     VInstance,
     CInstance,
@@ -2242,6 +2246,8 @@ pub fn make_weak(v: &Value) -> Result<Value, String> {
         Value::Ring(r) => (Ring, Arc::downgrade(&erase(r))),
         Value::Bag(r) => (Bag, Arc::downgrade(&erase(r))),
         Value::RefBox(r) => (RefBox, Arc::downgrade(&erase(r))),
+        Value::WeakMap(r) => (WeakMap, Arc::downgrade(&erase(r))),
+        Value::FixedArray(r) => (FixedArray, Arc::downgrade(&erase(r))),
         Value::Instance(r) => (Instance, Arc::downgrade(&erase(r))),
         Value::VInstance(r) => (VInstance, Arc::downgrade(&erase(r))),
         Value::CInstance(r) => (CInstance, Arc::downgrade(&erase(r))),
@@ -2253,6 +2259,51 @@ pub fn make_weak(v: &Value) -> Result<Value, String> {
         }
     };
     Ok(Value::Weak(new_untracked_ref(WeakCell { w, kind })))
+}
+
+/// Extract `(identity_ptr, Weak)` for `weak_map` keys. Accepts any heap object,
+/// class instance, or container; rejects scalars (`int`, `string`, `null`, etc.).
+pub fn weak_key_of(v: &Value) -> Result<(usize, std::sync::Weak<dyn Any + Send + Sync>), String> {
+    macro_rules! wk {
+        ($r:expr) => {
+            Ok((
+                Arc::as_ptr($r) as *const () as usize,
+                Arc::downgrade(&erase($r)),
+            ))
+        };
+    }
+    match v {
+        Value::List(r) | Value::VecDyn(r) => wk!(r),
+        Value::Stack(r) => wk!(r),
+        Value::Queue(r) => wk!(r),
+        Value::Deque(r) => wk!(r),
+        Value::LinkedList(r) | Value::SinglyList(r) | Value::DoublyList(r) => wk!(r),
+        Value::Map(r) => wk!(r),
+        Value::Set(r) => wk!(r),
+        Value::Tuple(r) => wk!(r),
+        Value::BinTree(r) => wk!(r),
+        Value::Bst(r) => wk!(r),
+        Value::Heap(r) => wk!(r),
+        Value::PrioQueue(r) => wk!(r),
+        Value::Graph(r) => wk!(r),
+        Value::HashTable(r) => wk!(r),
+        Value::Trie(r) => wk!(r),
+        Value::Matrix(r) => wk!(r),
+        Value::Vector(r) => wk!(r),
+        Value::Bytes(r) => wk!(r),
+        Value::Ring(r) => wk!(r),
+        Value::Bag(r) => wk!(r),
+        Value::RefBox(r) => wk!(r),
+        Value::WeakMap(r) => wk!(r),
+        Value::FixedArray(r) => wk!(r),
+        Value::Instance(r) => wk!(r),
+        Value::VInstance(r) => wk!(r),
+        Value::CInstance(r) => wk!(r),
+        other => Err(format!(
+            "weak_map key must be an object or container, found {}",
+            type_name(other)
+        )),
+    }
 }
 
 /// `deref(w)` — the strong value the weak points at, or `None` when the
@@ -2315,6 +2366,12 @@ pub fn weak_upgrade(v: &Value) -> Result<Option<Value>, String> {
         RefBox => Value::RefBox(downcast_cell::<crate::value::collections::RefBoxData>(
             &any,
         )?),
+        WeakMap => Value::WeakMap(downcast_cell::<crate::value::collections::WeakMapData>(
+            &any,
+        )?),
+        FixedArray => Value::FixedArray(
+            downcast_cell::<crate::value::collections::FixedArrayData>(&any)?,
+        ),
         Instance => Value::Instance(downcast_cell::<InstanceData>(&any)?),
         VInstance => Value::VInstance(downcast_cell::<VmInstanceData>(&any)?),
         CInstance => Value::CInstance(downcast_cell::<CompiledInstanceData>(&any)?),
@@ -2378,6 +2435,8 @@ fn ref_id(v: &Value) -> Option<u64> {
         Value::Ring(r) => ref_id_of!(r),
         Value::Bag(r) => ref_id_of!(r),
         Value::RefBox(r) => ref_id_of!(r),
+        Value::WeakMap(r) => ref_id_of!(r),
+        Value::FixedArray(r) => ref_id_of!(r),
         Value::Instance(r) => ref_id_of!(r),
         Value::VInstance(r) => ref_id_of!(r),
         Value::CInstance(r) => ref_id_of!(r),
@@ -2803,6 +2862,8 @@ pub fn type_name(v: &Value) -> &'static str {
         Value::Ring(_) => "ring_buffer",
         Value::Bag(_) => "bag",
         Value::RefBox(_) => "ref",
+        Value::WeakMap(_) => "weak_map",
+        Value::FixedArray(_) => "fixed_array",
         Value::Option(_) => "option",
         Value::Result(_) => "result",
         Value::Function(_) => "function",
@@ -2855,6 +2916,8 @@ fn has_len(v: &Value) -> bool {
             | Value::Channel(_)
             | Value::Ring(_)
             | Value::Bag(_)
+            | Value::WeakMap(_)
+            | Value::FixedArray(_)
     )
 }
 
@@ -3421,6 +3484,28 @@ fn display_value_inner(
             }
             format!("ring_buffer[{}]", parts.join(", "))
         }
+        Value::WeakMap(d) => {
+            let live = d.lock().unwrap().live_len();
+            format!("weak_map(len={})", live)
+        }
+        Value::FixedArray(d) => {
+            let (items, omitted) = {
+                let g = d.lock().unwrap();
+                let len = g.items.len();
+                match elem_cap {
+                    Some(cap) if len > cap => (g.items[..cap].to_vec(), len - cap),
+                    _ => (g.items.clone(), 0),
+                }
+            };
+            let mut parts: Vec<String> = items
+                .iter()
+                .map(|it| display_value_inner(it, seen, inst_depth))
+                .collect();
+            if omitted > 0 {
+                parts.push(format!("... {} more", omitted));
+            }
+            format!("fixed_array[{}]", parts.join(", "))
+        }
         Value::Bag(d) => {
             let (counts, omitted) = {
                 let g = d.lock().unwrap();
@@ -3857,6 +3942,29 @@ fn deep_clone_inner(v: &Value, memo: &mut collections::FxHashMap<u64, Value>) ->
             register!(Value::RefBox(nd.clone()));
             nd.lock().unwrap().value = deep_clone_inner(&inner, memo);
             Value::RefBox(nd)
+        }
+        Value::WeakMap(d) => {
+            let entries = {
+                let mut g = d.lock().unwrap();
+                g.prune();
+                g.entries.clone()
+            };
+            let nd = new_ref(c::WeakMapData::default());
+            register!(Value::WeakMap(nd.clone()));
+            let cloned = entries
+                .into_iter()
+                .map(|(id, w, val)| (id, w, deep_clone_inner(&val, memo)))
+                .collect();
+            nd.lock().unwrap().entries = cloned;
+            Value::WeakMap(nd)
+        }
+        Value::FixedArray(d) => {
+            let items = d.lock().unwrap().items.clone();
+            let nd = new_ref(c::FixedArrayData { items: Vec::new() });
+            register!(Value::FixedArray(nd.clone()));
+            let cloned: Vec<Value> = items.iter().map(|it| deep_clone_inner(it, memo)).collect();
+            nd.lock().unwrap().items = cloned;
+            Value::FixedArray(nd)
         }
         Value::Instance(i) => {
             let (class, slots) = {

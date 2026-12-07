@@ -1,0 +1,167 @@
+// stdlib/errors.matrix - standard SPL-inspired typed error hierarchy.
+//
+//   import "errors";
+//
+//   throw new InvalidArgumentError("port must be 1..65535", "E_PORT");
+//
+//   try {
+//       ...
+//   } catch (e) {
+//       if is_error_kind(e, "InvalidArgumentError") {
+//           println(e.to_string());
+//       }
+//   }
+
+/// Base class for all structured Spid3r standard-library errors.
+public class Spid3rError {
+    public let kind;
+    public let code;
+    public let message;
+    public let cause;
+
+    fn new (message, code = "E_ERROR", cause = null, kind = "Spid3rError") {
+        self.kind = string(kind);
+        self.code = string(code);
+        self.message = string(message);
+        self.cause = cause;
+    }
+
+    public fn to_string(self) {
+        let base = "[" + self.kind + ":" + self.code + "] " + self.message;
+        if self.cause != null {
+            return base + " (caused by: " + string(self.cause) + ")";
+        }
+        return base;
+    }
+
+    public fn to_map(self) {
+        return map(
+            "kind", self.kind,
+            "code", self.code,
+            "message", self.message,
+            "cause", self.cause
+        );
+    }
+}
+
+/// Errors that can only be discovered at runtime (I/O, network, external state).
+public class RuntimeError extends Spid3rError {
+    fn new (message, code = "E_RUNTIME", cause = null) {
+        self.kind = "RuntimeError";
+        self.code = string(code);
+        self.message = string(message);
+        self.cause = cause;
+    }
+}
+
+/// Programmer / invariant violations (invalid state, broken contract).
+public class LogicError extends Spid3rError {
+    fn new (message, code = "E_LOGIC", cause = null) {
+        self.kind = "LogicError";
+        self.code = string(code);
+        self.message = string(message);
+        self.cause = cause;
+    }
+}
+
+/// Argument value or type outside the function's accepted domain.
+public class InvalidArgumentError extends LogicError {
+    fn new (message, code = "E_INVALID_ARG", cause = null) {
+        self.kind = "InvalidArgumentError";
+        self.code = string(code);
+        self.message = string(message);
+        self.cause = cause;
+    }
+}
+
+/// Filesystem or stream I/O failure.
+public class IoError extends RuntimeError {
+    fn new (message, code = "E_IO", cause = null) {
+        self.kind = "IoError";
+        self.code = string(code);
+        self.message = string(message);
+        self.cause = cause;
+    }
+}
+
+/// Socket, TLS, DNS, or HTTP network failure.
+public class NetError extends RuntimeError {
+    fn new (message, code = "E_NET", cause = null) {
+        self.kind = "NetError";
+        self.code = string(code);
+        self.message = string(message);
+        self.cause = cause;
+    }
+}
+
+/// Database connection, query, or transaction failure.
+public class DbError extends RuntimeError {
+    fn new (message, code = "E_DB", cause = null) {
+        self.kind = "DbError";
+        self.code = string(code);
+        self.message = string(message);
+        self.cause = cause;
+    }
+}
+
+/// Deadline or operation timeout exceeded.
+public class TimeoutError extends RuntimeError {
+    fn new (message, code = "E_TIMEOUT", cause = null) {
+        self.kind = "TimeoutError";
+        self.code = string(code);
+        self.message = string(message);
+        self.cause = cause;
+    }
+}
+
+/// Syntax, wire-format, or serialization parse failure.
+public class ParseError extends RuntimeError {
+    fn new (message, code = "E_PARSE", cause = null) {
+        self.kind = "ParseError";
+        self.code = string(code);
+        self.message = string(message);
+        self.cause = cause;
+    }
+}
+
+/// Authentication or authorization failure.
+public class AuthError extends RuntimeError {
+    fn new (message, code = "E_AUTH", cause = null) {
+        self.kind = "AuthError";
+        self.code = string(code);
+        self.message = string(message);
+        self.cause = cause;
+    }
+}
+
+/// Return true if `err_val` is a `Spid3rError` (or subclass) matching `kind`.
+public fn is_error_kind(err_val, kind) {
+    if err_val == null {
+        return false;
+    }
+    let k = string(kind);
+    try {
+        if err_val.kind == k {
+            return true;
+        }
+        if k == "Spid3rError" and err_val.kind != null {
+            return true;
+        }
+        if k == "RuntimeError" and (
+            err_val.kind == "IoError"
+            or err_val.kind == "NetError"
+            or err_val.kind == "DbError"
+            or err_val.kind == "TimeoutError"
+            or err_val.kind == "ParseError"
+            or err_val.kind == "AuthError"
+        ) {
+            return true;
+        }
+        if k == "LogicError" and err_val.kind == "InvalidArgumentError" {
+            return true;
+        }
+        return false;
+    } catch (_e) {
+        return false;
+    }
+}

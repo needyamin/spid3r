@@ -1,0 +1,32 @@
+// Phase 2 Suite 06: Real Mailpit SMTP (plaintext + STARTTLS + UTF-8 + dot-stuffing + CC/BCC + binary MIME attachment)
+import "smtp";
+
+fn main() {
+    let att_data = bytes(list(0, 1, 2, 127, 128, 200, 255, 80, 75, 3, 4));
+    let msg = smtp_message(map(
+        "from", "lab@spid3r.test",
+        "to", list("inbox@spid3r.test"),
+        "cc", list("cc@spid3r.test"),
+        "bcc", list("bcc@spid3r.test"),
+        "subject", "Spid3r Phase 2 STARTTLS — UTF-8 café",
+        "text", "Line 1\n.leading-dot-line\nLine 3",
+        "html", "<p>Hello from <b>Spid3r</b></p>",
+        "attachments", list(
+            map("filename", "sample.bin", "content_type", "application/octet-stream", "data", att_data)
+        )
+    ));
+
+    // 1. Plaintext delivery
+    let r_plain = smtp_send(map("host", "mailpit", "port", 1025, "allow_insecure", true), msg);
+    if type_of(r_plain) == "result" { r_plain.unwrap(); }
+
+    // 2. STARTTLS encrypted delivery with UTF-8 + MIME attachment
+    let r_tls = smtp_send(map("host", "mailpit", "port", 1025, "tls", true), msg);
+    if type_of(r_tls) == "result" { r_tls.unwrap(); }
+
+    // 3. Verify Mailpit received messages via REST API
+    let api = http_fetch("GET", "http://mailpit:8025/api/v1/messages").unwrap();
+    assert_eq(api["status"], 200);
+    assert_eq(api["body"].contains("Spid3r Phase 2 STARTTLS"), true);
+    println("OK 06_smtp_mailpit_phase2 (plaintext + STARTTLS + UTF-8 + MIME attachment)");
+}

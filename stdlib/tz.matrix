@@ -221,3 +221,200 @@ public fn tz_add_days(zone, ts, days) {
         p["second"]
     );
 }
+
+// ------------------------------------------------ immutable Duration & DateTime
+
+/// Immutable signed span of time (seconds precision).
+public class Duration {
+    private let _secs;
+
+    fn new (secs) {
+        self._secs = int(secs);
+    }
+
+    public fn seconds(self) {
+        return self._secs;
+    }
+
+    public fn millis(self) {
+        return self._secs * 1000;
+    }
+
+    public fn as_minutes(self) {
+        return float(self._secs) / 60.0;
+    }
+
+    public fn as_hours(self) {
+        return float(self._secs) / 3600.0;
+    }
+
+    public fn as_days(self) {
+        return float(self._secs) / 86400.0;
+    }
+
+    public fn add(self, other) {
+        return new Duration(self._secs + other.seconds());
+    }
+
+    public fn sub(self, other) {
+        return new Duration(self._secs - other.seconds());
+    }
+
+    public fn neg(self) {
+        return new Duration(0 - self._secs);
+    }
+
+    public fn abs(self) {
+        if self._secs < 0 {
+            return new Duration(0 - self._secs);
+        }
+        return self;
+    }
+
+    public fn to_string(self) {
+        let neg = "";
+        let rem = self._secs;
+        if rem < 0 {
+            neg = "-";
+            rem = 0 - rem;
+        }
+        let d = (rem / 86400) | 0;
+        rem = rem % 86400;
+        let h = (rem / 3600) | 0;
+        rem = rem % 3600;
+        let m = (rem / 60) | 0;
+        let s = rem % 60;
+        if d > 0 {
+            return neg + string(d) + "d" + string(h) + "h" + string(m) + "m" + string(s) + "s";
+        }
+        if h > 0 {
+            return neg + string(h) + "h" + string(m) + "m" + string(s) + "s";
+        }
+        if m > 0 {
+            return neg + string(m) + "m" + string(s) + "s";
+        }
+        return neg + string(s) + "s";
+    }
+}
+
+public fn duration_secs(s) {
+    return new Duration(s);
+}
+
+public fn duration_mins(m) {
+    return new Duration(int(m) * 60);
+}
+
+public fn duration_hours(h) {
+    return new Duration(int(h) * 3600);
+}
+
+public fn duration_days(d) {
+    return new Duration(int(d) * 86400);
+}
+
+/// Immutable timezone-aware instant (`DateTimeImmutable` analogue).
+public class DateTime {
+    private let _ts;
+    private let _zone;
+    private let _parts;
+
+    fn new (ts, zone = "UTC") {
+        let z = string(zone);
+        if not tz_valid(z) {
+            throw "DateTime: unknown timezone '" + z + "'";
+        }
+        self._ts = int(ts);
+        self._zone = z;
+        self._parts = tz_parts_of(z, self._ts);
+    }
+
+    public fn timestamp(self) {
+        return self._ts;
+    }
+
+    public fn zone(self) {
+        return self._zone;
+    }
+
+    public fn year(self) {
+        return self._parts["year"];
+    }
+
+    public fn month(self) {
+        return self._parts["month"];
+    }
+
+    public fn day(self) {
+        return self._parts["day"];
+    }
+
+    public fn hour(self) {
+        return self._parts["hour"];
+    }
+
+    public fn minute(self) {
+        return self._parts["minute"];
+    }
+
+    public fn second(self) {
+        return self._parts["second"];
+    }
+
+    public fn offset(self) {
+        return tz_offset(self._zone, self._ts);
+    }
+
+    public fn abbr(self) {
+        return tz_abbr(self._zone, self._ts);
+    }
+
+    public fn is_dst(self) {
+        return tz_is_dst(self._zone, self._ts);
+    }
+
+    public fn in_zone(self, new_zone) {
+        return new DateTime(self._ts, new_zone);
+    }
+
+    public fn add(self, dur) {
+        return new DateTime(self._ts + dur.seconds(), self._zone);
+    }
+
+    public fn sub(self, dur) {
+        return new DateTime(self._ts - dur.seconds(), self._zone);
+    }
+
+    public fn add_days(self, days) {
+        return new DateTime(tz_add_days(self._zone, self._ts, days), self._zone);
+    }
+
+    public fn diff(self, other) {
+        return new Duration(self._ts - other.timestamp());
+    }
+
+    public fn iso(self) {
+        return tz_iso(self._zone, self._ts);
+    }
+
+    public fn format(self, fmt) {
+        return tz_format(self._zone, self._ts, fmt);
+    }
+
+    public fn to_string(self) {
+        return self.iso();
+    }
+}
+
+public fn datetime_now(zone = "UTC") {
+    return new DateTime(unix_time(), zone);
+}
+
+public fn datetime_from_ts(ts, zone = "UTC") {
+    return new DateTime(ts, zone);
+}
+
+public fn datetime_of(zone, year, month, day, hour = 0, minute = 0, second = 0) {
+    let ts = tz_make(zone, year, month, day, hour, minute, second);
+    return new DateTime(ts, zone);
+}

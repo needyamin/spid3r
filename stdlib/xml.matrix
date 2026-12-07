@@ -28,6 +28,7 @@
 const DIGITS = "0123456789";
 const HEXDIGITS = "0123456789abcdef";
 const NAME_PUNCT = "-_:.";
+const MAX_DEPTH = 128;
 
 fn is_name_char(c) {
     if c == "" {
@@ -56,10 +57,12 @@ fn digit_value(c, base) {
 class XmlParser {
     private let src;
     private let pos;
+    private let depth;
 
     fn new (text) {
         self.src = text;
         self.pos = 0;
+        self.depth = 0;
     }
 
     fn fail(self, msg) {
@@ -223,6 +226,10 @@ class XmlParser {
     }
 
     fn parse_element(self) {
+        if self.depth >= MAX_DEPTH {
+            self.fail("maximum nesting depth (" + string(MAX_DEPTH) + ") exceeded");
+        }
+        self.depth = self.depth + 1;
         if self.peek() != "<" {
             self.fail("expected '<'");
         }
@@ -236,6 +243,7 @@ class XmlParser {
             }
             if self.looking_at("/>") {
                 self.advance(2);
+                self.depth = self.depth - 1;
                 return map("name", name, "attrs", attrs, "children", list(), "text", "");
             }
             if self.peek() == ">" {
@@ -277,6 +285,7 @@ class XmlParser {
                 if closing != name {
                     self.fail("mismatched close tag: <" + name + "> closed by </" + closing + ">");
                 }
+                self.depth = self.depth - 1;
                 return map(
                     "name",
                     name,

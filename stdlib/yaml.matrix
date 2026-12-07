@@ -19,6 +19,7 @@
 // module-level `let` variables here.
 
 const DIGITS = "0123456789";
+const MAX_DEPTH = 128;
 
 fn indent_of(s) {
     let i = 0;
@@ -222,10 +223,12 @@ fn flow_close_index(s) {
 class YamlParser {
     private let lines;
     private let pos;
+    private let depth;
 
     fn new (text) {
         self.lines = text.replace("\r\n", "\n").split("\n");
         self.pos = 0;
+        self.depth = 0;
     }
 
     fn fail(self, msg) {
@@ -273,13 +276,22 @@ class YamlParser {
             }
         }
         if s.starts_with("[") and s.ends_with("]") {
+            if self.depth >= MAX_DEPTH {
+                self.fail("maximum nesting depth (" + string(MAX_DEPTH) + ") exceeded");
+            }
+            self.depth = self.depth + 1;
             let out = list();
             for part in split_flow(s.slice(1, len(s) - 1)) {
                 out.push(self.parse_scalar(part));
             }
+            self.depth = self.depth - 1;
             return out;
         }
         if s.starts_with("{") and s.ends_with("}") {
+            if self.depth >= MAX_DEPTH {
+                self.fail("maximum nesting depth (" + string(MAX_DEPTH) + ") exceeded");
+            }
+            self.depth = self.depth + 1;
             let out = map();
             for part in split_flow(s.slice(1, len(s) - 1)) {
                 if part.trim() == "" {
@@ -292,6 +304,7 @@ class YamlParser {
                 let k = self.parse_scalar(part.slice(0, c));
                 out[string(k)] = self.parse_scalar(part.slice(c + 1, len(part)));
             }
+            self.depth = self.depth - 1;
             return out;
         }
         if is_int_text(s) {
@@ -335,6 +348,9 @@ class YamlParser {
     }
 
     fn parse_block(self, min_indent) {
+        if self.depth >= MAX_DEPTH {
+            self.fail("maximum nesting depth (" + string(MAX_DEPTH) + ") exceeded");
+        }
         self.skip_blank();
         if self.at_end() {
             return null;
@@ -343,11 +359,16 @@ class YamlParser {
         if ind < min_indent {
             return null;
         }
+        self.depth = self.depth + 1;
         let t = strip_comment(self.lines[self.pos]).trim();
+        let res = null;
         if t == "-" or t.starts_with("- ") {
-            return self.parse_list(ind);
+            res = self.parse_list(ind);
+        } else {
+            res = self.parse_map(ind);
         }
-        return self.parse_map(ind);
+        self.depth = self.depth - 1;
+        return res;
     }
 
     fn parse_list(self, ind) {

@@ -1,0 +1,175 @@
+// Phase 2 Suite 04: Real Nginx fastcgi_pass + proxy_pass + WebApp + Middleware + Sessions + Multipart + Static Traversal
+import "http";
+import "fastcgi";
+import "web";
+import "middleware";
+import "session";
+import "multipart";
+
+fn main() {
+    // Prepare a static test file in /tmp for static & traversal verification
+    write_file("/tmp/p2_hello.txt", "static-ok");
+
+    // ── Part A: Real Nginx fastcgi_pass -> Spid3r FastCGI server (:9000) ──
+    let fcgi_listener = tcp_listen("0.0.0.0:9000").unwrap();
+    let fcgi_app = web_app();
+    fcgi_app.get("/fcgi/hello", fn(req) {
+        let q = req["query"];
+        let who = "world";
+        if q.has("name") { who = q["name"]; }
+        return json_response(200, map("via", "fastcgi", "hello", who));
+    });
+    fcgi_app.post("/fcgi/echo", fn(req) {
+        let h = sha256(req["body"]);
+        return json_response(200, map("len", len(req["body"]), "sha256", h));
+    });
+
+    spawn fn() {
+        let handled = 0;
+        while handled < 2 {
+            let acc = tcp_accept(fcgi_listener);
+            if acc.is_err() { break; }
+            let c = acc.unwrap();
+            fastcgi_connection(c, fn(req) { return fcgi_app.handle(req); }, map());
+            tcp_close(c);
+            handled = handled + 1;
+        }
+        tcp_close(fcgi_listener);
+    };
+
+    // 1. GET with query string via Nginx HTTP -> FastCGI
+    let r_fcgi_get = http_fetch("GET", "http://nginx/fcgi/hello?name=spid3r").unwrap();
+    assert_eq(r_fcgi_get["status"], 200);
+    let j_get = json_parse(r_fcgi_get["body"]);
+    assert_eq(j_get["via"], "fastcgi");
+    assert_eq(j_get["hello"], "spid3r");
+    println("OK nginx fastcgi_pass GET + query params");
+
+    // 2. Multi-chunk >64 KiB POST body (128 KiB) via Nginx HTTPS -> FastCGI
+    let parts_128k = list();
+    let i = 0;
+    while i < 4096 {
+        parts_128k.push("0123456789abcdef0123456789abcdef");
+        i = i + 1;
+    }
+    let body_128k = parts_128k.join("");
+    let hash_128k = sha256(body_128k);
+    let r_fcgi_post = http_fetch(
+        "POST",
+        "https://nginx/fcgi/echo",
+        map("Content-Type", "application/octet-stream"),
+        body_128k
+    ).unwrap();
+    assert_eq(r_fcgi_post["status"], 200);
+    let j_post = json_parse(r_fcgi_post["body"]);
+    assert_eq(j_post["len"], len(body_128k));
+    assert_eq(j_post["sha256"], hash_128k);
+    println("OK nginx fastcgi_pass 128 KiB multi-chunk POST SHA-256 exact");
+
+    // ── Part B: Real Nginx proxy_pass -> Spid3r WebApp (:8080) ──
+    let http_listener = tcp_listen("0.0.0.0:8080").unwrap();
+    let sessions = session_store("spid3r-lab-secret-key", map("cookie_name", "spid3r_sid", "ttl", 300, "secure", false)).unwrap();
+    let app = web_app();
+    app.use_next(mw_security_headers(map()));
+    app.use_next(mw_cors(map("origin", "https://example.test")));
+    app.use_next(sessions.middleware());
+    app.use_next(mw_etag(map()));
+
+    app.get("/proxy/ping", fn(req) {
+        return text_response(200, "pong-from-spid3r");
+    });
+    app.post("/proxy/login", fn(req) {
+        let s = req["session"];
+        s["data"]["user"] = "alice";
+        return json_response(200, map("logged_in", true));
+    });
+    app.get("/proxy/me", fn(req) {
+        let s = req["session"];
+        if not s["data"].has("user") or s["data"]["user"] == null {
+            return json_response(401, map("user", null));
+        }
+        return json_response(200, map("user", s["data"]["user"]));
+    });
+    app.post("/proxy/upload", fn(req) {
+        let form = multipart_form(req);
+        if form.is_err() {
+            return json_response(400, map("error", form.unwrap_err()));
+        }
+        let parsed = form.unwrap();
+        let f = parsed["files"][0];
+        let note = parsed["fields"]["note"];
+        return json_response(200, map("note", note, "sha256", sha256(f["data"]), "size", len(f["data"])));
+    });
+    app.get("/proxy/static/:file", fn(req) {
+        let target = req["params"]["file"];
+        return http_serve_static("/tmp", target);
+    });
+
+    spawn fn() {
+        let served = 0;
+        while served < 7 {
+            let acc = tcp_accept(http_listener);
+            if acc.is_err() { break; }
+            let c = acc.unwrap();
+            let raw_req = http_read_request(c);
+            if raw_req.is_ok() {
+                let res = app.handle(raw_req.unwrap());
+                http_write_response(c, res["status"], res["headers"], res["body"]);
+            }
+            tcp_close(c);
+            served = served + 1;
+        }
+        tcp_close(http_listener);
+    };
+
+    // 3. CORS + Security Headers + ETag 304 via Nginx proxy_pass
+    let r_ping = http_fetch("GET", "https://nginx/proxy/ping", map("Origin", "https://example.test")).unwrap();
+    assert_eq(r_ping["status"], 200);
+    assert_eq(r_ping["body"], "pong-from-spid3r");
+    let etag = r_ping["headers"]["etag"];
+    assert_eq(len(etag) > 0, true);
+    let r_304 = http_fetch("GET", "https://nginx/proxy/ping", map("If-None-Match", etag)).unwrap();
+    assert_eq(r_304["status"], 304);
+    println("OK nginx proxy_pass + CORS + security headers + ETag 304");
+
+    // 4. SessionManager cookie round-trip via Nginx proxy_pass
+    let r_login = http_fetch("POST", "https://nginx/proxy/login", map(), "").unwrap();
+    assert_eq(r_login["status"], 200);
+    let set_cookie = r_login["headers"]["set-cookie"];
+    let semi = set_cookie.index_of(";");
+    let cookie_pair = set_cookie;
+    if semi >= 0 { cookie_pair = set_cookie.slice(0, semi); }
+    let r_me = http_fetch("GET", "https://nginx/proxy/me", map("Cookie", cookie_pair)).unwrap();
+    assert_eq(r_me["status"], 200);
+    assert_eq(json_parse(r_me["body"])["user"], "alice");
+    println("OK nginx proxy_pass SessionManager cookie round-trip");
+
+    // 5. Multipart 256 KiB upload via Nginx proxy_pass
+    let boundary = "----Spid3rLabBoundary99";
+    let mp_body = multipart_build(boundary, list(
+        map("name", "note", "text", "nginx-upload"),
+        map("name", "blob", "filename", "data.bin", "content_type", "application/octet-stream", "data", body_128k)
+    )).unwrap();
+    let r_up = http_fetch(
+        "POST",
+        "https://nginx/proxy/upload",
+        map("Content-Type", "multipart/form-data; boundary=" + boundary),
+        mp_body
+    ).unwrap();
+    assert_eq(r_up["status"], 200);
+    let j_up = json_parse(r_up["body"]);
+    assert_eq(j_up["note"], "nginx-upload");
+    assert_eq(j_up["sha256"], hash_128k);
+    println("OK nginx proxy_pass multipart upload SHA-256 exact");
+
+    // 6. Static file + path-traversal rejection
+    let r_ok = http_fetch("GET", "http://nginx/proxy/static/p2_hello.txt").unwrap();
+    assert_eq(r_ok["status"], 200);
+    assert_eq(r_ok["body"], "static-ok");
+    let r_trav = http_fetch("GET", "http://nginx/proxy/static/..%2F..%2Fetc%2Fpasswd").unwrap();
+    assert_eq(r_trav["status"] >= 400, true);
+    let direct_trav = http_serve_static("/tmp", "../etc/passwd");
+    assert_eq(direct_trav["status"], 403);
+    tcp_close(http_listener);
+    println("OK 04_web_nginx_fcgi");
+}

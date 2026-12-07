@@ -1,0 +1,11 @@
+# Fast dev/PR image: tree + vm + TLS (no LLVM required at runtime)
+FROM spid3r-eval-linux:latest
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates time procps iproute2 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace
+ENV CARGO_TARGET_DIR=/cargo-target
+ENV SPID3R_BUILD_FEATURES="tls"
+CMD ["sleep", "infinity"]

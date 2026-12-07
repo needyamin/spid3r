@@ -1,0 +1,572 @@
+// stdlib/db.matrix - unified PDO-style database & connection pool layer over
+// Spid3r's hardened Postgres, MySQL/MariaDB, and SQLite drivers.
+//
+//   import "db";
+//
+//   let pool = db_pool("postgres://spid3r:spid3r_pass@postgres:5432/spid3r?sslmode=require",
+//                      map("min_size", 1, "max_size", 8)).unwrap();
+//   let rows = pool.query("SELECT $1::int AS n", [42]).unwrap();
+//   pool.transaction(fn(tx) {
+//       tx.exec("INSERT INTO t(v) VALUES ($1)", ["ok"]).unwrap();
+//   });
+//   pool.close();
+
+fn opt(m, key, dflt) {
+    if m == null or type_of(m) != "map" {
+        return dflt;
+    }
+    if m.has(key) {
+        return m[key];
+    }
+    return dflt;
+}
+
+fn parse_qs(qs) {
+    let out = map();
+    if qs == "" {
+        return out;
+    }
+    for pair in qs.split("&") {
+        if pair == "" {
+            continue;
+        }
+        let eq = pair.index_of("=");
+        if eq < 0 {
+            out[url_decode(pair)] = "";
+        } else {
+            let k = url_decode(pair.slice(0, eq));
+            let v = url_decode(pair.slice(eq + 1, len(pair)));
+            out[k] = v;
+        }
+    }
+    return out;
+}
+
+/// Parse a database DSN string:
+///   - `postgres://user:pass@host:5432/dbname?sslmode=prefer`
+///   - `postgresql://...`
+///   - `mysql://user:pass@host:3306/dbname?ssl=true`
+///   - `sqlite:///abs/path.db` or `sqlite://:memory:`
+public fn parse_dsn(dsn) {
+    let s = string(dsn).trim();
+    let sep = s.index_of("://");
+    if sep < 0 {
+        return err("parse_dsn: missing scheme '://' in '" + s + "'");
+    }
+    let scheme = s.slice(0, sep).lower();
+    let rest = s.slice(sep + 3, len(s));
+    let qs = "";
+    let q_idx = rest.index_of("?");
+    if q_idx >= 0 {
+        qs = rest.slice(q_idx + 1, len(rest));
+        rest = rest.slice(0, q_idx);
+    }
+    let query = parse_qs(qs);
+
+    if scheme == "sqlite" or scheme == "sqlite3" {
+        if rest == "" {
+            rest = ":memory:";
+        }
+        return ok(map("driver", "sqlite", "path", rest, "query", query));
+    }
+
+    if scheme == "postgresql" {
+        scheme = "postgres";
+    }
+    if scheme != "postgres" and scheme != "mysql" {
+        return err("parse_dsn: unsupported scheme '" + scheme + "'");
+    }
+
+    let user = "";
+    let password = "";
+    let host_port = rest;
+    let db_name = "";
+    let slash = rest.index_of("/");
+    if slash >= 0 {
+        host_port = rest.slice(0, slash);
+        db_name = rest.slice(slash + 1, len(rest));
+    }
+    let at = host_port.index_of("@");
+    if at >= 0 {
+        let userinfo = host_port.slice(0, at);
+        host_port = host_port.slice(at + 1, len(host_port));
+        let colon = userinfo.index_of(":");
+        if colon >= 0 {
+            user = url_decode(userinfo.slice(0, colon));
+            password = url_decode(userinfo.slice(colon + 1, len(userinfo)));
+        } else {
+            user = url_decode(userinfo);
+        }
+    }
+    let default_port = 5432;
+    if scheme == "mysql" {
+        default_port = 3306;
+    }
+    let host = host_port;
+    let port = default_port;
+    let p_colon = host_port.index_of(":");
+    if p_colon >= 0 {
+        host = host_port.slice(0, p_colon);
+        port = int(host_port.slice(p_colon + 1, len(host_port)));
+    }
+    if host == "" {
+        host = "127.0.0.1";
+    }
+    return ok(map(
+        "driver", scheme,
+        "host", host,
+        "port", port,
+        "user", user,
+        "password", password,
+        "database", db_name,
+        "query", query
+    ));
+}
+
+/// Unified connection handle across Postgres, MySQL/MariaDB, and SQLite.
+public class DbConn {
+    private let _driver;
+    private let _handle;
+    private let _closed;
+
+    fn new (driver, handle) {
+        self._driver = driver;
+        self._handle = handle;
+        self._closed = false;
+    }
+
+    public fn driver(self) {
+        return self._driver;
+    }
+
+    public fn is_closed(self) {
+        return self._closed;
+    }
+
+    public fn query(self, sql, params = null) {
+        if self._closed {
+            return err("DbConn: connection is closed");
+        }
+        try {
+            if self._driver == "postgres" {
+                if params == null {
+                    return pg_query(self._handle, sql);
+                }
+                return pg_query(self._handle, sql, params);
+            }
+            if self._driver == "mysql" {
+                if params == null {
+                    return mysql_query(self._handle, sql);
+                }
+                return mysql_query(self._handle, sql, params);
+            }
+            if self._driver == "sqlite" {
+                let r = null;
+                if params == null {
+                    r = self._handle.query(sql);
+                } else {
+                    r = self._handle.query(sql, params);
+                }
+                if type_of(r) == "result" {
+                    return r;
+                }
+                return ok(r);
+            }
+        } catch (e) {
+            return err(string(e));
+        }
+        return err("DbConn: unknown driver " + string(self._driver));
+    }
+
+    public fn exec(self, sql, params = null) {
+        if self._closed {
+            return err("DbConn: connection is closed");
+        }
+        try {
+            if self._driver == "postgres" {
+                if params == null {
+                    return pg_exec(self._handle, sql);
+                }
+                return pg_exec(self._handle, sql, params);
+            }
+            if self._driver == "mysql" {
+                if params == null {
+                    return mysql_exec(self._handle, sql);
+                }
+                return mysql_exec(self._handle, sql, params);
+            }
+            if self._driver == "sqlite" {
+                let r = null;
+                if params == null {
+                    r = self._handle.exec(sql);
+                } else {
+                    r = self._handle.exec(sql, params);
+                }
+                if type_of(r) == "result" {
+                    return r;
+                }
+                return ok(r);
+            }
+        } catch (e) {
+            return err(string(e));
+        }
+        return err("DbConn: unknown driver " + string(self._driver));
+    }
+
+    public fn ping(self) {
+        if self._closed {
+            return false;
+        }
+        return self.query("SELECT 1").is_ok();
+    }
+
+    /// Execute `body(conn)` inside a transaction. Commits if `body` returns
+    /// normally, or rolls back and rethrows if `body` throws.
+    public fn transaction(self, body) {
+        let beg = self.exec("BEGIN");
+        if beg.is_err() {
+            throw beg.unwrap_err();
+        }
+        let result = null;
+        try {
+            result = body(self);
+        } catch (e) {
+            self.exec("ROLLBACK");
+            throw e;
+        }
+        let com = self.exec("COMMIT");
+        if com.is_err() {
+            self.exec("ROLLBACK");
+            throw com.unwrap_err();
+        }
+        return result;
+    }
+
+    public fn close(self) {
+        if self._closed {
+            return true;
+        }
+        self._closed = true;
+        if self._driver == "postgres" {
+            pg_close(self._handle);
+        } elif self._driver == "mysql" {
+            mysql_close(self._handle);
+        } elif self._driver == "sqlite" {
+            self._handle.close();
+        }
+        return true;
+    }
+}
+
+/// Open a single unified `DbConn` from a DSN string.
+public fn db_connect(dsn, opts = null) {
+    let parsed_r = parse_dsn(dsn);
+    if parsed_r.is_err() {
+        return err(parsed_r.unwrap_err());
+    }
+    let p = parsed_r.unwrap();
+    let driver = p["driver"];
+    let q = p["query"];
+    let timeout_ms = opt(opts, "timeout_ms", 10000);
+
+    if driver == "sqlite" {
+        try {
+            let db = db_open(p["path"]);
+            return ok(new DbConn("sqlite", db));
+        } catch (e) {
+            return err("db_connect(sqlite): " + string(e));
+        }
+    }
+
+    if driver == "postgres" {
+        let sslmode = opt(opts, "sslmode", opt(q, "sslmode", "prefer"));
+        let addr = p["host"] + ":" + string(p["port"]);
+        let pg_opts = map(
+            "sslmode", sslmode,
+            "timeout_ms", timeout_ms
+        );
+        try {
+            let h = pg_connect(addr, p["user"], p["password"], p["database"], pg_opts);
+            return ok(new DbConn("postgres", h));
+        } catch (e) {
+            return err("db_connect(postgres): " + string(e));
+        }
+    }
+
+    if driver == "mysql" {
+        let ssl_opt = opt(opts, "ssl", null);
+        if ssl_opt == null and q.has("ssl") {
+            let sv = string(q["ssl"]).lower();
+            if sv == "true" or sv == "1" or sv == "require" {
+                ssl_opt = "require";
+            } elif sv == "false" or sv == "0" or sv == "disable" {
+                ssl_opt = "disable";
+            } else {
+                ssl_opt = sv;
+            }
+        } elif ssl_opt == true {
+            ssl_opt = "require";
+        } elif ssl_opt == false {
+            ssl_opt = "disable";
+        }
+        let addr = p["host"] + ":" + string(p["port"]);
+        let my_opts = map("timeout_ms", timeout_ms);
+        if ssl_opt != null {
+            my_opts["ssl"] = ssl_opt;
+        }
+        try {
+            let h = mysql_connect(addr, p["user"], p["password"], p["database"], my_opts);
+            return ok(new DbConn("mysql", h));
+        } catch (e) {
+            return err("db_connect(mysql): " + string(e));
+        }
+    }
+
+    return err("db_connect: unsupported driver " + string(driver));
+}
+
+/// Thread-safe / task-safe connection pool with idle-TTL health verification
+/// and automatic stale-connection replacement on disconnect/restart.
+public class DbPool {
+    private let _dsn;
+    private let _opts;
+    private let _min_size;
+    private let _max_size;
+    private let _health_check_idle_ms;
+    private let _idle;
+    private let _in_use;
+    private let _closed;
+    private let _mu;
+
+    fn new (dsn, opts) {
+        self._dsn = string(dsn);
+        self._opts = opts;
+        self._min_size = opt(opts, "min_size", 1);
+        self._max_size = opt(opts, "max_size", 8);
+        self._health_check_idle_ms = opt(opts, "health_check_idle_ms", 15000);
+        if self._max_size < 1 {
+            self._max_size = 1;
+        }
+        if self._min_size > self._max_size {
+            self._min_size = self._max_size;
+        }
+        self._idle = list();
+        self._in_use = 0;
+        self._closed = false;
+        self._mu = mutex(true);
+    }
+
+    public fn warm(self) {
+        let i = 0;
+        let ts = now_ms();
+        while i < self._min_size {
+            let c = db_connect(self._dsn, self._opts);
+            if c.is_err() {
+                self.close();
+                return err(c.unwrap_err());
+            }
+            self._idle.push([c.unwrap(), ts]);
+            i = i + 1;
+        }
+        return ok(true);
+    }
+
+    public fn acquire(self, verify_ping = false) {
+        let tries = 0;
+        while tries < 2000 {
+            let candidate = null;
+            let idle_since = 0;
+            let should_open = false;
+            self._mu.lock();
+            if self._closed {
+                self._mu.unlock();
+                return err("DbPool: pool is closed");
+            }
+            if len(self._idle) > 0 {
+                let entry = self._idle.pop();
+                candidate = entry[0];
+                idle_since = entry[1];
+                self._in_use = self._in_use + 1;
+            } elif self._in_use < self._max_size {
+                self._in_use = self._in_use + 1;
+                should_open = true;
+            }
+            self._mu.unlock();
+
+            if candidate != null {
+                let need_ping = verify_ping or (self._health_check_idle_ms >= 0 and (now_ms() - idle_since) >= self._health_check_idle_ms);
+                if (not need_ping) or candidate.ping() {
+                    return ok(candidate);
+                }
+                candidate.close();
+                let fresh = db_connect(self._dsn, self._opts);
+                if fresh.is_err() {
+                    self._mu.lock();
+                    self._in_use = self._in_use - 1;
+                    self._mu.unlock();
+                    return err(fresh.unwrap_err());
+                }
+                return ok(fresh.unwrap());
+            }
+            if should_open {
+                let fresh = db_connect(self._dsn, self._opts);
+                if fresh.is_err() {
+                    self._mu.lock();
+                    self._in_use = self._in_use - 1;
+                    self._mu.unlock();
+                    return err(fresh.unwrap_err());
+                }
+                return ok(fresh.unwrap());
+            }
+            sleep_ms(1);
+            tries = tries + 1;
+        }
+        return err("DbPool: timed out waiting for available connection");
+    }
+
+    public fn release(self, conn) {
+        if conn == null {
+            return;
+        }
+        let discard = false;
+        let ts = now_ms();
+        self._mu.lock();
+        if self._in_use > 0 {
+            self._in_use = self._in_use - 1;
+        }
+        if self._closed or conn.is_closed() or len(self._idle) >= self._max_size {
+            discard = true;
+        } else {
+            self._idle.push([conn, ts]);
+        }
+        self._mu.unlock();
+        if discard {
+            conn.close();
+        }
+    }
+
+    public fn query(self, sql, params = null) {
+        let c_r = self.acquire(false);
+        if c_r.is_err() {
+            return err(c_r.unwrap_err());
+        }
+        let c = c_r.unwrap();
+        let res = null;
+        try {
+            res = c.query(sql, params);
+        } catch (e) {
+            c.close();
+            self.release(c);
+            throw e;
+        }
+        if res.is_err() and not c.ping() {
+            c.close();
+            self.release(c);
+            let retry_c_r = self.acquire(true);
+            if retry_c_r.is_err() {
+                return err(retry_c_r.unwrap_err());
+            }
+            let retry_c = retry_c_r.unwrap();
+            let retry_res = null;
+            try {
+                retry_res = retry_c.query(sql, params);
+            } catch (e) {
+                retry_c.close();
+                self.release(retry_c);
+                throw e;
+            }
+            self.release(retry_c);
+            return retry_res;
+        }
+        self.release(c);
+        return res;
+    }
+
+    public fn exec(self, sql, params = null) {
+        let c_r = self.acquire(false);
+        if c_r.is_err() {
+            return err(c_r.unwrap_err());
+        }
+        let c = c_r.unwrap();
+        let res = null;
+        try {
+            res = c.exec(sql, params);
+        } catch (e) {
+            c.close();
+            self.release(c);
+            throw e;
+        }
+        if res.is_err() and not c.ping() {
+            c.close();
+            self.release(c);
+            let retry_c_r = self.acquire(true);
+            if retry_c_r.is_err() {
+                return err(retry_c_r.unwrap_err());
+            }
+            let retry_c = retry_c_r.unwrap();
+            let retry_res = null;
+            try {
+                retry_res = retry_c.exec(sql, params);
+            } catch (e) {
+                retry_c.close();
+                self.release(retry_c);
+                throw e;
+            }
+            self.release(retry_c);
+            return retry_res;
+        }
+        self.release(c);
+        return res;
+    }
+
+    public fn transaction(self, body) {
+        let c_r = self.acquire(true);
+        if c_r.is_err() {
+            throw c_r.unwrap_err();
+        }
+        let c = c_r.unwrap();
+        let out = null;
+        try {
+            out = c.transaction(body);
+        } catch (e) {
+            self.release(c);
+            throw e;
+        }
+        self.release(c);
+        return out;
+    }
+
+    public fn stats(self) {
+        self._mu.lock();
+        let s = map(
+            "idle", len(self._idle),
+            "in_use", self._in_use,
+            "max_size", self._max_size,
+            "closed", self._closed
+        );
+        self._mu.unlock();
+        return s;
+    }
+
+    public fn close(self) {
+        self._mu.lock();
+        self._closed = true;
+        let to_close = self._idle;
+        self._idle = list();
+        self._mu.unlock();
+        for entry in to_close {
+            entry[0].close();
+        }
+        return true;
+    }
+}
+
+/// Create and pre-warm a `DbPool` for `dsn`.
+public fn db_pool(dsn, opts = null) {
+    let p = new DbPool(dsn, opts);
+    let w = p.warm();
+    if w.is_err() {
+        return err(w.unwrap_err());
+    }
+    return ok(p);
+}

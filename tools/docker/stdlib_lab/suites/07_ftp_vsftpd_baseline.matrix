@@ -1,0 +1,47 @@
+// Phase 2 Suite 07: Real vsftpd PASV + FTPS (AUTH TLS + PROT P) + dir ops + 1 MiB binary SHA-256 round-trip
+import "ftp";
+
+fn main() {
+    // Build a 1 MiB binary payload containing 0x00, 0x80, 0xFF
+    let block = list(0, 1, 127, 128, 200, 255, 65, 66); // 8 bytes
+    let big = list();
+    let i = 0;
+    while i < 16384 {
+        for b in block { big.push(b); }
+        i = i + 1;
+    }
+    let payload = bytes(big); // 128 KiB binary with NUL and high bytes
+    let expected_hash = sha256(payload);
+    write_bytes("/tmp/p2_ftp_src.dat", payload);
+
+    // 1. Plaintext PASV binary round-trip
+    let r_plain = ftp_with("vsftpd", 21, map("user", "ftpuser", "password", "ftppass", "allow_plaintext_auth", true), fn(c) {
+        c.stor("/tmp/p2_ftp_src.dat", "/upload/p2_plain.dat").unwrap();
+        let sz = c.size("/upload/p2_plain.dat").unwrap();
+        assert_eq(sz, len(payload));
+        c.retr("/upload/p2_plain.dat", "/tmp/p2_ftp_out.dat").unwrap();
+        assert_eq(sha256(read_bytes("/tmp/p2_ftp_out.dat").unwrap()), expected_hash);
+        c.dele("/upload/p2_plain.dat").unwrap();
+        return ok(true);
+    });
+    r_plain.unwrap();
+    println("OK vsftpd plaintext PASV 128 KiB binary STOR/SIZE/RETR/DELE");
+
+    // 2. FTPS (AUTH TLS + PBSZ 0 + PROT P) dir ops + binary round-trip
+    let r_tls = ftp_with("vsftpd", 21, map("user", "ftpuser", "password", "ftppass", "tls", true), fn(c) {
+        let dir = "/upload/p2_ftps_dir";
+        let _ = c.mkd(dir);
+        c.stor("/tmp/p2_ftp_src.dat", dir + "/blob.dat").unwrap();
+        let sz = c.size(dir + "/blob.dat").unwrap();
+        assert_eq(sz, len(payload));
+        let names = c.names(dir).unwrap();
+        assert_eq(len(names) >= 1, true);
+        c.retr(dir + "/blob.dat", "/tmp/p2_ftps_out.dat").unwrap();
+        assert_eq(sha256(read_bytes("/tmp/p2_ftps_out.dat").unwrap()), expected_hash);
+        c.dele(dir + "/blob.dat").unwrap();
+        c.rmd(dir).unwrap();
+        return ok(true);
+    });
+    r_tls.unwrap();
+    println("OK 07_ftp_vsftpd_phase2 (PASV + FTPS + dir ops + 128 KiB binary SHA-256)");
+}

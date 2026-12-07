@@ -368,6 +368,7 @@ public class FtpClient {
     private let features;
     private let last;
     private let closed;
+    private let tls_active;
 
     fn new (host, port, opts) {
         self.host = host;
@@ -377,6 +378,7 @@ public class FtpClient {
         self.features = map();
         self.last = null;
         self.closed = false;
+        self.tls_active = false;
         let r = tcp_connect(host + ":" + string(port));
         if r.is_err() {
             throw r.unwrap_err();
@@ -496,15 +498,23 @@ public class FtpClient {
 
     fn login(self, user, password) {
         let anonymous = user == "anonymous" or user == "ftp";
+        let want_tls = opt(self.opts, "tls", false) == true;
+        let allow_plain = opt(self.opts, "allow_plaintext_auth", false) == true;
         if not anonymous {
-            if self.features.has("AUTH TLS") {
-                throw "server offers AUTH TLS but this build cannot negotiate TLS; "
-                + "refusing to send the password in the clear";
-            }
-            if opt(self.opts, "allow_plaintext_auth", false) != true {
+            if want_tls or (self.features.has("AUTH TLS") and not allow_plain) {
+                self.command("AUTH TLS", [234]);
+                let up = tls_upgrade(self.conn, self.host);
+                if up.is_err() {
+                    throw up.unwrap_err();
+                }
+                self.buf = "";
+                self.tls_active = true;
+                self.command("PBSZ 0", [200]);
+                self.command("PROT P", [200]);
+            } else if not allow_plain {
                 throw "refusing to send credentials over an unencrypted connection; "
                 + "pass map(\"allow_plaintext_auth\", true) for a trusted server, "
-                + "or use \"anonymous\" (this build has no TLS stream native)";
+                + "or use \"anonymous\"";
             }
         }
         let rep = self.command("USER " + user, [230, 331, 332]);
@@ -585,6 +595,7 @@ public class FtpClient {
     /// Open the data connection. EPSV when the server advertises it (it works
     /// through NAT and needs no address parsing), PASV otherwise.
     fn open_data(self) {
+        let data = null;
         if self.supports("EPSV") or opt(self.opts, "epsv", true) == true {
             let rep = self.command("EPSV", [229, 500, 502, 522]);
             if rep["code"] == 229 {
@@ -593,16 +604,32 @@ public class FtpClient {
                 if r.is_err() {
                     throw r.unwrap_err();
                 }
-                return r.unwrap();
+                data = r.unwrap();
             }
         }
-        let rep = self.command("PASV", [227]);
-        let addr = self.pasv_address(rep["lines"][0]);
-        let r = tcp_connect(addr["host"] + ":" + string(addr["port"]));
-        if r.is_err() {
-            throw r.unwrap_err();
+        if data == null {
+            let rep = self.command("PASV", [227]);
+            let addr = self.pasv_address(rep["lines"][0]);
+            let r = tcp_connect(addr["host"] + ":" + string(addr["port"]));
+            if r.is_err() {
+                throw r.unwrap_err();
+            }
+            data = r.unwrap();
         }
-        return r.unwrap();
+        return data;
+    }
+
+    /// RFC 4217: on FTPS (`PROT P`), the server starts the TLS handshake on
+    /// the data connection only AFTER replying 125/150 to the transfer command.
+    fn upgrade_data_if_tls(self, data) {
+        if self.tls_active {
+            let up = tls_upgrade(data, self.host);
+            if up.is_err() {
+                tcp_close(data);
+                throw up.unwrap_err();
+            }
+        }
+        return true;
     }
 
     // -------------------------------------------------------- transfers
@@ -612,6 +639,7 @@ public class FtpClient {
         try {
             let data = self.open_data();
             self.command("RETR " + remote, [125, 150]);
+            self.upgrade_data_if_tls(data);
             let got = null;
             try {
                 got = tcp_recv_to_file(data, local);
@@ -636,6 +664,7 @@ public class FtpClient {
         try {
             let data = self.open_data();
             self.command("RETR " + remote, [125, 150]);
+            self.upgrade_data_if_tls(data);
             let text = read_all_text(data);
             tcp_close(data);
             self.expect([226, 250]);
@@ -650,6 +679,7 @@ public class FtpClient {
         try {
             let data = self.open_data();
             self.command("STOR " + remote, [125, 150]);
+            self.upgrade_data_if_tls(data);
             let sent = tcp_send_file(data, local);
             tcp_close(data);
             if sent.is_err() {
@@ -667,6 +697,7 @@ public class FtpClient {
         try {
             let data = self.open_data();
             self.command("STOR " + remote, [125, 150]);
+            self.upgrade_data_if_tls(data);
             let w = tcp_write(data, string(text));
             tcp_close(data);
             if w.is_err() {
@@ -694,6 +725,7 @@ public class FtpClient {
             }
             let data = self.open_data();
             self.command(cmd, [125, 150]);
+            self.upgrade_data_if_tls(data);
             let text = read_all_text(data);
             tcp_close(data);
             self.expect([226, 250]);
@@ -712,6 +744,7 @@ public class FtpClient {
             }
             let data = self.open_data();
             self.command(cmd, [125, 150]);
+            self.upgrade_data_if_tls(data);
             let text = read_all_text(data);
             tcp_close(data);
             self.expect([226, 250]);

@@ -1,0 +1,73 @@
+// Phase 1 Suite 03: Real Linux SQLite WAL mode + busy_timeout + concurrent tasks + 4 MiB BLOB + rollback
+fn main() {
+    let path = "/tmp/spid3r_phase1_sqlite.db";
+    let db = db_open(path);
+    db.exec("PRAGMA journal_mode=WAL;");
+    db.exec("PRAGMA busy_timeout=5000;");
+    db.exec("DROP TABLE IF EXISTS p1_kv;");
+    db.exec("DROP TABLE IF EXISTS p1_blobs;");
+    db.exec("CREATE TABLE p1_kv (k TEXT PRIMARY KEY, v INT);");
+    db.exec("CREATE TABLE p1_blobs (id INT PRIMARY KEY, data BLOB);");
+
+    // 1. Transaction commit + rollback durability
+    db.exec("BEGIN;");
+    let i = 0;
+    while i < 50 {
+        db.exec("INSERT INTO p1_kv (k, v) VALUES (?, ?);", list("k" + string(i), i * 2));
+        i = i + 1;
+    }
+    db.exec("COMMIT;");
+
+    db.exec("BEGIN;");
+    db.exec("INSERT INTO p1_kv (k, v) VALUES (?, ?);", list("rolled_back", 9999));
+    db.exec("ROLLBACK;");
+
+    let rows = db.query("SELECT COUNT(*) AS c, SUM(v) AS s FROM p1_kv;");
+    assert_eq(rows[0]["c"], 50);
+    assert_eq(rows[0]["s"], 2450);
+
+    // 2. SQL injection defense via parameterized query
+    let sqli = "' OR 1=1; DROP TABLE p1_kv; --";
+    db.exec("INSERT INTO p1_kv (k, v) VALUES (?, ?);", list(sqli, 777));
+    let got_sqli = db.query("SELECT v FROM p1_kv WHERE k = ?;", list(sqli));
+    assert_eq(len(got_sqli), 1);
+    assert_eq(got_sqli[0]["v"], 777);
+
+    // 3. Multi-megabyte binary BLOB round-trip (4 MiB)
+    let chunk = "0123456789abcdef0123456789abcdef"; // 32 bytes
+    let parts = list();
+    let j = 0;
+    while j < 131072 {
+        parts.push(chunk);
+        j = j + 1;
+    }
+    let big_str = parts.join("");
+    let big_hash = sha256(big_str);
+    db.exec("INSERT INTO p1_blobs (id, data) VALUES (?, ?);", list(1, big_str));
+    let blob_rows = db.query("SELECT data FROM p1_blobs WHERE id = ?;", list(1));
+    assert_eq(sha256(blob_rows[0]["data"]), big_hash);
+
+    // 4. Concurrent WAL reader tasks
+    let ch = channel();
+    let w = 0;
+    while w < 16 {
+        let wid = w;
+        spawn fn() {
+            let rdb = db_open(path);
+            rdb.exec("PRAGMA busy_timeout=5000;");
+            let r = rdb.query("SELECT COUNT(*) AS c FROM p1_kv;");
+            let ok_count = r[0]["c"] == 51;
+            rdb.close();
+            ch.send(ok_count);
+        };
+        w = w + 1;
+    }
+    let done = 0;
+    while done < 16 {
+        assert_eq(ch.recv(), true);
+        done = done + 1;
+    }
+
+    db.close();
+    println("OK 03_db_sqlite_phase1 (WAL + 4MiB BLOB + 16 concurrent readers)");
+}

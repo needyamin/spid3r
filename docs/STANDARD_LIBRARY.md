@@ -54,6 +54,7 @@ policy covers `db_open`, `tcp_recv_to_file` and `tcp_send_file`.
 | `is_file(path)` | `true` when the path exists and is a regular file (symlinks followed); same false-not-throw contract as `is_dir`. |
 | `file_size(path)` | Size in bytes as `ok(int)`; `err(msg)` for a missing path or a directory. |
 | `file_mtime(path)` | Last modification time as `ok(float)` Unix seconds (fractional where the platform provides it), pairing with `unix_time()`; `err(msg)` on a missing path. |
+| `fs_stat(path)` | Rich filesystem metadata as `ok(map)` (`size`, `is_file`, `is_dir`, `is_symlink`, `readonly`, `mtime_ms`, `ctime_ms`, `atime_ms`, `mode`); enforces `security.basedir` and returns `err(msg)` on missing/denied paths. |
 | `list_dir(path)` | Entry names of a directory as `ok(list)` — sorted lexicographically for deterministic output, excluding `.` and `..`. A missing path or a non-directory is `err(msg)`. |
 | `file_delete(path)` / `remove_file(path)` | Delete a file; returns `ok(null)` / `err(msg)`. |
 | `dir_create(path)` | Create a directory (including parent directories); returns `ok(null)` / `err(msg)`. |
@@ -781,19 +782,27 @@ keep-alive requests, `0` closes after each response with
 
 ## Native Database Drivers (Zero-Dependency)
 
-In addition to SQLite (`db_open`), Spid3r includes zero-dependency native TCP database protocol drivers:
+In addition to SQLite (`db_open`), Spid3r includes native TCP/TLS database wire-protocol drivers and the unified PDO-style `stdlib/db.matrix` module (`db_connect(dsn, opts?)` + thread-safe `db_pool(dsn, opts?)` / `DbPool` with idle-TTL health verification and dead-connection auto-replacement):
 
-### MySQL Protocol Client (`mysql_*`)
-- `mysql_connect(addr, user, password, db) -> ok(handle)`
-- `mysql_query(handle, sql) -> ok([row_map, ...])`
-- `mysql_exec(handle, sql) -> ok(affected_rows)`
+### MySQL / MariaDB Protocol Client (`mysql_*`)
+- `mysql_connect(addr, user, password, db[, opts]) -> ok(handle)` — supports `mysql_native_password`, MySQL 8.4 `caching_sha2_password` over OS `native-tls` (`ssl: "require"|"prefer"|"disable"`), MariaDB 11, and `timeout_ms`.
+- `mysql_query(handle, sql[, params]) -> ok([row_map, ...])` — when `params` is passed, uses MySQL binary prepared statements (`COM_STMT_PREPARE`/`COM_STMT_EXECUTE`/`COM_STMT_CLOSE`) with `?` placeholders.
+- `mysql_exec(handle, sql[, params]) -> ok(affected_rows)` — parameterized DML/DDL execution.
 - `mysql_close(handle) -> bool`
 
 ### PostgreSQL Protocol Client (`pg_*`)
-- `pg_connect(addr, user, password, db) -> ok(handle)`
-- `pg_query(handle, sql) -> ok([row_map, ...])`
-- `pg_exec(handle, sql) -> ok(null)`
+- `pg_connect(addr, user, password, db[, opts]) -> ok(handle)` — supports `SCRAM-SHA-256`, `md5`, cleartext, `SSLRequest` TLS upgrade (`sslmode: "require"|"prefer"|"disable"`), and `timeout_ms`.
+- `pg_query(handle, sql[, params]) -> ok([row_map, ...])` — supports Extended Query Protocol (`$1`, `$2`, …) with exact `NUMERIC` text preservation and `BYTEA` (`\x...`) binary decoding.
+- `pg_exec(handle, sql[, params]) -> ok(affected_rows)`
+- `pg_prepare(handle, name, sql) -> ok(null)`, `pg_exec_stmt(handle, name[, params]) -> ok([row_map, ...])`, `pg_close_stmt(handle, name) -> ok(null)` — reusable named server-side prepared statements.
 - `pg_close(handle) -> bool`
+
+## TLS Stream Upgrade, Regex Captures & SPL Modules (Phase 2–4 Additions)
+
+- **Explicit TLS (`--features tls`):** `tls_connect(host, port[, opts])` opens a client TLS socket directly; `tls_upgrade(tcp_handle, server_name[, opts])` upgrades an existing TCP socket in-place (used by SMTP `STARTTLS`, FTPS `AUTH TLS` / `PROT P`, PostgreSQL `SSLRequest`, and MySQL SSL handshake).
+- **Linear-time Regex:** In addition to `regex_match`, `regex_find`, `regex_find_all`, and `regex_replace`, Spid3r provides `regex_split(pattern, text[, limit])` and PikeVM `regex_captures(pattern, text)` (returning `some([full, group1, ...])` / `none`, immune to ReDoS).
+- **Decompression Bomb Guards:** `gunzip`, `unzlib`, `inflate`, and `zip_read` enforce a **`100:1`** decompression ratio ceiling alongside absolute byte caps, rejecting zip/gzip bombs cleanly with `err(...)`.
+- **Embedded `.matrix` SPL Modules (`30` total):** Added `stdlib/errors.matrix` (`Error`, `IoError`, `NetError`, `DbError`, `ValueError`, `TimeoutError`, `ParseError`), `stdlib/fs.matrix` (`FileInfo`, `DirEntry`, `walk_dir`, `glob`), `stdlib/db.matrix` (`DbConn`, `DbPool`, `db_connect`, `db_pool`), `stdlib/iter.matrix` (`Iterator`, `Countable`, `Serializable`, `JsonSerializable` + lazy combinators), and immutable `DateTime`/`Duration` in `stdlib/tz.matrix`.
 
 ## Coverage — `spid3r run --coverage`
 
@@ -884,6 +893,8 @@ Every container is constructed by its builtin (`list(…)`, `stack()`, `map(…)
 | `vector(…)` | numeric: `get set push slice to_list add sub mul div sum mean variance std min max argmin argmax dot norm cumsum diff sort argsort save_npy` (+ `len is_empty clear`) |
 | `matrix(rows, cols, fill)` | 2-D numeric: `get set row col to_list transpose scale trace sum mean solve inverse det eigen_sym save_npy` (+ `rows cols is_empty`) |
 | `ref(v)` | interior mutable cell: `get set` (weak references via `weak`/`deref`) |
+| `weak_map()` | GC-safe weak-key map keyed by object/container/instance identity: `set get has delete purge` (+ `len is_empty clear`) |
+| `fixed_array(n[, default])` | O(1) fixed-length indexed array: `get set fill resize to_list contains` (+ `len is_empty clear clone`) |
 
 Two conventions to know: **stack/queue both use `push`/`pop`** — a stack pops
 from the top, a queue pops from the front; and `remove` on `list` removes *by

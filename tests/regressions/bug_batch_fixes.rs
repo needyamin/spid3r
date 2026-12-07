@@ -283,7 +283,8 @@ fn bug_16_stage0_verify_runtime_cli() {
     std::fs::write(&lib_path, payload).unwrap();
     let hex = spid3r_lang::pkg::sha256_hex(payload);
     let manifest = format!(
-        r#"{{"version":"1.6.0","staticlib_name":"spid3r_lang.lib","sha256":"{}","provenance":{{"git_commit":"test","llvm_version":"23.1.0"}}}}"#,
+        r#"{{"version":"{}","staticlib_name":"spid3r_lang.lib","sha256":"{}","provenance":{{"git_commit":"test","llvm_version":"23.1.0"}}}}"#,
+        env!("CARGO_PKG_VERSION"),
         hex
     );
     std::fs::write(dir.join("runtime-manifest.json"), manifest).unwrap();

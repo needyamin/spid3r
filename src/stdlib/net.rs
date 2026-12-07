@@ -277,6 +277,8 @@ pub fn native_defs() -> Vec<NativeDef> {
         ("tcp_accept_timeout", n_tcp_accept_timeout),
         ("tls_listen", n_tls_listen),
         ("tls_accept", n_tls_accept),
+        ("tls_connect", n_tls_connect),
+        ("tls_upgrade", n_tls_upgrade),
         ("uds_listen", n_uds_listen),
         ("uds_connect", n_uds_connect),
         ("tcp_connect", n_tcp_connect),
@@ -387,11 +389,29 @@ impl ConnStream {
         }
     }
 
-    fn shutdown(&self, how: Shutdown) -> std::io::Result<()> {
+    fn shutdown(&mut self, how: Shutdown) -> std::io::Result<()> {
         match self {
             ConnStream::Plain(s) => s.shutdown(how),
             #[cfg(feature = "tls")]
-            ConnStream::Tls(s) => s.get_ref().shutdown(how),
+            ConnStream::Tls(s) => {
+                // Bidirectional TLS close_notify (RFC 5246 §7.2.1): flush, send
+                // our close_notify, and drain up to peer's close_notify/EOF
+                // (bounded to 500ms) so strict FTPS peers (vsftpd PROT P) read
+                // all buffered TLS records cleanly without 426 errors.
+                let _ = s.flush();
+                let _ = s.shutdown();
+                let _ = s
+                    .get_ref()
+                    .set_read_timeout(Some(Duration::from_millis(500)));
+                let mut drain = [0u8; 64];
+                while let Ok(n) = s.read(&mut drain) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let _ = s.get_ref().shutdown(Shutdown::Write);
+                Ok(())
+            }
             #[cfg(unix)]
             ConnStream::Uds(s) => s.shutdown(how),
         }
@@ -1487,6 +1507,179 @@ fn n_tls_accept(_ctx: &NativeCtx, _args: Vec<Value>) -> Result<Value, String> {
 #[cfg(target_arch = "wasm32")]
 fn n_tls_accept(_ctx: &NativeCtx, _args: Vec<Value>) -> Result<Value, String> {
     Err("tls_accept is not supported on WebAssembly".to_string())
+}
+
+/// `tls_connect(addr, host?, opts?)` -> `ok(conn)` / `err(msg)`.
+///
+/// Opens a TCP connection to `addr` ("host:port") and immediately performs a
+/// client TLS handshake using OS `native-tls`. `host` overrides the SNI /
+/// certificate hostname (defaults to the host part of `addr`). Optional `opts`
+/// map accepts `ca_cert` / `ca_pem`.
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+fn n_tls_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "tls_connect";
+    if args.is_empty() || args.len() > 3 {
+        return Err(format!(
+            "{} expects 1 to 3 arguments (addr, host?, opts?), got {}",
+            WHO,
+            args.len()
+        ));
+    }
+    let addr = want_str(&args[0], WHO)?;
+    let (host, opts_arg) = match args.get(1) {
+        None | Some(Value::Null) => {
+            let h = addr
+                .rsplit_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or(addr.as_str())
+                .trim_matches(|c| c == '[' || c == ']')
+                .to_string();
+            (h, args.get(2))
+        }
+        Some(Value::Str(s)) => (s.as_str().to_string(), args.get(2)),
+        Some(Value::Map(_)) if args.len() == 2 => {
+            let h = addr
+                .rsplit_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or(addr.as_str())
+                .trim_matches(|c| c == '[' || c == ']')
+                .to_string();
+            (h, args.get(1))
+        }
+        Some(other) => {
+            return Err(format!(
+                "{}: host must be a string (or opts map), got {}",
+                WHO,
+                type_name(other)
+            ))
+        }
+    };
+    let (tls_opts, _) = parse_http_fetch_opts(opts_arg, WHO)?;
+    let tcp = match connect_with_timeout(&addr) {
+        Ok(s) => s,
+        Err(e) => return err(format!("{} '{}': {}", WHO, addr, e)),
+    };
+    let _ = tcp.set_nodelay(true);
+    let connector = match build_tls_connector(tls_opts.as_ref(), WHO) {
+        Ok(c) => c,
+        Err(e) => return err(e),
+    };
+    match connector.connect(&host, tcp) {
+        Ok(tls) => ok(Value::Int(register(Sock::Stream(Arc::new(Conn::new_tls(
+            tls,
+        )))))),
+        Err(e) => err(format!("{} '{}': TLS handshake failed: {}", WHO, host, e)),
+    }
+}
+
+#[cfg(all(not(feature = "tls"), not(target_arch = "wasm32")))]
+fn n_tls_connect(_ctx: &NativeCtx, _args: Vec<Value>) -> Result<Value, String> {
+    Err(
+        "tls_connect needs the `tls` feature (rebuild the toolchain with --features tls); \
+         the zero-dependency core ships without a TLS stack"
+            .to_string(),
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+fn n_tls_connect(_ctx: &NativeCtx, _args: Vec<Value>) -> Result<Value, String> {
+    Err("tls_connect is not supported on WebAssembly".to_string())
+}
+
+/// `tls_upgrade(conn, host, opts?)` -> `ok(conn)` / `err(msg)`.
+///
+/// Upgrades an existing plain `tcp_connect` handle in-place to a client TLS
+/// stream (used by SMTP `STARTTLS` and FTP `AUTH TLS`). The same handle id
+/// remains valid for `tcp_read`, `tcp_write`, `tcp_read_exact`, `tcp_write_bytes`,
+/// `tcp_set_timeout`, and `tcp_close`.
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+fn n_tls_upgrade(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "tls_upgrade";
+    if args.len() < 2 || args.len() > 3 {
+        return Err(format!(
+            "{} expects 2 or 3 arguments (conn, host, opts?), got {}",
+            WHO,
+            args.len()
+        ));
+    }
+    let id = want_int(&args[0], WHO)?;
+    let host = want_str(&args[1], WHO)?;
+    let (tls_opts, _) = parse_http_fetch_opts(args.get(2), WHO)?;
+
+    let removed = {
+        let mut t = table().lock().unwrap();
+        t.remove(&id)
+    };
+    let conn = match removed {
+        Some(Sock::Stream(c)) => c,
+        Some(other) => {
+            table().lock().unwrap().insert(id, other);
+            return Err(format!("{}: handle {} is not a TCP stream", WHO, id));
+        }
+        None => return Err(format!("{}: handle {} is not open", WHO, id)),
+    };
+
+    let saved_timeout = conn.timeout_ms.load(Ordering::Relaxed);
+    let tcp = {
+        let guard = conn.stream.lock().unwrap();
+        match &*guard {
+            ConnStream::Plain(s) => match s.try_clone() {
+                Ok(cloned) => cloned,
+                Err(e) => {
+                    drop(guard);
+                    table().lock().unwrap().insert(id, Sock::Stream(conn));
+                    return err(format!("{}: failed to clone TCP stream: {}", WHO, e));
+                }
+            },
+            ConnStream::Tls(_) => {
+                drop(guard);
+                table().lock().unwrap().insert(id, Sock::Stream(conn));
+                return err(format!("{}: handle {} is already TLS", WHO, id));
+            }
+            #[cfg(unix)]
+            ConnStream::Uds(_) => {
+                drop(guard);
+                table().lock().unwrap().insert(id, Sock::Stream(conn));
+                return err(format!(
+                    "{}: cannot upgrade Unix domain socket handle {}",
+                    WHO, id
+                ));
+            }
+        }
+    };
+    // Drop the old Conn so only our cloned TcpStream owns the fd during handshake.
+    drop(conn);
+
+    let connector = match build_tls_connector(tls_opts.as_ref(), WHO) {
+        Ok(c) => c,
+        Err(e) => return err(e),
+    };
+    match connector.connect(&host, tcp) {
+        Ok(tls) => {
+            let upgraded = Conn::new_tls(tls);
+            upgraded.timeout_ms.store(saved_timeout, Ordering::Relaxed);
+            table()
+                .lock()
+                .unwrap()
+                .insert(id, Sock::Stream(Arc::new(upgraded)));
+            ok(Value::Int(id))
+        }
+        Err(e) => err(format!("{} '{}': TLS handshake failed: {}", WHO, host, e)),
+    }
+}
+
+#[cfg(all(not(feature = "tls"), not(target_arch = "wasm32")))]
+fn n_tls_upgrade(_ctx: &NativeCtx, _args: Vec<Value>) -> Result<Value, String> {
+    Err(
+        "tls_upgrade needs the `tls` feature (rebuild the toolchain with --features tls); \
+         the zero-dependency core ships without a TLS stack"
+            .to_string(),
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+fn n_tls_upgrade(_ctx: &NativeCtx, _args: Vec<Value>) -> Result<Value, String> {
+    Err("tls_upgrade is not supported on WebAssembly".to_string())
 }
 
 /// `uds_listen(path)` -> `ok(listener_id)` / `err(msg)`.

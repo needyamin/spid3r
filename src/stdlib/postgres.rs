@@ -1,27 +1,60 @@
 //! PostgreSQL client over wire protocol v3.
 //!
-//! Startup, authentication (cleartext, MD5, SCRAM-SHA-256), the simple query
-//! protocol, and text-format row decoding. Deliberately not implemented:
-//! TLS/SSL (`sslmode` is refused rather than silently downgraded — if the
-//! server demands TLS the connect fails with a clear error), extended query /
-//! binary format, COPY, and notifications.
+//! Supports `SSLRequest` TLS (`sslmode`: `"prefer"` / `"require"` / `"disable"`
+//! via OS `native-tls` under `--features tls`), authentication (trust,
+//! cleartext, MD5, SCRAM-SHA-256), Simple Query Protocol, and Extended Query
+//! Protocol (`Parse`/`Bind`/`Describe`/`Execute`/`Sync` parameterized queries).
 //!
 //! Values come back typed where the column's type OID says so: int2/int4/int8
-//! -> int, float4/float8/numeric -> float, bool -> bool, NULL -> null,
-//! everything else -> string.
+//! -> int, float4/float8 -> float, numeric -> exact string (no f64 precision
+//! loss), bytea -> bytes, bool -> bool, NULL -> null, everything else -> string.
 
 use crate::stdlib::digest::{hex, md5_bytes};
 use crate::value::collections::seq::make_list;
-use crate::value::{MapKey, NativeCtx, Value};
+use crate::value::{new_acyclic_ref, MapKey, NativeCtx, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-fn table() -> &'static Mutex<HashMap<i64, Arc<Mutex<TcpStream>>>> {
+enum PgStream {
+    Plain(TcpStream),
+    #[cfg(feature = "tls")]
+    Tls(Box<native_tls::TlsStream<TcpStream>>),
+}
+
+impl Read for PgStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            PgStream::Plain(s) => s.read(buf),
+            #[cfg(feature = "tls")]
+            PgStream::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for PgStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            PgStream::Plain(s) => s.write(buf),
+            #[cfg(feature = "tls")]
+            PgStream::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            PgStream::Plain(s) => s.flush(),
+            #[cfg(feature = "tls")]
+            PgStream::Tls(s) => s.flush(),
+        }
+    }
+}
+
+fn table() -> &'static Mutex<HashMap<i64, Arc<Mutex<PgStream>>>> {
     use std::sync::OnceLock;
-    static TABLE: OnceLock<Mutex<HashMap<i64, Arc<Mutex<TcpStream>>>>> = OnceLock::new();
+    static TABLE: OnceLock<Mutex<HashMap<i64, Arc<Mutex<PgStream>>>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -33,17 +66,20 @@ fn next_handle() -> i64 {
 
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const PROTOCOL_V3: u32 = 196608; // 3 << 16
+#[cfg(feature = "tls")]
+const SSL_REQUEST_CODE: u32 = 80877103; // (1234 << 16) | 5679
 
 /// Column type OIDs we convert from their text form.
+const OID_BOOL: u32 = 16;
+const OID_BYTEA: u32 = 17;
 const OID_INT8: u32 = 20;
 const OID_INT2: u32 = 21;
 const OID_INT4: u32 = 23;
 const OID_FLOAT4: u32 = 700;
 const OID_FLOAT8: u32 = 701;
 const OID_NUMERIC: u32 = 1700;
-const OID_BOOL: u32 = 16;
 
-fn get_stream(id: i64, who: &str) -> Result<Arc<Mutex<TcpStream>>, String> {
+fn get_stream(id: i64, who: &str) -> Result<Arc<Mutex<PgStream>>, String> {
     table()
         .lock()
         .unwrap()
@@ -107,7 +143,7 @@ fn write_message<R: Write>(stream: &mut R, kind: u8, payload: &[u8]) -> Result<(
 /// Write a StartupMessage (or any message without a type byte): just the
 /// 4-byte length followed by the payload. The regular writer prepends a type
 /// byte, which is wrong for the startup packet.
-fn write_startup(stream: &mut TcpStream, payload: &[u8]) -> Result<(), String> {
+fn write_startup(stream: &mut PgStream, payload: &[u8]) -> Result<(), String> {
     let mut out = Vec::with_capacity(payload.len() + 4);
     out.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
     out.extend_from_slice(payload);
@@ -318,16 +354,42 @@ fn rows_to_value(set: &RowSet) -> Value {
     make_list(rows)
 }
 
+fn decode_pg_bytea(text: &str) -> Value {
+    if let Some(hex_str) = text.strip_prefix("\\x") {
+        let bytes = hex_str.as_bytes();
+        if bytes.len() % 2 == 0 {
+            let mut out = Vec::with_capacity(bytes.len() / 2);
+            let mut ok = true;
+            for pair in bytes.as_chunks::<2>().0 {
+                let hi = (pair[0] as char).to_digit(16);
+                let lo = (pair[1] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    out.push(((h << 4) | l) as u8);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return Value::Bytes(new_acyclic_ref(out));
+            }
+        }
+    }
+    Value::Bytes(new_acyclic_ref(text.as_bytes().to_vec()))
+}
+
 fn convert(text: &str, oid: u32) -> Value {
     match oid {
         OID_INT2 | OID_INT4 | OID_INT8 => text
             .parse::<i64>()
             .map(Value::Int)
             .unwrap_or_else(|_| Value::Str(text.into())),
-        OID_FLOAT4 | OID_FLOAT8 | OID_NUMERIC => text
+        OID_FLOAT4 | OID_FLOAT8 => text
             .parse::<f64>()
             .map(Value::Float)
             .unwrap_or_else(|_| Value::Str(text.into())),
+        OID_NUMERIC => Value::Str(text.into()),
+        OID_BYTEA => decode_pg_bytea(text),
         OID_BOOL => match text {
             "t" | "true" | "1" => Value::Bool(true),
             "f" | "false" | "0" => Value::Bool(false),
@@ -339,7 +401,7 @@ fn convert(text: &str, oid: u32) -> Value {
 
 /// Run one query and drain everything up to ReadyForQuery.
 /// Returns the last resultset seen (commands with no rows yield an empty one).
-fn simple_query(stream: &mut TcpStream, sql: &str) -> Result<Value, String> {
+fn simple_query(stream: &mut PgStream, sql: &str) -> Result<Value, String> {
     let mut payload = sql.as_bytes().to_vec();
     payload.push(0);
     write_message(stream, b'Q', &payload)?;
@@ -437,16 +499,202 @@ fn str_arg(v: &Value, who: &str, what: &str) -> Result<String, String> {
     }
 }
 
-/// `pg_connect("127.0.0.1:5432", user, password, database)` -> `ok(handle)`.
+/// Run a parameterized query via PostgreSQL Extended Query Protocol
+/// (`Parse` + `Bind` + `Describe` + `Execute` + `Sync`) and drain up to `ReadyForQuery`.
+fn extended_query(stream: &mut PgStream, sql: &str, params: &[Value]) -> Result<Value, String> {
+    // 1. Parse (unnamed statement "", SQL, 0 explicit param type OIDs)
+    let mut parse = Vec::with_capacity(sql.len() + 4);
+    parse.push(0); // statement name ""
+    parse.extend_from_slice(sql.as_bytes());
+    parse.push(0);
+    parse.extend_from_slice(&0u16.to_be_bytes());
+    write_message(stream, b'P', &parse)?;
+
+    // 2. Bind (unnamed portal "", unnamed statement "")
+    let mut bind = Vec::new();
+    bind.push(0); // portal ""
+    bind.push(0); // statement ""
+    let n = params.len();
+    if n > u16::MAX as usize {
+        return Err("postgres: too many query parameters".to_string());
+    }
+    // Per-parameter format codes: 0 = text, 1 = binary (for Value::Bytes)
+    bind.extend_from_slice(&(n as u16).to_be_bytes());
+    for p in params {
+        let fmt: u16 = if matches!(p, Value::Bytes(_)) { 1 } else { 0 };
+        bind.extend_from_slice(&fmt.to_be_bytes());
+    }
+    // Parameter values
+    bind.extend_from_slice(&(n as u16).to_be_bytes());
+    for p in params {
+        match p {
+            Value::Null => bind.extend_from_slice(&(-1i32).to_be_bytes()),
+            Value::Int(i) => {
+                let s = i.to_string();
+                bind.extend_from_slice(&(s.len() as i32).to_be_bytes());
+                bind.extend_from_slice(s.as_bytes());
+            }
+            Value::Float(f) => {
+                let s = f.to_string();
+                bind.extend_from_slice(&(s.len() as i32).to_be_bytes());
+                bind.extend_from_slice(s.as_bytes());
+            }
+            Value::Bool(b) => {
+                let s = if *b { "true" } else { "false" };
+                bind.extend_from_slice(&(s.len() as i32).to_be_bytes());
+                bind.extend_from_slice(s.as_bytes());
+            }
+            Value::Str(s) => {
+                let b = s.as_bytes();
+                bind.extend_from_slice(&(b.len() as i32).to_be_bytes());
+                bind.extend_from_slice(b);
+            }
+            Value::Bytes(b) => {
+                let raw = b.lock().unwrap();
+                bind.extend_from_slice(&(raw.len() as i32).to_be_bytes());
+                bind.extend_from_slice(&raw);
+            }
+            other => {
+                return Err(format!(
+                "postgres: unsupported parameter type '{}' (use int/float/bool/string/bytes/null)",
+                crate::value::type_name(other)
+            ))
+            }
+        }
+    }
+    // Result column format codes: 0 = all columns in text format
+    bind.extend_from_slice(&0u16.to_be_bytes());
+    write_message(stream, b'B', &bind)?;
+
+    // 3. Describe portal ""
+    write_message(stream, b'D', b"P\0")?;
+
+    // 4. Execute portal "" (max_rows = 0 => unlimited)
+    let mut exec = Vec::with_capacity(5);
+    exec.push(0);
+    exec.extend_from_slice(&0u32.to_be_bytes());
+    write_message(stream, b'E', &exec)?;
+
+    // 5. Sync
+    write_message(stream, b'S', &[])?;
+    let _ = stream.flush();
+
+    let mut columns: Vec<(String, u32)> = Vec::new();
+    let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+    let mut last_error: Option<String> = None;
+    loop {
+        let msg = read_message(stream)?;
+        match msg.kind {
+            b'1' | b'2' | b'n' | b'3' | b'C' | b'I' | b'N' | b'S' => {}
+            b'T' => {
+                let ncols = be16(&msg.payload, 0)? as usize;
+                columns.clear();
+                rows.clear();
+                let mut at = 2usize;
+                for _ in 0..ncols {
+                    let (name, next) = cstr(&msg.payload, at)?;
+                    let oid = be32(&msg.payload, next + 6)?;
+                    columns.push((name, oid));
+                    at = next + 18;
+                }
+            }
+            b'D' => {
+                let ncols = be16(&msg.payload, 0)? as usize;
+                let mut at = 2usize;
+                let mut row = Vec::with_capacity(ncols);
+                for _ in 0..ncols {
+                    let len = be32(&msg.payload, at)? as i32;
+                    at += 4;
+                    if len < 0 {
+                        row.push(None);
+                    } else {
+                        let slice = slice_at(&msg.payload, at, len as usize)?;
+                        row.push(Some(String::from_utf8_lossy(slice).into_owned()));
+                        at += len as usize;
+                    }
+                }
+                rows.push(row);
+            }
+            b'E' => last_error = Some(error_fields(&msg.payload)),
+            b'Z' => {
+                return match last_error {
+                    Some(e) => Err(e),
+                    None => Ok(rows_to_value(&RowSet { columns, rows })),
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_pg_connect_opts(opts: Option<&Value>, who: &str) -> Result<(String, Duration), String> {
+    let mut sslmode = "prefer".to_string();
+    let mut timeout = READ_TIMEOUT;
+    let Some(v) = opts else {
+        return Ok((sslmode, timeout));
+    };
+    let Value::Map(m) = v else {
+        return Err(format!(
+            "{}: opts must be a map, found {}",
+            who,
+            crate::value::type_name(v)
+        ));
+    };
+    let guard = m.lock().unwrap();
+    for (k, val) in &guard.entries {
+        let MapKey::Str(ks) = k else { continue };
+        match ks.as_str() {
+            "sslmode" => {
+                let Value::Str(s) = val else {
+                    return Err(format!("{}: opts.sslmode must be a string", who));
+                };
+                let mode = s.as_str().to_ascii_lowercase();
+                if !matches!(mode.as_str(), "prefer" | "require" | "disable") {
+                    return Err(format!(
+                        "{}: opts.sslmode must be 'prefer', 'require', or 'disable'",
+                        who
+                    ));
+                }
+                sslmode = mode;
+            }
+            "timeout_ms" => {
+                let Value::Int(ms) = val else {
+                    return Err(format!("{}: opts.timeout_ms must be an int", who));
+                };
+                if *ms <= 0 {
+                    return Err(format!("{}: opts.timeout_ms must be > 0", who));
+                }
+                timeout = Duration::from_millis(*ms as u64);
+            }
+            _ => {}
+        }
+    }
+    Ok((sslmode, timeout))
+}
+
+fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> std::io::Result<TcpStream> {
+    let mut last_err = None;
+    for sock_addr in addr.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&sock_addr, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "no addresses resolved")
+    }))
+}
+
+/// `pg_connect("127.0.0.1:5432", user, password, database, opts?)` -> `handle` or `err(msg)`.
 ///
-/// Auth methods supported: trust/ok, cleartext, md5, SCRAM-SHA-256. If the
-/// server insists on TLS the connect fails with a clear error — there is no
-/// silent downgrade to plaintext.
+/// Auth methods supported: trust/ok, cleartext, md5, SCRAM-SHA-256.
+/// Optional `opts` map supports `"sslmode"` (`"prefer"` | `"require"` | `"disable"`)
+/// and `"timeout_ms"` (default 30000).
 fn n_pg_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     const WHO: &str = "pg_connect";
-    if args.len() != 4 {
+    if args.len() < 4 || args.len() > 5 {
         return Err(format!(
-            "{} expects 4 arguments (addr, user, password, database), got {}",
+            "{} expects 4 or 5 arguments (addr, user, password, database, opts?), got {}",
             WHO,
             args.len()
         ));
@@ -455,12 +703,97 @@ fn n_pg_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     let user = str_arg(&args[1], WHO, "user")?;
     let password = str_arg(&args[2], WHO, "password")?;
     let database = str_arg(&args[3], WHO, "database")?;
+    let (sslmode, timeout) = parse_pg_connect_opts(args.get(4), WHO)?;
 
-    let stream = TcpStream::connect(&addr).map_err(|e| format!("{} '{}': {}", WHO, addr, e))?;
-    stream.set_read_timeout(Some(READ_TIMEOUT)).ok();
-    stream.set_write_timeout(Some(READ_TIMEOUT)).ok();
-    stream.set_nodelay(true).ok();
-    let mut stream = stream;
+    let tcp = connect_tcp_with_timeout(&addr, timeout)
+        .map_err(|e| format!("{} '{}': {}", WHO, addr, e))?;
+    tcp.set_read_timeout(Some(timeout)).ok();
+    tcp.set_write_timeout(Some(timeout)).ok();
+    tcp.set_nodelay(true).ok();
+
+    let mut stream = PgStream::Plain(tcp);
+    if sslmode != "disable" {
+        #[cfg(feature = "tls")]
+        {
+            let mut ssl_req = Vec::with_capacity(8);
+            ssl_req.extend_from_slice(&8u32.to_be_bytes());
+            ssl_req.extend_from_slice(&SSL_REQUEST_CODE.to_be_bytes());
+            stream
+                .write_all(&ssl_req)
+                .map_err(|e| format!("{}: SSLRequest write failed: {}", WHO, e))?;
+            let mut reply = [0u8; 1];
+            stream
+                .read_exact(&mut reply)
+                .map_err(|e| format!("{}: SSLRequest read failed: {}", WHO, e))?;
+            match reply[0] {
+                b'S' => {
+                    let plain = match stream {
+                        PgStream::Plain(t) => t,
+                        PgStream::Tls(_) => unreachable!(),
+                    };
+                    let tls_host = addr
+                        .rsplit_once(':')
+                        .map(|(h, _)| h)
+                        .unwrap_or(addr.as_str())
+                        .trim_matches(|c| c == '[' || c == ']');
+                    let connector = native_tls::TlsConnector::new()
+                        .map_err(|e| format!("{}: TLS init failed: {}", WHO, e))?;
+                    let tls = connector.connect(tls_host, plain).map_err(|e| {
+                        format!("{}: TLS handshake with '{}' failed: {}", WHO, tls_host, e)
+                    })?;
+                    stream = PgStream::Tls(Box::new(tls));
+                }
+                b'N' => {
+                    if sslmode == "require" {
+                        return Ok(Value::err(Value::Str(
+                            format!("{}: server does not support SSL (sslmode=require)", WHO)
+                                .into(),
+                        )));
+                    }
+                }
+                b'E' => {
+                    let mut len_buf = [0u8; 4];
+                    stream
+                        .read_exact(&mut len_buf)
+                        .map_err(|e| format!("{}: SSLRequest error read failed: {}", WHO, e))?;
+                    let total = u32::from_be_bytes(len_buf) as usize;
+                    if total < 4 {
+                        return Err(format!("postgres: malformed message length {}", total));
+                    }
+                    let body_len = total - 4;
+                    if body_len > MAX_MESSAGE_BYTES {
+                        return Err(format!(
+                            "postgres: server message of {} bytes is too large (limit {})",
+                            body_len, MAX_MESSAGE_BYTES
+                        ));
+                    }
+                    let mut payload = vec![0u8; body_len];
+                    stream.read_exact(&mut payload).map_err(|e| {
+                        format!("{}: SSLRequest error body read failed: {}", WHO, e)
+                    })?;
+                    return Err(format!("{}: {}", WHO, error_fields(&payload)));
+                }
+                other => {
+                    return Err(format!(
+                        "{}: unexpected SSLRequest reply byte 0x{:02x}",
+                        WHO, other
+                    ));
+                }
+            }
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            if sslmode == "require" {
+                return Ok(Value::err(Value::Str(
+                    format!(
+                        "{}: sslmode=require needs the `tls` feature (rebuild with --features tls)",
+                        WHO
+                    )
+                    .into(),
+                )));
+            }
+        }
+    }
 
     // StartupMessage (no type byte).
     let mut payload = Vec::new();
@@ -606,13 +939,17 @@ fn n_pg_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     }
 }
 
-/// `pg_query(handle, sql)` -> `ok([row, ...])` where a row is a map of
-/// column -> typed value (int/float/bool/string/null). The last resultset of
-/// the statement wins; SQL errors come back as catchable err values.
+/// `pg_query(handle, sql, params?)` -> `ok([row, ...])` where a row is a map of
+/// column -> typed value (int/float/bool/bytes/string/null). When `params` is
+/// passed as a list, executes via the Extended Query Protocol (`$1, $2, ...`).
 fn n_pg_query(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     const WHO: &str = "pg_query";
-    if args.len() != 2 {
-        return Err(format!("{} expects 2 arguments, got {}", WHO, args.len()));
+    if args.len() < 2 || args.len() > 3 {
+        return Err(format!(
+            "{} expects 2 or 3 arguments (handle, sql, params?), got {}",
+            WHO,
+            args.len()
+        ));
     }
     let id = match &args[0] {
         Value::Int(i) => *i,
@@ -625,19 +962,38 @@ fn n_pg_query(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         }
     };
     let sql = str_arg(&args[1], WHO, "sql")?;
+    let params: Option<Vec<Value>> = match args.get(2) {
+        None | Some(Value::Null) => None,
+        Some(Value::List(l)) => Some(l.lock().unwrap().clone_items()),
+        Some(other) => {
+            return Err(format!(
+                "{}: params must be a list, found {}",
+                WHO,
+                crate::value::type_name(other)
+            ))
+        }
+    };
     let stream = get_stream(id, WHO)?;
     let mut stream = stream.lock().unwrap();
-    match simple_query(&mut stream, &sql) {
+    let res = match params {
+        Some(p) => extended_query(&mut stream, &sql, &p),
+        None => simple_query(&mut stream, &sql),
+    };
+    match res {
         Ok(v) => Ok(Value::ok(v)),
         Err(e) => Ok(Value::err(Value::Str(e.into()))),
     }
 }
 
-/// `pg_exec(handle, sql)` -> `ok(null)`; errors are catchable err values.
+/// `pg_exec(handle, sql, params?)` -> `ok(null)`; errors are catchable err values.
 fn n_pg_exec(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     const WHO: &str = "pg_exec";
-    if args.len() != 2 {
-        return Err(format!("{} expects 2 arguments, got {}", WHO, args.len()));
+    if args.len() < 2 || args.len() > 3 {
+        return Err(format!(
+            "{} expects 2 or 3 arguments (handle, sql, params?), got {}",
+            WHO,
+            args.len()
+        ));
     }
     let id = match &args[0] {
         Value::Int(i) => *i,
@@ -650,9 +1006,24 @@ fn n_pg_exec(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         }
     };
     let sql = str_arg(&args[1], WHO, "sql")?;
+    let params: Option<Vec<Value>> = match args.get(2) {
+        None | Some(Value::Null) => None,
+        Some(Value::List(l)) => Some(l.lock().unwrap().clone_items()),
+        Some(other) => {
+            return Err(format!(
+                "{}: params must be a list, found {}",
+                WHO,
+                crate::value::type_name(other)
+            ))
+        }
+    };
     let stream = get_stream(id, WHO)?;
     let mut stream = stream.lock().unwrap();
-    match simple_query(&mut stream, &sql) {
+    let res = match params {
+        Some(p) => extended_query(&mut stream, &sql, &p),
+        None => simple_query(&mut stream, &sql),
+    };
+    match res {
         Ok(_) => Ok(Value::ok(Value::Null)),
         Err(e) => Ok(Value::err(Value::Str(e.into()))),
     }

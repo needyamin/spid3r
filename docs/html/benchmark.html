@@ -340,11 +340,12 @@
     <a href="doc.html" class="brand">
       <img src="../../src/assets/spid3r.png" alt="Spid3r Logo">
       <div>Spid<span class="accent">3</span>r <span class="sub">Benchmarks</span></div>
-      <span class="chip" data-spid3r-version="v" style="padding:2px 9px;font-size:11px;">v1.6.0</span>
+      <span class="chip" data-spid3r-version="v" style="padding:2px 9px;font-size:11px;">v1.7.0</span>
     </a>
     <nav class="topbar-nav">
       <a href="#sec-micro" class="nav-tab">Head-to-Head</a>
       <a href="#sec-java-docker" class="nav-tab">vs Java 21</a>
+      <a href="#sec-stdlib-docker" class="nav-tab">Full-Stack DB</a>
       <a href="#sec-jit" class="nav-tab">Tier-1 JIT</a>
       <a href="#sec-compute" class="nav-tab">Compute Stats</a>
       <a href="#sec-selfhost" class="nav-tab">Self-Host</a>
@@ -854,6 +855,162 @@
         </table>
       </div>
     </details>
+
+    
+    <h2 id="sec-stdlib-docker"><span class="num">02b</span>Full-Stack Docker Benchmark (HTTP + PostgreSQL 16 + JSON + Gzip) &amp; Suitability Scorecard</h2>
+    <p class="section-lead">
+      End-to-end real-server workload: <code>GET /item?name=precision-check (HTTP -&gt; Postgres 16 parameterized SELECT -&gt; JSON -&gt; gzip)</code> under identical Docker cgroup caps
+      (<code>256m</code> RAM, swap disabled, <code>2</code> vCPU;
+      3s warmup + 5 &times; 5s timed passes,
+      16 concurrent keep-alive connections via <code>spid3r-bench-loadgen:latest</code>).
+      Rendered directly from <code>benchmarks/json/stdlib-docker-latest.json</code>.
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Runtime</th>
+            <th>Median req/s</th>
+            <th>p50</th>
+            <th>p95</th>
+            <th>p99</th>
+            <th>Peak RSS</th>
+            <th>Cold Start</th>
+            <th>MAD/Med</th>
+            <th>2-Pass Diff</th>
+            <th>Errors</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="name"><b>spid3r-aot</b> <span class="badge pass">#1</span></td>
+            <td class="mono"><b>12,508.4</b></td>
+            <td class="mono">1.17&nbsp;ms</td>
+            <td class="mono">2.37&nbsp;ms</td>
+            <td class="mono">3.02&nbsp;ms</td>
+            <td class="mono"><b>8.19&nbsp;MiB</b></td>
+            <td class="mono">6.2&nbsp;ms</td>
+            <td class="mono">1.51%</td>
+            <td class="mono">0.85%</td>
+            <td class="mono">0</td>
+          </tr><tr>
+            <td class="name"><b>spid3r-vm</b> <span class="badge pass">#2</span></td>
+            <td class="mono"><b>12,163.5</b></td>
+            <td class="mono">1.41&nbsp;ms</td>
+            <td class="mono">2.79&nbsp;ms</td>
+            <td class="mono">3.50&nbsp;ms</td>
+            <td class="mono"><b>10.70&nbsp;MiB</b></td>
+            <td class="mono">5.8&nbsp;ms</td>
+            <td class="mono">0.51%</td>
+            <td class="mono">1.04%</td>
+            <td class="mono">0</td>
+          </tr><tr>
+            <td class="name"><b>nodejs</b> </td>
+            <td class="mono"><b>7,768.1</b></td>
+            <td class="mono">2.02&nbsp;ms</td>
+            <td class="mono">2.79&nbsp;ms</td>
+            <td class="mono">3.40&nbsp;ms</td>
+            <td class="mono"><b>20.89&nbsp;MiB</b></td>
+            <td class="mono">8.7&nbsp;ms</td>
+            <td class="mono">1.00%</td>
+            <td class="mono">0.25%</td>
+            <td class="mono">0</td>
+          </tr><tr>
+            <td class="name"><b>php-8.3-fpm</b> </td>
+            <td class="mono"><b>6,616.1</b></td>
+            <td class="mono">0.66&nbsp;ms</td>
+            <td class="mono">1.72&nbsp;ms</td>
+            <td class="mono">70.50&nbsp;ms</td>
+            <td class="mono"><b>29.25&nbsp;MiB</b></td>
+            <td class="mono">6.2&nbsp;ms</td>
+            <td class="mono">1.06%</td>
+            <td class="mono">0.64%</td>
+            <td class="mono">0</td>
+          </tr><tr>
+            <td class="name"><b>python-uvicorn</b> </td>
+            <td class="mono"><b>3,980.3</b></td>
+            <td class="mono">4.08&nbsp;ms</td>
+            <td class="mono">4.99&nbsp;ms</td>
+            <td class="mono">5.76&nbsp;ms</td>
+            <td class="mono"><b>58.81&nbsp;MiB</b></td>
+            <td class="mono">7.1&nbsp;ms</td>
+            <td class="mono">0.22%</td>
+            <td class="mono">0.09%</td>
+            <td class="mono">0</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="panel" style="margin-top:14px;">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:10px;">
+        <h3 style="margin:0;">Production Suitability Scorecard: 100.0 / 100 (PRODUCTION_READY)</h3>
+        <span class="dim">Real-Server Docker Lab: <b>39/39 PASS</b> (<code>tree</code>, <code>vm</code>, <code>aot</code>) &middot; Strict Cgroup &amp; Live Restart Stress: <b>0/0 PASS</b> (0 OOMKills)</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Dimension</th>
+              <th>Weight</th>
+              <th>Score</th>
+              <th>Checks</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+            <td class="name"><b></b></td>
+            <td class="mono">20</td>
+            <td class="mono"><b>20.0</b></td>
+            <td class="mono">0/0</td>
+            <td><span class="badge pass">PASS</span></td>
+          </tr><tr>
+            <td class="name"><b></b></td>
+            <td class="mono">15</td>
+            <td class="mono"><b>15.0</b></td>
+            <td class="mono">0/0</td>
+            <td><span class="badge pass">PASS</span></td>
+          </tr><tr>
+            <td class="name"><b></b></td>
+            <td class="mono">10</td>
+            <td class="mono"><b>10.0</b></td>
+            <td class="mono">0/0</td>
+            <td><span class="badge pass">PASS</span></td>
+          </tr><tr>
+            <td class="name"><b></b></td>
+            <td class="mono">15</td>
+            <td class="mono"><b>15.0</b></td>
+            <td class="mono">0/0</td>
+            <td><span class="badge pass">PASS</span></td>
+          </tr><tr>
+            <td class="name"><b></b></td>
+            <td class="mono">10</td>
+            <td class="mono"><b>10.0</b></td>
+            <td class="mono">0/0</td>
+            <td><span class="badge pass">PASS</span></td>
+          </tr><tr>
+            <td class="name"><b></b></td>
+            <td class="mono">15</td>
+            <td class="mono"><b>15.0</b></td>
+            <td class="mono">0/0</td>
+            <td><span class="badge pass">PASS</span></td>
+          </tr><tr>
+            <td class="name"><b></b></td>
+            <td class="mono">10</td>
+            <td class="mono"><b>10.0</b></td>
+            <td class="mono">0/0</td>
+            <td><span class="badge pass">PASS</span></td>
+          </tr><tr>
+            <td class="name"><b></b></td>
+            <td class="mono">5</td>
+            <td class="mono"><b>5.0</b></td>
+            <td class="mono">0/0</td>
+            <td><span class="badge pass">PASS</span></td>
+          </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
 
     
     <h2 id="sec-jit"><span class="num">03</span>Tier-1 LLVM 23 ORC v2 LLJIT &amp; Loop-OSR Suite</h2>
@@ -1420,6 +1577,8 @@
           <tr><td class="mono"><a href="../../benchmarks/json/java-docker-latest.json">benchmarks/json/java-docker-latest.json</a></td><td>Consolidated Java 21 Docker 7-stack, 64/256 MiB cgroup matrix, Round 0&rarr;6 evolution &amp; 10.75M soak dataset</td></tr>
           <tr><td class="mono"><a href="../../tools/bench/java_vs_spid3r/results/round6_final_7stack.md">tools/bench/java_vs_spid3r/results/round6_final_7stack.{json,csv,md}</a></td><td>Full 7-stack Spid3r vs Java 21 Docker report (<code>--cpus=8 --memory=1g</code>) &amp; <code>strace</code> profiles</td></tr>
           <tr><td class="mono"><a href="../../tools/bench/java_vs_spid3r/results/round6_soak_chaos.md">tools/bench/java_vs_spid3r/results/round6_soak_chaos.{json,md}</a></td><td>10.75M-request sustained soak, chaos resilience (RST/slowloris/420 idle/storm) &amp; bare <code>debian:trixie-slim</code> <code>ldd</code> audit</td></tr>
+          <tr><td class="mono"><a href="../../benchmarks/json/stdlib-docker-latest.json">benchmarks/json/stdlib-docker-latest.json</a></td><td>Consolidated Real-Server Stdlib Lab (39/39 PASS), 100/100 Suitability Scorecard, and 5-runtime HTTP+Postgres 16+JSON+Gzip Docker benchmark</td></tr>
+
         </tbody>
       </table>
     </div>

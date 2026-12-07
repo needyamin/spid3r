@@ -1,6 +1,6 @@
 # Spid3r — Strict Agent Rules & Language Scope Constitution
 
-Project: **Spid3r**, a general-purpose programming language (`.matrix` sources) with a Rust Stage-0 implementation (v1.6.0, LLVM 23.1.0 AOT backend) and a self-hosted compiler (`selfhost/`, `spid3r-self`).
+Project: **Spid3r**, a general-purpose programming language (`.matrix` sources) with a Rust Stage-0 implementation (v1.7.0, LLVM 23.1.0 AOT backend) and a self-hosted compiler (`selfhost/`, `spid3r-self`).
 Architecture decisions: `docs/selfhost/SELFHOST.md` (SH-1…SH-8). Removed non-language subsystems: `removed.txt`.
 
 ---
@@ -35,8 +35,8 @@ Spid3r follows the **core programming language model of PHP, Python, and Java**:
 1. **Verify before claiming:** Never invent or assume file paths, function names, CLI flags, stdlib modules, config keys, or counts. Read the actual file or run the command first.
 2. **Respect `removed.txt`:** Never cite, import, or recommend any removed subsystem (`kernel`, `oci`, `container`, `agent`, `admin`, `crypto`, `plugin`, `plugins-wasm`, `wasmi`, `redis`, `ml`, `dataframe`, `ssh`) as if it exists.
 3. **Use real, current numbers (verify if changed):**
-   - `26` embedded `.matrix` stdlib modules (`stdlib/`)
-   - `270` built-in native stdlib functions (`src/stdlib/`)
+   - `30` embedded `.matrix` stdlib modules (`stdlib/`)
+   - `280` built-in native stdlib functions (`src/stdlib/`)
    - `49` `spid3r.ini` schema keys across `13` sections (`src/config/schema.rs`)
    - `3` optional Cargo features: `gui`, `native`, `tls` (zero external deps with `--no-default-features`)
    - `136` frozen selfhost corpus programs (`137` files in `selfhost/corpus/MANIFEST.sha256`)
@@ -47,7 +47,7 @@ Spid3r follows the **core programming language model of PHP, Python, and Java**:
 
 ## 1. Current State
 
-- Core toolchain: Stage 0 (`src/`, Rust v1.6.0) + Stage 1/2/3 self-hosted compiler (`selfhost/`, `spid3r-self`, LLVM 23.1.0 AOT).
+- Core toolchain: Stage 0 (`src/`, Rust v1.7.0) + Stage 1/2/3 self-hosted compiler (`selfhost/`, `spid3r-self`, LLVM 23.1.0 AOT).
 - Phases 0–9 + 10.2 + 11.1–11.9 closed; `10.1` release workflow awaits owner `workflow_dispatch`/tag.
 - Post-Phase 11 work completed: generics (`DP-1`), WS/HTTP/tar fuzzing (`R12.2`), Tracks 1–6 speed parity, local `spid3r.ini` (`45/45` keys) + `spid3r-control.exe`, and removal of the 6 non-language subsystems listed in `removed.txt`.
 - Stale ledger rows in `docs/selfhost/SELFHOST.md` are never deleted (append-only ledger; add a correction note instead).
@@ -84,6 +84,7 @@ The owner has approved executing the 5-phase performance & tiered JIT roadmap do
 6. **Teeth proof.** Every new parity harness or gate must be broken once, shown RED, restored, and recorded.
 7. **Report honestly.** Record negative results, divergences, flakes, and open items plainly.
 8. **Mandatory documentation sync (NON-NEGOTIABLE).** `docs/html/doc.html` is the primary official developer documentation. Whenever anything is newly implemented, modified, improved, or removed, ALWAYS update `docs/html/doc.html`, `README.md`, and `SECURITY.md` (when security-relevant) in the same task so documentation always reflects the actual implementation. Keep docs concise, clear, and verified with `node tools/docs/verify_doc_claims.js` and `node tools/docs/verify_dev_snippets.js`.
+9. **Fix everything before switching tasks (NON-NEGOTIABLE).** Never switch to another task or advance to the next phase while anything in the current task or test suite is still failing. Diagnose and fix every failure until all checks pass 100%; do not leave broken items behind or brush failures aside to jump ahead. If an external blocker prevents passing, stop and report the exact blocker instead of moving on.
 
 ---
 
@@ -107,7 +108,7 @@ Stage 2  spid3r-self-2 = Stage 1 compiling selfhost/main.matrix (bit-identical f
 ```
 
 - Selfhost pipeline (`selfhost/main.matrix`): `parse → check → flatten → lower → codegen (LLVM-C) → verify → emit object → link.matrix`.
-- Runtime staticlib: `spid3r_lang.lib` (`117` AOT trampolines + `270` stdlib natives; see `docs/selfhost/RUNTIME_ABI.md`).
+- Runtime staticlib: `spid3r_lang.lib` (`135` AOT exports + `280` stdlib natives; see `docs/selfhost/RUNTIME_ABI.md`).
 - Retained in Rust (SH-2): Stage 0 oracle, runtime staticlib, VM, tree interpreter, LSP, GUI, `spid3r-control`, debugger, REPL, WASM target.
 
 ---

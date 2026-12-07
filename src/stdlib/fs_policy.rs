@@ -400,6 +400,7 @@ basedir_guard!(g_is_dir, super::n_is_dir, [0]);
 basedir_guard!(g_is_file, super::n_is_file, [0]);
 basedir_guard!(g_file_size, super::n_file_size, [0]);
 basedir_guard!(g_file_mtime, super::n_file_mtime, [0]);
+basedir_guard!(g_fs_stat, super::n_fs_stat, [0]);
 basedir_guard!(g_chdir, super::n_chdir, [0]);
 basedir_guard!(g_dir_create, super::n_dir_create, [0]);
 basedir_guard!(g_dir_remove, super::n_dir_remove, [0]);
@@ -432,6 +433,7 @@ pub fn guarded_fs(name: &str) -> Option<crate::vm::NativeImpl> {
         "is_file" => Some(g_is_file),
         "file_size" => Some(g_file_size),
         "file_mtime" => Some(g_file_mtime),
+        "fs_stat" => Some(g_fs_stat),
         "chdir" => Some(g_chdir),
         "dir_create" => Some(g_dir_create),
         "dir_remove" => Some(g_dir_remove),
@@ -703,6 +705,7 @@ mod tests {
             "is_file",
             "file_size",
             "file_mtime",
+            "fs_stat",
             "chdir",
             "dir_create",
             "dir_remove",

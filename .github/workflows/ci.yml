@@ -4,6 +4,10 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  schedule:
+    # Nightly full 3-engine (tree, vm, aot) real-server Docker stdlib gate.
+    - cron: "0 4 * * *"
+  workflow_dispatch:
 
 # Cancel superseded runs on the same ref so rapid pushes do not exhaust
 # hosted macOS arm64 runner capacity.
@@ -637,3 +641,56 @@ jobs:
         run: |
           cargo +nightly test --no-default-features --target x86_64-unknown-linux-gnu \
             --test r12_fuzz_smoke --test fuzz_tests --test crypto_builtins --test stage2_concurrency
+
+  # Phase 7 (p7_2): Fast PR/push real-server Docker Stdlib smoke gate (tree + vm, no LLVM-23 build).
+  stdlib-docker-smoke:
+    name: Real-Server Docker Stdlib Lab (PR Smoke — tree,vm)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Run real-server Docker stdlib suites (tree, vm)
+        run: |
+          python3 tools/docker/stdlib_lab/run_all.py \
+            --ci \
+            --engines tree,vm \
+            --out tools/docker/stdlib_lab/results/ci_smoke.json \
+            --failures-md tools/docker/stdlib_lab/results/ci_smoke_failures.md
+
+      - name: Upload stdlib lab report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stdlib-docker-smoke-report
+          path: |
+            tools/docker/stdlib_lab/results/ci_smoke.json
+            tools/docker/stdlib_lab/results/ci_smoke_failures.md
+
+  # Phase 7 (p7_2): Full 3-engine (tree, vm, aot) real-server Docker Stdlib gate on nightly / release dispatch.
+  stdlib-docker-full-aot:
+    name: Real-Server Docker Stdlib Lab (Nightly Full — tree,vm,aot)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Run full 3-engine real-server Docker stdlib suites (tree, vm, aot)
+        run: |
+          python3 tools/docker/stdlib_lab/run_all.py \
+            --ci \
+            --engines tree,vm,aot \
+            --out tools/docker/stdlib_lab/results/ci_full_aot.json \
+            --failures-md tools/docker/stdlib_lab/results/ci_full_aot_failures.md
+
+      - name: Upload full stdlib lab report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stdlib-docker-full-aot-report
+          path: |
+            tools/docker/stdlib_lab/results/ci_full_aot.json
+            tools/docker/stdlib_lab/results/ci_full_aot_failures.md

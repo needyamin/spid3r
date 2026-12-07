@@ -127,6 +127,7 @@ impl Capability {
                 "is_file",
                 "file_size",
                 "file_mtime",
+                "fs_stat",
                 "cwd",
                 "chdir",
                 "exe_path",
@@ -165,6 +166,8 @@ impl Capability {
                 "tcp_accept_timeout",
                 "tls_listen",
                 "tls_accept",
+                "tls_connect",
+                "tls_upgrade",
                 "uds_listen",
                 "uds_connect",
                 "tcp_connect",
@@ -406,7 +409,7 @@ impl Engine {
             .stack_size(512 * 1024 * 1024)
             .spawn(move || {
                 crate::stdlib::start_capture();
-                crate::stdlib::set_script_args(script_args);
+                crate::stdlib::set_thread_script_args(Some(script_args));
                 let mut interp = crate::interpreter::Interp::new(file, module_dirs);
                 interp.set_budget(budget);
                 for n in &natives {

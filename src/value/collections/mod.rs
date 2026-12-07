@@ -26,8 +26,8 @@ pub use crate::value::{as_map_key, display_value, key_to_value, type_name, MapKe
 
 // Re-exported so `value` can name the structs directly.
 pub use misc::{
-    BagData, GraphData, HashTableData, HeapData, MatrixData, PrioQueueData, RefBoxData, RingData,
-    TrieData, VectorData,
+    BagData, FixedArrayData, GraphData, HashTableData, HeapData, MatrixData, PrioQueueData,
+    RefBoxData, RingData, TrieData, VectorData, WeakMapData,
 };
 pub use nodes::{BinTreeData, BstData, ListData};
 pub use seq::{DenseSsoI64Slot, DequeData, MapData, QueueData, SetData, StackData, VecData};
@@ -124,6 +124,15 @@ pub(crate) fn take_children_pooled(
         Value::Set(a) => flat!(a, items),
         Value::Heap(a) => flat!(a, items),
         Value::Ring(a) => flat!(a, items),
+        Value::FixedArray(a) => flat!(a, items),
+        Value::WeakMap(a) => {
+            if let Ok(data) = Arc::try_unwrap(a) {
+                let mut d = data.into_inner().unwrap_or_else(|e| e.into_inner());
+                for (_, _, v) in std::mem::take(&mut d.entries) {
+                    out.push(v);
+                }
+            }
+        }
         Value::Map(mut a) => {
             if map_pool.len() < seq::MAP_POOL_CAP {
                 let mut pooled = false;
@@ -302,6 +311,8 @@ pub fn is_constructor(name: &str) -> bool {
             | "ring_buffer"
             | "bag"
             | "ref"
+            | "weak_map"
+            | "fixed_array"
             | "channel"
             | "mutex"
             | "atomic_int"
@@ -694,6 +705,37 @@ pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
         "ref" => Ok(Value::RefBox(new_ref(misc::RefBoxData {
             value: one(name, &args)?,
         }))),
+        "weak_map" => {
+            want(name, &args, 0)?;
+            Ok(Value::WeakMap(new_ref(misc::WeakMapData::default())))
+        }
+        "fixed_array" => {
+            if !(1..=2).contains(&args.len()) {
+                return Err(format!(
+                    "fixed_array expects 1 or 2 arguments (length, default?), got {}",
+                    args.len()
+                ));
+            }
+            let n_i = want_int(&args[0], "fixed_array")?;
+            if n_i < 0 {
+                return Err("fixed_array length must be non-negative".to_string());
+            }
+            const MAX_FIXED_LEN: i64 = 16_777_216;
+            if n_i > MAX_FIXED_LEN {
+                return Err(format!(
+                    "fixed_array length {} is too large (max {})",
+                    n_i, MAX_FIXED_LEN
+                ));
+            }
+            let n = n_i as usize;
+            let fill = args.get(1).cloned().unwrap_or(Value::Null);
+            let mut items = Vec::new();
+            items
+                .try_reserve_exact(n)
+                .map_err(|_| "out of memory: fixed_array allocation failed".to_string())?;
+            items.resize(n, fill);
+            Ok(Value::FixedArray(new_ref(misc::FixedArrayData { items })))
+        }
         "channel" => {
             // V9: `channel()` or `channel(0)` is unbounded; `channel(n)` with
             // `n >= 1` creates a bounded channel applying backpressure on send.
@@ -1257,6 +1299,23 @@ pub fn call_method_host(
                 // Audit A-7: snapshot-then-operate, see the list arm above.
                 let items: Vec<Value> = d.lock().unwrap().items.iter().cloned().collect();
                 return seq::seq_detached(&items, name, &args);
+            }
+            d.lock().unwrap().method(name, &args)
+        }
+        Value::WeakMap(d) => d.lock().unwrap().method(name, &args),
+        Value::FixedArray(d) => {
+            if name == "contains" || name == "index_of" {
+                let items = d.lock().unwrap().items.clone();
+                if name == "contains" {
+                    return seq::seq_detached(&items, name, &args);
+                }
+                want(name, &args, 1)?;
+                let idx = items
+                    .iter()
+                    .position(|v| values_equal(v, &args[0]))
+                    .map(|i| i as i64)
+                    .unwrap_or(-1);
+                return Ok(Value::Int(idx));
             }
             d.lock().unwrap().method(name, &args)
         }
@@ -2387,6 +2446,24 @@ pub fn index_get(obj: &Value, idx: &Value) -> Result<Value, String> {
                 None => Err(missing_map_key_key(&k)),
             }
         }
+        Value::FixedArray(d) => {
+            let d = d.lock().unwrap();
+            let i = want_index(idx, "fixed_array index")?;
+            d.items.get(i).cloned().ok_or_else(|| {
+                format!(
+                    "index {} out of bounds for fixed_array of length {}",
+                    i,
+                    d.items.len()
+                )
+            })
+        }
+        Value::WeakMap(d) => {
+            let mut d = d.lock().unwrap();
+            match d.get_entry(idx)? {
+                Some(v) => Ok(v),
+                None => Err("key not found in weak_map".to_string()),
+            }
+        }
         other => Err(format!("{} does not support indexing", type_name(other))),
     }
 }
@@ -2520,6 +2597,23 @@ pub fn index_set(obj: &Value, idx: &Value, v: Value) -> Result<(), String> {
             }
             Ok(())
         }
+        Value::FixedArray(d) => {
+            let mut d = d.lock().unwrap();
+            let i = want_index(idx, "fixed_array index")?;
+            let len = d.items.len();
+            let slot = d.items.get_mut(i).ok_or_else(|| {
+                format!(
+                    "index {} out of bounds for fixed_array of length {}",
+                    i, len
+                )
+            })?;
+            *slot = v;
+            Ok(())
+        }
+        Value::WeakMap(d) => {
+            let mut d = d.lock().unwrap();
+            d.set_entry(idx, v)
+        }
         Value::Tuple(_) => Err("tuple is immutable: index assignment fails".to_string()),
         other => Err(format!(
             "{} does not support index assignment",
@@ -2560,6 +2654,10 @@ pub fn iter_values(v: &Value) -> Result<Vec<Value>, String> {
             Ok(items.iter().map(deep_clone).collect())
         }
         Value::Ring(d) => {
+            let items = d.lock().unwrap().items.clone();
+            Ok(items.iter().map(deep_clone).collect())
+        }
+        Value::FixedArray(d) => {
             let items = d.lock().unwrap().items.clone();
             Ok(items.iter().map(deep_clone).collect())
         }
@@ -2880,6 +2978,8 @@ pub fn len_of(v: &Value) -> Result<usize, String> {
         Value::HashTable(d) => Ok(d.lock().unwrap().size),
         Value::Trie(d) => Ok(d.lock().unwrap().count),
         Value::Ring(d) => Ok(d.lock().unwrap().items.len()),
+        Value::FixedArray(d) => Ok(d.lock().unwrap().items.len()),
+        Value::WeakMap(d) => Ok(d.lock().unwrap().live_len()),
         Value::Matrix(d) => {
             let d = d.lock().unwrap();
             Ok(d.rows * d.cols)

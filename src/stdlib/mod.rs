@@ -207,6 +207,7 @@ pub fn fs_defs() -> Vec<NativeDef> {
         ("is_file", n_is_file),
         ("file_size", n_file_size),
         ("file_mtime", n_file_mtime),
+        ("fs_stat", n_fs_stat),
         ("cwd", n_cwd),
         ("chdir", n_chdir),
         ("exe_path", n_exe_path),
@@ -308,6 +309,8 @@ pub fn data_defs() -> Vec<NativeDef> {
         ("regex_find", n_regex_find),
         ("regex_find_all", n_regex_find_all),
         ("regex_replace", n_regex_replace),
+        ("regex_split", n_regex_split),
+        ("regex_captures", n_regex_captures),
     ];
     defs.extend(compress::native_defs());
     defs.extend(signal::native_defs());
@@ -331,18 +334,20 @@ pub fn stdlib_group_for_name(name: &str) -> Option<&'static str> {
         "json_parse" | "json_write" | "json_stringify" => Some("json"),
         "read_file" | "write_file" | "write_file_atomic" | "file_exists" | "file_delete"
         | "remove_file" | "rename" | "copy_file" | "list_dir" | "is_dir" | "is_file"
-        | "file_size" | "file_mtime" | "cwd" | "chdir" | "exe_path" | "path_join" | "basename"
-        | "dirname" | "path_ext" | "dir_create" | "dir_remove" | "read_bytes" | "write_bytes"
-        | "spawn_process" | "run_payload" | "run_payload_strict" | "exec_capture"
-        | "exec_shell" | "file_open" | "file_read" | "file_read_line" | "file_write"
-        | "file_seek" | "file_tell" | "file_flush" | "file_fsync" | "file_lock" | "file_unlock"
-        | "file_close" => Some("fs"),
+        | "file_size" | "file_mtime" | "fs_stat" | "cwd" | "chdir" | "exe_path" | "path_join"
+        | "basename" | "dirname" | "path_ext" | "dir_create" | "dir_remove" | "read_bytes"
+        | "write_bytes" | "spawn_process" | "run_payload" | "run_payload_strict"
+        | "exec_capture" | "exec_shell" | "file_open" | "file_read" | "file_read_line"
+        | "file_write" | "file_seek" | "file_tell" | "file_flush" | "file_fsync" | "file_lock"
+        | "file_unlock" | "file_close" => Some("fs"),
         "tcp_listen"
         | "tcp_listen_opts"
         | "tcp_accept"
         | "tcp_accept_timeout"
         | "tls_listen"
         | "tls_accept"
+        | "tls_connect"
+        | "tls_upgrade"
         | "uds_listen"
         | "uds_connect"
         | "tcp_connect"
@@ -428,10 +433,11 @@ pub fn stdlib_group_for_name(name: &str) -> Option<&'static str> {
         | "hex_decode" | "base32_encode" | "base32_decode" | "scrypt" | "argon2"
         | "bcrypt_hash" | "bcrypt_verify" | "random_bytes" => Some("crypto"),
         "save_npy" | "load_npy" | "read_csv" | "parse_csv" | "write_csv" | "regex_match"
-        | "regex_find" | "regex_find_all" | "regex_replace" | "crc32" | "adler32" | "deflate"
-        | "inflate" | "gzip_compress" | "gunzip" | "zlib_compress" | "unzlib" | "zip_create"
-        | "zip_read" | "zip_list" | "fft" | "ifft" | "msgpack_encode" | "msgpack_decode"
-        | "cbor_encode" | "cbor_decode" | "pb_encode" | "pb_decode" => Some("data"),
+        | "regex_find" | "regex_find_all" | "regex_replace" | "regex_split" | "regex_captures"
+        | "crc32" | "adler32" | "deflate" | "inflate" | "gzip_compress" | "gunzip"
+        | "zlib_compress" | "unzlib" | "zip_create" | "zip_read" | "zip_list" | "fft" | "ifft"
+        | "msgpack_encode" | "msgpack_decode" | "cbor_encode" | "cbor_decode" | "pb_encode"
+        | "pb_decode" => Some("data"),
         "spid3rinfo" | "config_get" | "config_set" | "config_reload" => Some("info"),
         _ => None,
     }
@@ -1311,6 +1317,69 @@ fn n_file_mtime(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     }
 }
 
+/// `fs_stat(path)` — return `ok(map(...))` with filesystem metadata
+/// (`size`, `mtime`, `is_file`, `is_dir`, `is_symlink`, `readonly`, `mode`,
+/// `canonical_path`) or `err(msg)` when `path` does not exist. Uses
+/// `symlink_metadata` so symlinks are detected accurately without dereferencing
+/// broken targets.
+fn n_fs_stat(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    let path = want_str(&one("fs_stat", &args)?, "fs_stat")?;
+    let lmd = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) => {
+            return collections::construct(
+                "err",
+                vec![Value::Str(format!("fs_stat '{}': {}", path, e).into())],
+            );
+        }
+    };
+    let is_symlink = lmd.file_type().is_symlink();
+    // Target metadata when following symlinks (falls back to link metadata on broken links).
+    let md = if is_symlink {
+        std::fs::metadata(&path).unwrap_or(lmd)
+    } else {
+        lmd
+    };
+    let size = i64::try_from(md.len()).unwrap_or(i64::MAX);
+    let mtime = md
+        .modified()
+        .ok()
+        .map(|t| {
+            t.duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or_else(|e| -(e.duration().as_secs_f64()))
+        })
+        .unwrap_or(0.0);
+    let readonly = md.permissions().readonly();
+    #[cfg(unix)]
+    let mode: i64 = {
+        use std::os::unix::fs::PermissionsExt;
+        (md.permissions().mode() & 0o7777) as i64
+    };
+    #[cfg(not(unix))]
+    let mode: i64 = if readonly { 0o444 } else { 0o666 };
+    let canonical = std::fs::canonicalize(&path)
+        .ok()
+        .map(|p| Value::Str(p.to_string_lossy().into_owned().into()))
+        .unwrap_or(Value::Null);
+    let entries = vec![
+        (MapKey::Str("size".into()), Value::Int(size)),
+        (MapKey::Str("mtime".into()), Value::Float(mtime)),
+        (MapKey::Str("is_file".into()), Value::Bool(md.is_file())),
+        (MapKey::Str("is_dir".into()), Value::Bool(md.is_dir())),
+        (MapKey::Str("is_symlink".into()), Value::Bool(is_symlink)),
+        (MapKey::Str("readonly".into()), Value::Bool(readonly)),
+        (MapKey::Str("mode".into()), Value::Int(mode)),
+        (MapKey::Str("canonical_path".into()), canonical),
+    ];
+    collections::construct(
+        "ok",
+        vec![Value::Map(crate::value::collections::seq::make_map_ref(
+            entries,
+        ))],
+    )
+}
+
 // ------------------------------------------------------ process context
 
 /// `cwd()` — the process working directory as `ok(string)` / `err(msg)`.
@@ -1641,9 +1710,22 @@ static SCRIPT_ARGS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec:
 static SCRIPT_ARGS_LAZY_ENV: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+thread_local! {
+    /// Per-thread `args()` override for embedded `Engine::run()` threads so
+    /// concurrent CLI/GUI/embed executions never race on process-global `SCRIPT_ARGS`.
+    static THREAD_SCRIPT_ARGS: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub fn set_script_args(args: Vec<String>) {
     SCRIPT_ARGS_LAZY_ENV.store(false, std::sync::atomic::Ordering::Release);
     *SCRIPT_ARGS.write().unwrap() = args;
+}
+
+pub fn set_thread_script_args(args: Option<Vec<String>>) {
+    THREAD_SCRIPT_ARGS.with(|cell| {
+        *cell.borrow_mut() = args;
+    });
 }
 
 pub fn enable_lazy_env_script_args() {
@@ -1652,6 +1734,15 @@ pub fn enable_lazy_env_script_args() {
 
 fn n_args(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     collections::want("args", &args, 0)?;
+    if let Some(items) = THREAD_SCRIPT_ARGS.with(|cell| {
+        cell.borrow().as_ref().map(|v| {
+            v.iter()
+                .map(|s| Value::Str(s.clone().into()))
+                .collect::<Vec<Value>>()
+        })
+    }) {
+        return Ok(collections::make_list(items));
+    }
     if SCRIPT_ARGS_LAZY_ENV.swap(false, std::sync::atomic::Ordering::AcqRel) {
         *SCRIPT_ARGS.write().unwrap() = std::env::args().skip(1).collect();
     }
@@ -1800,8 +1891,23 @@ fn n_spawn_process(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
     apply_spawn_flags(&mut command, hidden);
     if detached {
         // LB-17: non-blocking spawn returning ok(pid) without waiting.
+        // On Unix, dropping `std::process::Child` without calling `wait()` leaves
+        // a `<defunct>` zombie in the process table once the child exits; reap it
+        // asynchronously in a lightweight background thread.
         match command.spawn() {
-            Ok(child) => collections::construct("ok", vec![Value::Int(child.id() as i64)]),
+            Ok(child) => {
+                let pid = child.id() as i64;
+                #[cfg(unix)]
+                {
+                    let mut child = child;
+                    let _ = std::thread::Builder::new()
+                        .name("spid3r-reaper".into())
+                        .spawn(move || {
+                            let _ = child.wait();
+                        });
+                }
+                collections::construct("ok", vec![Value::Int(pid)])
+            }
             Err(e) => collections::construct(
                 "err",
                 vec![Value::Str(format!("spawn_process '{}': {}", cmd, e).into())],
@@ -5899,7 +6005,7 @@ mod json_byte_parity_tests {
             }
         }
         let all = builtin_defs();
-        assert_eq!(all.len(), 275);
+        assert_eq!(all.len(), 280);
         assert_eq!(seen.len(), all.len());
         for &(name, _) in &all {
             assert!(
@@ -6707,6 +6813,45 @@ fn n_regex_replace(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
     let rep = want_str(&args[2], "regex_replace")?;
     let res = regex::regex_replace(&pat, &text, &rep)?;
     Ok(Value::Str(res.into()))
+}
+
+fn n_regex_split(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!(
+            "regex_split expects 2 arguments, got {}",
+            args.len()
+        ));
+    }
+    let pat = want_str(&args[0], "regex_split")?;
+    let text = want_str(&args[1], "regex_split")?;
+    let parts = regex::regex_split(&pat, &text)?;
+    Ok(collections::make_list(
+        parts.into_iter().map(|s| Value::Str(s.into())).collect(),
+    ))
+}
+
+fn n_regex_captures(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!(
+            "regex_captures expects 2 arguments, got {}",
+            args.len()
+        ));
+    }
+    let pat = want_str(&args[0], "regex_captures")?;
+    let text = want_str(&args[1], "regex_captures")?;
+    match regex::regex_captures(&pat, &text)? {
+        Some(groups) => {
+            let vals: Vec<Value> = groups
+                .into_iter()
+                .map(|g| match g {
+                    Some(s) => Value::Str(s.into()),
+                    None => Value::Null,
+                })
+                .collect();
+            collections::construct("some", vec![collections::make_list(vals)])
+        }
+        None => collections::construct("none", vec![]),
+    }
 }
 
 // ------------------------------------------------------------------ datetime

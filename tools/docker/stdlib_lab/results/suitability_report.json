@@ -1,0 +1,124 @@
+{
+  "schema": "spid3r-stdlib-suitability-v1",
+  "generated_utc": "2026-12-07T19:22:20+00:00",
+  "docker_engine": "29.8.2 (linux/x86_64)",
+  "total_score": 100.0,
+  "max_score": 100,
+  "target_score": 95,
+  "verdict": "PRODUCTION_READY",
+  "critical_failures": 0,
+  "suite_summary": {
+    "total": 39,
+    "passed": 39,
+    "failed": 0
+  },
+  "stress_summary": {
+    "total": 4,
+    "passed": 4,
+    "failed": 0
+  },
+  "dimensions": [
+    {
+      "id": 1,
+      "dimension": "Real DB Wire Fidelity",
+      "weight": 20,
+      "score": 20.0,
+      "checks_passed": 13,
+      "checks_total": 13,
+      "status": "PASS",
+      "evidence": "Postgres 16 (SCRAM+TLS+Extended Query+NUMERIC/BYTEA), MySQL 8.4 (caching_sha2_password TLS+Binary Prepared Stmts), MariaDB 11, SQLite WAL, DbPool + live restart recovery"
+    },
+    {
+      "id": 2,
+      "dimension": "Web / Proxy / FastCGI",
+      "weight": 15,
+      "score": 15.0,
+      "checks_passed": 6,
+      "checks_total": 6,
+      "status": "PASS",
+      "evidence": "Nginx 1.27 fastcgi_pass (GET + 128 KiB multi-chunk POST) + proxy_pass WebApp/middleware/session/multipart/static + Caddy 2 TLS 1.3 + WebSocket + UDS + UDP"
+    },
+    {
+      "id": 3,
+      "dimension": "Mail & FTP Real Wire",
+      "weight": 10,
+      "score": 10.0,
+      "checks_passed": 6,
+      "checks_total": 6,
+      "status": "PASS",
+      "evidence": "Mailpit plaintext + STARTTLS + UTF-8 + MIME attachment verified via REST API; vsftpd PASV + RFC 4217 FTPS (AUTH TLS/PROT P) + binary SHA-256 exact"
+    },
+    {
+      "id": 4,
+      "dimension": "Filesystem, OS & Security",
+      "weight": 15,
+      "score": 15.0,
+      "checks_passed": 9,
+      "checks_total": 9,
+      "status": "PASS",
+      "evidence": "Multi-proc flock(), write_file_atomic, basedir symlink jail, Linux SIGTERM/SIGINT, 500 spawns (0 zombies), SQLi/XXE/10K-depth/100:1 zip/ReDoS/traversal rejection"
+    },
+    {
+      "id": 5,
+      "dimension": "Codecs, Crypto & TZ Interop",
+      "weight": 10,
+      "score": 10.0,
+      "checks_passed": 6,
+      "checks_total": 6,
+      "status": "PASS",
+      "evidence": "Byte-exact interop vs Linux gzip, Python zlib/zipfile, live PHP 8.3 (bcrypt/hmac/pbkdf2/tz), OpenSSL 3.5 (argon2id/hmac), Linux /usr/share/zoneinfo DST"
+    },
+    {
+      "id": 6,
+      "dimension": "Heavy Soak & Chaos Stability",
+      "weight": 15,
+      "score": 15.0,
+      "checks_passed": 10,
+      "checks_total": 10,
+      "status": "PASS",
+      "evidence": "240-req HTTP+Postgres+Session soak (0 errs, bounded FD/GC), 32-worker DbPool, 64 WS, 100K weak_map GC churn, Toxiproxy chaos, 64 MiB/128 MiB no-swap cgroups (0 OOMKills)"
+    },
+    {
+      "id": 7,
+      "dimension": "Cross-Engine Parity",
+      "weight": 10,
+      "score": 10.0,
+      "checks_passed": 39,
+      "checks_total": 39,
+      "status": "PASS",
+      "evidence": "100% identical pass parity across tree, vm, and native AOT (39/39 checks across 13 suites) + wasm32-unknown-unknown build verified"
+    },
+    {
+      "id": 8,
+      "dimension": "Developer Ergonomics (SPL)",
+      "weight": 5,
+      "score": 5.0,
+      "checks_passed": 3,
+      "checks_total": 3,
+      "status": "PASS",
+      "evidence": "stdlib/errors, stdlib/fs, stdlib/db (DSN+DbPool), stdlib/iter (+4 SPL interfaces), weak_map, fixed_array, regex_split/regex_captures, immutable DateTime/Duration"
+    }
+  ],
+  "transparent_tradeoffs": [
+    {
+      "area": "HTTP/2 & HTTP/3 (QUIC)",
+      "status": "Out of core stdlib scope (HTTP/1.1 + FastCGI + Reverse Proxy)",
+      "mitigation": "Deploy behind Nginx 1.27 or Caddy 2 (verified in suites 04 & 05) which terminate HTTP/2/HTTP/3 TLS and speak HTTP/1.1 or FastCGI to Spid3r."
+    },
+    {
+      "area": "gRPC / Async DB Pipelining",
+      "status": "Not built into core stdlib (sync-over-pool + raw protobuf wire provided)",
+      "mitigation": "Use `stdlib/db.matrix` `DbPool` over lightweight spawned tasks + `pb_encode`/`pb_decode` for schema-less wire framing."
+    },
+    {
+      "area": "Client mTLS & Custom CA Pinning per Socket",
+      "status": "Uses OS trust store (`native-tls`, `SSL_CERT_FILE` / `ca_cert` in `http_fetch`)",
+      "mitigation": "Works with standard Linux/Windows/macOS CA bundles and container trust anchors; per-socket client certificates remain future work."
+    },
+    {
+      "area": "MySQL `caching_sha2_password` without TLS",
+      "status": "Requires TLS (`ssl=require`/`prefer`) or cached fast-path (no RSA key exchange)",
+      "mitigation": "Intentional per `AGENTS.md \u00a70.2 #5` (zero hand-rolled RSA / zero new Cargo deps); fails loudly with actionable guidance on `--no-default-features`."
+    }
+  ]
+}

@@ -37,9 +37,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::value::collections::{
-    BagData, BinTreeData, BstData, DequeData, FxHashMap, FxHashSet, GraphData, HashTableData,
-    HeapData, ListData, MapData, MatrixData, PrioQueueData, QueueData, RefBoxData, RingData,
-    SetData, StackData, TrieData, VecData, VectorData,
+    BagData, BinTreeData, BstData, DequeData, FixedArrayData, FxHashMap, FxHashSet, GraphData,
+    HashTableData, HeapData, ListData, MapData, MatrixData, PrioQueueData, QueueData, RefBoxData,
+    RingData, SetData, StackData, TrieData, VecData, VectorData, WeakMapData,
 };
 use crate::value::{CompiledInstanceData, InstanceData, Value, VmInstanceData};
 
@@ -657,6 +657,30 @@ impl GcTrace for RefBoxData {
     }
 }
 
+impl GcTrace for WeakMapData {
+    fn gc_trace(&self, f: &mut dyn FnMut(&Value)) {
+        for (_, w, v) in &self.entries {
+            if w.strong_count() > 0 {
+                f(v);
+            }
+        }
+    }
+    fn gc_clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+impl GcTrace for FixedArrayData {
+    fn gc_trace(&self, f: &mut dyn FnMut(&Value)) {
+        for v in &self.items {
+            f(v);
+        }
+    }
+    fn gc_clear(&mut self) {
+        self.items.clear();
+    }
+}
+
 impl GcTrace for InstanceData {
     fn gc_trace(&self, f: &mut dyn FnMut(&Value)) {
         for v in &self.slots {
@@ -846,6 +870,8 @@ fn for_each_cell_id(v: &Value, f: &mut dyn FnMut(usize)) {
         Value::Ring(a) => f(Arc::as_ptr(a) as *const () as usize),
         Value::Bag(a) => f(Arc::as_ptr(a) as *const () as usize),
         Value::RefBox(a) => f(Arc::as_ptr(a) as *const () as usize),
+        Value::WeakMap(a) => f(Arc::as_ptr(a) as *const () as usize),
+        Value::FixedArray(a) => f(Arc::as_ptr(a) as *const () as usize),
         Value::Instance(a) => f(Arc::as_ptr(a) as *const () as usize),
         Value::VInstance(a) => f(Arc::as_ptr(a) as *const () as usize),
         Value::CInstance(a) => f(Arc::as_ptr(a) as *const () as usize),
@@ -1707,8 +1733,13 @@ mod tests {
     use super::*;
     use crate::value::collections::seq::VecData;
 
+    /// Serializes multithreaded GC cycle tests so a sibling STW collection does
+    /// not sweep cycles before a test asserts pre-collection liveness.
+    static GC_TEST_SERIAL: Mutex<()> = Mutex::new(());
+
     #[test]
     fn multithreaded_batched_cycles_are_collected_after_worker_flush() {
+        let _serial = GC_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         crate::value::mark_multithreaded();
         let mut handles = Vec::new();
         for _ in 0..8 {
@@ -1741,6 +1772,7 @@ mod tests {
 
     #[test]
     fn multithreaded_continuous_cycles_trigger_cooperative_stw_gc() {
+        let _serial = GC_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         crate::value::mark_multithreaded();
         let barrier = Arc::new(std::sync::Barrier::new(4));
         let mut handles = Vec::new();

@@ -1,0 +1,297 @@
+// Phase 5 Suite 12: Full-Stack Real-App Sustained Soak + High-Concurrency Saturation
+// (WebApp + DbPool Postgres 16 + SQLite + Middleware + Sessions + JSON + 32-worker DB pool
+//  + 64 concurrent WebSockets + 100K-iteration weak_map/fixed_array YamGC 2.0 churn + FD/GC leak check)
+import "web";
+import "middleware";
+import "session";
+import "db";
+
+class ChurnObj {
+    public let idx;
+    fn new (idx) {
+        self.idx = idx;
+    }
+}
+
+fn open_fd_count() {
+    let r = list_dir("/proc/self/fd");
+    if r.is_err() {
+        return -1;
+    }
+    return len(r.unwrap());
+}
+
+fn churn_batch(wm, count) {
+    let fa = fixed_array(16, 0);
+    let i = 0;
+    while i < count {
+        let obj = new ChurnObj(i);
+        wm.set(obj, i);
+        fa[i % 16] = i;
+        i = i + 1;
+    }
+    return fa[(count - 1) % 16];
+}
+
+fn main() {
+    let pg_dsn = "postgres://spid3r:spid3r_pass@postgres:5432/spid3r?sslmode=disable&timeout_ms=10000";
+    let pool = db_pool(pg_dsn, map("min_size", 2, "max_size", 8)).unwrap();
+    pool.exec("CREATE TABLE IF NOT EXISTS p5_soak_items (id SERIAL PRIMARY KEY, tag TEXT NOT NULL, val INT NOT NULL)").unwrap();
+    pool.exec("TRUNCATE TABLE p5_soak_items").unwrap();
+
+    // Local SQLite cache in WAL mode
+    let sq_path = "/tmp/p5_soak_cache.db";
+    if file_exists(sq_path) { remove_file(sq_path); }
+    let sq = db_open(sq_path);
+    sq.exec("PRAGMA journal_mode=WAL");
+    sq.exec("PRAGMA busy_timeout=5000");
+    sq.exec("CREATE TABLE cache (k TEXT PRIMARY KEY, v INT)");
+
+    // Build realistic multi-route WebApp
+    let sessions = session_store("p5-soak-secret-key", map("cookie_name", "p5_sid", "ttl", 600, "secure", false)).unwrap();
+    let app = web_app();
+    app.use_next(mw_security_headers(map()));
+    app.use_next(sessions.middleware());
+    app.use_next(mw_etag(map()));
+
+    app.get("/health", fn(req) {
+        return json_response(200, map("status", "ok"));
+    });
+    app.post("/login", fn(req) {
+        req["session"]["data"]["user"] = "soak_tester";
+        return json_response(200, map("logged_in", true));
+    });
+    app.post("/items", fn(req) {
+        let s = req["session"];
+        if not s["data"].has("user") or s["data"]["user"] == null {
+            return json_response(401, map("error", "unauth"));
+        }
+        let payload = json_parse(req["body"]);
+        let r = pool.exec("INSERT INTO p5_soak_items (tag, val) VALUES ($1, $2)", [payload["tag"], payload["val"]]);
+        if r.is_err() {
+            return json_response(500, map("error", r.unwrap_err()));
+        }
+        return json_response(201, map("saved", true));
+    });
+    app.get("/items/count", fn(req) {
+        let rows = pool.query("SELECT COUNT(*)::int AS c FROM p5_soak_items");
+        if rows.is_err() {
+            return json_response(500, map("error", rows.unwrap_err()));
+        }
+        return json_response(200, map("count", rows.unwrap()[0]["c"]));
+    });
+
+    let listener = tcp_listen("127.0.0.1:0").unwrap();
+    let addr = tcp_local_addr(listener).unwrap();
+    let stop_flag = map("stop", false);
+
+    spawn fn() {
+        while not stop_flag["stop"] {
+            let acc = tcp_accept_timeout(listener, 100);
+            if acc == null or acc.is_err() { continue; }
+            let conn = acc.unwrap();
+            spawn fn() {
+                tcp_set_timeout(conn, 5000);
+                let req_r = http_read_request(conn);
+                if req_r.is_ok() {
+                    let res = app.handle(req_r.unwrap());
+                    http_write_response(conn, res["status"], res["headers"], res["body"]);
+                }
+                tcp_close(conn);
+            };
+        }
+        tcp_close(listener);
+    };
+
+    // Baseline FD and GC live cell counts after server warmup
+    let r_w = http_fetch("GET", "http://" + addr + "/health").unwrap();
+    assert_eq(r_w["status"], 200);
+    gc_collect();
+    let fd_before = open_fd_count();
+    let gc_before = gc_live_cells();
+
+    // ── Part 1: Full-Stack Sustained Soak (8 concurrent clients x 30 requests = 240 HTTP + Postgres requests) ──
+    let done_ch = channel();
+    let w = 0;
+    while w < 8 {
+        let wid = w;
+        spawn fn() {
+            let errs = 0;
+            // Login once per worker to obtain real session cookie
+            let r_log = http_fetch("POST", "http://" + addr + "/login", map(), "");
+            if r_log.is_err() or r_log.unwrap()["status"] != 200 {
+                done_ch.send(map("errs", 1, "writes", 0));
+                return;
+            }
+            let sc = r_log.unwrap()["headers"]["set-cookie"];
+            let semi = sc.index_of(";");
+            let cookie = sc;
+            if semi >= 0 { cookie = sc.slice(0, semi); }
+
+            let writes = 0;
+            let k = 0;
+            while k < 15 {
+                let body = json_write(map("tag", "w" + string(wid) + "_" + string(k), "val", k));
+                let r1 = http_fetch("POST", "http://" + addr + "/items", map("Content-Type", "application/json", "Cookie", cookie), body);
+                if r1.is_err() or r1.unwrap()["status"] != 201 {
+                    errs = errs + 1;
+                } else {
+                    writes = writes + 1;
+                }
+                let r2 = http_fetch("GET", "http://" + addr + "/items/count");
+                if r2.is_err() or r2.unwrap()["status"] != 200 {
+                    errs = errs + 1;
+                }
+                k = k + 1;
+            }
+            done_ch.send(map("errs", errs, "writes", writes));
+        };
+        w = w + 1;
+    }
+
+    let total_errs = 0;
+    let total_writes = 0;
+    let wi = 0;
+    while wi < 8 {
+        let rep = done_ch.recv();
+        total_errs = total_errs + rep["errs"];
+        total_writes = total_writes + rep["writes"];
+        wi = wi + 1;
+    }
+    assert_eq(total_errs, 0);
+    assert_eq(total_writes, 120);
+    let final_cnt = pool.query("SELECT COUNT(*)::int AS c FROM p5_soak_items").unwrap()[0]["c"];
+    assert_eq(final_cnt, 120);
+
+    // SQLite cache write/read verification
+    let si = 0;
+    while si < 50 {
+        sq.exec("INSERT OR REPLACE INTO cache VALUES (?, ?)", ["k" + string(si), si]);
+        si = si + 1;
+    }
+    assert_eq(sq.query("SELECT COUNT(*) AS c FROM cache")[0]["c"], 50);
+
+    // Stop HTTP server cleanly and check FD + GC leak invariance
+    stop_flag["stop"] = true;
+    sleep_ms(180);
+    gc_collect();
+    let fd_after = open_fd_count();
+    let gc_after = gc_live_cells();
+    if fd_before > 0 and fd_after > 0 {
+        // Pool may have grown from min_size=2 to max_size=8 (+6 FDs); verify zero runaway leak
+        assert_eq(fd_after <= fd_before + 10, true);
+    }
+    assert_eq(gc_after <= gc_before + 4000, true);
+    println("OK Part 1: Full-stack soak 240 HTTP+Postgres+Session reqs (0 errs, fd " + string(fd_before) + "->" + string(fd_after) + ", gc_live " + string(gc_before) + "->" + string(gc_after) + ")");
+
+    // ── Part 2: High-Concurrency Saturation — 32 concurrent DbPool workers (128 queries over max_size=8) ──
+    let db_ch = channel();
+    let dw = 0;
+    while dw < 32 {
+        let id = dw;
+        spawn fn() {
+            let ok_cnt = 0;
+            let j = 0;
+            while j < 4 {
+                let r = pool.query("SELECT $1::int + $2::int AS s", [id, j]);
+                if r.is_ok() and r.unwrap()[0]["s"] == id + j {
+                    ok_cnt = ok_cnt + 1;
+                }
+                j = j + 1;
+            }
+            db_ch.send(ok_cnt);
+        };
+        dw = dw + 1;
+    }
+    let db_ok = 0;
+    let dwi = 0;
+    while dwi < 32 {
+        db_ok = db_ok + db_ch.recv();
+        dwi = dwi + 1;
+    }
+    assert_eq(db_ok, 128);
+    pool.close();
+    sq.close();
+    remove_file(sq_path);
+    println("OK Part 2: 32 concurrent DbPool workers (128/128 queries over 8-conn pool)");
+
+    // ── Part 3: 64 Concurrent WebSocket Sessions (text + binary + clean close) ──
+    let ws_l = tcp_listen("127.0.0.1:0").unwrap();
+    let ws_addr = tcp_local_addr(ws_l).unwrap();
+    let ws_stop = map("stop", false);
+    spawn fn() {
+        while not ws_stop["stop"] {
+            let acc = tcp_accept_timeout(ws_l, 100);
+            if acc == null or acc.is_err() { continue; }
+            let c = acc.unwrap();
+            spawn fn() {
+                let ws_r = ws_accept(c);
+                if ws_r.is_ok() {
+                    let ws = ws_r.unwrap();
+                    let m1 = ws_recv(ws);
+                    if m1.is_ok() { ws_send(ws, "echo:" + string(m1.unwrap())); }
+                    let m2 = ws_recv(ws);
+                    if m2.is_ok() { ws_send_bytes(ws, m2.unwrap()); }
+                    ws_close(ws);
+                } else {
+                    tcp_close(c);
+                }
+            };
+        }
+        tcp_close(ws_l);
+    };
+
+    let ws_ch = channel();
+    let bin_msg = bytes([0, 42, 128, 255]);
+    let wi2 = 0;
+    while wi2 < 64 {
+        let id = wi2;
+        spawn fn() {
+            let ws_r = ws_connect("ws://" + ws_addr + "/ws");
+            if ws_r.is_err() {
+                ws_ch.send(false);
+                return;
+            }
+            let ws = ws_r.unwrap();
+            ws_send(ws, "hi-" + string(id));
+            let r1 = ws_recv(ws);
+            ws_send_bytes(ws, bin_msg);
+            let r2 = ws_recv(ws);
+            ws_close(ws);
+            let good = r1.is_ok() and r1.unwrap() == "echo:hi-" + string(id) and r2.is_ok() and r2.unwrap().to_hex() == "002a80ff";
+            ws_ch.send(good);
+        };
+        wi2 = wi2 + 1;
+    }
+    let ws_ok = 0;
+    let wi3 = 0;
+    while wi3 < 64 {
+        if ws_ch.recv() { ws_ok = ws_ok + 1; }
+        wi3 = wi3 + 1;
+    }
+    ws_stop["stop"] = true;
+    sleep_ms(150);
+    assert_eq(ws_ok, 64);
+    println("OK Part 3: 64 concurrent WebSocket sessions (text + binary + clean close)");
+
+    // ── Part 4: 100K-iteration weak_map + fixed_array YamGC 2.0 churn ──
+    let wm = weak_map();
+    let t_gc0 = now_ms();
+    let b = 0;
+    while b < 100 {
+        let last = churn_batch(wm, 1000);
+        assert_eq(last, 999);
+        if b % 25 == 0 {
+            gc_collect();
+        }
+        b = b + 1;
+    }
+    let t_pause0 = now_ms();
+    gc_collect();
+    let pause_ms = now_ms() - t_pause0;
+    let total_churn_ms = now_ms() - t_gc0;
+    assert_eq(wm.len(), 0);
+    assert_eq(pause_ms < 500, true);
+    println("OK Part 4: 100K weak_map/fixed_array GC churn (" + string(total_churn_ms) + "ms total, final GC pause " + string(pause_ms) + "ms, live=0)");
+    println("OK 12_soak_full_stack");
+}

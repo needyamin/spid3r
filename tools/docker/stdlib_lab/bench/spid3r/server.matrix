@@ -1,0 +1,62 @@
+// Phase 6 Head-to-Head Full-Stack Benchmark Server (Spid3r AOT & Spid3r VM)
+// Pipeline: HTTP GET /item?name=... -> Postgres 16 parameterized SELECT -> JSON -> gzip
+import "http";
+import "db";
+
+fn main() {
+    let runtime_name = "spid3r";
+    let rn = env("BENCH_RUNTIME");
+    if rn.is_some() and rn.unwrap() != "" {
+        runtime_name = rn.unwrap();
+    }
+
+    let dsn = "postgres://spid3r:spid3r_pass@postgres:5432/spid3r?sslmode=disable&timeout_ms=10000";
+    let pool = db_pool(dsn, map("min_size", 4, "max_size", 16)).unwrap();
+
+    let app = new HttpServer();
+    app.logging = false;
+    app.opts["keep_alive"] = true;
+    app.opts["max_requests_per_conn"] = 1000000;
+    app.opts["idle_timeout_ms"] = 30000;
+    app.opts["timeout_ms"] = 30000;
+    app.opts["access_log"] = false;
+
+    app.get("/health", fn(_req) {
+        return http_text(200, "ok");
+    });
+
+    app.get("/item", fn(req) {
+        let q = req["query"];
+        let name = "precision-check";
+        if q.has("name") and q["name"] != null and q["name"] != "" {
+            name = string(q["name"]);
+        }
+        let rows_r = pool.query(
+            "SELECT id, name, amount::text AS amount, active FROM items WHERE name = $1 LIMIT 1",
+            [name]
+        );
+        if rows_r.is_err() {
+            return http_json(500, map("error", rows_r.unwrap_err()));
+        }
+        let rows = rows_r.unwrap();
+        if len(rows) == 0 {
+            return http_json(404, map("error", "not_found"));
+        }
+        let row = rows[0];
+        let payload = json_write(map(
+            "id", row["id"],
+            "name", row["name"],
+            "amount", row["amount"],
+            "active", row["active"],
+            "runtime", runtime_name
+        ));
+        let gz = gzip_compress(payload);
+        return http_response(
+            200,
+            map("content-type", "application/json", "content-encoding", "gzip"),
+            gz
+        );
+    });
+
+    app.listen("0.0.0.0:8080");
+}

@@ -2658,6 +2658,289 @@ impl RefBoxData {
     }
 }
 
+// ----------------------------------------------------------------- weak_map
+
+/// GC-safe weak-key map (`weak_map()`): keys are held weakly by object identity
+/// (never keeping keys alive); dead entries whose keys have been dropped or
+/// collected by YamGC 2.0 are evicted automatically on access or `compact()`.
+#[derive(Default)]
+pub struct WeakMapData {
+    pub entries: Vec<(
+        usize,
+        std::sync::Weak<dyn std::any::Any + Send + Sync>,
+        Value,
+    )>,
+}
+
+impl std::fmt::Debug for WeakMapData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let live = self
+            .entries
+            .iter()
+            .filter(|(_, w, _)| w.strong_count() > 0)
+            .count();
+        f.debug_struct("WeakMapData").field("len", &live).finish()
+    }
+}
+
+impl Drop for WeakMapData {
+    fn drop(&mut self) {
+        let vals: Vec<Value> = std::mem::take(&mut self.entries)
+            .into_iter()
+            .map(|(_, _, v)| v)
+            .collect();
+        super::drop_iteratively(vals);
+    }
+}
+
+impl WeakMapData {
+    /// Remove all entries whose weak key has already been dropped. Returns the
+    /// number of dead entries evicted.
+    pub fn prune(&mut self) -> usize {
+        let before = self.entries.len();
+        let mut dead_vals: Vec<Value> = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].1.strong_count() == 0 {
+                let (_, _, v) = self.entries.swap_remove(i);
+                dead_vals.push(v);
+            } else {
+                i += 1;
+            }
+        }
+        if !dead_vals.is_empty() {
+            super::drop_iteratively(dead_vals);
+        }
+        before - self.entries.len()
+    }
+
+    pub fn live_len(&mut self) -> usize {
+        self.prune();
+        self.entries.len()
+    }
+
+    pub fn set_entry(&mut self, key: &Value, val: Value) -> Result<(), String> {
+        let (id, weak) = crate::value::weak_key_of(key)?;
+        self.prune();
+        for (eid, ew, ev) in &mut self.entries {
+            if *eid == id && ew.strong_count() > 0 {
+                *ev = val;
+                return Ok(());
+            }
+        }
+        self.entries.push((id, weak, val));
+        Ok(())
+    }
+
+    pub fn get_entry(&mut self, key: &Value) -> Result<Option<Value>, String> {
+        let (id, _) = crate::value::weak_key_of(key)?;
+        self.prune();
+        for (eid, ew, ev) in &self.entries {
+            if *eid == id && ew.strong_count() > 0 {
+                return Ok(Some(ev.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn has_entry(&mut self, key: &Value) -> Result<bool, String> {
+        let (id, _) = crate::value::weak_key_of(key)?;
+        self.prune();
+        Ok(self
+            .entries
+            .iter()
+            .any(|(eid, ew, _)| *eid == id && ew.strong_count() > 0))
+    }
+
+    pub fn delete_entry(&mut self, key: &Value) -> Result<bool, String> {
+        let (id, _) = crate::value::weak_key_of(key)?;
+        self.prune();
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(eid, ew, _)| *eid == id && ew.strong_count() > 0)
+        {
+            let (_, _, v) = self.entries.swap_remove(pos);
+            super::drop_iteratively(vec![v]);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn method(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
+        match name {
+            "len" => {
+                want(name, args, 0)?;
+                Ok(Value::Int(self.live_len() as i64))
+            }
+            "is_empty" => {
+                want(name, args, 0)?;
+                Ok(Value::Bool(self.live_len() == 0))
+            }
+            "compact" => {
+                want(name, args, 0)?;
+                Ok(Value::Int(self.prune() as i64))
+            }
+            "clear" => {
+                want(name, args, 0)?;
+                let vals: Vec<Value> = std::mem::take(&mut self.entries)
+                    .into_iter()
+                    .map(|(_, _, v)| v)
+                    .collect();
+                super::drop_iteratively(vals);
+                Ok(Value::Null)
+            }
+            "set" => {
+                want(name, args, 2)?;
+                self.set_entry(&args[0], args[1].clone())?;
+                Ok(Value::Null)
+            }
+            "get" => {
+                if !(1..=2).contains(&args.len()) {
+                    return Err(format!(
+                        "weak_map.get expects 1 or 2 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                match self.get_entry(&args[0])? {
+                    Some(v) => Ok(v),
+                    None => Ok(args.get(1).cloned().unwrap_or(Value::Null)),
+                }
+            }
+            "has" => {
+                want(name, args, 1)?;
+                Ok(Value::Bool(self.has_entry(&args[0])?))
+            }
+            "delete" | "remove" => {
+                want(name, args, 1)?;
+                Ok(Value::Bool(self.delete_entry(&args[0])?))
+            }
+            _ => Err(unknown(name, "weak_map")),
+        }
+    }
+}
+
+// -------------------------------------------------------------- fixed_array
+
+/// Bounds-checked fixed-length array (`fixed_array(n, default?)`), inspired by
+/// PHP's `SplFixedArray`. O(1) indexed access, explicit `resize(n, default?)`,
+/// no accidental growth via `push`/`pop`.
+#[derive(Debug)]
+pub struct FixedArrayData {
+    pub items: Vec<Value>,
+}
+
+impl Drop for FixedArrayData {
+    fn drop(&mut self) {
+        super::drop_iteratively(std::mem::take(&mut self.items));
+    }
+}
+
+impl FixedArrayData {
+    pub fn method(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
+        match name {
+            "len" => {
+                want(name, args, 0)?;
+                Ok(Value::Int(self.items.len() as i64))
+            }
+            "is_empty" => {
+                want(name, args, 0)?;
+                Ok(Value::Bool(self.items.is_empty()))
+            }
+            "get" => {
+                want(name, args, 1)?;
+                let i = want_index(&args[0], "fixed_array.get")?;
+                self.items.get(i).cloned().ok_or_else(|| {
+                    format!(
+                        "index {} out of bounds for fixed_array of length {}",
+                        i,
+                        self.items.len()
+                    )
+                })
+            }
+            "set" => {
+                want(name, args, 2)?;
+                let i = want_index(&args[0], "fixed_array.set")?;
+                let len = self.items.len();
+                let slot = self.items.get_mut(i).ok_or_else(|| {
+                    format!(
+                        "index {} out of bounds for fixed_array of length {}",
+                        i, len
+                    )
+                })?;
+                *slot = args[1].clone();
+                Ok(Value::Null)
+            }
+            "fill" => {
+                want(name, args, 1)?;
+                for slot in &mut self.items {
+                    *slot = args[0].clone();
+                }
+                Ok(Value::Null)
+            }
+            "resize" => {
+                if !(1..=2).contains(&args.len()) {
+                    return Err(format!(
+                        "fixed_array.resize expects 1 or 2 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let new_len_i = want_int(&args[0], "fixed_array.resize")?;
+                if new_len_i < 0 {
+                    return Err("fixed_array length must be non-negative".to_string());
+                }
+                const MAX_FIXED_LEN: i64 = 16_777_216;
+                if new_len_i > MAX_FIXED_LEN {
+                    return Err(format!(
+                        "fixed_array length {} is too large (max {})",
+                        new_len_i, MAX_FIXED_LEN
+                    ));
+                }
+                let new_len = new_len_i as usize;
+                let fill = args.get(1).cloned().unwrap_or(Value::Null);
+                if new_len > self.items.len() {
+                    let add = new_len - self.items.len();
+                    self.items
+                        .try_reserve_exact(add)
+                        .map_err(|_| "out of memory: fixed_array allocation failed".to_string())?;
+                    self.items.resize(new_len, fill);
+                } else {
+                    self.items.truncate(new_len);
+                }
+                Ok(Value::Null)
+            }
+            "to_list" => {
+                want(name, args, 0)?;
+                Ok(make_list(self.items.clone()))
+            }
+            "contains" => {
+                want(name, args, 1)?;
+                Ok(Value::Bool(
+                    self.items.iter().any(|v| values_equal(v, &args[0])),
+                ))
+            }
+            "index_of" => {
+                want(name, args, 1)?;
+                let idx = self
+                    .items
+                    .iter()
+                    .position(|v| values_equal(v, &args[0]))
+                    .map(|i| i as i64)
+                    .unwrap_or(-1);
+                Ok(Value::Int(idx))
+            }
+            "clone" => {
+                want(name, args, 0)?;
+                Ok(Value::FixedArray(new_ref(FixedArrayData {
+                    items: self.items.iter().map(deep_clone).collect(),
+                })))
+            }
+            _ => Err(unknown(name, "fixed_array")),
+        }
+    }
+}
+
 /// Tuple: fixed arity, no push, index assignment fails.
 pub fn tuple_method(items: &[Value], name: &str, args: &[Value]) -> Result<Value, String> {
     match name {

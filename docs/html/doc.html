@@ -1630,7 +1630,7 @@
           <a href="#stdlib-formats" class="sb-link"><span>JSON, CSV &amp; Formats</span></a>
           <a href="#stdlib-regex" class="sb-link"><span>Regular Expressions</span></a>
           <a href="#stdlib-time" class="sb-link"><span>DateTime &amp; Timezones</span></a>
-          <a href="#stdlib-modules" class="sb-link"><span>26 Stdlib Modules</span></a>
+          <a href="#stdlib-modules" class="sb-link"><span>30 Stdlib Modules</span></a>
         </div>
       </div>
 
@@ -1680,15 +1680,15 @@
       <div class="breadcrumb">
         <a href="doc.html">Spid3r Documentation</a>
         <span>/</span>
-        <span>Developer Reference (v<span data-spid3r-version="plain">1.6.0</span>)</span>
+        <span>Developer Reference (v<span data-spid3r-version="plain">1.7.0</span>)</span>
       </div>
 
       <header class="page-header">
         <h1 class="page-title">Spid3r Language &amp; Developer Reference</h1>
         <p class="page-subtitle">
-          Concise, complete manual for <strong>Spid3r v<span data-spid3r-version="plain">1.6.0</span></strong> — zero-dependency core VM,
-          <strong>YamLLVM</strong> native AOT, <strong>YamGC</strong> memory management, 26 embedded stdlib modules,
-          270 native builtins, and interactive browser WASM examples.
+          Concise, complete manual for <strong>Spid3r v<span data-spid3r-version="plain">1.7.0</span></strong> — zero-dependency core VM,
+          <strong>YamLLVM</strong> native AOT, <strong>YamGC</strong> memory management, 30 embedded stdlib modules,
+          280 native builtins, and interactive browser WASM examples.
         </p>
       </header>
 
@@ -1711,7 +1711,7 @@
           </div>
           <div class="feature-card">
             <h4>🧰 Batteries Included</h4>
-            <p>26 embedded stdlib modules, 270 native builtins (SQLite, PostgreSQL, MySQL, HTTP/WS, JSON/CSV/MsgPack/CBOR/Protobuf), 20+ containers &amp; BLAS.</p>
+            <p>30 embedded stdlib modules, 280 native builtins (SQLite, PostgreSQL 16, MySQL 8.4/MariaDB 11, HTTP/WS/TLS, JSON/CSV/MsgPack/CBOR/Protobuf), 22+ containers &amp; BLAS.</p>
           </div>
           <div class="feature-card">
             <h4>🔁 Self-Hosted AOT</h4>
@@ -1762,7 +1762,7 @@
               <tr>
                 <td><strong>Runtime &amp; GC</strong></td>
                 <td><code>spid3r_lang</code> · <strong>YamGC 2.0</strong></td>
-                <td>135 C-ABI AOT exports (124 trampolines + 11 split-staticlib registrars), 270 natives, 16-byte RC values (7-byte SSO), YamGC 2.0 generational 16-shard parallel cycle collector, and 4 KiB slab <code>AOT_HEAP</code> arenas.</td>
+                <td>135 C-ABI AOT exports (124 trampolines + 11 split-staticlib registrars), 280 natives, 16-byte RC values (7-byte SSO), YamGC 2.0 generational 16-shard parallel cycle collector, and 4 KiB slab <code>AOT_HEAP</code> arenas.</td>
               </tr>
             </tbody>
           </table>
@@ -1770,7 +1770,7 @@
 
         <h3 class="section-h3" id="installation">📦 Installing Spid3r</h3>
         <p>
-          Spid3r ships as a self-contained binary with static C-runtime linkage and all 26 stdlib modules embedded (only <code>spid3r gui</code> uses the OS WebView). Install via the
+          Spid3r ships as a self-contained binary with static C-runtime linkage and all 30 stdlib modules embedded (only <code>spid3r gui</code> uses the OS WebView). Install via the
           <a href="https://apps.microsoft.com/detail/9NPH5XX0F6KF?hl=en&amp;gl=BD&amp;ocid=pdpshare" target="_blank" rel="noopener noreferrer">Microsoft Store ↗</a>,
           <a href="https://github.com/needyamin/spid3r/releases" target="_blank" rel="noopener noreferrer">GitHub Releases ↗</a>,
           grab the editor extension on
@@ -1857,7 +1857,7 @@ fn main() {
     println("Hello, World!");
 
     let language = "Spid3r";
-    let version = "1.6.0";
+    let version = "1.7.0";
     println("Welcome to " + language + " v" + version + "!");
     return 0;
 }</div>
@@ -2037,7 +2037,7 @@ fn main() {
         <h3 class="section-h3" id="ecosystem">The Ecosystem: Packages &amp; Trust</h3>
         <figure class="diagram">
           <img src="../diagrams/ecosystem.svg"
-            alt="A Spid3r program receives code through four core routes: the 26 embedded standard library modules and 270 built-in natives, project source files, vendored packages, and native FFI (extern fn) in AOT builds.">
+            alt="A Spid3r program receives code through four core routes: the 30 embedded standard library modules and 280 built-in natives, project source files, vendored packages, and native FFI (extern fn) in AOT builds.">
           <figcaption>Four supported code routes by trust tier. Hosts embed via <code>spid3r_lang::embed::Engine</code>; external CLI tools run as <code>spidr-&lt;name&gt;</code> on <code>PATH</code>.</figcaption>
         </figure>
         <div class="table-wrap">
@@ -2053,7 +2053,7 @@ fn main() {
               <tr>
                 <td><strong>T0</strong></td>
                 <td>Embedded stdlib</td>
-                <td>26 compiled-in <code>.matrix</code> modules + 270 native builtins.</td>
+                <td>30 compiled-in <code>.matrix</code> modules + 280 native builtins.</td>
               </tr>
               <tr>
                 <td><strong>T1</strong></td>
@@ -2890,8 +2890,8 @@ fn main() {
               </tr>
               <tr>
                 <td><strong>Other Native Structures</strong></td>
-                <td><code>ring_buffer(n)</code> · <code>linked_list()</code> · <code>hash_table(n)</code> · <code>vec()</code></td>
-                <td>Bounded overwriting ring buffer, doubly/singly linked lists, growing bucketed hash tables (<code>load_factor</code>), and dynamic <code>vec</code>.</td>
+                <td><code>ring_buffer(n)</code> · <code>linked_list()</code> · <code>hash_table(n)</code> · <code>vec()</code> · <code>weak_map()</code> · <code>fixed_array(n[, default])</code></td>
+                <td>Bounded overwriting ring buffer, doubly/singly linked lists, growing bucketed hash tables (<code>load_factor</code>), dynamic <code>vec</code>, GC-safe weak-key <code>weak_map</code> (<code>set</code>/<code>get</code>/<code>has</code>/<code>delete</code>/<code>purge</code>), and fixed-length O(1) <code>fixed_array</code> (<code>resize</code>/<code>fill</code>/<code>to_list</code>).</td>
               </tr>
             </tbody>
           </table>
@@ -3064,7 +3064,7 @@ fn main() {
       <section class="chapter" id="stdlib">
         <h2 class="chapter-title"><span class="ch-num">14.</span> Standard Library &amp; System API</h2>
         <p class="chapter-lead">
-          <strong>270</strong> compiled-in native builtins plus <strong>26</strong> embedded <code>.matrix</code> modules — available across CLI, VM, AOT, and WASM (OS/network builtins omit cleanly in browser sandboxes). Use <code>log_escape(s)</code> and <code>ansi_strip(s)</code> to neutralize newlines and ANSI escape sequences before logging untrusted strings with <code>println</code>/<code>eprintln</code>.
+          <strong>280</strong> compiled-in native builtins plus <strong>30</strong> embedded <code>.matrix</code> modules — available across CLI, VM, AOT, and WASM (OS/network builtins omit cleanly in browser sandboxes). Use <code>log_escape(s)</code> and <code>ansi_strip(s)</code> to neutralize newlines and ANSI escape sequences before logging untrusted strings with <code>println</code>/<code>eprintln</code>.
         </p>
 
         <h3 class="section-h3" id="stdlib-console">System, Filesystem, Networking &amp; Databases</h3>
@@ -3085,23 +3085,23 @@ fn main() {
               </tr>
               <tr id="stdlib-fs">
                 <td><strong>Filesystem &amp; Paths</strong></td>
-                <td><code>read_file</code>, <code>write_file</code>, <code>write_file_atomic</code>, <code>file_exists</code>, <code>is_file</code>, <code>is_dir</code>, <code>list_dir</code>, <code>remove_file</code>, <code>exe_path</code>, <code>file_open</code>/<code>read</code>/<code>write</code>/<code>seek</code>/<code>fsync</code>/<code>lock</code>, <code>path_join</code></td>
-                <td>Returns <code>ok(...)</code>/<code>err(...)</code> results; <code>write_file</code> accepts <code>{eol, executable, append}</code> opts (<code>write_file_atomic</code> accepts <code>{eol, executable}</code>); enforces <code>security.basedir</code>.</td>
+                <td><code>read_file</code>, <code>write_file</code>, <code>write_file_atomic</code>, <code>fs_stat</code>, <code>file_exists</code>, <code>is_file</code>, <code>is_dir</code>, <code>list_dir</code>, <code>remove_file</code>, <code>exe_path</code>, <code>file_open</code>/<code>read</code>/<code>write</code>/<code>seek</code>/<code>fsync</code>/<code>lock</code>, <code>path_join</code></td>
+                <td>Returns <code>ok(...)</code>/<code>err(...)</code> results; <code>fs_stat</code> returns rich metadata (size, kind, mtime/ctime/atime, permissions, symlink); <code>write_file</code> accepts <code>{eol, executable, append}</code> opts (<code>write_file_atomic</code> accepts <code>{eol, executable}</code>); enforces <code>security.basedir</code>.</td>
               </tr>
               <tr>
                 <td><strong>Process, Poll &amp; Signals</strong></td>
                 <td><code>spawn_process</code>, <code>exec_capture</code>, <code>exec_shell</code>, <code>poll_create</code>/<code>wait</code>, <code>after_ms</code>, <code>signal_requested</code>, <code>shutdown_requested</code></td>
-                <td><code>spawn_process</code> is synchronous by default (<code>detached: true</code> returns <code>ok(pid)</code>; <code>hidden: true</code> on Windows); <code>exec_shell</code> runs shell commands; <code>epoll</code>/<code>kqueue</code>/<code>WSAPoll</code>.</td>
+                <td><code>spawn_process</code> is synchronous by default (<code>detached: true</code> returns <code>ok(pid)</code> with automatic Linux background zombie reaping; <code>hidden: true</code> on Windows); <code>exec_shell</code> runs shell commands; <code>epoll</code>/<code>kqueue</code>/<code>WSAPoll</code>.</td>
               </tr>
               <tr>
                 <td><strong>HTTP, TLS, WS &amp; UDS</strong></td>
-                <td><code>tcp_listen_opts</code>, <code>http_respond_json</code>, <code>http_json_ok</code>/<code>error</code>, <code>http_serve_static</code>, <code>http_fetch</code>, <code>http_write_response_chunk</code>, <code>tls_listen</code>/<code>tls_accept</code>, <code>ws_connect</code>/<code>accept</code>/<code>send</code>/<code>recv</code>, <code>uds_listen</code>/<code>connect</code></td>
-                <td><code>HttpServer</code> uses a native multi-worker non-blocking <code>epoll</code>/<code>poll</code>/<code>WSAPoll</code> HTTP/1.1 reactor with Linux <code>SO_REUSEPORT</code> sharding, pipelining (<code>opts["pipelining"]</code>), O(1) static + zero-alloc param routing, tick-cached <code>Date:</code> headers, fused JSON writes (<code>http_respond_json</code>), and ergonomic <code>stdlib/http.matrix</code> helpers (<code>http_json_ok</code>, <code>http_json_error</code>, traversal-safe <code>http_serve_static</code> with SHA-256 <code>ETag</code>/<code>304</code> &amp; <code>Cache-Control</code>). Verified in Linux Docker vs Java 21 (<a href="benchmark.html#sec-java-docker">Benchmarks &sect;02</a>: up to <code>1.286M req/s</code> KA / <code>4.12M req/s</code> pipe16 in <code>15.45 MiB</code> peak RSS, <code>446K req/s</code> inside a <code>64 MiB</code> container, and <code>10.75M</code> soak requests with <code>0</code> errors). <code>http_fetch</code> follows 3xx redirects by default (<code>follow_redirects: false</code> opts out); TLS backed by OS <code>native-tls</code> with <code>--features tls</code>.</td>
+                <td><code>tcp_listen_opts</code>, <code>http_respond_json</code>, <code>http_json_ok</code>/<code>error</code>, <code>http_serve_static</code>, <code>http_fetch</code>, <code>http_write_response_chunk</code>, <code>tls_listen</code>/<code>tls_accept</code>/<code>tls_connect</code>/<code>tls_upgrade</code>, <code>ws_connect</code>/<code>accept</code>/<code>send</code>/<code>recv</code>, <code>uds_listen</code>/<code>connect</code></td>
+                <td><code>HttpServer</code> uses a native multi-worker non-blocking <code>epoll</code>/<code>poll</code>/<code>WSAPoll</code> HTTP/1.1 reactor with Linux <code>SO_REUSEPORT</code> sharding, pipelining (<code>opts["pipelining"]</code>), O(1) static + zero-alloc param routing, tick-cached <code>Date:</code> headers, fused JSON writes (<code>http_respond_json</code>), and ergonomic <code>stdlib/http.matrix</code> helpers (<code>http_json_ok</code>, <code>http_json_error</code>, traversal-safe <code>http_serve_static</code> with SHA-256 <code>ETag</code>/<code>304</code> &amp; <code>Cache-Control</code>). Verified in Linux Docker vs Java 21 (<a href="benchmark.html#sec-java-docker">Benchmarks &sect;02</a>: up to <code>1.286M req/s</code> KA / <code>4.12M req/s</code> pipe16 in <code>15.45 MiB</code> peak RSS) and full-stack HTTP+Postgres 16+JSON+gzip vs Node.js/PHP 8.3/Python (<a href="benchmark.html#sec-stdlib-docker">Benchmarks &sect;02b</a>: <code>12,508 req/s</code> AOT in <code>8.19 MiB</code> peak RSS, <code>100/100</code> suitability score). <code>tls_connect</code>/<code>tls_upgrade</code> power explicit TLS/STARTTLS (SMTP, FTPS, PostgreSQL, MySQL) via OS <code>native-tls</code> with <code>--features tls</code>.</td>
               </tr>
               <tr>
                 <td><strong>SQL Databases</strong></td>
-                <td><code>db_open</code> (SQLite) · <code>pg_connect</code>/<code>query</code>/<code>exec</code> (PostgreSQL 16 SCRAM-SHA-256) · <code>mysql_connect</code>/<code>query</code>/<code>exec</code> (MySQL 8 <code>caching_sha2_password</code>)</td>
-                <td>Parameterized queries and native wire-protocol clients with zero C-driver build headaches.</td>
+                <td><code>db_open</code> (SQLite WAL) · <code>pg_connect</code>/<code>query</code>/<code>exec</code>/<code>prepare</code>/<code>exec_stmt</code>/<code>close_stmt</code> (PostgreSQL 16 SCRAM-SHA-256 + TLS + Extended Query) · <code>mysql_connect</code>/<code>query</code>/<code>exec</code> (MySQL 8.4 <code>caching_sha2_password</code> TLS + MariaDB 11 + binary prepared statements)</td>
+                <td>Parameterized queries, exact <code>NUMERIC</code> text fidelity, <code>BYTEA</code>/<code>BLOB</code> binary round-trips, and native wire-protocol clients with zero C-driver build headaches; unified PDO-style DSN &amp; connection pooling in <code>stdlib/db</code>.</td>
               </tr>
               <tr id="stdlib-math">
                 <td><strong>Math &amp; Random</strong></td>
@@ -3146,17 +3146,17 @@ fn main() {
               <tr id="stdlib-compression">
                 <td><strong>Compression</strong></td>
                 <td><code>gzip_compress</code>/<code>gunzip</code>, <code>deflate</code>/<code>inflate</code>, <code>zlib_compress</code>/<code>unzlib</code>, <code>zip_create</code>/<code>read</code>/<code>list</code>, <code>crc32</code></td>
-                <td>Streaming compression with CRC-32 / Adler-32 integrity checks.</td>
+                <td>Streaming compression with CRC-32 / Adler-32 integrity checks, multi-entry ZIP archives, and bounded <code>100:1</code> decompression bomb rejection.</td>
               </tr>
               <tr id="stdlib-regex">
                 <td><strong>Regex</strong></td>
-                <td><code>regex_match(pat, text)</code>, <code>regex_find</code>, <code>regex_find_all</code>, <code>regex_replace</code></td>
-                <td>Linear-time Thompson NFA (immune to catastrophic backtracking).</td>
+                <td><code>regex_match(pat, text)</code>, <code>regex_find</code>, <code>regex_find_all</code>, <code>regex_replace</code>, <code>regex_split</code>, <code>regex_captures</code></td>
+                <td>Linear-time Thompson NFA &amp; PikeVM capture engine (immune to catastrophic ReDoS backtracking).</td>
               </tr>
               <tr id="stdlib-time">
                 <td><strong>DateTime</strong></td>
-                <td><code>unix_time()</code>, <code>unix_ms()</code>, <code>datetime_parts(ts)</code>, <code>format_datetime(ts, fmt)</code></td>
-                <td>Epoch seconds/ms (`now_ms`/`now_us`/`now_ns` are monotonic uptime clocks), civil calendar breakdown, and timezone-aware <code>strftime</code> formatting (auto-normalizes millisecond timestamps <code>|ts| &ge; 1e11</code>).</td>
+                <td><code>unix_time()</code>, <code>unix_ms()</code>, <code>datetime_parts(ts)</code>, <code>format_datetime(ts, fmt)</code> · <code>stdlib/tz</code> <code>DateTime</code> &amp; <code>Duration</code></td>
+                <td>Epoch seconds/ms (<code>now_ms</code>/<code>now_us</code>/<code>now_ns</code> are monotonic uptime clocks), civil calendar breakdown, IANA DST-aware <code>DateTime</code>/<code>Duration</code> value objects, and <code>strftime</code> formatting (auto-normalizes millisecond timestamps <code>|ts| &ge; 1e11</code>).</td>
               </tr>
             </tbody>
           </table>
@@ -3196,7 +3196,7 @@ fn main() {
           </div>
         </div>
 
-        <h3 class="section-h3" id="stdlib-modules">The 26 Embedded Standard Library Modules</h3>
+        <h3 class="section-h3" id="stdlib-modules">The 30 Embedded Standard Library Modules</h3>
         <p>
           Imported via <code>import "mod" as m;</code> or <code>import { sym } from "mod";</code> (no disk files required). Exported functions keep their module prefix (e.g. <code>uuid.uuid_v4()</code>, <code>toml.toml_parse(txt)</code>, <code>ev.start()</code> — never guess unprefixed names).
         </p>
@@ -3205,7 +3205,7 @@ fn main() {
             <thead>
               <tr>
                 <th>Category</th>
-                <th>Modules (26)</th>
+                <th>Modules (30)</th>
                 <th>Capabilities</th>
               </tr>
             </thead>
@@ -3213,12 +3213,17 @@ fn main() {
               <tr>
                 <td><strong>Web &amp; Wire</strong></td>
                 <td><code>http</code>, <code>web</code>, <code>middleware</code>, <code>session</code>, <code>multipart</code>, <code>fastcgi</code>, <code>smtp</code>, <code>ftp</code>, <code>event</code></td>
-                <td>Routers, TLS servers, CORS/rate-limit, HMAC cookies, form uploads, FastCGI, mail/FTP clients, epoll/kqueue/WSAPoll loop.</td>
+                <td>Routers, TLS servers, CORS/rate-limit, HMAC cookies, form uploads, FastCGI (multi-chunk POST), SMTP+STARTTLS, FTPS (<code>AUTH TLS</code>/<code>PROT P</code>), epoll/kqueue/WSAPoll loop.</td>
+              </tr>
+              <tr>
+                <td><strong>Database, FS &amp; Errors</strong></td>
+                <td><code>db</code>, <code>fs</code>, <code>errors</code></td>
+                <td>Unified PDO-style DSN + thread-safe <code>DbPool</code> (Postgres 16, MySQL 8.4/MariaDB 11, SQLite WAL with idle-TTL health checks &amp; auto-recovery), SPL-style <code>FileInfo</code>/<code>DirEntry</code>/<code>walk_dir</code>/<code>glob</code>, and typed <code>Error</code>/<code>IoError</code>/<code>NetError</code>/<code>DbError</code>/<code>ValueError</code>/<code>TimeoutError</code>/<code>ParseError</code> hierarchy.</td>
               </tr>
               <tr>
                 <td><strong>Data Formats</strong></td>
                 <td><code>toml</code>, <code>yaml</code>, <code>xml</code>, <code>unicode</code>, <code>tz</code>, <code>uuid</code>, <code>semver</code></td>
-                <td>TOML v1.0 (<code>toml_parse</code>), YAML, XML DOM, UCD 15.1 NFC/NFD, 598 IANA timezones, CSPRNG UUIDv4 (<code>uuid_v4</code>), semver ranges.</td>
+                <td>TOML v1.0 (<code>toml_parse</code>), YAML, XML DOM (all capped at <code>MAX_DEPTH = 128</code>), UCD 15.1 NFC/NFD, 598 IANA timezones + immutable <code>DateTime</code>/<code>Duration</code>, CSPRNG UUIDv4 (<code>uuid_v4</code>), semver ranges.</td>
               </tr>
               <tr>
                 <td><strong>Numbers &amp; Math</strong></td>
@@ -3227,8 +3232,8 @@ fn main() {
               </tr>
               <tr>
                 <td><strong>Testing &amp; Iter</strong></td>
-                <td><code>assert</code>, <code>mock</code>, <code>testkit</code>, <code>gen</code></td>
-                <td>Assertions, test stubs/spies, suite runner, and cooperative generator helpers.</td>
+                <td><code>assert</code>, <code>mock</code>, <code>testkit</code>, <code>gen</code>, <code>iter</code></td>
+                <td>Assertions, test stubs/spies, suite runner, cooperative generator helpers, and SPL-inspired <code>Iterator</code>/<code>Countable</code>/<code>Serializable</code>/<code>JsonSerializable</code> interfaces + lazy iterator combinators (<code>range_iter</code>, <code>map_iter</code>, <code>filter_iter</code>, <code>take_iter</code>, <code>zip_iter</code>, <code>chunk_iter</code>).</td>
               </tr>
             </tbody>
           </table>
@@ -3421,7 +3426,7 @@ code_cache_mb = 64</div>
 
         <h3 class="section-h3" id="selfhost-arch">Self-Hosted Compiler Architecture</h3>
         <p>
-          <code>selfhost/</code> hosts the self-hosted compiler and dev CLI (<code>spid3r-self</code>) built with zero Cargo/Rust calls after Stage 0 bootstrap, validated bit-identically (Stage 1 → 2 → 3) across the <strong>136-program</strong> frozen corpus and coupled cleanly to Rust's <strong>135 C-ABI exports</strong> (124 runtime trampolines + 11 split-staticlib registrars) and 270 natives.
+          <code>selfhost/</code> hosts the self-hosted compiler and dev CLI (<code>spid3r-self</code>) built with zero Cargo/Rust calls after Stage 0 bootstrap, validated bit-identically (Stage 1 → 2 → 3) across the <strong>136-program</strong> frozen corpus and coupled cleanly to Rust's <strong>135 C-ABI exports</strong> (124 runtime trampolines + 11 split-staticlib registrars) and 280 natives.
         </p>
 
         <figure class="diagram">
@@ -3436,7 +3441,7 @@ code_cache_mb = 64</div>
         </figure>
         <figure class="diagram">
           <img src="../selfhost/diagrams/rust-vs-selfhost-boundary.svg"
-            alt="Ownership boundary between pure self-hosted compiler/CLI builds (zero cargo/rustc), the SHA-256-pinned spid3r_lang runtime staticlib ABI (135 C-ABI exports and 270 stdlib natives in src/native/rt.rs), and permanently retained Rust Stage 0 oracle, runtime, Tier-0/Tier-1 ORC JIT VM, and non-AOT tooling.">
+            alt="Ownership boundary between pure self-hosted compiler/CLI builds (zero cargo/rustc), the SHA-256-pinned spid3r_lang runtime staticlib ABI (135 C-ABI exports and 280 stdlib natives in src/native/rt.rs), and permanently retained Rust Stage 0 oracle, runtime, Tier-0/Tier-1 ORC JIT VM, and non-AOT tooling.">
           <figcaption>Stage 0 Rust vs self-hosted Spid3r boundary over the SHA-256-verified <code>spid3r_lang</code> ABI.</figcaption>
         </figure>
 

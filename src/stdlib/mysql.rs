@@ -1,22 +1,16 @@
 //! MySQL/MariaDB client over the classic protocol (protocol version 41, the
 //! one every server ≥ 4.1 speaks).
 //!
-//! Handshake response, `mysql_native_password` and the `caching_sha2_password`
-//! *fast path*, then `COM_QUERY` with the text resultset. Column values are
-//! typed from the column definition (ints, floats, strings, NULL).
-//!
-//! Not implemented, and refused loudly rather than half-worked: TLS (a server
-//! demanding `REQUIRE SSL` fails the connect), `caching_sha2_password` *full*
-//! authentication (needs RSA or TLS — set the user's plugin to
-//! `mysql_native_password`, or use an account that has authenticated once so
-//! the fast path applies), prepared statements, and multi-resultset streaming.
+//! Supports `SSLRequest` TLS upgrade via OS `native-tls` (`--features tls`),
+//! `mysql_native_password`, `caching_sha2_password` fast path and TLS full
+//! authentication, and `COM_QUERY` with typed text resultsets.
 
 use crate::stdlib::digest::sha1_bytes;
 use crate::value::collections::seq::make_list;
-use crate::value::{MapKey, NativeCtx, Value};
+use crate::value::{new_acyclic_ref, MapKey, NativeCtx, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,8 +28,42 @@ fn next_handle() -> i64 {
 
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+enum MysqlStream {
+    Plain(TcpStream),
+    #[cfg(feature = "tls")]
+    Tls(Box<native_tls::TlsStream<TcpStream>>),
+}
+
+impl Read for MysqlStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            MysqlStream::Plain(s) => s.read(buf),
+            #[cfg(feature = "tls")]
+            MysqlStream::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for MysqlStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            MysqlStream::Plain(s) => s.write(buf),
+            #[cfg(feature = "tls")]
+            MysqlStream::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            MysqlStream::Plain(s) => s.flush(),
+            #[cfg(feature = "tls")]
+            MysqlStream::Tls(s) => s.flush(),
+        }
+    }
+}
+
 struct Conn {
-    stream: Mutex<TcpStream>,
+    stream: Mutex<MysqlStream>,
     /// Packet sequence number, reset before every command.
     seq: Mutex<u8>,
 }
@@ -62,7 +90,7 @@ fn head_byte(p: &[u8]) -> Result<u8, String> {
 }
 
 /// Read one logical packet, following the 16 MiB continuation rule.
-fn read_packet(stream: &mut TcpStream, seq: &mut u8) -> Result<Vec<u8>, String> {
+fn read_packet(stream: &mut MysqlStream, seq: &mut u8) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
         let mut head = [0u8; 4];
@@ -89,7 +117,7 @@ fn read_packet(stream: &mut TcpStream, seq: &mut u8) -> Result<Vec<u8>, String> 
     }
 }
 
-fn write_packet(stream: &mut TcpStream, seq: &mut u8, payload: &[u8]) -> Result<(), String> {
+fn write_packet(stream: &mut MysqlStream, seq: &mut u8, payload: &[u8]) -> Result<(), String> {
     let mut chunks = payload.chunks(MAX_PACKET_PAYLOAD).peekable();
     if payload.is_empty() {
         // An empty payload still needs a packet (e.g. an empty auth response).
@@ -245,7 +273,7 @@ fn column_value(text: Option<String>, type_code: u8) -> Value {
 type ResultSet = (Vec<(String, u8)>, Vec<Vec<Option<String>>>);
 
 /// Read a resultset (or an OK) after COM_QUERY, up to EOF/OK.
-fn read_resultset(stream: &mut TcpStream, seq: &mut u8) -> Result<ResultSet, String> {
+fn read_resultset(stream: &mut MysqlStream, seq: &mut u8) -> Result<ResultSet, String> {
     let first = read_packet(stream, seq)?;
     match head_byte(&first)? {
         0x00 => return Ok((Vec::new(), Vec::new())), // OK, no resultset
@@ -359,14 +387,74 @@ fn str_arg(v: &Value, who: &str, what: &str) -> Result<String, String> {
     }
 }
 
-/// `mysql_connect("127.0.0.1:3306", user, password, database)` -> `ok(handle)`.
+fn parse_mysql_connect_opts(opts: Option<&Value>, who: &str) -> Result<(String, Duration), String> {
+    let mut ssl = "prefer".to_string();
+    let mut timeout = READ_TIMEOUT;
+    let Some(v) = opts else {
+        return Ok((ssl, timeout));
+    };
+    let Value::Map(m) = v else {
+        return Err(format!(
+            "{}: opts must be a map, found {}",
+            who,
+            crate::value::type_name(v)
+        ));
+    };
+    let guard = m.lock().unwrap();
+    for (k, val) in &guard.entries {
+        let MapKey::Str(ks) = k else { continue };
+        match ks.as_str() {
+            "ssl" | "sslmode" => {
+                let Value::Str(s) = val else {
+                    return Err(format!("{}: opts.ssl must be a string", who));
+                };
+                let mode = s.as_str().to_ascii_lowercase();
+                if !matches!(mode.as_str(), "prefer" | "require" | "disable") {
+                    return Err(format!(
+                        "{}: opts.ssl must be 'prefer', 'require', or 'disable'",
+                        who
+                    ));
+                }
+                ssl = mode;
+            }
+            "timeout_ms" => {
+                let Value::Int(ms) = val else {
+                    return Err(format!("{}: opts.timeout_ms must be an int", who));
+                };
+                if *ms <= 0 {
+                    return Err(format!("{}: opts.timeout_ms must be > 0", who));
+                }
+                timeout = Duration::from_millis(*ms as u64);
+            }
+            _ => {}
+        }
+    }
+    Ok((ssl, timeout))
+}
+
+fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> std::io::Result<TcpStream> {
+    let mut last_err = None;
+    for sock_addr in addr.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&sock_addr, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "no addresses resolved")
+    }))
+}
+
+/// `mysql_connect("127.0.0.1:3306", user, password, database, opts?)` -> `handle`.
 ///
-/// Auth: `mysql_native_password` and the `caching_sha2_password` fast path.
+/// Auth: `mysql_native_password`, `caching_sha2_password` fast path & TLS full auth.
+/// Optional `opts` map supports `"ssl"` (`"prefer"` | `"require"` | `"disable"`)
+/// and `"timeout_ms"` (default 30000).
 fn n_mysql_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     const WHO: &str = "mysql_connect";
-    if args.len() != 4 {
+    if args.len() < 4 || args.len() > 5 {
         return Err(format!(
-            "{} expects 4 arguments (addr, user, password, database), got {}",
+            "{} expects 4 or 5 arguments (addr, user, password, database, opts?), got {}",
             WHO,
             args.len()
         ));
@@ -375,12 +463,14 @@ fn n_mysql_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
     let user = str_arg(&args[1], WHO, "user")?;
     let password = str_arg(&args[2], WHO, "password")?;
     let database = str_arg(&args[3], WHO, "database")?;
+    let (ssl_mode, timeout) = parse_mysql_connect_opts(args.get(4), WHO)?;
 
-    let stream = TcpStream::connect(&addr).map_err(|e| format!("{} '{}': {}", WHO, addr, e))?;
-    stream.set_read_timeout(Some(READ_TIMEOUT)).ok();
-    stream.set_write_timeout(Some(READ_TIMEOUT)).ok();
-    stream.set_nodelay(true).ok();
-    let mut stream = stream;
+    let tcp = connect_tcp_with_timeout(&addr, timeout)
+        .map_err(|e| format!("{} '{}': {}", WHO, addr, e))?;
+    tcp.set_read_timeout(Some(timeout)).ok();
+    tcp.set_write_timeout(Some(timeout)).ok();
+    tcp.set_nodelay(true).ok();
+    let mut stream = MysqlStream::Plain(tcp);
     let mut seq = 0u8;
 
     // --- handshake ---
@@ -438,19 +528,66 @@ fn n_mysql_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
         ));
     }
 
-    // --- handshake response 41 ---
+    // --- handshake response 41 (with optional SSLRequest TLS upgrade) ---
     const CLIENT_LONG_PASSWORD: u32 = 1;
+    const CLIENT_CONNECT_WITH_DB: u32 = 1 << 3;
     const CLIENT_PROTOCOL_41: u32 = 1 << 9;
+    #[cfg(feature = "tls")]
+    const CLIENT_SSL: u32 = 1 << 11;
     const CLIENT_TRANSACTIONS: u32 = 1 << 13;
     const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
-    const CLIENT_CONNECT_WITH_DB: u32 = 1 << 3;
     const CLIENT_PLUGIN_AUTH: u32 = 1 << 19;
-    let client_caps = CLIENT_LONG_PASSWORD
+    #[allow(unused_mut)]
+    let mut client_caps = CLIENT_LONG_PASSWORD
         | CLIENT_PROTOCOL_41
         | CLIENT_TRANSACTIONS
         | CLIENT_SECURE_CONNECTION
         | CLIENT_CONNECT_WITH_DB
         | CLIENT_PLUGIN_AUTH;
+
+    #[allow(unused_mut)]
+    let mut is_tls = false;
+    if ssl_mode != "disable" {
+        #[cfg(feature = "tls")]
+        if caps_full & CLIENT_SSL != 0 {
+            client_caps |= CLIENT_SSL;
+            let mut ssl_req = Vec::with_capacity(32);
+            ssl_req.extend_from_slice(&client_caps.to_le_bytes());
+            ssl_req.extend_from_slice(&16_777_215u32.to_le_bytes());
+            ssl_req.push(45); // utf8mb4_general_ci
+            ssl_req.extend_from_slice(&[0u8; 23]);
+            write_packet(&mut stream, &mut seq, &ssl_req)?;
+
+            let tcp = match stream {
+                MysqlStream::Plain(t) => t,
+                MysqlStream::Tls(_) => unreachable!(),
+            };
+            let tls_host = addr
+                .rsplit_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or(addr.as_str())
+                .trim_matches(|c| c == '[' || c == ']');
+            let connector = native_tls::TlsConnector::new()
+                .map_err(|e| format!("{}: TLS init failed: {}", WHO, e))?;
+            let tls_stream = connector
+                .connect(tls_host, tcp)
+                .map_err(|e| format!("{}: TLS handshake with '{}' failed: {}", WHO, tls_host, e))?;
+            stream = MysqlStream::Tls(Box::new(tls_stream));
+            is_tls = true;
+        } else if ssl_mode == "require" {
+            return Err(format!(
+                "{}: server does not advertise CLIENT_SSL (ssl=require)",
+                WHO
+            ));
+        }
+        #[cfg(not(feature = "tls"))]
+        if ssl_mode == "require" {
+            return Err(format!(
+                "{}: ssl=require needs the `tls` feature (rebuild with --features tls)",
+                WHO
+            ));
+        }
+    }
 
     let scramble = match server_plugin.as_str() {
         "caching_sha2_password" => sha2_scramble(&password, &nonce).to_vec(),
@@ -503,12 +640,20 @@ fn n_mysql_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
             0x01 => {
                 // AuthMoreData: for caching_sha2_password, 0x03 means fast-auth
                 // succeeded and an OK packet follows immediately; 0x04 means the
-                // server requires full RSA/TLS authentication.
+                // server requires full authentication. Over TLS, MySQL accepts
+                // the NUL-terminated password directly inside the encrypted tunnel
+                // (zero RSA / zero hand-rolled crypto).
                 if pkt.get(1) == Some(&0x03) {
                     continue;
                 }
+                if pkt.get(1) == Some(&0x04) && is_tls {
+                    let mut pw_nul = password.as_bytes().to_vec();
+                    pw_nul.push(0);
+                    write_packet(&mut stream, &mut seq, &pw_nul)?;
+                    continue;
+                }
                 return Err(format!(
-                    "{}: server requires full caching_sha2_password authentication (RSA/TLS), which this client does not support. Create the user with IDENTIFIED WITH mysql_native_password, or authenticate once with an official client.",
+                    "{}: server requires full caching_sha2_password authentication, which needs TLS (build with --features tls and enable server SSL)",
                     WHO
                 ));
             }
@@ -533,13 +678,368 @@ fn n_mysql_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
     Ok(Value::Int(handle))
 }
 
-/// `mysql_query(handle, sql)` -> `ok([row, ...])`, each row a map of column ->
-/// typed value. Text-format values convert to int/float where the column type
-/// says so; NULL stays null. SQL errors come back as catchable err values.
+fn write_lenenc_int(out: &mut Vec<u8>, n: u64) {
+    if n < 251 {
+        out.push(n as u8);
+    } else if n < (1 << 16) {
+        out.push(0xFC);
+        out.extend_from_slice(&(n as u16).to_le_bytes());
+    } else if n < (1 << 24) {
+        out.push(0xFD);
+        let b = (n as u32).to_le_bytes();
+        out.extend_from_slice(&b[..3]);
+    } else {
+        out.push(0xFE);
+        out.extend_from_slice(&n.to_le_bytes());
+    }
+}
+
+fn close_stmt(stream: &mut MysqlStream, seq: &mut u8, stmt_id: u32) {
+    *seq = 0;
+    let mut payload = Vec::with_capacity(5);
+    payload.push(0x19); // COM_STMT_CLOSE
+    payload.extend_from_slice(&stmt_id.to_le_bytes());
+    let _ = write_packet(stream, seq, &payload);
+}
+
+fn prepare_stmt(stream: &mut MysqlStream, seq: &mut u8, sql: &str) -> Result<(u32, u16), String> {
+    *seq = 0;
+    let mut prep = Vec::with_capacity(1 + sql.len());
+    prep.push(0x16); // COM_STMT_PREPARE
+    prep.extend_from_slice(sql.as_bytes());
+    write_packet(stream, seq, &prep)?;
+
+    let ok = read_packet(stream, seq)?;
+    if head_byte(&ok)? == 0xFF {
+        return Err(err_message(&ok));
+    }
+    if ok.len() < 12 || ok[0] != 0x00 {
+        return Err("mysql: invalid COM_STMT_PREPARE response".to_string());
+    }
+    let stmt_id = u32::from_le_bytes([ok[1], ok[2], ok[3], ok[4]]);
+    let num_cols = u16::from_le_bytes([ok[5], ok[6]]);
+    let num_params = u16::from_le_bytes([ok[7], ok[8]]);
+
+    if num_params > 0 {
+        for _ in 0..num_params {
+            let _ = read_packet(stream, seq)?;
+        }
+        let _ = read_packet(stream, seq)?; // EOF after params
+    }
+    if num_cols > 0 {
+        for _ in 0..num_cols {
+            let _ = read_packet(stream, seq)?;
+        }
+        let _ = read_packet(stream, seq)?; // EOF after columns
+    }
+    Ok((stmt_id, num_params))
+}
+
+fn encode_stmt_execute(stmt_id: u32, params: &[Value]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    out.push(0x17); // COM_STMT_EXECUTE
+    out.extend_from_slice(&stmt_id.to_le_bytes());
+    out.push(0x00); // flags: CURSOR_TYPE_NO_CURSOR
+    out.extend_from_slice(&1u32.to_le_bytes()); // iteration_count = 1
+    if !params.is_empty() {
+        let null_len = params.len().div_ceil(8);
+        let mut null_bitmap = vec![0u8; null_len];
+        for (i, p) in params.iter().enumerate() {
+            if matches!(p, Value::Null) {
+                null_bitmap[i / 8] |= 1 << (i % 8);
+            }
+        }
+        out.extend_from_slice(&null_bitmap);
+        out.push(0x01); // new_params_bound_flag
+        for p in params {
+            let (ty, unsigned) = match p {
+                Value::Null => (0x06u8, 0x00u8),     // MYSQL_TYPE_NULL
+                Value::Bool(_) => (0x01u8, 0x00u8),  // MYSQL_TYPE_TINY
+                Value::Int(_) => (0x08u8, 0x00u8),   // MYSQL_TYPE_LONGLONG
+                Value::Float(_) => (0x05u8, 0x00u8), // MYSQL_TYPE_DOUBLE
+                Value::Str(_) => (0xFDu8, 0x00u8),   // MYSQL_TYPE_VAR_STRING
+                Value::Bytes(_) => (0xFCu8, 0x00u8), // MYSQL_TYPE_BLOB
+                other => {
+                    return Err(format!(
+                    "mysql: unsupported parameter type '{}' (use int/float/bool/string/bytes/null)",
+                    crate::value::type_name(other)
+                ))
+                }
+            };
+            out.push(ty);
+            out.push(unsigned);
+        }
+        for p in params {
+            match p {
+                Value::Null => {}
+                Value::Bool(b) => out.push(if *b { 1 } else { 0 }),
+                Value::Int(i) => out.extend_from_slice(&i.to_le_bytes()),
+                Value::Float(f) => out.extend_from_slice(&f.to_le_bytes()),
+                Value::Str(s) => {
+                    let b = s.as_bytes();
+                    write_lenenc_int(&mut out, b.len() as u64);
+                    out.extend_from_slice(b);
+                }
+                Value::Bytes(b) => {
+                    let raw = b.lock().unwrap();
+                    write_lenenc_int(&mut out, raw.len() as u64);
+                    out.extend_from_slice(&raw);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn decode_binary_value(
+    pkt: &[u8],
+    at: usize,
+    type_code: u8,
+    unsigned: bool,
+) -> Result<(Value, usize), String> {
+    let need = |n: usize| -> Result<&[u8], String> {
+        pkt.get(at..at + n)
+            .ok_or_else(|| "mysql: truncated binary row value".to_string())
+    };
+    match type_code {
+        0x01 => {
+            // TINY
+            let b = need(1)?[0];
+            let v = if unsigned { b as i64 } else { (b as i8) as i64 };
+            Ok((Value::Int(v), at + 1))
+        }
+        0x02 | 0x0D => {
+            // SHORT / YEAR
+            let s = need(2)?;
+            let u = u16::from_le_bytes([s[0], s[1]]);
+            let v = if unsigned {
+                u as i64
+            } else {
+                (u as i16) as i64
+            };
+            Ok((Value::Int(v), at + 2))
+        }
+        0x03 | 0x09 => {
+            // LONG / INT24
+            let s = need(4)?;
+            let u = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+            let v = if unsigned {
+                u as i64
+            } else {
+                (u as i32) as i64
+            };
+            Ok((Value::Int(v), at + 4))
+        }
+        0x08 => {
+            // LONGLONG
+            let s = need(8)?;
+            let u = u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+            let v = if unsigned && u > i64::MAX as u64 {
+                Value::Str(u.to_string().into())
+            } else {
+                Value::Int(u as i64)
+            };
+            Ok((v, at + 8))
+        }
+        0x04 => {
+            // FLOAT
+            let s = need(4)?;
+            let f = f32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f64;
+            Ok((Value::Float(f), at + 4))
+        }
+        0x05 => {
+            // DOUBLE
+            let s = need(8)?;
+            let f = f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+            Ok((Value::Float(f), at + 8))
+        }
+        0x0A | 0x07 | 0x0C => {
+            // DATE / TIMESTAMP / DATETIME
+            let len = need(1)?[0] as usize;
+            let s = pkt
+                .get(at + 1..at + 1 + len)
+                .ok_or_else(|| "mysql: truncated binary datetime".to_string())?;
+            let formatted = if len >= 7 {
+                let y = u16::from_le_bytes([s[0], s[1]]);
+                format!(
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                    y, s[2], s[3], s[4], s[5], s[6]
+                )
+            } else if len >= 4 {
+                let y = u16::from_le_bytes([s[0], s[1]]);
+                format!("{:04}-{:02}-{:02}", y, s[2], s[3])
+            } else {
+                "0000-00-00".to_string()
+            };
+            Ok((Value::Str(formatted.into()), at + 1 + len))
+        }
+        0xF9..=0xFC => {
+            // TINY_BLOB / MEDIUM_BLOB / LONG_BLOB / BLOB
+            let (raw, next) = lenenc_bytes(pkt, at)?;
+            Ok((Value::Bytes(new_acyclic_ref(raw)), next))
+        }
+        _ => {
+            // VAR_STRING / STRING / NEWDECIMAL / JSON / etc.
+            let (raw, next) = lenenc_bytes(pkt, at)?;
+            Ok((
+                Value::Str(String::from_utf8_lossy(&raw).into_owned().into()),
+                next,
+            ))
+        }
+    }
+}
+
+fn stmt_execute_query(
+    stream: &mut MysqlStream,
+    seq: &mut u8,
+    sql: &str,
+    params: &[Value],
+) -> Result<Value, String> {
+    let (stmt_id, num_params) = prepare_stmt(stream, seq, sql)?;
+    if params.len() != num_params as usize {
+        close_stmt(stream, seq, stmt_id);
+        return Err(format!(
+            "mysql: statement expects {} parameter(s), got {}",
+            num_params,
+            params.len()
+        ));
+    }
+    let res = (|| -> Result<Value, String> {
+        *seq = 0;
+        let exec_pkt = encode_stmt_execute(stmt_id, params)?;
+        write_packet(stream, seq, &exec_pkt)?;
+
+        let first = read_packet(stream, seq)?;
+        match head_byte(&first)? {
+            0x00 => return Ok(make_list(Vec::new())), // OK, no rows
+            0xFF => return Err(err_message(&first)),
+            _ => {}
+        }
+        let (ncols, _) = lenenc_int(&first, 0)?;
+        let ncols_usize = ncols as usize;
+        let mut columns: Vec<(String, u8, bool)> = Vec::with_capacity(ncols_usize.min(1024));
+        for _ in 0..ncols_usize {
+            let def = read_packet(stream, seq)?;
+            if head_byte(&def)? == 0xFF {
+                return Err(err_message(&def));
+            }
+            let mut at = 0usize;
+            for _ in 0..4 {
+                let (_, next) = lenenc_bytes(&def, at)?;
+                at = next;
+            }
+            let (name, next) = lenenc_bytes(&def, at)?;
+            at = next;
+            let (_, after_org) = lenenc_bytes(&def, at)?;
+            let type_at = after_org + 7;
+            let flags_at = after_org + 8;
+            if flags_at + 1 >= def.len() {
+                return Err("mysql: truncated binary column definition".to_string());
+            }
+            let type_code = def[type_at];
+            let flags = u16::from_le_bytes([def[flags_at], def[flags_at + 1]]);
+            let unsigned = (flags & 0x0020) != 0;
+            columns.push((
+                String::from_utf8_lossy(&name).into_owned(),
+                type_code,
+                unsigned,
+            ));
+        }
+        let eof = read_packet(stream, seq)?;
+        if head_byte(&eof)? != 0xFE && head_byte(&eof)? != 0x00 {
+            return Err("mysql: expected EOF after binary column definitions".to_string());
+        }
+
+        let mut out_rows: Vec<Value> = Vec::new();
+        let bitmap_len = (ncols_usize + 7 + 2) / 8;
+        loop {
+            let pkt = read_packet(stream, seq)?;
+            match head_byte(&pkt)? {
+                0xFE if pkt.len() < 9 => return Ok(make_list(out_rows)),
+                0xFF => return Err(err_message(&pkt)),
+                0x00 => {
+                    if pkt.len() < 1 + bitmap_len {
+                        return Err("mysql: truncated binary row header".to_string());
+                    }
+                    let bitmap = &pkt[1..1 + bitmap_len];
+                    let mut at = 1 + bitmap_len;
+                    let mut pairs: Vec<(MapKey, Value)> = Vec::with_capacity(ncols_usize);
+                    for (i, (name, type_code, unsigned)) in columns.iter().enumerate() {
+                        let bit_idx = i + 2;
+                        let is_null = (bitmap[bit_idx / 8] & (1 << (bit_idx % 8))) != 0;
+                        let val = if is_null {
+                            Value::Null
+                        } else {
+                            let (v, next) = decode_binary_value(&pkt, at, *type_code, *unsigned)?;
+                            at = next;
+                            v
+                        };
+                        pairs.push((MapKey::Str(name.clone().into()), val));
+                    }
+                    out_rows.push(Value::Map(crate::value::collections::seq::make_map_ref(
+                        pairs,
+                    )));
+                }
+                other => {
+                    return Err(format!(
+                        "mysql: unexpected packet 0x{:02x} in binary resultset",
+                        other
+                    ))
+                }
+            }
+        }
+    })();
+    close_stmt(stream, seq, stmt_id);
+    res
+}
+
+fn stmt_execute_exec(
+    stream: &mut MysqlStream,
+    seq: &mut u8,
+    sql: &str,
+    params: &[Value],
+) -> Result<i64, String> {
+    let (stmt_id, num_params) = prepare_stmt(stream, seq, sql)?;
+    if params.len() != num_params as usize {
+        close_stmt(stream, seq, stmt_id);
+        return Err(format!(
+            "mysql: statement expects {} parameter(s), got {}",
+            num_params,
+            params.len()
+        ));
+    }
+    let res = (|| -> Result<i64, String> {
+        *seq = 0;
+        let exec_pkt = encode_stmt_execute(stmt_id, params)?;
+        write_packet(stream, seq, &exec_pkt)?;
+        let first = read_packet(stream, seq)?;
+        let head = head_byte(&first)?;
+        if head == 0xFF {
+            return Err(err_message(&first));
+        }
+        if head == 0x00 || (head == 0xFE && first.len() < 9) {
+            return Ok(ok_affected(&first)? as i64);
+        }
+        // Drain resultset if any
+        let _ = read_resultset_from_first(first, stream, seq)?;
+        Ok(0)
+    })();
+    close_stmt(stream, seq, stmt_id);
+    res
+}
+
+/// `mysql_query(handle, sql, params?)` -> `ok([row, ...])`.
+/// When `params` is passed as a list, executes via MySQL binary prepared
+/// statements (`COM_STMT_PREPARE` / `COM_STMT_EXECUTE` / `COM_STMT_CLOSE`).
 fn n_mysql_query(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     const WHO: &str = "mysql_query";
-    if args.len() != 2 {
-        return Err(format!("{} expects 2 arguments, got {}", WHO, args.len()));
+    if args.len() < 2 || args.len() > 3 {
+        return Err(format!(
+            "{} expects 2 or 3 arguments (handle, sql, params?), got {}",
+            WHO,
+            args.len()
+        ));
     }
     let id = match &args[0] {
         Value::Int(i) => *i,
@@ -552,9 +1052,26 @@ fn n_mysql_query(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         }
     };
     let sql = str_arg(&args[1], WHO, "sql")?;
+    let params: Option<Vec<Value>> = match args.get(2) {
+        None | Some(Value::Null) => None,
+        Some(Value::List(l)) => Some(l.lock().unwrap().clone_items()),
+        Some(other) => {
+            return Err(format!(
+                "{}: params must be a list, found {}",
+                WHO,
+                crate::value::type_name(other)
+            ))
+        }
+    };
     let conn = get_conn(id, WHO)?;
     let mut stream = conn.stream.lock().unwrap();
     let mut seq = conn.seq.lock().unwrap();
+    if let Some(p) = params {
+        return match stmt_execute_query(&mut stream, &mut seq, &sql, &p) {
+            Ok(v) => Ok(Value::ok(v)),
+            Err(e) => Ok(Value::err(Value::Str(e.into()))),
+        };
+    }
     *seq = 0;
     let mut payload = vec![0x03u8]; // COM_QUERY
     payload.extend_from_slice(sql.as_bytes());
@@ -581,11 +1098,15 @@ fn n_mysql_query(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     }
 }
 
-/// `mysql_exec(handle, sql)` -> `ok(affected_rows)`.
+/// `mysql_exec(handle, sql, params?)` -> `ok(affected_rows)`.
 fn n_mysql_exec(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     const WHO: &str = "mysql_exec";
-    if args.len() != 2 {
-        return Err(format!("{} expects 2 arguments, got {}", WHO, args.len()));
+    if args.len() < 2 || args.len() > 3 {
+        return Err(format!(
+            "{} expects 2 or 3 arguments (handle, sql, params?), got {}",
+            WHO,
+            args.len()
+        ));
     }
     let id = match &args[0] {
         Value::Int(i) => *i,
@@ -598,9 +1119,26 @@ fn n_mysql_exec(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         }
     };
     let sql = str_arg(&args[1], WHO, "sql")?;
+    let params: Option<Vec<Value>> = match args.get(2) {
+        None | Some(Value::Null) => None,
+        Some(Value::List(l)) => Some(l.lock().unwrap().clone_items()),
+        Some(other) => {
+            return Err(format!(
+                "{}: params must be a list, found {}",
+                WHO,
+                crate::value::type_name(other)
+            ))
+        }
+    };
     let conn = get_conn(id, WHO)?;
     let mut stream = conn.stream.lock().unwrap();
     let mut seq = conn.seq.lock().unwrap();
+    if let Some(p) = params {
+        return match stmt_execute_exec(&mut stream, &mut seq, &sql, &p) {
+            Ok(n) => Ok(Value::ok(Value::Int(n))),
+            Err(e) => Ok(Value::err(Value::Str(e.into()))),
+        };
+    }
     *seq = 0;
     let mut payload = vec![0x03u8];
     payload.extend_from_slice(sql.as_bytes());
@@ -626,7 +1164,7 @@ fn n_mysql_exec(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
 
 fn read_resultset_from_first(
     first: Vec<u8>,
-    stream: &mut TcpStream,
+    stream: &mut MysqlStream,
     seq: &mut u8,
 ) -> Result<ResultSet, String> {
     let (ncols, _) = lenenc_int(&first, 0)?;

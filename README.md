@@ -4,10 +4,10 @@
 
 ⚡ One Frontend. Four Backends. Zero Runtime Dependencies.
 
-[![Version](https://img.shields.io/badge/version-1.6.0-6f42c1)](https://github.com/needyamin/spid3r/releases)
+[![Version](https://img.shields.io/badge/version-1.7.0-6f42c1)](https://github.com/needyamin/spid3r/releases)
 [![Backends](https://img.shields.io/badge/backends-4-3366cc)](#%EF%B8%8F-architecture--backends)
 [![Dependencies](https://img.shields.io/badge/core%20deps-0-brightgreen)](#-install)
-[![Stdlib](https://img.shields.io/badge/stdlib-26%20modules%20·%20270%20natives-brightgreen)](#-quick-start--language)
+[![Stdlib](https://img.shields.io/badge/stdlib-30%20modules%20·%20280%20natives-brightgreen)](#-quick-start--language)
 [![License](https://img.shields.io/badge/license-GPL--3.0%20%2B%20runtime%20exception-blue)](LICENSE.md)
 
 **[Install](#-install) · [Quick Start](#-quick-start--language) · [Benchmarks](#-performance--benchmarks) · [Architecture](#%EF%B8%8F-architecture--backends) · [Packages](#-packages-spkm--spkg--control-panel-gui) · [Toolchain](#%EF%B8%8F-toolchain-clis) · [Docs](#-documentation)**
@@ -35,7 +35,7 @@ Spid3r (`.matrix` / `.mt`) is a general-purpose programming language with **iden
 | **One frontend** | A single checked pipeline (`lexer → parser → semantic → lower`) feeds all four backends — differential-tested against each other. |
 | **Four backends** | Interpret instantly, run on a tiered JIT VM, compile to native AOT, or bundle the wasm-compiled VM (`wasm32`) for browsers, Node.js, and Workers. |
 | **Memory-corruption-safe** | Bounds-checked containers, checked `int64` overflow, null-safety (`T?`, `?.`), and cycle-collected RC — with `atomic_int()`, `mutex()`, and `channel()` (+ `shared-mutable-capture` lint) for safe concurrent shared state. |
-| **Batteries included** | `26` stdlib modules · `270` native functions · `20+` built-in containers — HTTP/WS/TLS, SQLite/PostgreSQL/MySQL, JSON/TOML/YAML/XML/CSV/MsgPack/CBOR/Protobuf, regex, crypto, BLAS vectors & matrices. |
+| **Batteries included** | `30` stdlib modules · `280` native functions · `22+` built-in containers — HTTP/WS/TLS, SQLite/PostgreSQL 16/MySQL 8.4/MariaDB 11 (`DbPool`), SMTP STARTTLS/FTPS, JSON/TOML/YAML/XML/CSV/MsgPack/CBOR/Protobuf, linear-time regex, crypto, BLAS vectors & matrices. |
 | **Zero dependencies** | The core VM, interpreter, and Rust embedding crate (`spid3r_lang::embed`) build with `cargo` and nothing else. |
 
 ---
@@ -85,7 +85,7 @@ fn main() {
 spid3r run hello.matrix   # or: sp run hello.mt
 ```
 
-**In the box:** null-safety (`T?`, `?.`), classes, interfaces, enums + exhaustive `match`, generics, `try`/`catch`, and `spawn`/channels — with all `270` natives compiled in.
+**In the box:** null-safety (`T?`, `?.`), classes, interfaces, enums + exhaustive `match`, generics, `try`/`catch`, and `spawn`/channels — with all `280` natives and `30` stdlib modules compiled in.
 
 ---
 
@@ -109,13 +109,13 @@ One checked front end powers four differential-tested backends:
 Scripts start immediately on the **Tier-0** decoded VM with zero LLVM load overhead. When hot functions (`60,000` calls) or loops (`250,000` OSR back-edges) cross threshold under default `--jit=auto` (or immediately with `--jit=eager`), Spid3r compiles verified in-memory chunks via delay-loaded **LLVM 23 ORC v2 LLJIT** (`64 MiB` cache cap, checked overflow IR, speculative monomorphic inlining for 0- and 1-arg leaf methods) and deoptimizes cleanly via `JitDeoptPoint` back to Tier-0 on overflow, guard misses, or resource limits — auto-disabled under `--sandbox`, `--debug`, `--prof`, `--coverage`, `--no-opt`, or `wasm32`.
 
 > **📖 Deep dive:** [docs/JIT.md](docs/JIT.md) ·
-> **Self-Hosting:** Stage 1→2→3 self-hosted compiler (`spid3r-self` in `selfhost/`) drives `build`, `compile`, `check`, `test`, `fmt`, and artifact verification against the SHA-256-pinned `spid3r_lang` runtime (`135` C-ABI exports, `270` natives — [docs/selfhost/](docs/selfhost/README.md)).
+> **Self-Hosting:** Stage 1→2→3 self-hosted compiler (`spid3r-self` in `selfhost/`) drives `build`, `compile`, `check`, `test`, `fmt`, and artifact verification against the SHA-256-pinned `spid3r_lang` runtime (`135` C-ABI exports, `280` natives — [docs/selfhost/](docs/selfhost/README.md)).
 
 ---
 
 ## 📊 Performance & Benchmarks
 
-> **Full Interactive Statistical Report (Graphs & Head-to-Head Comparator):** [docs/html/benchmark.html](docs/html/benchmark.html) · **Benchmark Suite & Methodology:** [benchmarks/README.md](benchmarks/README.md) · **Raw JSON Datasets:** [benchmarks/json/](benchmarks/json/compute-latest.json) & [java-docker-latest.json](benchmarks/json/java-docker-latest.json)
+> **Full Interactive Statistical Report (Graphs & Head-to-Head Comparator):** [docs/html/benchmark.html](docs/html/benchmark.html) · **Benchmark Suite & Methodology:** [benchmarks/README.md](benchmarks/README.md) · **Raw JSON Datasets:** [benchmarks/json/](benchmarks/json/compute-latest.json), [java-docker-latest.json](benchmarks/json/java-docker-latest.json) & [stdlib-docker-latest.json](benchmarks/json/stdlib-docker-latest.json)
 
 ### 1. Head-to-Head: Containerized HTTP/1.1 vs Java 21 (Linux Docker)
 
@@ -132,6 +132,20 @@ Measured in isolated Linux Docker containers (`--cpus=8 --memory=1g`, 5s sustain
 | Java Spring Boot (21) | 365,144 req/s | 316,881 req/s | 52,962 req/s | 518.20 MiB | 1,071.7 ms | `OOMKilled (exit 137)` |
 
 <sub>**Soak & Chaos:** `10,746,553` sustained requests with **`0` errors**, flat YamGC (`gc_live 11→20`), and `200` abrupt RSTs + `50` slowloris + `420` idle keep-alives survived. **Honest tradeoff:** on depth-16 pipelining (`pipe16`), Java static `ByteBuf` stacks lead in raw throughput (`5.56M–9.07M` vs Spid3r AOT's `4.12M req/s`), while Spid3r AOT holds **#1** `pipe16` tail latency (`p99 = 0.635 ms`).</sub>
+
+### 1b. Head-to-Head: Full-Stack HTTP + PostgreSQL 16 + JSON + Gzip (Linux Docker)
+
+Identical REST endpoint (`GET /item?name=precision-check` → parameterized Postgres 16 `SELECT` → JSON serialize → `gzip`) under identical cgroup caps (`--memory=256m --memory-swap=256m --cpus=2`, 3s warmup + 5 × 5s timed passes, 16 concurrent keep-alive connections; [`stdlib-docker-latest.json`](benchmarks/json/stdlib-docker-latest.json)):
+
+| Runtime | Median req/s | p50 (ms) | p99 (ms) | Peak RSS | Cold Start | MAD / 2-Pass Diff | Errors |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- | ---: |
+| **Spid3r AOT** | **12,508.4 req/s (#1)** | **1.17** | **3.02** | **8.19 MiB** | 6.2 ms | `1.51%` / `0.85%` | **0** |
+| **Spid3r VM (+JIT)** | **12,163.5 req/s (#2)** | 1.41 | 3.50 | **10.70 MiB** | **5.8 ms** | `0.51%` / `1.04%` | **0** |
+| Node.js (`pg.Pool`) | 7,768.1 req/s | 2.02 | 3.40 | 20.89 MiB | 8.7 ms | `1.00%` / `0.25%` | 0 |
+| PHP 8.3-FPM + Nginx | 6,616.1 req/s | 0.66 | 70.50 | 29.25 MiB | 6.2 ms | `1.06%` / `0.64%` | 0 |
+| Python Uvicorn | 3,980.3 req/s | 4.08 | 5.76 | 58.81 MiB | 7.1 ms | `0.22%` / `0.09%` | 0 |
+
+<sub>**Real-Server Stdlib Lab Suitability:** **100.0 / 100 (`PRODUCTION_READY`, 0 critical failures)** across **39 / 39** checks (`tree`, `vm`, `aot` against live Postgres 16, MySQL 8.4, MariaDB 11, Nginx 1.27 + FastCGI, Caddy 2 TLS 1.3, Mailpit STARTTLS, vsftpd FTPS, and Toxiproxy chaos) plus **4 / 4** strict no-swap `64 MiB`/`128 MiB` cgroup & live Postgres restart recovery tests.</sub>
 
 ### 2. Head-to-Head: Cross-Language Compute, Micro-Suite & Startup (`v1.6.0`, Lower Is Faster)
 
@@ -183,7 +197,7 @@ spkm gui                         # launches Spid3r Package Manager GUI
 
 | Code Route | Trust & Integrity |
 | :--- | :--- |
-| **Embedded stdlib** | Immutable, compiled-in (`26` modules, `270` natives) |
+| **Embedded stdlib** | Immutable, compiled-in (`30` modules, `280` natives) |
 | **Vendored packages** | Zero install scripts · SHA-256 `spider.lock` + Ed25519 (`verify` / `audit` / `--frozen`) |
 | **Native FFI (`extern fn`)** | Trusted C ABI + pre-link `spider.lock` hash verification (AOT only) |
 

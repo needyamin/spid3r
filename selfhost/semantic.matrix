@@ -33,7 +33,7 @@ const BUILTIN_CONSTRUCTORS = [
 "list", "vec", "stack", "queue", "deque", "linked_list", "singly_linked_list",
 "doubly_linked_list", "map", "set", "tuple", "binary_tree", "bst", "heap",
 "priority_queue", "graph", "hash_table", "trie", "matrix", "matrix_from_list",
-"vector", "bytes", "ring_buffer", "bag", "ref", "channel", "mutex",
+"vector", "bytes", "ring_buffer", "bag", "ref", "weak_map", "fixed_array", "channel", "mutex",
 "some", "none", "ok", "err",
 ];
 
@@ -41,7 +41,7 @@ const BUILTIN_FUNCTIONS_1 = [
 "print", "println", "assert", "assert_eq", "weak", "deref", "eprint", "read_line",
 "read_file", "write_file", "write_file_atomic", "file_exists", "file_delete",
 "remove_file", "rename", "copy_file", "list_dir", "is_dir", "is_file", "file_size",
-"file_mtime", "cwd", "chdir", "exe_path", "env_set", "path_join", "basename",
+"file_mtime", "fs_stat", "cwd", "chdir", "exe_path", "env_set", "path_join", "basename",
 "dirname", "path_ext", "is_ok", "is_err", "dir_create", "dir_remove", "sleep_ms",
 "now", "env", "args", "gui_args", "spawn_process", "run_payload",
 "run_payload_strict", "exec_capture", "yield", "task_count", "len", "abs", "sqrt",
@@ -65,7 +65,7 @@ const BUILTIN_FUNCTIONS_1 = [
 ];
 
 const BUILTIN_FUNCTIONS_2 = [
-"tcp_listen", "tcp_listen_opts", "tcp_accept", "tcp_accept_timeout", "tls_listen", "tls_accept", "uds_listen", "uds_connect", "tcp_connect", "tcp_read",
+"tcp_listen", "tcp_listen_opts", "tcp_accept", "tcp_accept_timeout", "tls_listen", "tls_accept", "tls_connect", "tls_upgrade", "uds_listen", "uds_connect", "tcp_connect", "tcp_read",
 "tcp_read_exact", "tcp_write_bytes", "tcp_write", "tcp_close", "tcp_local_addr",
 "tcp_peer_addr", "tcp_set_timeout", "tcp_poll", "after_ms", "every_ms", "timer_cancel", "timer_pending", "timer_check", "event_loop_run", "event_loop_stop", "on_readable", "on_writable", "on_timer", "event_loop_unwatch", "tcp_recv_to_file", "tcp_send_file",
 "ws_connect", "ws_accept", "ws_send", "ws_send_bytes", "ws_recv", "ws_close",
@@ -77,7 +77,7 @@ const BUILTIN_FUNCTIONS_2 = [
 "url_encode", "read_bytes", "bytes_concat", "write_bytes", "save_npy", "load_npy",
 "file_open", "file_read", "file_read_line", "file_write", "file_seek", "file_tell", "file_flush", "file_fsync", "file_lock", "file_unlock", "file_close",
 "read_csv", "parse_csv", "write_csv", "regex_match", "regex_find", "regex_find_all",
-"regex_replace", "unix_time", "now_ms", "now_us", "now_ns", "elapsed_ms", "unix_ms", "datetime_parts",
+"regex_replace", "regex_split", "regex_captures", "unix_time", "now_ms", "now_us", "now_ns", "elapsed_ms", "unix_ms", "datetime_parts",
 "datetime_from_parts", "format_datetime", "tz_names", "tz_info", "tz_parts",
 "tz_from_parts", "tz_format", "tz_version", "unicode_normalize",
 "unicode_is_normalized", "unicode_casefold", "unicode_strip_marks",
@@ -112,7 +112,7 @@ const KNOWN_TYPES = [
 "int", "float", "bool", "string", "ptr", "usize", "null", "list", "vec", "stack",
 "queue", "deque", "linked_list", "singly_linked_list", "doubly_linked_list", "map",
 "set", "tuple", "binary_tree", "bst", "heap", "priority_queue", "graph",
-"hash_table", "trie", "matrix", "vector", "bytes", "ring_buffer", "bag", "ref",
+"hash_table", "trie", "matrix", "vector", "bytes", "ring_buffer", "bag", "ref", "weak_map", "fixed_array",
 "option", "result", "task", "channel", "mutex", "any",
 ];
 
@@ -120,7 +120,7 @@ const COLL_TYPES = [
 "list", "vec", "stack", "queue", "deque", "linked_list", "singly_linked_list",
 "doubly_linked_list", "map", "set", "tuple", "binary_tree", "bst", "heap",
 "priority_queue", "graph", "hash_table", "trie", "matrix", "vector", "bytes",
-"ring_buffer", "bag", "ref", "option", "result", "task", "channel", "mutex",
+"ring_buffer", "bag", "ref", "weak_map", "fixed_array", "option", "result", "task", "channel", "mutex",
 "some", "none", "ok", "err",
 ];
 
@@ -191,7 +191,7 @@ fn builtin_return_type(name) {
     }
     if name == "read_file" or name == "write_file" or name == "write_file_atomic"
     or name == "read_bytes" or name == "write_bytes" or name == "rename"
-    or name == "copy_file" or name == "file_size" or name == "file_mtime"
+    or name == "copy_file" or name == "file_size" or name == "file_mtime" or name == "fs_stat"
     or name == "list_dir" or name == "file_delete" or name == "remove_file"
     or name == "dir_create" or name == "dir_remove" or name == "cwd"
     or name == "exe_path" or name == "chdir" or name == "env_set"
@@ -451,7 +451,7 @@ fn chk_type_of_arg_ident(e) {
 }
 
 fn chk_index_key_ty(ot, it, sp) {
-    let needs_int = ot[0] == "Str" or (ot[0] == "Coll" and (ot[1] == "list" or ot[1] == "tuple" or ot[1] == "bytes" or ot[1] == "ring_buffer"));
+    let needs_int = ot[0] == "Str" or (ot[0] == "Coll" and (ot[1] == "list" or ot[1] == "tuple" or ot[1] == "bytes" or ot[1] == "ring_buffer" or ot[1] == "fixed_array"));
     if needs_int {
         let can_be_int = false;
         if it[0] == "Any" or it[0] == "Int" {

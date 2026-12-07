@@ -1,0 +1,164 @@
+// Phase 3 Suite 09: Crypto Interop (Live PHP 8.3 + OpenSSL 3.5), Linux /usr/share/zoneinfo DST,
+// Unicode, BigInt, Decimal, Complex, Rational, MathX, Stats, Semver, UUID, Media, Assert/Mock/Testkit.
+import "tz";
+import "unicode";
+import "uuid";
+import "semver" as sv;
+import "bigint" as bi;
+import "decimal" as dec;
+import "complex" as cx;
+import "rational" as rat;
+import "mathx";
+import "stats" as st;
+import "assert" as A;
+import "mock";
+import "testkit";
+
+fn php_post(path, payload) {
+    let r = http_fetch(
+        "POST",
+        "http://php-ref:8088" + path,
+        map("Content-Type", "application/json"),
+        json_write(payload)
+    ).unwrap();
+    assert_eq(r["status"], 200);
+    return json_parse(r["body"]);
+}
+
+fn main() {
+    // ── 1. Live PHP 8.3 & OpenSSL 3.5 Crypto Interop ──
+    let pw = "correct-horse-battery-staple-বাংলা!";
+
+    // Spid3r bcrypt_hash -> verified by REAL PHP 8.3 password_verify()
+    let sp_bcrypt = bcrypt_hash(pw, 8);
+    let php_v = php_post("/bcrypt-verify", map("password", pw, "hash", sp_bcrypt));
+    assert_eq(php_v["valid"], true);
+    let php_v_bad = php_post("/bcrypt-verify", map("password", "wrong", "hash", sp_bcrypt));
+    assert_eq(php_v_bad["valid"], false);
+
+    // REAL PHP 8.3 password_hash($2y$...) -> verified by Spid3r bcrypt_verify()
+    let php_h = php_post("/bcrypt-hash", map("password", pw, "cost", 8))["hash"];
+    assert_eq(bcrypt_verify(pw, php_h), true);
+    assert_eq(bcrypt_verify("wrong", php_h), false);
+
+    // HMAC-SHA256: Spid3r vs PHP 8.3 hash_hmac() vs OpenSSL 3.5
+    let key = "super-secret-hmac-key";
+    let msg = "payload-to-authenticate-2026";
+    let sp_hmac = hmac_sha256(key, msg);
+    let php_hmac = php_post("/hmac", map("key", key, "msg", msg))["hex"];
+    assert_eq(sp_hmac, php_hmac);
+    let ssl_hmac = exec_capture("sh", ["-c", "printf '%s' '" + msg + "' | openssl dgst -sha256 -hmac '" + key + "' -r | cut -d' ' -f1"], null).unwrap();
+    assert_eq(ssl_hmac["code"], 0);
+    assert_eq(sp_hmac, ssl_hmac["stdout"].trim());
+
+    // PBKDF2-SHA256: Spid3r vs PHP 8.3 hash_pbkdf2()
+    let sp_pbkdf2 = pbkdf2_sha256("p@ssw0rd", "somesalt1234", 2000);
+    let php_pbkdf2 = php_post("/pbkdf2", map("password", "p@ssw0rd", "salt", "somesalt1234", "iterations", 2000))["hex"];
+    assert_eq(sp_pbkdf2, php_pbkdf2);
+
+    // Argon2id: Spid3r vs live Linux OpenSSL 3.5 `openssl kdf ARGON2ID`
+    let sp_arg2 = argon2("password", "somesalt", 2, 64, 1, "id", 32);
+    let ssl_arg2 = exec_capture("sh", ["-c", "openssl kdf -keylen 32 -kdfopt pass:password -kdfopt salt:somesalt -kdfopt iter:2 -kdfopt memcost:64 -kdfopt lanes:1 ARGON2ID | tr -d ':' | tr 'A-Z' 'a-z'"], null).unwrap();
+    assert_eq(ssl_arg2["code"], 0);
+    assert_eq(sp_arg2, ssl_arg2["stdout"].trim());
+
+    // Ed25519 RFC 8032 test vector #1 (empty message) + round-trip sign/verify
+    let seed_hex = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+    let kp = ed25519_keypair(seed_hex);
+    assert_eq(kp["public"], "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+    let sig = ed25519_sign(kp["secret"], "");
+    assert_eq(sig, "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+    assert_eq(ed25519_verify(kp["public"], "", sig), true);
+    assert_eq(ed25519_verify(kp["public"], "tampered", sig), false);
+    println("OK crypto interop vs live PHP 8.3 & OpenSSL 3.5 (bcrypt, hmac, pbkdf2, argon2id, ed25519)");
+
+    // ── 2. Linux /usr/share/zoneinfo & PHP 8.3 DST Boundary Cross-Check ──
+    // Test timestamps spanning winter standard time & summer DST across 4 global zones
+    let checks = [
+        map("zone", "America/New_York", "ts", 1705276800),  // 2024-01-15T00:00:00Z (EST -05:00)
+        map("zone", "America/New_York", "ts", 1710054000),  // 2024-03-10T07:00:00Z (right at US spring-forward EDT -04:00)
+        map("zone", "America/New_York", "ts", 1730613600),  // 2024-11-03T06:00:00Z (right at US fall-back EST -05:00)
+        map("zone", "Europe/London",    "ts", 1711846800),  // 2024-03-31T01:00:00Z (UK spring-forward BST +01:00)
+        map("zone", "Asia/Tokyo",       "ts", 1720000000),  // 2024-07-03 (JST +09:00, no DST)
+        map("zone", "Australia/Sydney", "ts", 1705276800)   // 2024-01-15 (AEDT +11:00, Southern summer DST)
+    ];
+    let py_tz_code = "import sys, json, datetime, zoneinfo\nz, ts = sys.argv[1], int(sys.argv[2])\ndt = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).astimezone(zoneinfo.ZoneInfo(z))\nprint(json.dumps(dict(offset=int(dt.utcoffset().total_seconds()), is_dst=bool(dt.dst().total_seconds() != 0))))\n";
+    for c in checks {
+        let z = c["zone"];
+        let ts = c["ts"];
+        let sp_off = tz_offset(z, ts);
+        let sp_dst = tz_is_dst(z, ts);
+        // Cross-check against real Linux /usr/share/zoneinfo via Python zoneinfo
+        let py_r = exec_capture("python3", ["-c", py_tz_code, z, string(ts)], null).unwrap();
+        assert_eq(py_r["code"], 0);
+        let py_j = json_parse(py_r["stdout"]);
+        assert_eq(sp_off, py_j["offset"]);
+        assert_eq(sp_dst, py_j["is_dst"]);
+        // Cross-check against real PHP 8.3 DateTimeZone
+        let php_j = php_post("/tz", map("zone", z, "ts", ts));
+        assert_eq(sp_off, php_j["offset"]);
+        assert_eq(sp_dst, php_j["is_dst"]);
+    }
+    println("OK tz.matrix DST boundaries verified against Linux /usr/share/zoneinfo & PHP 8.3");
+
+    // ── 3. Unicode, Numeric Tower, Semver, UUID, Media, Assert/Mock/Testkit ──
+    let composed = "caf\u00e9";
+    let decomposed = "cafe\u0301";
+    assert_eq(unicode_equal(composed, decomposed), true);
+    assert_eq(unicode_nfc(decomposed), composed);
+    assert_eq(unicode_cluster_len(decomposed), 4);
+    assert_eq(unicode_slug("Café Crème 2026!"), "cafe-creme-2026");
+
+    let u = uuid_v4();
+    assert_eq(len(u), 36);
+    assert_eq(u.slice(14, 15), "4");
+
+    assert_eq(sv.compare("1.10.0", "1.2.0") > 0, true);
+    assert_eq(sv.satisfies("1.4.2", "^1.2.0"), true);
+
+    let big_a = bi.from_string("123456789012345678901234567890");
+    let big_b = bi.from_string("987654321098765432109876543210");
+    assert_eq(bi.to_string(bi.add(big_a, big_b)), "1111111110111111111011111111100");
+
+    let d1 = dec.from_string("0.1");
+    let d2 = dec.from_string("0.2");
+    assert_eq(dec.to_string(dec.add(d1, d2)), "0.3");
+
+    let z1 = cx.of(3, 4);
+    assert_eq(cx.abs(z1), 5.0);
+
+    let r1 = rat.of(1, 3);
+    let r2 = rat.of(1, 6);
+    assert_eq(rat.to_string(rat.add(r1, r2)), "1/2");
+
+    assert_eq(st.mean([10, 20, 30]), 20.0);
+    assert_eq(interp_linear([0.0, 10.0], [0.0, 100.0], 2.5), 25.0);
+
+    // Media codecs: PNG, WAV, PDF round-trip
+    let px = bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+    let png = png_encode(2, 2, 3, px);
+    let png_dec = png_decode(png).unwrap();
+    assert_eq(png_dec["width"], 2);
+    assert_eq(png_dec["height"], 2);
+    assert_eq(png_dec["data"].to_hex(), px.to_hex());
+
+    let pcm = bytes([0, 0, 100, 0, 200, 0, 0, 1]);
+    let wav = wav_encode(8000, 1, 16, pcm);
+    let wav_dec = wav_decode(wav).unwrap();
+    assert_eq(wav_dec["sample_rate"], 8000);
+    assert_eq(wav_dec["data"].to_hex(), pcm.to_hex());
+
+    let pdf = pdf_write(["Spid3r Phase 3 PDF check"]);
+    assert_eq(pdf.slice(0, 5).to_string().unwrap(), "%PDF-");
+
+    // Assert, Mock & Testkit smoke verification
+    A.eq(2 + 2, 4, "math");
+    let m = mock1(fn(x) { return x * 10; });
+    assert_eq(m["call"](5), 50);
+    mock_assert_called_once(m);
+    let ts_suite = test_suite("p3_smoke");
+    ts_suite.case("ok_case", fn(ctx) { assert_eq(1, 1); });
+    assert_eq(ts_suite.run(), 0);
+    println("OK unicode, math tower, semver, uuid, media, assert/mock/testkit");
+    println("OK 09_crypto_tz_unicode_math");
+}

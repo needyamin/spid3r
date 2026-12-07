@@ -117,7 +117,7 @@ fn main() {
         assert_eq(len(rows), 2);
         assert_eq(rows[0]["id"], 1);
         assert_eq(rows[0]["name"], "ada");
-        assert_eq(rows[0]["price"], 9.99);
+        assert_eq(rows[0]["price"], "9.99");
         // A NULL column is null, not a string.
         assert_eq(rows[1]["price"], null);
         assert_eq(rows[1]["name"], "bob");

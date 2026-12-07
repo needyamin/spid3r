@@ -1,0 +1,404 @@
+{
+  "timestamp_utc": "2026-12-07T19:18:57+00:00",
+  "docker": "29.8.2 (linux/x86_64)",
+  "engines": [
+    "tree",
+    "vm",
+    "aot"
+  ],
+  "total": 39,
+  "passed": 39,
+  "failed": 0,
+  "results": [
+    {
+      "suite": "01_db_postgres_baseline.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 186.2,
+      "max_rss_kb": 68688,
+      "stdout": "OK 01_db_postgres_phase1",
+      "stderr": ""
+    },
+    {
+      "suite": "01_db_postgres_baseline.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 179.9,
+      "max_rss_kb": 69276,
+      "stdout": "OK 01_db_postgres_phase1",
+      "stderr": ""
+    },
+    {
+      "suite": "01_db_postgres_baseline.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 236.7,
+      "max_rss_kb": 13120,
+      "stdout": "built /tmp/aot_01_db_postgres_baseline (x86_64-unknown-linux-gnu 64 bit, debug)\nOK 01_db_postgres_phase1",
+      "stderr": ""
+    },
+    {
+      "suite": "02_db_mysql_baseline.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 170.1,
+      "max_rss_kb": 68744,
+      "stdout": "OK mariadb:11 (TLS + binary prepared stmts + transactions)\nOK mysql:8.4 (TLS + binary prepared stmts + transactions)\nOK 02_db_mysql_phase1",
+      "stderr": ""
+    },
+    {
+      "suite": "02_db_mysql_baseline.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 170.6,
+      "max_rss_kb": 69428,
+      "stdout": "OK mariadb:11 (TLS + binary prepared stmts + transactions)\nOK mysql:8.4 (TLS + binary prepared stmts + transactions)\nOK 02_db_mysql_phase1",
+      "stderr": ""
+    },
+    {
+      "suite": "02_db_mysql_baseline.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 225.9,
+      "max_rss_kb": 13024,
+      "stdout": "built /tmp/aot_02_db_mysql_baseline (x86_64-unknown-linux-gnu 64 bit, debug)\nOK mariadb:11 (TLS + binary prepared stmts + transactions)\nOK mysql:8.4 (TLS + binary prepared stmts + transactions)\nOK 02_db_mysql_phase1",
+      "stderr": ""
+    },
+    {
+      "suite": "03_db_sqlite_baseline.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 282.7,
+      "max_rss_kb": 87428,
+      "stdout": "OK 03_db_sqlite_phase1 (WAL + 4MiB BLOB + 16 concurrent readers)",
+      "stderr": ""
+    },
+    {
+      "suite": "03_db_sqlite_baseline.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 237.2,
+      "max_rss_kb": 90776,
+      "stdout": "OK 03_db_sqlite_phase1 (WAL + 4MiB BLOB + 16 concurrent readers)",
+      "stderr": ""
+    },
+    {
+      "suite": "03_db_sqlite_baseline.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 294.0,
+      "max_rss_kb": 32424,
+      "stdout": "built /tmp/aot_03_db_sqlite_baseline (x86_64-unknown-linux-gnu 64 bit, debug)\nOK 03_db_sqlite_phase1 (WAL + 4MiB BLOB + 16 concurrent readers)",
+      "stderr": ""
+    },
+    {
+      "suite": "04_web_nginx_fcgi.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 494.7,
+      "max_rss_kb": 75572,
+      "stdout": "OK nginx fastcgi_pass GET + query params\nOK nginx fastcgi_pass 128 KiB multi-chunk POST SHA-256 exact\nOK nginx proxy_pass + CORS + security headers + ETag 304\nOK nginx proxy_pass SessionManager cookie round-trip\nOK nginx proxy_pass multipart upload SHA-256 exact\nOK 04_web_nginx_fcgi",
+      "stderr": ""
+    },
+    {
+      "suite": "04_web_nginx_fcgi.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 504.4,
+      "max_rss_kb": 74616,
+      "stdout": "OK nginx fastcgi_pass GET + query params\nOK nginx fastcgi_pass 128 KiB multi-chunk POST SHA-256 exact\nOK nginx proxy_pass + CORS + security headers + ETag 304\nOK nginx proxy_pass SessionManager cookie round-trip\nOK nginx proxy_pass multipart upload SHA-256 exact\nOK 04_web_nginx_fcgi",
+      "stderr": ""
+    },
+    {
+      "suite": "04_web_nginx_fcgi.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 650.7,
+      "max_rss_kb": 16952,
+      "stdout": "built /tmp/aot_04_web_nginx_fcgi (x86_64-unknown-linux-gnu 64 bit, debug)\nOK nginx fastcgi_pass GET + query params\nOK nginx fastcgi_pass 128 KiB multi-chunk POST SHA-256 exact\nOK nginx proxy_pass + CORS + security headers + ETag 304\nOK nginx proxy_pass SessionManager cookie round-trip\nOK nginx proxy_pass multipart upload SHA-256 exact\nOK 04_web_nginx_fcgi",
+      "stderr": ""
+    },
+    {
+      "suite": "05_http_caddy_baseline.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 426.7,
+      "max_rss_kb": 68992,
+      "stdout": "OK caddy HTTPS TLS 1.3 + redirects + gzip\nOK direct tls_connect -> caddy:8443\nOK WebSocket text + binary frames\nOK Linux UDS IPC\nOK 05_http_tls_ws_uds_udp",
+      "stderr": ""
+    },
+    {
+      "suite": "05_http_caddy_baseline.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 422.2,
+      "max_rss_kb": 70184,
+      "stdout": "OK caddy HTTPS TLS 1.3 + redirects + gzip\nOK direct tls_connect -> caddy:8443\nOK WebSocket text + binary frames\nOK Linux UDS IPC\nOK 05_http_tls_ws_uds_udp",
+      "stderr": ""
+    },
+    {
+      "suite": "05_http_caddy_baseline.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 491.8,
+      "max_rss_kb": 13776,
+      "stdout": "built /tmp/aot_05_http_caddy_baseline (x86_64-unknown-linux-gnu 64 bit, debug)\nOK caddy HTTPS TLS 1.3 + redirects + gzip\nOK direct tls_connect -> caddy:8443\nOK WebSocket text + binary frames\nOK Linux UDS IPC\nOK 05_http_tls_ws_uds_udp",
+      "stderr": ""
+    },
+    {
+      "suite": "06_smtp_mailpit_baseline.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 223.2,
+      "max_rss_kb": 69856,
+      "stdout": "OK 06_smtp_mailpit_phase2 (plaintext + STARTTLS + UTF-8 + MIME attachment)",
+      "stderr": ""
+    },
+    {
+      "suite": "06_smtp_mailpit_baseline.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 205.6,
+      "max_rss_kb": 69420,
+      "stdout": "OK 06_smtp_mailpit_phase2 (plaintext + STARTTLS + UTF-8 + MIME attachment)",
+      "stderr": ""
+    },
+    {
+      "suite": "06_smtp_mailpit_baseline.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 281.5,
+      "max_rss_kb": 14248,
+      "stdout": "built /tmp/aot_06_smtp_mailpit_baseline (x86_64-unknown-linux-gnu 64 bit, debug)\nOK 06_smtp_mailpit_phase2 (plaintext + STARTTLS + UTF-8 + MIME attachment)",
+      "stderr": ""
+    },
+    {
+      "suite": "07_ftp_vsftpd_baseline.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 291.8,
+      "max_rss_kb": 72744,
+      "stdout": "OK vsftpd plaintext PASV 128 KiB binary STOR/SIZE/RETR/DELE\nOK 07_ftp_vsftpd_phase2 (PASV + FTPS + dir ops + 128 KiB binary SHA-256)",
+      "stderr": ""
+    },
+    {
+      "suite": "07_ftp_vsftpd_baseline.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 275.8,
+      "max_rss_kb": 71376,
+      "stdout": "OK vsftpd plaintext PASV 128 KiB binary STOR/SIZE/RETR/DELE\nOK 07_ftp_vsftpd_phase2 (PASV + FTPS + dir ops + 128 KiB binary SHA-256)",
+      "stderr": ""
+    },
+    {
+      "suite": "07_ftp_vsftpd_baseline.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 348.3,
+      "max_rss_kb": 17584,
+      "stdout": "built /tmp/aot_07_ftp_vsftpd_baseline (x86_64-unknown-linux-gnu 64 bit, debug)\nOK vsftpd plaintext PASV 128 KiB binary STOR/SIZE/RETR/DELE\nOK 07_ftp_vsftpd_phase2 (PASV + FTPS + dir ops + 128 KiB binary SHA-256)",
+      "stderr": ""
+    },
+    {
+      "suite": "08_fs_compress_codecs_regex.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 413.1,
+      "max_rss_kb": 67260,
+      "stdout": "OK Linux multi-process flock() contention\nOK write_file_atomic + UTF-8 filenames\nOK 32 MiB chunked streaming read/write\nOK security.basedir symlink-escape rejection\nOK gzip/zlib/zip cross-tool interop + multi-entry bomb defense\nOK serialization + depth bombs + XXE + msgpack/cbor/protobuf\nOK Thompson NFA O(n) ReDoS scaling (10ms) + bomb bounds\nOK 08_fs_compress_codecs_regex",
+      "stderr": ""
+    },
+    {
+      "suite": "08_fs_compress_codecs_regex.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 423.4,
+      "max_rss_kb": 67088,
+      "stdout": "OK Linux multi-process flock() contention\nOK write_file_atomic + UTF-8 filenames\nOK 32 MiB chunked streaming read/write\nOK security.basedir symlink-escape rejection\nOK gzip/zlib/zip cross-tool interop + multi-entry bomb defense\nOK serialization + depth bombs + XXE + msgpack/cbor/protobuf\nOK Thompson NFA O(n) ReDoS scaling (10ms) + bomb bounds\nOK 08_fs_compress_codecs_regex",
+      "stderr": ""
+    },
+    {
+      "suite": "08_fs_compress_codecs_regex.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 513.1,
+      "max_rss_kb": 63132,
+      "stdout": "built /tmp/aot_08_fs_compress_codecs_regex (x86_64-unknown-linux-gnu 64 bit, debug)\nOK Linux multi-process flock() contention\nOK write_file_atomic + UTF-8 filenames\nOK 32 MiB chunked streaming read/write\nOK security.basedir symlink-escape rejection\nOK gzip/zlib/zip cross-tool interop + multi-entry bomb defense\nOK serialization + depth bombs + XXE + msgpack/cbor/protobuf\nOK Thompson NFA O(n) ReDoS scaling (10ms) + bomb bounds\nOK 08_fs_compress_codecs_regex",
+      "stderr": ""
+    },
+    {
+      "suite": "09_crypto_tz_unicode_math.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 680.8,
+      "max_rss_kb": 67572,
+      "stdout": "OK crypto interop vs live PHP 8.3 & OpenSSL 3.5 (bcrypt, hmac, pbkdf2, argon2id, ed25519)\nOK tz.matrix DST boundaries verified against Linux /usr/share/zoneinfo & PHP 8.3\n== p3_smoke ==\n  ok   ok_case (0 ms)\n  1 passed, 0 failed, 0 skipped\nOK unicode, math tower, semver, uuid, media, assert/mock/testkit\nOK 09_crypto_tz_unicode_math",
+      "stderr": ""
+    },
+    {
+      "suite": "09_crypto_tz_unicode_math.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 760.2,
+      "max_rss_kb": 67912,
+      "stdout": "OK crypto interop vs live PHP 8.3 & OpenSSL 3.5 (bcrypt, hmac, pbkdf2, argon2id, ed25519)\nOK tz.matrix DST boundaries verified against Linux /usr/share/zoneinfo & PHP 8.3\n== p3_smoke ==\n  ok   ok_case (0 ms)\n  1 passed, 0 failed, 0 skipped\nOK unicode, math tower, semver, uuid, media, assert/mock/testkit\nOK 09_crypto_tz_unicode_math",
+      "stderr": ""
+    },
+    {
+      "suite": "09_crypto_tz_unicode_math.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 902.3,
+      "max_rss_kb": 11316,
+      "stdout": "built /tmp/aot_09_crypto_tz_unicode_math (x86_64-unknown-linux-gnu 64 bit, debug)\nOK crypto interop vs live PHP 8.3 & OpenSSL 3.5 (bcrypt, hmac, pbkdf2, argon2id, ed25519)\nOK tz.matrix DST boundaries verified against Linux /usr/share/zoneinfo & PHP 8.3\n== p3_smoke ==\n  ok   ok_case (0 ms)\n  1 passed, 0 failed, 0 skipped\nOK unicode, math tower, semver, uuid, media, assert/mock/testkit\nOK 09_crypto_tz_unicode_math",
+      "stderr": ""
+    },
+    {
+      "suite": "10_process_signals_eventloop.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 554.5,
+      "max_rss_kb": 63300,
+      "stdout": "OK real Linux SIGTERM & SIGINT graceful shutdown\nOK 500 rapid Linux process cycles with 0 zombie processes\nOK timers + event_loop_run accuracy (76ms)\nOK 10_process_signals_eventloop",
+      "stderr": ""
+    },
+    {
+      "suite": "10_process_signals_eventloop.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 557.7,
+      "max_rss_kb": 63324,
+      "stdout": "OK real Linux SIGTERM & SIGINT graceful shutdown\nOK 500 rapid Linux process cycles with 0 zombie processes\nOK timers + event_loop_run accuracy (76ms)\nOK 10_process_signals_eventloop",
+      "stderr": ""
+    },
+    {
+      "suite": "10_process_signals_eventloop.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 655.7,
+      "max_rss_kb": 63496,
+      "stdout": "built /tmp/aot_10_process_signals_eventloop (x86_64-unknown-linux-gnu 64 bit, debug)\nOK real Linux SIGTERM & SIGINT graceful shutdown\nOK 500 rapid Linux process cycles with 0 zombie processes\nOK timers + event_loop_run accuracy (76ms)\nOK 10_process_signals_eventloop",
+      "stderr": ""
+    },
+    {
+      "suite": "11_spl_additions.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 394.7,
+      "max_rss_kb": 73628,
+      "stdout": "OK stdlib/errors.matrix (10 SPL error classes)\nOK stdlib/fs.matrix (FileInfo + symlink-loop walk_dir + glob + FileLines)\nOK stdlib/db.matrix (Unified DSN + DbPool across Postgres 16, MySQL 8.4, SQLite)\nOK stdlib/iter.matrix + Countable/Iterable/Closeable/Serializable + gen interop\nOK weak_map() + YamGC 2.0 auto-eviction (200 keys + cycle collected, 0 leaks)\nOK fixed_array() O(1) bounds-checked container\nOK regex_split & regex_captures (PikeVM)\nOK immutable DateTime & Duration (stdlib/tz.matrix)\nOK 11_spl_additions",
+      "stderr": ""
+    },
+    {
+      "suite": "11_spl_additions.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 384.5,
+      "max_rss_kb": 72516,
+      "stdout": "OK stdlib/errors.matrix (10 SPL error classes)\nOK stdlib/fs.matrix (FileInfo + symlink-loop walk_dir + glob + FileLines)\nOK stdlib/db.matrix (Unified DSN + DbPool across Postgres 16, MySQL 8.4, SQLite)\nOK stdlib/iter.matrix + Countable/Iterable/Closeable/Serializable + gen interop\nOK weak_map() + YamGC 2.0 auto-eviction (200 keys + cycle collected, 0 leaks)\nOK fixed_array() O(1) bounds-checked container\nOK regex_split & regex_captures (PikeVM)\nOK immutable DateTime & Duration (stdlib/tz.matrix)\nOK 11_spl_additions",
+      "stderr": ""
+    },
+    {
+      "suite": "11_spl_additions.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 536.4,
+      "max_rss_kb": 15856,
+      "stdout": "built /tmp/aot_11_spl_additions (x86_64-unknown-linux-gnu 64 bit, debug)\nOK stdlib/errors.matrix (10 SPL error classes)\nOK stdlib/fs.matrix (FileInfo + symlink-loop walk_dir + glob + FileLines)\nOK stdlib/db.matrix (Unified DSN + DbPool across Postgres 16, MySQL 8.4, SQLite)\nOK stdlib/iter.matrix + Countable/Iterable/Closeable/Serializable + gen interop\nOK weak_map() + YamGC 2.0 auto-eviction (200 keys + cycle collected, 0 leaks)\nOK fixed_array() O(1) bounds-checked container\nOK regex_split & regex_captures (PikeVM)\nOK immutable DateTime & Duration (stdlib/tz.matrix)\nOK 11_spl_additions",
+      "stderr": ""
+    },
+    {
+      "suite": "12_soak_full_stack.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 1123.5,
+      "max_rss_kb": 80912,
+      "stdout": "OK Part 1: Full-stack soak 240 HTTP+Postgres+Session reqs (0 errs, fd 10->15, gc_live 217->349)\nOK Part 2: 32 concurrent DbPool workers (128/128 queries over 8-conn pool)\nOK Part 3: 64 concurrent WebSocket sessions (text + binary + clean close)\nOK Part 4: 100K weak_map/fixed_array GC churn (58ms total, final GC pause 0ms, live=0)\nOK 12_soak_full_stack",
+      "stderr": ""
+    },
+    {
+      "suite": "12_soak_full_stack.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 1248.9,
+      "max_rss_kb": 84400,
+      "stdout": "OK Part 1: Full-stack soak 240 HTTP+Postgres+Session reqs (0 errs, fd 10->15, gc_live 231->363)\nOK Part 2: 32 concurrent DbPool workers (128/128 queries over 8-conn pool)\nOK Part 3: 64 concurrent WebSocket sessions (text + binary + clean close)\nOK Part 4: 100K weak_map/fixed_array GC churn (59ms total, final GC pause 0ms, live=0)\nOK 12_soak_full_stack",
+      "stderr": ""
+    },
+    {
+      "suite": "12_soak_full_stack.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 1371.3,
+      "max_rss_kb": 14820,
+      "stdout": "built /tmp/aot_12_soak_full_stack (x86_64-unknown-linux-gnu 64 bit, debug)\nOK Part 1: Full-stack soak 240 HTTP+Postgres+Session reqs (0 errs, fd 10->15, gc_live 23->162)\nOK Part 2: 32 concurrent DbPool workers (128/128 queries over 8-conn pool)\nOK Part 3: 64 concurrent WebSocket sessions (text + binary + clean close)\nOK Part 4: 100K weak_map/fixed_array GC churn (45ms total, final GC pause 0ms, live=0)\nOK 12_soak_full_stack",
+      "stderr": ""
+    },
+    {
+      "suite": "13_chaos_toxiproxy_security.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 5546.8,
+      "max_rss_kb": 78752,
+      "stdout": "OK Toxiproxy chaos (jitter + outage + DbPool auto-recovery in 5ms)\nOK Slowloris half-open header resilience (16/16 legitimate requests survived)\nOK Hostile security battery (SQLi, XXE, 10K JSON/XML/YAML/TOML bombs, 100:1 ZIP/Gzip bombs, ReDoS, traversal)\nOK 13_chaos_toxiproxy_security",
+      "stderr": ""
+    },
+    {
+      "suite": "13_chaos_toxiproxy_security.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 7372.6,
+      "max_rss_kb": 79828,
+      "stdout": "OK Toxiproxy chaos (jitter + outage + DbPool auto-recovery in 5ms)\nOK Slowloris half-open header resilience (16/16 legitimate requests survived)\nOK Hostile security battery (SQLi, XXE, 10K JSON/XML/YAML/TOML bombs, 100:1 ZIP/Gzip bombs, ReDoS, traversal)\nOK 13_chaos_toxiproxy_security",
+      "stderr": ""
+    },
+    {
+      "suite": "13_chaos_toxiproxy_security.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 3757.2,
+      "max_rss_kb": 26728,
+      "stdout": "built /tmp/aot_13_chaos_toxiproxy_security (x86_64-unknown-linux-gnu 64 bit, debug)\nOK Toxiproxy chaos (jitter + outage + DbPool auto-recovery in 6ms)\nOK Slowloris half-open header resilience (16/16 legitimate requests survived)\nOK Hostile security battery (SQLi, XXE, 10K JSON/XML/YAML/TOML bombs, 100:1 ZIP/Gzip bombs, ReDoS, traversal)\nOK 13_chaos_toxiproxy_security",
+      "stderr": ""
+    }
+  ]
+}

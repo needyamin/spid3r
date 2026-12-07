@@ -1,0 +1,48 @@
+// Phase 1 Suite 02: Real MySQL 8.4 + MariaDB 11 (TLS ssl=require + caching_sha2_password + Binary Prepared Stmts + Transactions)
+fn run_mysql_suite(addr, label) {
+    let db = mysql_connect(addr, "spid3r", "spid3r_pass", "spid3r", map("ssl", "require", "timeout_ms", 10000));
+    let rows = mysql_query(db, "SELECT name FROM items WHERE name = 'baseline-item'").unwrap();
+    assert_eq(len(rows), 1);
+    assert_eq(rows[0]["name"], "baseline-item");
+
+    // Binary prepared statements (COM_STMT_PREPARE / COM_STMT_EXECUTE / COM_STMT_CLOSE)
+    mysql_exec(db, "CREATE TEMPORARY TABLE p1_prep (id INT, label VARCHAR(255), score DOUBLE, raw BLOB, note VARCHAR(64), flag TINYINT)").unwrap();
+    let sqli = "'; DROP TABLE items; --";
+    let bin = bytes(list(0, 1, 127, 128, 200, 255));
+    let aff = mysql_exec(
+        db,
+        "INSERT INTO p1_prep (id, label, score, raw, note, flag) VALUES (?, ?, ?, ?, ?, ?)",
+        list(77, sqli, 6.5, bin, null, true)
+    ).unwrap();
+    assert_eq(aff, 1);
+
+    let got = mysql_query(db, "SELECT id, label, score, raw, note, flag FROM p1_prep WHERE label = ?", list(sqli)).unwrap();
+    assert_eq(len(got), 1);
+    assert_eq(got[0]["id"], 77);
+    assert_eq(got[0]["label"], sqli);
+    assert_eq(got[0]["score"], 6.5);
+    assert_eq(sha256(got[0]["raw"]), sha256(bin));
+    assert_eq(got[0]["note"], null);
+    assert_eq(got[0]["flag"], 1);
+
+    // Transactions: BEGIN / ROLLBACK / COMMIT
+    mysql_exec(db, "BEGIN").unwrap();
+    mysql_exec(db, "INSERT INTO p1_prep (id, label, score, raw, note, flag) VALUES (?, ?, ?, ?, ?, ?)", list(88, "rollback-me", 1.0, bin, "tmp", false)).unwrap();
+    mysql_exec(db, "ROLLBACK").unwrap();
+
+    mysql_exec(db, "BEGIN").unwrap();
+    mysql_exec(db, "INSERT INTO p1_prep (id, label, score, raw, note, flag) VALUES (?, ?, ?, ?, ?, ?)", list(89, "commit-me", 2.0, bin, "ok", true)).unwrap();
+    mysql_exec(db, "COMMIT").unwrap();
+
+    let cnt = mysql_query(db, "SELECT COUNT(*) AS c FROM p1_prep WHERE id >= ?", list(88)).unwrap();
+    assert_eq(cnt[0]["c"], 1);
+
+    mysql_close(db);
+    println("OK " + label + " (TLS + binary prepared stmts + transactions)");
+}
+
+fn main() {
+    run_mysql_suite("mariadb:3306", "mariadb:11");
+    run_mysql_suite("mysql:3306", "mysql:8.4");
+    println("OK 02_db_mysql_phase1");
+}

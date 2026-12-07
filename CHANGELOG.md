@@ -2,6 +2,31 @@
 
 All notable user-visible and security-relevant changes to the Spid3r language toolchain are documented in this file.
 
+## v1.7.0 (2026-12-08)
+
+### Production Stdlib Hardening, Real-Server DB/TLS Interop, SPL Additions & Full-Stack Docker Verification
+- **Real-Server Database Drivers & Connection Pooling (`src/stdlib/postgres.rs`, `src/stdlib/mysql.rs`, `stdlib/db.matrix`):**
+  - **PostgreSQL 16:** Added `SSLRequest` TLS upgrade (`sslmode=require|prefer|disable` via OS `native-tls`), full Extended Query Protocol (`pg_prepare`, `pg_exec_stmt`, `pg_close_stmt` + `$1..$n` parameter binding), exact `NUMERIC` text preservation, `BYTEA` (`\x...`) binary decoding, and bounded `ErrorResponse` length validation during `SSLRequest`.
+  - **MySQL 8.4 & MariaDB 11:** Added `caching_sha2_password` over OS `native-tls` (`ssl=require|prefer|disable`) and binary prepared statements (`COM_STMT_PREPARE`/`EXECUTE`/`CLOSE` with `?` placeholders).
+  - **Unified `stdlib/db.matrix`:** Added PDO-style DSN parser (`db_connect`) and thread-safe `DbPool` (`db_pool`) with idle-TTL health verification (`health_check_idle_ms`), dead-connection eviction + 1-shot retry on DB restart/network partition, and `try/catch` slot-leak protection.
+- **Networking, Explicit TLS Stream Upgrade & Wire Interop (`src/stdlib/net.rs`, `stdlib/{smtp,ftp,fastcgi}.matrix`):**
+  - Added `tls_connect(host, port, opts?)` and `tls_upgrade(tcp_handle, server_name, opts?)` with bidirectional TLS shutdown.
+  - Wired SMTP `STARTTLS` (`stdlib/smtp.matrix`, verified vs Mailpit), RFC 4217 FTPS `AUTH TLS` / `PROT P` (`stdlib/ftp.matrix`, verified vs vsftpd), and fixed FastCGI missing `\r\n\r\n` CGI header terminator for multi-chunk `POST` behind Nginx 1.27.
+- **Filesystem, Codecs, Compression, Regex & Process Hardening (`src/stdlib/{compress,regex,mod,fs_policy}.rs`, `stdlib/{xml,yaml,toml}.matrix`):**
+  - Added multi-entry ZIP support and **`100:1` decompression ratio bomb guards** across `gunzip`, `unzlib`, `inflate`, and `zip_read`.
+  - Added **`MAX_DEPTH = 128`** recursion caps in `stdlib/xml`, `stdlib/yaml`, and `stdlib/toml`, plus XML `<!DOCTYPE>`/`<!ENTITY>` XXE rejection.
+  - Added Linux detached child background zombie-reaping (`spawn_process(..., { detached: true })` verified across 500 spawns with 0 zombies).
+  - Added `fs_stat(path)` with `security.basedir` confinement, `regex_split`, and linear-time PikeVM `regex_captures`.
+- **PHP SPL-Inspired Stdlib Additions (`30` modules, `280` natives):**
+  - Added `stdlib/errors.matrix` (`Error`, `IoError`, `NetError`, `DbError`, `ValueError`, `TimeoutError`, `ParseError`), `stdlib/fs.matrix` (`FileInfo`, `DirEntry`, `walk_dir`, `glob`), `stdlib/db.matrix` (`DbConn`, `DbPool`), `stdlib/iter.matrix` (`Iterator`, `Countable`, `Serializable`, `JsonSerializable` + lazy combinators), immutable `DateTime`/`Duration` in `stdlib/tz.matrix`, and native containers `weak_map()` and `fixed_array(n[, default])`.
+- **Concurrency & VM Correctness Fixes (`src/sched/mod.rs`, `src/vm/mod.rs`, `src/stdlib/mod.rs`, `src/embed.rs`):**
+  - Fixed false mutex self-deadlock across non-task OS worker threads (such as multi-worker `http_reactor` Linux `SO_REUSEPORT` epoll threads) by assigning unique odd `THREAD_OWNER_ID`s in `current_owner_id()`.
+  - Fixed VM `DecodedOp::IndexSet` self-deadlock on self-referential container writes (`m["self"] = m`, `a[0] = a`) and isolated `embed::Engine::set_script_args` via thread-local `THREAD_SCRIPT_ARGS`.
+- **Real-Server Docker Lab, Suitability Scorecard & Head-to-Head Full-Stack Benchmark (`tools/docker/stdlib_lab/`, `.github/workflows/ci.yml`, `benchmarks/json/stdlib-docker-latest.json`):**
+  - **100.0 / 100 (`PRODUCTION_READY`, 0 critical failures)** across **39 / 39** real-server checks (`tree`, `vm`, `aot`) and **4 / 4** strict no-swap `64 MiB`/`128 MiB` cgroup & live Postgres restart recovery tests.
+  - Full-stack Docker benchmark (`GET /item?name=precision-check` → Postgres 16 parameterized `SELECT` → JSON → `gzip`, `256m` no-swap / `2 vCPU`, 0 errors): **Spid3r AOT `12,508.4 req/s`** (`8.19 MiB` RSS, `3.02 ms` p99) and **Spid3r VM `12,163.5 req/s`** (`10.70 MiB` RSS) vs Node.js (`7,768.1 req/s`, `20.89 MiB`), PHP 8.3-FPM+Nginx (`6,616.1 req/s`, `29.25 MiB`), and Python Uvicorn (`3,980.3 req/s`, `58.81 MiB`).
+  - Wired tiered `stdlib-docker-smoke` (`tree,vm` on PR/push) and `stdlib-docker-full-aot` (`tree,vm,aot` on nightly/`workflow_dispatch`) jobs in CI.
+
 ## v1.6.0 (2026-12-07)
 
 ### HTTP/1.1 Multi-Reactor, YamGC 2.0, Compiler/JIT, Standalone GUI Packagers & DX (`plan2.html` Phases 0–7)

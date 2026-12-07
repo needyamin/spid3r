@@ -1,0 +1,105 @@
+// Phase 3 Suite 10: Linux Signals (SIGTERM/SIGINT), 500 Process Cycles with Zero Zombies, and EventLoop/Timers.
+
+fn main() {
+    // ── 1. Graceful SIGTERM & SIGINT handling on real Linux ──
+    let sig_script = "/tmp/p3_sig_child.matrix";
+    let ready_term = "/tmp/p3_ready_term";
+    let done_term = "/tmp/p3_done_term";
+    let ready_int = "/tmp/p3_ready_int";
+    let done_int = "/tmp/p3_done_int";
+    exec_capture("sh", ["-c", "rm -f /tmp/p3_sig_child.matrix /tmp/p3_ready_* /tmp/p3_done_*"], null);
+
+    write_file(sig_script, "fn main() {\n  let a = args();\n  let ready_path = a[0];\n  let done_path = a[1];\n  let sig_name = a[2];\n  // Install signal handler by polling once before signaling readiness\n  let _init = shutdown_requested();\n  write_file(ready_path, \"ready\");\n  let tries = 0;\n  while not shutdown_requested() and tries < 200 {\n    sleep_ms(10);\n    tries = tries + 1;\n  }\n  if shutdown_requested() and signal_requested(sig_name, false) {\n    write_file(done_path, \"GRACEFUL_\" + sig_name);\n  } else {\n    write_file(done_path, \"MISSED\");\n  }\n}\n");
+
+    // Test SIGTERM
+    let pid_term = spawn_process("/usr/local/bin/spid3r", ["run", sig_script, ready_term, done_term, "SIGTERM"], map("detached", true)).unwrap();
+    let wt = 0;
+    while not file_exists(ready_term) and wt < 200 {
+        sleep_ms(10);
+        wt = wt + 1;
+    }
+    assert_eq(file_exists(ready_term), true);
+    assert_eq(exec_capture("kill", ["-TERM", string(pid_term)], null).unwrap()["code"], 0);
+    let wd = 0;
+    while not file_exists(done_term) and wd < 200 {
+        sleep_ms(10);
+        wd = wd + 1;
+    }
+    assert_eq(file_exists(done_term), true);
+    assert_eq(read_file(done_term).unwrap(), "GRACEFUL_SIGTERM");
+
+    // Test SIGINT
+    let pid_int = spawn_process("/usr/local/bin/spid3r", ["run", sig_script, ready_int, done_int, "SIGINT"], map("detached", true)).unwrap();
+    let wi = 0;
+    while not file_exists(ready_int) and wi < 200 {
+        sleep_ms(10);
+        wi = wi + 1;
+    }
+    assert_eq(file_exists(ready_int), true);
+    assert_eq(exec_capture("kill", ["-INT", string(pid_int)], null).unwrap()["code"], 0);
+    let wdi = 0;
+    while not file_exists(done_int) and wdi < 200 {
+        sleep_ms(10);
+        wdi = wdi + 1;
+    }
+    assert_eq(file_exists(done_int), true);
+    assert_eq(read_file(done_int).unwrap(), "GRACEFUL_SIGINT");
+    println("OK real Linux SIGTERM & SIGINT graceful shutdown");
+
+    // ── 2. 500 rapid process cycles (exec_capture + spawn_process + detached) with ZERO zombies ──
+    let i = 0;
+    while i < 200 {
+        let r = exec_capture("/bin/true", [], null).unwrap();
+        assert_eq(r["code"], 0);
+        i = i + 1;
+    }
+    let j = 0;
+    while j < 200 {
+        let code = spawn_process("/bin/true", [], null).unwrap();
+        assert_eq(code, 0);
+        j = j + 1;
+    }
+    let k = 0;
+    while k < 100 {
+        let dpid = spawn_process("/bin/true", [], map("detached", true)).unwrap();
+        assert_eq(dpid > 0, true);
+        k = k + 1;
+    }
+    // Give the background Unix reaper threads a brief beat to finish waiting on the last detached /bin/true
+    sleep_ms(150);
+    let z_check = exec_capture("sh", ["-c", "ps -eo stat= | grep -c '^Z' || true"], null).unwrap();
+    assert_eq(z_check["code"], 0);
+    assert_eq(z_check["stdout"].trim(), "0");
+    exec_capture("sh", ["-c", "rm -f /tmp/p3_sig_child.matrix /tmp/p3_ready_* /tmp/p3_done_*"], null);
+    println("OK 500 rapid Linux process cycles with 0 zombie processes");
+
+    // ── 3. Timers & EventLoop accuracy + cancellation under load ──
+    let state = map("ticks", 0, "fired", list(), "cancelled_fired", false);
+    let t_cancel = after_ms(15);
+    on_timer(t_cancel, fn() { state["cancelled_fired"] = true; });
+    assert_eq(timer_cancel(t_cancel), true);
+
+    let t_first = after_ms(20);
+    on_timer(t_first, fn() { state["fired"].push("first"); });
+
+    let t_every = every_ms(25);
+    on_timer(t_every, fn() {
+        state["ticks"] = state["ticks"] + 1;
+        if state["ticks"] >= 3 {
+            timer_cancel(t_every);
+            event_loop_stop();
+        }
+    });
+
+    let t0 = now_ms();
+    event_loop_run();
+    let dur = now_ms() - t0;
+    assert_eq(state["cancelled_fired"], false);
+    assert_eq(len(state["fired"]), 1);
+    assert_eq(state["fired"][0], "first");
+    assert_eq(state["ticks"], 3);
+    assert_eq(dur >= 60, true);
+    assert_eq(dur < 2000, true);
+    println("OK timers + event_loop_run accuracy (" + string(dur) + "ms)");
+    println("OK 10_process_signals_eventloop");
+}

@@ -287,7 +287,8 @@ fn encode_response(res) {
     for line in header_lines(headers) {
         head.push(line);
     }
-    let text = head.join(chr(13) + chr(10)) + chr(13) + chr(10);
+    let crlf = chr(13) + chr(10);
+    let text = head.join(crlf) + crlf + crlf;
     return bytes_concat([text, body]);
 }
 

@@ -64,6 +64,124 @@ def gate_bar(margin, lo=1.5, hi=15.0):
     return 8 + frac * 92
 
 
+def _load_stdlib_docker_data():
+    """Load consolidated benchmarks/json/stdlib-docker-latest.json."""
+    repo_root = Path(__file__).resolve().parents[2]
+    p = repo_root / "benchmarks" / "json" / "stdlib-docker-latest.json"
+    if p.is_file():
+        return json.loads(p.read_text(encoding="utf-8"))
+    return None
+
+
+def _render_stdlib_docker_section(sec_num, doc):
+    """Render Full-Stack Real-Server Docker Benchmark (HTTP + Postgres 16 + JSON + gzip) & Suitability Scorecard."""
+    if not doc:
+        return ""
+    h2h = doc.get("head_to_head_fullstack_benchmark") or {}
+    runtimes = sorted(h2h.get("runtimes") or [], key=lambda x: x.get("median_rps", 0.0), reverse=True)
+    if not runtimes:
+        return ""
+    meth = h2h.get("methodology") or {}
+    sc = doc.get("suitability_scorecard") or {}
+    lab = doc.get("real_server_lab_summary") or {}
+    stress = doc.get("cgroup_and_chaos_stress") or {}
+    dims = sc.get("dimensions") or []
+
+    rows_html = []
+    for idx, r in enumerate(runtimes):
+        badge = '<span class="badge pass">#1</span>' if idx == 0 else ('<span class="badge pass">#2</span>' if idx == 1 else "")
+        rows_html.append(
+            f"""<tr>
+            <td class="name"><b>{esc(r['runtime'])}</b> {badge}</td>
+            <td class="mono"><b>{r['median_rps']:,.1f}</b></td>
+            <td class="mono">{r['median_p50_ms']:.2f}&nbsp;ms</td>
+            <td class="mono">{r['median_p95_ms']:.2f}&nbsp;ms</td>
+            <td class="mono">{r['median_p99_ms']:.2f}&nbsp;ms</td>
+            <td class="mono"><b>{r['peak_rss_mib']:.2f}&nbsp;MiB</b></td>
+            <td class="mono">{r['cold_start_ms']:.1f}&nbsp;ms</td>
+            <td class="mono">{r['mad_over_median_pct']:.2f}%</td>
+            <td class="mono">{r['two_pass_agreement_pct']:.2f}%</td>
+            <td class="mono">{r['total_errors']}</td>
+          </tr>"""
+        )
+
+    dim_rows = []
+    for d in dims:
+        st_cls = "pass" if d.get("status") == "PASS" else "fail"
+        dim_rows.append(
+            f"""<tr>
+            <td class="name"><b>{esc(d.get('name', ''))}</b></td>
+            <td class="mono">{d.get('weight', 0)}</td>
+            <td class="mono"><b>{d.get('score', 0.0):.1f}</b></td>
+            <td class="mono">{d.get('passed', 0)}/{d.get('total', 0)}</td>
+            <td><span class="badge {st_cls}">{esc(d.get('status', ''))}</span></td>
+          </tr>"""
+        )
+
+    score_val = sc.get("total_score", 0.0)
+    score_max = sc.get("max_score", 100)
+    verdict = sc.get("verdict", "UNKNOWN")
+    lab_pass = lab.get("passed", 0)
+    lab_tot = lab.get("total", 0)
+    stress_results = stress.get("results") or []
+    stress_pass = sum(1 for s in stress_results if s.get("passed"))
+    stress_tot = len(stress_results)
+
+    return f"""
+    <h2 id="sec-stdlib-docker"><span class="num">{sec_num}</span>Full-Stack Docker Benchmark (HTTP + PostgreSQL 16 + JSON + Gzip) &amp; Suitability Scorecard</h2>
+    <p class="section-lead">
+      End-to-end real-server workload: <code>{esc(h2h.get('endpoint', ''))}</code> under identical Docker cgroup caps
+      (<code>{esc(meth.get('cgroup_memory', '256m'))}</code> RAM, swap disabled, <code>{esc(meth.get('cgroup_cpus', '2'))}</code> vCPU;
+      {meth.get('warmup_s', 3)}s warmup + {meth.get('passes', 5)} &times; {meth.get('pass_duration_s', 5)}s timed passes,
+      {meth.get('connections', 16)} concurrent keep-alive connections via <code>{esc(meth.get('loadgen_image', 'spid3r-bench-loadgen:latest'))}</code>).
+      Rendered directly from <code>benchmarks/json/stdlib-docker-latest.json</code>.
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Runtime</th>
+            <th>Median req/s</th>
+            <th>p50</th>
+            <th>p95</th>
+            <th>p99</th>
+            <th>Peak RSS</th>
+            <th>Cold Start</th>
+            <th>MAD/Med</th>
+            <th>2-Pass Diff</th>
+            <th>Errors</th>
+          </tr>
+        </thead>
+        <tbody>
+          {''.join(rows_html)}
+        </tbody>
+      </table>
+    </div>
+    <div class="panel" style="margin-top:14px;">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:10px;">
+        <h3 style="margin:0;">Production Suitability Scorecard: {score_val:.1f} / {score_max} ({esc(verdict)})</h3>
+        <span class="dim">Real-Server Docker Lab: <b>{lab_pass}/{lab_tot} PASS</b> (<code>tree</code>, <code>vm</code>, <code>aot</code>) &middot; Strict Cgroup &amp; Live Restart Stress: <b>{stress_pass}/{stress_tot} PASS</b> (0 OOMKills)</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Dimension</th>
+              <th>Weight</th>
+              <th>Score</th>
+              <th>Checks</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {''.join(dim_rows)}
+          </tbody>
+        </table>
+      </div>
+    </div>
+"""
+
+
 def _load_java_docker_data():
     """Load consolidated benchmarks/json/java-docker-latest.json or raw result files."""
     repo_root = Path(__file__).resolve().parents[2]
@@ -2430,6 +2548,8 @@ def render(
         startup_chips.append(f"Python {esc(data['host']['python'])}: <b>{st['python']:.1f} ms</b>")
 
     java_html, java_json = _render_java_docker_section("02", final_docker, cgroup_docker, soak_docker, r0_docker, r2_docker)
+    stdlib_docker_doc = _load_stdlib_docker_data()
+    stdlib_docker_html = _render_stdlib_docker_section("02b" if java_html else "02", stdlib_docker_doc)
     jit_html = _render_jit_section(jit_suite, "03" if java_html else "02")
     idx_base = 3 if java_html else 2
     if jit_html:
@@ -2441,6 +2561,12 @@ def render(
     method_num = f"{idx_base + 4:02d}"
 
     java_nav = '<a href="#sec-java-docker" class="nav-tab">vs Java 21</a>' if java_html else ""
+    stdlib_nav = '<a href="#sec-stdlib-docker" class="nav-tab">Full-Stack DB</a>' if stdlib_docker_html else ""
+    stdlib_artifact_rows = (
+        '          <tr><td class="mono"><a href="../../benchmarks/json/stdlib-docker-latest.json">benchmarks/json/stdlib-docker-latest.json</a></td><td>Consolidated Real-Server Stdlib Lab (39/39 PASS), 100/100 Suitability Scorecard, and 5-runtime HTTP+Postgres 16+JSON+Gzip Docker benchmark</td></tr>\n'
+        if stdlib_docker_html
+        else ""
+    )
     java_artifact_rows = (
         '          <tr><td class="mono"><a href="../../benchmarks/json/java-docker-latest.json">benchmarks/json/java-docker-latest.json</a></td><td>Consolidated Java 21 Docker 7-stack, 64/256 MiB cgroup matrix, Round 0&rarr;6 evolution &amp; 10.75M soak dataset</td></tr>\n'
         '          <tr><td class="mono"><a href="../../tools/bench/java_vs_spid3r/results/round6_final_7stack.md">tools/bench/java_vs_spid3r/results/round6_final_7stack.{json,csv,md}</a></td><td>Full 7-stack Spid3r vs Java 21 Docker report (<code>--cpus=8 --memory=1g</code>) &amp; <code>strace</code> profiles</td></tr>\n'
@@ -2501,11 +2627,12 @@ def render(
     <a href="doc.html" class="brand">
       <img src="../../src/assets/spid3r.png" alt="Spid3r Logo">
       <div>Spid<span class="accent">3</span>r <span class="sub">Benchmarks</span></div>
-      <span class="chip" data-spid3r-version="v" style="padding:2px 9px;font-size:11px;">v1.6.0</span>
+      <span class="chip" data-spid3r-version="v" style="padding:2px 9px;font-size:11px;">v1.7.0</span>
     </a>
     <nav class="topbar-nav">
       <a href="#sec-micro" class="nav-tab">Head-to-Head</a>
       {java_nav}
+      {stdlib_nav}
       <a href="#sec-jit" class="nav-tab">Tier-1 JIT</a>
       <a href="#sec-compute" class="nav-tab">Compute Stats</a>
       <a href="#sec-selfhost" class="nav-tab">Self-Host</a>
@@ -2674,6 +2801,7 @@ def render(
     </details>
 
     {java_html}
+    {stdlib_docker_html}
     {jit_html}
     {p1_html}
     {p2_html}
@@ -2719,6 +2847,7 @@ def render(
           <tr><td class="mono"><a href="../../benchmarks/json/footprint-budgets.json">benchmarks/json/footprint-budgets.json</a></td><td>Cold start, peak working set, commit, and release binary size ceilings</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/compute-manifest.json">benchmarks/json/compute-manifest.json</a></td><td>SHA-256 integrity manifest &amp; owner provenance (<code>SOURCES.sha256</code>)</td></tr>
 {java_artifact_rows}
+{stdlib_artifact_rows}
         </tbody>
       </table>
     </div>

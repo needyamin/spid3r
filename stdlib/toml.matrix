@@ -39,11 +39,14 @@ fn is_bare_char(c) {
     return letters.contains(c);
 }
 
+const MAX_DEPTH = 128;
+
 /// One parse in progress. All cursor state is per-instance.
 class TomlParser {
     private let src;
     private let pos;
     private let line;
+    private let depth;
 
     fn new (text) {
         // LB-07: strip optional UTF-8 BOM so Windows/PowerShell-generated TOML
@@ -54,6 +57,7 @@ class TomlParser {
         self.src = text;
         self.pos = 0;
         self.line = 1;
+        self.depth = 0;
     }
 
     fn fail(self, msg) {
@@ -279,6 +283,10 @@ class TomlParser {
     }
 
     fn parse_array(self) {
+        if self.depth >= MAX_DEPTH {
+            self.fail("maximum nesting depth (" + string(MAX_DEPTH) + ") exceeded");
+        }
+        self.depth = self.depth + 1;
         self.advance();  // [
         let out = [];
         while true {
@@ -289,6 +297,7 @@ class TomlParser {
             }
             if c == "]" {
                 self.advance();
+                self.depth = self.depth - 1;
                 return out;
             }
             out.push(self.parse_value());
@@ -300,6 +309,7 @@ class TomlParser {
             }
             if d == "]" {
                 self.advance();
+                self.depth = self.depth - 1;
                 return out;
             }
             self.fail("expected ',' or ']' in array");
@@ -307,11 +317,16 @@ class TomlParser {
     }
 
     fn parse_inline_table(self) {
+        if self.depth >= MAX_DEPTH {
+            self.fail("maximum nesting depth (" + string(MAX_DEPTH) + ") exceeded");
+        }
+        self.depth = self.depth + 1;
         self.advance();  // {
         let out = map();
         self.skip_inline_ws();
         if self.peek() == "}" {
             self.advance();
+            self.depth = self.depth - 1;
             return out;
         }
         while true {
@@ -333,6 +348,7 @@ class TomlParser {
             }
             if c == "}" {
                 self.advance();
+                self.depth = self.depth - 1;
                 return out;
             }
             self.fail("expected ',' or '}' in inline table");

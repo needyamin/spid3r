@@ -333,14 +333,27 @@ pub(crate) fn note_wait_progress() {
     WAIT_WAKE_EPOCH.fetch_add(1, Ordering::Relaxed);
 }
 
+static NEXT_THREAD_OWNER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+thread_local! {
+    /// Unique non-task owner identity for this OS thread (always odd, so it can
+    /// never collide with an aligned `Arc<TaskState>` pointer whose LSB is 0).
+    /// This ensures raw OS worker threads (such as `http_reactor` epoll workers
+    /// or host embedder threads that do not install `CURRENT_TASK`) get distinct
+    /// mutex owner identities while still catching true same-thread self-deadlocks.
+    static THREAD_OWNER_ID: usize =
+        (NEXT_THREAD_OWNER.fetch_add(1, Ordering::Relaxed) << 1) | 1;
+}
+
 /// Identity of the execution context that is running on this thread: the
-/// spawned task's state pointer, or `usize::MAX` for the main program. Used by
-/// `MutexData` to detect a task re-locking a mutex it already holds.
+/// spawned task's state pointer, or a unique per-OS-thread sentinel when no
+/// `sched` task is installed. Used by `MutexData` to detect a task/thread
+/// re-locking a mutex it already holds.
 pub(crate) fn current_owner_id() -> usize {
     CURRENT_TASK
         .try_with(|c| match c.borrow().as_ref() {
             Some(state) => Arc::as_ptr(state) as usize,
-            None => usize::MAX,
+            None => THREAD_OWNER_ID.try_with(|id| *id).unwrap_or(usize::MAX),
         })
         .unwrap_or(usize::MAX)
 }
@@ -2471,5 +2484,54 @@ mod wall_race_tests {
         let err = handle.join().unwrap_err();
         assert!(err.contains("wall-clock limit exceeded"), "{err}");
         drop(_guard);
+    }
+
+    #[test]
+    fn mutex_distinct_os_threads_without_task_do_not_false_self_deadlock() {
+        let _serial = crate::budget::tests::LIMIT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = crate::budget::ActiveLimitGuard::clear_for_test();
+        let mu = Arc::new(MutexData::new(Value::Int(0)));
+
+        // Same thread without CURRENT_TASK must still detect true self-deadlock.
+        let _ = mu.lock().unwrap();
+        let self_err = mu.lock().unwrap_err();
+        assert!(
+            self_err.contains("mutex: deadlock"),
+            "expected self-deadlock on same thread, got: {self_err}"
+        );
+        mu.unlock();
+
+        // Concurrent raw OS threads (like http_reactor workers) must contend cleanly
+        // without falsely tripping self-deadlock.
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let m = Arc::clone(&mu);
+                thread::spawn(move || {
+                    for _ in 0..250 {
+                        let v = m.lock().expect("distinct OS thread must not self-deadlock");
+                        let n = match v {
+                            Value::Int(i) => i,
+                            _ => panic!("expected int"),
+                        };
+                        m.set_locked(Value::Int(n + 1));
+                        m.unlock();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let final_v = mu.lock().unwrap();
+        mu.unlock();
+        assert_eq!(
+            match final_v {
+                Value::Int(i) => i,
+                _ => -1,
+            },
+            1000
+        );
     }
 }

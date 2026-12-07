@@ -155,11 +155,17 @@ def pg_read_exact(conn, n):
 
 def serve_pg(conn):
     try:
-        # StartupMessage: int32 len, int32 protocol, then NUL-separated pairs.
+        # StartupMessage (or optional SSLRequest 80877103 -> 'N' -> StartupMessage).
         raw = pg_read_exact(conn, 4)
         (length,) = struct.unpack(">I", raw)
         body = pg_read_exact(conn, length - 4)
         (proto,) = struct.unpack(">I", body[:4])
+        if proto == 80877103:
+            conn.sendall(b"N")
+            raw = pg_read_exact(conn, 4)
+            (length,) = struct.unpack(">I", raw)
+            body = pg_read_exact(conn, length - 4)
+            (proto,) = struct.unpack(">I", body[:4])
         if proto != 196608:
             pg_send(conn, b"E", b"SFATAL\0C0A000\0Munsupported protocol version\0\0")
             return

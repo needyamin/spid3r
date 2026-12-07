@@ -1,0 +1,253 @@
+// Phase 3 Suite 08: Linux Filesystem, Locking, Security Policy, Compression Interop & Bomb Defense,
+// Serialization & XML/YAML/TOML Depth-Bomb Hardening, and Thompson NFA Regex Bounds & Scaling.
+import "xml";
+import "yaml";
+import "toml";
+
+fn main() {
+    // ── 1. Multi-process Linux flock() contention (file_lock / file_unlock) ──
+    let lock_path = "/tmp/p3_flock_test.dat";
+    write_file(lock_path, "locked");
+    let fh = file_open(lock_path, "r+").unwrap();
+    assert_eq(file_lock(fh, true).unwrap(), true);
+    // Child Linux process attempts non-blocking exclusive flock via Python fcntl.flock -> MUST fail while held!
+    let py_try_lock = "import fcntl, sys\nf = open(sys.argv[1], 'r+')\ntry:\n    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n    print('ACQUIRED')\nexcept BlockingIOError:\n    print('CONTENDED')\n";
+    let r_locked = exec_capture("python3", ["-c", py_try_lock, lock_path], null).unwrap();
+    assert_eq(r_locked["code"], 0);
+    assert_eq(r_locked["stdout"].trim(), "CONTENDED");
+    assert_eq(file_unlock(fh).unwrap(), true);
+    let r_unlocked = exec_capture("python3", ["-c", py_try_lock, lock_path], null).unwrap();
+    assert_eq(r_unlocked["code"], 0);
+    assert_eq(r_unlocked["stdout"].trim(), "ACQUIRED");
+    file_close(fh).unwrap();
+    remove_file(lock_path);
+    println("OK Linux multi-process flock() contention");
+
+    // ── 2. write_file_atomic + Non-ASCII UTF-8 filenames ──
+    let utf8_path = "/tmp/p3_বাংলা_日本語_🚀.txt";
+    write_file_atomic(utf8_path, "v1-initial");
+    write_file_atomic(utf8_path, "v2-atomic-বাংলা-日本語");
+    assert_eq(read_file(utf8_path).unwrap(), "v2-atomic-বাংলা-日本語");
+    remove_file(utf8_path);
+    println("OK write_file_atomic + UTF-8 filenames");
+
+    // ── 3. Large streaming 32 MiB read/write in 64 KiB chunks (low RSS) ──
+    let stream_path = "/tmp/p3_stream_32m.bin";
+    let chunk_parts = list();
+    let ci = 0;
+    while ci < 2048 {
+        chunk_parts.push("0123456789abcdef0123456789abcdef");
+        ci = ci + 1;
+    }
+    let chunk_64k = chunk_parts.join("");
+    assert_eq(len(chunk_64k), 65536);
+    let wf = file_open(stream_path, "w+").unwrap();
+    let wi = 0;
+    while wi < 512 {
+        assert_eq(file_write(wf, chunk_64k).unwrap(), 65536);
+        wi = wi + 1;
+    }
+    file_flush(wf).unwrap();
+    file_seek(wf, 0, "start").unwrap();
+    let total_read = 0;
+    let first_chunk = file_read(wf, 65536).unwrap();
+    assert_eq(sha256(first_chunk), sha256(chunk_64k));
+    total_read = total_read + len(first_chunk);
+    while true {
+        let blk = file_read(wf, 65536).unwrap();
+        if len(blk) == 0 { break; }
+        total_read = total_read + len(blk);
+    }
+    assert_eq(total_read, 33554432);
+    file_close(wf).unwrap();
+    remove_file(stream_path);
+    println("OK 32 MiB chunked streaming read/write");
+
+    // ── 4. security.basedir symlink-escape defense ──
+    let prep = exec_capture("sh", ["-c", "rm -rf /tmp/p3_jail /tmp/p3_jail.ini /tmp/p3_probe.matrix && mkdir -p /tmp/p3_jail && printf 'safe-inside' > /tmp/p3_jail/ok.txt && ln -s /etc/passwd /tmp/p3_jail/escape"], null).unwrap();
+    assert_eq(prep["code"], 0);
+    write_file("/tmp/p3_jail.ini", "[security]\nbasedir = /tmp/p3_jail\n");
+    write_file("/tmp/p3_probe.matrix", "fn main() {\n  assert_eq(read_file(\"/tmp/p3_jail/ok.txt\").unwrap(), \"safe-inside\");\n  let blocked1 = false;\n  try { read_file(\"/tmp/p3_jail/escape\"); } catch (e) { blocked1 = true; }\n  assert_eq(blocked1, true);\n  let blocked2 = false;\n  try { read_file(\"/etc/passwd\"); } catch (e) { blocked2 = true; }\n  assert_eq(blocked2, true);\n  println(\"JAIL_OK\");\n}\n");
+    let jail_run = exec_capture("sh", ["-c", "SPID3R_INI=/tmp/p3_jail.ini /usr/local/bin/spid3r run /tmp/p3_probe.matrix"], null).unwrap();
+    assert_eq(jail_run["code"], 0);
+    assert_eq(jail_run["stdout"].trim(), "JAIL_OK");
+    exec_capture("sh", ["-c", "rm -rf /tmp/p3_jail /tmp/p3_jail.ini /tmp/p3_probe.matrix"], null);
+    println("OK security.basedir symlink-escape rejection");
+
+    // ── 5. Compression cross-tool interop (Linux gzip + Python zlib/zipfile) & bomb defense ──
+    let sample = "Spid3r real-Linux compression interop payload! বাংলা-0123456789\n";
+    let payload_parts = list();
+    let pi = 0;
+    while pi < 200 {
+        payload_parts.push(sample);
+        pi = pi + 1;
+    }
+    let payload = payload_parts.join("");
+    let expected_hash = sha256(payload);
+
+    // Spid3r gzip_compress -> Linux gunzip
+    let gz_bytes = gzip_compress(payload);
+    write_bytes("/tmp/p3_sp.gz", gz_bytes);
+    let r_gunzip = exec_capture("sh", ["-c", "gzip -dc /tmp/p3_sp.gz > /tmp/p3_sp.out"], null).unwrap();
+    assert_eq(r_gunzip["code"], 0);
+    assert_eq(sha256(read_bytes("/tmp/p3_sp.out").unwrap()), expected_hash);
+
+    // Linux gzip -> Spid3r gunzip
+    let r_gzip = exec_capture("sh", ["-c", "gzip -c /tmp/p3_sp.out > /tmp/p3_linux.gz"], null).unwrap();
+    assert_eq(r_gzip["code"], 0);
+    let linux_gz = read_bytes("/tmp/p3_linux.gz").unwrap();
+    assert_eq(sha256(gunzip(linux_gz).unwrap()), expected_hash);
+
+    // Spid3r zlib_compress <-> Python zlib
+    let zl_bytes = zlib_compress(payload);
+    write_bytes("/tmp/p3_sp.zlib", zl_bytes);
+    let py_zlib = "import zlib\ndata = zlib.decompress(open('/tmp/p3_sp.zlib','rb').read())\nopen('/tmp/p3_py.zlib','wb').write(zlib.compress(data, 9))\n";
+    assert_eq(exec_capture("python3", ["-c", py_zlib], null).unwrap()["code"], 0);
+    assert_eq(sha256(unzlib(read_bytes("/tmp/p3_py.zlib").unwrap()).unwrap()), expected_hash);
+
+    // Spid3r zip_create <-> Python zipfile
+    let bin_entry = bytes([0, 1, 2, 127, 128, 254, 255]);
+    let z_bytes = zip_create([
+        map("name", "hello.txt", "data", payload),
+        map("name", "sub/raw.bin", "data", bin_entry)
+    ]);
+    write_bytes("/tmp/p3_sp.zip", z_bytes);
+    let py_zip = "import zipfile\nwith zipfile.ZipFile('/tmp/p3_sp.zip','r') as z:\n    assert z.testzip() is None\n    t = z.read('hello.txt')\n    b = z.read('sub/raw.bin')\nwith zipfile.ZipFile('/tmp/p3_py.zip','w',zipfile.ZIP_DEFLATED) as z2:\n    z2.writestr('hello.txt', t)\n    z2.writestr('sub/raw.bin', b)\n";
+    assert_eq(exec_capture("python3", ["-c", py_zip], null).unwrap()["code"], 0);
+    let py_zip_bytes = read_bytes("/tmp/p3_py.zip").unwrap();
+    let names = zip_list(py_zip_bytes).unwrap();
+    assert_eq(len(names), 2);
+    let extracted = zip_read(py_zip_bytes).unwrap();
+    assert_eq(sha256(extracted["hello.txt"]), expected_hash);
+    assert_eq(extracted["sub/raw.bin"].to_hex(), "0001027f80feff");
+
+    // Multi-entry 16 MiB ZIP zero-bomb & 4 MiB Gzip zero-bomb MUST be rejected cleanly!
+    let py_bomb = "import zipfile, gzip\nzeros = b'\\x00' * (2 * 1024 * 1024)\nwith zipfile.ZipFile('/tmp/p3_bomb.zip','w',zipfile.ZIP_DEFLATED) as z:\n    for idx in range(8):\n        z.writestr('z' + str(idx) + '.bin', zeros)\nopen('/tmp/p3_bomb.gz','wb').write(gzip.compress(zeros * 2))\n";
+    assert_eq(exec_capture("python3", ["-c", py_bomb], null).unwrap()["code"], 0);
+    let zip_bomb = read_bytes("/tmp/p3_bomb.zip").unwrap();
+    let z_res = zip_read(zip_bomb);
+    assert_eq(z_res.is_err(), true);
+    let gz_bomb = read_bytes("/tmp/p3_bomb.gz").unwrap();
+    let g_res = gunzip(gz_bomb);
+    assert_eq(g_res.is_err(), true);
+    exec_capture("sh", ["-c", "rm -f /tmp/p3_sp.gz /tmp/p3_sp.out /tmp/p3_linux.gz /tmp/p3_sp.zlib /tmp/p3_py.zlib /tmp/p3_sp.zip /tmp/p3_py.zip /tmp/p3_bomb.zip /tmp/p3_bomb.gz"], null);
+    println("OK gzip/zlib/zip cross-tool interop + multi-entry bomb defense");
+
+    // ── 6. Serialization + Depth-Bomb & XXE Hardening ──
+    // JSON 2,000-level nesting bomb
+    let j_open = list();
+    let j_close = list();
+    let ji = 0;
+    while ji < 2000 {
+        j_open.push("[");
+        j_close.push("]");
+        ji = ji + 1;
+    }
+    let json_bomb = j_open.join("") + "1" + j_close.join("");
+    let json_failed = false;
+    try { json_parse(json_bomb); } catch (e) { json_failed = true; }
+    assert_eq(json_failed, true);
+
+    // CSV RFC 4180 multiline quoted fields + escaped quotes
+    let csv_src = "name,note,qty\n\"Alice, Sr.\",\"line1\nline2 with \"\"quotes\"\"\",42\nBob,simple,7\n";
+    let csv_doc = parse_csv(csv_src).unwrap();
+    let csv_rows = csv_doc["rows"];
+    assert_eq(len(csv_rows), 2);
+    assert_eq(csv_rows[0][0], "Alice, Sr.");
+    assert_eq(csv_rows[0][1], "line1\nline2 with \"quotes\"");
+    assert_eq(csv_rows[0][2], 42);
+
+    // XML XXE / Billion-Laughs DTD rejection + 250-level depth bomb rejection
+    let xxe_rejected = false;
+    try {
+        xml_parse("<!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><r>&xxe;</r>");
+    } catch (e) {
+        xxe_rejected = true;
+    }
+    assert_eq(xxe_rejected, true);
+    let x_open = list();
+    let x_close = list();
+    let xi = 0;
+    while xi < 250 {
+        x_open.push("<a>");
+        x_close.push("</a>");
+        xi = xi + 1;
+    }
+    let xml_deep_rejected = false;
+    try { xml_parse(x_open.join("") + "x" + x_close.join("")); } catch (e) { xml_deep_rejected = true; }
+    assert_eq(xml_deep_rejected, true);
+
+    // YAML anchor rejection + 250-level flow & block depth bomb rejection
+    let yaml_anchor_rej = false;
+    try { yaml_parse("a: &x 1\nb: *x\n"); } catch (e) { yaml_anchor_rej = true; }
+    assert_eq(yaml_anchor_rej, true);
+    let y_open = list();
+    let y_close = list();
+    let yi = 0;
+    while yi < 250 {
+        y_open.push("[");
+        y_close.push("]");
+        yi = yi + 1;
+    }
+    let yaml_deep_rej = false;
+    try { yaml_parse("v: " + y_open.join("") + "1" + y_close.join("") + "\n"); } catch (e) { yaml_deep_rej = true; }
+    assert_eq(yaml_deep_rej, true);
+
+    // TOML 250-level array depth bomb rejection
+    let toml_deep_rej = false;
+    try { toml_parse("v = " + y_open.join("") + "1" + y_close.join("") + "\n"); } catch (e) { toml_deep_rej = true; }
+    assert_eq(toml_deep_rej, true);
+
+    // MsgPack, CBOR, Protobuf binary round-trip
+    let obj = map("name", "spid3r", "nums", [1, -42, 99999], "ok", true, "raw", bytes([0, 128, 255]));
+    let mp = msgpack_encode(obj);
+    let mp_dec = msgpack_decode(mp).unwrap();
+    assert_eq(mp_dec["name"], "spid3r");
+    assert_eq(mp_dec["raw"].to_hex(), "0080ff");
+    let cb = cbor_encode(obj);
+    let cb_dec = cbor_decode(cb).unwrap();
+    assert_eq(cb_dec["name"], "spid3r");
+    assert_eq(cb_dec["raw"].to_hex(), "0080ff");
+    let pb = pb_encode(map(1, 150, 2, "hello"));
+    let pb_dec = pb_decode(pb).unwrap();
+    assert_eq(pb_dec[1][0], 150);
+    println("OK serialization + depth bombs + XXE + msgpack/cbor/protobuf");
+
+    // ── 7. Thompson NFA Regex O(n) ReDoS scaling & compile-time bomb bounds ──
+    let a_parts = list();
+    let ai = 0;
+    while ai < 10000 {
+        a_parts.push("aaaaaaaaaa");
+        ai = ai + 1;
+    }
+    let redos_100k = a_parts.join("") + "!";
+    assert_eq(len(redos_100k), 100001);
+    let t0 = now_ms();
+    assert_eq(regex_match("^(a+)+$", redos_100k), false);
+    assert_eq(regex_match("^(a|aa)+$", redos_100k), false);
+    let elapsed_ms = now_ms() - t0;
+    assert_eq(elapsed_ms < 2000, true);
+
+    // Nested quantifier bomb MUST fail at compile time (MAX_NODES)
+    let quant_bomb_rej = false;
+    try { regex_match("((a{1000}){1000}){1000}", "a"); } catch (e) { quant_bomb_rej = true; }
+    assert_eq(quant_bomb_rej, true);
+
+    // Deep group bomb MUST fail at compile time (MAX_REGEX_DEPTH)
+    let p_open = list();
+    let p_close = list();
+    let gi = 0;
+    while gi < 600 {
+        p_open.push("(");
+        p_close.push(")");
+        gi = gi + 1;
+    }
+    let grp_bomb_rej = false;
+    try { regex_match(p_open.join("") + "a" + p_close.join(""), "a"); } catch (e) { grp_bomb_rej = true; }
+    assert_eq(grp_bomb_rej, true);
+
+    // POSIX leftmost-longest alternation semantics
+    assert_eq(regex_find("a|ab", "ab").unwrap(), "ab");
+    println("OK Thompson NFA O(n) ReDoS scaling (" + string(elapsed_ms) + "ms) + bomb bounds");
+    println("OK 08_fs_compress_codecs_regex");
+}

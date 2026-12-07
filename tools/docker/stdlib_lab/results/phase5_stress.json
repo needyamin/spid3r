@@ -1,0 +1,62 @@
+{
+  "generated_utc": "2026-12-07T19:19:17+00:00",
+  "summary": {
+    "total": 4,
+    "passed": 4,
+    "failed": 0
+  },
+  "checks": [
+    {
+      "name": "aot_soak_full_stack_64m",
+      "memory_cap": "64m",
+      "cpus": "2",
+      "swap_disabled": true,
+      "status": "PASS",
+      "exit_code": 0,
+      "oom_killed": false,
+      "wall_ms": 1229.9,
+      "max_rss_kb": 15536,
+      "stdout_tail": "OK Part 1: Full-stack soak 240 HTTP+Postgres+Session reqs (0 errs, fd 10->15, gc_live 23->162)\nOK Part 2: 32 concurrent DbPool workers (128/128 queries over 8-conn pool)\nOK Part 3: 64 concurrent WebSocket sessions (text + binary + clean close)\nOK Part 4: 100K weak_map/fixed_array GC churn (42ms total, final GC pause 0ms, live=0)\nOK 12_soak_full_stack\n",
+      "stderr_tail": "\tCommand being timed: \"/cargo-target/p5_bins/soak_aot\"\n\tUser time (seconds): 0.16\n\tSystem time (seconds): 0.03\n\tPercent of CPU this job got: 27%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:00.73\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 15536\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 2089\n\tVoluntary context switches: 2368\n\tInvoluntary context switches: 49\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 1352\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n"
+    },
+    {
+      "name": "aot_chaos_security_64m",
+      "memory_cap": "64m",
+      "cpus": "2",
+      "swap_disabled": true,
+      "status": "PASS",
+      "exit_code": 0,
+      "oom_killed": false,
+      "wall_ms": 3691.7,
+      "max_rss_kb": 25816,
+      "stdout_tail": "OK Toxiproxy chaos (jitter + outage + DbPool auto-recovery in 6ms)\nOK Slowloris half-open header resilience (16/16 legitimate requests survived)\nOK Hostile security battery (SQLi, XXE, 10K JSON/XML/YAML/TOML bombs, 100:1 ZIP/Gzip bombs, ReDoS, traversal)\nOK 13_chaos_toxiproxy_security\n",
+      "stderr_tail": "\tCommand being timed: \"/cargo-target/p5_bins/chaos_aot\"\n\tUser time (seconds): 2.42\n\tSystem time (seconds): 0.03\n\tPercent of CPU this job got: 75%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:03.26\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 25816\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 7394\n\tVoluntary context switches: 258\n\tInvoluntary context switches: 13\n\tSwaps: 0\n\tFile system inputs: 17\n\tFile system outputs: 56\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n"
+    },
+    {
+      "name": "vm_soak_full_stack_128m",
+      "memory_cap": "128m",
+      "cpus": "4",
+      "swap_disabled": true,
+      "status": "PASS",
+      "exit_code": 0,
+      "oom_killed": false,
+      "wall_ms": 1218.9,
+      "max_rss_kb": 83684,
+      "stdout_tail": "OK Part 1: Full-stack soak 240 HTTP+Postgres+Session reqs (0 errs, fd 10->15, gc_live 231->363)\nOK Part 2: 32 concurrent DbPool workers (128/128 queries over 8-conn pool)\nOK Part 3: 64 concurrent WebSocket sessions (text + binary + clean close)\nOK Part 4: 100K weak_map/fixed_array GC churn (56ms total, final GC pause 0ms, live=0)\nOK 12_soak_full_stack\n",
+      "stderr_tail": "\tCommand being timed: \"/cargo-target/release/spid3r run --engine vm /workspace/tools/docker/stdlib_lab/suites/12_soak_full_stack.matrix\"\n\tUser time (seconds): 0.21\n\tSystem time (seconds): 0.07\n\tPercent of CPU this job got: 35%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:00.79\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 83684\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 8293\n\tVoluntary context switches: 3277\n\tInvoluntary context switches: 62\n\tSwaps: 0\n\tFile system inputs: 20\n\tFile system outputs: 1352\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n"
+    },
+    {
+      "name": "postgres_live_restart_recovery",
+      "memory_cap": "unbounded",
+      "cpus": "default",
+      "swap_disabled": false,
+      "status": "PASS",
+      "exit_code": 0,
+      "oom_killed": false,
+      "wall_ms": 4879.6,
+      "max_rss_kb": null,
+      "stdout_tail": "BEFORE_OK\nSAW_TRANSIENT_ERR: db_connect(postgres): pg_connect 'postgres:5432': Connection refused (os error 111)\nOK_LIVE_RESTART_RECOVERED (4265ms)\n",
+      "stderr_tail": ""
+    }
+  ]
+}

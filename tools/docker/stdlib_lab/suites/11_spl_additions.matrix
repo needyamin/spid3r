@@ -1,0 +1,290 @@
+// Phase 4 Suite 11: PHP SPL-Inspired Core Stdlib Additions
+// (errors, fs, db + DbPool, iter + interfaces, weak_map, fixed_array, regex_split/captures, DateTime/Duration)
+import "errors";
+import "fs";
+import "db";
+import "iter" as it;
+import { Countable, Iterable, Closeable, Serializable } from "iter";
+import "gen" as g;
+import "tz";
+
+class BoxedRange implements Countable, Iterable, Closeable, Serializable {
+    private let items;
+    private let closed;
+
+    fn new (items) {
+        self.items = items;
+        self.closed = false;
+    }
+
+    public fn len(self) {
+        return len(self.items);
+    }
+
+    public fn iter(self) {
+        return it.iter(self.items);
+    }
+
+    public fn close(self) {
+        self.closed = true;
+        return true;
+    }
+
+    public fn to_map(self) {
+        return map("items", self.items, "closed", self.closed);
+    }
+}
+
+class KeyObj {
+    public let id;
+    fn new (id) {
+        self.id = id;
+    }
+}
+
+fn fill_ephemeral_keys(wm) {
+    let i = 0;
+    while i < 200 {
+        let k = new KeyObj(i);
+        wm.set(k, "val-" + string(i));
+        assert_eq(wm.get(k), "val-" + string(i));
+        i = i + 1;
+    }
+    // Create a self-referential cycle key to test YamGC 2.0 cycle eviction
+    let cyc = map("name", "cycle");
+    cyc["self"] = cyc;
+    wm.set(cyc, "cycle-val");
+    assert_eq(wm.has(cyc), true);
+}
+
+fn main() {
+    // ── 1. stdlib/errors.matrix (SPL Exception Hierarchy) ──
+    let e_base = new Spid3rError("generic", "E0");
+    assert_eq(e_base.to_string(), "[Spid3rError:E0] generic");
+    let e_arg = new InvalidArgumentError("bad port", "E_PORT", "range 1..65535");
+    assert_eq(is_error_kind(e_arg, "InvalidArgumentError"), true);
+    assert_eq(is_error_kind(e_arg, "LogicError"), true);
+    assert_eq(is_error_kind(e_arg, "Spid3rError"), true);
+    assert_eq(is_error_kind(e_arg, "RuntimeError"), false);
+    assert_eq(e_arg.to_map()["code"], "E_PORT");
+
+    let caught_db = null;
+    try {
+        throw new DbError("deadlock", "E_DEADLOCK");
+    } catch (e) {
+        caught_db = e;
+    }
+    assert_eq(is_error_kind(caught_db, "DbError"), true);
+    assert_eq(is_error_kind(caught_db, "RuntimeError"), true);
+    let _e_io = new IoError("eof");
+    let _e_net = new NetError("reset");
+    let _e_to = new TimeoutError("expired");
+    let _e_p = new ParseError("syntax");
+    let _e_a = new AuthError("denied");
+    let _e_r = new RuntimeError("fail");
+    let _e_l = new LogicError("invariant");
+    println("OK stdlib/errors.matrix (10 SPL error classes)");
+
+    // ── 2. stdlib/fs.matrix (FileInfo, walk_dir symlink-cycle safe, glob, temp_file, FileLines) ──
+    let root = "/tmp/p4_fs_test";
+    exec_capture("sh", ["-c", "rm -rf " + root + " && mkdir -p " + root + "/sub/deep"], null).unwrap();
+    write_file(root + "/a.txt", "line1\nline2\nline3\n");
+    write_file(root + "/sub/b.txt", "nested");
+    write_file(root + "/sub/deep/c.md", "# heading");
+    exec_capture("sh", ["-c", "ln -s " + root + "/a.txt " + root + "/link_a.txt && ln -s " + root + " " + root + "/sub/loop_back"], null).unwrap();
+
+    let fi = file_info(root + "/a.txt");
+    assert_eq(fi.exists(), true);
+    assert_eq(fi.is_file(), true);
+    assert_eq(fi.is_dir(), false);
+    assert_eq(fi.is_symlink(), false);
+    assert_eq(fi.size().unwrap(), 18);
+    assert_eq(fi.mtime().unwrap() > 0.0, true);
+    assert_eq(fi.permissions().unwrap() > 0, true);
+    assert_eq(fi.canonical_path().unwrap().ends_with("/a.txt"), true);
+
+    let fi_link = file_info(root + "/link_a.txt");
+    assert_eq(fi_link.is_symlink(), true);
+    assert_eq(fi_link.canonical_path().unwrap().ends_with("/a.txt"), true);
+
+    // walk_dir with follow_symlinks=true MUST terminate cleanly despite sub/loop_back -> root!
+    let walked = walk_dir(root, map("follow_symlinks", true, "include_dirs", false));
+    assert_eq(len(walked) >= 4, true);
+
+    let txts = glob("**/*.txt", root);
+    assert_eq(len(txts), 3);
+
+    // Streaming FileLines
+    let fl = file_lines(root + "/a.txt").unwrap();
+    assert_eq(fl.next(), "line1");
+    let rest = fl.collect();
+    assert_eq(len(rest), 2);
+    assert_eq(rest[0], "line2");
+    assert_eq(rest[1], "line3");
+
+    // temp_dir & temp_file
+    assert_eq(len(temp_dir()) > 0, true);
+    let tf = temp_file("p4_", ".dat").unwrap();
+    assert_eq(file_exists(tf), true);
+    remove_file(tf);
+    exec_capture("sh", ["-c", "rm -rf " + root], null);
+    println("OK stdlib/fs.matrix (FileInfo + symlink-loop walk_dir + glob + FileLines)");
+
+    // ── 3. stdlib/db.matrix (Unified PDO DSN + DbPool across Postgres 16, MySQL 8.4, SQLite) ──
+    let pg_pool = db_pool(
+        "postgres://spid3r:spid3r_pass@postgres:5432/spid3r?sslmode=require",
+        map("min_size", 1, "max_size", 4)
+    ).unwrap();
+    let pg_rows = pg_pool.query("SELECT $1::int + $2::int AS total", [19, 23]).unwrap();
+    assert_eq(pg_rows[0]["total"], 42);
+    pg_pool.exec("CREATE TEMP TABLE IF NOT EXISTS p4_tx (v TEXT)").unwrap();
+    // Transaction rollback on throw
+    let rolled_back = false;
+    try {
+        pg_pool.transaction(fn(tx) {
+            tx.exec("CREATE TABLE IF NOT EXISTS p4_pool_tx (id INT PRIMARY KEY, val TEXT)").unwrap();
+            tx.exec("DELETE FROM p4_pool_tx").unwrap();
+            tx.exec("INSERT INTO p4_pool_tx (id, val) VALUES ($1, $2)", [1, "should-rollback"]).unwrap();
+            throw "boom";
+        });
+    } catch (e) {
+        rolled_back = true;
+    }
+    assert_eq(rolled_back, true);
+    // Commit check
+    pg_pool.transaction(fn(tx) {
+        tx.exec("CREATE TABLE IF NOT EXISTS p4_pool_tx (id INT PRIMARY KEY, val TEXT)").unwrap();
+        tx.exec("DELETE FROM p4_pool_tx").unwrap();
+        tx.exec("INSERT INTO p4_pool_tx (id, val) VALUES ($1, $2)", [2, "committed"]).unwrap();
+    });
+    let after_tx = pg_pool.query("SELECT id, val FROM p4_pool_tx ORDER BY id").unwrap();
+    assert_eq(len(after_tx), 1);
+    assert_eq(after_tx[0]["id"], 2);
+    assert_eq(after_tx[0]["val"], "committed");
+    pg_pool.close();
+
+    // MySQL 8.4 via unified DSN
+    let my_conn = db_connect("mysql://spid3r:spid3r_pass@mysql:3306/spid3r?ssl=true").unwrap();
+    assert_eq(my_conn.ping(), true);
+    let my_rows = my_conn.query("SELECT ? + ? AS total", [100, 23]).unwrap();
+    assert_eq(int(my_rows[0]["total"]), 123);
+    my_conn.close();
+
+    // SQLite via unified DSN
+    let sq = db_connect("sqlite://:memory:").unwrap();
+    sq.exec("CREATE TABLE kv (k TEXT PRIMARY KEY, v INT)").unwrap();
+    sq.transaction(fn(tx) {
+        tx.exec("INSERT INTO kv VALUES (?, ?)", ["a", 7]).unwrap();
+    });
+    assert_eq(sq.query("SELECT v FROM kv WHERE k = ?", ["a"]).unwrap()[0]["v"], 7);
+    sq.close();
+    println("OK stdlib/db.matrix (Unified DSN + DbPool across Postgres 16, MySQL 8.4, SQLite)");
+
+    // ── 4. stdlib/iter.matrix + Standard Protocol Interfaces ──
+    let br = new BoxedRange([1, 2, 3, 4, 5, 6]);
+    assert_eq(br.len(), 6);
+    let pipe = br.iter()
+        .filter(fn(x) { return x % 2 == 0; })
+        .map(fn(x) { return x * 10; })
+        .skip(1)
+        .take(2)
+        .collect();
+    assert_eq(pipe, [40, 60]);
+
+    let fm = it.flat_map([1, 2, 3], fn(x) { return [x, x * 10]; }).collect();
+    assert_eq(fm, [1, 10, 2, 20, 3, 30]);
+    let ch = it.chunk([1, 2, 3, 4, 5], 2).collect();
+    assert_eq(ch, [[1, 2], [3, 4], [5]]);
+    let zp = it.zip(["a", "b"], [10, 20, 30]).collect();
+    assert_eq(zp, [["a", 10], ["b", 20]]);
+    let en = it.enumerate(["x", "y"], 1).collect();
+    assert_eq(en, [[1, "x"], [2, "y"]]);
+    assert_eq(it.fold([1, 2, 3, 4], 0, fn(a, b) { return a + b; }), 10);
+    assert_eq(it.any([1, 3, 4], fn(x) { return x % 2 == 0; }), true);
+    assert_eq(it.all([2, 4, 6], fn(x) { return x % 2 == 0; }), true);
+    // Interop with stdlib/gen.matrix generator!
+    let gen_top = it.iter(g.range_gen(100))
+        .filter(fn(x) { return x % 7 == 0; })
+        .skip(1)
+        .take(3)
+        .collect();
+    assert_eq(gen_top, [7, 14, 21]);
+    br.close();
+    assert_eq(br.to_map()["closed"], true);
+    println("OK stdlib/iter.matrix + Countable/Iterable/Closeable/Serializable + gen interop");
+
+    // ── 5. weak_map() (YamGC 2.0 Zero-Leak Verification) ──
+    let wm = weak_map();
+    assert_eq(type_of(wm), "weak_map");
+    let live_key = new KeyObj(999);
+    wm.set(live_key, "persistent");
+    assert_eq(wm.has(live_key), true);
+    assert_eq(wm.get(live_key), "persistent");
+    assert_eq(wm[live_key], "persistent");
+    wm[live_key] = "updated";
+    assert_eq(wm.get(live_key), "updated");
+    // Scalar key MUST be rejected
+    let scalar_rej = false;
+    try { wm.set(123, "nope"); } catch (e) { scalar_rej = true; }
+    assert_eq(scalar_rej, true);
+
+    fill_ephemeral_keys(wm);
+    gc_collect();
+    assert_eq(wm.len(), 1);
+    assert_eq(len(wm), 1);
+    assert_eq(wm.get(live_key), "updated");
+    assert_eq(wm.delete(live_key), true);
+    assert_eq(wm.is_empty(), true);
+    println("OK weak_map() + YamGC 2.0 auto-eviction (200 keys + cycle collected, 0 leaks)");
+
+    // ── 6. fixed_array(n, default?) ──
+    let fa = fixed_array(4, 0);
+    assert_eq(type_of(fa), "fixed_array");
+    assert_eq(len(fa), 4);
+    fa[0] = 10;
+    fa.set(3, 40);
+    assert_eq(fa[0], 10);
+    assert_eq(fa.get(3), 40);
+    assert_eq(fa.contains(40), true);
+    assert_eq(fa.index_of(40), 3);
+    fa.resize(6, -1);
+    assert_eq(len(fa), 6);
+    assert_eq(fa[5], -1);
+    let fa_sum = 0;
+    for v in fa {
+        fa_sum = fa_sum + v;
+    }
+    assert_eq(fa_sum, 48);
+    let oob_caught = false;
+    try { let _x = fa[99]; } catch (e) { oob_caught = true; }
+    assert_eq(oob_caught, true);
+    println("OK fixed_array() O(1) bounds-checked container");
+
+    // ── 7. regex_split & regex_captures (PikeVM linear-time) ──
+    let parts = regex_split("[,;\\s]+", "alpha, beta;  gamma\tdelta");
+    assert_eq(parts, ["alpha", "beta", "gamma", "delta"]);
+    let cap_full = regex_captures("^(\\d{4})-(\\d{2})-(\\d{2})(?:T(\\d{2}):(\\d{2}))?$", "2026-12-08T14:30").unwrap();
+    assert_eq(cap_full, ["2026-12-08T14:30", "2026", "12", "08", "14", "30"]);
+    let cap_date = regex_captures("^(\\d{4})-(\\d{2})-(\\d{2})(?:T(\\d{2}):(\\d{2}))?$", "2026-12-08").unwrap();
+    assert_eq(cap_date[0], "2026-12-08");
+    assert_eq(cap_date[1], "2026");
+    assert_eq(cap_date[4], null);
+    assert_eq(regex_captures("^\\d+$", "abc") == none, true);
+    println("OK regex_split & regex_captures (PikeVM)");
+
+    // ── 8. Immutable DateTime & Duration in stdlib/tz.matrix ──
+    let d_a = duration_hours(2).add(duration_mins(30));
+    assert_eq(d_a.seconds(), 9000);
+    assert_eq(d_a.to_string(), "2h30m0s");
+    let dt_ny = datetime_of("America/New_York", 2024, 3, 10, 12, 0, 0);
+    assert_eq(dt_ny.is_dst(), true);
+    assert_eq(dt_ny.abbr(), "EDT");
+    let dt_lon = dt_ny.in_zone("Europe/London");
+    assert_eq(dt_lon.hour(), 16);
+    let dt_later = dt_ny.add(d_a);
+    assert_eq(dt_later.diff(dt_ny).seconds(), 9000);
+    assert_eq(dt_ny.hour(), 12); // immutable!
+    println("OK immutable DateTime & Duration (stdlib/tz.matrix)");
+
+    println("OK 11_spl_additions");
+}

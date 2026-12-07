@@ -649,6 +649,14 @@ def verify_doc_sync() -> int:
         ("P-6 self_compile sh", "5932.15"),
         ("P-6 corpus_build sh", "673.84"),
     ]
+    stdlib_docker_p = JSON_DIR / "stdlib-docker-latest.json"
+    if stdlib_docker_p.is_file():
+        sd = json.loads(stdlib_docker_p.read_text(encoding="utf-8"))
+        sc = sd.get("suitability_scorecard") or {}
+        if "total_score" in sc:
+            pins.append(("Stdlib Suitability Score", f"{sc['total_score']:.1f}"))
+        for rt in (sd.get("head_to_head_fullstack_benchmark") or {}).get("runtimes") or []:
+            pins.append((f"Stdlib Docker {rt['runtime']}", f"{rt['median_rps']:,.1f}"))
     for name, val in pins:
         if val not in bench_txt:
             print(f"SYNC FAIL: {name} ({val}) missing in docs/html/benchmark.html", file=sys.stderr)

@@ -1,0 +1,224 @@
+{
+  "timestamp_utc": "2026-12-07T17:36:55+00:00",
+  "docker": "29.8.2 (linux/x86_64)",
+  "engines": [
+    "tree",
+    "vm",
+    "aot"
+  ],
+  "total": 21,
+  "passed": 21,
+  "failed": 0,
+  "results": [
+    {
+      "suite": "01_db_postgres_baseline.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 180.9,
+      "max_rss_kb": 68880,
+      "stdout": "OK 01_db_postgres_phase1",
+      "stderr": ""
+    },
+    {
+      "suite": "01_db_postgres_baseline.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 183.6,
+      "max_rss_kb": 70196,
+      "stdout": "OK 01_db_postgres_phase1",
+      "stderr": ""
+    },
+    {
+      "suite": "01_db_postgres_baseline.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 237.9,
+      "max_rss_kb": 12592,
+      "stdout": "built /tmp/aot_01_db_postgres_baseline (x86_64-unknown-linux-gnu 64 bit, debug)\nOK 01_db_postgres_phase1",
+      "stderr": ""
+    },
+    {
+      "suite": "02_db_mysql_baseline.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 178.7,
+      "max_rss_kb": 68640,
+      "stdout": "OK mariadb:11 (TLS + binary prepared stmts + transactions)\nOK mysql:8.4 (TLS + binary prepared stmts + transactions)\nOK 02_db_mysql_phase1",
+      "stderr": ""
+    },
+    {
+      "suite": "02_db_mysql_baseline.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 173.4,
+      "max_rss_kb": 69956,
+      "stdout": "OK mariadb:11 (TLS + binary prepared stmts + transactions)\nOK mysql:8.4 (TLS + binary prepared stmts + transactions)\nOK 02_db_mysql_phase1",
+      "stderr": ""
+    },
+    {
+      "suite": "02_db_mysql_baseline.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 244.9,
+      "max_rss_kb": 13032,
+      "stdout": "built /tmp/aot_02_db_mysql_baseline (x86_64-unknown-linux-gnu 64 bit, debug)\nOK mariadb:11 (TLS + binary prepared stmts + transactions)\nOK mysql:8.4 (TLS + binary prepared stmts + transactions)\nOK 02_db_mysql_phase1",
+      "stderr": ""
+    },
+    {
+      "suite": "03_db_sqlite_baseline.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 259.2,
+      "max_rss_kb": 86152,
+      "stdout": "OK 03_db_sqlite_phase1 (WAL + 4MiB BLOB + 16 concurrent readers)",
+      "stderr": ""
+    },
+    {
+      "suite": "03_db_sqlite_baseline.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 240.0,
+      "max_rss_kb": 91132,
+      "stdout": "OK 03_db_sqlite_phase1 (WAL + 4MiB BLOB + 16 concurrent readers)",
+      "stderr": ""
+    },
+    {
+      "suite": "03_db_sqlite_baseline.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 297.3,
+      "max_rss_kb": 32960,
+      "stdout": "built /tmp/aot_03_db_sqlite_baseline (x86_64-unknown-linux-gnu 64 bit, debug)\nOK 03_db_sqlite_phase1 (WAL + 4MiB BLOB + 16 concurrent readers)",
+      "stderr": ""
+    },
+    {
+      "suite": "04_web_nginx_fcgi.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 532.0,
+      "max_rss_kb": 76824,
+      "stdout": "OK nginx fastcgi_pass GET + query params\nOK nginx fastcgi_pass 128 KiB multi-chunk POST SHA-256 exact\nOK nginx proxy_pass + CORS + security headers + ETag 304\nOK nginx proxy_pass SessionManager cookie round-trip\nOK nginx proxy_pass multipart upload SHA-256 exact\nOK 04_web_nginx_fcgi",
+      "stderr": ""
+    },
+    {
+      "suite": "04_web_nginx_fcgi.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 559.4,
+      "max_rss_kb": 75584,
+      "stdout": "OK nginx fastcgi_pass GET + query params\nOK nginx fastcgi_pass 128 KiB multi-chunk POST SHA-256 exact\nOK nginx proxy_pass + CORS + security headers + ETag 304\nOK nginx proxy_pass SessionManager cookie round-trip\nOK nginx proxy_pass multipart upload SHA-256 exact\nOK 04_web_nginx_fcgi",
+      "stderr": ""
+    },
+    {
+      "suite": "04_web_nginx_fcgi.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 828.8,
+      "max_rss_kb": 17260,
+      "stdout": "built /tmp/aot_04_web_nginx_fcgi (x86_64-unknown-linux-gnu 64 bit, debug)\nOK nginx fastcgi_pass GET + query params\nOK nginx fastcgi_pass 128 KiB multi-chunk POST SHA-256 exact\nOK nginx proxy_pass + CORS + security headers + ETag 304\nOK nginx proxy_pass SessionManager cookie round-trip\nOK nginx proxy_pass multipart upload SHA-256 exact\nOK 04_web_nginx_fcgi",
+      "stderr": ""
+    },
+    {
+      "suite": "05_http_caddy_baseline.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 418.2,
+      "max_rss_kb": 69016,
+      "stdout": "OK caddy HTTPS TLS 1.3 + redirects + gzip\nOK direct tls_connect -> caddy:8443\nOK WebSocket text + binary frames\nOK Linux UDS IPC\nOK 05_http_tls_ws_uds_udp",
+      "stderr": ""
+    },
+    {
+      "suite": "05_http_caddy_baseline.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 434.5,
+      "max_rss_kb": 70000,
+      "stdout": "OK caddy HTTPS TLS 1.3 + redirects + gzip\nOK direct tls_connect -> caddy:8443\nOK WebSocket text + binary frames\nOK Linux UDS IPC\nOK 05_http_tls_ws_uds_udp",
+      "stderr": ""
+    },
+    {
+      "suite": "05_http_caddy_baseline.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 493.0,
+      "max_rss_kb": 13760,
+      "stdout": "built /tmp/aot_05_http_caddy_baseline (x86_64-unknown-linux-gnu 64 bit, debug)\nOK caddy HTTPS TLS 1.3 + redirects + gzip\nOK direct tls_connect -> caddy:8443\nOK WebSocket text + binary frames\nOK Linux UDS IPC\nOK 05_http_tls_ws_uds_udp",
+      "stderr": ""
+    },
+    {
+      "suite": "06_smtp_mailpit_baseline.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 198.7,
+      "max_rss_kb": 70908,
+      "stdout": "OK 06_smtp_mailpit_phase2 (plaintext + STARTTLS + UTF-8 + MIME attachment)",
+      "stderr": ""
+    },
+    {
+      "suite": "06_smtp_mailpit_baseline.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 195.0,
+      "max_rss_kb": 69404,
+      "stdout": "OK 06_smtp_mailpit_phase2 (plaintext + STARTTLS + UTF-8 + MIME attachment)",
+      "stderr": ""
+    },
+    {
+      "suite": "06_smtp_mailpit_baseline.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 326.5,
+      "max_rss_kb": 13956,
+      "stdout": "built /tmp/aot_06_smtp_mailpit_baseline (x86_64-unknown-linux-gnu 64 bit, debug)\nOK 06_smtp_mailpit_phase2 (plaintext + STARTTLS + UTF-8 + MIME attachment)",
+      "stderr": ""
+    },
+    {
+      "suite": "07_ftp_vsftpd_baseline.matrix",
+      "engine": "tree",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 295.1,
+      "max_rss_kb": 73188,
+      "stdout": "OK vsftpd plaintext PASV 128 KiB binary STOR/SIZE/RETR/DELE\nOK 07_ftp_vsftpd_phase2 (PASV + FTPS + dir ops + 128 KiB binary SHA-256)",
+      "stderr": ""
+    },
+    {
+      "suite": "07_ftp_vsftpd_baseline.matrix",
+      "engine": "vm",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 274.1,
+      "max_rss_kb": 72524,
+      "stdout": "OK vsftpd plaintext PASV 128 KiB binary STOR/SIZE/RETR/DELE\nOK 07_ftp_vsftpd_phase2 (PASV + FTPS + dir ops + 128 KiB binary SHA-256)",
+      "stderr": ""
+    },
+    {
+      "suite": "07_ftp_vsftpd_baseline.matrix",
+      "engine": "aot",
+      "passed": true,
+      "exit_code": 0,
+      "wall_ms": 399.3,
+      "max_rss_kb": 17396,
+      "stdout": "built /tmp/aot_07_ftp_vsftpd_baseline (x86_64-unknown-linux-gnu 64 bit, debug)\nOK vsftpd plaintext PASV 128 KiB binary STOR/SIZE/RETR/DELE\nOK 07_ftp_vsftpd_phase2 (PASV + FTPS + dir ops + 128 KiB binary SHA-256)",
+      "stderr": ""
+    }
+  ]
+}

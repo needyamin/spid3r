@@ -36,6 +36,7 @@ enum RegexNode {
     Star(Box<RegexNode>),
     Plus(Box<RegexNode>),
     Quest(Box<RegexNode>),
+    Capture(usize, Box<RegexNode>),
     Empty,
 }
 
@@ -73,9 +74,10 @@ fn node_size(node: &RegexNode) -> usize {
         RegexNode::Concat(items) | RegexNode::Alt(items) => {
             1 + items.iter().map(node_size).sum::<usize>()
         }
-        RegexNode::Star(inner) | RegexNode::Plus(inner) | RegexNode::Quest(inner) => {
-            1 + node_size(inner)
-        }
+        RegexNode::Star(inner)
+        | RegexNode::Plus(inner)
+        | RegexNode::Quest(inner)
+        | RegexNode::Capture(_, inner) => 1 + node_size(inner),
         _ => 1,
     }
 }
@@ -86,6 +88,8 @@ struct Parser<'a> {
     depth: u32,
     /// Nodes built so far, charged against [`MAX_NODES`].
     nodes: usize,
+    /// Number of capturing groups allocated so far (1-based).
+    groups: usize,
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
@@ -96,6 +100,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             depth: 0,
             nodes: 0,
+            groups: 0,
             _marker: std::marker::PhantomData,
         }
     }
@@ -328,12 +333,25 @@ impl<'a> Parser<'a> {
                         "regex nesting too deep (max {MAX_REGEX_DEPTH} groups)"
                     ));
                 }
+                let non_capturing =
+                    self.peek() == Some('?') && self.chars.get(self.pos + 1).copied() == Some(':');
+                let gid = if non_capturing {
+                    self.next();
+                    self.next();
+                    None
+                } else {
+                    self.groups += 1;
+                    Some(self.groups)
+                };
                 let inner = self.parse_alt()?;
                 self.depth -= 1;
                 if self.next() != Some(')') {
                     return Err("unclosed parenthesis in regex".to_string());
                 }
-                Ok(inner)
+                match gid {
+                    Some(id) => Ok(RegexNode::Capture(id, Box::new(inner))),
+                    None => Ok(inner),
+                }
             }
             Some('[') => self.parse_class(),
             Some('\\') => self.parse_escape(),
@@ -448,6 +466,7 @@ enum StateKind {
     AnchorStart,
     AnchorEnd,
     Split,
+    Save(usize),
     Match,
 }
 
@@ -466,12 +485,26 @@ struct Frag {
 struct Nfa {
     states: Vec<State>,
     start: usize,
+    num_groups: usize,
 }
 
 impl Nfa {
-    fn new(root: &RegexNode) -> Self {
+    fn new(root: &RegexNode, num_groups: usize) -> Self {
         let mut states = Vec::new();
+        let save_start = states.len();
+        states.push(State {
+            kind: StateKind::Save(0),
+            next1: None,
+            next2: None,
+        });
         let frag = Self::compile_node(root, &mut states);
+        states[save_start].next1 = Some(frag.start);
+        let save_end = states.len();
+        states.push(State {
+            kind: StateKind::Save(1),
+            next1: None,
+            next2: None,
+        });
         let match_state = states.len();
         states.push(State {
             kind: StateKind::Match,
@@ -480,14 +513,16 @@ impl Nfa {
         });
         for (s, slot) in frag.exits {
             if slot == 1 {
-                states[s].next1 = Some(match_state);
+                states[s].next1 = Some(save_end);
             } else {
-                states[s].next2 = Some(match_state);
+                states[s].next2 = Some(save_end);
             }
         }
+        states[save_end].next1 = Some(match_state);
         Self {
             states,
-            start: frag.start,
+            start: save_start,
+            num_groups,
         }
     }
 
@@ -664,6 +699,33 @@ impl Nfa {
                 exits.push((s, 2));
                 Frag { start: s, exits }
             }
+            RegexNode::Capture(gid, inner) => {
+                let open = states.len();
+                states.push(State {
+                    kind: StateKind::Save(gid * 2),
+                    next1: None,
+                    next2: None,
+                });
+                let frag = Self::compile_node(inner, states);
+                states[open].next1 = Some(frag.start);
+                let close = states.len();
+                states.push(State {
+                    kind: StateKind::Save(gid * 2 + 1),
+                    next1: None,
+                    next2: None,
+                });
+                for (s, slot) in frag.exits {
+                    if slot == 1 {
+                        states[s].next1 = Some(close);
+                    } else {
+                        states[s].next2 = Some(close);
+                    }
+                }
+                Frag {
+                    start: open,
+                    exits: vec![(close, 1)],
+                }
+            }
         }
     }
 
@@ -817,6 +879,11 @@ impl Nfa {
                         }
                     }
                 }
+                StateKind::Save(_) => {
+                    if let Some(n1) = self.states[s_idx].next1 {
+                        stack.push(n1);
+                    }
+                }
                 StateKind::Match => match best {
                     None => *best = Some((thread_start, cur_idx)),
                     // Same start: a later `Match` is a longer match.
@@ -828,12 +895,169 @@ impl Nfa {
             }
         }
     }
+    /// PikeVM linear-time search with capture slots (`0` = full match,
+    /// `1..=num_groups` = parenthesized groups). Deduplicates active states by
+    /// state index at every input position so execution stays O(n * states).
+    #[allow(clippy::type_complexity)]
+    fn captures(
+        &self,
+        chars: &[char],
+        start_pos: usize,
+    ) -> Result<Option<Vec<Option<(usize, usize)>>>, String> {
+        let n = chars.len();
+        let num_states = self.states.len();
+        let num_slots = (self.num_groups + 1) * 2;
+        let mut active: Vec<(usize, usize, Vec<Option<usize>>)> = Vec::new();
+        let mut next: Vec<(usize, usize, Vec<Option<usize>>)> = Vec::new();
+        let mut visited = vec![false; num_states];
+        let mut visited_next = vec![false; num_states];
+        let mut best: Option<(usize, usize, Vec<Option<usize>>)> = None;
+        let mut step_work = 0usize;
+
+        let mut i = start_pos;
+        loop {
+            if best.is_none() {
+                let slots = vec![None; num_slots];
+                self.add_cap_thread(
+                    self.start,
+                    i,
+                    i,
+                    slots,
+                    n,
+                    &mut active,
+                    &mut visited,
+                    &mut best,
+                );
+            }
+            if active.is_empty() || i == n {
+                break;
+            }
+            let ch = chars[i];
+            next.clear();
+            visited_next.fill(false);
+            for (s_idx, thread_start, slots) in active.drain(..) {
+                step_work += 1;
+                if (step_work & 4095) == 0 {
+                    if let Some(msg) = crate::budget::active_wall_message() {
+                        return Err(msg);
+                    }
+                    crate::budget::charge_active_budget_work(1)?;
+                }
+                if let Some((bs, _, _)) = &best {
+                    if thread_start > *bs {
+                        continue;
+                    }
+                }
+                let step = match &self.states[s_idx].kind {
+                    StateKind::Char(c) => *c == ch,
+                    StateKind::Any => ch != '\n',
+                    StateKind::Class { ranges, negated } => {
+                        let in_range = ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+                        if *negated {
+                            !in_range
+                        } else {
+                            in_range
+                        }
+                    }
+                    _ => false,
+                };
+                if step {
+                    if let Some(nxt) = self.states[s_idx].next1 {
+                        self.add_cap_thread(
+                            nxt,
+                            i + 1,
+                            thread_start,
+                            slots,
+                            n,
+                            &mut next,
+                            &mut visited_next,
+                            &mut best,
+                        );
+                    }
+                }
+            }
+            std::mem::swap(&mut active, &mut next);
+            std::mem::swap(&mut visited, &mut visited_next);
+            i += 1;
+        }
+
+        Ok(best.map(|(_, _, slots)| {
+            (0..=self.num_groups)
+                .map(|g| match (slots[g * 2], slots[g * 2 + 1]) {
+                    (Some(s), Some(e)) => Some((s, e)),
+                    _ => None,
+                })
+                .collect()
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_cap_thread(
+        &self,
+        start: usize,
+        cur_idx: usize,
+        thread_start: usize,
+        slots: Vec<Option<usize>>,
+        total_len: usize,
+        active: &mut Vec<(usize, usize, Vec<Option<usize>>)>,
+        visited: &mut [bool],
+        best: &mut Option<(usize, usize, Vec<Option<usize>>)>,
+    ) {
+        let mut stack: Vec<(usize, Vec<Option<usize>>)> = vec![(start, slots)];
+        while let Some((s_idx, mut cur_slots)) = stack.pop() {
+            if visited[s_idx] {
+                continue;
+            }
+            visited[s_idx] = true;
+            match &self.states[s_idx].kind {
+                StateKind::Split => {
+                    if let Some(n2) = self.states[s_idx].next2 {
+                        stack.push((n2, cur_slots.clone()));
+                    }
+                    if let Some(n1) = self.states[s_idx].next1 {
+                        stack.push((n1, cur_slots));
+                    }
+                }
+                StateKind::Save(slot) => {
+                    if *slot < cur_slots.len() {
+                        cur_slots[*slot] = Some(cur_idx);
+                    }
+                    if let Some(n1) = self.states[s_idx].next1 {
+                        stack.push((n1, cur_slots));
+                    }
+                }
+                StateKind::AnchorStart => {
+                    if cur_idx == 0 {
+                        if let Some(n1) = self.states[s_idx].next1 {
+                            stack.push((n1, cur_slots));
+                        }
+                    }
+                }
+                StateKind::AnchorEnd => {
+                    if cur_idx == total_len {
+                        if let Some(n1) = self.states[s_idx].next1 {
+                            stack.push((n1, cur_slots));
+                        }
+                    }
+                }
+                StateKind::Match => match best {
+                    None => *best = Some((thread_start, cur_idx, cur_slots)),
+                    Some((bs, be, bslots)) if *bs == thread_start && cur_idx > *be => {
+                        *be = cur_idx;
+                        *bslots = cur_slots;
+                    }
+                    Some(_) => {}
+                },
+                _ => active.push((s_idx, thread_start, cur_slots)),
+            }
+        }
+    }
 }
 
 fn regex_compile(pattern: &str) -> Result<Nfa, String> {
     let mut parser = Parser::new(pattern);
     let ast = parser.parse()?;
-    Ok(Nfa::new(&ast))
+    Ok(Nfa::new(&ast, parser.groups))
 }
 
 pub fn regex_match(pattern: &str, text: &str) -> Result<bool, String> {
@@ -917,6 +1141,60 @@ pub fn regex_replace(pattern: &str, text: &str, replacement: &str) -> Result<Str
         }
     }
     Ok(out)
+}
+
+pub fn regex_split(pattern: &str, text: &str) -> Result<Vec<String>, String> {
+    crate::budget::charge_active_budget_bytes(text.len())?;
+    let nfa = regex_compile(pattern)?;
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut last_end = 0;
+    let mut search_pos = 0;
+    let mut iters = 0usize;
+    while search_pos <= chars.len() {
+        iters += 1;
+        if (iters & 1023) == 0 {
+            if let Some(msg) = crate::budget::active_wall_message() {
+                return Err(msg);
+            }
+            crate::budget::charge_active_budget_work(1)?;
+        }
+        match nfa.search(&chars, search_pos)? {
+            Some((s, e)) => {
+                if s == e {
+                    if s == chars.len() {
+                        break;
+                    }
+                    if s == last_end {
+                        search_pos = s + 1;
+                        continue;
+                    }
+                    out.push(chars[last_end..s].iter().collect());
+                    last_end = s;
+                    search_pos = s + 1;
+                } else {
+                    out.push(chars[last_end..s].iter().collect());
+                    last_end = e;
+                    search_pos = e;
+                }
+            }
+            None => break,
+        }
+    }
+    out.push(chars[last_end..].iter().collect());
+    Ok(out)
+}
+
+pub fn regex_captures(pattern: &str, text: &str) -> Result<Option<Vec<Option<String>>>, String> {
+    crate::budget::charge_active_budget_bytes(text.len())?;
+    let nfa = regex_compile(pattern)?;
+    let chars: Vec<char> = text.chars().collect();
+    Ok(nfa.captures(&chars, 0)?.map(|groups| {
+        groups
+            .into_iter()
+            .map(|opt| opt.map(|(s, e)| chars[s..e].iter().collect()))
+            .collect()
+    }))
 }
 
 #[cfg(test)]

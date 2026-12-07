@@ -10087,6 +10087,9 @@ impl Vm {
                         (Value::Map(m), Value::Str(k), v_ref) => {
                             let non_scalar =
                                 !crate::value::collections::seq::is_non_recursive_scalar(v_ref);
+                            if non_scalar {
+                                crate::value::collections::seq::track_if_untracked(v_ref);
+                            }
                             let mut need_track_map = false;
                             let written = {
                                 let mut g = crate::value::lock_ref(m);
@@ -10108,14 +10111,9 @@ impl Vm {
                                     if g.try_set_key(crate::value::collections::MapKey::Str(ks), v)
                                         .is_ok()
                                     {
-                                        if non_scalar {
-                                            crate::value::collections::seq::track_if_untracked(
-                                                v_ref,
-                                            );
-                                            if !g.gc_tracked {
-                                                g.gc_tracked = true;
-                                                need_track_map = true;
-                                            }
+                                        if non_scalar && !g.gc_tracked {
+                                            g.gc_tracked = true;
+                                            need_track_map = true;
                                         }
                                         true
                                     } else {
@@ -10132,6 +10130,9 @@ impl Vm {
                             let idx = *idx;
                             let non_scalar =
                                 !crate::value::collections::seq::is_non_recursive_scalar(v_ref);
+                            if non_scalar {
+                                crate::value::collections::seq::track_if_untracked(v_ref);
+                            }
                             let mut need_track_list = false;
                             let written = {
                                 let mut g = crate::value::lock_ref(d);
@@ -10139,12 +10140,9 @@ impl Vm {
                                 let res = if idx < 0 { len as i64 + idx } else { idx };
                                 if res >= 0 && (res as usize) < len {
                                     let v = v_ref.clone();
-                                    if non_scalar {
-                                        crate::value::collections::seq::track_if_untracked(&v);
-                                        if !g.gc_tracked {
-                                            g.gc_tracked = true;
-                                            need_track_list = true;
-                                        }
+                                    if non_scalar && !g.gc_tracked {
+                                        g.gc_tracked = true;
+                                        need_track_list = true;
                                     }
                                     g.set_item(res as usize, v);
                                     true

@@ -1,0 +1,364 @@
+// stdlib/fs.matrix - SPL-inspired filesystem helpers (FileInfo, walk_dir, glob,
+// temp_dir/temp_file, and streaming FileLines).
+//
+//   import "fs";
+//
+//   let info = file_info("/etc/hosts");
+//   println(info.size(), info.is_symlink(), info.canonical_path());
+//   let entries = walk_dir("./src", map("max_depth", 3));
+//   let matches = glob("**/*.matrix", "./stdlib");
+
+fn opt(m, key, dflt) {
+    if m == null or type_of(m) != "map" {
+        return dflt;
+    }
+    if m.has(key) {
+        return m[key];
+    }
+    return dflt;
+}
+
+/// Rich file metadata wrapper (SplFileInfo analogue).
+public class FileInfo {
+    private let _path;
+
+    fn new (path) {
+        self._path = string(path);
+    }
+
+    public fn path(self) {
+        return self._path;
+    }
+
+    public fn name(self) {
+        return basename(self._path);
+    }
+
+    public fn dir(self) {
+        return dirname(self._path);
+    }
+
+    public fn ext(self) {
+        return path_ext(self._path);
+    }
+
+    public fn stat(self) {
+        return fs_stat(self._path);
+    }
+
+    public fn exists(self) {
+        return fs_stat(self._path).is_ok();
+    }
+
+    public fn is_file(self) {
+        let s = fs_stat(self._path);
+        if s.is_err() {
+            return false;
+        }
+        return s.unwrap()["is_file"];
+    }
+
+    public fn is_dir(self) {
+        let s = fs_stat(self._path);
+        if s.is_err() {
+            return false;
+        }
+        return s.unwrap()["is_dir"];
+    }
+
+    public fn is_symlink(self) {
+        let s = fs_stat(self._path);
+        if s.is_err() {
+            return false;
+        }
+        return s.unwrap()["is_symlink"];
+    }
+
+    public fn size(self) {
+        let s = fs_stat(self._path);
+        if s.is_err() {
+            return err(s.unwrap_err());
+        }
+        return ok(s.unwrap()["size"]);
+    }
+
+    public fn mtime(self) {
+        let s = fs_stat(self._path);
+        if s.is_err() {
+            return err(s.unwrap_err());
+        }
+        return ok(s.unwrap()["mtime"]);
+    }
+
+    public fn permissions(self) {
+        let s = fs_stat(self._path);
+        if s.is_err() {
+            return err(s.unwrap_err());
+        }
+        return ok(s.unwrap()["mode"]);
+    }
+
+    public fn readonly(self) {
+        let s = fs_stat(self._path);
+        if s.is_err() {
+            return false;
+        }
+        return s.unwrap()["readonly"];
+    }
+
+    public fn canonical_path(self) {
+        let s = fs_stat(self._path);
+        if s.is_err() {
+            return err(s.unwrap_err());
+        }
+        let cp = s.unwrap()["canonical_path"];
+        if cp == null {
+            return err("canonical_path: target does not resolve for '" + self._path + "'");
+        }
+        return ok(cp);
+    }
+
+    public fn read_text(self) {
+        return read_file(self._path);
+    }
+
+    public fn read_bytes(self) {
+        return read_bytes(self._path);
+    }
+}
+
+/// Construct a `FileInfo` handle for `path`.
+public fn file_info(path) {
+    return new FileInfo(path);
+}
+
+fn norm_slash(p) {
+    return string(p).replace("\\", "/");
+}
+
+fn walk_rec(cur_dir, rel_prefix, depth, max_depth, follow_symlinks, include_dirs, visited, out) {
+    if max_depth >= 0 and depth > max_depth {
+        return;
+    }
+    let listing = list_dir(cur_dir);
+    if listing.is_err() {
+        return;
+    }
+    let names = listing.unwrap();
+    names.sort();
+    for name in names {
+        let full = path_join(cur_dir, name);
+        let rel = name;
+        if rel_prefix != "" {
+            rel = rel_prefix + "/" + name;
+        }
+        let st_r = fs_stat(full);
+        if st_r.is_err() {
+            continue;
+        }
+        let st = st_r.unwrap();
+        let is_sym = st["is_symlink"];
+        let is_d = st["is_dir"];
+        if is_d {
+            if include_dirs {
+                out.push(map(
+                    "path", full,
+                    "rel", rel,
+                    "name", name,
+                    "is_dir", true,
+                    "is_symlink", is_sym,
+                    "size", st["size"],
+                    "depth", depth
+                ));
+            }
+            if is_sym and not follow_symlinks {
+                continue;
+            }
+            let canon = st["canonical_path"];
+            if canon != null {
+                if visited.has(canon) {
+                    // Symlink cycle detected — skip cleanly.
+                    continue;
+                }
+                visited[canon] = true;
+            }
+            walk_rec(full, rel, depth + 1, max_depth, follow_symlinks, include_dirs, visited, out);
+        } else {
+            out.push(map(
+                "path", full,
+                "rel", rel,
+                "name", name,
+                "is_dir", false,
+                "is_symlink", is_sym,
+                "size", st["size"],
+                "depth", depth
+            ));
+        }
+    }
+}
+
+/// Recursively walk `root` with symlink-loop protection.
+/// opts: `max_depth` (-1 = unlimited), `follow_symlinks` (false), `include_dirs` (false).
+public fn walk_dir(root, opts = null) {
+    let max_depth = opt(opts, "max_depth", -1);
+    let follow_symlinks = opt(opts, "follow_symlinks", false);
+    let include_dirs = opt(opts, "include_dirs", false);
+    let visited = map();
+    let root_st = fs_stat(root);
+    if root_st.is_ok() {
+        let cp = root_st.unwrap()["canonical_path"];
+        if cp != null {
+            visited[cp] = true;
+        }
+    }
+    let out = list();
+    walk_rec(string(root), "", 0, max_depth, follow_symlinks, include_dirs, visited, out);
+    return out;
+}
+
+/// Convert a glob pattern (`**`, `*`, `?`) into an anchored regex pattern.
+fn glob_to_regex(pat) {
+    let p = norm_slash(pat);
+    let out = "^";
+    let i = 0;
+    let n = len(p);
+    while i < n {
+        let c = p.slice(i, i + 1);
+        if c == "*" {
+            if i + 1 < n and p.slice(i + 1, i + 2) == "*" {
+                if i + 2 < n and p.slice(i + 2, i + 3) == "/" {
+                    out = out + "(.*/)?";
+                    i = i + 3;
+                    continue;
+                }
+                out = out + ".*";
+                i = i + 2;
+                continue;
+            }
+            out = out + "[^/]*";
+        } elif c == "?" {
+            out = out + "[^/]";
+        } elif c == "." or c == "+" or c == "^" or c == "$" or c == "(" or c == ")" or c == "[" or c == "]" or c == "{" or c == "}" or c == "|" or c == "\\" {
+            out = out + "\\" + c;
+        } else {
+            out = out + c;
+        }
+        i = i + 1;
+    }
+    return out + "$";
+}
+
+/// Match files under `root` against a glob pattern (`*`, `?`, `**`).
+public fn glob(pattern, root = ".") {
+    let rx = glob_to_regex(pattern);
+    let entries = walk_dir(root, map("include_dirs", false));
+    let matches = list();
+    for e in entries {
+        let rel = norm_slash(e["rel"]);
+        if regex_match(rx, rel) {
+            matches.push(e["path"]);
+        }
+    }
+    matches.sort();
+    return matches;
+}
+
+/// Return the operating system temporary directory path.
+public fn temp_dir() {
+    for name in ["TMPDIR", "TEMP", "TMP"] {
+        let v = env(name);
+        if v.is_some() {
+            let s = string(v.unwrap());
+            if s != "" {
+                return s;
+            }
+        }
+    }
+    if file_exists("/tmp") {
+        return "/tmp";
+    }
+    return ".";
+}
+
+/// Create a unique empty temporary file in `temp_dir()` and return `ok(path)`.
+public fn temp_file(prefix = "spid3r_", suffix = ".tmp") {
+    let dir = temp_dir();
+    let token = random_bytes(8).unwrap().to_hex();
+    let p = path_join(dir, string(prefix) + token + string(suffix));
+    let r = write_file(p, "");
+    if r.is_err() {
+        return err(r.unwrap_err());
+    }
+    return ok(p);
+}
+
+/// Streaming line-by-line file reader (SplFileObject analogue).
+public class FileLines {
+    private let handle;
+    private let closed;
+    private let _path;
+
+    fn new (path, handle) {
+        self._path = string(path);
+        self.handle = handle;
+        self.closed = false;
+    }
+
+    public fn path(self) {
+        return self._path;
+    }
+
+    /// Return the next line (trailing CR/LF trimmed), or `null` at EOF.
+    public fn next(self) {
+        if self.closed {
+            return null;
+        }
+        let r = file_read_line(self.handle);
+        if r.is_err() {
+            self.close();
+            return null;
+        }
+        let line = r.unwrap();
+        if line == null or line == "" {
+            self.close();
+            return null;
+        }
+        if line.ends_with("\r\n") {
+            return line.slice(0, len(line) - 2);
+        }
+        if line.ends_with("\n") {
+            return line.slice(0, len(line) - 1);
+        }
+        return line;
+    }
+
+    /// Close the underlying file handle (idempotent).
+    public fn close(self) {
+        if not self.closed {
+            self.closed = true;
+            file_close(self.handle);
+        }
+        return true;
+    }
+
+    /// Read all remaining lines into a list and close the handle.
+    public fn collect(self) {
+        let out = list();
+        while true {
+            let line = self.next();
+            if line == null {
+                return out;
+            }
+            out.push(line);
+        }
+    }
+}
+
+/// Open `path` for streaming line-by-line iteration.
+public fn file_lines(path) {
+    let fh = file_open(string(path), "r");
+    if fh.is_err() {
+        return err(fh.unwrap_err());
+    }
+    return ok(new FileLines(path, fh.unwrap()));
+}

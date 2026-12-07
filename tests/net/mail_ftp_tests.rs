@@ -249,11 +249,16 @@ fn main() {{
     c2.close();
     tcp_close(l2);
 
-    // 3. Asking for TLS is a hard error at connect time, never a silent
-    //    downgrade. No server needed: the check happens before connecting.
-    let r = smtp_connect("127.0.0.1", 1, map("tls", true));
+    // 3. Asking for TLS against a server that does not advertise STARTTLS is a
+    //    hard error at connect time, never a silent downgrade.
+    let l3 = tcp_listen("127.0.0.1:0").unwrap();
+    let p3 = int(tcp_local_addr(l3).unwrap().split(":")[1]);
+    let ch3 = channel();
+    let srv3 = spawn fn() {{ return serve_smtp(l3, ch3, false); }};
+    let r = smtp_connect("127.0.0.1", p3, map("tls", true));
     assert(r.is_err());
-    assert(r.unwrap_err().contains("TLS"));
+    assert(r.unwrap_err().contains("STARTTLS"));
+    tcp_close(l3);
     return 0;
 }}
 "#,

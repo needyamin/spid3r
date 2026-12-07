@@ -1,0 +1,222 @@
+// Phase 5 Suite 13: Real Chaos Fault Injection (Toxiproxy + Slowloris) & Hostile Security Battery
+import "db";
+import "http";
+import "xml";
+import "yaml";
+import "toml";
+
+fn main() {
+    // ── 1. Live Toxiproxy Chaos & Fault Injection (Latency/Jitter + Outage + Auto-Recovery < 2s) ──
+    let toxi = "http://toxiproxy:8474";
+    // Clean any previous proxy named pg_chaos
+    http_fetch("DELETE", toxi + "/proxies/pg_chaos");
+
+    let create_r = http_fetch(
+        "POST",
+        toxi + "/proxies",
+        map("Content-Type", "application/json"),
+        json_write(map("name", "pg_chaos", "listen", "0.0.0.0:15432", "upstream", "postgres:5432", "enabled", true))
+    ).unwrap();
+    assert_eq(create_r["status"] == 201 or create_r["status"] == 200, true);
+
+    let chaos_pool = db_pool(
+        "postgres://spid3r:spid3r_pass@toxiproxy:15432/spid3r?sslmode=disable",
+        map("min_size", 2, "max_size", 4, "timeout_ms", 1500)
+    ).unwrap();
+    assert_eq(chaos_pool.query("SELECT 42 AS n").unwrap()[0]["n"], 42);
+
+    // Inject latency + jitter toxic (60ms +/- 30ms)
+    let tox_r = http_fetch(
+        "POST",
+        toxi + "/proxies/pg_chaos/toxics",
+        map("Content-Type", "application/json"),
+        json_write(map("name", "lat_jitter", "type", "latency", "stream", "downstream", "toxicity", 1.0, "attributes", map("latency", 60, "jitter", 30)))
+    ).unwrap();
+    assert_eq(tox_r["status"], 200);
+    let li = 0;
+    while li < 5 {
+        let qr = chaos_pool.query("SELECT $1::int AS x", [li]).unwrap();
+        assert_eq(qr[0]["x"], li);
+        li = li + 1;
+    }
+
+    // Remove latency toxic & sever link completely (simulating abrupt network partition / reset)
+    http_fetch("DELETE", toxi + "/proxies/pg_chaos/toxics/lat_jitter");
+    let cut_r = http_fetch(
+        "POST",
+        toxi + "/proxies/pg_chaos",
+        map("Content-Type", "application/json"),
+        json_write(map("enabled", false))
+    ).unwrap();
+    assert_eq(cut_r["status"], 200);
+
+    // Pool MUST return a clean catchable err(...) with zero panics or hangs
+    let broken_q = chaos_pool.query("SELECT 1");
+    assert_eq(broken_q.is_err(), true);
+
+    // Restore link & assert DbPool auto-recovers within 2000ms
+    let t_rec0 = now_ms();
+    let heal_r = http_fetch(
+        "POST",
+        toxi + "/proxies/pg_chaos",
+        map("Content-Type", "application/json"),
+        json_write(map("enabled", true))
+    ).unwrap();
+    assert_eq(heal_r["status"], 200);
+    let rec_q = chaos_pool.query("SELECT 99 AS recovered").unwrap();
+    let rec_ms = now_ms() - t_rec0;
+    assert_eq(rec_q[0]["recovered"], 99);
+    assert_eq(rec_ms < 2000, true);
+
+    chaos_pool.close();
+    http_fetch("DELETE", toxi + "/proxies/pg_chaos");
+    println("OK Toxiproxy chaos (jitter + outage + DbPool auto-recovery in " + string(rec_ms) + "ms)");
+
+    // ── 2. Slowloris Half-Open Header Attack Resilience ──
+    let srv_l = tcp_listen("127.0.0.1:0").unwrap();
+    let srv_addr = tcp_local_addr(srv_l).unwrap();
+    let srv_stop = map("stop", false);
+    spawn fn() {
+        while not srv_stop["stop"] {
+            let acc = tcp_accept_timeout(srv_l, 100);
+            if acc == null or acc.is_err() { continue; }
+            let c = acc.unwrap();
+            spawn fn() {
+                tcp_set_timeout(c, 400);
+                let req = http_read_request(c);
+                if req.is_ok() {
+                    http_write_response(c, 200, map("content-type", "text/plain"), "alive");
+                }
+                tcp_close(c);
+            };
+        }
+        tcp_close(srv_l);
+    };
+
+    // Launch 8 slowloris attackers that drip partial headers and abruptly drop
+    let s_idx = 0;
+    while s_idx < 8 {
+        spawn fn() {
+            let sc = tcp_connect(srv_addr);
+            if sc.is_ok() {
+                let conn = sc.unwrap();
+                tcp_write(conn, "GET /slow HTTP/1.1\r\nHost: x\r\nX-Drip: ");
+                sleep_ms(40);
+                tcp_close(conn);
+            }
+        };
+        s_idx = s_idx + 1;
+    }
+
+    // Simultaneously send 16 legitimate requests -> 100% must succeed cleanly!
+    let good_ok = 0;
+    let gi = 0;
+    while gi < 16 {
+        let r = http_fetch("GET", "http://" + srv_addr + "/ping");
+        if r.is_ok() and r.unwrap()["status"] == 200 and r.unwrap()["body"] == "alive" {
+            good_ok = good_ok + 1;
+        }
+        gi = gi + 1;
+    }
+    srv_stop["stop"] = true;
+    sleep_ms(150);
+    assert_eq(good_ok, 16);
+    println("OK Slowloris half-open header resilience (16/16 legitimate requests survived)");
+
+    // ── 3. Unified Hostile Security Input Battery ──
+    // 3a. SQL injection against live Postgres 16 & MySQL 8.4 via parameterized queries
+    let sqli_payloads = [
+        "'; DROP TABLE items; --",
+        "' OR '1'='1",
+        "1; SELECT pg_sleep(5)--",
+        "\" UNION SELECT NULL,NULL--"
+    ];
+    let pg = db_connect("postgres://spid3r:spid3r_pass@postgres:5432/spid3r?sslmode=require").unwrap();
+    pg.exec("CREATE TEMP TABLE p5_sqli (payload TEXT)").unwrap();
+    for p in sqli_payloads {
+        pg.exec("INSERT INTO p5_sqli (payload) VALUES ($1)", [p]).unwrap();
+        let got = pg.query("SELECT payload FROM p5_sqli WHERE payload = $1", [p]).unwrap();
+        assert_eq(len(got), 1);
+        assert_eq(got[0]["payload"], p);
+    }
+    assert_eq(len(pg.query("SELECT name FROM items").unwrap()) >= 1, true);
+    pg.close();
+
+    let my = db_connect("mysql://spid3r:spid3r_pass@mysql:3306/spid3r?ssl=require").unwrap();
+    my.exec("CREATE TEMPORARY TABLE p5_sqli (payload VARCHAR(255))").unwrap();
+    for p in sqli_payloads {
+        my.exec("INSERT INTO p5_sqli (payload) VALUES (?)", [p]).unwrap();
+        let got = my.query("SELECT payload FROM p5_sqli WHERE payload = ?", [p]).unwrap();
+        assert_eq(len(got), 1);
+        assert_eq(got[0]["payload"], p);
+    }
+    assert_eq(len(my.query("SELECT name FROM items").unwrap()) >= 1, true);
+    my.close();
+
+    // 3b. XXE + Billion-Laughs XML DTD rejection
+    let xxe_ok = false;
+    try {
+        xml_parse("<!DOCTYPE lolz [<!ENTITY lol \"lol\"><!ENTITY lol2 \"&lol;&lol;\">]><lolz>&lol2;</lolz>");
+    } catch (_e) { xxe_ok = true; }
+    assert_eq(xxe_ok, true);
+
+    // 3c. 10,000-level nesting bombs across JSON, XML, YAML, TOML
+    let o_br = list();
+    let c_br = list();
+    let o_xml = list();
+    let c_xml = list();
+    let ni = 0;
+    while ni < 10000 {
+        o_br.push("[");
+        c_br.push("]");
+        o_xml.push("<a>");
+        c_xml.push("</a>");
+        ni = ni + 1;
+    }
+    let br_bomb = o_br.join("") + "1" + c_br.join("");
+    let xml_bomb = o_xml.join("") + "x" + c_xml.join("");
+
+    let j_rej = false;
+    try { json_parse(br_bomb); } catch (_e) { j_rej = true; }
+    assert_eq(j_rej, true);
+
+    let x_rej = false;
+    try { xml_parse(xml_bomb); } catch (_e) { x_rej = true; }
+    assert_eq(x_rej, true);
+
+    let y_rej = false;
+    try { yaml_parse("v: " + br_bomb + "\n"); } catch (_e) { y_rej = true; }
+    assert_eq(y_rej, true);
+
+    let t_rej = false;
+    try { toml_parse("v = " + br_bomb + "\n"); } catch (_e) { t_rej = true; }
+    assert_eq(t_rej, true);
+
+    // 3d. 100:1+ ZIP & Gzip zero-bombs
+    let py_bomb = "import zipfile, gzip\nz0 = b'\\x00' * (2 * 1024 * 1024)\nwith zipfile.ZipFile('/tmp/p5_bomb.zip','w',zipfile.ZIP_DEFLATED) as z:\n    for idx in range(8):\n        z.writestr('e' + str(idx) + '.bin', z0)\nopen('/tmp/p5_bomb.gz','wb').write(gzip.compress(z0 * 2))\n";
+    assert_eq(exec_capture("python3", ["-c", py_bomb], null).unwrap()["code"], 0);
+    assert_eq(zip_read(read_bytes("/tmp/p5_bomb.zip").unwrap()).is_err(), true);
+    assert_eq(gunzip(read_bytes("/tmp/p5_bomb.gz").unwrap()).is_err(), true);
+    exec_capture("sh", ["-c", "rm -f /tmp/p5_bomb.zip /tmp/p5_bomb.gz"], null);
+
+    // 3e. ReDoS linear-time + nested quantifier bomb rejection
+    let a_100k = list();
+    let ri = 0;
+    while ri < 10000 { a_100k.push("aaaaaaaaaa"); ri = ri + 1; }
+    let hostile_str = a_100k.join("") + "!";
+    let rt0 = now_ms();
+    assert_eq(regex_match("^(a+)+$", hostile_str), false);
+    assert_eq(regex_captures("^(a|aa)+$", hostile_str) == none, true);
+    assert_eq((now_ms() - rt0) < 2000, true);
+    let qb_rej = false;
+    try { regex_match("((a{1000}){1000}){1000}", "a"); } catch (_e) { qb_rej = true; }
+    assert_eq(qb_rej, true);
+
+    // 3f. Path traversal + null-byte rejection in http_serve_static
+    assert_eq(http_serve_static("/tmp", "../../etc/passwd")["status"], 403);
+    assert_eq(http_serve_static("/tmp", "foo\\..\\bar")["status"], 403);
+    assert_eq(http_serve_static("/tmp", "a" + chr(0) + "b")["status"], 403);
+
+    println("OK Hostile security battery (SQLi, XXE, 10K JSON/XML/YAML/TOML bombs, 100:1 ZIP/Gzip bombs, ReDoS, traversal)");
+    println("OK 13_chaos_toxiproxy_security");
+}

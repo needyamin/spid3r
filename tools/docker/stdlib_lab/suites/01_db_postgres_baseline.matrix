@@ -1,0 +1,51 @@
+// Phase 1 Suite 01: Real PostgreSQL 16 (plaintext + TLS sslmode=require + Extended Query + BYTEA/JSONB/NUMERIC + Transactions)
+fn main() {
+    // 1. Plaintext connection check (sslmode=disable)
+    let db_plain = pg_connect("postgres:5432", "spid3r", "spid3r_pass", "spid3r", map("sslmode", "disable", "timeout_ms", 10000));
+    let r0 = pg_query(db_plain, "SELECT 1 AS one").unwrap();
+    assert_eq(r0[0]["one"], 1);
+    pg_close(db_plain);
+
+    // 2. Mandatory TLS connection (sslmode=require) against real Lab CA cert
+    let db = pg_connect("postgres:5432", "spid3r", "spid3r_pass", "spid3r", map("sslmode", "require", "timeout_ms", 10000));
+    let rows = pg_query(db, "SELECT name, amount, payload, raw_bytes, active FROM items WHERE name = 'precision-check'").unwrap();
+    assert_eq(len(rows), 1);
+    assert_eq(rows[0]["name"], "precision-check");
+    assert_eq(rows[0]["active"], true);
+    assert_eq(string(rows[0]["amount"]), "12345678901234567890.123456");
+    let expected_raw = bytes(list(0, 128, 255, 222, 173, 190, 239));
+    assert_eq(sha256(rows[0]["raw_bytes"]), sha256(expected_raw));
+
+    // 3. Extended Query Protocol ($1..$5 prepared statements + SQL injection defense + BYTEA + NULL)
+    pg_exec(db, "CREATE TEMP TABLE p1_prep (id INT, label TEXT, score DOUBLE PRECISION, raw BYTEA, note TEXT, ok BOOL)").unwrap();
+    let sqli = "O'Reilly' OR 1=1; DROP TABLE items; --";
+    let bin = bytes(list(0, 1, 127, 128, 200, 255));
+    pg_exec(
+        db,
+        "INSERT INTO p1_prep (id, label, score, raw, note, ok) VALUES ($1, $2, $3, $4, $5, $6)",
+        list(42, sqli, 3.25, bin, null, true)
+    ).unwrap();
+
+    let got = pg_query(db, "SELECT id, label, score, raw, note, ok FROM p1_prep WHERE label = $1", list(sqli)).unwrap();
+    assert_eq(len(got), 1);
+    assert_eq(got[0]["id"], 42);
+    assert_eq(got[0]["label"], sqli);
+    assert_eq(got[0]["score"], 3.25);
+    assert_eq(sha256(got[0]["raw"]), sha256(bin));
+    assert_eq(got[0]["note"], null);
+    assert_eq(got[0]["ok"], true);
+
+    // 4. Transactions: BEGIN / SAVEPOINT / ROLLBACK TO SAVEPOINT / COMMIT
+    pg_exec(db, "BEGIN").unwrap();
+    pg_exec(db, "INSERT INTO p1_prep (id, label, score, raw, note, ok) VALUES ($1, $2, $3, $4, $5, $6)", list(100, "kept", 1.0, bin, "yes", true)).unwrap();
+    pg_exec(db, "SAVEPOINT sp1").unwrap();
+    pg_exec(db, "INSERT INTO p1_prep (id, label, score, raw, note, ok) VALUES ($1, $2, $3, $4, $5, $6)", list(101, "rolled-back", 2.0, bin, "no", false)).unwrap();
+    pg_exec(db, "ROLLBACK TO SAVEPOINT sp1").unwrap();
+    pg_exec(db, "COMMIT").unwrap();
+
+    let cnt = pg_query(db, "SELECT COUNT(*) AS c FROM p1_prep WHERE id >= $1", list(100)).unwrap();
+    assert_eq(cnt[0]["c"], 1);
+
+    pg_close(db);
+    println("OK 01_db_postgres_phase1");
+}

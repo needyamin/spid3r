@@ -1,0 +1,79 @@
+// Phase 2 Suite 05: Real Caddy HTTPS TLS 1.3 + tls_connect + WebSocket + Linux UDS + UDP
+fn main() {
+    // 1. Real Caddy HTTPS TLS 1.3 + Lab CA + redirects + gzip
+    let r1 = http_fetch("GET", "https://caddy:8443/health").unwrap();
+    assert_eq(r1["status"], 200);
+    assert_eq(r1["body"], "caddy-https-ok");
+
+    let r2 = http_fetch("GET", "https://caddy:8443/redirect-1").unwrap();
+    assert_eq(r2["status"], 200);
+    assert_eq(r2["body"], "redirect-chain-ok");
+
+    let r3 = http_fetch("GET", "https://caddy:8443/gzip").unwrap();
+    assert_eq(r3["status"], 200);
+    assert_eq(r3["body"], "gzip-payload-0123456789-abcdefghijklmnopqrstuvwxyz-repeated-repeated-repeated");
+    println("OK caddy HTTPS TLS 1.3 + redirects + gzip");
+
+    // 2. Direct script-level tls_connect against real Caddy TLS 1.3
+    let tc = tls_connect("caddy:8443", "caddy").unwrap();
+    let crlf = chr(13) + chr(10);
+    tcp_write(tc, "GET /health HTTP/1.1" + crlf + "Host: caddy:8443" + crlf + "Connection: close" + crlf + crlf).unwrap();
+    let resp_raw = tcp_read(tc, 4096).unwrap();
+    tcp_close(tc);
+    assert_eq(resp_raw.contains("200 OK"), true);
+    assert_eq(resp_raw.contains("caddy-https-ok"), true);
+    println("OK direct tls_connect -> caddy:8443");
+
+    // 3. WebSocket server + client (text + binary frames + echo + close)
+    let ws_listener = tcp_listen("127.0.0.1:0").unwrap();
+    let ws_addr = tcp_local_addr(ws_listener).unwrap();
+    spawn fn() {
+        let conn = tcp_accept(ws_listener).unwrap();
+        let ws = ws_accept(conn).unwrap();
+        let m1 = ws_recv(ws).unwrap();
+        ws_send(ws, "echo:" + m1).unwrap();
+        let m2 = ws_recv(ws).unwrap();
+        ws_send_bytes(ws, m2).unwrap();
+        ws_close(ws);
+        tcp_close(ws_listener);
+    };
+    let wsc = ws_connect("ws://" + ws_addr + "/chat").unwrap();
+    ws_send(wsc, "hello-ws").unwrap();
+    let got_t = ws_recv(wsc).unwrap();
+    assert_eq(got_t, "echo:hello-ws");
+    let bin = bytes(list(0, 128, 255, 42));
+    ws_send_bytes(wsc, bin).unwrap();
+    let got_b = ws_recv(wsc).unwrap();
+    assert_eq(sha256(got_b), sha256(bin));
+    ws_close(wsc);
+    println("OK WebSocket text + binary frames");
+
+    // 4. Linux Unix Domain Socket (uds_listen / uds_connect)
+    let sock_path = "/tmp/spid3r_p2_uds.sock";
+    if file_exists(sock_path) { remove_file(sock_path); }
+    let ul = uds_listen(sock_path).unwrap();
+    spawn fn() {
+        let uc = tcp_accept(ul).unwrap();
+        let msg = tcp_read(uc, 1024).unwrap();
+        tcp_write(uc, "uds:" + msg).unwrap();
+        tcp_close(uc);
+        tcp_close(ul);
+    };
+    let cli = uds_connect(sock_path).unwrap();
+    tcp_write(cli, "ping-ipc").unwrap();
+    assert_eq(tcp_read(cli, 1024).unwrap(), "uds:ping-ipc");
+    tcp_close(cli);
+    if file_exists(sock_path) { remove_file(sock_path); }
+    println("OK Linux UDS IPC");
+
+    // 5. UDP round-trip
+    let u_srv = udp_bind("127.0.0.1:0").unwrap();
+    let u_addr = udp_local_addr(u_srv).unwrap();
+    let u_cli = udp_bind("127.0.0.1:0").unwrap();
+    udp_send_to(u_cli, u_addr, "udp-hello").unwrap();
+    let pkt = udp_recv_from(u_srv, 1024).unwrap();
+    assert_eq(pkt[0], "udp-hello");
+    tcp_close(u_srv);
+    tcp_close(u_cli);
+    println("OK 05_http_tls_ws_uds_udp");
+}
