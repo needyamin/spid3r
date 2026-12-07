@@ -4146,6 +4146,10 @@ mod tests {
         let a = Value::List(new_ref(collections::VecData::from_items(vec![Value::Int(
             42,
         )])));
+        let weak_a = match &a {
+            Value::List(la) => Arc::downgrade(la),
+            _ => unreachable!(),
+        };
         let o = Value::some(a.clone());
         let b = collections::make_list(vec![o.clone()]);
         let c = collections::make_list(vec![o.clone()]);
@@ -4162,13 +4166,23 @@ mod tests {
             assert_eq!(la.lock().unwrap().len(), 3, "live root was swept!");
         }
         drop(a);
-        // Now the whole cycle is unreachable; GC must reclaim it.
-        let swept = gc::collect();
-        assert!(swept >= 1, "expected cycle through Option to be swept");
+        // Now the whole cycle is unreachable; GC must reclaim it (verify the
+        // exact target Arc via Weak so parallel test threads calling gc::collect
+        // cannot steal the `swept` return count).
+        let _ = gc::collect();
+        assert!(
+            weak_a.upgrade().is_none(),
+            "expected cycle through Option to be swept"
+        );
 
         // 2. Closed cycle through Result is also reclaimed (including lazy promotion).
+        let weak_x;
         {
             let x = collections::make_list(vec![]);
+            weak_x = match &x {
+                Value::List(lx) => Arc::downgrade(lx),
+                _ => unreachable!(),
+            };
             let r = Value::ok(x.clone());
             if let Value::List(ref lx) = x {
                 let need_track = {
@@ -4182,8 +4196,11 @@ mod tests {
                 }
             }
         }
-        let swept_res = gc::collect();
-        assert!(swept_res >= 1, "expected cycle through Result to be swept");
+        let _ = gc::collect();
+        assert!(
+            weak_x.upgrade().is_none(),
+            "expected cycle through Result to be swept"
+        );
     }
 
     /// LB-30 regression: `display_value` keeps small instances unchanged while

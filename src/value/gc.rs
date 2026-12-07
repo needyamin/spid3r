@@ -1127,12 +1127,19 @@ fn build_csr_edges(
     (edge_offsets, edge_targets)
 }
 
+/// Serializes concurrent `collect_minor()` / `collect_full()` passes so two
+/// threads never overlap inside `collect_snapshot()` and pollute each other's
+/// `Weak::strong_count()` root calculations via temporary `Weak::upgrade()`
+/// handles.
+static COLLECT_LOCK: Mutex<()> = Mutex::new(());
+
 /// Run a **minor (Gen-0 nursery-only)** cycle collection (`GC-02`). Scans only
 /// recently allocated nursery cells (`O(N_nursery)`), leaving tenured Gen-1
 /// caches completely untouched while safely treating all Tenured→Nursery
 /// references as conservative external roots. Surviving nursery cells age and
 /// promote to `tenured` once `age >= PROMOTE_AGE`.
 pub fn collect_minor() -> usize {
+    let _collect_guard = COLLECT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = std::time::Instant::now();
 
@@ -1235,6 +1242,7 @@ fn collect_minor_or_escalate() -> usize {
 /// Run a **full (Gen-0 nursery + Gen-1 tenured)** cycle collection (`GC-02`),
 /// reclaiming both intra-generation and cross-generation closed cycles.
 pub fn collect_full() -> usize {
+    let _collect_guard = COLLECT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = std::time::Instant::now();
 
