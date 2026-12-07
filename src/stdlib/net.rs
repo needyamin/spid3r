@@ -4620,7 +4620,7 @@ mod unix_sock {
     pub const EPOLL_CLOEXEC: i32 = 0x80000;
 
     #[cfg(target_os = "linux")]
-    #[repr(C)]
+    #[repr(C, align(8))]
     pub struct SockAddrStorage {
         pub ss_family: u16,
         pub __pad: [u8; 126],
@@ -6981,9 +6981,12 @@ mod http_reactor {
     #[cfg(target_os = "linux")]
     fn format_peer_linux(sa: &unix_sock::SockAddrStorage) -> ThinArcStr {
         if sa.ss_family as i32 == unix_sock::AF_INET {
-            // SAFETY: `ss_family == AF_INET`, so `sa` holds a valid `SockAddrIn` header.
+            // SAFETY: `ss_family == AF_INET`, so `sa` holds a valid 16-byte `SockAddrIn`
+            // prefix inside the 128-byte `SockAddrStorage`; `read_unaligned` is safe for any alignment.
             let sin = unsafe {
-                &*(sa as *const unix_sock::SockAddrStorage as *const unix_sock::SockAddrIn)
+                std::ptr::read_unaligned(
+                    sa as *const unix_sock::SockAddrStorage as *const unix_sock::SockAddrIn,
+                )
             };
             let b = sin.sin_addr.to_ne_bytes();
             let port = u16::from_be(sin.sin_port);
