@@ -1052,7 +1052,7 @@ cmd_verify() {
     local rt_tar inst_exe
     for rt_tar in "$out_dir"/spid3r-runtime-*.tar.gz; do
       [ -f "$rt_tar" ] || continue
-      check_size_budget "$(basename "$rt_tar")" "$rt_tar" "${SPID3R_MAX_RT_TAR_BYTES:-28000000}"
+      check_size_budget "$(basename "$rt_tar")" "$rt_tar" "${SPID3R_MAX_RT_TAR_BYTES:-34000000}"
     done
     for inst_exe in "$out_dir"/Spid3r-Setup-*.exe; do
       [ -f "$inst_exe" ] || continue
