@@ -1755,9 +1755,14 @@
                 <td>Cross-platform desktop dashboard for settings (<code>49</code> <code>spid3r.ini</code> keys across <code>13</code> sections), safety switches, Language Workbench, Logs, and launching Package Manager &amp; Spid3r Shell.</td>
               </tr>
               <tr>
+                <td><strong>Standalone GUI Runner</strong></td>
+                <td><code>spid3r-gui</code></td>
+                <td>LLVM-free in-process WebView host for <code>spid3r bundle --target desktop --single-file</code> and native OS installers (Win PE/NSIS/MSIX, macOS <code>.app</code>, Linux <code>.deb</code>/<code>AppDir</code>).</td>
+              </tr>
+              <tr>
                 <td><strong>Runtime &amp; GC</strong></td>
-                <td><code>spid3r_lang</code> · <strong>YamGC</strong></td>
-                <td>135 C-ABI AOT exports (124 trampolines + 11 split-staticlib registrars), 275 natives, 16-byte RC values (7-byte SSO), YamGC 2.0 generational 16-shard cycle collector, and 4 KiB slab <code>AOT_HEAP</code> arenas.</td>
+                <td><code>spid3r_lang</code> · <strong>YamGC 2.0</strong></td>
+                <td>135 C-ABI AOT exports (124 trampolines + 11 split-staticlib registrars), 270 natives, 16-byte RC values (7-byte SSO), YamGC 2.0 generational 16-shard parallel cycle collector, and 4 KiB slab <code>AOT_HEAP</code> arenas.</td>
               </tr>
             </tbody>
           </table>
@@ -1787,7 +1792,7 @@
               <tr>
                 <td><strong>Windows Installer</strong></td>
                 <td><code>Spid3r-Setup-&lt;ver&gt;.exe</code></td>
-                <td>NSIS setup with <strong>Add Spid3r to PATH</strong> (<code>/NOPATH</code> / <code>SPID3R_NO_PATH=1</code>) and opt-in <strong>Spid3r Control Panel</strong> Desktop shortcut (<code>/DESKTOP</code> / <code>/NODESKTOP</code>; off by default). Bundles <code>spid3r</code>, <code>spid3r-self</code>, <code>spkm</code>, <code>spkm-gui</code>, <code>spid3r-control</code>, <code>LLVM-C</code>, <code>spid3r_lang.lib</code>, and offline <code>spid3r-formatter.vsix</code>.</td>
+                <td>NSIS setup with <strong>Add Spid3r to PATH</strong> (<code>/NOPATH</code> / <code>SPID3R_NO_PATH=1</code>) and opt-in <strong>Spid3r Control Panel</strong> Desktop shortcut (<code>/DESKTOP</code> / <code>/NODESKTOP</code>; off by default). Bundles <code>spid3r</code>, <code>spid3r-self</code>, <code>spid3r-gui</code>, <code>spkm</code>, <code>spkm-gui</code>, <code>spid3r-control</code>, <code>LLVM-C</code>, <code>spid3r_lang.lib</code>, and offline <code>spid3r-formatter.vsix</code>.</td>
               </tr>
               <tr>
                 <td><strong><a href="https://apps.microsoft.com/detail/9NPH5XX0F6KF?hl=en&amp;gl=BD&amp;ocid=pdpshare" target="_blank" rel="noopener noreferrer">Microsoft Store ↗</a></strong></td>
@@ -1797,7 +1802,7 @@
               <tr>
                 <td><strong>Linux / macOS</strong></td>
                 <td><code>install.sh</code></td>
-                <td>Detects OS/arch, installs <code>spid3r</code>, <code>spid3r-self</code>, <code>spkm</code>, <code>spkm-gui</code>, and <code>spid3r-control</code> atomically into <code>~/.spid3r/bin</code> (or <code>--dir</code> / <code>SPID3R_INSTALL_DIR</code>), prompts for <code>PATH</code> (<code>--modify-path</code> / <code>--no-modify-path</code>) and opt-in Control Panel Desktop shortcut (<code>--desktop-shortcut</code> / <code>--no-desktop-shortcut</code>), and supports <code>--source</code> + <code>--uninstall</code>.</td>
+                <td>Detects OS/arch, installs <code>spid3r</code>, <code>spid3r-self</code>, <code>spid3r-gui</code>, <code>spkm</code>, <code>spkm-gui</code>, and <code>spid3r-control</code> atomically into <code>~/.spid3r/bin</code> (or <code>--dir</code> / <code>SPID3R_INSTALL_DIR</code>), prompts for <code>PATH</code> (<code>--modify-path</code> / <code>--no-modify-path</code>) and opt-in Control Panel Desktop shortcut (<code>--desktop-shortcut</code> / <code>--no-desktop-shortcut</code>), and supports <code>--source</code> + <code>--uninstall</code>.</td>
               </tr>
               <tr>
                 <td><strong>Build from Source</strong></td>
@@ -1923,8 +1928,8 @@ fn main() {
         <h3 class="section-h3" id="cli">The Spid3r Toolchain CLI</h3>
         <figure class="diagram">
           <img src="../diagrams/targets.svg"
-            alt="One .matrix source file feeds five delivery paths: spid3r run for Tier-0 bytecode VM with lazy Tier-1 ORC v2 LLJIT (--jit) or --engine tree, spid3r build for a YamLLVM AOT native executable, bundle --target wasm for Spid3r WebAssembly (wasm32), spid3r gui for a desktop app on a native WebView, and the spid3r_lang crate for embedding in a Rust host.">
-          <figcaption>Five delivery paths from one source file — CLI (<code>spvm</code> + Tier-1 ORC JIT), native AOT, <code>wasm32</code> bundle, desktop WebView GUI, and Rust <code>Engine</code> embed.</figcaption>
+            alt="One .matrix source file feeds five delivery paths: spid3r run for Tier-0 bytecode VM with lazy Tier-1 ORC v2 LLJIT (--jit) or --engine tree, spid3r build for a YamLLVM AOT native executable, bundle --target wasm for Spid3r WebAssembly (wasm32), spid3r gui / bundle for standalone spid3r-gui single-file desktop apps and native installers (exe, nsis, msix, .app, .deb, Android), and the spid3r_lang crate for embedding in a Rust host.">
+          <figcaption>Five delivery paths from one source file — CLI (<code>spvm</code> + Tier-1 ORC JIT), native AOT, <code>wasm32</code> bundle, standalone <code>spid3r-gui</code> / native app installers, and Rust <code>Engine</code> embed.</figcaption>
         </figure>
 
         <div class="table-wrap">
@@ -2012,12 +2017,12 @@ fn main() {
         <h3 class="section-h3" id="workflows-ci">Automated GitHub Actions Workflows</h3>
         <figure class="diagram">
           <img src="../diagrams/workflows.svg"
-            alt="Spid3r GitHub Actions workflows: 6-job CI matrix covering Core, GUI, WASM, LLVM 23 Native AOT with Linux self-host bootstrap, Phase 0 measurement gates, and Self-host Parity Gate over the frozen corpus; Self-hosted Release pipeline building 4 tarballs and the Windows NSIS installer packaging spid3r-self, spid3r, and pinned runtime artifacts; and scheduled/PR cargo-fuzz regression suite.">
+            alt="Spid3r GitHub Actions workflows: 8-job CI matrix covering Core, GUI + spid3r-gui, WASM, LLVM 23 Native AOT with Linux self-host bootstrap, Phase 0 measurement gates, Self-host Parity Gate over the frozen corpus, Supply-Chain Security Audit (cargo-audit), and AddressSanitizer Runtime &amp; Memory Audit (Linux); Self-hosted Release pipeline building 4 tarballs and Windows NSIS/MSIX installers packaging spid3r-self, spid3r, spid3r-gui, spkm, spid3r-control, and pinned runtime artifacts; and scheduled/PR cargo-fuzz regression suite.">
           <figcaption>CI (<code>ci.yml</code>), Multi-OS Release + MSIX/NSIS (<code>release.yml</code>), and continuous libFuzzer gates (<code>fuzz.yml</code>).</figcaption>
         </figure>
         <ul>
-          <li><strong>CI Matrix:</strong> 6 parallel jobs covering zero-dep Core, GUI, Spid3r WebAssembly Runtime (<code>wasm32</code>), LLVM 23 AOT + Linux self-host bootstrap, Phase 0 benchmarks, and 136-program self-host parity.</li>
-          <li><strong>Release Pipeline:</strong> Builds 4 Unix tarballs, Windows NSIS setup (<code>Spid3r-Setup-&lt;ver&gt;.exe</code>), Windows Microsoft Store <code>.msix</code> (<code>makeappx.exe</code>), bundled <code>spkm</code> / <code>spkm-gui</code> / <code>spid3r-control</code>, and VS Code <code>.vsix</code>.</li>
+          <li><strong>CI Matrix:</strong> 8 parallel jobs covering zero-dep Core, GUI (<code>spid3r-gui</code> + control), Spid3r WebAssembly Runtime (<code>wasm32</code>), LLVM 23 AOT + Linux self-host bootstrap, Phase 0 benchmarks, 136-program self-host parity, Supply-Chain Security Audit (<code>cargo-audit</code>), and Linux AddressSanitizer (ASan) runtime &amp; memory audit.</li>
+          <li><strong>Release Pipeline:</strong> Builds 4 Unix tarballs, Windows NSIS setup (<code>Spid3r-Setup-&lt;ver&gt;.exe</code>), Windows Microsoft Store <code>.msix</code> (<code>makeappx.exe</code>), bundled <code>spid3r-gui</code> / <code>spkm</code> / <code>spkm-gui</code> / <code>spid3r-control</code>, and VS Code <code>.vsix</code>.</li>
           <li><strong>Fuzz Suite:</strong> Automated <code>cargo-fuzz</code> coverage across lexer, parser, VM loader, HTTP, WebSocket, and binary codecs.</li>
         </ul>
 
@@ -2032,7 +2037,7 @@ fn main() {
         <h3 class="section-h3" id="ecosystem">The Ecosystem: Packages &amp; Trust</h3>
         <figure class="diagram">
           <img src="../diagrams/ecosystem.svg"
-            alt="A Spid3r program receives code through four core routes: the 26 embedded standard library modules and 268 built-in natives, project source files, vendored packages, and native FFI (extern fn) in AOT builds.">
+            alt="A Spid3r program receives code through four core routes: the 26 embedded standard library modules and 270 built-in natives, project source files, vendored packages, and native FFI (extern fn) in AOT builds.">
           <figcaption>Four supported code routes by trust tier. Hosts embed via <code>spid3r_lang::embed::Engine</code>; external CLI tools run as <code>spidr-&lt;name&gt;</code> on <code>PATH</code>.</figcaption>
         </figure>
         <div class="table-wrap">
@@ -3091,7 +3096,7 @@ fn main() {
               <tr>
                 <td><strong>HTTP, TLS, WS &amp; UDS</strong></td>
                 <td><code>tcp_listen_opts</code>, <code>http_respond_json</code>, <code>http_json_ok</code>/<code>error</code>, <code>http_serve_static</code>, <code>http_fetch</code>, <code>http_write_response_chunk</code>, <code>tls_listen</code>/<code>tls_accept</code>, <code>ws_connect</code>/<code>accept</code>/<code>send</code>/<code>recv</code>, <code>uds_listen</code>/<code>connect</code></td>
-                <td><code>HttpServer</code> uses a native multi-worker non-blocking <code>epoll</code>/<code>poll</code>/<code>WSAPoll</code> HTTP/1.1 reactor with Linux <code>SO_REUSEPORT</code> sharding, pipelining (<code>opts["pipelining"]</code>), O(1) static + zero-alloc param routing, tick-cached <code>Date:</code> headers, fused JSON writes (<code>http_respond_json</code>), and ergonomic <code>stdlib/http.matrix</code> helpers (<code>http_json_ok</code>, <code>http_json_error</code>, traversal-safe <code>http_serve_static</code> with SHA-256 <code>ETag</code>/<code>304</code> &amp; <code>Cache-Control</code>). Verified in Linux Docker vs Java 21 (<a href="benchmark.html#sec-java-docker">Benchmarks &sect;08</a>: up to <code>1.286M req/s</code> KA / <code>4.12M req/s</code> pipe16 in <code>15.45 MiB</code> peak RSS, <code>446K req/s</code> inside a <code>64 MiB</code> container, and <code>10.75M</code> soak requests with <code>0</code> errors). <code>http_fetch</code> follows 3xx redirects by default (<code>follow_redirects: false</code> opts out); TLS backed by OS <code>native-tls</code> with <code>--features tls</code>.</td>
+                <td><code>HttpServer</code> uses a native multi-worker non-blocking <code>epoll</code>/<code>poll</code>/<code>WSAPoll</code> HTTP/1.1 reactor with Linux <code>SO_REUSEPORT</code> sharding, pipelining (<code>opts["pipelining"]</code>), O(1) static + zero-alloc param routing, tick-cached <code>Date:</code> headers, fused JSON writes (<code>http_respond_json</code>), and ergonomic <code>stdlib/http.matrix</code> helpers (<code>http_json_ok</code>, <code>http_json_error</code>, traversal-safe <code>http_serve_static</code> with SHA-256 <code>ETag</code>/<code>304</code> &amp; <code>Cache-Control</code>). Verified in Linux Docker vs Java 21 (<a href="benchmark.html#sec-java-docker">Benchmarks &sect;02</a>: up to <code>1.286M req/s</code> KA / <code>4.12M req/s</code> pipe16 in <code>15.45 MiB</code> peak RSS, <code>446K req/s</code> inside a <code>64 MiB</code> container, and <code>10.75M</code> soak requests with <code>0</code> errors). <code>http_fetch</code> follows 3xx redirects by default (<code>follow_redirects: false</code> opts out); TLS backed by OS <code>native-tls</code> with <code>--features tls</code>.</td>
               </tr>
               <tr>
                 <td><strong>SQL Databases</strong></td>
@@ -3462,8 +3467,8 @@ code_cache_mb = 64</div>
         </p>
         <figure class="diagram">
           <img src="../diagrams/memory.svg"
-            alt="Top left: compact 16-byte reference-counted Values (8-byte ThinArcStr with 7-byte inline SSO, lock-free FastMutex, flat SetData, out-degree-0 scalar skip) free acyclic garbage immediately. Top right: cyclic graphs are reclaimed by the mark-sweep cycle collector (32 GcTrace impls) with automatic REGISTRY pruning. Bottom: Native AOT uses 16-byte ValueV2 inline scalars/SSO strings, slot-indexed CompiledInstanceData, thread-local AOT_HEAP with precise frame roots, STATIC_ROOTS, and loop safepoints, plus bounded multithreaded container pools with worker-exit sweeps.">
-          <figcaption>YamGC three-tier memory model: immediate 16-byte RC (7-byte SSO), 32-type cycle collection, and AOT <code>ValueV2</code>/<code>AOT_HEAP</code> safepoint reclamation.</figcaption>
+            alt="Top left: compact 16-byte reference-counted Values (8-byte ThinArcStr with 7-byte inline SSO, lock-free FastMutex, flat SetData, OutDegree0 acyclic skip, serialized large-alloc cap) free acyclic garbage immediately. Top right: cyclic graphs are reclaimed by the YamGC 2.0 generational nursery + tenured 16-shard parallel cycle collector (32 GcTrace impls) with work-stealing scheduler queues and non-blocking REGISTRY pruning. Bottom: Native AOT uses 16-byte ValueV2 inline scalars/SSO strings, slot-indexed CompiledInstanceData, thread-local 4 KiB slab AOT_HEAP with O(k) frame rewind, STATIC_ROOTS, and loop safepoints, plus bounded multithreaded container pools with worker-exit sweeps.">
+          <figcaption>YamGC 2.0 three-tier memory model: immediate 16-byte RC (7-byte SSO), generational 16-shard parallel cycle GC, and 4 KiB slab AOT <code>ValueV2</code>/<code>AOT_HEAP</code> reclamation.</figcaption>
         </figure>
 
         <h3 class="section-h3" id="gui-packaging">Cross-Platform GUI Runtime &amp; Native App Packaging</h3>
@@ -3556,7 +3561,7 @@ code_cache_mb = 64</div>
     </div>
     <p>
       Spid3r Programming Language — Zero-dependency core toolchain (<code>--no-default-features</code>),
-      <strong>Spid3r Engine</strong>, <strong>YamLLVM</strong> (LLVM 23 AOT), <strong>YamGC</strong> &amp; WebAssembly.
+      <strong>Spid3r Engine</strong>, <strong>YamLLVM</strong> (LLVM 23 AOT), <strong>YamGC 2.0</strong> &amp; WebAssembly.
     </p>
     <p style="margin-top: 6px; font-size: 12px; color: var(--fg-muted);">
       Developed and maintained by <a href="https://inside.ansnew.com/" target="_blank" rel="noopener noreferrer"

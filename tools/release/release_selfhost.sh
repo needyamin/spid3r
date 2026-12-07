@@ -1030,13 +1030,13 @@ cmd_verify() {
     TARGET="${TARGET%.tar.gz}"
     smoke_test_compiler_binary "$self_bin" "$out_dir/runtime" "unpacked $base_tar"
     if [ "$skip_budgets" -eq 0 ]; then
-      # Ceilings updated for LB-03 OS TLS runtime + bundled spkm/spkm-gui/spid3r-control.
-      check_size_budget "spid3r-self ($base_tar)" "$self_bin" "${SPID3R_MAX_SELF_BYTES:-8500000}"
-      local max_tar="${SPID3R_MAX_TAR_BYTES:-22000000}"
+      # Ceilings updated for LB-03 OS TLS runtime + bundled spkm/spkm-gui/spid3r-control/spid3r-gui.
+      check_size_budget "spid3r-self ($base_tar)" "$self_bin" "${SPID3R_MAX_SELF_BYTES:-9500000}"
+      local max_tar="${SPID3R_MAX_TAR_BYTES:-28000000}"
       if [ -d "$ext_tmp/lib" ] && [ -z "${SPID3R_MAX_TAR_BYTES:-}" ]; then
         # Linux tarballs bundle libLLVM.so.23.1 and its non-base transitive
-        # deps (e.g. libz3, libxml2/libicu) plus spkm/spkm-gui/spid3r-control.
-        max_tar=105000000
+        # deps (e.g. libz3, libxml2/libicu) plus spkm/spkm-gui/spid3r-control/spid3r-gui.
+        max_tar=110000000
       fi
       check_size_budget "$base_tar" "$t" "$max_tar"
     fi
