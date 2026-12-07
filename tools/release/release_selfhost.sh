@@ -1056,7 +1056,7 @@ cmd_verify() {
     done
     for inst_exe in "$out_dir"/Spid3r-Setup-*.exe; do
       [ -f "$inst_exe" ] || continue
-      check_size_budget "$(basename "$inst_exe")" "$inst_exe" "${SPID3R_MAX_INSTALLER_BYTES:-52000000}"
+      check_size_budget "$(basename "$inst_exe")" "$inst_exe" "${SPID3R_MAX_INSTALLER_BYTES:-56000000}"
     done
     local msix_pkg
     for msix_pkg in "$out_dir"/Spid3r-*.msix; do

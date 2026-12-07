@@ -1,5 +1,5 @@
-# Fast dev/PR image: tree + vm + TLS (public Rust base image, no LLVM required)
-FROM rust:1.99-slim-bookworm
+# Fast dev/PR image: tree + vm + TLS (public Debian Trixie + OpenSSL 3.5, no LLVM)
+FROM rust:1.99-slim-trixie
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       pkg-config libssl-dev libsqlite3-dev \

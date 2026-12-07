@@ -1,5 +1,5 @@
-# Full 3-engine certification image: tree + vm + LLVM 23 AOT + TLS (public Rust base)
-FROM rust:1.99-slim-bookworm
+# Full 3-engine certification image: tree + vm + LLVM 23 AOT + TLS (public Debian Trixie)
+FROM rust:1.99-slim-trixie
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       pkg-config libssl-dev libsqlite3-dev \
