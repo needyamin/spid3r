@@ -1,8 +1,10 @@
-# Fast dev/PR image: tree + vm + TLS (no LLVM required at runtime)
-FROM spid3r-eval-linux:latest
+# Fast dev/PR image: tree + vm + TLS (public Rust base image, no LLVM required)
+FROM rust:1.99-slim-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates time procps iproute2 \
+      pkg-config libssl-dev libsqlite3-dev \
+      ca-certificates openssl tzdata python3 gzip \
+      time procps iproute2 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace

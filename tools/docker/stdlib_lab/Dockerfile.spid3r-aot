@@ -1,9 +1,21 @@
-# Full 3-engine certification image: tree + vm + LLVM 23 AOT + TLS
-FROM spid3r-eval-linux:latest
+# Full 3-engine certification image: tree + vm + LLVM 23 AOT + TLS (public Rust base)
+FROM rust:1.99-slim-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates time procps iproute2 \
+      pkg-config libssl-dev libsqlite3-dev \
+      ca-certificates openssl tzdata python3 gzip \
+      wget gnupg lsb-release software-properties-common \
+      time procps iproute2 \
+    && wget -q -O /tmp/llvm.sh https://apt.llvm.org/llvm.sh \
+    && chmod +x /tmp/llvm.sh \
+    && /tmp/llvm.sh 23 \
+    && apt-get install -y --no-install-recommends llvm-23-dev libllvm23 clang-23 lld-23 \
+    && rm -f /tmp/llvm.sh \
     && rm -rf /var/lib/apt/lists/*
+
+ENV LLVM_SYS_231_PREFIX=/usr/lib/llvm-23
+ENV SPID3R_LLVM_LIB_DIR=/usr/lib/llvm-23/lib
+ENV PATH="/usr/lib/llvm-23/bin:${PATH}"
 
 WORKDIR /workspace
 ENV CARGO_TARGET_DIR=/cargo-target

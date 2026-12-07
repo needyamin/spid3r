@@ -3551,6 +3551,16 @@ code_cache_mb = 64</div>
           <li><strong>Opt-In Dynamic Loading:</strong> Runtime <code>dl_open</code>/<code>dl_sym</code>/<code>dl_call</code> require <code>--allow-dlopen</code> at build time.</li>
           <li><strong>Freestanding Objects:</strong> <code>--freestanding</code> (with <code>--emit-obj</code>, <code>--entry &lt;sym&gt;</code>, <code>--sysroot &lt;dir&gt;</code>) emits standalone bare-metal IR/objects without the standard runtime.</li>
         </ul>
+
+        <h3 class="section-h3" id="benchmarks-overview">All-Engine Performance &amp; Cross-Language Benchmarks</h3>
+        <p>
+          Spid3r's four execution engines (<strong>YamLLVM AOT</strong>, <strong>Tier-0/Tier-1 ORC v2 LLJIT VM</strong>, <strong>Tree Oracle</strong>, and <strong>WebAssembly <code>wasm32</code></strong>) plus the self-hosted compiler (<code>spid3r-self</code>) are continuously benchmarked against Java 21, Node.js (V8), PHP 8.3-FPM + Nginx, Python 3.15 / Uvicorn, and Rust (<code>-O</code>) using checksum-verified workloads and strict Docker cgroups — see <a href="benchmark.html"><strong><code>docs/html/benchmark.html</code></strong></a> for the full interactive statistical report and raw JSON datasets.
+        </p>
+        <figure class="diagram">
+          <img src="../diagrams/benchmarks.svg"
+            alt="Spid3r v1.7.0 Complete All-Engine and Cross-Language Benchmark Report comparing Spid3r AOT, VM, Tree Oracle, WASM, and Self-Host compiler against Java 21, Node.js V8, PHP 8.3-FPM + Nginx, Python 3.15 / Uvicorn, and Rust -O across containerized HTTP/1.1, full-stack HTTP + Postgres 16 + JSON + gzip, 10-workload compute micro-suite, Tier-1 ORC v2 LLJIT speedups, and win-side vs honest tradeoffs.">
+          <figcaption>Complete all-engine &amp; cross-language benchmark summary (HTTP/1.1 vs Java 21, full-stack HTTP + Postgres 16 vs Node/PHP/Python, compute micro-suite, Tier-1 JIT, self-host compiler, and honest tradeoffs) — full interactive charts in <a href="benchmark.html"><code>benchmark.html</code></a>.</figcaption>
+        </figure>
       </section>
 
     </main>

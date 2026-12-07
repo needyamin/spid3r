@@ -1756,7 +1756,9 @@ fn plan1_p2_v6_v7_memory_limit_enforced_across_retained_and_spawn_bursts() {
                 try {
                     let buf = "B".repeat(4000000);
                     bag.with(fn(xs) {
-                        xs.push(buf);
+                        if xs != null {
+                            xs.push(buf);
+                        }
                         return xs;
                     });
                 } catch e {
@@ -1773,17 +1775,38 @@ fn plan1_p2_v6_v7_memory_limit_enforced_across_retained_and_spawn_bursts() {
             oom_hits.fetch_add(1);
         }
     }
-    for t in tasks {
-        try {
-            t.join();
-        } catch e {
-            bag.set(null);
-            if string(e).contains("memory_limit_mb") {
-                oom_hits.fetch_add(1);
+    let done = false;
+    let j = 0;
+    try {
+        while not done {
+            try {
+                if j >= len(tasks) {
+                    done = true;
+                } else {
+                    let t = tasks[j];
+                    j += 1;
+                    t.join();
+                }
+            } catch e {
+                bag.set(null);
+                if string(e).contains("memory_limit_mb") {
+                    oom_hits.fetch_add(1);
+                }
             }
         }
+    } catch e {
+        bag.set(null);
+        if string(e).contains("memory_limit_mb") {
+            oom_hits.fetch_add(1);
+        }
     }
-    bag.set(null);
+    try {
+        bag.set(null);
+        gc_collect();
+    } catch e {
+        bag.set(null);
+        gc_collect();
+    }
     assert(oom_hits.load() > 0);
     println("storm_capped");
     return 0;

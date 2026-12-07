@@ -115,66 +115,14 @@ Scripts start immediately on the **Tier-0** decoded VM with zero LLVM load overh
 
 ## 📊 Performance & Benchmarks
 
-> **Full Interactive Statistical Report (Graphs & Head-to-Head Comparator):** [docs/html/benchmark.html](docs/html/benchmark.html) · **Benchmark Suite & Methodology:** [benchmarks/README.md](benchmarks/README.md) · **Raw JSON Datasets:** [benchmarks/json/](benchmarks/json/compute-latest.json), [java-docker-latest.json](benchmarks/json/java-docker-latest.json) & [stdlib-docker-latest.json](benchmarks/json/stdlib-docker-latest.json)
+![Spid3r v1.7.0 Head-to-Head Benchmarks: Containerized HTTP/1.1 vs Java 21, Full-Stack HTTP + PostgreSQL 16 vs Node.js/PHP/Python, Compute Micro-Suite, and Tier-1 ORC v2 LLJIT](docs/diagrams/benchmarks.svg)
 
-### 1. Head-to-Head: Containerized HTTP/1.1 vs Java 21 (Linux Docker)
-
-Measured in isolated Linux Docker containers (`--cpus=8 --memory=1g`, 5s sustained / 1s warmup, native C `epoll` load generator; bare `debian:trixie-slim` with **0 LLVM/Rust/Clang runtime libs** for `spid3r-aot`):
-
-| Stack | `plaintext` KA c128 | `json` KA c64 | `NO-KA` c32 | Peak RSS (1 GiB) | Ready | `64 MiB / 2 vCPU` Pod |
-| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
-| **Spid3r AOT** | **1,286,146 req/s (#1)** | 1,119,121 req/s | 65,460 req/s | **15.45 MiB** (`12–34×` less) | **51.7 ms** | **OK · `4.27 MiB` · `446K` req/s** |
-| **Spid3r VM** | 1,073,472 req/s | 997,417 req/s | **70,184 req/s (#1)** | **25.29 MiB** | **23.1 ms** | **OK · `6.79 MiB` · `382K` req/s** |
-| Java ActiveJ (21) | 1,256,369 req/s | 1,155,447 req/s | 40,542 req/s | 189.90 MiB | 230.1 ms | `OOMKilled (exit 137)` |
-| Java Undertow (21) | 1,231,560 req/s | 1,130,185 req/s | 59,119 req/s | 212.10 MiB | 259.6 ms | `OOMKilled (exit 137)` |
-| Java Vert.x (21) | 1,214,238 req/s | 1,153,931 req/s | 34,702 req/s | 256.20 MiB | 291.7 ms | `OOMKilled (exit 137)` |
-| Java Netty (21) | 1,186,318 req/s | 1,171,387 req/s | 42,697 req/s | 260.80 MiB | 247.2 ms | `OOMKilled (exit 137)` |
-| Java Spring Boot (21) | 365,144 req/s | 316,881 req/s | 52,962 req/s | 518.20 MiB | 1,071.7 ms | `OOMKilled (exit 137)` |
-
-<sub>**Soak & Chaos:** `10,746,553` sustained requests with **`0` errors**, flat YamGC (`gc_live 11→20`), and `200` abrupt RSTs + `50` slowloris + `420` idle keep-alives survived. **Honest tradeoff:** on depth-16 pipelining (`pipe16`), Java static `ByteBuf` stacks lead in raw throughput (`5.56M–9.07M` vs Spid3r AOT's `4.12M req/s`), while Spid3r AOT holds **#1** `pipe16` tail latency (`p99 = 0.635 ms`).</sub>
-
-### 1b. Head-to-Head: Full-Stack HTTP + PostgreSQL 16 + JSON + Gzip (Linux Docker)
-
-Identical REST endpoint (`GET /item?name=precision-check` → parameterized Postgres 16 `SELECT` → JSON serialize → `gzip`) under identical cgroup caps (`--memory=256m --memory-swap=256m --cpus=2`, 3s warmup + 5 × 5s timed passes, 16 concurrent keep-alive connections; [`stdlib-docker-latest.json`](benchmarks/json/stdlib-docker-latest.json)):
-
-| Runtime | Median req/s | p50 (ms) | p99 (ms) | Peak RSS | Cold Start | MAD / 2-Pass Diff | Errors |
-| :--- | ---: | ---: | ---: | ---: | ---: | :--- | ---: |
-| **Spid3r AOT** | **12,508.4 req/s (#1)** | **1.17** | **3.02** | **8.19 MiB** | 6.2 ms | `1.51%` / `0.85%` | **0** |
-| **Spid3r VM (+JIT)** | **12,163.5 req/s (#2)** | 1.41 | 3.50 | **10.70 MiB** | **5.8 ms** | `0.51%` / `1.04%` | **0** |
-| Node.js (`pg.Pool`) | 7,768.1 req/s | 2.02 | 3.40 | 20.89 MiB | 8.7 ms | `1.00%` / `0.25%` | 0 |
-| PHP 8.3-FPM + Nginx | 6,616.1 req/s | 0.66 | 70.50 | 29.25 MiB | 6.2 ms | `1.06%` / `0.64%` | 0 |
-| Python Uvicorn | 3,980.3 req/s | 4.08 | 5.76 | 58.81 MiB | 7.1 ms | `0.22%` / `0.09%` | 0 |
-
-<sub>**Real-Server Stdlib Lab Suitability:** **100.0 / 100 (`PRODUCTION_READY`, 0 critical failures)** across **39 / 39** checks (`tree`, `vm`, `aot` against live Postgres 16, MySQL 8.4, MariaDB 11, Nginx 1.27 + FastCGI, Caddy 2 TLS 1.3, Mailpit STARTTLS, vsftpd FTPS, and Toxiproxy chaos) plus **4 / 4** strict no-swap `64 MiB`/`128 MiB` cgroup & live Postgres restart recovery tests.</sub>
-
-### 2. Head-to-Head: Cross-Language Compute, Micro-Suite & Startup (`v1.6.0`, Lower Is Faster)
-
-Checksum-verified, startup-subtracted compute times on Intel Core Ultra 7 265K ([`compute-latest.json`](benchmarks/json/compute-latest.json) & [`micro-suite.json`](benchmarks/json/micro-suite.json)):
-
-| Workload | Spid3r AOT | Spid3r VM | Node.js (V8) | PHP 8.3 | Python 3.15 | Rust (`-O`) | AOT vs Node (V8) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| **CLI / Empty Startup** | **6.08 ms** | **5.43 ms** | 29.01 ms | 22.63 ms | 16.09 ms | — | **`4.8×` faster** |
-| **Prime Counting (`<50K`)** | **1.62 ms** | 5.59 ms | 1.76 ms | — | — | 1.35 ms | **`1.08×` faster** |
-| **Map 100K Insert/Lookup** | **0.09 ms** | 0.96 ms | 1.57 ms | — | — | — | **sub-ms vs `1.57 ms`** |
-| **JSON Encode / Decode** | 22.20 ms | 40.17 ms | **17.88 ms** | — | — | — | `1.24×` slower |
-| **2M Arithmetic Loop** | **1.36 ms** | 20.92 ms | 11.71 ms | 17.86 ms | 39.46 ms | — | **`8.6×` faster** |
-| **200K Method Dispatch** | **2.55 ms** | 11.20 ms | 3.68 ms | 8.66 ms | 6.03 ms | — | **`1.4×` faster** |
-| **30K String Building** | **0.62 ms** | 1.92 ms | 5.25 ms | 3.96 ms | 2.46 ms | — | **`8.5×` faster** |
-| **40K Closures** | **0.53 ms** | 4.31 ms | 4.62 ms | 2.74 ms | 2.95 ms | — | **`8.7×` faster** |
-
-### 3. Head-to-Head: Tier-0 VM vs Tier-1 ORC v2 LLJIT vs YamLLVM AOT (`v1.6.0`)
-
-| Workload (`benchmarks/spid3r/jit/`) | Tier-0 (`--jit=off`) | Tier-1 Auto | Tier-1 Eager | YamLLVM AOT | Eager JIT / AOT Gain |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| **20M-iter Loop-OSR** | 369.7 ms | 69.4 ms | **30.6 ms** | **12.1 ms** | **`12.1×` JIT / `30.5×` AOT** |
-| **10M Bitwise Mix** | 2,221.1 ms | 480.4 ms | **43.1 ms** | **26.0 ms** | **`51.6×` JIT / `85.3×` AOT** |
-| **Recursive `fib(30)`** | 240.5 ms | 31.9 ms | **23.2 ms** | **2.45 ms** | **`10.3×` JIT / `98.0×` AOT** |
-| **3M Leaf Methods** | 130.3 ms | 105.0 ms | **17.1 ms** | 27.9 ms | **`7.6×` JIT / `4.7×` AOT** |
+> **Full Interactive Statistical Report (Charts, Tables & Comparator):** [docs/html/benchmark.html](docs/html/benchmark.html) · **Methodology:** [benchmarks/README.md](benchmarks/README.md) · **Raw JSON Datasets:** [compute-latest.json](benchmarks/json/compute-latest.json), [java-docker-latest.json](benchmarks/json/java-docker-latest.json) & [stdlib-docker-latest.json](benchmarks/json/stdlib-docker-latest.json)
 
 ```bash
-# Reproduce locally (host micro-suite + interactive report, plus Docker vs Java 21)
+# Reproduce locally (host micro-suite + interactive report, plus Docker suites)
 python tools/bench/bench_report.py && python tools/bench/bench_report.py --verify-sync
-python tools/bench/java_vs_spid3r/run_suite.py --round round6_final_7stack --duration 5
+python tools/docker/stdlib_lab/run_phase6_bench.py
 ```
 
 ---

@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -59,12 +60,17 @@ def ensure_certs(force: bool = False) -> None:
     if not force and (CERTS_DIR / "ca.crt").is_file() and (CERTS_DIR / "vsftpd.pem").is_file():
         print("[lab] Using existing ephemeral TLS certs in certs/")
         return
-    print("[lab] Generating ephemeral TLS PKI via spid3r-eval-linux...")
+    force_flag = "1" if force else "0"
+    if os.name == "posix" and shutil.which("openssl") and shutil.which("sh"):
+        print("[lab] Generating ephemeral TLS PKI via host openssl...")
+        run_cmd(["sh", str(CERTS_DIR / "gen_certs.sh"), str(CERTS_DIR), force_flag])
+        return
+    print("[lab] Generating ephemeral TLS PKI via alpine:3.20 + openssl...")
     run_cmd([
         "docker", "run", "--rm",
         "-v", f"{CERTS_DIR}:/certs",
-        "spid3r-eval-linux:latest",
-        "sh", "/certs/gen_certs.sh", "/certs", "1" if force else "0",
+        "alpine:3.20",
+        "sh", "-c", f"apk add --no-cache openssl >/dev/null && sh /certs/gen_certs.sh /certs {force_flag}",
     ])
 
 
