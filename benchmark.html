@@ -1,0 +1,977 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Spid3r Benchmarks — Verified Performance vs Java 21, Node.js, PHP, Python &amp; Rust</title>
+  <meta name="description" content="Reproducible, zero-hype engineering benchmarks for Spid3r v1.6.0: Linux Docker HTTP/1.1 &amp; 64 MiB microservice cgroup benchmarks vs Java 21 (ActiveJ, Netty, Undertow, Vert.x, Spring Boot), 10.75M-request soak &amp; chaos audit, and cross-language compute benchmarks vs Node.js, PHP, Python, and Rust.">
+  <link rel="icon" type="image/png" href="src/assets/spid3r.png">
+  <script>
+    (function () {
+      var t = null;
+      try { t = localStorage.getItem('spid3r-dev-theme'); } catch (_) { }
+      if (!t) {
+        t = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+      }
+      document.documentElement.setAttribute('data-theme', t);
+    })();
+  </script>
+  <style>
+    :root {
+      --font-body: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-heading: 'Outfit', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: 'JetBrains Mono', "SF Mono", Consolas, monospace;
+
+      --bg-base: #0b0f17;
+      --bg-surface: #111722;
+      --bg-card: #161e2e;
+      --bg-card-alt: #1a2335;
+      --bg-code: #080c13;
+      --border-subtle: rgba(255, 255, 255, 0.08);
+      --border-line: #1e293b;
+
+      --fg-primary: #f1f5f9;
+      --fg-secondary: #94a3b8;
+      --fg-muted: #64748b;
+
+      --green: #04AA6D;
+      --green-soft: rgba(4, 170, 109, 0.14);
+      --green-border: rgba(4, 170, 109, 0.42);
+      --cyan: #38bdf8;
+      --cyan-soft: rgba(56, 189, 248, 0.14);
+      --cyan-border: rgba(56, 189, 248, 0.4);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.14);
+      --amber-border: rgba(251, 191, 36, 0.4);
+      --rose: #fb7185;
+      --rose-soft: rgba(251, 113, 133, 0.14);
+      --rose-border: rgba(251, 113, 133, 0.42);
+      --purple: #a855f7;
+      --blue: #3b82f6;
+
+      --radius: 12px;
+      --topbar-h: 58px;
+      --max-w: 1240px;
+    }
+    html[data-theme="light"] {
+      --bg-base: #f8fafc;
+      --bg-surface: #ffffff;
+      --bg-card: #ffffff;
+      --bg-card-alt: #f1f5f9;
+      --bg-code: #f1f5f9;
+      --border-subtle: rgba(0, 0, 0, 0.08);
+      --border-line: #e2e8f0;
+      --fg-primary: #0f172a;
+      --fg-secondary: #475569;
+      --fg-muted: #64748b;
+      --green-soft: #e8f5e9;
+      --green-border: #81c784;
+      --cyan: #0284c7;
+      --cyan-soft: #e0f2fe;
+      --cyan-border: #7dd3fc;
+      --amber: #b45309;
+      --amber-soft: #fef3c7;
+      --amber-border: #fcd34d;
+      --rose: #e11d48;
+      --rose-soft: #ffe4e6;
+      --rose-border: #fda4af;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0; font-family: var(--font-body);
+      background: var(--bg-base); color: var(--fg-primary);
+      line-height: 1.6;
+    }
+    h1, h2, h3, h4 { font-family: var(--font-heading); letter-spacing: -0.02em; }
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code { font-family: var(--font-mono); font-size: 0.9em; }
+    p code, li code, td code {
+      background: var(--bg-card-alt); border: 1px solid var(--border-subtle);
+      border-radius: 5px; padding: 1px 5px;
+    }
+
+    .topbar {
+      position: sticky; top: 0; z-index: 200;
+      height: var(--topbar-h);
+      background: rgba(11, 15, 23, 0.92);
+      backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border-line);
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 22px; gap: 12px;
+    }
+    html[data-theme="light"] .topbar { background: rgba(255, 255, 255, 0.94); }
+    .brand {
+      display: flex; align-items: center; gap: 10px;
+      font-family: var(--font-heading); font-weight: 800; font-size: 1.15rem;
+      color: var(--fg-primary); text-decoration: none !important; flex-shrink: 0;
+    }
+    .brand img { width: 30px; height: 30px; border-radius: 7px; }
+    .brand .accent { color: var(--green); }
+    .brand .sub { font-size: 12.5px; font-weight: 500; color: var(--fg-secondary); margin-left: 2px; }
+    .topbar-nav { display: flex; align-items: center; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+    .topbar-nav::-webkit-scrollbar { display: none; }
+    .nav-tab {
+      font-size: 13px; font-weight: 600; color: var(--fg-secondary);
+      padding: 6px 10px; border-radius: 6px; white-space: nowrap; text-decoration: none !important;
+    }
+    .nav-tab:hover { background: var(--bg-card-alt); color: var(--fg-primary); }
+    .nav-tab.cta { background: var(--green-soft); color: var(--green); border: 1px solid var(--green-border); }
+    .btn-top {
+      height: 34px; width: 34px; border-radius: 8px;
+      background: var(--bg-surface); border: 1px solid var(--border-line);
+      color: var(--fg-secondary); cursor: pointer;
+      display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+    }
+    .btn-top:hover { border-color: var(--green); color: var(--fg-primary); }
+
+    main { max-width: var(--max-w); margin: 0 auto; padding: 30px 24px 84px; }
+    .hero { margin-bottom: 24px; border-bottom: 1px solid var(--border-line); padding-bottom: 22px; }
+    .eyebrow {
+      font-family: var(--font-mono); font-size: 11.5px; text-transform: uppercase;
+      letter-spacing: 0.08em; color: var(--green); font-weight: 700; margin-bottom: 8px;
+    }
+    .hero h1 { margin: 0 0 10px; font-size: clamp(1.75rem, 3.2vw, 2.4rem); line-height: 1.16; }
+    .hero .lead { color: var(--fg-secondary); max-width: 82ch; margin: 0 0 16px; font-size: 15.5px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+    .chip {
+      font-family: var(--font-mono); font-size: 12px;
+      background: var(--bg-card); border: 1px solid var(--border-line);
+      color: var(--fg-secondary); padding: 4px 10px; border-radius: 999px;
+    }
+    .chip b { color: var(--fg-primary); }
+
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(215px, 1fr)); gap: 14px; margin: 22px 0 34px; }
+    .card {
+      background: var(--bg-card); border: 1px solid var(--border-line);
+      border-radius: var(--radius); padding: 16px 18px;
+    }
+    .card .k { font-size: 11px; color: var(--fg-muted); text-transform: uppercase; letter-spacing: 0.06em; font-weight: 700; }
+    .card .v { font-family: var(--font-heading); font-size: 1.65rem; font-weight: 800; margin: 4px 0 3px; font-variant-numeric: tabular-nums; }
+    .card .v.green { color: var(--green); }
+    .card .v.cyan { color: var(--cyan); }
+    .card .n { font-size: 12.5px; color: var(--fg-secondary); line-height: 1.45; }
+
+    h2 {
+      font-size: 1.48rem; font-weight: 700; margin: 46px 0 10px;
+      padding-bottom: 8px; border-bottom: 2px solid var(--border-line);
+      display: flex; align-items: baseline; gap: 10px;
+      scroll-margin-top: calc(var(--topbar-h) + 18px);
+    }
+    h2 .num { font-family: var(--font-mono); color: var(--green); font-size: 1rem; }
+    h3 { font-size: 1.05rem; margin: 24px 0 10px; color: var(--fg-primary); }
+    .section-lead { color: var(--fg-secondary); margin: 0 0 16px; max-width: 84ch; font-size: 14.5px; }
+
+    .panel {
+      background: var(--bg-card); border: 1px solid var(--border-line);
+      border-radius: var(--radius); padding: 18px 20px; margin-bottom: 20px;
+    }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; margin: 14px 0 22px; }
+
+    .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 16px; }
+    .tab-btn {
+      font-family: var(--font-body); font-size: 12.5px; font-weight: 600;
+      padding: 6px 12px; border-radius: 7px; cursor: pointer;
+      background: var(--bg-card-alt); color: var(--fg-secondary);
+      border: 1px solid var(--border-line); transition: 0.12s ease;
+    }
+    .tab-btn:hover { color: var(--fg-primary); border-color: var(--cyan); }
+    .tab-btn.active { background: var(--green); color: #ffffff; border-color: var(--green); }
+
+    .bar-chart { display: flex; flex-direction: column; gap: 10px; }
+    .bar-row { display: grid; grid-template-columns: 155px 1fr 165px; align-items: center; gap: 12px; }
+    @media (max-width: 720px) {
+      .bar-row { grid-template-columns: 115px 1fr 115px; gap: 8px; }
+    }
+    .bar-name { font-weight: 700; font-size: 13px; color: var(--fg-primary); white-space: nowrap; }
+    .bar-name small { display: block; font-weight: 400; font-size: 11px; color: var(--fg-muted); }
+    .bar-track {
+      height: 22px; background: var(--bg-card-alt); border-radius: 6px;
+      overflow: hidden; position: relative; border: 1px solid var(--border-subtle);
+    }
+    .bar-fill {
+      height: 100%; border-radius: 5px; transition: width 0.28s ease;
+      display: flex; align-items: center; padding-left: 8px; font-size: 11px; font-weight: 700; color: #fff;
+    }
+    .fill-spid3r-aot { background: linear-gradient(90deg, #04AA6D, #10b981); }
+    .fill-spid3r-vm  { background: linear-gradient(90deg, #0284c7, #38bdf8); }
+    .fill-java       { background: linear-gradient(90deg, #475569, #64748b); }
+    .fill-spring     { background: linear-gradient(90deg, #b45309, #d97706); }
+    .bar-val { font-family: var(--font-mono); font-size: 12.5px; text-align: right; font-variant-numeric: tabular-nums; }
+    .bar-val small { display: block; font-size: 11px; color: var(--fg-muted); }
+
+    .table-wrap {
+      overflow-x: auto; background: var(--bg-card);
+      border: 1px solid var(--border-line); border-radius: var(--radius); margin-bottom: 20px;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; text-align: left; }
+    thead th {
+      background: var(--bg-card-alt); color: var(--fg-secondary);
+      font-weight: 600; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.04em;
+      padding: 11px 13px; border-bottom: 1px solid var(--border-line); white-space: nowrap;
+    }
+    tbody td { padding: 10px 13px; border-bottom: 1px solid var(--border-subtle); vertical-align: middle; }
+    tbody tr:last-child td { border-bottom: none; }
+    tbody tr:hover { background: var(--bg-card-alt); }
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    .mono small, td small.dim {
+      display: block; font-weight: 400; font-size: 11px; color: var(--fg-muted); margin-top: 2px; line-height: 1.3;
+    }
+    .dim { color: var(--fg-muted); font-size: 12px; }
+    .name { font-weight: 600; }
+    .name small { display: block; font-weight: 400; color: var(--fg-muted); font-size: 11.5px; }
+
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 999px;
+      font-size: 11px; font-weight: 700; letter-spacing: 0.03em;
+      font-family: var(--font-mono); white-space: nowrap;
+    }
+    .badge.pass { background: var(--green-soft); color: var(--green); border: 1px solid var(--green-border); }
+    .badge.fail { background: var(--rose-soft); color: var(--rose); border: 1px solid var(--rose-border); }
+    .badge.info { background: var(--cyan-soft); color: var(--cyan); border: 1px solid var(--cyan-border); }
+    .badge.warn { background: var(--amber-soft); color: var(--amber); border: 1px solid var(--amber-border); }
+
+    .note {
+      border-left: 3px solid var(--cyan); background: var(--bg-card);
+      padding: 12px 16px; border-radius: 0 10px 10px 0; margin: 14px 0 22px;
+      color: var(--fg-secondary); font-size: 13.5px;
+    }
+    .note b, .note strong { color: var(--fg-primary); }
+
+    .calc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 10px; margin-top: 12px; }
+    .calc-tile {
+      background: var(--bg-card-alt); border: 1px solid var(--border-line);
+      border-radius: 10px; padding: 12px 14px;
+    }
+    .calc-tile.win { border-color: var(--green-border); background: var(--green-soft); }
+    .calc-tile .ct-name { font-size: 12px; font-weight: 700; color: var(--fg-secondary); }
+    .calc-tile .ct-pods { font-family: var(--font-heading); font-size: 1.45rem; font-weight: 800; margin: 3px 0; }
+    .calc-tile.win .ct-pods { color: var(--green); }
+    .calc-tile .ct-sub { font-family: var(--font-mono); font-size: 11.5px; color: var(--fg-muted); }
+
+    pre {
+      background: var(--bg-code); border: 1px solid var(--border-line);
+      border-radius: 10px; padding: 14px 16px; overflow-x: auto;
+      font-family: var(--font-mono); font-size: 12.5px; line-height: 1.65;
+      color: var(--fg-primary);
+    }
+    ul { padding-left: 20px; }
+    li { margin: 6px 0; color: var(--fg-secondary); font-size: 14px; }
+    li b, li strong { color: var(--fg-primary); }
+
+    footer {
+      max-width: var(--max-w); margin: 0 auto; padding: 22px 24px;
+      border-top: 1px solid var(--border-line);
+      color: var(--fg-muted); font-size: 12.5px;
+      display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between;
+    }
+    @media print {
+      .topbar, .btn-top, .tabs { display: none !important; }
+      body { background: #fff; color: #000; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <a href="README.md" class="brand">
+      <img src="src/assets/spid3r.png" alt="Spid3r Logo">
+      <div>Spid<span class="accent">3</span>r <span class="sub">Benchmarks</span></div>
+      <span class="chip" style="padding:2px 9px;font-size:11px;">v1.6.0</span>
+    </a>
+    <nav class="topbar-nav">
+      <a href="#sec-java" class="nav-tab">vs Java 21</a>
+      <a href="#sec-cgroup" class="nav-tab">64 MiB Density</a>
+      <a href="#sec-soak" class="nav-tab">10.75M Soak</a>
+      <a href="#sec-lang" class="nav-tab">vs Node / PHP / Py / Rust</a>
+      <a href="#sec-tradeoffs" class="nav-tab">Tradeoffs</a>
+      <a href="#sec-reproduce" class="nav-tab">Reproduce</a>
+      <a href="docs/html/benchmark.html" class="nav-tab cta">Full Report &rarr;</a>
+      <a href="docs/html/doc.html" class="nav-tab">Docs</a>
+    </nav>
+    <button class="btn-top" id="themeBtn" title="Toggle Light/Dark Theme">&#127769;</button>
+  </header>
+
+  <main>
+    <div class="hero">
+      <div class="eyebrow">Reproducible Engineering Evidence &middot; Real Linux Docker Containers &amp; Checksum-Verified Compute</div>
+      <h1>Why Engineers &amp; Cloud Architects Evaluate Spid3r</h1>
+      <p class="lead">
+        Every metric on this page is measured from committed harnesses on real hardware — zero synthetic projections.
+        Compare <strong>Spid3r AOT (YamLLVM)</strong> and <strong>Spid3r VM (Tier-0 + LLVM 23 ORC v2 LLJIT)</strong>
+        head-to-head against <strong>Java 21</strong> (ActiveJ, Netty, Undertow, Vert.x, Spring Boot) inside identical
+        Docker cgroups, plus <strong>Node.js (V8)</strong>, <strong>PHP</strong>, <strong>Python</strong>, and <strong>Rust</strong>.
+      </p>
+      <div class="chips">
+        <span class="chip"><b>Spid3r v1.6.0</b> &middot; Zero Core Deps</span>
+        <span class="chip">Docker Linux <b>--cpus=2/4/8</b> &middot; <b>64m / 256m / 1g</b></span>
+        <span class="chip">Intel Core Ultra 7 265K &middot; 20 threads</span>
+        <span class="chip">Bare <code>debian:trixie-slim</code> &middot; <b>0</b> LLVM/Rust/Clang libs</span>
+      </div>
+    </div>
+
+    <div class="cards">
+      <div class="card">
+        <div class="k">HTTP/1.1 Keep-Alive (#1 Overall)</div>
+        <div class="v green">1,286,146 req/s</div>
+        <div class="n"><code>plaintext KA c128</code> vs all 5 Java 21 stacks (<code>p99 0.165 ms</code> @ c64; <code>4.12M</code> pipe16)</div>
+      </div>
+      <div class="card">
+        <div class="k">64 MiB Pod Survival</div>
+        <div class="v green">4.27 MiB Peak</div>
+        <div class="n"><b>446K</b> plain / <b>382K</b> JSON req/s in 64 MiB RAM — <b>5/5 Java stacks OOMKilled (137)</b></div>
+      </div>
+      <div class="card">
+        <div class="k">Memory &amp; Cold Start (1 GiB)</div>
+        <div class="v cyan">15.45 MiB &middot; 51.7 ms</div>
+        <div class="n"><b>12.3&times;&ndash;33.6&times;</b> less peak RAM &amp; <b>4.4&times;&ndash;20.7&times;</b> faster ready than Java 21 (<code>190&ndash;518 MiB</code>)</div>
+      </div>
+      <div class="card">
+        <div class="k">10.75M Soak &amp; Chaos Audit</div>
+        <div class="v green">0 Errors</div>
+        <div class="n"><b>10,746,553</b> reqs, flat YamGC (<code>11&rarr;20</code> cells), 200 RSTs + 50 slowloris + 420 idle KA</div>
+      </div>
+      <div class="card">
+        <div class="k">Compute vs V8 &amp; CLI Startup</div>
+        <div class="v">1.74 / 0.61 ms</div>
+        <div class="n">AOT beats Node.js V8 on <code>prime</code> (<b>1.06&times;</b>) &amp; <code>map</code> (<b>2.86&times;</b>); <code>7.43 ms</code> CLI cold start</div>
+      </div>
+    </div>
+
+    <!-- SECTION 1: JAVA 21 DOCKER HEAD-TO-HEAD -->
+    <h2 id="sec-java"><span class="num">01</span>Containerized HTTP/1.1 vs Java 21 (7-Stack Head-to-Head)</h2>
+    <p class="section-lead">
+      Measured in isolated Linux Docker containers (<code>--cpus=8 --memory=1g</code>, 5s sustained per workload, 1s warmup)
+      driven by a single native C <code>epoll</code> load generator (<code>tools/bench/java_vs_spid3r/loadgen/bench_http.c</code>).
+      Raw dataset: <a href="tools/bench/java_vs_spid3r/results/round6_final_7stack.md"><code>round6_final_7stack.{json,csv,md}</code></a>.
+    </p>
+
+    <div class="panel">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:10px;">
+        <h3 style="margin:0;" id="javaChartTitle">plaintext KA c128 (req/s &mdash; higher is better)</h3>
+        <span class="dim" id="javaChartSub">Click any metric to inspect all 7 stacks live</span>
+      </div>
+      <div class="tabs" id="javaMetricTabs">
+        <button type="button" class="tab-btn active" data-key="ka128">plaintext KA c128</button>
+        <button type="button" class="tab-btn" data-key="json">json KA c64</button>
+        <button type="button" class="tab-btn" data-key="echo">echo-json POST</button>
+        <button type="button" class="tab-btn" data-key="noka32">NO-KA c32</button>
+        <button type="button" class="tab-btn" data-key="noka64">NO-KA c64</button>
+        <button type="button" class="tab-btn" data-key="pipe16">pipe16 c64</button>
+        <button type="button" class="tab-btn" data-key="fib">compute fib(28)</button>
+        <button type="button" class="tab-btn" data-key="rss">Peak Load RSS (lower better)</button>
+        <button type="button" class="tab-btn" data-key="ready">Cold-Start Ready ms (lower better)</button>
+        <button type="button" class="tab-btn" data-key="image">Container Image MiB (lower better)</button>
+      </div>
+      <div class="bar-chart" id="javaBarChart"></div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Stack</th>
+            <th>Image (MiB)</th>
+            <th>Ready (ms)</th>
+            <th>Idle / Peak RSS</th>
+            <th>plaintext KA c128</th>
+            <th>pipe16 c64 (p99)</th>
+            <th>json KA c64</th>
+            <th>echo-json POST</th>
+            <th>compute fib(28)</th>
+            <th>NO-KA c32 / c64</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="name"><strong>Spid3r AOT</strong><small>bare <code>debian:trixie-slim</code></small></td>
+            <td class="mono"><b>118.6</b></td>
+            <td class="mono"><b>51.7</b></td>
+            <td class="mono"><b>2.02 / 15.45 MiB</b></td>
+            <td class="mono"><b>1,286,146</b> <span class="badge pass">#1</span></td>
+            <td class="mono">4,117,175 <small class="dim">p99 0.635 ms (#1)</small></td>
+            <td class="mono">1,119,121<small class="dim">p99 0.165 ms</small></td>
+            <td class="mono">941,406<small class="dim">p99 0.185 ms</small></td>
+            <td class="mono">8,842<small class="dim">21.6&times; vs R0</small></td>
+            <td class="mono">65,460 / 155,876</td>
+          </tr>
+          <tr>
+            <td class="name"><strong>Spid3r VM</strong><small>Tier-0 + ORC JIT</small></td>
+            <td class="mono">3420.7<small class="dim">dev toolchain img</small></td>
+            <td class="mono"><b>23.1</b></td>
+            <td class="mono"><b>10.12 / 25.29 MiB</b></td>
+            <td class="mono">1,073,472</td>
+            <td class="mono">1,748,578 <small class="dim">p99 1.465 ms</small></td>
+            <td class="mono">997,417<small class="dim">p99 0.185 ms</small></td>
+            <td class="mono">612,831<small class="dim">p99 0.275 ms</small></td>
+            <td class="mono">3,463</td>
+            <td class="mono"><b>70,184</b> / 160,689</td>
+          </tr>
+          <tr>
+            <td class="name">Java ActiveJ<small>Temurin JRE 21</small></td>
+            <td class="mono">392.9</td>
+            <td class="mono">230.1</td>
+            <td class="mono">53.49 / 189.90 MiB</td>
+            <td class="mono">1,256,369</td>
+            <td class="mono">9,074,488 <small class="dim">p99 0.675 ms</small></td>
+            <td class="mono">1,155,447<small class="dim">p99 0.155 ms</small></td>
+            <td class="mono">1,095,968<small class="dim">p99 0.165 ms</small></td>
+            <td class="mono">12,542</td>
+            <td class="mono">40,542 / 156,209</td>
+          </tr>
+          <tr>
+            <td class="name">Java Netty<small>Temurin JRE 21</small></td>
+            <td class="mono">396.2</td>
+            <td class="mono">247.2</td>
+            <td class="mono">85.35 / 260.80 MiB</td>
+            <td class="mono">1,186,318</td>
+            <td class="mono">6,029,742 <small class="dim">p99 0.845 ms</small></td>
+            <td class="mono">1,171,387<small class="dim">p99 0.155 ms</small></td>
+            <td class="mono">1,076,078<small class="dim">p99 0.165 ms</small></td>
+            <td class="mono">11,853</td>
+            <td class="mono">42,697 / 151,611</td>
+          </tr>
+          <tr>
+            <td class="name">Java Undertow<small>Temurin JRE 21</small></td>
+            <td class="mono">396.4</td>
+            <td class="mono">259.6</td>
+            <td class="mono">63.29 / 212.10 MiB</td>
+            <td class="mono">1,231,560</td>
+            <td class="mono">6,593,896 <small class="dim">p99 0.845 ms</small></td>
+            <td class="mono">1,130,185<small class="dim">p99 0.165 ms</small></td>
+            <td class="mono">995,452<small class="dim">p99 0.205 ms</small></td>
+            <td class="mono">12,481</td>
+            <td class="mono">59,119 / 153,520</td>
+          </tr>
+          <tr>
+            <td class="name">Java Vert.x<small>Temurin JRE 21</small></td>
+            <td class="mono">400.8</td>
+            <td class="mono">291.7</td>
+            <td class="mono">94.30 / 256.20 MiB</td>
+            <td class="mono">1,214,238</td>
+            <td class="mono">5,560,578 <small class="dim">p99 0.835 ms</small></td>
+            <td class="mono">1,153,931<small class="dim">p99 0.155 ms</small></td>
+            <td class="mono">1,041,910<small class="dim">p99 0.175 ms</small></td>
+            <td class="mono">12,533</td>
+            <td class="mono">34,702 / 160,798</td>
+          </tr>
+          <tr>
+            <td class="name">Java Spring Boot<small>Temurin JRE 21</small></td>
+            <td class="mono">423.2</td>
+            <td class="mono">1,071.7</td>
+            <td class="mono">163.20 / 518.20 MiB</td>
+            <td class="mono">365,144</td>
+            <td class="mono">485,867 <small class="dim">p99 38.500 ms</small></td>
+            <td class="mono">316,881<small class="dim">p99 1.035 ms</small></td>
+            <td class="mono">254,440<small class="dim">p99 1.175 ms</small></td>
+            <td class="mono">9,538</td>
+            <td class="mono">52,962 / 126,113</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- SECTION 2: 64 MiB / 256 MiB MICROSERVICE CGROUP MATRIX -->
+    <h2 id="sec-cgroup"><span class="num">02</span>Cloud &amp; Kubernetes Microservice Density (64 MiB &amp; 256 MiB Cgroups)</h2>
+    <p class="section-lead">
+      Real production container limits with swap disabled (<code>--memory-swap == --memory</code>).
+      At <strong>64 MiB / 2 vCPU</strong>, Spid3r AOT and Spid3r VM serve hundreds of thousands of requests/sec in
+      <code>4.27&ndash;6.79 MiB</code> peak RAM while <strong>every Java 21 framework is OOMKilled (<code>exit 137</code>)</strong>.
+      Raw dataset: <a href="tools/bench/java_vs_spid3r/results/round6_cgroup_matrix.md"><code>round6_cgroup_matrix.{json,csv,md}</code></a>.
+    </p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Cgroup Tier</th>
+            <th>Stack</th>
+            <th>Status</th>
+            <th>Idle RSS</th>
+            <th>Peak RSS</th>
+            <th>Plaintext KA c64</th>
+            <th>JSON KA c64</th>
+            <th>p99 (Plain / JSON)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="mono">64 MiB / 2 vCPU</td>
+            <td class="name"><strong>Spid3r AOT</strong></td>
+            <td><span class="badge pass">OK</span></td>
+            <td class="mono"><b>1.37 MiB</b></td>
+            <td class="mono"><b>4.27 MiB</b></td>
+            <td class="mono"><b>446,386 req/s</b></td>
+            <td class="mono"><b>382,134 req/s</b></td>
+            <td class="mono">0.315 / 0.375 ms</td>
+          </tr>
+          <tr>
+            <td class="mono">64 MiB / 2 vCPU</td>
+            <td class="name"><strong>Spid3r VM</strong></td>
+            <td><span class="badge pass">OK</span></td>
+            <td class="mono"><b>5.98 MiB</b></td>
+            <td class="mono"><b>6.79 MiB</b></td>
+            <td class="mono">382,438 req/s</td>
+            <td class="mono">340,679 req/s</td>
+            <td class="mono">0.355 / 0.385 ms</td>
+          </tr>
+          <tr>
+            <td class="mono">64 MiB / 2 vCPU</td>
+            <td class="name">Java ActiveJ</td>
+            <td><span class="badge fail">OOMKilled (137)</span></td>
+            <td class="mono">40.22 MiB</td>
+            <td class="mono">56.68 MiB</td>
+            <td class="mono">471,374 (died on JSON)</td>
+            <td class="dim">&mdash;</td>
+            <td class="mono">0.535 / &mdash; ms</td>
+          </tr>
+          <tr>
+            <td class="mono">64 MiB / 2 vCPU</td>
+            <td class="name">Java Netty / Undertow / Vert.x</td>
+            <td><span class="badge fail">OOMKilled (137)</span></td>
+            <td class="mono">42.6&ndash;50.3 MiB</td>
+            <td class="mono">42.6&ndash;50.3 MiB</td>
+            <td class="dim">&mdash;</td>
+            <td class="dim">&mdash;</td>
+            <td class="dim">&mdash;</td>
+          </tr>
+          <tr>
+            <td class="mono">64 MiB / 2 vCPU</td>
+            <td class="name">Java Spring Boot</td>
+            <td><span class="badge fail">OOMKilled (137)</span></td>
+            <td class="mono">0.00 MiB</td>
+            <td class="mono">0.00 MiB</td>
+            <td class="dim">failed startup</td>
+            <td class="dim">&mdash;</td>
+            <td class="dim">&mdash;</td>
+          </tr>
+          <tr>
+            <td class="mono">256 MiB / 4 vCPU</td>
+            <td class="name"><strong>Spid3r AOT</strong></td>
+            <td><span class="badge pass">OK</span></td>
+            <td class="mono"><b>1.55 MiB</b></td>
+            <td class="mono"><b>6.64 MiB</b></td>
+            <td class="mono">867,299 req/s</td>
+            <td class="mono">746,094 req/s</td>
+            <td class="mono">0.175 / 0.235 ms</td>
+          </tr>
+          <tr>
+            <td class="mono">256 MiB / 4 vCPU</td>
+            <td class="name"><strong>Spid3r VM</strong></td>
+            <td><span class="badge pass">OK</span></td>
+            <td class="mono"><b>6.52 MiB</b></td>
+            <td class="mono"><b>7.63 MiB</b></td>
+            <td class="mono">676,385 req/s</td>
+            <td class="mono">626,539 req/s</td>
+            <td class="mono">0.225 / 0.235 ms</td>
+          </tr>
+          <tr>
+            <td class="mono">256 MiB / 4 vCPU</td>
+            <td class="name">Java ActiveJ / Undertow / Netty / Vert.x</td>
+            <td><span class="badge info">OK</span></td>
+            <td class="mono">44.1&ndash;54.3 MiB</td>
+            <td class="mono">85.7&ndash;126.6 MiB</td>
+            <td class="mono">896K&ndash;958K req/s</td>
+            <td class="mono">806K&ndash;866K req/s</td>
+            <td class="mono">0.165&ndash;0.185 / 0.195&ndash;0.245 ms</td>
+          </tr>
+          <tr>
+            <td class="mono">256 MiB / 4 vCPU</td>
+            <td class="name">Java Spring Boot</td>
+            <td><span class="badge warn">GC Thrashed</span></td>
+            <td class="mono">112.40 MiB</td>
+            <td class="mono">245.50 MiB</td>
+            <td class="dim">0 completed</td>
+            <td class="dim">0 completed</td>
+            <td class="dim">&mdash;</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="panel">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">
+        <div>
+          <h3 style="margin:0;">Interactive Cloud Node Pod-Density Estimator</h3>
+          <span class="dim">Calculated directly from measured 8-vCPU Peak Load RSS (<code>round6_final_7stack.json</code>)</span>
+        </div>
+        <div class="tabs" style="margin:0;" id="ramTierTabs">
+          <button type="button" class="tab-btn active" data-gb="1">1 GiB Node</button>
+          <button type="button" class="tab-btn" data-gb="4">4 GiB Node</button>
+          <button type="button" class="tab-btn" data-gb="16">16 GiB Node</button>
+        </div>
+      </div>
+      <div class="calc-grid" id="podCalcGrid"></div>
+    </div>
+
+    <!-- SECTION 3: 10.75M SOAK, CHAOS & BARE DEBIAN AUDIT -->
+    <h2 id="sec-soak"><span class="num">03</span>Production Reliability: 10.75M-Request Soak, Chaos &amp; Zero-Toolchain Audit</h2>
+    <p class="section-lead">
+      Sustained multi-million-request stress soak + hostile socket chaos against <code>spid3r-bench-aot</code> on bare
+      <code>debian:trixie-slim</code>. Raw dataset: <a href="tools/bench/java_vs_spid3r/results/round6_soak_chaos.md"><code>round6_soak_chaos.{json,md}</code></a>.
+    </p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Soak / Chaos / Audit Check</th>
+            <th>Volume</th>
+            <th>Measured Throughput / Latency</th>
+            <th>RSS &amp; YamGC State</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="name">Sustained KA <code>/json</code> (6s @ c64)</td>
+            <td class="mono">6,574,998 reqs</td>
+            <td class="mono">1,095,831 req/s &middot; p99 0.175 ms</td>
+            <td class="mono">13.46 MiB &middot; <code>gc_live=19</code></td>
+            <td><span class="badge pass">0 ERRORS</span></td>
+          </tr>
+          <tr>
+            <td class="name">Sustained KA <code>/echo-json</code> POST (4s @ c64)</td>
+            <td class="mono">3,697,160 reqs</td>
+            <td class="mono">924,286 req/s &middot; p99 0.205 ms</td>
+            <td class="mono">14.48 MiB &middot; <code>gc_live=19</code></td>
+            <td><span class="badge pass">0 ERRORS</span></td>
+          </tr>
+          <tr>
+            <td class="name">Sustained NO-KA <code>/plaintext</code> (3s @ c64)</td>
+            <td class="mono">474,395 reqs</td>
+            <td class="mono">158,126 req/s &middot; p99 0.705 ms</td>
+            <td class="mono">15.63 MiB &middot; <code>gc_live=20</code></td>
+            <td><span class="badge pass">0 ERRORS</span></td>
+          </tr>
+          <tr>
+            <td class="name">Chaos: 200 Abrupt <code>SO_LINGER=0</code> RSTs + 50 Slowloris</td>
+            <td class="mono">250 hostile sockets</td>
+            <td class="mono">active <code>/health</code> p50 0.329 ms</td>
+            <td class="mono">0 crashes &middot; 0 FD leaks</td>
+            <td><span class="badge pass">PASS</span></td>
+          </tr>
+          <tr>
+            <td class="name">Chaos: 420 Idle Keep-Alive + Active <code>/json</code> + 8-Thread Storm</td>
+            <td class="mono">420 idle + 1,280 storm</td>
+            <td class="mono">active <code>/json</code> p50 0.332 ms (20/20 wake)</td>
+            <td class="mono">End 18.28 MiB &middot; <code>gc_live=20</code></td>
+            <td><span class="badge pass">0 ERRORS</span></td>
+          </tr>
+          <tr>
+            <td class="name">Bare <code>debian:trixie-slim</code> <code>ldd</code> Audit</td>
+            <td class="mono"><code>spid3r_bench_aot</code></td>
+            <td class="mono">8 standard OS libs &middot; 0 LLVM/Z3/Rust/Clang</td>
+            <td class="mono">118.6 MiB total image</td>
+            <td><span class="badge pass">CLEAN</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>Round 0 &rarr; Round 6 Engineering Evolution (<code>spid3r-aot</code>)</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Metric (8 vCPU / 1 GiB)</th>
+            <th>Round 0 Baseline</th>
+            <th>Round 2 (Phase 1+2)</th>
+            <th>Round 6 (OPT-1..OPT-5)</th>
+            <th>Net Gain</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="name"><code>plaintext KA c128</code></td>
+            <td class="mono">248,844 req/s</td>
+            <td class="mono">1,278,496 req/s</td>
+            <td class="mono"><b>1,286,146 req/s</b></td>
+            <td class="mono"><span class="badge pass">5.17&times; (#1 overall)</span></td>
+          </tr>
+          <tr>
+            <td class="name"><code>plaintext pipe16 c64</code></td>
+            <td class="mono">52,150 req/s</td>
+            <td class="mono">4,190,232 req/s</td>
+            <td class="mono"><b>4,117,175 req/s</b></td>
+            <td class="mono"><span class="badge pass">78.95&times;</span></td>
+          </tr>
+          <tr>
+            <td class="name"><code>compute fib(28) c32</code></td>
+            <td class="mono">410 req/s</td>
+            <td class="mono">516 req/s</td>
+            <td class="mono"><b>8,842 req/s</b></td>
+            <td class="mono"><span class="badge pass">21.57&times;</span></td>
+          </tr>
+          <tr>
+            <td class="name">Peak Load RSS</td>
+            <td class="mono">162.40 MiB</td>
+            <td class="mono">18.47 MiB</td>
+            <td class="mono"><b>15.45 MiB</b></td>
+            <td class="mono"><span class="badge pass">10.51&times; lower RAM</span></td>
+          </tr>
+          <tr>
+            <td class="name"><code>strace</code> Syscalls (<code>ka_c32</code>)</td>
+            <td class="mono">242K <code>setsockopt</code>, 23K <code>futex</code></td>
+            <td class="mono">132K <code>recv</code>/<code>send</code>, 3 <code>futex</code></td>
+            <td class="mono"><b>148K <code>recv</code>/<code>send</code>, 3 <code>futex</code></b></td>
+            <td class="mono"><span class="badge pass">Zero per-req lock/opt</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- SECTION 4: CROSS-LANGUAGE COMPUTE & MICRO-SUITE -->
+    <h2 id="sec-lang"><span class="num">04</span>Cross-Language Compute, Cold Start &amp; Tier-1 JIT (vs Node.js, PHP, Python &amp; Rust)</h2>
+    <p class="section-lead">
+      Checksum-verified compute medians from <a href="benchmarks/json/compute-latest.json"><code>compute-latest.json</code></a>,
+      <a href="benchmarks/json/micro-suite.json"><code>micro-suite.json</code></a>, and
+      <a href="benchmarks/json/jit-suite.json"><code>jit-suite.json</code></a> on Intel Core Ultra 7 265K (full charts in
+      <a href="docs/html/benchmark.html"><code>docs/html/benchmark.html</code></a>).
+    </p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Workload</th>
+            <th>Spid3r AOT</th>
+            <th>Spid3r VM</th>
+            <th>Node.js (V8)</th>
+            <th>PHP</th>
+            <th>Python</th>
+            <th>Rust (<code>-O</code>)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="name">CLI / Empty Startup<small>Fresh OS process</small></td>
+            <td class="mono"><b>5.22 ms</b></td>
+            <td class="mono"><b>7.43 ms</b></td>
+            <td class="mono">28.41 ms</td>
+            <td class="mono">21.69 ms</td>
+            <td class="mono">15.34 ms</td>
+            <td class="dim">&mdash;</td>
+          </tr>
+          <tr>
+            <td class="name">Prime Counting (<code>&lt;50K</code>)<small>Phase 0 HLC compute</small></td>
+            <td class="mono"><b>1.74 ms</b> <span class="badge pass">1.06&times; vs V8</span></td>
+            <td class="mono">6.10 ms</td>
+            <td class="mono">1.84 ms</td>
+            <td class="dim">&mdash;</td>
+            <td class="dim">&mdash;</td>
+            <td class="mono">1.36 ms</td>
+          </tr>
+          <tr>
+            <td class="name">Map 100K Insert/Lookup<small>Phase 0 HLC compute</small></td>
+            <td class="mono"><b>0.61 ms</b> <span class="badge pass">2.86&times; vs V8</span></td>
+            <td class="mono">10.75 ms</td>
+            <td class="mono">1.74 ms</td>
+            <td class="dim">&mdash;</td>
+            <td class="dim">&mdash;</td>
+            <td class="dim">&mdash;</td>
+          </tr>
+          <tr>
+            <td class="name">JSON Encode / Decode<small>Phase 0 HLC compute</small></td>
+            <td class="mono"><b>21.06 ms</b></td>
+            <td class="mono">138.80 ms</td>
+            <td class="mono">18.03 ms</td>
+            <td class="dim">&mdash;</td>
+            <td class="dim">&mdash;</td>
+            <td class="dim">&mdash;</td>
+          </tr>
+          <tr>
+            <td class="name">2M Arithmetic Loop<small>Startup-adjusted micro-suite</small></td>
+            <td class="mono"><b>0.98 ms</b></td>
+            <td class="mono">20.15 ms</td>
+            <td class="mono">13.36 ms</td>
+            <td class="mono">17.44 ms</td>
+            <td class="mono">39.12 ms</td>
+            <td class="dim">&mdash;</td>
+          </tr>
+          <tr>
+            <td class="name">200K Method Dispatch<small>Startup-adjusted micro-suite</small></td>
+            <td class="mono"><b>2.40 ms</b></td>
+            <td class="mono">11.00 ms</td>
+            <td class="mono">4.50 ms</td>
+            <td class="mono">8.35 ms</td>
+            <td class="mono">5.66 ms</td>
+            <td class="dim">&mdash;</td>
+          </tr>
+          <tr>
+            <td class="name">10M Bitwise Mix (JIT)<small>Tier-0 vs ORC v2 LLJIT</small></td>
+            <td class="mono">112.93 ms</td>
+            <td class="mono"><b>42.30 ms</b> <span class="badge pass">77.8&times; JIT</span></td>
+            <td class="dim">&mdash;</td>
+            <td class="dim">&mdash;</td>
+            <td class="dim">&mdash;</td>
+            <td class="dim">&mdash;</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- SECTION 5: HONEST ENGINEERING TRADEOFFS -->
+    <h2 id="sec-tradeoffs"><span class="num">05</span>Honest Engineering Tradeoffs (Zero Hype)</h2>
+    <div class="grid-2">
+      <div class="panel">
+        <h3>Where Spid3r Excels Today</h3>
+        <ul>
+          <li><strong>Microservice &amp; Edge Density:</strong> <code>1.37&ndash;4.27 MiB</code> RSS inside <code>64 MiB</code> containers serving <code>446K req/s</code> where all 5 JVM stacks OOMKill, and <code>12.3&times;&ndash;33.6&times;</code> less RAM at 1 GiB.</li>
+          <li><strong>Non-Pipelined Real-World HTTP/1.1:</strong> <code>#1</code> overall on <code>plaintext KA c128</code> (<code>1.286M req/s</code>), <code>#1</code> on <code>pipe16 p99</code> (<code>0.635 ms</code>), and faster than all 5 Java stacks on <code>NO-KA c32</code>.</li>
+          <li><strong>Zero-Dep Core &amp; Slim Linux Deploy:</strong> Bare <code>debian:trixie-slim</code> AOT container (<code>118.6 MiB</code>, <code>0</code> LLVM/Rust/Clang runtime libs) with <code>51.7 ms</code> ready time.</li>
+          <li><strong>One Checked Language, 4 Backends:</strong> AST oracle, Tier-0/Tier-1 ORC v2 LLJIT VM, YamLLVM AOT, and <code>wasm32</code> share one frontend and differential test suite.</li>
+        </ul>
+      </div>
+      <div class="panel">
+        <h3>Transparent Limitations &amp; Tradeoffs</h3>
+        <ul>
+          <li><strong>Depth-16 Pipelining (<code>pipe16</code>):</strong> Java frameworks serving static <code>ByteBuf</code> objects reach <code>5.56M&ndash;9.07M req/s</code> vs Spid3r AOT's <code>4.12M req/s</code> (Spid3r builds dynamically-typed <code>req</code>/<code>resp</code> maps per call; 1 cutoff error occurred at the 5s timer boundary out of ~20.6M <code>pipe16</code> requests; <code>0</code> errors on all other workloads and 10.75M soak).</li>
+          <li><strong>Checked Safety Overhead:</strong> Both AOT and Tier-1 ORC JIT retain checked signed <code>int64</code> overflow, bounds checks, and safepoints — unlike unchecked C/Rust tight loops.</li>
+          <li><strong>VM Dev Container vs AOT Slim Image:</strong> The benchmark <code>spid3r-vm</code> container uses the full Rust/LLVM dev image (<code>3.42 GiB</code>); production slim deployments use <code>spid3r-aot</code> (<code>118.6 MiB</code>).</li>
+          <li><strong>Scoped Tier-1 JIT:</strong> Accelerates hot numeric loops, recursion, bitwise loops, and monomorphic leaf methods; deeply polymorphic workloads use YamLLVM AOT.</li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- SECTION 6: REPRODUCE & ARTIFACTS -->
+    <h2 id="sec-reproduce"><span class="num">06</span>Reproduce Locally &amp; Raw Artifact Index</h2>
+    <pre># 1. Containerized Spid3r vs Java 21 Suite (Docker)
+python tools/bench/java_vs_spid3r/run_suite.py --round round6_final_7stack --duration 5
+python tools/bench/java_vs_spid3r/run_cgroup_matrix.py --round round6_cgroup_matrix
+python tools/bench/java_vs_spid3r/run_soak_chaos.py --round round6_soak_chaos
+
+# 2. Host Cross-Language Compute, JIT &amp; Micro-Suite Benchmarks
+cargo build --release --features native
+./target/release/spid3r bench --gate --compare --runs 5
+python tools/bench/bench_report.py --verify-sync</pre>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Artifact</th>
+            <th>Contents</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td class="mono"><a href="docs/html/benchmark.html">docs/html/benchmark.html</a></td><td>Complete enterprise benchmark report (micro-suite charts, Tier-1 JIT, P-1/P-2 selfhost, footprint budgets, Java 21 Docker §08)</td></tr>
+          <tr><td class="mono"><a href="tools/bench/java_vs_spid3r/results/round6_final_7stack.md">tools/bench/java_vs_spid3r/results/round6_final_7stack.{json,csv,md}</a></td><td>Full 7-stack Spid3r vs Java 21 Docker results (<code>--cpus=8 --memory=1g</code>) &amp; <code>strace</code> profiles</td></tr>
+          <tr><td class="mono"><a href="tools/bench/java_vs_spid3r/results/round6_cgroup_matrix.md">tools/bench/java_vs_spid3r/results/round6_cgroup_matrix.{json,csv,md}</a></td><td>Microservice cgroup matrix (<code>64 MiB / 2 vCPU</code> &amp; <code>256 MiB / 4 vCPU</code>, swap disabled)</td></tr>
+          <tr><td class="mono"><a href="tools/bench/java_vs_spid3r/results/round6_soak_chaos.md">tools/bench/java_vs_spid3r/results/round6_soak_chaos.{json,md}</a></td><td>10.75M-request sustained soak, chaos suite, and bare <code>debian:trixie-slim</code> <code>ldd</code> audit</td></tr>
+          <tr><td class="mono"><a href="benchmarks/json/compute-latest.json">benchmarks/json/{micro-suite,jit-suite,compute-latest,footprint-budgets}.json</a></td><td>Checksum-verified host compute, JIT, startup, and binary size datasets</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </main>
+
+  <footer>
+    <span>Spid3r v1.6.0 &middot; Verified Engineering Benchmarks &middot; Zero Simulated Values</span>
+    <span><a href="README.md">README</a> &middot; <a href="docs/html/benchmark.html">Full Report</a> &middot; <a href="docs/html/doc.html">Docs</a> &middot; <a href="docs/html/playground.html">Playground</a></span>
+  </footer>
+
+  <script>
+    (function () {
+      var root = document.documentElement;
+      document.getElementById('themeBtn').addEventListener('click', function () {
+        var next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+        root.setAttribute('data-theme', next);
+        try { localStorage.setItem('spid3r-dev-theme', next); } catch (_) { }
+      });
+
+      var STACKS = [
+        { id: 'spid3r-aot', name: 'Spid3r AOT', sub: 'debian:trixie-slim', cls: 'fill-spid3r-aot',
+          ka128: 1286146, json: 1119121, echo: 941406, noka32: 65460, noka64: 155876, pipe16: 4117175, fib: 8842, rss: 15.45, ready: 51.7, image: 118.6 },
+        { id: 'spid3r-vm',  name: 'Spid3r VM',  sub: 'Tier-0 + ORC JIT',   cls: 'fill-spid3r-vm',
+          ka128: 1073472, json: 997417,  echo: 612831, noka32: 70184, noka64: 160689, pipe16: 1748578, fib: 3463, rss: 25.29, ready: 23.1, image: 3420.7 },
+        { id: 'activej',    name: 'Java ActiveJ', sub: 'Temurin JRE 21',   cls: 'fill-java',
+          ka128: 1256369, json: 1155447, echo: 1095968, noka32: 40542, noka64: 156209, pipe16: 9074488, fib: 12542, rss: 189.90, ready: 230.1, image: 392.9 },
+        { id: 'undertow',   name: 'Java Undertow', sub: 'Temurin JRE 21',  cls: 'fill-java',
+          ka128: 1231560, json: 1130185, echo: 995452,  noka32: 59119, noka64: 153520, pipe16: 6593896, fib: 12481, rss: 212.10, ready: 259.6, image: 396.4 },
+        { id: 'vertx',      name: 'Java Vert.x',  sub: 'Temurin JRE 21',   cls: 'fill-java',
+          ka128: 1214238, json: 1153931, echo: 1041910, noka32: 34702, noka64: 160798, pipe16: 5560578, fib: 12533, rss: 256.20, ready: 291.7, image: 400.8 },
+        { id: 'netty',      name: 'Java Netty',   sub: 'Temurin JRE 21',   cls: 'fill-java',
+          ka128: 1186318, json: 1171387, echo: 1076078, noka32: 42697, noka64: 151611, pipe16: 6029742, fib: 11853, rss: 260.80, ready: 247.2, image: 396.2 },
+        { id: 'springboot', name: 'Java Spring Boot', sub: 'Temurin JRE 21', cls: 'fill-spring',
+          ka128: 365144,  json: 316881,  echo: 254440,  noka32: 52962, noka64: 126113, pipe16: 485867,  fib: 9538,  rss: 518.20, ready: 1071.7, image: 423.2 }
+      ];
+
+      var METRICS = {
+        ka128:  { title: 'plaintext KA c128 (req/s \u2014 higher is better)', unit: 'req/s', lowerBetter: false },
+        json:   { title: 'json KA c64 (req/s \u2014 higher is better)', unit: 'req/s', lowerBetter: false },
+        echo:   { title: 'echo-json POST c64 (req/s \u2014 higher is better)', unit: 'req/s', lowerBetter: false },
+        noka32: { title: 'NO-KA c32 New-Connection Churn (req/s \u2014 higher is better)', unit: 'req/s', lowerBetter: false },
+        noka64: { title: 'NO-KA c64 New-Connection Churn (req/s \u2014 higher is better)', unit: 'req/s', lowerBetter: false },
+        pipe16: { title: 'plaintext pipe16 c64 Pipelined (req/s \u2014 higher is better)', unit: 'req/s', lowerBetter: false },
+        fib:    { title: 'compute fib(28) c32 CPU-Bound (req/s \u2014 higher is better)', unit: 'req/s', lowerBetter: false },
+        rss:    { title: 'Peak Load RSS Memory (MiB \u2014 lower is better)', unit: 'MiB', lowerBetter: true },
+        ready:  { title: 'Post-Start Ready Latency (ms \u2014 lower is better)', unit: 'ms', lowerBetter: true },
+        image:  { title: 'Docker Image Size (MiB \u2014 lower is better)', unit: 'MiB', lowerBetter: true }
+      };
+
+      function fmtVal(v, unit) {
+        if (unit === 'req/s') return v.toLocaleString('en-US') + ' req/s';
+        return v.toFixed(unit === 'ms' ? 1 : 2) + ' ' + unit;
+      }
+
+      function renderJavaChart(key) {
+        var meta = METRICS[key];
+        document.getElementById('javaChartTitle').textContent = meta.title;
+        var sorted = STACKS.slice().sort(function (a, b) {
+          return meta.lowerBetter ? (a[key] - b[key]) : (b[key] - a[key]);
+        });
+        var maxV = Math.max.apply(null, sorted.map(function (s) { return s[key]; }));
+        var best = sorted[0][key];
+        var container = document.getElementById('javaBarChart');
+        container.innerHTML = sorted.map(function (s, idx) {
+          var pct = Math.max(2.5, (s[key] / maxV) * 100);
+          var tag = idx === 0 ? '<span class="badge pass">#1</span>' : (
+            meta.lowerBetter
+              ? '<small>' + (s[key] / best).toFixed(1) + '&times; of #1</small>'
+              : '<small>' + ((s[key] / best) * 100).toFixed(1) + '% of #1</small>'
+          );
+          return '<div class="bar-row">' +
+            '<div class="bar-name">' + s.name + '<small>' + s.sub + '</small></div>' +
+            '<div class="bar-track"><div class="bar-fill ' + s.cls + '" style="width:' + pct.toFixed(2) + '%"></div></div>' +
+            '<div class="bar-val"><b>' + fmtVal(s[key], meta.unit) + '</b> ' + tag + '</div>' +
+            '</div>';
+        }).join('');
+      }
+
+      document.querySelectorAll('#javaMetricTabs .tab-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          document.querySelectorAll('#javaMetricTabs .tab-btn').forEach(function (b) { b.classList.remove('active'); });
+          btn.classList.add('active');
+          renderJavaChart(btn.getAttribute('data-key'));
+        });
+      });
+      renderJavaChart('ka128');
+
+      function renderPodCalc(gb) {
+        var mib = gb * 1024;
+        var ordered = STACKS.slice().sort(function (a, b) { return a.rss - b.rss; });
+        var grid = document.getElementById('podCalcGrid');
+        grid.innerHTML = ordered.map(function (s, idx) {
+          var pods = Math.floor(mib / s.rss);
+          var winCls = idx < 2 ? ' win' : '';
+          return '<div class="calc-tile' + winCls + '">' +
+            '<div class="ct-name">' + s.name + '</div>' +
+            '<div class="ct-pods">' + pods.toLocaleString('en-US') + ' pods</div>' +
+            '<div class="ct-sub">@ ' + s.rss.toFixed(2) + ' MiB peak RSS</div>' +
+            '</div>';
+        }).join('');
+      }
+
+      document.querySelectorAll('#ramTierTabs .tab-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          document.querySelectorAll('#ramTierTabs .tab-btn').forEach(function (b) { b.classList.remove('active'); });
+          btn.classList.add('active');
+          renderPodCalc(parseInt(btn.getAttribute('data-gb'), 10));
+        });
+      });
+      renderPodCalc(1);
+    })();
+  </script>
+</body>
+</html>

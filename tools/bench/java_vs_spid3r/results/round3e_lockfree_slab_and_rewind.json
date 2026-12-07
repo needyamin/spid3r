@@ -1,0 +1,278 @@
+{
+  "round": "round3e_lockfree_slab_and_rewind",
+  "timestamp_utc": "2026-12-06T22:05:48.144985+00:00",
+  "cpus": "8",
+  "memory": "1g",
+  "duration_s": 4,
+  "warmup_s": 1,
+  "build": {
+    "spid3r_aot_meta": {
+      "aot_build_ms": 1796594671128,
+      "aot_bin_bytes": 4716056,
+      "ldd_lib_count": 8,
+      "ldd_libs": [
+        "libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x00007aa746218000)",
+        "libssl.so.3 => /lib/x86_64-linux-gnu/libssl.so.3 (0x00007aa746108000)",
+        "libcrypto.so.3 => /lib/x86_64-linux-gnu/libcrypto.so.3 (0x00007aa745aca000)",
+        "libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x00007aa745a9d000)",
+        "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007aa7458a7000)",
+        "/lib64/ld-linux-x86-64.so.2 (0x00007aa74679c000)",
+        "libz.so.1 => /lib/x86_64-linux-gnu/libz.so.1 (0x00007aa745887000)",
+        "libzstd.so.1 => /lib/x86_64-linux-gnu/libzstd.so.1 (0x00007aa7457bd000)"
+      ],
+      "forbidden_libs": []
+    },
+    "spid3r-aot": {
+      "image": "spid3r-bench-aot:latest",
+      "docker_build_ms": 962.1,
+      "image_bytes": 124357324,
+      "image_mib": 118.6
+    }
+  },
+  "stacks": [
+    {
+      "name": "spid3r-aot",
+      "image": "spid3r-bench-aot:latest",
+      "cpus": "8",
+      "memory": "1g",
+      "cold_start_ms": 328.2,
+      "proc_start_ms": 54.4,
+      "idle_rss_mib": 4.55,
+      "peak_rss_mib": 18.31,
+      "endpoints_verified": true,
+      "slim_audit": "CLEAN_ZERO_TOOLCHAIN",
+      "workloads": {
+        "plaintext_ka_c64": {
+          "rps": 1217277.9,
+          "ok_2xx": 4869131,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 827752270,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.045,
+          "p95_ms": 0.105,
+          "p99_ms": 0.145,
+          "max_ms": 9.652,
+          "rss_mib": 14.3
+        },
+        "plaintext_ka_c128": {
+          "rps": 1225007.6,
+          "ok_2xx": 4900045,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 833007650,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.095,
+          "p95_ms": 0.185,
+          "p99_ms": 0.295,
+          "max_ms": 8.706,
+          "rss_mib": 14.84
+        },
+        "plaintext_pipe16_c64": {
+          "rps": 3958754.9,
+          "ok_2xx": 15835072,
+          "status_other": 0,
+          "errors": 1,
+          "bytes_rx": 2691962230,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.245,
+          "p95_ms": 0.435,
+          "p99_ms": 0.555,
+          "max_ms": 4.361,
+          "rss_mib": 15.2
+        },
+        "json_ka_c64": {
+          "rps": 1106465.5,
+          "ok_2xx": 4425876,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 1040080860,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.055,
+          "p95_ms": 0.115,
+          "p99_ms": 0.165,
+          "max_ms": 1.128,
+          "rss_mib": 15.23
+        },
+        "users_param_c64": {
+          "rps": 1033537.0,
+          "ok_2xx": 4134158,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 954990498,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.055,
+          "p95_ms": 0.125,
+          "p99_ms": 0.185,
+          "max_ms": 2.1,
+          "rss_mib": 15.24
+        },
+        "echo_json_post_c64": {
+          "rps": 945951.7,
+          "ok_2xx": 3783817,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 836223557,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.055,
+          "p95_ms": 0.145,
+          "p99_ms": 0.195,
+          "max_ms": 1.442,
+          "rss_mib": 15.93
+        },
+        "compute_fib28_c32": {
+          "rps": 7848.3,
+          "ok_2xx": 31396,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 6090824,
+          "elapsed_s": 4.0,
+          "p50_ms": 3.605,
+          "p95_ms": 7.975,
+          "p99_ms": 10.5,
+          "max_ms": 12.59,
+          "rss_mib": 15.96
+        },
+        "noka_c32": {
+          "rps": 80330.0,
+          "ok_2xx": 321418,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 53033970,
+          "elapsed_s": 4.001,
+          "p50_ms": 0.155,
+          "p95_ms": 0.475,
+          "p99_ms": 4.785,
+          "max_ms": 10.054,
+          "rss_mib": 18.31
+        },
+        "noka_c64": {
+          "rps": 158150.0,
+          "ok_2xx": 632607,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 104380155,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.325,
+          "p95_ms": 0.465,
+          "p99_ms": 0.665,
+          "max_ms": 4.646,
+          "rss_mib": 17.82
+        }
+      },
+      "idle_300_probe": {
+        "idle_opened": 300,
+        "idle_target": 300,
+        "probes_ok": 20,
+        "probes_total": 20,
+        "probe_p50_ms": 0.124,
+        "probe_max_ms": 0.309,
+        "wake_ok": true
+      }
+    }
+  ],
+  "spid3r_syscall_profile": {
+    "ka_c32": {
+      "load": {
+        "rps": 47917.8,
+        "ok_2xx": 95838,
+        "status_other": 0,
+        "errors": 0,
+        "bytes_rx": 16292460,
+        "elapsed_s": 2.0,
+        "p50_ms": 0.645,
+        "p95_ms": 1.135,
+        "p99_ms": 1.385,
+        "max_ms": 3.487
+      },
+      "strace_top": [
+        "% time     seconds  usecs/call     calls    errors syscall",
+        "------ ----------- ----------- --------- --------- ------------------",
+        " 48.20    7.988641          56    142068           sendto",
+        " 37.88    6.279249          44    142068           recvfrom",
+        " 13.35    2.212945          44     50077         1 epoll_wait",
+        "  0.51    0.084788          49      1702           mprotect",
+        "  0.02    0.003842          96        40         8 accept4",
+        "  0.01    0.002421          60        40           epoll_ctl",
+        "  0.00    0.000638          14        44           close",
+        "  0.00    0.000397          33        12           brk",
+        "  0.00    0.000365         121         3         1 futex",
+        "  0.00    0.000364          52         7           clone",
+        "  0.00    0.000205           8        24           rt_sigprocmask",
+        "  0.00    0.000200           8        24           setsockopt",
+        "  0.00    0.000160           3        52           mmap",
+        "  0.00    0.000109          12         9           munmap",
+        "  0.00    0.000095          11         8           socket",
+        "  0.00    0.000079           9         8           epoll_create1"
+      ]
+    },
+    "json_c32": {
+      "load": {
+        "rps": 48562.7,
+        "ok_2xx": 97128,
+        "status_other": 0,
+        "errors": 0,
+        "bytes_rx": 22436568,
+        "elapsed_s": 2.0,
+        "p50_ms": 0.625,
+        "p95_ms": 1.295,
+        "p99_ms": 1.495,
+        "max_ms": 2.424
+      },
+      "strace_top": [
+        "% time     seconds  usecs/call     calls    errors syscall",
+        "------ ----------- ----------- --------- --------- ------------------",
+        " 48.18    6.685576          49    135521           sendto",
+        " 38.66    5.364389          39    135521           recvfrom",
+        " 12.46    1.728921          40     42515         1 epoll_wait",
+        "  0.65    0.090019          41      2169           mprotect",
+        "  0.01    0.001629          40        40         8 accept4",
+        "  0.01    0.001062          66        16         6 futex",
+        "  0.01    0.001045          26        40           epoll_ctl",
+        "  0.01    0.000837          19        44           close",
+        "  0.00    0.000455          65         7           clone",
+        "  0.00    0.000448          34        13           brk",
+        "  0.00    0.000266          11        24           rt_sigprocmask",
+        "  0.00    0.000263           5        52           mmap",
+        "  0.00    0.000234           9        24           setsockopt",
+        "  0.00    0.000137          17         8           epoll_create1",
+        "  0.00    0.000108          13         8           rseq",
+        "  0.00    0.000104           3        33        21 openat"
+      ]
+    },
+    "noka_c32": {
+      "load": {
+        "rps": 15383.9,
+        "ok_2xx": 30783,
+        "status_other": 0,
+        "errors": 0,
+        "bytes_rx": 5079195,
+        "elapsed_s": 2.001,
+        "p50_ms": 1.565,
+        "p95_ms": 4.925,
+        "p99_ms": 7.675,
+        "max_ms": 13.43
+      },
+      "strace_top": [
+        "% time     seconds  usecs/call     calls    errors syscall",
+        "------ ----------- ----------- --------- --------- ------------------",
+        " 27.44    3.830272         121     31434         1 epoll_wait",
+        " 17.40    2.428241          37     64230     18245 accept4",
+        " 16.19    2.259372          49     45997           close",
+        " 14.97    2.089367          45     45968           sendto",
+        " 11.77    1.642905          35     45993           epoll_ctl",
+        " 11.64    1.625165          35     45985           recvfrom",
+        "  0.58    0.080417          40      1988           mprotect",
+        "  0.00    0.000649          12        52           mmap",
+        "  0.00    0.000428          61         7           clone",
+        "  0.00    0.000381          29        13           brk",
+        "  0.00    0.000381          11        33        21 openat",
+        "  0.00    0.000292          48         6         3 futex",
+        "  0.00    0.000271          11        24           setsockopt",
+        "  0.00    0.000193           8        24           rt_sigprocmask",
+        "  0.00    0.000111          13         8           epoll_create1",
+        "  0.00    0.000105          11         9           munmap"
+      ]
+    }
+  }
+}

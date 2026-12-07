@@ -104,7 +104,9 @@ fn numbers(v: &Value, who: &str) -> Result<Vec<f64>, String> {
 }
 
 fn vector_value(data: Vec<f64>) -> Value {
-    Value::Vector(new_ref(crate::value::collections::VectorData { data }))
+    Value::Vector(crate::value::new_acyclic_ref(
+        crate::value::collections::VectorData { data },
+    ))
 }
 
 fn result_map(re: Vec<f64>, im: Vec<f64>) -> Value {

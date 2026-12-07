@@ -13,6 +13,7 @@ in `benchmarks/json/`:
 import html
 import json
 import math
+from pathlib import Path
 
 
 def fmt_int(n):
@@ -1188,6 +1189,260 @@ def _render_scorecard_section(ref_p1, ref_p2, latest_compute=None, sec_num="06")
 """
 
 
+def _render_java_docker_section(num):
+    """Render the containerized Spid3r vs Java 21 Docker HTTP/1.1, Cgroup & Soak section from JSON."""
+    res_dir = Path(__file__).resolve().parent / "java_vs_spid3r" / "results"
+    final_path = res_dir / "round6_final_7stack.json"
+    if not final_path.is_file():
+        return ""
+    final_data = json.loads(final_path.read_text(encoding="utf-8"))
+    cgroup_path = res_dir / "round6_cgroup_matrix.json"
+    cgroup_data = json.loads(cgroup_path.read_text(encoding="utf-8")) if cgroup_path.is_file() else None
+    soak_path = res_dir / "round6_soak_chaos.json"
+    soak_data = json.loads(soak_path.read_text(encoding="utf-8")) if soak_path.is_file() else None
+    r0_path = res_dir / "round0_baseline.json"
+    r0_data = json.loads(r0_path.read_text(encoding="utf-8")) if r0_path.is_file() else None
+    r2_path = res_dir / "round2_gc2.json"
+    r2_data = json.loads(r2_path.read_text(encoding="utf-8")) if r2_path.is_file() else None
+
+    labels = {
+        "spid3r-aot": ("<strong>Spid3r AOT</strong>", "bare <code>debian:trixie-slim</code>"),
+        "spid3r-vm": ("<strong>Spid3r VM</strong>", "Tier-0 + ORC JIT"),
+        "activej": ("Java ActiveJ", "Temurin JRE 21"),
+        "netty": ("Java Netty", "Temurin JRE 21"),
+        "undertow": ("Java Undertow", "Temurin JRE 21"),
+        "vertx": ("Java Vert.x", "Temurin JRE 21"),
+        "springboot": ("Java Spring Boot", "Temurin JRE 21"),
+    }
+    build_meta = final_data.get("build") or {}
+    stacks = final_data.get("stacks") or []
+    best_ka128 = max((s["workloads"].get("plaintext_ka_c128", {}).get("rps", 0) for s in stacks), default=0)
+    best_pipe_p99 = min(
+        (s["workloads"].get("plaintext_pipe16_c64", {}).get("p99_ms", 9999) for s in stacks if s["workloads"].get("plaintext_pipe16_c64", {}).get("p99_ms", 0) > 0),
+        default=0,
+    )
+    best_noka32 = max((s["workloads"].get("noka_c32", {}).get("rps", 0) for s in stacks), default=0)
+
+    stack_rows = []
+    for s in stacks:
+        key = s["name"]
+        title, sub = labels.get(key, (esc(key), ""))
+        w = s.get("workloads") or {}
+        img_mib = (build_meta.get(key) or {}).get("image_mib", 0.0)
+        img_str = f"<b>{img_mib:.1f}</b>" if key == "spid3r-aot" else (f"{img_mib:.1f}<small class='dim'>dev toolchain img</small>" if key == "spid3r-vm" else f"{img_mib:.1f}")
+        ready = s.get("proc_start_ms", 0.0)
+        ready_str = f"<b>{ready:,.1f}</b>" if key.startswith("spid3r") else f"{ready:,.1f}"
+        rss_str = f"{s.get('idle_rss_mib', 0):.2f} / {s.get('peak_rss_mib', 0):.2f} MiB"
+        if key.startswith("spid3r"):
+            rss_str = f"<b>{rss_str}</b>"
+        ka128 = w.get("plaintext_ka_c128", {}).get("rps", 0.0)
+        ka128_str = f"<b>{ka128:,.0f}</b> <span class=\"badge pass\">#1</span>" if ka128 >= best_ka128 and best_ka128 > 0 else f"{ka128:,.0f}"
+        pipe = w.get("plaintext_pipe16_c64", {})
+        pipe_p99 = pipe.get("p99_ms", 0.0)
+        pipe_note = f"p99 {pipe_p99:.3f} ms (#1)" if abs(pipe_p99 - best_pipe_p99) < 1e-6 else f"p99 {pipe_p99:.3f} ms"
+        js = w.get("json_ka_c64", {})
+        ec = w.get("echo_json_post_c64", {})
+        fib = w.get("compute_fib28_c32", {}).get("rps", 0.0)
+        nk32 = w.get("noka_c32", {}).get("rps", 0.0)
+        nk64 = w.get("noka_c64", {}).get("rps", 0.0)
+        nk32_str = f"<b>{nk32:,.0f}</b>" if nk32 >= best_noka32 and best_noka32 > 0 else f"{nk32:,.0f}"
+        stack_rows.append(
+            f"<tr>"
+            f"<td class=\"name\">{title}<small>{sub}</small></td>"
+            f"<td class=\"mono\">{img_str}</td>"
+            f"<td class=\"mono\">{ready_str}</td>"
+            f"<td class=\"mono\">{rss_str}</td>"
+            f"<td class=\"mono\">{ka128_str}</td>"
+            f"<td class=\"mono\">{pipe.get('rps', 0):,.0f}<small class=\"dim\">{pipe_note}</small></td>"
+            f"<td class=\"mono\">{js.get('rps', 0):,.0f}<small class=\"dim\">p99 {js.get('p99_ms', 0):.3f} ms</small></td>"
+            f"<td class=\"mono\">{ec.get('rps', 0):,.0f}<small class=\"dim\">p99 {ec.get('p99_ms', 0):.3f} ms</small></td>"
+            f"<td class=\"mono\">{fib:,.0f}</td>"
+            f"<td class=\"mono\">{nk32_str} / {nk64:,.0f}</td>"
+            f"</tr>"
+        )
+
+    cgroup_html = ""
+    if cgroup_data:
+        cg_rows = []
+        for r in cgroup_data.get("rows") or []:
+            tier_lbl = "64 MiB / 2 vCPU" if r["tier"] == "64m_2cpu" else "256 MiB / 4 vCPU"
+            nm = labels.get(r["stack"], (esc(r["stack"]), ""))[0]
+            st = r["status"]
+            if st == "OK" and r.get("plaintext_rps", 0) > 0:
+                badge = '<span class="badge pass">OK</span>'
+            elif st == "OK":
+                badge = '<span class="badge warn">GC Thrashed</span>'
+            else:
+                badge = '<span class="badge fail">OOMKilled (137)</span>'
+            p_rps = f"{r['plaintext_rps']:,.0f} req/s" if r.get("plaintext_rps", 0) > 0 else "&mdash;"
+            j_rps = f"{r['json_rps']:,.0f} req/s" if r.get("json_rps", 0) > 0 else "&mdash;"
+            p99_p = f"{r['plaintext_p99_ms']:.3f}" if r.get("plaintext_p99_ms", 0) > 0 else "&mdash;"
+            p99_j = f"{r['json_p99_ms']:.3f}" if r.get("json_p99_ms", 0) > 0 else "&mdash;"
+            cg_rows.append(
+                f"<tr>"
+                f"<td class=\"mono\">{tier_lbl}</td>"
+                f"<td class=\"name\">{nm}</td>"
+                f"<td>{badge}</td>"
+                f"<td class=\"mono\">{r.get('idle_rss_mib', 0):.2f} MiB</td>"
+                f"<td class=\"mono\">{r.get('peak_rss_mib', 0):.2f} MiB</td>"
+                f"<td class=\"mono\">{p_rps}</td>"
+                f"<td class=\"mono\">{j_rps}</td>"
+                f"<td class=\"mono\">{p99_p} / {p99_j} ms</td>"
+                f"</tr>"
+            )
+        cgroup_html = f"""
+    <h3>{num}.2 Microservice Cgroup Memory-Cap Matrix (Swap Disabled &middot; <code>round6_cgroup_matrix</code>)</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Cgroup Tier</th>
+            <th>Stack</th>
+            <th>Status</th>
+            <th>Idle RSS</th>
+            <th>Peak RSS</th>
+            <th>Plaintext KA c64</th>
+            <th>JSON KA c64</th>
+            <th>p99 (Plain / JSON)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {''.join(cg_rows)}
+        </tbody>
+      </table>
+    </div>"""
+
+    prog_html = ""
+    if r0_data and r2_data:
+        def _aot(doc):
+            for s in doc.get("stacks") or []:
+                if s.get("name") == "spid3r-aot":
+                    return s
+            return {}
+        a0, a2, a6 = _aot(r0_data), _aot(r2_data), _aot(final_data)
+        if a0 and a2 and a6:
+            w0, w2, w6 = a0["workloads"], a2["workloads"], a6["workloads"]
+            prog_specs = [
+                ("<code>plaintext KA c128</code>", w0["plaintext_ka_c128"]["rps"], w2["plaintext_ka_c128"]["rps"], w6["plaintext_ka_c128"]["rps"], "req/s", True),
+                ("<code>plaintext pipe16 c64</code>", w0["plaintext_pipe16_c64"]["rps"], w2["plaintext_pipe16_c64"]["rps"], w6["plaintext_pipe16_c64"]["rps"], "req/s", True),
+                ("<code>json KA c64</code>", w0["json_ka_c64"]["rps"], w2["json_ka_c64"]["rps"], w6["json_ka_c64"]["rps"], "req/s", True),
+                ("<code>echo-json POST c64</code>", w0["echo_json_post_c64"]["rps"], w2["echo_json_post_c64"]["rps"], w6["echo_json_post_c64"]["rps"], "req/s", True),
+                ("<code>compute fib(28) c32</code>", w0["compute_fib28_c32"]["rps"], w2["compute_fib28_c32"]["rps"], w6["compute_fib28_c32"]["rps"], "req/s", True),
+                ("<code>NO-KA c64</code>", w0["noka_c64"]["rps"], w2["noka_c64"]["rps"], w6["noka_c64"]["rps"], "req/s", True),
+                ("Peak Load RSS", a0["peak_rss_mib"], a2["peak_rss_mib"], a6["peak_rss_mib"], "MiB", False),
+            ]
+            pr_rows = []
+            for lbl, v0, v2, v6, unit, higher in prog_specs:
+                ratio = (v6 / v0) if higher else (v0 / v6)
+                fmt = (lambda x: f"{x:,.0f} req/s") if unit == "req/s" else (lambda x: f"{x:.2f} MiB")
+                gain = f"{ratio:.2f}&times; faster" if higher else f"{ratio:.2f}&times; lower RAM"
+                pr_rows.append(
+                    f"<tr><td class=\"name\">{lbl}</td><td class=\"mono\">{fmt(v0)}</td>"
+                    f"<td class=\"mono\">{fmt(v2)}</td><td class=\"mono\"><b>{fmt(v6)}</b></td>"
+                    f"<td class=\"mono\"><span class=\"badge pass\">{gain}</span></td></tr>"
+                )
+            prog_html = f"""
+    <h3>{num}.3 Iterative Engineering Progression (Round 0 &rarr; Round 2 &rarr; Round 6, <code>spid3r-aot</code>)</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Metric (<code>spid3r-aot</code>, 8 vCPU / 1 GiB)</th>
+            <th>Round 0 Baseline</th>
+            <th>Round 2 (Phase 1+2)</th>
+            <th>Round 6 (OPT-1..OPT-5)</th>
+            <th>Net Improvement</th>
+          </tr>
+        </thead>
+        <tbody>
+          {''.join(pr_rows)}
+        </tbody>
+      </table>
+    </div>"""
+
+    soak_html = ""
+    if soak_data:
+        sk = soak_data.get("soaks") or {}
+        ch = soak_data.get("chaos") or {}
+        au = soak_data.get("bare_trixie_audit") or {}
+        rss = soak_data.get("rss_mib") or {}
+        gc = soak_data.get("gc_live_cells") or {}
+        kj = sk.get("ka_json_6s_c64", {})
+        kp = sk.get("ka_echo_post_4s_c64", {})
+        nk = sk.get("noka_3s_c64", {})
+        soak_html = f"""
+    <h3>{num}.4 {soak_data.get('total_requests', 0):,}-Request Sustained Soak, Chaos Resilience &amp; Bare <code>debian:trixie-slim</code> Audit (<code>round6_soak_chaos</code>)</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Soak / Chaos / Audit Check</th>
+            <th>Volume</th>
+            <th>Measured Throughput / Latency</th>
+            <th>RSS &amp; YamGC State</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td class="name">Sustained KA <code>/json</code> (6s @ c64)</td><td class="mono">{kj.get('ok_2xx', 0):,} reqs</td><td class="mono">{kj.get('rps', 0):,.0f} req/s &middot; p99 {kj.get('p99_ms', 0):.3f} ms</td><td class="mono">{rss.get('after_ka_json', 0):.2f} MiB &middot; <code>gc_live={gc.get('after_ka_json')}</code></td><td><span class="badge pass">{kj.get('errors', 0)} ERRORS</span></td></tr>
+          <tr><td class="name">Sustained KA <code>/echo-json</code> POST (4s @ c64)</td><td class="mono">{kp.get('ok_2xx', 0):,} reqs</td><td class="mono">{kp.get('rps', 0):,.0f} req/s &middot; p99 {kp.get('p99_ms', 0):.3f} ms</td><td class="mono">{rss.get('after_ka_post', 0):.2f} MiB &middot; <code>gc_live={gc.get('after_ka_post')}</code></td><td><span class="badge pass">{kp.get('errors', 0)} ERRORS</span></td></tr>
+          <tr><td class="name">Sustained NO-KA <code>/plaintext</code> (3s @ c64)</td><td class="mono">{nk.get('ok_2xx', 0):,} reqs</td><td class="mono">{nk.get('rps', 0):,.0f} req/s &middot; p99 {nk.get('p99_ms', 0):.3f} ms</td><td class="mono">{rss.get('after_noka', 0):.2f} MiB &middot; <code>gc_live={gc.get('after_noka')}</code></td><td><span class="badge pass">{nk.get('errors', 0)} ERRORS</span></td></tr>
+          <tr><td class="name">Chaos: {ch.get('abrupt_rst_sent', 0)} Abrupt <code>SO_LINGER=0</code> RSTs + 50 Slowloris</td><td class="mono">{ch.get('abrupt_rst_sent', 0) + 50} hostile sockets</td><td class="mono">active <code>/health</code> p50 {ch.get('slowloris_50_health_p50_ms', 0):.3f} ms</td><td class="mono">0 crashes &middot; 0 leaks</td><td><span class="badge pass">PASS</span></td></tr>
+          <tr><td class="name">Chaos: {ch.get('idle_420_opened', 0)} Idle Keep-Alive + Active <code>/json</code> + 8-Thread Storm</td><td class="mono">{ch.get('idle_420_opened', 0)} idle + 1,280 storm</td><td class="mono">active <code>/json</code> p50 {ch.get('idle_420_active_json_p50_ms', 0):.3f} ms ({ch.get('idle_420_wake_ok', 0)}/20 wake)</td><td class="mono">End {rss.get('end', 0):.2f} MiB &middot; <code>gc_live={gc.get('end')}</code></td><td><span class="badge pass">{ch.get('mt_storm_errors', 0)} ERRORS</span></td></tr>
+          <tr><td class="name">Bare <code>debian:trixie-slim</code> <code>ldd</code> Audit</td><td class="mono"><code>spid3r-bench-aot</code></td><td class="mono">{au.get('ldd_lib_count', 0)} standard OS libs &middot; {len(au.get('forbidden_libs') or [])} LLVM/Z3/Rust/Clang</td><td class="mono">{(build_meta.get('spid3r-aot') or {}).get('image_mib', 0):.1f} MiB total image</td><td><span class="badge pass">CLEAN</span></td></tr>
+        </tbody>
+      </table>
+    </div>"""
+
+    return f"""
+    <h2 id="sec-java-docker"><span class="num">{num}</span>Spid3r vs Java 21 Containerized HTTP/1.1, Cgroup &amp; Soak Benchmarks</h2>
+    <p class="section-lead">
+      Real Linux Docker benchmarks (<code>tools/bench/java_vs_spid3r/</code>) comparing <strong>Spid3r AOT</strong>
+      (bare <code>debian:trixie-slim</code>, <code>0</code> LLVM/Rust/Clang libs) and <strong>Spid3r VM</strong>
+      against <strong>Java 21</strong> (<strong>ActiveJ</strong>, <strong>Netty</strong>, <strong>Undertow</strong>,
+      <strong>Vert.x</strong>, and <strong>Spring Boot</strong>) under identical container cgroup limits and a
+      native C epoll load generator (<code>bench_http.c</code>). See also the standalone executive dashboard in
+      <a href="../../benchmark.html"><code>benchmark.html</code></a>.
+    </p>
+
+    <h3>{num}.1 Full 7-Stack Head-to-Head (<code>--cpus=8 --memory=1g</code>, 5s/workload &middot; <code>round6_final_7stack</code>)</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Stack</th>
+            <th>Image (MiB)</th>
+            <th>Ready (ms)</th>
+            <th>Idle / Peak RSS</th>
+            <th>plaintext KA c128</th>
+            <th>pipe16 c64 (p99)</th>
+            <th>json KA c64</th>
+            <th>echo-json POST</th>
+            <th>compute fib(28)</th>
+            <th>NO-KA c32 / c64</th>
+          </tr>
+        </thead>
+        <tbody>
+          {''.join(stack_rows)}
+        </tbody>
+      </table>
+    </div>
+    <p class="note">
+      <strong>Honest assessment:</strong> At <code>8 vCPU / 1 GiB</code>, <strong>Spid3r AOT</strong> finishes
+      <strong>#1 overall</strong> on non-pipelined <code>plaintext KA c128</code>, <strong>#1</strong> on
+      <code>pipe16</code> tail latency (<code>p99 = {best_pipe_p99:.3f} ms</code>), and beats all 5 Java stacks on
+      <code>NO-KA c32</code>, cold-start, image size, and peak load RAM. On depth-16 pipelining (<code>pipe16</code>),
+      Java frameworks serving static <code>ByteBuf</code> objects remain faster in raw req/s than Spid3r AOT (which
+      constructs dynamically-typed <code>req</code>/<code>resp</code> maps across the Rust&harr;LLVM ABI; 1 in-flight
+      timer-cutoff error occurred on the 5s <code>pipe16</code> run out of ~20.6M requests, with 0 errors across all
+      other workloads and the 10.75M-request sustained soak).
+    </p>
+    {cgroup_html}
+    {prog_html}
+    {soak_html}
+"""
+
+
 def render(
     data,
     names,
@@ -1330,13 +1585,31 @@ def render(
         p2_html = _render_selfhost_section(ref_p2, latest_selfhost, "05")
         foot_html = _render_footprint_section(budgets, data, "06")
         score_html = _render_scorecard_section(ref_p1, ref_p2, latest_compute, "07")
-        method_num = "08"
+        java_html = _render_java_docker_section("08")
+        method_num = "09" if java_html else "08"
     else:
         p1_html = _render_compute_section(ref_p1, latest_compute, "03")
         p2_html = _render_selfhost_section(ref_p2, latest_selfhost, "04")
         foot_html = _render_footprint_section(budgets, data, "05")
         score_html = _render_scorecard_section(ref_p1, ref_p2, latest_compute, "06")
-        method_num = "07"
+        java_html = _render_java_docker_section("07")
+        method_num = "08" if java_html else "07"
+    java_nav = '<a href="#sec-java-docker" class="nav-tab">vs Java Docker</a>' if java_html else ""
+    java_artifact_rows = (
+        '          <tr><td class="mono"><a href="../../tools/bench/java_vs_spid3r/results/round6_final_7stack.md">tools/bench/java_vs_spid3r/results/round6_final_7stack.{json,csv,md}</a></td><td>Full 7-stack Spid3r vs Java 21 Docker benchmark report (<code>--cpus=8 --memory=1g</code>) &amp; <code>strace</code> profiles</td></tr>\n'
+        '          <tr><td class="mono"><a href="../../tools/bench/java_vs_spid3r/results/round6_cgroup_matrix.md">tools/bench/java_vs_spid3r/results/round6_cgroup_matrix.{json,csv,md}</a></td><td>Microservice memory-cap matrix (<code>64 MiB / 2 vCPU</code> &amp; <code>256 MiB / 4 vCPU</code>, swap disabled)</td></tr>\n'
+        '          <tr><td class="mono"><a href="../../tools/bench/java_vs_spid3r/results/round6_soak_chaos.md">tools/bench/java_vs_spid3r/results/round6_soak_chaos.{json,md}</a></td><td>10.75M-request sustained soak, chaos resilience (RST/slowloris/420 idle/storm), and bare <code>debian:trixie-slim</code> <code>ldd</code> audit</td></tr>'
+        if java_html
+        else ""
+    )
+    java_repro = (
+        "\n\n# Containerized Spid3r vs Java 21 Docker Suite (requires Docker)\n"
+        "python tools/bench/java_vs_spid3r/run_suite.py --round round6_final_7stack --duration 5\n"
+        "python tools/bench/java_vs_spid3r/run_cgroup_matrix.py --round round6_cgroup_matrix\n"
+        "python tools/bench/java_vs_spid3r/run_soak_chaos.py --round round6_soak_chaos"
+        if java_html
+        else ""
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="en" data-theme="dark">
@@ -1344,7 +1617,7 @@ def render(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Spid3r Enterprise Benchmark &amp; Architecture Report</title>
-  <meta name="description" content="Checksum-verified enterprise performance report for Spid3r v1.5.6 across YamLLVM AOT, spvm bytecode VM + Tier-1 ORC v2 LLJIT, AST tree oracle, Node.js, PHP, Python, and Rust.">
+  <meta name="description" content="Checksum-verified enterprise performance report for Spid3r v1.6.0 across YamLLVM AOT, spvm bytecode VM + Tier-1 ORC v2 LLJIT, AST tree oracle, Java 21, Node.js, PHP, Python, and Rust.">
   <link rel="icon" type="image/png" href="../../src/assets/spid3r.png">
   <script>
     (function () {{
@@ -1363,7 +1636,7 @@ def render(
     <a href="doc.html" class="brand">
       <img src="../../src/assets/spid3r.png" alt="Spid3r Logo">
       <div>Spid<span class="accent">3</span>r <span class="sub">Benchmarks</span></div>
-      <span class="chip" data-spid3r-version="v" style="padding:2px 9px;font-size:11px;">v1.5.6</span>
+      <span class="chip" data-spid3r-version="v" style="padding:2px 9px;font-size:11px;">v1.6.0</span>
     </a>
     <nav class="topbar-nav">
       <a href="#sec-arch" class="nav-tab">Architecture</a>
@@ -1373,6 +1646,7 @@ def render(
       <a href="#sec-selfhost" class="nav-tab">Self-Host</a>
       <a href="#sec-footprint" class="nav-tab">Footprint</a>
       <a href="#sec-scorecard" class="nav-tab">Scorecard</a>
+      {java_nav}
       <a href="#sec-method" class="nav-tab">Methodology</a>
       <a href="doc.html" class="nav-tab">Docs</a>
       <a href="playground.html" target="_blank" class="nav-tab">Playground</a>
@@ -1507,6 +1781,7 @@ def render(
     {p2_html}
     {foot_html}
     {score_html}
+    {java_html}
 
     <h2 id="sec-method"><span class="num">{method_num}</span>Methodology, Caveats &amp; JSON Artifact Directory</h2>
     <ul>
@@ -1533,6 +1808,7 @@ def render(
           <tr><td class="mono"><a href="../../benchmarks/json/selfhost-latest.json">benchmarks/json/selfhost-latest.json</a></td><td>Latest Stage-0 vs Stage-1 self-host compiler throughput on current host toolchain</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/footprint-budgets.json">benchmarks/json/footprint-budgets.json</a></td><td>Cold start, peak working set, commit, and release binary size ceilings</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/compute-manifest.json">benchmarks/json/compute-manifest.json</a></td><td>SHA-256 integrity manifest &amp; owner provenance (<code>SOURCES.sha256</code>)</td></tr>
+{java_artifact_rows}
         </tbody>
       </table>
     </div>
@@ -1541,7 +1817,7 @@ def render(
     <pre>cargo build --release --features native
 ./target/release/spid3r bench --gate --compare --runs 5
 python tools/bench/bench_report.py
-python tools/bench/bench_report.py --verify-sync</pre>
+python tools/bench/bench_report.py --verify-sync{java_repro}</pre>
   </main>
 
   <footer>

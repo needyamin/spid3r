@@ -9,7 +9,7 @@ use super::seq::{
     make_list, unknown, value_cmp, want, want_index, want_int, want_num, want_str, MapData,
 };
 use super::{deep_clone, key_to_value, new_ref, values_equal, MapKey, Value};
-use crate::value::Ref;
+use crate::value::{new_acyclic_ref, Ref};
 
 // -------------------------------------------------------------------- heap
 
@@ -1329,13 +1329,13 @@ impl VectorData {
             for (&a, &b) in self.data.iter().zip(other.data.iter()) {
                 data.push(f(a, b)?);
             }
-            Ok(Value::Vector(new_ref(VectorData { data })))
+            Ok(Value::Vector(new_acyclic_ref(VectorData { data })))
         } else if let Ok(scalar) = want_num(arg, &format!("vector.{}", name)) {
             let mut data = Vec::with_capacity(self.data.len());
             for &a in &self.data {
                 data.push(f(a, scalar)?);
             }
-            Ok(Value::Vector(new_ref(VectorData { data })))
+            Ok(Value::Vector(new_acyclic_ref(VectorData { data })))
         } else {
             Err(format!(
                 "vector {} expects a vector or number, found {}",
@@ -1395,7 +1395,7 @@ impl VectorData {
                 if start > end {
                     return Err(format!("slice range {}..{} out of bounds", start, end));
                 }
-                Ok(Value::Vector(new_ref(VectorData {
+                Ok(Value::Vector(new_acyclic_ref(VectorData {
                     data: self.data[start..end].to_vec(),
                 })))
             }
@@ -1406,7 +1406,7 @@ impl VectorData {
             }
             "copy" | "clone" => {
                 want(name, args, 0)?;
-                Ok(Value::Vector(new_ref(self.clone())))
+                Ok(Value::Vector(new_acyclic_ref(self.clone())))
             }
             "add" => {
                 want(name, args, 1)?;
@@ -1564,18 +1564,20 @@ impl VectorData {
                     acc += x;
                     data.push(acc);
                 }
-                Ok(Value::Vector(new_ref(VectorData { data })))
+                Ok(Value::Vector(new_acyclic_ref(VectorData { data })))
             }
             "diff" => {
                 want(name, args, 0)?;
                 if self.data.len() < 2 {
-                    return Ok(Value::Vector(new_ref(VectorData { data: Vec::new() })));
+                    return Ok(Value::Vector(new_acyclic_ref(VectorData {
+                        data: Vec::new(),
+                    })));
                 }
                 let mut data = Vec::with_capacity(self.data.len() - 1);
                 for i in 0..self.data.len() - 1 {
                     data.push(self.data[i + 1] - self.data[i]);
                 }
-                Ok(Value::Vector(new_ref(VectorData { data })))
+                Ok(Value::Vector(new_acyclic_ref(VectorData { data })))
             }
             "sort" => {
                 want(name, args, 0)?;
@@ -1653,7 +1655,7 @@ pub fn matrix_from_list_val(val: &Value) -> Result<Value, String> {
         }
     };
     if rows.is_empty() {
-        return Ok(Value::Matrix(new_ref(MatrixData::new(0, 0, 0.0))));
+        return Ok(Value::Matrix(new_acyclic_ref(MatrixData::new(0, 0, 0.0))));
     }
     let mut cols_n: Option<usize> = None;
     let mut data = Vec::new();
@@ -1706,7 +1708,7 @@ pub fn matrix_from_list_val(val: &Value) -> Result<Value, String> {
 
     let cols = cols_n.unwrap_or(0);
     check_matrix_dims(rows.len(), cols)?;
-    Ok(Value::Matrix(new_ref(MatrixData {
+    Ok(Value::Matrix(new_acyclic_ref(MatrixData {
         rows: rows.len(),
         cols,
         data,
@@ -1805,7 +1807,7 @@ impl MatrixData {
                 data[c * self.rows + r] = self.data[r * self.cols + c];
             }
         }
-        Ok(Value::Matrix(new_ref(MatrixData {
+        Ok(Value::Matrix(new_acyclic_ref(MatrixData {
             rows: self.cols,
             cols: self.rows,
             data,
@@ -1814,7 +1816,7 @@ impl MatrixData {
 
     pub fn scale(&self, scalar: f64) -> Result<Value, String> {
         let data: Vec<f64> = self.data.iter().map(|&x| x * scalar).collect();
-        Ok(Value::Matrix(new_ref(MatrixData {
+        Ok(Value::Matrix(new_acyclic_ref(MatrixData {
             rows: self.rows,
             cols: self.cols,
             data,
@@ -1834,7 +1836,7 @@ impl MatrixData {
             .zip(other.data.iter())
             .map(|(a, b)| a + b)
             .collect();
-        Ok(Value::Matrix(new_ref(MatrixData {
+        Ok(Value::Matrix(new_acyclic_ref(MatrixData {
             rows: self.rows,
             cols: self.cols,
             data,
@@ -1854,7 +1856,7 @@ impl MatrixData {
             .zip(other.data.iter())
             .map(|(a, b)| a - b)
             .collect();
-        Ok(Value::Matrix(new_ref(MatrixData {
+        Ok(Value::Matrix(new_acyclic_ref(MatrixData {
             rows: self.rows,
             cols: self.cols,
             data,
@@ -1874,7 +1876,7 @@ impl MatrixData {
             .zip(other.data.iter())
             .map(|(a, b)| a * b)
             .collect();
-        Ok(Value::Matrix(new_ref(MatrixData {
+        Ok(Value::Matrix(new_acyclic_ref(MatrixData {
             rows: self.rows,
             cols: self.cols,
             data,
@@ -1899,7 +1901,7 @@ impl MatrixData {
                 data[i * other.cols + j] = sum;
             }
         }
-        Ok(Value::Matrix(new_ref(MatrixData {
+        Ok(Value::Matrix(new_acyclic_ref(MatrixData {
             rows: self.rows,
             cols: other.cols,
             data,
@@ -1930,7 +1932,7 @@ impl MatrixData {
                         *slot += self.data[r * self.cols + c];
                     }
                 }
-                Ok(Value::Vector(new_ref(VectorData { data: res })))
+                Ok(Value::Vector(new_acyclic_ref(VectorData { data: res })))
             }
             Some(1) => {
                 let mut res = vec![0.0; self.rows];
@@ -1939,7 +1941,7 @@ impl MatrixData {
                         *slot += self.data[r * self.cols + c];
                     }
                 }
-                Ok(Value::Vector(new_ref(VectorData { data: res })))
+                Ok(Value::Vector(new_acyclic_ref(VectorData { data: res })))
             }
             Some(a) => Err(format!("matrix sum axis must be 0, 1, or null, got {}", a)),
         }
@@ -1967,7 +1969,7 @@ impl MatrixData {
                 for x in &mut res {
                     *x /= self.rows as f64;
                 }
-                Ok(Value::Vector(new_ref(VectorData { data: res })))
+                Ok(Value::Vector(new_acyclic_ref(VectorData { data: res })))
             }
             Some(1) => {
                 if self.cols == 0 {
@@ -1982,7 +1984,7 @@ impl MatrixData {
                 for x in &mut res {
                     *x /= self.cols as f64;
                 }
-                Ok(Value::Vector(new_ref(VectorData { data: res })))
+                Ok(Value::Vector(new_acyclic_ref(VectorData { data: res })))
             }
             Some(a) => Err(format!("matrix mean axis must be 0, 1, or null, got {}", a)),
         }
@@ -2053,7 +2055,7 @@ impl MatrixData {
                     ));
                 }
                 let x = solve_vec_lu(&lu, &p, &v.data);
-                Ok(Value::Vector(new_ref(VectorData { data: x })))
+                Ok(Value::Vector(new_acyclic_ref(VectorData { data: x })))
             }
             Value::Matrix(bm) => {
                 let bm = bm.lock().unwrap();
@@ -2073,7 +2075,7 @@ impl MatrixData {
                         res[r * cols + c] = x[r];
                     }
                 }
-                Ok(Value::Matrix(new_ref(MatrixData {
+                Ok(Value::Matrix(new_acyclic_ref(MatrixData {
                     rows: n,
                     cols,
                     data: res,
@@ -2093,7 +2095,7 @@ impl MatrixData {
                     b.push(want_num(it, "matrix.solve")?);
                 }
                 let x = solve_vec_lu(&lu, &p, &b);
-                Ok(Value::Vector(new_ref(VectorData { data: x })))
+                Ok(Value::Vector(new_acyclic_ref(VectorData { data: x })))
             }
             other => Err(format!(
                 "matrix solve expects a vector or matrix, found {}",
@@ -2115,7 +2117,7 @@ impl MatrixData {
                 inv_data[row * n + col] = x[row];
             }
         }
-        Ok(Value::Matrix(new_ref(MatrixData {
+        Ok(Value::Matrix(new_acyclic_ref(MatrixData {
             rows: n,
             cols: n,
             data: inv_data,
@@ -2191,11 +2193,11 @@ impl MatrixData {
             let entries = vec![
                 (
                     MapKey::Str("values".into()),
-                    Value::Vector(new_ref(VectorData { data: Vec::new() })),
+                    Value::Vector(new_acyclic_ref(VectorData { data: Vec::new() })),
                 ),
                 (
                     MapKey::Str("vectors".into()),
-                    Value::Matrix(new_ref(MatrixData::new(0, 0, 0.0))),
+                    Value::Matrix(new_acyclic_ref(MatrixData::new(0, 0, 0.0))),
                 ),
             ];
             return Ok(Value::Map(new_ref(MapData::from_entries(entries))));
@@ -2289,13 +2291,13 @@ impl MatrixData {
         let entries = vec![
             (
                 MapKey::Str("values".into()),
-                Value::Vector(new_ref(VectorData {
+                Value::Vector(new_acyclic_ref(VectorData {
                     data: sorted_values,
                 })),
             ),
             (
                 MapKey::Str("vectors".into()),
-                Value::Matrix(new_ref(MatrixData {
+                Value::Matrix(new_acyclic_ref(MatrixData {
                     rows: n,
                     cols: n,
                     data: sorted_v,
@@ -2417,7 +2419,7 @@ impl MatrixData {
             }
             "copy" | "clone" => {
                 want(name, args, 0)?;
-                Ok(Value::Matrix(new_ref(self.clone())))
+                Ok(Value::Matrix(new_acyclic_ref(self.clone())))
             }
             "save_npy" => {
                 want(name, args, 1)?;
@@ -2897,7 +2899,7 @@ pub fn bytes_method(cell: &Ref<Vec<u8>>, name: &str, args: &[Value]) -> Result<V
                 len
             };
             let sub = if s < e { b[s..e].to_vec() } else { Vec::new() };
-            Ok(Value::Bytes(new_ref(sub)))
+            Ok(Value::Bytes(new_acyclic_ref(sub)))
         }
         "to_list" => {
             want(name, args, 0)?;
@@ -2968,7 +2970,7 @@ pub fn bytes_method(cell: &Ref<Vec<u8>>, name: &str, args: &[Value]) -> Result<V
             want(name, args, 1)?;
             let s = want_str(&args[0], "bytes.from_hex")?;
             let data = bytes_from_hex(&s)?;
-            Ok(Value::Bytes(new_ref(data)))
+            Ok(Value::Bytes(new_acyclic_ref(data)))
         }
         "to_base64" => {
             want(name, args, 0)?;
@@ -2979,12 +2981,12 @@ pub fn bytes_method(cell: &Ref<Vec<u8>>, name: &str, args: &[Value]) -> Result<V
             want(name, args, 1)?;
             let s = want_str(&args[0], "bytes.from_base64")?;
             let data = bytes_from_base64(&s)?;
-            Ok(Value::Bytes(new_ref(data)))
+            Ok(Value::Bytes(new_acyclic_ref(data)))
         }
         "copy" | "clone" => {
             want(name, args, 0)?;
             let data = cell.lock().unwrap().clone();
-            Ok(Value::Bytes(new_ref(data)))
+            Ok(Value::Bytes(new_acyclic_ref(data)))
         }
         _ => Err(unknown(name, "bytes")),
     }

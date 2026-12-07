@@ -709,6 +709,7 @@ pub mod orc {
             action: c_uint,
             out_message: *mut *mut c_char,
         ) -> c_int;
+        fn LLVMArrayType2(element_type: LLVMTypeRef, element_count: u64) -> LLVMTypeRef;
         fn LLVMDisposeMessage(msg: *mut c_char);
 
         fn LLVMGetDefaultTargetTriple() -> *mut c_char;
@@ -1188,6 +1189,16 @@ pub mod orc {
             let cname = CString::new(name).unwrap_or_else(|_| CString::new("s").unwrap());
             // SAFETY: Builder is positioned inside an active basic block.
             unsafe { IrVal(LLVMBuildAlloca(self.builder, self.ty_i64, cname.as_ptr())) }
+        }
+
+        pub fn alloca_i64_array(&self, count: u64, name: &str) -> IrVal {
+            let cname = CString::new(name).unwrap_or_else(|_| CString::new("sa").unwrap());
+            // SAFETY: `self.ty_i64` is a valid type in `self.ctx` and the builder
+            // is positioned inside an active basic block.
+            unsafe {
+                let arr_ty = LLVMArrayType2(self.ty_i64, count);
+                IrVal(LLVMBuildAlloca(self.builder, arr_ty, cname.as_ptr()))
+            }
         }
 
         pub fn load_i64(&self, ptr: IrVal) -> IrVal {

@@ -7,6 +7,8 @@ pub mod ast;
 pub mod budget;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bundle;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod bundle_fmt;
 pub mod cli;
 pub mod config;
 // `spid3r control` CLI + the shared control-op layer. Not on the wasm target:
@@ -18,6 +20,7 @@ pub mod doc;
 pub mod embed;
 pub mod environment;
 pub mod fmt;
+pub mod icon;
 pub mod interpreter;
 pub mod lexer;
 pub mod logging;
@@ -52,7 +55,7 @@ pub mod native;
 pub mod gui;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const LANGUAGE_VERSION: &str = "1.5.6";
+pub const LANGUAGE_VERSION: &str = "1.6.0";
 
 // Embedding ergonomics: hosts work with `spid3r_lang::Value` (see spid3r_lang::embed).
 pub use value::Value;

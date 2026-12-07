@@ -58,6 +58,63 @@ pub struct FfiConfig {
     pub runtime_libs: Vec<String>,
 }
 
+/// Native application & installer packaging metadata declared in `[app]`
+/// (Phase 4, GUI-02 `p4_5`). Read automatically by `spid3r bundle`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AppConfig {
+    /// Reverse-DNS bundle / package identifier (e.g. `"com.acme.myapp"`).
+    pub identifier: Option<String>,
+    /// Human-readable product/display name (e.g. `"Acme Notes"`).
+    pub product_name: Option<String>,
+    /// Relative path to app icon (`.png` or `.ico`).
+    pub icon: Option<String>,
+    /// Relative path to HTML entry page (e.g. `"ui/index.html"`).
+    pub html: Option<String>,
+    /// Relative path to static assets directory (e.g. `"ui"`).
+    pub assets: Option<String>,
+    /// Initial window width in logical pixels (1..=16384).
+    pub width: Option<u32>,
+    /// Initial window height in logical pixels (1..=16384).
+    pub height: Option<u32>,
+    /// Minimum window width in logical pixels (1..=16384).
+    pub min_width: Option<u32>,
+    /// Minimum window height in logical pixels (1..=16384).
+    pub min_height: Option<u32>,
+    /// Whether the window is user-resizable.
+    pub resizable: Option<bool>,
+    /// Whether the window displays native titlebar/borders.
+    pub decorations: Option<bool>,
+    /// Initial window theme (`"light"`, `"dark"`, `"system"`).
+    pub theme: Option<String>,
+    /// Desktop / store category (e.g. `"Utility"`, `"Development"`).
+    pub category: Option<String>,
+    /// Copyright notice embedded in `VS_VERSIONINFO`, `Info.plist`, and installers.
+    pub copyright: Option<String>,
+    /// Whether packaged app WebView profiles persist across restarts.
+    pub persist: Option<bool>,
+}
+
+/// Validate a reverse-DNS application identifier (e.g. `com.acme.myapp`).
+pub fn validate_app_identifier(id: &str) -> Result<String, String> {
+    let trimmed = id.trim();
+    let ok = !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && !trimmed.starts_with('.')
+        && !trimmed.ends_with('.')
+        && !trimmed.contains("..")
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    if ok {
+        Ok(trimmed.to_string())
+    } else {
+        Err(format!(
+            "invalid app identifier '{}' (expected reverse-DNS like 'com.example.app')",
+            id
+        ))
+    }
+}
+
 /// A parsed `spider.toml`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Manifest {
@@ -78,6 +135,8 @@ pub struct Manifest {
     pub ffi: FfiConfig,
     /// Legacy alias kept synchronized with `ffi.libs`.
     pub ffi_libs: Vec<String>,
+    /// Optional desktop/mobile/web app packaging metadata (`[app]`).
+    pub app: Option<AppConfig>,
 }
 
 /// The `[package]` section (v1 required/core fields + optional v2 ecosystem metadata).
@@ -382,6 +441,7 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
     let mut bins: BTreeMap<String, String> = BTreeMap::new();
     let mut members: Vec<String> = Vec::new();
     let mut ffi = FfiConfig::default();
+    let mut app_cfg: Option<AppConfig> = None;
 
     let parse_dep_entry = |key: String, value: &str, where_: &str| -> Result<Dependency, String> {
         let (source, dep_ver) = if value.starts_with('{') {
@@ -447,6 +507,8 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
                     format!("{}: invalid optional-dependencies group: {}", where_, e)
                 })?;
                 optional_deps.entry(extra.trim().to_string()).or_default();
+            } else if section == "app" && app_cfg.is_none() {
+                app_cfg = Some(AppConfig::default());
             }
             continue;
         }
@@ -560,6 +622,99 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
                 }
                 other => return Err(format!("{}: unknown ffi key '{}'", where_, other)),
             },
+            "app" => {
+                let app = app_cfg.get_or_insert_with(AppConfig::default);
+                match key.as_str() {
+                    "width" | "height" | "min_width" | "min_height" => {
+                        let n: u32 = value.parse().map_err(|_| {
+                            format!("{}: app.{} expects a positive integer", where_, key)
+                        })?;
+                        if n == 0 || n > 16384 {
+                            return Err(format!(
+                                "{}: app.{} must be between 1 and 16384, got {}",
+                                where_, key, n
+                            ));
+                        }
+                        match key.as_str() {
+                            "width" => app.width = Some(n),
+                            "height" => app.height = Some(n),
+                            "min_width" => app.min_width = Some(n),
+                            "min_height" => app.min_height = Some(n),
+                            _ => unreachable!(),
+                        }
+                    }
+                    "resizable" | "decorations" | "persist" => {
+                        let b = match value {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(format!(
+                                    "{}: app.{} expects true or false",
+                                    where_, key
+                                ))
+                            }
+                        };
+                        match key.as_str() {
+                            "resizable" => app.resizable = Some(b),
+                            "decorations" => app.decorations = Some(b),
+                            "persist" => app.persist = Some(b),
+                            _ => unreachable!(),
+                        }
+                    }
+                    _ => {
+                        let v = parse_string(value).ok_or_else(|| {
+                            format!("{}: app.{} expects a quoted string", where_, key)
+                        })?;
+                        match key.as_str() {
+                            "identifier" => {
+                                app.identifier = Some(
+                                    validate_app_identifier(&v)
+                                        .map_err(|e| format!("{}: {}", where_, e))?,
+                                );
+                            }
+                            "product_name" => app.product_name = Some(v),
+                            "icon" => {
+                                let clean = super::tar::validate_archive_path(&v)
+                                    .map_err(|e| format!("{}: app.icon {}", where_, e))?;
+                                let norm = clean.to_string_lossy().replace('\\', "/");
+                                let lower = norm.to_ascii_lowercase();
+                                if !lower.ends_with(".png") && !lower.ends_with(".ico") {
+                                    return Err(format!(
+                                        "{}: app.icon '{}' must be a .png or .ico file",
+                                        where_, v
+                                    ));
+                                }
+                                app.icon = Some(norm);
+                            }
+                            "html" => {
+                                let clean = super::tar::validate_archive_path(&v)
+                                    .map_err(|e| format!("{}: app.html {}", where_, e))?;
+                                app.html = Some(clean.to_string_lossy().replace('\\', "/"));
+                            }
+                            "assets" => {
+                                let clean = super::tar::validate_archive_path(&v)
+                                    .map_err(|e| format!("{}: app.assets {}", where_, e))?;
+                                app.assets = Some(clean.to_string_lossy().replace('\\', "/"));
+                            }
+                            "theme" => {
+                                let t = v.trim().to_ascii_lowercase();
+                                if !matches!(t.as_str(), "light" | "dark" | "system" | "auto") {
+                                    return Err(format!(
+                                        "{}: app.theme expects 'light', 'dark', or 'system', got '{}'",
+                                        where_, v
+                                    ));
+                                }
+                                app.theme = Some(t);
+                            }
+                            "category" => app.category = Some(v),
+                            "copyright" => app.copyright = Some(v),
+                            other => {
+                                return Err(format!("{}: unknown app key '{}'", where_, other))
+                            }
+                        }
+                    }
+                }
+            }
             s if s.starts_with("optional-dependencies.") => {
                 let extra = s.trim_start_matches("optional-dependencies.").trim();
                 let dep = parse_dep_entry(key, value, &where_)?;
@@ -606,6 +761,7 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
         bins,
         ffi,
         ffi_libs,
+        app: app_cfg,
     })
 }
 
@@ -871,5 +1027,59 @@ mod tests {
         assert_eq!(detect_raster_icon_mime(&jpg), Some("image/jpeg"));
         assert_eq!(detect_raster_icon_mime(&webp), Some("image/webp"));
         assert_eq!(detect_raster_icon_mime(b"<svg><script/></svg>"), None);
+    }
+
+    #[test]
+    fn parses_app_section_and_rejects_invalid_fields() {
+        let m = parse_manifest(
+            "[package]\nname = \"notes\"\nversion = \"1.2.3\"\nentry = \"src/app.matrix\"\n\n\
+             [app]\n\
+             identifier = \"com.acme.notes\"\n\
+             product_name = \"Acme Notes\"\n\
+             icon = \"assets/app.png\"\n\
+             html = \"ui/index.html\"\n\
+             assets = \"ui\"\n\
+             width = 1024\n\
+             height = 720\n\
+             min_width = 640\n\
+             min_height = 480\n\
+             resizable = true\n\
+             decorations = false\n\
+             theme = \"dark\"\n\
+             category = \"Utility\"\n\
+             copyright = \"Copyright (c) 2026 Acme\"\n\
+             persist = true\n",
+        )
+        .expect("[app] section parses");
+        let app = m.app.expect("app config present");
+        assert_eq!(app.identifier.as_deref(), Some("com.acme.notes"));
+        assert_eq!(app.product_name.as_deref(), Some("Acme Notes"));
+        assert_eq!(app.icon.as_deref(), Some("assets/app.png"));
+        assert_eq!(app.html.as_deref(), Some("ui/index.html"));
+        assert_eq!(app.assets.as_deref(), Some("ui"));
+        assert_eq!(app.width, Some(1024));
+        assert_eq!(app.height, Some(720));
+        assert_eq!(app.min_width, Some(640));
+        assert_eq!(app.min_height, Some(480));
+        assert_eq!(app.resizable, Some(true));
+        assert_eq!(app.decorations, Some(false));
+        assert_eq!(app.theme.as_deref(), Some("dark"));
+        assert_eq!(app.category.as_deref(), Some("Utility"));
+        assert_eq!(app.copyright.as_deref(), Some("Copyright (c) 2026 Acme"));
+        assert_eq!(app.persist, Some(true));
+
+        // Backward compatibility: manifests without [app] still parse with app == None.
+        let legacy = parse_manifest("[package]\nname = \"plain\"\nversion = \"0.1.0\"\n").unwrap();
+        assert!(legacy.app.is_none());
+
+        // Security validation: traversal & bad values rejected.
+        assert!(
+            parse_manifest("[package]\nname = \"x\"\n[app]\nidentifier = \"../evil\"\n").is_err()
+        );
+        assert!(
+            parse_manifest("[package]\nname = \"x\"\n[app]\nicon = \"../evil.png\"\n").is_err()
+        );
+        assert!(parse_manifest("[package]\nname = \"x\"\n[app]\nwidth = 0\n").is_err());
+        assert!(parse_manifest("[package]\nname = \"x\"\n[app]\ntheme = \"neon\"\n").is_err());
     }
 }

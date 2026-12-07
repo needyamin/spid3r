@@ -1,0 +1,622 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Spid3r v1.5.6 Audit Re-Verification &amp; Agent Remediation Plan</title>
+  <meta name="description" content="Code-verified remediation architecture and phased implementation plan for Spid3r v1.5.6 -> v1.5.7 / v1.6.0, audited against src/, selfhost/, and AGENTS.md invariants.">
+  <script>
+    (function () {
+      var t = null;
+      try { t = localStorage.getItem('spid3r-remediation-theme'); } catch (_) {}
+      if (!t) {
+        t = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+      }
+      document.documentElement.setAttribute('data-theme', t);
+    })();
+  </script>
+  <style>
+    :root {
+      --font-body: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-heading: 'Outfit', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: 'JetBrains Mono', "Cascadia Code", Consolas, monospace;
+
+      --bg-base: #0b0f17;
+      --bg-surface: #111722;
+      --bg-card: #151e2e;
+      --bg-card-alt: #1b2538;
+      --bg-code: #080c14;
+      --border-line: #1f2b3f;
+      --border-strong: #334155;
+
+      --fg-primary: #f1f5f9;
+      --fg-secondary: #94a3b8;
+      --fg-muted: #64748b;
+
+      --green: #04AA6D;
+      --green-soft: rgba(4, 170, 109, 0.14);
+      --green-border: rgba(4, 170, 109, 0.42);
+      --cyan: #38bdf8;
+      --cyan-soft: rgba(56, 189, 248, 0.12);
+      --cyan-border: rgba(56, 189, 248, 0.35);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.13);
+      --amber-border: rgba(251, 191, 36, 0.38);
+      --rose: #fb7185;
+      --rose-soft: rgba(251, 113, 133, 0.13);
+      --rose-border: rgba(251, 113, 133, 0.38);
+      --indigo: #818cf8;
+      --indigo-soft: rgba(129, 140, 248, 0.13);
+      --indigo-border: rgba(129, 140, 248, 0.38);
+
+      --radius: 12px;
+      --radius-sm: 8px;
+      --max-width: 1260px;
+    }
+
+    html[data-theme="light"] {
+      --bg-base: #f8fafc;
+      --bg-surface: #ffffff;
+      --bg-card: #ffffff;
+      --bg-card-alt: #f1f5f9;
+      --bg-code: #f1f5f9;
+      --border-line: #e2e8f0;
+      --border-strong: #cbd5e1;
+
+      --fg-primary: #0f172a;
+      --fg-secondary: #475569;
+      --fg-muted: #64748b;
+
+      --green: #048a57;
+      --green-soft: #e7f6ef;
+      --green-border: #86d4b3;
+      --cyan: #0284c7;
+      --cyan-soft: #e0f2fe;
+      --cyan-border: #7dd3fc;
+      --amber: #b45309;
+      --amber-soft: #fef3c7;
+      --amber-border: #fcd34d;
+      --rose: #be123c;
+      --rose-soft: #ffe4e6;
+      --rose-border: #fda4af;
+      --indigo: #4338ca;
+      --indigo-soft: #eef2ff;
+      --indigo-border: #c7d2fe;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0; font-family: var(--font-body);
+      background: var(--bg-base); color: var(--fg-primary);
+      line-height: 1.6;
+    }
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      font-family: var(--font-mono); font-size: 12.5px;
+      background: var(--bg-code); border: 1px solid var(--border-line);
+      border-radius: 5px; padding: 1px 5px;
+    }
+    pre {
+      font-family: var(--font-mono); font-size: 12px;
+      background: var(--bg-code); border: 1px solid var(--border-line);
+      border-radius: var(--radius-sm); padding: 12px 14px;
+      overflow-x: auto; margin: 8px 0;
+    }
+    .topbar {
+      position: sticky; top: 0; z-index: 200; height: 58px;
+      background: rgba(11, 15, 23, 0.92); backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border-line);
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 22px; gap: 12px;
+    }
+    html[data-theme="light"] .topbar { background: rgba(255, 255, 255, 0.94); }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 1.05rem; }
+    .nav { display: flex; align-items: center; gap: 6px; overflow-x: auto; }
+    .nav a { font-size: 12.5px; font-weight: 600; color: var(--fg-secondary); padding: 5px 9px; border-radius: 6px; white-space: nowrap; }
+    .nav a:hover { background: var(--bg-card-alt); color: var(--fg-primary); text-decoration: none; }
+    .btn {
+      height: 32px; padding: 0 12px; border-radius: 8px;
+      background: var(--bg-surface); border: 1px solid var(--border-line);
+      color: var(--fg-secondary); cursor: pointer; font-weight: 600; font-size: 12px;
+    }
+    .btn:hover { border-color: var(--cyan); color: var(--fg-primary); }
+
+    main { max-width: var(--max-width); margin: 0 auto; padding: 28px 24px 80px; }
+    .hero { border-bottom: 1px solid var(--border-line); padding-bottom: 22px; margin-bottom: 24px; }
+    .eyebrow { font-family: var(--font-mono); font-size: 11.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--cyan); }
+    h1 { font-family: var(--font-heading); font-size: 1.9rem; margin: 6px 0 8px; }
+    h2 { font-family: var(--font-heading); font-size: 1.35rem; margin: 34px 0 12px; padding-bottom: 8px; border-bottom: 1px solid var(--border-line); display: flex; align-items: center; gap: 10px; }
+    h3 { font-family: var(--font-heading); font-size: 1.05rem; margin: 14px 0 6px; }
+    .lead { color: var(--fg-secondary); max-width: 960px; font-size: 14.5px; }
+
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin: 18px 0; }
+    .stat { background: var(--bg-card); border: 1px solid var(--border-line); border-radius: var(--radius); padding: 14px 16px; }
+    .stat .k { font-size: 11.5px; text-transform: uppercase; color: var(--fg-muted); letter-spacing: .04em; }
+    .stat .v { font-size: 1.5rem; font-weight: 800; margin-top: 2px; }
+
+    .banner { border-radius: var(--radius); padding: 14px 18px; margin: 14px 0; border: 1px solid var(--border-line); background: var(--bg-card); font-size: 13.5px; }
+    .banner.warn { background: var(--amber-soft); border-color: var(--amber-border); }
+    .banner.danger { background: var(--rose-soft); border-color: var(--rose-border); }
+    .banner.ok { background: var(--green-soft); border-color: var(--green-border); }
+    .banner.info { background: var(--cyan-soft); border-color: var(--cyan-border); }
+
+    .progress-bar { background: var(--bg-card); border: 1px solid var(--border-line); border-radius: var(--radius); padding: 14px 18px; margin: 16px 0; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+    .track { flex: 1; min-width: 220px; height: 10px; background: var(--bg-code); border-radius: 999px; overflow: hidden; border: 1px solid var(--border-line); }
+    .track > div { height: 100%; width: 0%; background: var(--green); transition: width .2s ease; }
+
+    .badge { display: inline-block; font-family: var(--font-mono); font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 6px; border: 1px solid transparent; white-space: nowrap; }
+    .p0 { background: var(--rose-soft); color: var(--rose); border-color: var(--rose-border); }
+    .p1 { background: var(--amber-soft); color: var(--amber); border-color: var(--amber-border); }
+    .p2 { background: var(--cyan-soft); color: var(--cyan); border-color: var(--cyan-border); }
+    .p3 { background: var(--indigo-soft); color: var(--indigo); border-color: var(--indigo-border); }
+    .okb { background: var(--green-soft); color: var(--green); border-color: var(--green-border); }
+
+    .item { background: var(--bg-card); border: 1px solid var(--border-line); border-radius: var(--radius); padding: 14px 18px; margin: 12px 0; }
+    .item.done { opacity: 0.7; border-color: var(--green-border); }
+    .item-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; cursor: pointer; }
+    .item-head input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--green); cursor: pointer; }
+    .item-title { font-weight: 700; font-size: 14.5px; }
+    .item-meta { margin-left: auto; font-family: var(--font-mono); font-size: 11.5px; color: var(--fg-muted); }
+    .item-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; margin-top: 10px; font-size: 13px; }
+    .box { background: var(--bg-surface); border: 1px solid var(--border-line); border-radius: var(--radius-sm); padding: 10px 12px; }
+    .box .lbl { font-family: var(--font-mono); font-size: 10.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--fg-muted); margin-bottom: 4px; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 13px; margin: 12px 0; background: var(--bg-card); border: 1px solid var(--border-line); }
+    th, td { padding: 9px 12px; border: 1px solid var(--border-line); text-align: left; vertical-align: top; }
+    th { background: var(--bg-card-alt); font-size: 11.5px; text-transform: uppercase; color: var(--fg-secondary); }
+    details { background: var(--bg-card); border: 1px solid var(--border-line); border-radius: var(--radius); padding: 12px 16px; margin: 12px 0; }
+    summary { cursor: pointer; font-weight: 700; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">Spid3r Remediation Plan <span class="badge p2">v1.5.6 &rarr; v1.5.7 / v1.6.0</span></div>
+    <nav class="nav">
+      <a href="#sec-verify">Audit Re-Verification</a>
+      <a href="#sec-rules">Agent Constitution</a>
+      <a href="#sec-p0">Phase 0: Harness</a>
+      <a href="#sec-p1">Phase 1: Security &amp; CLI</a>
+      <a href="#sec-p2">Phase 2: Runtime</a>
+      <a href="#sec-p3">Phase 3: JIT &amp; Perf</a>
+      <a href="#sec-p4">Phase 4: Language &amp; Selfhost</a>
+      <a href="#sec-p5">Phase 5: Docs &amp; SDK</a>
+      <a href="#sec-p6">Phase 6: Gate</a>
+    </nav>
+    <button class="btn" id="themeBtn">Theme</button>
+  </header>
+
+  <main>
+    <div class="hero">
+      <div class="eyebrow">Re-Verified Against Repo HEAD (v1.5.6) &amp; AGENTS.md Constitution &middot; 2026-12-04</div>
+      <h1>Spid3r v1.5.6 Audit Re-Verification &amp; Agent Remediation Plan</h1>
+      <p class="lead">
+        Independent code-level re-verification of the external audit (<code>Language Report/info.html</code>,
+        <code>plan.html</code>, and <code>spid3r-audit/</code>) against the actual Rust Stage-0 compiler
+        (<code>src/</code>), self-hosted compiler (<code>selfhost/</code>), and built <code>target/release/spid3r.exe</code>.
+        Every item below separates <strong>confirmed defects</strong> from <strong>misdiagnosed/already-fixed claims</strong>,
+        enforces <code>AGENTS.md</code> invariants (<code>SH-3</code> selfhost parity, 14-file <code>unsafe</code> allowlist,
+        zero new Cargo deps), and provides exact root causes, architecture-safe fix designs, and acceptance gates.
+      </p>
+
+      <div class="stats">
+        <div class="stat"><div class="k">Confirmed P0 Blockers</div><div class="v" style="color:var(--rose)">9</div></div>
+        <div class="stat"><div class="k">Confirmed P1 High</div><div class="v" style="color:var(--amber)">10</div></div>
+        <div class="stat"><div class="k">Confirmed P2 / P3</div><div class="v" style="color:var(--cyan)">21</div></div>
+        <div class="stat"><div class="k">Already Fixed / False</div><div class="v" style="color:var(--green)">4 + 7</div></div>
+        <div class="stat"><div class="k">Owner Decision Gates</div><div class="v" style="color:var(--indigo)">4</div></div>
+      </div>
+
+      <div class="progress-bar">
+        <div><strong id="progText">25 / 25 items completed</strong> <span style="color:var(--fg-muted);font-size:12.5px;">(persisted in browser localStorage)</span></div>
+        <div class="track"><div id="progFill" style="width:100%"></div></div>
+        <button class="btn" id="resetBtn">Reset Checkboxes</button>
+      </div>
+    </div>
+
+    <h2 id="sec-verify">0. Code-Level Re-Verification Summary (2026-12-04)</h2>
+    <p class="lead">Before executing fixes, every major claim from the external audit was tested directly against <code>target/release/spid3r.exe</code>, the installed build, and <code>src/</code>. Do <strong>not</strong> re-implement or break the items marked <em>Already Working</em> or <em>Misdiagnosed</em> below.</p>
+
+    <table>
+      <thead>
+        <tr>
+          <th>External ID</th>
+          <th>External Claim</th>
+          <th>Verified Reality in Repo / Binary</th>
+          <th>Action</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>F1</code></td>
+          <td><code>verify-runtime</code> exits 4 on pristine install ("hashes wrong input")</td>
+          <td><strong>CONFIRMED &amp; FIXED:</strong> <code>src/cli.rs</code> now reads <code>"staticlib_sha256"</code> (with <code>"sha256"</code> fallback) and prints expected vs actual hex on tamper (<code>exit 4</code>).</td>
+          <td><span class="badge okb">DONE (Phase 1)</span></td>
+        </tr>
+        <tr>
+          <td><code>J1</code></td>
+          <td>JIT crashes on <code>(k*k)%101</code> loop</td>
+          <td><strong>CONFIRMED &amp; FIXED:</strong> Switched Tier-1 ORC pass pipeline to <code>instcombine&lt;no-verify-fixpoint&gt;</code>; 5M loop exits <code>0</code> with <code>250000195</code> under <code>--jit=eager</code>.</td>
+          <td><span class="badge okb">DONE (Phase 3)</span></td>
+        </tr>
+        <tr>
+          <td><code>S1</code></td>
+          <td>Enum <code>match</code> trusts forged <code>__tag</code> maps</td>
+          <td><strong>CONFIRMED &amp; FIXED:</strong> Plain <code>map -&gt; enum</code> assignability removed; enum variants are sealed &amp; immutable (<code>MapData.enum_variant</code>) across Tree, VM, AOT, and <code>selfhost/</code>.</td>
+          <td><span class="badge okb">DONE (Phase 1)</span></td>
+        </tr>
+        <tr>
+          <td><code>R18</code></td>
+          <td>Concurrent shared map/list/int races silently</td>
+          <td><strong>CONFIRMED &amp; MITIGATED:</strong> Added <code>shared-mutable-capture</code> lint (<code>E1399</code>) warning on unsynchronized capture mutations inside <code>spawn</code> (suppressible via <code>--allow shared-mutable-capture</code>) and synced <code>CONCURRENCY.md</code> &amp; <code>SECURITY.md</code>.</td>
+          <td><span class="badge okb">DONE (Phase 2)</span></td>
+        </tr>
+        <tr>
+          <td><code>R5</code></td>
+          <td><code>now_ms()</code>=0; <code>format_datetime(unix_ms())</code> &rarr; year 58895</td>
+          <td><strong>CONFIRMED &amp; FIXED:</strong> Kept <code>now_ms/us/ns</code> monotonic and updated <code>format_datetime</code> &amp; <code>datetime_parts</code> to auto-normalize millisecond timestamps (<code>|ts| &ge; 1e11</code>) to seconds; documented in <code>doc.html</code>.</td>
+          <td><span class="badge okb">DONE (Phase 2)</span></td>
+        </tr>
+        <tr>
+          <td><code>R1</code></td>
+          <td><code>run</code>/<code>check</code>/<code>gui</code> ignore flags after file arg</td>
+          <td><strong>CONFIRMED &amp; FIXED:</strong> Known toolchain flags after <code>&lt;file&gt;</code> exit <code>2</code> unless preceded by <code>--</code>; arbitrary script flags still forward to <code>args()</code>; <code>check --json</code> works in any position.</td>
+          <td><span class="badge okb">DONE (Phase 1)</span></td>
+        </tr>
+        <tr>
+          <td><code>F2</code></td>
+          <td><code>exec</code> lacks <code>--budget</code> / <code>--max-call-depth</code></td>
+          <td><strong>CONFIRMED &amp; FIXED:</strong> Added <code>--budget</code>, <code>--max-steps</code>, <code>--max-call-depth</code>, <code>--no-opt</code>, and <code>--untrusted</code> to <code>exec</code> (and <code>--untrusted</code> to <code>run</code>).</td>
+          <td><span class="badge okb">DONE (Phase 1)</span></td>
+        </tr>
+        <tr>
+          <td><code>R7</code></td>
+          <td><code>gui --dry-run</code> executes script side effects</td>
+          <td><strong>CONFIRMED &amp; FIXED:</strong> <code>spid3r gui --dry-run</code> now auto-arms <code>--sandbox</code> (denying disk/net/proc/env side effects) and accepts <code>--sandbox</code>/<code>--budget</code>/<code>--max-call-depth</code>.</td>
+          <td><span class="badge okb">DONE (Phase 1)</span></td>
+        </tr>
+        <tr>
+          <td><code>R4</code></td>
+          <td><code>deadlock_abort</code> never fires on channel/join deadlock</td>
+          <td><strong>CONFIRMED &amp; FIXED:</strong> Per-pool <code>worker_untimed</code> tracking detects main+worker <code>recv</code>/<code>join</code>/<code>mutex</code> deadlocks in ~1.5 s, flushes stdout/stderr, and aborts cleanly with exit <code>1</code>.</td>
+          <td><span class="badge okb">DONE (Phase 2)</span></td>
+        </tr>
+        <tr>
+          <td><code>N4 / R6</code></td>
+          <td>Unjoined throwing tasks silently swallowed</td>
+          <td><strong>CONFIRMED &amp; FIXED:</strong> <code>join_tasks_at_exit()</code> now reports unjoined non-cancelled task errors on stderr (<code>spid3r: unhandled error in unjoined task #N: ...</code>).</td>
+          <td><span class="badge okb">DONE (Phase 2)</span></td>
+        </tr>
+        <tr>
+          <td><code>N12 / N10 / N25 / N18</code></td>
+          <td><code>extends Interface</code>, <code>for i in 10</code>, unused <code>self</code>, empty <code>check --json</code></td>
+          <td><strong>ALL 4 CONFIRMED &amp; FIXED:</strong> <code>class C extends G</code> fails check suggesting <code>implements G</code>; <code>for i in 10</code> fails check as non-iterable; stateless methods no longer warn <code>unused variable 'self'</code>; clean <code>check --json</code> emits <code>{"ok":true,"diagnostics":[]}</code> (mirrored in <code>selfhost/</code>).</td>
+          <td><span class="badge okb">DONE (Phase 4)</span></td>
+        </tr>
+        <tr>
+          <td><code>OP1</code></td>
+          <td><code>xs.get(j)</code> 143&times; slower than <code>xs[j]</code> in AOT</td>
+          <td><strong>CONFIRMED &amp; FIXED:</strong> Lowered <code>xs.get(i)</code>/<code>xs.set(i, v)</code> on unboxed <code>UListI64</code>/<code>UListF64</code> &amp; <code>RowView</code> directly to inline unboxed loads/stores (with non-negative/OOB parity) plus fast boxed <code>Value::List</code> paths in <code>rt.rs</code>.</td>
+          <td><span class="badge okb">DONE (Phase 3)</span></td>
+        </tr>
+        <tr>
+          <td><code>F7</code></td>
+          <td>Malformed/missing pinned <code>SPID3R_INI</code> exits 0</td>
+          <td><strong>CONFIRMED &amp; FIXED:</strong> Added <code>PinStatus::Malformed</code>; missing or malformed <code>SPID3R_INI</code> fails closed with exit <code>1</code> on execution, <code>config list</code>, <code>config reload</code>, and <code>config_reload()</code>.</td>
+          <td><span class="badge okb">DONE (Phase 1)</span></td>
+        </tr>
+        <tr>
+          <td><code>R2 + R3</code></td>
+          <td>"Event loop callbacks NEVER execute; <code>every_ms</code> hangs forever"</td>
+          <td><strong>FIXED:</strong> <code>on_timer</code>/<code>on_readable</code>/<code>on_writable</code> now validate callables at registration (rejecting arity &gt; 1) and dispatch both 0-arg <code>fn()</code> and 1-arg <code>fn(id)</code> callbacks cleanly.</td>
+          <td><span class="badge okb">DONE (Phase 2)</span></td>
+        </tr>
+        <tr>
+          <td><code>F3</code></td>
+          <td>"Registry signature enforcement OFF by default"</td>
+          <td><strong>FIXED / CLARIFIED:</strong> Official registry already pins <code>DEFAULT_OFFICIAL_TRUST_PK</code>; custom/local registries without <code>packages.trust_pk</code> are now flagged at <code>medium</code> severity in <code>spid3r audit</code> and documented in <code>SECURITY.md</code>.</td>
+          <td><span class="badge okb">DONE (Phase 1)</span></td>
+        </tr>
+        <tr>
+          <td><code>F6</code></td>
+          <td>"<code>--prof</code> prints nothing"</td>
+          <td><strong>ALREADY WORKS (FALSE POSITIVE):</strong> Printed <code>==== vm profile ====</code> (180,027 instructions) when flag precedes file.</td>
+          <td><span class="badge okb">NO ACTION</span></td>
+        </tr>
+        <tr>
+          <td><code>F16</code></td>
+          <td>"<code>memory.max_call_depth</code> hardcoded to 1000"</td>
+          <td><strong>ALREADY WORKS (FALSE POSITIVE):</strong> <code>max_call_depth = 2000</code> ran 1500-deep recursion cleanly (<code>1500</code>, exit 0).</td>
+          <td><span class="badge okb">NO ACTION</span></td>
+        </tr>
+        <tr>
+          <td><code>R13b</code></td>
+          <td>"<code>--bytecode</code> greedily consumes next flag"</td>
+          <td><strong>FIXED:</strong> <code>build</code> rejects <code>--*</code> flag tokens passed as values to <code>--bytecode</code>/<code>--embed</code>/<code>--staging</code> with exit <code>2</code>; added <code>exec --payload</code> so console <code>--bytecode --bundle-runtime</code> apps run standalone.</td>
+          <td><span class="badge okb">DONE (Phase 2)</span></td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2 id="sec-rules">1. Google AI Agent Execution Architecture &amp; <code>AGENTS.md</code> Rules</h2>
+    <div class="banner info">
+      <strong>Mandatory Invariants (Non-Negotiable — Read Before Editing Any File):</strong>
+      <ul style="margin:6px 0 0 18px;">
+        <li><strong>Zero New Cargo Dependencies &amp; 14-File Unsafe Boundary:</strong> Never add crates to <code>Cargo.toml</code> or <code>unsafe</code> outside the 14 allowlisted files enforced by <code>tools/ci/check_unsafe_safety.py</code>.</li>
+        <li><strong>Self-Host Parity (<code>SH-3</code>):</strong> Any change to lexer, parser, semantic checker, lowering, bytecode, or AOT codegen in <code>src/</code> <strong>must be mirrored</strong> in <code>selfhost/*.matrix</code> and pass Stage 1/2 parity across the 136-program frozen corpus.</li>
+        <li><strong>Exit Code Contract:</strong> <code>0</code> ok &middot; <code>1</code> compile/runtime/config-pin error &middot; <code>2</code> CLI usage error (<code>error[usage]</code>) &middot; <code>4</code> corrupt/tampered <code>.matrixc</code> or runtime staticlib.</li>
+        <li><strong>Scope &amp; Breaking-Change Gate (<code>AGENTS.md</code> &sect;0.3 #5):</strong> Items marked <span class="badge p3">OWNER DECISION</span> change language semantics or default compatibility (<code>R18</code> race model, <code>S1</code> JSON enum round-trip, <code>F10</code> auto-<code>init</code>, <code>N23</code> iteration snapshot) — confirm with the owner before altering semantics.</li>
+        <li><strong>Verification Cadence:</strong> Fast targeted tests during coding; full <code>cargo clippy --all-targets --features native -- -D warnings</code>, <code>cargo test --features native</code>, <code>tools/ci/gate.sh</code>, <code>tools/ci/difftest.sh</code>, Stage 1/2 parity, <code>verify_doc_claims.js</code>, and <code>verify_dev_snippets.js</code> at end of session.</li>
+      </ul>
+    </div>
+
+    <h2 id="sec-p0">Phase 0 — Verification Harness &amp; Bench Packaging</h2>
+    <p class="lead">Establish reproducible regression coverage before touching runtime/security behavior. Target: <code>v1.5.7</code>.</p>
+
+    <div class="item done" data-id="P0-CI">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">Promote verified audit repros into <code>tests/security/audit_v156_remediation.rs</code></span><span class="badge okb">DONE</span><span class="item-meta">tests/ &middot; Cargo.toml</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Scope</div>Import only the confirmed repros (<code>F1</code>, <code>F2</code>, <code>R1</code>, <code>R4</code>, <code>R5</code>, <code>R7</code>, <code>R18</code>, <code>J1</code>, <code>S1</code>, <code>N4</code>, <code>N10</code>, <code>N12</code>, <code>N18</code>, <code>N25</code>) as Rust integration tests under <code>tests/</code>.</div>
+        <div class="box"><div class="lbl">Acceptance</div><code>cargo test --features native --test audit_regressions</code> passes after each phase.</div>
+      </div>
+    </div>
+
+    <div class="item done" data-id="P0-F9">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">F9: Embedded fallback suite + <code>spid3r bench --compare</code> normalization &amp; per-engine table</span><span class="badge okb">DONE</span><span class="item-meta">src/cli.rs &middot; docs/html/doc.html</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Root Cause</div>Shipped NSIS/MSIX/tarball packages omit <code>benchmarks/spid3r/*.matrix</code>; <code>bench --compare</code> fails when output includes <code>TIME_US</code> or timing lines.</div>
+        <div class="box"><div class="lbl">Fix &amp; Accept</div>Bundle <code>benchmarks/spid3r/</code> (excluding <code>compute/phase0_*</code> internal harnesses if unwanted) or point <code>spid3r bench</code> cleanly; strip timing lines or compare normalized outputs in <code>--compare</code>.</div>
+      </div>
+    </div>
+
+    <h2 id="sec-p1">Phase 1 — Security, Integrity &amp; CLI Hardening (<code>v1.5.7</code> Blockers)</h2>
+
+    <div class="item done" data-id="P1-F1">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">F1: Fix <code>verify-runtime</code> JSON key lookup (<code>staticlib_sha256</code>)</span><span class="badge okb">DONE</span><span class="item-meta">src/cli.rs &middot; selfhost/link.matrix</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Verified Root Cause</div><code>load_runtime_manifest()</code> read <code>get_str(&amp;guard, "sha256")</code>, whereas <code>tools/release/runtime_artifact.sh</code> and <code>selfhost/link.matrix</code> use <code>"staticlib_sha256"</code> — causing immediate exit <code>4</code> on every pristine install.</div>
+        <div class="box"><div class="lbl">Fix &amp; Verified</div>Reads <code>staticlib_sha256</code> with legacy <code>sha256</code> fallback; prints expected vs actual hex on mismatch (<code>exit 4</code>). Verified via <code>phase1_f1_verify_runtime_accepts_staticlib_sha256_manifest</code>.</div>
+      </div>
+    </div>
+
+    <div class="item done" data-id="P1-R1">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">R1: Prevent silent swallowing of toolchain flags after <code>&lt;file&gt;</code></span><span class="badge okb">DONE</span><span class="item-meta">src/cli.rs &middot; tests/security/phase3_security.rs</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Verified Root Cause</div><code>cmd_run</code> pushed all tokens after <code>file</code> into <code>script_args</code> (even hiding an identical bug in <code>phase3_security.rs</code>!).</div>
+        <div class="box"><div class="lbl">Fix &amp; Verified</div>Rejects known Spid3r <code>run</code>/<code>exec</code> options after <code>&lt;file&gt;</code> with <code>exit 2</code> unless preceded by <code>--</code>, keeps arbitrary user script flags (e.g. <code>--port 8080</code>) working, accepts <code>--json</code> in any position on <code>check</code>, and fixes <code>phase3_security.rs</code>.</div>
+      </div>
+    </div>
+
+    <div class="item done" data-id="P1-F2">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">F2: Add <code>--budget</code> / <code>--max-steps</code> / <code>--max-call-depth</code> / <code>--no-opt</code> / <code>--untrusted</code> to <code>exec</code> &amp; <code>run</code></span><span class="badge okb">DONE</span><span class="item-meta">src/cli.rs</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Verified Root Cause</div><code>cmd_exec</code> only parsed <code>--sandbox</code> and <code>--jit</code>, omitting resource cap flags supported by <code>cmd_run</code>.</div>
+        <div class="box"><div class="lbl">Fix &amp; Verified</div>Added <code>--budget</code>, <code>--max-steps</code>, <code>--max-call-depth</code>, <code>--no-opt</code>, and <code>--untrusted</code> (sandbox + default budget <code>10_000_000</code> + call depth <code>256</code>, disallows <code>--native</code>). Verified via <code>phase1_f2_exec_enforces_budget_depth_and_untrusted</code>.</div>
+      </div>
+    </div>
+
+    <div class="item done" data-id="P1-R7">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">R7: Sandbox <code>spid3r gui --dry-run</code> &amp; add <code>--sandbox</code>/<code>--budget</code> to <code>gui</code></span><span class="badge okb">DONE</span><span class="item-meta">src/gui/mod.rs</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Verified Root Cause</div><code>gui --dry-run</code> ran the full script with host authority (allowing <code>write_file</code> side effects) and only skipped opening the WebView window.</div>
+        <div class="box"><div class="lbl">Fix &amp; Verified</div>Automatically arms <code>--sandbox</code> in <code>--dry-run</code> (and adds explicit <code>--sandbox</code>/<code>--budget</code>/<code>--max-call-depth</code> to <code>cmd_gui</code>), keeping 18/18 <code>gui_tests</code> passing while denying disk/net/proc side effects (<code>phase1_r7_gui_dry_run_denies_filesystem_side_effects</code>).</div>
+      </div>
+    </div>
+
+    <div class="item done" data-id="P1-S1">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">S1: Stop enum <code>match</code> &amp; annotated parameter spoofing via forged <code>__tag</code> maps</span><span class="badge okb">DONE</span><span class="item-meta">src/value/ &middot; src/semantic/ &middot; src/lower/ &middot; src/vm/ &middot; selfhost/</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Verified Root Cause</div><code>semantic/mod.rs</code> allowed <code>map -&gt; enum</code> assignment and <code>lower/mod.rs</code> checked raw <code>base["__tag"] == "Name"</code>.</div>
+        <div class="box"><div class="lbl">Fix &amp; Verified</div>Removed <code>map -&gt; enum</code> assignability; added non-forgeable immutable <code>MapData.enum_variant</code> sealed via compiler-only <code>__spid3r_seal_enum</code> and verified via <code>type_of(base) == "map" and base.__spid3r_is_enum(...)</code> (mirrored in <code>selfhost/semantic.matrix</code> &amp; <code>selfhost/lower.matrix</code>, keeping <code>268</code> natives &amp; JSON write intact).</div>
+      </div>
+    </div>
+
+    <div class="item done" data-id="P1-F4">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">F4 + R10: Tighten <code>spid3r info</code> env redaction &amp; gate <code>spid3rinfo()</code> in <code>--sandbox</code></span><span class="badge okb">DONE</span><span class="item-meta">src/runtime_info/mod.rs &middot; tests/security/</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Fix &amp; Verified</div>Expanded <code>SENSITIVE_SUBSTR</code> (<code>bearer</code>, <code>oauth</code>, <code>dsn</code>, <code>database_url</code>, <code>session</code>, <code>signing</code>, <code>jwt</code>, <code>_pat</code>, etc.) and token prefix heuristics (<code>npm_</code>, <code>pypi-</code>, <code>hf_</code>, <code>shpat_</code>, <code>whsec_</code>, etc.); verified <code>--sandbox</code> denies <code>spid3rinfo()</code> across VM and Tree.</div>
+      </div>
+    </div>
+
+    <div class="item done" data-id="P1-F7">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">F7 + F8 + R16: Fail closed on malformed/missing pinned <code>SPID3R_INI</code> &amp; wire <code>config reload</code></span><span class="badge okb">DONE</span><span class="item-meta">src/config/mod.rs &middot; src/cli.rs &middot; src/stdlib/mod.rs</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Verified Root Cause</div>Malformed <code>[broken</code> pinned <code>SPID3R_INI</code> set <code>PinStatus::Loaded</code> instead of failing closed, and <code>config list</code>/<code>reload</code>/<code>config_reload()</code> exited <code>0</code>.</div>
+        <div class="box"><div class="lbl">Fix &amp; Verified</div>Added <code>PinStatus::Malformed(PathBuf, Vec&lt;String&gt;)</code>; execution commands, <code>config list</code>, <code>config reload</code>, and <code>config_reload()</code> fail closed with <code>exit 1</code> / runtime error while <code>config set</code>/<code>init</code>/<code>validate</code> remain available for repair.</div>
+      </div>
+    </div>
+
+    <div class="item done" data-id="P1-S2">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">S2 + F3: Document <code>--sandbox</code> module loading &amp; elevate unpinned custom registry <code>trust_pk</code></span><span class="badge okb">DONE</span><span class="item-meta">src/pkg/audit.rs &middot; SECURITY.md</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Fix &amp; Verified</div>Documented <code>--sandbox</code> vs <code>security.deny_filesystem = true</code> module-loading boundary in <code>SECURITY.md</code>; elevated <code>trust-pk-unset</code> for custom/local registries to <code>medium</code> severity in <code>spid3r audit</code> (noting official registry pins <code>DEFAULT_OFFICIAL_TRUST_PK</code> automatically).</div>
+      </div>
+    </div>
+
+    <h2 id="sec-p2">Phase 2 — Time, Concurrency &amp; Packaging Runtime (<code>v1.5.7</code> Blockers)</h2>
+
+    <div class="item done" data-id="P2-R5">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">R5: Fix <code>now_ms()</code> / <code>now_ns()</code> / <code>format_datetime()</code> epoch &amp; unit mismatch</span><span class="badge okb">DONE</span><span class="item-meta">src/stdlib/mod.rs &middot; docs/html/doc.html</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Verified Root Cause</div><code>now_ms()</code> is monotonic uptime while <code>unix_ms()</code> is epoch ms and <code>format_datetime(ts, fmt)</code> / <code>datetime_parts(ts)</code> expected seconds (turning <code>unix_ms()</code> into year <code>58895</code>).</div>
+        <div class="box"><div class="lbl">Fix &amp; Verified</div>Added <code>normalize_unix_timestamp_secs</code> (auto-converts <code>|ts| &ge; 1e11</code> ms to seconds) in <code>format_datetime</code> and <code>datetime_parts</code> while preserving monotonic <code>now_ms/us/ns</code> and all second-based dates; documented in <code>doc.html</code>.</div>
+      </div>
+    </div>
+
+    <div class="item done" data-id="P2-R4">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">R4: Make <code>spid3r.deadlock_abort = true</code> actually fire &amp; flush stdout</span><span class="badge okb">DONE</span><span class="item-meta">src/sched/mod.rs &middot; src/stdlib/eventloop.rs</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Verified Root Cause</div>Watchdog required <code>busy == 0 &amp;&amp; live == 0</code>, missing deadlocks where spawned workers blocked on <code>ch.recv()</code> while main blocked on <code>t.join()</code>.</div>
+        <div class="box"><div class="lbl">Fix &amp; Verified</div>Tracked per-pool <code>worker_untimed</code> parks (isolated per pool) + checked <code>!has_active_watchers()</code>; aborts in ~1.5 s (<code>500 ms &times; 3</code>) with stdout/stderr flush and task counts. Verified via <code>phase2_r4</code> &amp; <code>deadlock_tests</code> (7/7).</div>
+      </div>
+    </div>
+
+    <div class="item done" data-id="P2-N4">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">N4 + R6 + R2/R3: Surface unjoined task errors &amp; handle 0-arg event-loop callbacks</span><span class="badge okb">DONE</span><span class="item-meta">src/sched/mod.rs &middot; src/stdlib/eventloop.rs</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Verified Root Cause</div><code>join_tasks_at_exit()</code> silently dropped <code>Err</code> outcomes on unjoined tasks, and <code>dispatch_timer_cb</code> always passed 1 arg <code>(id)</code>, breaking 0-arg <code>fn(){}</code> silently.</div>
+        <div class="box"><div class="lbl">Fix &amp; Verified</div><code>join_tasks_at_exit()</code> prints unhandled errors from unjoined non-cancelled tasks to stderr; <code>on_timer</code>/<code>on_readable</code>/<code>on_writable</code> validate arity at registration (rejecting &gt; 1 arg) and dispatch both 0-arg and 1-arg callbacks.</div>
+      </div>
+    </div>
+
+    <div class="item done" data-id="P2-R18">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">R18: Address cross-task shared-state data race</span><span class="badge okb">DONE</span><span class="item-meta">src/semantic/mod.rs &middot; src/diagnostics/mod.rs &middot; docs/CONCURRENCY.md &middot; SECURITY.md</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Verified Root Cause</div>Per-operation container locks prevent memory corruption, but unsynchronized read-modify-write across <code>spawn</code> races silently.</div>
+        <div class="box"><div class="lbl">Fix &amp; Verified</div>Added <code>shared-mutable-capture</code> semantic lint (<code>E1399</code>, suppressible via <code>--allow shared-mutable-capture</code>) flagging unsynchronized capture mutations inside <code>spawn</code> without false positives on <code>atomic_int</code>/<code>mutex</code>/<code>channel</code>; synced <code>CONCURRENCY.md</code> &amp; <code>SECURITY.md</code>.</div>
+      </div>
+    </div>
+
+    <div class="item done" data-id="P2-R9">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">R9 + R13b: Fix <code>build --bytecode --bundle-runtime</code> standalone failure &amp; flag guard</span><span class="badge okb">DONE</span><span class="item-meta">src/native/link.rs &middot; src/cli.rs &middot; src/stdlib/mod.rs</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Fix &amp; Verified</div>Rejected <code>--*</code> flag tokens passed as values to <code>--bytecode</code>/<code>--embed</code>/<code>--staging</code> (<code>exit 2</code>); added <code>spid3r exec --payload &lt;exe&gt;</code> and routed pure console <code>.matrixc</code> payloads through <code>exec --payload</code> with inherited stdio &amp; CLI arg forwarding while keeping GUI payloads on <code>gui --payload</code>.</div>
+      </div>
+    </div>
+
+    <h2 id="sec-p3">Phase 3 — Tier-1 JIT Stability &amp; Cross-Engine Performance</h2>
+
+    <div class="item done" data-id="P3-J1">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">J1: Guard Tier-1 LLVM <code>LLVMRunPasses</code> fixpoint failure (<code>(k*k)%101</code> crash)</span><span class="badge okb">DONE</span><span class="item-meta">src/native/llvm.rs &middot; src/vm/jit.rs</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Verified Root Cause</div><code>compile_module</code> ran <code>instcombine</code> without <code>&lt;no-verify-fixpoint&gt;</code>; LLVM 23 called fatal error on non-convergent IR instead of returning to Tier-0.</div>
+        <div class="box"><div class="lbl">Fix &amp; Verified</div>Switched to <code>instcombine&lt;no-verify-fixpoint&gt;</code>; <code>while k &lt; 5000000 { s += (k*k)%101; }</code> exits <code>0</code> with <code>250000195</code> under <code>--jit=eager</code> (<code>phase3_j1_jit_while_k_sq_mod_101_does_not_abort</code>).</div>
+      </div>
+    </div>
+
+    <div class="item done" data-id="P3-OP1">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">OP1: Lower <code>list.get(i)</code> / <code>list.set(i, v)</code> to unboxed <code>ulist</code> in AOT &amp; fast boxed <code>rt.rs</code></span><span class="badge okb">DONE</span><span class="item-meta">src/native/ir.rs &middot; src/native/rt.rs</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Verified Root Cause</div><code>analyze_unboxed_lists</code> disqualified lists calling <code>.get()</code>/<code>.set()</code> and routed them to <code>spid3r_map_get</code>/<code>spid3r_map_set</code>.</div>
+        <div class="box"><div class="lbl">Fix &amp; Verified</div>Whitelisted <code>.get()</code>/<code>.set()</code> in <code>analyze_unboxed_lists</code>, lowered to inline unboxed <code>UListI64</code>/<code>UListF64</code>/<code>RowView</code> loads/stores with cold negative-index &amp; OOB error parity (zero new ABI trampolines), and added fast boxed <code>Value::List</code> arms in <code>spid3r_map_get</code>/<code>set</code>.</div>
+      </div>
+    </div>
+
+    <div class="item done" data-id="P3-J2">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">J2 + J3 + J4 + J5: Tier-1 JIT help visibility, debug trace &amp; raised 2048-inst cap</span><span class="badge okb">DONE</span><span class="item-meta">src/cli.rs &middot; src/vm/jit.rs</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Fix &amp; Verified</div>Documented <code>--jit[=off|auto|eager]</code> in <code>spid3r run --help</code>, added <code>[jit]</code> compilation/fallback trace under <code>SPID3R_JIT_TRACE=1</code> / <code>debug.enabled</code>, and raised <code>MAX_JIT_INSTS</code> from <code>512</code> to <code>2048</code>.</div>
+      </div>
+    </div>
+
+    <div class="item done" data-id="P3-PERF">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">R15 + PERF: Accept complex maps in <code>ifft(fft(x))</code> &amp; plain 1D/2D lists in <code>save_npy</code></span><span class="badge okb">DONE</span><span class="item-meta">src/stdlib/signal.rs &middot; src/stdlib/mod.rs &middot; docs/html/doc.html</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Fix &amp; Verified</div><code>ifft(fft(x))</code> now reads <code>re</code>/<code>im</code> directly from the map returned by <code>fft</code>; <code>save_npy(path, list)</code> accepts 1D and rectangular 2D numeric lists alongside <code>vector</code>/<code>matrix</code>. Verified across VM &amp; Tree via <code>phase3_r15_ifft_accepts_fft_map_and_save_npy_accepts_lists</code>.</div>
+      </div>
+    </div>
+
+    <h2 id="sec-p4">Phase 4 — Semantic Checker, Language DX &amp; Selfhost Parity (<code>SH-3</code>)</h2>
+
+    <div class="item done" data-id="P4-N12">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">N12: Reject <code>class X extends Interface</code> at check time</span><span class="badge okb">DONE</span><span class="item-meta">src/semantic/mod.rs &middot; selfhost/semantic.matrix</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Verified Root Cause</div><code>class C extends G</code> (where <code>G</code> is an interface) passed <code>spid3r check</code> because <code>seen</code> included interface names before checking <code>self.interfaces</code>.</div>
+        <div class="box"><div class="lbl">Fix &amp; Verified</div>Both <code>src/semantic/mod.rs</code> and <code>selfhost/semantic.matrix</code> now reject <code>class X extends Interface</code> with a located error suggesting <code>implements G</code>. Verified via <code>phase4_n12_class_extends_interface_fails_check</code>.</div>
+      </div>
+    </div>
+
+    <div class="item done" data-id="P4-N10">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">N10 + N24 + N25: Check-time <code>for-in</code> iterable check, <code>Result</code> interpolation lint &amp; <code>self</code> unused-var fix</span><span class="badge okb">DONE</span><span class="item-meta">src/semantic/mod.rs &middot; selfhost/semantic.matrix</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Verified Root Cause</div><code>for i in 10</code> passed <code>check</code>; unused <code>self</code> fired false-positive warnings on stateless methods; <code>ResultInString</code> missed <code>{res}</code> synthetic interpolation and <code>println(res)</code>.</div>
+        <div class="box"><div class="lbl">Fix &amp; Verified</div>Rejected non-iterable primitive/function types in <code>for-in</code> and marked mandatory <code>self</code> receiver used in both <code>src/semantic/mod.rs</code> and <code>selfhost/semantic.matrix</code>; extended <code>ResultInString</code> to <code>{res}</code> interpolation and <code>println(res)</code>. Verified via <code>phase4_n10</code>, <code>phase4_n24</code>, <code>phase4_n25</code>, and <code>stage7_lints</code>.</div>
+      </div>
+    </div>
+
+    <div class="item done" data-id="P4-N18">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">N18 + F17 + F14b + L6/L8: CLI JSON output, exit codes &amp; <code>spid3r-self</code> parity</span><span class="badge okb">DONE</span><span class="item-meta">src/cli.rs &middot; selfhost/main.matrix &middot; selfhost/link.matrix</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Fix &amp; Verified</div>Clean <code>check --json</code> now emits <code>{"ok":true,"diagnostics":[]}</code> in both <code>src/cli.rs</code> and <code>selfhost/main.matrix</code>; non-UTF-8 binary source files exit <code>1</code> (<code>Phase::Lexer</code>) instead of usage exit <code>2</code>; <code>spid3r-self native</code>/<code>compile</code> now accept <code>-o &lt;out&gt;</code>; <code>link_abs_fwd</code> strips <code>//?/</code> prefixes. Verified via <code>phase4_n18</code>, <code>phase4_f14b</code>, and <code>bug_report_fixes</code>.</div>
+      </div>
+    </div>
+
+    <div class="item done" data-id="P4-LANG">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">F10 + R11 + F11/F12 + R12 + N2/N7/N8/N9/N13/N15/N20..N23: API &amp; ergonomics</span><span class="badge okb">DONE (Non-Breaking)</span><span class="item-meta">src/semantic/ &middot; src/lower/ &middot; src/sched/ &middot; src/stdlib/ &middot; selfhost/</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Shipped Non-Breaking DX &amp; Deferred Owner Gates</div>Shipped: Levenshtein &ldquo;did you mean&rdquo; hints on unknown names (locals + builtins), import-shadowing workaround hint, <code>spawn work()</code> closure hint, <code>channel.close()</code> &amp; <code>is_closed()</code>, <code>type_of(bigint) == "bigint"</code> &amp; CBOR/MsgPack dunder filtering, <code>write_file(..., map("append", true))</code> (keeping <code>native_defs().len() == 268</code>), and self-recursive <code>let f = fn(...) { ... f(...) ... }</code> across Rust &amp; <code>selfhost/</code>. Verified via <code>phase4_lang_dx_diagnostics_and_features</code>. Breaking semantic items (<code>init</code> vs <code>new()</code>, <code>for-in</code> snapshot, <code>json_parse</code> &gt;2<sup>53</sup> bigint) remain untouched pending explicit owner approval.</div>
+      </div>
+    </div>
+
+    <h2 id="sec-p5">Phase 5 — Tagline, Embedding SDK &amp; Documentation Sync (<code>AGENTS.md</code> &sect;2.8)</h2>
+
+    <div class="item done" data-id="P5-DOCS">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">T1..T6: Sync <code>README.md</code>, <code>docs/html/doc.html</code>, <code>SECURITY.md</code> &amp; <code>EMBEDDING.md</code></span><span class="badge okb">DONE</span><span class="item-meta">docs/ &middot; README.md &middot; SECURITY.md</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Fix &amp; Verified</div>Synced all four docs: clarified memory-corruption safety vs explicit synchronization for concurrent shared mutable state (<code>atomic_int</code>/<code>mutex</code>/<code>channel</code> + <code>shared-mutable-capture</code> lint), wasm-compiled VM phrasing for <code>spid3r.wasm</code>, truthiness &amp; <code>write_file</code> <code>append</code> / <code>bigint</code> <code>type_of</code> details, and documented Rust <code>embed::Engine</code> + JS/WASM SDK while explicitly clarifying that <code>spid3r_lang.lib</code> is the internal AOT runtime staticlib (not a public C embedding header). Verified with <code>verify_doc_claims.js</code>, <code>verify_dev_snippets.js</code>, and <code>embed_tests</code>.</div>
+      </div>
+    </div>
+
+    <h2 id="sec-p6">Phase 6 — End-of-Session Standing Gates &amp; Install Parity (<code>N5</code>)</h2>
+
+    <div class="item done" data-id="P6-GATE">
+      <div class="item-head"><input type="checkbox" checked><span class="item-title">N5 + G1..G7: Full repo gates, Stage 1/2/3 selfhost parity &amp; fresh-install verification</span><span class="badge okb">DONE</span><span class="item-meta">tools/ci/ &middot; tools/release/</span></div>
+      <div class="item-grid">
+        <div class="box"><div class="lbl">Verified Release Checklist (All 7 Passed)</div>
+          1. <code>cargo fmt --check</code> &amp; <code>cargo clippy --all-targets --features native -- -D warnings</code> &mdash; <strong>PASS</strong><br>
+          2. <code>cargo test --features native</code> &amp; <code>cargo check --no-default-features --all-targets</code> &mdash; <strong>PASS</strong><br>
+          3. <code>python tools/ci/check_unsafe_safety.py</code> (14 allowlisted files, 450 unsafe / 469 SAFETY) &mdash; <strong>PASS</strong><br>
+          4. <code>tools/ci/gate.sh</code> (<code>default</code>, <code>gui</code>, <code>native</code>, <code>native+gui</code>, release build) &amp; <code>tools/ci/difftest.sh</code> (<code>ALL EXAMPLES MATCH</code>) &mdash; <strong>PASS</strong><br>
+          5. Stage 1/2/3 selfhost parity (<code>MANIFEST.sha256</code> 137 files, semantic <code>136/136</code>, lowering <code>123/123</code>, 3-way bootstrap <code>pass=126 fail=0 obj_match=113/113 metadata=230/230</code>, Stage 2/3 <code>native -o</code> match) &mdash; <strong>PASS</strong><br>
+          6. <code>node tools/docs/verify_doc_claims.js</code> (40 claims / 0 fail) &amp; <code>verify_dev_snippets.js</code> (21 snippets / 0 err) &mdash; <strong>PASS</strong><br>
+          7. Isolated fresh-install <code>runtime_artifact.sh package</code> + <code>spid3r verify-runtime</code> (exit <code>0</code>) &amp; <code>spid3r bench --compare</code> (exit <code>0</code>) &mdash; <strong>PASS</strong>.
+        </div>
+        <div class="box"><div class="lbl">Phase 6 Regressions Caught &amp; Fixed</div>Fixed 1 <code>collapsible_if</code> lint in <code>src/native/ir.rs</code>, updated <code>stdlib/bigint.matrix::coerce</code> to accept <code>type_of(x) == "bigint"</code>, updated pre-R1 flag ordering in 3 tests (<code>component_cli_aliases</code>, <code>phase1_limits</code>, <code>phase2_net_limits</code>), and fixed <code>FnProto</code> body index <code>f[8][1]</code> in <code>selfhost/lower.matrix</code>.</div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      var KEY = 'spid3r-remediation-plan-v1';
+      var themeBtn = document.getElementById('themeBtn');
+      themeBtn.addEventListener('click', function () {
+        var cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+        document.documentElement.setAttribute('data-theme', cur);
+        try { localStorage.setItem('spid3r-remediation-theme', cur); } catch (_) {}
+      });
+
+      var saved = {};
+      try { saved = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (_) {}
+      var items = document.querySelectorAll('.item[data-id]');
+
+      function refresh() {
+        var done = 0;
+        items.forEach(function (el) {
+          var cb = el.querySelector('input[type="checkbox"]');
+          if (cb.checked) { done++; el.classList.add('done'); }
+          else { el.classList.remove('done'); }
+        });
+        document.getElementById('progText').textContent = done + ' / ' + items.length + ' items completed';
+        document.getElementById('progFill').style.width = (items.length ? (done / items.length) * 100 : 0) + '%';
+      }
+
+      items.forEach(function (el) {
+        var id = el.getAttribute('data-id');
+        var cb = el.querySelector('input[type="checkbox"]');
+        // Always honor HTML `checked` attributes set by completed phases so
+        // empty/stale browser localStorage never unchecks finished items.
+        cb.checked = cb.defaultChecked || !!saved[id];
+        cb.addEventListener('change', function () {
+          saved[id] = cb.checked;
+          try { localStorage.setItem(KEY, JSON.stringify(saved)); } catch (_) {}
+          refresh();
+        });
+      });
+
+      document.getElementById('resetBtn').addEventListener('click', function () {
+        saved = {};
+        try { localStorage.removeItem(KEY); } catch (_) {}
+        items.forEach(function (el) {
+          var cb = el.querySelector('input[type="checkbox"]');
+          cb.checked = cb.defaultChecked;
+        });
+        refresh();
+      });
+
+      refresh();
+    })();
+  </script>
+</body>
+</html>

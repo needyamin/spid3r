@@ -795,11 +795,11 @@ fn row_value(api: &SqliteApi, stmt: *mut c_void, col: i32) -> Value {
             // SAFETY: SQLite C-API handle/statement pointer is valid, non-null, and serialized under the DbData mutex.
             let p = unsafe { (api.column_blob)(stmt, col) };
             if p.is_null() || len <= 0 {
-                return Value::Bytes(new_ref(Vec::new()));
+                return Value::Bytes(crate::value::new_acyclic_ref(Vec::new()));
             }
             // SAFETY: p was verified non-null and len > 0 as reported by sqlite3_column_bytes for the live row buffer.
             let bytes = unsafe { std::slice::from_raw_parts(p, len as usize) }.to_vec();
-            Value::Bytes(new_ref(bytes))
+            Value::Bytes(crate::value::new_acyclic_ref(bytes))
         }
         _ => Value::Null,
     }

@@ -334,14 +334,24 @@ pub fn resolve_module(
             }
         })
         .collect();
-    Err(Diagnostic::new(
+    let mut diag = Diagnostic::new(
         Phase::Semantic,
         format!(
             "module '{}' not found (searched: [{}]; also checked embedded stdlib and SPID3R_PATH)",
             spec,
             searched.join(", ")
         ),
-    ))
+    );
+    let clean_spec = spec
+        .trim()
+        .strip_suffix(".matrix")
+        .or_else(|| spec.trim().strip_suffix(".mt"))
+        .unwrap_or(spec.trim());
+    let stdlib_names = crate::stdlib_embed::names();
+    if let Some(suggestion) = crate::diagnostics::suggest_best(clean_spec, stdlib_names) {
+        diag = diag.with_help(format!("did you mean stdlib module '{}'?", suggestion));
+    }
+    Err(diag)
 }
 
 #[cfg(test)]

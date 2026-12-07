@@ -20,7 +20,7 @@
 
 use super::NativeDef;
 use crate::value::collections;
-use crate::value::{new_ref, type_name, NativeCtx, Value};
+use crate::value::{type_name, NativeCtx, Value};
 
 /// Refuse absurd requests: the caller wants a token, not a data blob.
 const MAX_BYTES: i64 = 1024 * 1024;
@@ -93,7 +93,9 @@ fn n_random_bytes(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     }
     let mut buf = vec![0u8; n as usize];
     match fill(&mut buf) {
-        Ok(()) => collections::construct("ok", vec![Value::Bytes(new_ref(buf))]),
+        Ok(()) => {
+            collections::construct("ok", vec![Value::Bytes(crate::value::new_acyclic_ref(buf))])
+        }
         Err(e) => collections::construct("err", vec![Value::Str(e.into())]),
     }
 }

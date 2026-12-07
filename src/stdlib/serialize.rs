@@ -10,7 +10,7 @@
 //! Nesting is capped at `MAX_DEPTH` so a cyclic list is an error, not a hang.
 
 use crate::value::collections::seq::{make_list, MapData};
-use crate::value::{new_ref, MapKey, NativeCtx, Value};
+use crate::value::{MapKey, NativeCtx, Value};
 
 const MAX_DEPTH: usize = 128;
 
@@ -19,7 +19,7 @@ fn entries_of(m: &crate::value::Ref<MapData>) -> Vec<(MapKey, Value)> {
 }
 
 fn build_map(pairs: Vec<(MapKey, Value)>) -> Value {
-    Value::Map(new_ref(MapData::from_entries(pairs)))
+    Value::Map(crate::value::collections::seq::make_map_ref(pairs))
 }
 
 fn too_deep() -> String {
@@ -257,15 +257,15 @@ fn msgpack_decode_from(r: &mut Reader, depth: usize) -> Result<Value, String> {
         0xc3 => Value::Bool(true),
         0xc4 => {
             let n = r.byte()? as usize;
-            Value::Bytes(new_ref(r.take(n)?.to_vec()))
+            Value::Bytes(crate::value::new_acyclic_ref(r.take(n)?.to_vec()))
         }
         0xc5 => {
             let n = r.u16be()? as usize;
-            Value::Bytes(new_ref(r.take(n)?.to_vec()))
+            Value::Bytes(crate::value::new_acyclic_ref(r.take(n)?.to_vec()))
         }
         0xc6 => {
             let n = r.u32be()? as usize;
-            Value::Bytes(new_ref(r.take(n)?.to_vec()))
+            Value::Bytes(crate::value::new_acyclic_ref(r.take(n)?.to_vec()))
         }
         0xca => {
             let bits = r.u32be()?;
@@ -536,7 +536,7 @@ fn cbor_decode_from(r: &mut Reader, depth: usize) -> Result<Value, String> {
         2 => {
             let n =
                 usize::try_from(value).map_err(|_| "cbor: length overflows usize".to_string())?;
-            Value::Bytes(new_ref(r.take(n)?.to_vec()))
+            Value::Bytes(crate::value::new_acyclic_ref(r.take(n)?.to_vec()))
         }
         3 => {
             let n =
@@ -686,7 +686,7 @@ fn pb_decode_into(
             }
             2 => {
                 let n = pb_read_varint(r)? as usize;
-                Value::Bytes(new_ref(r.take(n)?.to_vec()))
+                Value::Bytes(crate::value::new_acyclic_ref(r.take(n)?.to_vec()))
             }
             5 => {
                 let s = r.take(4)?;
@@ -713,7 +713,7 @@ fn n_msgpack_encode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String>
     let mut out = Vec::new();
     msgpack_encode_into(&args[0], &mut out, 0)?;
     crate::budget::charge_active_budget_bytes(out.len())?;
-    Ok(Value::Bytes(new_ref(out)))
+    Ok(Value::Bytes(crate::value::new_acyclic_ref(out)))
 }
 
 fn n_msgpack_decode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
@@ -743,7 +743,7 @@ fn n_cbor_encode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     let mut out = Vec::new();
     cbor_encode_into(&args[0], &mut out, 0)?;
     crate::budget::charge_active_budget_bytes(out.len())?;
-    Ok(Value::Bytes(new_ref(out)))
+    Ok(Value::Bytes(crate::value::new_acyclic_ref(out)))
 }
 
 fn n_cbor_decode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
@@ -788,7 +788,7 @@ fn n_pb_encode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         pb_encode_field(&mut out, field, v, 0)?;
     }
     crate::budget::charge_active_budget_bytes(out.len())?;
-    Ok(Value::Bytes(new_ref(out)))
+    Ok(Value::Bytes(crate::value::new_acyclic_ref(out)))
 }
 
 fn n_pb_decode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
@@ -811,7 +811,16 @@ fn n_pb_decode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
                 };
                 if let Some(pos) = order.iter().position(|f| *f == field) {
                     if let Value::List(l) = &grouped[pos].1 {
-                        l.lock().unwrap().push_item(v);
+                        crate::value::collections::seq::track_if_untracked(&v);
+                        let need_track = {
+                            let mut g = l.lock().unwrap();
+                            let nt = g.needs_track_for(&v);
+                            g.push_item(v);
+                            nt
+                        };
+                        if need_track {
+                            crate::value::gc::track(l.clone());
+                        }
                     }
                 } else {
                     order.push(field);

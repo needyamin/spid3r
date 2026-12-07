@@ -456,12 +456,12 @@ fn input_bytes(v: &Value, who: &str) -> Result<Vec<u8>, String> {
 }
 
 fn ok_bytes(data: Vec<u8>) -> Value {
-    Value::Bytes(new_ref(data))
+    Value::Bytes(crate::value::new_acyclic_ref(data))
 }
 
 fn ok_result(r: Result<Vec<u8>, String>) -> Result<Value, String> {
     match r {
-        Ok(d) => Ok(Value::ok(Value::Bytes(new_ref(d)))),
+        Ok(d) => Ok(Value::ok(Value::Bytes(crate::value::new_acyclic_ref(d)))),
         Err(e) if crate::budget::is_budget_exhausted_err(&e) => Err(e),
         Err(e) => Ok(Value::err(Value::Str(e.into()))),
     }
@@ -622,7 +622,7 @@ fn n_zip_read(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
                 .map(|e| {
                     (
                         crate::value::MapKey::Str(e.name.into()),
-                        Value::Bytes(new_ref(e.data)),
+                        Value::Bytes(crate::value::new_acyclic_ref(e.data)),
                     )
                 })
                 .collect();

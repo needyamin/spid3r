@@ -11,8 +11,8 @@
 //! everything else -> string.
 
 use crate::stdlib::digest::{hex, md5_bytes};
-use crate::value::collections::seq::{make_list, MapData};
-use crate::value::{new_ref, MapKey, NativeCtx, Value};
+use crate::value::collections::seq::make_list;
+use crate::value::{MapKey, NativeCtx, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -311,7 +311,9 @@ fn rows_to_value(set: &RowSet) -> Value {
             };
             pairs.push((MapKey::Str(name.clone().into()), value));
         }
-        rows.push(Value::Map(new_ref(MapData::from_entries(pairs))));
+        rows.push(Value::Map(crate::value::collections::seq::make_map_ref(
+            pairs,
+        )));
     }
     make_list(rows)
 }

@@ -29,16 +29,44 @@ pub const DEFAULT_PAGE: &str = r#"<!doctype html>
 </body>
 </html>"#;
 
-/// Injected before any page script. `window.spid3r.emit(event, payload)`
-/// posts the event to the Rust side, where it is dispatched to the program's
-/// `gui_on` handler as `handler(event, payload)`.
-const INIT_SCRIPT: &str = r#"window.spid3r = {
-  emit: function (event, payload) {
-    try {
-      window.ipc.postMessage(JSON.stringify({ event: event, payload: payload }));
-    } catch (e) {}
+/// Injected before any page script. Provides:
+/// - `window.spid3r.emit(event, payload)`: fire-and-forget event to `gui_on`
+/// - `await window.spid3r.invoke(method, args)`: async request/response RPC to `gui_ipc_handle`
+const INIT_SCRIPT: &str = r#"window.spid3r = (function () {
+  var nextId = 1;
+  var pending = Object.create(null);
+  function __reply(id, ok, payload) {
+    var entry = pending[id];
+    if (!entry) return;
+    delete pending[id];
+    if (ok) entry.resolve(payload);
+    else entry.reject(new Error(typeof payload === 'string' ? payload : String(payload)));
   }
-};"#;
+  return {
+    emit: function (event, payload) {
+      try {
+        window.ipc.postMessage(JSON.stringify({ event: event, payload: payload }));
+      } catch (e) {}
+    },
+    invoke: function (method, args) {
+      return new Promise(function (resolve, reject) {
+        var id = nextId++;
+        pending[id] = { resolve: resolve, reject: reject };
+        try {
+          window.ipc.postMessage(JSON.stringify({
+            id: id,
+            invoke: String(method),
+            args: args === undefined ? null : args
+          }));
+        } catch (e) {
+          delete pending[id];
+          reject(e);
+        }
+      });
+    },
+    __reply: __reply
+  };
+})();"#;
 
 /// Wakes the window's event loop when the page, a worker thread, or shutdown notifies it.
 pub enum Msg {
@@ -55,6 +83,10 @@ pub struct WindowOptions {
     pub height: f64,
     pub min_size: Option<(f64, f64)>,
     pub maximized: bool,
+    pub minimized: bool,
+    pub position: Option<(f64, f64)>,
+    pub center: bool,
+    pub always_on_top: bool,
     pub fullscreen: bool,
     pub resizable: bool,
     pub decorations: bool,
@@ -73,6 +105,10 @@ impl Default for WindowOptions {
             height: 640.0,
             min_size: Some((320.0, 200.0)),
             maximized: false,
+            minimized: false,
+            position: None,
+            center: false,
+            always_on_top: false,
             fullscreen: false,
             resizable: true,
             decorations: true,
@@ -100,6 +136,13 @@ impl WindowOptions {
                 }
                 bridge::WindowCommand::MinSize(w, h) => self.min_size = Some((w, h)),
                 bridge::WindowCommand::Maximized(m) => self.maximized = m,
+                bridge::WindowCommand::Minimized(m) => self.minimized = m,
+                bridge::WindowCommand::Position(x, y) => {
+                    self.position = Some((x, y));
+                    self.center = false;
+                }
+                bridge::WindowCommand::Center => self.center = true,
+                bridge::WindowCommand::AlwaysOnTop(v) => self.always_on_top = v,
                 bridge::WindowCommand::Fullscreen(f) => self.fullscreen = f,
                 bridge::WindowCommand::Resizable(r) => self.resizable = r,
                 bridge::WindowCommand::Decorations(d) => self.decorations = d,
@@ -238,10 +281,17 @@ pub fn open(
     let event_loop = tao::event_loop::EventLoopBuilder::<Msg>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
+    let safe_app_id = sanitize_app_id(app_id);
     #[cfg(target_os = "windows")]
-    select_webview_profile(ephemeral, app_id);
+    select_webview_profile(ephemeral, &safe_app_id);
     #[cfg(not(target_os = "windows"))]
-    let _ = app_id;
+    let mut web_context = if ephemeral {
+        None
+    } else {
+        let dir = unix_webview_data_dir(&safe_app_id);
+        let _ = std::fs::create_dir_all(&dir);
+        Some(wry::WebContext::new(Some(dir)))
+    };
 
     let site = Arc::new(match source {
         PageSource::File(path) => StaticSite::from_html_path(&path)?,
@@ -255,8 +305,12 @@ pub fn open(
         .with_title(title)
         .with_inner_size(tao::dpi::LogicalSize::new(opts.width, opts.height))
         .with_maximized(opts.maximized)
+        .with_always_on_top(opts.always_on_top)
         .with_resizable(opts.resizable)
         .with_decorations(opts.decorations);
+    if let Some((px, py)) = opts.position {
+        wb = wb.with_position(tao::dpi::LogicalPosition::new(px, py));
+    }
     if let Some((mw, mh)) = opts.min_size {
         wb = wb.with_min_inner_size(tao::dpi::LogicalSize::new(mw, mh));
     }
@@ -282,8 +336,22 @@ pub fn open(
     let window = wb
         .build(&event_loop)
         .map_err(|e| format!("cannot open the GUI window: {e}"))?;
+    if opts.center {
+        center_window(&window);
+    }
+    if opts.minimized {
+        window.set_minimized(true);
+    }
 
-    let mut builder = wry::WebViewBuilder::new()
+    #[cfg(not(target_os = "windows"))]
+    let builder_base = match web_context.as_mut() {
+        Some(ctx) => wry::WebViewBuilder::new_with_web_context(ctx),
+        None => wry::WebViewBuilder::new(),
+    };
+    #[cfg(target_os = "windows")]
+    let builder_base = wry::WebViewBuilder::new();
+
+    let mut builder = builder_base
         .with_initialization_script(INIT_SCRIPT)
         .with_incognito(ephemeral)
         .with_devtools(opts.devtools)
@@ -298,10 +366,18 @@ pub fn open(
             let proxy = proxy.clone();
             move |request: wry::http::Request<String>| {
                 let body = request.into_body();
-                match bridge::decode_ipc_message(&body) {
-                    Ok((event, payload)) => {
+                match bridge::decode_ipc_envelope(&body) {
+                    Ok(bridge::IpcMessage::Event { event, payload }) => {
                         bridge::push_event(&event, &payload);
                         // The loop is waiting; nudge it to dispatch.
+                        let _ = proxy.send_event(Msg::Event);
+                    }
+                    Ok(bridge::IpcMessage::Invoke {
+                        id,
+                        method,
+                        args_json,
+                    }) => {
+                        bridge::push_ipc_request(id, &method, &args_json);
                         let _ = proxy.send_event(Msg::Event);
                     }
                     Err(err) => {
@@ -383,6 +459,8 @@ pub fn open(
 
     // The loop owns the engine handle and the webview from here on.
     event_loop.run(move |event, _, control_flow| {
+        #[cfg(not(target_os = "windows"))]
+        let _keep_web_context = &web_context;
         *control_flow = tao::event_loop::ControlFlow::Wait;
         match event {
             tao::event::Event::WindowEvent {
@@ -583,6 +661,18 @@ fn apply_live_cmds(
             bridge::WindowCommand::Maximized(m) => {
                 window.set_maximized(m);
             }
+            bridge::WindowCommand::Minimized(m) => {
+                window.set_minimized(m);
+            }
+            bridge::WindowCommand::Position(x, y) => {
+                window.set_outer_position(tao::dpi::LogicalPosition::new(x, y));
+            }
+            bridge::WindowCommand::Center => {
+                center_window(window);
+            }
+            bridge::WindowCommand::AlwaysOnTop(v) => {
+                window.set_always_on_top(v);
+            }
             bridge::WindowCommand::Fullscreen(f) => {
                 window.set_fullscreen(if f {
                     Some(tao::window::Fullscreen::Borderless(None))
@@ -627,6 +717,76 @@ fn encode_file_drop_json(paths: &[PathBuf], pos: (i32, i32)) -> String {
     }
     out.push_str(&format!("],\"x\":{},\"y\":{}}}", pos.0, pos.1));
     out
+}
+
+/// Sanitize an app identifier (such as `com.acme.myapp` or a path hash) into
+/// a safe single directory component with no traversal characters.
+pub(crate) fn sanitize_app_id(raw: &str) -> String {
+    let mut cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", "_");
+    }
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == '_');
+    if trimmed.is_empty() {
+        "spid3r-app".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Pure path resolver for macOS / Linux per-app persistent WebView data
+/// directories (Phase 4, GUI-01 `p4_4`), testable across all host OSes.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(crate) fn resolve_unix_webview_data_dir(
+    app_id: &str,
+    is_macos: bool,
+    xdg_data_home: Option<&str>,
+    home: Option<&str>,
+) -> PathBuf {
+    let safe_id = sanitize_app_id(app_id);
+    if is_macos {
+        if let Some(h) = home.filter(|s| !s.trim().is_empty()) {
+            return PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+                .join("spid3r-apps")
+                .join(&safe_id);
+        }
+    } else {
+        if let Some(xdg) = xdg_data_home.filter(|s| !s.trim().is_empty()) {
+            return PathBuf::from(xdg).join("spid3r-apps").join(&safe_id);
+        }
+        if let Some(h) = home.filter(|s| !s.trim().is_empty()) {
+            return PathBuf::from(h)
+                .join(".local")
+                .join("share")
+                .join("spid3r-apps")
+                .join(&safe_id);
+        }
+    }
+    std::env::temp_dir().join("spid3r-apps").join(safe_id)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn unix_webview_data_dir(app_id: &str) -> PathBuf {
+    let xdg = std::env::var("XDG_DATA_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    resolve_unix_webview_data_dir(
+        app_id,
+        cfg!(target_os = "macos"),
+        xdg.as_deref(),
+        home.as_deref(),
+    )
 }
 
 /// Point wry's WebView2 at a profile folder that belongs to *this* app.
@@ -725,16 +885,141 @@ fn dispatch_one(runtime: &Runtime, event: &str, payload: &str, entry: bridge::Ha
     }
 }
 
-/// Dispatch every queued event to its handler, then flush the JavaScript the
-/// handlers queued (handlers may queue more UI updates).
-fn dispatch(runtime: &Runtime) {
+fn center_window(window: &tao::window::Window) {
+    let Some(monitor) = window
+        .current_monitor()
+        .or_else(|| window.primary_monitor())
+    else {
+        return;
+    };
+    let mon_pos = monitor.position();
+    let mon_size = monitor.size();
+    let win_size = window.outer_size();
+    let x = mon_pos.x + ((mon_size.width as i32 - win_size.width as i32) / 2);
+    let y = mon_pos.y + ((mon_size.height as i32 - win_size.height as i32) / 2);
+    window.set_outer_position(tao::dpi::PhysicalPosition::new(x, y));
+}
+
+fn dispatch_ipc_one(
+    runtime: &Runtime,
+    id: u64,
+    method: &str,
+    args_json: &str,
+    entry: Option<bridge::HandlerEntry>,
+) {
+    let Some(entry) = entry else {
+        let msg = format!("no IPC handler registered for '{}'", method);
+        bridge::push_js(&format!(
+            "window.spid3r.__reply({}, false, {});",
+            id,
+            bridge::json_quote(&msg)
+        ));
+        return;
+    };
+    let arg_val = if args_json.trim().is_empty() {
+        Value::Null
+    } else {
+        crate::stdlib::json_parse_text(args_json).unwrap_or_else(|_| Value::Str(args_json.into()))
+    };
+    let fallback_span = Span::new(Arc::from("<gui-ipc>"), 0, 0, 0);
+    let span = entry.span.clone().unwrap_or(fallback_span);
+    let args = match entry.arity {
+        bridge::HandlerArity::OneArg => vec![arg_val],
+        bridge::HandlerArity::TwoArgs => vec![Value::Str(method.into()), arg_val],
+    };
+
+    let outcome: Result<Value, String> = match runtime {
+        Runtime::Tree(interp) => match interp.call_value(entry.handler, args, &span) {
+            Ok(v) => Ok(v),
+            Err(Flow::Return(v)) => Ok(v),
+            Err(Flow::Error(d)) | Err(Flow::Fatal(d)) => {
+                let msg = d
+                    .thrown
+                    .as_ref()
+                    .map(crate::value::display_value)
+                    .unwrap_or(d.message);
+                Err(msg)
+            }
+            Err(_) => Ok(Value::Null),
+        },
+        Runtime::Vm(vm) => match vm.borrow_mut().call_value_diag(&entry.handler, args) {
+            Ok(v) => Ok(v),
+            Err(d) => {
+                let msg = d
+                    .thrown
+                    .as_ref()
+                    .map(crate::value::display_value)
+                    .unwrap_or(d.message);
+                Err(msg)
+            }
+        },
+    };
+
+    match outcome {
+        Ok(val) => {
+            // Unwrap `Value::Result` (`ok(v)` / `err(e)`) cleanly so Spid3r handlers
+            // returning `err("boom")` reject the JS `invoke()` promise with `"boom"`.
+            if let Value::Result(res) = &val {
+                match &**res.as_ref() {
+                    Ok(inner) => match crate::stdlib::json_write_text(inner) {
+                        Ok(json) => bridge::push_js(&format!(
+                            "window.spid3r.__reply({}, true, {});",
+                            id, json
+                        )),
+                        Err(e) => bridge::push_js(&format!(
+                            "window.spid3r.__reply({}, false, {});",
+                            id,
+                            bridge::json_quote(&e)
+                        )),
+                    },
+                    Err(err_v) => {
+                        let msg = crate::value::display_value(err_v);
+                        bridge::push_js(&format!(
+                            "window.spid3r.__reply({}, false, {});",
+                            id,
+                            bridge::json_quote(&msg)
+                        ));
+                    }
+                }
+                return;
+            }
+            match crate::stdlib::json_write_text(&val) {
+                Ok(json) => {
+                    bridge::push_js(&format!("window.spid3r.__reply({}, true, {});", id, json));
+                }
+                Err(e) => {
+                    bridge::push_js(&format!(
+                        "window.spid3r.__reply({}, false, {});",
+                        id,
+                        bridge::json_quote(&e)
+                    ));
+                }
+            }
+        }
+        Err(msg) => {
+            bridge::push_js(&format!(
+                "window.spid3r.__reply({}, false, {});",
+                id,
+                bridge::json_quote(&msg)
+            ));
+        }
+    }
+}
+
+/// Dispatch every queued event and RPC invoke request to its handler, then
+/// flush any nested events they queued.
+pub(crate) fn dispatch(runtime: &Runtime) {
     for _ in 0..256 {
         let events = bridge::take_event_entries();
-        if events.is_empty() {
+        let ipcs = bridge::take_ipc_requests();
+        if events.is_empty() && ipcs.is_empty() {
             break;
         }
         for (event, payload, entry) in events {
             dispatch_one(runtime, &event, &payload, entry);
+        }
+        for (id, method, args_json, entry) in ipcs {
+            dispatch_ipc_one(runtime, id, &method, &args_json, entry);
         }
     }
 }
@@ -1274,5 +1559,51 @@ mod tests {
                 bad
             );
         }
+    }
+
+    #[test]
+    fn unix_webview_profile_isolation_paths_and_sanitization() {
+        assert_eq!(sanitize_app_id("com.acme.myapp"), "com.acme.myapp");
+        assert_eq!(sanitize_app_id("../../etc/passwd"), "etc_passwd");
+        assert_eq!(sanitize_app_id(".."), "spid3r-app");
+
+        let mac = resolve_unix_webview_data_dir(
+            "com.acme.notes",
+            true,
+            Some("/ignored"),
+            Some("/Users/alice"),
+        );
+        assert_eq!(
+            mac,
+            PathBuf::from("/Users/alice")
+                .join("Library")
+                .join("Application Support")
+                .join("spid3r-apps")
+                .join("com.acme.notes")
+        );
+
+        let linux_xdg = resolve_unix_webview_data_dir(
+            "com.acme.notes",
+            false,
+            Some("/var/data"),
+            Some("/home/alice"),
+        );
+        assert_eq!(
+            linux_xdg,
+            PathBuf::from("/var/data")
+                .join("spid3r-apps")
+                .join("com.acme.notes")
+        );
+
+        let linux_home =
+            resolve_unix_webview_data_dir("com.acme.notes", false, None, Some("/home/alice"));
+        assert_eq!(
+            linux_home,
+            PathBuf::from("/home/alice")
+                .join(".local")
+                .join("share")
+                .join("spid3r-apps")
+                .join("com.acme.notes")
+        );
     }
 }

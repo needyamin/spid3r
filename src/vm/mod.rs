@@ -12,10 +12,12 @@
 pub mod bytecode;
 mod compiler;
 mod coverage;
+pub mod dap;
 mod debug;
 pub mod decode;
 pub mod jit;
 mod opt;
+pub mod prof_export;
 
 pub use debug::{DebugState, StepMode, DEBUG_QUIT};
 pub use jit::{JitConfig, JitMode};
@@ -469,6 +471,7 @@ struct ProfFrame {
     self_insts: u64,
     incl_insts: u64,
     self_ns: u128,
+    enter_us: u64,
     #[cfg(not(target_arch = "wasm32"))]
     segment_start: std::time::Instant,
 }
@@ -479,6 +482,12 @@ struct Profiler {
     instructions: u64,
     funcs: HashMap<String, ProfFuncStat>,
     stack: Vec<ProfFrame>,
+    folded: HashMap<String, (u64, u128)>,
+    line_allocs: HashMap<(String, u32), u64>,
+    trace_events: Vec<prof_export::ProfTraceEvent>,
+    gc_start: crate::value::gc::GcStats,
+    #[cfg(not(target_arch = "wasm32"))]
+    run_start: std::time::Instant,
 }
 
 impl Default for Profiler {
@@ -488,11 +497,28 @@ impl Default for Profiler {
             instructions: 0,
             funcs: HashMap::new(),
             stack: Vec::new(),
+            folded: HashMap::new(),
+            line_allocs: HashMap::new(),
+            trace_events: Vec::new(),
+            gc_start: crate::value::gc::stats(),
+            #[cfg(not(target_arch = "wasm32"))]
+            run_start: std::time::Instant::now(),
         }
     }
 }
 
 impl Profiler {
+    fn now_us(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.run_start.elapsed().as_micros() as u64
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
+
     fn enter_frame(&mut self, name: &str) {
         #[cfg(not(target_arch = "wasm32"))]
         let now = std::time::Instant::now();
@@ -502,6 +528,7 @@ impl Profiler {
                 .saturating_duration_since(caller.segment_start)
                 .as_nanos();
         }
+        let enter_us = self.now_us();
         let stat = self.funcs.entry(name.to_string()).or_default();
         stat.calls += 1;
         stat.active_depth += 1;
@@ -510,6 +537,7 @@ impl Profiler {
             self_insts: 0,
             incl_insts: 0,
             self_ns: 0,
+            enter_us,
             #[cfg(not(target_arch = "wasm32"))]
             segment_start: now,
         });
@@ -528,6 +556,33 @@ impl Profiler {
                 .as_nanos();
         #[cfg(target_arch = "wasm32")]
         let frame_ns = frame.self_ns;
+
+        let mut key = String::new();
+        for f in &self.stack {
+            if !key.is_empty() {
+                key.push(';');
+            }
+            key.push_str(&f.name);
+        }
+        if !key.is_empty() {
+            key.push(';');
+        }
+        key.push_str(&frame.name);
+        let entry = self.folded.entry(key).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(frame.self_insts);
+        entry.1 = entry.1.saturating_add(frame_ns);
+
+        if self.trace_events.len() < 100_000 {
+            let end_us = self.now_us();
+            let dur_us = end_us.saturating_sub(frame.enter_us);
+            self.trace_events.push(prof_export::ProfTraceEvent {
+                name: frame.name.clone(),
+                cat: "vm",
+                ts_us: frame.enter_us,
+                dur_us,
+                self_insts: frame.self_insts,
+            });
+        }
 
         if let Some(caller) = self.stack.last_mut() {
             caller.incl_insts += frame.incl_insts;
@@ -552,6 +607,98 @@ impl Profiler {
         if let Some(top) = self.stack.last_mut() {
             top.self_insts += 1;
             top.incl_insts += 1;
+        }
+    }
+
+    fn record_alloc(&mut self, span: &Span) {
+        if span.line > 0 {
+            *self
+                .line_allocs
+                .entry((span.file.as_str().to_string(), span.line))
+                .or_insert(0) += 1;
+        }
+    }
+
+    fn snapshot(&self, script: &str) -> prof_export::ProfSnapshot {
+        let mut fn_map = self.funcs.clone();
+        let mut folded_map = self.folded.clone();
+        if !self.stack.is_empty() {
+            let mut open = self.stack.clone();
+            while let Some(frame) = open.pop() {
+                let mut key = String::new();
+                for f in &open {
+                    if !key.is_empty() {
+                        key.push(';');
+                    }
+                    key.push_str(&f.name);
+                }
+                if !key.is_empty() {
+                    key.push(';');
+                }
+                key.push_str(&frame.name);
+                let e = folded_map.entry(key).or_insert((0, 0));
+                e.0 = e.0.saturating_add(frame.self_insts);
+                e.1 = e.1.saturating_add(frame.self_ns);
+
+                if let Some(caller) = open.last_mut() {
+                    caller.incl_insts += frame.incl_insts;
+                }
+                if let Some(stat) = fn_map.get_mut(&frame.name) {
+                    stat.self_insts += frame.self_insts;
+                    stat.self_ns += frame.self_ns;
+                    if stat.active_depth <= 1 {
+                        stat.incl_insts += frame.incl_insts;
+                    }
+                    stat.active_depth = stat.active_depth.saturating_sub(1);
+                }
+            }
+        }
+        let mut folded: Vec<(String, u64, u64)> = folded_map
+            .into_iter()
+            .map(|(k, (insts, ns))| (k, insts, (ns / 1000) as u64))
+            .collect();
+        folded.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut funcs: Vec<(String, u64, u64, u64, u64)> = fn_map
+            .into_iter()
+            .map(|(name, st)| {
+                (
+                    name,
+                    st.calls,
+                    st.self_insts,
+                    st.incl_insts,
+                    (st.self_ns / 1000) as u64,
+                )
+            })
+            .collect();
+        funcs.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+
+        let mut line_allocs: Vec<(String, u32, u64)> = self
+            .line_allocs
+            .iter()
+            .map(|((f, l), &c)| (f.clone(), *l, c))
+            .collect();
+        line_allocs.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+
+        let gc_end = crate::value::gc::stats();
+        prof_export::ProfSnapshot {
+            engine: "vm".to_string(),
+            script: script.to_string(),
+            total_insts: self.instructions,
+            wall_us: self.now_us(),
+            folded,
+            funcs,
+            line_allocs,
+            trace_events: self.trace_events.clone(),
+            gc_minor_delta: gc_end
+                .minor_collections
+                .saturating_sub(self.gc_start.minor_collections),
+            gc_full_delta: gc_end
+                .full_collections
+                .saturating_sub(self.gc_start.full_collections),
+            gc_max_minor_us: gc_end.max_minor_us,
+            gc_max_full_us: gc_end.max_full_us,
+            gc_live_cells: gc_end.nursery_cells + gc_end.tenured_cells,
         }
     }
 
@@ -971,6 +1118,7 @@ impl Vm {
         let opt_enabled = self.opt_enabled;
         let jit_config = self.jit_config;
         let extra_natives = self.extra_natives.clone();
+        let globals_key = Arc::as_ptr(&globals) as usize;
         Arc::new(move |cb, args| {
             let fd = match cb {
                 Value::VFunc(f) => f,
@@ -981,25 +1129,52 @@ impl Vm {
                     ))
                 }
             };
-            let mut vm = Vm::with_shared(
-                globals.clone(),
-                global_consts.clone(),
-                consts.clone(),
-                sched.clone(),
-                modules.clone(),
-                embedded.clone(),
-                file.clone(),
-                module_dirs.clone(),
-            );
-            vm.budget = budget.clone();
-            vm.wall_clock = wall_clock.clone();
-            vm.mem_limit = mem_limit.clone();
-            vm.max_depth = max_depth;
-            vm.opt_enabled = opt_enabled;
-            vm.jit_config = jit_config;
-            vm.extra_natives = extra_natives.clone();
+            thread_local! {
+                static TL_VM_CACHE: std::cell::RefCell<Option<(usize, Vm)>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            let mut vm = TL_VM_CACHE
+                .try_with(|c| {
+                    if let Ok(mut slot) = c.try_borrow_mut() {
+                        if slot.as_ref().is_some_and(|(k, _)| *k == globals_key) {
+                            return slot.take().map(|(_, v)| v);
+                        }
+                    }
+                    None
+                })
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| {
+                    let mut v = Vm::with_shared(
+                        globals.clone(),
+                        global_consts.clone(),
+                        consts.clone(),
+                        sched.clone(),
+                        modules.clone(),
+                        embedded.clone(),
+                        file.clone(),
+                        module_dirs.clone(),
+                    );
+                    v.budget = budget.clone();
+                    v.wall_clock = wall_clock.clone();
+                    v.mem_limit = mem_limit.clone();
+                    v.max_depth = max_depth;
+                    v.opt_enabled = opt_enabled;
+                    v.jit_config = jit_config;
+                    v.extra_natives = extra_natives.clone();
+                    v
+                });
+            vm.frames.clear();
+            vm.stop = 0;
             let _inv_guard = crate::stdlib::eventloop::push_invoker(vm.make_invoker());
-            vm.run_function(fd, args).map_err(|e| e.to_diag().message)
+            let out = vm.run_function(fd, args).map_err(|e| e.to_diag().message);
+            vm.frames.clear();
+            let _ = TL_VM_CACHE.try_with(|c| {
+                if let Ok(mut slot) = c.try_borrow_mut() {
+                    *slot = Some((globals_key, vm));
+                }
+            });
+            out
         })
     }
 
@@ -1400,6 +1575,11 @@ impl Vm {
         }
     }
 
+    /// Structured profiling snapshot for flamegraph HTML / Chrome Trace JSON export (`DX-01`).
+    pub fn profiling_snapshot(&self, script: &str) -> Option<prof_export::ProfSnapshot> {
+        self.prof.as_ref().map(|p| p.snapshot(script))
+    }
+
     fn run_loop(&mut self) -> Result<Value, VmError> {
         // Cancellation poll: a spawned task checks the flag every
         // CANCEL_POLL_INTERVAL instructions, so `task_cancel` stops a runaway
@@ -1522,6 +1702,17 @@ impl Vm {
             if self.obs & OBS_PROF != 0 {
                 if let Some(p) = self.prof.as_mut() {
                     p.count(b);
+                    if matches!(
+                        op,
+                        OpCode::Closure
+                            | OpCode::Construct
+                            | OpCode::Class
+                            | OpCode::Spawn
+                            | OpCode::ForEachInit
+                    ) {
+                        let sp = self.frames[nf].func.chunk.span_at(ip);
+                        p.record_alloc(&sp);
+                    }
                 }
             }
             match op {
@@ -6892,6 +7083,20 @@ impl Vm {
                                 Some((ib.class.id, mfunc.clone(), ib.class.clone()))
                             })
                         },
+                        |obj_slot, name_cidx| {
+                            let Value::Str(fname) = func.chunk.constants.get(name_cidx as usize)?
+                            else {
+                                return None;
+                            };
+                            let Some(Value::VInstance(inst_ref)) = slots_ref.get(obj_slot as usize)
+                            else {
+                                return None;
+                            };
+                            inst_ref.with_ref(|ib| {
+                                let &fidx = ib.class.slot_index.get(fname.as_ref())?;
+                                Some((ib.class.id, fidx as u16))
+                            })
+                        },
                     ) {
                         Some(compiled) => jit::OsrCacheSlot::Compiled(compiled),
                         None => jit::OsrCacheSlot::Ineligible,
@@ -7011,6 +7216,13 @@ impl Vm {
                 self.jit_out_tags[s],
                 self.jit_out_vals[s],
             ));
+        }
+        if let Some((slot_idx, gidx)) = dp.restore_callee {
+            if let Some(callee) = Self::lookup_global_for_deopt(&func, &globals, gidx) {
+                if (slot_idx as usize) < frame_slots.len() {
+                    frame_slots[slot_idx as usize] = callee;
+                }
+            }
         }
 
         if let Some(exit_pc) = dp.target_pc {

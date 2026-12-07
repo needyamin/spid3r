@@ -31,6 +31,7 @@ pub fn flatten_imports(program: &Program, importer_file: &str) -> Result<Program
     // is what `cycle_chain` relies on. `canonical_key` falls back to the raw
     // path when the file does not exist (a synthetic payload name).
     in_progress.push(crate::modules::canonical_key(&PathBuf::from(importer_file)));
+    let mut parsed_cache = crate::modules::ParsedModuleCache::default();
     flatten_stmts(
         &program.stmts,
         importer_file,
@@ -38,6 +39,7 @@ pub fn flatten_imports(program: &Program, importer_file: &str) -> Result<Program
         &mut done,
         &mut done_aliased,
         &mut in_progress,
+        &mut parsed_cache,
     )?;
     Ok(Program { stmts: out })
 }
@@ -49,7 +51,22 @@ fn flatten_stmts(
     done: &mut HashSet<PathBuf>,
     done_aliased: &mut HashSet<(PathBuf, String)>,
     in_progress: &mut Vec<PathBuf>,
+    parsed_cache: &mut crate::modules::ParsedModuleCache,
 ) -> Result<(), Diagnostic> {
+    // COMP-01: pre-parse sibling imports concurrently before deterministic
+    // topological flattening.
+    let batch: Vec<PathBuf> = stmts
+        .iter()
+        .filter_map(|s| match s {
+            Stmt::Import { path, .. } => {
+                crate::modules::resolve::resolve_module(importer_file, path, &[])
+                    .ok()
+                    .map(|r| r.path)
+            }
+            _ => None,
+        })
+        .collect();
+    crate::modules::pre_parse_into_cache(&batch, parsed_cache);
     for s in stmts {
         if let Stmt::Import { path, alias, span } = s {
             if let Some(alias_name) = alias {
@@ -70,15 +87,21 @@ fn flatten_stmts(
                         crate::modules::circular_import_message(&chain, path),
                     ));
                 }
-                // `read_module_source`, not `fs::read_to_string`: an embedded
-                // module's path is the synthetic `<stdlib>/name.matrix` marker,
-                // which only this reader understands.
-                let src = crate::modules::read_module_source(&resolved).map_err(|e| {
-                    Diagnostic::new(Phase::Semantic, format!("cannot import '{}': {}", path, e))
-                })?;
                 let resolved_str = resolved.to_string_lossy().to_string();
-                let file_id: Arc<str> = Arc::from(resolved_str.as_str());
-                let module: Program = crate::parser::parse_file(&src, file_id)?;
+                let module: Arc<Program> = if let Some(cached) = parsed_cache.get(&canon) {
+                    Arc::clone(cached)
+                } else {
+                    // `read_module_source`, not `fs::read_to_string`: an embedded
+                    // module's path is the synthetic `<stdlib>/name.matrix` marker,
+                    // which only this reader understands.
+                    let src = crate::modules::read_module_source(&resolved).map_err(|e| {
+                        Diagnostic::new(Phase::Semantic, format!("cannot import '{}': {}", path, e))
+                    })?;
+                    let file_id: Arc<str> = Arc::from(resolved_str.as_str());
+                    let p = Arc::new(crate::parser::parse_file(&src, file_id)?);
+                    parsed_cache.insert(canon.clone(), Arc::clone(&p));
+                    p
+                };
                 crate::semantic::check_file(&module, false, &resolved_str)?;
                 let lowered = crate::lower::lower(&module);
                 // The namespace's export set is the module's OWN top-level
@@ -118,6 +141,7 @@ fn flatten_stmts(
                             done,
                             done_aliased,
                             in_progress,
+                            parsed_cache,
                         )?;
                     } else {
                         out.push(rewrite_top_stmt(s, &prefix, &own_tops.names, &mut scopes));
@@ -152,12 +176,18 @@ fn flatten_stmts(
                     crate::modules::circular_import_message(&chain, path),
                 ));
             }
-            let src = crate::modules::read_module_source(&resolved).map_err(|e| {
-                Diagnostic::new(Phase::Semantic, format!("cannot import '{}': {}", path, e))
-            })?;
             let resolved_str = resolved.to_string_lossy().to_string();
-            let file_id: Arc<str> = Arc::from(resolved_str.as_str());
-            let module: Program = crate::parser::parse_file(&src, file_id)?;
+            let module: Arc<Program> = if let Some(cached) = parsed_cache.get(&canon) {
+                Arc::clone(cached)
+            } else {
+                let src = crate::modules::read_module_source(&resolved).map_err(|e| {
+                    Diagnostic::new(Phase::Semantic, format!("cannot import '{}': {}", path, e))
+                })?;
+                let file_id: Arc<str> = Arc::from(resolved_str.as_str());
+                let p = Arc::new(crate::parser::parse_file(&src, file_id)?);
+                parsed_cache.insert(canon.clone(), Arc::clone(&p));
+                p
+            };
             crate::semantic::check_file(&module, false, &resolved_str)?;
             // Same seam as the other backends: an imported module is lowered
             // before its statements are flattened into the caller.
@@ -170,6 +200,7 @@ fn flatten_stmts(
                 done,
                 done_aliased,
                 in_progress,
+                parsed_cache,
             )?;
             in_progress.retain(|p| p != &canon);
             done.insert(canon);

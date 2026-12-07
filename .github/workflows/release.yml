@@ -104,9 +104,15 @@ jobs:
             fi
             mkdir -p target/rt-native
             cp -f "target/${{ matrix.target }}/release/libspid3r_lang.a" target/rt-native/libspid3r_lang.a
-            # Build desktop Control Panel binary separately so headless spid3r CLI has zero GTK/WebKit dependency.
+            # Build desktop Control Panel binary and slim LLVM-free spid3r-gui runner separately so headless spid3r CLI has zero GTK/WebKit dependency.
             if ! cargo build --release --locked --target ${{ matrix.target }} --bin spid3r-control --no-default-features --features gui,native,tls 2>&1 | tee "$RUNNER_TEMP/cargo_build_ctrl.log"; then
               (grep -E 'warning: ignoring file|ld: |error(\[|:)' "$RUNNER_TEMP/cargo_build_ctrl.log" | head -n 8; tail -n 6 "$RUNNER_TEMP/cargo_build_ctrl.log") | while IFS= read -r line; do
+                echo "::error::${line}"
+              done
+              exit 101
+            fi
+            if ! cargo build --release --locked --target ${{ matrix.target }} --bin spid3r-gui --no-default-features --features gui,tls 2>&1 | tee "$RUNNER_TEMP/cargo_build_gui.log"; then
+              (grep -E 'warning: ignoring file|ld: |error(\[|:)' "$RUNNER_TEMP/cargo_build_gui.log" | head -n 8; tail -n 6 "$RUNNER_TEMP/cargo_build_gui.log") | while IFS= read -r line; do
                 echo "::error::${line}"
               done
               exit 101
@@ -128,6 +134,13 @@ jobs:
               done
               exit 101
             fi
+            # Build slim LLVM-free spid3r-gui standalone app runner stub.
+            if ! cargo build --release --locked --target ${{ matrix.target }} --bin spid3r-gui --no-default-features --features gui,tls 2>&1 | tee "$RUNNER_TEMP/cargo_build_gui.log"; then
+              (grep -E 'warning: ignoring file|ld: |error(\[|:)' "$RUNNER_TEMP/cargo_build_gui.log" | head -n 8; tail -n 6 "$RUNNER_TEMP/cargo_build_gui.log") | while IFS= read -r line; do
+                echo "::error::${line}"
+              done
+              exit 101
+            fi
           fi
 
       - name: Build & verify self-hosted release tarball (Stage 1 -> Stage 2 -> Stage 3 + spkm)
@@ -139,6 +152,7 @@ jobs:
             --target "${{ matrix.target }}" \
             --stage0 "target/${{ matrix.target }}/release/spid3r" \
             --control "target/${{ matrix.target }}/release/spid3r-control" \
+            --gui-stub "target/${{ matrix.target }}/release/spid3r-gui" \
             --staticlib "target/rt-native/libspid3r_lang.a" \
             --out-dir release-out \
             --skip-installer 2>&1 | tee "$RUNNER_TEMP/release_selfhost.log"; then
@@ -317,6 +331,8 @@ jobs:
           # Build full-featured Stage-0 CLI & GUI control host binaries (NSIS installs
           # sp, yamc, yamcvm, spvm, spkg as solid-LZMA copies of spid3r.exe).
           cargo build --release --locked --bin spid3r --bin spid3r-control --no-default-features --features gui,native,tls
+          # Build slim LLVM-free spid3r-gui standalone GUI runner stub.
+          cargo build --release --locked --bin spid3r-gui --no-default-features --features gui,tls
 
       - name: Build self-hosted release compiler, NSIS & MSIX Store packages (spid3r-self)
         shell: bash
@@ -333,6 +349,7 @@ jobs:
             --target x86_64-pc-windows-msvc \
             --stage0 target/release/spid3r.exe \
             --control target/release/spid3r-control.exe \
+            --gui-stub target/release/spid3r-gui.exe \
             --staticlib "$LIB" \
             --llvm-version 23.1.0 \
             --smoke-install \

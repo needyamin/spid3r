@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::{want_int, want_str, NativeDef};
-use crate::value::{collections, new_ref, type_name, NativeCtx, Value};
+use crate::value::{collections, type_name, NativeCtx, Value};
 
 const MAX_OPEN_FILES: usize = 1024;
 const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
@@ -208,6 +208,21 @@ pub(crate) fn n_file_open(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, S
     }
 }
 
+/// Internal helper for streaming an open file handle into an HTTP chunked response (`NET-02`).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn read_handle_bytes(id: i64, max_n: usize) -> Result<Vec<u8>, String> {
+    let h = lookup(id, "file_read")?;
+    let mut f = h.file.lock().unwrap();
+    let mut buf = vec![0u8; max_n.min(MAX_READ_BYTES)];
+    match f.read(&mut buf) {
+        Ok(n) => {
+            buf.truncate(n);
+            Ok(buf)
+        }
+        Err(e) => Err(format!("file_read: {}", e)),
+    }
+}
+
 /// `file_read(id, max_bytes)` -> `ok(bytes)` / `err(msg)`.
 fn n_file_read(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     const WHO: &str = "file_read";
@@ -229,7 +244,7 @@ fn n_file_read(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     match f.read(&mut buf) {
         Ok(n) => {
             buf.truncate(n);
-            ok(Value::Bytes(new_ref(buf)))
+            ok(Value::Bytes(crate::value::new_acyclic_ref(buf)))
         }
         Err(e) => err(format!("{}: {}", WHO, e)),
     }

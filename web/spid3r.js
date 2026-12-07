@@ -143,6 +143,120 @@
       const resPtr = this.exports.spid3r_wasm_session_reset();
       return this._readPayload(resPtr);
     }
+
+    /**
+     * Write raw bytes into WASM linear memory.
+     * @private
+     */
+    _writeBytes(bytes) {
+      const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+      const ptr = this.exports.spid3r_wasm_alloc(u8.length);
+      new Uint8Array(this.memory.buffer, ptr, u8.length).set(u8);
+      return { ptr, len: u8.length };
+    }
+
+    /**
+     * Apply queued DOM/JS commands returned by the WASM GUI bridge.
+     * @private
+     */
+    _flushGuiJs(res) {
+      if (res && Array.isArray(res.js)) {
+        for (const snippet of res.js) {
+          try {
+            // Execute in global scope matching desktop wry::WebView::evaluate_script.
+            (0, eval)(snippet);
+          } catch (err) {
+            console.error('[spid3r-gui] JS eval error:', err);
+          }
+        }
+      }
+      return res;
+    }
+
+    /**
+     * Start a Spid3r GUI program from source and install `window.spid3r`.
+     * @param {string} source
+     * @param {string} [engine="vm"]
+     */
+    guiStart(source, engine = "vm") {
+      if (typeof this.exports.spid3r_wasm_set_epoch_ms === 'function') {
+        this.exports.spid3r_wasm_set_epoch_ms(Date.now());
+      }
+      this._installBrowserBridge();
+      const s = this._writeString(source || "");
+      const e = this._writeString(engine || "vm");
+      const resPtr = this.exports.spid3r_wasm_gui_start(s.ptr, s.len, e.ptr, e.len);
+      this.exports.spid3r_wasm_free(s.ptr, s.len);
+      this.exports.spid3r_wasm_free(e.ptr, e.len);
+      return this._flushGuiJs(this._readPayload(resPtr));
+    }
+
+    /**
+     * Start a Spid3r GUI program from compiled `.matrixc` bytecode bytes.
+     * @param {Uint8Array|ArrayBuffer} bytecode
+     */
+    guiStartBytecode(bytecode) {
+      if (typeof this.exports.spid3r_wasm_set_epoch_ms === 'function') {
+        this.exports.spid3r_wasm_set_epoch_ms(Date.now());
+      }
+      this._installBrowserBridge();
+      const b = this._writeBytes(bytecode);
+      const resPtr = this.exports.spid3r_wasm_gui_start_bytecode(b.ptr, b.len);
+      this.exports.spid3r_wasm_free(b.ptr, b.len);
+      return this._flushGuiJs(this._readPayload(resPtr));
+    }
+
+    /**
+     * Emit an event to registered `gui_on` handlers.
+     * @param {string} event
+     * @param {*} [payload=""]
+     */
+    guiEmit(event, payload = "") {
+      const ev = this._writeString(String(event || ""));
+      const payStr = typeof payload === 'string' ? payload : JSON.stringify(payload ?? "");
+      const p = this._writeString(payStr);
+      const resPtr = this.exports.spid3r_wasm_gui_emit(ev.ptr, ev.len, p.ptr, p.len);
+      this.exports.spid3r_wasm_free(ev.ptr, ev.len);
+      this.exports.spid3r_wasm_free(p.ptr, p.len);
+      return this._flushGuiJs(this._readPayload(resPtr));
+    }
+
+    /**
+     * Invoke a registered `gui_ipc_handle` method and return a Promise of its result.
+     * @param {string} method
+     * @param {*} [args=null]
+     * @returns {Promise<*>}
+     */
+    guiInvoke(method, args = null) {
+      const m = this._writeString(String(method || ""));
+      const a = this._writeString(args === undefined ? "null" : JSON.stringify(args));
+      const resPtr = this.exports.spid3r_wasm_gui_invoke(m.ptr, m.len, a.ptr, a.len);
+      this.exports.spid3r_wasm_free(m.ptr, m.len);
+      this.exports.spid3r_wasm_free(a.ptr, a.len);
+      const res = this._flushGuiJs(this._readPayload(resPtr));
+      if (res && res.ok) {
+        return Promise.resolve(res.result);
+      }
+      return Promise.reject(new Error((res && res.error) || 'IPC invoke failed'));
+    }
+
+    /**
+     * Install the `window.spid3r` browser bridge (`emit` + `invoke`) matching desktop `wry`.
+     * @private
+     */
+    _installBrowserBridge() {
+      const self = this;
+      if (typeof window !== 'undefined') {
+        window.spid3r = {
+          emit: function(event, payload) {
+            return self.guiEmit(event, payload);
+          },
+          invoke: function(method, args) {
+            return self.guiInvoke(method, args);
+          }
+        };
+      }
+    }
   }
 
   /**

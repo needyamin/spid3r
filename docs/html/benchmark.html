@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Spid3r Enterprise Benchmark &amp; Architecture Report</title>
-  <meta name="description" content="Checksum-verified enterprise performance report for Spid3r v1.5.6 across YamLLVM AOT, spvm bytecode VM + Tier-1 ORC v2 LLJIT, AST tree oracle, Node.js, PHP, Python, and Rust.">
+  <meta name="description" content="Checksum-verified enterprise performance report for Spid3r v1.6.0 across YamLLVM AOT, spvm bytecode VM + Tier-1 ORC v2 LLJIT, AST tree oracle, Java 21, Node.js, PHP, Python, and Rust.">
   <link rel="icon" type="image/png" href="../../src/assets/spid3r.png">
   <script>
     (function () {
@@ -287,7 +287,7 @@
     <a href="doc.html" class="brand">
       <img src="../../src/assets/spid3r.png" alt="Spid3r Logo">
       <div>Spid<span class="accent">3</span>r <span class="sub">Benchmarks</span></div>
-      <span class="chip" data-spid3r-version="v" style="padding:2px 9px;font-size:11px;">v1.5.6</span>
+      <span class="chip" data-spid3r-version="v" style="padding:2px 9px;font-size:11px;">v1.6.0</span>
     </a>
     <nav class="topbar-nav">
       <a href="#sec-arch" class="nav-tab">Architecture</a>
@@ -297,6 +297,7 @@
       <a href="#sec-selfhost" class="nav-tab">Self-Host</a>
       <a href="#sec-footprint" class="nav-tab">Footprint</a>
       <a href="#sec-scorecard" class="nav-tab">Scorecard</a>
+      <a href="#sec-java-docker" class="nav-tab">vs Java Docker</a>
       <a href="#sec-method" class="nav-tab">Methodology</a>
       <a href="doc.html" class="nav-tab">Docs</a>
       <a href="playground.html" target="_blank" class="nav-tab">Playground</a>
@@ -400,7 +401,7 @@
         <h3>Where Spid3r Excels</h3>
         <ul>
           <li><b>Zero external core dependencies:</b> Compiles clean via <code>--no-default-features</code> with static CRT linkage on shipped Windows binaries.</li>
-          <li><b>All-in-one batteries:</b> 26 embedded stdlib modules + 270 native builtins (SQLite, PostgreSQL SCRAM-SHA-256, MySQL 8, HTTP/WS/TLS, JSON/MsgPack/CBOR/Protobuf, BLAS).</li>
+          <li><b>All-in-one batteries:</b> 26 embedded stdlib modules + 268 native builtins (SQLite, PostgreSQL SCRAM-SHA-256, MySQL 8, HTTP/WS/TLS, JSON/MsgPack/CBOR/Protobuf, BLAS).</li>
           <li><b>Fast cold start + lazy Tier-1 JIT:</b> Delay-loaded <code>LLVM-C</code> keeps cold CLI startup under <code>8.5 ms</code> while hot loops and functions tier up automatically into native machine code.</li>
         </ul>
       </div>
@@ -1135,8 +1136,114 @@
       </div>
     </details>
 
+    
+    <h2 id="sec-java-docker"><span class="num">08</span>Spid3r vs Java 21 Containerized HTTP/1.1, Cgroup &amp; Soak Benchmarks</h2>
+    <p class="section-lead">
+      Real Linux Docker benchmarks (<code>tools/bench/java_vs_spid3r/</code>) comparing <strong>Spid3r AOT</strong>
+      (bare <code>debian:trixie-slim</code>, <code>0</code> LLVM/Rust/Clang libs) and <strong>Spid3r VM</strong>
+      against <strong>Java 21</strong> (<strong>ActiveJ</strong>, <strong>Netty</strong>, <strong>Undertow</strong>,
+      <strong>Vert.x</strong>, and <strong>Spring Boot</strong>) under identical container cgroup limits and a
+      native C epoll load generator (<code>bench_http.c</code>). See also the standalone executive dashboard in
+      <a href="../../benchmark.html"><code>benchmark.html</code></a>.
+    </p>
 
-    <h2 id="sec-method"><span class="num">08</span>Methodology, Caveats &amp; JSON Artifact Directory</h2>
+    <h3>08.1 Full 7-Stack Head-to-Head (<code>--cpus=8 --memory=1g</code>, 5s/workload &middot; <code>round6_final_7stack</code>)</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Stack</th>
+            <th>Image (MiB)</th>
+            <th>Ready (ms)</th>
+            <th>Idle / Peak RSS</th>
+            <th>plaintext KA c128</th>
+            <th>pipe16 c64 (p99)</th>
+            <th>json KA c64</th>
+            <th>echo-json POST</th>
+            <th>compute fib(28)</th>
+            <th>NO-KA c32 / c64</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td class="name"><strong>Spid3r AOT</strong><small>bare <code>debian:trixie-slim</code></small></td><td class="mono"><b>118.6</b></td><td class="mono"><b>51.7</b></td><td class="mono"><b>2.02 / 15.45 MiB</b></td><td class="mono"><b>1,286,146</b> <span class="badge pass">#1</span></td><td class="mono">4,117,175<small class="dim">p99 0.635 ms (#1)</small></td><td class="mono">1,119,121<small class="dim">p99 0.165 ms</small></td><td class="mono">941,406<small class="dim">p99 0.185 ms</small></td><td class="mono">8,842</td><td class="mono">65,460 / 155,876</td></tr><tr><td class="name"><strong>Spid3r VM</strong><small>Tier-0 + ORC JIT</small></td><td class="mono">3420.7<small class='dim'>dev toolchain img</small></td><td class="mono"><b>23.1</b></td><td class="mono"><b>10.12 / 25.29 MiB</b></td><td class="mono">1,073,472</td><td class="mono">1,748,578<small class="dim">p99 1.465 ms</small></td><td class="mono">997,417<small class="dim">p99 0.185 ms</small></td><td class="mono">612,831<small class="dim">p99 0.275 ms</small></td><td class="mono">3,463</td><td class="mono"><b>70,184</b> / 160,689</td></tr><tr><td class="name">Java Netty<small>Temurin JRE 21</small></td><td class="mono">396.2</td><td class="mono">247.2</td><td class="mono">85.35 / 260.80 MiB</td><td class="mono">1,186,318</td><td class="mono">6,029,742<small class="dim">p99 0.845 ms</small></td><td class="mono">1,171,387<small class="dim">p99 0.155 ms</small></td><td class="mono">1,076,078<small class="dim">p99 0.165 ms</small></td><td class="mono">11,853</td><td class="mono">42,697 / 151,611</td></tr><tr><td class="name">Java Vert.x<small>Temurin JRE 21</small></td><td class="mono">400.8</td><td class="mono">291.7</td><td class="mono">94.30 / 256.20 MiB</td><td class="mono">1,214,238</td><td class="mono">5,560,578<small class="dim">p99 0.835 ms</small></td><td class="mono">1,153,931<small class="dim">p99 0.155 ms</small></td><td class="mono">1,041,910<small class="dim">p99 0.175 ms</small></td><td class="mono">12,533</td><td class="mono">34,702 / 160,798</td></tr><tr><td class="name">Java Undertow<small>Temurin JRE 21</small></td><td class="mono">396.4</td><td class="mono">259.6</td><td class="mono">63.29 / 212.10 MiB</td><td class="mono">1,231,560</td><td class="mono">6,593,896<small class="dim">p99 0.845 ms</small></td><td class="mono">1,130,185<small class="dim">p99 0.165 ms</small></td><td class="mono">995,452<small class="dim">p99 0.205 ms</small></td><td class="mono">12,481</td><td class="mono">59,119 / 153,520</td></tr><tr><td class="name">Java ActiveJ<small>Temurin JRE 21</small></td><td class="mono">392.9</td><td class="mono">230.1</td><td class="mono">53.49 / 189.90 MiB</td><td class="mono">1,256,369</td><td class="mono">9,074,488<small class="dim">p99 0.675 ms</small></td><td class="mono">1,155,447<small class="dim">p99 0.155 ms</small></td><td class="mono">1,095,968<small class="dim">p99 0.165 ms</small></td><td class="mono">12,542</td><td class="mono">40,542 / 156,209</td></tr><tr><td class="name">Java Spring Boot<small>Temurin JRE 21</small></td><td class="mono">423.2</td><td class="mono">1,071.7</td><td class="mono">163.20 / 518.20 MiB</td><td class="mono">365,144</td><td class="mono">485,867<small class="dim">p99 38.500 ms</small></td><td class="mono">316,881<small class="dim">p99 1.035 ms</small></td><td class="mono">254,440<small class="dim">p99 1.175 ms</small></td><td class="mono">9,538</td><td class="mono">52,962 / 126,113</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">
+      <strong>Honest assessment:</strong> At <code>8 vCPU / 1 GiB</code>, <strong>Spid3r AOT</strong> finishes
+      <strong>#1 overall</strong> on non-pipelined <code>plaintext KA c128</code>, <strong>#1</strong> on
+      <code>pipe16</code> tail latency (<code>p99 = 0.635 ms</code>), and beats all 5 Java stacks on
+      <code>NO-KA c32</code>, cold-start, image size, and peak load RAM. On depth-16 pipelining (<code>pipe16</code>),
+      Java frameworks serving static <code>ByteBuf</code> objects remain faster in raw req/s than Spid3r AOT (which
+      constructs dynamically-typed <code>req</code>/<code>resp</code> maps across the Rust&harr;LLVM ABI; 1 in-flight
+      timer-cutoff error occurred on the 5s <code>pipe16</code> run out of ~20.6M requests, with 0 errors across all
+      other workloads and the 10.75M-request sustained soak).
+    </p>
+    
+    <h3>08.2 Microservice Cgroup Memory-Cap Matrix (Swap Disabled &middot; <code>round6_cgroup_matrix</code>)</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Cgroup Tier</th>
+            <th>Stack</th>
+            <th>Status</th>
+            <th>Idle RSS</th>
+            <th>Peak RSS</th>
+            <th>Plaintext KA c64</th>
+            <th>JSON KA c64</th>
+            <th>p99 (Plain / JSON)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td class="mono">64 MiB / 2 vCPU</td><td class="name"><strong>Spid3r AOT</strong></td><td><span class="badge pass">OK</span></td><td class="mono">1.37 MiB</td><td class="mono">4.27 MiB</td><td class="mono">446,386 req/s</td><td class="mono">382,134 req/s</td><td class="mono">0.315 / 0.375 ms</td></tr><tr><td class="mono">64 MiB / 2 vCPU</td><td class="name"><strong>Spid3r VM</strong></td><td><span class="badge pass">OK</span></td><td class="mono">5.98 MiB</td><td class="mono">6.79 MiB</td><td class="mono">382,438 req/s</td><td class="mono">340,679 req/s</td><td class="mono">0.355 / 0.385 ms</td></tr><tr><td class="mono">64 MiB / 2 vCPU</td><td class="name">Java ActiveJ</td><td><span class="badge fail">OOMKilled (137)</span></td><td class="mono">40.22 MiB</td><td class="mono">56.68 MiB</td><td class="mono">471,374 req/s</td><td class="mono">&mdash;</td><td class="mono">0.535 / &mdash; ms</td></tr><tr><td class="mono">64 MiB / 2 vCPU</td><td class="name">Java Netty</td><td><span class="badge fail">OOMKilled (137)</span></td><td class="mono">42.63 MiB</td><td class="mono">42.63 MiB</td><td class="mono">&mdash;</td><td class="mono">&mdash;</td><td class="mono">&mdash; / &mdash; ms</td></tr><tr><td class="mono">64 MiB / 2 vCPU</td><td class="name">Java Undertow</td><td><span class="badge fail">OOMKilled (137)</span></td><td class="mono">50.30 MiB</td><td class="mono">50.30 MiB</td><td class="mono">&mdash;</td><td class="mono">&mdash;</td><td class="mono">&mdash; / &mdash; ms</td></tr><tr><td class="mono">64 MiB / 2 vCPU</td><td class="name">Java Vert.x</td><td><span class="badge fail">OOMKilled (137)</span></td><td class="mono">49.03 MiB</td><td class="mono">49.03 MiB</td><td class="mono">&mdash;</td><td class="mono">&mdash;</td><td class="mono">&mdash; / &mdash; ms</td></tr><tr><td class="mono">64 MiB / 2 vCPU</td><td class="name">Java Spring Boot</td><td><span class="badge fail">OOMKilled (137)</span></td><td class="mono">0.00 MiB</td><td class="mono">0.00 MiB</td><td class="mono">&mdash;</td><td class="mono">&mdash;</td><td class="mono">&mdash; / &mdash; ms</td></tr><tr><td class="mono">256 MiB / 4 vCPU</td><td class="name"><strong>Spid3r AOT</strong></td><td><span class="badge pass">OK</span></td><td class="mono">1.55 MiB</td><td class="mono">6.64 MiB</td><td class="mono">867,299 req/s</td><td class="mono">746,094 req/s</td><td class="mono">0.175 / 0.235 ms</td></tr><tr><td class="mono">256 MiB / 4 vCPU</td><td class="name"><strong>Spid3r VM</strong></td><td><span class="badge pass">OK</span></td><td class="mono">6.52 MiB</td><td class="mono">7.63 MiB</td><td class="mono">676,385 req/s</td><td class="mono">626,539 req/s</td><td class="mono">0.225 / 0.235 ms</td></tr><tr><td class="mono">256 MiB / 4 vCPU</td><td class="name">Java ActiveJ</td><td><span class="badge pass">OK</span></td><td class="mono">44.12 MiB</td><td class="mono">85.66 MiB</td><td class="mono">958,208 req/s</td><td class="mono">866,294 req/s</td><td class="mono">0.175 / 0.195 ms</td></tr><tr><td class="mono">256 MiB / 4 vCPU</td><td class="name">Java Netty</td><td><span class="badge pass">OK</span></td><td class="mono">46.95 MiB</td><td class="mono">118.10 MiB</td><td class="mono">909,671 req/s</td><td class="mono">838,148 req/s</td><td class="mono">0.185 / 0.245 ms</td></tr><tr><td class="mono">256 MiB / 4 vCPU</td><td class="name">Java Undertow</td><td><span class="badge pass">OK</span></td><td class="mono">54.33 MiB</td><td class="mono">95.30 MiB</td><td class="mono">896,466 req/s</td><td class="mono">805,556 req/s</td><td class="mono">0.175 / 0.235 ms</td></tr><tr><td class="mono">256 MiB / 4 vCPU</td><td class="name">Java Vert.x</td><td><span class="badge pass">OK</span></td><td class="mono">53.88 MiB</td><td class="mono">126.60 MiB</td><td class="mono">902,060 req/s</td><td class="mono">828,812 req/s</td><td class="mono">0.165 / 0.195 ms</td></tr><tr><td class="mono">256 MiB / 4 vCPU</td><td class="name">Java Spring Boot</td><td><span class="badge warn">GC Thrashed</span></td><td class="mono">112.40 MiB</td><td class="mono">245.50 MiB</td><td class="mono">&mdash;</td><td class="mono">&mdash;</td><td class="mono">46.500 / 5.265 ms</td></tr>
+        </tbody>
+      </table>
+    </div>
+    
+    <h3>08.3 Iterative Engineering Progression (Round 0 &rarr; Round 2 &rarr; Round 6, <code>spid3r-aot</code>)</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Metric (<code>spid3r-aot</code>, 8 vCPU / 1 GiB)</th>
+            <th>Round 0 Baseline</th>
+            <th>Round 2 (Phase 1+2)</th>
+            <th>Round 6 (OPT-1..OPT-5)</th>
+            <th>Net Improvement</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td class="name"><code>plaintext KA c128</code></td><td class="mono">248,844 req/s</td><td class="mono">1,278,496 req/s</td><td class="mono"><b>1,286,146 req/s</b></td><td class="mono"><span class="badge pass">5.17&times; faster</span></td></tr><tr><td class="name"><code>plaintext pipe16 c64</code></td><td class="mono">52,150 req/s</td><td class="mono">4,190,232 req/s</td><td class="mono"><b>4,117,175 req/s</b></td><td class="mono"><span class="badge pass">78.95&times; faster</span></td></tr><tr><td class="name"><code>json KA c64</code></td><td class="mono">215,783 req/s</td><td class="mono">1,122,698 req/s</td><td class="mono"><b>1,119,121 req/s</b></td><td class="mono"><span class="badge pass">5.19&times; faster</span></td></tr><tr><td class="name"><code>echo-json POST c64</code></td><td class="mono">156,535 req/s</td><td class="mono">944,519 req/s</td><td class="mono"><b>941,406 req/s</b></td><td class="mono"><span class="badge pass">6.01&times; faster</span></td></tr><tr><td class="name"><code>compute fib(28) c32</code></td><td class="mono">410 req/s</td><td class="mono">516 req/s</td><td class="mono"><b>8,842 req/s</b></td><td class="mono"><span class="badge pass">21.57&times; faster</span></td></tr><tr><td class="name"><code>NO-KA c64</code></td><td class="mono">51,625 req/s</td><td class="mono">158,294 req/s</td><td class="mono"><b>155,876 req/s</b></td><td class="mono"><span class="badge pass">3.02&times; faster</span></td></tr><tr><td class="name">Peak Load RSS</td><td class="mono">162.40 MiB</td><td class="mono">18.47 MiB</td><td class="mono"><b>15.45 MiB</b></td><td class="mono"><span class="badge pass">10.51&times; lower RAM</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+    
+    <h3>08.4 10,746,553-Request Sustained Soak, Chaos Resilience &amp; Bare <code>debian:trixie-slim</code> Audit (<code>round6_soak_chaos</code>)</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Soak / Chaos / Audit Check</th>
+            <th>Volume</th>
+            <th>Measured Throughput / Latency</th>
+            <th>RSS &amp; YamGC State</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td class="name">Sustained KA <code>/json</code> (6s @ c64)</td><td class="mono">6,574,998 reqs</td><td class="mono">1,095,831 req/s &middot; p99 0.175 ms</td><td class="mono">13.46 MiB &middot; <code>gc_live=19</code></td><td><span class="badge pass">0 ERRORS</span></td></tr>
+          <tr><td class="name">Sustained KA <code>/echo-json</code> POST (4s @ c64)</td><td class="mono">3,697,160 reqs</td><td class="mono">924,286 req/s &middot; p99 0.205 ms</td><td class="mono">14.48 MiB &middot; <code>gc_live=19</code></td><td><span class="badge pass">0 ERRORS</span></td></tr>
+          <tr><td class="name">Sustained NO-KA <code>/plaintext</code> (3s @ c64)</td><td class="mono">474,395 reqs</td><td class="mono">158,126 req/s &middot; p99 0.705 ms</td><td class="mono">15.63 MiB &middot; <code>gc_live=20</code></td><td><span class="badge pass">0 ERRORS</span></td></tr>
+          <tr><td class="name">Chaos: 200 Abrupt <code>SO_LINGER=0</code> RSTs + 50 Slowloris</td><td class="mono">250 hostile sockets</td><td class="mono">active <code>/health</code> p50 0.329 ms</td><td class="mono">0 crashes &middot; 0 leaks</td><td><span class="badge pass">PASS</span></td></tr>
+          <tr><td class="name">Chaos: 420 Idle Keep-Alive + Active <code>/json</code> + 8-Thread Storm</td><td class="mono">420 idle + 1,280 storm</td><td class="mono">active <code>/json</code> p50 0.332 ms (20/20 wake)</td><td class="mono">End 18.28 MiB &middot; <code>gc_live=20</code></td><td><span class="badge pass">0 ERRORS</span></td></tr>
+          <tr><td class="name">Bare <code>debian:trixie-slim</code> <code>ldd</code> Audit</td><td class="mono"><code>spid3r-bench-aot</code></td><td class="mono">8 standard OS libs &middot; 0 LLVM/Z3/Rust/Clang</td><td class="mono">118.6 MiB total image</td><td><span class="badge pass">CLEAN</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+
+    <h2 id="sec-method"><span class="num">09</span>Methodology, Caveats &amp; JSON Artifact Directory</h2>
     <ul>
       <li><b>Fresh OS process per sample:</b> Prevents JIT/cache bleed across unrelated workloads; startup cost is calibrated via empty/no-op invocations.</li>
       <li><b>Checksum-first acceptance:</b> Runs failing deterministic output or <code>RESULT</code> pin checks are rejected before computing medians.</li>
@@ -1161,6 +1268,9 @@
           <tr><td class="mono"><a href="../../benchmarks/json/selfhost-latest.json">benchmarks/json/selfhost-latest.json</a></td><td>Latest Stage-0 vs Stage-1 self-host compiler throughput on current host toolchain</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/footprint-budgets.json">benchmarks/json/footprint-budgets.json</a></td><td>Cold start, peak working set, commit, and release binary size ceilings</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/compute-manifest.json">benchmarks/json/compute-manifest.json</a></td><td>SHA-256 integrity manifest &amp; owner provenance (<code>SOURCES.sha256</code>)</td></tr>
+          <tr><td class="mono"><a href="../../tools/bench/java_vs_spid3r/results/round6_final_7stack.md">tools/bench/java_vs_spid3r/results/round6_final_7stack.{json,csv,md}</a></td><td>Full 7-stack Spid3r vs Java 21 Docker benchmark report (<code>--cpus=8 --memory=1g</code>) &amp; <code>strace</code> profiles</td></tr>
+          <tr><td class="mono"><a href="../../tools/bench/java_vs_spid3r/results/round6_cgroup_matrix.md">tools/bench/java_vs_spid3r/results/round6_cgroup_matrix.{json,csv,md}</a></td><td>Microservice memory-cap matrix (<code>64 MiB / 2 vCPU</code> &amp; <code>256 MiB / 4 vCPU</code>, swap disabled)</td></tr>
+          <tr><td class="mono"><a href="../../tools/bench/java_vs_spid3r/results/round6_soak_chaos.md">tools/bench/java_vs_spid3r/results/round6_soak_chaos.{json,md}</a></td><td>10.75M-request sustained soak, chaos resilience (RST/slowloris/420 idle/storm), and bare <code>debian:trixie-slim</code> <code>ldd</code> audit</td></tr>
         </tbody>
       </table>
     </div>
@@ -1169,7 +1279,12 @@
     <pre>cargo build --release --features native
 ./target/release/spid3r bench --gate --compare --runs 5
 python tools/bench/bench_report.py
-python tools/bench/bench_report.py --verify-sync</pre>
+python tools/bench/bench_report.py --verify-sync
+
+# Containerized Spid3r vs Java 21 Docker Suite (requires Docker)
+python tools/bench/java_vs_spid3r/run_suite.py --round round6_final_7stack --duration 5
+python tools/bench/java_vs_spid3r/run_cgroup_matrix.py --round round6_cgroup_matrix
+python tools/bench/java_vs_spid3r/run_soak_chaos.py --round round6_soak_chaos</pre>
   </main>
 
   <footer>

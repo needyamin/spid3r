@@ -1,0 +1,321 @@
+{
+  "round": "round3c_call_and_hdr_fast",
+  "timestamp_utc": "2026-12-06T21:56:34.026419+00:00",
+  "cpus": "8",
+  "memory": "1g",
+  "duration_s": 4,
+  "warmup_s": 1,
+  "build": {
+    "spid3r_aot_meta": {
+      "aot_build_ms": 1796594057697,
+      "aot_bin_bytes": 4716056,
+      "ldd_lib_count": 8,
+      "ldd_libs": [
+        "libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x000074e2c9f67000)",
+        "libssl.so.3 => /lib/x86_64-linux-gnu/libssl.so.3 (0x000074e2c9e57000)",
+        "libcrypto.so.3 => /lib/x86_64-linux-gnu/libcrypto.so.3 (0x000074e2c9819000)",
+        "libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x000074e2c97ec000)",
+        "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x000074e2c95f6000)",
+        "/lib64/ld-linux-x86-64.so.2 (0x000074e2ca4eb000)",
+        "libz.so.1 => /lib/x86_64-linux-gnu/libz.so.1 (0x000074e2c95d6000)",
+        "libzstd.so.1 => /lib/x86_64-linux-gnu/libzstd.so.1 (0x000074e2c950c000)"
+      ],
+      "forbidden_libs": []
+    },
+    "spid3r-aot": {
+      "image": "spid3r-bench-aot:latest",
+      "docker_build_ms": 965.3,
+      "image_bytes": 124357324,
+      "image_mib": 118.6
+    },
+    "spid3r-vm": {
+      "image": "spid3r-bench-vm:latest",
+      "docker_build_ms": 1689.7,
+      "image_bytes": 3586811165,
+      "image_mib": 3420.65
+    }
+  },
+  "stacks": [
+    {
+      "name": "spid3r-aot",
+      "image": "spid3r-bench-aot:latest",
+      "cpus": "8",
+      "memory": "1g",
+      "cold_start_ms": 280.8,
+      "proc_start_ms": 59.3,
+      "idle_rss_mib": 5.0,
+      "peak_rss_mib": 18.18,
+      "endpoints_verified": true,
+      "slim_audit": "CLEAN_ZERO_TOOLCHAIN",
+      "workloads": {
+        "plaintext_ka_c64": {
+          "rps": 1162179.6,
+          "ok_2xx": 4648736,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 790285120,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.045,
+          "p95_ms": 0.115,
+          "p99_ms": 0.165,
+          "max_ms": 4.852,
+          "rss_mib": 13.64
+        },
+        "plaintext_ka_c128": {
+          "rps": 1255087.8,
+          "ok_2xx": 5020436,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 853474120,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.095,
+          "p95_ms": 0.175,
+          "p99_ms": 0.275,
+          "max_ms": 3.09,
+          "rss_mib": 14.71
+        },
+        "plaintext_pipe16_c64": {
+          "rps": 4190873.0,
+          "ok_2xx": 16763552,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 2849803840,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.225,
+          "p95_ms": 0.395,
+          "p99_ms": 0.505,
+          "max_ms": 3.724,
+          "rss_mib": 14.98
+        },
+        "json_ka_c64": {
+          "rps": 1097543.1,
+          "ok_2xx": 4390194,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 1031695590,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.055,
+          "p95_ms": 0.125,
+          "p99_ms": 0.165,
+          "max_ms": 0.912,
+          "rss_mib": 15.05
+        },
+        "users_param_c64": {
+          "rps": 1035991.8,
+          "ok_2xx": 4143979,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 957259149,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.055,
+          "p95_ms": 0.125,
+          "p99_ms": 0.175,
+          "max_ms": 0.958,
+          "rss_mib": 15.27
+        },
+        "echo_json_post_c64": {
+          "rps": 928632.4,
+          "ok_2xx": 3714541,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 820913561,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.065,
+          "p95_ms": 0.145,
+          "p99_ms": 0.195,
+          "max_ms": 3.428,
+          "rss_mib": 15.99
+        },
+        "compute_fib28_c32": {
+          "rps": 8821.1,
+          "ok_2xx": 35289,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 6846066,
+          "elapsed_s": 4.001,
+          "p50_ms": 2.825,
+          "p95_ms": 7.405,
+          "p99_ms": 12.5,
+          "max_ms": 16.095,
+          "rss_mib": 15.84
+        },
+        "noka_c32": {
+          "rps": 78799.7,
+          "ok_2xx": 315319,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 52027635,
+          "elapsed_s": 4.002,
+          "p50_ms": 0.155,
+          "p95_ms": 0.435,
+          "p99_ms": 5.095,
+          "max_ms": 23.562,
+          "rss_mib": 18.18
+        },
+        "noka_c64": {
+          "rps": 154072.3,
+          "ok_2xx": 616330,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 101694450,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.325,
+          "p95_ms": 0.515,
+          "p99_ms": 0.775,
+          "max_ms": 3.06,
+          "rss_mib": 17.95
+        }
+      },
+      "idle_300_probe": {
+        "idle_opened": 300,
+        "idle_target": 300,
+        "probes_ok": 20,
+        "probes_total": 20,
+        "probe_p50_ms": 0.117,
+        "probe_max_ms": 0.382,
+        "wake_ok": true
+      }
+    },
+    {
+      "name": "spid3r-vm",
+      "image": "spid3r-bench-vm:latest",
+      "cpus": "8",
+      "memory": "1g",
+      "cold_start_ms": 224.8,
+      "proc_start_ms": 1.6,
+      "idle_rss_mib": 10.17,
+      "peak_rss_mib": 25.41,
+      "endpoints_verified": true,
+      "slim_audit": null,
+      "workloads": {
+        "plaintext_ka_c64": {
+          "rps": 1000611.9,
+          "ok_2xx": 4002454,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 680417180,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.055,
+          "p95_ms": 0.135,
+          "p99_ms": 0.185,
+          "max_ms": 1.786,
+          "rss_mib": 11.28
+        },
+        "plaintext_ka_c128": {
+          "rps": 1059364.1,
+          "ok_2xx": 4237494,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 720373980,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.105,
+          "p95_ms": 0.245,
+          "p99_ms": 0.335,
+          "max_ms": 1.564,
+          "rss_mib": 11.56
+        },
+        "plaintext_pipe16_c64": {
+          "rps": 1667157.5,
+          "ok_2xx": 6668704,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 1133679680,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.495,
+          "p95_ms": 0.995,
+          "p99_ms": 1.715,
+          "max_ms": 2.927,
+          "rss_mib": 12.02
+        },
+        "json_ka_c64": {
+          "rps": 950908.6,
+          "ok_2xx": 3803666,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 890057844,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.055,
+          "p95_ms": 0.145,
+          "p99_ms": 0.215,
+          "max_ms": 3.519,
+          "rss_mib": 11.73
+        },
+        "users_param_c64": {
+          "rps": 880994.7,
+          "ok_2xx": 3523994,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 814042614,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.065,
+          "p95_ms": 0.145,
+          "p99_ms": 0.195,
+          "max_ms": 0.887,
+          "rss_mib": 22.93
+        },
+        "echo_json_post_c64": {
+          "rps": 514870.9,
+          "ok_2xx": 2059489,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 455147069,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.105,
+          "p95_ms": 0.255,
+          "p99_ms": 0.355,
+          "max_ms": 1.433,
+          "rss_mib": 23.09
+        },
+        "compute_fib28_c32": {
+          "rps": 3435.3,
+          "ok_2xx": 13744,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 2666336,
+          "elapsed_s": 4.001,
+          "p50_ms": 7.125,
+          "p95_ms": 15.5,
+          "p99_ms": 27.5,
+          "max_ms": 35.138,
+          "rss_mib": 23.16
+        },
+        "noka_c32": {
+          "rps": 85127.3,
+          "ok_2xx": 340542,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 56189430,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.155,
+          "p95_ms": 0.395,
+          "p99_ms": 4.645,
+          "max_ms": 11.751,
+          "rss_mib": 25.41
+        },
+        "noka_c64": {
+          "rps": 159777.7,
+          "ok_2xx": 639125,
+          "status_other": 0,
+          "errors": 0,
+          "bytes_rx": 105455625,
+          "elapsed_s": 4.0,
+          "p50_ms": 0.315,
+          "p95_ms": 0.465,
+          "p99_ms": 0.665,
+          "max_ms": 2.495,
+          "rss_mib": 24.88
+        }
+      },
+      "idle_300_probe": {
+        "idle_opened": 300,
+        "idle_target": 300,
+        "probes_ok": 20,
+        "probes_total": 20,
+        "probe_p50_ms": 0.104,
+        "probe_max_ms": 0.485,
+        "wake_ok": true
+      }
+    }
+  ],
+  "spid3r_syscall_profile": null
+}

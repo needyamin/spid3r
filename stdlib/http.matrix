@@ -36,7 +36,7 @@ public fn http_response(status, headers, body) {
 }
 
 public fn http_text(status, body) {
-    return http_response(status, map("content-type", "text/plain; charset=utf-8"), body);
+    return __http_text(status, body);
 }
 
 public fn http_html(status, body) {
@@ -45,11 +45,124 @@ public fn http_html(status, body) {
 
 /// Serialize `value` with json_write.
 public fn http_json(status, value) {
-    return http_response(
-        status,
-        map("content-type", "application/json; charset=utf-8"),
-        json_write(value)
+    return __http_json(status, value);
+}
+
+/// Convenience 200 OK JSON response.
+public fn http_json_ok(data) {
+    return http_json(200, data);
+}
+
+/// Convenience JSON error response `{"error": message}` with `status`.
+public fn http_json_error(status, message) {
+    return http_json(status, map("error", string(message)));
+}
+
+/// Guess a safe `Content-Type` header from a file path's extension.
+public fn http_mime_type(path) {
+    let ext = string(path_ext(path)).lower();
+    if ext == "html" or ext == "htm" {
+        return "text/html; charset=utf-8";
+    } elif ext == "css" {
+        return "text/css; charset=utf-8";
+    } elif ext == "js" or ext == "mjs" {
+        return "application/javascript; charset=utf-8";
+    } elif ext == "json" {
+        return "application/json; charset=utf-8";
+    } elif ext == "svg" {
+        return "image/svg+xml";
+    } elif ext == "png" {
+        return "image/png";
+    } elif ext == "jpg" or ext == "jpeg" {
+        return "image/jpeg";
+    } elif ext == "gif" {
+        return "image/gif";
+    } elif ext == "webp" {
+        return "image/webp";
+    } elif ext == "ico" {
+        return "image/x-icon";
+    } elif ext == "wasm" {
+        return "application/wasm";
+    } elif ext == "txt" or ext == "md" {
+        return "text/plain; charset=utf-8";
+    } elif ext == "xml" {
+        return "application/xml; charset=utf-8";
+    } elif ext == "pdf" {
+        return "application/pdf";
+    } elif ext == "woff2" {
+        return "font/woff2";
+    }
+    return "application/octet-stream";
+}
+
+/// Serve a static file under `root_dir` for `req_path` with strict traversal
+/// protection, strong SHA-256 `ETag`, `If-None-Match` -> `304 Not Modified`,
+/// and `Cache-Control: public, max-age=3600`.
+public fn http_serve_static(root_dir, req_path, req_headers = null) {
+    let raw = string(req_path);
+    let q_idx = raw.index_of("?");
+    if q_idx >= 0 {
+        raw = raw.slice(0, q_idx);
+    }
+    if raw.contains("\\") or raw.contains(chr(0)) or raw.contains(":") {
+        return http_json_error(403, "forbidden path");
+    }
+    let rel = raw;
+    if rel == "" or rel == "/" {
+        rel = "index.html";
+    } else {
+        if rel.starts_with("/") {
+            rel = rel.slice(1, len(rel));
+        }
+        if rel.ends_with("/") {
+            rel = rel + "index.html";
+        }
+    }
+    let parts = rel.split("/");
+    let clean = [];
+    for seg in parts {
+        if seg == "" or seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return http_json_error(403, "forbidden path");
+        }
+        clean.push(seg);
+    }
+    if len(clean) == 0 {
+        clean.push("index.html");
+    }
+    let base = string(root_dir);
+    while len(base) > 1 and (base.ends_with("/") or base.ends_with("\\")) {
+        base = base.slice(0, len(base) - 1);
+    }
+    let full = base + "/" + clean.join("/");
+    if not is_file(full) {
+        return http_json_error(404, "not found");
+    }
+    let data_res = read_bytes(full);
+    if data_res.is_err() {
+        return http_json_error(404, "not found");
+    }
+    let data = data_res.unwrap();
+    let etag = "\"" + sha256(data) + "\"";
+    let hdrs = map(
+        "content-type", http_mime_type(full),
+        "etag", etag,
+        "cache-control", "public, max-age=3600"
     );
+    if type_of(req_headers) == "map" {
+        let inm = null;
+        if req_headers.has("if-none-match") {
+            inm = string(req_headers["if-none-match"]).trim();
+        } elif req_headers.has("If-None-Match") {
+            inm = string(req_headers["If-None-Match"]).trim();
+        }
+        if inm != null and (inm == etag or inm == "*" or inm == "W/" + etag) {
+            return http_response(304, hdrs, "");
+        }
+    }
+    return http_response(200, hdrs, data);
 }
 
 public fn http_redirect(location) {
@@ -275,25 +388,25 @@ public class HttpServer {
         }
         let method = req["method"];
         let path = req["path"];
-        if not self.has_dynamic {
-            let key = method + " " + path;
-            if self.static_routes.has(key) {
-                let h = self.static_routes[key];
+        let key = method + " " + path;
+        if self.static_routes.has(key) {
+            let h = self.static_routes[key];
+            return to_response(h(req));
+        }
+        if method == "HEAD" {
+            let gkey = "GET " + path;
+            if self.static_routes.has(gkey) {
+                let h = self.static_routes[gkey];
                 return to_response(h(req));
             }
-            if method == "HEAD" {
-                let gkey = "GET " + path;
-                if self.static_routes.has(gkey) {
-                    let h = self.static_routes[gkey];
-                    return to_response(h(req));
-                }
-            }
+        }
+        if not self.has_dynamic {
             if self.static_paths.has(path) {
                 return http_text(405, "405 Method Not Allowed");
             }
             return http_text(404, "404 Not Found: " + path);
         }
-        let path_matched = false;
+        let path_matched = self.static_paths.has(path);
         let parts = split_path(path);
         let ri = 0;
         let rn = len(self.routes);
@@ -320,7 +433,9 @@ public class HttpServer {
     /// Bind without serving yet. Returns the real address, which matters
     /// when `addr` uses port 0 ("127.0.0.1:0" picks a free port).
     public fn bind(self, addr) {
-        let r = tcp_listen(addr);
+        let use_reuse_port = (not string(addr).ends_with(":0")) and opt(self.opts, "reuse_port", true);
+        let backlog = int(opt(self.opts, "backlog", 4096));
+        let r = tcp_listen_opts(addr, map("reuse_port", use_reuse_port, "backlog", backlog));
         if r.is_err() {
             throw r.unwrap_err();
         }
@@ -353,9 +468,23 @@ public class HttpServer {
             throw "HttpServer.serve: call bind() or listen() first";
         }
         let app = self;
+        let resolved_opts = with_logging(self.opts, self.logging);
+        let is_tls = opt(resolved_opts, "tls", false);
+        if not is_tls and opt(resolved_opts, "reactor", true) {
+            return __http_serve_reactor(
+                self.listener,
+                self.routes,
+                self.middleware,
+                fn(req) {
+                    return app.dispatch(req);
+                },
+                resolved_opts,
+                max_connections
+            );
+        }
         let count = serve_listener(self.listener, fn(req) {
             return app.dispatch(req);
-        }, with_logging(self.opts, self.logging), max_connections);
+        }, resolved_opts, max_connections);
         return count;
     }
 
@@ -687,6 +816,16 @@ public fn serve_listener(listener, dispatch, opts, max_connections) {
     // suite running several servers). opt out with watch_signals: false.
     let watch_signals = opt(opts, "watch_signals", true);
     let is_tls = opt(opts, "tls", false);
+    if not is_tls and opt(opts, "reactor", true) {
+        try {
+            return __http_serve_reactor(listener, null, null, dispatch, opts, max_connections);
+        } catch (e) {
+            if not string(e).contains("is not a plain TCP listener") {
+                throw e;
+            }
+            is_tls = true;
+        }
+    }
     let workers = 1;
     if max_connections < 0 and not is_tls {
         workers = int(opt(opts, "workers", 4));

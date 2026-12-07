@@ -12,8 +12,8 @@
 //! the fast path applies), prepared statements, and multi-resultset streaming.
 
 use crate::stdlib::digest::sha1_bytes;
-use crate::value::collections::seq::{make_list, MapData};
-use crate::value::{new_ref, MapKey, NativeCtx, Value};
+use crate::value::collections::seq::make_list;
+use crate::value::{MapKey, NativeCtx, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -571,7 +571,9 @@ fn n_mysql_query(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
                         column_value(text, *type_code),
                     ));
                 }
-                out.push(Value::Map(new_ref(MapData::from_entries(pairs))));
+                out.push(Value::Map(crate::value::collections::seq::make_map_ref(
+                    pairs,
+                )));
             }
             Ok(Value::ok(make_list(out)))
         }

@@ -1,0 +1,142 @@
+// Spid3r Standardized HTTP/1.1 Benchmark Server (Phase 0 — Java vs Spid3r Suite)
+// Implements the exact 7-endpoint specification shared across Spid3r, Netty,
+// Vert.x, Undertow, ActiveJ, and Spring Boot.
+
+import "http";
+
+fn fib(n) {
+    if n <= 1 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn parse_int_or(s, dflt) {
+    if s == null or s == "" {
+        return dflt;
+    }
+    try {
+        return int(s);
+    } catch (e) {
+        return dflt;
+    }
+}
+
+fn main() {
+    let port_opt = env("PORT");
+    let port = "8080";
+    if port_opt.is_some() {
+        let p = port_opt.unwrap();
+        if p != "" {
+            port = p;
+        }
+    }
+    let server_name_opt = env("BENCH_NAME");
+    let server_name = "spid3r";
+    if server_name_opt.is_some() {
+        let sn = server_name_opt.unwrap();
+        if sn != "" {
+            server_name = sn;
+        }
+    }
+
+    let app = new HttpServer();
+    app.logging = false;
+    app.opts["keep_alive"] = true;
+    app.opts["max_requests_per_conn"] = 1000000;
+    app.opts["idle_timeout_ms"] = 30000;
+    app.opts["timeout_ms"] = 30000;
+    app.opts["access_log"] = false;
+
+    // 1. Plaintext microbenchmark
+    app.get("/plaintext", fn(req) {
+        return http_text(200, "Hello, World!");
+    });
+
+    // 2. Dynamic JSON serialization (fresh map serialized per request)
+    app.get("/json", fn(req) {
+        let payload = map(
+            "message", "Hello, World!",
+            "server", server_name,
+            "ok", true,
+            "status", 200
+        );
+        return http_json(200, payload);
+    });
+
+    // 3. Dynamic routing (:id) + query parameter (?fields=...) + JSON
+    app.get("/users/:id", fn(req) {
+        let uid = req["params"]["id"];
+        let q = req["query"];
+        let fields = "id,name,role";
+        if q.has("fields") {
+            let fv = q["fields"];
+            if fv != null and fv != "" {
+                fields = string(fv);
+            }
+        }
+        let user = map(
+            "id", uid,
+            "name", "user_" + uid,
+            "role", "member",
+            "fields", fields
+        );
+        return http_json(200, user);
+    });
+
+    // 4. JSON POST body parse + validation + JSON response
+    app.post("/echo-json", fn(req) {
+        let parsed = http_body_json(req);
+        if parsed.is_err() {
+            return http_json(400, map("ok", false, "error", parsed.unwrap_err()));
+        }
+        let body = parsed.unwrap();
+        if type_of(body) != "map" or not body.has("user") or not body.has("score") {
+            return http_json(400, map("ok", false, "error", "missing user or score"));
+        }
+        let score = int(body["score"]);
+        let tag_count = 0;
+        if body.has("tags") and type_of(body["tags"]) == "list" {
+            tag_count = len(body["tags"]);
+        }
+        return http_json(200, map(
+            "echo_user", string(body["user"]),
+            "doubled", score * 2,
+            "tag_count", tag_count,
+            "ok", true
+        ));
+    });
+
+    // 5. Mixed CPU compute (fib(n)) + JSON
+    app.get("/compute", fn(req) {
+        let q = req["query"];
+        let n = 28;
+        if q.has("n") {
+            n = parse_int_or(string(q["n"]), 28);
+        }
+        if n < 0 {
+            n = 0;
+        }
+        if n > 34 {
+            n = 34;
+        }
+        let val = fib(n);
+        return http_json(200, map("n", n, "fib", val, "ok", true));
+    });
+
+    // 6. Health endpoint (also probed under 300+ idle keep-alive sockets)
+    app.get("/health", fn(req) {
+        return http_text(200, "ok");
+    });
+
+    // 7. Diagnostic telemetry endpoint (for soak leak verification)
+    app.get("/stats", fn(req) {
+        return http_json(200, map(
+            "server", server_name,
+            "gc_live_cells", gc_live_cells()
+        ));
+    });
+
+    app.listen("0.0.0.0:" + port);
+    return 0;
+}

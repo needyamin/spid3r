@@ -1190,15 +1190,26 @@ pub fn set_detached(
             if items.iter().any(|x| values_equal(x, &args[0])) {
                 return Ok(Value::Null);
             }
-            let mut g = d.lock().unwrap();
-            // Verified commit (compare-and-swap): the snapshot said "not
-            // present", so re-check that the set still matches the snapshot
-            // before inserting — otherwise two tasks adding the same value
-            // concurrently could both see "absent" and push duplicates.
-            if !slots_unchanged(&g.items, &items) {
-                return Err(CONFLICT.to_string());
+            let non_scalar = !is_non_recursive_scalar(&args[0]);
+            if non_scalar {
+                track_if_untracked(&args[0]);
             }
-            g.push_unchecked(args[0].clone());
+            let need_track = {
+                let mut g = d.lock().unwrap();
+                // Verified commit (compare-and-swap): the snapshot said "not
+                // present", so re-check that the set still matches the snapshot
+                // before inserting — otherwise two tasks adding the same value
+                // concurrently could both see "absent" and push duplicates.
+                if !slots_unchanged(&g.items, &items) {
+                    return Err(CONFLICT.to_string());
+                }
+                let nt = g.needs_track_for(&args[0]);
+                g.push_unchecked(args[0].clone());
+                nt
+            };
+            if need_track {
+                crate::value::gc::track(d.clone());
+            }
             Ok(Value::Null)
         }
         "remove" => {
@@ -1625,6 +1636,22 @@ impl MapData {
             m.rebuild_slots();
         }
         m
+    }
+
+    /// Re-synchronize `small_tags` / hash `slots` and bump `generation` after
+    /// in-place mutation of `self.entries` on an exclusively owned pooled map.
+    pub fn sync_index(&mut self) {
+        self.dense_sso_i64 = None;
+        self.frozen = None;
+        self.generation = self.generation.wrapping_add(1);
+        if self.entries.len() <= SMALL_MAP_MAX {
+            self.slots.clear();
+            for (i, (k, _)) in self.entries.iter().enumerate() {
+                self.small_tags[i] = map_tag(super::fx_hash_map_key(k));
+            }
+        } else {
+            self.rebuild_slots();
+        }
     }
 
     /// Build a small map (`entries.len() <= SMALL_MAP_MAX`) using pre-computed
@@ -2319,7 +2346,12 @@ impl MapData {
                 Ok(Value::List(new_ref(VecData::from_items(
                     self.entries
                         .iter()
-                        .map(|(k, v)| Value::tuple(vec![key_to_value(k), v.clone()]))
+                        .map(|(k, v)| {
+                            Value::Tuple(new_ref(crate::value::TupleData(vec![
+                                key_to_value(k),
+                                v.clone(),
+                            ])))
+                        })
                         .collect(),
                 ))))
             }
@@ -2827,6 +2859,31 @@ pub fn track_reachable_untracked(root: &Value) {
                     stack.extend(children);
                 }
             }
+            Value::Set(s) => {
+                let extra = {
+                    let mut g = crate::value::lock_ref(&s);
+                    if g.gc_tracked {
+                        None
+                    } else {
+                        let children: Vec<Value> = g
+                            .items
+                            .iter()
+                            .filter(|x| !is_non_recursive_scalar(x))
+                            .cloned()
+                            .collect();
+                        if children.is_empty() {
+                            None
+                        } else {
+                            g.gc_tracked = true;
+                            Some(children)
+                        }
+                    }
+                };
+                if let Some(children) = extra {
+                    crate::value::gc::track(s);
+                    stack.extend(children);
+                }
+            }
             // OptionData / ResultData are immutable and exclusively built via
             // Value::some / Value::ok / Value::err, which already track any
             // non-scalar inner container on construction; no untracked
@@ -2859,6 +2916,17 @@ pub fn track_if_untracked(val: &Value) {
             } else {
                 let g = crate::value::lock_ref(m);
                 !g.gc_tracked && g.entries.iter().any(|(_, x)| !is_non_recursive_scalar(x))
+            };
+            if needs {
+                track_reachable_untracked(val);
+            }
+        }
+        Value::Set(s) => {
+            let needs = if let Some(g) = s.try_borrow_single_thread() {
+                !g.gc_tracked && g.items.iter().any(|x| !is_non_recursive_scalar(x))
+            } else {
+                let g = crate::value::lock_ref(s);
+                !g.gc_tracked && g.items.iter().any(|x| !is_non_recursive_scalar(x))
             };
             if needs {
                 track_reachable_untracked(val);
@@ -2918,6 +2986,7 @@ pub struct SetData {
     /// Cached non-zero scalar hashes parallel to `items` (`0` for non-scalar items).
     hashes: Vec<u64>,
     has_float: bool,
+    pub gc_tracked: bool,
 }
 
 impl Drop for SetData {
@@ -2929,12 +2998,22 @@ impl Drop for SetData {
 
 impl SetData {
     pub fn from_items(items: Vec<Value>) -> SetData {
+        Self::from_items_with_track(items, true)
+    }
+
+    #[inline]
+    pub fn from_items_untracked(items: Vec<Value>) -> SetData {
+        Self::from_items_with_track(items, false)
+    }
+
+    fn from_items_with_track(items: Vec<Value>, gc_tracked: bool) -> SetData {
         let cap = items.len();
         let mut s = SetData {
             items: Vec::with_capacity(cap),
             table: Vec::new(),
             hashes: Vec::with_capacity(cap),
             has_float: false,
+            gc_tracked,
         };
         if cap > 0 {
             let table_cap = ((cap * 10) / 7 + 1).next_power_of_two().max(16);
@@ -2944,6 +3023,19 @@ impl SetData {
             s.push_unchecked(item);
         }
         s
+    }
+
+    #[inline]
+    pub fn needs_track_for(&mut self, v: &Value) -> bool {
+        if !self.gc_tracked
+            && (!is_non_recursive_scalar(v)
+                || (self.items.len() >= 256 && crate::budget::active_mem_cap_mb() > 0))
+        {
+            self.gc_tracked = true;
+            true
+        } else {
+            false
+        }
     }
 
     #[inline]
@@ -3146,13 +3238,11 @@ impl SetData {
             }
             "to_list" => {
                 want(name, args, 0)?;
-                Ok(Value::List(new_ref(VecData::from_items(
-                    self.items.iter().map(deep_clone).collect(),
-                ))))
+                Ok(make_list(self.items.iter().map(deep_clone).collect()))
             }
             "clone" => {
                 want(name, args, 0)?;
-                Ok(Value::Set(new_ref(SetData::from_items(
+                Ok(Value::Set(make_set_ref(SetData::from_items_untracked(
                     self.items.iter().map(deep_clone).collect(),
                 ))))
             }
@@ -3176,25 +3266,29 @@ pub fn set_op(op: &str, self_items: Vec<Value>, other_items: Vec<Value>) -> Resu
                     s.push_unchecked(deep_clone(v));
                 }
             }
-            Ok(Value::Set(new_ref(s)))
+            Ok(Value::Set(make_set_ref(s)))
         }
         "intersection" | "intersect" => {
-            let other = SetData::from_items(other_items);
+            let other = SetData::from_items_untracked(other_items);
             let items: Vec<Value> = self_items
                 .iter()
                 .filter(|v| other.find(v).is_some())
                 .map(deep_clone)
                 .collect();
-            Ok(Value::Set(new_ref(SetData::from_items(items))))
+            Ok(Value::Set(make_set_ref(SetData::from_items_untracked(
+                items,
+            ))))
         }
         "difference" => {
-            let other = SetData::from_items(other_items);
+            let other = SetData::from_items_untracked(other_items);
             let items: Vec<Value> = self_items
                 .iter()
                 .filter(|v| other.find(v).is_none())
                 .map(deep_clone)
                 .collect();
-            Ok(Value::Set(new_ref(SetData::from_items(items))))
+            Ok(Value::Set(make_set_ref(SetData::from_items_untracked(
+                items,
+            ))))
         }
         "is_subset" => {
             let other = SetData::from_items(other_items);
@@ -3506,8 +3600,67 @@ pub fn vec_items(v: &Value) -> Result<Vec<Value>, String> {
     }
 }
 
+/// Build a `VecData` cell lazily: scalar-only lists stay out of the cycle-GC
+/// registry (`gc_tracked: false`) until the first cycle-capable child is inserted
+/// (`GC-01`). Large lists (`>= 256` items) register immediately when
+/// `runtime.memory_limit_mb` is armed so heap caps stay strict.
+#[inline]
+pub fn make_list_ref(items: Vec<Value>) -> crate::value::Ref<VecData> {
+    let all_scalar = items.iter().all(is_non_recursive_scalar);
+    if all_scalar && (items.len() < 256 || crate::budget::active_mem_cap_mb() == 0) {
+        crate::value::new_untracked_ref(VecData::from_items_untracked(items))
+    } else {
+        if !all_scalar {
+            for v in &items {
+                track_if_untracked(v);
+            }
+        }
+        new_ref(VecData::from_items(items))
+    }
+}
+
+/// Build a `MapData` cell lazily: scalar-only maps stay out of the cycle-GC
+/// registry (`gc_tracked: false`) until the first cycle-capable value is inserted
+/// (`GC-01`).
+#[inline]
+pub fn make_map_ref(entries: Vec<(super::MapKey, Value)>) -> crate::value::Ref<MapData> {
+    let all_scalar = entries.iter().all(|(_, v)| is_non_recursive_scalar(v));
+    if all_scalar && (entries.len() < 256 || crate::budget::active_mem_cap_mb() == 0) {
+        let mut m = MapData::from_entries(entries);
+        m.gc_tracked = false;
+        crate::value::new_untracked_ref(m)
+    } else {
+        if !all_scalar {
+            for (_, v) in &entries {
+                track_if_untracked(v);
+            }
+        }
+        new_ref(MapData::from_entries(entries))
+    }
+}
+
+/// Build a `SetData` cell lazily: scalar-only sets stay out of the cycle-GC
+/// registry (`gc_tracked: false`) until the first cycle-capable element is
+/// inserted (`GC-01`).
+#[inline]
+pub fn make_set_ref(mut s: SetData) -> crate::value::Ref<SetData> {
+    let all_scalar = s.items.iter().all(is_non_recursive_scalar);
+    if all_scalar && (s.items.len() < 256 || crate::budget::active_mem_cap_mb() == 0) {
+        s.gc_tracked = false;
+        crate::value::new_untracked_ref(s)
+    } else {
+        if !all_scalar {
+            for v in &s.items {
+                track_if_untracked(v);
+            }
+        }
+        s.gc_tracked = true;
+        new_ref(s)
+    }
+}
+
 pub fn make_list(items: Vec<Value>) -> Value {
-    Value::List(new_ref(VecData::from_items(items)))
+    Value::List(make_list_ref(items))
 }
 
 #[cfg(test)]

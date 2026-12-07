@@ -3,8 +3,8 @@
 //! Handles quoted fields, embedded newlines, escaped quotes, custom delimiters,
 //! header extraction, and type inference for int, float, bool, null, and string.
 
-use crate::value::collections::{make_list, MapData};
-use crate::value::{new_ref, MapKey, Value};
+use crate::value::collections::make_list;
+use crate::value::{MapKey, Value};
 
 pub fn parse_csv_text(text: &str, delimiter: char, has_header: bool) -> Result<Value, String> {
     parse_csv_text_opts(text, delimiter, has_header, true)
@@ -183,9 +183,9 @@ pub fn parse_csv_text_opts(
         (MapKey::Str("rows".into()), make_list(rows_val)),
     ];
 
-    Ok(Value::ok(Value::Map(new_ref(MapData::from_entries(
-        entries,
-    )))))
+    Ok(Value::ok(Value::Map(
+        crate::value::collections::seq::make_map_ref(entries),
+    )))
 }
 
 fn is_lossless_int_token(s: &str) -> bool {

@@ -315,7 +315,7 @@ pub fn is_constructor(name: &str) -> bool {
 pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
     match name {
         "list" | "vec" => {
-            let d = new_ref(seq::VecData::from_items(args));
+            let d = seq::make_list_ref(args);
             Ok(if name == "list" {
                 Value::List(d)
             } else {
@@ -370,7 +370,7 @@ pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
                     entries.push((key, v));
                 }
             }
-            Ok(Value::Map(new_ref(seq::MapData::from_entries(entries))))
+            Ok(Value::Map(seq::make_map_ref(entries)))
         }
         "module_namespace" => {
             if !args.len().is_multiple_of(2) {
@@ -432,7 +432,7 @@ pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
                     s.push_unchecked(a);
                 }
             }
-            Ok(Value::Set(new_ref(s)))
+            Ok(Value::Set(seq::make_set_ref(s)))
         }
         "tuple" => Ok(Value::tuple(args)),
         "binary_tree" => {
@@ -471,10 +471,10 @@ pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
             Ok(Value::Graph(new_ref(misc::GraphData::new(directed))))
         }
         "hash_table" => Ok(Value::HashTable(new_ref(misc::HashTableData::new()))),
-        "trie" => Ok(Value::Trie(new_ref(misc::TrieData::new()))),
+        "trie" => Ok(Value::Trie(super::new_acyclic_ref(misc::TrieData::new()))),
         "vector" => {
             if args.is_empty() {
-                Ok(Value::Vector(new_ref(misc::VectorData {
+                Ok(Value::Vector(super::new_acyclic_ref(misc::VectorData {
                     data: Vec::new(),
                 })))
             } else if args.len() == 1 {
@@ -492,7 +492,9 @@ pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
                         for it in &items {
                             data.push(want_num(it, "vector")?);
                         }
-                        Ok(Value::Vector(new_ref(misc::VectorData { data })))
+                        Ok(Value::Vector(super::new_acyclic_ref(misc::VectorData {
+                            data,
+                        })))
                     }
                     Value::Tuple(t) => {
                         let items = t.lock().unwrap().clone();
@@ -507,11 +509,15 @@ pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
                         for it in &items {
                             data.push(want_num(it, "vector")?);
                         }
-                        Ok(Value::Vector(new_ref(misc::VectorData { data })))
+                        Ok(Value::Vector(super::new_acyclic_ref(misc::VectorData {
+                            data,
+                        })))
                     }
                     Value::Vector(v) => {
                         let data = v.lock().unwrap().data.clone();
-                        Ok(Value::Vector(new_ref(misc::VectorData { data })))
+                        Ok(Value::Vector(super::new_acyclic_ref(misc::VectorData {
+                            data,
+                        })))
                     }
                     Value::Int(n) => {
                         if *n < 0 {
@@ -525,7 +531,7 @@ pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
                                 misc::MAX_VECTOR_ELEMENTS
                             ));
                         }
-                        Ok(Value::Vector(new_ref(misc::VectorData {
+                        Ok(Value::Vector(super::new_acyclic_ref(misc::VectorData {
                             data: vec![0.0; nu],
                         })))
                     }
@@ -548,7 +554,7 @@ pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
                     ));
                 }
                 let fill = want_num(&args[1], "vector")?;
-                Ok(Value::Vector(new_ref(misc::VectorData {
+                Ok(Value::Vector(super::new_acyclic_ref(misc::VectorData {
                     data: vec![fill; nu],
                 })))
             } else {
@@ -560,7 +566,7 @@ pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
         }
         "bytes" => {
             if args.is_empty() {
-                Ok(Value::Bytes(new_ref(Vec::new())))
+                Ok(Value::Bytes(super::new_acyclic_ref(Vec::new())))
             } else if args.len() == 1 {
                 match &args[0] {
                     Value::Int(n) => {
@@ -573,7 +579,7 @@ pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
                         }
                         crate::budget::charge_active_budget_bytes(nu)?;
                         crate::budget::check_single_allocation(nu)?;
-                        Ok(Value::Bytes(new_ref(vec![0u8; nu])))
+                        Ok(Value::Bytes(super::new_acyclic_ref(vec![0u8; nu])))
                     }
                     Value::List(l) | Value::VecDyn(l) => {
                         let items = l.lock().unwrap().clone_items();
@@ -585,7 +591,7 @@ pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
                             }
                             data.push(b as u8);
                         }
-                        Ok(Value::Bytes(new_ref(data)))
+                        Ok(Value::Bytes(super::new_acyclic_ref(data)))
                     }
                     Value::Tuple(t) => {
                         let items = t.lock().unwrap().clone();
@@ -597,12 +603,12 @@ pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
                             }
                             data.push(b as u8);
                         }
-                        Ok(Value::Bytes(new_ref(data)))
+                        Ok(Value::Bytes(super::new_acyclic_ref(data)))
                     }
-                    Value::Str(s) => Ok(Value::Bytes(new_ref(s.as_bytes().to_vec()))),
+                    Value::Str(s) => Ok(Value::Bytes(super::new_acyclic_ref(s.as_bytes().to_vec()))),
                     Value::Bytes(b) => {
                         let data = b.lock().unwrap().clone();
-                        Ok(Value::Bytes(new_ref(data)))
+                        Ok(Value::Bytes(super::new_acyclic_ref(data)))
                     }
                     other => Err(format!(
                         "bytes expects an integer size, list of byte ints, string, or bytes; found {}",
@@ -627,7 +633,7 @@ pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
                 }
                 crate::budget::charge_active_budget_bytes(nu)?;
                 crate::budget::check_single_allocation(nu)?;
-                Ok(Value::Bytes(new_ref(vec![fill as u8; nu])))
+                Ok(Value::Bytes(super::new_acyclic_ref(vec![fill as u8; nu])))
             } else {
                 Err(format!(
                     "bytes expects at most 2 arguments, got {}",
@@ -661,7 +667,9 @@ pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
             }
             let (ru, cu) = (rows as usize, cols as usize);
             misc::check_matrix_dims(ru, cu)?;
-            Ok(Value::Matrix(new_ref(misc::MatrixData::new(ru, cu, fill))))
+            Ok(Value::Matrix(super::new_acyclic_ref(
+                misc::MatrixData::new(ru, cu, fill),
+            )))
         }
         "ring_buffer" => {
             let cap = want_int(&one(name, &args)?, "ring_buffer")?;
@@ -970,7 +978,11 @@ pub fn call_method_host(
             let res = {
                 let mut g = d.lock().unwrap();
                 let r = g.method(name, &args);
-                if r.is_ok() && has_non_scalar && !g.gc_tracked {
+                if r.is_ok()
+                    && !g.gc_tracked
+                    && (has_non_scalar
+                        || (track_args && g.len() >= 256 && crate::budget::active_mem_cap_mb() > 0))
+                {
                     g.gc_tracked = true;
                     need_track_self = true;
                 }
@@ -1022,6 +1034,17 @@ pub fn call_method_host(
                 let entries = d.lock().unwrap().entries.clone();
                 return Ok(seq::map_values_out(&entries));
             }
+            if name == "items" && args.is_empty() {
+                // Snapshot entries under the map's lock before building tuples
+                // so `Value::tuple` / `track_if_untracked` never re-locks `d`.
+                let entries = d.lock().unwrap().entries.clone();
+                return Ok(seq::make_list(
+                    entries
+                        .iter()
+                        .map(|(k, v)| Value::tuple(vec![key_to_value(k), v.clone()]))
+                        .collect(),
+                ));
+            }
             if seq::is_builtin_map_method(name) {
                 let val_non_scalar =
                     name == "set" && args.len() == 2 && !seq::is_non_recursive_scalar(&args[1]);
@@ -1032,7 +1055,13 @@ pub fn call_method_host(
                 let res = {
                     let mut g = d.lock().unwrap();
                     let r = g.method(name, &args);
-                    if r.is_ok() && val_non_scalar && !g.gc_tracked {
+                    if r.is_ok()
+                        && !g.gc_tracked
+                        && (val_non_scalar
+                            || (name == "set"
+                                && g.entries.len() >= 256
+                                && crate::budget::active_mem_cap_mb() > 0))
+                    {
                         g.gc_tracked = true;
                         need_track_self = true;
                     }
@@ -1096,7 +1125,25 @@ pub fn call_method_host(
             {
                 // Scalar operands never lock any nested container, so we can
                 // query/mutate the side-index directly without cloning `items`.
-                return d.lock().unwrap().method(name, &args);
+                let mut need_track = false;
+                let res = {
+                    let mut g = d.lock().unwrap();
+                    let r = g.method(name, &args);
+                    if r.is_ok()
+                        && matches!(name, "push" | "add")
+                        && !g.gc_tracked
+                        && g.items.len() >= 256
+                        && crate::budget::active_mem_cap_mb() > 0
+                    {
+                        g.gc_tracked = true;
+                        need_track = true;
+                    }
+                    r
+                };
+                if need_track {
+                    crate::value::gc::track(d.clone());
+                }
+                return res;
             }
             if matches!(name, "push" | "add" | "remove" | "contains" | "to_list") {
                 // Audit A-7: snapshot-then-operate, see the list arm above.
@@ -1178,7 +1225,7 @@ pub fn call_method_host(
                         return d
                             .lock()
                             .unwrap()
-                            .method(name, &[Value::Matrix(new_ref(snap))]);
+                            .method(name, &[Value::Matrix(super::new_acyclic_ref(snap))]);
                     }
                 }
             }
@@ -1197,7 +1244,7 @@ pub fn call_method_host(
                         return d
                             .lock()
                             .unwrap()
-                            .method(name, &[Value::Vector(new_ref(snap))]);
+                            .method(name, &[Value::Vector(super::new_acyclic_ref(snap))]);
                     }
                 }
             }
@@ -1693,7 +1740,7 @@ pub fn string_method(s: &str, name: &str, args: &[Value]) -> Result<Value, Strin
         "utf8_bytes" | "to_bytes" => {
             // LB-06: encode string to raw UTF-8 bytes.
             want(name, args, 0)?;
-            Ok(Value::Bytes(new_ref(s.as_bytes().to_vec())))
+            Ok(Value::Bytes(super::new_acyclic_ref(s.as_bytes().to_vec())))
         }
         "latin1_bytes" => {
             // LB-06: encode string to ISO-8859-1 / Latin-1 bytes (rejecting codepoints > 0xFF).
@@ -1709,7 +1756,7 @@ pub fn string_method(s: &str, name: &str, args: &[Value]) -> Result<Value, Strin
                 }
                 out.push(cp as u8);
             }
-            Ok(Value::Bytes(new_ref(out)))
+            Ok(Value::Bytes(super::new_acyclic_ref(out)))
         }
         "pad_left" | "pad_right" => {
             if args.len() != 2 {
@@ -2460,7 +2507,10 @@ pub fn index_set(obj: &Value, idx: &Value, v: Value) -> Result<(), String> {
             {
                 let mut guard = d.lock().unwrap();
                 guard.method("set", &[idx.clone(), v])?;
-                if non_scalar && !guard.gc_tracked {
+                if !guard.gc_tracked
+                    && (non_scalar
+                        || (guard.entries.len() >= 256 && crate::budget::active_mem_cap_mb() > 0))
+                {
                     guard.gc_tracked = true;
                     need_track = true;
                 }
@@ -2747,7 +2797,7 @@ fn list_view_method(
                 ));
             }
             let items = v.snapshot()?;
-            Ok(Value::List(new_ref(VecData::from_items(items))))
+            Ok(seq::make_list(items))
         }
         "first" => {
             if !args.is_empty() {

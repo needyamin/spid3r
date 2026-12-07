@@ -50,6 +50,10 @@ pub enum WindowCommand {
     Size(f64, f64),
     MinSize(f64, f64),
     Maximized(bool),
+    Minimized(bool),
+    Position(f64, f64),
+    Center,
+    AlwaysOnTop(bool),
     Fullscreen(bool),
     Resizable(bool),
     Decorations(bool),
@@ -57,6 +61,21 @@ pub enum WindowCommand {
     BgColor(u8, u8, u8, u8),
     DevTools(bool),
     Close,
+}
+
+/// Decoded page-to-host IPC envelope: either a fire-and-forget `emit` event
+/// or a bidirectional request/response `invoke` RPC call (Phase 4, GUI-03 `p4_11`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IpcMessage {
+    Event {
+        event: String,
+        payload: String,
+    },
+    Invoke {
+        id: u64,
+        method: String,
+        args_json: String,
+    },
 }
 
 /// Parse a `#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA` hex color string.
@@ -101,6 +120,10 @@ struct Bridge {
     /// Handlers registered by `gui_on`: (event, entry). Re-registering an
     /// event replaces its handler.
     handlers: Vec<(String, HandlerEntry)>,
+    /// Bidirectional RPC handlers registered by `gui_ipc_handle(method, fn)`.
+    ipc_handlers: Vec<(String, HandlerEntry)>,
+    /// Queued page-to-host RPC calls `(id, method, args_json)`.
+    ipc_requests: VecDeque<(u64, String, String)>,
     /// Window title requested by `gui_title`.
     title: Option<String>,
     /// Window/webview configuration & runtime commands.
@@ -112,6 +135,12 @@ struct Bridge {
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Set once the window closes so post-close worker pushes are discarded.
     closed: bool,
+    /// True during `spid3r gui --dry-run` headless replay (enables deterministic mock OS controls).
+    dry_run: bool,
+    /// True when `--sandbox` was explicitly requested (hard-denies privileged OS controls even in dry-run).
+    explicit_sandbox: bool,
+    /// In-memory mock clipboard text used during `--dry-run`.
+    mock_clipboard: String,
 }
 
 impl Bridge {
@@ -120,11 +149,16 @@ impl Bridge {
             out: VecDeque::new(),
             inbound: VecDeque::new(),
             handlers: Vec::new(),
+            ipc_handlers: Vec::new(),
+            ipc_requests: VecDeque::new(),
             title: None,
             window_cmds: VecDeque::new(),
             close_cancelled: false,
             waker: None,
             closed: false,
+            dry_run: false,
+            explicit_sandbox: false,
+            mock_clipboard: String::new(),
         }
     }
 }
@@ -146,11 +180,77 @@ pub fn reset() {
     b.out.clear();
     b.inbound.clear();
     b.handlers.clear();
+    b.ipc_handlers.clear();
+    b.ipc_requests.clear();
     b.title = None;
     b.window_cmds.clear();
     b.close_cancelled = false;
     b.waker = None;
     b.closed = false;
+    b.dry_run = false;
+    b.explicit_sandbox = false;
+    b.mock_clipboard.clear();
+}
+
+pub fn set_mode(dry_run: bool, explicit_sandbox: bool) {
+    let mut b = lock();
+    b.dry_run = dry_run;
+    b.explicit_sandbox = explicit_sandbox;
+}
+
+pub fn is_dry_run() -> bool {
+    lock().dry_run
+}
+
+pub fn is_explicit_sandbox() -> bool {
+    lock().explicit_sandbox
+}
+
+pub fn mock_clipboard_get() -> String {
+    lock().mock_clipboard.clone()
+}
+
+pub fn mock_clipboard_set(text: &str) {
+    lock().mock_clipboard = text.to_string();
+}
+
+/// Register (or replace) a `gui_ipc_handle(method, fn)` RPC handler.
+pub fn set_ipc_handler(method: &str, entry: HandlerEntry) {
+    let mut b = lock();
+    b.ipc_handlers.retain(|(m, _)| m != method);
+    b.ipc_handlers.push((method.to_string(), entry));
+}
+
+/// Queue an incoming `window.spid3r.invoke(method, args)` RPC request.
+pub fn push_ipc_request(id: u64, method: &str, args_json: &str) {
+    let waker = {
+        let mut b = lock();
+        if b.closed {
+            return;
+        }
+        b.ipc_requests
+            .push_back((id, method.to_string(), args_json.to_string()));
+        b.waker.clone()
+    };
+    if let Some(w) = waker {
+        w();
+    }
+}
+
+/// Drain all queued RPC requests paired with their optional registered handler.
+pub fn take_ipc_requests() -> Vec<(u64, String, String, Option<HandlerEntry>)> {
+    let mut b = lock();
+    let reqs = std::mem::take(&mut b.ipc_requests);
+    let handlers = &b.ipc_handlers;
+    reqs.into_iter()
+        .map(|(id, method, args_json)| {
+            let entry = handlers
+                .iter()
+                .find(|(m, _)| *m == method)
+                .map(|(_, e)| e.clone());
+            (id, method, args_json, entry)
+        })
+        .collect()
 }
 
 /// Install or clear the event-loop wake callback invoked whenever `push_js`,
@@ -646,6 +746,71 @@ pub fn decode_ipc_message(body: &str) -> Result<(String, String), String> {
     }
     let event = event.ok_or_else(|| "GUI IPC message missing 'event' field".to_string())?;
     Ok((event, payload))
+}
+
+/// Decode either a `window.spid3r.emit` event or a `window.spid3r.invoke` RPC request.
+pub fn decode_ipc_envelope(body: &str) -> Result<IpcMessage, String> {
+    let members = parse_top_level_object(body)?;
+    let mut invoke_method: Option<String> = None;
+    let mut invoke_id: Option<u64> = None;
+    let mut invoke_args = "null".to_string();
+    let mut event: Option<String> = None;
+    let mut payload = String::new();
+
+    for (k, v) in members {
+        match k.as_str() {
+            "invoke" => match v {
+                TopJsonValue::Str(s) => invoke_method = Some(s),
+                TopJsonValue::Raw(_) => {
+                    return Err("GUI IPC message 'invoke' must be a string".to_string());
+                }
+            },
+            "id" => match v {
+                TopJsonValue::Raw(raw) => {
+                    invoke_id = Some(raw.trim().parse::<u64>().map_err(|_| {
+                        "GUI IPC message 'id' must be a non-negative integer".to_string()
+                    })?);
+                }
+                TopJsonValue::Str(s) => {
+                    invoke_id = Some(s.trim().parse::<u64>().map_err(|_| {
+                        "GUI IPC message 'id' must be a non-negative integer".to_string()
+                    })?);
+                }
+            },
+            "args" => {
+                invoke_args = match v {
+                    TopJsonValue::Str(s) => json_quote(&s),
+                    TopJsonValue::Raw(raw) => raw,
+                };
+            }
+            "event" => match v {
+                TopJsonValue::Str(s) => event = Some(s),
+                TopJsonValue::Raw(_) => {
+                    return Err("GUI IPC message 'event' must be a string".to_string());
+                }
+            },
+            "payload" => {
+                payload = match v {
+                    TopJsonValue::Str(s) => s,
+                    TopJsonValue::Raw(raw) => raw,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(method) = invoke_method {
+        let id =
+            invoke_id.ok_or_else(|| "GUI IPC invoke message missing 'id' field".to_string())?;
+        return Ok(IpcMessage::Invoke {
+            id,
+            method,
+            args_json: invoke_args,
+        });
+    }
+    let event =
+        event.ok_or_else(|| "GUI IPC message missing 'event' or 'invoke' field".to_string())?;
+    Ok(IpcMessage::Event { event, payload })
 }
 
 #[cfg(test)]

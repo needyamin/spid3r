@@ -67,6 +67,7 @@ for f in selfhost/corpus/examples/*.matrix \
          selfhost/corpus/engine_matrix/*.matrix \
          selfhost/corpus/edge/*.matrix; do
   base=$(basename "$f" .matrix)
+  rm -f "$OUT/o/p.exe" "$OUT/s/p.exe"
   "$ORACLE" build "$f" -o "$OUT/o/p.exe" > /dev/null 2>&1
   ocode=$?
   if [ "$ocode" != 0 ]; then

@@ -25,7 +25,9 @@ use std::time::Instant;
 
 use super::NativeDef;
 use crate::value::collections;
-use crate::value::{display_value, new_ref, type_name, MapKey, NativeCtx, ThinArcStr, Value};
+use crate::value::{
+    display_value, new_acyclic_ref, new_ref, type_name, MapKey, NativeCtx, ThinArcStr, Value,
+};
 
 /// Largest accepted request/response head (request line + headers).
 const MAX_HEAD_BYTES: usize = 64 * 1024;
@@ -46,34 +48,106 @@ const CONN_BUF_INIT_CAP: usize = 4096;
 /// `CONN_BUF_INIT_CAP` on recycle so peak RSS stays flat.
 const CONN_BUF_SHRINK_CAP: usize = 65536;
 
-/// Cached HTTP `Date` header value, refreshed at most once per Unix second.
-fn with_cached_http_date<R>(f: impl FnOnce(&[u8]) -> R) -> R {
-    static CACHE: OnceLock<Mutex<(u64, String)>> = OnceLock::new();
-    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+thread_local! {
+    static TL_DATE: std::cell::Cell<(u64, [u8; 29])> =
+        const { std::cell::Cell::new((u64::MAX, *b"Thu, 01 Jan 1970 00:00:00 GMT")) };
+    /// When `true`, reactor workers refresh `TL_DATE` once per `epoll_wait` /
+    /// `poll` tick (<= 25 ms granularity) instead of calling `clock_gettime` on
+    /// every single pipelined HTTP response.
+    static TL_DATE_REACTOR_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn format_http_date_into(secs: u64, buf: &mut [u8; 29]) {
+    const DAYS: [&[u8; 3]; 7] = [b"Sun", b"Mon", b"Tue", b"Wed", b"Thu", b"Fri", b"Sat"];
+    const MONTHS: [&[u8; 3]; 12] = [
+        b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov",
+        b"Dec",
     ];
+    let (y, mo, d, h, mi, s, wd) = super::datetime::datetime_parts(secs as i64);
+    let wd_name = DAYS.get(wd as usize).copied().unwrap_or(b"Thu");
+    let mo_name = MONTHS
+        .get(mo.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or(b"Jan");
+    let y = y.clamp(0, 9999) as u32;
+    let d = d.clamp(0, 99) as u8;
+    let h = h.clamp(0, 99) as u8;
+    let mi = mi.clamp(0, 99) as u8;
+    let s = s.clamp(0, 99) as u8;
+    buf[0..3].copy_from_slice(wd_name);
+    buf[3] = b',';
+    buf[4] = b' ';
+    buf[5] = b'0' + (d / 10);
+    buf[6] = b'0' + (d % 10);
+    buf[7] = b' ';
+    buf[8..11].copy_from_slice(mo_name);
+    buf[11] = b' ';
+    buf[12] = b'0' + ((y / 1000) % 10) as u8;
+    buf[13] = b'0' + ((y / 100) % 10) as u8;
+    buf[14] = b'0' + ((y / 10) % 10) as u8;
+    buf[15] = b'0' + (y % 10) as u8;
+    buf[16] = b' ';
+    buf[17] = b'0' + (h / 10);
+    buf[18] = b'0' + (h % 10);
+    buf[19] = b':';
+    buf[20] = b'0' + (mi / 10);
+    buf[21] = b'0' + (mi % 10);
+    buf[22] = b':';
+    buf[23] = b'0' + (s / 10);
+    buf[24] = b'0' + (s % 10);
+    buf[25..29].copy_from_slice(b" GMT");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn refresh_tl_http_date_now() {
     let secs = super::datetime::unix_time().max(0) as u64;
-    let slot = CACHE.get_or_init(|| Mutex::new((u64::MAX, String::with_capacity(32))));
-    let mut guard = slot.lock().unwrap();
-    if guard.0 != secs {
-        let (y, mo, d, h, mi, s, wd) = super::datetime::datetime_parts(secs as i64);
-        let wd_name = DAYS.get(wd as usize).copied().unwrap_or("Thu");
-        let mo_name = MONTHS
-            .get(mo.saturating_sub(1) as usize)
-            .copied()
-            .unwrap_or("Jan");
-        guard.1.clear();
-        let _ = std::fmt::Write::write_fmt(
-            &mut guard.1,
-            format_args!(
-                "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
-                wd_name, d, mo_name, y, h, mi, s
-            ),
-        );
-        guard.0 = secs;
+    TL_DATE.with(|cell| {
+        let (cached_sec, mut buf) = cell.get();
+        if cached_sec != secs {
+            format_http_date_into(secs, &mut buf);
+            cell.set((secs, buf));
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ReactorDateGuard;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ReactorDateGuard {
+    fn enter() -> Self {
+        refresh_tl_http_date_now();
+        TL_DATE_REACTOR_MODE.with(|c| c.set(true));
+        Self
     }
-    f(guard.1.as_bytes())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ReactorDateGuard {
+    fn drop(&mut self) {
+        TL_DATE_REACTOR_MODE.with(|c| c.set(false));
+    }
+}
+
+/// Cached HTTP `Date` header value, refreshed at most once per Unix second.
+/// Uses a thread-local 29-byte buffer (`NET-03`) to avoid cross-core mutex
+/// contention across reactor workers.
+#[inline]
+fn with_cached_http_date<R>(f: impl FnOnce(&[u8]) -> R) -> R {
+    TL_DATE.with(|cell| {
+        if TL_DATE_REACTOR_MODE.with(|m| m.get()) {
+            let (_sec, buf) = cell.get();
+            return f(&buf);
+        }
+        let secs = super::datetime::unix_time().max(0) as u64;
+        let (cached_sec, mut buf) = cell.get();
+        if cached_sec != secs {
+            format_http_date_into(secs, &mut buf);
+            cell.set((secs, buf));
+        }
+        f(&buf)
+    })
 }
 
 /// Cached `ThinArcStr` singletons for common HTTP methods & protocol versions.
@@ -110,11 +184,17 @@ fn cached_http_method(raw: &str) -> ThinArcStr {
 }
 
 fn cached_http_version(raw: &str) -> ThinArcStr {
-    static VERSIONS: OnceLock<[ThinArcStr; 2]> = OnceLock::new();
-    let tbl = VERSIONS.get_or_init(|| [ThinArcStr::from("HTTP/1.1"), ThinArcStr::from("HTTP/1.0")]);
+    // Thread-local copies prevent cross-core L3 cache-line bouncing on the
+    // `Arc` refcount of `"HTTP/1.1"` (8 bytes > 7B SSO) across reactor workers.
+    thread_local! {
+        static TL_VERSIONS: [ThinArcStr; 2] = [
+            ThinArcStr::from("HTTP/1.1"),
+            ThinArcStr::from("HTTP/1.0"),
+        ];
+    }
     match raw {
-        "HTTP/1.1" => tbl[0].clone(),
-        "HTTP/1.0" => tbl[1].clone(),
+        "HTTP/1.1" => TL_VERSIONS.with(|tbl| tbl[0].clone()),
+        "HTTP/1.0" => TL_VERSIONS.with(|tbl| tbl[1].clone()),
         other => ThinArcStr::from(other),
     }
 }
@@ -151,6 +231,10 @@ struct ListenerState {
     listener: Arc<TcpListener>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     nonblock_waiters: Mutex<usize>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    reuse_port: bool,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    closed: AtomicBool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -188,6 +272,7 @@ impl Drop for ListenerNonblockGuard<'_> {
 pub fn native_defs() -> Vec<NativeDef> {
     vec![
         ("tcp_listen", n_tcp_listen),
+        ("tcp_listen_opts", n_tcp_listen_opts),
         ("tcp_accept", n_tcp_accept),
         ("tcp_accept_timeout", n_tcp_accept_timeout),
         ("tls_listen", n_tls_listen),
@@ -224,6 +309,10 @@ pub fn native_defs() -> Vec<NativeDef> {
         ("http_read_request", n_http_read_request),
         ("http_write_response", n_http_write_response),
         ("http_write_response_chunk", n_http_write_response_chunk),
+        ("http_respond_json", n_http_respond_json),
+        ("__http_serve_reactor", n_http_serve_reactor),
+        ("__http_text", n_http_text_fast),
+        ("__http_json", n_http_json_fast),
         ("http_fetch", n_http_fetch),
         ("__http_fetch", n_http_fetch),
         ("url_decode", n_url_decode),
@@ -412,6 +501,10 @@ struct Conn {
     read_buf: Mutex<Vec<u8>>,
     write_buf: Mutex<Vec<u8>>,
     peer_addr_cached: OnceLock<ThinArcStr>,
+    /// Cached read/write timeout in ms (`-1` = unset, `0` = disabled, `>0` = ms)
+    /// so `ensure_io_timeout` and `tcp_set_timeout` avoid redundant `getsockopt` /
+    /// `setsockopt` syscalls on every Keep-Alive request (`NET-01`).
+    timeout_ms: AtomicI64,
     /// WebSocket role, set once at upgrade time: `true` for connections
     /// upgraded by `ws_accept` (server side), `false` for `ws_connect`
     /// (client side). RFC 6455 §5.1: clients MUST mask outgoing frames,
@@ -429,6 +522,7 @@ impl Conn {
             read_buf: Mutex::new(Vec::with_capacity(CONN_BUF_INIT_CAP)),
             write_buf: Mutex::new(Vec::with_capacity(CONN_BUF_INIT_CAP)),
             peer_addr_cached: OnceLock::new(),
+            timeout_ms: AtomicI64::new(-1),
             ws_server_side: AtomicBool::new(false),
         }
     }
@@ -442,6 +536,7 @@ impl Conn {
             read_buf: Mutex::new(Vec::with_capacity(CONN_BUF_INIT_CAP)),
             write_buf: Mutex::new(Vec::with_capacity(CONN_BUF_INIT_CAP)),
             peer_addr_cached: OnceLock::new(),
+            timeout_ms: AtomicI64::new(-1),
             ws_server_side: AtomicBool::new(false),
         }
     }
@@ -455,6 +550,7 @@ impl Conn {
             read_buf: Mutex::new(Vec::with_capacity(CONN_BUF_INIT_CAP)),
             write_buf: Mutex::new(Vec::with_capacity(CONN_BUF_INIT_CAP)),
             peer_addr_cached: OnceLock::new(),
+            timeout_ms: AtomicI64::new(-1),
             ws_server_side: AtomicBool::new(false),
         }
     }
@@ -839,18 +935,53 @@ fn max_body_bytes() -> usize {
 ///
 /// A timeout the program chose with `tcp_set_timeout` always wins: silently
 /// shortening it would break a deliberately patient connection.
-fn ensure_io_timeout(stream: &ConnStream) -> Result<(), String> {
+fn ensure_io_timeout_cached(
+    stream: &ConnStream,
+    timeout_ms: Option<&AtomicI64>,
+) -> Result<(), String> {
+    if let Some(cached) = timeout_ms {
+        if cached.load(Ordering::Relaxed) >= 0 {
+            return Ok(());
+        }
+    }
     match stream.read_timeout() {
-        Ok(Some(_)) => Ok(()),
+        Ok(Some(d)) => {
+            if let Some(cached) = timeout_ms {
+                cached.store(
+                    d.as_millis().min(i64::MAX as u128) as i64,
+                    Ordering::Relaxed,
+                );
+            }
+            Ok(())
+        }
         Ok(None) => match default_io_timeout() {
-            Some(t) => stream
-                .set_read_timeout(Some(t))
-                .and_then(|_| stream.set_write_timeout(Some(t)))
-                .map_err(|e| io_msg("net", &e)),
-            None => Ok(()),
+            Some(t) => {
+                stream
+                    .set_read_timeout(Some(t))
+                    .and_then(|_| stream.set_write_timeout(Some(t)))
+                    .map_err(|e| io_msg("net", &e))?;
+                if let Some(cached) = timeout_ms {
+                    cached.store(
+                        t.as_millis().min(i64::MAX as u128) as i64,
+                        Ordering::Relaxed,
+                    );
+                }
+                Ok(())
+            }
+            None => {
+                if let Some(cached) = timeout_ms {
+                    cached.store(0, Ordering::Relaxed);
+                }
+                Ok(())
+            }
         },
         Err(e) => Err(io_msg("net", &e)),
     }
+}
+
+#[allow(dead_code)]
+fn ensure_io_timeout(stream: &ConnStream) -> Result<(), String> {
+    ensure_io_timeout_cached(stream, None)
 }
 
 fn connect_with_timeout(addr: &str) -> std::io::Result<TcpStream> {
@@ -878,9 +1009,59 @@ fn n_tcp_listen(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             ListenerState {
                 listener: Arc::new(l),
                 nonblock_waiters: Mutex::new(0),
+                reuse_port: false,
+                closed: AtomicBool::new(false),
             },
         ))))),
         Err(e) => err(format!("tcp_listen '{}': {}", addr, e)),
+    }
+}
+
+/// `tcp_listen_opts(addr, opts)` -> `ok(listener)` / `err(msg)` (`NET-01`).
+/// Supports `opts["reuse_port"]` (`SO_REUSEPORT` on Unix) and `opts["backlog"]`
+/// (default `4096`). Falls back cleanly to `TcpListener::bind` on Windows/wasm.
+fn n_tcp_listen_opts(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "tcp_listen_opts";
+    if !(1..=2).contains(&args.len()) {
+        return Err(format!(
+            "{} expects 1 or 2 arguments, got {}",
+            WHO,
+            args.len()
+        ));
+    }
+    let addr = want_str(&args[0], WHO)?;
+    let mut reuse_port = false;
+    let mut backlog: i32 = 4096;
+    if let Some(Value::Map(m)) = args.get(1) {
+        let g = m.lock().unwrap();
+        for (k, v) in &g.entries {
+            if let MapKey::Str(ks) = k {
+                match ks.as_str() {
+                    "reuse_port" => {
+                        if let Value::Bool(b) = v {
+                            reuse_port = *b;
+                        }
+                    }
+                    "backlog" => {
+                        if let Value::Int(n) = v {
+                            backlog = (*n).clamp(16, 65535) as i32;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    match bind_tcp_listener_with_opts(&addr, reuse_port, backlog) {
+        Ok((l, actual_reuse_port)) => ok(Value::Int(register(Sock::Listener(Arc::new(
+            ListenerState {
+                listener: Arc::new(l),
+                nonblock_waiters: Mutex::new(0),
+                reuse_port: actual_reuse_port,
+                closed: AtomicBool::new(false),
+            },
+        ))))),
+        Err(e) => err(format!("{} '{}': {}", WHO, addr, e)),
     }
 }
 
@@ -1455,7 +1636,7 @@ fn n_tcp_read_exact(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String>
             Err(e) => return err(io_msg(WHO, &e)),
         }
     }
-    ok(Value::Bytes(new_ref(out)))
+    ok(Value::Bytes(new_acyclic_ref(out)))
 }
 
 /// `tcp_write_bytes(conn, bytes)` -> `ok(bytes_written)`.
@@ -1609,6 +1790,7 @@ fn n_tcp_close(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             Ok(Value::Bool(true))
         }
         Some(Sock::Listener(state)) => {
+            state.closed.store(true, Ordering::Release);
             close_listener(state.listener.clone());
             Ok(Value::Bool(true))
         }
@@ -1673,6 +1855,9 @@ fn n_tcp_set_timeout(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String
         return Err("tcp_set_timeout: ms must be >= 0".to_string());
     }
     let stream = get_stream(id, "tcp_set_timeout")?;
+    if stream.timeout_ms.load(Ordering::Relaxed) == ms {
+        return ok(Value::Null);
+    }
     let t = if ms == 0 {
         None
     } else {
@@ -1680,7 +1865,10 @@ fn n_tcp_set_timeout(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String
     };
     let s = stream.stream.lock().unwrap();
     match s.set_read_timeout(t).and_then(|_| s.set_write_timeout(t)) {
-        Ok(()) => ok(Value::Null),
+        Ok(()) => {
+            stream.timeout_ms.store(ms, Ordering::Relaxed);
+            ok(Value::Null)
+        }
         Err(e) => err(io_msg("tcp_set_timeout", &e)),
     }
 }
@@ -2551,7 +2739,7 @@ fn n_ws_recv(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             if opcode == 1 {
                 return ok(str_val(String::from_utf8_lossy(&data).into_owned()));
             }
-            return ok(Value::Bytes(new_ref(data)));
+            return ok(Value::Bytes(new_acyclic_ref(data)));
         }
     }
 }
@@ -3230,8 +3418,14 @@ fn n_http_read_request(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, Stri
         &mut stream,
         &mut buf_guard.buf,
         Some(&conn.peer_addr_cached),
+        Some(&conn.timeout_ms),
     ) {
-        Ok(v) => ok(v),
+        Ok((v, trailing)) => {
+            if !trailing.is_empty() {
+                conn.pending.lock().unwrap().extend_from_slice(&trailing);
+            }
+            ok(v)
+        }
         Err(e) => err(e),
     }
 }
@@ -3239,17 +3433,18 @@ fn n_http_read_request(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, Stri
 #[cfg(test)]
 fn read_request(stream: &mut ConnStream, ahead: Vec<u8>) -> Result<Value, String> {
     let mut buf = ahead;
-    read_request_with_buf(stream, &mut buf, None)
+    read_request_with_buf(stream, &mut buf, None, None).map(|(v, _)| v)
 }
 
 fn read_request_with_buf(
     stream: &mut ConnStream,
     buf: &mut Vec<u8>,
     peer_cached: Option<&OnceLock<ThinArcStr>>,
-) -> Result<Value, String> {
+    timeout_cached: Option<&AtomicI64>,
+) -> Result<(Value, Vec<u8>), String> {
     const WHO: &str = "http_read_request";
     // A-16: bound the header phase unless the program set its own timeout.
-    ensure_io_timeout(&*stream)?;
+    ensure_io_timeout_cached(&*stream, timeout_cached)?;
     if buf.capacity() < CONN_BUF_INIT_CAP {
         buf.reserve(CONN_BUF_INIT_CAP - buf.capacity());
     }
@@ -3374,7 +3569,7 @@ fn read_request_with_buf(
     }
 
     let leftover = &buf[end + 4..];
-    let (body_str, body_bytes_vec, pipelined) = if is_chunked {
+    let (body_str, body_bytes_vec, pipelined, trailing) = if is_chunked {
         if content_len_seen {
             return Err(format!(
                 "{}: conflicting transfer-encoding and content-length",
@@ -3387,7 +3582,7 @@ fn read_request_with_buf(
         } else {
             ThinArcStr::from(String::from_utf8_lossy(&b).as_ref())
         };
-        (bs, b, pip)
+        (bs, b, pip, Vec::new())
     } else {
         let len = if let Some(n) = content_len_parsed {
             n
@@ -3397,7 +3592,9 @@ fn read_request_with_buf(
             0
         };
         if len == 0 {
-            (ThinArcStr::empty(), Vec::new(), !leftover.is_empty())
+            let pip = !leftover.is_empty();
+            let trail = if pip { leftover.to_vec() } else { Vec::new() };
+            (ThinArcStr::empty(), Vec::new(), pip, trail)
         } else {
             let cap = max_body_bytes();
             if len > cap {
@@ -3407,6 +3604,11 @@ fn read_request_with_buf(
                 ));
             }
             let has_trailing = leftover.len() > len;
+            let trail = if has_trailing {
+                leftover[len..].to_vec()
+            } else {
+                Vec::new()
+            };
             let mut body = Vec::with_capacity(len);
             let copy_now = leftover.len().min(len);
             body.extend_from_slice(&leftover[..copy_now]);
@@ -3424,7 +3626,7 @@ fn read_request_with_buf(
                 body.extend_from_slice(&chunk[..n.min(need)]);
             }
             let bs = ThinArcStr::from(String::from_utf8_lossy(&body).as_ref());
-            (bs, body, has_trailing)
+            (bs, body, has_trailing, trail)
         }
     };
 
@@ -3464,7 +3666,7 @@ fn read_request_with_buf(
         // U+FFFD, so file uploads must read this field.
         (
             MapKey::Str(collections::intern_key("body_bytes")),
-            Value::Bytes(new_ref(body_bytes_vec)),
+            Value::Bytes(new_acyclic_ref(body_bytes_vec)),
         ),
         (
             MapKey::Str(collections::intern_key("remote")),
@@ -3475,9 +3677,10 @@ fn read_request_with_buf(
             Value::Bool(pipelined),
         ),
     ];
-    Ok(Value::Map(new_ref(collections::MapData::from_entries(
-        entries,
-    ))))
+    Ok((
+        Value::Map(new_ref(collections::MapData::from_entries(entries))),
+        trailing,
+    ))
 }
 
 fn reason_phrase(status: i64) -> &'static str {
@@ -4182,7 +4385,10 @@ pub(crate) fn fetch_with_redirects(
             "body".to_string(),
             str_val(String::from_utf8_lossy(&body_bytes).into_owned()),
         ),
-        ("body_bytes".to_string(), Value::Bytes(new_ref(body_bytes))),
+        (
+            "body_bytes".to_string(),
+            Value::Bytes(new_acyclic_ref(body_bytes)),
+        ),
     ])
 }
 
@@ -4267,6 +4473,3843 @@ pub fn fuzz_parse_http_and_chunked(data: &[u8]) {
     let _ = read_ws_frame_from(&mut ws_cur);
     let s = String::from_utf8_lossy(data);
     let _ = percent_decode(&s, true);
+}
+
+// ============================================================================
+// Phase 1 (NET-01..NET-03): SO_REUSEPORT, Fused JSON & Multi-Reactor HTTP/1.1
+// ============================================================================
+
+#[cfg(unix)]
+mod unix_sock {
+    use std::ffi::c_void;
+
+    pub const AF_INET: i32 = 2;
+    #[cfg(target_os = "linux")]
+    pub const AF_INET6: i32 = 10;
+    #[cfg(target_os = "macos")]
+    pub const AF_INET6: i32 = 30;
+    #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+    pub const AF_INET6: i32 = 10;
+
+    pub const SOCK_STREAM: i32 = 1;
+    #[cfg(target_os = "linux")]
+    pub const SOCK_NONBLOCK: i32 = 0x800;
+    #[cfg(target_os = "linux")]
+    pub const SOCK_CLOEXEC: i32 = 0x80000;
+
+    #[cfg(target_os = "linux")]
+    pub const SOL_SOCKET: i32 = 1;
+    #[cfg(target_os = "linux")]
+    pub const SO_REUSEADDR: i32 = 2;
+    #[cfg(target_os = "linux")]
+    pub const SO_REUSEPORT: i32 = 15;
+
+    #[cfg(target_os = "macos")]
+    pub const SOL_SOCKET: i32 = 0xffff;
+    #[cfg(target_os = "macos")]
+    pub const SO_REUSEADDR: i32 = 0x0004;
+    #[cfg(target_os = "macos")]
+    pub const SO_REUSEPORT: i32 = 0x0200;
+
+    #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+    pub const SOL_SOCKET: i32 = 1;
+    #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+    pub const SO_REUSEADDR: i32 = 2;
+    #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+    pub const SO_REUSEPORT: i32 = 15;
+
+    pub const IPPROTO_TCP: i32 = 6;
+    pub const TCP_NODELAY: i32 = 1;
+
+    #[cfg(target_os = "linux")]
+    pub const MSG_NOSIGNAL: i32 = 0x4000;
+
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    pub struct SockAddrIn {
+        pub sin_family: u16,
+        pub sin_port: u16,
+        pub sin_addr: u32,
+        pub sin_zero: [u8; 8],
+    }
+
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    pub struct SockAddrIn {
+        pub sin_len: u8,
+        pub sin_family: u8,
+        pub sin_port: u16,
+        pub sin_addr: u32,
+        pub sin_zero: [u8; 8],
+    }
+
+    #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+    #[repr(C)]
+    pub struct SockAddrIn {
+        pub sin_family: u16,
+        pub sin_port: u16,
+        pub sin_addr: u32,
+        pub sin_zero: [u8; 8],
+    }
+
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    pub struct SockAddrIn6 {
+        pub sin6_family: u16,
+        pub sin6_port: u16,
+        pub sin6_flowinfo: u32,
+        pub sin6_addr: [u8; 16],
+        pub sin6_scope_id: u32,
+    }
+
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    pub struct SockAddrIn6 {
+        pub sin6_len: u8,
+        pub sin6_family: u8,
+        pub sin6_port: u16,
+        pub sin6_flowinfo: u32,
+        pub sin6_addr: [u8; 16],
+        pub sin6_scope_id: u32,
+    }
+
+    #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+    #[repr(C)]
+    pub struct SockAddrIn6 {
+        pub sin6_family: u16,
+        pub sin6_port: u16,
+        pub sin6_flowinfo: u32,
+        pub sin6_addr: [u8; 16],
+        pub sin6_scope_id: u32,
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(target_arch = "x86_64", repr(C, packed))]
+    #[cfg_attr(not(target_arch = "x86_64"), repr(C))]
+    #[derive(Clone, Copy)]
+    pub struct EpollEvent {
+        pub events: u32,
+        pub data: u64,
+    }
+
+    #[cfg(target_os = "linux")]
+    pub const EPOLLIN: u32 = 0x001;
+    #[cfg(target_os = "linux")]
+    pub const EPOLLOUT: u32 = 0x004;
+    #[cfg(target_os = "linux")]
+    pub const EPOLLERR: u32 = 0x008;
+    #[cfg(target_os = "linux")]
+    pub const EPOLLHUP: u32 = 0x010;
+    #[cfg(target_os = "linux")]
+    pub const EPOLLRDHUP: u32 = 0x2000;
+    #[cfg(target_os = "linux")]
+    pub const EPOLL_CTL_ADD: i32 = 1;
+    #[cfg(target_os = "linux")]
+    pub const EPOLL_CTL_DEL: i32 = 2;
+    #[cfg(target_os = "linux")]
+    pub const EPOLL_CTL_MOD: i32 = 3;
+    #[cfg(target_os = "linux")]
+    pub const EPOLL_CLOEXEC: i32 = 0x80000;
+
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    pub struct SockAddrStorage {
+        pub ss_family: u16,
+        pub __pad: [u8; 126],
+    }
+
+    extern "C" {
+        pub fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+        pub fn setsockopt(
+            fd: i32,
+            level: i32,
+            optname: i32,
+            optval: *const c_void,
+            optlen: u32,
+        ) -> i32;
+        pub fn bind(fd: i32, addr: *const c_void, addrlen: u32) -> i32;
+        pub fn listen(fd: i32, backlog: i32) -> i32;
+        pub fn close(fd: i32) -> i32;
+        #[cfg(target_os = "linux")]
+        pub fn accept4(fd: i32, addr: *mut c_void, addrlen: *mut u32, flags: i32) -> i32;
+        #[cfg(target_os = "linux")]
+        pub fn recv(fd: i32, buf: *mut c_void, len: usize, flags: i32) -> isize;
+        #[cfg(target_os = "linux")]
+        pub fn send(fd: i32, buf: *const c_void, len: usize, flags: i32) -> isize;
+        #[cfg(target_os = "linux")]
+        pub fn epoll_create1(flags: i32) -> i32;
+        #[cfg(target_os = "linux")]
+        pub fn epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> i32;
+        #[cfg(target_os = "linux")]
+        pub fn epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeout: i32) -> i32;
+    }
+}
+
+#[cfg(unix)]
+fn bind_socket_addr_unix(
+    sa: SocketAddr,
+    reuse_port: bool,
+    backlog: i32,
+    nonblock: bool,
+) -> std::io::Result<(TcpListener, bool)> {
+    use std::ffi::c_void;
+    use std::os::unix::io::FromRawFd;
+
+    let domain = match sa {
+        SocketAddr::V4(_) => unix_sock::AF_INET,
+        SocketAddr::V6(_) => unix_sock::AF_INET6,
+    };
+    #[cfg(target_os = "linux")]
+    let sock_ty = unix_sock::SOCK_STREAM
+        | unix_sock::SOCK_CLOEXEC
+        | if nonblock {
+            unix_sock::SOCK_NONBLOCK
+        } else {
+            0
+        };
+    #[cfg(not(target_os = "linux"))]
+    let sock_ty = unix_sock::SOCK_STREAM;
+
+    // SAFETY: Standard POSIX `socket(2)` call with valid AF_INET/AF_INET6 + SOCK_STREAM flags.
+    let fd = unsafe { unix_sock::socket(domain, sock_ty, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let one: i32 = 1;
+    // SAFETY: `fd` is a valid open socket descriptor and `&one` points to a 4-byte `i32`.
+    let _ = unsafe {
+        unix_sock::setsockopt(
+            fd,
+            unix_sock::SOL_SOCKET,
+            unix_sock::SO_REUSEADDR,
+            &one as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    let mut actual_reuse_port = false;
+    if reuse_port && sa.port() != 0 {
+        // SAFETY: `fd` is a valid open socket descriptor and `&one` points to a 4-byte `i32`.
+        let rc = unsafe {
+            unix_sock::setsockopt(
+                fd,
+                unix_sock::SOL_SOCKET,
+                unix_sock::SO_REUSEPORT,
+                &one as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+        if rc == 0 {
+            actual_reuse_port = true;
+        }
+    }
+    let bind_rc = match sa {
+        SocketAddr::V4(v4) => {
+            #[cfg(target_os = "macos")]
+            let raw = unix_sock::SockAddrIn {
+                sin_len: std::mem::size_of::<unix_sock::SockAddrIn>() as u8,
+                sin_family: unix_sock::AF_INET as u8,
+                sin_port: v4.port().to_be(),
+                sin_addr: u32::from_ne_bytes(v4.ip().octets()),
+                sin_zero: [0; 8],
+            };
+            #[cfg(not(target_os = "macos"))]
+            let raw = unix_sock::SockAddrIn {
+                sin_family: unix_sock::AF_INET as u16,
+                sin_port: v4.port().to_be(),
+                sin_addr: u32::from_ne_bytes(v4.ip().octets()),
+                sin_zero: [0; 8],
+            };
+            // SAFETY: `raw` is a properly initialized `sockaddr_in` matching `AF_INET`.
+            unsafe {
+                unix_sock::bind(
+                    fd,
+                    &raw as *const unix_sock::SockAddrIn as *const c_void,
+                    std::mem::size_of::<unix_sock::SockAddrIn>() as u32,
+                )
+            }
+        }
+        SocketAddr::V6(v6) => {
+            #[cfg(target_os = "macos")]
+            let raw = unix_sock::SockAddrIn6 {
+                sin6_len: std::mem::size_of::<unix_sock::SockAddrIn6>() as u8,
+                sin6_family: unix_sock::AF_INET6 as u8,
+                sin6_port: v6.port().to_be(),
+                sin6_flowinfo: v6.flowinfo(),
+                sin6_addr: v6.ip().octets(),
+                sin6_scope_id: v6.scope_id(),
+            };
+            #[cfg(not(target_os = "macos"))]
+            let raw = unix_sock::SockAddrIn6 {
+                sin6_family: unix_sock::AF_INET6 as u16,
+                sin6_port: v6.port().to_be(),
+                sin6_flowinfo: v6.flowinfo(),
+                sin6_addr: v6.ip().octets(),
+                sin6_scope_id: v6.scope_id(),
+            };
+            // SAFETY: `raw` is a properly initialized `sockaddr_in6` matching `AF_INET6`.
+            unsafe {
+                unix_sock::bind(
+                    fd,
+                    &raw as *const unix_sock::SockAddrIn6 as *const c_void,
+                    std::mem::size_of::<unix_sock::SockAddrIn6>() as u32,
+                )
+            }
+        }
+    };
+    if bind_rc != 0 {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: closing the socket we created on bind failure.
+        unsafe { unix_sock::close(fd) };
+        return Err(err);
+    }
+    // SAFETY: `fd` is a bound TCP socket; `backlog` is clamped to `[16, 65535]`.
+    if unsafe { unix_sock::listen(fd, backlog) } != 0 {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: closing the socket we created on listen failure.
+        unsafe { unix_sock::close(fd) };
+        return Err(err);
+    }
+    // SAFETY: `fd` is an exclusively owned listening TCP socket descriptor.
+    let listener = unsafe { TcpListener::from_raw_fd(fd) };
+    #[cfg(not(target_os = "linux"))]
+    if nonblock {
+        let _ = listener.set_nonblocking(true);
+    }
+    Ok((listener, actual_reuse_port))
+}
+
+fn bind_tcp_listener_with_opts(
+    addr: &str,
+    reuse_port: bool,
+    backlog: i32,
+) -> std::io::Result<(TcpListener, bool)> {
+    #[cfg(unix)]
+    {
+        let mut last_err = None;
+        for sa in addr.to_socket_addrs()? {
+            match bind_socket_addr_unix(sa, reuse_port, backlog, false) {
+                Ok(pair) => return Ok(pair),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "no socket address resolved",
+            )
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (reuse_port, backlog);
+        TcpListener::bind(addr).map(|l| (l, false))
+    }
+}
+
+/// Fused JSON HTTP response writer (`NET-03`):
+/// `http_respond_json(conn, status, headers, value[, keep_alive]) -> ok(bytes)`.
+/// Serializes `value` directly into a reusable byte buffer and writes HTTP/1.1
+/// headers + JSON body without an intermediate `ThinArcStr` allocation.
+fn n_http_respond_json(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "http_respond_json";
+    if !(4..=5).contains(&args.len()) {
+        return Err(format!(
+            "{} expects 4 or 5 arguments, got {}",
+            WHO,
+            args.len()
+        ));
+    }
+    let keep_alive = matches!(args.get(4), Some(Value::Bool(true)));
+    let id = want_int(&args[0], WHO)?;
+    let status = want_int(&args[1], WHO)?;
+    if !(100..=999).contains(&status) {
+        return Err(format!("{}: status {} is out of range", WHO, status));
+    }
+    let stream = get_stream(id, WHO)?;
+
+    thread_local! {
+        static TL_JSON_BODY: std::cell::RefCell<Vec<u8>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut fallback_body = Vec::new();
+    TL_JSON_BODY.with(|cell| {
+        let mut borrowed = cell.try_borrow_mut();
+        let body_buf: &mut Vec<u8> = match &mut borrowed {
+            Ok(v) => v,
+            Err(_) => &mut fallback_body,
+        };
+        body_buf.clear();
+        super::json_append_bytes(&args[3], body_buf)?;
+
+        let mut buf_guard = BufGuard::take(&stream.write_buf);
+        let out = &mut buf_guard.buf;
+        http_reactor::write_http_head_and_body(
+            out,
+            status,
+            &args[2],
+            body_buf.as_slice(),
+            b"application/json; charset=utf-8",
+            keep_alive,
+        )?;
+        let mut s = stream.stream.lock().unwrap();
+        let res = match &mut *s {
+            ConnStream::Plain(p) => p.write_all(out),
+            #[allow(unreachable_patterns)]
+            _ => s.write_all(out).and_then(|_| s.flush()),
+        };
+        if body_buf.capacity() > CONN_BUF_SHRINK_CAP {
+            *body_buf = Vec::with_capacity(CONN_BUF_INIT_CAP);
+        }
+        match res {
+            Ok(()) => ok(Value::Int(out.len() as i64)),
+            Err(e) => err(io_msg(WHO, &e)),
+        }
+    })
+}
+
+/// Pooled fast constructor backing `http_text(status, body)` (`NET-03`).
+/// Reuses thread-local response & headers maps when `Arc::strong_count == 1`,
+/// eliminating 2 `Arc::new` + 2 GC registrations per HTTP response while
+/// remaining 100% semantically identical if user code mutates or retains the map.
+/// Fast AOT helper for `__http_text(status, str_body)` using thread-local body
+/// caching to avoid per-request heap allocation for repeated static text bodies.
+pub(crate) fn fast_http_text_str(status: i64, body: &str) -> Value {
+    let s = http_reactor::intern_tl_text_body(body);
+    http_reactor::make_pooled_response(status, true, Value::Str(s))
+}
+
+/// Fast AOT helper for `__http_text(status, body)` avoiding `args_vec` allocation.
+pub(crate) fn fast_http_text(status: i64, body: Value) -> Value {
+    let body_val = match body {
+        Value::Str(s) => Value::Str(s),
+        Value::Bytes(b) => Value::Bytes(b),
+        other => Value::Str(ThinArcStr::from(display_value(&other))),
+    };
+    http_reactor::make_pooled_response(status, true, body_val)
+}
+
+/// Fast AOT helper for `__http_json(status, value)` avoiding `args_vec` allocation and map cloning.
+pub(crate) fn fast_http_json(status: i64, val: &Value) -> Result<Value, String> {
+    let json = super::json_write_arc(val)?;
+    Ok(http_reactor::make_pooled_response(
+        status,
+        false,
+        Value::Str(json),
+    ))
+}
+
+fn n_http_text_fast(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    arity("__http_text", &args, 2)?;
+    let status = want_int(&args[0], "__http_text")?;
+    Ok(http_reactor::make_pooled_response(
+        status,
+        true,
+        args[1].clone(),
+    ))
+}
+
+/// Pooled fast constructor backing `http_json(status, value)` (`NET-03`).
+fn n_http_json_fast(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    arity("__http_json", &args, 2)?;
+    let status = want_int(&args[0], "__http_json")?;
+    let body = Value::Str(super::json_write_arc(&args[1])?);
+    Ok(http_reactor::make_pooled_response(status, false, body))
+}
+
+/// `__http_serve_reactor(listener, routes, middleware, fallback_dispatch, opts, max_connections)`
+fn n_http_serve_reactor(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "__http_serve_reactor";
+    arity(WHO, &args, 6)?;
+    let listener_id = want_int(&args[0], WHO)?;
+    let max_connections = want_int(&args[5], WHO)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (listener_id, max_connections);
+        Err("http reactor is not supported on wasm32".to_string())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let state = match lookup(listener_id) {
+            Some(Sock::Listener(st)) => st,
+            _ => {
+                return Err(format!(
+                    "{}: handle {} is not a plain TCP listener",
+                    WHO, listener_id
+                ))
+            }
+        };
+        let invoker = super::eventloop::current_invoker()?;
+        let accepted = http_reactor::serve_reactor(
+            listener_id,
+            state,
+            &args[1],
+            &args[2],
+            &args[3],
+            &args[4],
+            max_connections,
+            invoker,
+        )?;
+        Ok(Value::Int(accepted as i64))
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod http_reactor {
+    use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::value::collections::FxHashMap;
+    use crate::value::collections::{KeyStr, MapData};
+    use crate::value::Ref;
+    use std::cell::RefCell;
+    #[cfg(not(target_arch = "wasm32"))]
+    use std::sync::atomic::AtomicUsize;
+
+    struct RespPool {
+        resp_map: Option<Ref<MapData>>,
+        hdr_map: Option<Ref<MapData>>,
+        /// Thread-local `content-type` strings so worker threads never bounce a
+        /// global `OnceLock` `ThinArcStr` refcount across cores.
+        ct_text: Option<ThinArcStr>,
+        ct_json: Option<ThinArcStr>,
+        /// Thread-local last static text body (`<= 256 B`) to avoid heap
+        /// reallocating identical short text responses (`"Hello, World!"`, `"ok"`).
+        last_text_body: Option<ThinArcStr>,
+    }
+
+    thread_local! {
+        static TL_RESP_POOL: RefCell<RespPool> = const {
+            RefCell::new(RespPool {
+                resp_map: None,
+                hdr_map: None,
+                ct_text: None,
+                ct_json: None,
+                last_text_body: None,
+            })
+        };
+    }
+
+    pub(super) fn intern_tl_text_body(body: &str) -> ThinArcStr {
+        if body.len() <= 7 || body.len() > 256 {
+            return ThinArcStr::from(body);
+        }
+        TL_RESP_POOL.with(|cell| {
+            let Ok(mut pool) = cell.try_borrow_mut() else {
+                return ThinArcStr::from(body);
+            };
+            if let Some(ref prev) = pool.last_text_body {
+                if prev.as_bytes() == body.as_bytes() {
+                    return prev.clone();
+                }
+            }
+            let fresh = ThinArcStr::from(body);
+            pool.last_text_body = Some(fresh.clone());
+            fresh
+        })
+    }
+
+    struct CachedKeys {
+        k_mark: MapKey,
+        k_status: MapKey,
+        k_headers: MapKey,
+        k_body: MapKey,
+        k_ct: MapKey,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        k_method: MapKey,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        k_path: MapKey,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        k_query: MapKey,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        k_raw_query: MapKey,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        k_version: MapKey,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        k_body_bytes: MapKey,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        k_remote: MapKey,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        k_pipelined: MapKey,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        k_params: MapKey,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        hdr_host: KeyStr,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        hdr_conn: KeyStr,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        hdr_cl: KeyStr,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        hdr_ct: KeyStr,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        hdr_ua: KeyStr,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        hdr_accept: KeyStr,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        hdr_te: KeyStr,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        val_keep_alive: ThinArcStr,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        val_close: ThinArcStr,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        val_app_json: ThinArcStr,
+    }
+
+    fn cached_keys() -> &'static CachedKeys {
+        static KEYS: OnceLock<CachedKeys> = OnceLock::new();
+        KEYS.get_or_init(|| CachedKeys {
+            k_mark: MapKey::Str(collections::intern_key("__http_response")),
+            k_status: MapKey::Str(collections::intern_key("status")),
+            k_headers: MapKey::Str(collections::intern_key("headers")),
+            k_body: MapKey::Str(collections::intern_key("body")),
+            k_ct: MapKey::Str(collections::intern_key("content-type")),
+            k_method: MapKey::Str(collections::intern_key("method")),
+            k_path: MapKey::Str(collections::intern_key("path")),
+            k_query: MapKey::Str(collections::intern_key("query")),
+            k_raw_query: MapKey::Str(collections::intern_key("raw_query")),
+            k_version: MapKey::Str(collections::intern_key("version")),
+            k_body_bytes: MapKey::Str(collections::intern_key("body_bytes")),
+            k_remote: MapKey::Str(collections::intern_key("remote")),
+            k_pipelined: MapKey::Str(collections::intern_key("pipelined")),
+            k_params: MapKey::Str(collections::intern_key("params")),
+            hdr_host: collections::intern_key("host"),
+            hdr_conn: collections::intern_key("connection"),
+            hdr_cl: collections::intern_key("content-length"),
+            hdr_ct: collections::intern_key("content-type"),
+            hdr_ua: collections::intern_key("user-agent"),
+            hdr_accept: collections::intern_key("accept"),
+            hdr_te: collections::intern_key("transfer-encoding"),
+            val_keep_alive: ThinArcStr::from("keep-alive"),
+            val_close: ThinArcStr::from("close"),
+            val_app_json: ThinArcStr::from("application/json"),
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    fn fast_header_key(name: &str, ck: &CachedKeys) -> KeyStr {
+        match name.len() {
+            4 if name.eq_ignore_ascii_case("host") => ck.hdr_host.clone(),
+            6 if name.eq_ignore_ascii_case("accept") => ck.hdr_accept.clone(),
+            10 if name.eq_ignore_ascii_case("connection") => ck.hdr_conn.clone(),
+            10 if name.eq_ignore_ascii_case("user-agent") => ck.hdr_ua.clone(),
+            12 if name.eq_ignore_ascii_case("content-type") => ck.hdr_ct.clone(),
+            14 if name.eq_ignore_ascii_case("content-length") => ck.hdr_cl.clone(),
+            17 if name.eq_ignore_ascii_case("transfer-encoding") => ck.hdr_te.clone(),
+            _ => header_lower_interned(name),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    fn fast_header_val(val: &str, ck: &CachedKeys) -> ThinArcStr {
+        match val {
+            "keep-alive" | "Keep-Alive" => ck.val_keep_alive.clone(),
+            "close" | "Close" => ck.val_close.clone(),
+            "application/json" => ck.val_app_json.clone(),
+            _ => ThinArcStr::from(val),
+        }
+    }
+
+    pub(super) fn make_pooled_response(status: i64, is_text: bool, body: Value) -> Value {
+        let ck = cached_keys();
+        TL_RESP_POOL.with(|cell| {
+            let Ok(mut pool) = cell.try_borrow_mut() else {
+                let ct_val = Value::Str(if is_text {
+                    ThinArcStr::from("text/plain; charset=utf-8")
+                } else {
+                    ThinArcStr::from("application/json; charset=utf-8")
+                });
+                let hdr = collections::seq::make_map_ref(vec![(ck.k_ct.clone(), ct_val)]);
+                return Value::Map(new_ref(MapData::from_entries(vec![
+                    (ck.k_mark.clone(), Value::Bool(true)),
+                    (ck.k_status.clone(), Value::Int(status)),
+                    (ck.k_headers.clone(), Value::Map(hdr)),
+                    (ck.k_body.clone(), body),
+                ])));
+            };
+            let ct_arc = if is_text {
+                pool.ct_text
+                    .get_or_insert_with(|| ThinArcStr::from("text/plain; charset=utf-8"))
+                    .clone()
+            } else {
+                pool.ct_json
+                    .get_or_insert_with(|| ThinArcStr::from("application/json; charset=utf-8"))
+                    .clone()
+            };
+            let ct_val = Value::Str(ct_arc);
+            let hdr_ref = match pool.hdr_map.as_ref() {
+                Some(h) if Arc::strong_count(h) == 1 => {
+                    let mut g = h.lock().unwrap();
+                    if g.entries.len() == 1 && g.entries[0].0 == ck.k_ct {
+                        let same_ct = matches!(
+                            (&g.entries[0].1, &ct_val),
+                            (Value::Str(a), Value::Str(b)) if a.as_bytes() == b.as_bytes()
+                        );
+                        if !same_ct {
+                            g.entries[0].1 = ct_val;
+                        }
+                    } else {
+                        g.entries.clear();
+                        g.entries.push((ck.k_ct.clone(), ct_val));
+                        g.sync_index();
+                    }
+                    h.clone()
+                }
+                _ => {
+                    let fresh = collections::seq::make_map_ref(vec![(ck.k_ct.clone(), ct_val)]);
+                    pool.hdr_map = Some(fresh.clone());
+                    fresh
+                }
+            };
+            let resp_ref = match pool.resp_map.as_ref() {
+                Some(r) if Arc::strong_count(r) == 1 => {
+                    let mut g = r.lock().unwrap();
+                    if g.entries.len() == 4
+                        && g.entries[0].0 == ck.k_mark
+                        && g.entries[1].0 == ck.k_status
+                        && g.entries[2].0 == ck.k_headers
+                        && g.entries[3].0 == ck.k_body
+                    {
+                        g.entries[1].1 = Value::Int(status);
+                        let same_hdr = matches!(
+                            &g.entries[2].1,
+                            Value::Map(existing) if Arc::ptr_eq(existing, &hdr_ref)
+                        );
+                        if !same_hdr {
+                            g.entries[2].1 = Value::Map(hdr_ref);
+                        }
+                        g.entries[3].1 = body;
+                    } else {
+                        g.entries.clear();
+                        g.entries.push((ck.k_mark.clone(), Value::Bool(true)));
+                        g.entries.push((ck.k_status.clone(), Value::Int(status)));
+                        g.entries.push((ck.k_headers.clone(), Value::Map(hdr_ref)));
+                        g.entries.push((ck.k_body.clone(), body));
+                        g.sync_index();
+                    }
+                    r.clone()
+                }
+                _ => {
+                    let fresh = new_ref(MapData::from_entries(vec![
+                        (ck.k_mark.clone(), Value::Bool(true)),
+                        (ck.k_status.clone(), Value::Int(status)),
+                        (ck.k_headers.clone(), Value::Map(hdr_ref)),
+                        (ck.k_body.clone(), body),
+                    ]));
+                    pool.resp_map = Some(fresh.clone());
+                    fresh
+                }
+            };
+            Value::Map(resp_ref)
+        })
+    }
+
+    pub(super) fn write_http_head_and_body(
+        out: &mut Vec<u8>,
+        status: i64,
+        headers_val: &Value,
+        body: &[u8],
+        default_ct: &[u8],
+        keep_alive: bool,
+    ) -> Result<(), String> {
+        const WHO: &str = "http_write_response";
+        // Fast path: status == 200 with a single standard `content-type` header
+        // (covers `http_text`, `http_json`, `http_html`, and `http_respond_json`).
+        if status == 200 {
+            if let Value::Map(m) = headers_val {
+                let guard = m.lock().unwrap();
+                if guard.entries.is_empty() {
+                    out.extend_from_slice(b"HTTP/1.1 200 OK\r\ncontent-type: ");
+                    out.extend_from_slice(default_ct);
+                    out.extend_from_slice(b"\r\ndate: ");
+                    with_cached_http_date(|d| out.extend_from_slice(d));
+                    out.extend_from_slice(b"\r\ncontent-length: ");
+                    push_usize_decimal(body.len(), out);
+                    out.extend_from_slice(if keep_alive {
+                        b"\r\nconnection: keep-alive\r\nserver: spid3r\r\n\r\n"
+                    } else {
+                        b"\r\nconnection: close\r\nserver: spid3r\r\n\r\n"
+                    });
+                    out.extend_from_slice(body);
+                    return Ok(());
+                }
+                if guard.entries.len() == 1 {
+                    if let (MapKey::Str(k), Value::Str(v)) =
+                        (&guard.entries[0].0, &guard.entries[0].1)
+                    {
+                        if k.as_str().eq_ignore_ascii_case("content-type")
+                            && !v.as_str().contains(['\r', '\n'])
+                        {
+                            out.extend_from_slice(b"HTTP/1.1 200 OK\r\ncontent-type: ");
+                            out.extend_from_slice(v.as_bytes());
+                            out.extend_from_slice(b"\r\ndate: ");
+                            with_cached_http_date(|d| out.extend_from_slice(d));
+                            out.extend_from_slice(b"\r\ncontent-length: ");
+                            push_usize_decimal(body.len(), out);
+                            out.extend_from_slice(if keep_alive {
+                                b"\r\nconnection: keep-alive\r\nserver: spid3r\r\n\r\n"
+                            } else {
+                                b"\r\nconnection: close\r\nserver: spid3r\r\n\r\n"
+                            });
+                            out.extend_from_slice(body);
+                            return Ok(());
+                        }
+                    }
+                }
+            } else if matches!(headers_val, Value::Null) {
+                out.extend_from_slice(b"HTTP/1.1 200 OK\r\ncontent-type: ");
+                out.extend_from_slice(default_ct);
+                out.extend_from_slice(b"\r\ndate: ");
+                with_cached_http_date(|d| out.extend_from_slice(d));
+                out.extend_from_slice(b"\r\ncontent-length: ");
+                push_usize_decimal(body.len(), out);
+                out.extend_from_slice(if keep_alive {
+                    b"\r\nconnection: keep-alive\r\nserver: spid3r\r\n\r\n"
+                } else {
+                    b"\r\nconnection: close\r\nserver: spid3r\r\n\r\n"
+                });
+                out.extend_from_slice(body);
+                return Ok(());
+            }
+        }
+
+        if status == 200 {
+            out.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+        } else {
+            let _ = std::io::Write::write_fmt(
+                out,
+                format_args!("HTTP/1.1 {} {}\r\n", status, reason_phrase(status)),
+            );
+        }
+        let mut has_type = false;
+        let mut has_date = false;
+        match headers_val {
+            Value::Null => {}
+            Value::Map(m) => {
+                let guard = m.lock().unwrap();
+                for (k, val) in &guard.entries {
+                    let name_owned;
+                    let name = match k {
+                        MapKey::Str(ks) => ks.as_str(),
+                        other => {
+                            name_owned = other.display();
+                            name_owned.as_str()
+                        }
+                    };
+                    let val_owned;
+                    let val_s = match val {
+                        Value::Str(s) => s.as_str(),
+                        other => {
+                            val_owned = display_value(other);
+                            val_owned.as_str()
+                        }
+                    };
+                    if name.contains(['\r', '\n']) || val_s.contains(['\r', '\n']) {
+                        return Err(format!("{}: header '{}' contains a line break", WHO, name));
+                    }
+                    if name.trim().is_empty() {
+                        return Err(format!("{}: empty header name", WHO));
+                    }
+                    if name.eq_ignore_ascii_case("content-length")
+                        || name.eq_ignore_ascii_case("connection")
+                        || name.eq_ignore_ascii_case("transfer-encoding")
+                    {
+                        continue;
+                    }
+                    has_type |= name.eq_ignore_ascii_case("content-type");
+                    if name.eq_ignore_ascii_case("date") {
+                        has_date = true;
+                        if val_s == "auto" {
+                            with_cached_http_date(|d| {
+                                out.extend_from_slice(b"date: ");
+                                out.extend_from_slice(d);
+                                out.extend_from_slice(b"\r\n");
+                            });
+                            continue;
+                        }
+                    }
+                    out.extend_from_slice(name.as_bytes());
+                    out.extend_from_slice(b": ");
+                    out.extend_from_slice(val_s.as_bytes());
+                    out.extend_from_slice(b"\r\n");
+                }
+            }
+            other => {
+                let pairs = header_pairs(other, WHO)?;
+                for (name, value) in &pairs {
+                    if name.eq_ignore_ascii_case("content-length")
+                        || name.eq_ignore_ascii_case("connection")
+                        || name.eq_ignore_ascii_case("transfer-encoding")
+                    {
+                        continue;
+                    }
+                    has_type |= name.eq_ignore_ascii_case("content-type");
+                    if name.eq_ignore_ascii_case("date") {
+                        has_date = true;
+                        if value == "auto" {
+                            with_cached_http_date(|d| {
+                                out.extend_from_slice(b"date: ");
+                                out.extend_from_slice(d);
+                                out.extend_from_slice(b"\r\n");
+                            });
+                            continue;
+                        }
+                    }
+                    out.extend_from_slice(name.as_bytes());
+                    out.extend_from_slice(b": ");
+                    out.extend_from_slice(value.as_bytes());
+                    out.extend_from_slice(b"\r\n");
+                }
+            }
+        }
+        if !has_type {
+            out.extend_from_slice(b"content-type: ");
+            out.extend_from_slice(default_ct);
+            out.extend_from_slice(b"\r\n");
+        }
+        if !has_date {
+            out.extend_from_slice(b"date: ");
+            with_cached_http_date(|d| out.extend_from_slice(d));
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"content-length: ");
+        push_usize_decimal(body.len(), out);
+        out.extend_from_slice(if keep_alive {
+            b"\r\nconnection: keep-alive\r\nserver: spid3r\r\n\r\n"
+        } else {
+            b"\r\nconnection: close\r\nserver: spid3r\r\n\r\n"
+        });
+        out.extend_from_slice(body);
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[derive(Clone)]
+    enum RouteSeg {
+        Lit(String),
+        Param(KeyStr),
+        Wildcard,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[derive(Clone)]
+    struct DynamicRoute {
+        method: ThinArcStr,
+        segments: Vec<RouteSeg>,
+        handler: Value,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    struct CompiledRouter {
+        has_routes: bool,
+        /// Keyed by `path: String` so `get(&str)` performs zero-alloc, zero-atomic
+        /// lookup and returns the pre-allocated `(method_arc, path_arc, handler)`.
+        static_by_path: FxHashMap<String, Vec<(ThinArcStr, ThinArcStr, Value)>>,
+        dynamic_routes: Vec<DynamicRoute>,
+        middleware: Vec<Value>,
+        fallback_dispatch: Value,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    enum RouteMatch<'r> {
+        Static {
+            handler: &'r Value,
+            path_arc: &'r ThinArcStr,
+        },
+        Dynamic {
+            handler: &'r Value,
+        },
+        MethodNotAllowed,
+        NotFound,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl CompiledRouter {
+        /// Create a worker-private copy with fresh `ThinArcStr` route paths so
+        /// reactor threads never contend on shared `path_arc` refcounts across cores.
+        #[cfg(target_os = "linux")]
+        fn clone_for_worker(&self) -> Self {
+            let mut static_by_path: FxHashMap<String, Vec<(ThinArcStr, ThinArcStr, Value)>> =
+                FxHashMap::default();
+            for (k, list) in &self.static_by_path {
+                let cloned_list = list
+                    .iter()
+                    .map(|(m, p, h)| {
+                        (
+                            ThinArcStr::from(m.as_str()),
+                            ThinArcStr::from(p.as_str()),
+                            h.clone(),
+                        )
+                    })
+                    .collect();
+                static_by_path.insert(k.clone(), cloned_list);
+            }
+            Self {
+                has_routes: self.has_routes,
+                static_by_path,
+                dynamic_routes: self.dynamic_routes.clone(),
+                middleware: self.middleware.clone(),
+                fallback_dispatch: self.fallback_dispatch.clone(),
+            }
+        }
+
+        fn compile(routes_val: &Value, mw_val: &Value, fallback: &Value) -> Self {
+            let mut static_by_path: FxHashMap<String, Vec<(ThinArcStr, ThinArcStr, Value)>> =
+                FxHashMap::default();
+            let mut dynamic_routes = Vec::new();
+            let mut has_routes = false;
+
+            if let Value::List(list_ref) | Value::VecDyn(list_ref) = routes_val {
+                has_routes = true;
+                let items = list_ref.lock().unwrap().clone_items();
+                for item in items {
+                    let Value::Map(rm) = item else { continue };
+                    let g = rm.lock().unwrap();
+                    let mut method_s = String::new();
+                    let mut pattern_s = String::new();
+                    let mut handler_v = Value::Null;
+                    for (k, v) in &g.entries {
+                        if let MapKey::Str(ks) = k {
+                            match ks.as_str() {
+                                "method" => {
+                                    if let Value::Str(s) = v {
+                                        method_s = s.as_str().to_ascii_uppercase();
+                                    }
+                                }
+                                "pattern" => {
+                                    if let Value::Str(s) = v {
+                                        pattern_s = s.as_str().to_string();
+                                    }
+                                }
+                                "handler" => handler_v = v.clone(),
+                                _ => {}
+                            }
+                        }
+                    }
+                    drop(g);
+                    let m_arc = cached_http_method(&method_s);
+                    let is_dyn =
+                        method_s == "*" || pattern_s.contains(':') || pattern_s.contains('*');
+                    if !is_dyn {
+                        let p_arc = ThinArcStr::from(pattern_s.as_str());
+                        let list = static_by_path.entry(pattern_s.clone()).or_default();
+                        if !list.iter().any(|(m, _, _)| m.as_str() == m_arc.as_str()) {
+                            list.push((m_arc.clone(), p_arc, handler_v.clone()));
+                        }
+                    }
+                    let mut segs = Vec::new();
+                    for part in pattern_s.split('/').filter(|p| !p.is_empty()) {
+                        if part == "*" {
+                            segs.push(RouteSeg::Wildcard);
+                        } else if let Some(param) = part.strip_prefix(':') {
+                            segs.push(RouteSeg::Param(collections::intern_key(param)));
+                        } else {
+                            segs.push(RouteSeg::Lit(part.to_string()));
+                        }
+                    }
+                    dynamic_routes.push(DynamicRoute {
+                        method: m_arc,
+                        segments: segs,
+                        handler: handler_v,
+                    });
+                }
+            }
+
+            let mut middleware = Vec::new();
+            if let Value::List(mw_ref) | Value::VecDyn(mw_ref) = mw_val {
+                middleware = mw_ref.lock().unwrap().clone_items();
+            }
+
+            Self {
+                has_routes,
+                static_by_path,
+                dynamic_routes,
+                middleware,
+                fallback_dispatch: fallback.clone(),
+            }
+        }
+
+        fn lookup<'r>(
+            &'r self,
+            method: &str,
+            path: &str,
+            params_out: &mut Vec<(MapKey, Value)>,
+        ) -> RouteMatch<'r> {
+            params_out.clear();
+            // O(1) zero-alloc static exact match checked FIRST!
+            if let Some(entries) = self.static_by_path.get(path) {
+                for (m, p_arc, h) in entries {
+                    if m.as_str() == method {
+                        return RouteMatch::Static {
+                            handler: h,
+                            path_arc: p_arc,
+                        };
+                    }
+                }
+                if method == "HEAD" {
+                    for (m, p_arc, h) in entries {
+                        if m.as_str() == "GET" {
+                            return RouteMatch::Static {
+                                handler: h,
+                                path_arc: p_arc,
+                            };
+                        }
+                    }
+                }
+            }
+            if self.dynamic_routes.is_empty() {
+                if self.static_by_path.contains_key(path) {
+                    return RouteMatch::MethodNotAllowed;
+                }
+                return RouteMatch::NotFound;
+            }
+            // Stack-allocated path segments for zero-alloc `:param` matching.
+            let mut seg_stack: [&str; 16] = [""; 16];
+            let mut seg_vec: Vec<&str> = Vec::new();
+            let mut seg_len = 0usize;
+            for part in path.split('/').filter(|p| !p.is_empty()) {
+                if seg_len < 16 {
+                    seg_stack[seg_len] = part;
+                } else {
+                    if seg_vec.is_empty() {
+                        seg_vec.extend_from_slice(&seg_stack);
+                    }
+                    seg_vec.push(part);
+                }
+                seg_len += 1;
+            }
+            let path_parts: &[&str] = if seg_vec.is_empty() {
+                &seg_stack[..seg_len]
+            } else {
+                &seg_vec
+            };
+
+            let mut path_matched = self.static_by_path.contains_key(path);
+            for route in &self.dynamic_routes {
+                params_out.clear();
+                let mut matched = true;
+                let n = route.segments.len();
+                let mut i = 0usize;
+                while i < n {
+                    match &route.segments[i] {
+                        RouteSeg::Wildcard => {
+                            let rest = path_parts[i..].join("/");
+                            params_out.push((
+                                MapKey::Str(collections::intern_key("*")),
+                                Value::Str(ThinArcStr::from(rest)),
+                            ));
+                            i = n;
+                            break;
+                        }
+                        RouteSeg::Param(pname) => {
+                            if i >= path_parts.len() {
+                                matched = false;
+                                break;
+                            }
+                            params_out.push((
+                                MapKey::Str(pname.clone()),
+                                Value::Str(ThinArcStr::from(path_parts[i])),
+                            ));
+                        }
+                        RouteSeg::Lit(lit) => {
+                            if i >= path_parts.len() || path_parts[i] != lit.as_str() {
+                                matched = false;
+                                break;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+                if matched
+                    && (i == n
+                        && (route
+                            .segments
+                            .last()
+                            .is_some_and(|s| matches!(s, RouteSeg::Wildcard))
+                            || path_parts.len() == n))
+                {
+                    path_matched = true;
+                    let rm = route.method.as_str();
+                    if rm == "*" || rm == method || (rm == "GET" && method == "HEAD") {
+                        return RouteMatch::Dynamic {
+                            handler: &route.handler,
+                        };
+                    }
+                }
+            }
+            params_out.clear();
+            if path_matched {
+                RouteMatch::MethodNotAllowed
+            } else {
+                RouteMatch::NotFound
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[derive(Clone)]
+    struct ReactorOpts {
+        keep_alive: bool,
+        pipelining: bool,
+        max_pipeline: usize,
+        idle_timeout_ms: i64,
+        io_timeout_ms: i64,
+        max_reqs_per_conn: usize,
+        max_body_bytes: usize,
+        max_headers: usize,
+        drain_ms: i64,
+        access_log: bool,
+        watch_signals: bool,
+        on_error: Option<Value>,
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        workers: usize,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn opt_cfg_int_rust(opts: &Value, key: &str, cfg_key: &str, dflt: i64) -> i64 {
+        if let Value::Map(m) = opts {
+            let g = m.lock().unwrap();
+            for (k, v) in &g.entries {
+                if let MapKey::Str(ks) = k {
+                    if ks.as_str() == key {
+                        match v {
+                            Value::Int(n) => return *n,
+                            Value::Float(f) => return *f as i64,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        crate::config::snapshot()
+            .get(cfg_key)
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(dflt)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn opt_bool_rust(opts: &Value, key: &str, dflt: bool) -> bool {
+        if let Value::Map(m) = opts {
+            let g = m.lock().unwrap();
+            for (k, v) in &g.entries {
+                if let MapKey::Str(ks) = k {
+                    if ks.as_str() == key {
+                        if let Value::Bool(b) = v {
+                            return *b;
+                        }
+                    }
+                }
+            }
+        }
+        dflt
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn opt_val_rust(opts: &Value, key: &str) -> Option<Value> {
+        if let Value::Map(m) = opts {
+            let g = m.lock().unwrap();
+            for (k, v) in &g.entries {
+                if let MapKey::Str(ks) = k {
+                    if ks.as_str() == key && !matches!(v, Value::Null) {
+                        return Some(v.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl ReactorOpts {
+        fn parse(opts: &Value, has_routes: bool) -> Self {
+            let default_workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 16);
+            let workers = (opt_cfg_int_rust(opts, "workers", "", default_workers as i64))
+                .clamp(1, 32) as usize;
+            let max_body_cfg = opt_cfg_int_rust(
+                opts,
+                "max_body_bytes",
+                "net.max_body",
+                DEFAULT_BODY_BYTES as i64,
+            )
+            .clamp(0, MAX_BODY_CEILING as i64) as usize;
+            Self {
+                keep_alive: opt_bool_rust(opts, "keep_alive", true),
+                // `HttpServer` (`has_routes == true`) enables HTTP/1.1 pipelining
+                // by default; direct `serve_listener` callers preserve pipelining-off
+                // compatibility unless `opts["pipelining"] = true`.
+                pipelining: opt_bool_rust(opts, "pipelining", has_routes),
+                max_pipeline: (opt_cfg_int_rust(opts, "max_pipeline", "", 32)).clamp(1, 64)
+                    as usize,
+                idle_timeout_ms: opt_cfg_int_rust(
+                    opts,
+                    "idle_timeout_ms",
+                    "net.keepalive_ms",
+                    5000,
+                )
+                .max(0),
+                io_timeout_ms: opt_cfg_int_rust(opts, "timeout_ms", "net.timeout_ms", 30000).max(0),
+                max_reqs_per_conn: (opt_cfg_int_rust(opts, "max_requests_per_conn", "", 100)).max(1)
+                    as usize,
+                max_body_bytes: max_body_cfg,
+                max_headers: (opt_cfg_int_rust(opts, "max_headers", "net.max_headers", 64)).max(1)
+                    as usize,
+                drain_ms: opt_cfg_int_rust(opts, "drain_ms", "", 5000).max(0),
+                access_log: opt_bool_rust(opts, "access_log", true),
+                watch_signals: opt_bool_rust(opts, "watch_signals", true),
+                on_error: opt_val_rust(opts, "on_error"),
+                workers,
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    struct ParsedReq<'a> {
+        method: ThinArcStr,
+        path: std::borrow::Cow<'a, str>,
+        raw_query: &'a str,
+        version: ThinArcStr,
+        hdr_block_reused: bool,
+        hdr_block: &'a [u8],
+        body_slice: Option<&'a [u8]>,
+        body_owned: Option<Vec<u8>>,
+        req_keep_alive: bool,
+        consumed: usize,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    enum ParseOutcome<'a> {
+        Incomplete,
+        Ready(ParsedReq<'a>),
+        Err400(#[allow(dead_code)] &'static str),
+        Err413,
+        Err431,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn parse_chunked_nonblock(
+        data: &[u8],
+        max_body: usize,
+    ) -> Result<Option<(Vec<u8>, usize)>, &'static str> {
+        let mut body = Vec::new();
+        let mut pos = 0usize;
+        loop {
+            let Some(rel) = find_crlf(&data[pos..]) else {
+                if data.len() - pos > MAX_HEAD_BYTES {
+                    return Err("bad chunk size");
+                }
+                return Ok(None);
+            };
+            let line = &data[pos..pos + rel];
+            pos += rel + 2;
+            let size_bytes = match line.iter().position(|&b| b == b';') {
+                Some(i) => &line[..i],
+                None => line,
+            };
+            let size_s = std::str::from_utf8(size_bytes)
+                .map_err(|_| "bad chunk size")?
+                .trim();
+            if size_s.is_empty()
+                || size_s.starts_with('+')
+                || size_s.starts_with('-')
+                || !size_s.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err("bad chunk size");
+            }
+            let sz = usize::from_str_radix(size_s, 16).map_err(|_| "body exceeds limit")?;
+            if sz == 0 {
+                // Consume optional trailer lines until empty CRLF.
+                loop {
+                    let Some(trel) = find_crlf(&data[pos..]) else {
+                        return Ok(None);
+                    };
+                    pos += trel + 2;
+                    if trel == 0 {
+                        return Ok(Some((body, pos)));
+                    }
+                }
+            }
+            let Some(new_len) = body.len().checked_add(sz) else {
+                return Err("body exceeds limit");
+            };
+            if new_len > max_body {
+                return Err("body exceeds limit");
+            }
+            let Some(chunk_end) = pos.checked_add(sz).and_then(|e| e.checked_add(2)) else {
+                return Err("body exceeds limit");
+            };
+            if data.len() < chunk_end {
+                return Ok(None);
+            }
+            if data[pos + sz] != b'\r' || data[pos + sz + 1] != b'\n' {
+                return Err("bad chunk terminator");
+            }
+            body.extend_from_slice(&data[pos..pos + sz]);
+            pos = chunk_end;
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn parse_one_http_request<'a>(
+        buf: &'a [u8],
+        max_headers: usize,
+        max_body: usize,
+        hdr_scratch: &mut Vec<(KeyStr, (usize, usize))>,
+        scratch: &mut ReactorScratch,
+    ) -> ParseOutcome<'a> {
+        let Some(end) = find_crlf2(buf, 0) else {
+            if buf.len() > MAX_HEAD_BYTES {
+                return ParseOutcome::Err400("header too large");
+            }
+            return ParseOutcome::Incomplete;
+        };
+        if end > MAX_HEAD_BYTES {
+            return ParseOutcome::Err400("header too large");
+        }
+        let head = &buf[..end];
+        let (start_bytes, hdr_bytes) = match find_crlf(head) {
+            Some(le) => (&head[..le], &head[le + 2..]),
+            None => (head, &head[head.len()..]),
+        };
+        let Ok(start_str) = std::str::from_utf8(start_bytes) else {
+            return ParseOutcome::Err400("invalid utf-8 request line");
+        };
+        let mut sit = start_str.split_whitespace();
+        let (method_raw, target_raw, ver_raw) =
+            match (sit.next(), sit.next(), sit.next(), sit.next()) {
+                (Some(m), Some(t), Some(v), None) if v.starts_with("HTTP/") => (m, t, v),
+                _ => return ParseOutcome::Err400("malformed request line"),
+            };
+        let method = cached_http_method(method_raw);
+        let version = cached_http_version(ver_raw);
+        let (raw_path, raw_query) = target_raw.split_once('?').unwrap_or((target_raw, ""));
+        let path = if super::super::swar::find_byte(raw_path.as_bytes(), b'%').is_none() {
+            std::borrow::Cow::Borrowed(raw_path)
+        } else {
+            std::borrow::Cow::Owned(percent_decode(raw_path, false))
+        };
+
+        let ver_is_10 = ver_raw == "HTTP/1.0";
+        // OPT-3: Byte-exact header-block reuse fast path. When the raw HTTP
+        // header block matches the previous valid request byte-for-byte (and
+        // HTTP version major/minor matches) with `hdr_map` exclusively owned,
+        // skip splitting, UTF-8 checking, lowercasing, and header-map rebuilds!
+        if scratch.last_hdr_valid
+            && !scratch.last_hdr_is_chunked
+            && scratch.last_hdr_ver_10 == ver_is_10
+            && scratch.last_hdr_bytes.as_slice() == hdr_bytes
+            && scratch.last_hdr_count <= max_headers
+            && scratch
+                .hdr_map
+                .as_ref()
+                .is_some_and(|h| Arc::strong_count(h) == 1)
+        {
+            let body_start = end + 4;
+            let content_len = scratch.last_hdr_content_len;
+            if content_len > max_body {
+                return ParseOutcome::Err413;
+            }
+            let Some(total_len) = body_start.checked_add(content_len) else {
+                return ParseOutcome::Err413;
+            };
+            if buf.len() < total_len {
+                return ParseOutcome::Incomplete;
+            }
+            let body_slice = if content_len == 0 {
+                None
+            } else {
+                Some(&buf[body_start..total_len])
+            };
+            return ParseOutcome::Ready(ParsedReq {
+                method,
+                path,
+                raw_query,
+                version,
+                hdr_block_reused: true,
+                hdr_block: hdr_bytes,
+                body_slice,
+                body_owned: None,
+                req_keep_alive: scratch.last_hdr_keep_alive,
+                consumed: total_len,
+            });
+        }
+
+        hdr_scratch.clear();
+        let mut is_chunked = false;
+        let mut content_len_seen = false;
+        let mut content_len: usize = 0;
+        let mut req_keep_alive = !ver_is_10;
+        let mut cursor = 0usize;
+        let base_ptr = buf.as_ptr() as usize;
+        let ck = cached_keys();
+
+        while cursor < hdr_bytes.len() {
+            let next_end = find_crlf(&hdr_bytes[cursor..])
+                .map(|r| cursor + r)
+                .unwrap_or(hdr_bytes.len());
+            let line_bytes = &hdr_bytes[cursor..next_end];
+            let at_end = next_end == hdr_bytes.len();
+            cursor = next_end + 2;
+            if line_bytes.is_empty() {
+                if at_end {
+                    break;
+                }
+                continue;
+            }
+            let Ok(line_str) = std::str::from_utf8(line_bytes) else {
+                return ParseOutcome::Err400("invalid utf-8 header");
+            };
+            let Some((raw_name, raw_val)) = line_str.split_once(':') else {
+                return ParseOutcome::Err400("malformed header");
+            };
+            let name_t = raw_name.trim();
+            if name_t.is_empty() {
+                return ParseOutcome::Err400("empty header name");
+            }
+            let val_t = raw_val.trim();
+            let k = fast_header_key(name_t, ck);
+            let ks = k.as_str();
+            if ks == "content-length" {
+                if content_len_seen {
+                    return ParseOutcome::Err400("duplicate content-length");
+                }
+                content_len_seen = true;
+                match val_t.parse::<usize>() {
+                    Ok(n) => content_len = n,
+                    Err(_) => return ParseOutcome::Err400("bad content-length"),
+                }
+            } else if ks == "transfer-encoding" {
+                if contains_ascii_ignore_case(val_t, "chunked") {
+                    is_chunked = true;
+                }
+            } else if ks == "connection" {
+                if contains_ascii_ignore_case(val_t, "close") {
+                    req_keep_alive = false;
+                } else if contains_ascii_ignore_case(val_t, "keep-alive") {
+                    req_keep_alive = true;
+                }
+            }
+            let v_start = val_t.as_ptr() as usize - base_ptr;
+            hdr_scratch.push((k, (v_start, v_start + val_t.len())));
+            if hdr_scratch.len() > max_headers {
+                return ParseOutcome::Err431;
+            }
+            if at_end {
+                break;
+            }
+        }
+
+        let body_start = end + 4;
+        if is_chunked {
+            if content_len_seen {
+                return ParseOutcome::Err400("conflicting transfer-encoding and content-length");
+            }
+            match parse_chunked_nonblock(&buf[body_start..], max_body) {
+                Ok(None) => return ParseOutcome::Incomplete,
+                Ok(Some((body_vec, used))) => {
+                    scratch.last_hdr_valid = false;
+                    return ParseOutcome::Ready(ParsedReq {
+                        method,
+                        path,
+                        raw_query,
+                        version,
+                        hdr_block_reused: false,
+                        hdr_block: hdr_bytes,
+                        body_slice: None,
+                        body_owned: Some(body_vec),
+                        req_keep_alive,
+                        consumed: body_start + used,
+                    });
+                }
+                Err("body exceeds limit") => return ParseOutcome::Err413,
+                Err(m) => return ParseOutcome::Err400(m),
+            }
+        }
+
+        if content_len > max_body {
+            return ParseOutcome::Err413;
+        }
+        let Some(total_len) = body_start.checked_add(content_len) else {
+            return ParseOutcome::Err413;
+        };
+        if buf.len() < total_len {
+            return ParseOutcome::Incomplete;
+        }
+        scratch.last_hdr_bytes.clear();
+        scratch.last_hdr_bytes.extend_from_slice(hdr_bytes);
+        scratch.last_hdr_ver_10 = ver_is_10;
+        scratch.last_hdr_content_len = content_len;
+        scratch.last_hdr_is_chunked = false;
+        scratch.last_hdr_keep_alive = req_keep_alive;
+        scratch.last_hdr_count = hdr_scratch.len();
+        scratch.last_hdr_valid = true;
+
+        let body_slice = if content_len == 0 {
+            None
+        } else {
+            Some(&buf[body_start..total_len])
+        };
+        ParseOutcome::Ready(ParsedReq {
+            method,
+            path,
+            raw_query,
+            version,
+            hdr_block_reused: false,
+            hdr_block: hdr_bytes,
+            body_slice,
+            body_owned: None,
+            req_keep_alive,
+            consumed: total_len,
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    struct ReactorScratch {
+        req_map: Option<Ref<MapData>>,
+        hdr_map: Option<Ref<MapData>>,
+        last_hdr_bytes: Vec<u8>,
+        last_hdr_ver_10: bool,
+        last_hdr_content_len: usize,
+        last_hdr_is_chunked: bool,
+        last_hdr_keep_alive: bool,
+        last_hdr_count: usize,
+        last_hdr_valid: bool,
+        query_map: Option<Ref<MapData>>,
+        last_raw_query: String,
+        params_map: Option<Ref<MapData>>,
+        empty_bytes: Option<Ref<Vec<u8>>>,
+        params_scratch: Vec<(MapKey, Value)>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl ReactorScratch {
+        fn new() -> Self {
+            Self {
+                req_map: None,
+                hdr_map: None,
+                last_hdr_bytes: Vec::with_capacity(256),
+                last_hdr_ver_10: false,
+                last_hdr_content_len: 0,
+                last_hdr_is_chunked: false,
+                last_hdr_keep_alive: true,
+                last_hdr_count: 0,
+                last_hdr_valid: false,
+                query_map: None,
+                last_raw_query: String::new(),
+                params_map: None,
+                empty_bytes: None,
+                params_scratch: Vec::with_capacity(4),
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn build_req_value(
+            &mut self,
+            parsed: &ParsedReq<'_>,
+            req_buf: &[u8],
+            hdr_ranges: &[(KeyStr, (usize, usize))],
+            cached_path: Option<&ThinArcStr>,
+            remote: &ThinArcStr,
+            pipelined: bool,
+        ) -> Result<Value, String> {
+            let ck = cached_keys();
+            let _ = parsed.hdr_block;
+            // 1. Headers map: zero-lock fast path when raw header block matched!
+            let hdr_ref = if parsed.hdr_block_reused {
+                self.hdr_map.as_ref().unwrap().clone()
+            } else {
+                match self.hdr_map.as_ref() {
+                    Some(h) if Arc::strong_count(h) == 1 => {
+                        let mut g = h.lock().unwrap();
+                        let unchanged = g.entries.len() == hdr_ranges.len()
+                            && g.entries.iter().zip(hdr_ranges.iter()).all(
+                                |((ek, ev), (k, (s, e)))| {
+                                    matches!(
+                                        (ek, ev),
+                                        (MapKey::Str(eks), Value::Str(evs))
+                                            if eks.as_str() == k.as_str()
+                                                && evs.as_bytes() == &req_buf[*s..*e]
+                                    )
+                                },
+                            );
+                        if !unchanged {
+                            g.entries.clear();
+                            for (k, (s, e)) in hdr_ranges {
+                                let v = std::str::from_utf8(&req_buf[*s..*e]).unwrap_or("");
+                                if let Some((_, existing)) = g.entries.iter_mut().find(
+                                    |(ek, _)| matches!(ek, MapKey::Str(es) if es.as_str() == k.as_str()),
+                                ) {
+                                    if let Value::Str(prev) = existing {
+                                        *existing = Value::Str(ThinArcStr::from(format!(
+                                            "{}, {}",
+                                            prev.as_str(),
+                                            v
+                                        )));
+                                    }
+                                } else {
+                                    g.entries.push((
+                                        MapKey::Str(k.clone()),
+                                        Value::Str(fast_header_val(v, ck)),
+                                    ));
+                                }
+                            }
+                            g.sync_index();
+                        }
+                        h.clone()
+                    }
+                    _ => {
+                        let mut entries: Vec<(MapKey, Value)> =
+                            Vec::with_capacity(hdr_ranges.len());
+                        for (k, (s, e)) in hdr_ranges {
+                            let v = std::str::from_utf8(&req_buf[*s..*e]).unwrap_or("");
+                            if let Some((_, existing)) = entries.iter_mut().find(
+                                |(ek, _)| matches!(ek, MapKey::Str(es) if es.as_str() == k.as_str()),
+                            ) {
+                                if let Value::Str(prev) = existing {
+                                    *existing = Value::Str(ThinArcStr::from(format!(
+                                        "{}, {}",
+                                        prev.as_str(),
+                                        v
+                                    )));
+                                }
+                            } else {
+                                entries.push((
+                                    MapKey::Str(k.clone()),
+                                    Value::Str(fast_header_val(v, ck)),
+                                ));
+                            }
+                        }
+                        let fresh = collections::seq::make_map_ref(entries);
+                        self.hdr_map = Some(fresh.clone());
+                        fresh
+                    }
+                }
+            };
+
+            // 2. Query map (zero-alloc when empty OR identical to previous query!)
+            let query_val = match self.query_map.as_ref() {
+                Some(q) if Arc::strong_count(q) == 1 => {
+                    if parsed.raw_query != self.last_raw_query.as_str() {
+                        let mut g = q.lock().unwrap();
+                        g.entries.clear();
+                        if !parsed.raw_query.is_empty() {
+                            let plain =
+                                super::super::swar::find_byte(parsed.raw_query.as_bytes(), b'%')
+                                    .is_none()
+                                    && super::super::swar::find_byte(
+                                        parsed.raw_query.as_bytes(),
+                                        b'+',
+                                    )
+                                    .is_none();
+                            for part in parsed.raw_query.split('&').filter(|p| !p.is_empty()) {
+                                let (k, v) = part.split_once('=').unwrap_or((part, ""));
+                                let mk = if plain {
+                                    MapKey::Str(collections::intern_key(k))
+                                } else {
+                                    MapKey::Str(collections::intern_key(&percent_decode(k, true)))
+                                };
+                                let mv = if plain {
+                                    Value::Str(ThinArcStr::from(v))
+                                } else {
+                                    Value::Str(ThinArcStr::from(percent_decode(v, true)))
+                                };
+                                if let Some((_, existing)) =
+                                    g.entries.iter_mut().find(|(ek, _)| ek == &mk)
+                                {
+                                    *existing = mv;
+                                } else {
+                                    g.entries.push((mk, mv));
+                                }
+                            }
+                        }
+                        g.sync_index();
+                        self.last_raw_query.clear();
+                        self.last_raw_query.push_str(parsed.raw_query);
+                    }
+                    Value::Map(q.clone())
+                }
+                _ => {
+                    if parsed.raw_query.is_empty() {
+                        let fresh = collections::seq::make_map_ref(Vec::new());
+                        self.query_map = Some(fresh.clone());
+                        self.last_raw_query.clear();
+                        Value::Map(fresh)
+                    } else {
+                        let qv = parse_query(parsed.raw_query)?;
+                        if let Value::Map(ref qref) = qv {
+                            self.query_map = Some(qref.clone());
+                            self.last_raw_query.clear();
+                            self.last_raw_query.push_str(parsed.raw_query);
+                        }
+                        qv
+                    }
+                }
+            };
+
+            // 3. Params map (reused in-place when strong_count == 1)
+            let params_ref = match self.params_map.as_ref() {
+                Some(p) if Arc::strong_count(p) == 1 => {
+                    let mut g = p.lock().unwrap();
+                    if !g.entries.is_empty() || !self.params_scratch.is_empty() {
+                        g.entries.clear();
+                        g.entries.append(&mut self.params_scratch);
+                        g.sync_index();
+                    }
+                    p.clone()
+                }
+                _ => {
+                    let fresh =
+                        collections::seq::make_map_ref(std::mem::take(&mut self.params_scratch));
+                    self.params_map = Some(fresh.clone());
+                    fresh
+                }
+            };
+
+            // 4. Body + body_bytes (zero-alloc when body is empty!)
+            let (body_str, body_bytes_val) = if let Some(owned) = &parsed.body_owned {
+                let bs = if owned.is_empty() {
+                    ThinArcStr::empty()
+                } else {
+                    ThinArcStr::from(String::from_utf8_lossy(owned).as_ref())
+                };
+                (bs, Value::Bytes(new_acyclic_ref(owned.clone())))
+            } else if let Some(slice) = parsed.body_slice {
+                let bs = match std::str::from_utf8(slice) {
+                    Ok(s) => ThinArcStr::from(s),
+                    Err(_) => ThinArcStr::from(String::from_utf8_lossy(slice).as_ref()),
+                };
+                (bs, Value::Bytes(new_acyclic_ref(slice.to_vec())))
+            } else {
+                let b_ref = match self.empty_bytes.as_ref() {
+                    Some(b) if Arc::strong_count(b) == 1 => {
+                        let mut g = b.lock().unwrap();
+                        if !g.is_empty() {
+                            g.clear();
+                        }
+                        b.clone()
+                    }
+                    _ => {
+                        let fresh = new_acyclic_ref(Vec::new());
+                        self.empty_bytes = Some(fresh.clone());
+                        fresh
+                    }
+                };
+                (ThinArcStr::empty(), Value::Bytes(b_ref))
+            };
+
+            // 5. Top-level req map (reused in-place when strong_count == 1; skip
+            //    redundant `Arc` swaps when child maps or strings already match!)
+            let req_ref = match self.req_map.as_ref() {
+                Some(r) if Arc::strong_count(r) == 1 => {
+                    let mut g = r.lock().unwrap();
+                    if g.entries.len() == 11
+                        && g.entries[0].0 == ck.k_method
+                        && g.entries[10].0 == ck.k_params
+                    {
+                        let same_m = matches!(
+                            &g.entries[0].1,
+                            Value::Str(a) if a.as_bytes() == parsed.method.as_bytes()
+                        );
+                        if !same_m {
+                            g.entries[0].1 = Value::Str(parsed.method.clone());
+                        }
+                        let same_path = matches!(
+                            &g.entries[1].1,
+                            Value::Str(a) if a.as_bytes() == parsed.path.as_bytes()
+                        );
+                        if !same_path {
+                            let path_val = match cached_path {
+                                Some(p) => p.clone(),
+                                None => ThinArcStr::from(parsed.path.as_ref()),
+                            };
+                            g.entries[1].1 = Value::Str(path_val);
+                        }
+                        let same_q = matches!(
+                            (&g.entries[2].1, &query_val),
+                            (Value::Map(a), Value::Map(b)) if Arc::ptr_eq(a, b)
+                        );
+                        if !same_q {
+                            g.entries[2].1 = query_val;
+                        }
+                        let same_rq = matches!(
+                            &g.entries[3].1,
+                            Value::Str(a) if a.as_bytes() == parsed.raw_query.as_bytes()
+                        );
+                        if !same_rq {
+                            let raw_query_val = if parsed.raw_query.is_empty() {
+                                ThinArcStr::empty()
+                            } else {
+                                ThinArcStr::from(parsed.raw_query)
+                            };
+                            g.entries[3].1 = Value::Str(raw_query_val);
+                        }
+                        let same_ver = matches!(
+                            &g.entries[4].1,
+                            Value::Str(a) if a.as_bytes() == parsed.version.as_bytes()
+                        );
+                        if !same_ver {
+                            g.entries[4].1 = Value::Str(parsed.version.clone());
+                        }
+                        let same_h = matches!(
+                            &g.entries[5].1,
+                            Value::Map(a) if Arc::ptr_eq(a, &hdr_ref)
+                        );
+                        if !same_h {
+                            g.entries[5].1 = Value::Map(hdr_ref);
+                        }
+                        g.entries[6].1 = Value::Str(body_str);
+                        let same_bb = matches!(
+                            (&g.entries[7].1, &body_bytes_val),
+                            (Value::Bytes(a), Value::Bytes(b)) if Arc::ptr_eq(a, b)
+                        );
+                        if !same_bb {
+                            g.entries[7].1 = body_bytes_val;
+                        }
+                        let same_rem = matches!(
+                            &g.entries[8].1,
+                            Value::Str(a) if a.as_str() == remote.as_str()
+                        );
+                        if !same_rem {
+                            g.entries[8].1 = Value::Str(remote.clone());
+                        }
+                        g.entries[9].1 = Value::Bool(pipelined);
+                        let same_p = matches!(
+                            &g.entries[10].1,
+                            Value::Map(a) if Arc::ptr_eq(a, &params_ref)
+                        );
+                        if !same_p {
+                            g.entries[10].1 = Value::Map(params_ref);
+                        }
+                    } else {
+                        let path_val = match cached_path {
+                            Some(p) => p.clone(),
+                            None => ThinArcStr::from(parsed.path.as_ref()),
+                        };
+                        let raw_query_val = if parsed.raw_query.is_empty() {
+                            ThinArcStr::empty()
+                        } else {
+                            ThinArcStr::from(parsed.raw_query)
+                        };
+                        g.entries.clear();
+                        g.entries
+                            .push((ck.k_method.clone(), Value::Str(parsed.method.clone())));
+                        g.entries.push((ck.k_path.clone(), Value::Str(path_val)));
+                        g.entries.push((ck.k_query.clone(), query_val));
+                        g.entries
+                            .push((ck.k_raw_query.clone(), Value::Str(raw_query_val)));
+                        g.entries
+                            .push((ck.k_version.clone(), Value::Str(parsed.version.clone())));
+                        g.entries.push((ck.k_headers.clone(), Value::Map(hdr_ref)));
+                        g.entries.push((ck.k_body.clone(), Value::Str(body_str)));
+                        g.entries.push((ck.k_body_bytes.clone(), body_bytes_val));
+                        g.entries
+                            .push((ck.k_remote.clone(), Value::Str(remote.clone())));
+                        g.entries
+                            .push((ck.k_pipelined.clone(), Value::Bool(pipelined)));
+                        g.entries
+                            .push((ck.k_params.clone(), Value::Map(params_ref)));
+                        g.sync_index();
+                    }
+                    r.clone()
+                }
+                _ => {
+                    let path_val = match cached_path {
+                        Some(p) => p.clone(),
+                        None => ThinArcStr::from(parsed.path.as_ref()),
+                    };
+                    let raw_query_val = if parsed.raw_query.is_empty() {
+                        ThinArcStr::empty()
+                    } else {
+                        ThinArcStr::from(parsed.raw_query)
+                    };
+                    let fresh = new_ref(MapData::from_entries(vec![
+                        (ck.k_method.clone(), Value::Str(parsed.method.clone())),
+                        (ck.k_path.clone(), Value::Str(path_val)),
+                        (ck.k_query.clone(), query_val),
+                        (ck.k_raw_query.clone(), Value::Str(raw_query_val)),
+                        (ck.k_version.clone(), Value::Str(parsed.version.clone())),
+                        (ck.k_headers.clone(), Value::Map(hdr_ref)),
+                        (ck.k_body.clone(), Value::Str(body_str)),
+                        (ck.k_body_bytes.clone(), body_bytes_val),
+                        (ck.k_remote.clone(), Value::Str(remote.clone())),
+                        (ck.k_pipelined.clone(), Value::Bool(pipelined)),
+                        (ck.k_params.clone(), Value::Map(params_ref)),
+                    ]));
+                    self.req_map = Some(fresh.clone());
+                    fresh
+                }
+            };
+            Ok(Value::Map(req_ref))
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn invoke_handler_1arg(
+        cb: &Value,
+        arg: &Value,
+        invoker: &super::super::eventloop::CallbackInvoker,
+    ) -> Result<Value, String> {
+        if let Value::Cfn(cfn) = cb {
+            return crate::native::rt::aot_invoke_cfn_1arg(cfn, arg);
+        }
+        invoker(cb.clone(), vec![arg.clone()])
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn log_safe_rust(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            match ch {
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\\' => out.push_str("\\\\"),
+                c if (c as u32) < 32 || (c as u32) == 127 => {
+                    let _ =
+                        std::fmt::Write::write_fmt(&mut out, format_args!("\\x{:02x}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    enum DispatchOutput {
+        Standard {
+            status: i64,
+            headers: Value,
+            body: Value,
+            default_ct: &'static [u8],
+        },
+        Stream {
+            status: i64,
+            headers: Value,
+            source: Value,
+        },
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn coerce_handler_value(val: Value) -> DispatchOutput {
+        match val {
+            Value::Null => DispatchOutput::Standard {
+                status: 204,
+                headers: Value::Null,
+                body: Value::Str(ThinArcStr::empty()),
+                default_ct: b"text/plain; charset=utf-8",
+            },
+            Value::Str(s) => DispatchOutput::Standard {
+                status: 200,
+                headers: Value::Null,
+                body: Value::Str(s),
+                default_ct: b"text/html; charset=utf-8",
+            },
+            Value::Map(m) => {
+                let ck = cached_keys();
+                let mut is_resp = false;
+                let mut status = 200i64;
+                let mut headers = Value::Null;
+                let mut body = Value::Str(ThinArcStr::empty());
+                let mut stream_src: Option<Value> = None;
+                {
+                    let g = m.lock().unwrap();
+                    if g.entries.len() == 4
+                        && g.entries[0].0 == ck.k_mark
+                        && g.entries[1].0 == ck.k_status
+                        && g.entries[2].0 == ck.k_headers
+                        && g.entries[3].0 == ck.k_body
+                    {
+                        is_resp = true;
+                        if let Value::Int(n) = g.entries[1].1 {
+                            status = n;
+                        }
+                        headers = g.entries[2].1.clone();
+                        body = g.entries[3].1.clone();
+                    } else {
+                        for (k, v) in &g.entries {
+                            if let MapKey::Str(ks) = k {
+                                match ks.as_str() {
+                                    "__http_response" => is_resp = true,
+                                    "status" => {
+                                        if let Value::Int(n) = v {
+                                            status = *n;
+                                        }
+                                    }
+                                    "headers" => headers = v.clone(),
+                                    "body" => body = v.clone(),
+                                    "stream" if !matches!(v, Value::Null) => {
+                                        stream_src = Some(v.clone());
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                if is_resp {
+                    if let Some(source) = stream_src {
+                        return DispatchOutput::Stream {
+                            status,
+                            headers,
+                            source,
+                        };
+                    }
+                    return DispatchOutput::Standard {
+                        status,
+                        headers,
+                        body,
+                        default_ct: b"text/plain; charset=utf-8",
+                    };
+                }
+                let json = super::super::json_write_arc(&Value::Map(m))
+                    .unwrap_or_else(|_| ThinArcStr::from("{}"));
+                DispatchOutput::Standard {
+                    status: 200,
+                    headers: Value::Null,
+                    body: Value::Str(json),
+                    default_ct: b"application/json; charset=utf-8",
+                }
+            }
+            other => {
+                let json = super::super::json_write_arc(&other)
+                    .unwrap_or_else(|_| ThinArcStr::from("null"));
+                DispatchOutput::Standard {
+                    status: 200,
+                    headers: Value::Null,
+                    body: Value::Str(json),
+                    default_ct: b"application/json; charset=utf-8",
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn append_chunk_frame(out: &mut Vec<u8>, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let _ = std::io::Write::write_fmt(out, format_args!("{:x}\r\n", bytes.len()));
+        out.extend_from_slice(bytes);
+        out.extend_from_slice(b"\r\n");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_stream_response_into(
+        out: &mut Vec<u8>,
+        status: i64,
+        headers_val: &Value,
+        source: &Value,
+        keep_alive: bool,
+        is_head: bool,
+        invoker: &super::super::eventloop::CallbackInvoker,
+    ) {
+        if status == 200 {
+            out.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+        } else {
+            let _ = std::io::Write::write_fmt(
+                out,
+                format_args!("HTTP/1.1 {} {}\r\n", status, reason_phrase(status)),
+            );
+        }
+        let mut has_ct = false;
+        if let Value::Map(m) = headers_val {
+            let g = m.lock().unwrap();
+            for (k, v) in &g.entries {
+                let name = k.display();
+                let val = match v {
+                    Value::Str(s) => s.as_str().to_string(),
+                    other => display_value(other),
+                };
+                if name.eq_ignore_ascii_case("content-length")
+                    || name.eq_ignore_ascii_case("connection")
+                    || name.eq_ignore_ascii_case("transfer-encoding")
+                    || name.contains(['\r', '\n'])
+                    || val.contains(['\r', '\n'])
+                {
+                    continue;
+                }
+                has_ct |= name.eq_ignore_ascii_case("content-type");
+                out.extend_from_slice(name.as_bytes());
+                out.extend_from_slice(b": ");
+                out.extend_from_slice(val.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        if !has_ct {
+            out.extend_from_slice(b"content-type: text/plain; charset=utf-8\r\n");
+        }
+        out.extend_from_slice(b"transfer-encoding: chunked\r\ndate: ");
+        with_cached_http_date(|d| out.extend_from_slice(d));
+        out.extend_from_slice(if keep_alive {
+            b"\r\nconnection: keep-alive\r\nserver: spid3r\r\n\r\n"
+        } else {
+            b"\r\nconnection: close\r\nserver: spid3r\r\n\r\n"
+        });
+        if is_head {
+            out.extend_from_slice(b"0\r\n\r\n");
+            return;
+        }
+        match source {
+            Value::List(l) | Value::VecDyn(l) => {
+                let items = l.lock().unwrap().clone_items();
+                for it in items {
+                    match it {
+                        Value::Str(s) => append_chunk_frame(out, s.as_bytes()),
+                        Value::Bytes(b) => append_chunk_frame(out, &b.lock().unwrap()),
+                        _ => {}
+                    }
+                }
+            }
+            Value::Function(_) | Value::VFunc(_) | Value::Cfn(_) | Value::Native(_) => loop {
+                let Ok(chunk) = invoker(source.clone(), Vec::new()) else {
+                    break;
+                };
+                match chunk {
+                    Value::Null => break,
+                    Value::Str(s) if s.is_empty() => break,
+                    Value::Str(s) => append_chunk_frame(out, s.as_bytes()),
+                    Value::Bytes(b) => {
+                        let g = b.lock().unwrap();
+                        if g.is_empty() {
+                            break;
+                        }
+                        append_chunk_frame(out, &g);
+                    }
+                    _ => break,
+                }
+            },
+            Value::Int(fd_handle) => {
+                let mut tmp = [0u8; 8192];
+                if let Ok(conn) = get_stream(*fd_handle, "http_stream") {
+                    loop {
+                        let mut s = conn.stream.lock().unwrap();
+                        match s.read(&mut tmp) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => append_chunk_frame(out, &tmp[..n]),
+                        }
+                    }
+                } else {
+                    while let Ok(r) = super::super::file::read_handle_bytes(*fd_handle, 8192) {
+                        if r.is_empty() {
+                            break;
+                        }
+                        append_chunk_frame(out, &r);
+                    }
+                }
+            }
+            Value::Bytes(b) => append_chunk_frame(out, &b.lock().unwrap()),
+            Value::Str(s) => append_chunk_frame(out, s.as_bytes()),
+            _ => {}
+        }
+        out.extend_from_slice(b"0\r\n\r\n");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_error_400(out: &mut Vec<u8>) {
+        out.extend_from_slice(
+            b"HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 15\r\nconnection: close\r\nserver: spid3r\r\n\r\n400 Bad Request",
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_error_413(out: &mut Vec<u8>, limit: usize) {
+        let body = format!("{{\"error\":\"payload too large\",\"limit\":{}}}", limit);
+        out.extend_from_slice(
+            b"HTTP/1.1 413 Payload Too Large\r\ncontent-type: application/json; charset=utf-8\r\ncontent-length: ",
+        );
+        push_usize_decimal(body.len(), out);
+        out.extend_from_slice(b"\r\nconnection: close\r\nserver: spid3r\r\n\r\n");
+        out.extend_from_slice(body.as_bytes());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_error_431(out: &mut Vec<u8>, limit: usize) {
+        let body = format!(
+            "{{\"error\":\"request header fields too large\",\"limit\":{}}}",
+            limit
+        );
+        out.extend_from_slice(
+            b"HTTP/1.1 431 Request Header Fields Too Large\r\ncontent-type: application/json; charset=utf-8\r\ncontent-length: ",
+        );
+        push_usize_decimal(body.len(), out);
+        out.extend_from_slice(b"\r\nconnection: close\r\nserver: spid3r\r\n\r\n");
+        out.extend_from_slice(body.as_bytes());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_error_500(out: &mut Vec<u8>, keep_alive: bool) {
+        let body = b"{\"error\":\"internal server error\"}";
+        out.extend_from_slice(
+            b"HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json; charset=utf-8\r\ncontent-length: ",
+        );
+        push_usize_decimal(body.len(), out);
+        out.extend_from_slice(if keep_alive {
+            b"\r\nconnection: keep-alive\r\nserver: spid3r\r\n\r\n"
+        } else {
+            b"\r\nconnection: close\r\nserver: spid3r\r\n\r\n"
+        });
+        out.extend_from_slice(body);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_and_encode(
+        parsed: &ParsedReq<'_>,
+        req_buf: &[u8],
+        hdr_ranges: &[(KeyStr, (usize, usize))],
+        remote: &ThinArcStr,
+        pipelined_flag: bool,
+        keep_alive: bool,
+        router: &CompiledRouter,
+        opts: &ReactorOpts,
+        scratch: &mut ReactorScratch,
+        invoker: &super::super::eventloop::CallbackInvoker,
+        wbuf: &mut Vec<u8>,
+    ) {
+        let t0 = if opts.access_log {
+            crate::sched::now_ms()
+        } else {
+            0
+        };
+        let is_head = parsed.method.as_str() == "HEAD";
+
+        // Fast zero-alloc route resolution before building req map.
+        let route_res = if router.has_routes {
+            Some(router.lookup(
+                parsed.method.as_str(),
+                parsed.path.as_ref(),
+                &mut scratch.params_scratch,
+            ))
+        } else {
+            scratch.params_scratch.clear();
+            None
+        };
+        let cached_path = match &route_res {
+            Some(RouteMatch::Static { path_arc, .. }) => Some(*path_arc),
+            _ => None,
+        };
+
+        let req_val = match scratch.build_req_value(
+            parsed,
+            req_buf,
+            hdr_ranges,
+            cached_path,
+            remote,
+            pipelined_flag,
+        ) {
+            Ok(v) => v,
+            Err(_) => {
+                write_error_400(wbuf);
+                return;
+            }
+        };
+
+        let handler_res: Result<Value, String> = (|| {
+            // 1. Run middleware chain if any.
+            for mw in &router.middleware {
+                let early = invoke_handler_1arg(mw, &req_val, invoker)?;
+                if !matches!(early, Value::Null) {
+                    return Ok(early);
+                }
+            }
+            // 2. Dispatch matched route or fallback dispatch.
+            match route_res {
+                Some(RouteMatch::Static { handler, .. })
+                | Some(RouteMatch::Dynamic { handler }) => {
+                    invoke_handler_1arg(handler, &req_val, invoker)
+                }
+                Some(RouteMatch::MethodNotAllowed) => Ok(make_pooled_response(
+                    405,
+                    true,
+                    Value::Str(ThinArcStr::from("405 Method Not Allowed")),
+                )),
+                Some(RouteMatch::NotFound) => Ok(make_pooled_response(
+                    404,
+                    true,
+                    Value::Str(ThinArcStr::from(format!(
+                        "404 Not Found: {}",
+                        parsed.path.as_ref()
+                    ))),
+                )),
+                None => invoke_handler_1arg(&router.fallback_dispatch, &req_val, invoker),
+            }
+        })();
+
+        let final_out = match handler_res {
+            Ok(val) => coerce_handler_value(val),
+            Err(err_msg) => {
+                eprintln!(
+                    "[http] handler error on {} {}: {}",
+                    log_safe_rust(parsed.method.as_str()),
+                    log_safe_rust(parsed.path.as_ref()),
+                    log_safe_rust(&err_msg)
+                );
+                if let Some(ref on_err) = opts.on_error {
+                    match invoker(
+                        on_err.clone(),
+                        vec![req_val.clone(), Value::Str(ThinArcStr::from(err_msg))],
+                    ) {
+                        Ok(v) if !matches!(v, Value::Null) => coerce_handler_value(v),
+                        _ => {
+                            write_error_500(wbuf, keep_alive);
+                            if opts.access_log {
+                                eprintln!(
+                                    "[http] {} {} -> 500 ({} ms)",
+                                    log_safe_rust(parsed.method.as_str()),
+                                    log_safe_rust(parsed.path.as_ref()),
+                                    crate::sched::now_ms() - t0
+                                );
+                            }
+                            return;
+                        }
+                    }
+                } else {
+                    write_error_500(wbuf, keep_alive);
+                    if opts.access_log {
+                        eprintln!(
+                            "[http] {} {} -> 500 ({} ms)",
+                            log_safe_rust(parsed.method.as_str()),
+                            log_safe_rust(parsed.path.as_ref()),
+                            crate::sched::now_ms() - t0
+                        );
+                    }
+                    return;
+                }
+            }
+        };
+
+        let logged_status = match final_out {
+            DispatchOutput::Standard {
+                status,
+                headers,
+                body,
+                default_ct,
+            } => {
+                let rendered_owned: Option<String>;
+                let bytes_owned: Option<Vec<u8>>;
+                let body_bytes: &[u8] = if is_head {
+                    b""
+                } else {
+                    match &body {
+                        Value::Str(s) => s.as_bytes(),
+                        Value::Null => b"",
+                        Value::Bytes(b) => {
+                            bytes_owned = Some(b.lock().unwrap().clone());
+                            bytes_owned.as_deref().unwrap_or(b"")
+                        }
+                        other => {
+                            rendered_owned = Some(display_value(other));
+                            rendered_owned
+                                .as_deref()
+                                .map(|s| s.as_bytes())
+                                .unwrap_or(b"")
+                        }
+                    }
+                };
+                if write_http_head_and_body(
+                    wbuf, status, &headers, body_bytes, default_ct, keep_alive,
+                )
+                .is_err()
+                {
+                    write_error_500(wbuf, false);
+                }
+                status
+            }
+            DispatchOutput::Stream {
+                status,
+                headers,
+                source,
+            } => {
+                write_stream_response_into(
+                    wbuf, status, &headers, &source, keep_alive, is_head, invoker,
+                );
+                status
+            }
+        };
+
+        if opts.access_log {
+            eprintln!(
+                "[http] {} {} -> {} ({} ms)",
+                log_safe_rust(parsed.method.as_str()),
+                log_safe_rust(parsed.path.as_ref()),
+                logged_status,
+                crate::sched::now_ms() - t0
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct EpollConn {
+        fd: i32,
+        rbuf: Vec<u8>,
+        rpos: usize,
+        wbuf: Vec<u8>,
+        wpos: usize,
+        served: usize,
+        closing: bool,
+        want_out: bool,
+        last_active_ms: i64,
+        req_start_ms: i64,
+        remote: ThinArcStr,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pop_buf(pool: &mut Vec<Vec<u8>>) -> Vec<u8> {
+        pool.pop().unwrap_or_else(|| Vec::with_capacity(8192))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn recycle_buf(pool: &mut Vec<Vec<u8>>, mut b: Vec<u8>) {
+        b.clear();
+        if b.capacity() > CONN_BUF_SHRINK_CAP {
+            b = Vec::with_capacity(8192);
+        }
+        if pool.len() < 512 {
+            pool.push(b);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn format_peer_linux(sa: &unix_sock::SockAddrStorage) -> ThinArcStr {
+        if sa.ss_family as i32 == unix_sock::AF_INET {
+            // SAFETY: `ss_family == AF_INET`, so `sa` holds a valid `SockAddrIn` header.
+            let sin = unsafe {
+                &*(sa as *const unix_sock::SockAddrStorage as *const unix_sock::SockAddrIn)
+            };
+            let b = sin.sin_addr.to_ne_bytes();
+            let port = u16::from_be(sin.sin_port);
+            let mut stack_buf = [0u8; 24];
+            let mut n = 0usize;
+            for (idx, &oct) in b.iter().enumerate() {
+                if idx > 0 {
+                    stack_buf[n] = b'.';
+                    n += 1;
+                }
+                if oct >= 100 {
+                    stack_buf[n] = b'0' + (oct / 100);
+                    stack_buf[n + 1] = b'0' + ((oct / 10) % 10);
+                    stack_buf[n + 2] = b'0' + (oct % 10);
+                    n += 3;
+                } else if oct >= 10 {
+                    stack_buf[n] = b'0' + (oct / 10);
+                    stack_buf[n + 1] = b'0' + (oct % 10);
+                    n += 2;
+                } else {
+                    stack_buf[n] = b'0' + oct;
+                    n += 1;
+                }
+            }
+            stack_buf[n] = b':';
+            n += 1;
+            let mut p = port;
+            let mut digits = [0u8; 5];
+            let mut dn = 0usize;
+            loop {
+                digits[dn] = b'0' + (p % 10) as u8;
+                dn += 1;
+                p /= 10;
+                if p == 0 {
+                    break;
+                }
+            }
+            while dn > 0 {
+                dn -= 1;
+                stack_buf[n] = digits[dn];
+                n += 1;
+            }
+            // SAFETY: `stack_buf[..n]` contains only ASCII digits, `.`, and `:`.
+            let s = unsafe { std::str::from_utf8_unchecked(&stack_buf[..n]) };
+            return ThinArcStr::from(s);
+        }
+        ThinArcStr::empty()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn close_epoll_conn(
+        _epfd: i32,
+        slot: &mut Option<EpollConn>,
+        pool: &mut Vec<Vec<u8>>,
+        active_conns: &mut usize,
+    ) {
+        if let Some(c) = slot.take() {
+            // SAFETY: On Linux `close(2)` automatically removes an un-dup'd fd
+            // from every epoll interest list, saving 1 `epoll_ctl(DEL)` syscall
+            // per NO-KA connection.
+            unsafe {
+                unix_sock::close(c.fd);
+            }
+            recycle_buf(pool, c.rbuf);
+            recycle_buf(pool, c.wbuf);
+            *active_conns = active_conns.saturating_sub(1);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn run_linux_epoll_worker(
+        worker_id: usize,
+        listener: TcpListener,
+        state: Arc<ListenerState>,
+        router: Arc<CompiledRouter>,
+        opts: ReactorOpts,
+        max_connections: i64,
+        accepted_total: Arc<AtomicUsize>,
+        invoker: super::super::eventloop::CallbackInvoker,
+    ) -> Result<(), String> {
+        use std::ffi::c_void;
+        use std::os::unix::io::AsRawFd;
+
+        let _active_guard = if worker_id > 0 {
+            Some(crate::sched::enter_active())
+        } else {
+            None
+        };
+        let _ = listener.set_nonblocking(true);
+        let listen_fd = listener.as_raw_fd();
+        // Set `TCP_NODELAY` once on the listening socket: on Linux every child
+        // socket returned by `accept4()` inherits `TCP_NODELAY`, eliminating a
+        // `setsockopt` syscall on every accepted NO-KA connection.
+        let one: i32 = 1;
+        // SAFETY: `listen_fd` is a valid TCP listening socket and `&one` is a 4-byte `i32`.
+        unsafe {
+            unix_sock::setsockopt(
+                listen_fd,
+                unix_sock::IPPROTO_TCP,
+                unix_sock::TCP_NODELAY,
+                &one as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+
+        // SAFETY: creating a private epoll instance for this reactor worker.
+        let epfd = unsafe { unix_sock::epoll_create1(unix_sock::EPOLL_CLOEXEC) };
+        if epfd < 0 {
+            return Err(format!(
+                "epoll_create1 failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        const LISTEN_TAG: u64 = u64::MAX;
+        let mut lev = unix_sock::EpollEvent {
+            events: unix_sock::EPOLLIN,
+            data: LISTEN_TAG,
+        };
+        // SAFETY: registering `listen_fd` into `epfd`.
+        if unsafe { unix_sock::epoll_ctl(epfd, unix_sock::EPOLL_CTL_ADD, listen_fd, &mut lev) } != 0
+        {
+            // SAFETY: closing `epfd` on error.
+            unsafe { unix_sock::close(epfd) };
+            return Err(format!(
+                "epoll_ctl ADD listener failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        let _date_guard = ReactorDateGuard::enter();
+        let router = router.clone_for_worker();
+        let mut conns: Vec<Option<EpollConn>> = Vec::with_capacity(256);
+        let mut buf_pool: Vec<Vec<u8>> = Vec::with_capacity(64);
+        let mut scratch = ReactorScratch::new();
+        let mut hdr_scratch: Vec<(KeyStr, (usize, usize))> = Vec::with_capacity(16);
+        let mut fast_wbuf: Vec<u8> = Vec::with_capacity(2048);
+        let mut events = [unix_sock::EpollEvent { events: 0, data: 0 }; 256];
+        let mut tmp_read = [0u8; 16384];
+        let mut active_conns = 0usize;
+        let mut accepting = true;
+        let mut drain_deadline_ms: Option<i64> = None;
+        let mut last_sweep_ms = crate::sched::now_ms();
+        let mut reqs_since_sweep: usize = 0;
+
+        loop {
+            let stop_requested = state.closed.load(Ordering::Acquire)
+                || (opts.watch_signals && super::super::shutdown::is_requested())
+                || (max_connections >= 0
+                    && accepted_total.load(Ordering::Acquire) >= max_connections as usize);
+
+            if stop_requested && accepting {
+                accepting = false;
+                // SAFETY: removing `listen_fd` from `epfd` so no more accepts occur.
+                unsafe {
+                    unix_sock::epoll_ctl(
+                        epfd,
+                        unix_sock::EPOLL_CTL_DEL,
+                        listen_fd,
+                        std::ptr::null_mut(),
+                    );
+                }
+                if opts.drain_ms > 0 && active_conns > 0 {
+                    drain_deadline_ms = Some(crate::sched::now_ms() + opts.drain_ms);
+                }
+            }
+
+            if !accepting {
+                if active_conns == 0 {
+                    break;
+                }
+                if let Some(dl) = drain_deadline_ms {
+                    if crate::sched::now_ms() >= dl {
+                        break;
+                    }
+                } else if opts.drain_ms == 0 {
+                    break;
+                }
+            }
+
+            let wait_ms = if !accepting { 10 } else { 25 };
+            let n = {
+                let _blocked = crate::sched::enter_blocked();
+                // SAFETY: `events` is a valid mutable 256-element buffer for `epoll_wait`.
+                unsafe {
+                    unix_sock::epoll_wait(epfd, events.as_mut_ptr(), events.len() as i32, wait_ms)
+                }
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+
+            let now = crate::sched::now_ms();
+            refresh_tl_http_date_now();
+            for ev in &events[..(n as usize)] {
+                let tag = ev.data;
+                let mask = ev.events;
+
+                if tag == LISTEN_TAG {
+                    if !accepting {
+                        continue;
+                    }
+                    // Drain all queued connections in one non-blocking accept4 loop.
+                    loop {
+                        if max_connections >= 0 {
+                            let cur = accepted_total.load(Ordering::Acquire);
+                            if cur >= max_connections as usize {
+                                break;
+                            }
+                        }
+                        let mut sa = unix_sock::SockAddrStorage {
+                            ss_family: 0,
+                            __pad: [0; 126],
+                        };
+                        let mut salen = std::mem::size_of::<unix_sock::SockAddrStorage>() as u32;
+                        // SAFETY: `listen_fd` is valid; `sa` & `salen` are properly sized stack buffers.
+                        let cfd = unsafe {
+                            unix_sock::accept4(
+                                listen_fd,
+                                &mut sa as *mut unix_sock::SockAddrStorage as *mut c_void,
+                                &mut salen,
+                                unix_sock::SOCK_NONBLOCK | unix_sock::SOCK_CLOEXEC,
+                            )
+                        };
+                        if cfd < 0 {
+                            let e = std::io::Error::last_os_error();
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::Interrupted
+                            {
+                                break;
+                            }
+                            break;
+                        }
+                        if max_connections >= 0 {
+                            let prev = accepted_total.fetch_add(1, Ordering::AcqRel);
+                            if prev >= max_connections as usize {
+                                accepted_total.fetch_sub(1, Ordering::AcqRel);
+                                // SAFETY: closing excess connection above `max_connections`.
+                                unsafe { unix_sock::close(cfd) };
+                                break;
+                            }
+                        } else {
+                            accepted_total.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let remote = format_peer_linux(&sa);
+
+                        // OPT-2 NO-KA accept-and-read fast path: try one
+                        // opportunistic non-blocking `recv()` immediately after
+                        // `accept4()`. When a complete `Connection: close`
+                        // request is already queued in the kernel socket buffer,
+                        // serve + `send()` + `close()` immediately without
+                        // calling `epoll_ctl(ADD)` or touching `conns[]`!
+                        let mut pre_read_len: usize = 0;
+                        let mut fast_done = false;
+                        // SAFETY: `cfd` is a newly accepted non-blocking socket; `tmp_read` is a 16 KiB stack buffer.
+                        let rn0 = unsafe {
+                            unix_sock::recv(
+                                cfd,
+                                tmp_read.as_mut_ptr() as *mut c_void,
+                                tmp_read.len(),
+                                0,
+                            )
+                        };
+                        if rn0 > 0 {
+                            let rn_u = rn0 as usize;
+                            if let ParseOutcome::Ready(parsed) = parse_one_http_request(
+                                &tmp_read[..rn_u],
+                                opts.max_headers,
+                                opts.max_body_bytes,
+                                &mut hdr_scratch,
+                                &mut scratch,
+                            ) {
+                                let consumed = parsed.consumed;
+                                let has_trailing = consumed < rn_u;
+                                let shutting = state.closed.load(Ordering::Relaxed)
+                                    || (opts.watch_signals
+                                        && super::super::shutdown::is_requested());
+                                let more = opts.keep_alive
+                                    && opts.idle_timeout_ms > 0
+                                    && parsed.req_keep_alive
+                                    && (opts.pipelining || !has_trailing)
+                                    && !shutting
+                                    && 1 < opts.max_reqs_per_conn;
+                                if !more {
+                                    fast_wbuf.clear();
+                                    dispatch_and_encode(
+                                        &parsed,
+                                        &tmp_read[..rn_u],
+                                        &hdr_scratch,
+                                        &remote,
+                                        has_trailing && !opts.pipelining,
+                                        false,
+                                        &router,
+                                        &opts,
+                                        &mut scratch,
+                                        &invoker,
+                                        &mut fast_wbuf,
+                                    );
+                                    reqs_since_sweep += 1;
+                                    let mut wpos = 0usize;
+                                    while wpos < fast_wbuf.len() {
+                                        // SAFETY: `cfd` is valid; slice is within `fast_wbuf`.
+                                        let wn = unsafe {
+                                            unix_sock::send(
+                                                cfd,
+                                                fast_wbuf[wpos..].as_ptr() as *const c_void,
+                                                fast_wbuf.len() - wpos,
+                                                unix_sock::MSG_NOSIGNAL,
+                                            )
+                                        };
+                                        if wn > 0 {
+                                            wpos += wn as usize;
+                                        } else if wn < 0
+                                            && std::io::Error::last_os_error().kind()
+                                                == std::io::ErrorKind::Interrupted
+                                        {
+                                            continue;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    if wpos >= fast_wbuf.len() {
+                                        // SAFETY: closing completed NO-KA socket directly (never added to epoll).
+                                        unsafe { unix_sock::close(cfd) };
+                                        fast_done = true;
+                                    } else {
+                                        // Partial write: hand remaining wbuf to epoll.
+                                        let idx = cfd as usize;
+                                        if idx >= conns.len() {
+                                            conns.resize_with(idx + 1, || None);
+                                        }
+                                        let mut cev = unix_sock::EpollEvent {
+                                            events: unix_sock::EPOLLIN
+                                                | unix_sock::EPOLLOUT
+                                                | unix_sock::EPOLLRDHUP
+                                                | unix_sock::EPOLLERR,
+                                            data: idx as u64,
+                                        };
+                                        // SAFETY: registering accepted non-blocking `cfd` into `epfd`.
+                                        if unsafe {
+                                            unix_sock::epoll_ctl(
+                                                epfd,
+                                                unix_sock::EPOLL_CTL_ADD,
+                                                cfd,
+                                                &mut cev,
+                                            )
+                                        } != 0
+                                        {
+                                            // SAFETY: closing socket if epoll registration failed.
+                                            unsafe { unix_sock::close(cfd) };
+                                            continue;
+                                        }
+                                        let mut wb = pop_buf(&mut buf_pool);
+                                        wb.extend_from_slice(&fast_wbuf[wpos..]);
+                                        conns[idx] = Some(EpollConn {
+                                            fd: cfd,
+                                            rbuf: pop_buf(&mut buf_pool),
+                                            rpos: 0,
+                                            wbuf: wb,
+                                            wpos: 0,
+                                            served: 1,
+                                            closing: true,
+                                            want_out: true,
+                                            last_active_ms: now,
+                                            req_start_ms: now,
+                                            remote,
+                                        });
+                                        active_conns += 1;
+                                        fast_done = true;
+                                    }
+                                } else {
+                                    pre_read_len = rn_u;
+                                }
+                            } else {
+                                pre_read_len = rn_u;
+                            }
+                        } else if rn0 == 0 {
+                            // Peer closed immediately with zero bytes.
+                            // SAFETY: closing EOF socket directly.
+                            unsafe { unix_sock::close(cfd) };
+                            continue;
+                        }
+                        if fast_done {
+                            continue;
+                        }
+
+                        let idx = cfd as usize;
+                        if idx >= conns.len() {
+                            conns.resize_with(idx + 1, || None);
+                        }
+                        let mut cev = unix_sock::EpollEvent {
+                            events: unix_sock::EPOLLIN
+                                | unix_sock::EPOLLRDHUP
+                                | unix_sock::EPOLLERR,
+                            data: idx as u64,
+                        };
+                        // SAFETY: registering accepted non-blocking `cfd` into `epfd`.
+                        if unsafe {
+                            unix_sock::epoll_ctl(epfd, unix_sock::EPOLL_CTL_ADD, cfd, &mut cev)
+                        } != 0
+                        {
+                            // SAFETY: closing socket if epoll registration failed.
+                            unsafe { unix_sock::close(cfd) };
+                            continue;
+                        }
+                        let mut rb = pop_buf(&mut buf_pool);
+                        let mut wb = pop_buf(&mut buf_pool);
+                        let mut served_init = 0usize;
+                        let mut rpos_init = 0usize;
+                        let mut closing_init = false;
+                        if pre_read_len > 0 {
+                            rb.extend_from_slice(&tmp_read[..pre_read_len]);
+                            // Drain any already-complete requests immediately!
+                            let max_batch = if opts.pipelining {
+                                opts.max_pipeline
+                            } else {
+                                1
+                            };
+                            let mut batch = 0usize;
+                            while batch < max_batch && rpos_init < rb.len() {
+                                let slice = &rb[rpos_init..];
+                                match parse_one_http_request(
+                                    slice,
+                                    opts.max_headers,
+                                    opts.max_body_bytes,
+                                    &mut hdr_scratch,
+                                    &mut scratch,
+                                ) {
+                                    ParseOutcome::Ready(parsed) => {
+                                        let consumed = parsed.consumed;
+                                        let has_trailing = rpos_init + consumed < rb.len();
+                                        let shutting = state.closed.load(Ordering::Relaxed)
+                                            || (opts.watch_signals
+                                                && super::super::shutdown::is_requested());
+                                        let more = opts.keep_alive
+                                            && opts.idle_timeout_ms > 0
+                                            && parsed.req_keep_alive
+                                            && (opts.pipelining || !has_trailing)
+                                            && !shutting
+                                            && served_init + 1 < opts.max_reqs_per_conn;
+                                        dispatch_and_encode(
+                                            &parsed,
+                                            slice,
+                                            &hdr_scratch,
+                                            &remote,
+                                            has_trailing && !opts.pipelining,
+                                            more,
+                                            &router,
+                                            &opts,
+                                            &mut scratch,
+                                            &invoker,
+                                            &mut wb,
+                                        );
+                                        rpos_init += consumed;
+                                        served_init += 1;
+                                        batch += 1;
+                                        reqs_since_sweep += 1;
+                                        if !more {
+                                            closing_init = true;
+                                            break;
+                                        }
+                                    }
+                                    ParseOutcome::Incomplete => break,
+                                    ParseOutcome::Err400(_) => {
+                                        write_error_400(&mut wb);
+                                        closing_init = true;
+                                        break;
+                                    }
+                                    ParseOutcome::Err413 => {
+                                        write_error_413(&mut wb, opts.max_body_bytes);
+                                        closing_init = true;
+                                        break;
+                                    }
+                                    ParseOutcome::Err431 => {
+                                        write_error_431(&mut wb, opts.max_headers);
+                                        closing_init = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if rpos_init >= rb.len() {
+                                rb.clear();
+                                rpos_init = 0;
+                            }
+                            if !wb.is_empty() {
+                                let mut wpos_init = 0usize;
+                                while wpos_init < wb.len() {
+                                    // SAFETY: `cfd` is valid; slice is within `wb`.
+                                    let wn = unsafe {
+                                        unix_sock::send(
+                                            cfd,
+                                            wb[wpos_init..].as_ptr() as *const c_void,
+                                            wb.len() - wpos_init,
+                                            unix_sock::MSG_NOSIGNAL,
+                                        )
+                                    };
+                                    if wn > 0 {
+                                        wpos_init += wn as usize;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                if wpos_init >= wb.len() {
+                                    wb.clear();
+                                    if closing_init {
+                                        // SAFETY: closing completed connection.
+                                        unsafe { unix_sock::close(cfd) };
+                                        recycle_buf(&mut buf_pool, rb);
+                                        recycle_buf(&mut buf_pool, wb);
+                                        continue;
+                                    }
+                                } else {
+                                    wb.drain(..wpos_init);
+                                    let mut mev = unix_sock::EpollEvent {
+                                        events: unix_sock::EPOLLIN
+                                            | unix_sock::EPOLLOUT
+                                            | unix_sock::EPOLLRDHUP
+                                            | unix_sock::EPOLLERR,
+                                        data: idx as u64,
+                                    };
+                                    // SAFETY: arming EPOLLOUT for remaining bytes.
+                                    unsafe {
+                                        unix_sock::epoll_ctl(
+                                            epfd,
+                                            unix_sock::EPOLL_CTL_MOD,
+                                            cfd,
+                                            &mut mev,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        let want_out_init = !wb.is_empty();
+                        conns[idx] = Some(EpollConn {
+                            fd: cfd,
+                            rbuf: rb,
+                            rpos: rpos_init,
+                            wbuf: wb,
+                            wpos: 0,
+                            served: served_init,
+                            closing: closing_init,
+                            want_out: want_out_init,
+                            last_active_ms: now,
+                            req_start_ms: now,
+                            remote,
+                        });
+                        active_conns += 1;
+                    }
+                    continue;
+                }
+
+                let idx = tag as usize;
+                if idx >= conns.len() || conns[idx].is_none() {
+                    continue;
+                }
+
+                if (mask & unix_sock::EPOLLERR) != 0 {
+                    close_epoll_conn(epfd, &mut conns[idx], &mut buf_pool, &mut active_conns);
+                    continue;
+                }
+
+                let mut should_close = false;
+                let mut need_arm_out: Option<bool> = None;
+
+                if let Some(conn) = conns[idx].as_mut() {
+                    // 1. Flush any pending write buffer first if writable.
+                    if (mask & unix_sock::EPOLLOUT) != 0 && conn.wpos < conn.wbuf.len() {
+                        while conn.wpos < conn.wbuf.len() {
+                            // SAFETY: `conn.fd` is valid; slice is within `conn.wbuf`.
+                            let wn = unsafe {
+                                unix_sock::send(
+                                    conn.fd,
+                                    conn.wbuf[conn.wpos..].as_ptr() as *const c_void,
+                                    conn.wbuf.len() - conn.wpos,
+                                    unix_sock::MSG_NOSIGNAL,
+                                )
+                            };
+                            if wn > 0 {
+                                conn.wpos += wn as usize;
+                                conn.last_active_ms = now;
+                            } else if wn < 0 {
+                                let e = std::io::Error::last_os_error();
+                                if e.kind() == std::io::ErrorKind::WouldBlock {
+                                    break;
+                                }
+                                if e.kind() == std::io::ErrorKind::Interrupted {
+                                    continue;
+                                }
+                                should_close = true;
+                                break;
+                            } else {
+                                should_close = true;
+                                break;
+                            }
+                        }
+                        if conn.wpos >= conn.wbuf.len() {
+                            conn.wbuf.clear();
+                            conn.wpos = 0;
+                            if conn.closing {
+                                should_close = true;
+                            } else if conn.want_out {
+                                conn.want_out = false;
+                                need_arm_out = Some(false);
+                            }
+                        }
+                    }
+
+                    // 2. Read incoming bytes and drain pipelined HTTP/1.1 requests.
+                    if !should_close
+                        && !conn.closing
+                        && (mask
+                            & (unix_sock::EPOLLIN | unix_sock::EPOLLRDHUP | unix_sock::EPOLLHUP))
+                            != 0
+                    {
+                        let mut peer_eof = false;
+                        loop {
+                            // SAFETY: `conn.fd` is valid and `tmp_read` is a 16 KiB stack buffer.
+                            let rn = unsafe {
+                                unix_sock::recv(
+                                    conn.fd,
+                                    tmp_read.as_mut_ptr() as *mut c_void,
+                                    tmp_read.len(),
+                                    0,
+                                )
+                            };
+                            if rn > 0 {
+                                let rn_u = rn as usize;
+                                if conn.rbuf.is_empty() {
+                                    conn.req_start_ms = now;
+                                }
+                                conn.rbuf.extend_from_slice(&tmp_read[..rn_u]);
+                                conn.last_active_ms = now;
+                                if conn.rbuf.len() > opts.max_body_bytes + MAX_HEAD_BYTES + 1024 {
+                                    write_error_413(&mut conn.wbuf, opts.max_body_bytes);
+                                    conn.closing = true;
+                                    break;
+                                }
+                                // Level-triggered epoll: a short read (< 16 KiB) means
+                                // the kernel recv queue is already drained — avoid a
+                                // redundant `recv` -> `EAGAIN` syscall on every request.
+                                if rn_u < tmp_read.len() {
+                                    break;
+                                }
+                            } else if rn == 0 {
+                                peer_eof = true;
+                                break;
+                            } else {
+                                let e = std::io::Error::last_os_error();
+                                if e.kind() == std::io::ErrorKind::WouldBlock {
+                                    break;
+                                }
+                                if e.kind() == std::io::ErrorKind::Interrupted {
+                                    continue;
+                                }
+                                should_close = true;
+                                break;
+                            }
+                        }
+
+                        if !should_close && !conn.closing {
+                            let max_batch = if opts.pipelining {
+                                opts.max_pipeline
+                            } else {
+                                1
+                            };
+                            let mut batch = 0usize;
+                            while batch < max_batch && conn.rpos < conn.rbuf.len() {
+                                let slice = &conn.rbuf[conn.rpos..];
+                                match parse_one_http_request(
+                                    slice,
+                                    opts.max_headers,
+                                    opts.max_body_bytes,
+                                    &mut hdr_scratch,
+                                    &mut scratch,
+                                ) {
+                                    ParseOutcome::Incomplete => break,
+                                    ParseOutcome::Err400(_) => {
+                                        if conn.served == 0 {
+                                            write_error_400(&mut conn.wbuf);
+                                        }
+                                        conn.closing = true;
+                                        break;
+                                    }
+                                    ParseOutcome::Err413 => {
+                                        write_error_413(&mut conn.wbuf, opts.max_body_bytes);
+                                        conn.closing = true;
+                                        break;
+                                    }
+                                    ParseOutcome::Err431 => {
+                                        write_error_431(&mut conn.wbuf, opts.max_headers);
+                                        conn.closing = true;
+                                        break;
+                                    }
+                                    ParseOutcome::Ready(parsed) => {
+                                        let consumed = parsed.consumed;
+                                        let has_trailing = conn.rpos + consumed < conn.rbuf.len();
+                                        let shutting = state.closed.load(Ordering::Relaxed)
+                                            || (opts.watch_signals
+                                                && super::super::shutdown::is_requested());
+                                        let more = opts.keep_alive
+                                            && opts.idle_timeout_ms > 0
+                                            && parsed.req_keep_alive
+                                            && (opts.pipelining || !has_trailing)
+                                            && !shutting
+                                            && conn.served + 1 < opts.max_reqs_per_conn;
+
+                                        dispatch_and_encode(
+                                            &parsed,
+                                            slice,
+                                            &hdr_scratch,
+                                            &conn.remote,
+                                            has_trailing && !opts.pipelining,
+                                            more,
+                                            &router,
+                                            &opts,
+                                            &mut scratch,
+                                            &invoker,
+                                            &mut conn.wbuf,
+                                        );
+                                        conn.rpos += consumed;
+                                        conn.served += 1;
+                                        batch += 1;
+                                        reqs_since_sweep += 1;
+                                        if !more {
+                                            conn.closing = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if conn.rpos > 0 {
+                                if conn.rpos >= conn.rbuf.len() {
+                                    conn.rbuf.clear();
+                                    conn.rpos = 0;
+                                    conn.req_start_ms = now;
+                                } else if conn.rpos >= 4096 {
+                                    conn.rbuf.drain(..conn.rpos);
+                                    conn.rpos = 0;
+                                }
+                            }
+                        }
+
+                        // 3. Coalesced single-syscall flush of all buffered responses!
+                        if !should_close && conn.wpos < conn.wbuf.len() {
+                            while conn.wpos < conn.wbuf.len() {
+                                // SAFETY: `conn.fd` is valid; slice is within `conn.wbuf`.
+                                let wn = unsafe {
+                                    unix_sock::send(
+                                        conn.fd,
+                                        conn.wbuf[conn.wpos..].as_ptr() as *const c_void,
+                                        conn.wbuf.len() - conn.wpos,
+                                        unix_sock::MSG_NOSIGNAL,
+                                    )
+                                };
+                                if wn > 0 {
+                                    conn.wpos += wn as usize;
+                                } else if wn < 0 {
+                                    let e = std::io::Error::last_os_error();
+                                    if e.kind() == std::io::ErrorKind::WouldBlock {
+                                        break;
+                                    }
+                                    if e.kind() == std::io::ErrorKind::Interrupted {
+                                        continue;
+                                    }
+                                    should_close = true;
+                                    break;
+                                } else {
+                                    should_close = true;
+                                    break;
+                                }
+                            }
+                            if conn.wpos >= conn.wbuf.len() {
+                                conn.wbuf.clear();
+                                conn.wpos = 0;
+                                if conn.closing {
+                                    should_close = true;
+                                } else if conn.want_out {
+                                    conn.want_out = false;
+                                    need_arm_out = Some(false);
+                                }
+                            } else if !conn.want_out {
+                                conn.want_out = true;
+                                need_arm_out = Some(true);
+                            }
+                        }
+
+                        if !should_close && peer_eof && conn.wbuf.is_empty() {
+                            should_close = true;
+                        }
+                    }
+
+                    if !should_close {
+                        if let Some(arm_out) = need_arm_out {
+                            let mut mev = unix_sock::EpollEvent {
+                                events: unix_sock::EPOLLIN
+                                    | unix_sock::EPOLLRDHUP
+                                    | unix_sock::EPOLLERR
+                                    | if arm_out { unix_sock::EPOLLOUT } else { 0 },
+                                data: idx as u64,
+                            };
+                            // SAFETY: updating interest mask on open `conn.fd` in `epfd`.
+                            unsafe {
+                                unix_sock::epoll_ctl(
+                                    epfd,
+                                    unix_sock::EPOLL_CTL_MOD,
+                                    conn.fd,
+                                    &mut mev,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if should_close {
+                    close_epoll_conn(epfd, &mut conns[idx], &mut buf_pool, &mut active_conns);
+                }
+            }
+
+            // Reclaim AOT temporary boxes & poll cooperative GC safepoints cleanly.
+            if reqs_since_sweep >= 256 {
+                reqs_since_sweep = 0;
+                crate::native::rt::aot_reactor_sweep();
+                crate::sched::gc_safepoint_poll();
+            }
+
+            // Periodic idle / slowloris timeout sweep (zero `setsockopt` syscalls!).
+            if now - last_sweep_ms >= 50 {
+                last_sweep_ms = now;
+                if reqs_since_sweep > 0 {
+                    reqs_since_sweep = 0;
+                    crate::native::rt::aot_reactor_sweep();
+                }
+                crate::sched::gc_safepoint_poll();
+                for slot in conns.iter_mut() {
+                    let expired = if let Some(c) = slot.as_ref() {
+                        let has_pending_req = c.rpos < c.rbuf.len() || c.served == 0;
+                        if has_pending_req {
+                            opts.io_timeout_ms > 0 && now - c.req_start_ms >= opts.io_timeout_ms
+                        } else {
+                            opts.idle_timeout_ms > 0
+                                && now - c.last_active_ms >= opts.idle_timeout_ms
+                        }
+                    } else {
+                        false
+                    };
+                    if expired {
+                        close_epoll_conn(epfd, slot, &mut buf_pool, &mut active_conns);
+                    }
+                }
+            }
+        }
+
+        for slot in conns.iter_mut() {
+            close_epoll_conn(epfd, slot, &mut buf_pool, &mut active_conns);
+        }
+        crate::native::rt::aot_reactor_sweep();
+        // SAFETY: closing private `epfd` on worker exit.
+        unsafe { unix_sock::close(epfd) };
+        Ok(())
+    }
+
+    #[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+    struct PollConn {
+        stream: TcpStream,
+        rbuf: Vec<u8>,
+        rpos: usize,
+        wbuf: Vec<u8>,
+        wpos: usize,
+        served: usize,
+        closing: bool,
+        last_active_ms: i64,
+        req_start_ms: i64,
+        remote: ThinArcStr,
+    }
+
+    #[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+    #[allow(clippy::too_many_arguments)]
+    fn run_portable_poll_worker(
+        listener: Arc<TcpListener>,
+        state: Arc<ListenerState>,
+        router: Arc<CompiledRouter>,
+        opts: ReactorOpts,
+        max_connections: i64,
+        accepted_total: Arc<AtomicUsize>,
+        invoker: super::super::eventloop::CallbackInvoker,
+    ) -> Result<(), String> {
+        let _ = listener.set_nonblocking(true);
+        let _date_guard = ReactorDateGuard::enter();
+        let mut conns: Vec<PollConn> = Vec::with_capacity(64);
+        let mut scratch = ReactorScratch::new();
+        let mut hdr_scratch: Vec<(KeyStr, (usize, usize))> = Vec::with_capacity(16);
+        let mut tmp_read = [0u8; 16384];
+        let mut accepting = true;
+        let mut drain_deadline_ms: Option<i64> = None;
+        let mut reqs_since_sweep = 0usize;
+
+        loop {
+            let stop_requested = state.closed.load(Ordering::Acquire)
+                || (opts.watch_signals && super::super::shutdown::is_requested())
+                || (max_connections >= 0
+                    && accepted_total.load(Ordering::Acquire) >= max_connections as usize);
+            if stop_requested && accepting {
+                accepting = false;
+                if opts.drain_ms > 0 && !conns.is_empty() {
+                    drain_deadline_ms = Some(crate::sched::now_ms() + opts.drain_ms);
+                }
+            }
+            if !accepting {
+                if conns.is_empty() {
+                    break;
+                }
+                if let Some(dl) = drain_deadline_ms {
+                    if crate::sched::now_ms() >= dl {
+                        break;
+                    }
+                } else if opts.drain_ms == 0 {
+                    break;
+                }
+            }
+
+            // Build pollfd array: slot 0 = listener (if accepting), then active conns.
+            let mut pfds: Vec<sys::PollFd> = Vec::with_capacity(conns.len() + 1);
+            let listen_offset = if accepting {
+                #[cfg(windows)]
+                let lfd = {
+                    use std::os::windows::io::AsRawSocket;
+                    listener.as_raw_socket() as usize
+                };
+                #[cfg(unix)]
+                let lfd = {
+                    use std::os::unix::io::AsRawFd;
+                    listener.as_raw_fd()
+                };
+                pfds.push(sys::PollFd {
+                    fd: lfd,
+                    events: sys::POLLIN,
+                    revents: 0,
+                });
+                1
+            } else {
+                0
+            };
+
+            for c in &conns {
+                #[cfg(windows)]
+                let cfd = {
+                    use std::os::windows::io::AsRawSocket;
+                    c.stream.as_raw_socket() as usize
+                };
+                #[cfg(unix)]
+                let cfd = {
+                    use std::os::unix::io::AsRawFd;
+                    c.stream.as_raw_fd()
+                };
+                let mut ev = sys::POLLIN;
+                if c.wpos < c.wbuf.len() {
+                    ev |= sys::POLLOUT;
+                }
+                pfds.push(sys::PollFd {
+                    fd: cfd,
+                    events: ev,
+                    revents: 0,
+                });
+            }
+
+            let wait_ms = if !accepting { 10 } else { 25 };
+            if !pfds.is_empty() {
+                let _blocked = crate::sched::enter_blocked();
+                #[cfg(windows)]
+                {
+                    // SAFETY: `pfds` is a valid mutable WSAPOLLFD slice of exact length `pfds.len()`.
+                    let _ = unsafe { sys::WSAPoll(pfds.as_mut_ptr(), pfds.len() as u32, wait_ms) };
+                }
+                #[cfg(unix)]
+                {
+                    // SAFETY: `pfds` is a valid mutable pollfd slice of exact length `pfds.len()`.
+                    let _ =
+                        unsafe { sys::poll(pfds.as_mut_ptr(), pfds.len() as sys::Nfds, wait_ms) };
+                }
+            }
+
+            let now = crate::sched::now_ms();
+            refresh_tl_http_date_now();
+            if accepting && !pfds.is_empty() && (pfds[0].revents & sys::POLLIN) != 0 {
+                loop {
+                    if max_connections >= 0
+                        && accepted_total.load(Ordering::Acquire) >= max_connections as usize
+                    {
+                        break;
+                    }
+                    match listener.accept() {
+                        Ok((stream, peer)) => {
+                            let _ = stream.set_nodelay(true);
+                            let _ = stream.set_nonblocking(true);
+                            accepted_total.fetch_add(1, Ordering::AcqRel);
+                            conns.push(PollConn {
+                                stream,
+                                rbuf: Vec::with_capacity(8192),
+                                rpos: 0,
+                                wbuf: Vec::with_capacity(8192),
+                                wpos: 0,
+                                served: 0,
+                                closing: false,
+                                last_active_ms: now,
+                                req_start_ms: now,
+                                remote: ThinArcStr::from(peer.to_string()),
+                            });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    }
+                }
+            }
+
+            let old_len = pfds.len().saturating_sub(listen_offset);
+            let mut i = 0usize;
+            while i < conns.len() {
+                let rev = if i < old_len {
+                    pfds[listen_offset + i].revents
+                } else {
+                    0
+                };
+                let mut drop_conn = (rev & sys::POLLERR_HUP) != 0 && (rev & sys::POLLIN) == 0;
+                if !drop_conn {
+                    let c = &mut conns[i];
+                    if (rev & sys::POLLOUT) != 0 && c.wpos < c.wbuf.len() {
+                        while c.wpos < c.wbuf.len() {
+                            match c.stream.write(&c.wbuf[c.wpos..]) {
+                                Ok(0) => {
+                                    drop_conn = true;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    c.wpos += n;
+                                    c.last_active_ms = now;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(_) => {
+                                    drop_conn = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if c.wpos >= c.wbuf.len() {
+                            c.wbuf.clear();
+                            c.wpos = 0;
+                            if c.closing {
+                                drop_conn = true;
+                            }
+                        }
+                    }
+
+                    if !drop_conn && !c.closing && (rev & (sys::POLLIN | sys::POLLERR_HUP)) != 0 {
+                        let mut peer_eof = false;
+                        loop {
+                            match c.stream.read(&mut tmp_read) {
+                                Ok(0) => {
+                                    peer_eof = true;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    if c.rbuf.is_empty() {
+                                        c.req_start_ms = now;
+                                    }
+                                    c.rbuf.extend_from_slice(&tmp_read[..n]);
+                                    c.last_active_ms = now;
+                                    if c.rbuf.len() > opts.max_body_bytes + MAX_HEAD_BYTES + 1024 {
+                                        write_error_413(&mut c.wbuf, opts.max_body_bytes);
+                                        c.closing = true;
+                                        break;
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(_) => {
+                                    drop_conn = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if !drop_conn && !c.closing {
+                            let max_batch = if opts.pipelining {
+                                opts.max_pipeline
+                            } else {
+                                1
+                            };
+                            let mut batch = 0usize;
+                            while batch < max_batch && c.rpos < c.rbuf.len() {
+                                let slice = &c.rbuf[c.rpos..];
+                                match parse_one_http_request(
+                                    slice,
+                                    opts.max_headers,
+                                    opts.max_body_bytes,
+                                    &mut hdr_scratch,
+                                    &mut scratch,
+                                ) {
+                                    ParseOutcome::Incomplete => break,
+                                    ParseOutcome::Err400(_) => {
+                                        if c.served == 0 {
+                                            write_error_400(&mut c.wbuf);
+                                        }
+                                        c.closing = true;
+                                        break;
+                                    }
+                                    ParseOutcome::Err413 => {
+                                        write_error_413(&mut c.wbuf, opts.max_body_bytes);
+                                        c.closing = true;
+                                        break;
+                                    }
+                                    ParseOutcome::Err431 => {
+                                        write_error_431(&mut c.wbuf, opts.max_headers);
+                                        c.closing = true;
+                                        break;
+                                    }
+                                    ParseOutcome::Ready(parsed) => {
+                                        let consumed = parsed.consumed;
+                                        let has_trailing = c.rpos + consumed < c.rbuf.len();
+                                        let shutting = state.closed.load(Ordering::Relaxed)
+                                            || (opts.watch_signals
+                                                && super::super::shutdown::is_requested());
+                                        let more = opts.keep_alive
+                                            && opts.idle_timeout_ms > 0
+                                            && parsed.req_keep_alive
+                                            && (opts.pipelining || !has_trailing)
+                                            && !shutting
+                                            && c.served + 1 < opts.max_reqs_per_conn;
+
+                                        dispatch_and_encode(
+                                            &parsed,
+                                            slice,
+                                            &hdr_scratch,
+                                            &c.remote,
+                                            has_trailing && !opts.pipelining,
+                                            more,
+                                            &router,
+                                            &opts,
+                                            &mut scratch,
+                                            &invoker,
+                                            &mut c.wbuf,
+                                        );
+                                        c.rpos += consumed;
+                                        c.served += 1;
+                                        batch += 1;
+                                        reqs_since_sweep += 1;
+                                        if !more {
+                                            c.closing = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if c.rpos > 0 {
+                                if c.rpos >= c.rbuf.len() {
+                                    c.rbuf.clear();
+                                    c.rpos = 0;
+                                    c.req_start_ms = now;
+                                } else if c.rpos >= 4096 {
+                                    c.rbuf.drain(..c.rpos);
+                                    c.rpos = 0;
+                                }
+                            }
+                        }
+
+                        if !drop_conn && c.wpos < c.wbuf.len() {
+                            while c.wpos < c.wbuf.len() {
+                                match c.stream.write(&c.wbuf[c.wpos..]) {
+                                    Ok(0) => {
+                                        drop_conn = true;
+                                        break;
+                                    }
+                                    Ok(n) => c.wpos += n,
+                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                    Err(_) => {
+                                        drop_conn = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if c.wpos >= c.wbuf.len() {
+                                c.wbuf.clear();
+                                c.wpos = 0;
+                                if c.closing {
+                                    drop_conn = true;
+                                }
+                            }
+                        }
+
+                        if !drop_conn && peer_eof && c.wbuf.is_empty() {
+                            drop_conn = true;
+                        }
+                    }
+
+                    if !drop_conn {
+                        let has_pending_req = c.rpos < c.rbuf.len() || c.served == 0;
+                        if has_pending_req {
+                            if opts.io_timeout_ms > 0 && now - c.req_start_ms >= opts.io_timeout_ms
+                            {
+                                drop_conn = true;
+                            }
+                        } else if opts.idle_timeout_ms > 0
+                            && now - c.last_active_ms >= opts.idle_timeout_ms
+                        {
+                            drop_conn = true;
+                        }
+                    }
+                }
+
+                if drop_conn {
+                    conns.swap_remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+
+            if reqs_since_sweep >= 32 {
+                reqs_since_sweep = 0;
+                crate::native::rt::aot_reactor_sweep();
+                crate::sched::gc_safepoint_poll();
+            }
+        }
+        crate::native::rt::aot_reactor_sweep();
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn serve_reactor(
+        listener_id: i64,
+        state: Arc<ListenerState>,
+        routes_val: &Value,
+        mw_val: &Value,
+        fallback_val: &Value,
+        opts_val: &Value,
+        max_connections: i64,
+        invoker: super::super::eventloop::CallbackInvoker,
+    ) -> Result<usize, String> {
+        let router = Arc::new(CompiledRouter::compile(routes_val, mw_val, fallback_val));
+        let opts = ReactorOpts::parse(opts_val, router.has_routes);
+        let accepted_total = Arc::new(AtomicUsize::new(0));
+
+        #[cfg(target_os = "linux")]
+        {
+            let worker_count = if max_connections < 0 && state.reuse_port {
+                opts.workers
+            } else {
+                1
+            };
+            let local_addr = state
+                .listener
+                .local_addr()
+                .map_err(|e| format!("http_serve_reactor: local_addr failed: {}", e))?;
+
+            let mut handles = Vec::new();
+            if worker_count > 1 {
+                crate::value::mark_multithreaded();
+                for wid in 1..worker_count {
+                    match bind_socket_addr_unix(local_addr, true, 4096, true) {
+                        Ok((w_listener, _)) => {
+                            let st_c = state.clone();
+                            let rt_c = router.clone();
+                            let op_c = opts.clone();
+                            let ac_c = accepted_total.clone();
+                            let inv_c = invoker.clone();
+                            let h = std::thread::Builder::new()
+                                .name(format!("spid3r-http-reactor-{}", wid))
+                                .spawn(move || {
+                                    let _ = run_linux_epoll_worker(
+                                        wid,
+                                        w_listener,
+                                        st_c,
+                                        rt_c,
+                                        op_c,
+                                        max_connections,
+                                        ac_c,
+                                        inv_c,
+                                    );
+                                })
+                                .map_err(|e| format!("http_serve_reactor: spawn failed: {}", e))?;
+                            handles.push(h);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+
+            let l0 = state
+                .listener
+                .try_clone()
+                .map_err(|e| format!("http_serve_reactor: clone listener failed: {}", e))?;
+            let r0 = run_linux_epoll_worker(
+                0,
+                l0,
+                state.clone(),
+                router,
+                opts.clone(),
+                max_connections,
+                accepted_total.clone(),
+                invoker,
+            );
+            for h in handles {
+                let _ = h.join();
+            }
+            if opts.watch_signals && super::super::shutdown::is_requested() {
+                state.closed.store(true, Ordering::Release);
+                let _ = table().lock().unwrap().remove(&listener_id);
+            }
+            r0?;
+            Ok(accepted_total.load(Ordering::Acquire))
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = listener_id;
+            run_portable_poll_worker(
+                state.listener.clone(),
+                state.clone(),
+                router,
+                opts.clone(),
+                max_connections,
+                accepted_total.clone(),
+                invoker,
+            )?;
+            if opts.watch_signals && super::super::shutdown::is_requested() {
+                state.closed.store(true, Ordering::Release);
+                let _ = table().lock().unwrap().remove(&listener_id);
+            }
+            Ok(accepted_total.load(Ordering::Acquire))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4400,5 +8443,83 @@ mod tests {
             .expect_err("CRLF in ws URL must be rejected");
         assert!(err.contains("control characters"), "unexpected: {}", err);
         assert!(parse_ws_url("wss://example.com:443/ws").is_ok());
+    }
+
+    #[test]
+    fn reactor_fast_http_head_and_pooled_response_parity() {
+        let resp = http_reactor::make_pooled_response(
+            200,
+            true,
+            Value::Str(ThinArcStr::from("Hello, World!")),
+        );
+        let Value::Map(m) = resp else {
+            panic!("expected response map");
+        };
+        let hdrs = {
+            let g = m.lock().unwrap();
+            assert_eq!(g.entries.len(), 4);
+            g.entries[2].1.clone()
+        };
+        let mut wire = Vec::new();
+        http_reactor::write_http_head_and_body(
+            &mut wire,
+            200,
+            &hdrs,
+            b"Hello, World!",
+            b"text/plain; charset=utf-8",
+            true,
+        )
+        .unwrap();
+        let text = String::from_utf8(wire).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(text.contains("content-type: text/plain; charset=utf-8\r\n"));
+        assert!(text.contains("content-length: 13\r\n"));
+        assert!(text.contains("connection: keep-alive\r\n"));
+        assert!(text.ends_with("\r\n\r\nHello, World!"));
+    }
+
+    #[test]
+    fn http_respond_json_writes_valid_fused_response() {
+        use std::io::Read as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            let mut out = Vec::new();
+            let _ = s.read_to_end(&mut out);
+            String::from_utf8(out).unwrap()
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let cid = register(Sock::Stream(Arc::new(Conn::new(stream))));
+        let ctx = NativeCtx {
+            sched: crate::sched::Scheduler::shared(),
+        };
+        let payload = Value::Map(new_ref(collections::MapData::from_entries(vec![
+            (
+                MapKey::Str(collections::intern_key("ok")),
+                Value::Bool(true),
+            ),
+            (MapKey::Str(collections::intern_key("n")), Value::Int(42)),
+        ])));
+        let res = n_http_respond_json(
+            &ctx,
+            vec![
+                Value::Int(cid),
+                Value::Int(200),
+                Value::Null,
+                payload,
+                Value::Bool(false),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(res, Value::Result(_)));
+        let _ = table().lock().unwrap().remove(&cid);
+        let wire = client.join().unwrap();
+        assert!(wire.starts_with("HTTP/1.1 200 OK\r\n"), "{wire}");
+        assert!(
+            wire.contains("content-type: application/json; charset=utf-8\r\n"),
+            "{wire}"
+        );
+        assert!(wire.ends_with("\r\n\r\n{\"ok\":true,\"n\":42}"), "{wire}");
     }
 }

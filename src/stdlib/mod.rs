@@ -338,6 +338,7 @@ pub fn stdlib_group_for_name(name: &str) -> Option<&'static str> {
         | "file_seek" | "file_tell" | "file_flush" | "file_fsync" | "file_lock" | "file_unlock"
         | "file_close" => Some("fs"),
         "tcp_listen"
+        | "tcp_listen_opts"
         | "tcp_accept"
         | "tcp_accept_timeout"
         | "tls_listen"
@@ -374,6 +375,10 @@ pub fn stdlib_group_for_name(name: &str) -> Option<&'static str> {
         | "http_read_request"
         | "http_write_response"
         | "http_write_response_chunk"
+        | "http_respond_json"
+        | "__http_text"
+        | "__http_json"
+        | "__http_serve_reactor"
         | "http_fetch"
         | "__http_fetch"
         | "url_decode"
@@ -2383,50 +2388,68 @@ fn run_payload_impl(args: Vec<Value>, strict: bool) -> Result<Value, String> {
     Ok(Value::Int(status.code().unwrap_or(-1) as i64))
 }
 
-fn chunk_references_gui(chunk: &crate::vm::bytecode::Chunk) -> bool {
-    const GUI_NAMES: &[&str] = &[
-        "gui_eval",
-        "gui_set_html",
-        "gui_on",
-        "gui_emit",
-        "gui_set_title",
-        "gui_set_size",
-        "gui_set_min_size",
-        "gui_maximize",
-        "gui_minimize",
-        "gui_set_fullscreen",
-        "gui_set_theme",
-        "gui_set_bg_color",
-        "gui_close",
-        "gui_open_url",
-        "gui_devtools",
-        "gui_clipboard_read",
-        "gui_clipboard_write",
-        "gui_file_dialog",
-        "gui_save_dialog",
-        "gui_folder_dialog",
-        "gui_notify",
-        "gui_tray",
-        "gui_set_icon",
-    ];
+/// Canonical list of GUI builtin names shared by semantic checking
+/// (`src/semantic/mod.rs`), AOT linking (`src/native/link.rs`), bytecode GUI
+/// detection (`chunk_uses_gui`), and the GUI runtime (`src/gui/mod.rs`).
+pub const GUI_NATIVE_NAMES: &[&str] = &[
+    "gui_eval",
+    "gui_set_html",
+    "gui_on",
+    "gui_emit",
+    "gui_ipc_handle",
+    "gui_title",
+    "gui_icon",
+    "gui_size",
+    "gui_min_size",
+    "gui_maximize",
+    "gui_minimize",
+    "gui_position",
+    "gui_center",
+    "gui_always_on_top",
+    "gui_fullscreen",
+    "gui_resizable",
+    "gui_decorations",
+    "gui_theme",
+    "gui_bg_color",
+    "gui_devtools",
+    "gui_cancel_close",
+    "gui_close",
+    "gui_clipboard_read",
+    "gui_clipboard_write",
+    "gui_open_url",
+    "gui_file_dialog",
+    "gui_save_dialog",
+    "gui_folder_dialog",
+    "gui_message_dialog",
+    "gui_notify",
+];
+
+/// Returns `true` if `chunk` (or any nested function/module inside it) references
+/// any canonical GUI builtin in [`GUI_NATIVE_NAMES`]. Used to detect inline-HTML
+/// GUI `.matrixc` payloads that have no separate `.html` file.
+pub fn chunk_uses_gui(chunk: &crate::vm::bytecode::Chunk) -> bool {
     for c in &chunk.constants {
         if let Value::Str(s) = c {
-            if GUI_NAMES.contains(&s.as_ref()) {
+            if GUI_NATIVE_NAMES.contains(&s.as_ref()) {
                 return true;
             }
         }
     }
     for f in &chunk.functions {
-        if chunk_references_gui(&f.chunk) {
+        if chunk_uses_gui(&f.chunk) {
             return true;
         }
     }
     for m in &chunk.modules {
-        if chunk_references_gui(&m.func.chunk) {
+        if chunk_uses_gui(&m.func.chunk) {
             return true;
         }
     }
     false
+}
+
+fn chunk_references_gui(chunk: &crate::vm::bytecode::Chunk) -> bool {
+    chunk_uses_gui(chunk)
 }
 
 fn payload_is_console_bytecode(exe: &std::path::Path) -> bool {
@@ -3638,7 +3661,7 @@ fn n_base64_decode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
     let text = want_str(&args[0], "base64_decode")?;
     crate::budget::charge_active_budget_bytes(text.len())?;
     let data = base64_decode_str(&text, B64_STD, "base64_decode")?;
-    Ok(Value::Bytes(new_ref(data)))
+    Ok(Value::Bytes(crate::value::new_acyclic_ref(data)))
 }
 
 fn n_base64_url_decode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
@@ -3651,7 +3674,7 @@ fn n_base64_url_decode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, Stri
     let text = want_str(&args[0], "base64_url_decode")?;
     crate::budget::charge_active_budget_bytes(text.len())?;
     let data = base64_decode_str(&text, B64_URL, "base64_url_decode")?;
-    Ok(Value::Bytes(new_ref(data)))
+    Ok(Value::Bytes(crate::value::new_acyclic_ref(data)))
 }
 
 // ------------------------------------------------------------------ hex/base32
@@ -3696,7 +3719,7 @@ fn n_hex_decode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         out.push(hi * 16 + lo);
         i += 2;
     }
-    Ok(Value::Bytes(new_ref(out)))
+    Ok(Value::Bytes(crate::value::new_acyclic_ref(out)))
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -3760,7 +3783,7 @@ fn n_base32_decode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
     let text = want_str(&args[0], "base32_decode")?;
     let raw = text.as_bytes();
     if raw.is_empty() {
-        return Ok(Value::Bytes(new_ref(Vec::new())));
+        return Ok(Value::Bytes(crate::value::new_acyclic_ref(Vec::new())));
     }
     if raw.len() % 8 != 0 {
         return Err(format!(
@@ -3784,7 +3807,7 @@ fn n_base32_decode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
             out.push((bits >> nbits) as u8);
         }
     }
-    Ok(Value::Bytes(new_ref(out)))
+    Ok(Value::Bytes(crate::value::new_acyclic_ref(out)))
 }
 
 fn b32_val(b: u8) -> Option<u8> {
@@ -4167,6 +4190,8 @@ fn n_gc_collect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             crate::sched::active_threads().saturating_sub(1)
         ));
     }
+    #[cfg(feature = "native")]
+    crate::native::rt::aot_sweep_if_rooted();
     Ok(Value::Int(crate::value::gc::collect() as i64))
 }
 
@@ -4292,6 +4317,22 @@ fn n_json_parse(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             crate::value::type_name(other)
         )),
     }
+}
+
+/// Append serialized JSON for `v` directly onto the end of `out` without
+/// clearing existing prefix bytes (used by fused HTTP JSON response writers).
+pub fn json_append_bytes(v: &Value, out: &mut Vec<u8>) -> Result<(), String> {
+    let est = json_write_capacity(v);
+    crate::budget::charge_active_budget_bytes(est)?;
+    let start = out.len();
+    out.reserve(est);
+    write_json(v, out, 0)?;
+    let written = out.len().saturating_sub(start);
+    let extra = written.saturating_sub(est);
+    if extra >= crate::budget::BUDGET_BYTES_PER_STEP {
+        crate::budget::charge_active_budget_bytes(extra)?;
+    }
+    Ok(())
 }
 
 /// Serialize `v` directly into caller-owned reusable byte buffer `out`.
@@ -5858,7 +5899,7 @@ mod json_byte_parity_tests {
             }
         }
         let all = builtin_defs();
-        assert_eq!(all.len(), 270);
+        assert_eq!(all.len(), 275);
         assert_eq!(seen.len(), all.len());
         for &(name, _) in &all {
             assert!(
@@ -6234,7 +6275,7 @@ fn n_bytes_concat(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             }
         }
     }
-    Ok(Value::Bytes(new_ref(out)))
+    Ok(Value::Bytes(crate::value::new_acyclic_ref(out)))
 }
 
 /// `dir_create(path)` -> `ok(true)` when created, `ok(false)` when it already
@@ -6320,7 +6361,7 @@ fn n_read_bytes(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         return Ok(Value::err(Value::Str(msg.into())));
     }
     match read_file_bytes_capped(&path, "read_bytes") {
-        Ok(data) => Ok(Value::ok(Value::Bytes(new_ref(data)))),
+        Ok(data) => Ok(Value::ok(Value::Bytes(crate::value::new_acyclic_ref(data)))),
         Err(e) => Ok(Value::err(Value::Str(e.into()))),
     }
 }
@@ -6443,12 +6484,14 @@ fn n_save_npy(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
 fn n_load_npy(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     let path = want_str(&one("load_npy", &args)?, "load_npy")?;
     match collections::misc::load_npy_data(&path) {
-        Ok(collections::misc::NpyLoaded::Vector(data)) => Ok(Value::ok(Value::Vector(new_ref(
-            collections::misc::VectorData { data },
-        )))),
-        Ok(collections::misc::NpyLoaded::Matrix { rows, cols, data }) => Ok(Value::ok(
-            Value::Matrix(new_ref(collections::misc::MatrixData { rows, cols, data })),
-        )),
+        Ok(collections::misc::NpyLoaded::Vector(data)) => Ok(Value::ok(Value::Vector(
+            crate::value::new_acyclic_ref(collections::misc::VectorData { data }),
+        ))),
+        Ok(collections::misc::NpyLoaded::Matrix { rows, cols, data }) => {
+            Ok(Value::ok(Value::Matrix(crate::value::new_acyclic_ref(
+                collections::misc::MatrixData { rows, cols, data },
+            ))))
+        }
         Err(e) => Ok(Value::err(Value::Str(e.into()))),
     }
 }
@@ -7364,5 +7407,53 @@ mod arity_sweep_tests {
             .expect("script runs");
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.output, "denied_read\ndenied_exists\n");
+    }
+
+    #[test]
+    fn chunk_uses_gui_and_payload_console_detection() {
+        // Pure console bytecode must NOT be flagged as GUI.
+        let console_prog = crate::parser::parse_file(
+            "fn main() -> int { println(\"hello\"); return 0; }",
+            std::sync::Arc::from("console_test.matrix"),
+        )
+        .expect("parse console");
+        let (console_func, _) =
+            crate::vm::compile_program(&console_prog, "console_test.matrix", &[]).expect("compile");
+        assert!(!chunk_uses_gui(&console_func.chunk));
+
+        // Inline-HTML GUI bytecode using `gui_title` / `gui_size` / `gui_set_html`
+        // (previously missed because stale `gui_set_title`/`gui_set_size` names were checked)
+        // MUST be detected by `chunk_uses_gui` and rejected by `payload_is_console_bytecode`.
+        let gui_prog = crate::parser::parse_file(
+            r#"fn main() -> int {
+                gui_title("Inline App");
+                gui_size(800, 600);
+                gui_set_html("<h1>Hi</h1>");
+                return 0;
+            }"#,
+            std::sync::Arc::from("inline_gui_test.matrix"),
+        )
+        .expect("parse gui");
+        let (gui_func, _) = crate::vm::compile_program(&gui_prog, "inline_gui_test.matrix", &[])
+            .expect("compile gui");
+        assert!(chunk_uses_gui(&gui_func.chunk));
+
+        // Also verify payload_is_console_bytecode on temporary stub files.
+        let dir = std::env::temp_dir().join(format!("spid3r_p4_1_detect_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let console_bin = dir.join("console.bin");
+        let gui_bin = dir.join("gui.bin");
+        std::fs::write(&console_bin, b"STUB").unwrap();
+        std::fs::write(&gui_bin, b"STUB").unwrap();
+        let console_bc = crate::vm::bytecode::serialize_vmfunc(&console_func);
+        let gui_bc = crate::vm::bytecode::serialize_vmfunc(&gui_func);
+        crate::native::payload::append(&console_bin, &[("main.matrixc".to_string(), console_bc)])
+            .unwrap();
+        crate::native::payload::append(&gui_bin, &[("main.matrixc".to_string(), gui_bc)]).unwrap();
+
+        assert!(payload_is_console_bytecode(&console_bin));
+        assert!(!payload_is_console_bytecode(&gui_bin));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

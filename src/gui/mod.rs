@@ -344,6 +344,7 @@ pub fn cmd_gui(args: &[String]) -> Result<i32, Diagnostic> {
                     file_id,
                     display,
                     page,
+                    meta: None,
                 }
             } else {
                 let src = std::fs::read_to_string(path)
@@ -354,11 +355,49 @@ pub fn cmd_gui(args: &[String]) -> Result<i32, Diagnostic> {
                     file_id,
                     display,
                     page,
+                    meta: None,
                 }
             }
         }
         (None, None) => return Err(usage("gui needs a source file: spid3r gui file.matrix")),
     };
+
+    // Apply embedded `app_meta.json` defaults from single-file payloads before
+    // Phase 1 runs, so the script's own `gui_*` calls still take precedence.
+    let mut app_id_override: Option<String> = None;
+    if let Some(meta) = &loaded.meta {
+        if let Some(w) = meta.width {
+            win_opts.width = w;
+        }
+        if let Some(h) = meta.height {
+            win_opts.height = h;
+        }
+        if let (Some(mw), Some(mh)) = (meta.min_width, meta.min_height) {
+            win_opts.min_size = Some((mw, mh));
+        }
+        if let Some(r) = meta.resizable {
+            win_opts.resizable = r;
+        }
+        if let Some(d) = meta.decorations {
+            win_opts.decorations = d;
+        }
+        if let Some(t) = meta.theme {
+            win_opts.theme = Some(t);
+        }
+        if let Some(ref ic) = meta.icon_entry {
+            if win_opts.icon.is_none() {
+                win_opts.icon = Some(ic.clone());
+            }
+        }
+        if let Some(p) = meta.persist {
+            if p {
+                persist = true;
+            }
+        }
+        if let Some(ref id) = meta.identifier {
+            app_id_override = Some(id.clone());
+        }
+    }
 
     if budget.is_some() && max_steps.is_some() {
         return Err(usage("specify only one of --budget and --max-steps"));
@@ -384,6 +423,12 @@ pub fn cmd_gui(args: &[String]) -> Result<i32, Diagnostic> {
     }
 
     bridge::reset();
+    bridge::set_mode(dry_run, sandbox);
+    if let Some(ref meta) = loaded.meta {
+        if let Some(ref title) = meta.title {
+            bridge::set_title(title);
+        }
+    }
     let dirs = modules::default_module_dirs();
 
     // Bytecode wins when both are present: it is what the build embedded on
@@ -452,7 +497,8 @@ pub fn cmd_gui(args: &[String]) -> Result<i32, Diagnostic> {
             interp.set_wall_clock(run_limits.0);
             interp.set_mem_limit(run_limits.1);
             let interp = Arc::new(interp);
-            interp.install_extra_natives(GUI_NATIVES);
+            let policy_defs = gui_policy_defs();
+            interp.install_extra_natives(&policy_defs);
             let code = interp.run_program(&program)?;
             Ok((interp, code))
         }
@@ -529,7 +575,8 @@ pub fn cmd_gui(args: &[String]) -> Result<i32, Diagnostic> {
         // A packaged app keeps its assets in memory; letting the webview cache
         // them to disk would put the UI source back on the filesystem.
         let ephemeral = payload.is_some() && !persist;
-        let app_id = app_identity(payload.as_deref().or(file.as_deref()));
+        let app_id =
+            app_id_override.unwrap_or_else(|| app_identity(payload.as_deref().or(file.as_deref())));
         window::open(runtime, loaded.page, ephemeral, &app_id, win_opts).map_err(gui_error)?;
     }
     Ok(code)
@@ -553,6 +600,75 @@ fn app_identity(target: Option<&str>) -> String {
     hex[..16].to_string()
 }
 
+/// Optional default window/profile metadata embedded as `app_meta.json` by
+/// `spid3r bundle --target desktop --single-file` (from `spider.toml` `[app]`).
+#[derive(Clone, Debug, Default)]
+struct PayloadAppMeta {
+    title: Option<String>,
+    identifier: Option<String>,
+    width: Option<f64>,
+    height: Option<f64>,
+    min_width: Option<f64>,
+    min_height: Option<f64>,
+    resizable: Option<bool>,
+    decorations: Option<bool>,
+    theme: Option<bridge::WindowTheme>,
+    icon_entry: Option<String>,
+    persist: Option<bool>,
+}
+
+fn parse_payload_app_meta(raw: &[u8]) -> Option<PayloadAppMeta> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let val = crate::stdlib::json_parse_text(text).ok()?;
+    let Value::Map(map) = val else {
+        return None;
+    };
+    let guard = crate::value::lock_ref(&map);
+    let get = |k: &str| -> Option<&Value> {
+        let mk = crate::value::MapKey::Str(k.into());
+        guard
+            .entries
+            .iter()
+            .find(|(ek, _)| *ek == mk)
+            .map(|(_, v)| v)
+    };
+    let get_str = |k: &str| -> Option<String> {
+        match get(k)? {
+            Value::Str(s) if !s.trim().is_empty() => Some(s.to_string()),
+            _ => None,
+        }
+    };
+    let get_f64 = |k: &str| -> Option<f64> {
+        match get(k)? {
+            Value::Int(i) if *i > 0 && *i <= 16384 => Some(*i as f64),
+            Value::Float(f) if f.is_finite() && *f > 0.0 && *f <= 16384.0 => Some(*f),
+            _ => None,
+        }
+    };
+    let get_bool = |k: &str| -> Option<bool> {
+        match get(k)? {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    };
+    let title = get_str("product_name").or_else(|| get_str("title"));
+    let identifier = get_str("identifier");
+    let theme = get_str("theme").and_then(|s| parse_theme_str(&s).ok());
+    Some(PayloadAppMeta {
+        title,
+        identifier,
+        width: get_f64("width"),
+        height: get_f64("height"),
+        min_width: get_f64("min_width"),
+        min_height: get_f64("min_height"),
+        resizable: get_bool("resizable"),
+        decorations: get_bool("decorations"),
+        theme,
+        icon_entry: get_str("icon_entry"),
+        persist: get_bool("persist"),
+    })
+}
+
 /// What `gui` found to run: source text, bytecode, or neither, plus the page.
 struct Loaded {
     source: Option<String>,
@@ -560,6 +676,7 @@ struct Loaded {
     file_id: Arc<str>,
     display: String,
     page: PageSource,
+    meta: Option<PayloadAppMeta>,
 }
 
 /// Resolve the program and page for `gui --payload <exe>`.
@@ -600,6 +717,10 @@ fn load_packaged(exe: &str, html: Option<&str>, entry: Option<&str>) -> Result<L
             ),
             (None, None) => None,
         };
+        // Read optional `app_meta.json` before `files` moves into the page source.
+        let meta = files
+            .get("app_meta.json")
+            .and_then(|bytes| parse_payload_app_meta(bytes));
         // `--html` names an entry inside the payload. A file on disk is NOT
         // accepted here: the payload is what the app ships, and a page picked
         // up from wherever the process happens to run is not that app's UI —
@@ -637,6 +758,7 @@ fn load_packaged(exe: &str, html: Option<&str>, entry: Option<&str>) -> Result<L
             file_id,
             display,
             page,
+            meta,
         });
     }
 
@@ -712,6 +834,7 @@ fn load_packaged(exe: &str, html: Option<&str>, entry: Option<&str>) -> Result<L
         file_id,
         display,
         page,
+        meta: None,
     })
 }
 
@@ -848,11 +971,16 @@ const GUI_NATIVES: &[(&str, GuiNative)] = &[
     ("gui_set_html", n_set_html),
     ("gui_on", n_on),
     ("gui_emit", n_emit),
+    ("gui_ipc_handle", n_ipc_handle),
     ("gui_title", n_title),
     ("gui_icon", n_icon),
     ("gui_size", n_size),
     ("gui_min_size", n_min_size),
     ("gui_maximize", n_maximize),
+    ("gui_minimize", n_minimize),
+    ("gui_position", n_position),
+    ("gui_center", n_center),
+    ("gui_always_on_top", n_always_on_top),
     ("gui_fullscreen", n_fullscreen),
     ("gui_resizable", n_resizable),
     ("gui_decorations", n_decorations),
@@ -861,32 +989,59 @@ const GUI_NATIVES: &[(&str, GuiNative)] = &[
     ("gui_devtools", n_devtools),
     ("gui_cancel_close", n_cancel_close),
     ("gui_close", n_close),
+    ("gui_clipboard_read", n_clipboard_read),
+    ("gui_clipboard_write", n_clipboard_write),
+    ("gui_open_url", n_open_url),
+    ("gui_file_dialog", n_file_dialog),
+    ("gui_save_dialog", n_save_dialog),
+    ("gui_folder_dialog", n_folder_dialog),
+    ("gui_message_dialog", n_message_dialog),
+    ("gui_notify", n_notify),
+];
+
+/// Privileged OS desktop controls that are hard-denied under `--sandbox`
+/// (and under `security.deny_filesystem` / `security.deny_process` as applicable).
+const PRIVILEGED_GUI_OS_NATIVES: &[&str] = &[
+    "gui_clipboard_read",
+    "gui_clipboard_write",
+    "gui_open_url",
+    "gui_file_dialog",
+    "gui_save_dialog",
+    "gui_folder_dialog",
+    "gui_message_dialog",
+    "gui_notify",
 ];
 
 /// Build the policy-filtered GUI native table shared by both the tree
 /// interpreter (`install`) and the bytecode VM (`install_vm`).
 ///
-/// SEC-F3 (audit fix): GUI natives previously bypassed `apply_policy_to_defs`,
-/// ignoring `security.disable_natives`, pin failures, `security.deny_filesystem`,
-/// `--sandbox`, and `security.basedir` on `gui_icon` (which reads a
-/// script-controlled file path). Both engines now flow through the exact same
-/// policy funnel.
+/// SEC-F3 (audit fix): all GUI natives flow through `apply_policy_to_defs`,
+/// honoring `security.disable_natives`, pin failures, `security.deny_filesystem`,
+/// `--sandbox`, and `security.basedir` on file/icon natives.
 fn gui_policy_defs() -> Vec<crate::stdlib::NativeDef> {
     let mut defs: Vec<crate::stdlib::NativeDef> = GUI_NATIVES
         .iter()
         .map(|(name, func)| (*name, *func))
         .collect();
     let sandboxed = crate::stdlib::sandbox_armed();
+    let dry_run_mock = bridge::is_dry_run() && !bridge::is_explicit_sandbox();
     crate::stdlib::apply_policy_to_defs(&mut defs, sandboxed, Some(guarded_gui));
     let pol = crate::stdlib::fs_policy::policy();
     let deny_fs = sandboxed || pol.deny_filesystem;
-    if deny_fs
-        && !pol.pin_failed_at_initialization
-        && !pol.disabled_natives.iter().any(|d| d == "gui_icon")
-    {
+    let deny_os_controls = (sandboxed && !dry_run_mock)
+        || bridge::is_explicit_sandbox()
+        || pol.deny_filesystem
+        || pol.deny_process;
+
+    if !pol.pin_failed_at_initialization {
         for (name, func) in defs.iter_mut() {
-            if *name == "gui_icon" {
+            if pol.disabled_natives.iter().any(|d| d == *name) {
+                continue;
+            }
+            if *name == "gui_icon" && deny_fs {
                 *func = gui_icon_fs_denied;
+            } else if PRIVILEGED_GUI_OS_NATIVES.contains(name) && deny_os_controls {
+                *func = gui_os_sandbox_denied;
             }
         }
     }
@@ -895,6 +1050,10 @@ fn gui_policy_defs() -> Vec<crate::stdlib::NativeDef> {
 
 fn gui_icon_fs_denied(_ctx: &NativeCtx, _args: Vec<Value>) -> Result<Value, String> {
     Err("sandboxed: filesystem access denied".to_string())
+}
+
+fn gui_os_sandbox_denied(_ctx: &NativeCtx, _args: Vec<Value>) -> Result<Value, String> {
+    Err("sandboxed: desktop OS control denied under --sandbox / security policy".to_string())
 }
 
 /// SEC-F3: basedir guard for `gui_icon` — the GUI native that reads a
@@ -1224,4 +1383,738 @@ fn n_close(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     arg_count("gui_close", &args, 0)?;
     bridge::push_window_cmd(bridge::WindowCommand::Close);
     Ok(Value::Null)
+}
+
+/// `gui_ipc_handle(method, handler)` — register a bidirectional RPC handler
+/// invoked from JS via `await window.spid3r.invoke(method, args)`.
+fn n_ipc_handle(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    arg_count("gui_ipc_handle", &args, 2)?;
+    let method = want_str("gui_ipc_handle", &args[0])?;
+    if method.trim().is_empty() {
+        return Err("gui_ipc_handle method name must not be empty".to_string());
+    }
+    if !is_callable(&args[1]) {
+        return Err(format!(
+            "gui_ipc_handle expects a function as the handler, found {}",
+            crate::value::type_name(&args[1])
+        ));
+    }
+    let (arity, span) = match &args[1] {
+        Value::Function(f) => {
+            let ar = if f.proto.params.len() == 2 {
+                bridge::HandlerArity::TwoArgs
+            } else {
+                bridge::HandlerArity::OneArg
+            };
+            (ar, Some(f.proto.span.clone()))
+        }
+        Value::VFunc(f) => {
+            let ar = if f.arity == 2 {
+                bridge::HandlerArity::TwoArgs
+            } else {
+                bridge::HandlerArity::OneArg
+            };
+            (ar, None)
+        }
+        _ => (bridge::HandlerArity::OneArg, None),
+    };
+    bridge::set_ipc_handler(
+        &method,
+        bridge::HandlerEntry {
+            handler: args[1].clone(),
+            arity,
+            span,
+        },
+    );
+    Ok(Value::Null)
+}
+
+/// `gui_minimize([bool])` — minimize or restore the window.
+fn n_minimize(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    let val = match args.len() {
+        0 => true,
+        1 => want_bool("gui_minimize", &args[0])?,
+        n => {
+            return Err(format!(
+                "gui_minimize expects 0 or 1 argument(s), got {}",
+                n
+            ))
+        }
+    };
+    bridge::push_window_cmd(bridge::WindowCommand::Minimized(val));
+    Ok(Value::Null)
+}
+
+fn want_coord(name: &str, v: &Value) -> Result<f64, String> {
+    let n = match v {
+        Value::Int(i) => *i as f64,
+        Value::Float(f) => *f,
+        other => {
+            return Err(format!(
+                "{} expects a number, found {}",
+                name,
+                crate::value::type_name(other)
+            ))
+        }
+    };
+    if !n.is_finite() || !(-32768.0..=32768.0).contains(&n) {
+        return Err(format!(
+            "{} coordinate must be between -32768 and 32768, got {}",
+            name, n
+        ));
+    }
+    Ok(n)
+}
+
+/// `gui_position(x, y)` — move the window to logical screen coordinates `(x, y)`.
+fn n_position(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    arg_count("gui_position", &args, 2)?;
+    let x = want_coord("gui_position", &args[0])?;
+    let y = want_coord("gui_position", &args[1])?;
+    bridge::push_window_cmd(bridge::WindowCommand::Position(x, y));
+    Ok(Value::Null)
+}
+
+/// `gui_center()` — center the window on its current/primary monitor.
+fn n_center(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    arg_count("gui_center", &args, 0)?;
+    bridge::push_window_cmd(bridge::WindowCommand::Center);
+    Ok(Value::Null)
+}
+
+/// `gui_always_on_top(bool)` — keep the window above other windows.
+fn n_always_on_top(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    arg_count("gui_always_on_top", &args, 1)?;
+    let val = want_bool("gui_always_on_top", &args[0])?;
+    bridge::push_window_cmd(bridge::WindowCommand::AlwaysOnTop(val));
+    Ok(Value::Null)
+}
+
+/// Strict URL allowlist for `gui_open_url` (Phase 4, SEC-F3):
+/// permits ONLY `https://`, `http://`, or `mailto:` with zero control chars,
+/// whitespace, or shell metacharacters.
+pub(crate) fn validate_open_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    if url.is_empty() || url.len() > 4096 {
+        return Err("gui_open_url: URL must be between 1 and 4096 characters".to_string());
+    }
+    if url
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
+        return Err(
+            "gui_open_url: URL must not contain whitespace or control characters".to_string(),
+        );
+    }
+    if url
+        .chars()
+        .any(|c| matches!(c, '"' | '\'' | '`' | '$' | '|' | '&' | ';' | '<' | '>'))
+    {
+        return Err("gui_open_url: URL contains disallowed shell metacharacters".to_string());
+    }
+    let lower = url.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("mailto:") {
+        r
+    } else {
+        return Err(format!(
+            "gui_open_url: only https://, http://, and mailto: URLs are permitted (rejected '{}')",
+            url
+        ));
+    };
+    if rest.is_empty() {
+        return Err("gui_open_url: URL target after scheme must not be empty".to_string());
+    }
+    Ok(url.to_string())
+}
+
+/// `gui_open_url(url)` — open an allowlisted external URL in the OS default handler.
+fn n_open_url(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    arg_count("gui_open_url", &args, 1)?;
+    let raw = want_str("gui_open_url", &args[0])?;
+    let url = validate_open_url(&raw)?;
+    if bridge::is_dry_run() {
+        bridge::push_js(&format!("/* dry-run open_url: {} */", url));
+        return Ok(Value::Bool(true));
+    }
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", &url])
+        .status();
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(&url).status();
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let status = std::process::Command::new("xdg-open").arg(&url).status();
+
+    match status {
+        Ok(st) if st.success() => Ok(Value::Bool(true)),
+        Ok(st) => Err(format!("gui_open_url failed with status {}", st)),
+        Err(e) => Err(format!("gui_open_url failed: {}", e)),
+    }
+}
+
+/// `gui_clipboard_read()` — read UTF-8 text from the OS clipboard.
+fn n_clipboard_read(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    arg_count("gui_clipboard_read", &args, 0)?;
+    if bridge::is_dry_run() {
+        return Ok(Value::Str(bridge::mock_clipboard_get().into()));
+    }
+    #[cfg(target_os = "windows")]
+    let out = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-Clipboard -Raw",
+        ])
+        .output();
+    #[cfg(target_os = "macos")]
+    let out = std::process::Command::new("pbpaste").output();
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let out = std::process::Command::new("wl-paste")
+        .arg("--no-newline")
+        .output()
+        .or_else(|_| {
+            std::process::Command::new("xclip")
+                .args(["-o", "-selection", "clipboard"])
+                .output()
+        })
+        .or_else(|_| std::process::Command::new("xsel").arg("-ob").output());
+
+    match out {
+        Ok(o) if o.status.success() => {
+            let s = String::from_utf8_lossy(&o.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_string();
+            Ok(Value::Str(s.into()))
+        }
+        Ok(_) => Ok(Value::Str("".into())),
+        Err(e) => Err(format!("gui_clipboard_read failed: {}", e)),
+    }
+}
+
+/// `gui_clipboard_write(text)` — write UTF-8 text to the OS clipboard via stdin.
+fn n_clipboard_write(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    arg_count("gui_clipboard_write", &args, 1)?;
+    let text = want_str("gui_clipboard_write", &args[0])?;
+    if bridge::is_dry_run() {
+        bridge::mock_clipboard_set(&text);
+        return Ok(Value::Bool(true));
+    }
+    #[cfg(target_os = "windows")]
+    let mut child = std::process::Command::new("clip.exe")
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("gui_clipboard_write failed: {}", e))?;
+    #[cfg(target_os = "macos")]
+    let mut child = std::process::Command::new("pbcopy")
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("gui_clipboard_write failed: {}", e))?;
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let mut child = std::process::Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .spawn()
+        .or_else(|_| {
+            std::process::Command::new("xclip")
+                .args(["-i", "-selection", "clipboard"])
+                .stdin(Stdio::piped())
+                .spawn()
+        })
+        .or_else(|_| {
+            std::process::Command::new("xsel")
+                .arg("-ib")
+                .stdin(Stdio::piped())
+                .spawn()
+        })
+        .map_err(|e| format!("gui_clipboard_write failed: {}", e))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    let st = child
+        .wait()
+        .map_err(|e| format!("gui_clipboard_write wait failed: {}", e))?;
+    Ok(Value::Bool(st.success()))
+}
+
+fn dialog_opt_str(args: &[Value], key: &str) -> Option<String> {
+    let Some(Value::Map(m)) = args.first() else {
+        return None;
+    };
+    let g = crate::value::lock_ref(m);
+    let mk = crate::value::MapKey::Str(key.into());
+    g.entries.iter().find(|(k, _)| *k == mk).and_then(|(_, v)| {
+        if let Value::Str(s) = v {
+            Some(s.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn run_dialog_and_validate(
+    dry_env_var: &str,
+    live_fn: impl FnOnce() -> Result<Option<String>, String>,
+) -> Result<Value, String> {
+    let selected = if bridge::is_dry_run() {
+        std::env::var(dry_env_var)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    } else {
+        live_fn()?
+    };
+    match selected {
+        Some(path) => {
+            // SEC-F3: enforce `security.basedir` if configured.
+            crate::stdlib::fs_policy::check_path(&path)?;
+            Ok(Value::Str(path.into()))
+        }
+        None => Ok(Value::Null),
+    }
+}
+
+/// `gui_file_dialog([opts])` — native open-file dialog returning selected path or `null`.
+fn n_file_dialog(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if args.len() > 1 {
+        return Err(format!(
+            "gui_file_dialog expects 0 or 1 argument(s), got {}",
+            args.len()
+        ));
+    }
+    let title = dialog_opt_str(&args, "title").unwrap_or_else(|| "Open File".to_string());
+    run_dialog_and_validate("SPID3R_GUI_MOCK_FILE", || {
+        #[cfg(target_os = "windows")]
+        {
+            let out = std::process::Command::new("powershell.exe")
+                .env("SPID3R_DLG_TITLE", &title)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-STA",
+                    "-Command",
+                    "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = $env:SPID3R_DLG_TITLE; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }",
+                ])
+                .output()
+                .map_err(|e| format!("gui_file_dialog failed: {}", e))?;
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok(if s.is_empty() { None } else { Some(s) })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let out = std::process::Command::new("osascript")
+                .args([
+                    "-e",
+                    "on run argv\nPOSIX path of (choose file with prompt (item 1 of argv))\nend run",
+                    &title,
+                ])
+                .output()
+                .map_err(|e| format!("gui_file_dialog failed: {}", e))?;
+            if !out.status.success() {
+                return Ok(None);
+            }
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok(if s.is_empty() { None } else { Some(s) })
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        {
+            let out = std::process::Command::new("zenity")
+                .args(["--file-selection", "--title", &title])
+                .output()
+                .or_else(|_| {
+                    std::process::Command::new("kdialog")
+                        .args(["--getopenfilename", ".", "--title", &title])
+                        .output()
+                })
+                .map_err(|e| format!("gui_file_dialog failed: {}", e))?;
+            if !out.status.success() {
+                return Ok(None);
+            }
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok(if s.is_empty() { None } else { Some(s) })
+        }
+    })
+}
+
+/// `gui_save_dialog([opts])` — native save-file dialog returning selected path or `null`.
+fn n_save_dialog(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if args.len() > 1 {
+        return Err(format!(
+            "gui_save_dialog expects 0 or 1 argument(s), got {}",
+            args.len()
+        ));
+    }
+    let title = dialog_opt_str(&args, "title").unwrap_or_else(|| "Save File".to_string());
+    run_dialog_and_validate("SPID3R_GUI_MOCK_SAVE", || {
+        #[cfg(target_os = "windows")]
+        {
+            let out = std::process::Command::new("powershell.exe")
+                .env("SPID3R_DLG_TITLE", &title)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-STA",
+                    "-Command",
+                    "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.Title = $env:SPID3R_DLG_TITLE; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }",
+                ])
+                .output()
+                .map_err(|e| format!("gui_save_dialog failed: {}", e))?;
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok(if s.is_empty() { None } else { Some(s) })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let out = std::process::Command::new("osascript")
+                .args([
+                    "-e",
+                    "on run argv\nPOSIX path of (choose file name with prompt (item 1 of argv))\nend run",
+                    &title,
+                ])
+                .output()
+                .map_err(|e| format!("gui_save_dialog failed: {}", e))?;
+            if !out.status.success() {
+                return Ok(None);
+            }
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok(if s.is_empty() { None } else { Some(s) })
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        {
+            let out = std::process::Command::new("zenity")
+                .args([
+                    "--file-selection",
+                    "--save",
+                    "--confirm-overwrite",
+                    "--title",
+                    &title,
+                ])
+                .output()
+                .or_else(|_| {
+                    std::process::Command::new("kdialog")
+                        .args(["--getsavefilename", ".", "--title", &title])
+                        .output()
+                })
+                .map_err(|e| format!("gui_save_dialog failed: {}", e))?;
+            if !out.status.success() {
+                return Ok(None);
+            }
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok(if s.is_empty() { None } else { Some(s) })
+        }
+    })
+}
+
+/// `gui_folder_dialog([opts])` — native directory picker returning selected path or `null`.
+fn n_folder_dialog(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if args.len() > 1 {
+        return Err(format!(
+            "gui_folder_dialog expects 0 or 1 argument(s), got {}",
+            args.len()
+        ));
+    }
+    let title = dialog_opt_str(&args, "title").unwrap_or_else(|| "Select Folder".to_string());
+    run_dialog_and_validate("SPID3R_GUI_MOCK_FOLDER", || {
+        #[cfg(target_os = "windows")]
+        {
+            let out = std::process::Command::new("powershell.exe")
+                .env("SPID3R_DLG_TITLE", &title)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-STA",
+                    "-Command",
+                    "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = $env:SPID3R_DLG_TITLE; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }",
+                ])
+                .output()
+                .map_err(|e| format!("gui_folder_dialog failed: {}", e))?;
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok(if s.is_empty() { None } else { Some(s) })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let out = std::process::Command::new("osascript")
+                .args([
+                    "-e",
+                    "on run argv\nPOSIX path of (choose folder with prompt (item 1 of argv))\nend run",
+                    &title,
+                ])
+                .output()
+                .map_err(|e| format!("gui_folder_dialog failed: {}", e))?;
+            if !out.status.success() {
+                return Ok(None);
+            }
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok(if s.is_empty() { None } else { Some(s) })
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        {
+            let out = std::process::Command::new("zenity")
+                .args(["--file-selection", "--directory", "--title", &title])
+                .output()
+                .or_else(|_| {
+                    std::process::Command::new("kdialog")
+                        .args(["--getexistingdirectory", ".", "--title", &title])
+                        .output()
+                })
+                .map_err(|e| format!("gui_folder_dialog failed: {}", e))?;
+            if !out.status.success() {
+                return Ok(None);
+            }
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok(if s.is_empty() { None } else { Some(s) })
+        }
+    })
+}
+
+/// `gui_message_dialog(title, message, [level])` — native OS alert dialog.
+fn n_message_dialog(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if args.len() < 2 || args.len() > 3 {
+        return Err(format!(
+            "gui_message_dialog expects 2 or 3 arguments (title, message[, level]), got {}",
+            args.len()
+        ));
+    }
+    let title = want_str("gui_message_dialog", &args[0])?;
+    let message = want_str("gui_message_dialog", &args[1])?;
+    let level = if args.len() == 3 {
+        want_str("gui_message_dialog", &args[2])?
+            .trim()
+            .to_ascii_lowercase()
+    } else {
+        "info".to_string()
+    };
+    if !matches!(level.as_str(), "info" | "warning" | "error") {
+        return Err(format!(
+            "gui_message_dialog level must be 'info', 'warning', or 'error', got '{}'",
+            level
+        ));
+    }
+    if bridge::is_dry_run() {
+        bridge::push_js(&format!(
+            "/* dry-run message_dialog({}): {} - {} */",
+            level, title, message
+        ));
+        return Ok(Value::Bool(true));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let icon = match level.as_str() {
+            "warning" => "Warning",
+            "error" => "Error",
+            _ => "Information",
+        };
+        let _ = std::process::Command::new("powershell.exe")
+            .env("SPID3R_MSG_TITLE", &title)
+            .env("SPID3R_MSG_BODY", &message)
+            .env("SPID3R_MSG_ICON", icon)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-STA",
+                "-Command",
+                "Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show($env:SPID3R_MSG_BODY, $env:SPID3R_MSG_TITLE, 'OK', $env:SPID3R_MSG_ICON)",
+            ])
+            .status();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "on run argv\ndisplay alert (item 1 of argv) message (item 2 of argv)\nend run",
+                &title,
+                &message,
+            ])
+            .status();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let flag = match level.as_str() {
+            "warning" => "--warning",
+            "error" => "--error",
+            _ => "--info",
+        };
+        let _ = std::process::Command::new("zenity")
+            .args([flag, "--title", &title, "--text", &message])
+            .status();
+    }
+    Ok(Value::Bool(true))
+}
+
+/// `gui_notify(title, body)` — native desktop notification.
+fn n_notify(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    arg_count("gui_notify", &args, 2)?;
+    let title = want_str("gui_notify", &args[0])?;
+    let body = want_str("gui_notify", &args[1])?;
+    if bridge::is_dry_run() {
+        bridge::push_js(&format!("/* dry-run notify: {} - {} */", title, body));
+        return Ok(Value::Bool(true));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("powershell.exe")
+            .env("SPID3R_NOTIF_TITLE", &title)
+            .env("SPID3R_NOTIF_BODY", &body)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-STA",
+                "-Command",
+                "Add-Type -AssemblyName System.Windows.Forms; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(3000, $env:SPID3R_NOTIF_TITLE, $env:SPID3R_NOTIF_BODY, 'Info'); Start-Sleep -Milliseconds 200; $n.Dispose()",
+            ])
+            .status();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run",
+                &title,
+                &body,
+            ])
+            .status();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("notify-send")
+            .args(["--", &title, &body])
+            .status();
+    }
+    Ok(Value::Bool(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gui_natives_match_canonical_stdlib_list() {
+        let runtime_names: Vec<&str> = GUI_NATIVES.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            runtime_names.as_slice(),
+            crate::stdlib::GUI_NATIVE_NAMES,
+            "GUI_NATIVES and crate::stdlib::GUI_NATIVE_NAMES must stay in 1:1 sync"
+        );
+    }
+
+    #[test]
+    fn open_url_allowlist_blocks_dangerous_schemes_and_injection() {
+        for ok in [
+            "https://example.com/docs?q=1#top",
+            "http://localhost:8080/health",
+            "mailto:dev@example.com",
+        ] {
+            assert!(validate_open_url(ok).is_ok(), "expected allowed: {ok}");
+        }
+        for bad in [
+            "file:///C:/Windows/System32/cmd.exe",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "ms-msdt:/id",
+            "https://example.com & calc.exe",
+            "https://example.com\"&calc",
+            "https://example.com\nrm -rf /",
+            "https://",
+            "",
+        ] {
+            assert!(validate_open_url(bad).is_err(), "expected rejected: {bad}");
+        }
+    }
+
+    #[test]
+    fn ipc_invoke_rpc_success_and_error_propagation() {
+        let src = r#"
+fn main() -> int {
+    gui_ipc_handle("add", fn(args) {
+        return args["a"] + args["b"];
+    });
+    gui_ipc_handle("boom", fn(args) {
+        throw "bad request";
+    });
+    return 0;
+}
+"#;
+        let prog = parser::parse_file(src, Arc::from("ipc_test.matrix")).unwrap();
+        let (vfunc, _) = crate::vm::compile_program(&prog, "ipc_test.matrix", &[]).unwrap();
+        let mut vm = crate::vm::Vm::new(Arc::from("ipc_test.matrix"), vec![]);
+        bridge::reset();
+        bridge::set_mode(true, false);
+        install_vm(&mut vm);
+        vm.run_compiled(Arc::new(vfunc)).unwrap();
+        let rt = Runtime::Vm(Rc::new(RefCell::new(vm)));
+
+        // Simulate `window.spid3r.invoke("add", {a: 19, b: 23})` and `"boom"` and missing method.
+        let env1 = bridge::decode_ipc_envelope(r#"{"id":1,"invoke":"add","args":{"a":19,"b":23}}"#)
+            .expect("decode add");
+        assert_eq!(
+            env1,
+            bridge::IpcMessage::Invoke {
+                id: 1,
+                method: "add".to_string(),
+                args_json: r#"{"a":19,"b":23}"#.to_string(),
+            }
+        );
+        bridge::push_ipc_request(1, "add", r#"{"a":19,"b":23}"#);
+        bridge::push_ipc_request(2, "boom", "null");
+        bridge::push_ipc_request(3, "missing", "null");
+        window::dispatch(&rt);
+        let replies = bridge::take_out();
+        assert_eq!(replies.len(), 3, "replies: {:?}", replies);
+        assert_eq!(replies[0], "window.spid3r.__reply(1, true, 42);");
+        assert!(
+            replies[1].starts_with("window.spid3r.__reply(2, false, ")
+                && replies[1].contains("bad request"),
+            "reply[1]: {}",
+            replies[1]
+        );
+        assert!(
+            replies[2].starts_with("window.spid3r.__reply(3, false, ")
+                && replies[2].contains("no IPC handler registered"),
+            "reply[2]: {}",
+            replies[2]
+        );
+        // Verify mock clipboard & window commands work cleanly in dry-run without touching OS.
+        let sched = crate::sched::Scheduler::shared();
+        let ctx = NativeCtx { sched };
+        n_clipboard_write(&ctx, vec![Value::Str("hello-clip".into())]).unwrap();
+        assert!(matches!(
+            n_clipboard_read(&ctx, vec![]).unwrap(),
+            Value::Str(s) if s.as_ref() == "hello-clip"
+        ));
+        assert!(matches!(
+            n_open_url(&ctx, vec![Value::Str("https://spid3r.dev".into())]).unwrap(),
+            Value::Bool(true)
+        ));
+        assert!(matches!(
+            n_notify(
+                &ctx,
+                vec![Value::Str("Title".into()), Value::Str("Body".into())]
+            )
+            .unwrap(),
+            Value::Bool(true)
+        ));
+        // Explicit --sandbox must deny privileged OS controls in gui_policy_defs().
+        bridge::set_mode(true, true);
+        let defs = gui_policy_defs();
+        for priv_name in PRIVILEGED_GUI_OS_NATIVES {
+            let f = defs
+                .iter()
+                .find(|(n, _)| n == priv_name)
+                .map(|(_, f)| *f)
+                .expect("native exists");
+            let res = f(&ctx, vec![]);
+            assert!(
+                res.is_err() && res.unwrap_err().contains("sandboxed"),
+                "{} must be denied under --sandbox",
+                priv_name
+            );
+        }
+        bridge::reset();
+    }
 }

@@ -582,7 +582,10 @@ fn image_value(img: Image) -> Value {
             MapKey::Str("channels".into()),
             Value::Int(img.channels as i64),
         ),
-        (MapKey::Str("data".into()), Value::Bytes(new_ref(img.data))),
+        (
+            MapKey::Str("data".into()),
+            Value::Bytes(crate::value::new_acyclic_ref(img.data)),
+        ),
     ];
     Value::Map(new_ref(
         crate::value::collections::seq::MapData::from_entries(entries),
@@ -621,7 +624,7 @@ fn n_png_encode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     let height = dim(1, "height")?;
     let channels = dim(2, "channels")?;
     let data = bytes_arg(&args[3], "png_encode")?;
-    Ok(Value::Bytes(new_ref(png_encode(
+    Ok(Value::Bytes(crate::value::new_acyclic_ref(png_encode(
         width, height, channels, &data,
     )?)))
 }
@@ -643,7 +646,10 @@ fn n_wav_decode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
                     Value::Int(w.channels as i64),
                 ),
                 (MapKey::Str("bits".into()), Value::Int(w.bits as i64)),
-                (MapKey::Str("data".into()), Value::Bytes(new_ref(w.data))),
+                (
+                    MapKey::Str("data".into()),
+                    Value::Bytes(crate::value::new_acyclic_ref(w.data)),
+                ),
             ];
             Ok(Value::ok(Value::Map(new_ref(
                 crate::value::collections::seq::MapData::from_entries(entries),
@@ -688,7 +694,7 @@ fn n_wav_encode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         }
     };
     let data = bytes_arg(&args[3], "wav_encode")?;
-    Ok(Value::Bytes(new_ref(wav_encode(
+    Ok(Value::Bytes(crate::value::new_acyclic_ref(wav_encode(
         rate, channels, bits, &data,
     )?)))
 }
@@ -739,7 +745,9 @@ fn n_pdf_write(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     };
     let w = num(1, 595.0)?;
     let h = num(2, 842.0)?;
-    Ok(Value::Bytes(new_ref(pdf_write(&streams, w, h))))
+    Ok(Value::Bytes(crate::value::new_acyclic_ref(pdf_write(
+        &streams, w, h,
+    ))))
 }
 
 /// `pdf_escape(text)` — escape for a PDF literal string.

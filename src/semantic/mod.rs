@@ -6,10 +6,53 @@
 mod ty;
 use ty::Ty;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crate::ast::*;
 use crate::diagnostics::{Diagnostic, Lint, Phase, Span, SpidResult};
+use crate::value::collections::{FxHashMap, FxHashSet};
+
+/// Compact interned identifier handle used inside `Checker` scopes and
+/// narrowing stacks so lexical lookups compare `u32` IDs instead of hashing
+/// and cloning `String`s on every block/variable operation (COMP-01).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct SymId(u32);
+
+/// Tombstone marker used to clear a narrowed entry without shifting
+/// `narrowed_marks` indices.
+const TOMBSTONE_SYM: SymId = SymId(u32::MAX);
+
+type NarrowGuardPairs = (Vec<(SymId, Ty)>, Vec<(SymId, Ty)>);
+
+#[derive(Default)]
+struct SymInterner {
+    map: FxHashMap<String, SymId>,
+    strings: Vec<String>,
+}
+
+impl SymInterner {
+    #[inline]
+    fn intern(&mut self, s: &str) -> SymId {
+        if let Some(&id) = self.map.get(s) {
+            return id;
+        }
+        let id = SymId(self.strings.len() as u32);
+        let owned = s.to_owned();
+        self.strings.push(owned.clone());
+        self.map.insert(owned, id);
+        id
+    }
+
+    #[inline]
+    fn lookup(&self, s: &str) -> Option<SymId> {
+        self.map.get(s).copied()
+    }
+
+    #[inline]
+    fn resolve(&self, id: SymId) -> &str {
+        &self.strings[id.0 as usize]
+    }
+}
 
 /// Signature of a declared method, retained so call sites and `return`s inside
 /// the method body can be type-checked.
@@ -52,8 +95,8 @@ struct FuncInfo {
 struct ClassInfo {
     parent: Option<String>,
     interfaces: Vec<String>,
-    fields: HashMap<String, (Vis, Option<TypeExpr>)>,
-    methods: HashMap<String, MethodInfo>,
+    fields: FxHashMap<String, (Vis, Option<TypeExpr>)>,
+    methods: FxHashMap<String, MethodInfo>,
     /// `abstract class` - cannot be instantiated.
     is_abstract: bool,
     /// Methods declared `abstract fn m();` here; a concrete subclass must
@@ -96,10 +139,19 @@ enum BindKind {
 }
 
 struct Checker {
-    classes: HashMap<String, ClassInfo>,
-    interfaces: HashMap<String, HashMap<String, (usize, Option<TypeExpr>)>>,
-    funcs: HashMap<String, FuncInfo>,
-    scopes: Vec<HashMap<String, VarInfo>>,
+    syms: SymInterner,
+    classes: FxHashMap<String, ClassInfo>,
+    interfaces: FxHashMap<String, FxHashMap<String, (usize, Option<TypeExpr>)>>,
+    funcs: FxHashMap<String, FuncInfo>,
+    /// Scope 0 (file top-level) bindings stored in an `FxHashMap<SymId, VarInfo>`
+    /// for O(1) lookup even in large multi-thousand-symbol files.
+    globals: FxHashMap<SymId, VarInfo>,
+    globals_open: bool,
+    /// Flat lexical rib stack for nested scopes (depth >= 1). `push_scope`
+    /// records `ribs.len()` in `rib_marks` with zero heap allocations per block;
+    /// `pop_scope` drains `rib_marks.pop()..` and reuses the underlying buffer.
+    ribs: Vec<(SymId, VarInfo)>,
+    rib_marks: Vec<usize>,
     loop_depth: usize,
     fn_depth: usize,
     in_async: bool,
@@ -112,14 +164,14 @@ struct Checker {
     /// scope before any `import` is processed even though they come later in
     /// source order, so the import handler uses this set to tell a later-in-
     /// this-chunk local fn from an earlier one (REPL `known` names).
-    predeclared: HashSet<String>,
+    predeclared: FxHashSet<String>,
     /// Enum name -> variant names, for the exhaustiveness check.
-    enums: HashMap<String, Vec<String>>,
+    enums: FxHashMap<String, Vec<String>>,
     /// Variant name -> its enum, so a match can tell which enum it covers.
-    variant_enum: HashMap<String, String>,
+    variant_enum: FxHashMap<String, String>,
     /// Externally-bound names (embedding API): host-registered natives and
     /// globals. They resolve as dynamic (`Any`) bindings — known but unchecked.
-    externals: HashSet<String>,
+    externals: FxHashSet<String>,
     /// Warnings produced by the lints. Errors short-circuit the checker, so
     /// these are only collected on a successful check.
     warnings: Vec<Diagnostic>,
@@ -130,24 +182,25 @@ struct Checker {
     /// checked, so `-> T` resolves as a type name instead of "unknown type".
     type_params: Vec<Vec<String>>,
     /// Unexported declarations in imported modules (name -> (module_display, kind))
-    unexported_module_names: HashMap<String, (String, &'static str)>,
+    unexported_module_names: FxHashMap<String, (String, &'static str)>,
     /// Depth of `gui_on` handler arguments being checked. A `gui_on` handler
     /// MUST take an (event, payload) signature it may never read, so the
     /// unused-parameter lint stays silent for closures appearing directly as
     /// its handler argument (B3). Prefixing with `_` still works and remains
     /// the documented way for other callback-taking APIs.
     gui_handler_depth: usize,
-    /// Flow-sensitive type narrowing overlay stack (R6.3). Pushed/popped per
-    /// lexical scope and per guarded branch (`if`/`while`/`try-catch`).
-    narrowed: Vec<HashMap<String, Ty>>,
+    /// Flow-sensitive type narrowing overlay stack (R6.3) stored as a flat rib
+    /// buffer + mark stack so blocks and guarded branches allocate zero HashMaps.
+    narrowed_ribs: Vec<(SymId, Ty)>,
+    narrowed_marks: Vec<usize>,
     /// Imported public function signatures (plain and selective imports), kept
     /// separate from `funcs` so `--dump-registry-json` stays local-only.
-    imported_funcs: HashMap<String, FuncInfo>,
+    imported_funcs: FxHashMap<String, FuncInfo>,
     /// Imported namespace-aliased function signatures (`alias -> fn -> info`).
-    imported_ns_funcs: HashMap<String, HashMap<String, FuncInfo>>,
+    imported_ns_funcs: FxHashMap<String, FxHashMap<String, FuncInfo>>,
     /// Transitive ancestor classes loaded across module boundaries for
     /// inheritance lookup without polluting this module's value scope (LB-39).
-    ancestor_classes: HashMap<String, ClassInfo>,
+    ancestor_classes: FxHashMap<String, ClassInfo>,
     /// Span of the outermost expression of a `Stmt::Expr(e)` currently being
     /// checked, so void-returning mutators (`xs.sort();`) stay silent when
     /// discarded as statements and warn only when consumed as values (LB-41).
@@ -155,11 +208,17 @@ struct Checker {
     /// Multi-error collection buffer used by `check_file_collect` (`sp check`, LB-24).
     collect_errors: bool,
     errors: Vec<Diagnostic>,
-    /// Per-lexical-scope local slot count (parallel to `scopes`) and the stack
+    /// Per-lexical-scope local slot count (parallel to scope depth) and the stack
     /// of function-root scope indices so `check` enforces the VM's 255-local
     /// limit per function (N-2).
     scope_slot_counts: Vec<usize>,
     fn_scope_base: Vec<usize>,
+    /// Scoped AST cache for imported modules so pass-1 type scanning and pass-2
+    /// value binding share parallel-parsed ASTs without re-reading disk (COMP-01).
+    parsed_modules: crate::modules::ParsedModuleCache,
+    /// Declaration spans for top-level symbols (`fn`, `class`, `enum`, `interface`,
+    /// `let`, `const`) used to attach secondary diagnostic labels (`DX-01`).
+    decl_spans: FxHashMap<String, Span>,
 }
 
 pub fn check(program: &Program, is_main: bool) -> SpidResult<()> {
@@ -247,7 +306,7 @@ pub fn check_file_with(
     externals: &Externals,
 ) -> SpidResult<()> {
     let mut c = Checker::new(is_main, source_file);
-    c.externals = externals.names.clone();
+    c.externals = externals.names.iter().cloned().collect();
     c.module_dirs = externals.module_dirs.clone();
     c.check_program(program).map(|_| ())
 }
@@ -551,8 +610,9 @@ pub fn check_repl(program: &Program, known: &[String]) -> SpidResult<()> {
 pub fn check_repl_in(program: &Program, known: &[String], source_file: &str) -> SpidResult<()> {
     let mut c = Checker::new(false, source_file);
     for n in known {
-        c.scopes[0].insert(
-            n.clone(),
+        let id = c.syms.intern(n);
+        c.globals.insert(
+            id,
             VarInfo {
                 is_const: false,
                 class: None,
@@ -662,10 +722,14 @@ impl Checker {
 
     fn new(is_main: bool, source_file: &str) -> Checker {
         Checker {
-            classes: HashMap::new(),
-            interfaces: HashMap::new(),
-            funcs: HashMap::new(),
-            scopes: vec![HashMap::new()],
+            syms: SymInterner::default(),
+            classes: FxHashMap::default(),
+            interfaces: FxHashMap::default(),
+            funcs: FxHashMap::default(),
+            globals: FxHashMap::default(),
+            globals_open: true,
+            ribs: Vec::with_capacity(64),
+            rib_marks: Vec::with_capacity(16),
             loop_depth: 0,
             fn_depth: 0,
             in_async: false,
@@ -674,24 +738,27 @@ impl Checker {
             current_ret: None,
             is_main,
             source_file: source_file.to_string(),
-            predeclared: HashSet::new(),
+            predeclared: FxHashSet::default(),
             warnings: Vec::new(),
-            enums: HashMap::new(),
-            variant_enum: HashMap::new(),
-            externals: HashSet::new(),
+            enums: FxHashMap::default(),
+            variant_enum: FxHashMap::default(),
+            externals: FxHashSet::default(),
             module_dirs: Vec::new(),
             type_params: Vec::new(),
-            unexported_module_names: HashMap::new(),
+            unexported_module_names: FxHashMap::default(),
             gui_handler_depth: 0,
-            narrowed: vec![HashMap::new()],
-            imported_funcs: HashMap::new(),
-            imported_ns_funcs: HashMap::new(),
-            ancestor_classes: HashMap::new(),
+            narrowed_ribs: Vec::with_capacity(32),
+            narrowed_marks: vec![0],
+            imported_funcs: FxHashMap::default(),
+            imported_ns_funcs: FxHashMap::default(),
+            ancestor_classes: FxHashMap::default(),
             expr_stmt_root: None,
             collect_errors: false,
             errors: Vec::new(),
             scope_slot_counts: vec![0],
             fn_scope_base: Vec::new(),
+            parsed_modules: crate::modules::ParsedModuleCache::default(),
+            decl_spans: FxHashMap::default(),
         }
     }
 
@@ -899,6 +966,7 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "gc_live_cells",
     // networking (src/stdlib/net.rs)
     "tcp_listen",
+    "tcp_listen_opts",
     "tcp_accept",
     "tcp_accept_timeout",
     "tls_listen",
@@ -946,6 +1014,10 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "http_read_request",
     "http_write_response",
     "http_write_response_chunk",
+    "http_respond_json",
+    "__http_serve_reactor",
+    "__http_text",
+    "__http_json",
     "http_fetch",
     "__http_fetch",
     "multipart_parse",
@@ -1026,37 +1098,15 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "ansi_strip",
 ];
 
-/// GUI natives (`spid3r gui`). Only known when the toolchain is built with the
-/// `gui` feature: without it, `gui_eval` & co. stay unknown names and a GUI
-/// program fails the semantic check with a clear diagnostic.
-#[cfg(feature = "gui")]
-const GUI_BUILTIN_FUNCTIONS: &[&str] = &[
-    "gui_eval",
-    "gui_set_html",
-    "gui_on",
-    "gui_emit",
-    "gui_title",
-    "gui_icon",
-    "gui_size",
-    "gui_min_size",
-    "gui_maximize",
-    "gui_fullscreen",
-    "gui_resizable",
-    "gui_decorations",
-    "gui_theme",
-    "gui_bg_color",
-    "gui_devtools",
-    "gui_cancel_close",
-    "gui_close",
-];
-
-/// GUI natives known to this build (empty without the `gui` feature).
-#[cfg(feature = "gui")]
+/// GUI natives known to this build (enabled when `feature = "gui"` or compiling
+/// for `wasm32` where `web/spid3r.js` bridges the DOM UI; empty on native
+/// headless `--no-default-features` builds).
+#[cfg(any(feature = "gui", target_arch = "wasm32"))]
 pub fn gui_builtins() -> &'static [&'static str] {
-    GUI_BUILTIN_FUNCTIONS
+    crate::stdlib::GUI_NATIVE_NAMES
 }
 
-#[cfg(not(feature = "gui"))]
+#[cfg(not(any(feature = "gui", target_arch = "wasm32")))]
 pub fn gui_builtins() -> &'static [&'static str] {
     &[]
 }
@@ -1366,9 +1416,12 @@ impl Checker {
                 }
             }
         };
-        for scope in self.scopes.iter().rev() {
-            for k in scope.keys() {
-                consider(k);
+        for (sym, _) in self.ribs.iter().rev() {
+            consider(self.syms.resolve(*sym));
+        }
+        if self.globals_open {
+            for sym in self.globals.keys() {
+                consider(self.syms.resolve(*sym));
             }
         }
         for k in self.funcs.keys() {
@@ -1404,10 +1457,64 @@ impl Checker {
         } else {
             let mut diag = self.err(span, format!("unknown name '{}'", name));
             if let Some(suggestion) = self.suggest_similar_name(name) {
-                diag = diag.with_help(format!("did you mean '{}'?", suggestion));
+                diag = diag
+                    .with_help(format!("did you mean '{}'?", suggestion))
+                    .with_fix(
+                        format!("Replace '{}' with '{}'", name, suggestion),
+                        span.clone(),
+                        suggestion,
+                    );
             }
             diag
         }
+    }
+
+    fn suggest_class_field(&self, cls: &str, name: &str) -> Option<String> {
+        let mut cands: Vec<String> = Vec::new();
+        let mut cur = Some(cls.to_string());
+        let mut depth = 0usize;
+        while let Some(cname) = cur {
+            if depth > 64 {
+                break;
+            }
+            depth += 1;
+            let Some(ci) = self.class_info(&cname) else {
+                break;
+            };
+            for f in ci.fields.keys() {
+                cands.push(f.clone());
+            }
+            cur = ci.parent.clone();
+        }
+        crate::diagnostics::suggest_best(name, cands.iter().map(String::as_str))
+    }
+
+    fn suggest_class_method(&self, cls: &str, name: &str) -> Option<String> {
+        let mut cands: Vec<String> = vec!["class_name".to_string()];
+        let mut cur = Some(cls.to_string());
+        let mut depth = 0usize;
+        while let Some(cname) = cur {
+            if depth > 64 {
+                break;
+            }
+            depth += 1;
+            let Some(ci) = self.class_info(&cname) else {
+                break;
+            };
+            for m in ci.methods.keys() {
+                cands.push(m.clone());
+            }
+            cur = ci.parent.clone();
+        }
+        crate::diagnostics::suggest_best(name, cands.iter().map(String::as_str))
+    }
+
+    fn dup_decl_err(&self, span: &Span, name: &str, msg: String) -> Diagnostic {
+        let mut d = self.err(span, msg);
+        if let Some(prev) = self.decl_spans.get(name) {
+            d = d.with_label(prev.clone(), format!("'{}' first declared here", name));
+        }
+        d
     }
 
     fn check_program(&mut self, program: &Program) -> SpidResult<()> {
@@ -1421,17 +1528,29 @@ impl Checker {
                 Stmt::Enum(e) => {
                     let self_named = e.variants.iter().any(|v| v.name == e.name);
                     if !self_named && !seen.insert(e.name.clone()) {
-                        return Err(
-                            self.err(&e.span, format!("enum '{}' is declared twice", e.name))
-                        );
+                        return Err(self.dup_decl_err(
+                            &e.span,
+                            &e.name,
+                            format!("enum '{}' is declared twice", e.name),
+                        ));
+                    }
+                    if !self_named {
+                        self.decl_spans
+                            .entry(e.name.clone())
+                            .or_insert_with(|| e.span.clone());
                     }
                     let mut names = Vec::new();
                     for v in &e.variants {
                         if !seen.insert(v.name.clone()) {
-                            return Err(
-                                self.err(&v.span, format!("'{}' is declared twice", v.name))
-                            );
+                            return Err(self.dup_decl_err(
+                                &v.span,
+                                &v.name,
+                                format!("'{}' is declared twice", v.name),
+                            ));
                         }
+                        self.decl_spans
+                            .entry(v.name.clone())
+                            .or_insert_with(|| v.span.clone());
                         names.push(v.name.clone());
                         self.variant_enum.insert(v.name.clone(), e.name.clone());
                         self.funcs.insert(
@@ -1476,8 +1595,15 @@ impl Checker {
                         return Err(self.err(&f.span, "a top-level function needs a name"));
                     }
                     if !seen.insert(name.clone()) {
-                        return Err(self.err(&f.span, format!("'{}' is declared twice", name)));
+                        return Err(self.dup_decl_err(
+                            &f.span,
+                            &name,
+                            format!("'{}' is declared twice", name),
+                        ));
                     }
+                    self.decl_spans
+                        .entry(name.clone())
+                        .or_insert_with(|| f.span.clone());
                     if f.params.iter().any(|p| p.name == "self") {
                         return Err(self.err(&f.span, "self is only allowed in methods"));
                     }
@@ -1528,7 +1654,7 @@ impl Checker {
                     // this name — catch the collision at the declaration, not
                     // silently at the overwrite. File-mode pass 1 runs before
                     // any import is processed, so scope[0] holds nothing here.
-                    if let Some(v) = self.scopes.last().and_then(|s| s.get(&name)) {
+                    if let Some(v) = self.current_scope_get(&name) {
                         if v.is_import {
                             return Err(self.err(
                                 &f.span,
@@ -1553,27 +1679,64 @@ impl Checker {
                 }
                 Stmt::Class(c) => {
                     if !seen.insert(c.name.clone()) {
-                        return Err(
-                            self.err(&c.span, format!("class '{}' is declared twice", c.name))
-                        );
+                        return Err(self.dup_decl_err(
+                            &c.span,
+                            &c.name,
+                            format!("class '{}' is declared twice", c.name),
+                        ));
                     }
+                    self.decl_spans
+                        .entry(c.name.clone())
+                        .or_insert_with(|| c.span.clone());
                 }
                 Stmt::Interface(i) => {
                     if !seen.insert(i.name.clone()) {
-                        return Err(
-                            self.err(&i.span, format!("interface '{}' is declared twice", i.name))
-                        );
+                        return Err(self.dup_decl_err(
+                            &i.span,
+                            &i.name,
+                            format!("interface '{}' is declared twice", i.name),
+                        ));
                     }
+                    self.decl_spans
+                        .entry(i.name.clone())
+                        .or_insert_with(|| i.span.clone());
                 }
-                Stmt::Let { name, span, .. } | Stmt::Const { name, span, .. }
-                    if name != "_" && !seen.insert(name.clone()) =>
-                {
-                    return Err(self.err(span, format!("'{}' is declared twice", name)));
+                Stmt::Let { name, span, .. } | Stmt::Const { name, span, .. } if name != "_" => {
+                    if !seen.insert(name.clone()) {
+                        return Err(self.dup_decl_err(
+                            span,
+                            name,
+                            format!("'{}' is declared twice", name),
+                        ));
+                    }
+                    self.decl_spans
+                        .entry(name.clone())
+                        .or_insert_with(|| span.clone());
                 }
                 _ => {}
             }
         }
-        let mut default_iface_methods: HashMap<String, Vec<FnProto>> = HashMap::new();
+        let mut default_iface_methods: FxHashMap<String, Vec<FnProto>> = FxHashMap::default();
+        // COMP-01: pre-parse all unique direct imports concurrently so both
+        // pass-1 type scanning and pass-2 value binding reuse cached ASTs.
+        let import_paths: Vec<std::path::PathBuf> = program
+            .stmts
+            .iter()
+            .filter_map(|s| match s {
+                Stmt::Import { path, span, .. } => {
+                    let src_file = if self.source_file.is_empty() {
+                        span.file.as_ref()
+                    } else {
+                        self.source_file.as_str()
+                    };
+                    crate::modules::resolve::resolve_module(src_file, path, &self.module_dirs)
+                        .ok()
+                        .map(|r| r.path)
+                }
+                _ => None,
+            })
+            .collect();
+        crate::modules::pre_parse_into_cache(&import_paths, &mut self.parsed_modules);
         for s in &program.stmts {
             if let Stmt::Import { path, alias, span } = s {
                 let selections = alias
@@ -1585,8 +1748,13 @@ impl Checker {
                 } else {
                     self.source_file.as_str()
                 };
-                let exports_res =
-                    crate::modules::module_exports_of_in(path, src_file, span, &self.module_dirs);
+                let exports_res = crate::modules::module_exports_of_in_cached(
+                    path,
+                    src_file,
+                    span,
+                    &self.module_dirs,
+                    &mut self.parsed_modules,
+                );
                 if let Err(ref e) = exports_res {
                     if e.message.contains("circular import") {
                         return Err(e.clone());
@@ -1598,7 +1766,7 @@ impl Checker {
                             if seen.contains(&i.name) || self.interfaces.contains_key(&i.name) {
                                 continue;
                             }
-                            let mut methods = HashMap::new();
+                            let mut methods = FxHashMap::default();
                             for (mname, params, ret, _) in &i.methods {
                                 methods.insert(mname.clone(), (params.len(), ret.clone()));
                             }
@@ -1678,7 +1846,7 @@ impl Checker {
         }
         for s in &program.stmts {
             if let Stmt::Interface(i) = s {
-                let mut methods = HashMap::new();
+                let mut methods = FxHashMap::default();
                 for (name, params, ret, span) in &i.methods {
                     if params.first().map(|p| p.name.as_str()) != Some("self") {
                         return Err(
@@ -1705,7 +1873,7 @@ impl Checker {
         // class registry
         for s in &program.stmts {
             if let Stmt::Class(c) = s {
-                let mut fields = HashMap::new();
+                let mut fields = FxHashMap::default();
                 for f in &c.fields {
                     if fields
                         .insert(f.name.clone(), (f.vis, f.ty.clone()))
@@ -1714,7 +1882,7 @@ impl Checker {
                         return Err(self.err(&f.span, format!("field '{}' declared twice", f.name)));
                     }
                 }
-                let mut methods = HashMap::new();
+                let mut methods = FxHashMap::default();
                 for m in &c.methods {
                     let name = m.name.clone().unwrap_or_default();
                     if methods
@@ -1793,7 +1961,7 @@ impl Checker {
         // Abstract contracts: every concrete class must implement the
         // abstract methods it inherits (walking up through intermediate
         // classes, which may implement some of them).
-        let mut class_spans: HashMap<String, Span> = HashMap::new();
+        let mut class_spans: FxHashMap<String, Span> = FxHashMap::default();
         for s in &program.stmts {
             if let Stmt::Class(c) = s {
                 class_spans.insert(c.name.clone(), c.span.clone());
@@ -1956,7 +2124,7 @@ impl Checker {
                     // spurious `unknown name` errors (LB-24).
                     match s {
                         Stmt::Let { name, span, .. } | Stmt::Const { name, span, .. }
-                            if !self.scopes.last().is_some_and(|sc| sc.contains_key(name)) =>
+                            if self.current_scope_get(name).is_none() =>
                         {
                             let _ = self.declare(
                                 name,
@@ -1996,6 +2164,44 @@ impl Checker {
         Ok(())
     }
 
+    #[inline]
+    fn scope_depth(&self) -> usize {
+        (self.globals_open as usize) + self.rib_marks.len()
+    }
+
+    #[inline]
+    fn current_scope_get(&self, name: &str) -> Option<&VarInfo> {
+        let id = self.syms.lookup(name)?;
+        if let Some(&mark) = self.rib_marks.last() {
+            for (sym, info) in self.ribs[mark..].iter().rev() {
+                if *sym == id {
+                    return Some(info);
+                }
+            }
+            None
+        } else if self.globals_open {
+            self.globals.get(&id)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn current_scope_insert(&mut self, name: &str, info: VarInfo) {
+        let id = self.syms.intern(name);
+        if let Some(&mark) = self.rib_marks.last() {
+            for (sym, slot) in self.ribs[mark..].iter_mut().rev() {
+                if *sym == id {
+                    *slot = info;
+                    return;
+                }
+            }
+            self.ribs.push((id, info));
+        } else if self.globals_open {
+            self.globals.insert(id, info);
+        }
+    }
+
     fn declare(&mut self, name: &str, span: &Span, mut info: VarInfo) -> SpidResult<()> {
         if name == "_" {
             self.alloc_local_slots(1, span)?;
@@ -2003,26 +2209,39 @@ impl Checker {
         }
         // The lint needs the declaration site; every caller already has it.
         info.decl = Some(span.clone());
-        let scope = self.scopes.last().unwrap();
-        if scope.contains_key(name) {
-            return Err(self.err(
-                span,
-                format!("'{}' is already declared in this scope", name),
-            ));
+        let id = self.syms.intern(name);
+        if let Some(&mark) = self.rib_marks.last() {
+            if self.ribs[mark..].iter().any(|(sym, _)| *sym == id) {
+                return Err(self.err(
+                    span,
+                    format!("'{}' is already declared in this scope", name),
+                ));
+            }
+            self.alloc_local_slots(1, span)?;
+            self.ribs.push((id, info));
+        } else if self.globals_open {
+            if self.globals.contains_key(&id) {
+                return Err(self.err(
+                    span,
+                    format!("'{}' is already declared in this scope", name),
+                ));
+            }
+            self.alloc_local_slots(1, span)?;
+            self.globals.insert(id, info);
         }
-        self.alloc_local_slots(1, span)?;
-        self.scopes
-            .last_mut()
-            .unwrap()
-            .insert(name.to_string(), info);
         Ok(())
     }
 
+    #[inline]
     fn lookup(&self, name: &str) -> Option<&VarInfo> {
-        for scope in self.scopes.iter().rev() {
-            if let Some(v) = scope.get(name) {
-                return Some(v);
+        let id = self.syms.lookup(name)?;
+        for (sym, info) in self.ribs.iter().rev() {
+            if *sym == id {
+                return Some(info);
             }
+        }
+        if self.globals_open {
+            return self.globals.get(&id);
         }
         None
     }
@@ -2073,11 +2292,11 @@ impl Checker {
     }
 
     fn class_info_from_decl(c: &crate::ast::ClassDecl) -> ClassInfo {
-        let mut fields = HashMap::new();
+        let mut fields = FxHashMap::default();
         for f in &c.fields {
             fields.insert(f.name.clone(), (f.vis, f.ty.clone()));
         }
-        let mut methods = HashMap::new();
+        let mut methods = FxHashMap::default();
         for m in &c.methods {
             let mname = m.name.clone().unwrap_or_default();
             methods.insert(
@@ -2367,46 +2586,95 @@ impl Checker {
     }
 
     fn push_scope(&mut self) {
-        self.scopes.push(HashMap::new());
-        self.narrowed.push(HashMap::new());
+        self.rib_marks.push(self.ribs.len());
+        self.narrowed_marks.push(self.narrowed_ribs.len());
         self.scope_slot_counts.push(0);
     }
 
+    #[inline]
+    fn push_narrowed_layer(&mut self, entries: &[(SymId, Ty)]) {
+        self.narrowed_marks.push(self.narrowed_ribs.len());
+        if !entries.is_empty() {
+            self.narrowed_ribs.extend_from_slice(entries);
+        }
+    }
+
+    #[inline]
+    fn pop_narrowed_layer(&mut self) {
+        if let Some(mark) = self.narrowed_marks.pop() {
+            self.narrowed_ribs.truncate(mark);
+        }
+    }
+
+    #[inline]
+    fn extend_top_narrowed(&mut self, entries: Vec<(SymId, Ty)>) {
+        for (id, ty) in entries {
+            self.set_narrowed_id(id, ty);
+        }
+    }
+
+    #[inline]
     fn lookup_narrowed(&self, name: &str) -> Option<Ty> {
-        for layer in self.narrowed.iter().rev() {
-            if let Some(t) = layer.get(name) {
-                return Some(t.clone());
+        if self.narrowed_ribs.is_empty() {
+            return None;
+        }
+        let id = self.syms.lookup(name)?;
+        for (sym, ty) in self.narrowed_ribs.iter().rev() {
+            if *sym == id {
+                return Some(ty.clone());
             }
         }
         None
     }
 
-    fn set_narrowed(&mut self, name: String, ty: Ty) {
-        if let Some(top) = self.narrowed.last_mut() {
-            top.insert(name, ty);
+    #[inline]
+    fn set_narrowed_id(&mut self, id: SymId, ty: Ty) {
+        if let Some(&mark) = self.narrowed_marks.last() {
+            for (sym, slot) in self.narrowed_ribs[mark..].iter_mut().rev() {
+                if *sym == id {
+                    *slot = ty;
+                    return;
+                }
+            }
+            self.narrowed_ribs.push((id, ty));
         }
     }
 
+    #[inline]
+    fn set_narrowed(&mut self, name: &str, ty: Ty) {
+        let id = self.syms.intern(name);
+        self.set_narrowed_id(id, ty);
+    }
+
     fn clear_narrowed(&mut self, name: &str) {
-        for layer in &mut self.narrowed {
-            layer.remove(name);
+        if self.narrowed_ribs.is_empty() {
+            return;
+        }
+        let Some(id) = self.syms.lookup(name) else {
+            return;
+        };
+        for (sym, _) in &mut self.narrowed_ribs {
+            if *sym == id {
+                *sym = TOMBSTONE_SYM;
+            }
         }
     }
 
     fn invalidate_incompatible_narrowed(&mut self, name: &str, got: &Ty) {
-        let drop_layers: Vec<usize> = self
-            .narrowed
+        if self.narrowed_ribs.is_empty() {
+            return;
+        }
+        let Some(id) = self.syms.lookup(name) else {
+            return;
+        };
+        let drop_indices: Vec<usize> = self
+            .narrowed_ribs
             .iter()
             .enumerate()
-            .filter_map(|(i, layer)| {
-                layer
-                    .get(name)
-                    .is_some_and(|prev| !self.assignable(got, prev))
-                    .then_some(i)
-            })
+            .filter_map(|(i, (sym, prev))| (*sym == id && !self.assignable(got, prev)).then_some(i))
             .collect();
-        for i in drop_layers {
-            self.narrowed[i].remove(name);
+        for i in drop_indices {
+            self.narrowed_ribs[i].0 = TOMBSTONE_SYM;
         }
     }
 
@@ -2509,7 +2777,7 @@ impl Checker {
         Ok(())
     }
 
-    fn extract_null_guards(&self, cond: &Expr) -> (HashMap<String, Ty>, HashMap<String, Ty>) {
+    fn extract_null_guards(&self, cond: &Expr) -> NarrowGuardPairs {
         match cond {
             Expr::Binary { op, l, r, .. } if matches!(op, BinOp::Ne | BinOp::Eq) => {
                 let ident = match (&**l, &**r) {
@@ -2519,18 +2787,15 @@ impl Checker {
                     _ => None,
                 };
                 if let Some(name) = ident {
-                    let base = self.declared_or_narrowed_ty(name);
-                    let non_null = Self::non_null_ty(&base);
-                    let mut t_map = HashMap::new();
-                    let mut f_map = HashMap::new();
-                    if *op == BinOp::Ne {
-                        t_map.insert(name.to_string(), non_null);
-                        f_map.insert(name.to_string(), Ty::Null);
-                    } else {
-                        t_map.insert(name.to_string(), Ty::Null);
-                        f_map.insert(name.to_string(), non_null);
+                    if let Some(id) = self.syms.lookup(name) {
+                        let base = self.declared_or_narrowed_ty(name);
+                        let non_null = Self::non_null_ty(&base);
+                        if *op == BinOp::Ne {
+                            return (vec![(id, non_null)], vec![(id, Ty::Null)]);
+                        } else {
+                            return (vec![(id, Ty::Null)], vec![(id, non_null)]);
+                        }
                     }
-                    return (t_map, f_map);
                 }
                 // LB-56: narrow `type_of(x) == "list"` (and other runtime type tags).
                 let tag_guard = match (
@@ -2552,42 +2817,40 @@ impl Checker {
                             None
                         }
                     });
-                    if let Some(narrow_ty) = narrow_ty {
-                        let mut t_map = HashMap::new();
-                        let mut f_map = HashMap::new();
+                    if let (Some(narrow_ty), Some(id)) = (narrow_ty, self.syms.lookup(name)) {
+                        let mut t_map = Vec::with_capacity(1);
+                        let mut f_map = Vec::with_capacity(1);
                         if *op == BinOp::Eq {
-                            t_map.insert(name.to_string(), narrow_ty.clone());
+                            t_map.push((id, narrow_ty.clone()));
                             if narrow_ty == Ty::Null {
                                 let base = self.declared_or_narrowed_ty(name);
-                                f_map.insert(name.to_string(), Self::non_null_ty(&base));
+                                f_map.push((id, Self::non_null_ty(&base)));
                             }
                         } else {
-                            f_map.insert(name.to_string(), narrow_ty.clone());
+                            f_map.push((id, narrow_ty.clone()));
                             if narrow_ty == Ty::Null {
                                 let base = self.declared_or_narrowed_ty(name);
-                                t_map.insert(name.to_string(), Self::non_null_ty(&base));
+                                t_map.push((id, Self::non_null_ty(&base)));
                             }
                         }
                         return (t_map, f_map);
                     }
                 }
-                (HashMap::new(), HashMap::new())
+                (Vec::new(), Vec::new())
             }
             Expr::Call { callee, args, .. } => {
                 if let Expr::Ident(fname, _) = &**callee {
                     if fname == "is_null" && args.len() == 1 {
                         if let Expr::Ident(name, _) = &args[0] {
-                            let base = self.declared_or_narrowed_ty(name);
-                            let non_null = Self::non_null_ty(&base);
-                            let mut t_map = HashMap::new();
-                            let mut f_map = HashMap::new();
-                            t_map.insert(name.clone(), Ty::Null);
-                            f_map.insert(name.clone(), non_null);
-                            return (t_map, f_map);
+                            if let Some(id) = self.syms.lookup(name) {
+                                let base = self.declared_or_narrowed_ty(name);
+                                let non_null = Self::non_null_ty(&base);
+                                return (vec![(id, Ty::Null)], vec![(id, non_null)]);
+                            }
                         }
                     }
                 }
-                (HashMap::new(), HashMap::new())
+                (Vec::new(), Vec::new())
             }
             Expr::Unary {
                 op: UnOp::Not,
@@ -2606,7 +2869,7 @@ impl Checker {
                 let (mut lt, _) = self.extract_null_guards(l);
                 let (rt, _) = self.extract_null_guards(r);
                 lt.extend(rt);
-                (lt, HashMap::new())
+                (lt, Vec::new())
             }
             Expr::Logical {
                 op: LogOp::Or,
@@ -2617,9 +2880,9 @@ impl Checker {
                 let (_, mut lf) = self.extract_null_guards(l);
                 let (_, rf) = self.extract_null_guards(r);
                 lf.extend(rf);
-                (HashMap::new(), lf)
+                (Vec::new(), lf)
             }
-            _ => (HashMap::new(), HashMap::new()),
+            _ => (Vec::new(), Vec::new()),
         }
     }
 
@@ -2677,46 +2940,75 @@ impl Checker {
     }
 
     /// Record that `name` was read, so the unused-* lints stay quiet.
+    #[inline]
     fn mark_used(&mut self, name: &str) {
-        for scope in self.scopes.iter_mut().rev() {
-            if let Some(v) = scope.get_mut(name) {
-                v.used = true;
+        let Some(id) = self.syms.lookup(name) else {
+            return;
+        };
+        for (sym, info) in self.ribs.iter_mut().rev() {
+            if *sym == id {
+                info.used = true;
                 return;
+            }
+        }
+        if self.globals_open {
+            if let Some(v) = self.globals.get_mut(&id) {
+                v.used = true;
             }
         }
     }
 
-    fn pop_scope(&mut self) {
-        let _ = self.narrowed.pop();
-        let _ = self.scope_slot_counts.pop();
-        let scope = match self.scopes.pop() {
-            Some(s) => s,
-            None => return,
+    fn emit_unused_warning(&mut self, sym: SymId, info: VarInfo, top_level: bool) {
+        let name = self.syms.resolve(sym);
+        if info.used || name.starts_with('_') || (info.kind == BindKind::Import && !top_level) {
+            return;
+        }
+        let Some(span) = info.decl else {
+            return;
         };
-        // Scope 0 is the file's top level: a private global may be used from
-        // another module, and a public one is an export, so only unused
-        // *imports* are worth reporting there.
-        let top_level = self.scopes.is_empty();
-        for (name, info) in scope {
-            if info.used || name.starts_with('_') || info.kind == BindKind::Import && !top_level {
-                continue;
+        let (lint, what) = match info.kind {
+            BindKind::Param => (Lint::UnusedParameter, "parameter"),
+            BindKind::Import => (Lint::UnusedImport, "import"),
+            BindKind::Local => (Lint::UnusedVariable, "variable"),
+        };
+        if top_level && info.kind != BindKind::Import {
+            return;
+        }
+        let msg = format!("unused {} '{}'", what, name);
+        self.warnings.push(Diagnostic::warning(lint, span, msg));
+    }
+
+    fn pop_scope(&mut self) {
+        self.pop_narrowed_layer();
+        let _ = self.scope_slot_counts.pop();
+        if let Some(mark) = self.rib_marks.pop() {
+            let mut idx = mark;
+            while idx < self.ribs.len() {
+                let sym = self.ribs[idx].0;
+                let info = &self.ribs[idx].1;
+                if !info.used
+                    && info.kind != BindKind::Import
+                    && info.decl.is_some()
+                    && !self.syms.resolve(sym).starts_with('_')
+                {
+                    let (lint, what) = match info.kind {
+                        BindKind::Param => (Lint::UnusedParameter, "parameter"),
+                        BindKind::Import => (Lint::UnusedImport, "import"),
+                        BindKind::Local => (Lint::UnusedVariable, "variable"),
+                    };
+                    let span = info.decl.clone().unwrap();
+                    let msg = format!("unused {} '{}'", what, self.syms.resolve(sym));
+                    self.warnings.push(Diagnostic::warning(lint, span, msg));
+                }
+                idx += 1;
             }
-            let Some(span) = info.decl.clone() else {
-                continue;
-            };
-            let (lint, what) = match info.kind {
-                BindKind::Param => (Lint::UnusedParameter, "parameter"),
-                BindKind::Import => (Lint::UnusedImport, "import"),
-                BindKind::Local => (Lint::UnusedVariable, "variable"),
-            };
-            if top_level && info.kind != BindKind::Import {
-                continue;
+            self.ribs.truncate(mark);
+        } else if self.globals_open {
+            self.globals_open = false;
+            let globals = std::mem::take(&mut self.globals);
+            for (sym, info) in globals {
+                self.emit_unused_warning(sym, info, true);
             }
-            self.warnings.push(Diagnostic::warning(
-                lint,
-                span,
-                format!("unused {} '{}'", what, name),
-            ));
         }
     }
 
@@ -2749,7 +3041,7 @@ impl Checker {
                     // spurious `unknown name` errors (LB-24).
                     match s {
                         Stmt::Let { name, span, .. } | Stmt::Const { name, span, .. }
-                            if !self.scopes.last().is_some_and(|sc| sc.contains_key(name)) =>
+                            if self.current_scope_get(name).is_none() =>
                         {
                             let _ = self.declare(
                                 name,
@@ -2809,13 +3101,15 @@ impl Checker {
                 Ok(())
             }
             Stmt::Import { path, alias, span } => {
-                let (names, unexported, mod_funcs) = crate::modules::module_info_with_funcs_in(
-                    path,
-                    &self.source_file,
-                    span,
-                    &self.module_dirs,
-                )?;
-                let mut func_map: HashMap<String, FuncInfo> = HashMap::new();
+                let (names, unexported, mod_funcs) =
+                    crate::modules::module_info_with_funcs_in_cached(
+                        path,
+                        &self.source_file,
+                        span,
+                        &self.module_dirs,
+                        &mut self.parsed_modules,
+                    )?;
+                let mut func_map: FxHashMap<String, FuncInfo> = FxHashMap::default();
                 for f in &mod_funcs {
                     if let Some(fname) = &f.name {
                         func_map.insert(fname.clone(), Self::func_info_from_proto(f));
@@ -2853,9 +3147,7 @@ impl Checker {
                             ));
                         };
                         let local_here = self
-                            .scopes
-                            .last()
-                            .and_then(|s| s.get(&local_name))
+                            .current_scope_get(&local_name)
                             .map(|v| !v.is_import)
                             .unwrap_or(false);
                         if local_here && !self.predeclared.contains(&local_name) {
@@ -2864,7 +3156,7 @@ impl Checker {
                                 format!("import '{}' shadows a local binding", local_name),
                             ));
                         }
-                        if let Some(v) = self.scopes.last().and_then(|s| s.get(&local_name)) {
+                        if let Some(v) = self.current_scope_get(&local_name) {
                             if v.is_import {
                                 return Err(self.err(
                                     span,
@@ -2875,9 +3167,8 @@ impl Checker {
                                 ));
                             }
                         }
-                        let scope = self.scopes.last_mut().unwrap();
-                        scope.insert(
-                            local_name,
+                        self.current_scope_insert(
+                            &local_name,
                             VarInfo {
                                 is_const,
                                 class: None,
@@ -2891,9 +3182,7 @@ impl Checker {
                     }
                 } else if let Some(alias_name) = alias {
                     let local_here = self
-                        .scopes
-                        .last()
-                        .and_then(|s| s.get(alias_name))
+                        .current_scope_get(alias_name)
                         .map(|v| !v.is_import)
                         .unwrap_or(false);
                     if local_here && !self.predeclared.contains(alias_name) {
@@ -2902,7 +3191,7 @@ impl Checker {
                             format!("import '{}' shadows a local binding", alias_name),
                         ));
                     }
-                    if let Some(v) = self.scopes.last().and_then(|s| s.get(alias_name)) {
+                    if let Some(v) = self.current_scope_get(alias_name) {
                         if v.is_import {
                             return Err(self.err(
                                 span,
@@ -2921,9 +3210,8 @@ impl Checker {
                         .filter(|(_, is_const)| *is_const)
                         .map(|(n, _)| n.clone())
                         .collect();
-                    let scope = self.scopes.last_mut().unwrap();
-                    scope.insert(
-                        alias_name.clone(),
+                    self.current_scope_insert(
+                        alias_name,
                         VarInfo {
                             is_const: true,
                             class: None,
@@ -2948,9 +3236,7 @@ impl Checker {
                         // Collision detection against a same-named LOCAL binding
                         // in this scope.
                         let local_here = self
-                            .scopes
-                            .last()
-                            .and_then(|s| s.get(&n))
+                            .current_scope_get(&n)
                             .map(|v| !v.is_import)
                             .unwrap_or(false);
                         if local_here && !self.predeclared.contains(&n) {
@@ -2959,7 +3245,7 @@ impl Checker {
                             );
                         }
                         // Collision detection against an existing IMPORT binding in this scope.
-                        if let Some(v) = self.scopes.last().and_then(|s| s.get(&n)) {
+                        if let Some(v) = self.current_scope_get(&n) {
                             if v.is_import {
                                 return Err(self.err(
                                     span,
@@ -2970,9 +3256,8 @@ impl Checker {
                                 ));
                             }
                         }
-                        let scope = self.scopes.last_mut().unwrap();
-                        scope.insert(
-                            n,
+                        self.current_scope_insert(
+                            &n,
                             VarInfo {
                                 is_const,
                                 class: None,
@@ -3000,7 +3285,7 @@ impl Checker {
                     // overwrote this chunk's pass-1 pre-declaration (probe
                     // p09); the REPL case is caught at pass 1. Ordinary
                     // nested-scope shadowing stays legal, exactly like `let`.
-                    if let Some(v) = self.scopes.last().and_then(|s| s.get(name)) {
+                    if let Some(v) = self.current_scope_get(name) {
                         if v.is_import {
                             return Err(self.err(
                                 &f.span,
@@ -3009,7 +3294,7 @@ impl Checker {
                         }
                     }
                 }
-                if self.scopes.len() == 1 {
+                if self.scope_depth() == 1 {
                     if let Some(name) = &f.name {
                         // BUG-43: exported `public fn` in non-entry library modules
                         // (e.g. `ui.list`, `state.set`) form a namespaced module API
@@ -3025,7 +3310,7 @@ impl Checker {
                         }
                     }
                 }
-                if self.scopes.len() > 1 {
+                if self.scope_depth() > 1 {
                     if let Some(name) = &f.name {
                         self.declare(
                             name,
@@ -3055,9 +3340,9 @@ impl Checker {
                 // checker accepts it and the VM compiler then panics on a
                 // `break` bound for an enclosing loop it cannot see).
                 let was_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
-                self.fn_scope_base.push(self.scopes.len());
+                self.fn_scope_base.push(self.scope_depth());
                 self.push_scope();
-                let mut names = HashSet::new();
+                let mut names = FxHashSet::default();
                 if f.params.len() > 255 {
                     return Err(self.err(&f.span, "too many parameters in one function (max 255)"));
                 }
@@ -3172,7 +3457,7 @@ impl Checker {
                     self.in_async = m.is_async;
                     // Fresh loop context per method body (see Stmt::Fn).
                     let was_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
-                    self.fn_scope_base.push(self.scopes.len());
+                    self.fn_scope_base.push(self.scope_depth());
                     self.push_scope();
                     self.type_params.push(m.type_params.clone());
                     let is_ctor = m.name.as_deref() == Some("new");
@@ -3337,7 +3622,7 @@ impl Checker {
                 // F12: a local binding may not shadow an imported binding in
                 // the same scope (the import-then-local direction; the local-
                 // then-import direction is diagnosed at the import itself).
-                if let Some(v) = self.scopes.last().and_then(|s| s.get(name)) {
+                if let Some(v) = self.current_scope_get(name) {
                     if v.is_import {
                         return Err(self
                             .err(
@@ -3383,11 +3668,11 @@ impl Checker {
                             _ => matches!(v, Expr::Propagate(..)),
                         };
                         if infer_narrow {
-                            self.set_narrowed(name.clone(), vt);
+                            self.set_narrowed(name, vt);
                         }
                     } else if let Some(ref dt) = declared_ty {
                         if matches!(dt, Ty::Nullable(_) | Ty::Union(_)) && vt != Ty::Any {
-                            self.set_narrowed(name.clone(), vt);
+                            self.set_narrowed(name, vt);
                         }
                     }
                 }
@@ -3420,7 +3705,7 @@ impl Checker {
                     }
                 }
                 // F12: same-scope import collision, as in Stmt::Let.
-                if let Some(v) = self.scopes.last().and_then(|s| s.get(name)) {
+                if let Some(v) = self.current_scope_get(name) {
                     if v.is_import {
                         return Err(self
                             .err(
@@ -3453,7 +3738,7 @@ impl Checker {
                         vt,
                         Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Null | Ty::Coll(_, _)
                     ) {
-                        self.set_narrowed(name.clone(), vt);
+                        self.set_narrowed(name, vt);
                     }
                 }
                 Ok(())
@@ -3467,33 +3752,31 @@ impl Checker {
             } => {
                 self.check_expr(cond)?;
                 let (true_map, mut false_map) = self.extract_null_guards(cond);
-                self.narrowed.push(true_map);
+                self.push_narrowed_layer(&true_map);
                 let r_then = self.check_block(then);
-                self.narrowed.pop();
+                self.pop_narrowed_layer();
                 r_then?;
                 for (c, b) in elifs {
-                    self.narrowed.push(false_map.clone());
+                    self.push_narrowed_layer(&false_map);
                     let r_c = self.check_expr(c);
                     let (c_true, c_false) = self.extract_null_guards(c);
-                    self.narrowed.pop();
+                    self.pop_narrowed_layer();
                     r_c?;
                     let mut branch_map = false_map.clone();
                     branch_map.extend(c_true);
-                    self.narrowed.push(branch_map);
+                    self.push_narrowed_layer(&branch_map);
                     let r_b = self.check_block(b);
-                    self.narrowed.pop();
+                    self.pop_narrowed_layer();
                     r_b?;
                     false_map.extend(c_false);
                 }
                 if let Some(b) = els {
-                    self.narrowed.push(false_map.clone());
+                    self.push_narrowed_layer(&false_map);
                     let r_els = self.check_block(b);
-                    self.narrowed.pop();
+                    self.pop_narrowed_layer();
                     r_els?;
                 } else if Self::block_always_diverges(then) && elifs.is_empty() {
-                    if let Some(top) = self.narrowed.last_mut() {
-                        top.extend(false_map);
-                    }
+                    self.extend_top_narrowed(false_map);
                 }
                 Ok(())
             }
@@ -3501,9 +3784,9 @@ impl Checker {
                 self.check_expr(cond)?;
                 let (true_map, _) = self.extract_null_guards(cond);
                 self.loop_depth += 1;
-                self.narrowed.push(true_map);
+                self.push_narrowed_layer(&true_map);
                 let r = self.check_block(body);
-                self.narrowed.pop();
+                self.pop_narrowed_layer();
                 self.loop_depth -= 1;
                 r
             }
@@ -3699,7 +3982,7 @@ impl Checker {
                         },
                     )?;
                     if let Some(tt) = thrown_ty {
-                        self.set_narrowed(cc.name.clone(), tt);
+                        self.set_narrowed(&cc.name, tt);
                     }
                     let r = self.check_stmts(&cc.body.stmts);
                     self.pop_scope();
@@ -3913,14 +4196,24 @@ impl Checker {
     /// and a missing `else` contributes `null`.
     fn branch_type(&self, cond: &Expr, then: &Block, els: Option<&Block>) -> Ty {
         let (true_map, false_map) = self.extract_null_guards(cond);
+        let lookup_guard = |entries: &[(SymId, Ty)], name: &str| -> Option<Ty> {
+            let id = self.syms.lookup(name)?;
+            entries
+                .iter()
+                .rev()
+                .find(|(s, _)| *s == id)
+                .map(|(_, t)| t.clone())
+        };
         let a = match then.stmts.last() {
-            Some(Stmt::Expr(Expr::Ident(n, _))) if true_map.contains_key(n) => true_map[n].clone(),
+            Some(Stmt::Expr(Expr::Ident(n, _))) => {
+                lookup_guard(&true_map, n).unwrap_or_else(|| block_value_type(self, then))
+            }
             _ => block_value_type(self, then),
         };
         let b = match els {
             Some(b_blk) => match b_blk.stmts.last() {
-                Some(Stmt::Expr(Expr::Ident(n, _))) if false_map.contains_key(n) => {
-                    false_map[n].clone()
+                Some(Stmt::Expr(Expr::Ident(n, _))) => {
+                    lookup_guard(&false_map, n).unwrap_or_else(|| block_value_type(self, b_blk))
                 }
                 _ => block_value_type(self, b_blk),
             },
@@ -4178,7 +4471,7 @@ impl Checker {
                 if let Expr::Ident(name, _) = &**callee {
                     if let Some(fi) = self.funcs.get(name) {
                         if !type_args.is_empty() && type_args.len() == fi.type_params.len() {
-                            let subst: HashMap<String, Ty> = fi
+                            let subst: FxHashMap<String, Ty> = fi
                                 .type_params
                                 .iter()
                                 .zip(type_args.iter())
@@ -4579,7 +4872,7 @@ impl Checker {
         Ok(())
     }
 
-    fn resolve_type_with_subst(&self, t: &TypeExpr, subst: &HashMap<String, Ty>) -> Ty {
+    fn resolve_type_with_subst(&self, t: &TypeExpr, subst: &FxHashMap<String, Ty>) -> Ty {
         if t.union.is_empty() && t.args.is_empty() {
             if let Some(bound_ty) = subst.get(&t.name) {
                 return if t.nullable {
@@ -4624,12 +4917,12 @@ impl Checker {
         tbounds: &[Option<String>],
         type_args: &[TypeExpr],
         span: &Span,
-    ) -> SpidResult<HashMap<String, Ty>> {
+    ) -> SpidResult<FxHashMap<String, Ty>> {
         for ta in type_args {
             self.check_type_expr(ta)?;
         }
         if type_args.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(FxHashMap::default());
         }
         if tparams.len() != type_args.len() {
             return Err(self.err(
@@ -4643,7 +4936,7 @@ impl Checker {
                 ),
             ));
         }
-        let mut subst = HashMap::new();
+        let mut subst = FxHashMap::default();
         for (i, (tp, ta)) in tparams.iter().zip(type_args.iter()).enumerate() {
             let resolved = self.resolve_type(ta);
             if let Some(Some(bound)) = tbounds.get(i) {
@@ -4715,7 +5008,23 @@ impl Checker {
         {
             Ok(())
         } else {
-            Err(self.err(span, format!("unknown type '{}'", name)))
+            let mut diag = self.err(span, format!("unknown type '{}'", name));
+            let cands = TYPES
+                .iter()
+                .copied()
+                .chain(self.classes.keys().map(String::as_str))
+                .chain(self.interfaces.keys().map(String::as_str))
+                .chain(self.enums.keys().map(String::as_str));
+            if let Some(suggestion) = crate::diagnostics::suggest_best(name, cands) {
+                diag = diag
+                    .with_help(format!("did you mean type '{}'?", suggestion))
+                    .with_fix(
+                        format!("Replace type '{}' with '{}'", name, suggestion),
+                        span.clone(),
+                        suggestion,
+                    );
+            }
+            Err(diag)
         }
     }
 
@@ -4745,14 +5054,14 @@ impl Checker {
                     }
                 }
                 let (true_map, false_map) = self.extract_null_guards(cond);
-                self.narrowed.push(true_map);
+                self.push_narrowed_layer(&true_map);
                 let r_then = self.check_block(then);
-                self.narrowed.pop();
+                self.pop_narrowed_layer();
                 r_then?;
                 if let Some(b) = els {
-                    self.narrowed.push(false_map);
+                    self.push_narrowed_layer(&false_map);
                     let r_els = self.check_block(b);
-                    self.narrowed.pop();
+                    self.pop_narrowed_layer();
                     r_els?;
                 }
                 Ok(())
@@ -4774,7 +5083,7 @@ impl Checker {
                     let base = self.declared_or_narrowed_ty(name);
                     let nn = Self::non_null_ty(&base);
                     if nn != Ty::Any {
-                        self.set_narrowed(name.clone(), nn);
+                        self.set_narrowed(name, nn);
                     }
                 }
                 Ok(())
@@ -4847,9 +5156,9 @@ impl Checker {
                 // never bound to a loop outside the literal (see the Stmt::Fn
                 // path for the full rationale).
                 let was_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
-                self.fn_scope_base.push(self.scopes.len());
+                self.fn_scope_base.push(self.scope_depth());
                 self.push_scope();
-                let mut names = HashSet::new();
+                let mut names = FxHashSet::default();
                 if f.params.len() > 255 {
                     return Err(self.err(&f.span, "too many parameters in one function (max 255)"));
                 }
@@ -4964,7 +5273,7 @@ impl Checker {
                             if compound_op.is_none() {
                                 self.invalidate_incompatible_narrowed(name, &got);
                                 if matches!(t, Ty::Nullable(_) | Ty::Union(_)) && got != Ty::Any {
-                                    self.set_narrowed(name.clone(), got);
+                                    self.set_narrowed(name, got);
                                 } else {
                                     self.clear_narrowed(name);
                                 }
@@ -5033,10 +5342,20 @@ impl Checker {
                                     }
                                 }
                                 None => {
-                                    return Err(self.err(
+                                    let mut d = self.err(
                                         span,
                                         format!("class '{}' has no field '{}'", c, name),
-                                    ))
+                                    );
+                                    if let Some(s) = self.suggest_class_field(&c, name) {
+                                        d = d
+                                            .with_help(format!("did you mean field '{}'?", s))
+                                            .with_fix(
+                                                format!("Replace field '{}' with '{}'", name, s),
+                                                span.clone(),
+                                                s,
+                                            );
+                                    }
+                                    return Err(d);
                                 }
                             }
                         }
@@ -5244,10 +5563,17 @@ impl Checker {
                             } else {
                                 format!("{} to {} argument(s)", fi.min_arity, fi.arity)
                             };
-                            return Err(self.err(
+                            let mut d = self.err(
                                 span,
                                 format!("{} expects {}, got {}", name, want, args.len()),
-                            ));
+                            );
+                            if let Some(decl) = self.decl_spans.get(name) {
+                                d = d.with_label(
+                                    decl.clone(),
+                                    format!("'{}' defined here with {}", name, want),
+                                );
+                            }
+                            return Err(d);
                         }
                         for (i, a) in args.iter().enumerate() {
                             if let Some(Some(pt)) = fi.params.get(i) {
@@ -5258,7 +5584,7 @@ impl Checker {
                                 };
                                 let got = self.type_of(a);
                                 if !self.assignable(&got, &want) {
-                                    return Err(self.err(
+                                    let mut d = self.err(
                                         a.span(),
                                         format!(
                                             "argument {} of '{}' expects {}, got {}",
@@ -5267,7 +5593,14 @@ impl Checker {
                                             want.name(),
                                             got.name()
                                         ),
-                                    ));
+                                    );
+                                    if let Some(decl) = self.decl_spans.get(name) {
+                                        d = d.with_label(
+                                            decl.clone(),
+                                            format!("'{}' defined here", name),
+                                        );
+                                    }
+                                    return Err(d);
                                 }
                             }
                         }
@@ -5476,10 +5809,18 @@ impl Checker {
                                     ));
                                 }
                             } else {
-                                return Err(self.err(
-                                    span,
-                                    format!("class '{}' has no method '{}'", cls, name),
-                                ));
+                                let mut d = self
+                                    .err(span, format!("class '{}' has no method '{}'", cls, name));
+                                if let Some(s) = self.suggest_class_method(&cls, name) {
+                                    d = d
+                                        .with_help(format!("did you mean method '{}'?", s))
+                                        .with_fix(
+                                            format!("Replace method '{}' with '{}'", name, s),
+                                            span.clone(),
+                                            s,
+                                        );
+                                }
+                                return Err(d);
                             }
                         }
                     }
@@ -5623,10 +5964,20 @@ impl Checker {
                                 }
                             }
                             None => {
-                                return Err(self.err(
+                                let mut d = self.err(
                                     fspan,
                                     format!("class '{}' has no field '{}'", cls, fname),
-                                ))
+                                );
+                                if let Some(s) = self.suggest_class_field(&cls, fname) {
+                                    d = d
+                                        .with_help(format!("did you mean field '{}'?", s))
+                                        .with_fix(
+                                            format!("Replace field '{}' with '{}'", fname, s),
+                                            fspan.clone(),
+                                            s,
+                                        );
+                                }
+                                return Err(d);
                             }
                         }
                         recv_class = self
@@ -6090,5 +6441,171 @@ impl Checker {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn comp01_sym_interner_and_flat_rib_scopes_preserve_shadowing_and_lints() {
+        let src = r#"
+fn helper(used_p: int, unused_p: int) -> int {
+    let x: int? = null;
+    let total = used_p;
+    if (x != null) {
+        let shadow = x + 1;
+        total = total + shadow;
+    } else {
+        let dead_local = 42;
+        if (total > 0) {
+            let total = 99;
+            return total;
+        }
+    }
+    x = 7;
+    if (x != null) {
+        x = null;
+    }
+    return total;
+}
+fn main() {
+    let _ = helper(1, 2);
+}
+"#;
+        let prog = crate::parser::parse_file(src, Arc::from("comp01_scope.matrix")).unwrap();
+        let warnings = check_file_with_warnings(&prog, true, "comp01_scope.matrix").unwrap();
+        let msgs: Vec<String> = warnings.iter().map(|w| w.message.clone()).collect();
+        assert!(
+            msgs.iter()
+                .any(|m| m.contains("unused parameter 'unused_p'")),
+            "expected unused parameter lint, got: {:?}",
+            msgs
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| m.contains("unused variable 'dead_local'")),
+            "expected unused local lint, got: {:?}",
+            msgs
+        );
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| m.contains("'total'") || m.contains("'used_p'")),
+            "used bindings must not warn, got: {:?}",
+            msgs
+        );
+    }
+
+    #[test]
+    fn comp01_flat_narrowing_clears_and_invalidates_across_assignments() {
+        let src = r#"
+fn f(x: int?) -> int {
+    if (x != null) {
+        let a: int = x;
+        x = null;
+        return a;
+    }
+    return 0;
+}
+fn main() { let _ = f(1); }
+"#;
+        let prog = crate::parser::parse_file(src, Arc::from("comp01_narrow_ok.matrix")).unwrap();
+        check(&prog, true).expect("valid narrowed use before reset must pass");
+
+        let bad = r#"
+fn f(x: int?) -> int {
+    if (x != null) {
+        x = null;
+        let a: int = x;
+        return a;
+    }
+    return 0;
+}
+fn main() { let _ = f(1); }
+"#;
+        let bad_prog =
+            crate::parser::parse_file(bad, Arc::from("comp01_narrow_bad.matrix")).unwrap();
+        let err =
+            check(&bad_prog, true).expect_err("reassignment to null must invalidate narrowing");
+        assert!(
+            err.message.contains("type mismatch"),
+            "unexpected diagnostic: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn dx01_secondary_labels_fixits_and_suggestions() {
+        // 1. Secondary declaration label on duplicate function & arity mismatch
+        let dup_src = "fn foo() {}\nfn foo() {}\nfn main() {}\n";
+        let dup_prog = crate::parser::parse_file(dup_src, Arc::from("dup.matrix")).unwrap();
+        let dup_err = check(&dup_prog, true).unwrap_err();
+        assert_eq!(dup_err.labels().len(), 1);
+        assert_eq!(dup_err.labels()[0].span.line, 1);
+        let dup_json = dup_err.to_json();
+        assert!(
+            dup_json.contains("\"labels\":[{\"file\":\"dup.matrix\""),
+            "{dup_json}"
+        );
+
+        let arity_src = "fn add(a: int, b: int) -> int { return a + b; }\nfn main() { add(1); }\n";
+        let arity_prog = crate::parser::parse_file(arity_src, Arc::from("arity.matrix")).unwrap();
+        let arity_err = check(&arity_prog, true).unwrap_err();
+        assert_eq!(arity_err.labels().len(), 1);
+        assert_eq!(arity_err.labels()[0].span.line, 1);
+
+        // 2. Edit-distance suggestion + FixIt on unknown identifier, type, field, method
+        let id_src = "fn main() { let count = 1; println(cunt); }\n";
+        let id_prog = crate::parser::parse_file(id_src, Arc::from("id.matrix")).unwrap();
+        let id_err = check(&id_prog, true).unwrap_err();
+        assert_eq!(id_err.fix().map(|f| f.replacement.as_str()), Some("count"));
+        assert!(id_err.to_json().contains("\"replacement\":\"count\""));
+
+        let ty_src = "fn main() { let s: strng = \"hi\"; }\n";
+        let ty_prog = crate::parser::parse_file(ty_src, Arc::from("ty.matrix")).unwrap();
+        let ty_err = check(&ty_prog, true).unwrap_err();
+        assert_eq!(ty_err.fix().map(|f| f.replacement.as_str()), Some("string"));
+
+        let cls_src = r#"
+class Boxed {
+    public let value: int;
+    fn new(v: int) { self.value = v; }
+    public fn compute(self) -> int { return self.value; }
+}
+fn main() {
+    let b = new Boxed(1);
+    let _ = b.valu;
+}
+"#;
+        let cls_prog = crate::parser::parse_file(cls_src, Arc::from("cls.matrix")).unwrap();
+        let cls_err = check(&cls_prog, true).unwrap_err();
+        assert_eq!(cls_err.fix().map(|f| f.replacement.as_str()), Some("value"));
+
+        let m_src = r#"
+class Boxed {
+    public let value: int;
+    fn new(v: int) { self.value = v; }
+    public fn compute(self) -> int { return self.value; }
+}
+fn main() {
+    let b = new Boxed(1);
+    let _ = b.comput();
+}
+"#;
+        let m_prog = crate::parser::parse_file(m_src, Arc::from("m.matrix")).unwrap();
+        let m_err = check(&m_prog, true).unwrap_err();
+        assert_eq!(m_err.fix().map(|f| f.replacement.as_str()), Some("compute"));
+
+        // 3. Stdlib module suggestion
+        let mod_err =
+            crate::modules::resolve::resolve_module("test.matrix", "semvr", &[]).unwrap_err();
+        assert!(
+            mod_err.help().unwrap_or("").contains("semver"),
+            "help was: {:?}",
+            mod_err.help()
+        );
     }
 }

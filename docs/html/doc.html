@@ -1680,13 +1680,13 @@
       <div class="breadcrumb">
         <a href="doc.html">Spid3r Documentation</a>
         <span>/</span>
-        <span>Developer Reference (v<span data-spid3r-version="plain">1.5.6</span>)</span>
+        <span>Developer Reference (v<span data-spid3r-version="plain">1.6.0</span>)</span>
       </div>
 
       <header class="page-header">
         <h1 class="page-title">Spid3r Language &amp; Developer Reference</h1>
         <p class="page-subtitle">
-          Concise, complete manual for <strong>Spid3r v<span data-spid3r-version="plain">1.5.6</span></strong> — zero-dependency core VM,
+          Concise, complete manual for <strong>Spid3r v<span data-spid3r-version="plain">1.6.0</span></strong> — zero-dependency core VM,
           <strong>YamLLVM</strong> native AOT, <strong>YamGC</strong> memory management, 26 embedded stdlib modules,
           270 native builtins, and interactive browser WASM examples.
         </p>
@@ -1757,7 +1757,7 @@
               <tr>
                 <td><strong>Runtime &amp; GC</strong></td>
                 <td><code>spid3r_lang</code> · <strong>YamGC</strong></td>
-                <td>135 C-ABI AOT exports (124 trampolines + 11 split-staticlib registrars), 270 natives, 16-byte RC values (7-byte SSO), 32-type cycle collector, and bounded <code>AOT_HEAP</code> arenas.</td>
+                <td>135 C-ABI AOT exports (124 trampolines + 11 split-staticlib registrars), 275 natives, 16-byte RC values (7-byte SSO), YamGC 2.0 generational 16-shard cycle collector, and 4 KiB slab <code>AOT_HEAP</code> arenas.</td>
               </tr>
             </tbody>
           </table>
@@ -1852,7 +1852,7 @@ fn main() {
     println("Hello, World!");
 
     let language = "Spid3r";
-    let version = "1.5.6";
+    let version = "1.6.0";
     println("Welcome to " + language + " v" + version + "!");
     return 0;
 }</div>
@@ -1912,9 +1912,9 @@ fn main() {
                 <td><strong>spvm:</strong> pre-decoded 16-byte 65-opcode Tier-0 VM (4-entry PICs, dense <code>i64</code>/<code>f64</code> views) + lazy <strong>Tier-1 LLVM 23 ORC v2 LLJIT</strong> (Loop-OSR &amp; exact deopt); <strong>tree:</strong> slot-indexed oracle + flat <code>RExpr</code> arena; <strong>YamLLVM:</strong> LLVM 23 AOT with static devirt, unboxed containers &amp; split runtime staticlibs.</td>
               </tr>
               <tr>
-                <td><strong>6. YamGC</strong></td>
+                <td><strong>6. YamGC 2.0</strong></td>
                 <td><code>src/value/gc.rs</code> · <code>src/value/mod.rs</code></td>
-                <td>16-byte RC values (8-byte <code>ThinArcStr</code> with 7-byte inline SSO), out-degree-0 scalar skip, 32-type cycle collector, non-blocking <code>REGISTRY</code> pruning, and AOT <code>ValueV2</code>/<code>AOT_HEAP</code> + <code>STATIC_ROOTS</code> safepoints.</td>
+                <td>16-byte RC values (8-byte <code>ThinArcStr</code> with 7-byte inline SSO), acyclic fast-skip + lazy promotion (<code>Bytes</code>/<code>Vector</code>/<code>Matrix</code>/<code>Trie</code> + scalar <code>list</code>/<code>map</code>/<code>set</code>/<code>tuple</code>), generational Nursery/Tenured 16-shard collector with parallel CSR trace (<code>n ≥ 32K</code>), and 4 KiB slab <code>AOT_HEAP</code> + <code>STATIC_ROOTS</code> safepoints.</td>
               </tr>
             </tbody>
           </table>
@@ -1939,13 +1939,13 @@ fn main() {
             <tbody>
               <tr>
                 <td><code>spid3r run &lt;file&gt;</code> · <code>sp run</code></td>
-                <td><code>--engine vm|tree</code>, <code>--jit[=off|auto|eager]</code>, <code>--prof</code>, <code>--budget N</code>, <code>--max-call-depth N</code>, <code>--coverage</code>, <code>--no-opt</code>, <code>--sandbox</code>, <code>--untrusted</code> (flags must precede <code>&lt;file&gt;</code>; pass <code>--</code> before script args)</td>
-                <td>Execute <code>.matrix</code>/<code>.mt</code> or precompiled v3 <code>.matrixc</code> directly (default: <code>spvm</code> bytecode VM; exits <code>4</code> on tamper).</td>
+                <td><code>--engine vm|tree</code>, <code>--jit[=off|auto|eager]</code>, <code>--prof[=text|flamegraph|json|folded]</code>, <code>--prof-out &lt;file&gt;</code>, <code>--watch</code>, <code>--budget N</code>, <code>--max-call-depth N</code>, <code>--coverage</code>, <code>--no-opt</code>, <code>--sandbox</code>, <code>--untrusted</code> (flags must precede <code>&lt;file&gt;</code>; pass <code>--</code> before script args)</td>
+                <td>Execute <code>.matrix</code>/<code>.mt</code> or precompiled v3 <code>.matrixc</code> directly (default: <code>spvm</code> bytecode VM; exits <code>4</code> on tamper). Built-in profiler emits interactive HTML/SVG flamegraphs, Chrome/Perfetto Trace Event JSON, and folded stacks with per-line allocs &amp; YamGC pauses.</td>
               </tr>
               <tr>
                 <td><code>spid3r check &lt;file&gt;</code></td>
-                <td><code>--json</code>, <code>--deny-warnings</code>, <code>--allow LINT</code>, respects <code>NO_COLOR</code></td>
-                <td>Multi-error parse + full semantic check without execution (<code>--json</code> emits diagnostic JSON objects or <code>{"ok":true,"diagnostics":[]}</code> on clean files).</td>
+                <td><code>--json</code>, <code>--error-format=json|human</code>, <code>--watch</code>, <code>--deny-warnings</code>, <code>--allow LINT</code>, respects <code>NO_COLOR</code></td>
+                <td>Multi-error parse + full semantic check with secondary declaration spans, edit-distance &ldquo;did you mean?&rdquo; suggestions, and structured <code>fix</code> hints (<code>--json</code> / <code>--error-format=json</code> emits JSON objects or <code>{"ok":true,"diagnostics":[]}</code> on clean files).</td>
               </tr>
               <tr>
                 <td><code>spid3r compile</code> · <code>yamcvm</code></td>
@@ -1963,24 +1963,24 @@ fn main() {
                 <td><strong>YamLLVM</strong> native executable linked against split SHA-256-pinned <code>spid3r_lang</code> groups.</td>
               </tr>
               <tr>
-                <td><code>spid3r gui &lt;file&gt;</code></td>
-                <td><code>--width</code>/<code>--height</code>, <code>--theme</code>, <code>--devtools</code>, <code>--payload &lt;exe&gt;</code>, <code>--entry &lt;name&gt;</code>, <code>--sandbox</code>, <code>--budget N</code>, <code>--dry-run</code> (auto-arms <code>--sandbox</code>)</td>
-                <td>Native WebView desktop app (secure <code>spid3r.app</code> origin, memory-served payloads, built-in HTML fallback).</td>
+                <td><code>spid3r gui &lt;file&gt;</code> · <code>spid3r-gui</code></td>
+                <td><code>--width</code>/<code>--height</code>, <code>--theme</code>, <code>--devtools</code>, <code>--payload &lt;exe&gt;</code>, <code>--entry &lt;name&gt;</code>, <code>--persist</code>, <code>--sandbox</code>, <code>--budget N</code>, <code>--dry-run</code></td>
+                <td>Native WebView desktop app (30 <code>gui_*</code> builtins including async <code>gui_ipc_handle</code> / <code>window.spid3r.invoke</code>, OS dialogs/clipboard/notifications, isolated per-app WebView profiles on Win/macOS/Linux, and LLVM-free in-process <code>spid3r-gui</code> single-file host).</td>
               </tr>
               <tr>
-                <td><code>spid3r bundle &lt;file&gt;</code></td>
-                <td><code>--target wasm|wasm32|spid3r-wasm|desktop|android</code></td>
-                <td>Package self-contained desktop/mobile app or Spid3r WebAssembly (<code>wasm32</code>) browser bundle.</td>
+                <td><code>spid3r bundle [file]</code></td>
+                <td><code>--target wasm|desktop|android</code>, <code>--format dir|exe|nsis|msix|zip|app|dmg|deb|appdir|appimage|tar.gz</code>, <code>--single-file</code>, <code>--icon</code>, <code>--assets</code>, <code>--stub</code>, <code>--pwa</code>, <code>--keep-source</code></td>
+                <td>Reads <code>spider.toml</code> <code>[app]</code> metadata automatically; builds single-file standalone GUI binaries, pure-Rust Windows PE/NSIS/MSIX/ZIP, macOS <code>.app</code>/<code>.icns</code>/<code>.dmg</code>, Linux <code>.deb</code>/<code>AppDir</code>/<code>.tar.gz</code>, Web/PWA, and bytecode Android projects.</td>
               </tr>
               <tr>
                 <td><code>spid3r fmt</code> · <code>doc</code> · <code>lsp</code> · <code>repl</code> · <code>debug</code></td>
-                <td><code>fmt --check --exclude &lt;glob&gt;</code>, <code>doc --json</code>, <code>debug --break N</code></td>
-                <td>Canonical formatter (honours <code>.gitignore</code>), HTML/JSON doc extractor, stdio LSP, TTY REPL, and step debugger.</td>
+                <td><code>fmt --check --exclude &lt;glob&gt;</code>, <code>doc --json</code>, <code>debug --break N</code> / <code>--dap</code>, <code>break N if expr</code></td>
+                <td>Canonical formatter (honours <code>.gitignore</code>), HTML/JSON doc extractor, stdio LSP (hover, definition, references, <code>prepareRename</code>/<code>rename</code>, <code>signatureHelp</code>, <code>inlayHint</code>, and FixIt <code>codeAction</code>), TTY REPL, and VM step / VS Code DAP debugger with conditional breakpoints.</td>
               </tr>
               <tr>
                 <td><code>spid3r test</code> · <code>bench</code></td>
-                <td><code>test --filter</code>, <code>bench --compare --ignore-stdout --no-opt --gate</code></td>
-                <td>Differential 3-engine test runner and timing suite (with built-in embedded fallback on installed builds, <code>TIME_US</code> normalization, per-engine comparison, and regression gate).</td>
+                <td><code>test --filter SUBSTR --jobs N --format text|json|junit --watch</code>, <code>bench --compare --ignore-stdout --no-opt --gate</code></td>
+                <td>Parallel differential 3-engine test runner (JSON &amp; JUnit XML CI reports + watch mode) and timing suite (with built-in embedded fallback on installed builds, <code>TIME_US</code> normalization, per-engine comparison, and regression gate).</td>
               </tr>
               <tr id="cli-info">
                 <td><code>spid3r info</code> · <code>control</code> · <code>spid3r-control</code></td>
@@ -1999,8 +1999,8 @@ fn main() {
               </tr>
               <tr>
                 <td><code>spkm</code> · <code>spkm-gui</code> · <code>spkg</code></td>
-                <td><code>init</code>, <code>add</code>, <code>install</code>, <code>update</code>, <code>remove</code>, <code>verify</code>, <code>audit</code>, <code>tree</code>, <code>doctor</code>, <code>publish</code>, <code>gui</code></td>
-                <td>Self-hosted Package Manager CLI &amp; desktop GUI (<code>spkm</code>) plus in-process <code>spkg</code> with SHA-256 lockfiles and Ed25519 registry signing.</td>
+                <td><code>init [--template cli|http-api|gui-app|lib]</code>, <code>add</code>, <code>install</code>, <code>update</code>, <code>remove</code>, <code>verify</code>, <code>audit</code>, <code>tree</code>, <code>doctor</code>, <code>publish</code>, <code>gui</code></td>
+                <td>Self-hosted Package Manager CLI &amp; desktop GUI (<code>spkm</code>) plus in-process <code>spkg</code> with SHA-256 lockfiles, Ed25519 registry signing, and 1-command project templates (<code>cli</code>, <code>http-api</code>, <code>gui-app</code>, <code>lib</code>).</td>
               </tr>
             </tbody>
           </table>
@@ -2092,7 +2092,7 @@ fn main() {
 
         <h3 class="section-h3" id="native-compilation">Native Compilation (AOT)</h3>
         <p>
-          <code>spid3r build</code> / <code>yamc</code> (Stage 0) and <code>spid3r-self build</code> (self-hosted) emit standalone machine code via <strong>YamLLVM</strong>, dead-stripping unused runtime groups and defaulting <code>--release</code> to <code>x86-64-v3</code> on AVX2 hosts. On Linux, standalone user AOT binaries link without <code>libLLVM.so</code> (only base OS libs + OpenSSL when TLS is enabled, ~5&nbsp;MiB idle RSS) and run directly in bare slim containers such as <code>debian:trixie-slim</code> with no LLVM installed.
+          <code>spid3r build</code> / <code>yamc</code> (Stage 0) and <code>spid3r-self build</code> (self-hosted) emit standalone machine code via <strong>YamLLVM</strong>, dead-stripping unused runtime groups and defaulting <code>--release</code> to <code>x86-64-v3</code> on AVX2 hosts. The frontend uses <code>SymId(u32)</code> symbol interning, flat lexical rib scopes, and parallel multi-module lex/parse; AOT codegen adds function-local escape analysis (lock-free exclusive mutation on proven non-escaping local lists/maps/instances) and pre-sized N-way string concatenation fusion. On Linux, standalone user AOT binaries auto-detect <code>mold</code> / <code>ld.lld</code> (overridable via <code>SPID3R_LINKER</code>), reuse a bounded content-addressed <code>.o</code> cache (disable via <code>SPID3R_OBJ_CACHE=0</code>), link without <code>libLLVM.so</code> (only base OS libs + OpenSSL when TLS is enabled, ~5&nbsp;MiB idle RSS), and run directly in bare slim containers such as <code>debian:trixie-slim</code> with no LLVM installed; Windows honors <code>SPID3R_LINKER=lld</code> and falls back to <code>lld-link.exe</code> when MSVC <code>link.exe</code> is absent.
         </p>
 
         <h3 class="section-h3" id="desktop-executables">Desktop Executables: Custom Icon, No Terminal</h3>
@@ -3090,8 +3090,8 @@ fn main() {
               </tr>
               <tr>
                 <td><strong>HTTP, TLS, WS &amp; UDS</strong></td>
-                <td><code>http_fetch</code>, <code>http_write_response_chunk</code>, <code>tls_listen</code>/<code>tls_accept</code>, <code>ws_connect</code>/<code>accept</code>/<code>send</code>/<code>recv</code>, <code>uds_listen</code>/<code>connect</code></td>
-                <td><code>http_fetch</code> follows 3xx redirects by default (<code>follow_redirects: false</code> opts out); TLS backed by OS <code>native-tls</code> with <code>--features tls</code>.</td>
+                <td><code>tcp_listen_opts</code>, <code>http_respond_json</code>, <code>http_json_ok</code>/<code>error</code>, <code>http_serve_static</code>, <code>http_fetch</code>, <code>http_write_response_chunk</code>, <code>tls_listen</code>/<code>tls_accept</code>, <code>ws_connect</code>/<code>accept</code>/<code>send</code>/<code>recv</code>, <code>uds_listen</code>/<code>connect</code></td>
+                <td><code>HttpServer</code> uses a native multi-worker non-blocking <code>epoll</code>/<code>poll</code>/<code>WSAPoll</code> HTTP/1.1 reactor with Linux <code>SO_REUSEPORT</code> sharding, pipelining (<code>opts["pipelining"]</code>), O(1) static + zero-alloc param routing, tick-cached <code>Date:</code> headers, fused JSON writes (<code>http_respond_json</code>), and ergonomic <code>stdlib/http.matrix</code> helpers (<code>http_json_ok</code>, <code>http_json_error</code>, traversal-safe <code>http_serve_static</code> with SHA-256 <code>ETag</code>/<code>304</code> &amp; <code>Cache-Control</code>). Verified in Linux Docker vs Java 21 (<a href="benchmark.html#sec-java-docker">Benchmarks &sect;08</a>: up to <code>1.286M req/s</code> KA / <code>4.12M req/s</code> pipe16 in <code>15.45 MiB</code> peak RSS, <code>446K req/s</code> inside a <code>64 MiB</code> container, and <code>10.75M</code> soak requests with <code>0</code> errors). <code>http_fetch</code> follows 3xx redirects by default (<code>follow_redirects: false</code> opts out); TLS backed by OS <code>native-tls</code> with <code>--features tls</code>.</td>
               </tr>
               <tr>
                 <td><strong>SQL Databases</strong></td>
@@ -3440,7 +3440,7 @@ code_cache_mb = 64</div>
           A <strong><code>Chunk</code></strong> packs 65 opcodes, constant pools, nested <code>Arc</code> prototypes, and source spans inside a SHA-256-verified v3 <code>.matrixc</code> container (exits <code>4</code> on tamper; forward <code>1.x</code> compatible). <strong>Frames</strong> preserve lexical module globals and cap recursion at <strong>1,000</strong> catchable frames, while <code>try</code>/<code>catch</code>/<code>finally</code> restores operand-stack depth cleanly.
         </p>
         <p id="vm-optimizer">
-          The <strong>optimizer</strong> applies oracle-identical constant folding, peepholes, dead-code elimination, and <code>while</code> loop rotation, backed by pre-decoded <code>DecodedOp</code> Tier-0 dispatch (with 4-entry field/method PICs, dense <code>i64</code>/<code>f64</code> list fast paths, zero-upvalue frame pooling, monomorphic map caching, and rollback-safe <code>O(N)</code> linear string append) plus lazy <strong>Tier-1 LLVM 23 ORC v2 LLJIT</strong> (<code>--jit[=off|auto|eager]</code>, hot-function compilation, Loop-OSR, speculative monomorphic function/method inlining, checked overflow intrinsics, and exact <code>JitDeoptPoint</code> bailout back to Tier-0; <code>--no-opt</code> disables optimization, superinstructions, and JIT cleanly). Both Stage-0 Rust and Stage-1/2 self-hosted LLVM AOT apply slot-indexed instance fields, static devirtualization, guarded unannotated <code>(int...) -&gt; int|bool</code> specialization, and inline bitwise lowering with catchable recursion-depth guards.
+          The <strong>optimizer</strong> applies oracle-identical constant folding, peepholes, dead-code elimination, and <code>while</code> loop rotation, backed by pre-decoded <code>DecodedOp</code> Tier-0 dispatch (with 4-entry field/method PICs, dense <code>i64</code>/<code>f64</code> list fast paths, zero-upvalue frame pooling, monomorphic map caching, and rollback-safe <code>O(N)</code> linear string append) plus lazy <strong>Tier-1 LLVM 23 ORC v2 LLJIT</strong> (<code>--jit[=off|auto|eager]</code>, hot-function compilation, Loop-OSR, speculative monomorphic 1–4 arg global function &amp; 0–4 arg leaf method inlining, direct monomorphic <code>VInstance</code> field slot inline caches, loop-invariant <code>int</code> guard hoisting, checked overflow intrinsics, and exact <code>JitDeoptPoint</code> bailout back to Tier-0; <code>--no-opt</code> disables optimization, superinstructions, and JIT cleanly). Both Stage-0 Rust and Stage-1/2 self-hosted LLVM AOT apply slot-indexed instance fields, static devirtualization, function-local escape analysis, guarded unannotated <code>(int...) -&gt; int|bool</code> specialization, and inline bitwise lowering with catchable recursion-depth guards.
         </p>
         <figure class="diagram">
           <img src="../diagrams/jit-architecture.svg"
@@ -3456,15 +3456,25 @@ code_cache_mb = 64</div>
           <figcaption>Policy filtering applies to script engines (<code>tree</code>/<code>vm</code>) via native stubs and auto-disables Tier-1 ORC JIT under <code>--sandbox</code>; Native AOT runs with full user authority.</figcaption>
         </figure>
 
-        <h3 class="section-h3" id="gc">YamGC: Reference Counting, Cycle Sweep &amp; AOT Arenas</h3>
+        <h3 class="section-h3" id="gc">YamGC 2.0: Reference Counting, Generational Cycle Sweep &amp; Slab AOT Arenas</h3>
         <p>
-          <strong>YamGC</strong> pairs immediate reference counting on compact <strong>16-byte <code>Value</code></strong> cells (8-byte <code>ThinArcStr</code> with 7-byte inline SSO, flat open-addressed <code>SetData</code>, out-degree-0 scalar GC skip, and lock-free single-threaded <code>FastMutex</code>) with a rootless mark-sweep cycle collector (triggered every 1,024 tracked allocations across 32 <code>GcTrace</code> impls + <code>REGISTRY</code> pruning + cooperative STW high-water sweeps under sustained multi-threaded cyclic load) and bounded thread-local <code>ValueV2</code> / <code>AOT_HEAP</code> + <code>STATIC_ROOTS</code> frame-root and <code>for-in</code> exit-path sweeps on Native AOT (<code>gc_collect()</code>, <code>gc_live_cells()</code>, <code>SPID3R_GC=0</code>).
+          <strong>YamGC 2.0</strong> pairs immediate reference counting on compact <strong>16-byte <code>Value</code></strong> cells (8-byte <code>ThinArcStr</code> with 7-byte inline SSO, flat open-addressed <code>SetData</code>, lock-free single-threaded <code>FastMutex</code>, and <strong>acyclic fast-skip</strong> that keeps <code>Bytes</code>/<code>Vector</code>/<code>Matrix</code>/<code>Trie</code> and scalar-only <code>list</code>/<code>map</code>/<code>set</code>/<code>tuple</code> containers out of the cycle registry until a cycle-capable child is inserted) with a rootless <strong>generational, 16-shard mark-sweep cycle collector</strong>: newly tracked cells enter <strong>Nursery (Gen-0)</strong> and promote to <strong>Tenured (Gen-1)</strong> after surviving 2 minor collections; minor pauses scan only Gen-0 (<code>O(N_nursery)</code>, ≤ 1.6 ms under <code>16T × 50K</code> churn with 200K tenured cache), while full sweeps parallelize read-only CSR edge extraction (<code>n ≥ 32,768</code>, zero <code>unsafe</code>). On Native AOT, thread-local <strong>4 KiB <code>AOT_HEAP</code> slabs</strong> recycle <code>Value</code> slots in O(1) via a LIFO free-list alongside <code>STATIC_ROOTS</code>, <code>for-in</code> exit-path cleanup, and 16-shard work-stealing scheduler queues (<code>gc_collect()</code>, <code>gc_live_cells()</code>, <code>SPID3R_GC=0</code>).
         </p>
         <figure class="diagram">
           <img src="../diagrams/memory.svg"
             alt="Top left: compact 16-byte reference-counted Values (8-byte ThinArcStr with 7-byte inline SSO, lock-free FastMutex, flat SetData, out-degree-0 scalar skip) free acyclic garbage immediately. Top right: cyclic graphs are reclaimed by the mark-sweep cycle collector (32 GcTrace impls) with automatic REGISTRY pruning. Bottom: Native AOT uses 16-byte ValueV2 inline scalars/SSO strings, slot-indexed CompiledInstanceData, thread-local AOT_HEAP with precise frame roots, STATIC_ROOTS, and loop safepoints, plus bounded multithreaded container pools with worker-exit sweeps.">
           <figcaption>YamGC three-tier memory model: immediate 16-byte RC (7-byte SSO), 32-type cycle collection, and AOT <code>ValueV2</code>/<code>AOT_HEAP</code> safepoint reclamation.</figcaption>
         </figure>
+
+        <h3 class="section-h3" id="gui-packaging">Cross-Platform GUI Runtime &amp; Native App Packaging</h3>
+        <p>
+          Spid3r ships a slim, LLVM-free <strong><code>spid3r-gui</code></strong> runner binary alongside the toolchain so <code>spid3r bundle --target desktop --single-file</code> (and native OS installers) compile your <code>.matrix</code> project + imports to bytecode-only <code>.matrixc</code>, embed <code>app_meta.json</code> + UI assets + scaled icons, patch Windows PE resources (<code>RT_ICON</code>, <code>VS_VERSIONINFO</code>, PerMonitorV2 manifest) in pure Rust, and append an optionally Ed25519-signed <code>SPID3R-PAYLOAD</code> trailer — booting in-process with zero temp-disk extraction and zero child process spawn.
+        </p>
+        <ul>
+          <li><strong><code>spider.toml</code> <code>[app]</code> Metadata:</strong> Declare <code>identifier</code>, <code>product_name</code>, <code>icon</code>, <code>html</code>, <code>assets</code>, <code>width</code>, <code>height</code>, <code>min_width</code>, <code>min_height</code>, <code>resizable</code>, <code>decorations</code>, <code>theme</code>, <code>category</code>, <code>copyright</code>, and <code>persist</code> once; running <code>spid3r bundle</code> in the project root picks them up automatically.</li>
+          <li><strong>Pure-Rust Icon &amp; Installer Pipeline:</strong> From a single <code>.png</code> or <code>.ico</code>, Spid3r generates multi-size Windows <code>.ico</code> (16–256px), Apple <code>.icns</code> (<code>ic07</code>–<code>ic10</code>), Freedesktop <code>hicolor</code> PNGs, and Android <code>mipmap-*</code> icons. Supports <code>--format exe|nsis|msix|zip|app|dmg|deb|appdir|appimage|tar.gz</code>, <code>--target wasm --pwa</code>, and bytecode-only <code>--target android</code>.</li>
+          <li><strong>Bidirectional RPC &amp; Desktop Controls (30 <code>gui_*</code> builtins):</strong> Register async RPC handlers with <code>gui_ipc_handle(method, fn)</code> and call <code>await window.spid3r.invoke(method, args)</code> from JS (with structured JSON + <code>Result</code>/<code>throw</code> error rejection). Includes window controls (<code>gui_minimize</code>, <code>gui_position</code>, <code>gui_center</code>, <code>gui_always_on_top</code>) and policy-gated OS controls (<code>gui_clipboard_read/write</code>, <code>gui_open_url</code>, <code>gui_file/save/folder/message_dialog</code>, <code>gui_notify</code>) with isolated per-app WebView profiles on Windows, macOS, and Linux.</li>
+        </ul>
 
         <h3 class="section-h3" id="wasm-arch">Spid3r WebAssembly Runtime (<code>wasm32</code>)</h3>
         <p>
@@ -3505,6 +3515,16 @@ code_cache_mb = 64</div>
                 <td><code>spid3r_wasm_version()</code></td>
                 <td><code>runtime.version()</code></td>
                 <td>Returns version metadata.</td>
+              </tr>
+              <tr>
+                <td><code>spid3r_wasm_gui_start[_bytecode]</code></td>
+                <td><code>runtime.guiStart[Bytecode](...)</code></td>
+                <td>Boots browser/Android GUI apps from source or <code>.matrixc</code> bytecode onto <code>#spid3r-root</code>.</td>
+              </tr>
+              <tr>
+                <td><code>spid3r_wasm_gui_emit</code> / <code>invoke</code></td>
+                <td><code>window.spid3r.emit</code> / <code>invoke</code></td>
+                <td>Dispatches DOM events and bidirectional RPC calls matching desktop <code>wry</code>.</td>
               </tr>
               <tr>
                 <td><code>spid3r_wasm_alloc</code> / <code>free</code></td>

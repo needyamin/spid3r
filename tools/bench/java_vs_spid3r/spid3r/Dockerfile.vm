@@ -1,0 +1,14 @@
+# Spid3r VM + Tier-1 ORC v2 LLJIT container running the identical server.matrix
+# Reuses spid3r-eval-linux runtime base so LLVM-C.so is present for Tier-1 ORC JIT.
+FROM spid3r-eval-linux:latest
+
+WORKDIR /app
+COPY .stage/spid3r /usr/local/bin/spid3r
+COPY server.matrix /app/server.matrix
+RUN chmod +x /usr/local/bin/spid3r
+
+ENV PORT=8080
+ENV BENCH_NAME=spid3r-vm
+EXPOSE 8080
+
+ENTRYPOINT ["/usr/local/bin/spid3r", "run", "--engine", "vm", "--jit=auto", "/app/server.matrix"]

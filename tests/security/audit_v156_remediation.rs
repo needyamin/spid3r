@@ -246,7 +246,7 @@ fn phase1_f1_verify_runtime_accepts_staticlib_sha256_manifest() {
     // SHA-256 of `lib_bytes`
     let digest = spid3r_lang::pkg::sha256_hex(lib_bytes);
     let manifest = format!(
-        r#"{{"schema":1,"version":"1.5.6","staticlib_name":"spid3r_lang.lib","staticlib_sha256":"{digest}"}}"#
+        r#"{{"schema":1,"version":"1.6.0","staticlib_name":"spid3r_lang.lib","staticlib_sha256":"{digest}"}}"#
     );
     let mpath = td.write("runtime-manifest.json", &manifest);
     let out = run_spid3r(&["verify-runtime", mpath.to_str().unwrap()], None, &[]);

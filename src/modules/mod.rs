@@ -548,13 +548,146 @@ pub struct ModuleExports {
     pub enums: Vec<crate::ast::EnumDecl>,
 }
 
+/// Scoped cache of parsed module ASTs keyed by canonical path so repeated scans
+/// across semantic passes, module graphs, and AOT flattening avoid re-reading
+/// and re-parsing the same `.matrix` file (COMP-01).
+pub type ParsedModuleCache = crate::value::collections::FxHashMap<PathBuf, Arc<Program>>;
+
+/// Result error from [`parallel_parse_modules`]: either an I/O read failure
+/// (formatted with the caller's import specifier & span) or a lexer/parser
+/// diagnostic.
+#[derive(Clone, Debug)]
+pub enum ModuleParseErr {
+    Io(String),
+    Parse(Diagnostic),
+}
+
+fn parse_one_module(raw: &Path) -> Result<Arc<Program>, ModuleParseErr> {
+    let src = read_module_source(raw).map_err(|e| ModuleParseErr::Io(e.to_string()))?;
+    let file: Arc<str> = Arc::from(raw.to_string_lossy().to_string());
+    parser::parse_file(&src, file)
+        .map(Arc::new)
+        .map_err(ModuleParseErr::Parse)
+}
+
+/// COMP-01: Read, lex, and parse a batch of distinct module paths concurrently
+/// across up to `min(available_parallelism, 8)` worker threads using
+/// `std::thread::scope` (zero `unsafe`). Single-module batches and `wasm32`
+/// run inline with zero thread-spawn overhead.
+pub fn parallel_parse_modules(
+    paths: &[PathBuf],
+) -> crate::value::collections::FxHashMap<PathBuf, Result<Arc<Program>, ModuleParseErr>> {
+    use crate::value::collections::{FxHashMap, FxHashSet};
+
+    let mut seen: FxHashSet<PathBuf> = FxHashSet::default();
+    let mut unique: Vec<(PathBuf, &PathBuf)> = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let canon = canonical_key(raw);
+        if seen.insert(canon.clone()) {
+            unique.push((canon, raw));
+        }
+    }
+
+    let mut out: FxHashMap<PathBuf, Result<Arc<Program>, ModuleParseErr>> =
+        FxHashMap::with_capacity_and_hasher(unique.len(), Default::default());
+    if unique.is_empty() {
+        return out;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let workers = if unique.len() >= 2 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(unique.len())
+    } else {
+        1
+    };
+    #[cfg(target_arch = "wasm32")]
+    let workers = 1usize;
+
+    if workers <= 1 {
+        for (canon, raw) in unique {
+            out.insert(canon, parse_one_module(raw));
+        }
+        return out;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let next = AtomicUsize::new(0);
+        let items: &[(PathBuf, &PathBuf)] = &unique;
+        type BatchItem = (usize, Result<Arc<Program>, ModuleParseErr>);
+        let batches: Vec<Vec<BatchItem>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= items.len() {
+                                break;
+                            }
+                            local.push((i, parse_one_module(items[i].1)));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        for batch in batches {
+            for (i, res) in batch {
+                out.insert(unique[i].0.clone(), res);
+            }
+        }
+    }
+
+    out
+}
+
+/// Pre-populate `cache` by lexing & parsing any uncached paths in `paths`
+/// concurrently (ignoring errors so each caller still reports errors in exact
+/// source/topological order with its own span and wording).
+pub fn pre_parse_into_cache(paths: &[PathBuf], cache: &mut ParsedModuleCache) {
+    let missing: Vec<PathBuf> = paths
+        .iter()
+        .filter(|p| !cache.contains_key(&canonical_key(p)))
+        .cloned()
+        .collect();
+    if missing.len() < 2 {
+        return;
+    }
+    for (canon, res) in parallel_parse_modules(&missing) {
+        if let Ok(prog) = res {
+            cache.insert(canon, prog);
+        }
+    }
+}
+
 pub fn module_exports_of_in(
     path: &str,
     importer_file: &str,
     span: &Span,
     extra_dirs: &[std::path::PathBuf],
 ) -> Result<ModuleExports, Diagnostic> {
-    let mut visited = std::collections::HashMap::new();
+    let mut parsed_cache = ParsedModuleCache::default();
+    module_exports_of_in_cached(path, importer_file, span, extra_dirs, &mut parsed_cache)
+}
+
+pub fn module_exports_of_in_cached(
+    path: &str,
+    importer_file: &str,
+    span: &Span,
+    extra_dirs: &[std::path::PathBuf],
+    parsed_cache: &mut ParsedModuleCache,
+) -> Result<ModuleExports, Diagnostic> {
+    let mut visited = crate::value::collections::FxHashMap::default();
     let mut visiting = Vec::new();
     if !importer_file.is_empty() {
         visiting.push(canonical_key(std::path::Path::new(importer_file)));
@@ -567,17 +700,20 @@ pub fn module_exports_of_in(
         &mut visited,
         &mut visiting,
         true,
+        parsed_cache,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn module_exports_inner(
     path: &str,
     importer_file: &str,
     span: &Span,
     extra_dirs: &[std::path::PathBuf],
-    visited: &mut std::collections::HashMap<(std::path::PathBuf, bool), ModuleExports>,
+    visited: &mut crate::value::collections::FxHashMap<(std::path::PathBuf, bool), ModuleExports>,
     visiting: &mut Vec<std::path::PathBuf>,
     direct: bool,
+    parsed_cache: &mut ParsedModuleCache,
 ) -> Result<ModuleExports, Diagnostic> {
     let resolved = resolve::resolve_module(importer_file, path, extra_dirs)
         .map_err(|mut e| {
@@ -611,24 +747,30 @@ fn module_exports_inner(
         return Ok(cached.clone());
     }
     visiting.push(canon.clone());
-    let src = match read_module_source(&resolved) {
-        Ok(s) => s,
-        Err(e) => {
-            visiting.pop();
-            return Err(Diagnostic::at(
-                Phase::Semantic,
-                span.clone(),
-                format!("cannot import '{}': {}", path, e),
-            ));
-        }
-    };
-    let file: Arc<str> = Arc::from(resolved.to_string_lossy().to_string());
-    let program = match parser::parse_file(&src, file) {
-        Ok(p) => p,
-        Err(e) => {
-            visiting.pop();
-            return Err(sanitize_import_parse_err(path, e));
-        }
+    let program: Arc<Program> = if let Some(cached) = parsed_cache.get(&canon) {
+        Arc::clone(cached)
+    } else {
+        let src = match read_module_source(&resolved) {
+            Ok(s) => s,
+            Err(e) => {
+                visiting.pop();
+                return Err(Diagnostic::at(
+                    Phase::Semantic,
+                    span.clone(),
+                    format!("cannot import '{}': {}", path, e),
+                ));
+            }
+        };
+        let file: Arc<str> = Arc::from(resolved.to_string_lossy().to_string());
+        let p = match parser::parse_file(&src, file) {
+            Ok(p) => Arc::new(p),
+            Err(e) => {
+                visiting.pop();
+                return Err(sanitize_import_parse_err(path, e));
+            }
+        };
+        parsed_cache.insert(canon.clone(), Arc::clone(&p));
+        p
     };
     let mod_display = resolved
         .file_name()
@@ -637,6 +779,31 @@ fn module_exports_inner(
         .to_string();
     let mut out = ModuleExports::default();
     let resolved_str = resolved.to_string_lossy().to_string();
+    // Pre-parse any sibling sub-imports concurrently before deterministic walk.
+    let sub_paths: Vec<PathBuf> = program
+        .stmts
+        .iter()
+        .filter_map(|stmt| match stmt {
+            crate::ast::Stmt::Import {
+                path: sub_path,
+                alias: None,
+                ..
+            } => resolve::resolve_module(&resolved_str, sub_path, extra_dirs)
+                .ok()
+                .map(|r| r.path),
+            crate::ast::Stmt::Import {
+                path: sub_path,
+                alias: Some(sub_alias),
+                ..
+            } if parse_import_selections(sub_alias).is_some() => {
+                resolve::resolve_module(&resolved_str, sub_path, extra_dirs)
+                    .ok()
+                    .map(|r| r.path)
+            }
+            _ => None,
+        })
+        .collect();
+    pre_parse_into_cache(&sub_paths, parsed_cache);
     for stmt in &program.stmts {
         match stmt {
             crate::ast::Stmt::Import {
@@ -652,6 +819,7 @@ fn module_exports_inner(
                     visited,
                     visiting,
                     false,
+                    parsed_cache,
                 ) {
                     Ok(s) => s,
                     Err(e) => {
@@ -678,6 +846,7 @@ fn module_exports_inner(
                         visited,
                         visiting,
                         false,
+                        parsed_cache,
                     ) {
                         Ok(s) => s,
                         Err(e) => {
@@ -814,6 +983,17 @@ pub fn module_info_with_funcs_in(
     span: &Span,
     extra_dirs: &[std::path::PathBuf],
 ) -> Result<ModuleScanWithFuncs, Diagnostic> {
+    let mut parsed_cache = ParsedModuleCache::default();
+    module_info_with_funcs_in_cached(path, importer_file, span, extra_dirs, &mut parsed_cache)
+}
+
+pub fn module_info_with_funcs_in_cached(
+    path: &str,
+    importer_file: &str,
+    span: &Span,
+    extra_dirs: &[std::path::PathBuf],
+    parsed_cache: &mut ParsedModuleCache,
+) -> Result<ModuleScanWithFuncs, Diagnostic> {
     // Same resolver as every backend, so the names the checker sees come from
     // the same file the engines will load. The diagnostic carries this
     // import's span instead of the module-internal one the resolver builds.
@@ -823,15 +1003,24 @@ pub fn module_info_with_funcs_in(
             e
         })?
         .path;
-    let src = read_module_source(&resolved).map_err(|e| {
-        Diagnostic::at(
-            Phase::Semantic,
-            span.clone(),
-            format!("cannot import '{}': {}", path, e),
-        )
-    })?;
-    let file: Arc<str> = Arc::from(resolved.to_string_lossy().to_string());
-    let program = parser::parse_file(&src, file).map_err(|e| sanitize_import_parse_err(path, e))?;
+    let canon = canonical_key(&resolved);
+    let program: Arc<Program> = if let Some(cached) = parsed_cache.get(&canon) {
+        Arc::clone(cached)
+    } else {
+        let src = read_module_source(&resolved).map_err(|e| {
+            Diagnostic::at(
+                Phase::Semantic,
+                span.clone(),
+                format!("cannot import '{}': {}", path, e),
+            )
+        })?;
+        let file: Arc<str> = Arc::from(resolved.to_string_lossy().to_string());
+        let p = Arc::new(
+            parser::parse_file(&src, file).map_err(|e| sanitize_import_parse_err(path, e))?,
+        );
+        parsed_cache.insert(canon, Arc::clone(&p));
+        p
+    };
     let mod_display = resolved
         .file_name()
         .and_then(|s| s.to_str())
@@ -909,4 +1098,53 @@ pub fn fresh_interp(file: &str) -> (Interp, Arc<Scheduler>) {
     let interp = Interp::new(Arc::from(file), default_module_dirs());
     let sched = interp.sched.clone();
     (interp, sched)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comp01_parallel_parse_modules_parses_batch_deterministically() {
+        let dir = std::env::temp_dir().join(format!(
+            "spid3r_comp01_par_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut paths = Vec::new();
+        for i in 0..6 {
+            let p = dir.join(format!("m{}.matrix", i));
+            std::fs::write(
+                &p,
+                format!("public fn f{}(x: int) -> int {{ return x + {}; }}\n", i, i),
+            )
+            .unwrap();
+            paths.push(p);
+        }
+        // Include a duplicate path to verify deduplication.
+        paths.push(paths[0].clone());
+
+        let parsed = parallel_parse_modules(&paths);
+        assert_eq!(parsed.len(), 6);
+        for (i, p) in paths.iter().take(6).enumerate() {
+            let canon = canonical_key(p);
+            let prog = parsed
+                .get(&canon)
+                .expect("module missing from parallel parse")
+                .as_ref()
+                .expect("module failed to parse");
+            assert_eq!(prog.stmts.len(), 1);
+            match &prog.stmts[0] {
+                crate::ast::Stmt::Fn(f) => {
+                    assert_eq!(f.name.as_deref(), Some(format!("f{}", i).as_str()));
+                }
+                other => panic!("expected Fn stmt, got {:?}", other),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

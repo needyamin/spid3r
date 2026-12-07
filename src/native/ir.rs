@@ -1449,6 +1449,11 @@ pub struct Ir<'ctx> {
     shadowed_builtins: HashSet<String>,
     /// Phase 2: single-declaration locals known to hold string values.
     str_locals: Option<HashSet<String>>,
+    /// COMP-02: single-declaration local `List`/`Map`/`Instance` bindings proven
+    /// never to escape the function (no capture, no return, no throw, no spawn,
+    /// no aliasing, no argument escape), enabling lock-free exclusive mutation
+    /// and skipping cycle-GC tracking (`spid3r_list_push_local` / `spid3r_map_set_local`).
+    non_escaping_locals: Option<HashSet<String>>,
     /// Phase 2: set by self-guarded or non-throwing `compile_expr_inner` arms so
     /// `compile_expr` skips emitting a duplicate `spid3r_threw()` poll.
     expr_guarded: bool,
@@ -1563,6 +1568,7 @@ impl<'ctx> Ir<'ctx> {
             float_hint_vars: HashSet::new(),
             shadowed_builtins: HashSet::new(),
             str_locals: None,
+            non_escaping_locals: None,
             expr_guarded: false,
             loop_reuse_holders: HashMap::new(),
             loop_readonly_containers: HashSet::new(),
@@ -3146,6 +3152,343 @@ fn is_pure_str_expr(e: &Expr, str_vars: &HashSet<String>, shadowed: &HashSet<Str
         } => is_pure_str_expr(l, str_vars, shadowed),
         _ => false,
     }
+}
+
+/// COMP-02: conservative function-local escape analysis for `List`, `Map`, and
+/// `CompiledInstance` bindings. Returns local names declared once with a fresh
+/// container/instance constructor (`list()`, `[...]`, `map()`, `new Class(...)`)
+/// that are never captured by closures, never reassigned, never passed as call
+/// arguments, never returned/thrown/spawned, and only accessed as receivers of
+/// direct local operations (`.push`, `.pop`, `.len`, `.get`, `.set`, `.has`,
+/// `x[i]`, `x[i] = v`, `x.f`, `x.f = v`).
+fn analyze_non_escaping_locals(
+    proto: &FnProto,
+    boxed: &HashSet<String>,
+    shadowed_builtins: &HashSet<String>,
+) -> HashSet<String> {
+    let mut cands: HashSet<String> = HashSet::new();
+    let mut disqualified: HashSet<String> = HashSet::new();
+    for p in &proto.params {
+        disqualified.insert(p.name.clone());
+    }
+    for b in boxed {
+        disqualified.insert(b.clone());
+    }
+
+    fn is_fresh_alloc(e: &Expr, shadowed_builtins: &HashSet<String>) -> bool {
+        match e {
+            Expr::List(..) | Expr::New { .. } => true,
+            Expr::Call {
+                callee,
+                type_args,
+                args,
+                ..
+            } if type_args.is_empty() && args.is_empty() => matches!(
+                callee.as_ref(),
+                Expr::Ident(n, _)
+                    if (n == "list" || n == "map") && !shadowed_builtins.contains(n)
+            ),
+            _ => false,
+        }
+    }
+
+    fn collect_decls(
+        stmts: &[Stmt],
+        shadowed_builtins: &HashSet<String>,
+        cands: &mut HashSet<String>,
+        disqualified: &mut HashSet<String>,
+    ) {
+        for s in stmts {
+            match s {
+                Stmt::Let { name, value, .. } => {
+                    if cands.contains(name) || disqualified.contains(name) {
+                        disqualified.insert(name.clone());
+                    } else if value
+                        .as_ref()
+                        .is_some_and(|v| is_fresh_alloc(v, shadowed_builtins))
+                    {
+                        cands.insert(name.clone());
+                    } else {
+                        disqualified.insert(name.clone());
+                    }
+                }
+                Stmt::Const { name, value, .. } => {
+                    if cands.contains(name) || disqualified.contains(name) {
+                        disqualified.insert(name.clone());
+                    } else if is_fresh_alloc(value, shadowed_builtins) {
+                        cands.insert(name.clone());
+                    } else {
+                        disqualified.insert(name.clone());
+                    }
+                }
+                Stmt::LetTuple { names, .. } => {
+                    for n in names {
+                        disqualified.insert(n.clone());
+                    }
+                }
+                Stmt::Fn(f) => {
+                    if let Some(n) = &f.name {
+                        disqualified.insert(n.clone());
+                    }
+                }
+                Stmt::If {
+                    then, elifs, els, ..
+                } => {
+                    collect_decls(&then.stmts, shadowed_builtins, cands, disqualified);
+                    for (_, b) in elifs {
+                        collect_decls(&b.stmts, shadowed_builtins, cands, disqualified);
+                    }
+                    if let Some(b) = els {
+                        collect_decls(&b.stmts, shadowed_builtins, cands, disqualified);
+                    }
+                }
+                Stmt::While { body, .. } => {
+                    collect_decls(&body.stmts, shadowed_builtins, cands, disqualified);
+                }
+                Stmt::Block(body) => {
+                    collect_decls(&body.stmts, shadowed_builtins, cands, disqualified);
+                }
+                Stmt::ForIn {
+                    var, var2, body, ..
+                } => {
+                    disqualified.insert(var.clone());
+                    if let Some(v2) = var2 {
+                        disqualified.insert(v2.clone());
+                    }
+                    collect_decls(&body.stmts, shadowed_builtins, cands, disqualified);
+                }
+                Stmt::ForC { init, body, .. } => {
+                    collect_decls(
+                        std::slice::from_ref(init),
+                        shadowed_builtins,
+                        cands,
+                        disqualified,
+                    );
+                    collect_decls(&body.stmts, shadowed_builtins, cands, disqualified);
+                }
+                Stmt::Try {
+                    body,
+                    catch,
+                    finally,
+                    ..
+                } => {
+                    collect_decls(&body.stmts, shadowed_builtins, cands, disqualified);
+                    if let Some(c) = catch {
+                        disqualified.insert(c.name.clone());
+                        collect_decls(&c.body.stmts, shadowed_builtins, cands, disqualified);
+                    }
+                    if let Some(f) = finally {
+                        collect_decls(&f.stmts, shadowed_builtins, cands, disqualified);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn scan_expr_escapes(e: &Expr, cands: &mut HashSet<String>) {
+        if cands.is_empty() {
+            return;
+        }
+        match e {
+            Expr::Ident(n, _) => {
+                cands.remove(n);
+            }
+            Expr::Int(..)
+            | Expr::Float(..)
+            | Expr::Str(..)
+            | Expr::Bool(..)
+            | Expr::Null(..)
+            | Expr::Super { .. } => {}
+            Expr::List(items, _) => {
+                for it in items {
+                    scan_expr_escapes(it, cands);
+                }
+            }
+            Expr::Fn(f) => {
+                scan_stmts_escapes(&f.body.stmts, cands);
+            }
+            Expr::Unary { expr, .. } | Expr::Await(expr, _) | Expr::Propagate(expr, _) => {
+                scan_expr_escapes(expr, cands);
+            }
+            Expr::Binary { l, r, .. }
+            | Expr::Logical { l, r, .. }
+            | Expr::Coalesce { l, r, .. } => {
+                scan_expr_escapes(l, cands);
+                scan_expr_escapes(r, cands);
+            }
+            Expr::Assign { target, value, .. } => {
+                match target.as_ref() {
+                    Expr::Ident(n, _) => {
+                        cands.remove(n);
+                    }
+                    Expr::Index { object, index, .. } => {
+                        if !matches!(object.as_ref(), Expr::Ident(..)) {
+                            scan_expr_escapes(object, cands);
+                        }
+                        scan_expr_escapes(index, cands);
+                    }
+                    Expr::Field { object, .. } => {
+                        if !matches!(object.as_ref(), Expr::Ident(..)) {
+                            scan_expr_escapes(object, cands);
+                        }
+                    }
+                    other => scan_expr_escapes(other, cands),
+                }
+                scan_expr_escapes(value, cands);
+            }
+            Expr::Index { object, index, .. } => {
+                if !matches!(object.as_ref(), Expr::Ident(..)) {
+                    scan_expr_escapes(object, cands);
+                }
+                scan_expr_escapes(index, cands);
+            }
+            Expr::Field { object, .. } | Expr::OptField { object, .. } => {
+                if !matches!(object.as_ref(), Expr::Ident(..)) {
+                    scan_expr_escapes(object, cands);
+                }
+            }
+            Expr::Method {
+                object, name, args, ..
+            } => {
+                let safe_receiver = matches!(
+                    name.as_str(),
+                    "push" | "pop" | "len" | "get" | "set" | "has" | "clear" | "is_empty"
+                );
+                if !(safe_receiver && matches!(object.as_ref(), Expr::Ident(..))) {
+                    scan_expr_escapes(object, cands);
+                }
+                for a in args {
+                    scan_expr_escapes(a, cands);
+                }
+            }
+            Expr::Call { callee, args, .. } => {
+                scan_expr_escapes(callee, cands);
+                for a in args {
+                    scan_expr_escapes(a, cands);
+                }
+            }
+            Expr::New { args, .. } | Expr::SuperCall { args, .. } => {
+                for a in args {
+                    scan_expr_escapes(a, cands);
+                }
+            }
+            Expr::NamedArg { value, .. } => scan_expr_escapes(value, cands),
+            Expr::Spawn { callable, .. } => scan_expr_escapes(callable, cands),
+            Expr::If {
+                cond, then, els, ..
+            } => {
+                scan_expr_escapes(cond, cands);
+                scan_stmts_escapes(&then.stmts, cands);
+                if let Some(b) = els {
+                    scan_stmts_escapes(&b.stmts, cands);
+                }
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                scan_expr_escapes(scrutinee, cands);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        scan_expr_escapes(g, cands);
+                    }
+                    scan_stmts_escapes(&arm.body.stmts, cands);
+                }
+            }
+        }
+    }
+
+    fn scan_stmts_escapes(stmts: &[Stmt], cands: &mut HashSet<String>) {
+        if cands.is_empty() {
+            return;
+        }
+        for s in stmts {
+            match s {
+                Stmt::Let { value: Some(v), .. } => {
+                    scan_expr_escapes(v, cands);
+                }
+                Stmt::Const { value, .. }
+                | Stmt::LetTuple { value, .. }
+                | Stmt::Throw { value, .. } => scan_expr_escapes(value, cands),
+                Stmt::Yield { value, .. } => scan_expr_escapes(value, cands),
+                Stmt::Expr(e) => scan_expr_escapes(e, cands),
+                Stmt::Return { value: Some(v), .. } => {
+                    scan_expr_escapes(v, cands);
+                }
+                Stmt::Spawn { callable, .. } => scan_expr_escapes(callable, cands),
+                Stmt::If {
+                    cond,
+                    then,
+                    elifs,
+                    els,
+                    ..
+                } => {
+                    scan_expr_escapes(cond, cands);
+                    scan_stmts_escapes(&then.stmts, cands);
+                    for (c, b) in elifs {
+                        scan_expr_escapes(c, cands);
+                        scan_stmts_escapes(&b.stmts, cands);
+                    }
+                    if let Some(b) = els {
+                        scan_stmts_escapes(&b.stmts, cands);
+                    }
+                }
+                Stmt::While { cond, body, .. } => {
+                    scan_expr_escapes(cond, cands);
+                    scan_stmts_escapes(&body.stmts, cands);
+                }
+                Stmt::ForIn { iter, body, .. } => {
+                    if !matches!(iter.as_ref(), Expr::Ident(..)) {
+                        scan_expr_escapes(iter, cands);
+                    }
+                    scan_stmts_escapes(&body.stmts, cands);
+                }
+                Stmt::ForC {
+                    init,
+                    cond,
+                    post,
+                    body,
+                    ..
+                } => {
+                    scan_stmts_escapes(std::slice::from_ref(init), cands);
+                    scan_expr_escapes(cond, cands);
+                    scan_expr_escapes(post, cands);
+                    scan_stmts_escapes(&body.stmts, cands);
+                }
+                Stmt::Block(b) => scan_stmts_escapes(&b.stmts, cands),
+                Stmt::Try {
+                    body,
+                    catch,
+                    finally,
+                    ..
+                } => {
+                    scan_stmts_escapes(&body.stmts, cands);
+                    if let Some(c) = catch {
+                        scan_stmts_escapes(&c.body.stmts, cands);
+                    }
+                    if let Some(f) = finally {
+                        scan_stmts_escapes(&f.stmts, cands);
+                    }
+                }
+                Stmt::Fn(f) => scan_stmts_escapes(&f.body.stmts, cands),
+                _ => {}
+            }
+        }
+    }
+
+    collect_decls(
+        &proto.body.stmts,
+        shadowed_builtins,
+        &mut cands,
+        &mut disqualified,
+    );
+    for d in &disqualified {
+        cands.remove(d);
+    }
+    if !cands.is_empty() {
+        scan_stmts_escapes(&proto.body.stmts, &mut cands);
+    }
+    cands
 }
 
 fn analyze_str_locals(
@@ -12034,6 +12377,46 @@ impl<'ctx> Ir<'ctx> {
         }
     }
 
+    /// COMP-02: true when `e` is side-effect-free for N-way string concatenation
+    /// fusion (so evaluating it before a preceding non-guaranteed-string part
+    /// fails in `spid3r_str_build` cannot alter observable side effects).
+    fn is_pure_str_concat_part(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Str(..)
+            | Expr::Int(..)
+            | Expr::Float(..)
+            | Expr::Bool(..)
+            | Expr::Null(..)
+            | Expr::Ident(..) => true,
+            Expr::Call {
+                callee,
+                type_args,
+                args,
+                ..
+            } if type_args.is_empty() && args.len() == 1 => {
+                matches!(
+                    callee.as_ref(),
+                    Expr::Ident(fn_name, _)
+                        if fn_name == "string" && self.is_unshadowed_builtin("string")
+                ) && self.is_pure_str_concat_part(&args[0])
+            }
+            _ => false,
+        }
+    }
+
+    /// True when the leftmost operand of an `Add` chain is guaranteed to be a
+    /// string, making the chain eligible for N-way `spid3r_str_build` fusion
+    /// (with exact left-to-right `spid3r_binop` fallback if any dynamic part is
+    /// non-string or uses `__radd__`).
+    fn is_str_add_chain_root(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Binary {
+                op: BinOp::Add, l, ..
+            } => self.is_str_add_chain_root(l),
+            other => self.is_guaranteed_str_chain_expr(other),
+        }
+    }
+
     fn expr_contains_generic_call(e: &Expr) -> bool {
         match e {
             Expr::Call {
@@ -12058,7 +12441,7 @@ impl<'ctx> Ir<'ctx> {
     }
 
     fn try_compile_str_add_chain(&mut self, e: &Expr) -> IrResult<Option<PointerValue<'ctx>>> {
-        fn collect_left_parts<'a>(ir: &Ir<'_>, node: &'a Expr, out: &mut Vec<&'a Expr>) {
+        fn collect_parts<'a>(ir: &Ir<'_>, node: &'a Expr, out: &mut Vec<&'a Expr>) {
             if let Expr::Binary {
                 op: BinOp::Add,
                 l,
@@ -12066,9 +12449,15 @@ impl<'ctx> Ir<'ctx> {
                 ..
             } = node
             {
-                if ir.is_guaranteed_str_chain_expr(l) {
-                    collect_left_parts(ir, l, out);
-                    out.push(r.as_ref());
+                if ir.is_str_add_chain_root(l) {
+                    collect_parts(ir, l, out);
+                    if matches!(r.as_ref(), Expr::Binary { op: BinOp::Add, .. })
+                        && ir.is_guaranteed_str_chain_expr(r)
+                    {
+                        collect_parts(ir, r, out);
+                    } else {
+                        out.push(r.as_ref());
+                    }
                     return;
                 }
             }
@@ -12084,12 +12473,27 @@ impl<'ctx> Ir<'ctx> {
         else {
             return Ok(None);
         };
-        if !self.is_guaranteed_str_chain_expr(l) {
+        if !self.is_str_add_chain_root(l) {
             return Ok(None);
         }
         let mut parts: Vec<&Expr> = Vec::new();
-        collect_left_parts(self, l, &mut parts);
-        parts.push(r.as_ref());
+        collect_parts(self, l, &mut parts);
+        if matches!(r.as_ref(), Expr::Binary { op: BinOp::Add, .. })
+            && self.is_guaranteed_str_chain_expr(r)
+        {
+            collect_parts(self, r, &mut parts);
+        } else {
+            parts.push(r.as_ref());
+        }
+        let mut saw_dynamic = false;
+        for p in &parts {
+            if saw_dynamic && !self.is_pure_str_concat_part(p) {
+                return Ok(None);
+            }
+            if !self.is_guaranteed_str_chain_expr(p) {
+                saw_dynamic = true;
+            }
+        }
 
         // Fast 2-part specialization: `"prefix" + string(int_expr)`.
         if parts.len() == 2 {
@@ -13051,14 +13455,29 @@ impl<'ctx> Ir<'ctx> {
                     if name == "len" && argv.is_empty() {
                         return self.emit_v2_len_inline(obj);
                     }
+                    let receiver_non_escaping = matches!(
+                        object.as_ref(),
+                        Expr::Ident(vname, _)
+                            if self.non_escaping_locals.as_ref().is_some_and(|s| s.contains(vname))
+                    );
                     if name == "push" && argv.len() == 1 {
-                        return Ok(self.call2p("spid3r_list_push", obj, argv[0]));
+                        let tramp_name = if receiver_non_escaping {
+                            "spid3r_list_push_local"
+                        } else {
+                            "spid3r_list_push"
+                        };
+                        return Ok(self.call2p(tramp_name, obj, argv[0]));
                     }
                     if name == "pop" && argv.is_empty() {
                         return Ok(self.call1p("spid3r_list_pop", obj));
                     }
                     if name == "set" && argv.len() == 2 {
-                        return Ok(self.call3p("spid3r_map_set", obj, argv[0], argv[1]));
+                        let tramp_name = if receiver_non_escaping {
+                            "spid3r_map_set_local"
+                        } else {
+                            "spid3r_map_set"
+                        };
+                        return Ok(self.call3p(tramp_name, obj, argv[0], argv[1]));
                     }
                     if name == "get" && argv.len() == 1 {
                         return Ok(self.call2p("spid3r_map_get", obj, argv[0]));
@@ -14715,6 +15134,13 @@ impl<'ctx> Ir<'ctx> {
                 self.str_locals.replace(str_locals),
                 self.raw_depth_param.take(),
             );
+            let saved_non_escaping = self
+                .non_escaping_locals
+                .replace(analyze_non_escaping_locals(
+                    &proto,
+                    &boxed_set,
+                    &self.shadowed_builtins,
+                ));
             self.ret_slots.push(ret_val_slot);
             self.exc = vec![propagate_bb];
             self.is_entry = false;
@@ -14817,6 +15243,7 @@ impl<'ctx> Ir<'ctx> {
             self.frame_slot_count = saved_frame_cnt;
             self.frame_base_placeholder = saved_frame_ph;
 
+            self.non_escaping_locals = saved_non_escaping;
             self.raw_depth_param = saved.19;
             self.str_locals = saved.18;
             self.float_hint_vars = saved.17;
@@ -14906,14 +15333,19 @@ impl<'ctx> Ir<'ctx> {
     /// AOT-5: compile/call `spid3r_fn_raw__<name>` for statically-typed direct
     /// calls with unboxed scalar parameters/returns and zero-FFI `{ val, i1 }`
     /// exception propagation.
-    fn try_compile_raw_call(
+    /// Ensure `spid3r_fn_raw__<name>` is compiled and cached in `self.raw_compiled`.
+    #[allow(clippy::type_complexity)]
+    fn ensure_raw_compiled(
         &mut self,
         name: &str,
-        args: &[Expr],
-    ) -> IrResult<Option<inkwell::values::BasicValueEnum<'ctx>>> {
-        if self.can_direct_raw_call(name, args).is_none() {
-            return Ok(None);
-        }
+    ) -> IrResult<
+        Option<(
+            FunctionValue<'ctx>,
+            Option<String>,
+            Vec<Option<String>>,
+            bool,
+        )>,
+    > {
         let Some(proto) = self.raw_fns.get(name).cloned() else {
             return Ok(None);
         };
@@ -15011,6 +15443,10 @@ impl<'ctx> Ir<'ctx> {
             let saved_frame_ph = self.frame_base_placeholder.take();
             let saved_frame_cnt = std::mem::replace(&mut self.frame_slot_count, 0);
             let saved_forin_slots = std::mem::take(&mut self.forin_slots);
+            let saved_field_cache = self.self_field_cache.take();
+            let saved_local_classes = std::mem::take(&mut self.local_classes);
+            let saved_nonesc_ptrs = std::mem::take(&mut self.nonesc_closure_ptrs);
+            let saved_nonesc_closures = std::mem::take(&mut self.nonesc_closures);
             self.begin_v2_frame();
             let ret_val_slot = if ret_sc.is_none() {
                 self.alloc_v2_slot()
@@ -15123,6 +15559,13 @@ impl<'ctx> Ir<'ctx> {
                 self.str_locals.replace(str_locals),
                 std::mem::replace(&mut self.raw_depth_param, depth_val),
             );
+            let saved_non_escaping = self
+                .non_escaping_locals
+                .replace(analyze_non_escaping_locals(
+                    &proto,
+                    &boxed_set,
+                    &self.shadowed_builtins,
+                ));
             self.ret_slots.push(ret_val_slot);
             self.exc = vec![propagate_bb];
             self.is_entry = false;
@@ -15237,10 +15680,15 @@ impl<'ctx> Ir<'ctx> {
 
             self.emit_forin_cleanup_in_block(ret_bb);
             self.finish_v2_frame_if_used(fv, ret_bb);
+            self.nonesc_closures = saved_nonesc_closures;
+            self.nonesc_closure_ptrs = saved_nonesc_ptrs;
+            self.local_classes = saved_local_classes;
+            self.self_field_cache = saved_field_cache;
             self.forin_slots = saved_forin_slots;
             self.frame_slot_count = saved_frame_cnt;
             self.frame_base_placeholder = saved_frame_ph;
 
+            self.non_escaping_locals = saved_non_escaping;
             self.raw_depth_param = saved.19;
             self.str_locals = saved.18;
             self.float_hint_vars = saved.17;
@@ -15265,6 +15713,21 @@ impl<'ctx> Ir<'ctx> {
                 self.builder.position_at_end(bb);
             }
             (fv, ret_sc, param_scs, needs_depth)
+        };
+        Ok(Some((fv, ret_sc, param_scs, callee_has_depth)))
+    }
+
+    fn try_compile_raw_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+    ) -> IrResult<Option<inkwell::values::BasicValueEnum<'ctx>>> {
+        if self.can_direct_raw_call(name, args).is_none() {
+            return Ok(None);
+        }
+        let Some((fv, ret_sc, param_scs, callee_has_depth)) = self.ensure_raw_compiled(name)?
+        else {
+            return Ok(None);
         };
 
         let mut call_args: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
@@ -16101,7 +16564,7 @@ impl<'ctx> Ir<'ctx> {
             self.ret_bb.replace(ret_bb),
             std::mem::take(&mut self.ret_slots),
             std::mem::replace(&mut self.caps, caps),
-            self.boxed.replace(boxed_set),
+            self.boxed.replace(boxed_set.clone()),
             std::mem::take(&mut self.scopes),
             std::mem::take(&mut self.loops),
             std::mem::take(&mut self.exc),
@@ -16121,8 +16584,232 @@ impl<'ctx> Ir<'ctx> {
             self.str_locals.replace(str_locals),
             self.raw_depth_param.take(),
         );
+        let saved_non_escaping = self
+            .non_escaping_locals
+            .replace(analyze_non_escaping_locals(
+                proto,
+                &boxed_set,
+                &self.shadowed_builtins,
+            ));
         self.ret_slots.push(ret_slot);
         self.exc = vec![propagate_bb];
+
+        // OPT-1 (Phase 6): Runtime scalar-tag fast-path dispatch for top-level
+        // functions that have an unboxed scalar specialization in `self.raw_fns`.
+        // Dynamic calls (from closures, callbacks, HTTP routes, or untyped vars)
+        // check `argc` + each argument's `ValueV2` tag in O(arity) cycles and
+        // immediately enter the pure register `fastcc` unboxed native function
+        // (`spid3r_fn_raw__<name>`), falling through to the generic body on any
+        // non-matching tag.
+        if self.caps.is_empty()
+            && self_offset == 0
+            && !proto.params.iter().any(|p| p.default.is_some())
+        {
+            if let Some(fn_name) = proto.name.as_deref() {
+                if self.raw_fns.contains_key(fn_name) {
+                    if let Some((raw_fv, ret_sc, param_scs, callee_has_depth)) =
+                        self.ensure_raw_compiled(fn_name)?
+                    {
+                        let all_scalar_params = param_scs.len() == proto.params.len()
+                            && param_scs
+                                .iter()
+                                .all(|s| matches!(s.as_deref(), Some("int" | "float" | "bool")));
+                        let scalar_ret =
+                            matches!(ret_sc.as_deref(), Some("int" | "float" | "bool"));
+                        if all_scalar_params && scalar_ret {
+                            let v2_ty = self.val_v2_ty();
+                            let f64_t = self.ctx.f64_type();
+                            let generic_bb = self.ctx.append_basic_block(f, "raw_guard.generic");
+                            let argc_ok = self
+                                .builder
+                                .build_int_compare(
+                                    IntPredicate::EQ,
+                                    argc_v,
+                                    self.i64c(param_scs.len() as i64),
+                                    "raw_guard.argc",
+                                )
+                                .unwrap();
+                            let mut next_bb = self.ctx.append_basic_block(f, "raw_guard.a0");
+                            self.builder
+                                .build_conditional_branch(argc_ok, next_bb, generic_bb)
+                                .unwrap();
+                            self.builder.position_at_end(next_bb);
+
+                            let mut arg_ptrs: Vec<PointerValue<'ctx>> =
+                                Vec::with_capacity(param_scs.len());
+                            for (i, sc) in param_scs.iter().enumerate() {
+                                // SAFETY: `argc_v == param_scs.len()`, so `argv[i]` is in-bounds.
+                                let gep = unsafe {
+                                    self.builder
+                                        .build_in_bounds_gep(
+                                            ptr_ty,
+                                            argv,
+                                            &[self.i64c(i as i64)],
+                                            "raw_guard.ap",
+                                        )
+                                        .unwrap()
+                                };
+                                let ap = self
+                                    .builder
+                                    .build_load(ptr_ty, gep, "raw_guard.av")
+                                    .unwrap()
+                                    .into_pointer_value();
+                                // SAFETY: `ap` points to a valid `ValueV2` struct `{ i64 tag, i64 payload }`.
+                                let tag_ptr = unsafe {
+                                    self.builder
+                                        .build_in_bounds_gep(
+                                            v2_ty,
+                                            ap,
+                                            &[self.i64c(0), self.i32c(0)],
+                                            "raw_guard.tp",
+                                        )
+                                        .unwrap()
+                                };
+                                let tag_v = self
+                                    .builder
+                                    .build_load(self.i64_ty(), tag_ptr, "raw_guard.tv")
+                                    .unwrap()
+                                    .into_int_value();
+                                let want_tag = match sc.as_deref() {
+                                    Some("int") => crate::value::ValueV2::TAG_INT,
+                                    Some("float") => crate::value::ValueV2::TAG_FLOAT,
+                                    Some("bool") => crate::value::ValueV2::TAG_BOOL,
+                                    _ => unreachable!(),
+                                };
+                                let ok = self
+                                    .builder
+                                    .build_int_compare(
+                                        IntPredicate::EQ,
+                                        tag_v,
+                                        self.i64c(want_tag as i64),
+                                        "raw_guard.ok",
+                                    )
+                                    .unwrap();
+                                arg_ptrs.push(ap);
+                                next_bb = self.ctx.append_basic_block(
+                                    f,
+                                    if i + 1 == param_scs.len() {
+                                        "raw_guard.call"
+                                    } else {
+                                        "raw_guard.anext"
+                                    },
+                                );
+                                self.builder
+                                    .build_conditional_branch(ok, next_bb, generic_bb)
+                                    .unwrap();
+                                self.builder.position_at_end(next_bb);
+                            }
+
+                            let mut call_args: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+                                Vec::with_capacity(param_scs.len() + usize::from(callee_has_depth));
+                            for (ap, sc) in arg_ptrs.iter().zip(param_scs.iter()) {
+                                // SAFETY: `ap` points to a valid `ValueV2` struct; field 1 is the i64 payload.
+                                let pay_ptr = unsafe {
+                                    self.builder
+                                        .build_in_bounds_gep(
+                                            v2_ty,
+                                            *ap,
+                                            &[self.i64c(0), self.i32c(1)],
+                                            "raw_guard.pp",
+                                        )
+                                        .unwrap()
+                                };
+                                let pay_i64 = self
+                                    .builder
+                                    .build_load(self.i64_ty(), pay_ptr, "raw_guard.pv")
+                                    .unwrap()
+                                    .into_int_value();
+                                match sc.as_deref() {
+                                    Some("int") => call_args.push(pay_i64.into()),
+                                    Some("float") => {
+                                        let fv = self
+                                            .builder
+                                            .build_bit_cast(pay_i64, f64_t, "raw_guard.pf")
+                                            .unwrap();
+                                        call_args.push(fv.into());
+                                    }
+                                    Some("bool") => {
+                                        let b8 = self
+                                            .builder
+                                            .build_int_truncate(
+                                                pay_i64,
+                                                self.i8_ty(),
+                                                "raw_guard.pb",
+                                            )
+                                            .unwrap();
+                                        call_args.push(b8.into());
+                                    }
+                                    _ => unreachable!(),
+                                }
+                            }
+                            if callee_has_depth {
+                                call_args.push(self.i64c(1).into());
+                            }
+                            let call = self.emit_call(raw_fv, &call_args, "raw_fast");
+                            call.set_call_convention(8); // fastcc
+                            let pair = match call.try_as_basic_value() {
+                                inkwell::values::ValueKind::Basic(v) => v.into_struct_value(),
+                                _ => unreachable!(),
+                            };
+                            let out_v = self.builder.build_extract_value(pair, 0, "rf.v").unwrap();
+                            let threw_i1 = self
+                                .builder
+                                .build_extract_value(pair, 1, "rf.ex")
+                                .unwrap()
+                                .into_int_value();
+                            let raw_ok_bb = self.ctx.append_basic_block(f, "raw_guard.ret");
+                            self.builder
+                                .build_conditional_branch(threw_i1, propagate_bb, raw_ok_bb)
+                                .unwrap();
+                            self.builder.position_at_end(raw_ok_bb);
+                            match ret_sc.as_deref() {
+                                Some("int") => {
+                                    self.store_v2_inline(
+                                        ret_slot,
+                                        crate::value::ValueV2::TAG_INT,
+                                        out_v.into_int_value(),
+                                    );
+                                }
+                                Some("float") => {
+                                    let bits = self
+                                        .builder
+                                        .build_bit_cast(
+                                            out_v.into_float_value(),
+                                            self.i64_ty(),
+                                            "rf.fbits",
+                                        )
+                                        .unwrap()
+                                        .into_int_value();
+                                    self.store_v2_inline(
+                                        ret_slot,
+                                        crate::value::ValueV2::TAG_FLOAT,
+                                        bits,
+                                    );
+                                }
+                                Some("bool") => {
+                                    let b64 = self
+                                        .builder
+                                        .build_int_z_extend(
+                                            out_v.into_int_value(),
+                                            self.i64_ty(),
+                                            "rf.b64",
+                                        )
+                                        .unwrap();
+                                    self.store_v2_inline(
+                                        ret_slot,
+                                        crate::value::ValueV2::TAG_BOOL,
+                                        b64,
+                                    );
+                                }
+                                _ => unreachable!(),
+                            }
+                            self.builder.build_unconditional_branch(ret_bb).unwrap();
+                            self.builder.position_at_end(generic_bb);
+                        }
+                    }
+                }
+            }
+        }
 
         self.push_scope();
         // declare the captures as upvalue slots
@@ -16237,6 +16924,7 @@ impl<'ctx> Ir<'ctx> {
         self.nonesc_closures = saved_nonesc_closures;
 
         // restore
+        self.non_escaping_locals = saved_non_escaping;
         self.raw_depth_param = saved.19;
         self.str_locals = saved.18;
         self.float_hint_vars = saved.17;
@@ -16387,6 +17075,13 @@ impl<'ctx> Ir<'ctx> {
             self.str_locals.replace(str_locals),
             self.raw_depth_param.take(),
         );
+        let saved_non_escaping = self
+            .non_escaping_locals
+            .replace(analyze_non_escaping_locals(
+                proto,
+                &boxed_set,
+                &self.shadowed_builtins,
+            ));
         self.is_entry = false;
         self.ret_slots.push(out_ptr);
         self.exc = vec![propagate_bb];
@@ -16444,6 +17139,7 @@ impl<'ctx> Ir<'ctx> {
         self.nonesc_closure_ptrs = saved_nonesc_ptrs;
         self.nonesc_closures = saved_nonesc_closures;
 
+        self.non_escaping_locals = saved_non_escaping;
         self.raw_depth_param = saved.19;
         self.str_locals = saved.18;
         self.float_hint_vars = saved.17;
@@ -16689,6 +17385,7 @@ impl<'ctx> Ir<'ctx> {
             ),
             self.str_locals.take(),
         );
+        let saved_non_escaping = self.non_escaping_locals.take();
         let (tc, ti) = collect_top_const_maps(program);
         self.top_consts = tc;
         self.top_ints = ti;
@@ -16857,6 +17554,7 @@ impl<'ctx> Ir<'ctx> {
         self.frame_slot_count = saved_frame_cnt;
         self.frame_base_placeholder = saved_frame_ph;
 
+        self.non_escaping_locals = saved_non_escaping;
         self.str_locals = saved.26;
         self.shadowed_builtins = saved.25;
         self.float_hint_vars = saved.24;

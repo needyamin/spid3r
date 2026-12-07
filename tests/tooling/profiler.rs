@@ -83,7 +83,7 @@ fn prof_with_the_tree_engine_is_a_usage_error() {
     let (code, _, stderr) = run("prof_tree", &["--engine", "tree", "--prof"], LOOP);
     assert_eq!(code, 2, "usage errors exit 2: {}", stderr);
     assert!(
-        stderr.contains("--prof is a VM-engine feature"),
+        stderr.contains("--prof is a VM/native feature"),
         "stderr: {}",
         stderr
     );

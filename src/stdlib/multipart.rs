@@ -23,7 +23,7 @@
 
 use super::NativeDef;
 use crate::value::collections;
-use crate::value::{new_ref, type_name, NativeCtx, Value};
+use crate::value::{type_name, NativeCtx, Value};
 
 /// More parts than this in one body is a client bug or an attack, not a form.
 const MAX_PARTS: usize = 4096;
@@ -241,7 +241,10 @@ fn part_value(headers: &[(String, String)], content: &[u8]) -> Value {
             "headers",
             collections::construct("map", header_map).expect("map construction cannot fail"),
         ),
-        ("data", Value::Bytes(new_ref(content.to_vec()))),
+        (
+            "data",
+            Value::Bytes(crate::value::new_acyclic_ref(content.to_vec())),
+        ),
         ("size", Value::Int(content.len() as i64)),
         (
             "text",
@@ -410,7 +413,7 @@ fn n_build(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(format!("--{}--\r\n", boundary).as_bytes());
-    ok(Value::Bytes(new_ref(out)))
+    ok(Value::Bytes(crate::value::new_acyclic_ref(out)))
 }
 
 fn escape(s: &str) -> String {

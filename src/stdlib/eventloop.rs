@@ -60,7 +60,7 @@ pub fn push_invoker(inv: CallbackInvoker) -> InvokerGuard {
     InvokerGuard(prev)
 }
 
-fn current_invoker() -> Result<CallbackInvoker, String> {
+pub(crate) fn current_invoker() -> Result<CallbackInvoker, String> {
     CURRENT_INVOKER
         .with(|c| c.borrow().clone())
         .or_else(|| AOT_INVOKER.get().cloned())

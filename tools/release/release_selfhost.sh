@@ -312,6 +312,7 @@ cmd_build() {
   local stage1=""
   local stage0=""
   local control_bin=""
+  local gui_stub_bin=""
   local staticlib=""
   local llvm_ver=""
   local skip_installer=0
@@ -329,6 +330,7 @@ cmd_build() {
       --stage1)                  stage1="${2:?--stage1 requires a value}"; shift 2 ;;
       --stage0)                  stage0="${2:?--stage0 requires a value}"; shift 2 ;;
       --control)                 control_bin="${2:?--control requires a value}"; shift 2 ;;
+      --gui-stub)                gui_stub_bin="${2:?--gui-stub requires a value}"; shift 2 ;;
       --staticlib)               staticlib="${2:?--staticlib requires a value}"; shift 2 ;;
       --target)                  target="${2:?--target requires a value}"; shift 2 ;;
       --llvm-version)            llvm_ver="${2:?--llvm-version requires a value}"; shift 2 ;;
@@ -488,6 +490,9 @@ cmd_build() {
   if [ -z "$control_bin" ] && [ -n "$stage0" ] && [ -f "$(dirname "$stage0")/spid3r-control${exe_suf}" ]; then
     control_bin="$(dirname "$stage0")/spid3r-control${exe_suf}"
   fi
+  if [ -z "$gui_stub_bin" ] && [ -n "$stage0" ] && [ -f "$(dirname "$stage0")/spid3r-gui${exe_suf}" ]; then
+    gui_stub_bin="$(dirname "$stage0")/spid3r-gui${exe_suf}"
+  fi
 
   local spkm_cli_bin="" spkm_gui_bin="" spkm_gui_bc="" spkm_gui_html=""
   if [ -n "$stage0" ] && [ -x "$stage0" ] && [ -f "$ROOT/spkm/src/cli.mt" ]; then
@@ -563,6 +568,10 @@ cmd_build() {
       cp -f "$ROOT/packaging/msix/Assets/Square150x150Logo.png" "$out_dir/_work/tar/spid3r.png"
       tar_members+=("spid3r.png")
     fi
+  fi
+  if [ -n "$gui_stub_bin" ] && [ -f "$gui_stub_bin" ]; then
+    cp -f "$gui_stub_bin" "$out_dir/_work/tar/spid3r-gui${exe_suf}"
+    tar_members+=("spid3r-gui${exe_suf}")
   fi
   if [ -n "$spkm_cli_bin" ] && [ -f "$spkm_cli_bin" ]; then
     cp -f "$spkm_cli_bin" "$out_dir/_work/tar/spkm${exe_suf}"

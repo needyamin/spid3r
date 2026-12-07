@@ -846,8 +846,43 @@ enum IrInitMode<'a> {
         header_pc: usize,
         header_depth: usize,
         active_mask: u64,
+        /// COMP-02: bitmask of loop-invariant locals proven `int` once in the
+        /// OSR pre-header (`entry_bb`) so per-iteration `guard_int` checks on
+        /// them are eliminated.
+        hoisted_int_mask: u64,
         hoisted_fields: &'a [OsrHoistedField],
+        /// Direct `FieldGetLocal`/`FieldSetLocalPop`/`FieldAugLocalPop` sites
+        /// inside the OSR loop mapped to `(pc, hoisted_jit_slot)`.
+        direct_field_slots: &'a [(usize, u16)],
+        /// `GetLocal` PCs skipped because they load the hoisted `VInstance`
+        /// receiver for an inlined multi-arg `Invoke` site.
+        skip_getlocal_pcs: &'a [usize],
+        /// Active skipped-`GetGlobal` callee restore map `(pc, callee_pos, gidx)`
+        /// so any deopt while evaluating arguments restores the callee slot.
+        callee_restores: &'a [(usize, u16, u16)],
         exits: &'a [(usize, usize)],
+    },
+}
+
+#[cfg(feature = "native")]
+#[derive(Clone, Copy)]
+struct InlinedGlobalIr {
+    pc: usize,
+    argc: u8,
+    gidx: u16,
+    fty: crate::native::llvm::orc::IrType,
+    callee_fn: crate::native::llvm::orc::IrVal,
+}
+
+#[cfg(feature = "native")]
+#[derive(Clone, Copy)]
+enum InlinedMethodArgs {
+    None,
+    Local1(u16),
+    Stack {
+        receiver_pos: usize,
+        argc: u8,
+        rewind_orig_ip: u32,
     },
 }
 
@@ -858,8 +893,9 @@ struct InlinedMethodPlan {
     method_dec: Arc<DecodedChunk>,
     depths: Vec<Option<usize>>,
     max_slots: usize,
-    /// Optional caller local slot passed as argument 1 (`InvokeLocal1`).
-    arg1_slot: Option<u16>,
+    /// How caller arguments reach the inlined method (`InvokeLocal0`,
+    /// `InvokeLocal1`, or multi-arg `Invoke` with `0..=4` stack args).
+    args: InlinedMethodArgs,
     /// `(method_name_cidx, outer_hoisted_jit_slot)`
     field_map: Vec<(u16, u16)>,
 }
@@ -879,11 +915,7 @@ fn emit_ir_body(
     end_pc_excl: usize,
     max_slots: usize,
     init_mode: IrInitMode<'_>,
-    inlined_globals: &[(
-        usize,
-        crate::native::llvm::orc::IrType,
-        crate::native::llvm::orc::IrVal,
-    )],
+    inlined_globals: &[InlinedGlobalIr],
     inlined_methods: &[InlinedMethodPlan],
     deopt_points: &mut Vec<JitDeoptPoint>,
 ) -> bool {
@@ -954,8 +986,8 @@ fn emit_ir_body(
     let scratch_tr = b.alloca_i64("sc_tr");
     let scratch_lf = b.alloca_i64("sc_lf");
     let scratch_rf = b.alloca_i64("sc_rf");
-    let scratch_call_t = b.alloca_i64("sc_ct");
-    let scratch_call_v = b.alloca_i64("sc_cv");
+    let scratch_call_t = b.alloca_i64_array(4, "sc_ct");
+    let scratch_call_v = b.alloca_i64_array(4, "sc_cv");
     let max_inl_m_slots = inlined_methods
         .iter()
         .map(|m| m.max_slots)
@@ -985,14 +1017,30 @@ fn emit_ir_body(
                 .enumerate()
                 .any(|(i, ins)| {
                     ins.op == DecodedOp::CallGlobal1
-                        && !inlined_globals.iter().any(|&(p, _, _)| p == start_pc + i)
+                        && !inlined_globals.iter().any(|g| g.pc == start_pc + i)
                 }));
+
+    let (hoisted_int_mask, direct_field_slots, skip_getlocal_pcs, callee_restores) = match init_mode
+    {
+        IrInitMode::FuncEntry { .. } => (0u64, &[][..], &[][..], &[][..]),
+        IrInitMode::OsrLoop {
+            hoisted_int_mask,
+            direct_field_slots,
+            skip_getlocal_pcs,
+            callee_restores,
+            ..
+        } => (
+            hoisted_int_mask,
+            direct_field_slots,
+            skip_getlocal_pcs,
+            callee_restores,
+        ),
+    };
 
     let entry_target = match init_mode {
         IrInitMode::FuncEntry { .. } => pc_blocks[0].unwrap(),
         IrInitMode::OsrLoop { header_pc, .. } => pc_blocks[header_pc].unwrap(),
     };
-    b.br(entry_target);
 
     // Helper closure: emit spill-and-return-deopt block (shared by abnormal deopts & OSR exits).
     let mut make_spill_bb = |b: &OrcIrBuilder,
@@ -1037,6 +1085,30 @@ fn emit_ir_body(
         b.position_at_end(saved_bb);
         dbb
     };
+
+    // COMP-02: Hoist loop-invariant `int` tag checks into the OSR pre-header (`entry_bb`)
+    // once before entering the loop so hot iterations execute zero redundant tag checks.
+    if let IrInitMode::OsrLoop {
+        header_pc,
+        header_depth,
+        hoisted_int_mask,
+        ..
+    } = init_mode
+    {
+        if hoisted_int_mask != 0 {
+            let pre_deopt =
+                make_spill_bb(b, dec.insts[header_pc].orig_ip, header_depth, None, None);
+            for (s, &tag_slot) in slot_tags.iter().enumerate().take(header_depth.min(64)) {
+                if (hoisted_int_mask & (1u64 << s)) != 0 {
+                    let ok = b.icmp(ICmp::Eq, b.load_i64(tag_slot), b.const_i64(JIT_TAG_INT));
+                    let next_chk = b.append_block(func, &format!("pre_gi_{s}"));
+                    b.cond_br(ok, next_chk, pre_deopt);
+                    b.position_at_end(next_chk);
+                }
+            }
+        }
+    }
+    b.br(entry_target);
 
     // For OSR loops, pre-create one normal-exit spill block per out-of-loop target `exit_pc`
     // and place it directly into `pc_blocks[exit_pc]` so all conditional/unconditional jumps
@@ -1196,6 +1268,18 @@ fn emit_ir_body(
         b.cond_br(ok, cont, deopt_bb);
         b.position_at_end(cont);
     };
+    let guard_local_int = |b: &OrcIrBuilder, s: usize, deopt_bb: IrBlock| {
+        if s < 64 && ((hoisted_int_mask & (1u64 << s)) != 0) {
+            return;
+        }
+        guard_int(b, b.load_i64(slot_tags[s]), deopt_bb);
+    };
+    let pc_restore = |pc: usize| -> Option<(u16, u16)> {
+        callee_restores
+            .iter()
+            .find(|&&(p, _, _)| p == pc)
+            .map(|&(_, pos, gidx)| (pos, gidx))
+    };
 
     let self_helper_fn = if has_self_calls && arity_opt == Some(1) {
         Some((fty, func))
@@ -1250,11 +1334,17 @@ fn emit_ir_body(
                 b.store(b.const_i64(0), slot_vals[depth]);
             }
             DecodedOp::GetLocal | DecodedOp::StrAppendMark => {
-                let s = inst.a as usize;
-                let t = b.load_i64(slot_tags[s]);
-                let v = b.load_i64(slot_vals[s]);
-                b.store(t, slot_tags[depth]);
-                b.store(v, slot_vals[depth]);
+                if inst.op == DecodedOp::GetLocal && skip_getlocal_pcs.contains(&pc) {
+                    // Hoisted `VInstance` receiver load for an inlined `Invoke` site.
+                    b.store(b.const_i64(JIT_TAG_NULL), slot_tags[depth]);
+                    b.store(b.const_i64(0), slot_vals[depth]);
+                } else {
+                    let s = inst.a as usize;
+                    let t = b.load_i64(slot_tags[s]);
+                    let v = b.load_i64(slot_vals[s]);
+                    b.store(t, slot_tags[depth]);
+                    b.store(v, slot_vals[depth]);
+                }
             }
             DecodedOp::SetLocal => {
                 let dst = inst.a as usize;
@@ -1663,14 +1753,14 @@ fn emit_ir_body(
                 let is_jtrue = (inst.aux & 2) != 0;
                 let cmp = CmpKind::from_u8(inst.aux >> 2);
                 let pops = inst.ext as usize;
-                let deopt_bb = make_deopt_bb(b, orig_ip, depth, None);
+                let deopt_bb = make_deopt_bb(b, orig_ip, depth, pc_restore(pc));
                 b.position_at_end(bb);
-                guard_int(b, b.load_i64(slot_tags[slot]), deopt_bb);
+                guard_local_int(b, slot, deopt_bb);
                 let lim_val = if lim_is_const {
                     b.const_i64(dec.int_consts[inst.c as usize])
                 } else {
                     let lc = inst.c as usize;
-                    guard_int(b, b.load_i64(slot_tags[lc]), deopt_bb);
+                    guard_local_int(b, lc, deopt_bb);
                     b.load_i64(slot_vals[lc])
                 };
                 let cur = b.load_i64(slot_vals[slot]);
@@ -1693,10 +1783,10 @@ fn emit_ir_body(
                 let lim_slot = inst.c as usize;
                 let is_jtrue = (inst.aux & 1) != 0;
                 let pops = inst.ext as usize;
-                let deopt_bb = make_deopt_bb(b, orig_ip, depth, None);
+                let deopt_bb = make_deopt_bb(b, orig_ip, depth, pc_restore(pc));
                 b.position_at_end(bb);
-                guard_int(b, b.load_i64(slot_tags[slot]), deopt_bb);
-                guard_int(b, b.load_i64(slot_tags[lim_slot]), deopt_bb);
+                guard_local_int(b, slot, deopt_bb);
+                guard_local_int(b, lim_slot, deopt_bb);
                 let cur = b.load_i64(slot_vals[slot]);
                 let next_v = emit_i64_binop(b, BinKind::Add, cur, b.const_i64(step), deopt_bb);
                 let prod = emit_i64_binop(b, BinKind::Mul, next_v, next_v, deopt_bb);
@@ -1720,11 +1810,11 @@ fn emit_ir_body(
                 let sb = inst.b as usize;
                 let sc = inst.c as usize;
                 let is_jtrue = (inst.aux & 1) != 0;
-                let deopt_bb = make_deopt_bb(b, orig_ip, depth, None);
+                let deopt_bb = make_deopt_bb(b, orig_ip, depth, pc_restore(pc));
                 b.position_at_end(bb);
-                guard_int(b, b.load_i64(slot_tags[sa]), deopt_bb);
-                guard_int(b, b.load_i64(slot_tags[sb]), deopt_bb);
-                guard_int(b, b.load_i64(slot_tags[sc]), deopt_bb);
+                guard_local_int(b, sa, deopt_bb);
+                guard_local_int(b, sb, deopt_bb);
+                guard_local_int(b, sc, deopt_bb);
                 let prod = emit_i64_binop(
                     b,
                     BinKind::Mul,
@@ -1749,10 +1839,10 @@ fn emit_ir_body(
                 let k = dec.int_consts[inst.c as usize];
                 let is_jtrue = (inst.aux & 1) != 0;
                 let is_ne = (inst.aux & 2) != 0;
-                let deopt_bb = make_deopt_bb(b, orig_ip, depth, None);
+                let deopt_bb = make_deopt_bb(b, orig_ip, depth, pc_restore(pc));
                 b.position_at_end(bb);
-                guard_int(b, b.load_i64(slot_tags[sa]), deopt_bb);
-                guard_int(b, b.load_i64(slot_tags[sb]), deopt_bb);
+                guard_local_int(b, sa, deopt_bb);
+                guard_local_int(b, sb, deopt_bb);
                 let rem = emit_i64_binop(
                     b,
                     BinKind::Mod,
@@ -1811,12 +1901,12 @@ fn emit_ir_body(
             DecodedOp::CallGlobal1 => {
                 // Inlined monomorphic global 1-arg call (e.g. `is_prime(i)`) or self-recursion (`fib(n)`).
                 let arg_slot = inst.b as usize;
-                let deopt_bb = make_deopt_bb(b, orig_ip, depth, None);
+                let deopt_bb = make_deopt_bb(b, orig_ip, depth, pc_restore(pc));
                 b.position_at_end(bb);
                 let target_callee = inlined_globals
                     .iter()
-                    .find(|&&(p, _, _)| p == pc)
-                    .map(|&(_, ty, f)| (ty, f))
+                    .find(|g| g.pc == pc)
+                    .map(|g| (g.fty, g.callee_fn))
                     .or(self_helper_fn);
                 let Some((h_ty, h_fn)) = target_callee else {
                     b.br(deopt_bb);
@@ -1943,30 +2033,147 @@ fn emit_ir_body(
                     let rv = b.load_i64(b.gep_i64(out_res, 2));
                     b.store(rt, slot_tags[callee_pos]);
                     b.store(rv, slot_vals[callee_pos]);
+                } else if let Some(ig) = inlined_globals.iter().find(|g| g.pc == pc) {
+                    // COMP-02: Inlined 1..=4 arg monomorphic global leaf function call.
+                    let deopt_bb =
+                        make_deopt_bb(b, orig_ip, depth, Some((callee_pos as u16, ig.gidx)));
+                    b.position_at_end(bb);
+                    let next_depth = b.add(depth_arg, b.const_i64(1));
+                    let depth_ovf = b.icmp(ICmp::Uge, next_depth, max_depth_arg);
+                    let p = b.load_i64(poll_ptr);
+                    let p1 = b.add(p, b.const_i64(1));
+                    b.store(p1, poll_ptr);
+                    let poll_hit = b.icmp(ICmp::Uge, p1, poll_limit);
+                    let bail = b.bit_or(depth_ovf, poll_hit);
+                    let call_bb = b.append_block(func, "cgk_go");
+                    b.cond_br(bail, deopt_bb, call_bb);
+                    b.position_at_end(call_bb);
+                    for a_idx in 0..(ig.argc as usize) {
+                        let st_slot = callee_pos + 1 + a_idx;
+                        b.store(
+                            b.load_i64(slot_tags[st_slot]),
+                            b.gep_i64(scratch_call_t, a_idx as i64),
+                        );
+                        b.store(
+                            b.load_i64(slot_vals[st_slot]),
+                            b.gep_i64(scratch_call_v, a_idx as i64),
+                        );
+                    }
+                    let _ = b.call(
+                        ig.fty,
+                        ig.callee_fn,
+                        &[
+                            scratch_call_t,
+                            scratch_call_v,
+                            out_tags,
+                            out_vals,
+                            poll_ptr,
+                            poll_limit,
+                            next_depth,
+                            max_depth_arg,
+                            out_res,
+                        ],
+                    );
+                    let st = b.load_i64(b.gep_i64(out_res, 0));
+                    let ok = b.icmp(ICmp::Eq, st, b.const_i64(JIT_STATUS_RETURN as i64));
+                    let ret_ok = b.append_block(func, "cgk_ok");
+                    b.cond_br(ok, ret_ok, deopt_bb);
+                    b.position_at_end(ret_ok);
+                    let rt = b.load_i64(b.gep_i64(out_res, 1));
+                    let rv = b.load_i64(b.gep_i64(out_res, 2));
+                    b.store(rt, slot_tags[callee_pos]);
+                    b.store(rv, slot_vals[callee_pos]);
                 } else {
                     let deopt_bb = make_deopt_bb(b, orig_ip, depth, None);
                     b.br(deopt_bb);
                     continue;
                 }
             }
-            DecodedOp::InvokeLocal0 | DecodedOp::InvokeLocal1 => {
-                // Speculative monomorphic 0- or 1-arg leaf method inlining (`Phase 4` + `PERF-JIT1`).
-                let deopt_bb = make_deopt_bb(b, orig_ip, depth, None);
+            DecodedOp::FieldGetLocal => {
+                // COMP-02: Direct monomorphic VInstance field slot IC load inside OSR loop.
+                if let Some(&(_, js)) = direct_field_slots.iter().find(|&&(p, _)| p == pc) {
+                    let hs = js as usize;
+                    b.store(b.load_i64(slot_tags[hs]), slot_tags[depth]);
+                    b.store(b.load_i64(slot_vals[hs]), slot_vals[depth]);
+                } else {
+                    let deopt_bb = make_deopt_bb(b, orig_ip, depth, pc_restore(pc));
+                    b.br(deopt_bb);
+                    continue;
+                }
+            }
+            DecodedOp::FieldSetLocalPop => {
+                // COMP-02: Direct monomorphic VInstance field slot IC store inside OSR loop.
+                if let Some(&(_, js)) = direct_field_slots.iter().find(|&&(p, _)| p == pc) {
+                    let hs = js as usize;
+                    b.store(b.load_i64(slot_tags[depth - 1]), slot_tags[hs]);
+                    b.store(b.load_i64(slot_vals[depth - 1]), slot_vals[hs]);
+                } else {
+                    let deopt_bb = make_deopt_bb(b, orig_ip, depth, pc_restore(pc));
+                    b.br(deopt_bb);
+                    continue;
+                }
+            }
+            DecodedOp::FieldAugLocalPop => {
+                // COMP-02: Direct monomorphic VInstance field slot IC aug-assign inside OSR loop.
+                let deopt_bb = make_deopt_bb(b, orig_ip, depth, pc_restore(pc));
                 b.position_at_end(bb);
+                if let Some(&(_, js)) = direct_field_slots.iter().find(|&&(p, _)| p == pc) {
+                    let hs = js as usize;
+                    let bk = BinKind::from_u8(inst.aux);
+                    guard_int(b, b.load_i64(slot_tags[hs]), deopt_bb);
+                    guard_int(b, b.load_i64(slot_tags[depth - 1]), deopt_bb);
+                    let lv = b.load_i64(slot_vals[hs]);
+                    let rv = b.load_i64(slot_vals[depth - 1]);
+                    let res = emit_i64_binop(b, bk, lv, rv, deopt_bb);
+                    b.store(b.const_i64(JIT_TAG_INT), slot_tags[hs]);
+                    b.store(res, slot_vals[hs]);
+                } else {
+                    b.br(deopt_bb);
+                    continue;
+                }
+            }
+            DecodedOp::InvokeLocal0 | DecodedOp::InvokeLocal1 | DecodedOp::Invoke => {
+                // Speculative monomorphic 0..=4-arg leaf method inlining (`Phase 4` + `PERF-JIT1` + `COMP-02`).
                 let Some(plan) = inlined_methods.iter().find(|m| m.pc == pc) else {
+                    let deopt_bb = make_deopt_bb(b, orig_ip, depth, pc_restore(pc));
+                    b.position_at_end(bb);
                     b.br(deopt_bb);
                     continue;
                 };
+                let (deopt_orig_ip, deopt_depth, ret_dst_slot) = match plan.args {
+                    InlinedMethodArgs::None | InlinedMethodArgs::Local1(_) => {
+                        (orig_ip, depth, depth)
+                    }
+                    InlinedMethodArgs::Stack {
+                        receiver_pos,
+                        rewind_orig_ip,
+                        ..
+                    } => (rewind_orig_ip, receiver_pos, receiver_pos),
+                };
+                let deopt_bb = make_deopt_bb(b, deopt_orig_ip, deopt_depth, None);
+                b.position_at_end(bb);
                 // Copy hoisted fields into transactionally isolated temps; commit ONLY on Return.
                 for (k, hf) in hoisted_slots.iter().enumerate() {
                     let hs = hf.jit_slot as usize;
                     b.store(b.load_i64(slot_tags[hs]), tmp_f_tags[k]);
                     b.store(b.load_i64(slot_vals[hs]), tmp_f_vals[k]);
                 }
-                if let Some(arg1) = plan.arg1_slot {
-                    let a1 = arg1 as usize;
-                    b.store(b.load_i64(slot_tags[a1]), m_slot_tags[1]);
-                    b.store(b.load_i64(slot_vals[a1]), m_slot_vals[1]);
+                match plan.args {
+                    InlinedMethodArgs::None => {}
+                    InlinedMethodArgs::Local1(arg1) => {
+                        let a1 = arg1 as usize;
+                        b.store(b.load_i64(slot_tags[a1]), m_slot_tags[1]);
+                        b.store(b.load_i64(slot_vals[a1]), m_slot_vals[1]);
+                    }
+                    InlinedMethodArgs::Stack {
+                        receiver_pos, argc, ..
+                    } => {
+                        for k in 0..(argc as usize) {
+                            let src_s = receiver_pos + 1 + k;
+                            b.store(b.load_i64(slot_tags[src_s]), m_slot_tags[1 + k]);
+                            b.store(b.load_i64(slot_vals[src_s]), m_slot_vals[1 + k]);
+                        }
+                    }
                 }
                 let m_len = plan.method_dec.insts.len();
                 let m_done_bb = b.append_block(func, &format!("im_done_{pc}"));
@@ -1991,8 +2198,8 @@ fn emit_ir_body(
                         b.store(b.load_i64(tmp_f_tags[k]), slot_tags[hs]);
                         b.store(b.load_i64(tmp_f_vals[k]), slot_vals[hs]);
                     }
-                    b.store(rt, slot_tags[depth]);
-                    b.store(rv, slot_vals[depth]);
+                    b.store(rt, slot_tags[ret_dst_slot]);
+                    b.store(rv, slot_vals[ret_dst_slot]);
                     b.br(m_done_bb);
                 };
                 let mut m_ok = true;
@@ -2571,12 +2778,12 @@ fn analyze_leaf_method(
     Some((depths, max_slots, field_cidx_to_idx))
 }
 
-/// Compile a hot loop region (`header_pc ..= loop_end_pc`) for Tier-1 Loop-OSR (`Phase 4`),
-/// with speculative monomorphic inlining of pure 1-arg global functions (`CallGlobal1`) and
-/// 0-arg leaf methods (`InvokeLocal0`).
+/// Compile a hot loop region (`header_pc ..= loop_end_pc`) for Tier-1 Loop-OSR (`Phase 4` + `COMP-02`),
+/// with speculative monomorphic inlining of pure 1..=4-arg global functions, 0..=4-arg leaf methods,
+/// direct monomorphic `VInstance` field slot IC ops, and loop-invariant `int` guard hoisting.
 #[cfg(not(feature = "native"))]
 #[allow(clippy::too_many_arguments)]
-pub fn compile_osr_loop<FG, FI>(
+pub fn compile_osr_loop<FG, FI, FF>(
     _chunk: &Chunk,
     _dec: &DecodedChunk,
     _header_pc: usize,
@@ -2584,17 +2791,19 @@ pub fn compile_osr_loop<FG, FI>(
     _code_cache_mb: usize,
     _lookup_global: FG,
     _lookup_invoke0: FI,
+    _lookup_field: FF,
 ) -> Option<Arc<CompiledOsrLoop>>
 where
     FG: Fn(u16) -> Option<Arc<crate::value::VmFunc>>,
     FI: Fn(u16, u16) -> Option<(u64, Arc<crate::value::VmFunc>, Arc<crate::value::VmClass>)>,
+    FF: Fn(u16, u16) -> Option<(u64, u16)>,
 {
     None
 }
 
 #[cfg(feature = "native")]
 #[allow(clippy::too_many_arguments)]
-pub fn compile_osr_loop<FG, FI>(
+pub fn compile_osr_loop<FG, FI, FF>(
     chunk: &Chunk,
     dec: &DecodedChunk,
     header_pc: usize,
@@ -2602,10 +2811,12 @@ pub fn compile_osr_loop<FG, FI>(
     code_cache_mb: usize,
     lookup_global: FG,
     lookup_invoke0: FI,
+    lookup_field: FF,
 ) -> Option<Arc<CompiledOsrLoop>>
 where
     FG: Fn(u16) -> Option<Arc<crate::value::VmFunc>>,
     FI: Fn(u16, u16) -> Option<(u64, Arc<crate::value::VmFunc>, Arc<crate::value::VmClass>)>,
+    FF: Fn(u16, u16) -> Option<(u64, u16)>,
 {
     use crate::native::llvm::orc;
 
@@ -2696,10 +2907,28 @@ where
             is_target[t] = true;
         }
     }
+    struct InlGlobalInfo {
+        pc: usize,
+        argc: u8,
+        gidx: u16,
+        func: Arc<crate::value::VmFunc>,
+        dec: Arc<DecodedChunk>,
+        analysis: Analysis,
+    }
+    let mut inl_globals: Vec<InlGlobalInfo> = Vec::new();
     let mut bitwise_call_pcs: Vec<(usize, BitwiseCallSite)> = Vec::new();
     let mut skip_getglobal_pcs: Vec<usize> = Vec::new();
+    let mut skip_getlocal_pcs: Vec<usize> = Vec::new();
+    let mut pre_callee_spans: Vec<(usize, usize, u16)> = Vec::new(); // (gg_pc, call_pc, gidx)
+    let mut pre_invoke_sites: Vec<(usize, usize, u16, u8)> = Vec::new(); // (gl_pc, inv_pc, obj_slot, argc)
     {
-        let mut callee_stack: Vec<Option<(usize, u16, String)>> = Vec::new();
+        #[derive(Clone)]
+        enum StackHint {
+            None,
+            Global(usize, u16, String),
+            Local(usize, u16),
+        }
+        let mut callee_stack: Vec<StackHint> = Vec::new();
         for (pc, &target_here) in is_target
             .iter()
             .enumerate()
@@ -2716,24 +2945,114 @@ where
                         Some(Value::Str(s)) => s.as_ref().to_string(),
                         _ => return None,
                     };
-                    callee_stack.push(Some((pc, ins.a, gname)));
+                    callee_stack.push(StackHint::Global(pc, ins.a, gname));
+                }
+                DecodedOp::GetLocal => {
+                    if (ins.a as usize) < header_depth {
+                        callee_stack.push(StackHint::Local(pc, ins.a));
+                    } else {
+                        callee_stack.push(StackHint::None);
+                    }
                 }
                 DecodedOp::Call => {
                     let argc = ins.aux as usize;
-                    if argc != 2 || callee_stack.len() < 3 {
+                    if !(1..=4).contains(&argc) || callee_stack.len() < argc + 1 {
                         return None;
                     }
-                    let callee_pos = callee_stack.len() - 3;
-                    let (gg_pc, gidx, gname) = callee_stack[callee_pos].clone()?;
+                    let callee_pos = callee_stack.len() - 1 - argc;
+                    let StackHint::Global(gg_pc, gidx, gname) = callee_stack[callee_pos].clone()
+                    else {
+                        return None;
+                    };
                     callee_stack.truncate(callee_pos);
-                    callee_stack.push(None);
-                    let kind = bitwise_kind_of_name(&gname)?;
+                    callee_stack.push(StackHint::None);
+                    if argc == 2 {
+                        if let Some(kind) = bitwise_kind_of_name(&gname) {
+                            skip_getglobal_pcs.push(gg_pc);
+                            bitwise_call_pcs.push((pc, BitwiseCallSite { kind, gidx }));
+                            pre_callee_spans.push((gg_pc, pc, gidx));
+                            push_guard(JitEntryGuard::BitwiseGlobal { gidx, kind });
+                            continue;
+                        }
+                    }
+                    // COMP-02: speculative monomorphic 1..=4 arg global leaf function inlining.
+                    let callee = lookup_global(gidx)?;
+                    if callee.arity != argc
+                        || callee.min_arity != argc
+                        || callee.own_upvalues != 0
+                        || !callee.upvalues.is_empty()
+                    {
+                        return None;
+                    }
+                    let callee_dec = callee
+                        .chunk
+                        .decoded
+                        .get_or_init(|| super::decode::DecodedChunk::compile(&callee.chunk))
+                        .as_ref()?
+                        .clone();
+                    if callee_dec.insts.len() > 64 {
+                        return None;
+                    }
+                    let ca = analyze_chunk(&callee.chunk, &callee_dec, None, argc)?;
+                    if !ca.self_call_pcs.is_empty()
+                        || !ca.bitwise_call_pcs.is_empty()
+                        || !ca.guards.is_empty()
+                    {
+                        return None;
+                    }
                     skip_getglobal_pcs.push(gg_pc);
-                    bitwise_call_pcs.push((pc, BitwiseCallSite { kind, gidx }));
-                    push_guard(JitEntryGuard::BitwiseGlobal { gidx, kind });
+                    pre_callee_spans.push((gg_pc, pc, gidx));
+                    push_guard(JitEntryGuard::GlobalVFunc {
+                        gidx,
+                        func_ptr: Arc::as_ptr(&callee) as usize,
+                    });
+                    inl_globals.push(InlGlobalInfo {
+                        pc,
+                        argc: argc as u8,
+                        gidx,
+                        func: callee,
+                        dec: callee_dec,
+                        analysis: ca,
+                    });
                 }
-                DecodedOp::CallGlobal1 | DecodedOp::InvokeLocal0 | DecodedOp::InvokeLocal1 => {
-                    callee_stack.push(None);
+                DecodedOp::Invoke => {
+                    let argc = ins.aux as usize;
+                    if argc > 4 || callee_stack.len() < argc + 1 {
+                        return None;
+                    }
+                    let recv_pos = callee_stack.len() - 1 - argc;
+                    let StackHint::Local(gl_pc, obj_slot) = callee_stack[recv_pos] else {
+                        return None;
+                    };
+                    let args_pure = ((gl_pc + 1)..pc).all(|k| {
+                        !is_target[k]
+                            && matches!(
+                                dec.insts[k].op,
+                                DecodedOp::GetLocal
+                                    | DecodedOp::IntConst
+                                    | DecodedOp::Const
+                                    | DecodedOp::True
+                                    | DecodedOp::False
+                                    | DecodedOp::Null
+                                    | DecodedOp::Dup
+                            )
+                    });
+                    if !args_pure {
+                        return None;
+                    }
+                    callee_stack.truncate(recv_pos);
+                    callee_stack.push(StackHint::None);
+                    skip_getlocal_pcs.push(gl_pc);
+                    pre_invoke_sites.push((gl_pc, pc, obj_slot, argc as u8));
+                }
+                DecodedOp::CallGlobal1
+                | DecodedOp::InvokeLocal0
+                | DecodedOp::InvokeLocal1
+                | DecodedOp::FieldGetLocal => {
+                    callee_stack.push(StackHint::None);
+                }
+                DecodedOp::FieldSetLocalPop | DecodedOp::FieldAugLocalPop => {
+                    let _ = callee_stack.pop();
                 }
                 DecodedOp::CallGlobal1CmpConstJump => {
                     push_guard(JitEntryGuard::CanonicalStringGlobal { gidx: ins.a });
@@ -2746,7 +3065,7 @@ where
                         callee_stack.truncate(callee_stack.len() - pop);
                     }
                     for _ in 0..push {
-                        callee_stack.push(None);
+                        callee_stack.push(StackHint::None);
                     }
                 }
             }
@@ -2760,19 +3079,12 @@ where
     let mut max_slots = header_depth;
     let mut read_mask = 0u64;
     let mut write_mask = 0u64;
-
-    struct InlGlobalInfo {
-        pc: usize,
-        func: Arc<crate::value::VmFunc>,
-        dec: Arc<DecodedChunk>,
-        analysis: Analysis,
-    }
-    let mut inl_globals: Vec<InlGlobalInfo> = Vec::new();
+    let mut int_req_mask = 0u64;
 
     struct PendingMethod {
         pc: usize,
         obj_slot: u16,
-        arg1_slot: Option<u16>,
+        args: InlinedMethodArgs,
         class_id: u64,
         method: Arc<crate::value::VmFunc>,
         method_dec: Arc<DecodedChunk>,
@@ -2781,6 +3093,7 @@ where
         field_cidx_to_idx: Vec<(u16, u16)>,
     }
     let mut pending_methods: Vec<PendingMethod> = Vec::new();
+    let mut pending_direct_fields: Vec<(usize, u16, u64, u16)> = Vec::new();
 
     let mark_r = |s: usize, rm: &mut u64| {
         if s < header_depth && s < 64 {
@@ -2790,6 +3103,11 @@ where
     let mark_w = |s: usize, wm: &mut u64| {
         if s < header_depth && s < 64 {
             *wm |= 1u64 << s;
+        }
+    };
+    let mark_int_req = |s: usize, im: &mut u64| {
+        if s < header_depth && s < 64 {
+            *im |= 1u64 << s;
         }
     };
 
@@ -2869,9 +3187,65 @@ where
                     });
                     inl_globals.push(InlGlobalInfo {
                         pc,
+                        argc: 1,
+                        gidx: ins.a,
                         func: callee,
                         dec: callee_dec,
                         analysis: ca,
+                    });
+                }
+            }
+            DecodedOp::FieldGetLocal
+            | DecodedOp::FieldSetLocalPop
+            | DecodedOp::FieldAugLocalPop => {
+                if (ins.a as usize) >= header_depth {
+                    return None;
+                }
+                if !pending_direct_fields.iter().any(|&(p, _, _, _)| p == pc) {
+                    let (class_id, fidx) = lookup_field(ins.a, ins.b)?;
+                    pending_direct_fields.push((pc, ins.a, class_id, fidx));
+                }
+            }
+            DecodedOp::Invoke => {
+                let &(gl_pc, _, obj_slot, argc) =
+                    pre_invoke_sites.iter().find(|&&(_, p, _, _)| p == pc)?;
+                if !pending_methods.iter().any(|m| m.pc == pc) {
+                    let expected_arity = (argc as usize) + 1;
+                    let (class_id, method, class) = lookup_invoke0(obj_slot, ins.a)?;
+                    if method.arity != expected_arity
+                        || method.min_arity != expected_arity
+                        || method.own_upvalues != 0
+                        || !method.upvalues.is_empty()
+                    {
+                        return None;
+                    }
+                    let method_dec = method
+                        .chunk
+                        .decoded
+                        .get_or_init(|| super::decode::DecodedChunk::compile(&method.chunk))
+                        .as_ref()?
+                        .clone();
+                    let (md, m_max, f_map) = analyze_leaf_method(
+                        &method.chunk,
+                        &method_dec,
+                        expected_arity,
+                        &|fname| class.slot_index.get(fname).map(|&idx| idx as u16),
+                    )?;
+                    let receiver_pos = depth.checked_sub(expected_arity)?;
+                    pending_methods.push(PendingMethod {
+                        pc,
+                        obj_slot,
+                        args: InlinedMethodArgs::Stack {
+                            receiver_pos,
+                            argc,
+                            rewind_orig_ip: dec.insts[gl_pc].orig_ip,
+                        },
+                        class_id,
+                        method,
+                        method_dec,
+                        depths: md,
+                        max_slots: m_max,
+                        field_cidx_to_idx: f_map,
                     });
                 }
             }
@@ -2911,7 +3285,11 @@ where
                     pending_methods.push(PendingMethod {
                         pc,
                         obj_slot: ins.a,
-                        arg1_slot: is_arg1.then_some(ins.d),
+                        args: if is_arg1 {
+                            InlinedMethodArgs::Local1(ins.d)
+                        } else {
+                            InlinedMethodArgs::None
+                        },
                         class_id,
                         method,
                         method_dec,
@@ -2930,8 +3308,15 @@ where
 
         // Validate & record scalar slot reads/writes.
         match ins.op {
-            DecodedOp::GetLocal
-            | DecodedOp::StrAppendMark
+            DecodedOp::GetLocal => {
+                if !skip_getlocal_pcs.contains(&pc) {
+                    if (ins.a as usize) >= depth {
+                        return None;
+                    }
+                    mark_r(ins.a as usize, &mut read_mask);
+                }
+            }
+            DecodedOp::StrAppendMark
             | DecodedOp::AddLocalConstPush
             | DecodedOp::SubLocalConstPush
             | DecodedOp::BinLocalConstPush
@@ -2982,6 +3367,10 @@ where
                 }
                 mark_r(ins.a as usize, &mut read_mask);
                 mark_r(ins.b as usize, &mut read_mask);
+                if ins.op == DecodedOp::ModEqZeroJump {
+                    mark_int_req(ins.a as usize, &mut int_req_mask);
+                    mark_int_req(ins.b as usize, &mut int_req_mask);
+                }
             }
             DecodedOp::MulCmpJumpLocal3 => {
                 if (ins.a as usize) >= depth
@@ -2993,6 +3382,9 @@ where
                 mark_r(ins.a as usize, &mut read_mask);
                 mark_r(ins.b as usize, &mut read_mask);
                 mark_r(ins.c as usize, &mut read_mask);
+                mark_int_req(ins.a as usize, &mut int_req_mask);
+                mark_int_req(ins.b as usize, &mut int_req_mask);
+                mark_int_req(ins.c as usize, &mut int_req_mask);
             }
             DecodedOp::IncCmpJumpLocal => {
                 let lim_is_const = (ins.aux & 1) != 0;
@@ -3006,6 +3398,7 @@ where
                         return None;
                     }
                     mark_r(ins.c as usize, &mut read_mask);
+                    mark_int_req(ins.c as usize, &mut int_req_mask);
                 }
             }
             DecodedOp::IncMulCmpJumpLocal => {
@@ -3015,6 +3408,7 @@ where
                 mark_r(ins.a as usize, &mut read_mask);
                 mark_w(ins.a as usize, &mut write_mask);
                 mark_r(ins.c as usize, &mut read_mask);
+                mark_int_req(ins.c as usize, &mut int_req_mask);
             }
             DecodedOp::CallGlobal1CmpConstJump => {
                 if (ins.b as usize) >= depth {
@@ -3026,7 +3420,9 @@ where
         }
 
         let (pop, push) = match ins.op {
-            DecodedOp::InvokeLocal0 | DecodedOp::InvokeLocal1 => (0, 1),
+            DecodedOp::InvokeLocal0 | DecodedOp::InvokeLocal1 | DecodedOp::FieldGetLocal => (0, 1),
+            DecodedOp::FieldSetLocalPop | DecodedOp::FieldAugLocalPop => (1, 0),
+            DecodedOp::Invoke => (ins.aux as usize + 1, 1),
             _ => stack_effect(ins),
         };
         if depth < pop {
@@ -3074,40 +3470,55 @@ where
         return None;
     }
 
-    // Finalize hoisted instance (at most 1 non-aliased receiver per OSR loop).
+    // Finalize hoisted instance (at most 1 non-aliased receiver per OSR loop,
+    // shared across both direct field IC ops and inlined leaf method calls).
     let mut hoisted_instance: Option<OsrHoistedInstance> = None;
     let mut inlined_methods: Vec<InlinedMethodPlan> = Vec::new();
+    let mut direct_field_slots: Vec<(usize, u16)> = Vec::new();
     let mut total_max_slots = max_slots;
-    if !pending_methods.is_empty() {
-        let obj_slot = pending_methods[0].obj_slot;
-        let class_id = pending_methods[0].class_id;
+    if !pending_methods.is_empty() || !pending_direct_fields.is_empty() {
+        let (obj_slot, class_id) = if let Some(pm) = pending_methods.first() {
+            (pm.obj_slot, pm.class_id)
+        } else {
+            let &(_, os, cid, _) = pending_direct_fields.first().unwrap();
+            (os, cid)
+        };
         if ((read_mask | write_mask) & (1u64 << obj_slot)) != 0 {
             return None;
         }
         if pending_methods
             .iter()
             .any(|m| m.obj_slot != obj_slot || m.class_id != class_id)
+            || pending_direct_fields
+                .iter()
+                .any(|&(_, os, cid, _)| os != obj_slot || cid != class_id)
         {
             return None;
         }
         let mut fields: Vec<OsrHoistedField> = Vec::new();
+        let mut alloc_field_slot = |fidx: u16| -> Option<u16> {
+            if let Some(existing) = fields.iter().find(|f| f.field_idx == fidx) {
+                return Some(existing.jit_slot);
+            }
+            let js = total_max_slots;
+            if js >= MAX_JIT_SLOTS {
+                return None;
+            }
+            total_max_slots += 1;
+            fields.push(OsrHoistedField {
+                field_idx: fidx,
+                jit_slot: js as u16,
+            });
+            Some(js as u16)
+        };
+        for &(pc, _, _, fidx) in &pending_direct_fields {
+            let js = alloc_field_slot(fidx)?;
+            direct_field_slots.push((pc, js));
+        }
         for pm in pending_methods {
             let mut fmap: Vec<(u16, u16)> = Vec::new();
             for (nc, fidx) in pm.field_cidx_to_idx {
-                let jit_slot = if let Some(existing) = fields.iter().find(|f| f.field_idx == fidx) {
-                    existing.jit_slot
-                } else {
-                    let js = total_max_slots;
-                    if js >= MAX_JIT_SLOTS {
-                        return None;
-                    }
-                    total_max_slots += 1;
-                    fields.push(OsrHoistedField {
-                        field_idx: fidx,
-                        jit_slot: js as u16,
-                    });
-                    js as u16
-                };
+                let jit_slot = alloc_field_slot(fidx)?;
                 fmap.push((nc, jit_slot));
             }
             inlined_methods.push(InlinedMethodPlan {
@@ -3116,7 +3527,7 @@ where
                 method_dec: pm.method_dec,
                 depths: pm.depths,
                 max_slots: pm.max_slots,
-                arg1_slot: pm.arg1_slot,
+                args: pm.args,
                 field_map: fmap,
             });
         }
@@ -3126,6 +3537,17 @@ where
             fields,
         });
     }
+
+    // Build per-PC callee-restore table for any deopt inside a skipped-`GetGlobal` span.
+    let mut callee_restores: Vec<(usize, u16, u16)> = Vec::new();
+    for &(gg_pc, call_pc, gidx) in &pre_callee_spans {
+        if let Some(callee_pos) = depths[gg_pc] {
+            for k in (gg_pc + 1)..=call_pc {
+                callee_restores.push((k, callee_pos as u16, gidx));
+            }
+        }
+    }
+    let hoisted_int_mask = (read_mask & !write_mask) & int_req_mask;
 
     let est_bytes = ((end_pc_excl - header_pc) * 64 + inl_globals.len() * 2048).max(4096);
     let active_mask = read_mask | write_mask;
@@ -3146,10 +3568,10 @@ where
             ],
         );
 
-        // Emit unique inlined global 1-arg callees into this same module so LLVM's
+        // Emit unique inlined global 1..=4 arg callees into this same module so LLVM's
         // `cgscc(inline)` inlines them directly into the OSR loop body.
         let mut emitted_by_ptr: Vec<(usize, orc::IrVal)> = Vec::new();
-        let mut inlined_global_ir: Vec<(usize, orc::IrType, orc::IrVal)> = Vec::new();
+        let mut inlined_global_ir: Vec<InlinedGlobalIr> = Vec::new();
         for (idx, ig) in inl_globals.iter().enumerate() {
             let fptr = Arc::as_ptr(&ig.func) as usize;
             let callee_fn =
@@ -3170,7 +3592,9 @@ where
                         0,
                         ig.dec.insts.len(),
                         ig.analysis.max_slots,
-                        IrInitMode::FuncEntry { arity: 1 },
+                        IrInitMode::FuncEntry {
+                            arity: ig.argc as usize,
+                        },
                         &[],
                         &[],
                         &mut dummy_deopts,
@@ -3181,7 +3605,13 @@ where
                     emitted_by_ptr.push((fptr, hfn));
                     hfn
                 };
-            inlined_global_ir.push((ig.pc, fty, callee_fn));
+            inlined_global_ir.push(InlinedGlobalIr {
+                pc: ig.pc,
+                argc: ig.argc,
+                gidx: ig.gidx,
+                fty,
+                callee_fn,
+            });
         }
 
         let func = b.add_function(sym, fty);
@@ -3201,7 +3631,11 @@ where
                 header_pc,
                 header_depth,
                 active_mask,
+                hoisted_int_mask,
                 hoisted_fields: &hoisted_fields_ref,
+                direct_field_slots: &direct_field_slots,
+                skip_getlocal_pcs: &skip_getlocal_pcs,
+                callee_restores: &callee_restores,
                 exits: &exits,
             },
             &inlined_global_ir,
@@ -3857,6 +4291,194 @@ fn main() {
 "#;
         let (tr4, off4, auto4, eag4, _) = run_all_modes(arg1_ovf, "perf_jit1_arg1_ovf.matrix");
         assert_eq!(tr4, 88);
+        assert_eq!(tr4, off4);
+        assert_eq!(tr4, auto4);
+        assert_eq!(tr4, eag4);
+    }
+
+    #[test]
+    fn comp02_tier1_jit_osr_multi_arg_inline_direct_field_ic_and_invariant_guards() {
+        // 1. 2-, 3-, and 4-arg monomorphic global leaf function inlining +
+        //    2- and 3-arg VInstance leaf method inlining inside hot OSR loops.
+        let src_multi = r#"
+fn mix3(a: int, b: int, c: int) -> int {
+    return (a * 3 + b * 5 - c) % 997;
+}
+fn mix4(a: int, b: int, c: int, d: int) -> int {
+    return (a + b * 2 + c * 3 + d * 4) % 991;
+}
+class Meter {
+    public let sum: int;
+    public let count: int;
+    fn new() {
+        self.sum = 0;
+        self.count = 0;
+    }
+    public fn add3(self, a: int, b: int, c: int) -> int {
+        self.sum += a + b + c;
+        self.count += 1;
+        return self.sum;
+    }
+}
+fn main() {
+    let m = new Meter();
+    let n = 1500;
+    let step = 3;
+    let acc = 0;
+    let i = 0;
+    while i < n {
+        let g = mix3(i, step, 7);
+        let h = mix4(i, g, step, 11);
+        acc = (acc + g + h) % 100000;
+        i += 1;
+    }
+    let j = 0;
+    while j < n {
+        let _ = m.add3(j, step, 2);
+        j += 1;
+    }
+    return (acc + m.sum + m.count) % 100000;
+}
+"#;
+        let (tr, off, auto, eag, eag_arc) = run_all_modes(src_multi, "comp02_jit_multi.matrix");
+        assert_eq!(tr, off);
+        assert_eq!(tr, auto);
+        assert_eq!(tr, eag);
+        if is_available() {
+            let main_fn = eag_arc
+                .chunk
+                .functions
+                .iter()
+                .find(|f| f.name.as_deref() == Some("main"))
+                .unwrap();
+            let main_dec = main_fn.chunk.decoded.get().unwrap().as_ref().unwrap();
+            let compiled_osr = main_dec
+                .osr_entries
+                .iter()
+                .filter(|(_, cell)| matches!(cell.get(), Some(OsrCacheSlot::Compiled(_))))
+                .count();
+            assert!(
+                compiled_osr >= 2,
+                "expected both multi-arg global and multi-arg method OSR loops to compile, got {compiled_osr}"
+            );
+        }
+
+        // 2. Direct monomorphic VInstance field IC (`FieldGetLocal`/`FieldSetLocalPop`/`FieldAugLocalPop`)
+        //    inside an OSR loop + polymorphic class-change fallback.
+        let src_field = r#"
+class BoxA {
+    public let x: int;
+    public let y: int;
+    fn new(v: int) { self.x = v; self.y = 1; }
+}
+class BoxB {
+    public let y: int;
+    public let x: int;
+    fn new(v: int) { self.y = 2; self.x = v; }
+}
+fn drive(obj, lim: int) -> int {
+    let i = 0;
+    while i < lim {
+        obj.x += 2;
+        obj.y = obj.y + (obj.x % 5);
+        i += 1;
+    }
+    return (obj.x + obj.y) % 100000;
+}
+fn main() {
+    let a = new BoxA(10);
+    let b = new BoxB(20);
+    let r1 = drive(a, 1500);
+    let r2 = drive(b, 1500);
+    return (r1 + r2) % 100000;
+}
+"#;
+        let (tr2, off2, auto2, eag2, eag2_arc) =
+            run_all_modes(src_field, "comp02_jit_field_ic.matrix");
+        assert_eq!(tr2, off2);
+        assert_eq!(tr2, auto2);
+        assert_eq!(tr2, eag2);
+        if is_available() {
+            let drive_fn = eag2_arc
+                .chunk
+                .functions
+                .iter()
+                .find(|f| f.name.as_deref() == Some("drive"))
+                .unwrap();
+            let drive_dec = drive_fn.chunk.decoded.get().unwrap().as_ref().unwrap();
+            let compiled_osr = drive_dec
+                .osr_entries
+                .iter()
+                .filter(|(_, cell)| matches!(cell.get(), Some(OsrCacheSlot::Compiled(_))))
+                .count();
+            assert!(
+                compiled_osr >= 1,
+                "expected direct field IC loop in `drive` to OSR-compile, got {compiled_osr}"
+            );
+        }
+
+        // 3. Exact deopt on overflow inside multi-arg inlined method & direct field aug-assign.
+        let src_deopt = r#"
+class Cap {
+    public let v: int;
+    fn new() { self.v = 9223372036854775800; }
+    public fn bump2(self, a: int, b: int) -> int {
+        self.v += a + b;
+        return self.v;
+    }
+}
+fn main() {
+    let c = new Cap();
+    let i = 0;
+    let caught = 0;
+    try {
+        while i < 10 {
+            let _ = c.bump2(2, 3);
+            i += 1;
+        }
+    } catch (e) {
+        caught = 1;
+    }
+    if caught == 1 && i == 1 && c.v == 9223372036854775805 {
+        return 77;
+    }
+    return 0;
+}
+"#;
+        let (tr3, off3, auto3, eag3, _) = run_all_modes(src_deopt, "comp02_jit_deopt.matrix");
+        assert_eq!(tr3, 77);
+        assert_eq!(tr3, off3);
+        assert_eq!(tr3, auto3);
+        assert_eq!(tr3, eag3);
+
+        // 4. Regression: OSR deopt inside a multi-arg global call (e.g. overflow in callee
+        //    or poll-limit safepoint) must restore `dp.restore_callee` cleanly in `try_run_osr_loop`.
+        let src_callee_deopt = r#"
+fn add3_ovf(a: int, b: int, c: int) -> int {
+    return a + b + c;
+}
+fn main() {
+    let i = 0;
+    let caught = 0;
+    let base = 9223372036854775800;
+    try {
+        while i < 1500 {
+            let x = if (i == 1200) { base } else { 1 };
+            let _ = add3_ovf(x, 5, 5);
+            i += 1;
+        }
+    } catch (e) {
+        caught = 1;
+    }
+    if caught == 1 && i == 1200 {
+        return 66;
+    }
+    return 0;
+}
+"#;
+        let (tr4, off4, auto4, eag4, _) =
+            run_all_modes(src_callee_deopt, "comp02_jit_callee_deopt.matrix");
+        assert_eq!(tr4, 66);
         assert_eq!(tr4, off4);
         assert_eq!(tr4, auto4);
         assert_eq!(tr4, eag4);

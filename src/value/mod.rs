@@ -936,14 +936,58 @@ pub fn lock_ref<T>(r: &Ref<T>) -> FastMutexGuard<'_, T> {
 }
 
 /// Read a `Ref<T>` (`Arc<FastMutex<T>>`) in place without constructing a guard on the
-/// single-threaded fast path (non-reentrant read-only callers only).
+/// single-threaded or uniquely-owned fast path (non-reentrant read-only callers only).
 #[inline(always)]
 pub fn with_ref<T, R>(r: &Ref<T>, f: impl FnOnce(&T) -> R) -> R {
+    if Arc::strong_count(r) == 1 && Arc::weak_count(r) == 0 && !r.st_locked.load(Ordering::Relaxed)
+    {
+        std::sync::atomic::fence(Ordering::Acquire);
+        // SAFETY: `strong_count == 1 && weak_count == 0` paired with the Acquire
+        // fence proves this thread holds the sole reference in the process (no
+        // other `Arc` or upgradeable `Weak` exists), and `!st_locked` proves no
+        // active `&mut` borrow on this thread.
+        return f(unsafe { &*r.data.get() });
+    }
     r.with_ref(f)
+}
+
+/// Mutate a `Ref<T>` (`Arc<FastMutex<T>>`) lock-free when uniquely owned
+/// (`strong_count == 1 && weak_count == 0` and not reentrantly borrowed),
+/// even in multithreaded servers (`COMP-02` escape analysis fast path).
+/// Automatically falls back to `FastMutex::with_mut` if dynamically aliased
+/// or tracked by the cycle GC (`weak_count > 0`).
+#[inline(always)]
+pub fn with_mut_exclusive<T, R>(r: &Ref<T>, f: impl FnOnce(&mut T) -> R) -> R {
+    if Arc::strong_count(r) == 1 && Arc::weak_count(r) == 0 && !r.st_locked.load(Ordering::Relaxed)
+    {
+        std::sync::atomic::fence(Ordering::Acquire);
+        r.st_locked.store(true, Ordering::Relaxed);
+        let _unlock = StUnlock(&r.st_locked);
+        // SAFETY: `strong_count == 1 && weak_count == 0` paired with the Acquire
+        // fence proves this thread holds the sole reference in the process (no
+        // other `Arc` or upgradeable `Weak` exists), and `st_locked` guards
+        // against reentrant borrows on this thread.
+        return f(unsafe { &mut *r.data.get() });
+    }
+    r.with_mut(f)
 }
 
 pub fn new_ref<T: gc::GcTrace + Send + 'static>(v: T) -> Ref<T> {
     gc::track(Arc::new(FastMutex::new(v)))
+}
+
+/// Allocate a cell for a guaranteed-acyclic leaf container (`Bytes`, numeric
+/// `Vector`, numeric `Matrix`, `Trie`). Skips the cycle-GC registry entirely
+/// unless `runtime.memory_limit_mb` is armed (in which case registry accounting
+/// preserves strict heap-cap enforcement, V6/V7) (`GC-01`).
+#[inline]
+pub fn new_acyclic_ref<T: gc::GcTrace + Send + 'static>(v: T) -> Ref<T> {
+    let cell = Arc::new(FastMutex::new(v));
+    if crate::budget::active_mem_cap_mb() > 0 {
+        gc::track(cell)
+    } else {
+        cell
+    }
 }
 
 pub fn new_untracked_ref<T>(v: T) -> Ref<T> {
@@ -2001,7 +2045,19 @@ const _: () = assert!(std::mem::size_of::<Option<Value>>() == 16);
 impl Value {
     #[inline]
     pub fn tuple(items: Vec<Value>) -> Self {
-        Value::Tuple(new_ref(TupleData(items)))
+        let all_scalar = items
+            .iter()
+            .all(crate::value::collections::seq::is_non_recursive_scalar);
+        if all_scalar && (items.len() < 256 || crate::budget::active_mem_cap_mb() == 0) {
+            Value::Tuple(new_untracked_ref(TupleData(items)))
+        } else {
+            if !all_scalar {
+                for v in &items {
+                    crate::value::collections::seq::track_if_untracked(v);
+                }
+            }
+            Value::Tuple(new_ref(TupleData(items)))
+        }
     }
 
     #[inline]
@@ -3730,7 +3786,7 @@ fn deep_clone_inner(v: &Value, memo: &mut collections::FxHashMap<u64, Value>) ->
         }
         Value::Trie(d) => {
             let words = d.lock().unwrap().all_words();
-            let nd = new_ref(c::TrieData::new());
+            let nd = new_acyclic_ref(c::TrieData::new());
             register!(Value::Trie(nd.clone()));
             {
                 let mut w = nd.lock().unwrap();
@@ -3742,7 +3798,7 @@ fn deep_clone_inner(v: &Value, memo: &mut collections::FxHashMap<u64, Value>) ->
         }
         Value::Matrix(d) => {
             let d = d.lock().unwrap();
-            Value::Matrix(new_ref(c::MatrixData {
+            Value::Matrix(new_acyclic_ref(c::MatrixData {
                 rows: d.rows,
                 cols: d.cols,
                 data: d.data.clone(),
@@ -3750,13 +3806,13 @@ fn deep_clone_inner(v: &Value, memo: &mut collections::FxHashMap<u64, Value>) ->
         }
         Value::Vector(d) => {
             let d = d.lock().unwrap();
-            Value::Vector(new_ref(c::VectorData {
+            Value::Vector(new_acyclic_ref(c::VectorData {
                 data: d.data.clone(),
             }))
         }
         Value::Bytes(d) => {
             let data = d.lock().unwrap().clone();
-            Value::Bytes(new_ref(data))
+            Value::Bytes(new_acyclic_ref(data))
         }
         Value::ListView(v) => {
             let items = v.snapshot().unwrap_or_default();
@@ -4087,7 +4143,9 @@ mod tests {
     #[test]
     fn option_and_result_gc_cycles_and_shared_roots_are_sound() {
         // 1. Live root reached through a shared Option cell must survive collect().
-        let a = collections::make_list(vec![Value::Int(42)]);
+        let a = Value::List(new_ref(collections::VecData::from_items(vec![Value::Int(
+            42,
+        )])));
         let o = Value::some(a.clone());
         let b = collections::make_list(vec![o.clone()]);
         let c = collections::make_list(vec![o.clone()]);
@@ -4108,12 +4166,20 @@ mod tests {
         let swept = gc::collect();
         assert!(swept >= 1, "expected cycle through Option to be swept");
 
-        // 2. Closed cycle through Result is also reclaimed.
+        // 2. Closed cycle through Result is also reclaimed (including lazy promotion).
         {
             let x = collections::make_list(vec![]);
             let r = Value::ok(x.clone());
             if let Value::List(ref lx) = x {
-                lx.lock().unwrap().push_item(r);
+                let need_track = {
+                    let mut g = lx.lock().unwrap();
+                    let nt = g.needs_track_for(&r);
+                    g.push_item(r);
+                    nt
+                };
+                if need_track {
+                    gc::track(lx.clone());
+                }
             }
         }
         let swept_res = gc::collect();

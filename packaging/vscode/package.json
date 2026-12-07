@@ -18,10 +18,54 @@
     "scripting"
   ],
   "activationEvents": [
-    "onLanguage:spid3r"
+    "onLanguage:spid3r",
+    "onDebugInitialConfigurations",
+    "onDebugResolve:spid3r"
   ],
   "main": "./extension.js",
   "contributes": {
+    "debuggers": [
+      {
+        "type": "spid3r",
+        "label": "Spid3r Debug",
+        "languages": [
+          "spid3r"
+        ],
+        "runtime": "spid3r",
+        "runtimeArgs": [
+          "debug",
+          "--dap"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "Path to the .matrix or .mt entry file to debug.",
+                "default": "${file}"
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Automatically pause on the first instruction after launch.",
+                "default": false
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "spid3r",
+            "request": "launch",
+            "name": "Debug current Spid3r file",
+            "program": "${file}",
+            "stopOnEntry": false
+          }
+        ]
+      }
+    ],
     "languages": [
       {
         "id": "spid3r",

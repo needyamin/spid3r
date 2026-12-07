@@ -12,12 +12,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::ast::{Program, Stmt};
 use crate::diagnostics::{Diagnostic, Phase};
 use crate::parser;
 
 use super::resolve::{resolve_module, ModuleOrigin};
+use super::{canonical_key, pre_parse_into_cache, ParsedModuleCache};
 
 /// One module in the graph.
 #[derive(Clone, Debug)]
@@ -100,11 +102,29 @@ pub fn build(entry: &Path, extra_dirs: &[PathBuf]) -> Result<ModuleGraph, Diagno
     // `main.matrix -> x.matrix -> y.matrix -> x` against the engines'
     // `x.matrix -> y.matrix -> x`, which is a contract mismatch.
 
-    let imports = imports_of(&entry_key)?;
+    let mut parsed_cache = ParsedModuleCache::default();
+    let imports = imports_of(&entry_key, &mut parsed_cache)?;
+    let entry_str = entry_key.to_string_lossy().to_string();
+    let child_paths: Vec<PathBuf> = imports
+        .iter()
+        .filter_map(|(spec, _)| {
+            resolve_module(&entry_str, spec, extra_dirs)
+                .ok()
+                .map(|r| r.path)
+        })
+        .collect();
+    pre_parse_into_cache(&child_paths, &mut parsed_cache);
     let mut edges: Vec<(usize, Vec<usize>)> = Vec::new();
     for (spec, span) in imports {
         let child = walk(
-            &entry_key, &spec, &span, extra_dirs, &mut nodes, &mut index, &mut chain,
+            &entry_key,
+            &spec,
+            &span,
+            extra_dirs,
+            &mut nodes,
+            &mut index,
+            &mut chain,
+            &mut parsed_cache,
         )?;
         edges.push((0, vec![child]));
     }
@@ -125,6 +145,7 @@ fn attach(nodes: &mut [ModuleNode], edges: Vec<(usize, Vec<usize>)>) {
 }
 
 /// Resolve one import, then recurse into it. Returns the child's node index.
+#[allow(clippy::too_many_arguments)]
 fn walk(
     importer: &Path,
     spec: &str,
@@ -133,6 +154,7 @@ fn walk(
     nodes: &mut Vec<ModuleNode>,
     index: &mut HashMap<PathBuf, usize>,
     chain: &mut Vec<PathBuf>,
+    parsed_cache: &mut ParsedModuleCache,
 ) -> Result<usize, Diagnostic> {
     let importer_str = importer.to_string_lossy().to_string();
     let resolved = resolve_module(&importer_str, spec, extra_dirs).map_err(|mut e| {
@@ -164,7 +186,17 @@ fn walk(
     });
 
     chain.push(resolved.path.clone());
-    let children = imports_of(&resolved.path)?;
+    let children = imports_of(&resolved.path, parsed_cache)?;
+    let resolved_str = resolved.path.to_string_lossy().to_string();
+    let sub_paths: Vec<PathBuf> = children
+        .iter()
+        .filter_map(|(s, _)| {
+            resolve_module(&resolved_str, s, extra_dirs)
+                .ok()
+                .map(|r| r.path)
+        })
+        .collect();
+    pre_parse_into_cache(&sub_paths, parsed_cache);
     let mut edges: Vec<(usize, Vec<usize>)> = Vec::new();
     for (child_spec, child_span) in children {
         let child = walk(
@@ -175,6 +207,7 @@ fn walk(
             nodes,
             index,
             chain,
+            parsed_cache,
         )?;
         edges.push((idx, vec![child]));
     }
@@ -188,15 +221,25 @@ fn walk(
 /// Parsing only — no semantic pass. `spidr modules` must work on a file whose
 /// *body* has errors, because the module graph is exactly what a user needs
 /// when a build fails.
-fn imports_of(path: &Path) -> Result<Vec<(String, crate::diagnostics::Span)>, Diagnostic> {
-    let src = crate::modules::read_module_source(path).map_err(|e| {
-        Diagnostic::new(
-            Phase::Semantic,
-            format!("cannot read '{}': {}", path.display(), e),
-        )
-    })?;
-    let file: std::sync::Arc<str> = std::sync::Arc::from(path.to_string_lossy().to_string());
-    let program: Program = parser::parse_file(&src, file)?;
+fn imports_of(
+    path: &Path,
+    parsed_cache: &mut ParsedModuleCache,
+) -> Result<Vec<(String, crate::diagnostics::Span)>, Diagnostic> {
+    let canon = canonical_key(path);
+    let program: Arc<Program> = if let Some(cached) = parsed_cache.get(&canon) {
+        Arc::clone(cached)
+    } else {
+        let src = crate::modules::read_module_source(path).map_err(|e| {
+            Diagnostic::new(
+                Phase::Semantic,
+                format!("cannot read '{}': {}", path.display(), e),
+            )
+        })?;
+        let file: Arc<str> = Arc::from(path.to_string_lossy().to_string());
+        let p = Arc::new(parser::parse_file(&src, file)?);
+        parsed_cache.insert(canon, Arc::clone(&p));
+        p
+    };
     Ok(program
         .stmts
         .iter()

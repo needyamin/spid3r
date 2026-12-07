@@ -290,6 +290,23 @@ pub struct Diagnostic {
     pub extras: Option<Box<DiagnosticExtras>>,
 }
 
+/// A secondary source span attached to a diagnostic (e.g. `"first declared here"`
+/// or `"'foo' defined here"` on a redefinition, arity, or type mismatch).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecondaryLabel {
+    pub span: Span,
+    pub message: String,
+}
+
+/// A machine-applicable quick-fix edit attached to a diagnostic (surfaced by
+/// `--error-format=json` and LSP `textDocument/codeAction`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixIt {
+    pub title: String,
+    pub span: Span,
+    pub replacement: String,
+}
+
 /// The optional, rarely-present parts of a [`Diagnostic`].
 #[derive(Clone, Debug, Default)]
 pub struct DiagnosticExtras {
@@ -300,6 +317,10 @@ pub struct DiagnosticExtras {
     pub help: Option<String>,
     /// Extra context, rendered as `= note: …`.
     pub notes: Vec<String>,
+    /// Secondary labeled source locations (e.g. declaration sites).
+    pub labels: Vec<SecondaryLabel>,
+    /// Optional machine-applicable fix-it replacement.
+    pub fix: Option<FixIt>,
 }
 
 impl Diagnostic {
@@ -449,6 +470,30 @@ impl Diagnostic {
         self
     }
 
+    /// Attach a secondary labeled span (e.g. `"first declared here"`).
+    pub fn with_label(mut self, span: Span, message: impl Into<String>) -> Self {
+        self.extras_mut().labels.push(SecondaryLabel {
+            span,
+            message: message.into(),
+        });
+        self
+    }
+
+    /// Attach a machine-applicable quick-fix replacement.
+    pub fn with_fix(
+        mut self,
+        title: impl Into<String>,
+        span: Span,
+        replacement: impl Into<String>,
+    ) -> Self {
+        self.extras_mut().fix = Some(FixIt {
+            title: title.into(),
+            span,
+            replacement: replacement.into(),
+        });
+        self
+    }
+
     /// The `= help:` line, if any.
     pub fn help(&self) -> Option<&str> {
         self.extras.as_ref().and_then(|e| e.help.as_deref())
@@ -460,6 +505,19 @@ impl Diagnostic {
             Some(e) => &e.notes,
             None => &[],
         }
+    }
+
+    /// Secondary labeled source spans, if any.
+    pub fn labels(&self) -> &[SecondaryLabel] {
+        match &self.extras {
+            Some(e) => &e.labels,
+            None => &[],
+        }
+    }
+
+    /// Machine-applicable quick-fix edit, if any.
+    pub fn fix(&self) -> Option<&FixIt> {
+        self.extras.as_ref().and_then(|e| e.fix.as_ref())
     }
 
     /// Render the diagnostic the way the CLI prints it: message, `-->` line,
@@ -622,6 +680,9 @@ impl Diagnostic {
     }
 
     fn push_footer(&self, out: &mut String) {
+        for lbl in self.labels() {
+            out.push_str(&format!("\n  --> {} ({})", lbl.span, lbl.message));
+        }
         for n in self.notes() {
             out.push_str(&format!("\n  = note: {}", n));
         }
@@ -636,7 +697,7 @@ impl Diagnostic {
         }
     }
 
-    /// One-line-per-field JSON, for editors and CI (`spid3r check --json`).
+    /// One-line-per-field JSON, for editors and CI (`spid3r check --json` / `--error-format=json`).
     pub fn to_json(&self) -> String {
         let span = match &self.span {
             Some(s) => format!(
@@ -654,6 +715,32 @@ impl Diagnostic {
             }
         };
         let notes: Vec<String> = self.notes().iter().map(|n| json_str(n)).collect();
+        let labels: Vec<String> = self
+            .labels()
+            .iter()
+            .map(|l| {
+                format!(
+                    "{{\"file\":{},\"line\":{},\"col\":{},\"len\":{},\"message\":{}}}",
+                    json_str(&l.span.file),
+                    l.span.line,
+                    l.span.col,
+                    l.span.len,
+                    json_str(&l.message)
+                )
+            })
+            .collect();
+        let fix_json = match self.fix() {
+            Some(f) => format!(
+                "{{\"title\":{},\"file\":{},\"line\":{},\"col\":{},\"len\":{},\"replacement\":{}}}",
+                json_str(&f.title),
+                json_str(&f.span.file),
+                f.span.line,
+                f.span.col,
+                f.span.len,
+                json_str(&f.replacement)
+            ),
+            None => "null".to_string(),
+        };
         let trace: Vec<String> = self
             .trace
             .iter()
@@ -670,7 +757,7 @@ impl Diagnostic {
             })
             .collect();
         format!(
-            "{{\"severity\":{},\"code\":{},\"phase\":{},\"lint\":{},\"message\":{},{},\"help\":{},\"notes\":[{}],\"trace\":[{}]}}",
+            "{{\"severity\":{},\"code\":{},\"phase\":{},\"lint\":{},\"message\":{},{},\"help\":{},\"notes\":[{}],\"labels\":[{}],\"fix\":{},\"trace\":[{}]}}",
             json_str(match self.severity {
                 Severity::Error => "error",
                 Severity::Warning => "warning",
@@ -688,6 +775,8 @@ impl Diagnostic {
                 None => "null".to_string(),
             },
             notes.join(","),
+            labels.join(","),
+            fix_json,
             trace.join(",")
         )
     }
@@ -792,4 +881,60 @@ pub fn err(phase: Phase, message: impl Into<String>) -> Diagnostic {
 
 pub fn err_at(phase: Phase, span: Span, message: impl Into<String>) -> Diagnostic {
     Diagnostic::at(phase, span, message)
+}
+
+/// Bounded Levenshtein edit distance used for "did you mean?" diagnostic hints.
+pub fn levenshtein_bounded(a: &str, b: &str, max_dist: usize) -> Option<usize> {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let n = a.len();
+    let m = b.len();
+    if n.abs_diff(m) > max_dist {
+        return None;
+    }
+    let mut prev: Vec<usize> = (0..=m).collect();
+    let mut curr = vec![0usize; m + 1];
+    for i in 1..=n {
+        curr[0] = i;
+        let mut row_min = curr[0];
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let v = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+            curr[j] = v;
+            row_min = row_min.min(v);
+        }
+        if row_min > max_dist {
+            return None;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    (prev[m] <= max_dist).then_some(prev[m])
+}
+
+/// Return the closest candidate name within bounded edit distance (`<= 1` for
+/// short names, `<= 2` otherwise), breaking ties lexicographically.
+pub fn suggest_best<'a>(
+    name: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    if name.len() < 2 {
+        return None;
+    }
+    let max_dist = if name.len() <= 3 { 1 } else { 2 };
+    let mut best: Option<(usize, String)> = None;
+    for cand in candidates {
+        if cand == name || cand.starts_with("__") {
+            continue;
+        }
+        if let Some(d) = levenshtein_bounded(name, cand, max_dist) {
+            let better = match &best {
+                None => true,
+                Some((bd, bs)) => d < *bd || (d == *bd && cand < bs.as_str()),
+            };
+            if better {
+                best = Some((d, cand.to_string()));
+            }
+        }
+    }
+    best.map(|(_, s)| s)
 }

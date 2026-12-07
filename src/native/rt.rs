@@ -134,7 +134,7 @@ impl GlobalCell {
             .st_box
             .swap(new_st_box, std::sync::atomic::Ordering::AcqRel);
         if !old_st.is_null() && crate::value::is_single_thread_process() {
-            AOT_HEAP.with(|h| h.borrow_mut().live.push(old_st));
+            AOT_HEAP.with(|h| h.borrow_mut().retired_boxes.push(old_st));
         }
     }
 }
@@ -242,17 +242,164 @@ static MAX_CALL_SLAB_ALLOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 static COMPLETED_CALL_SLAB_ALLOCS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Number of `Value` slots per thread-local 4 KiB slab (`256 * 16B = 4096B`, `GC-03`).
+const HEAP_SLAB_SLOTS: usize = 256;
+
+struct HeapSlab {
+    /// Contiguous 4 KiB block of `Value` slots; `Box` keeps raw slot pointers
+    /// stable even when `AotHeapState::slabs` reallocates.
+    slots: Box<[std::mem::MaybeUninit<Value>; HEAP_SLAB_SLOTS]>,
+    /// Next never-used bump slot index (`0..=HEAP_SLAB_SLOTS`).
+    bump: usize,
+}
+
+impl HeapSlab {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            slots: Box::new([const { std::mem::MaybeUninit::uninit() }; HEAP_SLAB_SLOTS]),
+            bump: 0,
+        }
+    }
+
+    #[inline]
+    fn addr_range(&self) -> (usize, usize) {
+        let start = self.slots.as_ptr() as usize;
+        let end = start + HEAP_SLAB_SLOTS * std::mem::size_of::<Value>();
+        (start, end)
+    }
+}
+
 struct AotHeapState {
+    /// Thread-local 4 KiB contiguous `Value` slabs (`GC-03`).
+    slabs: Vec<HeapSlab>,
+    /// Currently live slab-backed `*mut Value` pointers (each initialized).
     live: Vec<*mut Value>,
+    /// O(1) LIFO free-list of swept uninitialized slab slots ready for reuse.
     free: Vec<*mut Value>,
+    /// Individually boxed `GlobalCell::st_box` pointers retired on global
+    /// reassignment in single-thread mode (freed via `Box::from_raw` on sweep).
+    retired_boxes: Vec<*mut Value>,
 }
 
 impl AotHeapState {
     const fn new() -> Self {
         Self {
+            slabs: Vec::new(),
             live: Vec::new(),
             free: Vec::new(),
+            retired_boxes: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn alloc_slot(&mut self, v: Value) -> *mut Value {
+        let ptr = if let Some(recycled) = self.free.pop() {
+            // SAFETY: `recycled` is an uninitialized slot inside one of `self.slabs`
+            // whose previous `Value` was moved out during `sweep_aot_heap_now`.
+            unsafe { std::ptr::write(recycled, v) };
+            recycled
+        } else {
+            let need_slab = match self.slabs.last() {
+                Some(s) => s.bump >= HEAP_SLAB_SLOTS,
+                None => true,
+            };
+            if need_slab {
+                self.slabs.push(HeapSlab::new());
+            }
+            let slab = self.slabs.last_mut().expect("slab just pushed");
+            let idx = slab.bump;
+            slab.bump = idx + 1;
+            let ptr = slab.slots[idx].as_mut_ptr();
+            // SAFETY: `idx < HEAP_SLAB_SLOTS` and was never previously initialized;
+            // `ptr` is uniquely owned and properly aligned for `Value`.
+            unsafe { std::ptr::write(ptr, v) };
+            ptr
+        };
+        self.live.push(ptr);
+        ptr
+    }
+
+    /// Reclaim empty excess slabs so worker RSS stays bounded after allocation bursts.
+    fn trim_empty_slabs(&mut self, keep_empty: usize) {
+        if self.live.is_empty() {
+            if self.slabs.len() > keep_empty {
+                self.slabs.truncate(keep_empty);
+            }
+            for s in &mut self.slabs {
+                s.bump = 0;
+            }
+            self.free.clear();
+            if self.free.capacity() > keep_empty.saturating_mul(HEAP_SLAB_SLOTS).max(256) {
+                self.free.shrink_to(256);
+            }
+            return;
+        }
+        if self.slabs.len() <= keep_empty.max(16)
+            || self.free.len() <= self.live.len().saturating_mul(2) + 1024
+        {
+            return;
+        }
+        let ranges: Vec<(usize, usize)> = self.slabs.iter().map(HeapSlab::addr_range).collect();
+        let mut has_live = vec![false; self.slabs.len()];
+        for &ptr in &self.live {
+            let addr = ptr as usize;
+            for (k, &(start, end)) in ranges.iter().enumerate() {
+                if addr >= start && addr < end {
+                    has_live[k] = true;
+                    break;
+                }
+            }
+        }
+        let mut empty_kept = 0usize;
+        let mut drop_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut keep_flags = vec![true; self.slabs.len()];
+        for k in 0..self.slabs.len() {
+            if !has_live[k] {
+                if empty_kept < keep_empty {
+                    empty_kept += 1;
+                } else {
+                    keep_flags[k] = false;
+                    drop_ranges.push(ranges[k]);
+                }
+            }
+        }
+        if drop_ranges.is_empty() {
+            return;
+        }
+        self.free.retain(|&p| {
+            let addr = p as usize;
+            !drop_ranges
+                .iter()
+                .any(|&(start, end)| addr >= start && addr < end)
+        });
+        let mut idx = 0usize;
+        self.slabs.retain(|_| {
+            let keep = keep_flags[idx];
+            idx += 1;
+            keep
+        });
+    }
+}
+
+impl Drop for AotHeapState {
+    fn drop(&mut self) {
+        for ptr in self.live.drain(..) {
+            // SAFETY: every pointer in `self.live` points to an initialized `Value`
+            // inside one of `self.slabs` (still alive until `self.slabs` drops below).
+            unsafe {
+                std::ptr::drop_in_place(ptr);
+            }
+        }
+        for ptr in self.retired_boxes.drain(..) {
+            // SAFETY: every pointer in `self.retired_boxes` was allocated via
+            // `Box::into_raw` in `GlobalCell::make_st_box`.
+            unsafe {
+                drop(Box::from_raw(ptr));
+            }
+        }
+        self.free.clear();
+        self.slabs.clear();
     }
 }
 
@@ -304,6 +451,11 @@ impl AotStrRope {
 
 thread_local! {
     static CALL_SLAB_ALLOCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Thread-local slab stats flushed into globals on sweep in multithreaded
+    /// mode to eliminate cross-core L3 cache-line contention on every call exit (`OPT-5`).
+    static TL_LAST_SLAB_ALLOCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TL_MAX_SLAB_ALLOCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TL_COMPLETED_SLAB_ALLOCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Sparse `(depth, prev_allocs)` stack pushed only when `prev_allocs != 0` (`AOT-3`).
     static CALL_ALLOC_STACK: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
     static CALL_ALLOC_STACK_LEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -594,24 +746,13 @@ fn with_str_v2<R>(v: ValueV2, f: impl FnOnce(&str) -> R) -> Option<R> {
     None
 }
 
-/// Allocate a reclaimable `TAG_HEAP` `Box<Value>` tracked by `AOT_HEAP`,
-/// reusing recycled boxes from the free pool before hitting the global allocator.
+/// Allocate a reclaimable `TAG_HEAP` `Value` slot from this thread's 4 KiB
+/// `AOT_HEAP` slab arena (`GC-03`), reusing swept slots in O(1) LIFO order
+/// before bumping a new slab slot.
 #[inline]
 fn alloc_heap_v2(v: Value) -> ValueV2 {
     CALL_SLAB_ALLOCS.with(|c| c.set(c.get() + 1));
-    let ptr = AOT_HEAP.with(|h| {
-        let mut st = h.borrow_mut();
-        let ptr = if let Some(recycled) = st.free.pop() {
-            // SAFETY: `recycled` was boxed on this thread via `Box::into_raw`,
-            // cleared to `Value::Null` at sweep, and removed from `st.live`.
-            unsafe { std::ptr::write(recycled, v) };
-            recycled
-        } else {
-            Box::into_raw(Box::new(v))
-        };
-        st.live.push(ptr);
-        ptr
-    });
+    let ptr = AOT_HEAP.with(|h| h.borrow_mut().alloc_slot(v));
     ValueV2::from_heap_ptr(ptr)
 }
 
@@ -683,6 +824,43 @@ pub extern "C" fn spid3r_root_static(slots: *const ValueV2, len: usize) {
     }
 }
 
+#[inline]
+fn record_call_slab_allocs(used: u64) {
+    if crate::value::is_multithreaded() {
+        TL_LAST_SLAB_ALLOCS.with(|c| c.set(used));
+        if used != 0 {
+            TL_MAX_SLAB_ALLOCS.with(|c| {
+                if used > c.get() {
+                    c.set(used);
+                }
+            });
+            TL_COMPLETED_SLAB_ALLOCS.with(|c| c.set(c.get().saturating_add(used)));
+        }
+    } else if used != 0 {
+        LAST_CALL_SLAB_ALLOCS.store(used, std::sync::atomic::Ordering::Relaxed);
+        MAX_CALL_SLAB_ALLOCS.fetch_max(used, std::sync::atomic::Ordering::Relaxed);
+        COMPLETED_CALL_SLAB_ALLOCS.fetch_add(used, std::sync::atomic::Ordering::Relaxed);
+    } else if LAST_CALL_SLAB_ALLOCS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        LAST_CALL_SLAB_ALLOCS.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn flush_tl_slab_stats() {
+    let completed = TL_COMPLETED_SLAB_ALLOCS.with(|c| c.replace(0));
+    if completed != 0 {
+        COMPLETED_CALL_SLAB_ALLOCS.fetch_add(completed, std::sync::atomic::Ordering::Relaxed);
+    }
+    let max_v = TL_MAX_SLAB_ALLOCS.with(|c| c.replace(0));
+    if max_v != 0 {
+        MAX_CALL_SLAB_ALLOCS.fetch_max(max_v, std::sync::atomic::Ordering::Relaxed);
+    }
+    let last_v = TL_LAST_SLAB_ALLOCS.with(|c| c.get());
+    if last_v != 0 {
+        LAST_CALL_SLAB_ALLOCS.store(last_v, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Unregister the current compiled function's frame roots on return/unwind.
 #[no_mangle]
 pub extern "C" fn spid3r_frame_exit() {
@@ -691,9 +869,7 @@ pub extern "C" fn spid3r_frame_exit() {
     });
     let used = CALL_SLAB_ALLOCS.with(|c| c.get());
     if used != 0 {
-        LAST_CALL_SLAB_ALLOCS.store(used, std::sync::atomic::Ordering::Relaxed);
-        MAX_CALL_SLAB_ALLOCS.fetch_max(used, std::sync::atomic::Ordering::Relaxed);
-        COMPLETED_CALL_SLAB_ALLOCS.fetch_add(used, std::sync::atomic::Ordering::Relaxed);
+        record_call_slab_allocs(used);
         CALL_SLAB_ALLOCS.with(|c| c.set(0));
     }
 }
@@ -720,6 +896,7 @@ impl Drop for FrameRootGuard {
 /// Sweep unreachable `AOT_HEAP` `Box<Value>` allocations and stale `AOT_ROPE`
 /// history epochs, returning reclaimed containers to thread-local pools.
 fn sweep_aot_heap_now() {
+    flush_tl_slab_stats();
     let has_rope_history = AOT_ROPE.with(|r| !r.borrow().history.is_empty());
     let mut live_small = [0usize; 64];
     let mut live_small_len = 0usize;
@@ -771,14 +948,14 @@ fn sweep_aot_heap_now() {
         }
     });
     let live_slice = &live_small[..live_small_len];
-    let free_cap = if crate::value::is_multithreaded() {
-        // PERF-MT1: match default `heap_limit` (512) so tight allocation loops on
-        // worker threads recycle `Box<Value>` boxes entirely from TLS instead of
-        // hammering the OS allocator lock every sweep (`spid3r_spawn` trims to 64
-        // when each task completes).
-        512
+    let keep_slabs = if crate::value::is_multithreaded() {
+        // PERF-MT1 + GC-03: retain 4 warm 4 KiB slabs (1024 slots = 16 KiB) per
+        // worker thread so tight allocation loops recycle entirely inside TLS
+        // without hitting the global allocator (`spid3r_spawn` trims to 2 slabs
+        // when each task finishes).
+        4
     } else {
-        ARENA_SLAB_LEN
+        16
     };
     AOT_HEAP.with(|h| {
         let mut st = h.borrow_mut();
@@ -793,26 +970,35 @@ fn sweep_aot_heap_now() {
                 i += 1;
             } else {
                 st.live.swap_remove(i);
-                if st.free.len() < free_cap {
-                    // SAFETY: `ptr` was allocated via `Box::into_raw(Box::new(v))`
-                    // on this thread and is not referenced by any active frame root.
-                    let old = unsafe { std::mem::replace(&mut *ptr, Value::Null) };
-                    collections::recycle_or_drop(old);
-                    st.free.push(ptr);
-                } else {
-                    // SAFETY: same as above; pool is full so free the box.
-                    unsafe {
-                        drop(Box::from_raw(ptr));
-                    }
-                }
+                // SAFETY: `ptr` holds an initialized `Value` inside one of `st.slabs`
+                // and is not referenced by any active frame or static root. Moving it
+                // out via `ptr::read` leaves the slab slot uninitialized for reuse.
+                let old = unsafe { std::ptr::read(ptr) };
+                collections::recycle_or_drop(old);
+                st.free.push(ptr);
             }
         }
+        let mut ri = 0;
+        while ri < st.retired_boxes.len() {
+            let ptr = st.retired_boxes[ri];
+            let is_live = match &live_large {
+                Some(set) => set.contains(&(ptr as usize)),
+                None => live_slice.contains(&(ptr as usize)),
+            };
+            if is_live {
+                ri += 1;
+            } else {
+                st.retired_boxes.swap_remove(ri);
+                // SAFETY: `ptr` was allocated via `Box::into_raw` in `GlobalCell::make_st_box`
+                // and is unreachable from all frame/static roots.
+                let old = unsafe { *Box::from_raw(ptr) };
+                collections::recycle_or_drop(old);
+            }
+        }
+        st.trim_empty_slabs(keep_slabs);
         if st.live.capacity() > 1024 && st.live.len() < st.live.capacity() / 4 {
             let target = st.live.len().saturating_mul(2).max(256);
             st.live.shrink_to(target);
-        }
-        if st.free.capacity() > free_cap.saturating_mul(2) && st.free.len() <= free_cap {
-            st.free.shrink_to(free_cap.max(64));
         }
     });
     CONTAINER_ALLOC_PRESSURE.with(|c| c.set(0));
@@ -1063,9 +1249,138 @@ static JSON_WRITE_BYTES_HOOK: OnceLock<JsonWriteBytesHook> = OnceLock::new();
 static JSON_PARSE_HOOK: OnceLock<JsonParseHook> = OnceLock::new();
 static RT_CORE_INIT: OnceLock<()> = OnceLock::new();
 
+/// Direct stack-rooted invocation of a 1-argument AOT `CompiledFn` (`NET-02`):
+/// avoids heap `Vec` allocation and `CallbackInvoker` cloning on the HTTP reactor
+/// hot path while preserving exact AOT rooting and exception propagation.
+pub(crate) fn aot_invoke_cfn_1arg(
+    cfn: &crate::value::CompiledFn,
+    arg: &Value,
+) -> Result<Value, String> {
+    if cfn.min_arity > 1 || cfn.arity < 1 {
+        let want = if cfn.min_arity == cfn.arity {
+            format!("{} argument(s)", cfn.arity)
+        } else {
+            format!("{} to {} argument(s)", cfn.min_arity, cfn.arity)
+        };
+        return Err(format!("handler expects {}, got 1", want));
+    }
+    if !enter_call() {
+        return Err("stack overflow: call depth limit reached".to_string());
+    }
+    let live_mark = AOT_HEAP.with(|h| h.borrow().live.len());
+    let mut frame_vals = [ValueV2::NULL; 2];
+    let base = frame_vals.as_mut_ptr();
+    let _frame = FrameRootGuard::new(base, 2);
+    // SAFETY: `arg` lives on this stack frame for the entire duration of `(cfn.code)`
+    // and AOT runtime trampolines treat `TAG_HEAP` `*mut Value` pointers as immutable
+    // handles (cloning via `v2_to_value` whenever storing into globals/containers/captures).
+    let arg_v2 = match arg {
+        Value::Null => ValueV2::NULL,
+        Value::Bool(b) => ValueV2::from_bool(*b),
+        Value::Int(i) => ValueV2::from_int(*i),
+        Value::Float(f) => ValueV2::from_float(*f),
+        _ => ValueV2::from_heap_ptr(arg as *const Value as *mut Value),
+    };
+    // SAFETY: `base` points to 2 initialized `ValueV2` slots in `frame_vals`.
+    unsafe {
+        *base = arg_v2;
+    }
+    let arg_ptr: *const ValueV2 = base as *const ValueV2;
+    let mut out = ValueV2::NULL;
+    // SAFETY: `cfn.code`, `cfn.env`, `&mut out`, and `&arg_ptr` satisfy the AOT ABI for 1 arg.
+    unsafe { (cfn.code)(&mut out, cfn.env, 1, &arg_ptr) };
+    leave_call();
+    // SAFETY: `base.add(1)` is the dedicated rooted output slot in `frame_vals`.
+    unsafe {
+        *base.add(1) = out;
+    }
+    let outcome = if spid3r_threw() != 0 {
+        match take_thrown_value() {
+            None => Err("handler threw".to_string()),
+            Some(v) => Err(crate::value::display_value(&v)),
+        }
+    } else {
+        Ok(v2_to_value(out))
+    };
+    drop(_frame);
+    // OPT-5: When returning to a top-level host callback with zero pre-existing
+    // live slots (`live_mark == 0`, `ROOT_FRAMES` empty, `STATIC_ROOTS` empty),
+    // immediately drain all `AOT_HEAP` temporaries allocated during this call in
+    // O(k), returning `TL_RESP_POOL` `Arc::strong_count` to `1` immediately.
+    let can_rewind = live_mark == 0
+        && ROOT_FRAMES.with(|rf| rf.borrow().is_empty())
+        && STATIC_ROOTS.with(|sr| sr.borrow().is_empty());
+    if can_rewind {
+        AOT_HEAP.with(|h| {
+            let mut st = h.borrow_mut();
+            while st.live.len() > live_mark {
+                if let Some(ptr) = st.live.pop() {
+                    // SAFETY: `ptr` is an initialized slab slot allocated during this
+                    // callback with zero remaining roots in `ROOT_FRAMES` or `STATIC_ROOTS`.
+                    unsafe { std::ptr::drop_in_place(ptr) };
+                    st.free.push(ptr);
+                }
+            }
+        });
+    }
+    outcome
+}
+
+/// Sweep thread-local `AOT_HEAP` / `AOT_ROPE` temporaries after an HTTP reactor
+/// batch completes so long-lived reactor workers keep peak RSS flat (`NET-02`).
+pub(crate) fn aot_reactor_sweep() {
+    sweep_aot_heap_now();
+}
+
+/// Sweep unrooted thread-local `AOT_HEAP` slots before an explicit `gc_collect()`
+/// when running inside an AOT compiled frame (`ROOT_FRAMES` non-empty) so dropped
+/// bindings (`x = null; gc_collect();`) reclaim immediately (`GC-03`).
+pub(crate) fn aot_sweep_if_rooted() {
+    let has_frames = ROOT_FRAMES
+        .try_with(|rf| !rf.borrow().is_empty())
+        .unwrap_or(false);
+    if has_frames {
+        sweep_aot_heap_now();
+    }
+}
+
 fn install_aot_eventloop_invoker() {
     crate::stdlib::eventloop::set_aot_invoker(std::sync::Arc::new(|cb, args| {
-        let n = args.len() + 2;
+        let argc = args.len();
+        if argc <= 6 {
+            let n = argc + 2;
+            let mut frame_vals = [ValueV2::NULL; 8];
+            let base = frame_vals.as_mut_ptr();
+            let _frame = FrameRootGuard::new(base, n);
+            // SAFETY: `n <= 8` is strictly within `frame_vals`.
+            unsafe {
+                *base = from_value_v2(cb);
+                for (i, a) in args.into_iter().enumerate() {
+                    *base.add(1 + i) = from_value_v2(a);
+                }
+            }
+            let mut arg_ptrs: [*const ValueV2; 6] = [std::ptr::null(); 6];
+            for (i, slot) in arg_ptrs.iter_mut().enumerate().take(argc) {
+                // SAFETY: `1 + i < n` is strictly within `frame_vals`.
+                *slot = unsafe { base.add(1 + i) as *const ValueV2 };
+            }
+            let res = spid3r_call_inner_dispatch(base as *const ValueV2, argc, arg_ptrs.as_ptr());
+            // SAFETY: `n - 1 < 8` is the dedicated rooted out slot in `frame_vals`.
+            unsafe {
+                *base.add(n - 1) = res;
+            }
+            let outcome = if spid3r_threw() != 0 {
+                match take_thrown_value() {
+                    None => Err("event loop callback threw".to_string()),
+                    Some(v) => Err(crate::value::display_value(&v)),
+                }
+            } else {
+                Ok(v2_to_value(res))
+            };
+            drop(_frame);
+            return outcome;
+        }
+        let n = argc + 2;
         let mut frame_vals = vec![ValueV2::NULL; n];
         let base = frame_vals.as_mut_ptr();
         let _frame = FrameRootGuard::new(base, n);
@@ -2460,6 +2775,83 @@ fn try_fast_native_call_1(
     false
 }
 
+#[inline(never)]
+fn try_fast_native_call_2(
+    out: *mut ValueV2,
+    n: &crate::value::NativeFn,
+    arg0_ptr: *const ValueV2,
+    arg1_ptr: *const ValueV2,
+) -> bool {
+    if n.name == "__http_text" {
+        let arg0 = read_v2(arg0_ptr);
+        if arg0.tag == ValueV2::TAG_INT {
+            let status = arg0.payload as i64;
+            let arg1 = read_v2(arg1_ptr);
+            let resp = if let Some(r) =
+                with_str_v2(arg1, |s| crate::stdlib::net::fast_http_text_str(status, s))
+            {
+                r
+            } else {
+                crate::stdlib::net::fast_http_text(status, v2_to_value(arg1))
+            };
+            write_out(out, cancel_guard(from_value_v2(resp)));
+            return true;
+        }
+    } else if n.name == "__http_json" {
+        let arg0 = read_v2(arg0_ptr);
+        if arg0.tag == ValueV2::TAG_INT {
+            let status = arg0.payload as i64;
+            let arg1 = read_v2(arg1_ptr);
+            let owned;
+            let val_ref = if let Some(v) = deref_heap(arg1) {
+                v
+            } else {
+                owned = v2_to_value(arg1);
+                &owned
+            };
+            let res = match crate::stdlib::net::fast_http_json(status, val_ref) {
+                Ok(resp) => from_value_v2(resp),
+                Err(msg) => rt_throw_v2(&msg),
+            };
+            write_out(out, cancel_guard(res));
+            return true;
+        }
+    }
+    false
+}
+
+#[inline(never)]
+fn try_fast_map_call(out: *mut ValueV2, argc: usize, argv: *const *const ValueV2) -> bool {
+    if !argc.is_multiple_of(2) {
+        return false;
+    }
+    let pairs = argc / 2;
+    let mut entries: Vec<(crate::value::MapKey, Value)> = Vec::with_capacity(pairs);
+    for i in 0..pairs {
+        // SAFETY: `i * 2 + 1 < argc` and `argv` is a valid non-null array of `argc` `ValueV2` pointers.
+        let (kp, vp) = unsafe { (*argv.add(i * 2), *argv.add(i * 2 + 1)) };
+        let kv = read_v2(kp);
+        let mk = if let Some(ks) = with_str_v2(kv, collections::intern_key) {
+            crate::value::MapKey::Str(ks)
+        } else {
+            let owned_k = v2_to_value(kv);
+            let Ok(mk) = crate::value::as_map_key(&owned_k) else {
+                return false;
+            };
+            mk
+        };
+        let val = v2_to_value(read_v2(vp));
+        if let Some((_, existing)) = entries.iter_mut().find(|(ek, _)| ek == &mk) {
+            *existing = val;
+        } else {
+            entries.push((mk, val));
+        }
+    }
+    let map_val = Value::Map(collections::seq::make_map_ref(entries));
+    write_out(out, cancel_guard(from_value_v2(map_val)));
+    true
+}
+
 /// Call any callable value: compiled function, native stdlib function, or
 /// compiled class (construct an instance and run its constructor).
 #[no_mangle]
@@ -2469,13 +2861,43 @@ pub extern "C" fn spid3r_call(
     argc: usize,
     argv: *const *const ValueV2,
 ) {
-    if argc == 1 && !argv.is_null() {
-        if let Some(Value::Native(n)) = deref_heap(read_v2(f)) {
-            // SAFETY: `argc == 1 && !argv.is_null()` guarantees `*argv` is readable.
-            let arg0_ptr = unsafe { *argv };
-            if !arg0_ptr.is_null() && try_fast_native_call_1(out, n, arg0_ptr) {
+    let fv = read_v2(f);
+    if let Some(fval) = deref_heap(fv) {
+        match fval {
+            Value::Cfn(c) => {
+                if argc < c.min_arity || argc > c.arity {
+                    write_out(out, throw_cfn_arity_mismatch(c, argc));
+                    return;
+                }
+                if !enter_call() {
+                    write_out(out, rt_throw_v2("stack overflow: call depth limit reached"));
+                    return;
+                }
+                let mut res = ValueV2::NULL;
+                // SAFETY: `c.code` is a compiled Spid3r function pointer with matching ABI.
+                unsafe { (c.code)(&mut res, c.env, argc, argv) };
+                leave_call();
+                write_out(out, cancel_guard(res));
                 return;
             }
+            Value::Native(n) if !argv.is_null() => {
+                if argc == 1 {
+                    // SAFETY: `argc == 1 && !argv.is_null()` guarantees `*argv` is readable.
+                    let arg0_ptr = unsafe { *argv };
+                    if !arg0_ptr.is_null() && try_fast_native_call_1(out, n, arg0_ptr) {
+                        return;
+                    }
+                } else if argc == 2 {
+                    // SAFETY: `argc == 2 && !argv.is_null()` guarantees `argv[0..2]` are readable.
+                    let (p0, p1) = unsafe { (*argv, *argv.add(1)) };
+                    if !p0.is_null() && !p1.is_null() && try_fast_native_call_2(out, n, p0, p1) {
+                        return;
+                    }
+                } else if n.name == "map" && try_fast_map_call(out, argc, argv) {
+                    return;
+                }
+            }
+            _ => {}
         }
     }
     ffi_v2(out, "call", || spid3r_call_inner(f, argc, argv));
@@ -2654,13 +3076,7 @@ fn leave_call() {
         }
         u
     });
-    if used != 0 {
-        LAST_CALL_SLAB_ALLOCS.store(used, std::sync::atomic::Ordering::Relaxed);
-        MAX_CALL_SLAB_ALLOCS.fetch_max(used, std::sync::atomic::Ordering::Relaxed);
-        COMPLETED_CALL_SLAB_ALLOCS.fetch_add(used, std::sync::atomic::Ordering::Relaxed);
-    } else if LAST_CALL_SLAB_ALLOCS.load(std::sync::atomic::Ordering::Relaxed) != 0 {
-        LAST_CALL_SLAB_ALLOCS.store(0, std::sync::atomic::Ordering::Relaxed);
-    }
+    record_call_slab_allocs(used);
 }
 
 /// Build a `Value::Cfn` for a compiled function (called from closures).
@@ -2730,10 +3146,15 @@ pub extern "C" fn spid3r_list_new(out: *mut ValueV2, argc: usize, argv: *const *
         }
         items.push(v);
     }
-    let list = if all_scalar {
+    let list = if all_scalar && (items.len() < 256 || crate::budget::active_mem_cap_mb() == 0) {
         crate::value::collections::seq::commit_pooled_list(arc, items)
     } else {
         crate::value::collections::seq::push_pooled_list(arc);
+        if !all_scalar {
+            for v in &items {
+                crate::value::collections::seq::track_if_untracked(v);
+            }
+        }
         Value::List(crate::value::new_ref(
             crate::value::collections::VecData::from_items(items),
         ))
@@ -4182,6 +4603,43 @@ pub extern "C" fn spid3r_list_push_new_list(
     spid3r_list_push(out, obj, &val_v2);
 }
 
+/// COMP-02 escape-analysis fast path for `xs.push(v)` on a statically proven
+/// function-local, non-escaping list. Mutates via `with_mut_exclusive` (zero
+/// `Mutex::lock()` even in multithreaded servers) and skips `gc::track` since a
+/// non-escaping local container cannot participate in a surviving reference cycle
+/// (keeping `weak_count == 0` for subsequent lock-free ops).
+#[no_mangle]
+pub extern "C" fn spid3r_list_push_local(
+    out: *mut ValueV2,
+    obj: *const ValueV2,
+    val: *const ValueV2,
+) {
+    if let Some(Value::List(d) | Value::VecDyn(d)) = deref_heap(read_v2(obj)) {
+        let cap_mb = crate::budget::active_mem_cap_mb();
+        let owned = to_owned_v2(val);
+        let mut need_track = false;
+        crate::value::with_mut_exclusive(d, |g| {
+            if cap_mb > 0 && !g.gc_tracked && g.len() >= 256 {
+                g.gc_tracked = true;
+                need_track = true;
+            }
+            g.push_item(owned);
+        });
+        if need_track {
+            crate::value::gc::track(d.clone());
+        }
+        if cap_mb > 0 {
+            if let Some(msg) = crate::value::gc::check_memory_cap(cap_mb) {
+                write_out(out, rt_throw_v2(&msg));
+                return;
+            }
+        }
+        write_out(out, ValueV2::NULL);
+        return;
+    }
+    spid3r_list_push(out, obj, val);
+}
+
 #[no_mangle]
 pub extern "C" fn spid3r_list_push(out: *mut ValueV2, obj: *const ValueV2, val: *const ValueV2) {
     if let Some(Value::List(d) | Value::VecDyn(d)) = deref_heap(read_v2(obj)) {
@@ -4193,8 +4651,12 @@ pub extern "C" fn spid3r_list_push(out: *mut ValueV2, obj: *const ValueV2, val: 
         }
         let track_self = {
             let mut g = crate::value::lock_ref(d);
-            let nt = (non_scalar && g.needs_track_for(&owned))
-                || (cap_mb > 0 && !g.gc_tracked && (g.len() & 255) == 0);
+            let nt = if !g.gc_tracked && (non_scalar || (cap_mb > 0 && g.len() >= 256)) {
+                g.gc_tracked = true;
+                true
+            } else {
+                false
+            };
             g.push_item(owned);
             nt
         };
@@ -4618,9 +5080,43 @@ pub extern "C" fn spid3r_str_build(out: *mut ValueV2, parts: *const StrPart, cou
         }
     }
 
+    let mut est_len: usize = 0;
+    for p in slice {
+        match p.kind {
+            0 => est_len = est_len.saturating_add(p.b as usize),
+            1 => est_len = est_len.saturating_add(20),
+            3 => {
+                let v = read_v2(p.a as usize as *const ValueV2);
+                if v.is_sso() {
+                    est_len = est_len.saturating_add(v.sso_len());
+                } else if v.is_rope() {
+                    est_len = est_len.saturating_add(v.rope_len());
+                } else if let Some(Value::Str(s)) = deref_heap(v) {
+                    est_len = est_len.saturating_add(s.len());
+                } else {
+                    est_len = est_len.saturating_add(16);
+                }
+            }
+            _ => {
+                let v = read_v2(p.a as usize as *const ValueV2);
+                if v.is_sso() {
+                    est_len = est_len.saturating_add(v.sso_len());
+                } else if v.is_rope() {
+                    est_len = est_len.saturating_add(v.rope_len());
+                } else if let Some(Value::Str(s)) = deref_heap(v) {
+                    est_len = est_len.saturating_add(s.len());
+                }
+            }
+        }
+    }
+
     let mut stack_buf = [0u8; 256];
     let mut stack_len = 0usize;
-    let mut overflow: Option<String> = None;
+    let mut overflow: Option<String> = if est_len > stack_buf.len() {
+        Some(String::with_capacity(est_len))
+    } else {
+        None
+    };
     let mut all_ascii = true;
 
     for p in slice {
@@ -5314,12 +5810,16 @@ pub extern "C" fn spid3r_field_get_slot(
                     }
                 }
             } else {
-                let g = inst.lock().unwrap();
-                if g.class.class_id == expected_class_id {
-                    if let Some(v) = g.slots.get(slot as usize) {
-                        write_out(out, value_ref_to_v2(v));
-                        return 0;
+                let hit = crate::value::with_ref(inst, |g| {
+                    if g.class.class_id == expected_class_id {
+                        g.slots.get(slot as usize).map(value_ref_to_v2)
+                    } else {
+                        None
                     }
+                });
+                if let Some(v) = hit {
+                    write_out(out, v);
+                    return 0;
                 }
             }
         }
@@ -5393,7 +5893,7 @@ pub extern "C" fn spid3r_field_set_slot(
             }
             let val = v2_to_value(nv);
             let mut handled = false;
-            inst.with_mut(|g| {
+            crate::value::with_mut_exclusive(inst, |g| {
                 if g.class.class_id == expected_class_id {
                     if let Some(cell) = g.slots.get_mut(slot as usize) {
                         *cell = val;
@@ -5470,6 +5970,65 @@ pub extern "C" fn spid3r_list_pop(out: *mut ValueV2, obj: *const ValueV2) {
     spid3r_method(out, obj, c"pop".as_ptr(), 0, std::ptr::null());
 }
 
+/// COMP-02 escape-analysis fast path for `m.set(k, v)` on a statically proven
+/// function-local, non-escaping map or list. Mutates via `with_mut_exclusive`
+/// (zero `Mutex::lock()` even in multithreaded servers) and skips `gc::track`
+/// unless `runtime.memory_limit_mb` is armed (keeping `weak_count == 0`).
+#[no_mangle]
+pub extern "C" fn spid3r_map_set_local(
+    out: *mut ValueV2,
+    obj: *const ValueV2,
+    key: *const ValueV2,
+    val: *const ValueV2,
+) {
+    let ov = read_v2(obj);
+    if let Some(Value::Map(m)) = deref_heap(ov) {
+        let kv = read_v2(key);
+        let mk_res = if kv.tag == ValueV2::TAG_INT {
+            Ok(crate::value::MapKey::Int(kv.payload as i64))
+        } else if kv.tag == ValueV2::TAG_BOOL {
+            Ok(crate::value::MapKey::Bool(kv.payload != 0))
+        } else if let Some(s) = with_str_v2(kv, |s| crate::value::MapKey::Str(s.into())) {
+            Ok(s)
+        } else {
+            let owned_k = v2_to_value(kv);
+            crate::value::as_map_key(&owned_k)
+        };
+        let owned_v = to_owned_v2(val);
+        let cap_mb = crate::budget::active_mem_cap_mb();
+        let mut need_track = false;
+        let res = match mk_res {
+            Ok(k) => crate::value::with_mut_exclusive(m, |g| {
+                if let Some(e) = g.mutation_error(Some(&k), "assign") {
+                    return Err(e);
+                }
+                let r = g.try_set_key(k, owned_v);
+                if r.is_ok() && cap_mb > 0 && !g.gc_tracked && g.entries.len() >= 256 {
+                    g.gc_tracked = true;
+                    need_track = true;
+                }
+                r
+            }),
+            Err(e) => Err(e),
+        };
+        if need_track {
+            crate::value::gc::track(m.clone());
+        }
+        match res {
+            Ok(()) => {
+                if let Some(msg) = check_aot_mem_cap() {
+                    write_out(out, rt_throw_v2(&msg));
+                } else {
+                    write_out(out, ValueV2::NULL);
+                }
+            }
+            Err(msg) => write_out(out, rt_throw_v2(&msg)),
+        }
+        return;
+    }
+    spid3r_map_set(out, obj, key, val);
+}
+
 /// Direct `m.set(k, v)` trampoline for maps (`AOT-7`), avoiding `Vec<Value>`
 /// boxing and generic `spid3r_method` dispatch.
 #[no_mangle]
@@ -5536,15 +6095,32 @@ pub extern "C" fn spid3r_map_set(
             crate::value::as_map_key(&owned_k)
         };
         let owned_v = to_owned_v2(val);
+        let non_scalar = !collections::seq::is_non_recursive_scalar(&owned_v);
+        if non_scalar {
+            collections::seq::track_if_untracked(&owned_v);
+        }
+        let mut need_track = false;
         let res = match mk_res {
             Ok(k) => m.with_mut(|g| {
                 if let Some(e) = g.mutation_error(Some(&k), "assign") {
                     return Err(e);
                 }
-                g.try_set_key(k, owned_v)
+                let r = g.try_set_key(k, owned_v);
+                if r.is_ok()
+                    && !g.gc_tracked
+                    && (non_scalar
+                        || (g.entries.len() >= 256 && crate::budget::active_mem_cap_mb() > 0))
+                {
+                    g.gc_tracked = true;
+                    need_track = true;
+                }
+                r
             }),
             Err(e) => Err(e),
         };
+        if need_track {
+            crate::value::gc::track(m.clone());
+        }
         match res {
             Ok(()) => {
                 if let Some(msg) = check_aot_mem_cap() {
@@ -6299,15 +6875,7 @@ pub extern "C" fn spid3r_spawn(out: *mut ValueV2, f: *const ValueV2) {
                 // ROOT_FRAMES is empty on this worker thread.
                 sweep_aot_heap_now();
                 AOT_HEAP.with(|h| {
-                    let mut st = h.borrow_mut();
-                    while st.free.len() > 64 {
-                        if let Some(ptr) = st.free.pop() {
-                            // SAFETY: `ptr` is an unrooted `Box<Value>` owned by this thread's free list.
-                            unsafe {
-                                drop(Box::from_raw(ptr));
-                            }
-                        }
-                    }
+                    h.borrow_mut().trim_empty_slabs(2);
                 });
                 outcome
             }));
@@ -7198,5 +7766,59 @@ mod tests {
         }
         let code: extern "C" fn(*mut ValueV2, *mut c_void, usize, *const *const ValueV2) = ctor;
         spid3r_class_set_ctor(cls, 2, 2, code as *const c_void);
+    }
+
+    #[test]
+    fn gc03_aot_heap_slab_recycles_and_trims_empty_slabs() {
+        let mut frame = [ValueV2::NULL; 1];
+        spid3r_frame_enter(frame.as_mut_ptr(), frame.len());
+        frame[0] = alloc_heap_v2(Value::Str(crate::value::ThinArcStr::from(
+            "rooted_long_slab_string",
+        )));
+        // Burst > 20 slabs worth of unrooted heap values (5120 > 20 * 256).
+        for i in 0..5120 {
+            let _ = alloc_heap_v2(Value::Str(crate::value::ThinArcStr::from(format!(
+                "burst_temp_string_value_{}",
+                i
+            ))));
+        }
+        let slabs_before = AOT_HEAP.with(|h| h.borrow().slabs.len());
+        assert!(
+            slabs_before >= 20,
+            "expected >= 20 slabs, got {slabs_before}"
+        );
+
+        sweep_aot_heap_now();
+        let (live_after, slabs_after) = AOT_HEAP.with(|h| {
+            let st = h.borrow();
+            (st.live.len(), st.slabs.len())
+        });
+        assert_eq!(live_after, 1, "only the rooted slot must remain live");
+        assert!(
+            slabs_after <= 17,
+            "excess empty slabs must be trimmed after sweep, got {slabs_after}"
+        );
+        assert_eq!(
+            crate::value::display_value(&owned(frame[0])),
+            "rooted_long_slab_string"
+        );
+
+        // Next allocations reuse free-list slots without allocating new slabs.
+        for i in 0..200 {
+            let _ = alloc_heap_v2(Value::Str(crate::value::ThinArcStr::from(format!(
+                "reused_slot_string_{}",
+                i
+            ))));
+        }
+        let slabs_reused = AOT_HEAP.with(|h| h.borrow().slabs.len());
+        assert_eq!(
+            slabs_reused, slabs_after,
+            "free-list reuse must avoid allocating fresh slabs"
+        );
+
+        spid3r_frame_exit();
+        sweep_aot_heap_now();
+        let live_final = AOT_HEAP.with(|h| h.borrow().live.len());
+        assert_eq!(live_final, 0, "all slots must be swept once frame exits");
     }
 }

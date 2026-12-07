@@ -29,7 +29,7 @@
 //! The debugger is VM-only: the tree interpreter has no instruction stream to
 //! step through (use `run --engine vm`, which is also what `debug` uses).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
 use crate::diagnostics::Span;
@@ -57,7 +57,9 @@ pub enum StepMode {
 /// Debugger session state, owned by the `Vm` while a debug run is active.
 pub struct DebugState {
     pub breakpoints: HashSet<u32>,
-    mode: StepMode,
+    /// Optional condition expression per breakpoint line (`break 42 if x > 10`).
+    pub conditions: HashMap<u32, String>,
+    pub(crate) mode: StepMode,
     /// Scripted commands (empty = read from stdin, interactive).
     commands: Vec<String>,
     next_cmd: usize,
@@ -72,13 +74,19 @@ pub struct DebugState {
     pub watches: Vec<String>,
     /// Set when the user quits.
     pub quit: bool,
+    /// Optional DAP pause callback (`spid3r debug --dap`). When present, pauses
+    /// are routed through the JSON-RPC DAP server instead of the CLI prompt.
+    pub(super) dap_handler: Option<DapPauseHandler>,
 }
+
+pub(super) type DapPauseHandler = Box<dyn FnMut(&mut Vm, &str) -> Result<(), VmError>>;
 
 impl DebugState {
     pub fn new(source: Vec<String>, breakpoints: HashSet<u32>, commands: Vec<String>) -> Self {
         let interactive = commands.is_empty();
         DebugState {
             breakpoints,
+            conditions: HashMap::new(),
             mode: StepMode::Run,
             commands,
             next_cmd: 0,
@@ -88,6 +96,7 @@ impl DebugState {
             hits: 0,
             watches: Vec::new(),
             quit: false,
+            dap_handler: None,
         }
     }
 
@@ -170,11 +179,28 @@ impl Vm {
             None => return Ok(()),
         };
         let mode = state.mode;
-        let breakpoint = state.breakpoints.contains(&line) && line != state.last_line;
+        let line_hit = state.breakpoints.contains(&line) && line != state.last_line;
+        let cond_expr = if line_hit {
+            state.conditions.get(&line).cloned()
+        } else {
+            None
+        };
+        let last_line = state.last_line;
+        let breakpoint = if line_hit {
+            match cond_expr {
+                Some(expr) => match self.debug_eval(&expr) {
+                    Ok(v) => crate::value::truthy(&v),
+                    Err(_) => false,
+                },
+                None => true,
+            }
+        } else {
+            false
+        };
         let pause = match mode {
             StepMode::Step => true,
             StepMode::Run => breakpoint,
-            StepMode::Over { depth: d } => depth <= d && line != state.last_line,
+            StepMode::Over { depth: d } => depth <= d && line != last_line,
             StepMode::Finish { depth: d } => depth < d,
         };
         if let Some(state) = self.debug.as_mut() {
@@ -194,6 +220,14 @@ impl Vm {
             StepMode::Over { .. } => "next",
             StepMode::Finish { .. } => "finish",
         };
+        let dap_cb = self.debug.as_mut().and_then(|s| s.dap_handler.take());
+        if let Some(mut cb) = dap_cb {
+            let res = cb(self, reason);
+            if let Some(s) = self.debug.as_mut() {
+                s.dap_handler = Some(cb);
+            }
+            return res;
+        }
         self.debug_pause(reason)
     }
 
@@ -267,8 +301,8 @@ impl Vm {
     /// The compiler records each local's slot and the byte range it lives in;
     /// a name that has gone out of scope is simply absent, which is what makes
     /// `print x` after the block fail instead of showing a stale slot.
-    fn debug_live_locals(&self) -> Vec<(String, Value)> {
-        let Some(f) = self.frames.last() else {
+    pub(crate) fn debug_live_locals_in_frame(&self, frame_idx: usize) -> Vec<(String, Value)> {
+        let Some(f) = self.frames.get(frame_idx) else {
             return Vec::new();
         };
         let ip = f.ip;
@@ -284,6 +318,13 @@ impl Vm {
             .collect()
     }
 
+    fn debug_live_locals(&self) -> Vec<(String, Value)> {
+        if self.frames.is_empty() {
+            return Vec::new();
+        }
+        self.debug_live_locals_in_frame(self.frames.len() - 1)
+    }
+
     /// Evaluate an expression against the paused frame.
     ///
     /// The tree interpreter does the work: its globals are populated with the
@@ -291,7 +332,7 @@ impl Vm {
     /// the builtins). That is the "REPL in frame" - there is no second
     /// evaluator to keep in sync with the language, and no bytecode to splice
     /// into the running chunk.
-    fn debug_eval(&self, src: &str) -> Result<Value, String> {
+    pub(crate) fn debug_eval(&self, src: &str) -> Result<Value, String> {
         let expr = match crate::parser::parse_expression(src, std::sync::Arc::from("<debug>")) {
             Ok(e) => e,
             Err(d) => return Err(d.message),
@@ -334,14 +375,25 @@ impl Vm {
                 self.debug_resume(StepMode::Finish { depth })
             }
             "b" | "break" => {
-                match arg.parse::<u32>() {
+                // Supports both `break <line>` and conditional `break <line> if <expr>`.
+                let (line_part, cond_part) = match arg.split_once(" if ") {
+                    Some((l, c)) => (l.trim(), Some(c.trim().to_string())),
+                    None => (arg.trim(), None),
+                };
+                match line_part.parse::<u32>() {
                     Ok(l) if l > 0 => {
                         if let Some(s) = self.debug.as_mut() {
                             s.breakpoints.insert(l);
+                            if let Some(c) = cond_part.as_ref().filter(|s| !s.is_empty()) {
+                                s.conditions.insert(l, c.clone());
+                                println!("conditional breakpoint set at line {} if {}", l, c);
+                            } else {
+                                s.conditions.remove(&l);
+                                println!("breakpoint set at line {}", l);
+                            }
                         }
-                        println!("breakpoint set at line {}", l);
                     }
-                    _ => println!("usage: break <line>"),
+                    _ => println!("usage: break <line> [if <condition>]"),
                 }
                 Ok(false)
             }
@@ -350,6 +402,7 @@ impl Vm {
                     Ok(l) => {
                         if let Some(s) = self.debug.as_mut() {
                             s.breakpoints.remove(&l);
+                            s.conditions.remove(&l);
                         }
                         println!("breakpoint at line {} removed", l);
                     }

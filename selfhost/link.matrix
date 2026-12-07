@@ -343,6 +343,31 @@ fn link_llvm_library_absent(msg) {
     return msg.contains("cannot find") or msg.contains("unable to find library") or msg.contains("library not found");
 }
 
+// COMP-02: Auto-detect `mold` or `lld` on Linux (or honor SPID3R_LINKER),
+// mirroring src/native/link.rs::detect_unix_fast_linker_flag (SH-3).
+fn detect_unix_fast_linker_flag() {
+    let req = env("SPID3R_LINKER");
+    if req.is_some() {
+        let low = req.unwrap().trim().to_lower();
+        if low == "mold" {
+            return "-fuse-ld=mold";
+        }
+        if low == "lld" {
+            return "-fuse-ld=lld";
+        }
+        if low == "bfd" or low == "ld" or low == "default" or low == "system" {
+            return null;
+        }
+    }
+    if link_which_unix("mold") {
+        return "-fuse-ld=mold";
+    }
+    if link_which_unix("ld.lld") {
+        return "-fuse-ld=lld";
+    }
+    return null;
+}
+
 // macOS / Linux linking — port of src/native/link.rs::link_plain.
 fn link_unix(obj_path, out_path, staticlib_path, triple, opt) {
     let is_macos = (
@@ -372,6 +397,13 @@ fn link_unix(obj_path, out_path, staticlib_path, triple, opt) {
     }
 
     let args = [obj_path];
+    let fast_ld_flag = null;
+    if not is_macos {
+        fast_ld_flag = detect_unix_fast_linker_flag();
+        if fast_ld_flag != null {
+            args.push(fast_ld_flag);
+        }
+    }
     if is_macos and triple != null {
         if triple.len() >= 6 and triple.slice(0, 6) == "x86_64" {
             args.push("-arch");
@@ -434,6 +466,32 @@ fn link_unix(obj_path, out_path, staticlib_path, triple, opt) {
         return 0;
     }
     let nollvm_msg = out_nollvm["stdout"].trim() + "\n" + out_nollvm["stderr"].trim();
+    if fast_ld_flag != null and (
+        nollvm_msg.contains("invalid linker name")
+        or nollvm_msg.contains("cannot find 'ld.lld'")
+        or nollvm_msg.contains("cannot find 'mold'")
+        or nollvm_msg.contains("cannot find 'ld.mold'")
+        or nollvm_msg.contains("unrecognized command-line option '-fuse-ld")
+        or nollvm_msg.contains("unsupported option '-fuse-ld")
+    ) {
+        let clean_args = [];
+        for a in args {
+            if a != fast_ld_flag {
+                clean_args.push(a);
+            }
+        }
+        args = clean_args;
+        let r_retry = exec_capture(cc, args, null);
+        if r_retry.is_err() {
+            eprint("error[usage]: cannot run the linker '" + cc + "'\n");
+            return 2;
+        }
+        out_nollvm = r_retry.unwrap();
+        if out_nollvm["code"] == 0 {
+            return 0;
+        }
+        nollvm_msg = out_nollvm["stdout"].trim() + "\n" + out_nollvm["stderr"].trim();
+    }
     if not nollvm_msg.contains("LLVM") and not nollvm_msg.contains("llvm") {
         eprint("error[usage]: linking failed (" + cc + "):\n" + nollvm_msg.trim() + "\n");
         return 2;

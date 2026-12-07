@@ -78,7 +78,8 @@ cargo run --release -- build examples/hello.matrix -o hello
 
 The `spid3r` and short-alias `sp` binaries — plus the zero-overhead additive
 component CLIs (`yamc` AOT compiler / **YamLLVM**, `yamcvm` bytecode compiler,
-`spvm` virtual machine / **`spvm_rt`**, and `spkg` package manager) — are built
+`spvm` virtual machine / **`spvm_rt`**, `spkg` package manager, `spid3r-control`
+desktop panel, and `spid3r-gui` LLVM-free standalone GUI runner) — are built
 into `target/release/` (`.exe` on Windows). On Linux, `build.rs` and
 `selfhost/link.matrix` set `-Wl,-rpath,$ORIGIN:$ORIGIN/../lib` and release
 tarballs bundle `libLLVM.so.23.1` under `lib/` (plus 0-byte `sp`, `yamc`,
@@ -89,7 +90,7 @@ without `libLLVM` first (with `-Wl,--as-needed --gc-sections` and a type-erased
 JIT handle in `libspid3r_lang.a`), so user AOT apps link only base OS libraries
 (`libc`, `libm`, `libgcc_s`, plus `libssl`/`libcrypto` when TLS is enabled) and
 deploy directly into bare slim containers such as `debian:trixie-slim` with no
-LLVM installed (~5 MiB idle RSS); binaries that explicitly call LLVM-C via
+LLVM installed (~2 MiB idle RSS); binaries that explicitly call LLVM-C via
 `extern fn` (like `spid3r-self`) fall back to linking `libLLVM` automatically.
 On Windows, the NSIS installer
 packs `sp.exe`, `yamc.exe`, `yamcvm.exe`, `spvm.exe`, and `spkg.exe` using

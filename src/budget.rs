@@ -606,10 +606,7 @@ pub fn check_single_allocation(bytes: usize) -> Result<(), String> {
     }
     if mem_mb > 0 {
         let cap_bytes = (mem_mb as usize).saturating_mul(1024 * 1024);
-        if bytes > cap_bytes
-            || crate::value::gc::live_memory_for_alloc(bytes, cap_bytes).saturating_add(bytes)
-                > cap_bytes
-        {
+        if !crate::value::gc::try_reserve_single_alloc(bytes, cap_bytes) {
             crate::value::gc::note_oom_on_current_thread();
             return Err(format!(
                 "out of memory: script exceeded memory_limit_mb ({})",

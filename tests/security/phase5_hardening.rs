@@ -214,7 +214,7 @@ fn config_engine_key_selects_the_run_engine() {
         String::from_utf8_lossy(&out.stderr)
     );
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("--prof is a VM-engine feature"), "{err}");
+    assert!(err.contains("--prof is a VM/native feature"), "{err}");
 
     // An explicit flag overrides the INI: --engine vm with engine = tree.
     let out = run_in(

@@ -47,35 +47,123 @@ pub use resolver::{
 pub use semver::{Constraint, Version};
 pub use tar::{pack, pack_entries, pack_for_target, pack_workspace, read_tar, unpack, write_tar};
 
+/// Supported project scaffold templates for `spid3r init --template <name>`.
+pub const INIT_TEMPLATES: &[&str] = &["cli", "http-api", "gui-app", "lib"];
+
 /// Create `spider.toml`, `src/main.matrix`, `.gitignore`, and
 /// `.vscode/extensions.json` (recommending `ANSNEWTECH.spid3r-formatter`) in
-/// `dir` (never overwriting existing files).
+/// `dir` (never overwriting existing files). Uses the default `"cli"` template.
 pub fn init(dir: &Path, name: &str) -> Result<Vec<String>, String> {
+    init_with_template(dir, name, "cli")
+}
+
+/// Scaffold a project in `dir` from one of [`INIT_TEMPLATES`] (`cli`,
+/// `http-api`, `gui-app`, `lib`). Never overwrites existing files.
+pub fn init_with_template(dir: &Path, name: &str, template: &str) -> Result<Vec<String>, String> {
+    if !INIT_TEMPLATES.contains(&template) {
+        return Err(format!(
+            "unknown template '{}' (expected one of: {})",
+            template,
+            INIT_TEMPLATES.join(", ")
+        ));
+    }
     let mut created = Vec::new();
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
-    let manifest = dir.join("spider.toml");
-    if !manifest.exists() {
-        let text = format!(
-            "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nentry = \"src/main.matrix\"\n\n[dependencies]\n",
-            toml_escape_string(name)
-        );
-        std::fs::write(&manifest, text)
-            .map_err(|e| format!("cannot write {}: {}", manifest.display(), e))?;
-        created.push("spider.toml".to_string());
+
+    let mut write_if_missing = |rel: &str, content: &str| -> Result<(), String> {
+        let target = dir.join(rel);
+        if target.exists() {
+            return Ok(());
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
+        }
+        std::fs::write(&target, content)
+            .map_err(|e| format!("cannot write {}: {}", target.display(), e))?;
+        created.push(rel.to_string());
+        Ok(())
+    };
+
+    let escaped_name = toml_escape_string(name);
+    let slug: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "app" } else { slug };
+
+    match template {
+        "cli" => {
+            let manifest = format!(
+                "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nentry = \"src/main.matrix\"\n\n[dependencies]\n",
+                escaped_name
+            );
+            write_if_missing("spider.toml", &manifest)?;
+            write_if_missing(
+                "src/main.matrix",
+                "// CLI entry point\nfn main() -> int {\n    let argv = args();\n    if len(argv) > 0 {\n        println(\"hello, \" + argv[0]);\n    } else {\n        println(\"hello from Spid3r\");\n    }\n    return 0;\n}\n",
+            )?;
+        }
+        "http-api" => {
+            let manifest = format!(
+                "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nentry = \"src/main.matrix\"\n\n[dependencies]\n",
+                escaped_name
+            );
+            write_if_missing("spider.toml", &manifest)?;
+            let api_src = format!(
+                "import \"http\";\n\nfn main() -> int {{\n    let app = new HttpServer();\n    app.get(\"/health\", fn(_req) {{\n        return http_json_ok(map(\"status\", \"ok\", \"service\", \"{}\"));\n    }});\n    app.get(\"/hello/:name\", fn(req) {{\n        let who = req[\"params\"][\"name\"];\n        return http_json_ok(map(\"message\", \"Hello, \" + who + \"!\"));\n    }});\n    println(\"listening on http://127.0.0.1:8080\");\n    app.listen(\"127.0.0.1:8080\");\n    return 0;\n}}\n",
+                escaped_name
+            );
+            write_if_missing("src/main.matrix", &api_src)?;
+            write_if_missing(
+                "tests/api.matrix",
+                "import \"http\";\n\nfn main() -> int {\n    let ok_res = http_json_ok(map(\"status\", \"ok\"));\n    assert_eq(ok_res[\"status\"], 200);\n    let err_res = http_json_error(404, \"not found\");\n    assert_eq(err_res[\"status\"], 404);\n    return 0;\n}\n",
+            )?;
+        }
+        "gui-app" => {
+            let manifest = format!(
+                "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nentry = \"src/main.matrix\"\n\n[app]\nproduct_name = \"{}\"\nidentifier = \"com.example.{}\"\nhtml = \"ui/index.html\"\nwidth = 960\nheight = 640\ntheme = \"dark\"\n\n[dependencies]\n",
+                escaped_name, escaped_name, slug
+            );
+            write_if_missing("spider.toml", &manifest)?;
+            let gui_src = format!(
+                "fn main() -> int {{\n    gui_title(\"{}\");\n    gui_ipc_handle(\"ping\", fn(payload) {{\n        return map(\"ok\", true, \"echo\", payload);\n    }});\n    println(\"GUI app ready — run with `spid3r run src/main.matrix` or bundle with `spid3r build --app`\");\n    return 0;\n}}\n",
+                escaped_name
+            );
+            write_if_missing("src/main.matrix", &gui_src)?;
+            let html = format!(
+                "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>{}</title>\n  <style>\n    body {{ font-family: system-ui, sans-serif; background: #0d1117; color: #e6edf3; padding: 2rem; }}\n    button {{ background: #238636; color: #fff; border: 0; border-radius: 6px; padding: 8px 16px; cursor: pointer; }}\n  </style>\n</head>\n<body>\n  <h1>{}</h1>\n  <button id=\"ping\">Ping Spid3r</button>\n  <pre id=\"out\"></pre>\n  <script>\n    document.getElementById('ping').onclick = async () => {{\n      const res = await window.spid3r.invoke('ping', {{ ts: Date.now() }});\n      document.getElementById('out').textContent = JSON.stringify(res, null, 2);\n    }};\n  </script>\n</body>\n</html>\n",
+                escaped_name, escaped_name
+            );
+            write_if_missing("ui/index.html", &html)?;
+        }
+        "lib" => {
+            let manifest = format!(
+                "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nentry = \"src/lib.matrix\"\n\n[dependencies]\n",
+                escaped_name
+            );
+            write_if_missing("spider.toml", &manifest)?;
+            write_if_missing(
+                "src/lib.matrix",
+                "/// Return a friendly greeting.\npublic fn greet(name: string) -> string {\n    return \"hello, \" + name + \"!\";\n}\n",
+            )?;
+            write_if_missing(
+                "tests/lib_test.matrix",
+                "import \"lib\";\n\nfn main() -> int {\n    assert_eq(greet(\"Spid3r\"), \"hello, Spid3r!\");\n    return 0;\n}\n",
+            )?;
+        }
+        _ => unreachable!(),
     }
-    let src = dir.join("src");
-    std::fs::create_dir_all(&src).map_err(|e| format!("cannot create {}: {}", src.display(), e))?;
-    let main = src.join("main.matrix");
-    if !main.exists() {
-        std::fs::write(
-            &main,
-            "// entry point\nfn main() {\n    println(\"hello from Spid3r\");\n    return 0;\n}\n",
-        )
-        .map_err(|e| format!("cannot write {}: {}", main.display(), e))?;
-        created.push("src/main.matrix".to_string());
-    }
+
     let gitignore = dir.join(".gitignore");
-    let wanted = "vendor/\ntarget/\n.spid3r/\n";
+    let wanted = "vendor/\ntarget/\n.spid3r/\ndist/\n";
     if !gitignore.exists() {
         std::fs::write(&gitignore, wanted)
             .map_err(|e| format!("cannot write {}: {}", gitignore.display(), e))?;

@@ -395,19 +395,19 @@ fn round2_b1_target_specific_bundle_flags_rejected() {
     let src = dir.join("app.matrix");
     std::fs::write(&src, "fn main() {\n    return 0;\n}\n").unwrap();
 
-    // 1. --single-file with desktop target must be rejected with exit code 2
+    // 1. --single-file with android target must be rejected with exit code 2
     let (code, _stdout, stderr) = run(Command::new(bin()).args([
         "bundle",
         src.to_str().unwrap(),
         "--target",
-        "desktop",
+        "android",
         "--single-file",
         "-o",
-        dir.join("d1").to_str().unwrap(),
+        dir.join("a1").to_str().unwrap(),
     ]));
     assert_eq!(code, 2, "expected exit 2, got {code}; stderr: {stderr}");
     assert!(
-        stderr.contains("--single-file applies only to --target wasm"),
+        stderr.contains("--single-file applies only to --target wasm or --target desktop"),
         "stderr was: {stderr}"
     );
 

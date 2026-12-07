@@ -1022,7 +1022,11 @@ OPTIONS:
     --jit[=off|auto|eager] Configure Tier-1 LLVM ORC v2 LLJIT mode on the VM
                            (default: auto / spid3r.ini [jit]; auto-disabled
                            under --sandbox, --prof, --coverage, --no-opt)
-    --prof                 Print per-opcode VM execution counts (requires --engine vm)
+    --prof[=MODE]          Profile execution: text (default), flamegraph (HTML/SVG),
+                           json (Chrome/Perfetto Trace Event), or folded stacks
+    --prof-out <file>      Write profiler output to <file> (default: stdout or
+                           spid3r-flamegraph.html for --prof=flamegraph)
+    --watch, -w            Watch source files and re-run on change
     --no-opt               Disable bytecode optimizer + VM runtime peeks
                                (VM engine; inline caches stay on)
     --coverage             Enable code coverage tracking
@@ -1051,6 +1055,8 @@ USAGE:
 
 OPTIONS:
     --json                 Emit diagnostics as JSON objects
+    --error-format=<fmt>   Diagnostic format: human (default) or json
+    --watch, -w            Watch source files and re-check on change
     --deny-warnings        Treat warnings as errors
     --allow <lint>         Silence a specific lint (unused-variable, unused-parameter, unused-import, unreachable-code, shared-mutable-capture)
     -h, --help             Print help information
@@ -1189,15 +1195,24 @@ NOTES:
 spid3r bundle - Package into a distribution (add --self-contained to embed the runtime)
 
 USAGE:
-    spid3r bundle <file.matrix> [options]
+    spid3r bundle [file.matrix] [options]
+    (reads [package] and [app] from spider.toml automatically when present)
 
 OPTIONS:
-    --target <target>      Target platform: wasm, desktop, android (default: wasm)
+    --target <target>      Target platform: wasm, desktop, android (default: wasm, or desktop with [app])
+    --format <fmt>         Desktop output format: dir, exe, nsis, msix, zip, app, dmg, deb, appdir, appimage, tar.gz
+    --single-file          Emit single-file HTML (wasm) or single-file executable (desktop)
+    --self-contained       Embed the spid3r runtime in directory desktop bundles (dir format)
     --html <path>          HTML template or page to package
+    --assets <dir>         Extra static UI assets directory to embed
+    --icon <path>          Application icon (.png or .ico; auto-scaled to ICO/ICNS/hicolor/mipmap)
+    --stub <path>          Override spid3r-gui runner stub binary path
+    --keep-source          Include raw .matrix source alongside compiled .matrixc bytecode
+    --pwa                  Emit PWA manifest.webmanifest and icons (wasm target)
+    --name <product>       Override display/product name
+    --id <identifier>      Override reverse-DNS bundle identifier (e.g. com.acme.app)
+    --version <semver>     Override package version (default: 1.0.0)
     -o <path>              Output directory or file path
-    --single-file          Emit self-contained single-file HTML bundle (wasm target)
-    --self-contained       Embed the spid3r runtime in the bundle and point the
-                           launcher at it (desktop target); runs with no global install
     -h, --help             Print help information
 "),
         "exec" => Some("\
@@ -1253,6 +1268,9 @@ USAGE:
 OPTIONS:
     --filter <substr>      Run tests matching substring
     --list                 List tests without executing
+    --jobs <n>, -j <n>     Run test files in parallel across N workers
+    --format <fmt>         Output format: text (default), json, or junit
+    --watch, -w            Watch source/test files and re-run on change
     -h, --help             Print help information
 "),
         "bench" => Some("\
@@ -1320,9 +1338,10 @@ mismatch, conflicting pins, or missing SHA-256 pin.
 spid3r init - Initialize a new Spid3r project
 
 USAGE:
-    spid3r init [dir]
+    spid3r init [dir] [--template <cli|http-api|gui-app|lib>]
 
 OPTIONS:
+    --template <name>, -t  Project template: cli (default), http-api, gui-app, lib
     -h, --help             Print help information
 "),
         "modules" => Some("\
@@ -1483,10 +1502,12 @@ spid3r debug - Line-based debugger on the VM
 
 USAGE:
     spid3r debug <file.matrix> [options]
+    spid3r debug --dap
 
 OPTIONS:
     --break <lines>        Comma-separated breakpoints (e.g. 10,25)
     --commands <file>      Read debugger commands from file
+    --dap                  Start a Debug Adapter Protocol (DAP) JSON-RPC server over stdio
     -h, --help             Print help information
 "),
         "doc" => Some("\
@@ -1874,6 +1895,9 @@ fn is_known_run_option(a: &str) -> bool {
         "--native"
             | "--no-opt"
             | "--prof"
+            | "--prof-out"
+            | "--watch"
+            | "-w"
             | "--coverage"
             | "--coverage-out"
             | "--sandbox"
@@ -1884,6 +1908,7 @@ fn is_known_run_option(a: &str) -> bool {
             | "--max-call-depth"
             | "--engine"
     ) || a.starts_with("--jit=")
+        || a.starts_with("--prof=")
         || a.starts_with("--budget=")
         || a.starts_with("--max-steps=")
         || a.starts_with("--max-call-depth=")
@@ -1891,7 +1916,150 @@ fn is_known_run_option(a: &str) -> bool {
         || a.starts_with("--engine=")
 }
 
+/// Collect `(len, mtime_nanos)` for watched source files under `roots`.
+/// Skips build/VCS output directories (`target`, `.git`, `node_modules`, `.spid3r`, `dist`).
+fn watch_snapshot(roots: &[PathBuf]) -> std::collections::BTreeMap<PathBuf, (u64, u128)> {
+    fn visit(path: &Path, out: &mut std::collections::BTreeMap<PathBuf, (u64, u128)>) {
+        if path.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let watched_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "spider.toml" || n == "spid3r.ini");
+            if watched_name
+                || matches!(
+                    ext.as_str(),
+                    "matrix" | "mt" | "html" | "css" | "js" | "json" | "toml"
+                )
+            {
+                if let Ok(meta) = std::fs::metadata(path) {
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    out.insert(path.to_path_buf(), (meta.len(), mtime));
+                }
+            }
+            return;
+        }
+        if !path.is_dir() {
+            return;
+        }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if matches!(
+                name,
+                "target" | ".git" | "node_modules" | ".spid3r" | "dist" | "vendor"
+            ) {
+                return;
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for e in entries.flatten() {
+                visit(&e.path(), out);
+            }
+        }
+    }
+    let mut snap = std::collections::BTreeMap::new();
+    for root in roots {
+        visit(root, &mut snap);
+    }
+    snap
+}
+
+fn run_watch_loop<F>(label: &str, roots: &[PathBuf], mut run_once: F) -> Result<i32, Diagnostic>
+where
+    F: FnMut() -> Result<i32, Diagnostic>,
+{
+    let mut last_code = match run_once() {
+        Ok(c) => c,
+        Err(d) => {
+            eprintln!("{}", d.render_stderr());
+            EXIT_USER_ERROR
+        }
+    };
+    let mut prev = watch_snapshot(roots);
+    eprintln!(
+        "[watch] watching {} file(s) for `{}` (Ctrl+C to stop)...",
+        prev.len(),
+        label
+    );
+    while !crate::stdlib::shutdown::is_requested() {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let cur = watch_snapshot(roots);
+        if cur != prev {
+            // Brief debounce so editors writing temp/rename settle cleanly.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            prev = watch_snapshot(roots);
+            eprintln!("\n[watch] change detected — re-running `{}`...", label);
+            last_code = match run_once() {
+                Ok(c) => c,
+                Err(d) => {
+                    eprintln!("{}", d.render_stderr());
+                    EXIT_USER_ERROR
+                }
+            };
+        }
+    }
+    Ok(last_code)
+}
+
 fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
+    // Check for `--watch` / `-w` before the script positional so we can loop cleanly.
+    let mut has_watch = false;
+    let mut inner_args: Vec<String> = Vec::with_capacity(args.len());
+    let mut seen_file = false;
+    let mut skip_next = false;
+    let mut watch_file: Option<PathBuf> = None;
+    for a in args {
+        if skip_next {
+            inner_args.push(a.clone());
+            skip_next = false;
+            continue;
+        }
+        if !seen_file && matches!(a.as_str(), "--watch" | "-w") {
+            has_watch = true;
+            continue;
+        }
+        if !seen_file
+            && matches!(
+                a.as_str(),
+                "--engine"
+                    | "--prof-out"
+                    | "--coverage-out"
+                    | "--budget"
+                    | "--max-steps"
+                    | "--max-call-depth"
+            )
+        {
+            skip_next = true;
+            inner_args.push(a.clone());
+            continue;
+        }
+        if !seen_file && !a.starts_with('-') {
+            seen_file = true;
+            watch_file = Some(PathBuf::from(a));
+        }
+        inner_args.push(a.clone());
+    }
+    if has_watch {
+        let mut roots = Vec::new();
+        if let Some(f) = watch_file {
+            if let Some(p) = f.parent().filter(|p| !p.as_os_str().is_empty()) {
+                roots.push(p.to_path_buf());
+            } else {
+                roots.push(f);
+            }
+        } else {
+            roots.push(PathBuf::from("."));
+        }
+        return run_watch_loop("run", &roots, || cmd_run(&inner_args));
+    }
     // D4.1: the bytecode VM is the default engine. The tree interpreter stays
     // available as the oracle via `--engine tree`; README.md's CLI table has
     // documented `run` as "execute on the VM" since the engine contract
@@ -1904,7 +2072,8 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
     let mut engine_set = false;
     let mut file: Option<String> = None;
     let mut no_opt = false;
-    let mut prof = false;
+    let mut prof_mode: Option<&str> = None;
+    let mut prof_out: Option<String> = None;
     let mut coverage = false;
     let mut coverage_out: Option<String> = None;
     let mut budget: Option<u64> = None;
@@ -1944,7 +2113,28 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
                 engine_set = true;
             }
             "--no-opt" => no_opt = true,
-            "--prof" => prof = true,
+            "--prof" => prof_mode = Some("text"),
+            a if a.starts_with("--prof=") => {
+                let raw = a.strip_prefix("--prof=").unwrap();
+                match raw {
+                    "text" | "flamegraph" | "html" | "svg" | "json" | "folded" => {
+                        prof_mode = Some(raw);
+                    }
+                    other => {
+                        return Err(usage(&format!(
+                            "unknown --prof mode '{}' (expected text, flamegraph, json, or folded)",
+                            other
+                        )))
+                    }
+                }
+            }
+            "--prof-out" => {
+                i += 1;
+                let path = args
+                    .get(i)
+                    .ok_or_else(|| usage("--prof-out needs a file path"))?;
+                prof_out = Some(path.clone());
+            }
             "--coverage" => coverage = true,
             "--sandbox" => sandbox = true,
             "--untrusted" => {
@@ -2178,7 +2368,7 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
     if let Some(m) = jit_override {
         jit_cfg.mode = m;
     }
-    if sandbox || no_opt || prof || coverage {
+    if sandbox || no_opt || prof_mode.is_some() || coverage {
         jit_cfg.mode = crate::vm::JitMode::Off;
     }
     if is_bytecode {
@@ -2209,15 +2399,42 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
         }
         vm.set_wall_clock(run_limits.0.clone());
         vm.set_mem_limit(run_limits.1.clone());
-        if prof {
+        if prof_mode.is_some() {
             vm.enable_profiling();
         }
         if coverage {
             vm.enable_coverage();
         }
         let result = vm.run_compiled(Arc::new(script));
-        if prof {
-            eprint!("{}", vm.profiling_report());
+        if let Some(pmode) = prof_mode {
+            match pmode {
+                "flamegraph" | "html" | "svg" => {
+                    if let Some(snap) = vm.profiling_snapshot(&file) {
+                        let out_path = prof_out.as_deref().unwrap_or("spid3r-profile.html");
+                        let _ = std::fs::write(
+                            out_path,
+                            crate::vm::prof_export::render_flamegraph_html(&snap),
+                        );
+                        eprintln!("flamegraph written to {}", out_path);
+                    }
+                }
+                "json" => {
+                    if let Some(snap) = vm.profiling_snapshot(&file) {
+                        let out_path = prof_out.as_deref().unwrap_or("spid3r-profile.json");
+                        let _ = std::fs::write(
+                            out_path,
+                            crate::vm::prof_export::render_chrome_trace_json(&snap),
+                        );
+                        eprintln!("profile JSON written to {}", out_path);
+                    }
+                }
+                "folded" => {
+                    if let Some(snap) = vm.profiling_snapshot(&file) {
+                        eprint!("{}", crate::vm::prof_export::render_folded(&snap));
+                    }
+                }
+                _ => eprint!("{}", vm.profiling_report()),
+            }
             if no_opt {
                 eprintln!("optimizer: disabled (--no-opt)");
             } else {
@@ -2251,9 +2468,9 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
     }
     match engine {
         "tree" => {
-            if prof {
+            if prof_mode.is_some() {
                 return Err(usage(
-                    "--prof is a VM-engine feature; rerun with --engine vm",
+                    "--prof is a VM/native feature; rerun with --engine vm or --native",
                 ));
             }
             if coverage {
@@ -2266,7 +2483,7 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
         }
         "vm" => {
             let dirs = modules::default_module_dirs();
-            let (result, report, cov) = if no_opt {
+            let (result, report, snapshot, cov) = if no_opt {
                 let (program, file_name) = front_end_source(&file, &src, file_arc)?;
                 let (script, _public) =
                     crate::vm::compile_program_unoptimized(&program, &file, &dirs)?;
@@ -2281,7 +2498,7 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
                 }
                 vm.set_wall_clock(run_limits.0.clone());
                 vm.set_mem_limit(run_limits.1.clone());
-                if prof {
+                if prof_mode.is_some() {
                     vm.enable_profiling();
                 }
                 if coverage {
@@ -2289,11 +2506,12 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
                 }
                 let r = vm.run_compiled(Arc::new(script));
                 let report = vm.profiling_report();
+                let snapshot = vm.profiling_snapshot(&file);
                 let cov = vm
                     .coverage()
                     .map(|c| (c.report(), c.lcov()))
                     .unwrap_or_default();
-                (r, report, cov)
+                (r, report, snapshot, cov)
             } else {
                 // Bytecode cache (`cache.bytecode_dir`, phase 4): key the
                 // compiled container by the SHA-256 of the source bytes. A
@@ -2304,7 +2522,7 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
                 // source hash, so a stale entry is impossible by
                 // construction. `--no-opt` bypasses the cache (different
                 // compiler output for the same source).
-                let (file_name, script) = if prof {
+                let (file_name, script) = if prof_mode.is_some() {
                     // LB-48: under `--prof`, compile fresh so optimizer stats
                     // (folded/removed/rotated loops) reflect this script.
                     let (program, file_name) = front_end_source(&file, &src, file_arc)?;
@@ -2330,7 +2548,7 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
                 }
                 vm.set_wall_clock(run_limits.0.clone());
                 vm.set_mem_limit(run_limits.1.clone());
-                if prof {
+                if prof_mode.is_some() {
                     vm.enable_profiling();
                 }
                 if coverage {
@@ -2338,14 +2556,66 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
                 }
                 let r = vm.run_compiled(Arc::new(script));
                 let report = vm.profiling_report();
+                let snapshot = vm.profiling_snapshot(&file);
                 let cov = vm
                     .coverage()
                     .map(|c| (c.report(), c.lcov()))
                     .unwrap_or_default();
-                (r, report, cov)
+                (r, report, snapshot, cov)
             };
-            if prof {
-                eprint!("{}", report);
+            if let Some(pmode) = prof_mode {
+                match pmode {
+                    "text" => {
+                        eprint!("{}", report);
+                    }
+                    "flamegraph" | "html" | "svg" => {
+                        if let Some(ref snap) = snapshot {
+                            let html = crate::vm::prof_export::render_flamegraph_html(snap);
+                            let out_path = prof_out.as_deref().unwrap_or("spid3r-profile.html");
+                            if let Err(e) = std::fs::write(out_path, html) {
+                                eprintln!("cannot write flamegraph to '{}': {}", out_path, e);
+                            } else {
+                                eprintln!(
+                                    "flamegraph written to {} ({} insts, {:.3} ms, {} minor / {} full GC)",
+                                    out_path,
+                                    snap.total_insts,
+                                    (snap.wall_us as f64) / 1000.0,
+                                    snap.gc_minor_delta,
+                                    snap.gc_full_delta
+                                );
+                            }
+                        }
+                    }
+                    "json" => {
+                        if let Some(ref snap) = snapshot {
+                            let json_text = crate::vm::prof_export::render_chrome_trace_json(snap);
+                            let out_path = prof_out.as_deref().unwrap_or("spid3r-profile.json");
+                            if let Err(e) = std::fs::write(out_path, json_text) {
+                                eprintln!("cannot write profile JSON to '{}': {}", out_path, e);
+                            } else {
+                                eprintln!("profile JSON written to {}", out_path);
+                            }
+                        }
+                    }
+                    "folded" => {
+                        if let Some(ref snap) = snapshot {
+                            let folded = crate::vm::prof_export::render_folded(snap);
+                            if let Some(out_path) = prof_out.as_deref() {
+                                if let Err(e) = std::fs::write(out_path, folded) {
+                                    eprintln!(
+                                        "cannot write folded stacks to '{}': {}",
+                                        out_path, e
+                                    );
+                                } else {
+                                    eprintln!("folded stacks written to {}", out_path);
+                                }
+                            } else {
+                                eprint!("{}", folded);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 if no_opt {
                     eprintln!("optimizer: disabled (--no-opt)");
                 } else {
@@ -2375,17 +2645,66 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
                     "--sandbox is not supported with --native (AOT executables run with full host authority; see docs/FFI.md)",
                 ));
             }
-            if prof {
-                return Err(usage(
-                    "--prof is a VM-engine feature; rerun with --engine vm",
-                ));
-            }
             if coverage {
                 return Err(usage(
                     "--coverage is a VM-engine feature; rerun with --engine vm",
                 ));
             }
-            run_native_cached(&file, &src, file_arc, budget, &script_args)
+            let t0 = std::time::Instant::now();
+            let res = run_native_cached(&file, &src, file_arc, budget, &script_args);
+            if let Some(pmode) = prof_mode {
+                let wall_us = t0.elapsed().as_micros() as u64;
+                let snap = crate::vm::prof_export::ProfSnapshot {
+                    engine: "native-aot".to_string(),
+                    script: file.clone(),
+                    total_insts: 0,
+                    wall_us,
+                    folded: vec![(format!("aot;{}", file), 0, wall_us)],
+                    funcs: vec![(file.clone(), 1, 0, 0, wall_us)],
+                    line_allocs: Vec::new(),
+                    trace_events: vec![crate::vm::prof_export::ProfTraceEvent {
+                        name: file.clone(),
+                        cat: "aot",
+                        ts_us: 0,
+                        dur_us: wall_us,
+                        self_insts: 0,
+                    }],
+                    ..Default::default()
+                };
+                match pmode {
+                    "flamegraph" | "html" | "svg" => {
+                        let out_path = prof_out.as_deref().unwrap_or("spid3r-profile.html");
+                        let _ = std::fs::write(
+                            out_path,
+                            crate::vm::prof_export::render_flamegraph_html(&snap),
+                        );
+                        eprintln!(
+                            "AOT flamegraph written to {} ({:.3} ms)",
+                            out_path,
+                            (wall_us as f64) / 1000.0
+                        );
+                    }
+                    "json" => {
+                        let out_path = prof_out.as_deref().unwrap_or("spid3r-profile.json");
+                        let _ = std::fs::write(
+                            out_path,
+                            crate::vm::prof_export::render_chrome_trace_json(&snap),
+                        );
+                        eprintln!("AOT profile JSON written to {}", out_path);
+                    }
+                    "folded" => {
+                        eprint!("{}", crate::vm::prof_export::render_folded(&snap));
+                    }
+                    _ => {
+                        eprintln!(
+                            "==== native AOT profile ====\nscript: {}\nwall_ms: {:.3}",
+                            file,
+                            (wall_us as f64) / 1000.0
+                        );
+                    }
+                }
+            }
+            res
         }
         _ => unreachable!(),
     }
@@ -2645,6 +2964,7 @@ fn bytecode_cache_store_bytes(src: &[u8], script: &crate::value::VmFunc) {
     let _ = std::fs::write(&path, serialize_vmfunc(script));
 }
 
+#[cfg(test)]
 fn cmd_check(args: &[String]) -> Result<i32, Diagnostic> {
     cmd_check_with(args, false)
 }
@@ -2790,12 +3110,31 @@ fn cmd_check_with(args: &[String], mut json: bool) -> Result<i32, Diagnostic> {
     let mut dump = false;
     let mut dump_registry = false;
     let mut deny_warnings = false;
+    let mut watch = false;
     let mut allow: Vec<String> = Vec::new();
     let mut positional: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--json" => json = true,
+            "--json" | "--error-format=json" => json = true,
+            "--error-format=human" => json = false,
+            "--error-format" => {
+                let fmt = args
+                    .get(i + 1)
+                    .ok_or_else(|| usage("--error-format needs 'json' or 'human'"))?;
+                match fmt.as_str() {
+                    "json" => json = true,
+                    "human" => json = false,
+                    other => {
+                        return Err(usage(&format!(
+                            "--error-format expects 'json' or 'human', got '{}'",
+                            other
+                        )))
+                    }
+                }
+                i += 1;
+            }
+            "--watch" | "-w" => watch = true,
             "--dump-lowered" => dump = true,
             "--dump-registry-json" => dump_registry = true,
             "--deny-warnings" => deny_warnings = true,
@@ -2808,7 +3147,7 @@ fn cmd_check_with(args: &[String], mut json: bool) -> Result<i32, Diagnostic> {
             }
             other if other.starts_with("--") => {
                 return Err(usage(&format!(
-                    "check: unknown flag '{}' (supported: --json, --dump-lowered, \
+                    "check: unknown flag '{}' (supported: --json, --error-format=json|human, --watch, --dump-lowered, \
                      --dump-registry-json, --deny-warnings, --allow LINT)",
                     other
                 )))
@@ -2819,6 +3158,15 @@ fn cmd_check_with(args: &[String], mut json: bool) -> Result<i32, Diagnostic> {
     }
     if positional.is_empty() {
         return Err(usage("check needs at least one file or directory"));
+    }
+    if watch {
+        let inner: Vec<String> = args
+            .iter()
+            .filter(|a| !matches!(a.as_str(), "--watch" | "-w"))
+            .cloned()
+            .collect();
+        let roots: Vec<PathBuf> = positional.iter().map(PathBuf::from).collect();
+        return run_watch_loop("check", &roots, || cmd_check_with(&inner, json));
     }
     let mut files: Vec<String> = Vec::new();
     for arg in &positional {
@@ -2903,8 +3251,8 @@ fn cmd_gui(args: &[String]) -> Result<i32, Diagnostic> {
     }
 }
 
-/// `spid3r bundle file.matrix [--target wasm|desktop|android] [--html page.html] [-o out] [--single-file]`
-/// Package a Spid3r application into a standalone cross-platform bundle.
+/// `spid3r bundle [file.matrix] [--target wasm|desktop|android] [--format ...] [--single-file] ...`
+/// Package a Spid3r application into a standalone cross-platform bundle or native OS installer.
 fn cmd_bundle(args: &[String]) -> Result<i32, Diagnostic> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -2914,11 +3262,21 @@ fn cmd_bundle(args: &[String]) -> Result<i32, Diagnostic> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut file: Option<PathBuf> = None;
-        let mut target = crate::bundle::BundleTarget::Wasm;
+        let mut target: Option<crate::bundle::BundleTarget> = None;
+        let mut format = crate::bundle::BundleFormat::Dir;
+        let mut format_explicit = false;
         let mut html_file: Option<PathBuf> = None;
+        let mut assets_dir: Option<PathBuf> = None;
+        let mut icon_file: Option<PathBuf> = None;
+        let mut stub_path: Option<PathBuf> = None;
         let mut out: Option<PathBuf> = None;
         let mut single_file = false;
         let mut self_contained = false;
+        let mut keep_source = false;
+        let mut pwa = false;
+        let mut product_name: Option<String> = None;
+        let mut identifier: Option<String> = None;
+        let mut version: Option<String> = None;
 
         let mut i = 0;
         while i < args.len() {
@@ -2928,7 +3286,16 @@ fn cmd_bundle(args: &[String]) -> Result<i32, Diagnostic> {
                     let t_str = args.get(i).ok_or_else(|| {
                         usage("--target needs a value (wasm, desktop, or android)")
                     })?;
-                    target = crate::bundle::BundleTarget::parse(t_str).map_err(|e| usage(&e))?;
+                    target =
+                        Some(crate::bundle::BundleTarget::parse(t_str).map_err(|e| usage(&e))?);
+                }
+                "--format" => {
+                    i += 1;
+                    let f_str = args.get(i).ok_or_else(|| {
+                        usage("--format needs a value (dir, exe, nsis, msix, zip, app, dmg, deb, appdir, appimage, tar.gz)")
+                    })?;
+                    format = crate::bundle::BundleFormat::parse(f_str).map_err(|e| usage(&e))?;
+                    format_explicit = true;
                 }
                 "--html" => {
                     i += 1;
@@ -2936,18 +3303,62 @@ fn cmd_bundle(args: &[String]) -> Result<i32, Diagnostic> {
                         args.get(i).ok_or_else(|| usage("--html needs a path"))?,
                     ));
                 }
+                "--assets" => {
+                    i += 1;
+                    assets_dir = Some(PathBuf::from(
+                        args.get(i)
+                            .ok_or_else(|| usage("--assets needs a directory path"))?,
+                    ));
+                }
+                "--icon" => {
+                    i += 1;
+                    icon_file = Some(PathBuf::from(
+                        args.get(i)
+                            .ok_or_else(|| usage("--icon needs a .png or .ico path"))?,
+                    ));
+                }
+                "--stub" => {
+                    i += 1;
+                    stub_path = Some(PathBuf::from(
+                        args.get(i)
+                            .ok_or_else(|| usage("--stub needs a runner binary path"))?,
+                    ));
+                }
+                "--name" => {
+                    i += 1;
+                    product_name = Some(
+                        args.get(i)
+                            .cloned()
+                            .ok_or_else(|| usage("--name needs a product name"))?,
+                    );
+                }
+                "--id" => {
+                    i += 1;
+                    let raw = args
+                        .get(i)
+                        .ok_or_else(|| usage("--id needs an application identifier"))?;
+                    let valid = crate::pkg::manifest::validate_app_identifier(raw)
+                        .map_err(|e| usage(&e))?;
+                    identifier = Some(valid);
+                }
+                "--version" => {
+                    i += 1;
+                    version = Some(
+                        args.get(i)
+                            .cloned()
+                            .ok_or_else(|| usage("--version needs a version string"))?,
+                    );
+                }
                 "-o" | "--out" => {
                     i += 1;
                     out = Some(PathBuf::from(
                         args.get(i).ok_or_else(|| usage("-o needs a path"))?,
                     ));
                 }
-                "--single-file" => {
-                    single_file = true;
-                }
-                "--self-contained" => {
-                    self_contained = true;
-                }
+                "--single-file" => single_file = true,
+                "--self-contained" => self_contained = true,
+                "--keep-source" => keep_source = true,
+                "--pwa" => pwa = true,
                 a if a.starts_with("--") => return Err(usage(&format!("unknown option '{}'", a))),
                 other => {
                     if file.is_some() {
@@ -2959,13 +3370,93 @@ fn cmd_bundle(args: &[String]) -> Result<i32, Diagnostic> {
             i += 1;
         }
 
+        // Auto-load `spider.toml` from CWD (when source file omitted) or from the
+        // project directory enclosing the source file.
+        let manifest_dir = if let Some(ref f) = file {
+            let parent = f.parent().unwrap_or(Path::new("."));
+            if parent.join("spider.toml").is_file() {
+                Some(parent.to_path_buf())
+            } else if parent
+                .parent()
+                .is_some_and(|p| p.join("spider.toml").is_file())
+            {
+                parent.parent().map(|p| p.to_path_buf())
+            } else {
+                None
+            }
+        } else {
+            std::env::current_dir()
+                .ok()
+                .filter(|d| d.join("spider.toml").is_file())
+        };
+
+        let loaded_manifest = match manifest_dir {
+            Some(ref d) => crate::pkg::manifest::Manifest::load(d)
+                .map_err(|e| Diagnostic::new(Phase::Semantic, e))?
+                .map(|m| (d.clone(), m)),
+            None => None,
+        };
+
+        let mut app_config: Option<crate::pkg::manifest::AppConfig> = None;
+        let mut category: Option<String> = None;
+        let mut copyright: Option<String> = None;
+
+        if let Some((mdir, m)) = loaded_manifest {
+            if file.is_none() {
+                file = Some(mdir.join(m.entry()));
+            }
+            if version.is_none() && !m.version().is_empty() {
+                version = Some(m.version().to_string());
+            }
+            if let Some(app) = m.app {
+                if target.is_none() {
+                    target = Some(crate::bundle::BundleTarget::Desktop);
+                }
+                if html_file.is_none() {
+                    if let Some(ref h) = app.html {
+                        html_file = Some(mdir.join(h));
+                    }
+                }
+                if assets_dir.is_none() {
+                    if let Some(ref a) = app.assets {
+                        assets_dir = Some(mdir.join(a));
+                    }
+                }
+                if icon_file.is_none() {
+                    if let Some(ref ic) = app.icon {
+                        icon_file = Some(mdir.join(ic));
+                    }
+                }
+                if product_name.is_none() {
+                    product_name = app.product_name.clone();
+                }
+                if identifier.is_none() {
+                    identifier = app.identifier.clone();
+                }
+                category = app.category.clone();
+                copyright = app.copyright.clone();
+                app_config = Some(app);
+            }
+        }
+
         let source_file = file.ok_or_else(|| {
-            usage("bundle needs a source file: spid3r bundle app.matrix [--target wasm|desktop|android]")
+            usage("bundle needs a source file (or a spider.toml in the current directory): spid3r bundle app.matrix [--target wasm|desktop|android]")
         })?;
-        if single_file && target != crate::bundle::BundleTarget::Wasm {
+        let target = target.unwrap_or(if format_explicit {
+            crate::bundle::BundleTarget::Desktop
+        } else {
+            crate::bundle::BundleTarget::Wasm
+        });
+
+        if single_file
+            && !matches!(
+                target,
+                crate::bundle::BundleTarget::Wasm | crate::bundle::BundleTarget::Desktop
+            )
+        {
             return Err(crate::diagnostics::Diagnostic::new(
                 crate::diagnostics::Phase::Usage,
-                "--single-file applies only to --target wasm",
+                "--single-file applies only to --target wasm or --target desktop",
             ));
         }
         if self_contained && target != crate::bundle::BundleTarget::Desktop {
@@ -2974,13 +3465,33 @@ fn cmd_bundle(args: &[String]) -> Result<i32, Diagnostic> {
                 "--self-contained applies only to --target desktop",
             ));
         }
+        if format != crate::bundle::BundleFormat::Dir
+            && target != crate::bundle::BundleTarget::Desktop
+        {
+            return Err(crate::diagnostics::Diagnostic::new(
+                crate::diagnostics::Phase::Usage,
+                "--format applies only to --target desktop",
+            ));
+        }
         let opts = crate::bundle::BundleOptions {
             source_file,
             target,
+            format,
             html_file,
+            assets_dir,
+            icon_file,
+            stub_path,
             output_path: out,
             single_file,
             self_contained,
+            keep_source,
+            pwa,
+            product_name,
+            identifier,
+            version,
+            category,
+            copyright,
+            app_config,
         };
 
         let result_path = crate::bundle::bundle(&opts)?;
@@ -3424,18 +3935,53 @@ fn single_file(args: &[String], cmd: &str) -> Result<String, Diagnostic> {
     Ok(files[0].clone())
 }
 
+/// Output format for `spid3r test`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestFormat {
+    Text,
+    Json,
+    Junit,
+}
+
 /// Options for `spid3r test`.
 struct TestOpts {
     /// Only run files whose name contains this substring.
     filter: Option<String>,
     /// Print the files that would run, without running them.
     list: bool,
+    /// Number of parallel worker threads (`--jobs N`, default CPU count capped at 8).
+    jobs: usize,
+    /// Output format (`text` | `json` | `junit`).
+    format: TestFormat,
+    /// Re-run tests automatically on file changes (`--watch` / `-w`).
+    watch: bool,
+}
+
+fn default_test_jobs() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(1)
+}
+
+fn parse_test_format(raw: &str) -> Result<TestFormat, Diagnostic> {
+    match raw {
+        "text" => Ok(TestFormat::Text),
+        "json" => Ok(TestFormat::Json),
+        "junit" => Ok(TestFormat::Junit),
+        other => Err(usage(&format!(
+            "test: unknown --format '{}' (expected text, json, or junit)",
+            other
+        ))),
+    }
 }
 
 fn parse_test_args(args: &[String]) -> Result<TestOpts, Diagnostic> {
     let mut opts = TestOpts {
         filter: None,
         list: false,
+        jobs: default_test_jobs(),
+        format: TestFormat::Text,
+        watch: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -3451,15 +3997,208 @@ fn parse_test_args(args: &[String]) -> Result<TestOpts, Diagnostic> {
                 opts.list = true;
                 i += 1;
             }
+            "--watch" | "-w" => {
+                opts.watch = true;
+                i += 1;
+            }
+            "--jobs" | "-j" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| usage("--jobs needs a positive integer"))?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| usage(&format!("--jobs expects a positive integer, got '{}'", v)))?;
+                if n == 0 {
+                    return Err(usage("--jobs must be at least 1"));
+                }
+                opts.jobs = n;
+                i += 2;
+            }
+            a if a.starts_with("--jobs=") => {
+                let v = a.strip_prefix("--jobs=").unwrap();
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| usage(&format!("--jobs expects a positive integer, got '{}'", v)))?;
+                if n == 0 {
+                    return Err(usage("--jobs must be at least 1"));
+                }
+                opts.jobs = n;
+                i += 1;
+            }
+            "--format" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| usage("--format needs text, json, or junit"))?;
+                opts.format = parse_test_format(v)?;
+                i += 2;
+            }
+            a if a.starts_with("--format=") => {
+                let v = a.strip_prefix("--format=").unwrap();
+                opts.format = parse_test_format(v)?;
+                i += 1;
+            }
             other => {
                 return Err(usage(&format!(
-                    "test: unknown argument '{}' (supported: --filter SUBSTR, --list)",
+                    "test: unknown argument '{}' (supported: --filter SUBSTR, --list, --jobs N, --format text|json|junit, --watch)",
                     other
                 )))
             }
         }
     }
     Ok(opts)
+}
+
+#[derive(Clone, Debug)]
+struct TestOutcome {
+    name: String,
+    ok: bool,
+    is_program: bool,
+    mode_label: &'static str,
+    error: Option<String>,
+    duration_ms: u64,
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn render_test_outcomes(outcomes: &[TestOutcome], format: TestFormat, total_ms: u64) -> String {
+    let passed = outcomes.iter().filter(|o| o.ok).count();
+    let failed = outcomes.len() - passed;
+    match format {
+        TestFormat::Text => {
+            let mut out = String::new();
+            for o in outcomes {
+                if o.ok {
+                    out.push_str(&format!("ok   {} {}\n", o.name, o.mode_label));
+                } else {
+                    out.push_str(&format!(
+                        "FAIL {}: {}\n",
+                        o.name,
+                        o.error.as_deref().unwrap_or("failed")
+                    ));
+                }
+            }
+            out.push_str(&format!("{} ok, {} failed\n", passed, failed));
+            out
+        }
+        TestFormat::Json => {
+            let mut items = Vec::with_capacity(outcomes.len());
+            for o in outcomes {
+                let err_field = match &o.error {
+                    Some(e) => format!(",\"error\":{}", json_escape_str(e)),
+                    None => String::new(),
+                };
+                items.push(format!(
+                    "{{\"name\":{},\"ok\":{},\"is_program\":{},\"duration_ms\":{}{}}}",
+                    json_escape_str(&o.name),
+                    o.ok,
+                    o.is_program,
+                    o.duration_ms,
+                    err_field
+                ));
+            }
+            format!(
+                "{{\"ok\":{},\"passed\":{},\"failed\":{},\"duration_ms\":{},\"tests\":[{}]}}\n",
+                failed == 0,
+                passed,
+                failed,
+                total_ms,
+                items.join(",")
+            )
+        }
+        TestFormat::Junit => {
+            let mut out = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"spid3r\" tests=\"{}\" failures=\"{}\" time=\"{:.3}\">\n",
+                outcomes.len(),
+                failed,
+                total_ms as f64 / 1000.0
+            );
+            for o in outcomes {
+                if o.ok {
+                    out.push_str(&format!(
+                        "  <testcase name=\"{}\" time=\"{:.3}\" />\n",
+                        xml_escape(&o.name),
+                        o.duration_ms as f64 / 1000.0
+                    ));
+                } else {
+                    let msg = o.error.as_deref().unwrap_or("failed");
+                    out.push_str(&format!(
+                        "  <testcase name=\"{}\" time=\"{:.3}\"><failure message=\"test failed\">{}</failure></testcase>\n",
+                        xml_escape(&o.name),
+                        o.duration_ms as f64 / 1000.0,
+                        xml_escape(msg)
+                    ));
+                }
+            }
+            out.push_str("</testsuite>\n");
+            out
+        }
+    }
+}
+
+/// Run `jobs`-bounded parallel workers over `files` and return outcomes in
+/// deterministic input order.
+fn run_tests_parallel<F>(files: &[PathBuf], jobs: usize, runner: F) -> Vec<TestOutcome>
+where
+    F: Fn(&PathBuf) -> TestOutcome + Sync,
+{
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let worker_count = jobs.max(1).min(files.len());
+    if worker_count <= 1 {
+        return files.iter().map(&runner).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<TestOutcome>>> = (0..files.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    std::thread::scope(|s| {
+        for _ in 0..worker_count {
+            s.spawn(|| loop {
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= files.len() {
+                    break;
+                }
+                let outcome = runner(&files[idx]);
+                *results[idx].lock().unwrap() = Some(outcome);
+            });
+        }
+    });
+    results
+        .into_iter()
+        .map(|slot| slot.into_inner().unwrap().unwrap())
+        .collect()
 }
 
 /// Does `path` pass the `--filter` substring?
@@ -3561,32 +4300,100 @@ fn cmd_test(args: &[String]) -> Result<i32, Diagnostic> {
     // Audit: the argument vector used to be discarded (`_args`), so
     // `spid3r test whatever` silently ran everything.
     let opts = parse_test_args(args)?;
+    if opts.watch {
+        let inner: Vec<String> = args
+            .iter()
+            .filter(|a| !matches!(a.as_str(), "--watch" | "-w"))
+            .cloned()
+            .collect();
+        let mut roots = Vec::new();
+        for cand in ["src", "tests", "examples", "spider.toml"] {
+            let p = PathBuf::from(cand);
+            if p.exists() {
+                roots.push(p);
+            }
+        }
+        if roots.is_empty() {
+            roots.push(PathBuf::from("."));
+        }
+        return run_watch_loop("test", &roots, || cmd_test(&inner));
+    }
+    let suite_t0 = std::time::Instant::now();
     let root = PathBuf::from("examples");
     if !root.is_dir() {
         if Path::new("spider.toml").is_file() {
             let manifest = crate::pkg::Manifest::load(Path::new("."))
                 .map_err(|e| usage(&e))?
                 .ok_or_else(|| usage("cannot read spider.toml"))?;
-            let (total_ok, total_failed) = if manifest.members.is_empty() {
-                project_test_in(Path::new("."), &opts)?
+            let mut all_outcomes = Vec::new();
+            if manifest.members.is_empty() {
+                all_outcomes.extend(project_test_in(Path::new("."), &opts)?);
+                if opts.list {
+                    return Ok(EXIT_OK);
+                }
+                let total_failed = all_outcomes.iter().filter(|o| !o.ok).count();
+                print!(
+                    "{}",
+                    render_test_outcomes(
+                        &all_outcomes,
+                        opts.format,
+                        suite_t0.elapsed().as_millis() as u64
+                    )
+                );
+                if total_failed == 0 {
+                    return Ok(EXIT_OK);
+                }
+                return Ok(EXIT_USER_ERROR);
             } else {
                 // Workspace: test every member in its own directory.
-                let mut ok = 0;
-                let mut failed = 0;
                 for member in &manifest.members {
-                    println!("== member {} ==", member);
-                    let (o, f) = project_test_in(Path::new(member), &opts)?;
-                    println!("member {}: {} ok, {} failed", member, o, f);
-                    ok += o;
-                    failed += f;
+                    if opts.format == TestFormat::Text && !opts.list {
+                        println!("== member {} ==", member);
+                    }
+                    let mut member_outcomes = project_test_in(Path::new(member), &opts)?;
+                    if opts.format == TestFormat::Text && !opts.list {
+                        let m_ok = member_outcomes.iter().filter(|o| o.ok).count();
+                        let m_fail = member_outcomes.len() - m_ok;
+                        for o in &member_outcomes {
+                            if o.ok {
+                                println!("ok   {} {}", o.name, o.mode_label);
+                            } else {
+                                println!(
+                                    "FAIL {}: {}",
+                                    o.name,
+                                    o.error.as_deref().unwrap_or("failed")
+                                );
+                            }
+                        }
+                        println!("member {}: {} ok, {} failed", member, m_ok, m_fail);
+                    }
+                    for o in &mut member_outcomes {
+                        o.name = format!("{}/{}", member, o.name);
+                    }
+                    all_outcomes.extend(member_outcomes);
                 }
-                (ok, failed)
-            };
-            println!("{} ok, {} failed", total_ok, total_failed);
-            if total_failed == 0 {
-                return Ok(EXIT_OK);
+                if opts.list {
+                    return Ok(EXIT_OK);
+                }
+                let total_ok = all_outcomes.iter().filter(|o| o.ok).count();
+                let total_failed = all_outcomes.len() - total_ok;
+                if opts.format == TestFormat::Text {
+                    println!("{} ok, {} failed", total_ok, total_failed);
+                } else {
+                    print!(
+                        "{}",
+                        render_test_outcomes(
+                            &all_outcomes,
+                            opts.format,
+                            suite_t0.elapsed().as_millis() as u64
+                        )
+                    );
+                }
+                if total_failed == 0 {
+                    return Ok(EXIT_OK);
+                }
+                return Ok(EXIT_USER_ERROR);
             }
-            return Ok(EXIT_USER_ERROR);
         }
         return Err(Diagnostic::new(
             Phase::Parser,
@@ -3612,30 +4419,27 @@ fn cmd_test(args: &[String]) -> Result<i32, Diagnostic> {
         }
         return Ok(EXIT_OK);
     }
-    let mut ok = 0;
-    let mut failed = 0;
-    for f in &files {
+    let outcomes = run_tests_parallel(&files, opts.jobs, |f| {
+        let t0 = std::time::Instant::now();
         let name = f.file_name().unwrap().to_string_lossy().to_string();
         let path = f.to_string_lossy().to_string();
-        // Program vs library: decide by the AST, not a fragile string search.
         let is_program = has_main_fn(&path);
         let result: Result<(), String> = if is_program {
-            // Differential test: all three engines must produce identical stdout.
-            // `to_str_lossy` (not `to_str().unwrap()`): a file whose name is not
-            // valid UTF-8 is still a legal test file on POSIX, and `has_main_fn`
-            // already read it through the lossy path — panicking here would be
-            // inconsistent with that decision.
             let arg = f.to_string_lossy().to_string();
             let tree = run_capture(&bin, &["run", "--engine", "tree", &arg]);
             let vm = run_capture(&bin, &["run", "--engine", "vm", &arg]);
-            let tc = std::env::temp_dir()
-                .join(format!("spid3r_test_{}.matrixc", name.replace('.', "_")));
-            let tc = tc.to_string_lossy().to_string();
-            let compiled = run_capture(&bin, &["compile", &arg, "-o", &tc]);
+            let tc = std::env::temp_dir().join(format!(
+                "spid3r_test_{}_{}.matrixc",
+                std::process::id(),
+                name.replace('.', "_")
+            ));
+            let tc_str = tc.to_string_lossy().to_string();
+            let compiled = run_capture(&bin, &["compile", &arg, "-o", &tc_str]);
             let exec_out = match &compiled {
-                Ok(_) => run_capture(&bin, &["exec", &tc]),
+                Ok(_) => run_capture(&bin, &["exec", &tc_str]),
                 Err(e) => Err(e.clone()),
             };
+            let _ = std::fs::remove_file(&tc);
             match (tree, vm, exec_out) {
                 (Ok(t), Ok(v), Ok(x)) if t == v && v == x => Ok(()),
                 (Ok(t), Ok(v), Ok(x)) => Err(format!(
@@ -3650,29 +4454,30 @@ fn cmd_test(args: &[String]) -> Result<i32, Diagnostic> {
                 )),
             }
         } else {
-            // Library module: it must at least pass the semantic check.
-            cmd_check(&[path]).map(|_| ()).map_err(|d| d.message)
+            run_capture(&bin, &["check", &path]).map(|_| ())
         };
-        match result {
-            Ok(()) => {
-                println!(
-                    "ok   {} {}",
-                    name,
-                    if is_program {
-                        "(tree==vm==exec)"
-                    } else {
-                        "(library: checked)"
-                    }
-                );
-                ok += 1;
-            }
-            Err(d) => {
-                println!("FAIL {}: {}", name, d);
-                failed += 1;
-            }
+        TestOutcome {
+            name,
+            ok: result.is_ok(),
+            is_program,
+            mode_label: if is_program {
+                "(tree==vm==exec)"
+            } else {
+                "(library: checked)"
+            },
+            error: result.err(),
+            duration_ms: t0.elapsed().as_millis() as u64,
         }
-    }
-    println!("{} ok, {} failed", ok, failed);
+    });
+    let failed = outcomes.iter().filter(|o| !o.ok).count();
+    print!(
+        "{}",
+        render_test_outcomes(
+            &outcomes,
+            opts.format,
+            suite_t0.elapsed().as_millis() as u64
+        )
+    );
     if failed == 0 {
         Ok(EXIT_OK)
     } else {
@@ -3680,15 +4485,7 @@ fn cmd_test(args: &[String]) -> Result<i32, Diagnostic> {
     }
 }
 
-/// `spid3r test` inside a project: run every `tests/*.matrix` as a
-/// differential (tree == vm, both exit 0); files without `fn main` are
-/// libraries and only get the semantic check. Prints the per-test lines and
-/// returns (ok, failed) for the caller's summary.
 /// Render a tree-vs-vm output divergence for `spid3r test`.
-///
-/// Kept as a function rather than an inline `format!` so the layout is
-/// assertable: the message once opened with a literal `//n`, which welded the
-/// heading onto the first line of tree's output and made the diff unreadable.
 fn differ_report(tree: &str, vm: &str) -> String {
     format!(
         "outputs differ:\n--- tree ---\n{}\n--- vm ---\n{}",
@@ -3696,11 +4493,13 @@ fn differ_report(tree: &str, vm: &str) -> String {
     )
 }
 
-fn project_test_in(dir: &Path, opts: &TestOpts) -> Result<(usize, usize), Diagnostic> {
+fn project_test_in(dir: &Path, opts: &TestOpts) -> Result<Vec<TestOutcome>, Diagnostic> {
     let tests = dir.join("tests");
     if !tests.is_dir() {
-        println!("no tests/ directory in this project — nothing to run");
-        return Ok((0, 0));
+        if opts.format == TestFormat::Text && !opts.list {
+            println!("no tests/ directory in this project — nothing to run");
+        }
+        return Ok(Vec::new());
     }
     let bin = std::env::current_exe().map_err(|e| {
         Diagnostic::new(
@@ -3719,16 +4518,13 @@ fn project_test_in(dir: &Path, opts: &TestOpts) -> Result<(usize, usize), Diagno
         for f in &files {
             println!("{}", f.display());
         }
-        return Ok((0, 0));
+        return Ok(Vec::new());
     }
-    let mut ok = 0;
-    let mut failed = 0;
-    for f in &files {
-        // Absolute paths: the subprocess runs in `dir`, so a relative path
-        // would resolve against the wrong base (workspace members are nested).
+    let outcomes = run_tests_parallel(&files, opts.jobs, |f| {
+        let t0 = std::time::Instant::now();
         let abs = f.canonicalize().unwrap_or_else(|_| f.clone());
         let path = abs.to_string_lossy().to_string();
-        let name = f.file_name().unwrap().to_string_lossy().to_string();
+        let name = format!("tests/{}", f.file_name().unwrap().to_string_lossy());
         let is_program = has_main_fn(&path);
         let result: Result<(), String> = if is_program {
             let tree = run_capture_in(&bin, &["run", "--engine", "tree", &path], Some(dir));
@@ -3747,35 +4543,22 @@ fn project_test_in(dir: &Path, opts: &TestOpts) -> Result<(usize, usize), Diagno
                 )),
             }
         } else {
-            // Library: the semantic check runs in the member directory.
-            let saved =
-                std::env::current_dir().map_err(|e| usage(&format!("cannot read cwd: {}", e)))?;
-            std::env::set_current_dir(dir)
-                .map_err(|e| usage(&format!("cannot enter {}: {}", dir.display(), e)))?;
-            let r = cmd_check(&[path]).map(|_| ()).map_err(|d| d.message);
-            let _ = std::env::set_current_dir(saved);
-            r
+            run_capture_in(&bin, &["check", &path], Some(dir)).map(|_| ())
         };
-        match result {
-            Ok(()) => {
-                println!(
-                    "ok   tests/{} {}",
-                    name,
-                    if is_program {
-                        "(tree==vm)"
-                    } else {
-                        "(library: checked)"
-                    }
-                );
-                ok += 1;
-            }
-            Err(d) => {
-                println!("FAIL tests/{}: {}", name, d);
-                failed += 1;
-            }
+        TestOutcome {
+            name,
+            ok: result.is_ok(),
+            is_program,
+            mode_label: if is_program {
+                "(tree==vm)"
+            } else {
+                "(library: checked)"
+            },
+            error: result.err(),
+            duration_ms: t0.elapsed().as_millis() as u64,
         }
-    }
-    Ok((ok, failed))
+    });
+    Ok(outcomes)
 }
 
 /// True when the file's AST defines `fn main`, i.e. it is a runnable program
@@ -3808,6 +4591,9 @@ fn has_main_fn(path: &str) -> bool {
 /// Exit codes: the program's own exit code, or 3 when the user quits the
 /// debugger with `quit`.
 fn cmd_debug(args: &[String]) -> Result<i32, Diagnostic> {
+    if args.iter().any(|a| a == "--dap") {
+        return crate::vm::dap::run_dap_stdio();
+    }
     let mut file: Option<String> = None;
     let mut breakpoints: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut commands: Vec<String> = Vec::new();
@@ -5573,17 +6359,39 @@ fn cmd_unpack(args: &[String]) -> Result<i32, Diagnostic> {
     Ok(EXIT_OK)
 }
 
-/// `spid3r init [dir]` — scaffold a project (never overwrites existing files).
+/// `spid3r init [dir] [--template <cli|http-api|gui-app|lib>]` — scaffold a
+/// project (never overwrites existing files).
 fn cmd_init(args: &[String]) -> Result<i32, Diagnostic> {
     let mut dir: Option<String> = None;
-    for a in args {
-        if a.starts_with("--") {
-            return Err(usage(&format!("unknown option '{}'", a)));
+    let mut template = "cli".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--template" | "-t" => {
+                let t = args.get(i + 1).ok_or_else(|| {
+                    usage("--template needs a name (cli, http-api, gui-app, or lib)")
+                })?;
+                template = t.clone();
+                i += 2;
+            }
+            a if a.starts_with("--template=") => {
+                template = a.strip_prefix("--template=").unwrap().to_string();
+                i += 1;
+            }
+            a if a.starts_with('-') => {
+                return Err(usage(&format!(
+                    "init: unknown option '{}' (supported: --template <cli|http-api|gui-app|lib>)",
+                    a
+                )));
+            }
+            a => {
+                if dir.is_some() {
+                    return Err(usage("init takes at most one directory"));
+                }
+                dir = Some(a.to_string());
+                i += 1;
+            }
         }
-        if dir.is_some() {
-            return Err(usage("init takes at most one directory"));
-        }
-        dir = Some(a.clone());
     }
     let dir = dir.unwrap_or_else(|| ".".to_string());
     let path = PathBuf::from(&dir);
@@ -5594,7 +6402,7 @@ fn cmd_init(args: &[String]) -> Result<i32, Diagnostic> {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "app".to_string());
-    let created = crate::pkg::init(&path, &name).map_err(|e| usage(&e))?;
+    let created = crate::pkg::init_with_template(&path, &name, &template).map_err(|e| usage(&e))?;
     if created.is_empty() {
         println!("{}: already initialised", path.display());
     } else {
@@ -6787,5 +7595,129 @@ mod tests {
         assert_eq!(corrupt_rc, super::EXIT_BYTECODE);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dx02_init_templates_watch_snapshot_and_test_formats() {
+        let base = std::env::temp_dir().join(format!("spid3r_dx02_cli_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. All 4 init templates scaffold cleanly and pass `spid3r check`.
+        for tpl in crate::pkg::INIT_TEMPLATES {
+            let dir = base.join(format!("proj_{}", tpl));
+            let rc = super::cmd_init(&[
+                "--template".to_string(),
+                (*tpl).to_string(),
+                dir.to_string_lossy().into_owned(),
+            ])
+            .expect("init template");
+            assert_eq!(rc, super::EXIT_OK);
+            assert!(
+                dir.join("spider.toml").is_file(),
+                "missing spider.toml for {tpl}"
+            );
+            let entry = if *tpl == "lib" {
+                dir.join("src/lib.matrix")
+            } else {
+                dir.join("src/main.matrix")
+            };
+            assert!(entry.is_file(), "missing entry for {tpl}");
+            let chk = super::cmd_check(&[entry.to_string_lossy().into_owned()])
+                .expect("template passes check");
+            assert_eq!(chk, super::EXIT_OK, "template {tpl} failed check");
+        }
+        assert!(base.join("proj_gui-app/ui/index.html").is_file());
+        assert!(super::cmd_init(&["--template".to_string(), "nonexistent".to_string()]).is_err());
+
+        // 2. watch_snapshot detects file edits cleanly.
+        let watch_dir = base.join("proj_cli");
+        let snap1 = super::watch_snapshot(std::slice::from_ref(&watch_dir));
+        assert!(!snap1.is_empty());
+        std::fs::write(
+            watch_dir.join("src/main.matrix"),
+            "fn main() -> int { return 42; }\n",
+        )
+        .unwrap();
+        let snap2 = super::watch_snapshot(std::slice::from_ref(&watch_dir));
+        assert_ne!(snap1, snap2);
+
+        // 3. parse_test_args & JSON / JUnit format rendering.
+        let opts = super::parse_test_args(&[
+            "--jobs=4".to_string(),
+            "--format=junit".to_string(),
+            "--filter".to_string(),
+            "api".to_string(),
+            "--watch".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(opts.jobs, 4);
+        assert_eq!(opts.format, super::TestFormat::Junit);
+        assert_eq!(opts.filter.as_deref(), Some("api"));
+        assert!(opts.watch);
+
+        let outcomes = vec![
+            super::TestOutcome {
+                name: "tests/a.matrix".into(),
+                ok: true,
+                is_program: true,
+                mode_label: "(tree==vm)",
+                error: None,
+                duration_ms: 12,
+            },
+            super::TestOutcome {
+                name: "tests/b.matrix".into(),
+                ok: false,
+                is_program: true,
+                mode_label: "(tree==vm)",
+                error: Some("expected 1 < 2 & ok".into()),
+                duration_ms: 7,
+            },
+        ];
+        let json_out = super::render_test_outcomes(&outcomes, super::TestFormat::Json, 19);
+        assert!(json_out.contains("\"passed\":1,\"failed\":1"));
+        assert!(json_out.contains("\"name\":\"tests/a.matrix\""));
+        let junit_out = super::render_test_outcomes(&outcomes, super::TestFormat::Junit, 19);
+        assert!(junit_out.contains("<testsuite name=\"spid3r\" tests=\"2\" failures=\"1\""));
+        assert!(junit_out.contains("expected 1 &lt; 2 &amp; ok"));
+
+        // 4. Stdlib HTTP helpers (`http_json_ok`, `http_json_error`, `http_serve_static` 200 / 304 / 404 / 403).
+        let static_dir = base.join("public");
+        std::fs::create_dir_all(&static_dir).unwrap();
+        std::fs::write(static_dir.join("index.html"), "<h1>Hi</h1>").unwrap();
+        let http_script = base.join("http_helpers.matrix");
+        let root_escaped = static_dir.to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            &http_script,
+            format!(
+                concat!(
+                    "import \"http\";\n",
+                    "fn main() -> int {{\n",
+                    "    let r_ok = http_json_ok(map(\"v\", 1));\n",
+                    "    assert_eq(r_ok[\"status\"], 200);\n",
+                    "    let r_err = http_json_error(400, \"bad input\");\n",
+                    "    assert_eq(r_err[\"status\"], 400);\n",
+                    "    let r_200 = http_serve_static(\"{root}\", \"/\");\n",
+                    "    assert_eq(r_200[\"status\"], 200);\n",
+                    "    assert_eq(r_200[\"headers\"][\"content-type\"], \"text/html; charset=utf-8\");\n",
+                    "    let etag = r_200[\"headers\"][\"etag\"];\n",
+                    "    assert(len(etag) > 10);\n",
+                    "    let r_304 = http_serve_static(\"{root}\", \"/index.html\", map(\"if-none-match\", etag));\n",
+                    "    assert_eq(r_304[\"status\"], 304);\n",
+                    "    let r_404 = http_serve_static(\"{root}\", \"/missing.txt\");\n",
+                    "    assert_eq(r_404[\"status\"], 404);\n",
+                    "    let r_403 = http_serve_static(\"{root}\", \"/../secret.txt\");\n",
+                    "    assert_eq(r_403[\"status\"], 403);\n",
+                    "    return 0;\n",
+                    "}}\n"
+                ),
+                root = root_escaped
+            ),
+        )
+        .unwrap();
+        let http_rc = super::cmd_run(&[http_script.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(http_rc, super::EXIT_OK);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

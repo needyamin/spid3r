@@ -1,7 +1,7 @@
 # Spid3r Enterprise Readiness Evidence Table (`plan1.html` Phase 5 / H1)
 
-> **Date (UTC):** 2026-12-05
-> **Baseline:** `spid3r` Stage 0 (`v1.5.6`, pending `v1.6.0` Phase 7 release gate) · LLVM `23.1.0` · `270` built-in stdlib natives · `49` `spid3r.ini` keys across `13` sections · `14` allowlisted `unsafe` files (`450` `unsafe` blocks, `469` `// SAFETY:` comments).
+> **Date (UTC):** 2026-12-07
+> **Baseline:** `spid3r` Stage 0 (`v1.6.0`, Phase 7 release gates G1–G12 verified) · LLVM `23.1.0` · `270` built-in stdlib natives · `49` `spid3r.ini` keys across `13` sections · `14` allowlisted `unsafe` files (`506` `unsafe` blocks, `526` `// SAFETY:` comments).
 > **Policy (GR-1):** Every pass count below was executed and observed on this repository; multi-OS / CI-only runs that require Linux/macOS GitHub Actions runners are marked **CI-Wired (Pending Runner Execution)** rather than claimed locally.
 
 ---

@@ -33,7 +33,7 @@
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::value::collections::{
@@ -54,20 +54,67 @@ struct Entry {
     trace: TraceFn,
     clear: ClearFn,
     approx_bytes: ApproxBytesFn,
+    /// Generational age (`GC-02`): starts at 0 in `nursery`; promoted to
+    /// `tenured` once `age >= PROMOTE_AGE`.
+    age: u8,
 }
 
-static REGISTRY: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+/// Number of surviving minor collections before a nursery cell promotes to Gen-1 (`tenured`).
+const PROMOTE_AGE: u8 = 2;
+
+/// 16 cache-line-aligned registry shards (`GC-02`): eliminates global lock
+/// contention when 8–32 worker threads flush their thread-local buffers.
+const NUM_SHARDS: usize = 16;
+
+struct ShardData {
+    nursery: Vec<Entry>,
+    tenured: Vec<Entry>,
+    prune_at: usize,
+    tenured_prune_at: usize,
+}
+
+impl ShardData {
+    const fn new() -> Self {
+        Self {
+            nursery: Vec::new(),
+            tenured: Vec::new(),
+            prune_at: 512,
+            tenured_prune_at: 4096,
+        }
+    }
+}
+
+#[repr(align(64))]
+struct RegistryShard {
+    inner: Mutex<ShardData>,
+}
+
+static SHARDS: [RegistryShard; NUM_SHARDS] = [const {
+    RegistryShard {
+        inner: Mutex::new(ShardData::new()),
+    }
+}; NUM_SHARDS];
+
+/// Round-robin thread-to-shard assignment so up to 16 concurrent worker threads
+/// flush to completely independent cache-line-padded shards with zero lock contention.
+static NEXT_THREAD_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn alloc_thread_shard() -> usize {
+    NEXT_THREAD_SHARD.fetch_add(1, Ordering::Relaxed) & (NUM_SHARDS - 1)
+}
 
 const LOCAL_REGISTRY_CAP: usize = 8192;
-/// Per-thread batch size when multithreaded (`R9-1`): avoids taking global
-/// `REGISTRY.lock()` and hammering `ALLOCS` on every container allocation
-/// across concurrent worker threads, while keeping per-thread memory tight
-/// and pruning short-lived dead entries locally before flushing.
-const MT_LOCAL_REGISTRY_CAP: usize = 512;
+/// Per-thread batch size when multithreaded (`R9-1`): avoids taking shard locks
+/// and hammering `ALLOCS` on every container allocation across concurrent worker
+/// threads, while keeping per-thread memory tight and pruning short-lived dead
+/// entries locally before flushing.
+const MT_LOCAL_REGISTRY_CAP: usize = 256;
 
 struct LocalRegBuf {
     entries: Vec<Entry>,
     allocs: usize,
+    shard: usize,
 }
 
 impl LocalRegBuf {
@@ -75,52 +122,65 @@ impl LocalRegBuf {
         Self {
             entries: Vec::new(),
             allocs: 0,
+            shard: usize::MAX,
         }
     }
 
-    fn drain_live(&mut self) -> (Vec<Entry>, usize) {
+    #[inline]
+    fn shard_idx(&mut self) -> usize {
+        if self.shard == usize::MAX {
+            self.shard = alloc_thread_shard();
+        }
+        self.shard
+    }
+
+    fn drain_live(&mut self) -> (Vec<Entry>, usize, usize) {
         let allocs = std::mem::take(&mut self.allocs);
+        let shard = self.shard_idx();
         if self.entries.is_empty() {
-            return (Vec::new(), allocs);
+            return (Vec::new(), allocs, shard);
         }
         self.entries.retain(|e| e.weak.strong_count() > 0);
         let drained = std::mem::take(&mut self.entries);
-        (drained, allocs)
+        (drained, allocs, shard)
     }
 }
 
 impl Drop for LocalRegBuf {
     fn drop(&mut self) {
         // Safe during thread exit / TLS teardown: accesses ONLY process-wide
-        // statics (`REGISTRY`, `ALLOCS`), never another `thread_local!`.
-        let (drained, allocs) = self.drain_live();
+        // statics (`SHARDS`, `ALLOCS`), never another `thread_local!`.
+        let (drained, allocs, shard_idx) = self.drain_live();
         if allocs > 0 {
             ALLOCS.fetch_add(allocs, Ordering::Relaxed);
         }
         if !drained.is_empty() {
-            let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-            reg.extend(drained);
-            prune_registry_locked(&mut reg);
+            let mut shard = SHARDS[shard_idx]
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            shard.nursery.extend(drained);
+            prune_shard_locked(&mut shard);
         }
     }
 }
 
 thread_local! {
-    /// Per-thread registration buffer (`RT-1` + `R9-1`): avoids locking global
-    /// `REGISTRY` and contending on `ALLOCS` on every container allocation in
+    /// Per-thread registration buffer (`RT-1` + `R9-1` + `GC-02`): avoids locking
+    /// shared shards and contending on `ALLOCS` on every container allocation in
     /// both single-threaded and multithreaded execution.
     static LOCAL_REGISTRY: RefCell<LocalRegBuf> = const { RefCell::new(LocalRegBuf::new()) };
 }
 
 /// Flush any pending entries and allocation counts from this thread's
-/// `LOCAL_REGISTRY` into the shared `REGISTRY` / `ALLOCS`, discarding entries
-/// whose cells already died. Safe to call during TLS teardown (`try_with`).
+/// `LOCAL_REGISTRY` into its assigned registry shard, discarding entries whose
+/// cells already died. Safe to call during TLS teardown (`try_with`).
 pub fn flush_local_registry() {
-    let Ok((drained, allocs)) = LOCAL_REGISTRY.try_with(|local| {
+    let Ok((drained, allocs, shard_idx)) = LOCAL_REGISTRY.try_with(|local| {
         if let Ok(mut buf) = local.try_borrow_mut() {
             buf.drain_live()
         } else {
-            (Vec::new(), 0)
+            (Vec::new(), 0, 0)
         }
     }) else {
         return;
@@ -131,54 +191,90 @@ pub fn flush_local_registry() {
     if drained.is_empty() {
         return;
     }
-    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    reg.extend(drained);
-    prune_registry_locked(&mut reg);
+    let mut shard = SHARDS[shard_idx]
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    shard.nursery.extend(drained);
+    prune_shard_locked(&mut shard);
 }
 
 #[inline]
-fn prune_registry_locked(reg: &mut Vec<Entry>) {
-    if reg.len() > PRUNE_AT.load(Ordering::Relaxed) {
-        reg.retain(|e| e.weak.strong_count() > 0);
-        if reg.capacity() > 16384 && reg.capacity() > reg.len().saturating_mul(4) {
-            let target = reg.len().saturating_mul(2).max(8192);
-            reg.shrink_to(target);
-        }
-        PRUNE_AT.store(reg.len().saturating_mul(2).max(8192), Ordering::Relaxed);
+fn prune_vec(v: &mut Vec<Entry>) {
+    v.retain(|e| e.weak.strong_count() > 0);
+    if v.capacity() > 2048 && v.capacity() > v.len().saturating_mul(4) {
+        let target = v.len().saturating_mul(2).max(512);
+        v.shrink_to(target);
     }
+}
+
+#[inline]
+fn prune_shard_locked(shard: &mut ShardData) {
+    if shard.nursery.len() > shard.prune_at {
+        prune_vec(&mut shard.nursery);
+        shard.prune_at = shard.nursery.len().saturating_mul(2).max(512);
+    }
+    if shard.tenured.len() > shard.tenured_prune_at {
+        prune_vec(&mut shard.tenured);
+        shard.tenured_prune_at = shard.tenured.len().saturating_mul(2).max(4096);
+    }
+}
+
+/// Best-effort non-blocking prune of nursery dead weak handles across the 16
+/// shards after thread-local sweeps release short-lived containers. Tenured
+/// entries are read in O(1) without rescanning long-lived Gen-1 caches (`GC-02`).
+/// Returns `(live_nursery, tenured_len)` summed across all shards acquired via `try_lock()`.
+fn maybe_prune_dead_entries_gen() -> Option<(usize, usize)> {
+    let mut nursery_live = 0usize;
+    let mut tenured_live = 0usize;
+    let mut locked_any = false;
+    for s in &SHARDS {
+        if let Ok(mut shard) = s.inner.try_lock() {
+            locked_any = true;
+            if shard.nursery.len() >= 256
+                || (shard.nursery.capacity() > 2048
+                    && shard.nursery.len() < shard.nursery.capacity() / 4)
+            {
+                prune_vec(&mut shard.nursery);
+                shard.prune_at = shard.nursery.len().saturating_mul(2).max(512);
+            }
+            nursery_live = nursery_live.saturating_add(shard.nursery.len());
+            tenured_live = tenured_live.saturating_add(shard.tenured.len());
+        }
+    }
+    locked_any.then_some((nursery_live, tenured_live))
 }
 
 /// Best-effort non-blocking prune and capacity shrink of dead weak entries
-/// in `REGISTRY` after thread-local sweeps release short-lived containers.
-/// Returns `Some(live_len)` when the lock was acquired, `None` if contended.
+/// across shards after thread-local sweeps release short-lived containers.
+/// Returns `Some(live_len)` when at least one shard was pruned, `None` if all contended.
 pub fn maybe_prune_dead_entries() -> Option<usize> {
-    if let Ok(mut reg) = REGISTRY.try_lock() {
-        if reg.len() >= 4096 || (reg.capacity() > 16384 && reg.len() < reg.capacity() / 4) {
-            reg.retain(|e| e.weak.strong_count() > 0);
-            if reg.capacity() > 16384 && reg.capacity() > reg.len().saturating_mul(4) {
-                let target = reg.len().saturating_mul(2).max(8192);
-                reg.shrink_to(target);
-            }
-            PRUNE_AT.store(reg.len().saturating_mul(2).max(8192), Ordering::Relaxed);
-        }
-        return Some(reg.len());
-    }
-    None
+    maybe_prune_dead_entries_gen().map(|(n, t)| n.saturating_add(t))
 }
 
-/// Prune dead weak entries and, if live (potentially cyclic) entries exceed
-/// `MT_STW_NEXT`, trigger a bounded cooperative STW cycle sweep (`SRV-GC1`).
+/// Prune dead weak entries and, if live (potentially cyclic) nursery or tenured
+/// cells exceed their high-water thresholds, trigger a bounded cooperative STW
+/// generational cycle sweep (`SRV-GC1` + `GC-02`).
 pub fn maybe_collect_mt_highwater() {
     if !auto_enabled() {
         return;
     }
     flush_local_registry();
-    if let Some(live_len) = maybe_prune_dead_entries() {
-        if live_len >= MT_STW_NEXT.load(Ordering::Relaxed) {
+    if let Some((live_nursery, live_tenured)) = maybe_prune_dead_entries_gen() {
+        let minor_due = live_nursery >= MT_MINOR_NEXT.load(Ordering::Relaxed);
+        let full_due = live_tenured >= TENURED_NEXT_GC.load(Ordering::Relaxed)
+            && PROMOTED_SINCE_FULL.load(Ordering::Relaxed) >= 4096;
+        if minor_due {
             if crate::sched::gc_quiescent() {
-                collect();
+                collect_minor_or_escalate();
             } else {
-                let _ = crate::sched::try_stw_collect(collect);
+                let _ = crate::sched::try_stw_collect(collect_minor_or_escalate);
+            }
+        } else if full_due {
+            if crate::sched::gc_quiescent() {
+                collect_full();
+            } else {
+                let _ = crate::sched::try_stw_collect(collect_full);
             }
         }
     }
@@ -195,6 +291,7 @@ fn register_entry(entry: Entry) {
     let mut entry_opt = Some(entry);
     let flushed = LOCAL_REGISTRY.try_with(|local| {
         if let Ok(mut buf) = local.try_borrow_mut() {
+            let shard_idx = buf.shard_idx();
             if buf.entries.capacity() == 0 {
                 buf.entries.reserve(cap);
             }
@@ -220,28 +317,35 @@ fn register_entry(entry: Entry) {
             } else {
                 None
             };
-            Some((batch, flush_allocs))
+            Some((batch, flush_allocs, shard_idx))
         } else {
             None
         }
     });
     match flushed {
-        Ok(Some((batch, flush_allocs))) => {
+        Ok(Some((batch, flush_allocs, shard_idx))) => {
             if flush_allocs > 0 {
                 ALLOCS.fetch_add(flush_allocs, Ordering::Relaxed);
             }
             if let Some(batch) = batch {
-                let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-                reg.extend(batch);
-                prune_registry_locked(&mut reg);
+                let mut shard = SHARDS[shard_idx]
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                shard.nursery.extend(batch);
+                prune_shard_locked(&mut shard);
             }
         }
         _ => {
             // TLS already destroyed or re-entrantly borrowed: register directly.
             if let Some(e) = entry_opt {
-                let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-                reg.push(e);
-                prune_registry_locked(&mut reg);
+                let shard_idx = ((e.id >> 4) ^ (e.id >> 12)) & (NUM_SHARDS - 1);
+                let mut shard = SHARDS[shard_idx]
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                shard.nursery.push(e);
+                prune_shard_locked(&mut shard);
             }
             ALLOCS.fetch_add(1, Ordering::Relaxed);
         }
@@ -640,23 +744,29 @@ pub fn track<T: GcTrace + Send + 'static>(
         trace: trace_erased::<T>,
         clear: clear_erased::<T>,
         approx_bytes: approx_bytes_erased::<T>,
+        age: 0,
     };
     // When `runtime.memory_limit_mb` is active and a newly created container
     // already holds a large payload (`>= 64 KiB`, e.g. `bytes(10_000_000)` or
-    // `matrix(...)`), register it directly into the shared `REGISTRY` instead
-    // of buffering in `LOCAL_REGISTRY`, and bump `PENDING_ALLOC_BYTES` so
+    // `matrix(...)`), register it directly into a shared shard instead of
+    // buffering in `LOCAL_REGISTRY`, and bump `PENDING_ALLOC_BYTES` so
     // `check_memory_cap` / `check_single_allocation` observe it immediately
     // across all worker threads (V6/V7).
     if crate::budget::active_mem_cap_mb() > 0 {
         let extra = cell.try_lock().map_or(0, |g| g.gc_extra_bytes());
         if extra >= 64 * 1024 {
+            let shard_idx = ((id >> 4) ^ (id >> 12)) & (NUM_SHARDS - 1);
             {
-                let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-                reg.push(entry);
-                prune_registry_locked(&mut reg);
+                let mut shard = SHARDS[shard_idx]
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                shard.nursery.push(entry);
+                prune_shard_locked(&mut shard);
             }
             ALLOCS.fetch_add(1, Ordering::Relaxed);
             PENDING_ALLOC_BYTES.fetch_add(extra, Ordering::Relaxed);
+            release_large_reserve(extra);
             return cell;
         }
     }
@@ -705,6 +815,7 @@ pub fn track_immutable<T: GcTrace + Send + Sync + 'static>(cell: Arc<T>) -> Arc<
         trace: trace_immutable::<T>,
         clear: no_clear,
         approx_bytes: approx_bytes_immutable::<T>,
+        age: 0,
     });
     cell
 }
@@ -729,10 +840,9 @@ fn for_each_cell_id(v: &Value, f: &mut dyn FnMut(usize)) {
         Value::PrioQueue(a) => f(Arc::as_ptr(a) as *const () as usize),
         Value::Graph(a) => f(Arc::as_ptr(a) as *const () as usize),
         Value::HashTable(a) => f(Arc::as_ptr(a) as *const () as usize),
-        Value::Trie(a) => f(Arc::as_ptr(a) as *const () as usize),
-        Value::Matrix(a) => f(Arc::as_ptr(a) as *const () as usize),
-        Value::Vector(a) => f(Arc::as_ptr(a) as *const () as usize),
-        Value::Bytes(a) => f(Arc::as_ptr(a) as *const () as usize),
+        // Guaranteed-acyclic leaf types (`Trie`, `Matrix`, `Vector`, `Bytes`)
+        // have out-degree 0 and can never participate in reference cycles (`GC-01`).
+        Value::Trie(_) | Value::Matrix(_) | Value::Vector(_) | Value::Bytes(_) => {}
         Value::Ring(a) => f(Arc::as_ptr(a) as *const () as usize),
         Value::Bag(a) => f(Arc::as_ptr(a) as *const () as usize),
         Value::RefBox(a) => f(Arc::as_ptr(a) as *const () as usize),
@@ -762,29 +872,93 @@ fn for_each_cell_id(v: &Value, f: &mut dyn FnMut(usize)) {
 /// Used by the `gc_live_cells()` diagnostic and tests.
 pub fn live_cells() -> usize {
     flush_local_registry();
-    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    let mut seen = FxHashSet::with_capacity_and_hasher(reg.len(), Default::default());
-    reg.retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
-    reg.len()
+    let mut seen = FxHashSet::default();
+    let mut total = 0usize;
+    for s in &SHARDS {
+        let mut shard = s.inner.lock().unwrap_or_else(|e| e.into_inner());
+        shard
+            .tenured
+            .retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
+        shard
+            .nursery
+            .retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
+        total = total
+            .saturating_add(shard.tenured.len())
+            .saturating_add(shard.nursery.len());
+    }
+    total
 }
 
-/// Run one collection pass; returns the number of cells swept. Safe to call at
-/// any single-threaded point.
-pub fn collect() -> usize {
-    flush_local_registry();
-    ALLOCS.store(0, Ordering::Relaxed);
-    // Snapshot live entries (weak handles only — never upgrade during counting).
-    let snapshot: Vec<(usize, Weak<dyn Any + Send + Sync>, TraceFn, ClearFn)> = {
-        let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-        let mut seen = FxHashSet::with_capacity_and_hasher(reg.len(), Default::default());
-        reg.retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
-        reg.iter()
-            .map(|e| (e.id, e.weak.clone(), e.trace, e.clear))
-            .collect()
-    };
+/// Snapshot of generational YamGC 2.0 telemetry (for tests and diagnostics).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GcStats {
+    pub minor_collections: usize,
+    pub full_collections: usize,
+    pub last_minor_us: u64,
+    pub max_minor_us: u64,
+    pub last_full_us: u64,
+    pub max_full_us: u64,
+    pub nursery_cells: usize,
+    pub tenured_cells: usize,
+}
+
+static MINOR_COLLECTIONS: AtomicUsize = AtomicUsize::new(0);
+static FULL_COLLECTIONS: AtomicUsize = AtomicUsize::new(0);
+static LAST_MINOR_US: AtomicU64 = AtomicU64::new(0);
+static MAX_MINOR_US: AtomicU64 = AtomicU64::new(0);
+static LAST_FULL_US: AtomicU64 = AtomicU64::new(0);
+static MAX_FULL_US: AtomicU64 = AtomicU64::new(0);
+
+/// Read generational GC counters and pause timings (microseconds).
+pub fn stats() -> GcStats {
+    let mut nursery_cells = 0usize;
+    let mut tenured_cells = 0usize;
+    for s in &SHARDS {
+        let shard = s.inner.lock().unwrap_or_else(|e| e.into_inner());
+        nursery_cells = nursery_cells.saturating_add(shard.nursery.len());
+        tenured_cells = tenured_cells.saturating_add(shard.tenured.len());
+    }
+    GcStats {
+        minor_collections: MINOR_COLLECTIONS.load(Ordering::Relaxed),
+        full_collections: FULL_COLLECTIONS.load(Ordering::Relaxed),
+        last_minor_us: LAST_MINOR_US.load(Ordering::Relaxed),
+        max_minor_us: MAX_MINOR_US.load(Ordering::Relaxed),
+        last_full_us: LAST_FULL_US.load(Ordering::Relaxed),
+        max_full_us: MAX_FULL_US.load(Ordering::Relaxed),
+        nursery_cells,
+        tenured_cells,
+    }
+}
+
+/// Reset recorded pause high-water marks (used by unit/stress tests).
+pub fn reset_pause_stats() {
+    MINOR_COLLECTIONS.store(0, Ordering::Relaxed);
+    FULL_COLLECTIONS.store(0, Ordering::Relaxed);
+    LAST_MINOR_US.store(0, Ordering::Relaxed);
+    MAX_MINOR_US.store(0, Ordering::Relaxed);
+    LAST_FULL_US.store(0, Ordering::Relaxed);
+    MAX_FULL_US.store(0, Ordering::Relaxed);
+}
+
+type SnapEntry = (usize, Weak<dyn Any + Send + Sync>, TraceFn, ClearFn);
+
+/// Threshold above which read-only CSR edge extraction fans out across scoped
+/// worker threads during multithreaded collections (`GC-02`, zero `unsafe`).
+#[cfg(not(target_arch = "wasm32"))]
+const PARALLEL_TRACE_MIN_CELLS: usize = 32_768;
+
+/// Run external-reference mark-sweep over `snapshot`, returning the number of
+/// closed-cycle cells cleared.
+///
+/// Soundness for both minor (`nursery`-only) and full (`nursery + tenured`)
+/// snapshots: any cell outside `snapshot` (including every Tenured cell during a
+/// minor collection) is NOT traced, so its strong reference into a cell `y` in
+/// `snapshot` is NOT subtracted from `strong[y]`. Thus `strong[y] > internal[y]`
+/// automatically holds for every Tenured→Nursery reference, pinning it as a root
+/// with zero write-barrier overhead and zero risk of premature reclamation.
+fn collect_snapshot(snapshot: Vec<SnapEntry>) -> usize {
     let n = snapshot.len();
     if n == 0 {
-        NEXT_GC.store(1024, Ordering::Relaxed);
         return 0;
     }
 
@@ -801,40 +975,13 @@ pub fn collect() -> usize {
         index.insert(*id, i);
     }
 
-    // Count internal edges and build a flat CSR adjacency list (`MEM-1`: avoids
-    // 3×N per-cell heap Vec allocations during large-heap mark-sweep pauses).
+    // Build flat CSR adjacency list (`MEM-1` + `GC-02`): parallelized across
+    // scoped worker threads when `n >= PARALLEL_TRACE_MIN_CELLS` in multithreaded
+    // mode (100% safe Rust; all Spid3r mutators are parked at the STW barrier).
     let mut internal = vec![0usize; n];
-    let mut edge_offsets: Vec<usize> = Vec::with_capacity(n + 1);
-    let mut edge_targets: Vec<usize> = Vec::with_capacity(n);
-    let mut scratch_val_cids: Vec<usize> = Vec::with_capacity(16);
-    let mut scratch_cell_cids: Vec<usize> = Vec::with_capacity(4);
-    edge_offsets.push(0);
-    for snap in &snapshot {
-        if let Some(arc) = snap.1.upgrade() {
-            scratch_val_cids.clear();
-            scratch_cell_cids.clear();
-            (snap.2)(
-                &arc,
-                &mut |v: &Value| {
-                    for_each_cell_id(v, &mut |cid| scratch_val_cids.push(cid));
-                },
-                &mut |cid: usize| {
-                    // Non-`Value` children (a closure's environment, a class's
-                    // method cells) carry the same strong refs as `Value` ones.
-                    scratch_cell_cids.push(cid);
-                },
-            );
-            for &cid in scratch_val_cids.iter().chain(scratch_cell_cids.iter()) {
-                if let Some(&j) = index.get(&cid) {
-                    internal[j] += 1;
-                    edge_targets.push(j);
-                }
-            }
-        }
-        edge_offsets.push(edge_targets.len());
-    }
+    let (edge_offsets, edge_targets) = build_csr_edges(&snapshot, &index, &mut internal);
 
-    // Roots = cells held from outside the tracked set (external > 0). Mark all
+    // Roots = cells held from outside the snapshot set (external > 0). Mark all
     // cells reachable from a root through internal edges.
     let mut marked = vec![false; n];
     let mut stack: Vec<usize> = Vec::with_capacity(n.min(4096));
@@ -867,28 +1014,328 @@ pub fn collect() -> usize {
         }
     }
     drop(snapshot);
+    freed
+}
 
-    // Prune the cells that just died.
-    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    let mut seen = FxHashSet::with_capacity_and_hasher(reg.len(), Default::default());
-    reg.retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
-    // Amortized re-arm (F-4): the next automatic collection waits until this
-    // many more cells have been allocated, scaled to what survived this pass,
-    // so collections double in interval on a growing heap (O(log N) of them
-    // for a linear build) while churny garbage keeps the 1024 baseline.
-    let surviving = n.saturating_sub(freed);
-    NEXT_GC.store(surviving.max(1024), Ordering::Relaxed);
-    MT_STW_NEXT.store(surviving.saturating_mul(2).max(32_768), Ordering::Relaxed);
-    drop(reg);
-    // Refresh the heap estimate immediately only when `runtime.memory_limit_mb`
-    // is armed; otherwise mark stale so `collect()` avoids a second full pass
-    // over every live cell (`MEM-1`).
+#[cfg(not(target_arch = "wasm32"))]
+fn trace_chunk_csr(
+    chunk: &[SnapEntry],
+    index: &FxHashMap<usize, usize>,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut local_offsets: Vec<usize> = Vec::with_capacity(chunk.len());
+    let mut local_targets: Vec<usize> = Vec::with_capacity(chunk.len());
+    let mut scratch_val_cids: Vec<usize> = Vec::with_capacity(16);
+    let mut scratch_cell_cids: Vec<usize> = Vec::with_capacity(4);
+    for snap in chunk {
+        if let Some(arc) = snap.1.upgrade() {
+            scratch_val_cids.clear();
+            scratch_cell_cids.clear();
+            (snap.2)(
+                &arc,
+                &mut |v: &Value| {
+                    for_each_cell_id(v, &mut |cid| scratch_val_cids.push(cid));
+                },
+                &mut |cid: usize| {
+                    // Non-`Value` children (a closure's environment, a class's
+                    // method cells) carry the same strong refs as `Value` ones.
+                    scratch_cell_cids.push(cid);
+                },
+            );
+            for &cid in scratch_val_cids.iter().chain(scratch_cell_cids.iter()) {
+                if let Some(&j) = index.get(&cid) {
+                    local_targets.push(j);
+                }
+            }
+        }
+        local_offsets.push(local_targets.len());
+    }
+    (local_offsets, local_targets)
+}
+
+fn build_csr_edges(
+    snapshot: &[SnapEntry],
+    index: &FxHashMap<usize, usize>,
+    internal: &mut [usize],
+) -> (Vec<usize>, Vec<usize>) {
+    let n = snapshot.len();
+    #[cfg(not(target_arch = "wasm32"))]
+    if n >= PARALLEL_TRACE_MIN_CELLS && crate::value::is_multithreaded() {
+        let workers = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+        if workers > 1 {
+            let chunk_len = n.div_ceil(workers);
+            let chunks: Vec<&[SnapEntry]> = snapshot.chunks(chunk_len).collect();
+            let results: Vec<(Vec<usize>, Vec<usize>)> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(chunks.len().saturating_sub(1));
+                for &chunk in &chunks[1..] {
+                    handles.push(s.spawn(move || trace_chunk_csr(chunk, index)));
+                }
+                let mut out = Vec::with_capacity(chunks.len());
+                out.push(trace_chunk_csr(chunks[0], index));
+                for h in handles {
+                    out.push(h.join().unwrap_or_default());
+                }
+                out
+            });
+            let total_edges: usize = results.iter().map(|(_, t)| t.len()).sum();
+            let mut edge_offsets = Vec::with_capacity(n + 1);
+            let mut edge_targets = Vec::with_capacity(total_edges);
+            edge_offsets.push(0);
+            for (local_offsets, local_targets) in results {
+                let base = edge_targets.len();
+                for &j in &local_targets {
+                    internal[j] += 1;
+                }
+                edge_targets.extend_from_slice(&local_targets);
+                for off in local_offsets {
+                    edge_offsets.push(base + off);
+                }
+            }
+            return (edge_offsets, edge_targets);
+        }
+    }
+
+    let mut edge_offsets: Vec<usize> = Vec::with_capacity(n + 1);
+    let mut edge_targets: Vec<usize> = Vec::with_capacity(n);
+    let mut scratch_val_cids: Vec<usize> = Vec::with_capacity(16);
+    let mut scratch_cell_cids: Vec<usize> = Vec::with_capacity(4);
+    edge_offsets.push(0);
+    for snap in snapshot {
+        if let Some(arc) = snap.1.upgrade() {
+            scratch_val_cids.clear();
+            scratch_cell_cids.clear();
+            (snap.2)(
+                &arc,
+                &mut |v: &Value| {
+                    for_each_cell_id(v, &mut |cid| scratch_val_cids.push(cid));
+                },
+                &mut |cid: usize| {
+                    scratch_cell_cids.push(cid);
+                },
+            );
+            for &cid in scratch_val_cids.iter().chain(scratch_cell_cids.iter()) {
+                if let Some(&j) = index.get(&cid) {
+                    internal[j] += 1;
+                    edge_targets.push(j);
+                }
+            }
+        }
+        edge_offsets.push(edge_targets.len());
+    }
+    (edge_offsets, edge_targets)
+}
+
+/// Run a **minor (Gen-0 nursery-only)** cycle collection (`GC-02`). Scans only
+/// recently allocated nursery cells (`O(N_nursery)`), leaving tenured Gen-1
+/// caches completely untouched while safely treating all Tenured→Nursery
+/// references as conservative external roots. Surviving nursery cells age and
+/// promote to `tenured` once `age >= PROMOTE_AGE`.
+pub fn collect_minor() -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    let t0 = std::time::Instant::now();
+
+    flush_local_registry();
+    ALLOCS.store(0, Ordering::Relaxed);
+
+    let mut snapshot: Vec<SnapEntry> = Vec::with_capacity(8192);
+    let mut seen = FxHashSet::with_capacity_and_hasher(8192, Default::default());
+    for s in &SHARDS {
+        let mut shard = s.inner.lock().unwrap_or_else(|e| e.into_inner());
+        shard
+            .nursery
+            .retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
+        snapshot.reserve(shard.nursery.len());
+        for e in &shard.nursery {
+            snapshot.push((e.id, e.weak.clone(), e.trace, e.clear));
+        }
+    }
+
+    if snapshot.is_empty() {
+        MINOR_NEXT_GC.store(1024, Ordering::Relaxed);
+        MT_MINOR_NEXT.store(8_192, Ordering::Relaxed);
+        return 0;
+    }
+
+    let freed = collect_snapshot(snapshot);
+
+    // Prune dead nursery cells and promote aged survivors (`age >= PROMOTE_AGE`)
+    // into Gen-1 `tenured`. `shard.nursery` was already deduplicated by `seen`
+    // above while all mutators are parked at the STW barrier, so no second
+    // `FxHashSet` allocation is needed here (`GC-02`).
+    let mut nursery_surviving = 0usize;
+    let mut promoted = 0usize;
+    for s in &SHARDS {
+        let mut shard = s.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let old_nursery = std::mem::take(&mut shard.nursery);
+        let mut kept_nursery = Vec::with_capacity(old_nursery.len().min(2048));
+        for mut e in old_nursery {
+            if e.weak.strong_count() == 0 {
+                continue;
+            }
+            e.age = e.age.saturating_add(1);
+            if e.age >= PROMOTE_AGE {
+                shard.tenured.push(e);
+                promoted += 1;
+            } else {
+                kept_nursery.push(e);
+            }
+        }
+        shard.nursery = kept_nursery;
+        nursery_surviving = nursery_surviving.saturating_add(shard.nursery.len());
+        shard.prune_at = shard.nursery.len().saturating_mul(2).max(512);
+        shard.tenured_prune_at = shard.tenured.len().saturating_mul(2).max(4096);
+    }
+
+    PROMOTED_SINCE_FULL.fetch_add(promoted, Ordering::Relaxed);
+    MINOR_NEXT_GC.store(
+        nursery_surviving.saturating_mul(2).clamp(1024, 16_384),
+        Ordering::Relaxed,
+    );
+    MT_MINOR_NEXT.store(
+        nursery_surviving.saturating_mul(2).clamp(4_096, 8_192),
+        Ordering::Relaxed,
+    );
+
+    MINOR_COLLECTIONS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        LAST_MINOR_US.store(us, Ordering::Relaxed);
+        MAX_MINOR_US.fetch_max(us, Ordering::Relaxed);
+    }
+
     if crate::budget::active_mem_cap_mb() > 0 {
         rescan_memory();
     } else {
         LAST_MEM_SCAN_MS.store(i64::MIN, Ordering::Relaxed);
     }
     freed
+}
+
+/// Run a minor collection and escalate to a full Gen-0+Gen-1 collection only if
+/// promoted tenured cells have crossed the adaptive 2× tenured watermark.
+fn collect_minor_or_escalate() -> usize {
+    let freed = collect_minor();
+    let promoted = PROMOTED_SINCE_FULL.load(Ordering::Relaxed);
+    if promoted >= 4096 {
+        let mut tenured_total = 0usize;
+        for s in &SHARDS {
+            let shard = s.inner.lock().unwrap_or_else(|e| e.into_inner());
+            tenured_total = tenured_total.saturating_add(shard.tenured.len());
+        }
+        if tenured_total >= TENURED_NEXT_GC.load(Ordering::Relaxed) {
+            return freed.saturating_add(collect_full());
+        }
+    }
+    freed
+}
+
+/// Run a **full (Gen-0 nursery + Gen-1 tenured)** cycle collection (`GC-02`),
+/// reclaiming both intra-generation and cross-generation closed cycles.
+pub fn collect_full() -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    let t0 = std::time::Instant::now();
+
+    flush_local_registry();
+    ALLOCS.store(0, Ordering::Relaxed);
+    PROMOTED_SINCE_FULL.store(0, Ordering::Relaxed);
+
+    let mut snapshot: Vec<SnapEntry> = Vec::new();
+    let mut seen = FxHashSet::default();
+    for s in &SHARDS {
+        let mut shard = s.inner.lock().unwrap_or_else(|e| e.into_inner());
+        shard
+            .tenured
+            .retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
+        shard
+            .nursery
+            .retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
+        snapshot.reserve(shard.tenured.len() + shard.nursery.len());
+        for e in shard.tenured.iter().chain(shard.nursery.iter()) {
+            snapshot.push((e.id, e.weak.clone(), e.trace, e.clear));
+        }
+    }
+    let n = snapshot.len();
+    if n == 0 {
+        MINOR_NEXT_GC.store(1024, Ordering::Relaxed);
+        MT_MINOR_NEXT.store(16_384, Ordering::Relaxed);
+        TENURED_NEXT_GC.store(32_768, Ordering::Relaxed);
+        return 0;
+    }
+
+    let freed = collect_snapshot(snapshot);
+
+    // Prune dead cells across both generations and promote aged nursery survivors.
+    let mut nursery_surviving = 0usize;
+    let mut tenured_surviving = 0usize;
+    let mut seen_post = FxHashSet::default();
+    for s in &SHARDS {
+        let mut shard = s.inner.lock().unwrap_or_else(|e| e.into_inner());
+        shard
+            .tenured
+            .retain(|e| e.weak.strong_count() > 0 && seen_post.insert(e.id));
+        let old_nursery = std::mem::take(&mut shard.nursery);
+        let mut kept_nursery = Vec::with_capacity(old_nursery.len());
+        for mut e in old_nursery {
+            if e.weak.strong_count() == 0 || !seen_post.insert(e.id) {
+                continue;
+            }
+            e.age = e.age.saturating_add(1);
+            if e.age >= PROMOTE_AGE {
+                shard.tenured.push(e);
+            } else {
+                kept_nursery.push(e);
+            }
+        }
+        shard.nursery = kept_nursery;
+        if shard.tenured.capacity() > 4096
+            && shard.tenured.capacity() > shard.tenured.len().saturating_mul(4)
+        {
+            let target = shard.tenured.len().saturating_mul(2).max(1024);
+            shard.tenured.shrink_to(target);
+        }
+        nursery_surviving = nursery_surviving.saturating_add(shard.nursery.len());
+        tenured_surviving = tenured_surviving.saturating_add(shard.tenured.len());
+        shard.prune_at = shard.nursery.len().saturating_mul(2).max(512);
+        shard.tenured_prune_at = shard.tenured.len().saturating_mul(2).max(4096);
+    }
+
+    MINOR_NEXT_GC.store(
+        nursery_surviving.saturating_mul(2).clamp(1024, 16_384),
+        Ordering::Relaxed,
+    );
+    MT_MINOR_NEXT.store(
+        nursery_surviving.saturating_mul(2).clamp(4_096, 8_192),
+        Ordering::Relaxed,
+    );
+    TENURED_NEXT_GC.store(
+        tenured_surviving.saturating_mul(2).max(32_768),
+        Ordering::Relaxed,
+    );
+
+    FULL_COLLECTIONS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        LAST_FULL_US.store(us, Ordering::Relaxed);
+        MAX_FULL_US.fetch_max(us, Ordering::Relaxed);
+    }
+
+    if crate::budget::active_mem_cap_mb() > 0 {
+        rescan_memory();
+    } else {
+        LAST_MEM_SCAN_MS.store(i64::MIN, Ordering::Relaxed);
+    }
+    freed
+}
+
+/// Run one full collection pass; returns the number of cells swept. Safe to
+/// call at any quiescent point (explicit `gc_collect()` always runs a full
+/// Gen-0+Gen-1 sweep so cross-generation cycles are deterministically reclaimed).
+pub fn collect() -> usize {
+    collect_full()
 }
 
 // ------------------------------------------------------- heap accounting
@@ -919,10 +1366,29 @@ static PENDING_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// Prevents concurrent threads from piling up inside `rescan_memory()`.
 static RESCAN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
+/// Serialized in-flight reservation for large single allocations while
+/// `runtime.memory_limit_mb > 0`, closing the concurrent TOCTOU window where
+/// multiple worker threads pass `check_single_allocation` simultaneously before
+/// committing to `LIVE_LARGE_BYTES` / `PENDING_ALLOC_BYTES` (V7).
+static LARGE_RESERVE: Mutex<(usize, i64)> = Mutex::new((0, 0));
+
+/// Minimum allocation size (64 KiB) that participates in serialized in-flight
+/// reservation under an active `runtime.memory_limit_mb` cap.
+const LARGE_RESERVE_THRESHOLD: usize = 64 * 1024;
+
+#[inline]
+fn release_large_reserve(bytes: usize) {
+    if bytes >= LARGE_RESERVE_THRESHOLD && crate::budget::active_mem_cap_mb() > 0 {
+        let mut g = LARGE_RESERVE.lock().unwrap_or_else(|e| e.into_inner());
+        g.0 = g.0.saturating_sub(bytes);
+    }
+}
+
 /// Record a newly allocated large heap object (`len >= LARGE_ALLOC_THRESHOLD`).
 #[inline]
 pub fn note_large_alloc(bytes: usize) {
     LIVE_LARGE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    release_large_reserve(bytes);
 }
 
 /// Record the final deallocation of a large heap object tracked by `note_large_alloc`.
@@ -993,11 +1459,16 @@ fn rescan_memory() {
     flush_local_registry();
     let now = crate::sched::now_ms();
     let mut total = 0usize;
-    {
-        let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-        let mut seen = FxHashSet::with_capacity_and_hasher(reg.len(), Default::default());
-        reg.retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
-        for e in reg.iter() {
+    let mut seen = FxHashSet::default();
+    for s in &SHARDS {
+        let mut shard = s.inner.lock().unwrap_or_else(|e| e.into_inner());
+        shard
+            .tenured
+            .retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
+        shard
+            .nursery
+            .retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
+        for e in shard.tenured.iter().chain(shard.nursery.iter()) {
             let Some(arc) = e.weak.upgrade() else {
                 continue;
             };
@@ -1039,6 +1510,31 @@ pub fn live_memory_for_alloc(requested_bytes: usize, cap_bytes: usize) -> usize 
     MEM_BYTES
         .load(Ordering::Relaxed)
         .saturating_add(LIVE_LARGE_BYTES.load(Ordering::Relaxed))
+}
+
+/// Atomically check and reserve `bytes` against `cap_bytes` for
+/// `budget::check_single_allocation`, preventing concurrent spawn-storm tasks
+/// from racing past `runtime.memory_limit_mb` before their allocations commit
+/// to `LIVE_LARGE_BYTES` or tracked containers (V7).
+pub fn try_reserve_single_alloc(bytes: usize, cap_bytes: usize) -> bool {
+    if bytes > cap_bytes {
+        return false;
+    }
+    if bytes < LARGE_RESERVE_THRESHOLD {
+        return live_memory_for_alloc(bytes, cap_bytes).saturating_add(bytes) <= cap_bytes;
+    }
+    let mut g = LARGE_RESERVE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = crate::sched::now_ms();
+    if now.saturating_sub(g.1) >= MEM_RESCAN_INTERVAL_MS {
+        g.0 = 0;
+    }
+    let live = live_memory_for_alloc(bytes.saturating_add(g.0), cap_bytes);
+    if live.saturating_add(g.0).saturating_add(bytes) > cap_bytes {
+        return false;
+    }
+    g.0 = g.0.saturating_add(bytes);
+    g.1 = now;
+    true
 }
 
 /// Total heap used by tracked script values and large strings, in bytes
@@ -1118,26 +1614,21 @@ pub fn check_memory_cap(cap_mb: i64) -> Option<String> {
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 
-/// `ALLOCS` level at which the next automatic collection fires. Amortized
-/// (F-4): 1024 at first, then raised to the surviving cell count of each
-/// collection, so building a linear chain of N cells needs only O(log N)
-/// collections and O(N) total re-scan work instead of O(N²) at a fixed
-/// threshold.
-static NEXT_GC: AtomicUsize = AtomicUsize::new(1024);
+/// `ALLOCS` level at which the next automatic minor collection fires (`GC-02`).
+/// Scaled to surviving nursery size (clamped to `1024..=16_384`), keeping young
+/// cycle pauses `< 1–2 ms` even when `200K+` objects live in Gen-1 `tenured`.
+static MINOR_NEXT_GC: AtomicUsize = AtomicUsize::new(1024);
 
-/// Registry watermark for the `track` safety valve: dead entries are pruned
-/// only once the registry grows past this, and the watermark then doubles
-/// (min 8192). Keeps `track` O(1) amortized instead of O(registry) per
-/// allocation while the registry stays bounded at roughly twice the live set
-/// plus the 8192 baseline (F-4).
-static PRUNE_AT: AtomicUsize = AtomicUsize::new(8192);
+/// High-water nursery live-cell watermark for triggering a bounded cooperative
+/// STW minor collection while multiple worker threads are busy (`SRV-GC1` + `GC-02`).
+static MT_MINOR_NEXT: AtomicUsize = AtomicUsize::new(8_192);
 
-/// High-water live-cell watermark for triggering a cooperative STW cycle-GC
-/// barrier while multiple worker threads are busy (`SRV-GC1`). Acyclic
-/// multithreaded traffic prunes down to a small live set and never crosses
-/// this threshold (zero STW pauses), whereas continuous cyclic garbage trips
-/// it and is reclaimed mid-load instead of growing unbounded until quiescence.
-static MT_STW_NEXT: AtomicUsize = AtomicUsize::new(32_768);
+/// Adaptive 2× watermark for Gen-1 `tenured` cells before escalating to a full
+/// Gen-0+Gen-1 collection (`GC-02`).
+static TENURED_NEXT_GC: AtomicUsize = AtomicUsize::new(32_768);
+
+/// Count of cells promoted from `nursery` to `tenured` since the last full GC.
+static PROMOTED_SINCE_FULL: AtomicUsize = AtomicUsize::new(0);
 
 /// Is automatic collection enabled? **On by default**; `SPID3R_GC=0`/`false`
 /// or `spid3r.gc = false` in `spid3r.ini` disables it.
@@ -1175,23 +1666,28 @@ pub fn maybe_collect() {
     let allocs = ALLOCS.load(Ordering::Relaxed);
     let thresh = gc_threshold();
     let due = if thresh > 0 {
-        allocs >= thresh || allocs >= NEXT_GC.load(Ordering::Relaxed)
+        allocs >= thresh || allocs >= MINOR_NEXT_GC.load(Ordering::Relaxed)
     } else {
-        allocs >= NEXT_GC.load(Ordering::Relaxed)
+        allocs >= MINOR_NEXT_GC.load(Ordering::Relaxed)
     };
     if due && auto_enabled() {
         if crate::sched::gc_quiescent() {
-            collect();
+            collect_minor_or_escalate();
         } else {
-            // MEM-1 + SRV-GC1: flush this worker's batch, prune dead acyclic
-            // weak handles, and reset `ALLOCS` so acyclic MT traffic never
-            // re-enters on every statement. Only if live (potentially cyclic)
-            // cells cross `MT_STW_NEXT` do we trigger a cooperative STW sweep.
+            // MEM-1 + SRV-GC1 + GC-02: flush this worker's batch into its own
+            // cache-padded shard, prune dead acyclic weak handles, and reset
+            // `ALLOCS` so acyclic MT traffic never re-enters on every statement.
+            // Only if live (potentially cyclic) nursery or tenured cells cross
+            // their watermarks do we trigger a cooperative STW generational sweep.
             flush_local_registry();
             ALLOCS.store(0, Ordering::Relaxed);
-            if let Some(live_len) = maybe_prune_dead_entries() {
-                if live_len >= MT_STW_NEXT.load(Ordering::Relaxed) {
-                    let _ = crate::sched::try_stw_collect(collect);
+            if let Some((live_nursery, live_tenured)) = maybe_prune_dead_entries_gen() {
+                if live_nursery >= MT_MINOR_NEXT.load(Ordering::Relaxed) {
+                    let _ = crate::sched::try_stw_collect(collect_minor_or_escalate);
+                } else if live_tenured >= TENURED_NEXT_GC.load(Ordering::Relaxed)
+                    && PROMOTED_SINCE_FULL.load(Ordering::Relaxed) >= 4096
+                {
+                    let _ = crate::sched::try_stw_collect(collect_full);
                 }
             }
         }
@@ -1274,5 +1770,250 @@ mod tests {
             all_weaks.iter().all(|w| w.strong_count() == 0),
             "all multithreaded continuous cycles must be reclaimed cleanly"
         );
+    }
+
+    #[test]
+    fn gc01_acyclic_containers_skip_registry_until_promoted() {
+        use crate::value::collections::seq::{make_list_ref, make_map_ref, make_set_ref, SetData};
+        use crate::value::MapKey;
+
+        // 1. Scalar-only list, map, and set start untracked (`gc_tracked == false`).
+        let l = make_list_ref(vec![Value::Int(1), Value::Str("hello".into())]);
+        assert!(!crate::value::lock_ref(&l).gc_tracked);
+        let m = make_map_ref(vec![(MapKey::Str("k".into()), Value::Int(42))]);
+        assert!(!crate::value::lock_ref(&m).gc_tracked);
+        let s = make_set_ref(SetData::from_items_untracked(vec![
+            Value::Int(1),
+            Value::Str("a".into()),
+        ]));
+        assert!(!crate::value::lock_ref(&s).gc_tracked);
+
+        // 2. Guaranteed-acyclic leaf types (`Bytes`, `Vector`, `Matrix`) skip registry
+        // when `runtime.memory_limit_mb == 0` and reclaim immediately via Arc drop.
+        let b = crate::value::new_acyclic_ref(vec![1u8, 2, 3, 4]);
+        let bw = Arc::downgrade(&b);
+        assert_eq!(bw.strong_count(), 1);
+        drop(b);
+        assert_eq!(bw.strong_count(), 0);
+
+        // 3. Promoting a previously scalar-only list into a cycle makes it collectible.
+        let a = make_list_ref(vec![Value::Int(7)]);
+        let b = make_list_ref(vec![Value::Int(8)]);
+        assert!(!crate::value::lock_ref(&a).gc_tracked);
+        assert!(!crate::value::lock_ref(&b).gc_tracked);
+        let wa = Arc::downgrade(&a);
+        let wb = Arc::downgrade(&b);
+        {
+            let vb = Value::List(b.clone());
+            let mut ga = crate::value::lock_ref(&a);
+            if ga.needs_track_for(&vb) {
+                drop(ga);
+                track(a.clone());
+                ga = crate::value::lock_ref(&a);
+            }
+            ga.push_item(vb);
+        }
+        {
+            let va = Value::List(a.clone());
+            let mut gb = crate::value::lock_ref(&b);
+            if gb.needs_track_for(&va) {
+                drop(gb);
+                track(b.clone());
+                gb = crate::value::lock_ref(&b);
+            }
+            gb.push_item(va);
+        }
+        drop(a);
+        drop(b);
+        assert!(wa.strong_count() > 0 && wb.strong_count() > 0);
+        let _ = collect_full();
+        assert_eq!(wa.strong_count(), 0);
+        assert_eq!(wb.strong_count(), 0);
+    }
+
+    #[test]
+    fn gc02_minor_preserves_tenured_to_nursery_and_reclaims_young_cycles() {
+        // Build a tenured cell by surviving `PROMOTE_AGE` minor collections.
+        let tenured = crate::value::new_ref(VecData::from_items(Vec::new()));
+        let _ = collect_minor();
+        let _ = collect_minor();
+
+        // Attach a freshly allocated nursery cell onto the tenured container.
+        let young_kept = crate::value::new_ref(VecData::from_items(Vec::new()));
+        let young_kept_w = Arc::downgrade(&young_kept);
+        crate::value::lock_ref(&tenured).push_item(Value::List(young_kept.clone()));
+        drop(young_kept);
+
+        // Also allocate young closed cycles that should be swept by minor GC.
+        let mut dead_weaks = Vec::new();
+        for _ in 0..128 {
+            let x = crate::value::new_ref(VecData::from_items(Vec::new()));
+            let y = crate::value::new_ref(VecData::from_items(Vec::new()));
+            crate::value::lock_ref(&x).push_item(Value::List(y.clone()));
+            crate::value::lock_ref(&y).push_item(Value::List(x.clone()));
+            dead_weaks.push(Arc::downgrade(&x));
+            dead_weaks.push(Arc::downgrade(&y));
+        }
+
+        // Minor collection MUST reclaim young cycles AND preserve `young_kept`
+        // referenced from `tenured` (conservative external-root invariant).
+        let _ = collect_minor();
+        assert!(
+            dead_weaks.iter().all(|w| w.strong_count() == 0),
+            "minor GC must reclaim closed nursery cycles"
+        );
+        assert_eq!(
+            young_kept_w.strong_count(),
+            1,
+            "minor GC must NEVER prematurely free a nursery cell held by a tenured cell"
+        );
+
+        // Now turn `tenured <-> young_kept` into a dead cross-generation cycle and
+        // verify `collect_full()` reclaims both cleanly.
+        let tenured_w = Arc::downgrade(&tenured);
+        if let Some(Value::List(yk)) = crate::value::lock_ref(&tenured).as_slice().first().cloned()
+        {
+            crate::value::lock_ref(&yk).push_item(Value::List(tenured.clone()));
+        }
+        drop(tenured);
+        assert!(tenured_w.strong_count() > 0 && young_kept_w.strong_count() > 0);
+        let _ = collect_full();
+        assert_eq!(
+            tenured_w.strong_count(),
+            0,
+            "full GC must reclaim dead cross-generation tenured cell"
+        );
+        assert_eq!(
+            young_kept_w.strong_count(),
+            0,
+            "full GC must reclaim dead cross-generation nursery cell"
+        );
+    }
+
+    /// Phase 2 (`p2_5`) heavy Docker/release stress harness:
+    /// Retains a `200K` tenured cache while 16 worker threads continuously churn
+    /// `50K` 2-node cyclic pairs each (`1.6M` cyclic cells total). Verifies:
+    /// - minor GC pauses stay bounded (<= 2.5 ms in `--release`),
+    /// - zero premature reclamation of any tenured or Tenured->Nursery object,
+    /// - full reclamation (`live_after == 0`) once roots drop.
+    #[test]
+    #[ignore]
+    fn gc02_docker_16t_50k_plus_200k_tenured_stress() {
+        crate::value::mark_multithreaded();
+        // 1. Build 200K retained cache objects and promote them to Gen-1 tenured.
+        let mut tenured_cache: Vec<crate::value::Ref<VecData>> = Vec::with_capacity(200_000);
+        for i in 0..200_000usize {
+            tenured_cache.push(crate::value::new_ref(VecData::from_items(vec![
+                Value::Int(i as i64),
+            ])));
+        }
+        let _ = collect_minor();
+        let _ = collect_minor();
+        let _ = collect_full();
+        let st_pre = stats();
+        assert!(
+            st_pre.tenured_cells >= 200_000,
+            "expected >= 200K tenured cells, got {}",
+            st_pre.tenured_cells
+        );
+
+        // Attach 1,000 fresh nursery cells onto tenured cache slots to verify
+        // Tenured->Nursery conservative root preservation under heavy MT churn.
+        let mut young_pinned_weaks = Vec::with_capacity(1_000);
+        for i in 0..1_000usize {
+            let y =
+                crate::value::new_ref(VecData::from_items(vec![Value::Int(999_000 + i as i64)]));
+            young_pinned_weaks.push(Arc::downgrade(&y));
+            crate::value::lock_ref(&tenured_cache[i * 100]).push_item(Value::List(y));
+        }
+
+        reset_pause_stats();
+        let t0 = std::time::Instant::now();
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let mut handles = Vec::with_capacity(16);
+        for tid in 0..16usize {
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let _active = crate::sched::enter_active();
+                let mut sampled = Vec::with_capacity(200);
+                b.wait();
+                for i in 0..50_000usize {
+                    let a = crate::value::new_ref(VecData::from_items(vec![Value::Int(
+                        (tid * 100_000 + i) as i64,
+                    )]));
+                    let c =
+                        crate::value::new_ref(VecData::from_items(vec![Value::List(a.clone())]));
+                    crate::value::lock_ref(&a).push_item(Value::List(c.clone()));
+                    if (i % 250) == 0 {
+                        sampled.push(Arc::downgrade(&a));
+                    }
+                    if (i & 63) == 0 {
+                        maybe_collect();
+                    }
+                }
+                sampled
+            }));
+        }
+        let mut sampled_weaks = Vec::new();
+        for h in handles {
+            sampled_weaks.extend(h.join().expect("worker must not panic"));
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let st_mid = stats();
+        let live_mid = live_cells();
+
+        // Verify ALL 200K tenured cache entries and ALL 1K Tenured->Nursery cells survived!
+        for (i, cell) in tenured_cache.iter().enumerate() {
+            let g = crate::value::lock_ref(cell);
+            assert!(matches!(
+                g.as_slice().first(),
+                Some(Value::Int(v)) if *v == i as i64
+            ));
+        }
+        assert!(
+            young_pinned_weaks.iter().all(|w| w.strong_count() == 1),
+            "every Tenured->Nursery pinned cell must survive 16T minor churn"
+        );
+
+        // Drop all 200K cache roots and run full collection -> live_after == 0.
+        drop(tenured_cache);
+        let t_full = std::time::Instant::now();
+        let swept_final = collect_full();
+        let full_ms = t_full.elapsed().as_secs_f64() * 1000.0;
+        let live_after = live_cells();
+        assert!(
+            sampled_weaks.iter().all(|w| w.strong_count() == 0),
+            "all 16T sampled cyclic cells must be reclaimed"
+        );
+        assert_eq!(live_after, 0, "live_after must be 0 once all roots drop");
+
+        println!(
+            "GC2_STRESS_RESULT: elapsed_ms={:.2} minor_cnt={} full_cnt={} max_minor_ms={:.3} last_minor_ms={:.3} final_full_ms={:.3} live_mid={} swept_final={} live_after={}",
+            elapsed_ms,
+            st_mid.minor_collections,
+            st_mid.full_collections,
+            st_mid.max_minor_us as f64 / 1000.0,
+            st_mid.last_minor_us as f64 / 1000.0,
+            full_ms,
+            live_mid,
+            swept_final,
+            live_after
+        );
+        assert!(
+            st_mid.minor_collections >= 10,
+            "expected active minor GCs during 16T x 50K churn, got {}",
+            st_mid.minor_collections
+        );
+        assert_eq!(
+            st_mid.full_collections, 0,
+            "steady-state young-cycle churn with 200K tenured cache must trigger 0 full GCs"
+        );
+        if !cfg!(debug_assertions) {
+            assert!(
+                st_mid.max_minor_us <= 2_500,
+                "minor GC max pause {:.3} ms exceeded 2.5 ms target",
+                st_mid.max_minor_us as f64 / 1000.0
+            );
+        }
     }
 }

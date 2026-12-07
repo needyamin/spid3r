@@ -14,6 +14,7 @@ use std::process::Command;
 
 use crate::ast::Program;
 use crate::diagnostics::{Diagnostic, Phase};
+use crate::stdlib::GUI_NATIVE_NAMES;
 
 fn err(msg: impl Into<String>) -> Diagnostic {
     Diagnostic::new(Phase::Usage, msg.into())
@@ -44,31 +45,12 @@ fn normalize_exe_path(out: String, triple: &str) -> String {
     }
 }
 
-const GUI_NATIVE_NAMES: &[&str] = &[
-    "gui_eval",
-    "gui_set_html",
-    "gui_on",
-    "gui_emit",
-    "gui_title",
-    "gui_icon",
-    "gui_size",
-    "gui_min_size",
-    "gui_maximize",
-    "gui_fullscreen",
-    "gui_resizable",
-    "gui_decorations",
-    "gui_theme",
-    "gui_bg_color",
-    "gui_devtools",
-    "gui_cancel_close",
-    "gui_close",
-];
-
 fn has_gui_natives(program: &Program) -> bool {
-    const GUI_NATIVES: &[&str] = GUI_NATIVE_NAMES;
     fn check_expr(e: &crate::ast::Expr) -> bool {
         match e {
-            crate::ast::Expr::Ident(name, _) => GUI_NATIVES.contains(&name.as_str()),
+            crate::ast::Expr::Ident(name, _) => {
+                crate::stdlib::GUI_NATIVE_NAMES.contains(&name.as_str())
+            }
             crate::ast::Expr::Call { callee, args, .. } => {
                 check_expr(callee) || args.iter().any(check_expr)
             }
@@ -1324,16 +1306,36 @@ pub fn build_native(
             })?;
         }
     }
-    // 2. object file
+    // 2. object file (COMP-02: content-addressed .o cache skips LLVM codegen on unchanged IR)
     let obj_target = if meta.emit_obj { out_path } else { obj_path };
-    crate::native::llvm::emit_object_with_cpu(
-        &module,
-        triple,
-        meta.target_cpu.as_deref(),
-        opt,
-        obj_target,
-    )
-    .map_err(|e| Diagnostic::new(Phase::Usage, e))?;
+    let cache_key = if obj_cache_enabled() {
+        Some(obj_cache_key(
+            triple,
+            meta.target_cpu.as_deref(),
+            opt,
+            meta.freestanding,
+            meta.entry.as_deref(),
+            &module.to_string(),
+        ))
+    } else {
+        None
+    };
+    let cache_hit = cache_key
+        .as_deref()
+        .is_some_and(|key| obj_cache_try_restore(key, obj_target));
+    if !cache_hit {
+        crate::native::llvm::emit_object_with_cpu(
+            &module,
+            triple,
+            meta.target_cpu.as_deref(),
+            opt,
+            obj_target,
+        )
+        .map_err(|e| Diagnostic::new(Phase::Usage, e))?;
+        if let Some(key) = cache_key.as_deref() {
+            obj_cache_store(key, obj_target);
+        }
+    }
     if meta.emit_obj {
         write_sha256_sidecar(out_path)?;
         return Ok(format!(
@@ -1958,6 +1960,9 @@ fn link_windows(
     tmp: &Path,
 ) -> Result<(), Diagnostic> {
     let use_lto = std::env::var("SPID3R_RUNTIME_LTO").as_deref() == Ok("1");
+    let prefer_lld = std::env::var("SPID3R_LINKER")
+        .map(|v| v.eq_ignore_ascii_case("lld"))
+        .unwrap_or(false);
     let mut link_exe: Option<PathBuf> = None;
     let mut libs_dir: Option<PathBuf> = None;
     for root in vs_roots() {
@@ -1972,7 +1977,7 @@ fn link_windows(
             break;
         }
     }
-    if use_lto {
+    if use_lto || prefer_lld || link_exe.is_none() {
         let lld_cands = [
             std::env::var_os("LLVM_SYS_231_PREFIX")
                 .map(|p| PathBuf::from(p).join("bin").join("lld-link.exe")),
@@ -2183,6 +2188,150 @@ fn llvm_link_hint(e: Diagnostic, llvm_dir_known: bool) -> Diagnostic {
 // ---------------------------------------------------------------------------
 // macOS / Linux: the system C driver
 // ---------------------------------------------------------------------------
+// COMP-02: Fast Linker Auto-Detection & Content-Addressed Object Cache
+// ---------------------------------------------------------------------------
+
+const OBJ_CACHE_MAX_ENTRIES: usize = 64;
+
+fn obj_cache_enabled() -> bool {
+    std::env::var("SPID3R_OBJ_CACHE")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"))
+        .unwrap_or(true)
+}
+
+fn obj_cache_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("SPID3R_OBJ_CACHE_DIR") {
+        if !custom.is_empty() {
+            return PathBuf::from(custom);
+        }
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("spid3r").join("obj_cache");
+    }
+    #[cfg(not(windows))]
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("spid3r").join("obj_cache");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        return PathBuf::from(home)
+            .join(".cache")
+            .join("spid3r")
+            .join("obj_cache");
+    }
+    std::env::temp_dir().join("spid3r_obj_cache")
+}
+
+fn obj_cache_key(
+    triple: &str,
+    target_cpu: Option<&str>,
+    opt: bool,
+    freestanding: bool,
+    entry: Option<&str>,
+    ir_text: &str,
+) -> String {
+    let mut material = Vec::with_capacity(ir_text.len() + 192);
+    material.extend_from_slice(b"spid3r-obj-cache-v1\0");
+    material.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
+    material.push(0);
+    material.extend_from_slice(triple.as_bytes());
+    material.push(0);
+    material.extend_from_slice(target_cpu.unwrap_or("default").as_bytes());
+    material.push(0);
+    material.push(if opt { b'1' } else { b'0' });
+    material.push(if freestanding { b'1' } else { b'0' });
+    material.extend_from_slice(entry.unwrap_or("main").as_bytes());
+    material.push(0);
+    material.extend_from_slice(ir_text.as_bytes());
+    crate::pkg::sha256_hex(&material)
+}
+
+fn obj_cache_try_restore(key: &str, dst: &Path) -> bool {
+    let src = obj_cache_dir().join(format!("{}.o", key));
+    if !src.is_file() {
+        return false;
+    }
+    std::fs::copy(&src, dst).is_ok()
+}
+
+fn obj_cache_store(key: &str, src: &Path) {
+    let dir = obj_cache_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let dst = dir.join(format!("{}.o", key));
+    if dst.is_file() {
+        return;
+    }
+    let tmp = dir.join(format!(".tmp.{}.{}.o", std::process::id(), key));
+    if std::fs::copy(src, &tmp).is_ok() && std::fs::rename(&tmp, &dst).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    // Bound cache size by pruning oldest `.o` files beyond OBJ_CACHE_MAX_ENTRIES.
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        let mut entries: Vec<(std::time::SystemTime, PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("o")
+                    || p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.starts_with('.'))
+                {
+                    return None;
+                }
+                let mtime = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                Some((mtime, p))
+            })
+            .collect();
+        if entries.len() > OBJ_CACHE_MAX_ENTRIES {
+            entries.sort_by_key(|(t, _)| *t);
+            let remove_n = entries.len() - OBJ_CACHE_MAX_ENTRIES;
+            for (_, p) in entries.into_iter().take(remove_n) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+/// COMP-02: Auto-detect `mold` or `lld` on Linux (or honor `SPID3R_LINKER`),
+/// returning the driver flag (`-fuse-ld=mold` / `-fuse-ld=lld`) if available.
+fn detect_unix_fast_linker_flag() -> Option<&'static str> {
+    if cfg!(windows) || cfg!(target_os = "macos") {
+        return None;
+    }
+    if let Ok(req) = std::env::var("SPID3R_LINKER") {
+        let low = req.trim().to_ascii_lowercase();
+        match low.as_str() {
+            "" | "auto" => {}
+            "mold" => return Some("-fuse-ld=mold"),
+            "lld" => return Some("-fuse-ld=lld"),
+            "bfd" | "ld" | "default" | "system" => return None,
+            _ => return None,
+        }
+    }
+    if which_program("mold").is_some() {
+        Some("-fuse-ld=mold")
+    } else if which_program("ld.lld").is_some() {
+        Some("-fuse-ld=lld")
+    } else {
+        None
+    }
+}
+
+fn is_fast_linker_driver_error(msg: &str) -> bool {
+    msg.contains("invalid linker name")
+        || msg.contains("cannot find 'ld.lld'")
+        || msg.contains("cannot find 'mold'")
+        || msg.contains("cannot find 'ld.mold'")
+        || msg.contains("unrecognized command-line option '-fuse-ld")
+        || msg.contains("unsupported option '-fuse-ld")
+}
 
 fn link_plain(
     cc: &str,
@@ -2203,7 +2352,17 @@ fn link_plain(
     if opt && std::env::var("SPID3R_RUNTIME_LTO").as_deref() == Ok("1") {
         args.push("-flto".to_string());
     }
-    args.extend(user_link_args());
+    let user_args = user_link_args();
+    let user_set_ld = user_args.iter().any(|a| a.starts_with("-fuse-ld="));
+    let fast_ld_flag = if user_set_ld {
+        None
+    } else {
+        detect_unix_fast_linker_flag()
+    };
+    if let Some(flag) = fast_ld_flag {
+        args.push(flag.to_string());
+    }
+    args.extend(user_args);
     if !cfg!(windows) && !cfg!(target_os = "macos") {
         args.push("-Wl,--start-group".to_string());
         args.push(lib.display().to_string());
@@ -2281,10 +2440,29 @@ fn link_plain(
         Ok(()) => return Ok(()),
         Err(e) => {
             let msg = format!("{e}");
-            if !msg.contains("LLVM") && !msg.contains("llvm") {
+            if let Some(flag) = fast_ld_flag {
+                if is_fast_linker_driver_error(&msg) {
+                    args.retain(|a| a != flag);
+                    match run_linker(&exe, &args) {
+                        Ok(()) => return Ok(()),
+                        Err(e2) => {
+                            let msg2 = format!("{e2}");
+                            if !msg2.contains("LLVM") && !msg2.contains("llvm") {
+                                return Err(e2);
+                            }
+                            e2
+                        }
+                    }
+                } else if !msg.contains("LLVM") && !msg.contains("llvm") {
+                    return Err(e);
+                } else {
+                    e
+                }
+            } else if !msg.contains("LLVM") && !msg.contains("llvm") {
                 return Err(e);
+            } else {
+                e
             }
-            e
         }
     };
     // Query llvm-config for any additional system libs and ldflags if present.
@@ -2528,6 +2706,42 @@ mod tests {
         // A `--link-lib` that does not resolve is the user's error, not ours.
         assert!(!llvm_library_absent(
             "/usr/bin/ld.bfd: cannot find -lfoo: No such file or directory"
+        ));
+    }
+
+    #[test]
+    fn comp02_obj_cache_key_and_fast_linker_detection() {
+        let k1 = super::obj_cache_key(
+            "x86_64-unknown-linux-gnu",
+            Some("native"),
+            true,
+            false,
+            Some("main"),
+            "define i32 @main() { ret i32 0 }",
+        );
+        let k2 = super::obj_cache_key(
+            "x86_64-unknown-linux-gnu",
+            Some("native"),
+            true,
+            false,
+            Some("main"),
+            "define i32 @main() { ret i32 0 }",
+        );
+        let k3 = super::obj_cache_key(
+            "x86_64-unknown-linux-gnu",
+            Some("native"),
+            false,
+            false,
+            Some("main"),
+            "define i32 @main() { ret i32 0 }",
+        );
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+        assert!(super::is_fast_linker_driver_error(
+            "clang: error: invalid linker name in argument '-fuse-ld=mold'"
+        ));
+        assert!(!super::is_fast_linker_driver_error(
+            "undefined reference to `foo'"
         ));
     }
 }

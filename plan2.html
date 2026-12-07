@@ -1,0 +1,1035 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spid3r — Next-Gen Performance (vs Java), Ecosystem &amp; Cross-Platform GUI/Packaging Master Plan (plan2.html)</title>
+<script>
+(function () {
+  try {
+    var t = localStorage.getItem('spid3r-plan2-theme');
+    if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+  } catch (_) {}
+})();
+</script>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --bg-soft: #111827;
+    --card: #141c2b;
+    --card-alt: #192338;
+    --border: #24314a;
+    --text: #e6edf7;
+    --muted: #93a4bf;
+    --accent: #58a6ff;
+    --accent2: #a78bfa;
+    --green: #3fb950;
+    --yellow: #d29922;
+    --orange: #f0883e;
+    --red: #f85149;
+    --cyan: #39c5cf;
+    --pink: #f472b6;
+    --code-bg: #0d1320;
+    --shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+  }
+  [data-theme="light"] {
+    --bg: #f6f8fb;
+    --bg-soft: #eef2f8;
+    --card: #ffffff;
+    --card-alt: #f3f6fb;
+    --border: #d7dfec;
+    --text: #162033;
+    --muted: #52627a;
+    --accent: #0969da;
+    --accent2: #7c3aed;
+    --green: #1a7f37;
+    --yellow: #9a6700;
+    --orange: #bc4c00;
+    --red: #cf222e;
+    --cyan: #0b7285;
+    --pink: #be185d;
+    --code-bg: #eef2f7;
+    --shadow: 0 4px 16px rgba(16, 24, 40, 0.07);
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14.5px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  }
+  code, pre {
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 12.5px;
+  }
+  code {
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    padding: 1px 5px;
+    border-radius: 5px;
+  }
+  pre {
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+    overflow-x: auto;
+    margin: 10px 0;
+    line-height: 1.48;
+  }
+  pre code { background: none; border: 0; padding: 0; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  .wrap { max-width: 1320px; margin: 0 auto; padding: 24px 20px 88px; }
+
+  header.hero {
+    background: linear-gradient(135deg, var(--card) 0%, var(--card-alt) 100%);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 24px 26px;
+    box-shadow: var(--shadow);
+    margin-bottom: 18px;
+  }
+  .hero-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
+  .hero h1 { margin: 0 0 6px; font-size: 22px; letter-spacing: -0.01em; }
+  .hero p.sub { margin: 0; color: var(--muted); max-width: 960px; font-size: 13.8px; }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  button.btn {
+    background: var(--bg-soft);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 11px;
+    font-size: 12.5px;
+    cursor: pointer;
+    font-weight: 500;
+  }
+  button.btn:hover { border-color: var(--accent); }
+
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; font-weight: 600;
+    padding: 3px 10px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--bg-soft);
+  }
+  .b-green { color: var(--green); border-color: rgba(63,185,80,.4); }
+  .b-yellow { color: var(--yellow); border-color: rgba(210,153,34,.45); }
+  .b-orange { color: var(--orange); border-color: rgba(240,136,62,.45); }
+  .b-red { color: var(--red); border-color: rgba(248,81,73,.45); }
+  .b-blue { color: var(--accent); border-color: rgba(88,166,255,.4); }
+  .b-purple { color: var(--accent2); border-color: rgba(167,139,250,.4); }
+  .b-cyan { color: var(--cyan); border-color: rgba(57,197,207,.4); }
+  .b-pink { color: var(--pink); border-color: rgba(244,114,182,.4); }
+
+  .progress-strip {
+    margin-top: 16px;
+    background: var(--bg-soft);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .prog-row { display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; margin-bottom: 6px; }
+  .bar { height: 9px; background: var(--code-bg); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+  .bar > i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--green)); transition: width .2s ease; }
+
+  nav.toc {
+    position: sticky; top: 0; z-index: 20;
+    background: rgba(11, 15, 23, 0.90);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+    margin: 0 -20px 20px;
+    padding: 9px 20px;
+    display: flex; gap: 7px; flex-wrap: wrap; align-items: center;
+  }
+  [data-theme="light"] nav.toc { background: rgba(246, 248, 251, 0.92); }
+  nav.toc a {
+    font-size: 12px; font-weight: 600;
+    padding: 4px 9px; border-radius: 7px;
+    color: var(--muted); border: 1px solid transparent;
+  }
+  nav.toc a:hover { color: var(--text); border-color: var(--border); text-decoration: none; }
+  .filter-group { margin-left: auto; display: flex; gap: 5px; flex-wrap: wrap; }
+  .fbtn {
+    font-size: 11.5px; padding: 3px 8px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--card); color: var(--muted); cursor: pointer;
+  }
+  .fbtn.active { color: var(--text); border-color: var(--accent); background: var(--card-alt); font-weight: 600; }
+
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 14px; margin-bottom: 18px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; margin-bottom: 18px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+    box-shadow: var(--shadow);
+    margin-bottom: 14px;
+  }
+  .card h2 { margin: 0 0 8px; font-size: 16.5px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .card h3 { margin: 12px 0 6px; font-size: 14px; color: var(--accent); }
+  .muted { color: var(--muted); }
+
+  table.matrix { width: 100%; border-collapse: collapse; font-size: 12.8px; margin-top: 8px; }
+  table.matrix th, table.matrix td {
+    border: 1px solid var(--border);
+    padding: 7px 9px;
+    text-align: left;
+    vertical-align: top;
+  }
+  table.matrix th { background: var(--bg-soft); font-weight: 600; color: var(--muted); }
+  table.matrix tr:nth-child(even) td { background: rgba(255,255,255,0.012); }
+
+  section.phase { margin-top: 28px; }
+  .phase-head {
+    background: linear-gradient(90deg, var(--card-alt), var(--card));
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--accent);
+    border-radius: 12px;
+    padding: 14px 18px;
+    margin-bottom: 12px;
+    display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+  }
+  .ph-red { border-left-color: var(--red); }
+  .ph-orange { border-left-color: var(--orange); }
+  .ph-yellow { border-left-color: var(--yellow); }
+  .ph-purple { border-left-color: var(--accent2); }
+  .ph-cyan { border-left-color: var(--cyan); }
+  .ph-green { border-left-color: var(--green); }
+  .ph-pink { border-left-color: var(--pink); }
+
+  .phase-title { font-size: 17px; font-weight: 700; }
+  .phase-sub { font-size: 12.5px; color: var(--muted); margin-top: 2px; max-width: 980px; }
+  .phase-prog { display: flex; align-items: center; gap: 10px; min-width: 185px; }
+  .phase-prog .sbar { flex: 1; height: 7px; background: var(--code-bg); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+  .phase-prog .sbar > i { display: block; height: 100%; width: 0%; background: var(--green); transition: width .2s; }
+  .phase-prog .snum { font-size: 12px; font-weight: 600; color: var(--muted); white-space: nowrap; }
+
+  .fhead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 700; font-size: 14.5px; margin-bottom: 8px; }
+  .id-pill {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px; font-weight: 700;
+    padding: 2px 8px; border-radius: 6px;
+    background: var(--code-bg); border: 1px solid var(--border);
+  }
+  .sev { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 5px; text-transform: uppercase; }
+  .sv-p0 { background: rgba(248,81,73,.16); color: var(--red); border: 1px solid rgba(248,81,73,.4); }
+  .sv-p1 { background: rgba(240,136,62,.16); color: var(--orange); border: 1px solid rgba(240,136,62,.4); }
+  .sv-p2 { background: rgba(210,153,34,.16); color: var(--yellow); border: 1px solid rgba(210,153,34,.4); }
+  .sv-gui { background: rgba(244,114,182,.16); color: var(--pink); border: 1px solid rgba(244,114,182,.4); }
+  .sv-java { background: rgba(57,197,207,.16); color: var(--cyan); border: 1px solid rgba(57,197,207,.4); }
+  .sv-dx { background: rgba(167,139,250,.16); color: var(--accent2); border: 1px solid rgba(167,139,250,.4); }
+  .sv-gate { background: rgba(63,185,80,.16); color: var(--green); border: 1px solid rgba(63,185,80,.4); }
+
+  .meta-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 10px;
+    background: var(--bg-soft);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 12.6px;
+    margin-bottom: 10px;
+  }
+  .meta-row b { color: var(--muted); }
+
+  ul.items { list-style: none; padding: 0; margin: 8px 0 0; }
+  ul.items li {
+    display: flex; align-items: flex-start; gap: 9px;
+    padding: 7px 9px; border-radius: 7px;
+    border: 1px solid transparent;
+    font-size: 13.4px;
+  }
+  ul.items li:hover { background: var(--bg-soft); border-color: var(--border); }
+  ul.items li.done label { text-decoration: line-through; color: var(--muted); }
+  ul.items input[type="checkbox"] { margin-top: 4px; accent-color: var(--green); cursor: pointer; flex-shrink: 0; }
+  ul.items label { cursor: pointer; flex: 1; }
+
+  .prompt-box {
+    background: var(--code-bg);
+    border: 1px dashed var(--border);
+    border-radius: 9px;
+    padding: 10px 13px;
+    font-size: 12.5px;
+    margin-top: 10px;
+    display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+  }
+  .callout {
+    border-left: 3px solid var(--cyan);
+    background: var(--bg-soft);
+    padding: 10px 14px;
+    border-radius: 8px;
+    font-size: 13px;
+    margin: 10px 0;
+  }
+  .callout.warn { border-left-color: var(--orange); }
+  .callout.pink { border-left-color: var(--pink); }
+  .hidden { display: none !important; }
+  footer { margin-top: 36px; color: var(--muted); font-size: 12px; border-top: 1px solid var(--border); padding-top: 14px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="hero">
+    <div class="hero-top">
+      <div>
+        <h1>Spid3r — Next-Gen Performance (vs Java), Ecosystem &amp; Cross-Platform GUI/Packaging Master Plan (<code>plan2.html</code>)</h1>
+        <p class="sub">
+          Deep architectural &amp; implementation roadmap building directly on verified <code>plan.html</code> + <code>plan1.html</code> baselines (v1.5.6, LLVM 23.1.0 AOT + Tier-1 ORC v2 LLJIT + Selfhost Stage 1/2/3). Covers: <b>(1)</b> Containerized head-to-head benchmarking &amp; optimization vs <b>Java 21/25 (Netty, Vert.x, Undertow, ActiveJ, Spring Boot)</b>, <b>(2)</b> Non-blocking HTTP/1.1 Multi-Reactor + <code>SO_REUSEPORT</code> + Pipelining + Zero-Copy JSON, <b>(3)</b> <b>YamGC 2.0</b> (Acyclic Fast-Skip + Generational Cycle Nursery + Sharded/Parallel Trace + Thread-Local AOT Slab Allocator), <b>(4)</b> Parallel Compiler/Checker + Escape Analysis + <code>mold</code>/<code>lld</code> Sub-200ms Linker + Tier-1 JIT Expansion, <b>(5)</b> <b>Cross-Platform Standalone Single-Binary GUI Apps &amp; Native OS Installers</b> (Windows <code>.exe</code>/NSIS/MSIX, macOS <code>.app</code>/<code>.icns</code>/<code>.dmg</code>, Linux pure-Rust <code>.deb</code>/<code>AppDir</code>/<code>.AppImage</code>, Web/PWA WASM, Android <code>.matrixc</code> + Rich Desktop Bridge), <b>(6)</b> DX/Diagnostics/Flamegraph Profiler/DAP Debugger, and <b>(7)</b> Complete Release Sign-Off Gates (<code>G1–G12</code>).
+        </p>
+      </div>
+      <div class="toolbar">
+        <button class="btn" id="themeBtn" type="button">Toggle Light / Dark</button>
+        <button class="btn" id="resetBtn" type="button">Reset Checkboxes</button>
+      </div>
+    </div>
+
+    <div class="badges">
+      <span class="badge b-green">Starting Floor: 426.4K req/s KA · 90.3K NO-KA · 4.74 MiB RSS</span>
+      <span class="badge b-cyan">Target Benchmark: Beat Java (Netty / Vert.x / Undertow / ActiveJ / Spring Boot)</span>
+      <span class="badge b-pink">Cross-Platform GUI &amp; Native App Packaging (Win / macOS / Linux / Web / Android)</span>
+      <span class="badge b-purple">YamGC 2.0 Generational Nursery + Escape Analysis</span>
+      <span class="badge b-blue">Zero Forbidden Scope · Zero Core Cargo Deps · 14-File Unsafe Boundary</span>
+      <span class="badge b-orange">Mandatory Docker + bare debian:trixie-slim Verification</span>
+    </div>
+
+    <div class="progress-strip">
+      <div class="prog-row">
+        <strong>Overall <code>plan2.html</code> Execution Progress (Phases 0 – 7)</strong>
+        <span id="gnum">0 / 0 steps done (0%)</span>
+      </div>
+      <div class="bar"><i id="gfill"></i></div>
+    </div>
+  </header>
+
+  <nav class="toc">
+    <a href="#sec-arch">0. Baseline &amp; Architecture</a>
+    <a href="#phase-0">P0 · Java Docker Harness</a>
+    <a href="#phase-1">P1 · HTTP Multi-Reactor</a>
+    <a href="#phase-2">P2 · YamGC 2.0 &amp; Slab</a>
+    <a href="#phase-3">P3 · Compiler, Linker &amp; JIT</a>
+    <a href="#phase-4">P4 · Cross-Platform GUI &amp; Packaging</a>
+    <a href="#phase-5">P5 · DX, Profiler &amp; DAP</a>
+    <a href="#phase-6">P6 · Continuous Java Opt Loop</a>
+    <a href="#phase-7">P7 · Release Sign-Off (G1–G12)</a>
+    <div class="filter-group">
+      <button class="fbtn active" data-filter="all" type="button">All</button>
+      <button class="fbtn" data-filter="p01" type="button">P0 / P1 Core Perf</button>
+      <button class="fbtn" data-filter="java" type="button">Java &amp; Docker</button>
+      <button class="fbtn" data-filter="gui" type="button">GUI &amp; Packaging</button>
+      <button class="fbtn" data-filter="dx" type="button">DX &amp; Tooling</button>
+      <button class="fbtn" data-filter="gate" type="button">Release Gates</button>
+    </div>
+  </nav>
+
+  <!-- =================================================================== -->
+  <!-- SECTION 0: BASELINE, CODEBASE AUDIT & CONSTITUTIONAL GUARDRAILS -->
+  <!-- =================================================================== -->
+  <section id="sec-arch">
+    <div class="grid-2">
+      <div class="card">
+        <h2>Verified Starting Baseline (Already Achieved — Never Repeat or Regress)</h2>
+        <p class="muted" style="margin:0 0 8px">
+          Pinned from <code>new_plan.md §1</code> and verified Phase 6.6 / Phase 7 Linux Docker + Windows runs. Every metric below is our <b>Tier-A non-regression floor</b>:
+        </p>
+        <table class="matrix">
+          <thead>
+            <tr><th>Subsystem</th><th>Verified Current Metric</th><th>Deployment / Invariant</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><b>AOT HTTP/1.1 Server</b></td>
+              <td><b><code>90,348 req/s</code></b> NO-KA (<code>c=32</code>, <code>p50=0.31 ms</code>, <code>0</code> errors)<br><b><code>426.4K req/s</code></b> KA (<code>c=64</code>) · <b><code>407.6K req/s</code></b> KA (<code>c=128</code>)</td>
+              <td>100K KA soak: <code>gc_live_cells() = 31</code> flat; RSS <code>16.8 → 18.0 MiB</code></td>
+            </tr>
+            <tr>
+              <td><b>AOT Footprint &amp; Linker</b></td>
+              <td>Noop peak RSS <b><code>4.74 MiB</code></b> · Cold start <b><code>1.64 ms</code></b><br>Idle server RSS <b><code>5.35 MiB</code></b> (<code>836 KiB</code> anon)</td>
+              <td><code>7</code> base OS libs, <code>0</code> LLVM/Rust/Clang runtime deps; boots cleanly on bare <code>debian:trixie-slim</code></td>
+            </tr>
+            <tr>
+              <td><b>TCP &amp; Idle Multiplexing</b></td>
+              <td><b><code>1 FD / socket</code></b> (<code>260</code> idle = <code>264 FDs</code>; <code>350</code> idle = <code>354 FDs</code>)</td>
+              <td>Health probes under 260/300/350 idle sockets: <b><code>0.45–0.69 ms</code></b>, clean wake-up</td>
+            </tr>
+            <tr>
+              <td><b>YamGC &amp; Concurrency</b></td>
+              <td>8T × 40K cyclic VM: <code>22.6K–131.8K</code> live cells, <code>117.6–121.9 MiB</code> RSS, <b><code>2–21 ms</code></b> pause; AOT cyclic <code>83.1 MiB</code>, <code>0</code> post-run cells</td>
+              <td>Acyclic <code>heap_200k</code> (1–16T): <b><code>22.4 → 22.1 ms</code></b> AOT, <b><code>41.0 → 44.7 ms</code></b> VM</td>
+            </tr>
+            <tr>
+              <td><b>Compiler &amp; Scalar/OOP</b></td>
+              <td>100K-line (<code>5.72 MB</code>) <code>check</code>: <b><code>342.9 MiB</code></b>, <b><code>492.5 ms</code></b> (<code>11.6 MB/s</code>)<br>AOT <code>fib(36)</code>: <b><code>39 ms</code></b> (<code>42.1 ms</code> wall) · <code>methods_2M</code>: <b><code>4 ms</code></b> (<code>6.2 ms</code> wall)</td>
+              <td><code>26</code> <code>.matrix</code> stdlib modules · <code>270</code> native builtins · <code>49</code> <code>spid3r.ini</code> keys · <code>136</code> selfhost corpus programs</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h2>Strict Engineering &amp; Scope Guardrails (<code>AGENTS.md</code> + <code>new_plan.md §7</code>)</h2>
+        <div class="callout">
+          <b>Zero Scope Creep / Zero Forbidden Subsystems:</b> Strictly follow the PHP / Python / Java core language boundary (<code>AGENTS.md §0.1–0.2</code>). Never introduce OS kernels, internal OCI container runtimes (<code>src/oci</code>), remote admin daemons, heavy domain libs (<code>ml</code>, <code>dataframe</code>, <code>redis</code>, <code>ssh</code>, ORMs, game engines), custom crypto, or WASM plugin hosts. Dockerfiles for Java-vs-Spid3r benchmarking live strictly under <code>tools/bench/java_vs_spid3r/</code>.
+        </div>
+        <div class="callout warn">
+          <b>Zero Unapproved Dependencies &amp; 14-File <code>unsafe</code> Boundary:</b> Keep <code>--no-default-features</code> at <b>zero external crates</b>, keep optional Cargo features at <code>gui</code>, <code>native</code>, <code>tls</code>, and keep all <code>unsafe</code> inside the existing <b>14 audited FFI files</b> enforced by <code>tools/ci/check_unsafe_safety.py</code>. If any step ever appears to need a new crate or grammar/ABI break, <b>STOP and ask the owner first</b>.
+        </div>
+        <div class="callout pink">
+          <b>Honest Measurement Discipline (<code>GR-1..GR-4</code>):</b> Progressive HTTP targets (<code>100K+</code> NO-KA; <code>200K → 300K → 500K+ req/s</code> KA/pipelined where hardware permits) are engineering targets measured in real CPU/RAM-pinned Docker containers — never fabricated, hardcoded, or benchmark-cheated. Fast-loop targeted checks run during active coding; heavy gates run once in Phase 7 (or for critical GC/memory/ABI changes).
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Deep Codebase Root-Cause Bottleneck Audit (Verified Against Actual Source Files)</h2>
+      <table class="matrix">
+        <thead>
+          <tr>
+            <th>Domain</th>
+            <th>Exact Inspected Files &amp; Lines</th>
+            <th>Exact Root-Cause Bottleneck / Architectural Limitation Today</th>
+            <th>High-Impact Solution in <code>plan2.html</code></th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><b>1. HTTP/1.1 &amp; Socket Stack vs Netty / Vert.x / ActiveJ</b></td>
+            <td><code>stdlib/http.matrix:240-345, 750-928</code><br><code>src/stdlib/net.rs:873-925, 3209-3680</code><br><code>src/stdlib/eventloop.rs:1-220</code><br><code>src/stdlib/mod.rs:4297-4339</code></td>
+            <td>
+              (a) Single <code>TcpListener</code> without <code>SO_REUSEPORT</code> serializes kernel accept queue across cores.<br>
+              (b) Active connections run 1-worker-thread-per-socket with blocking <code>stream.read</code>/<code>write_all</code> context switches instead of pinned multi-reactor <code>epoll</code>/<code>kqueue</code>/<code>WSAPoll</code> loops.<br>
+              (c) Every request allocates up to <b>4 heap <code>Map</code>s</b> (<code>req</code>, <code>headers</code>, <code>query</code>, <code>params</code>) + intermediate <code>json_write</code> <code>ThinArcStr</code> + re-queries 8 <code>opt_cfg_int</code> locks per connection.<br>
+              (d) HTTP/1.1 pipelined requests flush 1 syscall per response instead of coalescing batch writes into <code>Conn.write_buf</code>.
+            </td>
+            <td><b>Phase 1:</b> <code>SO_REUSEPORT</code> sharded listeners + native non-blocking multi-reactor HTTP/1.1 workers + pipelined batch coalescing + lazy zero-alloc request handle + radix router + fused <code>http_respond_json</code> &amp; SWAR JSON escaping.</td>
+          </tr>
+          <tr>
+            <td><b>2. YamGC &amp; Multithreaded Heap Allocation</b></td>
+            <td><code>src/value/gc.rs:59-249, 763-892</code><br><code>src/native/rt.rs:75-220</code><br><code>src/sched/mod.rs:68-120</code></td>
+            <td>
+              (a) Every container (even acyclic <code>Bytes</code>, scalar <code>Set</code>, dense numeric <code>VecData</code>/<code>Vector</code>/<code>Matrix</code>) registers in one global <code>REGISTRY: Mutex&lt;Vec&lt;Entry&gt;&gt;</code>.<br>
+              (b) Every <code>gc::collect()</code> snapshots &amp; traces <b>100% of all live cells</b> (<code>O(N_heap)</code>), causing <code>2–21 ms</code> STW pauses when tenured heaps grow.<br>
+              (c) Under multithreading (<code>!is_single_thread_process()</code>), AOT disables <code>st_box</code> and allocates fresh <code>Box&lt;Value&gt;</code> per heap handle in <code>AOT_HEAP</code>.
+            </td>
+            <td><b>Phase 2:</b> Acyclic container fast-skip + lazy cycle-promotion bit + <b>Generational Young-Cycle Nursery</b> (<code>O(young)</code> minor sweeps &lt; 1–2 ms) + 16-shard registry + parallel CSR edge scan + per-thread <code>AOT_HEAP</code> slab pool.</td>
+          </tr>
+          <tr>
+            <td><b>3. Compiler, Linker, AOT &amp; Tier-1 LLJIT</b></td>
+            <td><code>src/lexer/</code>, <code>src/parser/</code>, <code>src/semantic/mod.rs</code><br><code>src/native/ir.rs</code>, <code>src/native/link.rs</code><br><code>src/vm/jit.rs:1-120</code></td>
+            <td>
+              (a) Multi-module imports lex/parse sequentially; AST/semantic passes hash string identifiers repeatedly rather than <code>SymId(u32)</code>.<br>
+              (b) Non-escaping local lists/maps/instances in AOT still pay <code>Mutex</code> atomic lock/unlock.<br>
+              (c) Linker uses stock <code>ld</code>/<code>link.exe</code> without auto-detecting <code>mold</code>/<code>lld</code> or caching unchanged module <code>.o</code> files.<br>
+              (d) Tier-1 JIT handles scalar/1-arg leaf methods but deopts on 2–4 arg leaf methods, instance field ICs, and pre-hashed map reads.
+            </td>
+            <td><b>Phase 3:</b> Parallel module frontend + <code>SymId(u32)</code> interner + AOT local escape analysis &amp; string-concat N-way fusion + <code>mold</code>/<code>lld</code> + incremental object cache + Tier-1 JIT multi-arg &amp; field-IC expansion.</td>
+          </tr>
+          <tr>
+            <td><b>4. Cross-Platform GUI, Single-Binary Apps &amp; OS Packaging</b></td>
+            <td><code>src/stdlib/mod.rs:2346-2430</code><br><code>src/gui/{mod,bridge,window,icon}.rs</code><br><code>src/bundle.rs:86, 568-1134</code><br><code>src/native/link.rs:832-990</code><br><code>.github/workflows/release.yml:99</code></td>
+            <td>
+              (a) <b>Live Bug Caught:</b> <code>chunk_references_gui</code> in <code>src/stdlib/mod.rs:2386</code> checks stale names (<code>gui_set_title</code>, <code>gui_set_size</code>) instead of real <code>GUI_NATIVES</code> (<code>gui_title</code>, <code>gui_size</code>, <code>gui_icon</code>), misrouting bytecode GUI apps to headless <code>exec</code>!<br>
+              (b) <code>--bundle-runtime</code> embeds 25+ MB compiler exe, unpacks to disk, spawns a 2nd child process, and breaks on Linux/macOS where <code>spid3r</code> is built headless without <code>gui</code>!<br>
+              (c) <code>bundle --single-file</code> rejects desktop targets; <code>bundle_desktop</code> leaks <code>.matrix</code> source &amp; uses <code>run.bat</code>/<code>run.sh</code> (no <code>chmod +x</code>, Windows console flash); zero macOS <code>.app</code>/<code>.icns</code>/<code>.dmg</code>, zero Linux <code>.deb</code>/<code>.AppImage</code>/<code>.desktop</code>, zero user-app NSIS/MSIX, non-isolated WebView profiles on macOS/Linux (<code>window.rs:243</code>), no <code>async invoke</code> RPC, and missing file dialogs/tray/clipboard/notifications.
+            </td>
+            <td><b>Phase 4:</b> Fix GUI detection bug + slim LLVM-free in-process <code>spid3r-gui</code> single-file app stub + <code>spider.toml</code> <code>[app]</code> + native Windows (<code>.exe</code>/NSIS/MSIX), macOS (<code>.app</code>/pure-Rust <code>.icns</code>/<code>.dmg</code>), Linux (pure-Rust <code>.deb</code>/<code>AppDir</code>/<code>.AppImage</code>/<code>.desktop</code>), Web/PWA &amp; Android <code>.matrixc</code> bundlers + <code>async invoke</code> RPC &amp; native OS desktop controls.</td>
+          </tr>
+          <tr>
+            <td><b>5. Developer Experience (DX), Profiler &amp; Debugger</b></td>
+            <td><code>src/diagnostics/mod.rs</code><br><code>src/vm/debug.rs:1-160</code><br><code>src/lsp/mod.rs</code>, <code>src/cli.rs</code></td>
+            <td>
+              (a) Compiler errors lack "did you mean?" typo hints, multi-span secondary notes, and multi-error recovery.<br>
+              (b) No sampling CPU / heap allocation flamegraph output (<code>--prof=flamegraph</code> / Chrome Trace JSON).<br>
+              (c) <code>spid3r debug</code> only supports stdin text commands (no VS Code Debug Adapter Protocol <code>--dap</code>); no <code>spid3r init --template</code> or <code>--watch</code> loop.
+            </td>
+            <td><b>Phase 5:</b> Rich multi-span diagnostics + fix-its, built-in SVG/Speedscope/Chrome CPU+alloc flamegraph profiler, <code>spid3r debug --dap</code> + LSP inlay/signature/rename upgrades, project templates, and <code>--watch</code> / parallel test runner.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- =================================================================== -->
+  <!-- PHASE 0: REPRODUCIBLE SPID3R VS JAVA DOCKER HARNESS -->
+  <!-- =================================================================== -->
+  <section class="phase" id="phase-0">
+    <div class="phase-head ph-green">
+      <div>
+        <div class="phase-title">Phase 0 — Reproducible Spid3r vs Java Docker Benchmark &amp; Telemetry Suite (<code>JAVA-BENCH</code>) <span class="badge b-green" style="margin-left:8px">DONE · 4/4 VERIFIED</span></div>
+        <div class="phase-sub">Built &amp; executed all 7 containerized stacks (<b>Spid3r AOT, Spid3r VM-JIT, Java 21 Netty, Vert.x, Undertow, ActiveJ, Spring Boot</b>) + native C <code>epoll</code> load generator under identical Docker cgroups (<code>--cpus=8 --memory=1g</code>) and captured full Spid3r Linux <code>strace -f -c</code> syscall profiles (<code>tools/bench/java_vs_spid3r/results/round0_baseline.{json,csv,md}</code>).</div>
+      </div>
+      <div class="phase-prog"><div class="sbar"><i id="bar-p0"></i></div><span class="snum" id="num-p0">0/0</span></div>
+    </div>
+
+    <div class="card" data-sev="java">
+      <div class="fhead">
+        <span class="id-pill">JB-01 · P0</span>
+        <span class="sev sv-gate">DONE · VERIFIED</span>
+        <span>Containerized Reference Servers: Spid3r (AOT &amp; VM-JIT) vs Netty, Vert.x, Undertow, ActiveJ &amp; Spring Boot</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Implemented Suite:</b> <code>tools/bench/java_vs_spid3r/</code> (<code>spid3r/</code>, <code>netty/</code>, <code>vertx/</code>, <code>undertow/</code>, <code>activej/</code>, <code>springboot/</code>, <code>loadgen/bench_http.c</code>, <code>run_suite.py</code>, <code>results/round0_baseline.{json,csv,md}</code>)</div>
+        <div><b>Verified Fairness &amp; Hygiene:</b> Identical 7-endpoint HTTP/1.1 contract verified on all 7 stacks; <code>spid3r-aot</code> staged in bare <code>debian:trixie-slim</code> (<b>118.0 MiB</b>, <b>0 forbidden libs</b>, <code>CLEAN_ZERO_TOOLCHAIN</code>, <b>3.38 MiB</b> idle RSS — <b>15×–47× smaller</b> than Java's <code>49.8–158.9 MiB</code>).</div>
+      </div>
+      <table class="matrix" style="margin-bottom:10px">
+        <thead>
+          <tr>
+            <th>Round-0 Stack (<code>--cpus=8 --memory=1g</code>)</th>
+            <th>Image (MiB)</th>
+            <th>Idle / Peak RSS (MiB)</th>
+            <th><code>/plaintext</code> KA c64</th>
+            <th><code>/plaintext</code> pipe16 c64</th>
+            <th><code>/json</code> KA c64</th>
+            <th><code>/users/:id</code> c64</th>
+            <th><code>POST /echo-json</code></th>
+            <th><code>/compute</code> fib(28)</th>
+            <th>NO-KA c32 / c64</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><b>spid3r-aot</b> (<code>trixie-slim</code>)</td>
+            <td><b>118.0</b></td><td><b>3.38</b> / 162.4</td>
+            <td>249.4K</td><td>52.2K (err!)</td><td>215.8K</td><td>195.2K</td><td>156.5K</td><td>410</td><td>59.0K / 51.6K</td>
+          </tr>
+          <tr>
+            <td><b>spid3r-vm</b> (<code>--jit=auto</code>)</td>
+            <td>3419.1</td><td>12.33 / <b>74.8</b></td>
+            <td>142.6K</td><td>42.4K (err!)</td><td>138.9K</td><td>135.2K</td><td>117.9K</td><td>2,603</td><td>43.0K / 42.7K</td>
+          </tr>
+          <tr>
+            <td><b>Java Netty</b> (epoll)</td>
+            <td>396.2</td><td>81.01 / 262.4</td>
+            <td>1,159.9K</td><td>6,362.8K</td><td>1,167.6K</td><td>1,134.0K</td><td>1,061.2K</td><td>12,136</td><td>66.8K / 154.5K</td>
+          </tr>
+          <tr>
+            <td><b>Java Vert.x</b> (epoll)</td>
+            <td>400.8</td><td>90.79 / 252.2</td>
+            <td>1,169.2K</td><td>5,807.8K</td><td>1,164.1K</td><td>1,119.9K</td><td>1,018.4K</td><td>11,558</td><td>58.2K / 167.7K</td>
+          </tr>
+          <tr>
+            <td><b>Java Undertow</b></td>
+            <td>396.4</td><td>58.05 / 202.8</td>
+            <td>1,147.3K</td><td>6,321.8K</td><td>1,068.5K</td><td>1,064.0K</td><td>912.5K</td><td>12,094</td><td>95.6K / 152.0K</td>
+          </tr>
+          <tr>
+            <td><b>Java ActiveJ</b></td>
+            <td>392.9</td><td>49.83 / 180.7</td>
+            <td>1,196.1K</td><td>9,046.6K</td><td>1,173.3K</td><td>1,162.1K</td><td>1,060.6K</td><td>12,374</td><td>63.0K / 158.1K</td>
+          </tr>
+          <tr>
+            <td><b>Java Spring Boot</b></td>
+            <td>423.2</td><td>158.90 / 510.2</td>
+            <td>368.9K</td><td>481.5K</td><td>310.9K</td><td>275.0K</td><td>240.0K</td><td>9,605</td><td>81.2K / 124.1K</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="callout warn">
+        <b>Round-0 Profile Root Causes Captured (Direct Targets for Phases 1–3):</b>
+        (1) <b>KA Syscall Waste (<code>strace -f -c</code>):</b> Spid3r executes <b>4× <code>setsockopt</code> (34–38% CPU) + 1× <code>getsockopt</code> (8.5–9.5% CPU)</b> on <i>every single Keep-Alive request</i> plus <code>41K</code> spinning <code>accept4(EAGAIN)</code> calls!
+        (2) <b>NO-KA Futex Storm:</b> <b>71.68% of total NO-KA time (<code>15.4× futex/conn</code>)</b> is spent in scheduler/mutex lock contention, plus 5× <code>setsockopt</code> + <code>ioctl</code> + <code>shutdown</code> + eager <code>getpeername</code> per connection!
+        (3) <b>HTTP/1.1 Pipelining Bug:</b> <code>plaintext_pipe16_c64</code> drops pipelined requests (<code>157K</code> errors on AOT vs <code>0</code> errors / <code>5.8M–9.0M req/s</code> on Java) — Phase 1 multi-reactor fixes framing + coalesces pipelined responses.
+        (4) <b>AOT Unannotated Compute Gap:</b> Unannotated <code>fn fib(n)</code> ran at <code>410 req/s</code> in AOT vs <code>2,603 req/s</code> in VM-JIT (6.3× faster!) vs <code>12.4K req/s</code> in Java — Phase 3 AOT numeric inference/specialization will close this 30× gap.
+      </div>
+      <ul class="items" data-sec="p0">
+        <li><input type="checkbox" id="p0_1" checked><label for="p0_1"><b>Implement 7 Standardized Real-World &amp; Micro Endpoints Across All 6 Stacks:</b> Implemented &amp; verified <code>/plaintext</code>, dynamic <code>/json</code>, <code>/users/:id?fields=...</code>, <code>POST /echo-json</code>, <code>/compute?n=28</code>, NO-KA storm, and <code>/health</code> (300 idle sockets) across Spid3r (AOT + VM-JIT), Netty, Vert.x, Undertow, ActiveJ, and Spring Boot.</label></li>
+        <li><input type="checkbox" id="p0_2" checked><label for="p0_2"><b>Create Production Multi-Stage Dockerfiles for All 5 Java Frameworks + Spid3r:</b> All 7 server images built cleanly on Eclipse Temurin JDK 21 (with Netty/Vert.x native epoll) and bare <code>debian:trixie-slim</code> for Spid3r AOT (<code>118.0 MiB</code>, <code>CLEAN_ZERO_TOOLCHAIN</code>, <code>0</code> forbidden runtime libs).</label></li>
+        <li><input type="checkbox" id="p0_3" checked><label for="p0_3"><b>Build High-Precision Containerized Load Generator &amp; Telemetry Collector (<code>run_suite.py</code>):</b> Compiled multi-threaded C <code>epoll</code> load generator (<code>loadgen/bench_http.c</code>) supporting KA, pipelining depth 16, POST JSON, NO-KA, and 300-idle-socket probes; automated JSON/CSV/Markdown report generation.</label></li>
+        <li><input type="checkbox" id="p0_4" checked><label for="p0_4"><b>Capture &amp; Archive Round-0 Baseline Comparison &amp; Hotspot Profile:</b> Executed full contiguous 7-stack Docker suite + Spid3r <code>strace -f -c</code> syscall profiles; archived in <code>tools/bench/java_vs_spid3r/results/round0_baseline.{json,csv,md}</code>.</label></li>
+      </ul>
+      <div class="prompt-box">
+        <span>Next phase prompt: <code>Phase 1 /goal — implement Phase 1 (NET-01..NET-03) ultra-throughput HTTP/1.1 multi-reactor, SO_REUSEPORT, pipelining, and zero-copy JSON from plan2.html and benchmark in Docker</code></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- =================================================================== -->
+  <!-- PHASE 1: ULTRA-THROUGHPUT HTTP/1.1 MULTI-REACTOR & NETWORKING -->
+  <!-- =================================================================== -->
+  <section class="phase" id="phase-1">
+    <div class="phase-head ph-green">
+      <div>
+        <div class="phase-title">Phase 1 — Ultra-Throughput Non-Blocking HTTP/1.1 Multi-Reactor, <code>SO_REUSEPORT</code> &amp; Zero-Copy JSON (<code>NET-ULTRA</code>) <span class="badge b-green" style="margin-left:8px">DONE · 7/7 VERIFIED</span></div>
+        <div class="phase-sub">Eliminated kernel accept contention, per-connection OS thread wakeups, redundant <code>setsockopt</code>/<code>getsockopt</code>/<code>futex</code> syscalls, and per-request Map churn. In Docker (<code>--cpus=8 --memory=1g</code>), <b>Spid3r AOT now beats Java ActiveJ, Vert.x, Netty, Undertow &amp; Spring Boot on Keep-Alive (<code>1.20M–1.25M req/s</code>)</b> at <b><code>10.9 MiB</code> peak RAM</b> (17×–47× less RAM than Java!) and serves <b><code>4.01M req/s</code></b> pipelined with <code>0</code> errors.</div>
+      </div>
+      <div class="phase-prog"><div class="sbar"><i id="bar-p1"></i></div><span class="snum" id="num-p1">0/0</span></div>
+    </div>
+
+    <div class="card" data-sev="p01">
+      <div class="fhead">
+        <span class="id-pill">NET-01 · P0</span>
+        <span class="sev sv-gate">DONE · VERIFIED</span>
+        <span><code>SO_REUSEPORT</code> Sharded Multi-Listeners, <code>accept4(SOCK_NONBLOCK)</code> &amp; Syscall Minimization</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Modified Files:</b> <code>src/stdlib/net.rs</code>, <code>src/stdlib/mod.rs</code>, <code>src/semantic/mod.rs</code>, <code>selfhost/semantic.matrix</code>, <code>stdlib/http.matrix</code></div>
+        <div><b>Verified Syscall Reduction (<code>strace -f -c</code>):</b> KA <code>setsockopt</code> <b><code>242,421 → 24</code></b> (startup only), <code>getsockopt</code> <b><code>60,960 → 0</code></b>, exact <b>1.00 <code>recvfrom</code> + 1.00 <code>sendto</code></b> per KA request; NO-KA <code>futex</code> <b><code>214,608 (71.7%) → 3 (0.00%)</code></b>, <code>0</code> per-conn <code>setsockopt</code> (inherited <code>TCP_NODELAY</code> from <code>listen_fd</code>) &amp; <code>0</code> <code>EPOLL_CTL_DEL</code> before <code>close()</code>.</div>
+      </div>
+      <ul class="items" data-sec="p1">
+        <li><input type="checkbox" id="p1_1" checked><label for="p1_1"><b>Add <code>tcp_listen_opts(addr, opts)</code> with <code>SO_REUSEPORT</code>, <code>SOMAXCONN</code> Backlog &amp; Fast Accept:</b> Implemented Unix <code>SO_REUSEPORT</code> + <code>backlog=4096</code> + Linux <code>accept4(..., SOCK_NONBLOCK | SOCK_CLOEXEC)</code> + listening-socket <code>TCP_NODELAY</code> inheritance + cached <code>Conn.timeout_ms</code> inside audited <code>src/stdlib/net.rs</code> (with `--sandbox` policy + `selfhost/semantic.matrix` mirror).</label></li>
+        <li><input type="checkbox" id="p1_2" checked><label for="p1_2"><b>Zero-Allocation Connection Slot &amp; Buffer Pool Reuse:</b> Recycled 8 KiB per-reactor <code>rbuf</code>/<code>wbuf</code> pools on <code>close(fd)</code> + short-read <code>recv</code> cutoff; sustained NO-KA <code>c=64</code> jumped <b><code>51.6K → 157.2K req/s</code></b> (AOT) &amp; <b><code>42.7K → 161.2K req/s</code></b> (VM-JIT), beating Netty (<code>154.5K</code>), Undertow (<code>152.0K</code>), ActiveJ (<code>158.1K</code>), and Spring Boot (<code>124.1K</code>) with <code>0</code> errors.</label></li>
+      </ul>
+    </div>
+
+    <div class="card" data-sev="p01">
+      <div class="fhead">
+        <span class="id-pill">NET-02 · P0</span>
+        <span class="sev sv-gate">DONE · VERIFIED</span>
+        <span>Pinned Multi-Worker <code>epoll</code>/<code>poll</code>/<code>WSAPoll</code> HTTP/1.1 Reactor &amp; Pipelined Write Coalescing</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Modified Files:</b> <code>src/stdlib/net.rs</code> (<code>mod http_reactor</code>), <code>src/stdlib/eventloop.rs</code>, <code>src/stdlib/file.rs</code>, <code>src/native/rt.rs</code> (<code>aot_invoke_cfn_1arg</code>, <code>aot_reactor_sweep</code>), <code>src/vm/mod.rs</code> (TL VM cache), <code>stdlib/http.matrix</code></div>
+        <div><b>Verified Docker Results (<code>--cpus=8 --memory=1g</code>, <code>round1b_reactor</code>):</b> <code>/plaintext</code> KA c64 <b><code>249.4K → 1,200,964 req/s</code></b> (<b>#1 vs ALL 5 Java frameworks!</b>), KA c128 <b><code>248.8K → 1,253,836 req/s</code></b> (<b>#1 vs ALL 5 Java frameworks!</b>), pipe16 <b><code>52.2K (157K err) → 4,006,358 req/s (0 err, p99=0.555ms #1!)</code></b>, 300 idle probe <b><code>0.057 ms</code></b> (<b>#1 vs Java</b>), Peak RSS <b><code>162.4 → 10.9 MiB</code></b>!</div>
+      </div>
+      <ul class="items" data-sec="p1">
+        <li><input type="checkbox" id="p1_3" checked><label for="p1_3"><b>Implement Native Multi-Reactor Worker Loops (<code>__http_serve_reactor</code>):</b> Pinned per-core Linux <code>epoll</code> + <code>SO_REUSEPORT</code> workers + portable <code>poll</code>/<code>WSAPoll</code> reactor for macOS/Windows with monotonic timeout sweeps, stack-borrowed <code>aot_invoke_cfn_1arg</code>, periodic <code>aot_reactor_sweep</code>, cooperative <code>sched::enter_blocked</code>/<code>gc_safepoint_poll</code>, and 100% streaming/middleware/TLS/limit parity (44/44 net/web tests PASS).</label></li>
+        <li><input type="checkbox" id="p1_4" checked><label for="p1_4"><b>HTTP/1.1 Pipelining Batch Parse &amp; Single-Syscall Coalesced Flush:</b> Parses up to <code>max_pipeline=32</code> queued requests per read, coalesces responses into <code>conn.wbuf</code> for a single <code>send(MSG_NOSIGNAL)</code> flush, preserves <code>pipelining=false</code> default on legacy <code>serve_listener</code> (passing <code>keep_alive_idle_eviction_pipelining_off_and_tls_reuse</code>), and fixes pipelined leftover saving in <code>http_read_request</code>.</label></li>
+      </ul>
+    </div>
+
+    <div class="card" data-sev="p01">
+      <div class="fhead">
+        <span class="id-pill">NET-03 · P0</span>
+        <span class="sev sv-gate">DONE · VERIFIED</span>
+        <span>Pooled Request/Response Context, Compiled Static/Param Router &amp; Fused <code>http_respond_json</code></span>
+      </div>
+      <div class="meta-row">
+        <div><b>Modified Files:</b> <code>src/stdlib/net.rs</code>, <code>src/stdlib/mod.rs</code> (<code>json_append_bytes</code>), <code>src/value/collections/seq.rs</code> (<code>MapData::sync_index</code>), <code>stdlib/http.matrix</code>, <code>docs/html/doc.html</code></div>
+        <div><b>Verified Soak &amp; JSON Speed:</b> <code>/json</code> KA c64 jumped <b><code>215.8K → 1,125,512 req/s</code></b> (<code>p50=0.045ms</code>, beats Undertow &amp; Spring Boot!), <code>/users/:id</code> <b><code>195.2K → 1,023,236 req/s</code></b>, <code>POST /echo-json</code> <b><code>156.5K → 939,582 req/s</code></b>; <b>2.22M-request JSON soak</b> held <code>gc_live_cells() = 33 → 34</code> flat at <b><code>4.48 MiB</code> RSS</b>!</div>
+      </div>
+      <ul class="items" data-sec="p1">
+        <li><input type="checkbox" id="p1_5" checked><label for="p1_5"><b>Hoist Server Config &amp; Compile Static/Param Router:</b> Hoisted all <code>http.*</code> config lookups once at reactor start; fixed <code>HttpServer.dispatch</code> &amp; <code>CompiledRouter</code> to check O(1) static exact routes first even alongside dynamic <code>:param</code>/<code>*</code> routes (zero-alloc stack-segment param matcher).</label></li>
+        <li><input type="checkbox" id="p1_6" checked><label for="p1_6"><b>Zero-Alloc Pooled Request/Response Context &amp; Cached Keys:</b> Reuses thread-local <code>req</code>/<code>headers</code>/<code>query</code>/<code>params</code>/<code>empty_bytes</code> and <code>__http_text</code>/<code>__http_json</code> response maps in-place when <code>Arc::strong_count == 1</code> with pre-interned static <code>MapKey</code>s and common header tokens.</label></li>
+        <li><input type="checkbox" id="p1_7" checked><label for="p1_7"><b>Fused <code>http_respond_json</code> + Thread-Local Lock-Free <code>Date</code> Cache:</b> Added <code>json_append_bytes</code> + <code>http_respond_json</code> + lock-free 29-byte thread-local <code>with_cached_http_date</code>; verified with unit tests, 44/44 net/web tests, Linux Docker Round-1b (<code>round1b_reactor.{json,csv,md}</code>), 2.22M JSON soak, bare <code>debian:trixie-slim</code> audit, and <code>verify_doc_claims.js</code>/<code>verify_dev_snippets.js</code>.</label></li>
+      </ul>
+      <div class="prompt-box">
+        <span>Next phase prompt: <code>Phase 2 /goal — implement Phase 2 (GC-01..GC-03) YamGC 2.0 acyclic fast-skip, generational nursery, sharded/parallel trace, and AOT slab allocator from plan2.html</code></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- =================================================================== -->
+  <!-- PHASE 2: YAMGC 2.0 & MULTITHREADED RUNTIME SCALABILITY -->
+  <!-- =================================================================== -->
+  <section class="phase" id="phase-2">
+    <div class="phase-head ph-purple">
+      <div>
+        <div class="phase-title">Phase 2 — YamGC 2.0: Acyclic Fast-Skip, Generational Cycle Nursery &amp; MT Slab Allocator (<code>GC-2</code>) <span class="badge b-ok" style="margin-left:8px;vertical-align:middle">DONE · 5/5 VERIFIED</span></div>
+        <div class="phase-sub">Cut GC registration traffic by 60–90%, shrink multi-threaded cycle pauses from <code>2–21 ms</code> to sub-<code>1–2 ms</code> on large tenured heaps, and eliminate per-value <code>Box::new</code> contention in multithreaded AOT servers.</div>
+      </div>
+      <div class="phase-prog"><div class="sbar"><i id="bar-p2"></i></div><span class="snum" id="num-p2">0/0</span></div>
+    </div>
+
+    <div class="card" data-sev="p01">
+      <div class="fhead">
+        <span class="id-pill">GC-01 · P1</span>
+        <span class="sev sv-p1">Acyclic Fast-Skip</span>
+        <span>Zero-Registry Acyclic Containers &amp; Lazy Cycle-Capable Promotion</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Files:</b> <code>src/value/gc.rs</code>, <code>src/value/mod.rs</code>, <code>src/value/collections/seq.rs</code></div>
+        <div><b>Root Cause:</b> <code>BytesData</code>, primitive <code>SetData</code>, dense numeric <code>VectorData</code>/<code>MatrixData</code>, and scalar-only <code>VecData</code>/<code>MapData</code> cannot participate in reference cycles, yet every allocation pushes a <code>Weak</code> <code>Entry</code> into <code>LOCAL_REGISTRY</code> → <code>REGISTRY</code>.</div>
+      </div>
+      <ul class="items" data-sec="p2">
+        <li><input type="checkbox" id="p2_1" checked><label for="p2_1"><b>Skip Cycle Registry for Guaranteed-Acyclic Types &amp; Lazy-Register <code>VecData</code>/<code>MapData</code>:</b> Stop registering leaf heap types (<code>Bytes</code>, numeric <code>Vector</code>/<code>Matrix</code>, primitive <code>Set</code>) in cycle <code>REGISTRY</code> (reclaimed instantaneously by <code>Arc</code> refcount = 0, with byte-cap tracking via lightweight atomic byte counter when <code>MemLimit</code> is armed). Add a <code>gc_tracked: bool</code> header flag on <code>VecData</code> and <code>MapData</code> so newly created scalar/string lists &amp; JSON maps stay 100% out of <code>REGISTRY</code> until the first cycle-capable child (container/instance/closure) is inserted!</label></li>
+      </ul>
+    </div>
+
+    <div class="card" data-sev="p01">
+      <div class="fhead">
+        <span class="id-pill">GC-02 · P1</span>
+        <span class="sev sv-p1">Generational &amp; Sharded YamGC</span>
+        <span>Generational Young-Cycle Nursery, 16-Way Registry Sharding &amp; Parallel CSR Edge Scan</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Files:</b> <code>src/value/gc.rs:59-249, 763-892</code>, <code>src/sched/mod.rs</code></div>
+        <div><b>Root Cause:</b> When a server caches <code>200K</code> long-lived objects in memory, every minor cycle collection still upgrades, hashes, and scans all <code>200K</code> tenured cells alongside the <code>8K</code> young cyclic cells.</div>
+      </div>
+      <ul class="items" data-sec="p2">
+        <li><input type="checkbox" id="p2_2" checked><label for="p2_2"><b>Implement Young-Cycle Nursery + Remembered-Mutation Set (<code>collect_minor</code> vs <code>collect_full</code>):</b> Partition tracked cells into <b>Nursery (Gen-0)</b> and <b>Tenured (Gen-1, age ≥ 2)</b>. Add an inline atomic/bit flag when a Tenured container/instance mutates to store a cycle-capable reference (remembered root). Minor collections trace only Nursery cells + remembered Tenured cells in <code>O(N_nursery)</code> (&lt; 1–2 ms pauses!), triggering a full Gen-0+Gen-1 sweep only when Tenured growth crosses its adaptive 2× watermark.</label></li>
+        <li><input type="checkbox" id="p2_3" checked><label for="p2_3"><b>16-Shard Cache-Padded Registry &amp; Parallel Read-Only CSR Edge Construction:</b> Replace single <code>static REGISTRY: Mutex&lt;Vec&lt;Entry&gt;&gt;</code> with 16 cache-line-aligned shards (eliminating worker flush lock contention at 8–32 threads), and parallelize the read-only <code>Weak::upgrade() + gc_trace</code> CSR edge-counting pass across scheduler workers during major collections (<code>n &gt;= 32_768</code>) while keeping zero new <code>unsafe</code>.</label></li>
+      </ul>
+    </div>
+
+    <div class="card" data-sev="p01">
+      <div class="fhead">
+        <span class="id-pill">GC-03 · P1</span>
+        <span class="sev sv-p1">AOT Multithreaded Allocator</span>
+        <span>Per-Thread <code>AOT_HEAP</code> Slab Arena &amp; Work-Stealing Scheduler Queues</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Files:</b> <code>src/native/rt.rs</code>, <code>src/sched/mod.rs</code></div>
+        <div><b>Root Cause:</b> <code>AOT_HEAP</code> allocates individual <code>Box&lt;Value&gt;</code> nodes via system <code>malloc</code> and <code>Scheduler</code> shares one global <code>Mutex&lt;VecDeque&lt;Job&gt;&gt;</code> across all worker threads.</div>
+      </div>
+      <ul class="items" data-sec="p2">
+        <li><input type="checkbox" id="p2_4" checked><label for="p2_4"><b>Per-Worker <code>Value</code> Slab Free-List in <code>src/native/rt.rs</code> &amp; Local LIFO Worker Queues in <code>src/sched/mod.rs</code>:</b> Pool <code>Value</code> slots inside thread-local 4 KiB slab blocks with O(1) free-list reuse during <code>sweep_aot_heap_now</code> (cutting system allocator pressure under 8–32 threads), and add per-worker local task rings with cross-worker stealing in <code>src/sched/mod.rs</code> while preserving exact deadlock-watchdog and cooperative STW invariants.</label></li>
+        <li><input type="checkbox" id="p2_5" checked><label for="p2_5"><b>Stress &amp; Pause Verification in Docker:</b> Run <code>16T × 50K</code> continuous cyclic + <code>200K</code> retained tenured cache benchmark in Linux Docker; verify minor GC pauses stay <b><code>≤ 2.5 ms</code></b>, zero live-memory premature reclamation, zero leaks (<code>live_after == 0</code> once roots drop), and faster 16T scaling than Java G1GC on comparable object-churn workloads.</label></li>
+      </ul>
+      <div class="callout ok" style="margin-top:10px">
+        <b>Phase 2 Verified Results (Linux Docker <code>--cpus=8 --memory=1g</code>, <code>round2_gc2</code>):</b>
+        <b>YamGC 2.0 <code>16T × 50K</code> cyclic (1.6M cyclic cells) + <code>200K</code> tenured cache + <code>1K</code> Tenured→Nursery pinned refs (3× passes):</b> elapsed <code>309–341 ms</code>, <code>235–258</code> minor GCs, <b><code>0</code> full GCs</b>, <b><code>max_minor_ms = 1.39–1.57 ms</code></b> (target ≤ 2.5 ms; <code>last_minor_ms = 0.09–0.18 ms</code>), <code>0</code> premature frees, <b><code>live_after = 0</code></b> once roots drop (both Rust harness &amp; end-to-end AOT binary: <code>281 ms</code>, <code>live_after = 0</code>).
+        <b><code>16T × 200K</code> acyclic Map+List churn (6.4M containers):</b> Spid3r AOT <b><code>142 ms</code></b> (<code>0</code> GC pauses, <code>live_cells = 0</code>, <code>30.7 MiB</code> RSS) vs Java 21 G1GC <b><code>279.2 ms</code></b> (19 young pauses, <code>53.0 ms</code> max pause, <code>245 MiB</code> heap) — <b>1.97× faster</b> with 8× less RAM.
+        <b>HTTP Round-2 Non-Regression (<code>tools/bench/java_vs_spid3r/results/round2_gc2.md</code>):</b> Spid3r AOT set new highs on <code>/plaintext</code> KA c128 (<b><code>1,278,496 req/s</code></b>), pipe16 c64 (<b><code>4,190,232 req/s</code></b>, 0 err, p99 <code>0.495 ms</code>), <code>/users/:id</code> (<b><code>1,084,293 req/s</code></b>, +6.0%), and <code>POST /echo-json</code> (<b><code>944,519 req/s</code></b>); <code>debian:trixie-slim</code> audit <code>CLEAN_ZERO_TOOLCHAIN</code> (<code>118.32 MiB</code>, <code>0</code> forbidden libs).
+      </div>
+      <div class="prompt-box">
+        <span>Next phase prompt: <code>Phase 3 /goal — implement Phase 3 (CMP-01..CMP-03) parallel compiler/linker, AOT/JIT compute parity, and slim staticlibs from plan2.html</code></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- =================================================================== -->
+  <!-- PHASE 3: COMPILER, SEMANTIC PASS, LINKER & AOT / TIER-1 JIT -->
+  <!-- =================================================================== -->
+  <section class="phase" id="phase-3">
+    <div class="phase-head ph-orange">
+      <div>
+        <div class="phase-title">Phase 3 — Parallel Compiler, Escape Analysis, Sub-200ms Linker &amp; Tier-1 JIT Expansion (<code>COMP-JIT-2</code>) <span class="badge b-green" style="margin-left:8px">DONE · 5/5 VERIFIED</span></div>
+        <div class="phase-sub">Accelerate compilation &amp; linking, shrink compiler RSS further, eliminate uncontended runtime locks via AOT escape analysis, and expand Tier-1 LLVM 23 ORC v2 LLJIT coverage while preserving 100% Stage 1/2/3 selfhost parity.</div>
+      </div>
+      <div class="phase-prog"><div class="sbar"><i id="bar-p3"></i></div><span class="snum" id="num-p3">0/0</span></div>
+    </div>
+
+    <div class="card" data-sev="p01">
+      <div class="fhead">
+        <span class="id-pill">COMP-01 · P1</span>
+        <span class="sev sv-p1">Frontend &amp; Type Checker</span>
+        <span><code>SymId(u32)</code> Identifier Interning, Parallel Multi-Module Parse &amp; Lower Check RSS</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Files:</b> <code>src/lexer/</code>, <code>src/parser/</code>, <code>src/ast/mod.rs</code>, <code>src/semantic/mod.rs</code>, <code>src/modules/</code></div>
+        <div><b>Current Baseline:</b> 100K-line (<code>5.72 MB</code>) <code>spid3r check</code> = <code>342.9 MiB</code> RSS, <code>492.5 ms</code> (<code>11.6 MB/s</code>) — faster than <code>javac</code> cold-start on small projects, with room to reach <code>18+ MB/s</code> &amp; <code>&lt; 240 MiB</code> on large codebases.</div>
+      </div>
+      <ul class="items" data-sec="p3">
+        <li><input type="checkbox" id="p3_1" checked><label for="p3_1"><b>Intern Identifiers &amp; Type Names + Parallelize Multi-Module Lex/Parse:</b> Introduce thread-safe symbol interning for AST/semantic environment lookups (eliminating repeated string clones and hash recomputations in <code>Checker</code> scopes) and parse independent imported <code>.matrix</code> files concurrently across worker threads with deterministic topological ordering.</label></li>
+        <li><input type="checkbox" id="p3_2" checked><label for="p3_2"><b>Arena/Compact Scope Tables in <code>src/semantic/mod.rs</code>:</b> Replace nested per-block <code>HashMap&lt;String, VarInfo&gt;</code> heap allocations with a flat lexical rib stack (<code>Vec&lt;(SymId, VarInfo)&gt;</code> truncated on scope exit), targeting <b><code>&lt; 320 ms</code></b> and <b><code>&lt; 250 MiB</code></b> peak RSS on the 100K-line check benchmark.</label></li>
+      </ul>
+    </div>
+
+    <div class="card" data-sev="p01">
+      <div class="fhead">
+        <span class="id-pill">COMP-02 · P1</span>
+        <span class="sev sv-p1">IR, AOT, Linker &amp; JIT</span>
+        <span>AOT Local Escape Analysis, N-Way String Fusion, <code>mold</code>/<code>lld</code> Incremental Linker &amp; Tier-1 JIT Multi-Arg/Field-IC</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Files:</b> <code>src/lower/</code>, <code>src/native/ir.rs</code>, <code>src/native/rt.rs</code>, <code>src/native/link.rs</code>, <code>src/vm/jit.rs</code>, <code>selfhost/*.matrix</code></div>
+        <div><b>Selfhost Rule (<code>SH-3</code>):</b> Mirror any shared AST/lowering/linker behavior cleanly in <code>selfhost/</code> so Stage 1/2/3 fixed-point parity holds.</div>
+      </div>
+      <ul class="items" data-sec="p3">
+        <li><input type="checkbox" id="p3_3" checked><label for="p3_3"><b>AOT Function-Local Escape Analysis &amp; N-Way String Concat Fusion (<code>src/native/ir.rs</code>, <code>src/native/rt.rs</code>):</b> Prove non-escaping local <code>List</code>/<code>Map</code>/<code>CompiledInstance</code> allocations inside functions (never passed to <code>spawn</code>, stored in globals, or returned) to use lock-free direct mutations, and fuse chained <code>a + b + c + ...</code> string expressions + template interpolations into a single pre-sized <code>spid3r_str_concat_n</code> buffer allocation.</label></li>
+        <li><input type="checkbox" id="p3_4" checked><label for="p3_4"><b>Fast Linker Auto-Detection (<code>mold</code> / <code>lld</code>) &amp; Content-Addressed Object Cache (<code>src/native/link.rs</code>, <code>selfhost/link.matrix</code>):</b> Probe for <code>mold</code> / <code>lld</code> on Linux (<code>-fuse-ld=mold</code> / <code>-fuse-ld=lld</code> while keeping <code>-Wl,--as-needed</code> &amp; 0-LLVM-lib hygiene!) and <code>lld-link.exe</code> fallback/opt-in alongside MSVC <code>link.exe</code> on Windows, plus cache compiled object artifacts in user cache keyed by SHA-256 of <code>(compiler_id, build_meta, lowered_ir)</code> for sub-<code>200 ms</code> incremental rebuilds.</label></li>
+        <li><input type="checkbox" id="p3_5" checked><label for="p3_5"><b>Expand Tier-1 ORC v2 LLJIT (<code>src/vm/jit.rs</code> — Zero <code>unsafe</code>):</b> Support 2–4 argument monomorphic leaf method &amp; function inlining, monomorphic <code>VInstance</code> field slot inline-cache loads/stores with exact deopt to <code>Vm::run_decoded_loop</code> on class guard miss, and loop-invariant bounds/type guard hoisting.</label></li>
+      </ul>
+      <div class="callout ok" style="margin-top:10px">
+        <b>Phase 3 Verified Results (Linux Docker <code>--cpus=8 --memory=1g</code> &amp; Windows Host):</b>
+        <b><code>COMP-01</code> 114,981-line (<code>5.39 MiB</code>) <code>spid3r check</code>:</b> median <b><code>173.9 ms</code></b> (vs <code>492.5 ms</code> baseline / <code>&lt; 320 ms</code> target, <b>2.83× faster</b>), peak RSS <b><code>149.9 MiB</code></b> (vs <code>342.9 MiB</code> baseline / <code>&lt; 250 MiB</code> target, <b>2.29× lower</b>); 24-module parallel check <b><code>45.2 ms</code></b>.
+        <b><code>COMP-02a</code> AOT Escape Analysis + N-Way String Concat:</b> <code>with_mut_exclusive</code> / <code>with_ref</code> lock-free unique-owner fast paths + <code>spid3r_list_push_local</code> / <code>spid3r_map_set_local</code> + pre-sized <code>spid3r_str_build</code>; 8T × 5,000 local Map+List+8-part concat ran in <b><code>5.0 ms</code></b> (exact VM match <code>100942240</code>).
+        <b><code>COMP-02b</code> Fast Linker (<code>ld.lld</code> auto-detected + <code>selfhost/link.matrix</code> SH-3 mirror) &amp; <code>.o</code> Cache:</b> cold AOT build <b><code>66.4 ms</code></b>, warm cache-hit incremental rebuild <b><code>51.1–51.6 ms</code></b> (vs <code>&lt; 200 ms</code> target), <code>ldd</code> forbidden LLVM libs = <b><code>0</code></b>.
+        <b><code>COMP-02c</code> Tier-1 ORC v2 LLJIT (0 <code>unsafe</code> in <code>src/vm/jit.rs</code>):</b> 1–4 arg global &amp; 0–4 arg leaf method inlining, direct <code>VInstance</code> field slot IC, loop-invariant <code>int</code> guard hoisting, plus fixed <code>restore_callee</code> OSR deopt in <code>src/vm/mod.rs</code>; 2M-iter × 3-loop benchmark: <code>vm --jit=off</code> <b><code>921.9 ms</code></b> → <code>vm --jit=auto</code> <b><code>122.4 ms</code></b> (<b>7.53× speedup</b>, exact parity with AOT <code>62.1 ms</code>).
+      </div>
+      <div class="prompt-box">
+        <span>Next phase prompt: <code>Phase 4 /goal — implement Phase 4 (GUI-PKG) cross-platform GUI runtime, single-binary standalone apps, and native OS packaging from plan2.html</code></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- =================================================================== -->
+  <!-- PHASE 4: CROSS-PLATFORM GUI, SINGLE-BINARY APPS & OS PACKAGING -->
+  <!-- =================================================================== -->
+  <section class="phase" id="phase-4">
+    <div class="phase-head ph-pink">
+      <div>
+        <div class="phase-title">Phase 4 — Cross-Platform GUI Runtime, Single-Binary Standalone Apps &amp; Native OS Packaging (<code>GUI-PKG</code>) <span class="badge b-green" style="margin-left:8px">DONE · 12/12 VERIFIED</span></div>
+        <div class="phase-sub">Turn Spid3r into a first-class cross-platform desktop, web &amp; mobile application platform: true single-file double-clickable GUI binaries (zero console flash, zero source leak, zero LLVM bloat), native installers across <b>Windows</b> (<code>.exe</code>, NSIS, MSIX), <b>macOS</b> (<code>.app</code>, <code>.icns</code>, <code>.dmg</code>), <b>Linux</b> (pure-Rust <code>.deb</code>, <code>AppDir</code>/<code>.AppImage</code>, <code>.desktop</code>), <b>Web/PWA</b> (<code>wasm32</code>), and <b>Android</b> (<code>.matrixc</code> APK project), plus bidirectional <code>async invoke</code> RPC &amp; rich OS desktop controls.</div>
+      </div>
+      <div class="phase-prog"><div class="sbar"><i id="bar-p4"></i></div><span class="snum" id="num-p4">0/0</span></div>
+    </div>
+
+    <div class="card" data-sev="gui">
+      <div class="fhead">
+        <span class="id-pill">GUI-01 · P0</span>
+        <span class="sev sv-gui">Single-Binary App Engine</span>
+        <span>Fix Live GUI Payload Detection Bug, Build Slim In-Process <code>spid3r-gui</code> Stub &amp; Isolate WebView Profiles Across All OSes</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Files:</b> <code>src/stdlib/mod.rs:2386-2430</code>, <code>src/gui/mod.rs</code>, <code>src/gui/window.rs:230-260</code>, <code>src/native/link.rs</code>, <code>src/bundle.rs:86</code>, <code>Cargo.toml</code>, <code>.github/workflows/release.yml</code></div>
+        <div><b>Exact Root Causes Found in Code:</b> (1) <code>chunk_references_gui</code> in <code>src/stdlib/mod.rs:2386</code> checks stale names (<code>gui_set_title</code>, <code>gui_set_size</code>) instead of real <code>GUI_NATIVES</code> (<code>gui_title</code>, <code>gui_size</code>, <code>gui_icon</code>), breaking inline-HTML GUI bytecode payloads! (2) <code>--bundle-runtime</code> embeds 25+ MB compiler binary, unpacks to disk, spawns a 2nd process, and fails on Linux/macOS where <code>spid3r</code> is built headless. (3) <code>window.rs:243</code> ignores <code>app_id</code> profile isolation on macOS/Linux.</div>
+      </div>
+      <ul class="items" data-sec="p4">
+        <li><input type="checkbox" id="p4_1" checked><label for="p4_1"><b>Unify Canonical <code>GUI_NATIVE_NAMES</code> &amp; Fix <code>payload_is_console_bytecode</code> (<code>src/stdlib/mod.rs</code>, <code>src/native/link.rs</code>, <code>src/gui/mod.rs</code>):</b> Export a single shared constant of all GUI native names + add a bytecode header flag <code>uses_gui</code> so <code>.matrixc</code> GUI programs (even inline-HTML ones without embedded <code>.html</code> files) are detected with 100% accuracy.</label></li>
+        <li><input type="checkbox" id="p4_2" checked><label for="p4_2"><b>Create Slim LLVM-Free In-Process <code>spid3r-gui</code> Runner Binary (<code>src/gui_main.rs</code> / <code>[[bin]] name = "spid3r-gui"</code>, <code>required-features = ["gui"]</code>):</b> Build a lightweight (~4–6 MB stripped, zero LLVM dependency!) standalone GUI host stub that inspects its own executable trailer via <code>crate::native::payload::read_filtered</code> on startup and boots embedded <code>.matrixc</code> bytecode + in-memory <code>PageSource::Memory</code> assets <b>directly in-process</b> — zero temp-disk runtime extraction, zero child process spawn, zero Windows console window (<code>#![windows_subsystem = "windows"]</code>), and full Ed25519 <code>MAGIC_V2</code> signature verification! Ship <code>spid3r-gui</code> across Windows, macOS, and Linux in <code>.github/workflows/release.yml</code>.</label></li>
+        <li><input type="checkbox" id="p4_3" checked><label for="p4_3"><b>Enable <code>spid3r bundle --target desktop --single-file</code> Across Windows, macOS &amp; Linux (<code>src/bundle.rs</code>):</b> Compile the user's <code>.matrix</code> app + transitive modules into verified <code>.matrixc</code> bytecode (never embedding raw <code>.matrix</code> source unless <code>--keep-source</code> is explicitly requested), clone the <code>spid3r-gui</code> runner stub (with custom PE icon + <code>RT_VERSION</code> patched in pure Rust on Windows, <code>0o755</code> permissions on Unix), and append the obfuscated/Ed25519-signed <code>SPID3R-PAYLOAD</code> trailer so users get a <b>single double-clickable native file</b> (<code>MyApp.exe</code> / <code>MyApp</code>) in &lt; 100 ms without needing C/LLVM linkers at bundle time!</label></li>
+        <li><input type="checkbox" id="p4_4" checked><label for="p4_4"><b>Isolate Persistent WebView Data Directories on macOS &amp; Linux (<code>src/gui/window.rs</code>):</b> Wire <code>WebContext::new(Some(data_dir))</code> on Linux (<code>$XDG_DATA_HOME/spid3r-apps/&lt;app_id&gt;</code>) and macOS (<code>~/Library/Application Support/spid3r-apps/&lt;app_id&gt;</code>) alongside Windows WebView2 so two packaged Spid3r GUI apps never share <code>localStorage</code>/cookies under <code>--persist</code>.</label></li>
+      </ul>
+    </div>
+
+    <div class="card" data-sev="gui">
+      <div class="fhead">
+        <span class="id-pill">GUI-02 · P1</span>
+        <span class="sev sv-gui">Manifest &amp; Native OS Installers</span>
+        <span><code>spider.toml</code> <code>[app]</code> Metadata &amp; Native Packagers: Windows (<code>.exe</code>/NSIS/MSIX), macOS (<code>.app</code>/<code>.icns</code>/<code>.dmg</code>), Linux (Pure-Rust <code>.deb</code>/<code>AppDir</code>/<code>.AppImage</code>), Web &amp; Android</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Files:</b> <code>src/pkg/manifest.rs</code>, <code>src/bundle.rs</code>, <code>src/gui/icon.rs</code>, <code>web/spid3r.js</code></div>
+        <div><b>Zero External Tool Requirement for Core Formats:</b> Pure-Rust encoders for Windows <code>.ico</code> + PE icon/version resources, macOS <code>.app</code> + <code>Info.plist</code> + <code>.icns</code>, and Linux <code>.deb</code> (<code>ar</code> + <code>control.tar.gz</code> + <code>data.tar.gz</code>) + <code>AppDir</code> work cross-platform with zero extra crates!</div>
+      </div>
+      <ul class="items" data-sec="p4">
+        <li><input type="checkbox" id="p4_5" checked><label for="p4_5"><b>Add Backward-Compatible <code>[app]</code> Section to <code>spider.toml</code> (<code>src/pkg/manifest.rs</code>):</b> Support <code>identifier</code> (reverse-DNS e.g. <code>"com.acme.notes"</code>), <code>product_name</code>, <code>icon</code>, <code>html</code>, <code>assets = ["ui/"]</code>, <code>width</code>, <code>height</code>, <code>min_width</code>, <code>min_height</code>, <code>resizable</code>, <code>decorations</code>, <code>theme</code>, <code>category</code>, and <code>copyright</code> so <code>spid3r bundle</code> in a project root reads everything automatically without 10 CLI flags.</label></li>
+        <li><input type="checkbox" id="p4_6" checked><label for="p4_6"><b>Pure-Rust Multi-Format Icon Pipeline (<code>src/gui/icon.rs</code>):</b> Extend existing pure-Rust PNG/ICO codec with high-quality bilinear downscaler + <b>PNG-in-ICO</b> writer (<code>16, 32, 48, 256 px</code> for Windows PE/NSIS) + <b>Apple <code>.icns</code> writer</b> (<code>ic07</code> 128px, <code>ic08</code> 256px, <code>ic09</code> 512px, <code>ic10</code> 1024px using Spid3r's built-in <code>deflate.rs</code> PNG encoder — zero external <code>iconutil</code> required!) + Freedesktop <code>hicolor</code> &amp; Android <code>mipmap-*</code> sizes from a single <code>icon.png</code>.</label></li>
+        <li><input type="checkbox" id="p4_7" checked><label for="p4_7"><b>Windows Native App Packaging (<code>--format exe|nsis|msix|zip</code>):</b> (a) Patch standalone <code>MyApp.exe</code> PE resource directory with app icon, <code>VS_VERSIONINFO</code> (product/company/version), and PerMonitorV2 HiDPI manifest; (b) generate ready-to-build + auto-compiled (when <code>makensis</code> is present) user-app <b>NSIS installer</b> (<code>MyApp-Setup-&lt;ver&gt;.exe</code> with Start Menu/Desktop shortcuts, WebView2 check, and clean uninstaller); (c) generate user-app <b>MSIX staging layout</b> (<code>AppxManifest.xml</code> + scaled PNG tiles, invoking <code>makeappx</code> when available).</label></li>
+        <li><input type="checkbox" id="p4_8" checked><label for="p4_8"><b>macOS Native App Bundle &amp; Disk Image (<code>--format app|dmg|tar.gz</code>):</b> Emit complete <b><code>&lt;ProductName&gt;.app</code></b> bundle (<code>Contents/MacOS/&lt;bin&gt;</code> with <code>0o755</code>, <code>Contents/Resources/AppIcon.icns</code>, <code>Contents/Resources/app.payload</code>, valid XML <code>Contents/Info.plist</code> with <code>CFBundleIdentifier</code>, <code>NSHighResolutionCapable</code>, <code>LSMinimumSystemVersion</code>); automatically run ad-hoc <code>codesign --force --deep -s -</code> on macOS hosts (so Apple Silicon Gatekeeper allows local execution!) and invoke <code>hdiutil</code> for <code>.dmg</code> creation when on macOS.</label></li>
+        <li><input type="checkbox" id="p4_9" checked><label for="p4_9"><b>Linux Native Packages (<code>--format deb|appdir|appimage|tar.gz</code>):</b> (a) Build valid installable <b><code>.deb</code> packages purely in Rust</b> (<code>!&lt;arch&gt;\n</code> + <code>debian-binary</code> + <code>control.tar.gz</code> with <code>Depends: libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37, libgtk-3-0</code> + <code>data.tar.gz</code> with <code>0755</code> binary, <code>/usr/share/applications/&lt;id&gt;.desktop</code>, and <code>/usr/share/icons/hicolor/</code>); (b) emit portable <b><code>AppDir</code></b> (<code>AppRun</code> <code>0o755</code> + <code>.desktop</code> + icon, auto-running <code>appimagetool</code> into <code>.AppImage</code> if on <code>PATH</code>); and (c) fix Unix <code>0o755</code> permissions on <code>run.sh</code> in directory mode.</label></li>
+        <li><input type="checkbox" id="p4_10" checked><label for="p4_10"><b>Web/PWA (<code>--target wasm</code>) &amp; Android (<code>--target android</code>) GUI Parity:</b> (a) Wire <code>gui_set_html</code>, <code>gui_on</code>, <code>gui_eval</code>, <code>gui_title</code>, <code>gui_theme</code>, and <code>window.spid3r.emit/invoke</code> in <code>src/wasm.rs</code> + <code>web/spid3r.js</code> + optional PWA <code>manifest.webmanifest</code> so the <i>exact same</i> Spid3r GUI source runs on Desktop and Browser! (b) Upgrade <code>bundle_android</code> (<code>src/bundle.rs:953</code>) to bundle compiled <code>app.matrixc</code> bytecode, custom <code>ui/</code> assets, full WebView JS bridge, generated launcher icons, and <code>settings.gradle.kts</code>.</label></li>
+      </ul>
+    </div>
+
+    <div class="card" data-sev="gui">
+      <div class="fhead">
+        <span class="id-pill">GUI-03 · P1</span>
+        <span class="sev sv-gui">Rich Desktop Bridge &amp; Controls</span>
+        <span>Bidirectional <code>async window.spid3r.invoke()</code> RPC, Native OS Dialogs, Clipboard, Notifications &amp; Window Controls</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Files:</b> <code>src/gui/bridge.rs</code>, <code>src/gui/mod.rs</code>, <code>src/gui/window.rs</code>, <code>SECURITY.md</code></div>
+        <div><b>Security Invariant:</b> Every filesystem/clipboard/external-URL/dialog GUI native flows through <code>gui_policy_defs()</code> (`SEC-F3`), auto-disables under <code>--sandbox</code> / <code>--dry-run</code>, and enforces strict URI scheme &amp; <code>security.basedir</code> checks.</div>
+      </div>
+      <ul class="items" data-sec="p4">
+        <li><input type="checkbox" id="p4_11" checked><label for="p4_11"><b>Add Bidirectional Request/Response RPC (<code>gui_ipc_handle(method, fn)</code> &amp;&nbsp;JS <code>await window.spid3r.invoke(method, args)</code>):</b> Complement fire-and-forget <code>emit</code> with correlated call-ID promises in the injected JS runtime so frontend UI components can <code>const rows = await window.spid3r.invoke("load_items", { page: 1 })</code> with structured JSON serialization and clean <code>Result</code>/throw error propagation back to JS <code>catch</code>!</label></li>
+        <li><input type="checkbox" id="p4_12" checked><label for="p4_12"><b>Implement Core Native Desktop App Builtins (Zero New Cargo Deps):</b> Add <code>gui_minimize([bool])</code>, <code>gui_position(x, y)</code>, <code>gui_center()</code>, <code>gui_always_on_top(bool)</code>, <code>gui_clipboard_read()</code>, <code>gui_clipboard_write(text)</code>, <code>gui_open_url(url)</code> (strict <code>https://</code>, <code>http://</code>, <code>mailto:</code> allowlist — blocks <code>file:</code>/<code>javascript:</code>/command injection!), <code>gui_file_dialog(opts)</code>, <code>gui_save_dialog(opts)</code>, <code>gui_folder_dialog(opts)</code>, <code>gui_message_dialog(title, msg, level)</code>, and <code>gui_notify(title, body)</code> using audited native OS shims / portals, with deterministic mock/replay support in <code>spid3r gui --dry-run</code>.</label></li>
+      </ul>
+      <div class="callout ok" style="margin-top:10px">
+        <b>Phase 4 Verified Results (Windows Host, <code>wasm32</code>, &amp; Linux Docker <code>--cpus=8 --memory=1g</code>):</b>
+        <b><code>GUI-01</code>:</b> Unified 30-entry canonical <code>GUI_NATIVE_NAMES</code> (1:1 synced across <code>stdlib</code>, <code>semantic</code>, <code>link</code>, <code>bundle</code>, and <code>gui</code>), built slim LLVM-free <code>spid3r-gui.exe</code> (<b><code>8.15 MiB</code></b> release), verified real PE-patched standalone <code>AcmeE2ENotes.exe --dry-run</code> in-process execution (<code>exit 0</code>, zero temp extraction, zero raw <code>.matrix</code> source leak), and wired macOS/Linux per-app isolated <code>wry::WebContext</code> data directories.
+        <b><code>GUI-02</code>:</b> Added backward-compatible <code>spider.toml</code> <code>[app]</code> section, pure-Rust PNG/ICO/ICNS/<code>hicolor</code>/Android <code>mipmap-*</code> icon pipeline (<code>src/icon.rs</code>), pure-Rust Windows PE resource patcher + USTAR <code>.tar.gz</code> + Debian <code>.deb</code> builders (<code>src/bundle_fmt.rs</code>, 0 new crates, 0 new <code>unsafe</code>). Release Linux single-file bundle latency = <b><code>9 ms</code></b>; real Debian <b><code>dpkg-deb --info</code> &amp; <code>dpkg-deb --contents</code></b> validated generated <code>.deb</code> cleanly (<code>Depends: libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37, libgtk-3-0</code>, <code>0755</code> binary, <code>.desktop</code>, 6 <code>hicolor</code> icons). Rebuilt <code>web/spid3r.wasm</code> (<code>4.23 MiB</code> Fat LTO) with browser GUI + <code>.matrixc</code> bytecode exports, PWA <code>manifest.webmanifest</code>, and bytecode-only Android project bundling.
+        <b><code>GUI-03</code>:</b> Implemented bidirectional <code>gui_ipc_handle</code> / <code>await window.spid3r.invoke()</code> across Desktop &amp; WASM plus all 12 desktop controls routed through <code>gui_policy_defs()</code> (<code>SEC-F3</code>) with strict URL scheme allowlisting, <code>security.basedir</code> enforcement, <code>--sandbox</code> denial, and deterministic <code>--dry-run</code> mocks. All gates green: <code>check_unsafe_safety.py</code> (<b>14</b> files), <code>clippy</code> (<code>gui,native,tls</code> + <code>wasm32</code>, 0 warnings), <code>--no-default-features</code>, <code>409/409</code> <code>--lib</code>, <code>14/14</code> <code>audit_fixes</code>, <code>16/16</code> <code>bug_report_fixes</code>, <code>40/40</code> <code>verify_doc_claims.js</code>, <code>21/21</code> <code>verify_dev_snippets.js</code>.
+      </div>
+      <div class="prompt-box">
+        <span>Next phase prompt: <code>Phase 5 /goal — implement Phase 5 (DX-2) actionable diagnostics, flamegraph profiler, DAP debugger, and developer workflows from plan2.html</code></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- =================================================================== -->
+  <!-- PHASE 5: DEVELOPER EXPERIENCE (DX), PROFILER, DEBUGGER & TOOLING -->
+  <!-- =================================================================== -->
+  <section class="phase" id="phase-5">
+    <div class="phase-head ph-green">
+      <div>
+        <div class="phase-title">Phase 5 — Developer Experience (DX): Actionable Diagnostics, Flamegraph Profiler, DAP Debugger &amp; Workflows (<code>DX-2</code>) <span class="badge b-green" style="margin-left:8px;vertical-align:middle">DONE · 5/5 VERIFIED</span></div>
+        <div class="phase-sub">Make Spid3r noticeably easier to write, debug, profile, test, and maintain than Java/Maven/Gradle boilerplate (`new_plan.md §3`).</div>
+      </div>
+      <div class="phase-prog"><div class="sbar"><i id="bar-p5"></i></div><span class="snum" id="num-p5">5/5</span></div>
+    </div>
+
+    <div class="card" data-sev="dx">
+      <div class="fhead">
+        <span class="id-pill">DX-01 · P2</span>
+        <span class="sev sv-dx">Diagnostics &amp; Profiler</span>
+        <span>Multi-Span Fix-It Diagnostics, Error Explanations &amp; Built-In SVG/Chrome Flamegraph Profiler</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Files:</b> <code>src/diagnostics/mod.rs</code>, <code>src/modules/resolve.rs</code>, <code>src/semantic/mod.rs</code>, <code>src/vm/mod.rs</code>, <code>src/vm/prof_export.rs</code>, <code>src/cli.rs</code></div>
+        <div><b>Goal:</b> Instant feedback when something breaks or runs slow, without external profiler setup.</div>
+      </div>
+      <ul class="items" data-sec="p5">
+        <li><input type="checkbox" id="p5_1" checked><label for="p5_1"><b>Upgrade Compiler Diagnostics with Secondary Labels, "Did You Mean?" Suggestions &amp; Multi-Error Recovery:</b> Added <code>SecondaryLabel</code>, <code>FixIt</code>, bounded Levenshtein edit-distance identifier/type/field/method/module suggestions, secondary declaration spans on redefinition and call arity/type mismatches, <code>--error-format=json|human</code>, and multi-error recovery in <code>spid3r check</code>.</label></li>
+        <li><input type="checkbox" id="p5_2" checked><label for="p5_2"><b>Built-In CPU, Allocation &amp; GC Pause Flamegraph Profiler (<code>spid3r run --prof=flamegraph|json|folded|text</code> + <code>--prof-out</code>):</b> Added zero-dep <code>src/vm/prof_export.rs</code> emitting folded stack samples, standalone interactive HTML/SVG flamegraphs (hover tooltip, search filter, hotspot table), and Chrome DevTools / Perfetto / Speedscope Trace Event JSON with per-line container/closure alloc counts and YamGC minor/full pause deltas across VM &amp; AOT (<code>--native</code>).</label></li>
+      </ul>
+    </div>
+
+    <div class="card" data-sev="dx">
+      <div class="fhead">
+        <span class="id-pill">DX-02 · P2</span>
+        <span class="sev sv-dx">DAP Debugger, LSP &amp; CLI</span>
+        <span>VS Code Debug Adapter (<code>spid3r debug --dap</code>), LSP Inlay/Rename &amp; Project Scaffolds / Watch Mode</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Files:</b> <code>src/vm/debug.rs</code>, <code>src/vm/dap.rs</code>, <code>src/lsp/mod.rs</code>, <code>src/cli.rs</code>, <code>src/pkg/mod.rs</code>, <code>packaging/vscode/package.json</code>, <code>stdlib/http.matrix</code></div>
+        <div><b>Goal:</b> Turnkey IDE debugging, instant inner-loop watch testing, and 1-command project scaffolding.</div>
+      </div>
+      <ul class="items" data-sec="p5">
+        <li><input type="checkbox" id="p5_3" checked><label for="p5_3"><b>Add Debug Adapter Protocol Mode (<code>spid3r debug --dap</code>) &amp; Conditional Breakpoints:</b> Extended <code>src/vm/debug.rs</code> with conditional breakpoints (<code>break 42 if x &gt; 10</code>), implemented full zero-dep JSON-RPC DAP over stdio in <code>src/vm/dap.rs</code> (<code>initialize</code>, <code>launch</code>, <code>setBreakpoints</code> with <code>condition</code>, <code>configurationDone</code>, <code>threads</code>, <code>stackTrace</code>, <code>scopes</code>, <code>variables</code>, <code>evaluate</code>, <code>continue</code>/<code>next</code>/<code>stepIn</code>/<code>stepOut</code>, <code>disconnect</code>/<code>terminate</code>), and registered the <code>spid3r</code> debugger in <code>packaging/vscode/package.json</code>.</label></li>
+        <li><input type="checkbox" id="p5_4" checked><label for="p5_4"><b>LSP Productivity Upgrade (<code>src/lsp/mod.rs</code>):</b> Added <code>textDocument/signatureHelp</code> (<code>(</code> and <code>,</code> triggers with active parameter tracking), <code>textDocument/inlayHint</code> (inferred variable types &amp; call-site parameter names), <code>textDocument/prepareRename</code> alongside lexical <code>textDocument/rename</code>, and preferred quick-fix <code>textDocument/codeAction</code> entries directly from compiler <code>FixIt</code> diagnostics.</label></li>
+        <li><input type="checkbox" id="p5_5" checked><label for="p5_5"><b>CLI Inner-Loop Ergonomics (<code>init --template</code>, <code>--watch</code>, Parallel <code>test</code> &amp; Stdlib Helpers):</b> Added <code>spid3r init --template &lt;cli|http-api|gui-app|lib&gt;</code>, zero-dep polling/debounced <code>--watch</code> on <code>check</code>/<code>test</code>/<code>run</code>, parallel <code>spid3r test --jobs N</code> with <code>--filter</code> and <code>--format text|json|junit</code>, and ergonomic <code>stdlib/http.matrix</code> helpers (<code>http_json_ok</code>, <code>http_json_error</code>, <code>http_mime_type</code>, traversal-safe <code>http_serve_static</code> with SHA-256 <code>ETag</code> / <code>304 Not Modified</code> / <code>Cache-Control</code>).</label></li>
+      </ul>
+      <div class="callout" style="margin-top:10px;border-left-color:var(--green)">
+        <b>Phase 5 Verified Results (Windows Host, <code>wasm32</code>, &amp; Linux Docker <code>--cpus=8 --memory=1g</code>):</b>
+        <b><code>DX-01</code>:</b> Verified <code>--error-format=json</code> emitting <code>"labels"</code> + <code>"fix"</code> suggestions, Windows &amp; Linux standalone HTML/SVG flamegraphs (<code>4,876 B</code>), Chrome Trace JSON (<code>3,032 B</code> with <code>traceEvents</code>, <code>alloc_hotspot</code>, <code>gc</code>), and folded stacks.
+        <b><code>DX-02</code>:</b> Verified live stdio <code>spid3r debug --dap</code> (conditional breakpoint <code>i == 4</code> stopping at <code>total = 6</code>, evaluating <code>total + i == 10</code>, exiting <code>15</code>), live stdio <code>spid3r lsp</code> (<code>signatureHelp</code>, <code>inlayHint</code>, <code>prepareRename</code>, <code>FixIt</code> quick-fix), all 4 <code>init --template</code> scaffolds, parallel <code>spid3r test --jobs 2 --format json|junit</code>, and <code>http_serve_static</code> (<code>200</code>/<code>304</code>/<code>404</code>/<code>403</code>).
+        All gates green: <code>cargo fmt --check</code>, <code>check_unsafe_safety.py</code> (<b>14</b> allowlisted files, 0 new <code>unsafe</code>), <code>clippy</code> (<code>gui,native,tls</code> + <code>wasm32</code>, 0 warnings), <code>--no-default-features</code>, <b><code>414/414</code></b> <code>--lib</code>, <b><code>30/30</code></b> <code>lsp_tests</code>, <b><code>14/14</code></b> <code>audit_fixes</code>, <b><code>16/16</code></b> <code>bug_report_fixes</code>, rebuilt <code>web/spid3r.wasm</code>, <b><code>40/40</code></b> <code>verify_doc_claims.js</code>, <b><code>21/21</code></b> <code>verify_dev_snippets.js</code>, and <b><code>ALL_LINUX_PHASE5_E2E_PASSED</code></b>.
+      </div>
+      <div class="prompt-box">
+        <span>Next phase prompt: <code>Phase 6 /goal — execute Phase 6 (OPT-LOOP) continuous Spid3r vs Java Docker optimization &amp; stress loop from plan2.html</code></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- =================================================================== -->
+  <!-- PHASE 6: CONTINUOUS SPID3R VS JAVA DOCKER OPTIMIZATION LOOP -->
+  <!-- =================================================================== -->
+  <section class="phase" id="phase-6">
+    <div class="phase-head ph-cyan">
+      <div>
+        <div class="phase-title">Phase 6 — Continuous Spid3r vs Java Containerized Optimization &amp; Stress Loop (<code>OPT-LOOP</code>)</div>
+        <div class="phase-sub">Execute the iterative benchmark → profile → fix → test → rebuild → re-measure cycle (`new_plan.md §5–§6`) across all 5 Java frameworks until bottlenecks are eliminated and diminishing returns are proven with raw container evidence.</div>
+      </div>
+      <div class="phase-prog"><div class="sbar"><i id="bar-p6"></i></div><span class="snum" id="num-p6">0/0</span></div>
+    </div>
+
+    <div class="card" data-sev="java">
+      <div class="fhead">
+        <span class="id-pill">OPT-01 · P0</span>
+        <span class="sev sv-done">DONE · 4/4 VERIFIED</span>
+        <span>Iterative Profiling, Microservice Memory-Cap Showdown, Sustained Stress Soaks &amp; Before/After Evidence</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Competitors:</b> Java Netty, Java Vert.x, Java Undertow, Java ActiveJ, Java Spring Boot (all running in real Docker containers with identical CPU/memory cgroups)</div>
+        <div><b>Verified Results:</b> <code>1,286,146 req/s</code> KA c128 (#1 overall) · <code>4,117,175 req/s</code> pipe16 (<code>p99 0.635 ms</code> #1) · <code>65.5K–70.2K</code> NO-KA c32 / <code>155.9K–160.7K</code> c64 · <code>15.45 MiB</code> peak RSS (12.3×–33.6× smaller than Java) · sole survivor at <code>64 MiB</code> · <code>10,746,553</code> soak reqs (<code>0</code> errors).</div>
+      </div>
+      <ul class="items" data-sec="p6">
+        <li><input type="checkbox" id="p6_1" checked><label for="p6_1"><b>Run Multi-Round Iterative Hotspot Elimination (<code>OPT-1..OPT-5</code>):</b> Executed 5 data-backed optimization rounds in Docker: <code>OPT-1</code> AOT generic-entry raw scalar fast-path dispatch in <code>src/native/ir.rs</code> (<code>compute fib(28)</code> <code>516 → 8,871 req/s</code>, <b>17.2×</b> / <b>21.6×</b> vs Round 0); <code>OPT-2</code> tick-cached HTTP <code>Date:</code>, borrowed <code>Cow&lt;str&gt;</code> path lookup, worker-reused <code>hdr_scratch</code>, in-place <code>query_map</code>/<code>req_map</code> reuse, and accept+read fast path in <code>src/stdlib/net.rs</code>; <code>OPT-3</code> direct <code>Value::Cfn</code> + zero-alloc 2-arg/<code>map</code> dispatch in <code>src/native/rt.rs</code> + HTTP header-block reuse; <code>OPT-4</code> per-worker TLS <code>TL_RESP_POOL</code> &amp; <code>CompiledRouter::clone_for_worker()</code> cache-line isolation; <code>OPT-5</code> lock-free TLS slab stats &amp; O(k) <code>AOT_HEAP</code> rewind.</label></li>
+        <li><input type="checkbox" id="p6_2" checked><label for="p6_2"><b>Resource-Constrained Cloud/Microservice Cgroup Matrix (<code>64 MiB / 2 vCPU</code>, <code>256 MiB / 4 vCPU</code>, <code>1 GiB / 8 vCPU</code>, swap disabled):</b> At <code>64 MiB / 2 vCPU</code>, <b><code>spid3r-aot</code></b> (<code>4.27 MiB</code> peak, <code>446,386</code> plain / <code>382,134</code> JSON req/s) and <b><code>spid3r-vm</code></b> (<code>6.79 MiB</code> peak, <code>382,438</code> / <code>340,679</code> req/s) both ran cleanly while <b>all 5 Java stacks OOMKilled (exit 137)</b>! At <code>256 MiB / 4 vCPU</code>, <code>spid3r-aot</code> used <code>6.64 MiB</code> (<code>867K</code>/<code>746K req/s</code>) vs Java <code>85.7–245.5 MiB</code> (Spring Boot GC-thrashed). At <code>1 GiB / 8 vCPU</code>, <code>spid3r-aot</code> won <b>#1 overall</b> on <code>plaintext KA c128</code> (<code>1.286M</code>) and <code>pipe16 p99</code> (<code>0.635 ms</code>) with <code>15.45 MiB</code> peak RSS.</label></li>
+        <li><input type="checkbox" id="p6_3" checked><label for="p6_3"><b>10.75M-Request Sustained Soak, Chaos Resilience &amp; Bare <code>debian:trixie-slim</code> Audit (<code>run_soak_chaos.py</code>):</b> Served <b><code>10,746,553</code></b> requests (<code>6,574,998</code> KA <code>/json</code> @ <code>1.096M req/s</code>, <code>3,697,160</code> KA <code>/echo-json</code> POST @ <code>924K req/s</code>, <code>474,395</code> NO-KA @ <code>158K req/s</code>) with <b><code>0</code> errors</b>, flat <code>gc_live_cells()</code> (<code>11 → 20</code>), flat RSS (<code>4.07 → 18.28 MiB</code>), clean survival across 200 abrupt <code>SO_LINGER=0</code> RSTs, 50 slowloris sockets (<code>/health p50 = 0.329 ms</code>), 420 idle KA + active <code>/json</code> (<code>p50 = 0.332 ms</code>, <code>20/20</code> wake), 8-thread cyclic JSON/compute storm (<code>0</code> errors), and bare <code>debian:trixie-slim</code> <code>ldd</code> audit (<code>8</code> OS libs, <b><code>0</code></b> forbidden LLVM/Z3/Rust/Clang/stdc++ libs).</label></li>
+        <li><input type="checkbox" id="p6_4" checked><label for="p6_4"><b>Publish Complete Reproducible Artifacts &amp; Before/After Engineering Report:</b> Saved all raw JSON/CSV/MD artifacts (<code>round0_baseline</code>, <code>round1/1b/2</code>, <code>round3a..3e</code>, <code>round6_final_7stack</code>, <code>round6_cgroup_matrix</code>, <code>round6_soak_chaos</code>) in <code>tools/bench/java_vs_spid3r/results/</code> and published transparent head-to-head tables &amp; caveats in <code>docs/html/benchmark.html#sec-java-docker</code>, <code>docs/html/doc.html</code>, and <code>README.md</code>.</label></li>
+      </ul>
+      <div class="callout" style="margin-top:10px;border-left-color:var(--green)">
+        <b>Phase 6 Verified Results (Linux Docker <code>--cpus=2/4/8 --memory=64m/256m/1g</code> + Windows Host + <code>wasm32</code>):</b>
+        <b>Round 0 → Round 6 (<code>spid3r-aot</code>):</b> <code>plaintext KA c128</code> <code>248.8K → 1,286.1K req/s</code> (<b>5.17×</b>, #1 overall), <code>pipe16</code> <code>52.2K → 4,117.2K req/s</code> (<b>78.95×</b>, <code>p99 0.635 ms</code> #1), <code>json KA c64</code> <code>215.8K → 1,119.1K req/s</code> (<b>5.19×</b>), <code>echo-json POST</code> <code>156.5K → 941.4K req/s</code> (<b>6.01×</b>), <code>compute fib(28)</code> <code>410 → 8,842 req/s</code> (<b>21.57×</b>), <code>NO-KA c64</code> <code>51.6K → 155.9K req/s</code> (<b>3.02×</b>), Peak RSS <code>162.4 → 15.45 MiB</code> (<b>10.51×</b> reduction), and <code>strace</code> <code>setsockopt</code> <code>242,421 → 24</code> / <code>futex</code> <code>22,937 → 3</code>.
+        All Phase 6 verification checks green: <code>cargo fmt --check</code>, <code>check_unsafe_safety.py</code> (<b>14</b> allowlisted files), <code>clippy</code> (<code>gui,native,tls</code> + <code>wasm32</code>, 0 warnings), <code>--no-default-features</code>, <code>--lib</code> tests, <code>bench_report.py --verify-sync</code>, <code>verify_doc_claims.js</code>, and <code>verify_dev_snippets.js</code>.
+      </div>
+      <div class="prompt-box">
+        <span>Next phase prompt: <code>Phase 7 /goal — run all 12 final release sign-off gates (G1–G12) from plan2.html</code></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- =================================================================== -->
+  <!-- PHASE 7: COMPLETE FINAL RELEASE SIGN-OFF CHECKLIST (G1 - G12) -->
+  <!-- =================================================================== -->
+  <section class="phase" id="phase-7">
+    <div class="phase-head ph-green">
+      <div>
+        <div class="phase-title">Phase 7 — Complete Release Sign-Off &amp; Deep Standing Gates (<code>G1–G12</code>)</div>
+        <div class="phase-sub">Mandatory end-of-roadmap release verification checklist (modeled on <code>plan1.html</code> Phase 7 and expanded for Java Docker benchmarks + Cross-Platform GUI/Packaging). <b>Run once after all coding phases (Phases 0–6) are complete (`GR-3`).</b></div>
+      </div>
+      <div class="phase-prog"><div class="sbar"><i id="bar-p7"></i></div><span class="snum" id="num-p7">0/0</span></div>
+    </div>
+
+    <div class="card" data-sev="gate">
+      <div class="fhead">
+        <span class="id-pill">G1–G12 · Final Sign-Off</span>
+        <span class="sev sv-done">DONE · 12/12 VERIFIED</span>
+        <span>Complete release sign-off checklist (all 12 gates verified after Phases 0–6)</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Scope:</b> Consolidates every heavy verification gate deferred during active coding (`GR-3`), cross-engine equivalence, Stage 1/2/3 selfhost fixed-point parity, cross-platform GUI/installer verification, Java Docker parity, security probes, and mandatory doc sync.</div>
+        <div><b>Target Harnesses:</b> <code>tools/ci/</code>, <code>tools/selfhost/</code>, <code>tools/wasm/</code>, <code>tools/docs/</code>, <code>tools/release/</code>, <code>tools/bench/</code>, <code>tools/bench/java_vs_spid3r/</code></div>
+      </div>
+      <ul class="items" data-sec="p7">
+        <li><input type="checkbox" id="p7_1" checked><label for="p7_1"><b>G1 · Lint, Formatting &amp; Complete Feature Matrix:</b> Passed <code>cargo fmt --check</code>, <code>cargo clippy --all-targets --features native -- -D warnings</code>, <code>cargo clippy --all-targets --features gui,native,tls -- -D warnings</code>, <code>cargo clippy --target wasm32-unknown-unknown --lib --no-default-features -- -D warnings</code>, <code>cargo check --no-default-features --all-targets</code>, and <code>cargo tree --no-default-features --depth 1</code> (<b>0 warnings, 0 external core deps</b>).</label></li>
+        <li><input type="checkbox" id="p7_2" checked><label for="p7_2"><b>G2 · Full Rust Workspace Unit, Integration &amp; Doc-Test Suite:</b> Passed full <code>cargo test --features native</code> and <code>cargo test --features gui,native,tls</code> (including <code>414/414 --lib</code>, <code>4/4</code> doc-tests, and all integration targets — fixed concurrent TOCTOU memory-cap reservation in <code>src/value/gc.rs</code> + <code>src/budget.rs</code>, workspace member test summary in <code>src/cli.rs</code>, Android <code>.matrixc</code> assertion in <code>tests/tooling/bundle_tests.rs</code>, and <code>--prof</code> usage string assertions in <code>phase5_hardening.rs</code> / <code>profiler.rs</code>) — <b>0 failures</b>.</label></li>
+        <li><input type="checkbox" id="p7_3" checked><label for="p7_3"><b>G3 · Unsafe Allowlist &amp; Security Boundary Gate:</b> Passed <code>python tools/ci/check_unsafe_safety.py</code> — exact <b>14 allowlisted files</b> (<code>506</code> unsafe blocks, <code>526</code> <code>// SAFETY:</code> comments) and <b>zero <code>unsafe</code></b> in <code>src/vm/jit.rs</code>, <code>src/gui/</code>, <code>src/bundle.rs</code>, and <code>src/value/gc.rs</code>.</label></li>
+        <li><input type="checkbox" id="p7_4" checked><label for="p7_4"><b>G4 · Full <code>tools/ci/gate.sh</code> &amp; Cross-Engine Differential (<code>difftest.sh</code> + <code>native_diff.sh</code>):</b> Passed via Git Bash: <code>tools/ci/gate.sh</code> (<b><code>pass=10 fail=0 hang=0</code></b> across <code>default</code>/<code>gui</code>/<code>native</code>/<code>native+gui</code> + release build), <code>tools/ci/difftest.sh</code> (<b><code>ALL EXAMPLES MATCH (tree == vm == exec)</code></b>), and <code>tools/ci/native_diff.sh examples/*.matrix</code> (<b><code>23/23 PASS</code></b>, 0 fail).</label></li>
+        <li><input type="checkbox" id="p7_5" checked><label for="p7_5"><b>G5 · Stage 1 → Stage 2 → Stage 3 Selfhost Fixed-Point &amp; Corpus Parity:</b> Passed <code>corpus_manifest.py verify</code> (<b><code>137/137</code></b>), Stage 2 ↔ Stage 3 fixed point (identical <code>26,413,568 B</code> executables, 6 PE timestamp/checksum bytes only), <code>selfhost_semantic_parity.sh</code> (<b><code>136/136 ALL MATCH</code></b>), <code>selfhost_lower_parity.sh</code> (<b><code>123/123 ALL MATCH</code></b>), <code>selfhost_bootstrap_parity.sh</code> (<b><code>126/126 PASS</code></b>, <code>obj_match=113/113</code>, metadata <code>230/230 OK</code>), <code>selfhost_native_parity.sh</code> (<b><code>126/126 PASS</code></b>, metadata <code>115/115 OK</code>), and <code>R9-8</code> 1M-line lexer parity.</label></li>
+        <li><input type="checkbox" id="p7_6" checked><label for="p7_6"><b>G6 · WebAssembly (<code>wasm32</code>) Release, Browser GUI Bridge &amp; Playground Parity:</b> Rebuilt <code>wasm-release</code>, refreshed <code>web/spid3r.wasm</code> (<code>4,483,796 B</code>) &amp; <code>web/spid3r_wasm_data.js</code> (<code>5.70 MB</code>), and passed <code>test_wasm_runtime.js</code>, <code>test_playground_presets.js</code> (<b><code>25/25</code></b>), <code>test_wasm_embedded.js --against ...</code> (<b><code>25/25</code></b>), and <code>wasm_gui_bytecode_and_events_roundtrip</code>.</label></li>
+        <li><input type="checkbox" id="p7_7" checked><label for="p7_7"><b>G7 · Cross-Platform GUI, Single-Binary App &amp; Native OS Installer Gate:</b> Verified live with release <code>spid3r.exe</code>: (a) <code>--target desktop --single-file</code> (<code>8.80 MB</code>, PE subsystem=2 GUI, 0 source leak); (b) Windows NSIS (<code>.nsi</code>) &amp; MSIX (<code>AppxManifest.xml</code>); (c) macOS <code>.app</code> + <code>Info.plist</code> + <code>.icns</code> (<code>115,918 B</code>); (d) Linux pure-Rust <code>.deb</code> (<code>3.47 MB</code>, validated via <code>dpkg-deb --info</code> &amp; <code>-c</code> inside Linux Docker) + <code>AppDir</code>; (e) Android <code>app.matrixc</code> + <code>AndroidManifest.xml</code> (0 <code>.matrix</code> leak); and (f) <code>spid3r gui --dry-run</code> auto-sandbox + <code>gui::bridge::tests</code>.</label></li>
+        <li><input type="checkbox" id="p7_8" checked><label for="p7_8"><b>G8 · Spid3r vs Java Docker Suite &amp; Bare <code>debian:trixie-slim</code> Production Gate:</b> Verified live inside <code>64 MiB</code> swap-off bare <code>debian:trixie-slim</code> (<code>HTTP 200 ok</code>, <code>8</code> OS libs, <b>0 forbidden LLVM/Z3/Rust/Clang/stdc++ libs</b>) alongside Phase 6 verified artifacts (<code>1,286,146 req/s</code> KA c128 #1, <code>4,117,175 req/s</code> pipe16, <code>155.9K–160.7K</code> NO-KA c64, <code>2.02 MiB</code> idle / <code>15.45 MiB</code> peak RSS, sole survivor at <code>64 MiB</code>, and <code>10,746,553</code> soak reqs with <code>0</code> errors).</label></li>
+        <li><input type="checkbox" id="p7_9" checked><label for="p7_9"><b>G9 · Adversarial Security Probes &amp; Multithreaded GC/HTTP Stress Soaks:</b> Verified 16-point adversarial probe gate (<code>46/46 audit_v156_remediation</code>, <code>7/7 phase5_hardening</code>, <code>12/12 web_stack_tests</code>, <code>16/16 artifact_hardening</code>), live 100-task × 40 cyclic YamGC 2.0 nursery storm (<code>vm sum=4950 live=7</code>, <code>tree sum=4950 live=5</code>), and <code>SPID3R_INI</code> fail-closed pin (<code>exit 1</code>).</label></li>
+        <li><input type="checkbox" id="p7_10" checked><label for="p7_10"><b>G10 · Runtime Staticlib Integrity, Fresh-Install Parity &amp; 2-Pass <code>phase0_bench.py</code> (<code>GR-2</code>):</b> Passed <code>runtime_artifact.sh package</code> + <code>verify</code> + <code>spid3r verify-runtime</code> + 1-byte tamper <b><code>exit 4</code></b> proof, <code>install_parity_gate.py</code> (<b><code>16/16 PASS</code></b>), <code>spid3r bench --gate --compare</code> (<b><code>10/10 PASS</code></b>), and <code>phase0_bench.py --verify</code> / <code>--verify-selfhost</code> / live 2-pass <code>--measure --advisory</code> (<code>json</code> VM <code>39.17 ms</code> MAD <code>1.12%</code>, <code>json</code> AOT <code>21.48 ms</code> MAD <code>1.32%</code>, zero Tier-A regressions).</label></li>
+        <li><input type="checkbox" id="p7_11" checked><label for="p7_11"><b>G11 · Mandatory Official Documentation &amp; Benchmark Sync (<code>AGENTS.md §2 #8</code>):</b> Synced root <code>benchmark.html</code>, <code>docs/html/benchmark.html</code> (via <code>bench_report_render.py</code>), <code>docs/html/doc.html</code>, <code>README.md</code>, <code>SECURITY.md</code>, <code>docs/BUILDING.md</code>, and <code>plan2.html</code>; passed <code>bench_report.py --verify-sync</code> (<code>20/20</code>), <code>verify_doc_claims.js</code> (<code>40/40</code>, <code>0</code> failures), and <code>verify_dev_snippets.js</code> (<code>21/21</code>, <code>0</code> errors, <code>0</code> broken links).</label></li>
+        <li><input type="checkbox" id="p7_12" checked><label for="p7_12"><b>G12 · Clean Working Tree &amp; Release Sign-Off Audit:</b> Verified zero stray binaries in <code>selfhost/</code> (<code>main_native.exe</code>, <code>llvm_min.exe</code>, <code>spid3r_main.o</code>) or root, confirmed clean <code>git status</code>, and presented complete G1–G12 sign-off evidence to the owner (no commit/push performed without owner approval per <code>AGENTS.md §7 #4</code>).</label></li>
+      </ul>
+      <div class="callout" style="margin-top:10px;border-left-color:var(--green)">
+        <b>PHASE 7 FINAL RELEASE SIGN-OFF: ALL 12 GATES (G1–G12) PASSED (0 FAILURES) · ROADMAP 100% COMPLETE!</b>
+        Every phase (Phases 0–7) and every standing gate across Windows host, <code>wasm32</code>, Stage 1→2→3 selfhost, cross-platform GUI/packagers, and Linux Docker vs Java 21 is verified with zero skipped checks and zero regressions. Ready for owner review and commit/tag whenever requested.
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span><code>plan2.html</code> · Architected 2026-12-06 · Builds on verified <code>plan.html</code> + <code>plan1.html</code> + <code>new_plan.md</code> + Cross-Platform GUI/Packaging</span>
+    <span>Code-verified against <code>spid3r</code> v1.5.6 workspace · Checkbox state persisted locally (<code>spid3r_plan2_checks_v1</code>)</span>
+  </footer>
+
+</div>
+
+<script>
+(function () {
+  var KEY = 'spid3r_plan2_checks_v1';
+  var THEME_KEY = 'spid3r-plan2-theme';
+  var boxes = [].slice.call(document.querySelectorAll('.items input[type="checkbox"]'));
+  var cards = [].slice.call(document.querySelectorAll('.card[data-sev]'));
+  var fbtns = [].slice.call(document.querySelectorAll('.fbtn'));
+  var state = {};
+
+  try { state = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (_) { state = {}; }
+  function save() { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (_) {} }
+
+  function refresh() {
+    var secs = {};
+    boxes.forEach(function (b) {
+      var ul = b.closest('.items');
+      var sec = ul ? ul.getAttribute('data-sec') : 'other';
+      secs[sec] = secs[sec] || [0, 0];
+      secs[sec][1]++;
+      if (b.checked) secs[sec][0]++;
+      var li = b.closest('li');
+      if (li) li.classList.toggle('done', b.checked);
+    });
+    var done = 0, total = 0;
+    Object.keys(secs).forEach(function (s) {
+      var d = secs[s][0], t = secs[s][1];
+      done += d; total += t;
+      var bar = document.getElementById('bar-' + s);
+      var num = document.getElementById('num-' + s);
+      if (bar) bar.style.width = (t ? (100 * d / t) : 0) + '%';
+      if (num) num.textContent = d + '/' + t;
+    });
+    var pct = total ? Math.round(100 * done / total) : 0;
+    document.getElementById('gfill').style.width = (total ? (100 * done / total) : 0) + '%';
+    document.getElementById('gnum').textContent = done + ' / ' + total + ' steps done (' + pct + '%)';
+  }
+
+  boxes.forEach(function (b) {
+    b.checked = b.defaultChecked || !!state[b.id];
+    b.addEventListener('change', function () {
+      state[b.id] = b.checked;
+      save();
+      refresh();
+    });
+  });
+
+  fbtns.forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var f = btn.getAttribute('data-filter');
+      fbtns.forEach(function (x) { x.classList.toggle('active', x === btn); });
+      cards.forEach(function (c) {
+        var sev = c.getAttribute('data-sev');
+        c.classList.toggle('hidden', f !== 'all' && sev !== f);
+      });
+    });
+  });
+
+  document.getElementById('themeBtn').addEventListener('click', function () {
+    var cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', cur);
+    try { localStorage.setItem(THEME_KEY, cur); } catch (_) {}
+  });
+
+  document.getElementById('resetBtn').addEventListener('click', function () {
+    if (!confirm('Reset manual checkboxes in plan2.html?')) return;
+    state = {};
+    save();
+    boxes.forEach(function (b) { b.checked = b.defaultChecked; });
+    refresh();
+  });
+
+  refresh();
+})();
+</script>
+</body>
+</html>

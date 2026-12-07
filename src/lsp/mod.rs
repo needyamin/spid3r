@@ -1055,6 +1055,568 @@ fn references_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
     Json::Arr(locs)
 }
 
+fn prepare_rename_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
+    let uri = uri_of(params);
+    let doc = match docs.get(&uri) {
+        Some(d) => d,
+        None => return Json::Null,
+    };
+    let pos = position_of(params, &doc.text);
+    let (name, span) = match ident_at(doc, pos) {
+        Some(x) => x,
+        None => return Json::Null,
+    };
+    if resolve(doc, &name, pos).is_none() {
+        return Json::Null;
+    }
+    Json::Obj(vec![
+        ("range".into(), span_range(&doc.text, &span)),
+        ("placeholder".into(), Json::Str(name)),
+    ])
+}
+
+/// Format one function parameter for signature help labels.
+fn format_param_label(p: &ast::Param) -> String {
+    match p.ty.as_deref() {
+        Some(t) => format!("{}: {}", p.name, type_str(&Some(t.clone()))),
+        None => p.name.clone(),
+    }
+}
+
+/// Find the enclosing unclosed function/method/constructor call around `pos`
+/// and return `(callee_name, is_method_call, is_new_call, active_param_index)`.
+fn enclosing_call_context(doc: &Doc, pos: Pos) -> Option<(String, bool, bool, usize)> {
+    let off = byte_offset(&doc.text, pos);
+    // Find the last token whose start byte is <= cursor offset.
+    let mut end_idx = 0usize;
+    for (i, (s, _e)) in doc.ranges.iter().enumerate() {
+        if *s < off {
+            end_idx = i + 1;
+        } else {
+            break;
+        }
+    }
+    let mut paren_depth: i32 = 0;
+    let mut bracket_depth: i32 = 0;
+    let mut brace_depth: i32 = 0;
+    let mut commas: usize = 0;
+    let mut open_lparen_idx: Option<usize> = None;
+
+    for i in (0..end_idx).rev() {
+        match &doc.tokens[i].kind {
+            TokenKind::RParen => paren_depth += 1,
+            TokenKind::LParen => {
+                if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+                    open_lparen_idx = Some(i);
+                    break;
+                }
+                paren_depth -= 1;
+            }
+            TokenKind::RBracket => bracket_depth += 1,
+            TokenKind::LBracket => bracket_depth = (bracket_depth - 1).max(0),
+            TokenKind::RBrace => brace_depth += 1,
+            TokenKind::LBrace => brace_depth = (brace_depth - 1).max(0),
+            TokenKind::Comma if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                commas += 1;
+            }
+            _ => {}
+        }
+    }
+    let lparen_idx = open_lparen_idx?;
+    if lparen_idx == 0 {
+        return None;
+    }
+    let callee_idx = lparen_idx - 1;
+    let name = match &doc.tokens[callee_idx].kind {
+        TokenKind::Ident(s) => s.clone(),
+        _ => return None,
+    };
+    let is_method = callee_idx > 0 && matches!(doc.tokens[callee_idx - 1].kind, TokenKind::Dot);
+    let is_new = callee_idx > 0
+        && matches!(
+            doc.tokens[callee_idx - 1].kind,
+            TokenKind::Kw(crate::lexer::token::Keyword::New)
+        );
+    Some((name, is_method, is_new, commas))
+}
+
+/// `textDocument/signatureHelp` — parameter hints at call sites.
+fn signature_help_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
+    let uri = uri_of(params);
+    let doc = match docs.get(&uri) {
+        Some(d) => d,
+        None => return Json::Null,
+    };
+    let pos = position_of(params, &doc.text);
+    let (callee, is_method, is_new, active_param) = match enclosing_call_context(doc, pos) {
+        Some(c) => c,
+        None => return Json::Null,
+    };
+
+    let mut sigs: Vec<Json> = Vec::new();
+    let build_sig = |f: &ast::FnProto, skip_self: bool| -> Json {
+        let visible_params: Vec<&ast::Param> = f
+            .params
+            .iter()
+            .filter(|p| !(skip_self && p.name == "self"))
+            .collect();
+        let param_labels: Vec<String> = visible_params
+            .iter()
+            .map(|p| format_param_label(p))
+            .collect();
+        let ret = f
+            .ret
+            .as_ref()
+            .map(|r| format!(" -> {}", type_str(&Some((**r).clone()))))
+            .unwrap_or_default();
+        let display_name = if is_new {
+            callee.as_str()
+        } else {
+            f.name.as_deref().unwrap_or(callee.as_str())
+        };
+        let label = format!("fn {}({}){}", display_name, param_labels.join(", "), ret);
+        let params_json: Vec<Json> = param_labels
+            .iter()
+            .map(|pl| Json::Obj(vec![("label".into(), Json::Str(pl.clone()))]))
+            .collect();
+        let mut fields = vec![
+            ("label".into(), Json::Str(label)),
+            ("parameters".into(), Json::Arr(params_json)),
+        ];
+        if let Some(d) = doc_above(&f.span, &doc.comments) {
+            fields.push(("documentation".into(), Json::Str(d)));
+        }
+        Json::Obj(fields)
+    };
+
+    for s in &doc.program.stmts {
+        match s {
+            Stmt::Fn(f) if !is_method && !is_new && f.name.as_deref() == Some(callee.as_str()) => {
+                sigs.push(build_sig(f, false));
+            }
+            Stmt::Class(c) if is_new && c.name == callee => {
+                for m in &c.methods {
+                    if m.name.as_deref() == Some("new") {
+                        sigs.push(build_sig(m, true));
+                    }
+                }
+            }
+            Stmt::Class(c) if is_method => {
+                for m in &c.methods {
+                    if m.name.as_deref() == Some(callee.as_str()) {
+                        sigs.push(build_sig(m, true));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if sigs.is_empty() {
+        return Json::Null;
+    }
+    Json::Obj(vec![
+        ("signatures".into(), Json::Arr(sigs)),
+        ("activeSignature".into(), Json::Int(0)),
+        ("activeParameter".into(), Json::Int(active_param as i64)),
+    ])
+}
+
+/// Infer a simple display type string for inlay type hints on unannotated `let`/`const`.
+fn infer_simple_expr_type(expr: &Expr, fn_returns: &HashMap<String, String>) -> Option<String> {
+    match expr {
+        Expr::Int(_, _) => Some("int".to_string()),
+        Expr::Float(_, _) => Some("float".to_string()),
+        Expr::Str(_, _) => Some("string".to_string()),
+        Expr::Bool(_, _) => Some("bool".to_string()),
+        Expr::List(_, _) => Some("list".to_string()),
+        Expr::New { class, .. } => Some(class.clone()),
+        Expr::Call { callee, .. } => {
+            if let Expr::Ident(name, _) = callee.as_ref() {
+                if name == "map" {
+                    return Some("map".to_string());
+                }
+                if name == "set" {
+                    return Some("set".to_string());
+                }
+                if let Some(ret) = fn_returns.get(name) {
+                    if !ret.is_empty() {
+                        return Some(ret.clone());
+                    }
+                }
+            }
+            None
+        }
+        Expr::Binary { op, l, r, .. } => match op {
+            ast::BinOp::Eq
+            | ast::BinOp::Ne
+            | ast::BinOp::Lt
+            | ast::BinOp::Le
+            | ast::BinOp::Gt
+            | ast::BinOp::Ge => Some("bool".to_string()),
+            ast::BinOp::Add => {
+                let lt = infer_simple_expr_type(l, fn_returns);
+                let rt = infer_simple_expr_type(r, fn_returns);
+                if lt.as_deref() == Some("string") || rt.as_deref() == Some("string") {
+                    Some("string".to_string())
+                } else if lt.as_deref() == Some("float") || rt.as_deref() == Some("float") {
+                    Some("float".to_string())
+                } else if lt.as_deref() == Some("int") && rt.as_deref() == Some("int") {
+                    Some("int".to_string())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        Expr::Logical { .. } => Some("bool".to_string()),
+        _ => None,
+    }
+}
+
+fn lsp_pos(text: &str, line_1based: u32, char_col_0based: u32) -> Json {
+    let line = line_1based.saturating_sub(1);
+    let utf16_col = char_to_utf16_col(line_at(text, line), char_col_0based);
+    Json::Obj(vec![
+        ("line".into(), Json::Int(i64::from(line))),
+        ("character".into(), Json::Int(i64::from(utf16_col))),
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_inlay_hints_expr(
+    expr: &Expr,
+    doc: &Doc,
+    from_line: u32,
+    to_line: u32,
+    fn_params: &HashMap<String, Vec<String>>,
+    fn_returns: &HashMap<String, String>,
+    out: &mut Vec<Json>,
+) {
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            collect_inlay_hints_expr(callee, doc, from_line, to_line, fn_params, fn_returns, out);
+            if let Expr::Ident(fname, _) = callee.as_ref() {
+                if let Some(pnames) = fn_params.get(fname) {
+                    for (arg, pname) in args.iter().zip(pnames.iter()) {
+                        if pname == "self" || pname.starts_with('_') {
+                            continue;
+                        }
+                        if matches!(arg, Expr::NamedArg { .. }) {
+                            continue;
+                        }
+                        if let Expr::Ident(aname, _) = arg {
+                            if aname == pname {
+                                continue;
+                            }
+                        }
+                        let sp = arg.span();
+                        let line0 = sp.line.saturating_sub(1);
+                        if line0 >= from_line && line0 <= to_line {
+                            out.push(Json::Obj(vec![
+                                (
+                                    "position".into(),
+                                    lsp_pos(&doc.text, sp.line, sp.col.saturating_sub(1)),
+                                ),
+                                ("label".into(), Json::Str(format!("{}:", pname))),
+                                ("kind".into(), Json::Int(2)), // Parameter
+                                ("paddingLeft".into(), Json::Bool(false)),
+                                ("paddingRight".into(), Json::Bool(true)),
+                            ]));
+                        }
+                    }
+                }
+            }
+            for a in args {
+                collect_inlay_hints_expr(a, doc, from_line, to_line, fn_params, fn_returns, out);
+            }
+        }
+        Expr::Method { object, args, .. } => {
+            collect_inlay_hints_expr(object, doc, from_line, to_line, fn_params, fn_returns, out);
+            for a in args {
+                collect_inlay_hints_expr(a, doc, from_line, to_line, fn_params, fn_returns, out);
+            }
+        }
+        Expr::New { args, .. } => {
+            for a in args {
+                collect_inlay_hints_expr(a, doc, from_line, to_line, fn_params, fn_returns, out);
+            }
+        }
+        Expr::Binary { l, r, .. } | Expr::Logical { l, r, .. } | Expr::Coalesce { l, r, .. } => {
+            collect_inlay_hints_expr(l, doc, from_line, to_line, fn_params, fn_returns, out);
+            collect_inlay_hints_expr(r, doc, from_line, to_line, fn_params, fn_returns, out);
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Await(expr, _)
+        | Expr::Propagate(expr, _)
+        | Expr::NamedArg { value: expr, .. }
+        | Expr::Spawn { callable: expr, .. }
+        | Expr::Field { object: expr, .. }
+        | Expr::OptField { object: expr, .. } => {
+            collect_inlay_hints_expr(expr, doc, from_line, to_line, fn_params, fn_returns, out);
+        }
+        Expr::Assign { target, value, .. } => {
+            collect_inlay_hints_expr(target, doc, from_line, to_line, fn_params, fn_returns, out);
+            collect_inlay_hints_expr(value, doc, from_line, to_line, fn_params, fn_returns, out);
+        }
+        Expr::Index { object, index, .. } => {
+            collect_inlay_hints_expr(object, doc, from_line, to_line, fn_params, fn_returns, out);
+            collect_inlay_hints_expr(index, doc, from_line, to_line, fn_params, fn_returns, out);
+        }
+        Expr::List(items, _) => {
+            for item in items {
+                collect_inlay_hints_expr(item, doc, from_line, to_line, fn_params, fn_returns, out);
+            }
+        }
+        Expr::Fn(f) => {
+            for s in &f.body.stmts {
+                collect_inlay_hints_stmt(s, doc, from_line, to_line, fn_params, fn_returns, out);
+            }
+        }
+        Expr::If {
+            cond, then, els, ..
+        } => {
+            collect_inlay_hints_expr(cond, doc, from_line, to_line, fn_params, fn_returns, out);
+            for s in &then.stmts {
+                collect_inlay_hints_stmt(s, doc, from_line, to_line, fn_params, fn_returns, out);
+            }
+            if let Some(b) = els {
+                for s in &b.stmts {
+                    collect_inlay_hints_stmt(
+                        s, doc, from_line, to_line, fn_params, fn_returns, out,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_inlay_hints_stmt(
+    stmt: &Stmt,
+    doc: &Doc,
+    from_line: u32,
+    to_line: u32,
+    fn_params: &HashMap<String, Vec<String>>,
+    fn_returns: &HashMap<String, String>,
+    out: &mut Vec<Json>,
+) {
+    match stmt {
+        Stmt::Let {
+            name,
+            ty,
+            value: Some(init),
+            span,
+            ..
+        } => {
+            let line0 = span.line.saturating_sub(1);
+            if ty.is_none() && line0 >= from_line && line0 <= to_line {
+                if let Some(inferred) = infer_simple_expr_type(init, fn_returns) {
+                    if let Some(tok) = find_ident_token(&doc.tokens, name, span) {
+                        let end_col = tok.span.col.saturating_sub(1) + tok.span.len;
+                        out.push(Json::Obj(vec![
+                            (
+                                "position".into(),
+                                lsp_pos(&doc.text, tok.span.line, end_col),
+                            ),
+                            ("label".into(), Json::Str(format!(": {}", inferred))),
+                            ("kind".into(), Json::Int(1)), // Type
+                            ("paddingLeft".into(), Json::Bool(false)),
+                            ("paddingRight".into(), Json::Bool(false)),
+                        ]));
+                    }
+                }
+            }
+            collect_inlay_hints_expr(init, doc, from_line, to_line, fn_params, fn_returns, out);
+        }
+        Stmt::Const {
+            name,
+            ty,
+            value,
+            span,
+            ..
+        } => {
+            let line0 = span.line.saturating_sub(1);
+            if ty.is_none() && line0 >= from_line && line0 <= to_line {
+                if let Some(inferred) = infer_simple_expr_type(value, fn_returns) {
+                    if let Some(tok) = find_ident_token(&doc.tokens, name, span) {
+                        let end_col = tok.span.col.saturating_sub(1) + tok.span.len;
+                        out.push(Json::Obj(vec![
+                            (
+                                "position".into(),
+                                lsp_pos(&doc.text, tok.span.line, end_col),
+                            ),
+                            ("label".into(), Json::Str(format!(": {}", inferred))),
+                            ("kind".into(), Json::Int(1)), // Type
+                            ("paddingLeft".into(), Json::Bool(false)),
+                            ("paddingRight".into(), Json::Bool(false)),
+                        ]));
+                    }
+                }
+            }
+            collect_inlay_hints_expr(value, doc, from_line, to_line, fn_params, fn_returns, out);
+        }
+        Stmt::Fn(f) => {
+            for s in &f.body.stmts {
+                collect_inlay_hints_stmt(s, doc, from_line, to_line, fn_params, fn_returns, out);
+            }
+        }
+        Stmt::Class(c) => {
+            for m in &c.methods {
+                for s in &m.body.stmts {
+                    collect_inlay_hints_stmt(
+                        s, doc, from_line, to_line, fn_params, fn_returns, out,
+                    );
+                }
+            }
+        }
+        Stmt::If {
+            cond,
+            then,
+            elifs,
+            els,
+            ..
+        } => {
+            collect_inlay_hints_expr(cond, doc, from_line, to_line, fn_params, fn_returns, out);
+            for s in &then.stmts {
+                collect_inlay_hints_stmt(s, doc, from_line, to_line, fn_params, fn_returns, out);
+            }
+            for (c, b) in elifs {
+                collect_inlay_hints_expr(c, doc, from_line, to_line, fn_params, fn_returns, out);
+                for s in &b.stmts {
+                    collect_inlay_hints_stmt(
+                        s, doc, from_line, to_line, fn_params, fn_returns, out,
+                    );
+                }
+            }
+            if let Some(b) = els {
+                for s in &b.stmts {
+                    collect_inlay_hints_stmt(
+                        s, doc, from_line, to_line, fn_params, fn_returns, out,
+                    );
+                }
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            collect_inlay_hints_expr(cond, doc, from_line, to_line, fn_params, fn_returns, out);
+            for s in &body.stmts {
+                collect_inlay_hints_stmt(s, doc, from_line, to_line, fn_params, fn_returns, out);
+            }
+        }
+        Stmt::ForIn { iter, body, .. } => {
+            collect_inlay_hints_expr(iter, doc, from_line, to_line, fn_params, fn_returns, out);
+            for s in &body.stmts {
+                collect_inlay_hints_stmt(s, doc, from_line, to_line, fn_params, fn_returns, out);
+            }
+        }
+        Stmt::ForC {
+            init,
+            cond,
+            post,
+            body,
+            ..
+        } => {
+            collect_inlay_hints_stmt(init, doc, from_line, to_line, fn_params, fn_returns, out);
+            collect_inlay_hints_expr(cond, doc, from_line, to_line, fn_params, fn_returns, out);
+            collect_inlay_hints_expr(post, doc, from_line, to_line, fn_params, fn_returns, out);
+            for s in &body.stmts {
+                collect_inlay_hints_stmt(s, doc, from_line, to_line, fn_params, fn_returns, out);
+            }
+        }
+        Stmt::Block(b) => {
+            for s in &b.stmts {
+                collect_inlay_hints_stmt(s, doc, from_line, to_line, fn_params, fn_returns, out);
+            }
+        }
+        Stmt::Try {
+            body,
+            catch,
+            finally,
+            ..
+        } => {
+            for s in &body.stmts {
+                collect_inlay_hints_stmt(s, doc, from_line, to_line, fn_params, fn_returns, out);
+            }
+            if let Some(c) = catch {
+                for s in &c.body.stmts {
+                    collect_inlay_hints_stmt(
+                        s, doc, from_line, to_line, fn_params, fn_returns, out,
+                    );
+                }
+            }
+            if let Some(f) = finally {
+                for s in &f.stmts {
+                    collect_inlay_hints_stmt(
+                        s, doc, from_line, to_line, fn_params, fn_returns, out,
+                    );
+                }
+            }
+        }
+        Stmt::Return { value: Some(v), .. } | Stmt::Throw { value: v, .. } | Stmt::Expr(v) => {
+            collect_inlay_hints_expr(v, doc, from_line, to_line, fn_params, fn_returns, out);
+        }
+        Stmt::Spawn { callable, .. } => {
+            collect_inlay_hints_expr(
+                callable, doc, from_line, to_line, fn_params, fn_returns, out,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// `textDocument/inlayHint` — inferred variable type hints & call-site parameter names.
+fn inlay_hint_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
+    let uri = uri_of(params);
+    let doc = match docs.get(&uri) {
+        Some(d) => d,
+        None => return Json::Arr(vec![]),
+    };
+    let (from_line, to_line) = match params.get("range") {
+        Some(r) => (
+            r.get("start")
+                .and_then(|s| s.get("line"))
+                .and_then(|l| l.as_i())
+                .unwrap_or(0)
+                .max(0) as u32,
+            r.get("end")
+                .and_then(|s| s.get("line"))
+                .and_then(|l| l.as_i())
+                .unwrap_or(i64::from(u32::MAX))
+                .max(0) as u32,
+        ),
+        None => (0, u32::MAX),
+    };
+    let mut fn_params: HashMap<String, Vec<String>> = HashMap::new();
+    let mut fn_returns: HashMap<String, String> = HashMap::new();
+    for s in &doc.program.stmts {
+        if let Stmt::Fn(f) = s {
+            if let Some(name) = &f.name {
+                fn_params.insert(
+                    name.clone(),
+                    f.params.iter().map(|p| p.name.clone()).collect(),
+                );
+                if let Some(ret) = &f.ret {
+                    fn_returns.insert(name.clone(), type_str(&Some((**ret).clone())));
+                }
+            }
+        }
+    }
+    let mut hints = Vec::new();
+    for s in &doc.program.stmts {
+        collect_inlay_hints_stmt(
+            s,
+            doc,
+            from_line,
+            to_line,
+            &fn_params,
+            &fn_returns,
+            &mut hints,
+        );
+    }
+    Json::Arr(hints)
+}
+
 fn rename_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
     let uri = uri_of(params);
     let doc = match docs.get(&uri) {
@@ -1842,6 +2404,21 @@ fn code_actions_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
         if line < from || line > to {
             continue;
         }
+        // Structured compiler FixIt hints (e.g. typo replacement for unknown
+        // identifier/type/field/method).
+        if let Some(fix) = d.fix() {
+            actions.push(Json::Obj(vec![
+                ("title".into(), Json::Str(fix.title.clone())),
+                ("kind".into(), Json::Str("quickfix".into())),
+                ("isPreferred".into(), Json::Bool(true)),
+                ("diagnostics".into(), Json::Arr(vec![diagnostic_of(doc, d)])),
+                (
+                    "edit".into(),
+                    one_edit(&uri, span_range(&doc.text, &fix.span), &fix.replacement),
+                ),
+            ]));
+        }
+
         let msg = d.message.as_str();
 
         if let Some(name) = msg
@@ -1937,7 +2514,18 @@ fn capabilities() -> Json {
                 ("hoverProvider".into(), Json::Bool(true)),
                 ("definitionProvider".into(), Json::Bool(true)),
                 ("referencesProvider".into(), Json::Bool(true)),
-                ("renameProvider".into(), Json::Bool(true)),
+                (
+                    "renameProvider".into(),
+                    Json::Obj(vec![("prepareProvider".into(), Json::Bool(true))]),
+                ),
+                (
+                    "signatureHelpProvider".into(),
+                    Json::Obj(vec![(
+                        "triggerCharacters".into(),
+                        Json::Arr(vec![Json::Str("(".into()), Json::Str(",".into())]),
+                    )]),
+                ),
+                ("inlayHintProvider".into(), Json::Bool(true)),
                 ("documentSymbolProvider".into(), Json::Bool(true)),
                 (
                     "completionProvider".into(),
@@ -2085,9 +2673,24 @@ pub fn cmd_lsp() -> i32 {
                     send_result(&mut out, &id, references_result(&docs, &params));
                 }
             }
+            "textDocument/prepareRename" => {
+                if is_request {
+                    send_result(&mut out, &id, prepare_rename_result(&docs, &params));
+                }
+            }
             "textDocument/rename" => {
                 if is_request {
                     send_result(&mut out, &id, rename_result(&docs, &params));
+                }
+            }
+            "textDocument/signatureHelp" => {
+                if is_request {
+                    send_result(&mut out, &id, signature_help_result(&docs, &params));
+                }
+            }
+            "textDocument/inlayHint" => {
+                if is_request {
+                    send_result(&mut out, &id, inlay_hint_result(&docs, &params));
                 }
             }
             "textDocument/documentSymbol" => {
@@ -2194,5 +2797,153 @@ mod tests {
         let doc = analyze("fn main() {\n  let x = ;\n}\n");
         assert_eq!(doc.diags.len(), 1);
         assert!(!doc.diags[0].message.is_empty());
+    }
+
+    #[test]
+    fn dx02_signature_help_inlay_hints_prepare_rename_and_fixit_code_action() {
+        let src = concat!(
+            "/// Adds two integers.\n",
+            "fn add(left: int, right: int) -> int {\n",
+            "    return left + right;\n",
+            "}\n",
+            "fn main() -> int {\n",
+            "    let sum = add(10, 20);\n",
+            "    return sum;\n",
+            "}\n",
+        );
+        let uri = "file:///dx02.matrix".to_string();
+        let mut docs = HashMap::new();
+        docs.insert(uri.clone(), analyze(src));
+
+        // 1. signatureHelp on second argument (`add(10, 20)` -> activeParameter == 1)
+        let sig_params = Json::Obj(vec![
+            (
+                "textDocument".into(),
+                Json::Obj(vec![("uri".into(), Json::Str(uri.clone()))]),
+            ),
+            (
+                "position".into(),
+                Json::Obj(vec![
+                    ("line".into(), Json::Int(5)),
+                    ("character".into(), Json::Int(22)),
+                ]),
+            ),
+        ]);
+        let sig = signature_help_result(&docs, &sig_params);
+        assert_eq!(sig.get("activeParameter").and_then(|v| v.as_i()), Some(1));
+        let sigs = sig.get("signatures").and_then(|v| v.arr()).unwrap();
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(
+            sigs[0].get("label").and_then(|v| v.as_str()),
+            Some("fn add(left: int, right: int) -> int")
+        );
+
+        // 2. inlayHint produces both type hint (`: int` on `let sum`) and parameter hints (`left:`, `right:`)
+        let hint_params = Json::Obj(vec![
+            (
+                "textDocument".into(),
+                Json::Obj(vec![("uri".into(), Json::Str(uri.clone()))]),
+            ),
+            (
+                "range".into(),
+                Json::Obj(vec![
+                    (
+                        "start".into(),
+                        Json::Obj(vec![
+                            ("line".into(), Json::Int(0)),
+                            ("character".into(), Json::Int(0)),
+                        ]),
+                    ),
+                    (
+                        "end".into(),
+                        Json::Obj(vec![
+                            ("line".into(), Json::Int(10)),
+                            ("character".into(), Json::Int(0)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        let hints = inlay_hint_result(&docs, &hint_params);
+        let hint_arr = hints.arr().unwrap();
+        let labels: Vec<&str> = hint_arr
+            .iter()
+            .filter_map(|h| h.get("label").and_then(|l| l.as_str()))
+            .collect();
+        assert!(
+            labels.contains(&": int"),
+            "expected type hint, got {:?}",
+            labels
+        );
+        assert!(
+            labels.contains(&"left:"),
+            "expected param hint left:, got {:?}",
+            labels
+        );
+        assert!(
+            labels.contains(&"right:"),
+            "expected param hint right:, got {:?}",
+            labels
+        );
+
+        // 3. prepareRename on `sum` returns range + placeholder `"sum"`
+        let prep_params = Json::Obj(vec![
+            (
+                "textDocument".into(),
+                Json::Obj(vec![("uri".into(), Json::Str(uri.clone()))]),
+            ),
+            (
+                "position".into(),
+                Json::Obj(vec![
+                    ("line".into(), Json::Int(6)),
+                    ("character".into(), Json::Int(12)),
+                ]),
+            ),
+        ]);
+        let prep = prepare_rename_result(&docs, &prep_params);
+        assert_eq!(
+            prep.get("placeholder").and_then(|v| v.as_str()),
+            Some("sum")
+        );
+
+        // 4. codeAction surfaces structured FixIt from semantic typo suggestion
+        let typo_src = "fn main() -> int {\n    let counter = 1;\n    return countr;\n}\n";
+        let typo_uri = "file:///typo.matrix".to_string();
+        docs.insert(typo_uri.clone(), analyze(typo_src));
+        let ca_params = Json::Obj(vec![
+            (
+                "textDocument".into(),
+                Json::Obj(vec![("uri".into(), Json::Str(typo_uri.clone()))]),
+            ),
+            (
+                "range".into(),
+                Json::Obj(vec![
+                    (
+                        "start".into(),
+                        Json::Obj(vec![
+                            ("line".into(), Json::Int(2)),
+                            ("character".into(), Json::Int(0)),
+                        ]),
+                    ),
+                    (
+                        "end".into(),
+                        Json::Obj(vec![
+                            ("line".into(), Json::Int(2)),
+                            ("character".into(), Json::Int(20)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        let actions = code_actions_result(&docs, &ca_params);
+        let act_arr = actions.arr().unwrap();
+        assert!(
+            act_arr.iter().any(|a| a
+                .get("title")
+                .and_then(|t| t.as_str())
+                .is_some_and(|t| t.contains("counter"))),
+            "expected FixIt quickfix for 'counter', got {:?}",
+            act_arr.len()
+        );
     }
 }

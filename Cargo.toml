@@ -1,6 +1,6 @@
 [package]
 name = "spid3r"
-version = "1.5.6"
+version = "1.6.0"
 edition = "2021"
 # MSRV: the toolchain is pinned in rust-toolchain.toml and ci.yml.
 rust-version = "1.98"
@@ -44,6 +44,14 @@ path = "src/spkg_main.rs"
 [[bin]]
 name = "spid3r-control"
 path = "src/control_main.rs"
+required-features = ["gui"]
+
+# Slim, LLVM-free standalone GUI runner stub used by `spid3r bundle --target desktop --single-file`
+# (and native app/installer packagers). Built without `native`/LLVM so standalone desktop apps
+# launch in-process with zero temp-disk extraction and ~10-12 MB footprint.
+[[bin]]
+name = "spid3r-gui"
+path = "src/gui_main.rs"
 required-features = ["gui"]
 
 

@@ -1,0 +1,13 @@
+# Minimal production-like image for Spid3r AOT HTTP server.
+# Runs on bare debian:trixie-slim with ZERO LLVM, Rust, or Clang dependencies.
+FROM debian:trixie-slim
+
+WORKDIR /app
+COPY .stage/spid3r_bench_aot /app/spid3r_bench_aot
+RUN chmod +x /app/spid3r_bench_aot
+
+ENV PORT=8080
+ENV BENCH_NAME=spid3r-aot
+EXPOSE 8080
+
+ENTRYPOINT ["/app/spid3r_bench_aot"]

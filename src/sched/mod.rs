@@ -283,6 +283,9 @@ thread_local! {
     /// The scheduler pool owning this worker thread (set by [`worker_loop`]).
     static CURRENT_POOL: std::cell::RefCell<Option<Arc<SchedInner>>> =
         const { std::cell::RefCell::new(None) };
+    /// Assigned local work-queue shard (`0..WORK_QUEUE_SHARDS`) for this worker (`GC-03`).
+    static CURRENT_WORKER_SLOT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(usize::MAX) };
 }
 
 /// Declare that the current thread is about to park in a wait only another
@@ -977,9 +980,56 @@ fn task_finished(inner: &Arc<SchedInner>) {
     }
 }
 
+/// Number of cache-line-aligned local LIFO worker queues with cross-worker FIFO
+/// stealing (`GC-03`), eliminating single-queue lock contention across 8–32 workers.
+#[cfg(not(target_arch = "wasm32"))]
+const WORK_QUEUE_SHARDS: usize = 16;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[repr(align(64))]
+struct LocalWorkQueue {
+    deque: Mutex<VecDeque<Job>>,
+    len: AtomicUsize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LocalWorkQueue {
+    const fn new() -> Self {
+        Self {
+            deque: Mutex::new(VecDeque::new()),
+            len: AtomicUsize::new(0),
+        }
+    }
+}
+
 struct SchedInner {
+    /// Per-worker local LIFO queues (`GC-03`): workers push/pop their own slot
+    /// from the back and steal oldest work from peers' fronts.
+    #[cfg(not(target_arch = "wasm32"))]
+    local_queues: [LocalWorkQueue; WORK_QUEUE_SHARDS],
+    /// Global overflow queue + mutex pairing `cv` / `space_cv`.
     #[cfg(not(target_arch = "wasm32"))]
     queue: Mutex<VecDeque<Job>>,
+    /// Exact reserved + queued job count across `queue` and `local_queues`
+    /// (enforces `queue_cap` backpressure atomically).
+    #[cfg(not(target_arch = "wasm32"))]
+    queued_total: AtomicUsize,
+    /// Exact count of ready jobs already pushed into `queue` or `local_queues`
+    /// (`SeqCst` Dekker pair with `idle_waiters` for zero lost wakeups).
+    #[cfg(not(target_arch = "wasm32"))]
+    ready_total: AtomicUsize,
+    /// Workers currently parked in `cv.wait_timeout`.
+    #[cfg(not(target_arch = "wasm32"))]
+    idle_waiters: AtomicUsize,
+    /// Producers currently parked in `space_cv.wait*`.
+    #[cfg(not(target_arch = "wasm32"))]
+    space_waiters: AtomicUsize,
+    /// Round-robin assignment of worker threads to local queue shards.
+    #[cfg(not(target_arch = "wasm32"))]
+    next_worker_slot: AtomicUsize,
+    /// Round-robin shard selection for external (non-worker) producers.
+    #[cfg(not(target_arch = "wasm32"))]
+    next_push_slot: AtomicUsize,
     /// Signalled when a job is queued.
     #[cfg(not(target_arch = "wasm32"))]
     cv: Condvar,
@@ -991,11 +1041,12 @@ struct SchedInner {
     #[cfg(not(target_arch = "wasm32"))]
     queue_cap: usize,
     /// Worker accounting for grow-on-demand scheduling (audit A-3): `alive`
-    /// worker threads exist, `busy` of them are inside a job (possibly
-    /// blocked on recv/join/mutex/sleep). Lock order: `queue` before
-    /// `workers`.
+    /// worker threads exist; `busy_count` tracks active jobs atomically
+    /// (`GC-03`) without taking `workers` twice per job.
     #[cfg(not(target_arch = "wasm32"))]
     workers: Mutex<Workers>,
+    #[cfg(not(target_arch = "wasm32"))]
+    busy_count: AtomicUsize,
     /// Base pool size (available parallelism); workers above it retire.
     #[cfg(not(target_arch = "wasm32"))]
     base: usize,
@@ -1023,7 +1074,7 @@ struct SchedInner {
     watch: Mutex<()>,
     #[cfg(not(target_arch = "wasm32"))]
     watch_cv: Condvar,
-    next_id: Mutex<usize>,
+    next_id: AtomicUsize,
     live: Mutex<usize>,
     /// Workers in this pool currently parked in untimed waits (`recv`/`mutex.lock`/`join`).
     #[cfg(not(target_arch = "wasm32"))]
@@ -1040,7 +1091,6 @@ struct SchedInner {
 #[cfg(not(target_arch = "wasm32"))]
 struct Workers {
     alive: usize,
-    busy: usize,
 }
 
 /// Default ceiling for grow-on-demand workers. Beyond this many concurrently
@@ -1180,11 +1230,19 @@ impl Scheduler {
     #[cfg(not(target_arch = "wasm32"))]
     fn build(base: usize, queue_cap: usize, max_workers: usize, eager: bool) -> Arc<Scheduler> {
         let inner = Arc::new(SchedInner {
+            local_queues: [const { LocalWorkQueue::new() }; WORK_QUEUE_SHARDS],
             queue: Mutex::new(VecDeque::new()),
+            queued_total: AtomicUsize::new(0),
+            ready_total: AtomicUsize::new(0),
+            idle_waiters: AtomicUsize::new(0),
+            space_waiters: AtomicUsize::new(0),
+            next_worker_slot: AtomicUsize::new(0),
+            next_push_slot: AtomicUsize::new(0),
             cv: Condvar::new(),
             space_cv: Condvar::new(),
             queue_cap,
-            workers: Mutex::new(Workers { alive: 0, busy: 0 }),
+            workers: Mutex::new(Workers { alive: 0 }),
+            busy_count: AtomicUsize::new(0),
             base,
             max_workers,
             handles: Mutex::new(Vec::new()),
@@ -1195,7 +1253,7 @@ impl Scheduler {
             start_lock: Mutex::new(()),
             watch: Mutex::new(()),
             watch_cv: Condvar::new(),
-            next_id: Mutex::new(1),
+            next_id: AtomicUsize::new(1),
             live: Mutex::new(0),
             worker_untimed: AtomicUsize::new(0),
             failed_tasks: Mutex::new(Vec::new()),
@@ -1249,7 +1307,7 @@ impl Scheduler {
         Arc::new(Scheduler {
             inner: Arc::new(SchedInner {
                 stopping: AtomicBool::new(false),
-                next_id: Mutex::new(1),
+                next_id: AtomicUsize::new(1),
                 live: Mutex::new(0),
                 failed_tasks: Mutex::new(Vec::new()),
             }),
@@ -1325,12 +1383,7 @@ impl Scheduler {
     /// Queue a job. Returns the task handle; the caller can `join` it.
     pub fn spawn_job(&self, job: Job) -> Arc<TaskHandle> {
         crate::value::mark_multithreaded();
-        let id = {
-            let mut n = self.inner.next_id.lock().unwrap();
-            let id = *n;
-            *n += 1;
-            id
-        };
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let state = Arc::new(TaskState {
             result: Mutex::new(None),
             cv: Condvar::new(),
@@ -1527,31 +1580,80 @@ impl Scheduler {
             _ => self.inner.queue_cap,
         };
 
+        // Fast path (`GC-03`): reserve capacity atomically and push to the
+        // worker's own LIFO shard (or round-robin shard for external callers)
+        // without contending on the single global queue mutex.
+        let try_fast_push = |job_slot: &mut Option<Job>| -> bool {
+            let mut cur = self.inner.queued_total.load(Ordering::Acquire);
+            loop {
+                if cur >= effective_queue_cap {
+                    return false;
+                }
+                match self.inner.queued_total.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+            let target_slot = CURRENT_POOL
+                .try_with(|p| {
+                    let same = p
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|arc| Arc::ptr_eq(arc, &self.inner));
+                    if same {
+                        let s = CURRENT_WORKER_SLOT.with(|c| c.get());
+                        (s < WORK_QUEUE_SHARDS).then_some(s)
+                    } else {
+                        None
+                    }
+                })
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| {
+                    self.inner.next_push_slot.fetch_add(1, Ordering::Relaxed)
+                        & (WORK_QUEUE_SHARDS - 1)
+                });
+            let shard = &self.inner.local_queues[target_slot];
+            {
+                let mut dq = shard.deque.lock().unwrap_or_else(|e| e.into_inner());
+                dq.push_back(job_slot.take().expect("job"));
+                shard.len.fetch_add(1, Ordering::Release);
+            }
+            // Dekker SeqCst pair with `idle_waiters`: guarantees zero lost wakeups.
+            self.inner.ready_total.fetch_add(1, Ordering::SeqCst);
+            if self.inner.idle_waiters.load(Ordering::SeqCst) > 0 {
+                let _g = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+                self.inner.cv.notify_one();
+            }
+            true
+        };
+
         // V7: check memory watermark before fast-path enqueue when a heap cap is armed.
         if let Some(cap_bytes) = mem_cap_bytes {
             let soft_watermark = cap_bytes.saturating_mul(3) / 4;
             let live = crate::value::gc::cached_memory_usage_bytes();
-            if live < soft_watermark {
-                let mut q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
-                if q.len() < effective_queue_cap {
-                    q.push_back(job.take().expect("job"));
-                    drop(q);
-                    self.inner.cv.notify_one();
-                    return EnqueueStatus::Queued;
-                }
-            }
-        } else {
-            let mut q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
-            if q.len() < effective_queue_cap {
-                q.push_back(job.take().expect("job"));
-                drop(q);
-                self.inner.cv.notify_one();
+            if live < soft_watermark && try_fast_push(&mut job) {
                 return EnqueueStatus::Queued;
             }
+        } else if try_fast_push(&mut job) {
+            return EnqueueStatus::Queued;
         }
 
         self.grow_for_queue();
+        struct SpaceWaitGuard<'a>(&'a AtomicUsize);
+        impl Drop for SpaceWaitGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
         let mut q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+        self.inner.space_waiters.fetch_add(1, Ordering::SeqCst);
+        let _space_guard = SpaceWaitGuard(&self.inner.space_waiters);
         let mut sliced = false;
         let mut mem_wait_rounds = 0u32;
         loop {
@@ -1567,7 +1669,10 @@ impl Scheduler {
                     drop(q);
                     let live = crate::value::gc::live_memory_for_alloc(0, cap_bytes);
                     q = self.inner.queue.lock().unwrap_or_else(|e| e.into_inner());
-                    if live > cap_bytes && (q.is_empty() || mem_wait_rounds >= 10) {
+                    if live > cap_bytes
+                        && (self.inner.queued_total.load(Ordering::SeqCst) == 0
+                            || mem_wait_rounds >= 10)
+                    {
                         return EnqueueStatus::MemLimitExceeded(mem_cap_mb);
                     }
                     live >= soft_watermark && mem_wait_rounds < 10
@@ -1578,7 +1683,15 @@ impl Scheduler {
                 false
             };
 
-            if q.len() < effective_queue_cap && !mem_pressure {
+            let cur_q = self.inner.queued_total.load(Ordering::SeqCst);
+            if cur_q < effective_queue_cap
+                && !mem_pressure
+                && self
+                    .inner
+                    .queued_total
+                    .compare_exchange(cur_q, cur_q + 1, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+            {
                 break;
             }
 
@@ -1591,6 +1704,10 @@ impl Scheduler {
                     .unwrap_or_else(|e| e.into_inner());
                 q = guard;
             } else if !sliced && !crate::budget::active_wall_armed() {
+                // Re-check once after registering `space_waiters` to close lost-wakeup window.
+                if self.inner.queued_total.load(Ordering::SeqCst) < effective_queue_cap {
+                    continue;
+                }
                 q = self
                     .inner
                     .space_cv
@@ -1611,6 +1728,7 @@ impl Scheduler {
             }
         }
         q.push_back(job.take().expect("job"));
+        self.inner.ready_total.fetch_add(1, Ordering::SeqCst);
         drop(q);
         self.inner.cv.notify_one();
         EnqueueStatus::Queued
@@ -1629,11 +1747,12 @@ impl Scheduler {
     /// length is read first and its lock released.
     #[cfg(not(target_arch = "wasm32"))]
     fn grow_for_queue(&self) {
-        let queued = self.inner.queue.lock().unwrap().len();
-        let (busy, alive) = {
-            let w = self.inner.workers.lock().unwrap();
-            (w.busy, w.alive)
-        };
+        let queued = self.inner.queued_total.load(Ordering::Acquire);
+        if queued == 0 {
+            return;
+        }
+        let busy = self.inner.busy_count.load(Ordering::Acquire);
+        let alive = self.inner.workers.lock().unwrap().alive;
         let available = alive.saturating_sub(busy);
         if queued > available {
             let needed = busy.saturating_add(queued);
@@ -1653,7 +1772,7 @@ impl Scheduler {
     pub fn queued_jobs(&self) -> usize {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.inner.queue.lock().unwrap().len()
+            self.inner.queued_total.load(Ordering::SeqCst)
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -1886,27 +2005,107 @@ pub fn join_tasks_at_exit() -> usize {
     left
 }
 
-/// Worker body (audit A-3): take jobs, tracking `busy`; when the queue stays
-/// empty past `RETIRE_AFTER` and the pool is above its base size, retire so
-/// bursts of blocked tasks grow the pool and idle growth shrinks back.
+/// Pop one ready job for worker `my_slot`: checks local LIFO queue first, then
+/// steals FIFO from peer shards (`GC-03`), then falls back to the global queue.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn try_pop_local_or_steal(
+    inner: &SchedInner,
+    my_slot: usize,
+    steal_cursor: &mut usize,
+) -> Option<Job> {
+    // 1. Own local LIFO shard (cache-hot child tasks).
+    let own = &inner.local_queues[my_slot];
+    if own.len.load(Ordering::Acquire) > 0 {
+        let mut dq = own.deque.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(j) = dq.pop_back() {
+            own.len.fetch_sub(1, Ordering::Release);
+            return Some(j);
+        }
+    }
+    // 2. Non-blocking cross-worker FIFO steal across the other shards.
+    let start = *steal_cursor;
+    for step in 1..WORK_QUEUE_SHARDS {
+        let idx = (my_slot + start + step) & (WORK_QUEUE_SHARDS - 1);
+        let victim = &inner.local_queues[idx];
+        if victim.len.load(Ordering::Acquire) > 0 {
+            if let Ok(mut dq) = victim.deque.try_lock() {
+                if let Some(j) = dq.pop_front() {
+                    victim.len.fetch_sub(1, Ordering::Release);
+                    *steal_cursor = step;
+                    return Some(j);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn try_steal_blocking(inner: &SchedInner, my_slot: usize) -> Option<Job> {
+    for step in 0..WORK_QUEUE_SHARDS {
+        let idx = (my_slot + step) & (WORK_QUEUE_SHARDS - 1);
+        let victim = &inner.local_queues[idx];
+        if victim.len.load(Ordering::Acquire) > 0 {
+            let mut dq = victim.deque.lock().unwrap_or_else(|e| e.into_inner());
+            let popped = if step == 0 {
+                dq.pop_back()
+            } else {
+                dq.pop_front()
+            };
+            if let Some(j) = popped {
+                victim.len.fetch_sub(1, Ordering::Release);
+                return Some(j);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn on_job_dequeued(inner: &SchedInner) {
+    inner.ready_total.fetch_sub(1, Ordering::SeqCst);
+    inner.queued_total.fetch_sub(1, Ordering::SeqCst);
+    if inner.space_waiters.load(Ordering::SeqCst) > 0 {
+        let _g = inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+        inner.space_cv.notify_one();
+    }
+}
+
+/// Worker body (audit A-3 + `GC-03`): take jobs from local LIFO shard / steal
+/// FIFO from peers / global queue; when all queues stay empty past `RETIRE_AFTER`
+/// and the pool is above its base size, retire so bursts of blocked tasks grow
+/// the pool and idle growth shrinks back.
 /// Returns when [`Scheduler::shutdown`] sets the stopping flag.
 #[cfg(not(target_arch = "wasm32"))]
 fn worker_loop(inner: Arc<SchedInner>, base: usize) {
+    let my_slot = inner.next_worker_slot.fetch_add(1, Ordering::Relaxed) & (WORK_QUEUE_SHARDS - 1);
+    let mut steal_cursor = 0usize;
     // Bind this thread to its owning pool so `enter_untimed_park` tracks
     // worker parks per-pool (`R4`) without leaking across isolated pools.
     struct PoolGuard;
     impl Drop for PoolGuard {
         fn drop(&mut self) {
             let _ = CURRENT_POOL.try_with(|c| *c.borrow_mut() = None);
+            let _ = CURRENT_WORKER_SLOT.try_with(|c| c.set(usize::MAX));
             clear_error_thrown();
             crate::value::collections::seq::clear_thread_local_pools();
             crate::value::gc::flush_local_registry();
         }
     }
     let _ = CURRENT_POOL.try_with(|c| *c.borrow_mut() = Some(inner.clone()));
+    let _ = CURRENT_WORKER_SLOT.try_with(|c| c.set(my_slot));
     let _pool_guard = PoolGuard;
     loop {
-        let job = {
+        if inner.stopping.load(Ordering::SeqCst) {
+            inner.workers.lock().unwrap().alive -= 1;
+            return;
+        }
+        let job = if let Some(j) = try_pop_local_or_steal(&inner, my_slot, &mut steal_cursor) {
+            on_job_dequeued(&inner);
+            Some(j)
+        } else {
             let mut q = inner.queue.lock().unwrap();
             loop {
                 if inner.stopping.load(Ordering::SeqCst) {
@@ -1914,15 +2113,36 @@ fn worker_loop(inner: Arc<SchedInner>, base: usize) {
                     return;
                 }
                 if let Some(j) = q.pop_front() {
-                    // Wake a producer parked on a full queue. Notifying while
-                    // holding the queue lock closes the lost-wakeup window:
-                    // the producer re-checks `len` under the same lock.
+                    inner.ready_total.fetch_sub(1, Ordering::SeqCst);
+                    inner.queued_total.fetch_sub(1, Ordering::SeqCst);
                     inner.space_cv.notify_one();
                     break Some(j);
                 }
+                if inner.ready_total.load(Ordering::SeqCst) > 0 {
+                    drop(q);
+                    if let Some(j) = try_steal_blocking(&inner, my_slot) {
+                        on_job_dequeued(&inner);
+                        break Some(j);
+                    }
+                    q = inner.queue.lock().unwrap();
+                    continue;
+                }
+                inner.idle_waiters.fetch_add(1, Ordering::SeqCst);
+                // Re-check after advertising `idle_waiters` (Dekker SeqCst pair).
+                if inner.stopping.load(Ordering::SeqCst)
+                    || inner.ready_total.load(Ordering::SeqCst) > 0
+                    || !q.is_empty()
+                {
+                    inner.idle_waiters.fetch_sub(1, Ordering::SeqCst);
+                    continue;
+                }
                 let (guard, timeout) = inner.cv.wait_timeout(q, RETIRE_AFTER).unwrap();
+                inner.idle_waiters.fetch_sub(1, Ordering::SeqCst);
                 q = guard;
-                if timeout.timed_out() && q.is_empty() {
+                if timeout.timed_out()
+                    && q.is_empty()
+                    && inner.ready_total.load(Ordering::SeqCst) == 0
+                {
                     if inner.stopping.load(Ordering::SeqCst) {
                         inner.workers.lock().unwrap().alive -= 1;
                         return;
@@ -1937,9 +2157,9 @@ fn worker_loop(inner: Arc<SchedInner>, base: usize) {
         };
         match job {
             Some(job) => {
-                inner.workers.lock().unwrap().busy += 1;
+                inner.busy_count.fetch_add(1, Ordering::SeqCst);
                 let _ = job();
-                inner.workers.lock().unwrap().busy -= 1;
+                inner.busy_count.fetch_sub(1, Ordering::SeqCst);
             }
             None => return,
         }
@@ -1980,11 +2200,9 @@ fn watchdog_loop(inner: Arc<SchedInner>) {
         if inner.stopping.load(Ordering::SeqCst) {
             return;
         }
-        let queued = inner.queue.lock().unwrap().len();
-        let (busy, alive) = {
-            let w = inner.workers.lock().unwrap();
-            (w.busy, w.alive)
-        };
+        let queued = inner.queued_total.load(Ordering::SeqCst);
+        let busy = inner.busy_count.load(Ordering::SeqCst);
+        let alive = inner.workers.lock().unwrap().alive;
         let at_ceiling = alive >= inner.max_workers;
         if queued > 0 && alive > 0 && busy >= alive && at_ceiling {
             stalled += 1;

@@ -156,8 +156,18 @@ fn bundle_android_project() {
         .join("src")
         .join("main")
         .join("assets")
-        .join("app.matrix")
+        .join("app.matrixc")
         .is_file());
+    assert!(
+        !out_dir
+            .join("app")
+            .join("src")
+            .join("main")
+            .join("assets")
+            .join("app.matrix")
+            .exists(),
+        "Android bundle must ship compiled app.matrixc bytecode, not raw app.matrix source"
+    );
     assert!(out_dir.join("app").join("build.gradle.kts").is_file());
 
     let manifest = fs::read_to_string(
