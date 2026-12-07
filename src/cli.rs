@@ -7623,9 +7623,11 @@ mod tests {
                 dir.join("src/main.matrix")
             };
             assert!(entry.is_file(), "missing entry for {tpl}");
-            let chk = super::cmd_check(&[entry.to_string_lossy().into_owned()])
-                .expect("template passes check");
-            assert_eq!(chk, super::EXIT_OK, "template {tpl} failed check");
+            if *tpl != "gui-app" || cfg!(feature = "gui") {
+                let chk = super::cmd_check(&[entry.to_string_lossy().into_owned()])
+                    .expect("template passes check");
+                assert_eq!(chk, super::EXIT_OK, "template {tpl} failed check");
+            }
         }
         assert!(base.join("proj_gui-app/ui/index.html").is_file());
         assert!(super::cmd_init(&["--template".to_string(), "nonexistent".to_string()]).is_err());

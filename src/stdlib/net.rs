@@ -4518,13 +4518,16 @@ mod unix_sock {
     #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
     pub const SO_REUSEPORT: i32 = 15;
 
+    #[cfg(target_os = "linux")]
     pub const IPPROTO_TCP: i32 = 6;
+    #[cfg(target_os = "linux")]
     pub const TCP_NODELAY: i32 = 1;
 
     #[cfg(target_os = "linux")]
     pub const MSG_NOSIGNAL: i32 = 0x4000;
 
     #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
     #[repr(C)]
     pub struct SockAddrIn {
         pub sin_family: u16,
@@ -4534,6 +4537,7 @@ mod unix_sock {
     }
 
     #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
     #[repr(C)]
     pub struct SockAddrIn {
         pub sin_len: u8,
@@ -4544,6 +4548,7 @@ mod unix_sock {
     }
 
     #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+    #[allow(dead_code)]
     #[repr(C)]
     pub struct SockAddrIn {
         pub sin_family: u16,
@@ -4553,6 +4558,7 @@ mod unix_sock {
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
     #[repr(C)]
     pub struct SockAddrIn6 {
         pub sin6_family: u16,
@@ -4563,6 +4569,7 @@ mod unix_sock {
     }
 
     #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
     #[repr(C)]
     pub struct SockAddrIn6 {
         pub sin6_len: u8,
@@ -4574,6 +4581,7 @@ mod unix_sock {
     }
 
     #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+    #[allow(dead_code)]
     #[repr(C)]
     pub struct SockAddrIn6 {
         pub sin6_family: u16,
@@ -7234,7 +7242,6 @@ mod http_reactor {
                         // serve + `send()` + `close()` immediately without
                         // calling `epoll_ctl(ADD)` or touching `conns[]`!
                         let mut pre_read_len: usize = 0;
-                        let mut fast_done = false;
                         // SAFETY: `cfd` is a newly accepted non-blocking socket; `tmp_read` is a 16 KiB stack buffer.
                         let rn0 = unsafe {
                             unix_sock::recv(
@@ -7305,7 +7312,7 @@ mod http_reactor {
                                     if wpos >= fast_wbuf.len() {
                                         // SAFETY: closing completed NO-KA socket directly (never added to epoll).
                                         unsafe { unix_sock::close(cfd) };
-                                        fast_done = true;
+                                        continue;
                                     } else {
                                         // Partial write: hand remaining wbuf to epoll.
                                         let idx = cfd as usize;
@@ -7349,7 +7356,7 @@ mod http_reactor {
                                             remote,
                                         });
                                         active_conns += 1;
-                                        fast_done = true;
+                                        continue;
                                     }
                                 } else {
                                     pre_read_len = rn_u;
@@ -7361,9 +7368,6 @@ mod http_reactor {
                             // Peer closed immediately with zero bytes.
                             // SAFETY: closing EOF socket directly.
                             unsafe { unix_sock::close(cfd) };
-                            continue;
-                        }
-                        if fast_done {
                             continue;
                         }
 

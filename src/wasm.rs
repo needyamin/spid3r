@@ -558,7 +558,14 @@ pub fn spid3r_gui_start_json(src: &str, engine: &str) -> String {
         crate::ast::Stmt::Fn(f) => f.name.as_deref() == Some("main"),
         _ => false,
     });
-    if let Err(d) = semantic::check_file(&program, has_main, "<browser>") {
+    let gui_ext = semantic::Externals {
+        names: crate::stdlib::GUI_NATIVE_NAMES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        module_dirs: Vec::new(),
+    };
+    if let Err(d) = semantic::check_file_with(&program, has_main, "<browser>", &gui_ext) {
         let stdout = stdlib::take_capture();
         return format_wasm_gui_envelope(false, 1, &stdout, Some(&d.message));
     }
