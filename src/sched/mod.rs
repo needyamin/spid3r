@@ -1499,19 +1499,22 @@ impl Scheduler {
                 {
                     let mut r = state.result.lock().unwrap();
                     *r = Some(stored);
+                    if is_err && !state.joined.load(Ordering::SeqCst) {
+                        let mut ft = inner.failed_tasks.lock().unwrap();
+                        if ft.len() < 1024 {
+                            ft.push((id, state.clone()));
+                        }
+                    }
+                    // Decrement `live` BEFORE releasing `state.result` and waking
+                    // `join()` so joining every task followed immediately by
+                    // `shutdown()` always observes `live_tasks() == 0`, while
+                    // `drain()` sees both `failed_tasks` and `result` published.
+                    task_finished(&inner);
                     if state.joined.load(Ordering::SeqCst) {
                         note_wait_progress();
                     }
                     state.cv.notify_all();
                 }
-                if is_err && !state.joined.load(Ordering::SeqCst) {
-                    let mut ft = inner.failed_tasks.lock().unwrap();
-                    if ft.len() < 1024 {
-                        ft.push((id, state.clone()));
-                    }
-                }
-                // Decrement `live` and wake anyone draining at program exit.
-                task_finished(&inner);
                 TaskOutcome {
                     result: Ok(Value::Null),
                     thrown: None,
