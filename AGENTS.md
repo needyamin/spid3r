@@ -138,7 +138,7 @@ Stage 2  spid3r-self-2 = Stage 1 compiling selfhost/main.matrix (bit-identical f
 - `&` precedence trap: parenthesize `(u & 128) == 0`.
 - Strings are immutable and `s[i]` is `O(i)` — build strings via fragment lists + `.join("")`; scan `bytes` for `O(1)` indexing.
 - Maps have no delete (rebuild instead). `spawn_process` has no capture (use `exec_capture`). `env()` returns `Option`; `list_dir`/`exe_path` return `Result`.
-- NULL C pointers across FFI arrive as `Int(0)`, not `null`.
+- NULL C pointers across FFI arrive as `null` (`p == null` is `true`), while non-null `ptr` values use a distinct opaque `Value::Ptr` / `TAG_PTR` tag (passing integers throws `expected pointer`). Use `spid3r_ptr_slot_set` for pointer arrays instead of `int` math.
 - Runtime trampolines (`spid3r_*`) are referenced via `LLVMAddFunction`, never declared as `extern fn`.
 - LLVM 23 C-API: `LLVMFunctionType` takes 4 args (no ctx), `LLVMArrayType2(elem, count)`, `LLVMPointerTypeInContext(ctx, addrspace)`.
 

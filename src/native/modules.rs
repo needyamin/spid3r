@@ -143,6 +143,16 @@ fn flatten_stmts(
                             in_progress,
                             parsed_cache,
                         )?;
+                    } else if let Stmt::Fn(p) = s {
+                        if p.is_extern {
+                            let rewritten = rewrite_extern_fn(p, &prefix, &own_tops.names);
+                            out.push(Stmt::Fn(Box::new(rewritten.clone())));
+                            if let Some(wrapper) = extern_alias_wrapper(&rewritten, &prefix) {
+                                out.push(Stmt::Fn(Box::new(wrapper)));
+                            }
+                        } else {
+                            out.push(rewrite_top_stmt(s, &prefix, &own_tops.names, &mut scopes));
+                        }
                     } else {
                         out.push(rewrite_top_stmt(s, &prefix, &own_tops.names, &mut scopes));
                     }
@@ -234,7 +244,12 @@ fn own_top_decls(stmts: &[Stmt]) -> OwnTops {
         match s {
             Stmt::Fn(p) => {
                 if let Some(name) = &p.name {
-                    names.insert(name.clone());
+                    // `extern fn` links against verbatim C symbols and must never
+                    // be mangled; still export `public extern fn` through aliases
+                    // via a prefixed Spid3r wrapper.
+                    if !p.is_extern {
+                        names.insert(name.clone());
+                    }
                     if p.vis == Vis::Public {
                         public_exports.push(name.clone());
                     }
@@ -312,7 +327,7 @@ fn append_selection_bindings(
     span: &Span,
 ) {
     for (exp, loc) in selections {
-        if !own.names.contains(exp) {
+        if !own.names.contains(exp) && !own.public_exports.iter().any(|n| n == exp) {
             continue;
         }
         let target = Expr::Ident(format!("{}{}", prefix, exp), span.clone());
@@ -334,6 +349,101 @@ fn append_selection_bindings(
             });
         }
     }
+}
+
+fn rewrite_type_expr(
+    te: &crate::ast::TypeExpr,
+    prefix: &str,
+    top_names: &HashSet<String>,
+) -> crate::ast::TypeExpr {
+    let name = if top_names.contains(&te.name) {
+        format!("{}{}", prefix, te.name)
+    } else {
+        te.name.clone()
+    };
+    crate::ast::TypeExpr {
+        name,
+        args: te
+            .args
+            .iter()
+            .map(|a| rewrite_type_expr(a, prefix, top_names))
+            .collect(),
+        nullable: te.nullable,
+        union: te
+            .union
+            .iter()
+            .map(|u| rewrite_type_expr(u, prefix, top_names))
+            .collect(),
+        span: te.span.clone(),
+    }
+}
+
+fn rewrite_extern_fn(p: &FnProto, prefix: &str, top_names: &HashSet<String>) -> FnProto {
+    let params = p
+        .params
+        .iter()
+        .map(|param| crate::ast::Param {
+            ty: param
+                .ty
+                .as_ref()
+                .map(|t| Box::new(rewrite_type_expr(t, prefix, top_names))),
+            ..param.clone()
+        })
+        .collect();
+    let ret = p
+        .ret
+        .as_ref()
+        .map(|t| Box::new(rewrite_type_expr(t, prefix, top_names)));
+    FnProto {
+        params,
+        ret,
+        ..p.clone()
+    }
+}
+
+/// For `public extern fn foo(...)`, emit a prefixed Spid3r wrapper so
+/// `alias.foo(...)` and selective imports call the unmangled C symbol cleanly.
+fn extern_alias_wrapper(p: &FnProto, prefix: &str) -> Option<FnProto> {
+    if p.vis != Vis::Public || p.is_variadic {
+        return None;
+    }
+    let orig_name = p.name.as_ref()?;
+    let sp = p.span.clone();
+    let arg_exprs: Vec<Expr> = p
+        .params
+        .iter()
+        .map(|param| Expr::Ident(param.name.clone(), sp.clone()))
+        .collect();
+    let call = Expr::Call {
+        callee: Box::new(Expr::Ident(orig_name.clone(), sp.clone())),
+        type_args: Vec::new(),
+        args: arg_exprs,
+        span: sp.clone(),
+    };
+    let body_stmt = if p.ret.is_some() {
+        Stmt::Return {
+            value: Some(call),
+            span: sp.clone(),
+        }
+    } else {
+        Stmt::Expr(call)
+    };
+    Some(FnProto {
+        vis: Vis::Private,
+        is_async: false,
+        is_extern: false,
+        is_variadic: false,
+        name: Some(format!("{}{}", prefix, orig_name)),
+        params: p.params.clone(),
+        ret: p.ret.clone(),
+        type_params: Vec::new(),
+        type_bounds: Vec::new(),
+        body: Block {
+            stmts: vec![body_stmt],
+            span: sp.clone(),
+        },
+        span: sp,
+    })
 }
 
 fn is_shadowed(name: &str, scopes: &[HashSet<String>]) -> bool {

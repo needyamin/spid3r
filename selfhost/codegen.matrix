@@ -54,36 +54,13 @@ const FCMP_UNE = 13;
 // LLVM-C LLVMLinkage::LLVMInternalLinkage.
 const LINKAGE_INTERNAL = 8;
 
-// Build a C array of 8-byte values (LLVM handles, type handles, i64 GEP
-// indices — in Spid3r space all are Ints). Returns the raw base address.
-// Negative i64s walk out as their two's-complement bytes: peel the low byte
-// with mod-256 arithmetic (truncating division would corrupt negatives).
+// Build a C array of 8-byte pointer handles via `spid3r_ptr_slot_set`.
 let CG_CARR_BUFS = null;
 let CG_CARR_IDX = 0;
 
-fn cg_write_ptr(slot: int, val: int) {
-    let m = val;
-    let j = 0;
-    if m >= 0 {
-        while j < 8 {
-            let b = m & 255;
-            memset(slot + j, b, 1);
-            m = m / 256;
-            j += 1;
-        }
-        return;
-    }
-    while j < 8 {
-        let b = ((m % 256) + 256) % 256;
-        memset(slot + j, b, 1);
-        m = (m - b) / 256;
-        j += 1;
-    }
-}
-
 fn carr(vals) {
     let n = vals.len();
-    let base = 0;
+    let base = null;
     if n <= 64 {
         if CG_CARR_BUFS == null {
             CG_CARR_BUFS = [malloc(520), malloc(520), malloc(520), malloc(520)];
@@ -95,7 +72,7 @@ fn carr(vals) {
     }
     let i = 0;
     while i < n {
-        cg_write_ptr(base + i * 8, vals[i]);
+        spid3r_ptr_slot_set(base, i, vals[i]);
         i += 1;
     }
     return base;
@@ -153,12 +130,12 @@ fn init_types(st) {
     st["ptr"] = LLVMPointerTypeInContext(ctx, 0);
     st["v2"] = LLVMStructTypeInContext(ctx, carr([st["i64"], st["i64"]]), 2, 0);
     let gep00 = malloc(16);
-    cg_write_ptr(gep00, i64c(st, 0));
-    cg_write_ptr(gep00 + 8, i32c(st, 0));
+    spid3r_ptr_slot_set(gep00, 0, i64c(st, 0));
+    spid3r_ptr_slot_set(gep00, 1, i32c(st, 0));
     st["gep_0_0"] = gep00;
     let gep01 = malloc(16);
-    cg_write_ptr(gep01, i64c(st, 0));
-    cg_write_ptr(gep01 + 8, i32c(st, 1));
+    spid3r_ptr_slot_set(gep01, 0, i64c(st, 0));
+    spid3r_ptr_slot_set(gep01, 1, i32c(st, 1));
     st["gep_0_1"] = gep01;
 }
 
@@ -273,7 +250,7 @@ fn cg_finish_v2_frame(st, func) {
     let cur = cur_block(st);
     let arr_ty = LLVMArrayType2(st["v2"], count);
     let first = LLVMGetFirstInstruction(entry);
-    if first != 0 {
+    if first != null {
         LLVMPositionBuilderBefore(st["builder"], first);
     } else {
         LLVMPositionBuilderAtEnd(st["builder"], entry);
@@ -285,7 +262,7 @@ fn cg_finish_v2_frame(st, func) {
     emit_call(st, f_enter, [real_arr, i64c(st, count)], "");
     LLVMReplaceAllUsesWith(ph, real_arr);
     LLVMInstructionEraseFromParent(ph);
-    if cur != 0 {
+    if cur != null {
         LLVMPositionBuilderAtEnd(st["builder"], cur);
     }
     return;
@@ -305,7 +282,7 @@ fn cg_emit_forin_cleanup_in_block(st, bb) {
     }
     let cur = cur_block(st);
     let first = LLVMGetFirstInstruction(bb);
-    if first != 0 {
+    if first != null {
         LLVMPositionBuilderBefore(st["builder"], first);
     } else {
         LLVMPositionBuilderAtEnd(st["builder"], bb);
@@ -315,7 +292,7 @@ fn cg_emit_forin_cleanup_in_block(st, bb) {
         cg_free_forin_slot(st, slots[i]);
         i += 1;
     }
-    if cur != 0 {
+    if cur != null {
         LLVMPositionBuilderAtEnd(st["builder"], cur);
     }
     return;
@@ -333,12 +310,12 @@ fn cg_finish_v2_frame_if_used(st, func, ret_bb) {
     cg_finish_v2_frame(st, func);
     let cur = cur_block(st);
     let term = LLVMGetBasicBlockTerminator(ret_bb);
-    if term != 0 {
+    if term != null {
         LLVMPositionBuilderBefore(st["builder"], term);
         let f_exit = tramp(st, "spid3r_frame_exit", [], null);
         emit_call(st, f_exit, [], "");
     }
-    if cur != 0 {
+    if cur != null {
         LLVMPositionBuilderAtEnd(st["builder"], cur);
     }
     return;
@@ -694,6 +671,11 @@ fn cg_compile_expr_i64(st, e) {
         if rv != null {
             return rv[0];
         }
+        let v = compile_call(st, e);
+        let tf = tramp(st, "spid3r_to_i64", [st["ptr"]], st["i64"]);
+        let iv = emit_call(st, tf, [v], "i64.unbox");
+        throw_guard(st);
+        return iv;
     }
     throw ["internal error: compile_expr_i64 on a non-int expression", 0, 0, 0, "native"];
 }
@@ -1055,6 +1037,11 @@ fn cg_compile_expr_f64(st, e) {
         if rv != null {
             return rv[0];
         }
+        let v = compile_call(st, e);
+        let tf = tramp(st, "spid3r_to_f64", [st["ptr"]], st["f64"]);
+        let fv = emit_call(st, tf, [v], "f64.unbox");
+        throw_guard(st);
+        return fv;
     }
     throw ["internal error: compile_expr_f64 on non-float expr", 0, 0, 0, "native"];
 }
@@ -1513,13 +1500,13 @@ fn alloca_entry_ty(st, ty, name) {
     let entry = LLVMGetFirstBasicBlock(cur_fn(st));
     let cur = cur_block(st);
     let first = LLVMGetFirstInstruction(entry);
-    if first != 0 {
+    if first != null {
         LLVMPositionBuilderBefore(st["builder"], first);
     } else {
         LLVMPositionBuilderAtEnd(st["builder"], entry);
     }
     let slot = LLVMBuildAlloca(st["builder"], ty, name);
-    if cur != 0 {
+    if cur != null {
         LLVMPositionBuilderAtEnd(st["builder"], cur);
     }
     return slot;
@@ -1529,14 +1516,14 @@ fn cg_alloca_entry_null_ptr(st, name) {
     let entry = LLVMGetFirstBasicBlock(cur_fn(st));
     let cur = cur_block(st);
     let first = LLVMGetFirstInstruction(entry);
-    if first != 0 {
+    if first != null {
         LLVMPositionBuilderBefore(st["builder"], first);
     } else {
         LLVMPositionBuilderAtEnd(st["builder"], entry);
     }
     let slot = LLVMBuildAlloca(st["builder"], st["ptr"], name);
     LLVMBuildStore(st["builder"], null_ptr(st), slot);
-    if cur != 0 {
+    if cur != null {
         LLVMPositionBuilderAtEnd(st["builder"], cur);
     }
     return slot;
@@ -1552,13 +1539,13 @@ fn init_entry_slot(st, slot, val) {
     let entry = LLVMGetFirstBasicBlock(cur_fn(st));
     let cur = cur_block(st);
     let term = LLVMGetLastInstruction(entry);
-    if term != 0 {
+    if term != null {
         LLVMPositionBuilderBefore(st["builder"], term);
     } else {
         LLVMPositionBuilderAtEnd(st["builder"], entry);
     }
     LLVMBuildStore(st["builder"], val, slot);
-    if cur != 0 {
+    if cur != null {
         LLVMPositionBuilderAtEnd(st["builder"], cur);
     }
     return;
@@ -1573,7 +1560,7 @@ fn new_block(st, name) {
 fn br_to(st, bb) {
     let b = cur_block(st);
     if b != null {
-        if LLVMGetBasicBlockTerminator(b) == 0 {
+        if LLVMGetBasicBlockTerminator(b) == null {
             LLVMBuildBr(st["builder"], bb);
         }
     }
@@ -1585,7 +1572,7 @@ fn sealed(st) {
     if b == null {
         return true;
     }
-    return LLVMGetBasicBlockTerminator(b) != 0;
+    return LLVMGetBasicBlockTerminator(b) != null;
 }
 
 // After return/break/continue the current block is sealed; continue emission
@@ -1616,10 +1603,10 @@ fn throw_guard(st) {
         return;
     }
     let b = cur_block(st);
-    if b == 0 {
+    if b == null {
         return;
     }
-    if LLVMGetBasicBlockTerminator(b) != 0 {
+    if LLVMGetBasicBlockTerminator(b) != null {
         return;
     }
     let handler = st["exc"][st["exc"].len() - 1];
@@ -1638,7 +1625,7 @@ fn cg_throw_guard_i1(st, threw_i1) {
         return;
     }
     let b = cur_block(st);
-    if b == 0 or LLVMGetBasicBlockTerminator(b) != 0 {
+    if b == null or LLVMGetBasicBlockTerminator(b) != null {
         return;
     }
     let handler = st["exc"][st["exc"].len() - 1];
@@ -2864,6 +2851,9 @@ fn declare_externs(st, prog) {
         if name == null or name == "" {
             throw ["extern fn needs a name", 0, 0, 0, "native"];
         }
+        if st["externs"].has(name) {
+            continue;
+        }
         let tys = [];
         let tnames = [];
         for pp in p[5] {
@@ -3122,6 +3112,9 @@ fn cg_compile_stmt(st, s) {
         return;
     }
     if tag == "Fn" {
+        if s[1][3] {
+            return;
+        }
         let v = compile_closure(st, s[1]);
         if s[1][4] != null {
             bind_declaration(st, s[1][4], v);
@@ -3940,7 +3933,7 @@ fn cg_compile_function(st, proto, caps, name_hint, self_offset) {
     st["raw_ret_threw"] = saved[15];
     st["unboxed_lists"] = saved[16];
     st["raw_depth_param"] = saved[17];
-    if saved_bb != 0 {
+    if saved_bb != null {
         LLVMPositionBuilderAtEnd(st["builder"], saved_bb);
     }
     return f;
@@ -4358,17 +4351,17 @@ public fn cg_emit_object_opts(st, out_path, target_triple, opt) {
 // Dispose the LLVM C++ builder, module, and context held by a codegen state
 // so repeated in-process compiles do not retain native LLVM allocations.
 public fn cg_dispose(st) {
-    if st["builder"] != 0 {
+    if st["builder"] != null {
         LLVMDisposeBuilder(st["builder"]);
-        st["builder"] = 0;
+        st["builder"] = null;
     }
-    if st["module"] != 0 {
+    if st["module"] != null {
         LLVMDisposeModule(st["module"]);
-        st["module"] = 0;
+        st["module"] = null;
     }
-    if st["ctx"] != 0 {
+    if st["ctx"] != null {
         LLVMContextDispose(st["ctx"]);
-        st["ctx"] = 0;
+        st["ctx"] = null;
     }
     return;
 }
@@ -5755,7 +5748,7 @@ fn cg_try_compile_raw_call(st, name, args) {
         st["raw_ret_threw"] = saved[15];
         st["unboxed_lists"] = saved[16];
         st["raw_depth_param"] = saved[17];
-        if caller_bb != 0 {
+        if caller_bb != null {
             LLVMPositionBuilderAtEnd(st["builder"], caller_bb);
         }
     }

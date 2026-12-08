@@ -1465,7 +1465,7 @@ fn child_bytes(v: &Value) -> usize {
                 8
             }
         }
-        Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Null => 0,
+        Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Ptr(_) | Value::Null => 0,
         // Tracked cells (including Arc-backed Option/Result): slot cost only;
         // contents are counted at their own registry entry without recursion.
         _ => 8,

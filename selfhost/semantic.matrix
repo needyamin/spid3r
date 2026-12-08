@@ -243,7 +243,7 @@ public fn new_checker(is_main, source_file) {
     return [
     map(), map(), map(), [map()], 0, 0, false, false, null, null,
     is_main, source_file, map(), map(), map(), map(), [], 0, [],
-    map(), map(), [map()], map(), [0], [],
+    map(), map(), [map()], map(), [0], [], null,
     ];
 }
 
@@ -1631,7 +1631,7 @@ public fn check_program(st, prog) {
                 raw_params.push(p[2]);
                 pnames.push(p[1]);
             }
-            funcs_of(st)[name] = [f[5].len(), f[5].len() - count_defaults(f[5]), raw_params, pnames, f[6]];
+            funcs_of(st)[name] = [f[5].len(), f[5].len() - count_defaults(f[5]), raw_params, pnames, f[6], f[3]];
             let v = lookup(st, name);
             if v != null and v[3] {
                 chk_err(st, f[9], "local '" + name + "' shadows an imported binding");
@@ -2382,7 +2382,10 @@ fn check_stmt(st, s) {
         return;
     }
     if tag == "ExprStmt" {
+        let prev_root = st[25];
+        st[25] = nsp(s[1]);
         check_expr(st, s[1]);
+        st[25] = prev_root;
         return;
     }
     if tag == "Spawn" {
@@ -2452,7 +2455,7 @@ fn check_import(st, s) {
                     raw_params.push(p[2]);
                     pnames.push(p[1]);
                 }
-                mod_funcs[f[4]] = [f[5].len(), f[5].len() - count_defaults(f[5]), raw_params, pnames, f[6]];
+                mod_funcs[f[4]] = [f[5].len(), f[5].len() - count_defaults(f[5]), raw_params, pnames, f[6], f[3]];
             }
         }
     }
@@ -3655,6 +3658,9 @@ fn check_call(st, e) {
         mark_used(st, name);
         if funcs_of(st).has(name) {
             let fi = funcs_of(st)[name];
+            if fi.len() > 5 and fi[5] and fi[4] == null and sp != st[25] {
+                chk_err(st, sp, "void extern fn '" + name + "' cannot be used as a value");
+            }
             if has_named_args(args) {
                 check_named_args(st, args, fi[3], fi[1], name, sp);
             } else if args.len() < fi[1] or args.len() > fi[0] {
@@ -3686,6 +3692,9 @@ fn check_call(st, e) {
             let shadowed_local = v != null and not v[3];
             if st[19].has(name) and not shadowed_local {
                 let fi = st[19][name];
+                if fi.len() > 5 and fi[5] and fi[4] == null and sp != st[25] {
+                    chk_err(st, sp, "void extern fn '" + name + "' cannot be used as a value");
+                }
                 if has_named_args(args) {
                     check_named_args(st, args, fi[3], fi[1], name, sp);
                 } else if args.len() < fi[1] or args.len() > fi[0] {
@@ -3792,6 +3801,9 @@ fn check_method(st, e) {
             let ns = st[20][alias];
             if ns.has(name) {
                 let fi = ns[name];
+                if fi.len() > 5 and fi[5] and fi[4] == null and sp != st[25] {
+                    chk_err(st, sp, "void extern fn '" + name + "' cannot be used as a value");
+                }
                 if args.len() < fi[1] or args.len() > fi[0] {
                     let want = "";
                     if fi[1] == fi[0] {

@@ -2624,12 +2624,15 @@ pub fn set_link_libs(libs: Vec<String>) {
 /// and `<name>.lib` under MSVC, which is what a user typing `--link-lib m`
 /// means on each platform.
 fn link_arg(spec: &str) -> String {
+    let lower = spec.to_ascii_lowercase();
     let looks_like_path = spec.contains('/')
         || spec.contains('\\')
-        || spec.ends_with(".a")
-        || spec.ends_with(".lib")
-        || spec.ends_with(".so")
-        || spec.ends_with(".dylib");
+        || lower.ends_with(".a")
+        || lower.ends_with(".lib")
+        || lower.ends_with(".so")
+        || lower.ends_with(".dylib")
+        || lower.ends_with(".o")
+        || lower.ends_with(".obj");
     if looks_like_path {
         return spec.to_string();
     }
@@ -2743,5 +2746,20 @@ mod tests {
         assert!(!super::is_fast_linker_driver_error(
             "undefined reference to `foo'"
         ));
+    }
+
+    #[test]
+    fn link_arg_recognizes_object_files_and_preserves_bare_system_libs() {
+        assert_eq!(super::link_arg("shim.obj"), "shim.obj");
+        assert_eq!(super::link_arg("cmath.o"), "cmath.o");
+        assert_eq!(super::link_arg("SHIM.OBJ"), "SHIM.OBJ");
+        assert_eq!(super::link_arg("./shim.obj"), "./shim.obj");
+        assert_eq!(super::link_arg("foo.lib"), "foo.lib");
+        assert_eq!(super::link_arg("libfoo.a"), "libfoo.a");
+        if cfg!(windows) {
+            assert_eq!(super::link_arg("ws2_32"), "ws2_32.lib");
+        } else {
+            assert_eq!(super::link_arg("m"), "-lm");
+        }
     }
 }

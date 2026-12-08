@@ -180,6 +180,7 @@ fn v2_to_value(v: ValueV2) -> Value {
         ValueV2::TAG_BOOL => Value::Bool(v.payload != 0),
         ValueV2::TAG_INT => Value::Int(v.payload as i64),
         ValueV2::TAG_FLOAT => Value::Float(f64::from_bits(v.payload)),
+        ValueV2::TAG_PTR => Value::Ptr(v.payload as usize),
         ValueV2::TAG_HEAP => {
             let ptr = v.as_heap_ptr();
             if ptr.is_null() {
@@ -774,6 +775,13 @@ fn value_ref_to_v2(v: &Value) -> ValueV2 {
         Value::Bool(b) => ValueV2::from_bool(*b),
         Value::Int(n) => ValueV2::from_int(*n),
         Value::Float(f) => ValueV2::from_float(*f),
+        Value::Ptr(addr) => {
+            if *addr == 0 {
+                ValueV2::NULL
+            } else {
+                ValueV2::from_ptr(*addr)
+            }
+        }
         other => value_ref_to_v2_slow(other),
     }
 }
@@ -787,6 +795,13 @@ fn from_value_v2(v: Value) -> ValueV2 {
         Value::Bool(b) => ValueV2::from_bool(b),
         Value::Int(n) => ValueV2::from_int(n),
         Value::Float(f) => ValueV2::from_float(f),
+        Value::Ptr(addr) => {
+            if addr == 0 {
+                ValueV2::NULL
+            } else {
+                ValueV2::from_ptr(addr)
+            }
+        }
         Value::Str(s) if s.len() <= 15 => ValueV2::from_sso_str(s.as_ref()),
         other => alloc_heap_v2(other),
     }
@@ -801,6 +816,13 @@ fn alloc_pinned_v2(v: Value) -> ValueV2 {
         Value::Bool(b) => ValueV2::from_bool(b),
         Value::Int(n) => ValueV2::from_int(n),
         Value::Float(f) => ValueV2::from_float(f),
+        Value::Ptr(addr) => {
+            if addr == 0 {
+                ValueV2::NULL
+            } else {
+                ValueV2::from_ptr(addr)
+            }
+        }
         other => ValueV2::from_heap_ptr(Box::into_raw(Box::new(other))),
     }
 }
@@ -1791,17 +1813,37 @@ pub extern "C" fn spid3r_value_str(out: *mut ValueV2, ptr: *const u8, len: usize
 
 #[no_mangle]
 pub extern "C" fn spid3r_value_from_ptr(out: *mut ValueV2, p: *mut c_void) {
-    write_out(out, ValueV2::from_int(p as usize as i64));
+    if p.is_null() {
+        write_out(out, ValueV2::NULL);
+    } else {
+        write_out(out, ValueV2::from_ptr(p as usize));
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn spid3r_to_ptr(v: *const ValueV2) -> *mut c_void {
     let val = read_v2(v);
-    if val.tag == ValueV2::TAG_INT {
-        val.payload as usize as *mut c_void
-    } else {
-        rt_throw_v2("expected pointer");
-        std::ptr::null_mut()
+    match val.tag {
+        ValueV2::TAG_PTR => val.payload as usize as *mut c_void,
+        ValueV2::TAG_NULL => std::ptr::null_mut(),
+        _ => {
+            rt_throw_v2("expected pointer");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Store a pointer element at `buf[idx]`, used by the selfhost LLVM codegen
+/// to build C pointer arrays without converting `ptr` handles to integers.
+#[no_mangle]
+pub extern "C" fn spid3r_ptr_slot_set(buf: *mut *mut c_void, idx: i64, val: *mut c_void) {
+    if buf.is_null() || idx < 0 {
+        rt_throw_v2("spid3r_ptr_slot_set: invalid buffer or negative index");
+        return;
+    }
+    // SAFETY: Caller passes a valid heap-allocated pointer array with at least `idx + 1` pointer slots.
+    unsafe {
+        *buf.add(idx as usize) = val;
     }
 }
 
@@ -2020,6 +2062,43 @@ fn native_try_ternary_operator(
             ))
         }
         _ => None,
+    }
+}
+
+enum NativeStringify {
+    Str(crate::value::ThinArcStr),
+    ThrownAlready,
+    Err(String),
+}
+
+fn native_stringify_value(v: &Value) -> NativeStringify {
+    match v {
+        Value::Int(i) => NativeStringify::Str(crate::stdlib::int_to_string_value(*i)),
+        Value::Str(s) => NativeStringify::Str(s.clone()),
+        Value::CInstance(_) | Value::Map(_) => match native_try_unary_operator(v, "__str__") {
+            Some(Ok(val)) => {
+                if spid3r_threw() != 0 {
+                    NativeStringify::ThrownAlready
+                } else {
+                    match val {
+                        Value::Str(s) => NativeStringify::Str(s),
+                        other => NativeStringify::Err(format!(
+                            "__str__ must return a string, got {}",
+                            crate::value::type_name(&other)
+                        )),
+                    }
+                }
+            }
+            Some(Err(msg)) => {
+                if spid3r_threw() != 0 {
+                    NativeStringify::ThrownAlready
+                } else {
+                    NativeStringify::Err(msg)
+                }
+            }
+            None => NativeStringify::Str(crate::value::display_value(v).into()),
+        },
+        other => NativeStringify::Str(crate::value::display_value(other).into()),
     }
 }
 
@@ -2434,6 +2513,7 @@ fn v2_truthy(v: ValueV2) -> bool {
         ValueV2::TAG_BOOL => v.payload != 0,
         ValueV2::TAG_INT => v.payload != 0,
         ValueV2::TAG_FLOAT => f64::from_bits(v.payload) != 0.0,
+        ValueV2::TAG_PTR => v.payload != 0,
         ValueV2::TAG_ROPE | ValueV2::TAG_ROPE_ASCII => v.rope_len() != 0,
         _ if v.is_sso() => v.sso_len() != 0,
         ValueV2::TAG_HEAP => match deref_heap(v) {
@@ -2455,6 +2535,15 @@ pub extern "C" fn spid3r_eq(l: *const ValueV2, r: *const ValueV2) -> u8 {
     let rv = read_v2(r);
     if lv.tag == ValueV2::TAG_INT && rv.tag == ValueV2::TAG_INT {
         return (lv.payload == rv.payload) as u8;
+    }
+    if lv.tag == ValueV2::TAG_PTR && rv.tag == ValueV2::TAG_PTR {
+        return (lv.payload == rv.payload) as u8;
+    }
+    if lv.tag == ValueV2::TAG_PTR && rv.tag == ValueV2::TAG_NULL {
+        return (lv.payload == 0) as u8;
+    }
+    if lv.tag == ValueV2::TAG_NULL && rv.tag == ValueV2::TAG_PTR {
+        return (rv.payload == 0) as u8;
     }
     if lv.tag == ValueV2::TAG_NULL && rv.tag == ValueV2::TAG_NULL {
         return 1;
@@ -2483,6 +2572,7 @@ pub extern "C" fn spid3r_display(v: *const ValueV2) -> *mut c_char {
         ValueV2::TAG_FLOAT => {
             crate::value::display_value(&Value::Float(f64::from_bits(vv.payload)))
         }
+        ValueV2::TAG_PTR => format!("ptr({:#x})", vv.payload),
         ValueV2::TAG_ROPE | ValueV2::TAG_ROPE_ASCII => {
             with_rope_str(vv, |text| text.to_string()).unwrap_or_else(|| "null".to_string())
         }
@@ -2490,6 +2580,14 @@ pub extern "C" fn spid3r_display(v: *const ValueV2) -> *mut c_char {
             .with_sso_str(|text| text.to_string())
             .unwrap_or_else(|| "null".to_string()),
         ValueV2::TAG_HEAP => match deref_heap(vv) {
+            Some(val @ (Value::CInstance(_) | Value::Map(_))) => {
+                match native_stringify_value(val) {
+                    NativeStringify::Str(s) => s.to_string(),
+                    NativeStringify::ThrownAlready | NativeStringify::Err(_) => {
+                        crate::value::display_value(val)
+                    }
+                }
+            }
             Some(val) => crate::value::display_value(val),
             None => "null".to_string(),
         },
@@ -2672,7 +2770,7 @@ fn try_fast_native_call_1(
     n: &crate::value::NativeFn,
     arg0_ptr: *const ValueV2,
 ) -> bool {
-    if n.name == "string" {
+    if std::ptr::fn_addr_eq(n.func, crate::stdlib::inline_string_impl()) {
         let arg0 = read_v2(arg0_ptr);
         if arg0.tag == ValueV2::TAG_INT {
             let n_i64 = arg0.payload as i64;
@@ -2680,6 +2778,15 @@ fn try_fast_native_call_1(
                 alloc_heap_v2(Value::Str(crate::stdlib::int_to_string_value(n_i64)))
             });
             write_out(out, cancel_guard(v));
+            return true;
+        }
+        if let Some(val @ (Value::CInstance(_) | Value::Map(_))) = deref_heap(arg0) {
+            let rv = match native_stringify_value(val) {
+                NativeStringify::Str(s) => from_value_v2(Value::Str(s)),
+                NativeStringify::ThrownAlready => ValueV2::NULL,
+                NativeStringify::Err(msg) => rt_throw_v2(&msg),
+            };
+            write_out(out, cancel_guard(rv));
             return true;
         }
     } else if std::ptr::fn_addr_eq(n.func, crate::stdlib::inline_len_impl()) {
@@ -2936,7 +3043,7 @@ fn spid3r_call_non_cfn(fv: ValueV2, argc: usize, argv: *const *const ValueV2) ->
     };
     match f_val {
         Value::Native(n) => {
-            if n.name == "string" && argc == 1 {
+            if std::ptr::fn_addr_eq(n.func, crate::stdlib::inline_string_impl()) && argc == 1 {
                 // SAFETY: `argc == 1` guarantees `argv` has at least 1 valid pointer.
                 let arg0 = read_v2(unsafe { *argv });
                 if arg0.tag == ValueV2::TAG_INT {
@@ -2944,10 +3051,32 @@ fn spid3r_call_non_cfn(fv: ValueV2, argc: usize, argv: *const *const ValueV2) ->
                         arg0.payload as i64,
                     )));
                 }
+                if let Some(val @ (Value::CInstance(_) | Value::Map(_))) = deref_heap(arg0) {
+                    return match native_stringify_value(val) {
+                        NativeStringify::Str(s) => from_value_v2(Value::Str(s)),
+                        NativeStringify::ThrownAlready => ValueV2::NULL,
+                        NativeStringify::Err(msg) => rt_throw_v2(&msg),
+                    };
+                }
             }
             let func = n.func;
             // SAFETY: AOT codegen passes a valid argv array of length argc containing initialized ValueV2 pointers.
-            let args = unsafe { args_vec(argc, argv) };
+            let mut args = unsafe { args_vec(argc, argv) };
+            if crate::stdlib::is_print_native(func)
+                && args
+                    .iter()
+                    .any(|a| matches!(a, Value::CInstance(_) | Value::Map(_)))
+            {
+                for a in &mut args {
+                    if matches!(a, Value::CInstance(_) | Value::Map(_)) {
+                        match native_stringify_value(a) {
+                            NativeStringify::Str(s) => *a = Value::Str(s),
+                            NativeStringify::ThrownAlready => return ValueV2::NULL,
+                            NativeStringify::Err(msg) => return rt_throw_v2(&msg),
+                        }
+                    }
+                }
+            }
             let res = with_native_ctx(|ctx| func(ctx, args));
             match res {
                 Ok(v) => from_value_v2(v),
@@ -4821,8 +4950,22 @@ fn str_build_slow_fallback(out: *mut ValueV2, parts: &[StrPart]) {
                 if v.tag == ValueV2::TAG_INT {
                     spid3r_str_from_i64(slot, v.payload as i64);
                 } else {
-                    let s = crate::value::display_value(&v2_to_value(v));
-                    write_out(slot, alloc_rope_from_str(&s, s.is_ascii()));
+                    let s = match native_stringify_value(&v2_to_value(v)) {
+                        NativeStringify::Str(s) => s,
+                        NativeStringify::ThrownAlready => {
+                            write_out(out, ValueV2::NULL);
+                            drop(_frame);
+                            drop(rooted);
+                            return;
+                        }
+                        NativeStringify::Err(msg) => {
+                            write_out(out, rt_throw_v2(&msg));
+                            drop(_frame);
+                            drop(rooted);
+                            return;
+                        }
+                    };
+                    write_out(slot, from_value_v2(Value::Str(s)));
                 }
             }
             _ => {
@@ -4955,6 +5098,14 @@ pub extern "C" fn spid3r_str_build(out: *mut ValueV2, parts: *const StrPart, cou
                                 rope.slots[slot_idx].buf.push_str(s);
                             } else if v.tag == ValueV2::TAG_NULL {
                                 rope.slots[slot_idx].buf.push_str("null");
+                            } else if matches!(
+                                deref_heap(v),
+                                Some(Value::CInstance(_) | Value::Map(_))
+                            ) {
+                                // `__str__` may allocate or throw; bail before mutating
+                                // `AOT_ROPE` so the outer builder handles it outside RefCell borrow.
+                                ok = false;
+                                break;
                             } else {
                                 let s = crate::value::display_value(&v2_to_value(v));
                                 if rope.slots[slot_idx].buf.len().saturating_add(s.len())
@@ -5080,6 +5231,16 @@ pub extern "C" fn spid3r_str_build(out: *mut ValueV2, parts: *const StrPart, cou
         }
     }
 
+    if slice.iter().any(|p| {
+        p.kind != 0
+            && p.kind != 1
+            && p.kind != 3
+            && !is_str_v2(read_v2(p.a as usize as *const ValueV2))
+    }) {
+        str_build_slow_fallback(out, slice);
+        return;
+    }
+
     let mut est_len: usize = 0;
     for p in slice {
         match p.kind {
@@ -5197,8 +5358,18 @@ pub extern "C" fn spid3r_str_build(out: *mut ValueV2, parts: *const StrPart, cou
                 })
                 .is_none()
                 {
-                    let s = crate::value::display_value(&v2_to_value(v));
-                    push_s(&s, s.is_ascii());
+                    let s = match native_stringify_value(&v2_to_value(v)) {
+                        NativeStringify::Str(s) => s,
+                        NativeStringify::ThrownAlready => {
+                            write_out(out, ValueV2::NULL);
+                            return;
+                        }
+                        NativeStringify::Err(msg) => {
+                            write_out(out, rt_throw_v2(&msg));
+                            return;
+                        }
+                    };
+                    push_s(s.as_ref(), s.is_ascii());
                 }
             }
             _ => {
@@ -7168,7 +7339,7 @@ pub extern "C" fn spid3r_dl_open(out: *mut ValueV2, path: *const ValueV2) {
         if handle.is_null() {
             return rt_throw_v2(&format!("dl_open: failed to load '{}'", s));
         }
-        ValueV2::from_int(handle as usize as i64)
+        ValueV2::from_ptr(handle as usize)
     });
 }
 
@@ -7181,7 +7352,7 @@ pub extern "C" fn spid3r_dl_sym(
 ) {
     ffi_v2(out, "dl_sym", || {
         let hv = read_v2(handle_val);
-        let h = if hv.tag == ValueV2::TAG_INT && hv.payload != 0 {
+        let h = if hv.tag == ValueV2::TAG_PTR && hv.payload != 0 {
             hv.payload as usize as *mut c_void
         } else {
             return rt_throw_v2("dl_sym: expected a valid library handle");
@@ -7222,7 +7393,7 @@ pub extern "C" fn spid3r_dl_sym(
         if addr.is_null() {
             return rt_throw_v2(&format!("dl_sym: symbol '{}' not found", s));
         }
-        ValueV2::from_int(addr as usize as i64)
+        ValueV2::from_ptr(addr as usize)
     });
 }
 
@@ -7231,7 +7402,7 @@ pub extern "C" fn spid3r_dl_sym(
 pub extern "C" fn spid3r_dl_close(out: *mut ValueV2, handle_val: *const ValueV2) {
     ffi_v2(out, "dl_close", || {
         let hv = read_v2(handle_val);
-        let h = if hv.tag == ValueV2::TAG_INT && hv.payload != 0 {
+        let h = if hv.tag == ValueV2::TAG_PTR && hv.payload != 0 {
             hv.payload as usize as *mut c_void
         } else {
             return rt_throw_v2("dl_close: expected a valid library handle");

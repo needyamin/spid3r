@@ -165,6 +165,10 @@ public extern fn LLVMAddCase(switch_val: ptr, on_val: ptr, dest: ptr);
 // opaque ptr boundary. memset writes one byte per call, so an 8-byte slot is
 // 8 memsets with the address's bytes computed in Spid3r (a ptr handle is a
 // boxed Int, so address arithmetic is plain integer math).
+// Writing LLVM handle slots into a malloc'd pointer array via the runtime
+// helper keeps `ptr` handles opaque (`Value::Ptr` never casts to `int`).
+public extern fn spid3r_ptr_slot_set(buf: ptr, idx: int, val: ptr);
+
 public extern fn memset(dst: ptr, c: int, n: usize) -> ptr;
 
 // ------------------------------------------------------ verify + targets
@@ -255,13 +259,13 @@ public fn llvm_emit_object(out_path, file_label) {
         want = "aarch64";
     }
     let target = LLVMGetFirstTarget();
-    while target != 0 {
+    while target != null {
         if LLVMGetTargetName(target) == want {
             break;
         }
         target = LLVMGetNextTarget(target);
     }
-    if target == 0 {
+    if target == null {
         return 3;
     }
     let cpu = LLVMGetHostCPUName();
@@ -322,13 +326,13 @@ public fn emit_module_object_opts(m, out_path, target_triple, opt) {
         want = "aarch64";
     }
     let target = LLVMGetFirstTarget();
-    while target != 0 {
+    while target != null {
         if LLVMGetTargetName(target) == want {
             break;
         }
         target = LLVMGetNextTarget(target);
     }
-    if target == 0 {
+    if target == null {
         return 3;
     }
     let cpu = llvm_cpu_for_triple(triple);
@@ -355,7 +359,7 @@ public fn emit_module_object_opts(m, out_path, target_triple, opt) {
         let pb_opts = LLVMCreatePassBuilderOptions();
         let pass_err = LLVMRunPasses(m, "default<O3>", tm, pb_opts);
         LLVMDisposePassBuilderOptions(pb_opts);
-        if pass_err != 0 {
+        if pass_err != null {
             LLVMConsumeError(pass_err);
             LLVMDisposeTargetMachine(tm);
             return 4;

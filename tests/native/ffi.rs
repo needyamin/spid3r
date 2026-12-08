@@ -688,3 +688,271 @@ fn main() {{
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bug001_ptr_null_equality_and_non_forgeable_handles() {
+    let Some(cc) = cc() else {
+        eprintln!("skipping bug001 test: no C compiler on PATH");
+        return;
+    };
+    let dir = scratch("bug001");
+    let c_src = r#"
+#include <stdlib.h>
+#include <stdint.h>
+void* sp_null(void) { return NULL; }
+void* sp_ok(void)   { return calloc(4, sizeof(double)); }
+int64_t sp_is_null(void* p) { return p == NULL ? 1 : 0; }
+void sp_free(void* p) { free(p); }
+"#;
+    let prog = r#"
+extern fn sp_null() -> ptr;
+extern fn sp_ok() -> ptr;
+extern fn sp_is_null(p: ptr) -> int;
+extern fn sp_free(p: ptr);
+
+fn main() -> int {
+    let bad = sp_null();
+    let good = sp_ok();
+    println("bad == null -> " + string(bad == null));
+    println("good == null -> " + string(good == null));
+    println("bad != null -> " + string(bad != null));
+    println("good != null -> " + string(good != null));
+    println("typeof(bad) = " + type_of(bad));
+    println("typeof(good) = " + type_of(good));
+    println("C is_null(bad) = " + string(sp_is_null(bad)));
+    println("C is_null(good) = " + string(sp_is_null(good)));
+    println("C is_null(null) = " + string(sp_is_null(null)));
+    println("truthy(bad) = " + string(if (bad) { "yes" } else { "no" }));
+    println("truthy(good) = " + string(if (good) { "yes" } else { "no" }));
+    try {
+        let _x = sp_is_null(12345);
+        println("forge = unexpected-ok");
+    } catch (e) {
+        println("forge = " + string(e));
+    }
+    sp_free(good);
+    return 0;
+}
+"#;
+    let exe = build_with_lib(&cc, &dir, c_src, prog);
+    let run = Command::new(&exe).output().expect("run bug001");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let out = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
+    assert_eq!(
+        out,
+        "bad == null -> true\n\
+         good == null -> false\n\
+         bad != null -> false\n\
+         good != null -> true\n\
+         typeof(bad) = null\n\
+         typeof(good) = ptr\n\
+         C is_null(bad) = 1\n\
+         C is_null(good) = 0\n\
+         C is_null(null) = 1\n\
+         truthy(bad) = no\n\
+         truthy(good) = yes\n\
+         forge = expected pointer\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bug003_link_lib_accepts_bare_object_file_name() {
+    let Some(cc) = cc() else {
+        eprintln!("skipping bug003 test: no C compiler on PATH");
+        return;
+    };
+    let dir = scratch("bug003");
+    let obj_name = if cfg!(windows) { "shim.obj" } else { "shim.o" };
+    write(
+        &dir,
+        "shim.c",
+        "long long shim_double(long long x) { return x * 2; }\n",
+    );
+    write(
+        &dir,
+        "app.matrix",
+        "extern fn shim_double(x: int) -> int;\nfn main() -> int { println(shim_double(21)); return 0; }\n",
+    );
+    let st = Command::new(&cc)
+        .args(["-c", "shim.c", "-o", obj_name])
+        .current_dir(&dir)
+        .status()
+        .expect("compile shim.c");
+    assert!(st.success(), "cc -c failed");
+
+    let exe = dir.join(format!("app{}", std::env::consts::EXE_SUFFIX));
+    // Bare `shim.obj` / `shim.o` without `./` prefix must link cleanly.
+    let build = Command::new(bin())
+        .args([
+            "build",
+            "app.matrix",
+            "-o",
+            exe.to_str().unwrap(),
+            "--link-lib",
+            obj_name,
+        ])
+        .current_dir(&dir)
+        .output()
+        .expect("spid3r build --link-lib obj");
+    assert_eq!(
+        build.status.code(),
+        Some(0),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&exe).output().expect("run bug003");
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bug004_void_extern_in_value_position_rejected_at_check_time() {
+    let dir = scratch("bug004");
+    write(
+        &dir,
+        "bad_arith.matrix",
+        r#"extern fn sp_set(p: ptr, i: int, v: float);
+fn main() -> int {
+    let s = 0.0;
+    s = s + sp_set(null, 0, 1.5);
+    return 0;
+}
+"#,
+    );
+    let chk = Command::new(bin())
+        .args(["check", "bad_arith.matrix"])
+        .current_dir(&dir)
+        .output()
+        .expect("spid3r check");
+    assert_eq!(chk.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&chk.stderr);
+    assert!(
+        err.contains("void extern fn 'sp_set' cannot be used as a value"),
+        "expected void extern diagnostic, got: {err}"
+    );
+
+    // Aliased void extern in value position is also rejected, while statement position passes check.
+    write(
+        &dir,
+        "mod_void.matrix",
+        "public extern fn sp_noop(x: int);\n",
+    );
+    write(
+        &dir,
+        "bad_alias.matrix",
+        "import \"mod_void\" as mv;\nfn main() -> int {\n    let r = mv.sp_noop(1);\n    return 0;\n}\n",
+    );
+    let chk_alias = Command::new(bin())
+        .args(["check", "bad_alias.matrix"])
+        .current_dir(&dir)
+        .output()
+        .expect("spid3r check bad_alias");
+    assert_eq!(chk_alias.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&chk_alias.stderr)
+            .contains("void extern fn 'sp_noop' cannot be used as a value"),
+        "stderr: {}",
+        String::from_utf8_lossy(&chk_alias.stderr)
+    );
+
+    write(
+        &dir,
+        "good_stmt.matrix",
+        "import \"mod_void\" as mv;\nfn main() -> int {\n    mv.sp_noop(1);\n    return 0;\n}\n",
+    );
+    let chk_ok = Command::new(bin())
+        .args(["check", "good_stmt.matrix"])
+        .current_dir(&dir)
+        .output()
+        .expect("spid3r check good_stmt");
+    assert_eq!(
+        chk_ok.status.code(),
+        Some(0),
+        "statement-position void extern should pass check: {}",
+        String::from_utf8_lossy(&chk_ok.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bug005_aliased_and_selective_imports_preserve_extern_symbols() {
+    let Some(cc) = cc() else {
+        eprintln!("skipping bug005 test: no C compiler on PATH");
+        return;
+    };
+    let dir = scratch("bug005");
+    write(
+        &dir,
+        "cmath.c",
+        r#"
+#include <stdint.h>
+static int64_t g_acc = 0;
+int64_t c_add_pair(int64_t a, int64_t b) { return a + b; }
+double c_scale_val(double x, double k) { return x * k; }
+void c_accum(int64_t delta) { g_acc += delta; }
+int64_t c_get_acc(void) { return g_acc; }
+"#,
+    );
+    write(
+        &dir,
+        "mod_a.matrix",
+        r#"
+extern fn c_add_pair(a: int, b: int) -> int;
+public extern fn c_scale_val(x: float, k: float) -> float;
+public extern fn c_accum(delta: int);
+public extern fn c_get_acc() -> int;
+
+public fn local_sum(x: int, y: int) -> int {
+    return c_add_pair(x, y) + 10;
+}
+"#,
+    );
+    // Second aliased module declaring the same C symbol (tests duplicate extern dedup).
+    write(
+        &dir,
+        "mod_b.matrix",
+        r#"
+extern fn c_add_pair(a: int, b: int) -> int;
+public fn b_sum(x: int, y: int) -> int {
+    return c_add_pair(x, y) * 2;
+}
+"#,
+    );
+    let prog = r#"
+import "mod_a" as np;
+import "mod_b" as mb;
+import { c_scale_val as my_scale } from "mod_a";
+
+fn main() -> int {
+    println(np.local_sum(3, 4));
+    println(mb.b_sum(3, 4));
+    println(np.c_scale_val(2.5, 4.0));
+    println(my_scale(1.5, 2.0));
+    np.c_accum(5);
+    np.c_accum(7);
+    println(np.c_get_acc());
+    return 0;
+}
+"#;
+    let exe = build_with_lib(
+        &cc,
+        &dir,
+        &std::fs::read_to_string(dir.join("cmath.c")).unwrap(),
+        prog,
+    );
+    let run = Command::new(&exe).output().expect("run bug005");
+    assert_eq!(run.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
+        "17\n14\n10.0\n3.0\n12\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

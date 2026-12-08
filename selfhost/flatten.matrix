@@ -138,7 +138,9 @@ fn fl_own_top_decls(stmts) {
         if t == "Fn" {
             let name = s[1][4];
             if name != null {
-                names[name] = 1;
+                if not s[1][3] {
+                    names[name] = 1;
+                }
                 if s[1][1] == "public" {
                     public_exports.push(name);
                 }
@@ -529,11 +531,63 @@ fn fl_build_namespace_const(alias, own, sp) {
     return ["Const", "private", alias, null, ["Call", ["Ident", "module_namespace", sp], args, sp], sp];
 }
 
+fn fl_rewrite_type_expr(te, prefix, top_names) {
+    if te == null {
+        return null;
+    }
+    let name = te[1];
+    if top_names.has(name) {
+        name = prefix + name;
+    }
+    let arg = fl_rewrite_type_expr(te[2], prefix, top_names);
+    let uni = [];
+    if te[4] != null {
+        for u in te[4] {
+            uni.push(fl_rewrite_type_expr(u, prefix, top_names));
+        }
+    }
+    return [te[0], name, arg, te[3], uni, te[5]];
+}
+
+fn fl_rewrite_extern_fn(p, prefix, top_names) {
+    let params = [];
+    for param in p[5] {
+        params.push([param[0], param[1], fl_rewrite_type_expr(param[2], prefix, top_names), param[3], param[4]]);
+    }
+    let ret = fl_rewrite_type_expr(p[6], prefix, top_names);
+    return [p[0], p[1], p[2], p[3], p[4], params, ret, p[7], p[8], p[9]];
+}
+
+fn fl_extern_alias_wrapper(p, prefix) {
+    if p[1] != "public" or p[4] == null {
+        return null;
+    }
+    let orig_name = p[4];
+    let sp = p[9];
+    let call_args = [];
+    for param in p[5] {
+        call_args.push(["Ident", param[1], sp]);
+    }
+    let call_expr = ["Call", ["Ident", orig_name, sp], call_args, sp];
+    let stmt = null;
+    if p[6] != null {
+        stmt = ["Return", call_expr, sp];
+    } else {
+        stmt = ["ExprStmt", call_expr, sp];
+    }
+    let body = ["Block", [stmt], sp];
+    return [p[0], "private", false, false, prefix + orig_name, p[5], p[6], [], body, sp];
+}
+
 // `import { a, b as c } from "m";`: bind each selected own export to its
 // local name. Consts bind as consts (frozen), everything else as lets.
 fn fl_append_selection_bindings(out, prefix, own, selections, sp) {
+    let pub_set = map();
+    for pn in own[1] {
+        pub_set[pn] = 1;
+    }
     for sel in selections {
-        if not own[0].has(sel[0]) {
+        if not own[0].has(sel[0]) and not pub_set.has(sel[0]) {
             continue;
         }
         let target = ["Ident", prefix + sel[0], sp];
@@ -615,6 +669,13 @@ fn fl_flatten_stmts(stmts, importer_file, st) {
                     // globally, exactly like the tree/VM paths, and the dedup
                     // sets make a later import of the same module a no-op.
                     fl_flatten_stmts([ms], resolved, st);
+                } else if ms[0] == "Fn" and ms[1][3] {
+                    let rew = fl_rewrite_extern_fn(ms[1], prefix, own[0]);
+                    st["out"].push(["Fn", rew, ms[2]]);
+                    let wrap = fl_extern_alias_wrapper(rew, prefix);
+                    if wrap != null {
+                        st["out"].push(["Fn", wrap, ms[2]]);
+                    }
                 } else {
                     st["out"].push(fl_rewrite_top_stmt(ms, prefix, own[0], st["scopes"]));
                 }

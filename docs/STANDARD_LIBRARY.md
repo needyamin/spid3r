@@ -972,3 +972,8 @@ and interpolation produce — so `[1, 2, 3].join(",")` is `"1,2,3"` and
 `[1, true, null].join("|")` is `"1|true|null"`. All-string lists are
 unchanged; the separator itself must still be a string (a non-string
 separator is a catchable runtime error).
+
+Classes and maps can define a `__str__(self) -> string` operator hook to customize
+`string(x)`, `print(x)` / `println(x)` / `eprint(x)`, and `"{x}"` string
+interpolation across all engines (returning a non-`string` raises a catchable
+runtime error).

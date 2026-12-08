@@ -9341,10 +9341,16 @@ impl<'ctx> Ir<'ctx> {
                     if let Some(&v) = self.top_ints.get(name) {
                         Ok(f64_t.const_float(v as f64))
                     } else {
-                        panic!("compile_expr_f64 called on non-float ident {}", name)
+                        Err(self.err(format!(
+                            "internal error: compile_expr_f64 called on non-float ident '{}'",
+                            name
+                        )))
                     }
                 }
-                _ => panic!("compile_expr_f64 called on non-float ident {}", name),
+                _ => Err(self.err(format!(
+                    "internal error: compile_expr_f64 called on non-float ident '{}'",
+                    name
+                ))),
             },
             Expr::Unary {
                 op: UnOp::Neg,
@@ -9422,7 +9428,7 @@ impl<'ctx> Ir<'ctx> {
                         .build_signed_int_to_float(iv, f64_t, "i2f")
                         .unwrap());
                 }
-                panic!("compile_expr_f64 called on non-float index")
+                Err(self.err("internal error: compile_expr_f64 called on non-float index"))
             }
             Expr::Method {
                 object, name, args, ..
@@ -9463,7 +9469,7 @@ impl<'ctx> Ir<'ctx> {
                         .build_signed_int_to_float(iv, f64_t, "i2f")
                         .unwrap());
                 }
-                panic!("compile_expr_f64 called on non-float get method")
+                Err(self.err("internal error: compile_expr_f64 called on non-float get method"))
             }
             Expr::Method { object, name, .. } if name == "pop" => {
                 if let Expr::Ident(vname, _) = &**object {
@@ -9494,7 +9500,7 @@ impl<'ctx> Ir<'ctx> {
                         .build_signed_int_to_float(iv, f64_t, "i2f")
                         .unwrap());
                 }
-                panic!("compile_expr_f64 called on non-float method")
+                Err(self.err("internal error: compile_expr_f64 called on non-float method"))
             }
             Expr::Method { .. } if self.is_int_expr(e) => {
                 let iv = self.compile_expr_i64(e)?;
@@ -9521,11 +9527,21 @@ impl<'ctx> Ir<'ctx> {
                         if let Some(val) = self.try_compile_raw_call(name, args)? {
                             return Ok(val.into_float_value());
                         }
+                    } else if let Some(val) = self.try_compile_mono_call(name, type_args, args)? {
+                        return Ok(val.into_float_value());
                     }
                 }
-                panic!("compile_expr_f64 called on non-float call")
+                let v = self.compile_call_with_types(callee, type_args, args)?;
+                let tof = self.tramp("spid3r_to_f64", &[self.ptr_ty().into()], Some(f64_t.into()));
+                let call_r = self.emit_call(tof, &[v.into()], "f64.unbox");
+                let fv = match call_r.try_as_basic_value() {
+                    inkwell::values::ValueKind::Basic(bv) => bv.into_float_value(),
+                    _ => unreachable!(),
+                };
+                self.throw_guard();
+                Ok(fv)
             }
-            _ => panic!("compile_expr_f64 called on non-float expr"),
+            _ => Err(self.err("internal error: compile_expr_f64 called on non-float expr")),
         }
     }
 
@@ -10167,10 +10183,16 @@ impl<'ctx> Ir<'ctx> {
                     if let Some(&v) = self.top_ints.get(name) {
                         Ok(self.i64c(v))
                     } else {
-                        panic!("compile_expr_i64 called on non-int ident {}", name)
+                        Err(self.err(format!(
+                            "internal error: compile_expr_i64 called on non-int ident '{}'",
+                            name
+                        )))
                     }
                 }
-                _ => panic!("compile_expr_i64 called on non-int ident {}", name),
+                _ => Err(self.err(format!(
+                    "internal error: compile_expr_i64 called on non-int ident '{}'",
+                    name
+                ))),
             },
             Expr::Unary {
                 op: UnOp::Neg,
@@ -10222,7 +10244,7 @@ impl<'ctx> Ir<'ctx> {
                         _ => {}
                     }
                 }
-                panic!("compile_expr_i64 called on non-int index")
+                Err(self.err("internal error: compile_expr_i64 called on non-int index"))
             }
             Expr::Method {
                 object, name, args, ..
@@ -10294,7 +10316,7 @@ impl<'ctx> Ir<'ctx> {
                         _ => {}
                     }
                 }
-                panic!("compile_expr_i64 called on non-int method")
+                Err(self.err("internal error: compile_expr_i64 called on non-int method"))
             }
             Expr::Call {
                 callee,
@@ -10320,9 +10342,12 @@ impl<'ctx> Ir<'ctx> {
                         return Ok(val.into_int_value());
                     }
                 }
-                panic!("compile_expr_i64 called on non-int call")
+                let v = self.compile_call_with_types(callee, type_args, args)?;
+                let iv = self.call1p_to_i64("spid3r_to_i64", v);
+                self.throw_guard();
+                Ok(iv)
             }
-            _ => panic!("compile_expr_i64 called on non-int expr"),
+            _ => Err(self.err("internal error: compile_expr_i64 called on non-int expr")),
         }
     }
 
@@ -10588,6 +10613,9 @@ impl<'ctx> Ir<'ctx> {
                 }
             }
             Stmt::Fn(p) => {
+                if p.is_extern {
+                    return Ok(());
+                }
                 let in_entry_root = self.is_entry && self.scopes.len() == 1;
                 if in_entry_root {
                     if let Some(ref name) = p.name {
@@ -14225,6 +14253,9 @@ impl<'ctx> Ir<'ctx> {
             if name.is_empty() {
                 return Err("extern fn needs a name".to_string());
             }
+            if self.externs.contains_key(&name) {
+                continue;
+            }
             let mut params: Vec<inkwell::types::BasicMetadataTypeEnum<'ctx>> = Vec::new();
             let mut param_types: Vec<String> = Vec::new();
             let mut win64_sret: Option<String> = None;
@@ -15372,9 +15403,6 @@ impl<'ctx> Ir<'ctx> {
                     self.raw_has_depth.contains(name),
                 )
             } else {
-                if self.raw_compiled.len() >= 128 {
-                    return Ok(None);
-                }
                 let ret_sc = proto
                     .ret
                     .as_deref()

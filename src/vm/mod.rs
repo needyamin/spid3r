@@ -1331,9 +1331,9 @@ impl Vm {
         )
     }
 
-    /// Unary operator dispatch (`__neg__`): same lookup as `try_operator`,
-    /// but the method is called with the receiver alone.
-    fn try_unary_operator(&mut self, v: &Value, method: &str) -> Option<Result<Value, String>> {
+    /// Unary operator dispatch (`__neg__`, `__str__`): same lookup as `try_operator`,
+    /// preserving the full `VmError` (`thrown`, `span`, `trace`).
+    fn try_unary_operator_vm(&mut self, v: &Value, method: &str) -> Option<Result<Value, VmError>> {
         let f = match v {
             Value::Map(_) => {
                 crate::value::collections::index_get(v, &Value::Str(method.into())).ok()?
@@ -1350,10 +1350,52 @@ impl Vm {
         ) {
             return None;
         }
-        Some(
-            self.call_value_sync(&f, vec![v.clone()])
-                .map_err(|e| e.message),
-        )
+        Some(self.call_value_sync(&f, vec![v.clone()]))
+    }
+
+    /// Unary operator dispatch (`__neg__`): same lookup as `try_operator`,
+    /// but the method is called with the receiver alone.
+    fn try_unary_operator(&mut self, v: &Value, method: &str) -> Option<Result<Value, String>> {
+        self.try_unary_operator_vm(v, method)
+            .map(|r| r.map_err(|e| e.message))
+    }
+
+    fn stringify_value_vm(&mut self, v: &Value) -> Result<crate::value::ThinArcStr, VmError> {
+        match v {
+            Value::Int(i) => Ok(crate::stdlib::int_to_string_value(*i)),
+            Value::Str(s) => Ok(s.clone()),
+            Value::VInstance(_) | Value::Map(_) => match self.try_unary_operator_vm(v, "__str__") {
+                Some(Ok(Value::Str(s))) => Ok(s),
+                Some(Ok(other)) => Err(VmError {
+                    fatal: false,
+                    thrown: None,
+                    message: format!("__str__ must return a string, got {}", type_name(&other)),
+                    span: self.cur_span(),
+                    trace: Vec::new(),
+                }),
+                Some(Err(e)) => Err(e),
+                None => Ok(crate::value::display_value(v).into()),
+            },
+            other => Ok(crate::value::display_value(other).into()),
+        }
+    }
+
+    fn format_print_args_vm(&mut self, args: Vec<Value>) -> Result<Vec<Value>, VmError> {
+        if !args
+            .iter()
+            .any(|a| matches!(a, Value::VInstance(_) | Value::Map(_)))
+        {
+            return Ok(args);
+        }
+        let mut out = Vec::with_capacity(args.len());
+        for a in args {
+            if matches!(a, Value::VInstance(_) | Value::Map(_)) {
+                out.push(Value::Str(self.stringify_value_vm(&a)?));
+            } else {
+                out.push(a);
+            }
+        }
+        Ok(out)
     }
 
     /// Ternary operator dispatch (`__setitem__`): calls `obj.__setitem__(idx, val)`
@@ -1429,6 +1471,16 @@ impl Vm {
                 r
             }
             Value::Native(n) => {
+                if std::ptr::fn_addr_eq(n.func, crate::stdlib::inline_string_impl())
+                    && args.len() == 1
+                {
+                    return Ok(Value::Str(self.stringify_value_vm(&args[0])?));
+                }
+                let args = if crate::stdlib::is_print_native(n.func) {
+                    self.format_print_args_vm(args)?
+                } else {
+                    args
+                };
                 let ctx = crate::value::NativeCtx {
                     sched: self.sched.clone(),
                 };
@@ -3797,6 +3849,15 @@ impl Vm {
                                     let s: crate::value::ThinArcStr = match arg {
                                         Value::Int(i) => crate::stdlib::int_to_string_value(i),
                                         Value::Str(s) => s,
+                                        other @ (Value::VInstance(_) | Value::Map(_)) => {
+                                            match self.stringify_value_vm(&other) {
+                                                Ok(s) => s,
+                                                Err(e) => {
+                                                    self.error = Some(e);
+                                                    continue;
+                                                }
+                                            }
+                                        }
                                         other => crate::value::display_value(&other).into(),
                                     };
                                     self.frames[nf].slots.push(Value::Str(s));
@@ -3862,12 +3923,35 @@ impl Vm {
                             }
                         }
                         Value::Native(n) => {
-                            let ctx = NativeCtx {
-                                sched: self.sched.clone(),
-                            };
-                            match (n.func)(&ctx, args) {
-                                Ok(v) => self.frames[nf].slots.push(v),
-                                Err(msg) => self.fail_native(msg),
+                            if std::ptr::fn_addr_eq(n.func, crate::stdlib::inline_string_impl())
+                                && args.len() == 1
+                            {
+                                match self.stringify_value_vm(&args[0]) {
+                                    Ok(s) => self.frames[nf].slots.push(Value::Str(s)),
+                                    Err(e) => {
+                                        self.error = Some(e);
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                let args = if crate::stdlib::is_print_native(n.func) {
+                                    match self.format_print_args_vm(args) {
+                                        Ok(a) => a,
+                                        Err(e) => {
+                                            self.error = Some(e);
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    args
+                                };
+                                let ctx = NativeCtx {
+                                    sched: self.sched.clone(),
+                                };
+                                match (n.func)(&ctx, args) {
+                                    Ok(v) => self.frames[nf].slots.push(v),
+                                    Err(msg) => self.fail_native(msg),
+                                }
                             }
                         }
                         Value::NativeClosure(n) => {
@@ -9633,6 +9717,7 @@ impl Vm {
                             let s: crate::value::ThinArcStr = match arg_val {
                                 Value::Int(i) => crate::stdlib::int_to_string_value(i),
                                 Value::Str(s) => s,
+                                Value::VInstance(_) | Value::Map(_) => fallback!(),
                                 other => crate::value::display_value(&other).into(),
                             };
                             self.frames[nf].slots.push(Value::Str(s));
@@ -10373,6 +10458,12 @@ impl Vm {
                                     crate::stdlib::inline_string_impl(),
                                 ) =>
                         {
+                            if matches!(
+                                self.frames[nf].slots[slen - 1],
+                                Value::VInstance(_) | Value::Map(_)
+                            ) {
+                                fallback!();
+                            }
                             let arg_val = self.frames[nf].slots.pop().unwrap();
                             self.frames[nf].slots.pop();
                             let s: crate::value::ThinArcStr = match arg_val {

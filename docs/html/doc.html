@@ -2350,8 +2350,8 @@ yamc app.matrix -o App.exe --release --icon app.ico \
               </tr>
               <tr>
                 <td><strong>Null Safety &amp; Overloading</strong></td>
-                <td><code>??</code> · <code>?.</code> · <code>__add__</code>..<code>__iadd__</code>, <code>__eq__</code>..<code>__ge__</code>, <code>__getitem__</code>/<code>__setitem__</code></td>
-                <td>Flow analysis narrows <code>T?</code> to <code>T</code> after <code>if x != null</code>; classes overload binary, reflected, unary (<code>__neg__</code>), in-place compound, comparison, and index operators on all engines.</td>
+                <td><code>??</code> · <code>?.</code> · <code>__add__</code>..<code>__iadd__</code>, <code>__eq__</code>..<code>__ge__</code>, <code>__getitem__</code>/<code>__setitem__</code>, <code>__str__</code></td>
+                <td>Flow analysis narrows <code>T?</code> to <code>T</code> after <code>if x != null</code>; classes overload binary, reflected, unary (<code>__neg__</code>), in-place compound, comparison, index, and string-conversion (<code>__str__</code> in <code>string()</code>, <code>print</code>/<code>println</code>/<code>eprint</code>, and interpolation) hooks on all engines.</td>
               </tr>
             </tbody>
           </table>
@@ -3547,7 +3547,7 @@ code_cache_mb = 64</div>
 
         <h3 class="section-h3" id="systems-ffi">Systems FFI, POD Structs &amp; Freestanding AOT</h3>
         <ul>
-          <li><strong>C Interop (<code>extern fn</code>):</strong> Supports variadics, pass-by-value POD structs, C callbacks (<code>ffi_callback(f, "fn(...)-&gt;...")</code>), and library linking via <code>--link-lib &lt;name&gt;</code>.</li>
+          <li><strong>C Interop (<code>extern fn</code>):</strong> Distinct opaque <code>ptr</code> handles (<code>p == null</code> when C returns <code>NULL</code>; non-handles reject with <code>expected pointer</code>), check-time rejection of <code>void extern fn</code> in value position, unmangled C symbols under aliased/selective imports, variadics, pass-by-value POD structs, C callbacks (<code>ffi_callback(f, "fn(...)-&gt;...")</code>), and library/object linking via <code>--link-lib &lt;name|path|.o|.obj&gt;</code>.</li>
           <li><strong>Opt-In Dynamic Loading:</strong> Runtime <code>dl_open</code>/<code>dl_sym</code>/<code>dl_call</code> require <code>--allow-dlopen</code> at build time.</li>
           <li><strong>Freestanding Objects:</strong> <code>--freestanding</code> (with <code>--emit-obj</code>, <code>--entry &lt;sym&gt;</code>, <code>--sysroot &lt;dir&gt;</code>) emits standalone bare-metal IR/objects without the standard runtime.</li>
         </ul>

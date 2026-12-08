@@ -29,7 +29,17 @@ extern fn <c_symbol>(<name>: <type>, …) -> <type>;
 ```
 
 The name is the **C symbol**, verbatim — no `_` prefixes, no mangling, no
-aliasing. A `;` ends the declaration; there is no body. `extern` is not a
+aliasing. When a module declaring `extern fn` is imported with an alias
+(`import "mod" as np;`) or selective import (`import { f } from "mod";`),
+the `extern fn` keeps its exact unprefixed C symbol name, and any `public extern fn`
+is exposed on the namespace via a thin wrapper. Duplicate identical `extern fn`
+declarations across multiple imported modules are deduplicated during AOT
+lowering.
+
+A `void` `extern fn` (one with no `-> <type>` return annotation) cannot be
+used in a value-producing expression (`let x = sp_set(...);` or `s + sp_set(...)`)
+and is rejected at check time (`error[semantic]`); call void `extern fn`
+functions as standalone statements. A `;` ends the declaration; there is no body. `extern` is not a
 reserved word, so existing programs that use it as an identifier are unaffected.
 
 ## The six types
@@ -54,26 +64,23 @@ A parameter with no type is also an error: C has no untyped parameters.
 
 ## Pointers and sizes (`ptr`, `usize`)
 
-A `ptr` value is an **opaque handle**: a boxed 64-bit integer holding the
-pointer's address. The value model gains no new variant and no new ownership
-rule — the C side keeps whatever ownership it had, and the only defined
-operation on a handle is passing it back to a `ptr` parameter. Nothing is
-copied or freed around a `ptr` argument (unlike `string`, which is copied into
-a C buffer and released after the call); the raw pointer travels through
-untouched, and a `ptr` return value is boxed by
-`spid3r_value_from_ptr` in the runtime without dereferencing.
+A `ptr` value is a distinct **opaque pointer handle** (`Value::Ptr` /
+`ValueV2::TAG_PTR`, `type_of(p) == "ptr"`). Returning C `NULL` from an
+`extern fn -> ptr` normalizes to `null` (`sp_null() == null` is `true`, and
+`null` is falsy while non-null `ptr` is truthy), and passing `null` or a `ptr`
+to a `ptr` parameter sends the raw `void*` (`NULL` or the stored address).
+Nothing is copied or freed around a `ptr` argument (unlike `string`, which is
+copied into a C buffer and released after the call); the raw pointer travels
+through untouched, and a non-null `ptr` return value is boxed by
+`spid3r_value_from_ptr` without dereferencing.
 
 `usize` exists so declarations read honestly against C headers: it is the
 64-bit `size_t`, ABI-identical to `int`, and the checker treats it as `int`.
-The checker treats `ptr` as opaque (`any`); a non-handle argument — anything
-that is not a boxed integer — throws `expected pointer` at the call, the same
-boundary-error shape as `expected integer` / `expected string`.
-
-Passing a handle that C did not hand you (an arbitrary integer cast to a
-pointer) is undefined behavior on the C side — the same trust level as any
-other linked library.
-
-## What the marshalling costs
+The checker treats `ptr` as opaque (`any`), while `spid3r_to_ptr` accepts only
+`ptr` handles and `null` — passing an integer (`12345`), string, or other
+non-handle value to a `ptr` parameter throws `expected pointer` at the call,
+matching `expected integer` / `expected string` and preventing raw integer
+handle forgery.
 
 ## What the marshalling costs
 
@@ -88,8 +95,8 @@ returns. If it needs to keep the data, copy it on the C side.
 ## Linking
 
 `--link-lib` is repeatable. A bare name becomes `-l<name>` on Unix and
-`<name>.lib` under MSVC; a path (or anything ending in `.a`, `.lib`, `.so`,
-`.dylib`) is passed to the linker as given.
+`<name>.lib` under MSVC; a path (containing `/` or `\`, or ending case-insensitively
+in `.a`, `.lib`, `.so`, `.dylib`, `.o`, or `.obj`) is passed to the linker as given.
 
 ```console
 $ spid3r build app.matrix -o app --link-lib m          # -lm

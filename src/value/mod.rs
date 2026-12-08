@@ -1411,6 +1411,8 @@ impl ValueV2 {
     pub const TAG_ROPE: u64 = 5;
     /// Phase 2: rope known to contain strictly ASCII bytes (`char_len == byte_len`).
     pub const TAG_ROPE_ASCII: u64 = 6;
+    /// Raw opaque C pointer handle (`extern fn -> ptr`, `ffi_callback`, `dl_open`/`dl_sym`).
+    pub const TAG_PTR: u64 = 7;
     /// Low byte `16..=31` in `tag` encodes an inline UTF-8 Small String Optimization
     /// (SSO) slice of `0..=15` bytes packed into bytes `1..16` of `(tag, payload)`.
     pub const TAG_SSO_BASE: u64 = 16;
@@ -1441,6 +1443,14 @@ impl ValueV2 {
         Self {
             tag: Self::TAG_FLOAT,
             payload: f.to_bits(),
+        }
+    }
+
+    #[inline]
+    pub const fn from_ptr(addr: usize) -> Self {
+        Self {
+            tag: Self::TAG_PTR,
+            payload: addr as u64,
         }
     }
 
@@ -1966,6 +1976,8 @@ pub enum Value {
     Int(i64),
     Float(f64),
     Bool(bool),
+    /// Opaque C pointer handle (`ptr`). Null handles normalize to `Value::Null`.
+    Ptr(usize),
     /// Strings are `ThinArcStr` (8-byte refcounted pointer): cloning a
     /// `Value::Str` is an atomic refcount bump and keeps `Value` 16 bytes wide.
     Str(ThinArcStr),
@@ -2478,6 +2490,10 @@ pub fn hash_value(v: &Value) -> u64 {
             4u8.hash(&mut h);
             f.to_bits().hash(&mut h);
         }
+        Value::Ptr(addr) => {
+            20u8.hash(&mut h);
+            addr.hash(&mut h);
+        }
         Value::List(d) => {
             5u8.hash(&mut h);
             ptr_id(d).hash(&mut h);
@@ -2549,7 +2565,12 @@ pub fn hash_value(v: &Value) -> u64 {
 pub fn is_scalar(v: &Value) -> bool {
     matches!(
         v,
-        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_)
+        Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Ptr(_)
+            | Value::Str(_)
     )
 }
 
@@ -2562,6 +2583,8 @@ fn scalar_equal(a: &Value, b: &Value) -> Option<bool> {
         (Value::Float(x), Value::Float(y)) => Some(x == y),
         (Value::Int(x), Value::Float(y)) => Some(int_float_eq(*x, *y)),
         (Value::Float(x), Value::Int(y)) => Some(int_float_eq(*y, *x)),
+        (Value::Ptr(x), Value::Ptr(y)) => Some(x == y),
+        (Value::Ptr(0), Value::Null) | (Value::Null, Value::Ptr(0)) => Some(true),
         (Value::Str(x), Value::Str(y)) => Some(x == y),
         _ if is_scalar(a) || is_scalar(b) => Some(false),
         _ => None,
@@ -2689,6 +2712,8 @@ fn values_equal_inner(a: &Value, b: &Value, seen: &mut collections::FxHashSet<(u
         (Float(x), Float(y)) => x == y,
         (Int(x), Float(y)) => int_float_eq(*x, *y),
         (Float(x), Int(y)) => int_float_eq(*y, *x),
+        (Ptr(x), Ptr(y)) => x == y,
+        (Ptr(0), Null) | (Null, Ptr(0)) => true,
         (Str(x), Str(y)) => x == y,
         (Option(x), Option(y)) => match (x, y) {
             (Some(x), Some(y)) => values_equal_inner(&x.0, &y.0, seen),
@@ -2824,6 +2849,7 @@ pub fn truthy(v: &Value) -> bool {
         Value::Null => false,
         Value::Int(i) => *i != 0,
         Value::Float(f) => *f != 0.0,
+        Value::Ptr(addr) => *addr != 0,
         Value::Str(s) => !s.is_empty(),
         Value::Option(o) => o.is_some(),
         _ => true,
@@ -2835,6 +2861,7 @@ pub fn type_name(v: &Value) -> &'static str {
         Value::Int(_) => "int",
         Value::Float(_) => "float",
         Value::Bool(_) => "bool",
+        Value::Ptr(_) => "ptr",
         Value::Str(_) => "string",
         Value::Null => "null",
         Value::List(_) => "list",
@@ -2968,6 +2995,7 @@ pub fn display_value(v: &Value) -> String {
         Value::Int(i) => return i.to_string(),
         Value::Bool(b) => return if *b { "true" } else { "false" }.to_string(),
         Value::Null => return "null".to_string(),
+        Value::Ptr(addr) => return format!("ptr({:#x})", addr),
         Value::Float(f) => {
             return if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e15 {
                 format!("{:.1}", f)
@@ -3092,6 +3120,7 @@ fn display_value_inner(
         Value::Bool(b) => b.to_string(),
         Value::Str(s) => format_bounded_str(s.as_ref(), inst_depth),
         Value::Null => "null".to_string(),
+        Value::Ptr(addr) => format!("ptr({:#x})", addr),
         Value::Weak(_) => "weak".to_string(),
         Value::List(d) | Value::VecDyn(d) => {
             let (items, omitted) = {
@@ -3640,7 +3669,12 @@ fn deep_clone_inner(v: &Value, memo: &mut collections::FxHashMap<u64, Value>) ->
         };
     }
     match v {
-        Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Str(_) | Value::Null => v.clone(),
+        Value::Int(_)
+        | Value::Float(_)
+        | Value::Bool(_)
+        | Value::Ptr(_)
+        | Value::Str(_)
+        | Value::Null => v.clone(),
         Value::Weak(_) => v.clone(),
         Value::List(d) => {
             let items = d.lock().unwrap().clone_items();

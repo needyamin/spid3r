@@ -2038,3 +2038,163 @@ fn main() -> int {
         "expected discard error, got: {err}"
     );
 }
+
+/// BUG-002 / BUG-007 / BUG-008: modules with >128 raw-eligible functions (e.g. 300+ functions)
+/// and >64 generic monomorphizations returning int/float/bool must compile and run identically
+/// across tree, VM, and AOT without hitting fixed table caps or compiler panics.
+#[test]
+fn bug002_007_008_large_module_late_int_float_bool_and_mono_cap() {
+    let mut src = String::new();
+    for i in 0..300 {
+        src.push_str(&format!(
+            "fn helper_i_{i}(x: int) -> int {{ return x + {i}; }}\n"
+        ));
+    }
+    for i in 0..70 {
+        src.push_str(&format!("fn gen_id_{i}<T>(x: T) -> T {{ return x; }}\n"));
+    }
+    src.push_str(
+        r#"
+fn late_int(x: int) -> int { return x * 3 + 1; }
+fn late_float(x: float) -> float { return x * 2.5 + 0.5; }
+fn late_bool(x: int) -> bool { return x > 10; }
+fn id_gen<T>(x: T) -> T { return x; }
+
+class Wrap<T> {
+    public let val: int;
+    fn new(v: int) { self.val = v; }
+}
+
+fn main() -> int {
+    let s = helper_i_0(1) + helper_i_234(1) + helper_i_235(1) + helper_i_299(1);
+    let li = late_int(s);
+    let lf = late_float(2.0);
+    let lb = late_bool(li);
+    let g_i = id_gen<int>(li);
+    let g_f = id_gen<float>(lf + 1.0);
+    let mi = "#,
+    );
+    for i in 0..70 {
+        src.push_str(&format!("gen_id_{i}<int>(1) + "));
+    }
+    src.push_str(
+        r#"0;
+    let mf = "#,
+    );
+    for i in 0..70 {
+        src.push_str(&format!("gen_id_{i}<float>(0.5) + "));
+    }
+    src.push_str(
+        r#"0.0;
+    println(string(s) + ":" + string(li) + ":" + string(lf) + ":" + string(lb) + ":" + string(g_i) + ":" + string(g_f) + ":" + string(mi) + ":" + string(mf));
+    return 0;
+}
+"#,
+    );
+    let expected = "772:2317:5.5:true:2317:6.5:70:35.0\n";
+    for engine in ["tree", "vm"] {
+        let (code, out, err) = run_engine(engine, "bug007_large", &src);
+        assert_eq!(code, 0, "[{engine}] exit {code}: {err}");
+        assert_eq!(out.replace("\r\n", "\n"), expected);
+    }
+    #[cfg(feature = "native")]
+    if let Some((code, out, err)) = run_aot("bug007_large", &src) {
+        assert_eq!(code, 0, "[native] exit {code}: {err}");
+        assert_eq!(out.replace("\r\n", "\n"), expected);
+    }
+}
+
+/// BUG-006: `__str__` must be dispatched by `string()`, `println()`, `print()`, `eprint()`,
+/// and string interpolation for classes (including subclasses) and maps across all 3 engines,
+/// with matching non-string return error and `throw` propagation.
+#[test]
+fn bug006_dunder_str_dispatched_across_all_three_engines() {
+    let src = r#"
+class W {
+    let x: float;
+    fn new(x: float) { self.x = x; }
+    public fn str(self) -> string      { return "W-str(" + string(self.x) + ")"; }
+    public fn __str__(self) -> string  { return "W-dunder(" + string(self.x) + ")"; }
+    public fn __add__(self, o: W) -> W { return new W(self.x + o.x); }
+}
+
+class ChildW extends W {
+    fn new(x: float) { super(x); }
+}
+
+class BadStr {
+    fn new() {}
+    public fn __str__(self) -> int { return 42; }
+}
+
+class ThrowStr {
+    fn new() {}
+    public fn __str__(self) -> string {
+        throw "str-boom";
+        return "unreachable";
+    }
+}
+
+fn main() -> int {
+    let a = new W(7.0);
+    let b = new W(1.0);
+    let c = new ChildW(9.0);
+    let m = map();
+    m["__str__"] = fn(self) { return "Map-dunder"; };
+
+    println("string(a) = " + string(a));
+    println("a.str() = " + a.str());
+    println("a.__str__() = " + a.__str__());
+    println("a + b = " + string(a + b));
+    println("interp = {a}");
+    println("child = " + string(c));
+    println("map = " + string(m));
+    println(a);
+
+    try {
+        let _x = string(new BadStr());
+        println("badstr = unexpected");
+    } catch (e) {
+        println("badstr = " + string(e));
+    }
+
+    try {
+        let _y = string(new ThrowStr());
+        println("throwstr = unexpected");
+    } catch (e) {
+        println("throwstr = " + string(e));
+    }
+    return 0;
+}
+"#;
+    let expected = "\
+string(a) = W-dunder(7.0)\n\
+a.str() = W-str(7.0)\n\
+a.__str__() = W-dunder(7.0)\n\
+a + b = W-dunder(8.0)\n\
+interp = W-dunder(7.0)\n\
+child = W-dunder(9.0)\n\
+map = Map-dunder\n\
+W-dunder(7.0)\n\
+badstr = __str__ must return a string, got int\n\
+throwstr = str-boom\n";
+
+    for engine in ["tree", "vm"] {
+        let (code, out, err) = run_engine(engine, "bug006_str", src);
+        assert_eq!(code, 0, "[{engine}] exit {code}: {err}");
+        assert_eq!(
+            out.replace("\r\n", "\n"),
+            expected,
+            "[{engine}] stdout mismatch"
+        );
+    }
+    #[cfg(feature = "native")]
+    if let Some((code, out, err)) = run_aot("bug006_str", src) {
+        assert_eq!(code, 0, "[native] exit {code}: {err}");
+        assert_eq!(
+            out.replace("\r\n", "\n"),
+            expected,
+            "[native] stdout mismatch"
+        );
+    }
+}

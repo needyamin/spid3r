@@ -104,7 +104,7 @@ When `selfhost/main.matrix` (`native` / `build` / `dist` / `verify-runtime`) res
 
 ## 4. C ABI Trampoline Interface (`src/native/rt.rs`)
 
-Generated LLVM IR modules (`src/native/ir.rs` and `selfhost/codegen.matrix`) call **137** `#[no_mangle] pub extern "C"` symbols exported by `spid3r_lang` (**126** runtime trampolines + **11** split-staticlib subsystem registrars). Under `DP-1` Option A (`ValueV2`), values cross the boundary as 16-byte `{ tag: u64, payload: u64 }` structs (`*const ValueV2` / `out: *mut ValueV2`) with inline scalars and GC-reclaimed `TAG_HEAP` boxes; errors propagate via thread-local throw state (`THROWN`) or abort with exit code `70`.
+Generated LLVM IR modules (`src/native/ir.rs` and `selfhost/codegen.matrix`) call **138** `#[no_mangle] pub extern "C"` symbols exported by `spid3r_lang` (**127** runtime trampolines + **11** split-staticlib subsystem registrars). Under `DP-1` Option A (`ValueV2`), values cross the boundary as 16-byte `{ tag: u64, payload: u64 }` structs (`*const ValueV2` / `out: *mut ValueV2`) with inline scalars and GC-reclaimed `TAG_HEAP` boxes; errors propagate via thread-local throw state (`THROWN`) or abort with exit code `70`.
 
 ### 4.1 Process Entry, Control & Exceptions (7)
 
@@ -118,7 +118,7 @@ Generated LLVM IR modules (`src/native/ir.rs` and `selfhost/codegen.matrix`) cal
 | `spid3r_take_thrown` | `() -> *mut Value` | Consume and return pending thrown value (clears `THROWN` + `RUNTIME_ERROR`) |
 | `spid3r_uncaught` | `() -> !` | Format uncaught exception / runtime error to stderr and exit non-zero (`1`) |
 
-### 4.2 Value Construction & Primitive Extraction (19)
+### 4.2 Value Construction & Primitive Extraction (20)
 
 | Symbol | Signature | Purpose |
 |---|---|---|
@@ -128,14 +128,15 @@ Generated LLVM IR modules (`src/native/ir.rs` and `selfhost/codegen.matrix`) cal
 | `spid3r_value_null` | `() -> *mut Value` | Box `Value::Null` |
 | `spid3r_value_from_cstr` | `(p: *const c_char) -> *mut Value` | Copy NUL-terminated UTF-8 C string into `Value::Str` (`Null` if `p == NULL`) |
 | `spid3r_value_str` | `(ptr: *const u8, len: usize) -> *mut Value` | Construct `Value::Str` from raw byte slice |
-| `spid3r_value_from_ptr` | `(p: *mut c_void) -> *mut Value` | Marshal opaque C pointer into `Value::Ptr(usize)` (`SH-7`) |
+| `spid3r_value_from_ptr` | `(out: *mut ValueV2, p: *mut c_void)` | Marshal C pointer into `ValueV2::TAG_PTR` (`Value::Ptr`), or `ValueV2::NULL` if `p.is_null()` (`SH-7`) |
 | `spid3r_to_i64` | `(v: *const Value) -> i64` | Unbox `Value::Int` (or numeric coercion; aborts/throws on mismatch) |
 | `spid3r_is_int` | `(v: *const Value) -> i8` | Return `1` if `v` is `Value::Int`, else `0` |
 | `spid3r_int_of` | `(v: *const Value) -> i64` | Fast unchecked extract when guarded by `spid3r_is_int` |
 | `spid3r_to_f64` | `(v: *const Value) -> f64` | Unbox float/int to `f64` |
 | `spid3r_cstr` | `(v: *const Value) -> *mut c_char` | Allocate NUL-terminated `CString` from `Value::Str`; free via `spid3r_cstr_free` |
 | `spid3r_cstr_free` | `(p: *mut c_char)` | Reclaim `CString` allocated by `spid3r_cstr` or `spid3r_display` |
-| `spid3r_to_ptr` | `(v: *const Value) -> *mut c_void` | Unbox `Value::Ptr` (or integer `0`/address) to C `void*` (`SH-7`) |
+| `spid3r_to_ptr` | `(v: *const ValueV2) -> *mut c_void` | Unbox `ValueV2::TAG_PTR` or `TAG_NULL` to C `void*` (throws `expected pointer` otherwise, `SH-7`) |
+| `spid3r_ptr_slot_set` | `(buf: *mut *mut c_void, idx: i64, val: *mut c_void)` | Write `val` into C pointer array slot `buf[idx]` for selfhost codegen |
 | `spid3r_display` | `(v: *const Value) -> *mut c_char` | Format value with Spid3r display semantics as `CString` |
 | `spid3r_runtime_version` | `() -> *mut c_char` | Return crate version `CString` (`spid3r_version()`) |
 | `spid3r_str_from_i64` | `(out: *mut ValueV2, val: i64)` | Convert signed 64-bit int directly into inline SSO or `TAG_ROPE_ASCII` |

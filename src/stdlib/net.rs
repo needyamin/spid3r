@@ -1729,16 +1729,16 @@ fn n_tls_peer_cert(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
     #[cfg(target_arch = "wasm32")]
     {
         let _ = id;
-        return err("tls_peer_cert: not supported on wasm32");
+        err("tls_peer_cert: not supported on wasm32")
     }
     #[cfg(all(not(feature = "tls"), not(target_arch = "wasm32")))]
     {
         let _ = id;
-        return Err(
+        Err(
             "tls_peer_cert needs the `tls` feature (rebuild the toolchain with --features tls); \
              the zero-dependency core ships without a TLS stack"
                 .to_string(),
-        );
+        )
     }
     #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
     {

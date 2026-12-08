@@ -2102,10 +2102,61 @@ impl Interp {
         }
     }
 
+    fn stringify_value(&self, v: &Value, span: &Span) -> Result<crate::value::ThinArcStr, Flow> {
+        match v {
+            Value::Int(i) => Ok(crate::stdlib::int_to_string_value(*i)),
+            Value::Str(s) => Ok(s.clone()),
+            Value::Instance(_) | Value::Map(_) => {
+                if let Some(res) = self.unary_operator_call(v, "__str__", span) {
+                    let val = res?;
+                    match val {
+                        Value::Str(s) => Ok(s),
+                        other => Err(self.rt(
+                            span,
+                            format!(
+                                "__str__ must return a string, got {}",
+                                crate::value::type_name(&other)
+                            ),
+                        )),
+                    }
+                } else {
+                    Ok(crate::value::display_value(v).into())
+                }
+            }
+            other => Ok(crate::value::display_value(other).into()),
+        }
+    }
+
     pub fn call_value(&self, f: Value, args: Vec<Value>, span: &Span) -> Result<Value, Flow> {
         match f {
             Value::Function(fd) => self.call_function_arc(&fd, args, span),
             Value::Native(n) => {
+                if std::ptr::fn_addr_eq(n.func, crate::stdlib::inline_string_impl())
+                    && args.len() == 1
+                {
+                    let s = self.stringify_value(&args[0], span)?;
+                    if let Some(flow) = self.check_limits(span) {
+                        return Err(flow);
+                    }
+                    return Ok(Value::Str(s));
+                }
+                let args = if crate::stdlib::is_print_native(n.func)
+                    && args
+                        .iter()
+                        .any(|a| matches!(a, Value::Instance(_) | Value::Map(_)))
+                {
+                    let mut out = Vec::with_capacity(args.len());
+                    for a in args {
+                        if matches!(a, Value::Instance(_) | Value::Map(_)) {
+                            out.push(Value::Str(self.stringify_value(&a, span)?));
+                        } else {
+                            out.push(a);
+                        }
+                    }
+                    out
+                } else {
+                    args
+                };
                 let ctx = crate::value::NativeCtx {
                     sched: self.sched.clone(),
                 };

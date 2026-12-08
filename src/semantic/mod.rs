@@ -83,6 +83,7 @@ struct FuncInfo {
     /// parser-enforced). `== arity` when no parameter has a default.
     min_arity: usize,
     is_variadic: bool,
+    is_extern: bool,
     params: Vec<Option<Box<TypeExpr>>>,
     /// Parameter names in declaration order (for named arguments).
     param_names: Vec<String>,
@@ -767,6 +768,7 @@ impl Checker {
             arity: f.params.len(),
             min_arity: f.min_arity(),
             is_variadic: f.is_variadic,
+            is_extern: f.is_extern,
             params: f.params.iter().map(|p| p.ty.clone()).collect(),
             param_names: f.params.iter().map(|p| p.name.clone()).collect(),
             ret: f.ret.clone(),
@@ -1602,6 +1604,7 @@ impl Checker {
                                 arity: v.fields.len(),
                                 min_arity: v.fields.len(),
                                 is_variadic: false,
+                                is_extern: false,
                                 params: v.fields.iter().map(|_| None).collect(),
                                 param_names: v.fields.clone(),
                                 ret: Some(Box::new(TypeExpr {
@@ -1686,6 +1689,7 @@ impl Checker {
                             arity: f.params.len(),
                             min_arity: f.min_arity(),
                             is_variadic: f.is_variadic,
+                            is_extern: f.is_extern,
                             params: f.params.iter().map(|p| p.ty.clone()).collect(),
                             param_names: f.params.iter().map(|p| p.name.clone()).collect(),
                             ret: f.ret.clone(),
@@ -1868,6 +1872,7 @@ impl Checker {
                                         arity: v.fields.len(),
                                         min_arity: v.fields.len(),
                                         is_variadic: false,
+                                        is_extern: false,
                                         params: v.fields.iter().map(|_| None).collect(),
                                         param_names: v.fields.clone(),
                                         ret: Some(Box::new(TypeExpr {
@@ -5592,6 +5597,22 @@ impl Checker {
                     // in a variable and then called.
                     self.mark_used(name);
                     if let Some(fi) = self.funcs.get(name).cloned() {
+                        if fi.is_extern
+                            && fi.ret.is_none()
+                            && self.expr_stmt_root.as_ref() != Some(span)
+                        {
+                            let mut d = self.err(
+                                span,
+                                format!("void extern fn '{}' cannot be used as a value", name),
+                            );
+                            if let Some(decl) = self.decl_spans.get(name) {
+                                d = d.with_label(
+                                    decl.clone(),
+                                    format!("'{}' declared here without a return type", name),
+                                );
+                            }
+                            return Err(d);
+                        }
                         let subst = self.check_generic_instantiation(
                             "function",
                             name,
@@ -5659,6 +5680,15 @@ impl Checker {
                         .filter(|_| !self.lookup(name).is_some_and(|v| !v.is_import))
                         .cloned()
                     {
+                        if fi.is_extern
+                            && fi.ret.is_none()
+                            && self.expr_stmt_root.as_ref() != Some(span)
+                        {
+                            return Err(self.err(
+                                span,
+                                format!("void extern fn '{}' cannot be used as a value", name),
+                            ));
+                        }
                         if Self::has_named_args(args) {
                             self.check_named_args(args, &fi.param_names, fi.min_arity, name, span)?;
                         } else if args.len() < fi.min_arity
@@ -5792,6 +5822,15 @@ impl Checker {
                         if let Some(fi) =
                             self.imported_ns_funcs.get(alias).and_then(|m| m.get(name))
                         {
+                            if fi.is_extern
+                                && fi.ret.is_none()
+                                && self.expr_stmt_root.as_ref() != Some(span)
+                            {
+                                return Err(self.err(
+                                    span,
+                                    format!("void extern fn '{}' cannot be used as a value", name),
+                                ));
+                            }
                             if args.len() < fi.min_arity
                                 || (!fi.is_variadic && args.len() > fi.arity)
                             {

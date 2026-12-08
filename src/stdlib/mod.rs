@@ -58,6 +58,14 @@ pub(crate) fn inline_string_impl() -> crate::vm::NativeImpl {
     n_string
 }
 
+/// Returns `true` when `func` is one of the canonical console-printing natives
+/// (`print`, `println`, `eprint`), matched by function pointer rather than name.
+pub(crate) fn is_print_native(func: crate::vm::NativeImpl) -> bool {
+    std::ptr::fn_addr_eq(func, n_print as crate::vm::NativeImpl)
+        || std::ptr::fn_addr_eq(func, n_println as crate::vm::NativeImpl)
+        || std::ptr::fn_addr_eq(func, n_eprint as crate::vm::NativeImpl)
+}
+
 /// Canonical `len` implementation; see [`inline_string_impl`].
 pub(crate) fn inline_len_impl() -> crate::vm::NativeImpl {
     n_len
