@@ -2186,22 +2186,25 @@ mod fs_watch_impl {
         };
 
         let root_buf = root.to_path_buf();
+        let mut watched_fds: HashMap<String, FdCloser> = HashMap::new();
+        if let Some(rf) = register_vnode(kq.0, &root_buf) {
+            watched_fds.insert(String::new(), rf);
+        }
+        let prev = scan_tree(&root_buf, recursive, &shared.ignore);
+        for rel in prev.keys() {
+            if let Some(fd) = register_vnode(kq.0, &root_buf.join(rel)) {
+                watched_fds.insert(rel.clone(), fd);
+            }
+        }
+
         let shared_thread = Arc::clone(shared);
         let jh = std::thread::Builder::new()
             .name("spid3r-fs-watch".into())
             .spawn(move || {
                 let _kq_guard = kq;
                 let _wake_r_guard = wake_r;
-                let mut watched_fds: HashMap<String, FdCloser> = HashMap::new();
-                if let Some(rf) = register_vnode(_kq_guard.0, &root_buf) {
-                    watched_fds.insert(String::new(), rf);
-                }
-                let mut prev = scan_tree(&root_buf, recursive, &shared_thread.ignore);
-                for rel in prev.keys() {
-                    if let Some(fd) = register_vnode(_kq_guard.0, &root_buf.join(rel)) {
-                        watched_fds.insert(rel.clone(), fd);
-                    }
-                }
+                let mut watched_fds = watched_fds;
+                let mut prev = prev;
 
                 let mut events = [KEvent {
                     ident: 0,
@@ -2245,52 +2248,69 @@ mod fs_watch_impl {
                         break;
                     }
 
-                    let curr = scan_tree(&root_buf, recursive, &shared_thread.ignore);
-                    let mut created: Vec<String> = Vec::new();
-                    let mut removed: Vec<String> = Vec::new();
+                    let mut pending_events: Vec<(&'static str, String, Option<String>)> =
+                        Vec::new();
+                    for _ in 0..8 {
+                        let curr = scan_tree(&root_buf, recursive, &shared_thread.ignore);
+                        let mut created: Vec<String> = Vec::new();
+                        let mut removed: Vec<String> = Vec::new();
 
-                    for (rel, meta) in &curr {
-                        match prev.get(rel) {
-                            None => created.push(rel.clone()),
-                            Some(old) => {
-                                if !meta.is_dir
-                                    && (meta.len != old.len || meta.mtime_ns != old.mtime_ns)
-                                {
-                                    shared_thread.push_event("modify", rel, None);
+                        for (rel, meta) in &curr {
+                            match prev.get(rel) {
+                                None => created.push(rel.clone()),
+                                Some(old) => {
+                                    if !meta.is_dir
+                                        && (meta.len != old.len || meta.mtime_ns != old.mtime_ns)
+                                    {
+                                        pending_events.push(("modify", rel.clone(), None));
+                                    }
                                 }
                             }
                         }
-                    }
-                    for rel in prev.keys() {
-                        if !curr.contains_key(rel) {
-                            removed.push(rel.clone());
+                        for rel in prev.keys() {
+                            if !curr.contains_key(rel) {
+                                removed.push(rel.clone());
+                            }
+                        }
+
+                        let mut used_removed = vec![false; removed.len()];
+                        let mut registered_new = false;
+                        for c_rel in &created {
+                            let c_ino = curr[c_rel].ino;
+                            if let Some(r_idx) = removed
+                                .iter()
+                                .enumerate()
+                                .position(|(i, r_rel)| !used_removed[i] && prev[r_rel].ino == c_ino)
+                            {
+                                used_removed[r_idx] = true;
+                                pending_events.push((
+                                    "rename",
+                                    c_rel.clone(),
+                                    Some(removed[r_idx].clone()),
+                                ));
+                            } else {
+                                pending_events.push(("create", c_rel.clone(), None));
+                            }
+                            if let Some(fd) = register_vnode(_kq_guard.0, &root_buf.join(c_rel)) {
+                                watched_fds.insert(c_rel.clone(), fd);
+                                registered_new = true;
+                            }
+                        }
+                        for (i, r_rel) in removed.into_iter().enumerate() {
+                            if !used_removed[i] {
+                                pending_events.push(("remove", r_rel.clone(), None));
+                            }
+                            watched_fds.remove(&r_rel);
+                        }
+                        prev = curr;
+                        if !registered_new {
+                            break;
                         }
                     }
 
-                    let mut used_removed = vec![false; removed.len()];
-                    for c_rel in &created {
-                        let c_ino = curr[c_rel].ino;
-                        if let Some(r_idx) = removed
-                            .iter()
-                            .enumerate()
-                            .position(|(i, r_rel)| !used_removed[i] && prev[r_rel].ino == c_ino)
-                        {
-                            used_removed[r_idx] = true;
-                            shared_thread.push_event("rename", c_rel, Some(&removed[r_idx]));
-                        } else {
-                            shared_thread.push_event("create", c_rel, None);
-                        }
-                        if let Some(fd) = register_vnode(_kq_guard.0, &root_buf.join(c_rel)) {
-                            watched_fds.insert(c_rel.clone(), fd);
-                        }
+                    for (kind, rel, old) in pending_events {
+                        shared_thread.push_event(kind, &rel, old.as_deref());
                     }
-                    for (i, r_rel) in removed.into_iter().enumerate() {
-                        if !used_removed[i] {
-                            shared_thread.push_event("remove", &r_rel, None);
-                        }
-                        watched_fds.remove(&r_rel);
-                    }
-                    prev = curr;
                 }
             })
             .map_err(|e| format!("failed to spawn watcher thread: {}", e))?;
