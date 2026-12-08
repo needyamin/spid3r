@@ -119,6 +119,9 @@ fn main() {{
         );
 
         if engine == "aot" {
+            if !cfg!(feature = "native") {
+                continue;
+            }
             let script_path = dir.join("watch_aot.matrix");
             std::fs::write(&script_path, &src).expect("write aot script");
             let exe_path = dir.join(if cfg!(windows) {

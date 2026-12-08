@@ -1679,7 +1679,7 @@ mod fs_watch_impl {
 
         extern "C" {
             fn inotify_init1(flags: i32) -> i32;
-            fn inotify_add_watch(fd: i32, pathname: *const i8, mask: u32) -> i32;
+            fn inotify_add_watch(fd: i32, pathname: *const std::os::raw::c_char, mask: u32) -> i32;
             fn pipe2(fds: *mut i32, flags: i32) -> i32;
             fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
             fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
@@ -2021,9 +2021,13 @@ mod fs_watch_impl {
                 nevents: i32,
                 timeout: *const Timespec,
             ) -> i32;
-            fn open(path: *const i8, oflag: i32) -> i32;
+            fn open(
+                path: *const std::os::raw::c_char,
+                oflag: std::os::raw::c_int,
+                ...
+            ) -> std::os::raw::c_int;
             fn pipe(fds: *mut i32) -> i32;
-            fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+            fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
             fn close(fd: i32) -> i32;
         }
 
@@ -2047,7 +2051,7 @@ mod fs_watch_impl {
                     let b: [u8; 1] = [1];
                     // SAFETY: `wfd.0` is the write end of our wake pipe.
                     unsafe {
-                        let _ = write(wfd.0, b.as_ptr(), 1);
+                        let _ = write(wfd.0, b.as_ptr() as *const std::ffi::c_void, 1);
                     }
                 }
             }

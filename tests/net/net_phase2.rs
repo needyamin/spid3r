@@ -58,51 +58,53 @@ fn run_three_engines(dir: &PathBuf, name: &str, src: &str, expected_marker: &str
         );
     }
 
-    let aot_src = dir.join(format!("{}_aot.matrix", name));
-    std::fs::write(&aot_src, src).expect("write aot source");
-    let aot_exe = dir.join(if cfg!(windows) {
-        format!("{}_aot.exe", name)
-    } else {
-        format!("{}_aot", name)
-    });
-    let build_out = Command::new(bin())
-        .args([
-            "build",
-            aot_src.to_str().unwrap(),
-            "-o",
-            aot_exe.to_str().unwrap(),
-        ])
-        .current_dir(dir)
-        .output()
-        .expect("build aot");
-    assert_eq!(
-        build_out.status.code(),
-        Some(0),
-        "{} AOT build failed:\n{}",
-        name,
-        String::from_utf8_lossy(&build_out.stderr)
-    );
-    let run_out = Command::new(&aot_exe)
-        .current_dir(dir)
-        .output()
-        .expect("run aot");
-    let aot_stdout = String::from_utf8_lossy(&run_out.stdout).replace("\r\n", "\n");
-    assert_eq!(
-        run_out.status.code(),
-        Some(0),
-        "{} AOT runtime failed (code {:?}):\nstdout:\n{}\nstderr:\n{}",
-        name,
-        run_out.status.code(),
-        aot_stdout,
-        String::from_utf8_lossy(&run_out.stderr)
-    );
-    assert!(
-        aot_stdout.contains(expected_marker),
-        "{} AOT missing marker '{}':\n{}",
-        name,
-        expected_marker,
-        aot_stdout
-    );
+    if cfg!(feature = "native") {
+        let aot_src = dir.join(format!("{}_aot.matrix", name));
+        std::fs::write(&aot_src, src).expect("write aot source");
+        let aot_exe = dir.join(if cfg!(windows) {
+            format!("{}_aot.exe", name)
+        } else {
+            format!("{}_aot", name)
+        });
+        let build_out = Command::new(bin())
+            .args([
+                "build",
+                aot_src.to_str().unwrap(),
+                "-o",
+                aot_exe.to_str().unwrap(),
+            ])
+            .current_dir(dir)
+            .output()
+            .expect("build aot");
+        assert_eq!(
+            build_out.status.code(),
+            Some(0),
+            "{} AOT build failed:\n{}",
+            name,
+            String::from_utf8_lossy(&build_out.stderr)
+        );
+        let run_out = Command::new(&aot_exe)
+            .current_dir(dir)
+            .output()
+            .expect("run aot");
+        let aot_stdout = String::from_utf8_lossy(&run_out.stdout).replace("\r\n", "\n");
+        assert_eq!(
+            run_out.status.code(),
+            Some(0),
+            "{} AOT runtime failed (code {:?}):\nstdout:\n{}\nstderr:\n{}",
+            name,
+            run_out.status.code(),
+            aot_stdout,
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        assert!(
+            aot_stdout.contains(expected_marker),
+            "{} AOT missing marker '{}':\n{}",
+            name,
+            expected_marker,
+            aot_stdout
+        );
+    }
 }
 
 #[test]
@@ -112,8 +114,9 @@ fn tcp_binary_and_socket_controls_three_engines() {
     let addr = listener.local_addr().unwrap().to_string();
 
     let server = thread::spawn(move || {
-        // Expect 3 sequential connections (tree, vm, aot)
-        for _ in 0..3 {
+        // Expect 3 sequential connections (tree, vm, aot) or 2 without `native`
+        let expected_conns = if cfg!(feature = "native") { 3 } else { 2 };
+        for _ in 0..expected_conns {
             let (mut stream, _) = listener.accept().expect("accept");
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let mut received = Vec::new();
@@ -256,8 +259,9 @@ fn http_fetch_timeout_and_out_file_streaming() {
     let chunked_clone = expected_chunked.clone();
 
     let server = thread::spawn(move || {
-        // 4 requests * 3 engines = 12 requests (plus optional slow reconnect tolerance)
-        for _ in 0..12 {
+        // 4 requests * 3 engines = 12 requests (or 8 without `native`)
+        let expected_reqs = if cfg!(feature = "native") { 12 } else { 8 };
+        for _ in 0..expected_reqs {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
@@ -308,6 +312,9 @@ fn http_fetch_timeout_and_out_file_streaming() {
     });
 
     for (idx, engine) in ["tree", "vm", "aot"].iter().enumerate() {
+        if *engine == "aot" && !cfg!(feature = "native") {
+            continue;
+        }
         let bin_out = dir.join(format!("out_bin_{}.dat", idx));
         let chk_out = dir.join(format!("out_chk_{}.dat", idx));
         let bin_lit = bin_out.to_str().unwrap().replace('\\', "\\\\");
@@ -409,7 +416,8 @@ fn http_fetch_unix_socket() {
         let sock_path = dir.join("docker.sock");
         let listener = UnixListener::bind(&sock_path).expect("bind unix listener");
         let server = thread::spawn(move || {
-            for _ in 0..3 {
+            let expected_conns = if cfg!(feature = "native") { 3 } else { 2 };
+            for _ in 0..expected_conns {
                 let (mut stream, _) = listener.accept().expect("accept uds");
                 let mut buf = [0u8; 1024];
                 let n = stream.read(&mut buf).unwrap_or(0);

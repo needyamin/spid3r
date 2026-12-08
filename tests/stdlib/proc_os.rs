@@ -53,29 +53,41 @@ fn proc_interactive_echo_and_os_identity_three_engines() {
 "#;
     let child_src = dir.join("child_echo.matrix");
     std::fs::write(&child_src, echo_src).expect("write child_echo");
-    let child_exe = dir.join(if cfg!(windows) {
-        "child_echo.exe"
+    let (child_cmd_lit, child_args_lit) = if cfg!(feature = "native") {
+        let child_exe = dir.join(if cfg!(windows) {
+            "child_echo.exe"
+        } else {
+            "child_echo"
+        });
+        let build_child = Command::new(bin())
+            .args([
+                "build",
+                child_src.to_str().unwrap(),
+                "-o",
+                child_exe.to_str().unwrap(),
+            ])
+            .current_dir(&dir)
+            .output()
+            .expect("build child");
+        assert_eq!(
+            build_child.status.code(),
+            Some(0),
+            "build child failed: {}",
+            String::from_utf8_lossy(&build_child.stderr)
+        );
+        (
+            child_exe.to_str().unwrap().replace('\\', "\\\\"),
+            "[]".to_string(),
+        )
     } else {
-        "child_echo"
-    });
-    let build_child = Command::new(bin())
-        .args([
-            "build",
-            child_src.to_str().unwrap(),
-            "-o",
-            child_exe.to_str().unwrap(),
-        ])
-        .current_dir(&dir)
-        .output()
-        .expect("build child");
-    assert_eq!(
-        build_child.status.code(),
-        Some(0),
-        "build child failed: {}",
-        String::from_utf8_lossy(&build_child.stderr)
-    );
-
-    let exe_lit = child_exe.to_str().unwrap().replace('\\', "\\\\");
+        (
+            bin().to_str().unwrap().replace('\\', "\\\\"),
+            format!(
+                "[\"run\", \"--engine\", \"vm\", \"{}\"]",
+                child_src.to_str().unwrap().replace('\\', "\\\\")
+            ),
+        )
+    };
     let parent_src = format!(
         r#"fn main() {{
     assert(os_name() == "windows" || os_name() == "linux" || os_name() == "macos");
@@ -85,7 +97,7 @@ fn proc_interactive_echo_and_os_identity_three_engines() {
     let _hn = os_hostname();
 
     let opts = map("hidden", true, "env", map("SPID3R_ECHO_TAG", "oktag"));
-    let h = proc_spawn("{exe}", [], opts).unwrap();
+    let h = proc_spawn("{exe}", {args}, opts).unwrap();
     let pid = proc_pid(h).unwrap();
     assert(pid > 0);
     assert_eq(proc_try_wait(h), ok(null));
@@ -108,7 +120,8 @@ fn proc_interactive_echo_and_os_identity_three_engines() {
     return 0;
 }}
 "#,
-        exe = exe_lit
+        exe = child_cmd_lit,
+        args = child_args_lit
     );
 
     for engine in ["tree", "vm"] {
@@ -126,47 +139,49 @@ fn proc_interactive_echo_and_os_identity_three_engines() {
         );
     }
 
-    // Also verify AOT (`spid3r build`)
-    let parent_file = dir.join("parent_aot.matrix");
-    std::fs::write(&parent_file, &parent_src).expect("write parent_aot");
-    let parent_exe = dir.join(if cfg!(windows) {
-        "parent_aot.exe"
-    } else {
-        "parent_aot"
-    });
-    let build_parent = Command::new(bin())
-        .args([
-            "build",
-            parent_file.to_str().unwrap(),
-            "-o",
-            parent_exe.to_str().unwrap(),
-        ])
-        .current_dir(&dir)
-        .output()
-        .expect("build parent aot");
-    assert_eq!(
-        build_parent.status.code(),
-        Some(0),
-        "AOT build failed: {}",
-        String::from_utf8_lossy(&build_parent.stderr)
-    );
-    let run_aot = Command::new(&parent_exe)
-        .current_dir(&dir)
-        .output()
-        .expect("run aot parent");
-    let aot_out = String::from_utf8_lossy(&run_aot.stdout).replace("\r\n", "\n");
-    assert_eq!(
-        run_aot.status.code(),
-        Some(0),
-        "AOT run failed: stdout={} stderr={}",
-        aot_out,
-        String::from_utf8_lossy(&run_aot.stderr)
-    );
-    assert!(
-        aot_out.contains("THREE_ENGINE_OK"),
-        "AOT output: {}",
-        aot_out
-    );
+    if cfg!(feature = "native") {
+        // Also verify AOT (`spid3r build`)
+        let parent_file = dir.join("parent_aot.matrix");
+        std::fs::write(&parent_file, &parent_src).expect("write parent_aot");
+        let parent_exe = dir.join(if cfg!(windows) {
+            "parent_aot.exe"
+        } else {
+            "parent_aot"
+        });
+        let build_parent = Command::new(bin())
+            .args([
+                "build",
+                parent_file.to_str().unwrap(),
+                "-o",
+                parent_exe.to_str().unwrap(),
+            ])
+            .current_dir(&dir)
+            .output()
+            .expect("build parent aot");
+        assert_eq!(
+            build_parent.status.code(),
+            Some(0),
+            "AOT build failed: {}",
+            String::from_utf8_lossy(&build_parent.stderr)
+        );
+        let run_aot = Command::new(&parent_exe)
+            .current_dir(&dir)
+            .output()
+            .expect("run aot parent");
+        let aot_out = String::from_utf8_lossy(&run_aot.stdout).replace("\r\n", "\n");
+        assert_eq!(
+            run_aot.status.code(),
+            Some(0),
+            "AOT run failed: stdout={} stderr={}",
+            aot_out,
+            String::from_utf8_lossy(&run_aot.stderr)
+        );
+        assert!(
+            aot_out.contains("THREE_ENGINE_OK"),
+            "AOT output: {}",
+            aot_out
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

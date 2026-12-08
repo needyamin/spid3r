@@ -54,42 +54,44 @@ fn run_three_engines(dir: &PathBuf, name: &str, src: &str, expected_marker: &str
         assert!(stdout.contains(expected_marker), "stdout={}", stdout);
     }
 
-    let aot_src = dir.join(format!("{}_aot.matrix", name));
-    std::fs::write(&aot_src, src).expect("write aot");
-    let aot_exe = dir.join(if cfg!(windows) {
-        format!("{}_aot.exe", name)
-    } else {
-        format!("{}_aot", name)
-    });
-    let b = Command::new(bin())
-        .args([
-            "build",
-            aot_src.to_str().unwrap(),
-            "-o",
-            aot_exe.to_str().unwrap(),
-        ])
-        .current_dir(dir)
-        .output()
-        .expect("build aot");
-    assert_eq!(
-        b.status.code(),
-        Some(0),
-        "AOT build failed: {}",
-        String::from_utf8_lossy(&b.stderr)
-    );
-    let r = Command::new(&aot_exe)
-        .current_dir(dir)
-        .output()
-        .expect("run aot");
-    let aot_out = String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n");
-    assert_eq!(
-        r.status.code(),
-        Some(0),
-        "AOT failed: stdout={} stderr={}",
-        aot_out,
-        String::from_utf8_lossy(&r.stderr)
-    );
-    assert!(aot_out.contains(expected_marker), "aot_out={}", aot_out);
+    if cfg!(feature = "native") {
+        let aot_src = dir.join(format!("{}_aot.matrix", name));
+        std::fs::write(&aot_src, src).expect("write aot");
+        let aot_exe = dir.join(if cfg!(windows) {
+            format!("{}_aot.exe", name)
+        } else {
+            format!("{}_aot", name)
+        });
+        let b = Command::new(bin())
+            .args([
+                "build",
+                aot_src.to_str().unwrap(),
+                "-o",
+                aot_exe.to_str().unwrap(),
+            ])
+            .current_dir(dir)
+            .output()
+            .expect("build aot");
+        assert_eq!(
+            b.status.code(),
+            Some(0),
+            "AOT build failed: {}",
+            String::from_utf8_lossy(&b.stderr)
+        );
+        let r = Command::new(&aot_exe)
+            .current_dir(dir)
+            .output()
+            .expect("run aot");
+        let aot_out = String::from_utf8_lossy(&r.stdout).replace("\r\n", "\n");
+        assert_eq!(
+            r.status.code(),
+            Some(0),
+            "AOT failed: stdout={} stderr={}",
+            aot_out,
+            String::from_utf8_lossy(&r.stderr)
+        );
+        assert!(aot_out.contains(expected_marker), "aot_out={}", aot_out);
+    }
 }
 
 #[test]
@@ -111,7 +113,8 @@ fn tls_peer_cert_mtls_and_policy_options_three_engines() {
     let addr = listener.local_addr().unwrap().to_string();
 
     let server = thread::spawn(move || {
-        for _ in 0..12 {
+        let expected_conns = if cfg!(feature = "native") { 12 } else { 8 };
+        for _ in 0..expected_conns {
             let Ok((stream, _)) = listener.accept() else {
                 break;
             };

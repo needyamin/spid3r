@@ -138,43 +138,45 @@ fn main() {{
         );
     }
 
-    // AOT (`spid3r build`)
-    let aot_src = dir.join("pty_aot.matrix");
-    std::fs::write(&aot_src, &src).expect("write pty_aot");
-    let aot_exe = dir.join(if cfg!(windows) {
-        "pty_aot.exe"
-    } else {
-        "pty_aot"
-    });
-    let build = Command::new(bin())
-        .args([
-            "build",
-            aot_src.to_str().unwrap(),
-            "-o",
-            aot_exe.to_str().unwrap(),
-        ])
-        .current_dir(&dir)
-        .output()
-        .expect("build pty aot");
-    assert_eq!(
-        build.status.code(),
-        Some(0),
-        "AOT build failed: {}",
-        String::from_utf8_lossy(&build.stderr)
-    );
-    let run = Command::new(&aot_exe)
-        .current_dir(&dir)
-        .output()
-        .expect("run pty aot");
-    let aot_out = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
-    assert_eq!(
-        run.status.code(),
-        Some(0),
-        "AOT failed: stdout={} stderr={}",
-        aot_out,
-        String::from_utf8_lossy(&run.stderr)
-    );
-    assert!(aot_out.contains("PTY_3ENG_OK"), "AOT stdout={}", aot_out);
+    if cfg!(feature = "native") {
+        // AOT (`spid3r build`)
+        let aot_src = dir.join("pty_aot.matrix");
+        std::fs::write(&aot_src, &src).expect("write pty_aot");
+        let aot_exe = dir.join(if cfg!(windows) {
+            "pty_aot.exe"
+        } else {
+            "pty_aot"
+        });
+        let build = Command::new(bin())
+            .args([
+                "build",
+                aot_src.to_str().unwrap(),
+                "-o",
+                aot_exe.to_str().unwrap(),
+            ])
+            .current_dir(&dir)
+            .output()
+            .expect("build pty aot");
+        assert_eq!(
+            build.status.code(),
+            Some(0),
+            "AOT build failed: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = Command::new(&aot_exe)
+            .current_dir(&dir)
+            .output()
+            .expect("run pty aot");
+        let aot_out = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "AOT failed: stdout={} stderr={}",
+            aot_out,
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(aot_out.contains("PTY_3ENG_OK"), "AOT stdout={}", aot_out);
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
