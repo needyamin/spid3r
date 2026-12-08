@@ -29,13 +29,17 @@ cargo run -- gui app.matrix
    evaluated in order. JavaScript queued during Phase 1 or by background `spawn`
    tasks is buffered until `PageLoadEvent::Finished` so it never races initial
    DOM construction.
-4. **The page talks back.** JS calls `window.spid3r.emit(event, payload)`;
-   the window's event loop decodes string payloads (including RFC 8259 UTF-16
-   surrogate pairs) directly and preserves non-string JSON values (objects,
-   arrays, numbers, booleans, `null`) as JSON text strings (parseable with
-   `json_parse(payload)`), then dispatches each event to the registered handler
-   as `handler(event, payload)` (or `handler(payload)` for a 1-arg handler) on
-   the OS main thread and evaluates any queued JavaScript.
+4. **The page talks back.** JS calls either `window.spid3r.emit(event, payload)`
+   (fire-and-forget event to `gui_on`) or `await window.spid3r.invoke(method, args)`
+   (correlated bidirectional Promise RPC to `gui_ipc_handle`). The window's event
+   loop decodes string payloads (including RFC 8259 UTF-16 surrogate pairs)
+   directly and preserves non-string JSON values (objects, arrays, numbers,
+   booleans, `null`) as JSON text strings for `gui_on` (parseable with
+   `json_parse(payload)`) or decoded runtime values for `gui_ipc_handle`,
+   dispatches each call to its registered handler on the OS main thread,
+   resolves/rejects `invoke` Promises (returning `ok(v)` or a plain value
+   resolves with JSON; `err(msg)` or throwing rejects), and evaluates any queued
+   JavaScript.
 
 On Windows WebView2, `spid3r://app/` is served over the `https` scheme
 (`https://spid3r.app`) so `window.isSecureContext === true` and secure-context
@@ -71,11 +75,34 @@ no diagnostic, even though the file existed.
 Injected before any page script:
 
 ```js
-window.spid3r = {
-  emit: function (event, payload) {
-    window.ipc.postMessage(JSON.stringify({ event: event, payload: payload }));
+window.spid3r = (function () {
+  var nextId = 1;
+  var pending = Object.create(null);
+  function __reply(id, ok, payload) {
+    var entry = pending[id];
+    if (!entry) return;
+    delete pending[id];
+    if (ok) entry.resolve(payload);
+    else entry.reject(new Error(typeof payload === 'string' ? payload : String(payload)));
   }
-};
+  return {
+    emit: function (event, payload) {
+      window.ipc.postMessage(JSON.stringify({ event: event, payload: payload }));
+    },
+    invoke: function (method, args) {
+      return new Promise(function (resolve, reject) {
+        var id = nextId++;
+        pending[id] = { resolve: resolve, reject: reject };
+        window.ipc.postMessage(JSON.stringify({
+          id: id,
+          invoke: String(method),
+          args: args === undefined ? null : args
+        }));
+      });
+    },
+    __reply: __reply
+  };
+})();
 ```
 
 The built-in page contains `<div id="spid3r-root">`, the element
@@ -89,11 +116,16 @@ The built-in page contains `<div id="spid3r-root">`, the element
 | `gui_set_html(html)` | Set `#spid3r-root`'s content (JSON-quoted into the JS command). |
 | `gui_on(event, handler)` | Call `handler(event, payload)` (or `handler(payload)` when `handler` takes 1 parameter) for every `event` the page emits. Re-registering replaces. Handlers taking 0 or >= 3 required parameters are rejected at registration. Parameters the handler does not read never trigger the unused-parameter lint; prefixing unused parameters with `_` also works. |
 | `gui_emit(event, payload)` | Queue an event as if the page emitted it (program-driven UI updates; also how tests drive handlers). |
+| `gui_ipc_handle(method, handler)` | Register a bidirectional RPC handler invoked from JS via `await window.spid3r.invoke(method, args)`. Accepts a 1-arg `(args)` or 2-arg `(method, args)` handler; returning `ok(v)` or a plain value resolves the JS Promise with JSON, while `err(msg)` or throwing rejects it. |
 | `gui_title(text)` | Window title (read when the window opens and applied live; default `spid3r gui`). |
 | `gui_icon(path)` | Set the window & taskbar icon from a `.ico` or `.png` file (disk path or embedded `--payload` entry). |
 | `gui_size(w, h)` | Set logical window size (default `920×640`). |
 | `gui_min_size(w, h)` | Set minimum logical window size (default `320×200`). |
 | `gui_maximize([bool])` | Maximize (default `true`) or unmaximize the window. |
+| `gui_minimize([bool])` | Minimize (default `true`) or restore the window. |
+| `gui_position(x, y)` | Move the window to logical screen coordinates `(x, y)`. |
+| `gui_center()` | Center the window on its current/primary monitor. |
+| `gui_always_on_top(bool)` | Keep the window above other windows. |
 | `gui_fullscreen(bool)` | Enter or exit borderless fullscreen mode. |
 | `gui_resizable(bool)` | Enable or disable user resizing. |
 | `gui_decorations(bool)` | Show or hide native window decorations/titlebar. |
@@ -102,6 +134,16 @@ The built-in page contains `<div id="spid3r-root">`, the element
 | `gui_devtools(bool)` | Enable/open or close WebView DevTools (requires `--devtools` or `gui_devtools(true)` in release builds). |
 | `gui_cancel_close()` | Cancel a pending window close from inside a `before_close` or `close` handler. |
 | `gui_close()` | Programmatically close the GUI window. |
+| `gui_clipboard_read()` | Read UTF-8 text from the OS clipboard (policy-gated). |
+| `gui_clipboard_write(text)` | Write UTF-8 text to the OS clipboard (policy-gated). |
+| `gui_open_url(url)` | Open an allowlisted external URL (`http://`, `https://`, `mailto:`) in the OS default handler (policy-gated). |
+| `gui_file_dialog([opts])` | Native OS open-file dialog returning selected path or `null` (policy-gated). |
+| `gui_save_dialog([opts])` | Native OS save-file dialog returning selected path or `null` (policy-gated). |
+| `gui_folder_dialog([opts])` | Native OS directory picker returning selected path or `null` (policy-gated). |
+| `gui_message_dialog(title, message[, level])` | Native OS alert/message dialog (policy-gated). |
+| `gui_notify(title, body)` | Native desktop notification (policy-gated). |
+
+The 8 OS desktop controls (`gui_clipboard_*`, `gui_open_url`, `gui_*_dialog`, `gui_notify`) are hard-denied under `--sandbox`, `security.deny_filesystem`, or `security.deny_process`.
 
 CLI window options on `spid3r gui` (or `sp gui`): `--icon <path>`, `--width <px>`,
 `--height <px>`, `--min-size <WxH>`, `--maximized`, `--fullscreen`,
@@ -158,6 +200,26 @@ line) to stderr; the window stays up. Closing the window sets
 and waits for background tasks to finish.
 
 ## Packaging a desktop app
+
+### Recommended: single-file `spid3r-gui` bundler (`spid3r bundle`)
+
+Spid3r ships a slim, LLVM-free **`spid3r-gui`** runner binary alongside the
+toolchain (`Cargo.toml`, `src/gui_main.rs`). Using the bundler is the
+recommended way to package desktop apps:
+
+```bash
+spid3r bundle app.matrix --target desktop --single-file
+```
+
+`spid3r bundle --target desktop --single-file` (as well as native OS installers
+such as `--format exe|nsis|msix|app|dmg|deb|appdir|appimage`) compiles your
+`.matrix` project and imports to bytecode-only `.matrixc`, embeds `app_meta.json`,
+UI assets, and pure-Rust multi-size icons, patches Windows PE resources
+(`RT_ICON`, `VS_VERSIONINFO`, PerMonitorV2 manifest), and appends an optionally
+Ed25519-signed `SPID3R-PAYLOAD` trailer — booting **in-process** with zero
+temp-disk extraction and zero child-process spawn.
+
+### Lower-level alternative: `spid3r build` launcher + `--bundle-runtime`
 
 `spid3r gui` opens the window, but the `spid3r` executable itself is a console
 program: on Windows it brings up a terminal window and carries the default

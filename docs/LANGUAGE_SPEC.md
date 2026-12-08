@@ -10,8 +10,8 @@
 Spid3r is a general-purpose, gradually and statically checkable programming language (`.matrix` / `.mt` source files) with four **Spid3r Engine** execution backends (`tree` reference interpreter and `vm` bytecode VM under `spvm_rt` / `spvm`, **YamLLVM** LLVM 23.1 AOT `native` via `yamc` / `spid3r build`, and `wasm32`) plus a self-hosted native compiler pipeline (`selfhost/`, `spid3r-self`), bytecode compiler (`yamcvm` → `.matrixc`), package manager (`spkg` / `spider.toml`), and **YamGC** memory reclamation.
 
 Core surface inventory (verified against the repository):
-- **26** embedded `.matrix` standard library modules (`stdlib/`)
-- **270** built-in native standard library functions (`src/stdlib/`) split into core primitives (`core_defs`), freestanding subset (`freestanding_defs`), and **10** opt-in subsystem groups (`json`, `fs`, `net`, `db`, `media`, `tz`, `unicode`, `crypto`, `data`, `info`)
+- **30** embedded `.matrix` standard library modules (`stdlib/`)
+- **280** built-in native standard library functions (`src/stdlib/`) split into core primitives (`core_defs`), freestanding subset (`freestanding_defs`), and **10** opt-in subsystem groups (`json`, `fs`, `net`, `db`, `media`, `tz`, `unicode`, `crypto`, `data`, `info`)
 - **49** `spid3r.ini` configuration keys across **13** sections (`src/config/schema.rs`)
 - **3** optional Cargo features (`gui`, `native`, `tls`); core builds cleanly with zero external crate dependencies (`--no-default-features`)
 - **136** frozen parity corpus programs (`selfhost/corpus/`, pinned by `MANIFEST.sha256`)

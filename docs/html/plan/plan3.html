@@ -1,0 +1,1252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spid3r 1.7.0 — 5-Domain Core Gap Analysis (Cloud · GUI · Web · Network · Cybersecurity) &amp; Implementation Plan (plan3.html)</title>
+<script>
+(function () {
+  try {
+    var t = localStorage.getItem('spid3r-plan3-theme');
+    if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+  } catch (_) {}
+})();
+</script>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --bg-soft: #111827;
+    --card: #141c2b;
+    --card-alt: #192338;
+    --border: #24314a;
+    --text: #e6edf7;
+    --muted: #93a4bf;
+    --accent: #58a6ff;
+    --accent2: #a78bfa;
+    --green: #3fb950;
+    --yellow: #d29922;
+    --orange: #f0883e;
+    --red: #f85149;
+    --cyan: #39c5cf;
+    --pink: #f472b6;
+    --code-bg: #0d1320;
+    --shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+  }
+  [data-theme="light"] {
+    --bg: #f6f8fb;
+    --bg-soft: #eef2f8;
+    --card: #ffffff;
+    --card-alt: #f3f6fb;
+    --border: #d7dfec;
+    --text: #162033;
+    --muted: #52627a;
+    --accent: #0969da;
+    --accent2: #7c3aed;
+    --green: #1a7f37;
+    --yellow: #9a6700;
+    --orange: #bc4c00;
+    --red: #cf222e;
+    --cyan: #0b7285;
+    --pink: #be185d;
+    --code-bg: #eef2f7;
+    --shadow: 0 4px 16px rgba(16, 24, 40, 0.07);
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14.5px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  }
+  code, pre {
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 12.5px;
+  }
+  code {
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    padding: 1px 5px;
+    border-radius: 5px;
+  }
+  pre {
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+    overflow-x: auto;
+    margin: 10px 0;
+    line-height: 1.48;
+  }
+  pre code { background: none; border: 0; padding: 0; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  .wrap { max-width: 1320px; margin: 0 auto; padding: 24px 20px 88px; }
+
+  header.hero {
+    background: linear-gradient(135deg, var(--card) 0%, var(--card-alt) 100%);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 24px 26px;
+    box-shadow: var(--shadow);
+    margin-bottom: 18px;
+  }
+  .hero-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
+  .hero h1 { margin: 0 0 6px; font-size: 22px; letter-spacing: -0.01em; }
+  .hero p.sub { margin: 0; color: var(--muted); max-width: 980px; font-size: 13.8px; }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  button.btn {
+    background: var(--bg-soft);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 11px;
+    font-size: 12.5px;
+    cursor: pointer;
+    font-weight: 500;
+  }
+  button.btn:hover { border-color: var(--accent); }
+
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; font-weight: 600;
+    padding: 3px 10px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--bg-soft);
+  }
+  .b-green { color: var(--green); border-color: rgba(63,185,80,.4); }
+  .b-yellow { color: var(--yellow); border-color: rgba(210,153,34,.45); }
+  .b-orange { color: var(--orange); border-color: rgba(240,136,62,.45); }
+  .b-red { color: var(--red); border-color: rgba(248,81,73,.45); }
+  .b-blue { color: var(--accent); border-color: rgba(88,166,255,.4); }
+  .b-purple { color: var(--accent2); border-color: rgba(167,139,250,.4); }
+  .b-cyan { color: var(--cyan); border-color: rgba(57,197,207,.4); }
+  .b-pink { color: var(--pink); border-color: rgba(244,114,182,.4); }
+
+  .progress-strip {
+    margin-top: 16px;
+    background: var(--bg-soft);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .prog-row { display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; margin-bottom: 6px; }
+  .bar { height: 9px; background: var(--code-bg); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+  .bar > i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--green)); transition: width .2s ease; }
+
+  nav.toc {
+    position: sticky; top: 0; z-index: 20;
+    background: rgba(11, 15, 23, 0.90);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+    margin: 0 -20px 20px;
+    padding: 9px 20px;
+    display: flex; gap: 6px; flex-wrap: wrap; align-items: center;
+  }
+  [data-theme="light"] nav.toc { background: rgba(246, 248, 251, 0.92); }
+  nav.toc a {
+    font-size: 11.8px; font-weight: 600;
+    padding: 4px 8px; border-radius: 7px;
+    color: var(--muted); border: 1px solid transparent;
+  }
+  nav.toc a:hover { color: var(--text); border-color: var(--border); text-decoration: none; }
+  .filter-group { margin-left: auto; display: flex; gap: 5px; flex-wrap: wrap; }
+  .fbtn {
+    font-size: 11.5px; padding: 3px 8px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--card); color: var(--muted); cursor: pointer;
+  }
+  .fbtn.active { color: var(--text); border-color: var(--accent); background: var(--card-alt); font-weight: 600; }
+
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 14px; margin-bottom: 18px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+    box-shadow: var(--shadow);
+    margin-bottom: 14px;
+  }
+  .card h2 { margin: 0 0 8px; font-size: 16.5px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .card h3 { margin: 12px 0 6px; font-size: 14px; color: var(--accent); }
+  .muted { color: var(--muted); }
+
+  table.matrix { width: 100%; border-collapse: collapse; font-size: 12.6px; margin-top: 8px; }
+  table.matrix th, table.matrix td {
+    border: 1px solid var(--border);
+    padding: 7px 9px;
+    text-align: left;
+    vertical-align: top;
+  }
+  table.matrix th { background: var(--bg-soft); font-weight: 600; color: var(--muted); }
+  table.matrix tr:nth-child(even) td { background: rgba(255,255,255,0.012); }
+
+  section.phase { margin-top: 28px; }
+  .phase-head {
+    background: linear-gradient(90deg, var(--card-alt), var(--card));
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--accent);
+    border-radius: 12px;
+    padding: 14px 18px;
+    margin-bottom: 12px;
+    display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+  }
+  .ph-red { border-left-color: var(--red); }
+  .ph-orange { border-left-color: var(--orange); }
+  .ph-yellow { border-left-color: var(--yellow); }
+  .ph-purple { border-left-color: var(--accent2); }
+  .ph-cyan { border-left-color: var(--cyan); }
+  .ph-green { border-left-color: var(--green); }
+  .ph-pink { border-left-color: var(--pink); }
+
+  .phase-title { font-size: 17px; font-weight: 700; }
+  .phase-sub { font-size: 12.5px; color: var(--muted); margin-top: 2px; max-width: 980px; }
+  .phase-prog { display: flex; align-items: center; gap: 10px; min-width: 185px; }
+  .phase-prog .sbar { flex: 1; height: 7px; background: var(--code-bg); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+  .phase-prog .sbar > i { display: block; height: 100%; width: 0%; background: var(--green); transition: width .2s; }
+  .phase-prog .snum { font-size: 12px; font-weight: 600; color: var(--muted); white-space: nowrap; }
+
+  .fhead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 700; font-size: 14.5px; margin-bottom: 8px; }
+  .id-pill {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px; font-weight: 700;
+    padding: 2px 8px; border-radius: 6px;
+    background: var(--code-bg); border: 1px solid var(--border);
+  }
+  .sev { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 5px; text-transform: uppercase; }
+  .sv-p0 { background: rgba(248,81,73,.16); color: var(--red); border: 1px solid rgba(248,81,73,.4); }
+  .sv-net { background: rgba(57,197,207,.16); color: var(--cyan); border: 1px solid rgba(57,197,207,.4); }
+  .sv-sec { background: rgba(240,136,62,.16); color: var(--orange); border: 1px solid rgba(240,136,62,.4); }
+  .sv-gui { background: rgba(244,114,182,.16); color: var(--pink); border: 1px solid rgba(244,114,182,.4); }
+  .sv-ffi { background: rgba(210,153,34,.16); color: var(--yellow); border: 1px solid rgba(210,153,34,.4); }
+  .sv-dx { background: rgba(167,139,250,.16); color: var(--accent2); border: 1px solid rgba(167,139,250,.4); }
+  .sv-perf { background: rgba(16,185,129,.16); color: var(--green); border: 1px solid rgba(16,185,129,.45); }
+  .sv-docs { background: rgba(88,166,255,.16); color: var(--accent); border: 1px solid rgba(88,166,255,.4); }
+  .sv-gate { background: rgba(63,185,80,.16); color: var(--green); border: 1px solid rgba(63,185,80,.4); }
+
+  .pill-ok { color: var(--green); font-weight: 700; }
+  .pill-gap { color: var(--red); font-weight: 700; }
+  .pill-mid { color: var(--yellow); font-weight: 700; }
+  .pill-oos { color: var(--muted); font-weight: 700; }
+
+  .meta-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 10px;
+    background: var(--bg-soft);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 12.6px;
+    margin-bottom: 10px;
+  }
+  .meta-row b { color: var(--muted); }
+
+  ul.items { list-style: none; padding: 0; margin: 8px 0 0; }
+  ul.items li {
+    display: flex; align-items: flex-start; gap: 9px;
+    padding: 7px 9px; border-radius: 7px;
+    border: 1px solid transparent;
+    font-size: 13.4px;
+  }
+  ul.items li:hover { background: var(--bg-soft); border-color: var(--border); }
+  ul.items li.done label { text-decoration: line-through; color: var(--muted); }
+  ul.items input[type="checkbox"] { margin-top: 4px; accent-color: var(--green); cursor: pointer; flex-shrink: 0; }
+  ul.items label { cursor: pointer; flex: 1; }
+
+  .callout {
+    border-left: 3px solid var(--cyan);
+    background: var(--bg-soft);
+    padding: 10px 14px;
+    border-radius: 8px;
+    font-size: 13px;
+    margin: 10px 0;
+  }
+  .callout.warn { border-left-color: var(--orange); }
+  .callout.pink { border-left-color: var(--pink); }
+  .callout.green { border-left-color: var(--green); }
+  .hidden { display: none !important; }
+  footer { margin-top: 36px; color: var(--muted); font-size: 12px; border-top: 1px solid var(--border); padding-top: 14px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="hero">
+    <div class="hero-top">
+      <div>
+        <h1>Spid3r 1.7.0 — 5-Domain Core Gap Analysis (Cloud · GUI · Web · Network · Cybersecurity) &amp; Implementation Plan (<code>plan3.html</code>)</h1>
+        <p class="sub">
+          Complete, code-verified gap analysis and implementation roadmap across all three engineering notes (<code>language_gap.html</code>, <code>cloud_gap.html</code>, <code>language_video_gap.html</code>) and all five target software domains (<b>Cloud</b>, <b>GUI</b>, <b>Web</b>, <b>Network</b>, <b>Cybersecurity</b>) against Spid3r <code>v1.7.0</code>. Strictly scoped to <b>real core language, stdlib, and GUI-host primitives</b> — zero 3rd-party / <code>spkg</code> packages and zero <code>AGENTS.md §0.2</code> forbidden subsystems.
+        </p>
+      </div>
+      <div class="toolbar">
+        <button class="btn" id="themeBtn" type="button">Toggle Light / Dark</button>
+        <button class="btn" id="resetBtn" type="button">Reset Checkboxes</button>
+      </div>
+    </div>
+
+    <div class="badges">
+      <span class="badge b-green">v1.7.0 Verified Baseline (280 Natives · 30 .matrix Modules · 30 gui_* · 49 INI Keys)</span>
+      <span class="badge b-cyan">5 Target Domains: Cloud · GUI · Web · Network · Cybersecurity</span>
+      <span class="badge b-blue">Audited Notes: language_gap + cloud_gap + language_video_gap</span>
+      <span class="badge b-yellow">Strict Core-Only Filter (0 spkg/3rd-Party Packages · 0 Forbidden §0.2 Scope)</span>
+      <span class="badge b-purple">Zero New Cargo Deps · 14-File Unsafe Boundary · Phase 0 Complete</span>
+      <span class="badge b-red">STRICT: 100% Finish Current Phase Before Switching · Targeted + Docker Tests Per Phase · Heavy Gates + Full Doc Sync LAST Only</span>
+    </div>
+
+    <div class="progress-strip">
+      <div class="prog-row">
+        <strong>Overall <code>plan3.html</code> Execution Progress (Phases 0 – 8)</strong>
+        <span id="gnum">0 / 0 steps done (0%)</span>
+      </div>
+      <div class="bar"><i id="gfill"></i></div>
+    </div>
+  </header>
+
+  <nav class="toc">
+    <a href="#sec-audit">0. 3-Note Audit</a>
+    <a href="#sec-exclusions">1. Exclusions</a>
+    <a href="#sec-domains">2. 5-Domain Scorecard</a>
+    <a href="#sec-crosslang">3. Cross-Language</a>
+    <a href="#sec-arch">4. Invariants</a>
+    <a href="#phase-0">P0 · Docs</a>
+    <a href="#phase-1">P1 · Process &amp; OS</a>
+    <a href="#phase-2">P2 · Net, DNS &amp; HTTP</a>
+    <a href="#phase-3">P3 · TLS &amp; Sec Primitives</a>
+    <a href="#phase-4">P4 · fs_watch</a>
+    <a href="#phase-5">P5 · Async GUI</a>
+    <a href="#phase-6">P6 · PTY</a>
+    <a href="#phase-7">P7 · Perf vs Peers</a>
+    <a href="#phase-8">P8 · DX &amp; Gates</a>
+    <div class="filter-group">
+      <button class="fbtn active" data-filter="all" type="button">All</button>
+      <button class="fbtn" data-filter="p0" type="button">P0-Blocker</button>
+      <button class="fbtn" data-filter="net" type="button">Network</button>
+      <button class="fbtn" data-filter="sec" type="button">Security</button>
+      <button class="fbtn" data-filter="gui" type="button">GUI</button>
+      <button class="fbtn" data-filter="ffi" type="button">OS-FFI</button>
+      <button class="fbtn" data-filter="perf" type="button">Perf</button>
+      <button class="fbtn" data-filter="dx" type="button">DX</button>
+      <button class="fbtn" data-filter="docs" type="button">Docs</button>
+      <button class="fbtn" data-filter="gate" type="button">Gate</button>
+    </div>
+  </nav>
+
+  <!-- EXECUTIVE VERDICT -->
+  <div class="card">
+    <h2>Executive Verdict &amp; Strict Core-Language Scope Rule</h2>
+    <div class="callout green">
+      <b>Core-Only Gate (<code>AGENTS.md §0.1 / §0.2</code>):</b> Every item planned in <code>plan3.html</code> must pass the <b>PHP / Python / Java / Go / Rust core stdlib &amp; runtime test</b>. Anything belonging in an external <code>spkg</code> package, a C FFI binding, or the OS kernel is <b>strictly excluded</b> (see Section 1).
+    </div>
+    <p>
+      Auditing all three notes plus the codebase across <b>Cloud</b>, <b>GUI</b>, <b>Web</b>, <b>Network</b>, and <b>Cybersecurity</b> shows that Spid3r <code>v1.7.0</code> already ships far more than those reports realized — including <b>Unix Domain Sockets</b> (<code>uds_listen</code>/<code>uds_connect</code>), <b>11 streaming file-handle natives</b> (<code>file_open</code>..<code>file_close</code>), <b>bidirectional GUI RPC</b> (<code>window.spid3r.invoke</code> + <code>gui_ipc_handle</code>), <b>in-process single-file desktop bundling</b> (<code>spid3r-gui</code>), <b>OS signal polling</b> (<code>signal_requested</code>), and <b>monotonic timers + kernel event loop</b> (<code>after_ms</code>/<code>on_timer</code>).
+    </p>
+    <p>
+      The <b>real core gaps</b> are concentrated in <b>6 clean runtime areas</b> plus benchmark parity: (1) interactive piped child processes + minimal OS identity (`Phase 1`), (2) binary-safe TCP/UDP, UDP timeouts, DNS lookup, and HTTP UDS/streaming/Range (`Phase 2`), (3) vetted `native-tls` peer cert inspection / mTLS, `sha384`/`hmac_sha512`/`hkdf_sha256`, and `bytes` endian/zeroize helpers (`Phase 3`), (4) `fs_watch` (`Phase 4`), (5) async non-blocking `gui_ipc_handle_async`, `gui_send`, `gui_blob_put`, `spid3r://app/` HTTP `Range`, and media-capture permission hook (`Phase 5`), plus optional PTY (`Phase 6`), benchmark-driven hot-path optimizations (`Phase 7`), and `for x in gen()` + final gates (`Phase 8`).
+    </p>
+  </div>
+
+  <!-- SECTION 0: 3-NOTE FACT-CHECK AUDIT -->
+  <section id="sec-audit">
+    <div class="card">
+      <h2><span>0.</span> Code-Verified Audit of All 3 Gap Notes (<code>language_gap</code> · <code>cloud_gap</code> · <code>language_video_gap</code>)</h2>
+      <p class="muted">
+        Every claim across the three engineering notes verified directly against <code>src/</code>, <code>stdlib/</code>, <code>Cargo.toml</code>, and <code>docs/</code> on Spid3r <code>v1.7.0</code>.
+      </p>
+      <table class="matrix">
+        <thead>
+          <tr>
+            <th style="width:24%">Note &amp; Claim</th>
+            <th style="width:15%">Verdict</th>
+            <th style="width:35%">Verified Reality in Spid3r <code>v1.7.0</code></th>
+            <th style="width:26%">Action in <code>plan3.html</code></th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><b><code>language_gap</code> B3:</b> GUI bridge is one-way only; no <code>invoke</code> / <code>gui_ipc_handle</code>; 17 natives</td>
+            <td><span class="pill-ok">FALSE (Shipped)</span></td>
+            <td><code>window.spid3r.invoke</code> (<code>src/gui/window.rs</code>) + <code>gui_ipc_handle</code> (<code>src/gui/mod.rs</code>, <code>bridge.rs</code>) already work; <b>30</b> <code>gui_*</code> builtins exist.</td>
+            <td><b>Phase 0 (Done):</b> Synced in <code>docs/GUI.md</code>. <b>Phase 5:</b> Add async deferred replies.</td>
+          </tr>
+          <tr>
+            <td><b><code>language_gap</code> B5:</b> Must use launcher exe spawning <code>spid3r gui</code> + temp extraction</td>
+            <td><span class="pill-ok">MOSTLY SOLVED</span></td>
+            <td>Slim LLVM-free <code>spid3r-gui</code> (<code>Cargo.toml</code>) + <code>spid3r bundle --target desktop --single-file</code> boots <code>.matrixc</code> + assets in-process with zero extraction.</td>
+            <td><b>Phase 0 (Done):</b> Synced in <code>docs/GUI.md</code>.</td>
+          </tr>
+          <tr>
+            <td><b><code>language_gap</code> #1, <code>cloud_gap</code> D4, <code>video_gap</code> V3:</b> No file handles, no <code>seek</code>, 256 MiB cap blocks 20 GB files</td>
+            <td><span class="pill-ok">FALSE (Shipped)</span></td>
+            <td><code>src/stdlib/file.rs</code> ships <b>11</b> streaming handle natives (<code>file_open</code>, <code>file_read</code>, <code>file_read_line</code>, <code>file_write</code>, <code>file_seek</code>, <code>file_tell</code>, <code>file_flush</code>, <code>file_fsync</code>, <code>file_lock</code>, <code>file_unlock</code>, <code>file_close</code>) + <code>FileLines</code> in <code>stdlib/fs.matrix</code>.</td>
+            <td><b>Phase 0 (Done):</b> Synced in <code>docs/STANDARD_LIBRARY.md</code>. <b>Phase 8:</b> Add <code>file_read_chunks</code>.</td>
+          </tr>
+          <tr>
+            <td><b><code>language_gap</code> #5:</b> No timers; only <code>sleep_ms</code></td>
+            <td><span class="pill-ok">FALSE (Shipped)</span></td>
+            <td><code>after_ms</code>, <code>every_ms</code>, <code>timer_cancel</code>, <code>timer_pending</code>, <code>timer_check</code> (<code>timer.rs</code>) + <code>on_timer</code> (<code>eventloop.rs</code>) exist.</td>
+            <td><b>Phase 0 (Done):</b> Synced in <code>docs/STANDARD_LIBRARY.md</code>.</td>
+          </tr>
+          <tr>
+            <td><b><code>cloud_gap</code> D2:</b> No Unix Domain Sockets (probed <code>unix_connect</code> / <code>unix_listen</code>)</td>
+            <td><span class="pill-ok">FALSE (Wrong Names Probed)</span></td>
+            <td><code>uds_listen(path)</code> and <code>uds_connect(path)</code> <b>already exist</b> in <code>src/stdlib/net.rs:1685-1720</code> and work with <code>tcp_accept</code>/<code>tcp_read</code>/<code>tcp_write</code>! (Only <code>http_fetch</code> lacks a <code>unix_socket</code> transport opt.)</td>
+            <td><b>Phase 2:</b> Add <code>unix_socket</code> option to <code>http_fetch</code> so Docker Engine API calls over <code>/var/run/docker.sock</code> work directly.</td>
+          </tr>
+          <tr>
+            <td><b><code>cloud_gap</code> D3 (Signals):</b> No signals at all</td>
+            <td><span class="pill-ok">PARTIAL (Inbound Exists)</span></td>
+            <td><code>signal_requested("SIGINT"|"SIGTERM"|"SIGHUP"|"SIGUSR1"|"SIGUSR2")</code> and <code>shutdown_requested()</code> exist in <code>src/stdlib/shutdown.rs</code>. Child process <code>proc_kill</code> / <code>proc_wait</code> are what's missing.</td>
+            <td><b>Phase 1:</b> Add <code>proc_spawn</code> + <code>proc_kill</code> / <code>proc_wait</code> / <code>proc_try_wait</code> / <code>proc_pid</code>.</td>
+          </tr>
+          <tr>
+            <td><b><code>language_gap</code> B1 + <code>cloud_gap</code> D3/D4 + <code>video_gap</code> V6:</b> No piped child stdio or child supervision</td>
+            <td><span class="pill-gap">TRUE CORE GAP</span></td>
+            <td>Only run-to-completion <code>exec_capture</code>/<code>exec_shell</code> and fire-and-forget <code>spawn_process</code> exist in <code>src/stdlib/mod.rs</code>.</td>
+            <td><b>Phase 1:</b> <code>proc_spawn</code> piped stdio + child supervision (0 <code>unsafe</code>). <b>Phase 6:</b> Optional PTY.</td>
+          </tr>
+          <tr>
+            <td><b><code>cloud_gap</code> #5a (Workable):</b> No DNS API (<code>dns_lookup</code>)</td>
+            <td><span class="pill-gap">TRUE CORE GAP</span></td>
+            <td>Confirmed in <code>src/stdlib/net.rs</code>: resolution happens implicitly inside <code>tcp_connect</code>/<code>http_fetch</code>, with no standalone lookup builtin.</td>
+            <td><b>Phase 2:</b> Add <code>dns_lookup(host)</code> using <code>std::net::ToSocketAddrs</code>.</td>
+          </tr>
+          <tr>
+            <td><b><code>cloud_gap</code> #5b (Workable):</b> No minimal OS info (<code>os_name</code>, <code>os_arch</code>, <code>os_pid</code>, <code>os_hostname</code>, <code>os_cpu_count</code>)</td>
+            <td><span class="pill-gap">TRUE CORE GAP</span></td>
+            <td>Confirmed absent; programs currently shell out or read <code>/proc</code> for basic OS/host identity.</td>
+            <td><b>Phase 1:</b> Add 5 tiny cross-platform stdlib natives (<code>os_name</code>, <code>os_arch</code>, <code>os_pid</code>, <code>os_hostname</code>, <code>os_cpu_count</code>).</td>
+          </tr>
+          <tr>
+            <td><b><code>language_gap</code> B2:</b> No filesystem watcher (<code>fs_watch</code>)</td>
+            <td><span class="pill-gap">TRUE CORE GAP</span></td>
+            <td>Confirmed absent in <code>src/stdlib/</code>.</td>
+            <td><b>Phase 4:</b> Implement <code>fs_watch</code>/<code>fs_watch_poll</code>/<code>fs_watch_close</code> in allowlisted <code>src/stdlib/file.rs</code>.</td>
+          </tr>
+          <tr>
+            <td><b><code>language_gap</code> B4 + <code>video_gap</code> §1/V3/V5:</b> Main-thread GUI dispatch, no blob/Range serving on <code>spid3r://app/</code>, no WebView media permission hook</td>
+            <td><span class="pill-gap">TRUE HOST/GUI GAP</span></td>
+            <td><code>src/gui/window.rs</code> runs handlers synchronously, serves static files without <code>206 Partial Content</code> Range support (lines 1224–1243), and only exposes <code>.with_clipboard(...)</code> (no media-capture hook).</td>
+            <td><b>Phase 5:</b> Add <code>gui_ipc_handle_async</code>, <code>gui_send</code>, <code>gui_blob_put</code>, HTTP <code>Range</code> in <code>serve_file</code>, and opt-in <code>--media-capture</code>.</td>
+          </tr>
+          <tr>
+            <td><b><code>cloud_gap</code> D1 (Docker/namespaces) &amp; <code>video_gap</code> V1/V2/V4 (video codecs, GPU shaders, audio device) &amp; <code>cloud_gap</code> D5 (hand-rolled AES/RSA)</b></td>
+            <td><span class="pill-oos">EXCLUDED (Scope / spkg)</span></td>
+            <td>Container runtimes &amp; hand-rolled crypto are explicitly forbidden by <code>AGENTS.md §0.2 #2, #5</code>; video/GPU/audio codecs belong in WebView (WebCodecs/WebGPU/WebAudio) or external <code>spkg</code>/<code>extern fn</code> wrappers.</td>
+            <td><b>Excluded from <code>plan3.html</code></b> (only OS-vetted <code>native-tls</code> inspection/mTLS + NIST SHA-2/HKDF + <code>bytes</code> hygiene belong in Phase 3).</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- SECTION 1: STRICT EXCLUSIONS -->
+  <section id="sec-exclusions">
+    <div class="card">
+      <h2><span>1.</span> Strict Exclusion Boundary — NOT in <code>plan3.html</code> (3rd-Party / <code>spkg</code> &amp; <code>AGENTS.md §0.2</code>)</h2>
+      <p class="muted">
+        To keep Spid3r core clean like PHP, Python, Java, Go, and Rust <code>std</code>, every item below is explicitly kept <b>OUT</b> of <code>plan3.html</code> and belongs either in an external <code>spkg</code> package, <code>extern fn</code> FFI, or the OS/WebView layer.
+      </p>
+      <table class="matrix">
+        <thead>
+          <tr>
+            <th style="width:16%">Domain</th>
+            <th style="width:44%">Explicitly Excluded from Spid3r Core &amp; <code>plan3.html</code></th>
+            <th style="width:40%">Why Excluded (<code>AGENTS.md</code> / Ecosystem Rule)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><b>Cloud</b></td>
+            <td>Linux namespaces, cgroups, <code>pivot_root</code>, overlayfs, seccomp, container runtime (<code>cloud_gap</code> D1); Docker/Podman/K8s/AWS/GCP/Azure SDKs; SSH/SFTP clients; ACME/Let's Encrypt clients; Redis/Kafka/NATS drivers; Prometheus/OTel exporters.</td>
+            <td><code>AGENTS.md §0.2 #2, #4</code> (forbidden OCI/container engines &amp; heavy drivers in core). Cloud SDKs, SSH, and Redis belong in external <code>spkg</code> packages (just like Python/Go/Rust/PHP).</td>
+          </tr>
+          <tr>
+            <td><b>GUI &amp; Video/Media</b></td>
+            <td>Video codecs (H.264/HEVC/AV1/MP4 mux/demux), <code>ffmpeg</code> wrappers, JPEG/GIF/WebP encoders, GPU compute/shader APIs (<code>gpu_init</code>/<code>shader_compile</code>), audio output devices (<code>audio_play</code>), shared-memory framebuffers; UI widget frameworks, Monaco/CodeMirror, embedded plugin host ABIs.</td>
+            <td><code>AGENTS.md §0.2 #6, #7</code>. Heavy media/GPU belong in Chromium WebCodecs/WebGPU/WebAudio inside the WebView or <code>extern fn</code>/<code>spkg</code> wrappers; plugins run out-of-process over Phase 1 pipes.</td>
+          </tr>
+          <tr>
+            <td><b>Web</b></td>
+            <td>ORMs, ActiveRecord/Prisma clones, GraphQL/gRPC/HTTP3/QUIC frameworks, OAuth2/OIDC provider SDKs, full template/CMS suites, Redis session backends.</td>
+            <td><code>AGENTS.md §0.2 #4, #7</code>. Core already provides <code>HttpServer</code>, <code>web_app()</code>, middleware, sessions, JWT, SQLite/Postgres/MySQL; higher-level frameworks belong in <code>spkg</code>.</td>
+          </tr>
+          <tr>
+            <td><b>Network</b></td>
+            <td>Packet capture (<code>libpcap</code>/<code>Npcap</code>), raw L2/L3 sockets (<code>AF_PACKET</code>), SNMP/BGP/SSH/WireGuard/MQTT protocol clients.</td>
+            <td><code>AGENTS.md §0.2 #4, #7</code>. Core provides binary-safe TCP, UDP, UDS, TLS, WebSocket, and DNS; application protocols &amp; raw packet capture belong in <code>spkg</code> / <code>extern fn</code>.</td>
+          </tr>
+          <tr>
+            <td><b>Cybersecurity</b></td>
+            <td><b>AES-GCM, ChaCha20, RSA, ECDSA, or custom TLS</b> (both hand-rolled — strictly forbidden by <code>AGENTS.md §0.2 #5</code> — and high-level cipher/X.509/ASN.1 wrappers, like Python's <code>cryptography</code> PyPI package or Rust's <code>aes-gcm</code> crate); port/vuln scanners (Nmap/Nuclei), exploit frameworks, OpenPGP/Kerberos/YARA/WAF/SIEM libraries.</td>
+            <td><code>AGENTS.md §0.2 #5</code> bans hand-rolled encryption ciphers in core; high-level cipher/PKI/scanner ecosystems belong in <code>spkg</code>, <code>extern fn</code> (OS CNG/OpenSSL), DB <code>pgcrypto</code>, or OS KMS. Phase 3 includes <b>only</b> existing OS <code>native-tls</code> inspection/mTLS, NIST SHA-2/HKDF, and safe <code>bytes</code> primitives.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>Live <code>spid3r-spkg</code> Registry vs. Spid3r Core Split (<code>spid3r-spkg.github.io/packages/catalog.txt</code>)</h3>
+      <p class="muted">
+        Like PHP (Core vs. Composer/PECL), Python (Stdlib vs. PyPI), and Java (JDK vs. Maven), Spid3r keeps domain ecosystems in <b><code>spkg</code></b> packages and puts only universal OS/protocol primitives in Core:
+      </p>
+      <table class="matrix">
+        <thead>
+          <tr>
+            <th style="width:16%"><code>spkg</code> Package</th>
+            <th style="width:42%">What Belongs in <code>spkg</code> (Excluded from <code>plan3.html</code>)</th>
+            <th style="width:42%">What Minimal Core Primitive Belongs in Spid3r Core</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>ffmpeg</code> (<code>0.2.0</code>)</td>
+            <td>Video/audio conversion, trimming, GIFs, capture, RTMP/HLS/DASH streaming, subtitles, loudness, fluent <code>ffmpeg</code>/<code>ffprobe</code> builders.</td>
+            <td>Only generic process pipes (<code>proc_spawn</code>, Phase 1) and HTTP <code>Range</code> serving (<code>spid3r://app/</code>, Phase 5).</td>
+          </tr>
+          <tr>
+            <td><code>netstack</code> (<code>0.2.0</code>)</td>
+            <td>High-level HTTP client (cookies, retries, proxy, REST/GraphQL helpers, auth strategies, leveled logging).</td>
+            <td>Only binary TCP/UDP, timeouts, <code>dns_lookup</code>, and <code>http_fetch</code> transport opts (<code>timeout_ms</code>, <code>unix_socket</code>, <code>out_file</code>) (Phase 2).</td>
+          </tr>
+          <tr>
+            <td><code>nettools</code> (<code>0.1.2</code>)</td>
+            <td>Ping, Traceroute, TCP Ping, DoH, Subnet/CIDR math, HTTP/TLS security checks, WHOIS/RDAP, companion server.</td>
+            <td>Only raw <code>tcp_connect(timeout)</code>, <code>udp_set_timeout</code>, binary TCP/UDP, <code>dns_lookup</code>, and <code>tls_peer_cert</code> (Phases 2–3).</td>
+          </tr>
+          <tr>
+            <td><code>connectivity</code> (<code>0.1.0</code>)</td>
+            <td>Wi-Fi, Bluetooth, NIC enumeration, board identity, and hardware sensors.</td>
+            <td>Only 5 minimal OS identity primitives: <code>os_name</code>, <code>os_arch</code>, <code>os_pid</code>, <code>os_hostname</code>, <code>os_cpu_count</code> (Phase 1).</td>
+          </tr>
+          <tr>
+            <td><code>bhalu</code> (<code>0.4.2</code>) &amp; <code>landlord</code> (<code>0.6.1</code>)</td>
+            <td>ML pipelines, regression/clustering, N-D arrays, linear algebra, Pandas-style DataFrames.</td>
+            <td><b>100% Excluded from Core</b> (explicitly banned by <code>AGENTS.md §0.2 #4</code>).</td>
+          </tr>
+          <tr>
+            <td><code>spdf</code> (<code>0.2.0</code>)</td>
+            <td>Full PDF document/page/vector model, base-14 fonts, xref serialization.</td>
+            <td><b>100% Excluded from Core</b> (core only keeps minimal <code>pdf_write</code>).</td>
+          </tr>
+          <tr>
+            <td>Future <code>spkg</code> packages</td>
+            <td>Docker/K8s/Cloud SDKs, SSH/SFTP, ACME, Redis/Kafka, ORMs, AES-GCM/RSA/X.509 wrappers, UI widget kits.</td>
+            <td><b>100% Excluded from <code>plan3.html</code>.</b></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- SECTION 2: 5-DOMAIN SCORECARD -->
+  <section id="sec-domains">
+    <div class="card">
+      <h2><span>2.</span> 5-Domain Core Gap Scorecard (Verified Against Spid3r <code>v1.7.0</code>)</h2>
+      <table class="matrix">
+        <thead>
+          <tr>
+            <th style="width:13%">Domain</th>
+            <th style="width:28%">Already Strong in Spid3r <code>1.7.0</code></th>
+            <th style="width:31%">Verified Core Gaps in Spid3r <code>1.7.0</code></th>
+            <th style="width:13%">Closed By</th>
+            <th style="width:15%">Left to <code>spkg</code> / OS</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><b>Cloud Software</b></td>
+            <td><code>HttpServer</code> + <code>web.matrix</code>, <code>ws_*</code>, <code>uds_listen</code>/<code>uds_connect</code>, <code>http_fetch</code>, Postgres 16 + MySQL 8.4 + SQLite, <code>spawn</code> + channels, <code>signal_requested</code>, bcrypt/argon2/Ed25519/HMAC.</td>
+            <td>No piped child process handles/supervision (<code>proc_spawn</code>/<code>proc_kill</code>/<code>proc_wait</code>); no <code>http_fetch</code> over <code>unix_socket</code> or streaming <code>out_file</code>; no <code>dns_lookup</code>; no <code>os_name</code>/<code>os_arch</code>/<code>os_pid</code>/<code>os_hostname</code>/<code>os_cpu_count</code>.</td>
+            <td><b>Phase 1</b><br><b>Phase 2</b><br><b>Phase 6</b></td>
+            <td>Docker/K8s/Cloud SDKs, SSH client, ACME, systemd, container runtime.</td>
+          </tr>
+          <tr>
+            <td><b>GUI Software</b></td>
+            <td><code>wry</code>+<code>tao</code> WebView, <b>30</b> <code>gui_*</code> builtins, <code>window.spid3r.invoke</code> + <code>gui_ipc_handle</code>, OS dialogs/clipboard/notify, <code>https://spid3r.app</code>, single-file <code>spid3r-gui</code> bundler + NSIS/MSIX/DMG/DEB/AppImage.</td>
+            <td>No built-in async background reply for <code>gui_ipc_handle</code>; no structured host-to-page <code>gui_send</code>; no in-memory large-payload blob channel; no HTTP <code>Range</code> (<code>206</code>) in <code>spid3r://app/</code>; no WebView media-capture permission flag; no <code>fs_watch</code>.</td>
+            <td><b>Phase 4</b><br><b>Phase 5</b><br><b>Phase 8</b></td>
+            <td>Monaco/UI component libraries, video/WebGL shaders, plugin host ABI.</td>
+          </tr>
+          <tr>
+            <td><b>Web Software</b></td>
+            <td><code>SO_REUSEPORT</code> multi-worker HTTP/1.1 reactor + pipelining, <code>web_app()</code> router, <code>middleware.matrix</code> (CORS, CSRF, gzip, ETag, rate-limit, security headers), <code>session.matrix</code>, <code>multipart</code>, <code>fastcgi</code>, <code>wasm32</code> PWA.</td>
+            <td><code>http_serve_static</code> lacks HTTP <code>Range</code> (<code>206 Partial Content</code>); <code>http_fetch</code> lacks explicit per-call <code>timeout_ms</code> and streaming <code>out_file</code> for large downloads; <code>for x in gen()</code> requires manual <code>next()</code>.</td>
+            <td><b>Phase 2</b><br><b>Phase 7</b><br><b>Phase 8</b></td>
+            <td>ORMs, GraphQL/gRPC frameworks, OAuth2/OIDC provider SDKs, Redis.</td>
+          </tr>
+          <tr>
+            <td><b>Network Software</b></td>
+            <td><code>tcp_*</code> (incl. <code>tcp_poll</code>, <code>tcp_send_file</code>, <code>tcp_recv_to_file</code>), <code>udp_*</code> (multicast/broadcast), <code>uds_*</code>, <code>ws_*</code>, <code>tls_*</code>, <code>epoll</code>/<code>kqueue</code>/<code>WSAPoll</code> event loop, SMTP/FTP modules.</td>
+            <td><b>No raw binary <code>tcp_read_bytes</code></b> (<code>tcp_read</code> converts with <code>from_utf8_lossy</code>, corrupting binary protocols!); <b>UDP is string-only &amp; lacks <code>udp_set_timeout</code></b> (<code>udp_recv_from</code> uses lossy UTF-8 + <code>udp_send_to</code> rejects <code>bytes</code>); no <code>tcp_connect</code> timeout arg, <code>tcp_shutdown</code>, <code>tcp_set_nodelay</code>, or <code>dns_lookup</code>.</td>
+            <td><b>Phase 2</b><br><b>Phase 3</b></td>
+            <td><code>libpcap</code> packet capture, raw L2/L3 sockets, QUIC/SSH/SNMP/BGP.</td>
+          </tr>
+          <tr>
+            <td><b>Cybersecurity Software</b></td>
+            <td><code>sha256</code>, <code>sha512</code>, <code>hmac_sha256</code>, <code>pbkdf2_sha256</code>, <code>argon2</code>, <code>bcrypt</code>, <code>scrypt</code>, <code>ed25519_*</code>, <code>secure_compare</code>, OS CSPRNG <code>random_bytes</code>, <code>spid3r.ini</code> capability filters &amp; <code>basedir</code>.</td>
+            <td><b>No <code>tls_peer_cert</code></b> (cannot inspect target SSL cert/fingerprint); <b>no mTLS client certs</b> (<code>client_pkcs12</code>) or <code>min_protocol</code> / opt-in <code>insecure_skip_verify</code> in <code>native-tls</code>; missing <code>sha384</code> / <code>hmac_sha512</code> / <code>hkdf_sha256</code>; missing <code>bytes</code> endian readers/writers &amp; <code>bytes.zeroize()</code>.</td>
+            <td><b>Phase 1</b><br><b>Phase 2</b><br><b>Phase 3</b></td>
+            <td>Hand-rolled AES/RSA (forbidden!), Nmap/Nuclei scanners, ASN.1/X.509 parser libs, YARA/SIEM.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- SECTION 3: CROSS-LANGUAGE MATRIX -->
+  <section id="sec-crosslang">
+    <div class="card">
+      <h2><span>3.</span> Cross-Language Comparison: Do Other Languages Have These Same Gaps?</h2>
+      <table class="matrix">
+        <thead>
+          <tr>
+            <th>Capability / Gap</th>
+            <th>Spid3r 1.7.0</th>
+            <th>Python 3</th>
+            <th>Java (JDK)</th>
+            <th>PHP 8</th>
+            <th>Go</th>
+            <th>Rust <code>std</code></th>
+            <th>Node.js</th>
+            <th>C# (.NET)</th>
+            <th>Verdict</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><b>Piped child process stdio + kill/wait</b></td>
+            <td><span class="pill-gap">Missing</span> (P1)</td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><b>Real gap.</b> Every mainstream language has this in core.</td>
+          </tr>
+          <tr>
+            <td><b>Cross-platform PTY</b> (ConPTY / <code>openpty</code>)</td>
+            <td><span class="pill-gap">Missing</span> (P6)</td>
+            <td><span class="pill-mid">Unix-only</span></td>
+            <td><span class="pill-gap">Missing</span></td>
+            <td><span class="pill-mid">Unix/fragile</span></td>
+            <td><span class="pill-gap">Missing</span></td>
+            <td><span class="pill-gap">Missing</span></td>
+            <td><span class="pill-gap">Missing</span></td>
+            <td><span class="pill-gap">Missing</span></td>
+            <td><b>Same gap across Java/Go/Rust/Node/C#</b>; Phase 6 makes Spid3r stronger.</td>
+          </tr>
+          <tr>
+            <td><b>Filesystem watcher</b> (<code>fs_watch</code>)</td>
+            <td><span class="pill-gap">Missing</span> (P4)</td>
+            <td><span class="pill-gap">Missing</span></td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><span class="pill-gap">Missing</span></td>
+            <td><span class="pill-gap">Missing</span></td>
+            <td><span class="pill-gap">Missing</span></td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><b>4 of 7 lack it in core</b>; Phase 4 puts Spid3r ahead of Python/Go/Rust/PHP.</td>
+          </tr>
+          <tr>
+            <td><b>Binary TCP/UDP + UDP timeouts + DNS lookup</b></td>
+            <td><span class="pill-gap">Partial</span> (P2)</td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><b>Real network gap.</b> UTF-8-lossy UDP/TCP read breaks binary protocols.</td>
+          </tr>
+          <tr>
+            <td><b>TLS peer cert inspection + mTLS</b></td>
+            <td><span class="pill-gap">Missing</span> (P3)</td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><span class="pill-gap">External</span></td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><span class="pill-ok">Core</span></td>
+            <td><b>Real security gap</b> (already supported inside <code>native-tls</code>!).</td>
+          </tr>
+          <tr>
+            <td><b>Built-in WebView GUI + single-file bundler</b></td>
+            <td><span class="pill-ok">Built-in</span></td>
+            <td><span class="pill-gap">External</span></td>
+            <td><span class="pill-gap">External</span></td>
+            <td><span class="pill-gap">None</span></td>
+            <td><span class="pill-gap">External</span></td>
+            <td><span class="pill-gap">External</span></td>
+            <td><span class="pill-gap">External</span></td>
+            <td><span class="pill-mid">OS-specific</span></td>
+            <td><b>Spid3r leads</b> (Phase 5 only adds async IPC/blob/Range/media-hook).</td>
+          </tr>
+          <tr>
+            <td><b>Main-thread UI event loop rule</b></td>
+            <td><span class="pill-mid">Main-thread</span></td>
+            <td><span class="pill-mid">Main-thread</span></td>
+            <td><span class="pill-mid">Main-thread</span></td>
+            <td>N/A</td>
+            <td><span class="pill-mid">Main-thread</span></td>
+            <td><span class="pill-mid">Main-thread</span></td>
+            <td><span class="pill-mid">Main-thread</span></td>
+            <td><span class="pill-mid">Main-thread</span></td>
+            <td><b>Universal OS rule</b> across all GUI toolkits.</td>
+          </tr>
+          <tr>
+            <td><b><code>bytes</code> endian helpers &amp; <code>zeroize()</code></b></td>
+            <td><span class="pill-gap">Missing</span> (P3)</td>
+            <td><span class="pill-ok">Core</span> (<code>struct</code>)</td>
+            <td><span class="pill-ok">Core</span> (<code>ByteBuffer</code>)</td>
+            <td><span class="pill-ok">Core</span> (<code>pack</code>)</td>
+            <td><span class="pill-ok">Core</span> (<code>binary</code>)</td>
+            <td><span class="pill-ok">Core</span> (<code>to_be_bytes</code>)</td>
+            <td><span class="pill-ok">Core</span> (<code>Buffer</code>)</td>
+            <td><span class="pill-ok">Core</span> (<code>BinaryPrimitives</code>)</td>
+            <td><b>Real security &amp; network framing gap.</b></td>
+          </tr>
+          <tr>
+            <td><b>Direct <code>for x in gen()</code> iteration</b></td>
+            <td><span class="pill-mid">Manual <code>next()</code></span> (P8)</td>
+            <td><span class="pill-ok">Native</span></td>
+            <td><span class="pill-mid">Iterator</span></td>
+            <td><span class="pill-ok">Native</span></td>
+            <td><span class="pill-ok">Go 1.23+</span></td>
+            <td><span class="pill-mid">Iterator</span></td>
+            <td><span class="pill-ok">Native</span></td>
+            <td><span class="pill-ok">Native</span></td>
+            <td><b>Real DX gap.</b></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- SECTION 4: ARCHITECTURE INVARIANTS -->
+  <section id="sec-arch">
+    <div class="card">
+      <h2><span>4.</span> Architecture Invariants &amp; File-Impact Map</h2>
+      <div class="grid-2">
+        <div class="callout green">
+          <b>Mandatory Spid3r Invariants (<code>AGENTS.md</code>):</b><br>
+          1. <b>Zero new Cargo dependencies:</b> <code>--no-default-features</code> stays 0-dep; <code>wasm32</code> compiles cleanly with <code>err(...)</code> stubs for OS-only features.<br>
+          2. <b>14-file <code>unsafe</code> allowlist (<code>check_unsafe_safety.py</code>):</b> Phases 0, 1, 2, 3, 5, 7, 8 add <b>0 <code>unsafe</code> blocks</b>; Phase 4 (<code>fs_watch</code>) stays inside allowlisted <code>src/stdlib/file.rs</code> with <code>// SAFETY:</code> comments; Phase 6 (PTY) checks owner sign-off before touching unsafe boundaries.<br>
+          3. <b>Scheduler &amp; YamGC quiescence:</b> All blocking waits (<code>proc_read</code>, <code>proc_wait</code>, <code>fs_watch_poll</code>, <code>udp_recv_bytes</code>) bracket inside <code>crate::sched::enter_blocked</code>.<br>
+          4. <b>Policy &amp; Multi-engine parity (<code>SH-3</code>):</b> Every new native routes through <code>fs_policy</code> (<code>--sandbox</code>, <code>deny_process</code>, <code>deny_filesystem</code>, <code>deny_net</code>, <code>basedir</code>), <code>src/stdlib/mod.rs</code>, <code>src/semantic/mod.rs</code>, and <code>selfhost/semantic.matrix</code>.
+        </div>
+        <div class="callout">
+          <b>Primary Files per Phase:</b><br>
+          • <b>Phase 0 (Done):</b> <code>docs/GUI.md</code>, <code>docs/STANDARD_LIBRARY.md</code>, <code>docs/LANGUAGE_SPEC.md</code><br>
+          • <b>Phase 1:</b> <code>src/stdlib/proc.rs</code> (new, 0 <code>unsafe</code>), <code>src/stdlib/mod.rs</code>, <code>src/stdlib/fs_policy.rs</code>, <code>src/semantic/mod.rs</code>, <code>selfhost/semantic.matrix</code><br>
+          • <b>Phase 2:</b> <code>src/stdlib/net.rs</code>, <code>stdlib/http.matrix</code>, <code>src/stdlib/mod.rs</code>, <code>src/stdlib/fs_policy.rs</code>, <code>src/semantic/mod.rs</code>, <code>selfhost/semantic.matrix</code><br>
+          • <b>Phase 3:</b> <code>src/stdlib/net.rs</code>, <code>src/stdlib/mod.rs</code>, <code>src/value/collections/misc.rs</code>, <code>src/semantic/mod.rs</code>, <code>selfhost/semantic.matrix</code><br>
+          • <b>Phase 4:</b> <code>src/stdlib/file.rs</code>, <code>src/stdlib/mod.rs</code>, <code>src/stdlib/fs_policy.rs</code>, <code>src/semantic/mod.rs</code>, <code>selfhost/semantic.matrix</code><br>
+          • <b>Phase 5:</b> <code>src/gui/bridge.rs</code>, <code>src/gui/mod.rs</code>, <code>src/gui/window.rs</code>, <code>tests/gui_tests.rs</code><br>
+          • <b>Phase 6:</b> <code>src/stdlib/proc.rs</code> + audited PTY FFI adapter (owner gate on allowlist)<br>
+          • <b>Phase 7 (Perf):</b> <code>src/stdlib/{mod,swar,net}.rs</code>, <code>src/value/collections/</code>, <code>src/native/ir.rs</code>, <code>src/vm/{jit,mod}.rs</code>, <code>src/sched/mod.rs</code>, <code>selfhost/{lexer,codegen}.matrix</code>, <code>tools/bench/bench_report.py</code><br>
+          • <b>Phase 8 (DX &amp; Gates):</b> <code>stdlib/gen.matrix</code>, <code>stdlib/fs.matrix</code>, <code>src/lower/mod.rs</code>, <code>src/interpreter/mod.rs</code>, <code>src/vm/mod.rs</code>, <code>src/native/rt.rs</code>, <code>selfhost/*.matrix</code>, docs
+        </div>
+      </div>
+      <div class="callout warn">
+        <b>NON-NEGOTIABLE EXECUTION &amp; TIERED TESTING RULES (<code>AGENTS.md §2 #3 &amp; #9</code>):</b><br>
+        1. <b>Rule 1 — 100% Completion Lock (No Task Switching):</b> Never switch to another phase or task until the current phase is <b>100% implemented and all its targeted tests pass</b>. No partial implementations, no stubs, and no leaving failures behind.<br>
+        2. <b>Rule 2 — Proper Targeted + Docker Testing During Implementation:</b> Test every completed phase thoroughly with fast targeted checks (<code>cargo fmt --check</code>, targeted <code>cargo test --features native --test &lt;relevant&gt;</code> / <code>--lib &lt;filter&gt;</code>, <code>tree</code>/<code>vm</code>/<code>native</code> repros) <b>AND</b> run Linux-specific / cross-platform tests (<code>inotify</code>, <code>http_fetch</code> over UDS <code>/var/run/...</code>, POSIX <code>openpty</code>, process/signal reaping, network tests) in <b>Docker</b> (Linux container) or relevant platform harnesses.<br>
+        3. <b>Rule 3 — Heavy Gates &amp; Full Doc Sync ONLY at the Very End (Phase 8 <code>GATE-1</code>):</b> Do <b>NOT</b> run slow heavy gates after every normal phase. Run <b>Heavy Gates</b> (<code>tools/ci/gate.sh</code>, <code>tools/ci/difftest.sh</code>, full <code>cargo test --features native</code>, Stage 1/2 Selfhost Parity) and <b>Full Doc Sync</b> (<code>docs/html/doc.html</code>, <code>docs/*.md</code>, <code>README.md</code>, <code>SECURITY.md</code>, <code>AGENTS.md</code> + <code>verify_doc_claims.js</code> &amp; <code>verify_dev_snippets.js</code>) <b>ONLY at the very last step (Phase 8 <code>GATE-1</code>)</b> once all implementation phases are 100% complete.
+      </div>
+    </div>
+  </section>
+
+  <!-- PHASE 0 -->
+  <section class="phase" id="phase-0">
+    <div class="phase-head">
+      <div>
+        <div class="phase-title">Phase 0 — Secondary Documentation Truth Sync (Eliminate False Gaps)</div>
+        <div class="phase-sub">Completed &amp; verified: aligned <code>docs/GUI.md</code>, <code>docs/STANDARD_LIBRARY.md</code>, and <code>docs/LANGUAGE_SPEC.md</code> with Spid3r 1.7.0.</div>
+      </div>
+      <div class="phase-prog">
+        <div class="sbar"><i id="bar-p0"></i></div>
+        <span class="snum" id="num-p0">4/4</span>
+      </div>
+    </div>
+
+    <div class="card" data-sev="docs">
+      <div class="fhead">
+        <span class="id-pill">DOC-0</span>
+        <span class="sev sv-docs">Docs</span>
+        <span>Sync Secondary Markdown Specs &amp; Verify Snippets</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Targets:</b> <code>docs/GUI.md</code>, <code>docs/STANDARD_LIBRARY.md</code>, <code>docs/LANGUAGE_SPEC.md</code></div>
+        <div><b>Verified:</b> <code>verify_doc_claims.js</code> (40/40) &amp; <code>verify_dev_snippets.js</code> (21/21)</div>
+      </div>
+      <ul class="items" data-sec="p0">
+        <li><input type="checkbox" id="p0_1" checked><label for="p0_1"><b>Sync <code>docs/GUI.md</code>:</b> Documented all <code>30</code> <code>gui_*</code> builtins, <code>await window.spid3r.invoke(method, args)</code>, and single-file <code>spid3r-gui</code> / <code>spid3r bundle --target desktop --single-file</code>.</label></li>
+        <li><input type="checkbox" id="p0_2" checked><label for="p0_2"><b>Sync <code>docs/STANDARD_LIBRARY.md</code>:</b> Added full tables for the 11 streaming file handles (<code>file_open</code>..<code>file_close</code>), <code>stdlib/fs.matrix</code> (<code>FileLines</code>), <code>now_us</code>/<code>now_ns</code>, and monotonic timers + kernel event loop (<code>after_ms</code>..<code>event_loop_stop</code>).</label></li>
+        <li><input type="checkbox" id="p0_3" checked><label for="p0_3"><b>Sync <code>docs/LANGUAGE_SPEC.md</code>:</b> Updated counts from <code>270</code>/<code>26</code> to <code>280</code> native builtins / <code>30</code> embedded modules.</label></li>
+        <li><input type="checkbox" id="p0_4" checked><label for="p0_4"><b>Doc Gate:</b> Verified <code>node tools/docs/verify_doc_claims.js</code> and <code>node tools/docs/verify_dev_snippets.js</code> with zero failures.</label></li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- PHASE 1 -->
+  <section class="phase" id="phase-1">
+    <div class="phase-head ph-red">
+      <div>
+        <div class="phase-title">Phase 1 — Piped Child Process Supervision (<code>proc_spawn</code>) &amp; Minimal OS Identity</div>
+        <div class="phase-sub">Closes B1 (IDE/LSP/DAP/terminal pipes) + Cloud D3/D4 (child kill/wait/tailing) + minimal OS identity. Zero <code>unsafe</code> blocks, zero new Cargo deps.</div>
+      </div>
+      <div class="phase-prog">
+        <div class="sbar"><i id="bar-p1"></i></div>
+        <span class="snum" id="num-p1">0/7</span>
+      </div>
+    </div>
+
+    <div class="card" data-sev="p0">
+      <div class="fhead">
+        <span class="id-pill">PROC-1</span>
+        <span class="sev sv-p0">P0-Blocker</span>
+        <span>Safe Piped Child Handles, Child Supervision &amp; OS Introspection</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Targets:</b> <code>src/stdlib/proc.rs</code> (new, 0 <code>unsafe</code>), <code>src/stdlib/mod.rs</code>, <code>src/stdlib/fs_policy.rs</code>, <code>src/semantic/mod.rs</code>, <code>selfhost/semantic.matrix</code></div>
+        <div><b>Domains:</b> Cloud · GUI · Security · LSP/DAP · <code>wasm32</code> clean <code>err(...)</code></div>
+      </div>
+      <pre><code>// Piped process supervision + streaming I/O (all return ok(...)/err(...))
+let h = proc_spawn("docker", ["logs", "-f", cid], map("cwd", root, "hidden", true))?;
+let pid = proc_pid(h)?;
+let line = proc_read_line(h, 5000)?;     // streaming line with timeout_ms
+let chunk = proc_read(h, 4096, 5000)?;   // raw bytes chunk
+let err_chunk = proc_read_err(h, 4096, 100)?;
+if proc_try_wait(h)? == null { proc_kill(h)?; }
+proc_wait(h, 2000)?;
+proc_close(h)?;                          // drops handle + reaps child</code></pre>
+      <ul class="items" data-sec="p1">
+        <li><input type="checkbox" id="p1_1"><label for="p1_1"><b>Handle table &amp; deadlock-free pipe readers:</b> Create <code>src/stdlib/proc.rs</code> (0 <code>unsafe</code>, monotonic <code>i64</code> IDs, <code>MAX_OPEN_PROCS = 256</code>, bounded 64 MiB stream channels) with dedicated reader threads for <code>stdout</code>/<code>stderr</code>, <code>merge_stderr: true</code>, and Windows <code>CREATE_NO_WINDOW</code> (<code>hidden: true</code>).</label></li>
+        <li><input type="checkbox" id="p1_2"><label for="p1_2"><b>11 piped process natives:</b> Implement <code>proc_spawn(cmd, args[, opts])</code>, <code>proc_write(h, str_or_bytes)</code>, <code>proc_close_stdin(h)</code>, <code>proc_read(h, max_bytes[, timeout_ms])</code>, <code>proc_read_err(h, max_bytes[, timeout_ms])</code>, <code>proc_read_line(h[, timeout_ms])</code>, <code>proc_try_wait(h)</code>, <code>proc_wait(h[, timeout_ms])</code>, <code>proc_kill(h)</code>, <code>proc_pid(h)</code>, and <code>proc_close(h)</code>.</label></li>
+        <li><input type="checkbox" id="p1_3"><label for="p1_3"><b>5 minimal OS identity natives:</b> Add <code>os_name()</code> (<code>"windows"|"linux"|"macos"</code>), <code>os_arch()</code> (<code>"x86_64"|"aarch64"</code>), <code>os_pid()</code>, <code>os_hostname()</code> (via std/env or safe host lookup), and <code>os_cpu_count()</code> (<code>std::thread::available_parallelism</code>) in core stdlib.</label></li>
+        <li><input type="checkbox" id="p1_4"><label for="p1_4"><b>YamGC quiescence &amp; watchdog compliance:</b> Bracket every blocking wait (<code>proc_read</code>, <code>proc_read_err</code>, <code>proc_read_line</code>, <code>proc_wait</code>) inside <code>crate::sched::enter_blocked</code>.</label></li>
+        <li><input type="checkbox" id="p1_5"><label for="p1_5"><b>Sandbox &amp; capability enforcement:</b> Route all <code>proc_*</code> natives through <code>fs_policy::guarded_fs</code> (enforcing <code>--sandbox</code>, <code>security.deny_process</code>, <code>security.disable_natives</code>, and <code>security.basedir</code> on <code>cwd</code>), with clean <code>err(...)</code> on <code>wasm32</code>.</label></li>
+        <li><input type="checkbox" id="p1_6"><label for="p1_6"><b>Semantic &amp; selfhost registration:</b> Register all <code>proc_*</code> and <code>os_*</code> signatures in <code>src/semantic/mod.rs</code> and <code>selfhost/semantic.matrix</code>.</label></li>
+        <li><input type="checkbox" id="p1_7"><label for="p1_7"><b>Targeted tests:</b> Verify interactive echo, <code>proc_close_stdin</code> EOF, LSP <code>Content-Length</code> JSON-RPC handshake, timeout, <code>proc_kill</code> + reap (zero zombies), OS identity calls, and <code>--sandbox</code>/<code>deny_process</code> rejection across Tree, VM, and AOT.</label></li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- PHASE 2 -->
+  <section class="phase" id="phase-2">
+    <div class="phase-head ph-cyan">
+      <div>
+        <div class="phase-title">Phase 2 — Binary Networking, DNS, Socket Controls &amp; HTTP UDS/Range Core</div>
+        <div class="phase-sub">Closes critical Network, Web, and Cloud gaps found in <code>src/stdlib/net.rs</code> &amp; <code>stdlib/http.matrix</code> (binary TCP/UDP, UDP timeouts, DNS, HTTP over UDS, streaming downloads, HTTP <code>206 Range</code>).</div>
+      </div>
+      <div class="phase-prog">
+        <div class="sbar"><i id="bar-p2"></i></div>
+        <span class="snum" id="num-p2">0/7</span>
+      </div>
+    </div>
+
+    <div class="card" data-sev="net">
+      <div class="fhead">
+        <span class="id-pill">NET-1</span>
+        <span class="sev sv-net">Network</span>
+        <span>Binary TCP/UDP, DNS Lookup, Socket Controls &amp; HTTP Transport Extensions</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Targets:</b> <code>src/stdlib/net.rs</code>, <code>stdlib/http.matrix</code>, <code>src/stdlib/mod.rs</code>, <code>src/stdlib/fs_policy.rs</code>, <code>src/semantic/mod.rs</code>, <code>selfhost/semantic.matrix</code></div>
+        <div><b>Domains:</b> Network · Web · Cloud · Security · 0 <code>unsafe</code> · 0 new Cargo deps</div>
+      </div>
+      <pre><code>// Binary-safe networking + DNS + Docker UDS over HTTP
+let ips = dns_lookup("api.example.com")?;                     // ["93.184.216.34", ...]
+let c = tcp_connect("127.0.0.1:9000", 3000)?;                 // optional connect timeout_ms
+tcp_set_nodelay(c, true)?;
+let raw = tcp_read_bytes(c, 4096)?;                           // exact bytes, zero UTF-8 corruption
+tcp_shutdown(c, "write")?;                                    // half-close FIN
+
+udp_set_timeout(u, 1000)?;                                    // prevents permanent recv hang
+udp_send_to(u, "127.0.0.1:5353", pkt_bytes)?;                 // accepts bytes OR string
+let [pkt, peer] = udp_recv_bytes(u, 2048)?;                   // raw bytes + sender addr
+
+let res = http_fetch("GET", "http://localhost/containers/json", null, null,
+    map("unix_socket", "/var/run/docker.sock", "timeout_ms", 5000))?;</code></pre>
+      <ul class="items" data-sec="p2">
+        <li><input type="checkbox" id="p2_1"><label for="p2_1"><b>Binary-safe TCP &amp; UDP I/O:</b> Add <code>tcp_read_bytes(conn, max_bytes) -&gt; ok(bytes)</code> (no UTF-8 lossy replacement!) and <code>udp_recv_bytes(handle, max_bytes) -&gt; ok([bytes, peer_addr])</code>, and update <code>udp_send_to(handle, addr, data)</code> to accept both <code>bytes</code> and <code>string</code>.</label></li>
+        <li><input type="checkbox" id="p2_2"><label for="p2_2"><b>UDP timeout &amp; TCP socket controls:</b> Add <code>udp_set_timeout(handle, timeout_ms)</code> (essential for DNS/QUIC/scanners), optional <code>timeout_ms</code> on <code>tcp_connect(addr[, timeout_ms])</code>, <code>tcp_shutdown(conn, "read"|"write"|"both")</code>, and <code>tcp_set_nodelay(conn, bool)</code>.</label></li>
+        <li><input type="checkbox" id="p2_3"><label for="p2_3"><b>Core DNS resolution:</b> Add <code>dns_lookup(host) -&gt; ok([ip_strings...])</code> using <code>std::net::ToSocketAddrs</code> (with <code>--sandbox</code> / <code>deny_net</code> / <code>wasm32</code> guards and deterministic deduplicated ordering).</label></li>
+        <li><input type="checkbox" id="p2_4"><label for="p2_4"><b>HTTP client extensions (<code>http_fetch</code>):</b> Add <code>opts["timeout_ms"]</code> (per-request deadline), <code>opts["unix_socket"]</code> (HTTP over <code>UnixStream</code> on Unix so Docker/Podman/systemd APIs work natively), and <code>opts["out_file"]</code> (stream large response bodies straight to disk via <code>fs_policy</code> check instead of 64 MiB RAM buffering).</label></li>
+        <li><input type="checkbox" id="p2_5"><label for="p2_5"><b>Web static <code>Range</code> support (<code>stdlib/http.matrix</code>):</b> Upgrade <code>http_serve_static</code> to handle <code>Range: bytes=start-end</code> with <code>206 Partial Content</code>, <code>Content-Range</code>, and <code>Accept-Ranges: bytes</code> via <code>file_open</code>/<code>file_seek</code>/<code>file_read</code>.</label></li>
+        <li><input type="checkbox" id="p2_6"><label for="p2_6"><b>Semantic, policy &amp; selfhost parity:</b> Register all new net natives in <code>net_defs</code>, <code>stdlib_group_for_name(..., "net")</code>, <code>fs_policy::guarded_net</code>, <code>src/semantic/mod.rs</code>, and <code>selfhost/semantic.matrix</code>.</label></li>
+        <li><input type="checkbox" id="p2_7"><label for="p2_7"><b>Targeted tests:</b> Verify non-UTF-8 <code>0xFF 0x00</code> TCP &amp; UDP round-trips, UDP timeout <code>err</code>, <code>tcp_shutdown</code> EOF, <code>dns_lookup("localhost")</code>, <code>http_fetch</code> UDS (Unix) &amp; <code>out_file</code> streaming, and <code>http_serve_static</code> <code>206</code> byte-range responses.</label></li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- PHASE 3 -->
+  <section class="phase" id="phase-3">
+    <div class="phase-head ph-orange">
+      <div>
+        <div class="phase-title">Phase 3 — Vetted TLS Auditing, NIST Hashing &amp; Binary Secret Hygiene</div>
+        <div class="phase-sub">Closes Cybersecurity &amp; Cloud gaps using existing OS <code>native-tls</code> + SHA-2 core + <code>bytes</code> methods. Zero hand-rolled encryption ciphers (<code>AGENTS.md §0.2 #5</code>).</div>
+      </div>
+      <div class="phase-prog">
+        <div class="sbar"><i id="bar-p3"></i></div>
+        <span class="snum" id="num-p3">0/5</span>
+      </div>
+    </div>
+
+    <div class="card" data-sev="sec">
+      <div class="fhead">
+        <span class="id-pill">SEC-1</span>
+        <span class="sev sv-sec">Security</span>
+        <span>mTLS, Peer Certificate Inspection, HKDF/SHA-384 &amp; Endian/Zeroize <code>bytes</code></span>
+      </div>
+      <div class="meta-row">
+        <div><b>Targets:</b> <code>src/stdlib/net.rs</code>, <code>src/stdlib/mod.rs</code>, <code>src/value/collections/misc.rs</code>, <code>src/semantic/mod.rs</code>, <code>selfhost/semantic.matrix</code></div>
+        <div><b>Constraint:</b> 0 hand-rolled ciphers · 0 new Cargo deps · 0 new <code>unsafe</code> blocks</div>
+      </div>
+      <pre><code>// mTLS + peer cert fingerprint audit + HKDF + secret hygiene
+let tls = tls_connect("docker-node:2376", "docker-node",
+    map("ca_cert", "ca.pem", "client_pkcs12", "client.p12", "client_passphrase", pw, "min_protocol", "tls1.2"))?;
+let der = tls_peer_cert(tls)?;
+if der != null { println("SHA256 fp:", sha256(der)); }
+
+let prk = hkdf_sha256(ikm, salt, info, 32)?;
+let port = pkt.read_u16_be(2);
+secret_buf.zeroize();</code></pre>
+      <ul class="items" data-sec="p3">
+        <li><input type="checkbox" id="p3_1"><label for="p3_1"><b>Peer certificate inspection (<code>tls_peer_cert</code>):</b> Expose <code>tls_peer_cert(conn) -&gt; ok(bytes | null)</code> in <code>src/stdlib/net.rs</code> using existing <code>native_tls::TlsStream::peer_certificate()?.to_der()</code> so security/cloud tools can compute SHA-256 cert fingerprints and inspect remote TLS endpoints.</label></li>
+        <li><input type="checkbox" id="p3_2"><label for="p3_2"><b>mTLS &amp; TLS policy options:</b> Extend <code>TlsClientOpts</code> on <code>tls_connect</code>, <code>tls_upgrade</code>, and <code>http_fetch</code> with <code>client_pkcs12</code> + <code>client_passphrase</code> (mutual TLS client auth), <code>min_protocol</code> (<code>"tls1.2"</code> / <code>"tls1.3"</code>), and explicit opt-in <code>insecure_skip_verify: true</code> (default strictly <code>false</code>, for security auditing/scanning against self-signed lab hosts).</label></li>
+        <li><input type="checkbox" id="p3_3"><label for="p3_3"><b>Standard NIST/RFC hash &amp; KDF primitives:</b> Add <code>sha384(data)</code>, <code>hmac_sha512(key, msg)</code>, and <code>hkdf_sha256(ikm, salt, info, len)</code> (RFC 5869) built directly on the existing SHA-2 core in <code>src/stdlib/mod.rs</code> + <code>kdf.rs</code>.</label></li>
+        <li><input type="checkbox" id="p3_4"><label for="p3_4"><b>Binary protocol &amp; secret-hygiene <code>bytes</code> methods:</b> Add <code>read_u16_be/le</code>, <code>read_u32_be/le</code>, <code>read_i64_be/le</code>, <code>write_u16_be/le</code>, <code>write_u32_be/le</code>, <code>write_i64_be/le</code>, <code>extend(other_bytes)</code>, and <code>zeroize()</code> (volatile/compiler-fence wipe via safe slice zeroing + <code>std::sync::atomic::compiler_fence(Ordering::SeqCst)</code>) in <code>src/value/collections/misc.rs</code>.</label></li>
+        <li><input type="checkbox" id="p3_5"><label for="p3_5"><b>Targeted security &amp; parity tests:</b> Test mTLS client handshake, <code>tls_peer_cert</code> DER fingerprint match, RFC 5869 HKDF test vectors, <code>bytes</code> BE/LE round-trips + <code>zeroize()</code>, and Tree/VM/AOT parity.</label></li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- PHASE 4 -->
+  <section class="phase" id="phase-4">
+    <div class="phase-head ph-red">
+      <div>
+        <div class="phase-title">Phase 4 — Native Filesystem Watcher (<code>fs_watch</code>)</div>
+        <div class="phase-sub">Closes B2 with OS-native directory change events (<code>ReadDirectoryChangesW</code> / <code>inotify</code> / <code>kqueue</code>), zero new Cargo deps, inside allowlisted <code>src/stdlib/file.rs</code>.</div>
+      </div>
+      <div class="phase-prog">
+        <div class="sbar"><i id="bar-p4"></i></div>
+        <span class="snum" id="num-p4">0/6</span>
+      </div>
+    </div>
+
+    <div class="card" data-sev="p0">
+      <div class="fhead">
+        <span class="id-pill">WATCH-1</span>
+        <span class="sev sv-p0">P0-Blocker</span>
+        <span>Cross-Platform OS Directory Watcher &amp; Debounced Event Queue</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Targets:</b> <code>src/stdlib/file.rs</code> (allowlisted), <code>src/stdlib/mod.rs</code>, <code>src/stdlib/fs_policy.rs</code>, <code>src/semantic/mod.rs</code>, <code>selfhost/semantic.matrix</code></div>
+        <div><b>Safety:</b> Every OS FFI call carries a <code>// SAFETY:</code> comment; verified by <code>check_unsafe_safety.py</code></div>
+      </div>
+      <ul class="items" data-sec="p4">
+        <li><input type="checkbox" id="p4_1"><label for="p4_1"><b>Windows backend (<code>ReadDirectoryChangesW</code>):</b> Implement overlapped async <code>ReadDirectoryChangesW</code> with a wakeable stop event handle inside allowlisted <code>src/stdlib/file.rs</code> (mapping events to <code>"create"</code>, <code>"modify"</code>, <code>"remove"</code>, <code>"rename"</code>).</label></li>
+        <li><input type="checkbox" id="p4_2"><label for="p4_2"><b>Linux &amp; macOS backends + <code>wasm32</code> stub:</b> Implement <code>inotify_init1(IN_NONBLOCK | IN_CLOEXEC)</code> with recursive subdir registration on Linux, <code>kqueue</code> monitoring on macOS, and clean <code>err(...)</code> on <code>wasm32</code>.</label></li>
+        <li><input type="checkbox" id="p4_3"><label for="p4_3"><b>Public API, ignore rules &amp; coalescing:</b> Expose <code>fs_watch(path[, opts])</code>, <code>fs_watch_poll(h[, timeout_ms])</code>, and <code>fs_watch_close(h)</code> with <code>MAX_FS_WATCHERS = 64</code>, ignore filtering (<code>.git</code>, <code>target</code>, <code>node_modules</code>), and optional <code>debounce_ms</code>.</label></li>
+        <li><input type="checkbox" id="p4_4"><label for="p4_4"><b>Scheduler quiescence &amp; security policy:</b> Park <code>fs_watch_poll</code> inside <code>crate::sched::enter_blocked</code>, wake blocked pollers on <code>fs_watch_close(h)</code>, and enforce <code>--sandbox</code>, <code>security.deny_filesystem</code>, and <code>security.basedir</code>.</label></li>
+        <li><input type="checkbox" id="p4_5"><label for="p4_5"><b>Semantic &amp; selfhost parity:</b> Register <code>fs_watch</code>, <code>fs_watch_poll</code>, and <code>fs_watch_close</code> in <code>src/stdlib/mod.rs</code>, <code>src/semantic/mod.rs</code>, and <code>selfhost/semantic.matrix</code>.</label></li>
+        <li><input type="checkbox" id="p4_6"><label for="p4_6"><b>Targeted watcher tests:</b> Verify create/modify/rename/delete, recursive subdir creation, ignore filtering, close-while-polling wake-up, and <code>--sandbox</code>/<code>basedir</code> denial.</label></li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- PHASE 5 -->
+  <section class="phase" id="phase-5">
+    <div class="phase-head ph-pink">
+      <div>
+        <div class="phase-title">Phase 5 — Async GUI IPC, Structured Push, Blob Bridge, <code>Range</code> Serving &amp; Capture Hook</div>
+        <div class="phase-sub">Closes GUI B4 + Video Note V3/V5 host gaps in <code>src/gui/</code> (0 <code>unsafe</code>, 0 new Cargo deps).</div>
+      </div>
+      <div class="phase-prog">
+        <div class="sbar"><i id="bar-p5"></i></div>
+        <span class="snum" id="num-p5">0/6</span>
+      </div>
+    </div>
+
+    <div class="card" data-sev="gui">
+      <div class="fhead">
+        <span class="id-pill">GUI-1</span>
+        <span class="sev sv-gui">GUI</span>
+        <span>Deferred Async <code>invoke()</code>, <code>gui_send</code>, In-Memory Blobs &amp; <code>spid3r://app/</code> Range</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Targets:</b> <code>src/gui/bridge.rs</code>, <code>src/gui/mod.rs</code>, <code>src/gui/window.rs</code>, <code>tests/gui_tests.rs</code></div>
+        <div><b>Safety:</b> 0 <code>unsafe</code> blocks; preserves <code>https://spid3r.app</code> origin &amp; traversal/policy guards</div>
+      </div>
+      <ul class="items" data-sec="p5">
+        <li><input type="checkbox" id="p5_1"><label for="p5_1"><b>Async deferred RPC handlers:</b> Add <code>gui_ipc_handle_async(method, fn(req_id, args))</code>, <code>gui_ipc_reply(req_id, value)</code>, and <code>gui_ipc_reject(req_id, message)</code> so background <code>spawn</code> workers resolve/reject JS <code>window.spid3r.invoke(...)</code> Promises off the window thread.</label></li>
+        <li><input type="checkbox" id="p5_2"><label for="p5_2"><b>Structured host-to-page push:</b> Add <code>gui_send(event, value)</code> (JSON-serialized in Rust) paired with <code>window.spid3r.on(event, fn)</code> / <code>off(event, fn)</code> in <code>INIT_SCRIPT</code>.</label></li>
+        <li><input type="checkbox" id="p5_3"><label for="p5_3"><b>In-memory large-payload blob bridge:</b> Add <code>gui_blob_put(bytes_or_str[, mime]) -&gt; ok(url_path)</code> and <code>gui_blob_delete(url_path)</code> served from bounded memory over <code>spid3r://app/__ipc_blob/&lt;token&gt;</code> (no disk sidecars, no multi-MB <code>gui_eval</code> strings).</label></li>
+        <li><input type="checkbox" id="p5_4"><label for="p5_4"><b>HTTP <code>Range</code> (<code>206 Partial Content</code>) on <code>spid3r://app/</code>:</b> Update <code>serve_file</code> (<code>src/gui/window.rs</code>) to honor <code>Range: bytes=start-end</code> via <code>File::seek</code> instead of <code>std::fs::read</code> so large local media/assets seek cleanly without loading GBs into RAM.</label></li>
+        <li><input type="checkbox" id="p5_5"><label for="p5_5"><b>Opt-in WebView media-capture permission flag:</b> Add policy-gated <code>--media-capture</code> (default off, mirroring <code>--clipboard</code>) to grant/deny WebView camera/mic/display permission requests cleanly rather than silently failing.</label></li>
+        <li><input type="checkbox" id="p5_6"><label for="p5_6"><b>GUI &amp; <code>--dry-run</code> tests:</b> Expand <code>tests/gui_tests.rs</code> + <code>src/gui/bridge.rs</code> tests for async <code>spawn</code> replies, <code>gui_send</code> escaping, blob bounds/lifecycle, and <code>206 Partial Content</code> range parsing.</label></li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- PHASE 6 -->
+  <section class="phase" id="phase-6">
+    <div class="phase-head ph-yellow">
+      <div>
+        <div class="phase-title">Phase 6 — Pseudo-Terminal (PTY) Extension to <code>proc_spawn</code></div>
+        <div class="phase-sub">Optional OS FFI tier (ConPTY on Windows 10+, POSIX <code>openpty</code> on Linux/macOS) unlocking true interactive terminals &amp; browser SSH consoles.</div>
+      </div>
+      <div class="phase-prog">
+        <div class="sbar"><i id="bar-p6"></i></div>
+        <span class="snum" id="num-p6">0/4</span>
+      </div>
+    </div>
+
+    <div class="card" data-sev="ffi">
+      <div class="fhead">
+        <span class="id-pill">PTY-1</span>
+        <span class="sev sv-ffi">OS-FFI</span>
+        <span>ConPTY (Windows) &amp; POSIX <code>openpty</code> Adapter (<code>pty: true</code>)</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Targets:</b> <code>src/stdlib/proc.rs</code> + audited PTY FFI adapter, <code>src/semantic/mod.rs</code>, <code>selfhost/semantic.matrix</code></div>
+        <div><b>Pre-Check:</b> Owner approval required before adding any new file to <code>ALLOWED_UNSAFE_FILES</code> (<code>AGENTS.md §3</code>)</div>
+      </div>
+      <div class="callout" style="margin-top:0">
+        <b>Core-vs-Package Tradeoff (Optional / Owner-Gated):</b> Java (<code>pty4j</code>), Node.js (<code>node-pty</code>), Go (<code>creack/pty</code>), and Rust (<code>portable-pty</code>) keep PTY in external native packages, whereas Python ships Unix <code>pty</code> in stdlib. In Spid3r, Phase 6 belongs in core <b>only</b> if <code>spid3r gui</code> VM/Tree apps need interactive terminals (since <code>extern fn</code> is AOT-only); otherwise AOT apps can keep PTY in an <code>spkg</code> FFI package.
+      </div>
+      <ul class="items" data-sec="p6">
+        <li><input type="checkbox" id="p6_1"><label for="p6_1"><b>Unsafe boundary gate (<code>AGENTS.md §3</code>):</b> Confirm whether PTY FFI sits inside an existing allowlisted file or request explicit owner sign-off to add <code>src/stdlib/proc.rs</code> to <code>tools/ci/check_unsafe_safety.py</code>; document every <code>unsafe</code> block with <code>// SAFETY:</code>.</label></li>
+        <li><input type="checkbox" id="p6_2"><label for="p6_2"><b>Windows ConPTY &amp; POSIX <code>openpty</code>:</b> Support <code>map("pty", true, "cols", 120, "rows", 32)</code> in <code>proc_spawn</code> using <code>CreatePseudoConsole</code> on Windows and <code>openpty</code> on Unix; return clean <code>err(...)</code> on <code>wasm32</code>.</label></li>
+        <li><input type="checkbox" id="p6_3"><label for="p6_3"><b>Live resize &amp; clean teardown:</b> Add <code>proc_resize(h, cols, rows) -&gt; ok(true)</code> (<code>ResizePseudoConsole</code> / <code>TIOCSWINSZ</code>) and guarantee zero orphan/zombie processes on <code>proc_close</code>.</label></li>
+        <li><input type="checkbox" id="p6_4"><label for="p6_4"><b>PTY verification:</b> Run interactive shell test (prompt, command echo, ANSI sequences, resize, exit) across Tree, VM, and AOT.</label></li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- PHASE 7 -->
+  <section class="phase" id="phase-7">
+    <div class="phase-head ph-green">
+      <div>
+        <div class="phase-title">Phase 7 — Benchmark-Driven Performance &amp; Competitor-Parity Optimizations (<code>PERF-1</code>)</div>
+        <div class="phase-sub">Targets every real measured lag in <code>docs/html/benchmark.html</code> (JSON vs PHP/V8, Map vs PHP, <code>pipe16</code> &amp; <code>fib(28)</code> vs Java 21, VM/<code>--jit=auto</code> vs Node/PHP/Python, Selfhost <code>lex</code>/<code>self_compile</code> vs Stage-0 Rust) — verified via 2-pass <code>phase0_bench.py</code> &amp; Docker suites (<code>GR-2</code>).</div>
+      </div>
+      <div class="phase-prog">
+        <div class="sbar"><i id="bar-p7"></i></div>
+        <span class="snum" id="num-p7">0/8</span>
+      </div>
+    </div>
+
+    <div class="card" data-sev="perf">
+      <div class="fhead">
+        <span class="id-pill">PERF-1</span>
+        <span class="sev sv-perf">Perf</span>
+        <span>Close Every Measured Gap vs Java 21, Node.js V8, PHP 8.3, Python &amp; Rust</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Targets:</b> <code>src/stdlib/{mod,swar,net}.rs</code>, <code>src/value/collections/</code>, <code>src/native/ir.rs</code>, <code>src/vm/{jit,mod}.rs</code>, <code>src/sched/mod.rs</code>, <code>selfhost/{lexer,codegen}.matrix</code>, <code>tools/bench/bench_report.py</code></div>
+        <div><b>Rule:</b> 0 new Cargo deps · preserve <code>overflow-checks</code> &amp; YamGC safety · measure honestly via <code>phase0_bench.py</code> (no promised numbers, <code>GR-2</code>)</div>
+      </div>
+      <table class="matrix" style="margin-bottom:12px">
+        <thead>
+          <tr>
+            <th style="width:18%">Benchmark (<code>benchmark.html</code>)</th>
+            <th style="width:32%">Measured Lag vs Competitor</th>
+            <th style="width:26%">Root Cause in Current Engine</th>
+            <th style="width:24%">Optimization Target</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><b>JSON Round-Trip</b></td>
+            <td>Micro AOT <code>4.43 ms</code> / VM <code>4.81 ms</code> vs PHP <code>2.05 ms</code>; HLC AOT <code>22.2 ms</code> / VM <code>40.2 ms</code> vs Node V8 <code>17.9 ms</code>; Docker <code>/json</code> <code>1,119K</code> vs ActiveJ <code>1,155K</code>.</td>
+            <td>Per-key <code>ThinArcStr</code>/<code>MapKey</code> allocation during <code>parse_object</code> + byte-by-byte escaping &amp; integer formatting in <code>json_write</code>.</td>
+            <td>Thread-local key interning + SWAR unescaped runs + integer ASCII LUT (<code>p7_1</code>).</td>
+          </tr>
+          <tr>
+            <td><b>Map / Dict</b></td>
+            <td>Micro AOT <code>3.71 ms</code> / VM <code>8.71 ms</code> vs PHP <code>2.96 ms</code> &amp; Python <code>4.69 ms</code>.</td>
+            <td><code>MapKey</code> enum boxing + generic mutex wrapper overhead on dense integer/short-string lookups.</td>
+            <td>Packed unboxed <code>i64</code> key path + single-thread VM index superinstructions (<code>p7_2</code>).</td>
+          </tr>
+          <tr>
+            <td><b>HTTP <code>pipe16</code> &amp; <code>fib(28)</code></b></td>
+            <td>Docker <code>pipe16</code>: AOT <code>4.12M</code> vs ActiveJ <code>9.07M</code> / Undertow <code>6.59M</code>; <code>fib(28)</code>: AOT <code>8,842</code> vs ActiveJ <code>12,542 req/s</code>; HLC <code>prime</code>: AOT <code>1.62 ms</code> vs <code>rustc -O</code> <code>1.35 ms</code>.</td>
+            <td>Per-request <code>req</code>/<code>resp</code> map churn in pipelined batches, multiple writes, safepoint stride, and boxed/checked recursion ABI.</td>
+            <td>Pipelined scratch <code>req</code> reuse + batched write buffer (<code>p7_3</code>) &amp; unboxed <code>fastcc</code> self-recursion + wider safepoint stride (<code>p7_4</code>).</td>
+          </tr>
+          <tr>
+            <td><b>VM Tier-0 &amp; <code>--jit=auto</code></b></td>
+            <td>VM <code>arith</code> <code>20.9 ms</code> vs Node <code>11.7 ms</code>; <code>methods</code> <code>11.2 ms</code> vs Node <code>3.68 ms</code>; <code>list</code> <code>8.99 ms</code> vs PHP <code>4.14 ms</code>; <code>--jit=auto</code> slows short runs (<code>hot_calls</code> <code>34.6 ms</code> <code>0.59&times;</code>, <code>prime</code> <code>7.82 ms</code> <code>0.84&times;</code>).</td>
+            <td>Synchronous 10–25 ms LLVM ORC JIT compilation blocks caller thread; Tier-0 loop lacks fused int superinstructions &amp; direct <code>dense_i64</code> list push/pop.</td>
+            <td>Async background ORC compilation / fast-ISel tiering (<code>p7_5</code>) + VM superinstructions &amp; dense list/closure pooling (<code>p7_6</code>).</td>
+          </tr>
+          <tr>
+            <td><b>Spawn &amp; Join (<code>tasks</code>)</b></td>
+            <td>AOT <code>2.22 ms</code> / VM <code>3.75 ms</code> vs PHP <code>0.84 ms</code> (already beats Node <code>17.2 ms</code> &amp; Python <code>8.44 ms</code>).</td>
+            <td>Per-spawn channel/task closure allocation and mutex wakeups on tiny 2K-task microbursts.</td>
+            <td>Worker-local task/channel slab reuse in <code>src/sched/mod.rs</code> (<code>p7_7</code>).</td>
+          </tr>
+          <tr>
+            <td><b>Selfhost Compiler</b></td>
+            <td>Stage-1 <code>lex</code> <code>6.59 MB/s</code> vs Stage-0 Rust <code>16.37 MB/s</code> (<code>2.5&times;</code>); <code>self_compile</code> <code>0.074</code> vs <code>0.227 MB/s</code> (<code>3.1&times;</code>).</td>
+            <td>Per-token map allocations in <code>selfhost/lexer.matrix</code> &amp; boxed AST/LLVM-C marshalling in <code>selfhost/codegen.matrix</code>.</td>
+            <td>Structure-of-Arrays (SoA) token buffers &amp; batched LLVM-C emission (<code>p7_7</code>).</td>
+          </tr>
+        </tbody>
+      </table>
+      <ul class="items" data-sec="p7">
+        <li><input type="checkbox" id="p7_1"><label for="p7_1"><b>JSON key-interning &amp; single-pass SWAR serializer (<code>src/stdlib/mod.rs</code>, <code>swar.rs</code>):</b> Add a small thread-local string-key interning cache in <code>parse_object</code> (eliminating duplicate <code>ThinArcStr</code> allocations across repeated JSON objects), pre-size serializer output, copy unescaped string runs via SWAR, and use a fast 2-digit integer ASCII lookup table in <code>json_write_into_bytes</code>.</label></li>
+        <li><input type="checkbox" id="p7_2"><label for="p7_2"><b>Packed integer-key maps &amp; single-thread VM index ops (<code>src/value/collections/</code>, <code>src/vm/mod.rs</code>, <code>src/native/ir.rs</code>):</b> Add a direct unboxed <code>i64</code>-keyed fast path (avoiding <code>MapKey</code> enum boxing on dense int maps) and lock-free single-thread VM <code>GetIndex</code>/<code>SetIndex</code> specialization.</label></li>
+        <li><input type="checkbox" id="p7_3"><label for="p7_3"><b>HTTP/1.1 <code>pipe16</code> batch reuse &amp; direct buffer JSON (<code>src/stdlib/net.rs::http_reactor</code>):</b> Reuse a single scratch <code>req</code> map/header slot across depth-16 pipelined request batches, coalesce pipelined responses into one contiguous write buffer per syscall, and serialize <code>http_respond_json</code> directly into the socket write buffer.</label></li>
+        <li><input type="checkbox" id="p7_4"><label for="p7_4"><b>AOT scalar self-recursion &amp; safepoint stride hoisting (<code>src/native/ir.rs</code>):</b> Emit direct unboxed <code>fastcc</code> + <code>nounwind</code> self-recursive entry points for pure scalar functions (closing <code>fib(28)</code> vs Java 21), hoist budget/depth checks, and widen safepoint polling stride on hot scalar loops (closing <code>prime</code> vs <code>rustc -O</code>).</label></li>
+        <li><input type="checkbox" id="p7_5"><label for="p7_5"><b>Async background Tier-1 ORC JIT &amp; fast-ISel tiering (<code>src/vm/jit.rs</code>, <code>src/vm/mod.rs</code>):</b> Offload LLVM ORC v2 compilation to a background compiler thread (keeping Tier-0 running with zero pause while compiling, or using fast-ISel Tier-1A before Tier-1B) so <code>--jit=auto</code> never slows 6–25 ms runs (<code>hot_calls</code>, <code>prime</code>, <code>arith</code>).</label></li>
+        <li><input type="checkbox" id="p7_6"><label for="p7_6"><b>VM Tier-0 superinstructions, dense <code>list</code> push/pop &amp; closure pooling (<code>src/vm/mod.rs</code>):</b> Add fused integer-loop opcodes (<code>IncLocalLtJump</code>, <code>AddLocalInt</code>), fast-path <code>dense_i64</code> <code>list.push</code>/<code>pop</code> without generic method lookup, and pool non-escaping closure upvalue frames.</label></li>
+        <li><input type="checkbox" id="p7_7"><label for="p7_7"><b>Task/channel slab reuse &amp; Selfhost SoA lexer (<code>src/sched/mod.rs</code>, <code>selfhost/{lexer,codegen}.matrix</code>):</b> Reuse worker-local task/channel frames for <code>spawn</code> bursts, and convert <code>selfhost/lexer.matrix</code> token records to Structure-of-Arrays (SoA) parallel lists to cut allocation churn on <code>lex</code>/<code>self_compile</code>.</label></li>
+        <li><input type="checkbox" id="p7_8"><label for="p7_8"><b>2-pass statistical re-benchmarking (<code>GR-2</code>) &amp; report cleanup:</b> Re-run <code>tools/bench/phase0_bench.py</code> (9 warmups / 21 repeats / 2 passes, MAD &le; 5%, 2p &le; 3%), <code>spid3r bench --gate --compare --runs 5</code>, and Java 21 Docker benchmarks; fix empty scorecard dimension labels (<code>0/0</code>) and stale <code>26</code>/<code>270</code> text in <code>tools/bench/bench_report.py</code> / <code>docs/html/benchmark.html</code>.</label></li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- PHASE 8 -->
+  <section class="phase" id="phase-8">
+    <div class="phase-head ph-green">
+      <div>
+        <div class="phase-title">Phase 8 — Generator/Streaming DX Polish &amp; Full Release Gates</div>
+        <div class="phase-sub">Closes generator <code>for-in</code> DX and runs all heavy standing gates (<code>gate.sh</code>, <code>difftest.sh</code>, Stage 1→2 Selfhost parity, Docker, Doc sync) LAST ONLY.</div>
+      </div>
+      <div class="phase-prog">
+        <div class="sbar"><i id="bar-p8"></i></div>
+        <span class="snum" id="num-p8">0/9</span>
+      </div>
+    </div>
+
+    <div class="card" data-sev="dx">
+      <div class="fhead">
+        <span class="id-pill">DX-1</span>
+        <span class="sev sv-dx">DX</span>
+        <span>Generator <code>for-in</code> Support &amp; Chunked File Streaming Helpers</span>
+      </div>
+      <div class="meta-row">
+        <div><b>Targets:</b> <code>stdlib/gen.matrix</code>, <code>stdlib/fs.matrix</code>, <code>src/lower/mod.rs</code>, <code>src/interpreter/mod.rs</code>, <code>src/vm/mod.rs</code>, <code>src/native/rt.rs</code>, <code>selfhost/</code></div>
+        <div><b>Parity:</b> Tree · VM · LLVM AOT · WASM · Selfhost</div>
+      </div>
+      <ul class="items" data-sec="p8">
+        <li><input type="checkbox" id="p8_1"><label for="p8_1"><b>Direct <code>for x in gen()</code> iteration:</b> Tag generator maps in <code>stdlib/gen.matrix</code> and update <code>for-in</code> lowering/runtime iteration across Tree, VM, AOT, and Selfhost to pull <code>next()</code> and auto-<code>close()</code> on <code>break</code>/<code>return</code>/<code>throw</code>.</label></li>
+        <li><input type="checkbox" id="p8_2"><label for="p8_2"><b>Chunked file helper in <code>stdlib/fs.matrix</code>:</b> Add <code>file_read_chunks(path, chunk_bytes)</code> and ensure <code>FileLines</code> closes its handle deterministically on errors.</label></li>
+        <li><input type="checkbox" id="p8_3"><label for="p8_3"><b>Owner decision gate — optional <code>defer</code> sugar (<code>AGENTS.md §0.3 #5</code>):</b> Confirm with owner before adding any grammar keyword; if approved, lower purely into <code>try/finally</code> in Rust + <code>selfhost/lower.matrix</code>, else keep <code>try/finally</code>.</label></li>
+      </ul>
+    </div>
+
+    <div class="card" data-sev="gate">
+      <div class="fhead">
+        <span class="id-pill">GATE-1</span>
+        <span class="sev sv-gate">Gate</span>
+        <span>Standing Multi-Engine, Docker, Security &amp; Documentation Sign-Off (LAST ONLY)</span>
+      </div>
+      <div class="callout warn" style="margin-top:0">
+        <b>LAST-STEP EXECUTION RULE:</b> Run these Heavy Gates &amp; Full Doc Sync <b>ONLY ONCE AT THE VERY END</b> after Phases 1–8.3 (<code>DX-1</code>) are 100% implemented and verified with targeted/Docker tests.
+      </div>
+      <div class="meta-row">
+        <div><b>Heavy Gates (Run Last Only):</b> <code>gate.sh</code> · <code>difftest.sh</code> · <code>cargo test --features native</code> · Stage 1/2 Selfhost Parity</div>
+        <div><b>Full Doc Sync (Run Last Only):</b> <code>docs/html/doc.html</code> · <code>docs/*.md</code> · <code>README.md</code> · <code>SECURITY.md</code> · <code>AGENTS.md</code></div>
+      </div>
+      <ul class="items" data-sec="p8">
+        <li><input type="checkbox" id="p8_4"><label for="p8_4"><b>Build, lint &amp; zero-dep core checks:</b> Pass <code>cargo fmt --check</code>, <code>cargo clippy --all-targets --features native -- -D warnings</code>, <code>cargo check --no-default-features --all-targets</code>, and <code>wasm32</code> build.</label></li>
+        <li><input type="checkbox" id="p8_5"><label for="p8_5"><b>Full test suite &amp; unsafe safety gate:</b> Pass <code>cargo test --features native</code> (0 failures) and <code>python tools/ci/check_unsafe_safety.py</code>.</label></li>
+        <li><input type="checkbox" id="p8_6"><label for="p8_6"><b>CI &amp; differential parity:</b> Run <code>tools/ci/gate.sh</code> and <code>tools/ci/difftest.sh</code> via Git Bash — verify <b>ALL MATCH</b> across Tree, VM, and AOT.</label></li>
+        <li><input type="checkbox" id="p8_7"><label for="p8_7"><b>Selfhost Stage 1 &rarr; Stage 2 parity:</b> Rebuild <code>spid3r-self</code> and pass the 136-program frozen corpus parity gate.</label></li>
+        <li><input type="checkbox" id="p8_8"><label for="p8_8"><b>Final documentation &amp; count sync (<code>AGENTS.md §2 #8</code>):</b> Update <code>docs/html/doc.html</code>, <code>docs/GUI.md</code>, <code>docs/STANDARD_LIBRARY.md</code>, <code>docs/LANGUAGE_SPEC.md</code>, <code>docs/selfhost/RUNTIME_ABI.md</code>, <code>README.md</code>, <code>SECURITY.md</code>, and <code>AGENTS.md §0.3 #3</code>; pass <code>verify_doc_claims.js</code> and <code>verify_dev_snippets.js</code> with zero stray binaries.</label></li>
+        <li><input type="checkbox" id="p8_9"><label for="p8_9"><b>Docker (Linux) Cross-Platform Verification Gate:</b> Verify Linux <code>proc_*</code>, <code>http_fetch</code> <code>unix_socket</code>, <code>inotify</code> <code>fs_watch</code>, binary TCP/UDP/TLS, POSIX PTY, and Java 21 HTTP/perf suites inside a Linux Docker container with zero failures or orphan processes.</label></li>
+      </ul>
+    </div>
+  </section>
+
+  <footer>
+    <span><code>plan3.html</code> · Audited 2026-12-08 against Spid3r <code>v1.7.0</code> source + <code>language_gap.html</code> + <code>cloud_gap.html</code> + <code>language_video_gap.html</code></span>
+    <span>Checkbox state persisted locally (<code>spid3r_plan3_checks_v1</code>)</span>
+  </footer>
+
+</div>
+
+<script>
+(function () {
+  var KEY = 'spid3r_plan3_checks_v1';
+  var THEME_KEY = 'spid3r-plan3-theme';
+  var boxes = [].slice.call(document.querySelectorAll('.items input[type="checkbox"]'));
+  var cards = [].slice.call(document.querySelectorAll('.card[data-sev]'));
+  var fbtns = [].slice.call(document.querySelectorAll('.fbtn'));
+  var state = {};
+
+  try { state = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (_) { state = {}; }
+  function save() { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (_) {} }
+
+  function refresh() {
+    var secs = {};
+    boxes.forEach(function (b) {
+      var ul = b.closest('.items');
+      var sec = ul ? ul.getAttribute('data-sec') : 'other';
+      secs[sec] = secs[sec] || [0, 0];
+      secs[sec][1]++;
+      if (b.checked) secs[sec][0]++;
+      var li = b.closest('li');
+      if (li) li.classList.toggle('done', b.checked);
+    });
+    var done = 0, total = 0;
+    Object.keys(secs).forEach(function (s) {
+      var d = secs[s][0], t = secs[s][1];
+      done += d; total += t;
+      var bar = document.getElementById('bar-' + s);
+      var num = document.getElementById('num-' + s);
+      if (bar) bar.style.width = (t ? (100 * d / t) : 0) + '%';
+      if (num) num.textContent = d + '/' + t;
+    });
+    var pct = total ? Math.round(100 * done / total) : 0;
+    document.getElementById('gfill').style.width = (total ? (100 * done / total) : 0) + '%';
+    document.getElementById('gnum').textContent = done + ' / ' + total + ' steps done (' + pct + '%)';
+  }
+
+  boxes.forEach(function (b) {
+    b.checked = b.defaultChecked || !!state[b.id];
+    b.addEventListener('change', function () {
+      state[b.id] = b.checked;
+      save();
+      refresh();
+    });
+  });
+
+  fbtns.forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var f = btn.getAttribute('data-filter');
+      fbtns.forEach(function (x) { x.classList.toggle('active', x === btn); });
+      cards.forEach(function (c) {
+        var sev = c.getAttribute('data-sev');
+        c.classList.toggle('hidden', f !== 'all' && sev !== f);
+      });
+    });
+  });
+
+  document.getElementById('themeBtn').addEventListener('click', function () {
+    var cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', cur);
+    try { localStorage.setItem(THEME_KEY, cur); } catch (_) {}
+  });
+
+  document.getElementById('resetBtn').addEventListener('click', function () {
+    if (!confirm('Reset manual checkboxes in plan3.html?')) return;
+    state = {};
+    save();
+    boxes.forEach(function (b) { b.checked = b.defaultChecked; });
+    refresh();
+  });
+
+  refresh();
+})();
+</script>
+</body>
+</html>

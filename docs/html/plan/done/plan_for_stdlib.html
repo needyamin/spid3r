@@ -1,0 +1,971 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spid3r — Stdlib Real-Server Docker Validation, Stress/Chaos &amp; PHP-Parity Master Plan (plan_for_stdlib.html)</title>
+<script>
+(function () {
+  try {
+    var t = localStorage.getItem('spid3r-stdlib-plan-theme');
+    if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+  } catch (_) {}
+})();
+</script>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --bg-soft: #111827;
+    --card: #141c2b;
+    --card-alt: #192338;
+    --border: #24314a;
+    --text: #e6edf7;
+    --muted: #93a4bf;
+    --accent: #58a6ff;
+    --accent2: #a78bfa;
+    --green: #3fb950;
+    --yellow: #d29922;
+    --orange: #f0883e;
+    --red: #f85149;
+    --cyan: #39c5cf;
+    --code-bg: #0d1320;
+    --shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+  }
+  [data-theme="light"] {
+    --bg: #f6f8fb;
+    --bg-soft: #eef2f8;
+    --card: #ffffff;
+    --card-alt: #f3f6fb;
+    --border: #d7dfec;
+    --text: #162033;
+    --muted: #52627a;
+    --accent: #0969da;
+    --accent2: #7c3aed;
+    --green: #1a7f37;
+    --yellow: #9a6700;
+    --orange: #bc4c00;
+    --red: #cf222e;
+    --cyan: #0b7285;
+    --code-bg: #eef2f7;
+    --shadow: 0 4px 16px rgba(16, 24, 40, 0.07);
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14.5px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  }
+  code, pre {
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 12.5px;
+  }
+  code {
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    padding: 1px 5px;
+    border-radius: 5px;
+  }
+  pre {
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+    overflow-x: auto;
+    margin: 10px 0;
+    line-height: 1.48;
+  }
+  pre code { background: none; border: 0; padding: 0; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  .wrap { max-width: 1340px; margin: 0 auto; padding: 24px 20px 92px; }
+
+  header.hero {
+    background: linear-gradient(135deg, var(--card) 0%, var(--card-alt) 100%);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 24px 26px;
+    box-shadow: var(--shadow);
+    margin-bottom: 18px;
+  }
+  .hero-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
+  .hero h1 { margin: 0 0 6px; font-size: 22px; letter-spacing: -0.01em; }
+  .hero p.sub { margin: 0; color: var(--muted); max-width: 980px; font-size: 13.8px; }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  button.btn {
+    background: var(--bg-soft);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 11px;
+    font-size: 12.5px;
+    cursor: pointer;
+    font-weight: 500;
+  }
+  button.btn:hover { border-color: var(--accent); }
+
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; font-weight: 600;
+    padding: 3px 10px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--bg-soft);
+  }
+  .b-green { color: var(--green); border-color: rgba(63,185,80,.4); }
+  .b-yellow { color: var(--yellow); border-color: rgba(210,153,34,.45); }
+  .b-orange { color: var(--orange); border-color: rgba(240,136,62,.45); }
+  .b-red { color: var(--red); border-color: rgba(248,81,73,.45); }
+  .b-cyan { color: var(--cyan); border-color: rgba(57,197,207,.45); }
+  .b-purple { color: var(--accent2); border-color: rgba(167,139,250,.45); }
+
+  .progress-wrap {
+    margin-top: 16px;
+    background: var(--bg-soft);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .progress-head { display: flex; justify-content: space-between; font-size: 12.5px; margin-bottom: 6px; color: var(--muted); }
+  .progress-head b { color: var(--text); }
+  .bar-bg { height: 10px; background: var(--code-bg); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+  .bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--green)); transition: width 0.25s ease; }
+
+  nav.toc {
+    position: sticky; top: 8px; z-index: 40;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 12px;
+    margin-bottom: 18px;
+    display: flex; flex-wrap: wrap; gap: 6px;
+    box-shadow: var(--shadow);
+  }
+  nav.toc a {
+    font-size: 12px; font-weight: 600;
+    padding: 4px 9px; border-radius: 6px;
+    color: var(--muted); background: var(--bg-soft);
+    border: 1px solid transparent;
+  }
+  nav.toc a:hover { color: var(--text); border-color: var(--accent); text-decoration: none; }
+
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 18px; }
+  .kpi {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 12px; padding: 14px 16px;
+  }
+  .kpi .k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 700; }
+  .kpi .v { font-size: 20px; font-weight: 800; margin: 4px 0 2px; font-variant-numeric: tabular-nums; }
+  .kpi .s { font-size: 12px; color: var(--muted); }
+
+  section.sec {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 20px 22px;
+    margin-bottom: 18px;
+    box-shadow: var(--shadow);
+    scroll-margin-top: 66px;
+  }
+  section.sec h2 {
+    margin: 0 0 8px; font-size: 18px;
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    border-bottom: 1px solid var(--border); padding-bottom: 8px;
+  }
+  section.sec h3 { margin: 16px 0 8px; font-size: 14.5px; color: var(--accent); }
+  .lead { color: var(--muted); margin: 0 0 12px; font-size: 13.8px; }
+
+  .callout {
+    border-left: 3px solid var(--accent);
+    background: var(--bg-soft);
+    border-radius: 0 8px 8px 0;
+    padding: 11px 14px;
+    margin: 12px 0;
+    font-size: 13.3px;
+  }
+  .callout.warn { border-left-color: var(--orange); }
+  .callout.good { border-left-color: var(--green); }
+  .callout.danger { border-left-color: var(--red); }
+
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; margin: 12px 0; }
+  .subcard {
+    background: var(--bg-soft);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .subcard h4 { margin: 0 0 6px; font-size: 13.8px; }
+
+  .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; margin: 12px 0; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; }
+  thead th {
+    background: var(--bg-soft); color: var(--muted);
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em;
+    padding: 10px 12px; border-bottom: 1px solid var(--border); white-space: nowrap;
+  }
+  tbody td { padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody tr:hover { background: var(--card-alt); }
+
+  .pill {
+    display: inline-block; padding: 2px 8px; border-radius: 999px;
+    font-size: 11px; font-weight: 700; font-family: ui-monospace, monospace; white-space: nowrap;
+  }
+  .p-ok { background: rgba(63,185,80,.15); color: var(--green); border: 1px solid rgba(63,185,80,.4); }
+  .p-mock { background: rgba(210,153,34,.16); color: var(--yellow); border: 1px solid rgba(210,153,34,.45); }
+  .p-broken { background: rgba(248,81,73,.16); color: var(--red); border: 1px solid rgba(248,81,73,.45); }
+  .p-add { background: rgba(88,166,255,.15); color: var(--accent); border: 1px solid rgba(88,166,255,.45); }
+  .p-no { background: rgba(147,164,191,.14); color: var(--muted); border: 1px solid var(--border); }
+
+  .phase-header {
+    display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .phase-prog { font-family: ui-monospace, monospace; font-size: 12px; color: var(--cyan); font-weight: 700; }
+
+  ul.tasks { list-style: none; padding: 0; margin: 10px 0 0; display: flex; flex-direction: column; gap: 8px; }
+  ul.tasks li {
+    display: flex; align-items: flex-start; gap: 10px;
+    background: var(--bg-soft); border: 1px solid var(--border);
+    border-radius: 9px; padding: 10px 12px;
+    transition: border-color 0.15s ease, opacity 0.15s ease;
+  }
+  ul.tasks li.done { opacity: 0.72; border-color: rgba(63,185,80,.4); }
+  ul.tasks li input[type="checkbox"] {
+    margin-top: 3px; width: 16px; height: 16px; accent-color: var(--green); cursor: pointer; flex-shrink: 0;
+  }
+  ul.tasks li label { cursor: pointer; flex: 1; font-size: 13.5px; }
+  ul.tasks li.done label > b:first-child { text-decoration: line-through; color: var(--green); }
+
+  details { margin: 10px 0; }
+  details summary {
+    cursor: pointer; font-weight: 600; font-size: 13px; color: var(--cyan);
+    padding: 8px 12px; background: var(--bg-soft); border: 1px solid var(--border); border-radius: 8px;
+  }
+
+  .svg-wrap { background: var(--bg-soft); border: 1px solid var(--border); border-radius: 10px; padding: 12px; overflow-x: auto; margin: 12px 0; }
+  .svg-wrap svg { display: block; margin: 0 auto; max-width: 100%; height: auto; }
+
+  .filter-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .f-btn {
+    background: var(--bg-soft); color: var(--muted);
+    border: 1px solid var(--border); border-radius: 999px;
+    padding: 4px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .f-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+
+  footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 28px; }
+  @media print {
+    nav.toc, .toolbar, .filter-bar { display: none !important; }
+    section.sec { break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- HERO -->
+  <header class="hero">
+    <div class="hero-top">
+      <div>
+        <h1>Spid3r Stdlib Real-Server Docker Certification &amp; PHP-Parity Master Plan</h1>
+        <p class="sub">
+          Phase-by-phase engineering roadmap to battle-test every existing Spid3r stdlib module (<strong>26</strong> <code>.matrix</code> modules + <strong>270</strong> native builtins) against <strong>real Linux Docker servers</strong> (PostgreSQL 16, MySQL 8.4, MariaDB 11, Nginx/FastCGI, Mailpit SMTP, vsftpd FTP, Caddy HTTPS/WS, Toxiproxy chaos), fix real-world protocol &amp; concurrency failures one by one, add the 5 genuinely missing PHP SPL-grade core capabilities (honoring <code>AGENTS.md &sect;0.1</code>), and certify production suitability under heavy workload, soak, and cgroup stress.
+        </p>
+      </div>
+      <div class="toolbar">
+        <button class="btn" id="themeBtn" type="button">Toggle Theme</button>
+        <button class="btn" id="expandBtn" type="button">Expand All Specs</button>
+        <button class="btn" id="resetBtn" type="button">Reset Checklist</button>
+      </div>
+    </div>
+
+    <div class="badges">
+      <span class="badge b-yellow">Docker CLI 29.8.2 (Preflight Daemon Check Required)</span>
+      <span class="badge b-cyan">Target: Spid3r v1.6.x &rarr; v1.7.0</span>
+      <span class="badge b-yellow">Scope: 26 .matrix + 29 Rust Stdlib Files</span>
+      <span class="badge b-red">Zero Mock-Only Passes (GR-1)</span>
+      <span class="badge b-purple">Zero New Cargo Deps / Zero Hand-Rolled Crypto (AGENTS.md &sect;0.2)</span>
+    </div>
+
+    <div class="progress-wrap">
+      <div class="progress-head">
+        <span>Overall Stdlib Certification Progress</span>
+        <span><b id="progText">0 / 0 tasks (0%)</b></span>
+      </div>
+      <div class="bar-bg"><div class="bar-fill" id="progBar"></div></div>
+    </div>
+  </header>
+
+  <!-- STICKY NAV -->
+  <nav class="toc" aria-label="Plan sections">
+    <a href="#sec-diagnosis">Why Real Servers Fail</a>
+    <a href="#sec-php-audit">PHP (info.txt) vs Spid3r</a>
+    <a href="#sec-docker-lab">Docker Server Topology</a>
+    <a href="#sec-inventory">Full Stdlib Coverage Map</a>
+    <a href="#phase-0">P0: Docker Lab</a>
+    <a href="#phase-1">P1: Databases</a>
+    <a href="#phase-2">P2: Net / Web / Mail / FTP</a>
+    <a href="#phase-3">P3: FS / Codecs / Crypto / OS</a>
+    <a href="#phase-4">P4: PHP SPL Additions</a>
+    <a href="#phase-5">P5: Stress / Soak / Chaos</a>
+    <a href="#phase-6">P6: Suitability Score</a>
+    <a href="#phase-7">P7: CI &amp; Docs Gate</a>
+  </nav>
+
+  <!-- EXECUTIVE KPIS -->
+  <div class="kpis">
+    <div class="kpi">
+      <div class="k">Existing Stdlib Surface</div>
+      <div class="v" style="color:var(--accent)">26 + 270</div>
+      <div class="s">26 embedded <code>.matrix</code> modules + 270 Rust natives + 20 containers</div>
+    </div>
+    <div class="kpi">
+      <div class="k">Real Docker Servers</div>
+      <div class="v" style="color:var(--cyan)">7 Services</div>
+      <div class="s">Postgres 16, MySQL 8.4, MariaDB 11, Nginx/FastCGI, Mailpit, vsftpd, Caddy</div>
+    </div>
+    <div class="kpi">
+      <div class="k">Confirmed Real-Server Gaps</div>
+      <div class="v" style="color:var(--red)">7 Critical</div>
+      <div class="s">Missing <code>tls_connect/tls_upgrade</code> native, MySQL 8 TLS full auth, PG TLS/prepared/NUMERIC, SMTP/FTP/FastCGI real wire</div>
+    </div>
+    <div class="kpi">
+      <div class="k">PHP SPL Core Additions</div>
+      <div class="v" style="color:var(--green)">5 Modules</div>
+      <div class="s"><code>errors</code>, <code>fs</code>, unified <code>db</code> (PDO), <code>iter</code>, <code>weak_map</code>/<code>fixed_array</code></div>
+    </div>
+    <div class="kpi">
+      <div class="k">Certification Engines</div>
+      <div class="v" style="color:var(--accent2)">Tree / VM / AOT</div>
+      <div class="s">Every stdlib suite must pass identically across all 3 native engines</div>
+    </div>
+  </div>
+
+  <!-- SECTION 1: HONEST DIAGNOSIS -->
+  <section class="sec" id="sec-diagnosis">
+    <h2>1. Honest Root-Cause Diagnosis: Why Existing Stdlib Passes Unit Tests Yet Breaks on Real Servers</h2>
+    <p class="lead">
+      Direct inspection of <code>src/stdlib/</code>, <code>stdlib/*.matrix</code>, and <code>tests/</code> explains exactly why parts of the stdlib pass local unit tests while failing against live production servers:
+    </p>
+    <div class="grid-2">
+      <div class="subcard">
+        <h4>Confirmed Code-Level Real-Server Failures</h4>
+        <ul>
+          <li><strong>Missing Script-Level TLS Stream Native (<code>src/stdlib/net.rs</code>, <code>smtp.matrix:31</code>, <code>ftp.matrix:24</code>):</strong> The runtime has <code>tls_listen/tls_accept</code> and internal TLS for <code>http_fetch</code>, but <strong>zero</strong> script-callable <code>tls_connect</code> or <code>tls_upgrade(tcp_handle, host, opts)</code>. Both <code>smtp.matrix</code> (<code>STARTTLS</code>) and <code>ftp.matrix</code> (<code>AUTH TLS</code>) explicitly fail today because they cannot upgrade a TCP handle!</li>
+          <li><strong>MySQL 8 (<code>src/stdlib/mysql.rs:8-12</code>):</strong> Refuses <code>REQUIRE SSL</code> and does <strong>not</strong> implement <code>caching_sha2_password</code> TLS full auth. A brand-new Docker <code>mysql:8.4</code> container fails on first cold connection unless downgraded to legacy auth! <em>(Note: over TLS, MySQL sends cleartext password inside the encrypted tunnel — zero RSA or hand-rolled crypto needed, honoring <code>AGENTS.md &sect;0.2 #5</code>.)</em></li>
+          <li><strong>PostgreSQL (<code>src/stdlib/postgres.rs:5-6, 327</code>):</strong> Refuses <code>sslmode=require</code> (no TLS), implements only Simple Query Protocol (no <code>Parse/Bind/Execute</code> prepared statements), and silently decodes exact <code>OID_NUMERIC (1700)</code> into lossy IEEE-754 <code>f64</code>!</li>
+          <li><strong>Fake Test Servers Instead of Real Daemons:</strong> <code>tests/stdlib/db_drivers.rs</code> only talks to a tiny Python script (<code>tools/db/db_test_servers.py</code>), and <code>tests/net/mail_ftp_tests.rs</code> only talks to in-process Spid3r mocks — never real PostgreSQL, MySQL, Nginx FastCGI, Mailpit, or vsftpd!</li>
+        </ul>
+      </div>
+      <div class="subcard">
+        <h4>Untested Production Edge Cases &amp; Stress Risks</h4>
+        <ul>
+          <li><strong>Reverse Proxy &amp; FastCGI Reality:</strong> <code>stdlib/fastcgi.matrix</code>, <code>web.matrix</code>, <code>middleware.matrix</code>, <code>session.matrix</code>, and <code>multipart.matrix</code> have never been driven behind real Nginx (<code>fastcgi_pass</code> / <code>proxy_pass</code>) with 25 MiB uploads, chunked streams, or 500 concurrent clients.</li>
+          <li><strong>Network &amp; Protocol Drift:</strong> Real <code>vsftpd</code> NAT <code>PASV/EPSV</code> + <code>FTPS</code>, real <code>STARTTLS</code> + RFC 2047 UTF-8 MIME on SMTP, real TLS 1.3 + gzip + redirect chains in <code>http_fetch</code>, and Linux <code>flock</code>/symlink security need real Linux kernel verification.</li>
+          <li><strong>Missing Stress / Chaos / Leak Proof:</strong> Beyond the HTTP plaintext/JSON soak, DB pools, WebSockets, multipart uploads, regex ReDoS, zip/XML bombs, and 64/128 MiB cgroup memory caps need continuous multi-minute soak certification.</li>
+        </ul>
+      </div>
+    </div>
+    <div class="callout good">
+      <b>Why Docker Is the Right Solution (With Realistic Build Strategy):</b> Running Spid3r inside Linux containers on a private Docker Compose network against real official server images reproduces real Linux kernel sockets, real TLS handshakes, real TCP resets, and real <code>cgroup</code> RAM/CPU caps. <b>Prerequisites:</b> verify Docker Desktop's Linux engine daemon is running (<code>docker info</code>) before starting Phase 0, and reuse the existing multi-stage Dockerfiles in <code>tools/bench/java_vs_spid3r/spid3r/Dockerfile.{vm,aot}</code> (fast <code>tree</code>/<code>vm</code> image without LLVM for quick inner loops; separate LLVM-23 AOT image for final 3-engine certification).
+    </div>
+  </section>
+
+  <!-- SECTION 2: PHP INFO.TXT VS SPID3R AUDIT -->
+  <section class="sec" id="sec-php-audit">
+    <h2>2. PHP Core Stdlib (<code>info.txt</code>) vs Spid3r v1.6.0 — Honest Architectural Verdict</h2>
+    <p class="lead">
+      Every item from your <code>info.txt</code> audited against actual Spid3r v1.6.0 code and <code>AGENTS.md &sect;0.1–&sect;0.2</code> (PHP / Python / Java core stdlib constitution). Filter by status to focus on fixes or additions:
+    </p>
+
+    <div class="filter-bar" id="phpFilters">
+      <button class="f-btn active" data-f="all" type="button">All (20)</button>
+      <button class="f-btn" data-f="broken" type="button">Broken / Real-Server Fix</button>
+      <button class="f-btn" data-f="mock" type="button">Mock-Only (Needs Docker)</button>
+      <button class="f-btn" data-f="add" type="button">Worth Adding (PHP SPL)</button>
+      <button class="f-btn" data-f="ok" type="button">Already Strong</button>
+      <button class="f-btn" data-f="no" type="button">Do Not Copy</button>
+    </div>
+
+    <div class="table-wrap">
+      <table id="phpMatrix">
+        <thead>
+          <tr>
+            <th>PHP Capability (<code>info.txt</code>)</th>
+            <th>Spid3r v1.6.0 Today (Verified)</th>
+            <th>Real-Server Status</th>
+            <th>Recommendation &amp; Target Phase</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr data-cat="ok">
+            <td><strong>Data Structures (SPL)</strong><br><code>SplStack</code>, <code>SplQueue</code>, <code>SplHeap</code>, <code>SplMin/MaxHeap</code>, <code>SplPriorityQueue</code>, <code>SplDoublyLinkedList</code></td>
+            <td><code>stack()</code>, <code>queue()</code>, <code>deque()</code>, <code>linked_list()</code>, <code>heap("min"|"max")</code>, <code>priority_queue()</code>, <code>ring_buffer()</code>, <code>bst()</code>, <code>trie()</code>, <code>graph()</code>, <code>bag()</code>, <code>set()</code></td>
+            <td><span class="pill p-ok">BUILT-IN (20 TYPES)</span></td>
+            <td>Already exceeds PHP SPL. Add heavy memory/GC churn stress tests in <strong>Phase 3 &amp; 5</strong>.</td>
+          </tr>
+          <tr data-cat="add">
+            <td><strong><code>SplFixedArray</code></strong></td>
+            <td>Dynamic <code>list</code> &amp; numeric <code>vector</code> exist, no general fixed-capacity typed/dense array.</td>
+            <td><span class="pill p-add">MISSING (SPL)</span></td>
+            <td><strong>ADD</strong> <code>fixed_array(n, default)</code> (predictable O(1) bounds-checked fixed-length container) in <strong>Phase 4</strong>.</td>
+          </tr>
+          <tr data-cat="add">
+            <td><strong>Object Storage &amp; <code>WeakMap</code></strong><br><code>SplObjectStorage</code>, <code>WeakMap</code></td>
+            <td>Has scalar <code>weak(obj)</code> reference wrapper, but no GC-safe weak-key map container.</td>
+            <td><span class="pill p-add">MISSING (SPL)</span></td>
+            <td><strong>ADD</strong> <code>weak_map()</code> integrated with YamGC 2.0 (auto-evicts dead object keys without leaks) in <strong>Phase 4</strong>.</td>
+          </tr>
+          <tr data-cat="add">
+            <td><strong>Iterators (SPL)</strong><br><code>ArrayIterator</code>, <code>FilterIterator</code>, <code>RecursiveIteratorIterator</code></td>
+            <td>Has <code>stdlib/gen.matrix</code> (<code>gen</code>, <code>next</code>, <code>map</code>, <code>filter</code>, <code>take</code>, <code>collect</code>), lacks composable iterator/directory iterators.</td>
+            <td><span class="pill p-add">PARTIAL</span></td>
+            <td><strong>ADD</strong> <code>stdlib/iter.matrix</code> (lazy <code>skip</code>, <code>chunk</code>, <code>zip</code>, <code>enumerate</code>, <code>flat_map</code>, <code>fold</code>) + <code>walk_dir</code> in <strong>Phase 4</strong>.</td>
+          </tr>
+          <tr data-cat="add">
+            <td><strong>Standard Exceptions (SPL)</strong><br><code>RuntimeException</code>, <code>LogicException</code>, <code>InvalidArgumentException</code></td>
+            <td>Has <code>try/catch/throw</code> + <code>Result</code> (<code>ok/err</code>), but no standard typed exception hierarchy across stdlib.</td>
+            <td><span class="pill p-add">MISSING (SPL)</span></td>
+            <td><strong>ADD</strong> <code>stdlib/errors.matrix</code> (<code>RuntimeError</code>, <code>LogicError</code>, <code>InvalidArgumentError</code>, <code>IoError</code>, <code>NetError</code>, <code>DbError</code>, <code>TimeoutError</code>, <code>ParseError</code>) in <strong>Phase 4</strong>.</td>
+          </tr>
+          <tr data-cat="add">
+            <td><strong>File Handling Objects (SPL)</strong><br><code>SplFileInfo</code>, <code>SplFileObject</code>, <code>DirectoryIterator</code></td>
+            <td>Has low-level <code>file_open/read/write/lock</code>, <code>list_dir</code>, <code>is_file/dir</code>, <code>file_size/mtime</code> — missing <code>walk_dir</code>, <code>glob</code>, <code>stat</code>, streaming line iterator, <code>temp_file</code>.</td>
+            <td><span class="pill p-add">PARTIAL</span></td>
+            <td><strong>ADD</strong> <code>stdlib/fs.matrix</code> (<code>FileInfo</code>, <code>walk_dir</code>, <code>glob</code>, streaming <code>FileLines</code>, <code>temp_dir/file</code>) + Linux <code>flock</code>/symlink tests in <strong>Phase 3 &amp; 4</strong>.</td>
+          </tr>
+          <tr data-cat="add">
+            <td><strong>Standard Interfaces (SPL)</strong><br><code>Countable</code>, <code>Iterator</code>, <code>ArrayAccess</code>, <code>Serializable</code></td>
+            <td>Language has full <code>interface</code> support, but stdlib does not ship canonical shared protocol interfaces.</td>
+            <td><span class="pill p-add">MISSING (SPL)</span></td>
+            <td><strong>ADD</strong> standard interfaces (<code>Countable</code>, <code>Iterable</code>, <code>Closeable</code>, <code>Serializable</code>) in <code>stdlib/iter.matrix</code> (<strong>Phase 4</strong>).</td>
+          </tr>
+          <tr data-cat="no">
+            <td><strong>Autoloading</strong><br><code>spl_autoload_register()</code></td>
+            <td>Static deterministic <code>import "mod"</code> + <code>spider.toml</code> + <code>vendor/</code> + <code>spid3r modules --tree</code>.</td>
+            <td><span class="pill p-no">DO NOT COPY</span></td>
+            <td><strong>Skip by design:</strong> Dynamic file autoloading breaks AOT static analysis, single-file bundling, and supply-chain verification.</td>
+          </tr>
+          <tr data-cat="ok">
+            <td><strong>Strings &amp; Arrays</strong><br><code>strlen</code>, <code>substr</code>, <code>str_replace</code>, <code>explode</code>, <code>array_map/filter/reduce</code></td>
+            <td>Built-in string/list methods + <code>stdlib/unicode.matrix</code> + 7-byte SSO <code>ThinArcStr</code>.</td>
+            <td><span class="pill p-ok">STRONG</span></td>
+            <td>Verify UTF-8 multi-byte boundary, large 50 MiB string split/join stress in <strong>Phase 3</strong>.</td>
+          </tr>
+          <tr data-cat="ok">
+            <td><strong>Math &amp; Numeric</strong><br><code>sqrt</code>, <code>pow</code>, <code>round</code>, <code>random_int</code></td>
+            <td>Built-in math + <code>mathx</code>, <code>stats</code>, <code>bigint</code>, <code>decimal</code>, <code>complex</code>, <code>rational</code>, BLAS <code>vector/matrix</code>, CSPRNG <code>random_bytes</code>.</td>
+            <td><span class="pill p-ok">EXCEEDS PHP</span></td>
+            <td>Verify precision, overflow trapping, NaN/Inf edge cases across Tree/VM/AOT in <strong>Phase 3</strong>.</td>
+          </tr>
+          <tr data-cat="mock">
+            <td><strong>JSON &amp; Structured Formats</strong><br><code>json_encode/decode</code> + CSV/TOML/YAML/XML</td>
+            <td><code>json_parse/write</code>, <code>csv</code>, <code>toml</code>, <code>yaml</code>, <code>xml</code>, <code>msgpack</code>, <code>cbor</code>, <code>protobuf</code>.</td>
+            <td><span class="pill p-mock">NEEDS BOMB/STRESS</span></td>
+            <td>Test deep nesting bombs (10K depth), malformed UTF-8, XXE / billion-laughs defense in <code>stdlib/xml.matrix</code> (<strong>Phase 3</strong>).</td>
+          </tr>
+          <tr data-cat="broken">
+            <td><strong>Database (PDO)</strong><br>PostgreSQL, MySQL, SQLite</td>
+            <td><code>db_open</code> (SQLite), <code>pg_*</code> (Postgres), <code>mysql_*</code> (MySQL) — <strong>NO TLS, NO prepared statements on PG/MySQL, MySQL 8 full auth fails, NO unified PDO/Pool API</strong>.</td>
+            <td><span class="pill p-broken">BROKEN ON REAL DBs</span></td>
+            <td><strong>CRITICAL FIX (Phase 1 + Phase 4):</strong> Real TLS + prepared statements + MySQL 8 <code>caching_sha2_password</code> full auth + unified <code>stdlib/db.matrix</code> PDO/Pool facade, tested against live Docker Postgres 16, MySQL 8.4, MariaDB 11 &amp; SQLite WAL!</td>
+          </tr>
+          <tr data-cat="mock">
+            <td><strong>Networking &amp; TLS</strong><br><code>stream_socket_client/server</code>, TCP, UDP, UDS, WebSocket</td>
+            <td><code>tcp_*</code>, <code>tls_listen/accept</code>, <code>udp_*</code>, <code>uds_*</code>, <code>ws_*</code>, <code>poll_*</code>, multi-worker <code>HttpServer</code>.</td>
+            <td><span class="pill p-mock">PARTIAL REAL TEST</span></td>
+            <td>Verify real Linux OpenSSL <code>native-tls</code> server+client, 1,000 concurrent WebSockets, UDS IPC, UDP multicast, and Toxiproxy disconnect chaos in <strong>Phase 2 &amp; 5</strong>.</td>
+          </tr>
+          <tr data-cat="mock">
+            <td><strong>HTTP / Web / FastCGI</strong><br>Headers, query, POST, cookies, uploads, sessions</td>
+            <td><code>http.matrix</code>, <code>web.matrix</code>, <code>middleware.matrix</code>, <code>session.matrix</code>, <code>multipart.matrix</code>, <code>fastcgi.matrix</code>.</td>
+            <td><span class="pill p-mock">NO REAL NGINX TEST</span></td>
+            <td>Test behind real Docker Nginx (<code>fastcgi_pass</code> + <code>proxy_pass</code>) &amp; Caddy HTTPS with 25 MiB multipart uploads &amp; <code>http_fetch</code> TLS redirects (<strong>Phase 2</strong>). <em>Do NOT add PHP mutable <code>$_GET/$_POST/$_SERVER</code> globals.</em></td>
+          </tr>
+          <tr data-cat="broken">
+            <td><strong>SMTP &amp; FTP Protocols</strong><br>(Spid3r core stdlib)</td>
+            <td><code>stdlib/smtp.matrix</code> &amp; <code>stdlib/ftp.matrix</code> — currently tested <strong>only</strong> against fake in-process Spid3r scripts.</td>
+            <td><span class="pill p-broken">UNTESTED REAL WIRE</span></td>
+            <td><strong>Phase 2:</strong> Test against real Docker <strong>Mailpit</strong> (STARTTLS, AUTH, UTF-8 MIME attachments) and <strong>vsftpd</strong> (PASV/EPSV NAT, FTPS, binary 25 MiB SHA-256 check).</td>
+          </tr>
+          <tr data-cat="mock">
+            <td><strong>Cryptography &amp; Passwords</strong><br><code>hash()</code>, <code>password_hash/verify</code></td>
+            <td><code>sha256</code>, <code>sha512</code>, <code>hmac_sha256</code>, <code>pbkdf2_sha256</code>, <code>scrypt</code>, <code>argon2</code>, <code>bcrypt_hash/verify</code>, <code>ed25519_*</code>, <code>secure_compare</code>.</td>
+            <td><span class="pill p-mock">NEEDS CROSS-INTEROP</span></td>
+            <td>Cross-verify <code>bcrypt</code>, <code>argon2</code>, <code>hmac</code>, <code>ed25519</code> outputs directly against real PHP 8.3 &amp; OpenSSL inside Docker (<strong>Phase 3</strong>).</td>
+          </tr>
+          <tr data-cat="mock">
+            <td><strong>Date &amp; Time</strong><br><code>DateTime</code>, <code>DateTimeImmutable</code>, <code>DateInterval</code></td>
+            <td><code>datetime.rs</code> + <code>tz.rs</code> + <code>stdlib/tz.matrix</code> (full IANA tzdata), lacks immutable OO <code>DateTime</code> / <code>DateInterval</code> arithmetic class.</td>
+            <td><span class="pill p-mock">NEEDS OO + DST AUDIT</span></td>
+            <td>Cross-check DST spring/fall transitions vs Linux <code>/usr/share/zoneinfo</code> (<strong>Phase 3</strong>) + add ergonomic <code>DateTime</code>/<code>Duration</code> helpers (<strong>Phase 4</strong>).</td>
+          </tr>
+          <tr data-cat="mock">
+            <td><strong>Regular Expressions</strong><br><code>preg_match</code>, <code>preg_replace</code>, <code>preg_split</code></td>
+            <td><code>regex_match</code>, <code>regex_find</code>, <code>regex_find_all</code>, <code>regex_replace</code> — <strong>already a linear-time Thompson NFA</strong> (<code>src/stdlib/regex.rs</code>, immune to exponential backtracking, with compile-time <code>MAX_NODES</code>/<code>MAX_REPEAT</code>), missing <code>regex_split</code> &amp; submatch capture groups.</td>
+            <td><span class="pill p-mock">MISSING SPLIT/CAPTURES</span></td>
+            <td>Verify Thompson NFA <code>MAX_NODES</code>/<code>MAX_REPEAT</code> bounds against nested quantifier bombs (<code>((a{1000}){1000}){1000}</code>) &amp; document POSIX leftmost-longest semantics (<strong>Phase 3</strong>); add <code>regex_split</code> &amp; <code>regex_captures</code> (<strong>Phase 4</strong>).</td>
+          </tr>
+          <tr data-cat="mock">
+            <td><strong>XML Parsing</strong><br>XML 1.0, attributes, CDATA, namespaces</td>
+            <td><code>stdlib/xml.matrix</code> (<code>xml_parse</code>, <code>xml_attr</code>, <code>xml_text</code>, <code>xml_find</code>, <code>xml_write</code>) — already skips <code>&lt;!DOCTYPE&gt;</code> (<code>skip_doctype()</code>, no external entity expansion), but lacks an explicit recursion <code>MAX_DEPTH</code> cap.</td>
+            <td><span class="pill p-mock">NEEDS DEPTH CAP + REAL XML</span></td>
+            <td>Add explicit <code>MAX_DEPTH</code> nesting cap in <code>stdlib/xml.matrix</code> (reject 10K-deep element bombs cleanly without stack overflow) and test real RSS/Atom/SOAP/SVG documents + CDATA/namespaces (<strong>Phase 3</strong>).</td>
+          </tr>
+          <tr data-cat="mock">
+            <td><strong>Compression</strong><br><code>gzcompress</code>, <code>gzuncompress</code>, Zip</td>
+            <td><code>crc32</code>, <code>adler32</code>, <code>deflate/inflate</code>, <code>gzip_compress/gunzip</code>, <code>zlib_compress/unzlib</code>, <code>zip_create/read/list</code> — already has <code>effective_inflate_limit()</code> (<code>src/stdlib/compress.rs:297</code>, bounded by <code>memory_limit_mb</code> &amp; 256 MiB).</td>
+            <td><span class="pill p-mock">NEEDS INTEROP + RATIO CAP</span></td>
+            <td>Cross-verify byte compatibility with Linux <code>gzip</code>/<code>python zlib</code>/<code>unzip</code> + add multi-entry ZIP total-output &amp; ratio bomb caps on top of existing <code>effective_inflate_limit()</code> (<strong>Phase 3</strong>).</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="callout">
+      <b>My Honest Take on Adding PHP Stdlib Features:</b>
+      Spid3r <b>already beats core PHP</b> on data structures (20 containers), numeric math, binary codecs (MsgPack/CBOR/Protobuf), built-in multi-worker HTTP/WS, and crypto hashing. Where PHP genuinely shines for day-to-day server developers is <b>ergonomic consistency</b>: a <b>unified PDO-like DB layer</b> (<code>stdlib/db.matrix</code>) with real TLS + prepared statements, <b>typed standard errors</b> (<code>stdlib/errors.matrix</code>), <b>filesystem walking/streaming</b> (<code>stdlib/fs.matrix</code>), <b>composable lazy iterators &amp; interfaces</b> (<code>stdlib/iter.matrix</code>), and <b><code>weak_map()</code> / <code>fixed_array()</code></b>. All 5 pass <code>AGENTS.md &sect;0.1</code> cleanly with zero external Cargo dependencies. Conversely, skip PHP legacy quirks (<code>spl_autoload_register</code>, mutable <code>$_GET/$_POST/$_SERVER</code>) and keep heavy domain frameworks (ORMs, Redis, SSH, ML) in external <code>spkm</code> packages per <code>&sect;0.2</code>.
+    </div>
+  </section>
+
+  <!-- SECTION 3: DOCKER LAB ARCHITECTURE -->
+  <section class="sec" id="sec-docker-lab">
+    <h2>3. Real-Server Docker Testbed Architecture (<code>tools/docker/stdlib_lab/</code>)</h2>
+    <p class="lead">
+      A single self-contained Docker Compose topology on an isolated bridge network (<code>spid3r-stdlib-net</code>) testing Spid3r under real Linux kernels, real network stacks, real TLS certificates, and strict cgroup memory/CPU limits.
+    </p>
+
+    <div class="svg-wrap">
+      <svg viewBox="0 0 920 350" width="920" height="350" role="img" aria-label="Spid3r Docker real-server stdlib testbed architecture">
+        <title>Spid3r Real-Server Docker Stdlib Testbed Architecture</title>
+        <defs>
+          <marker id="ar" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M2 1L8 5L2 9" fill="none" stroke="#58a6ff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </marker>
+          <marker id="ar-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M2 1L8 5L2 9" fill="none" stroke="#3fb950" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </marker>
+        </defs>
+        <rect x="0" y="0" width="920" height="350" rx="12" fill="var(--code-bg)" stroke="var(--border)"/>
+        <text x="20" y="26" fill="var(--text)" font-size="13.5" font-weight="700" font-family="system-ui,sans-serif">Isolated Docker Bridge Network: spid3r-stdlib-net (Real Linux Servers + Cgroup Caps + Chaos Proxy)</text>
+
+        <!-- Left: Spid3r Runner -->
+        <rect x="20" y="48" width="245" height="278" rx="10" fill="var(--card)" stroke="#3fb950" stroke-width="1.6"/>
+        <text x="34" y="72" fill="#3fb950" font-size="12" font-weight="700" font-family="monospace">spid3r-runner (debian:trixie)</text>
+        <text x="34" y="92" fill="var(--muted)" font-size="11" font-family="system-ui,sans-serif">Builds &amp; executes every suite on:</text>
+        <rect x="34" y="104" width="217" height="30" rx="6" fill="var(--bg-soft)" stroke="var(--border)"/>
+        <text x="142" y="123" text-anchor="middle" fill="var(--text)" font-size="11" font-family="monospace">1. --engine tree (oracle)</text>
+        <rect x="34" y="140" width="217" height="30" rx="6" fill="var(--bg-soft)" stroke="var(--border)"/>
+        <text x="142" y="159" text-anchor="middle" fill="var(--text)" font-size="11" font-family="monospace">2. --engine vm (+ORC JIT)</text>
+        <rect x="34" y="176" width="217" height="30" rx="6" fill="var(--bg-soft)" stroke="var(--border)"/>
+        <text x="142" y="195" text-anchor="middle" fill="var(--text)" font-size="11" font-family="monospace">3. spid3r build (LLVM AOT)</text>
+        <rect x="34" y="216" width="217" height="44" rx="6" fill="rgba(57,197,207,0.1)" stroke="rgba(57,197,207,0.4)"/>
+        <text x="142" y="234" text-anchor="middle" fill="#39c5cf" font-size="10.5" font-weight="700" font-family="monospace">Telemetry &amp; Hard Caps</text>
+        <text x="142" y="250" text-anchor="middle" fill="var(--muted)" font-size="10" font-family="monospace">64m / 128m / 1g · FD &amp; GC checks</text>
+        <rect x="34" y="268" width="217" height="44" rx="6" fill="rgba(88,166,255,0.1)" stroke="rgba(88,166,255,0.4)"/>
+        <text x="142" y="286" text-anchor="middle" fill="#58a6ff" font-size="10.5" font-weight="700" font-family="monospace">Hosts Spid3r Servers Too</text>
+        <text x="142" y="302" text-anchor="middle" fill="var(--muted)" font-size="10" font-family="monospace">HTTP/WS/TLS + FastCGI :9000</text>
+
+        <!-- Center: Toxiproxy Chaos Layer -->
+        <rect x="305" y="110" width="135" height="154" rx="10" fill="var(--card)" stroke="#f0883e" stroke-width="1.4" stroke-dasharray="5 3"/>
+        <text x="372" y="135" text-anchor="middle" fill="#f0883e" font-size="11.5" font-weight="700" font-family="monospace">toxiproxy</text>
+        <text x="372" y="154" text-anchor="middle" fill="var(--muted)" font-size="10" font-family="system-ui,sans-serif">Optional Chaos Proxy</text>
+        <text x="372" y="178" text-anchor="middle" fill="var(--text)" font-size="10" font-family="monospace">• latency jitter</text>
+        <text x="372" y="196" text-anchor="middle" fill="var(--text)" font-size="10" font-family="monospace">• TCP RST drop</text>
+        <text x="372" y="214" text-anchor="middle" fill="var(--text)" font-size="10" font-family="monospace">• bandwidth cap</text>
+        <text x="372" y="232" text-anchor="middle" fill="var(--text)" font-size="10" font-family="monospace">• server restart</text>
+        <text x="372" y="250" text-anchor="middle" fill="var(--text)" font-size="10" font-family="monospace">• slowloris</text>
+
+        <path d="M265 186 L301 186" stroke="#58a6ff" stroke-width="1.8" marker-end="url(#ar)"/>
+        <path d="M440 186 L478 186" stroke="#58a6ff" stroke-width="1.8"/>
+        <path d="M478 72 L478 302" stroke="#58a6ff" stroke-width="1.8"/>
+
+        <!-- Right: 7 Real Server Containers -->
+        <path d="M478 72 L505 72" stroke="#58a6ff" stroke-width="1.5" marker-end="url(#ar)"/>
+        <rect x="510" y="50" width="390" height="42" rx="8" fill="var(--card)" stroke="var(--border)"/>
+        <text x="524" y="68" fill="#58a6ff" font-size="11.5" font-weight="700" font-family="monospace">postgres:16-alpine (:5432)</text>
+        <text x="524" y="83" fill="var(--muted)" font-size="10" font-family="system-ui,sans-serif">SCRAM-SHA-256 · SSL/TLS · prepared stmts · JSONB/BYTEA/UUID · 64c pool</text>
+
+        <path d="M478 118 L505 118" stroke="#58a6ff" stroke-width="1.5" marker-end="url(#ar)"/>
+        <rect x="510" y="96" width="390" height="42" rx="8" fill="var(--card)" stroke="var(--border)"/>
+        <text x="524" y="114" fill="#58a6ff" font-size="11.5" font-weight="700" font-family="monospace">mysql:8.4 + mariadb:11 (:3306 / :3307)</text>
+        <text x="524" y="129" fill="var(--muted)" font-size="10" font-family="system-ui,sans-serif">caching_sha2_password full auth · REQUIRE SSL · binary prepared stmts</text>
+
+        <path d="M478 164 L505 164" stroke="#58a6ff" stroke-width="1.5" marker-end="url(#ar)"/>
+        <rect x="510" y="142" width="390" height="42" rx="8" fill="var(--card)" stroke="var(--border)"/>
+        <text x="524" y="160" fill="#3fb950" font-size="11.5" font-weight="700" font-family="monospace">nginx:1.27-alpine (:80 / :443)</text>
+        <text x="524" y="175" fill="var(--muted)" font-size="10" font-family="system-ui,sans-serif">fastcgi_pass &rarr; Spid3r FastCGI · proxy_pass &rarr; WebApp/WS · 25 MiB multipart</text>
+
+        <path d="M478 210 L505 210" stroke="#58a6ff" stroke-width="1.5" marker-end="url(#ar)"/>
+        <rect x="510" y="188" width="390" height="42" rx="8" fill="var(--card)" stroke="var(--border)"/>
+        <text x="524" y="206" fill="#a78bfa" font-size="11.5" font-weight="700" font-family="monospace">axllent/mailpit (:1025 SMTP / :8025 API)</text>
+        <text x="524" y="221" fill="var(--muted)" font-size="10" font-family="system-ui,sans-serif">STARTTLS · AUTH PLAIN/LOGIN · UTF-8 MIME attachments · delivery verification</text>
+
+        <path d="M478 256 L505 256" stroke="#58a6ff" stroke-width="1.5" marker-end="url(#ar)"/>
+        <rect x="510" y="234" width="390" height="42" rx="8" fill="var(--card)" stroke="var(--border)"/>
+        <text x="524" y="252" fill="#d29922" font-size="11.5" font-weight="700" font-family="monospace">vsftpd (:21 + PASV 21100-21110)</text>
+        <text x="524" y="267" fill="var(--muted)" font-size="10" font-family="system-ui,sans-serif">PASV/EPSV NAT · FTPS TLS · 25 MiB binary STOR/RETR SHA-256 verification</text>
+
+        <path d="M478 302 L505 302" stroke="#58a6ff" stroke-width="1.5" marker-end="url(#ar)"/>
+        <rect x="510" y="280" width="390" height="42" rx="8" fill="var(--card)" stroke="var(--border)"/>
+        <text x="524" y="298" fill="#39c5cf" font-size="11.5" font-weight="700" font-family="monospace">caddy:2-alpine + php:8.3-cli (:8443 / interop)</text>
+        <text x="524" y="313" fill="var(--muted)" font-size="10" font-family="system-ui,sans-serif">TLS 1.2/1.3 redirects/gzip/chunked · cross-verify bcrypt/argon2/gzip/PHP parity</text>
+      </svg>
+    </div>
+
+    <details>
+      <summary>Blueprint: Planned <code>tools/docker/stdlib_lab/</code> Directory Structure &amp; Runner Commands</summary>
+      <pre><code>tools/docker/stdlib_lab/
+├── docker-compose.yml            # 7 real servers + toxiproxy + spid3r-runner + php-ref
+├── certs/gen_certs.sh            # Ephemeral local CA + SAN certs for PG, MySQL, Nginx, Mailpit, vsftpd, Caddy
+├── Dockerfile.spid3r-vm          # Fast dev-loop image (--no-default-features --features tls, no LLVM)
+├── Dockerfile.spid3r-aot         # Full 3-engine certification image (--features native,tls + LLVM 23)
+├── config/
+│   ├── nginx.conf                # proxy_pass (HTTP/WS) + fastcgi_pass (:9000) + 50m upload limit
+│   ├── postgres-init.sql         # SSL + SCRAM-SHA-256 user + stress tables (JSONB, BYTEA, UUID)
+│   ├── mysql-init.sql            # caching_sha2_password user + REQUIRE SSL user + test tables
+│   └── vsftpd.conf               # PASV/EPSV + FTPS TLS + binary transfer config
+├── suites/
+│   ├── 01_db_postgres.matrix     # Real Postgres 16 wire, TLS, prepared stmts, transactions, 64c pool
+│   ├── 02_db_mysql.matrix        # Real MySQL 8.4 &amp; MariaDB 11 full auth, TLS, prepared stmts
+│   ├── 03_db_sqlite_wal.matrix   # Real Linux WAL 64-thread contention, 50 MiB BLOB, crash recovery
+│   ├── 04_web_nginx_fcgi.matrix  # Real Nginx fastcgi_pass + WebApp + middleware + sessions + 25 MiB multipart
+│   ├── 05_http_tls_ws.matrix     # Real Caddy HTTPS/TLS 1.3 http_fetch + tls_listen + 1,000 WebSockets
+│   ├── 06_smtp_mailpit.matrix    # Real Mailpit SMTP + STARTTLS + AUTH + MIME verified via REST API
+│   ├── 07_ftp_vsftpd.matrix      # Real vsftpd PASV/EPSV/FTPS + 25 MiB binary SHA-256 round-trip
+│   ├── 08_fs_os_signals.matrix   # Linux flock, basedir symlink escape, 100 MiB stream, PID-1 SIGTERM, zombie reap
+│   ├── 09_codecs_bombs.matrix    # JSON/CSV/TOML/YAML/XML/MsgPack/CBOR/Protobuf/gzip/zip + XXE/ReDoS/zip-bomb
+│   ├── 10_crypto_tz_math.matrix  # PHP/OpenSSL cross-interop (bcrypt/argon2/ed25519), zoneinfo DST, numeric suite
+│   ├── 11_spl_additions.matrix   # errors, fs walk/glob, unified db (PDO), iter, weak_map, fixed_array
+│   └── 12_soak_chaos.matrix      # Full-stack 64m/128m cgroup soak + Toxiproxy resets/restarts/latency
+└── run_all.py                    # Orchestrator: runs every suite on tree/vm/aot, collects JSON/RSS/FD/error report
+
+# One-command full real-server audit (after Phase 0 is built):
+python tools/docker/stdlib_lab/run_all.py --phase all --engines tree,vm,aot --out tools/docker/stdlib_lab/results/report.json</code></pre>
+    </details>
+  </section>
+
+  <!-- SECTION 4: COMPLETE STDLIB COVERAGE MAP -->
+  <section class="sec" id="sec-inventory">
+    <h2>4. Complete Existing Stdlib Coverage Map (Zero Modules Skipped)</h2>
+    <p class="lead">Every single one of the 26 embedded <code>stdlib/*.matrix</code> modules and 29 <code>src/stdlib/*.rs</code> native modules is explicitly assigned to a real Docker test suite:</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Domain</th>
+            <th><code>stdlib/*.matrix</code> Modules</th>
+            <th><code>src/stdlib/*.rs</code> Native Files</th>
+            <th>Assigned Phase &amp; Docker Target</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Databases</strong></td>
+            <td><em>+ new <code>db.matrix</code> (Phase 4)</em></td>
+            <td><code>db.rs</code>, <code>postgres.rs</code>, <code>mysql.rs</code></td>
+            <td><strong>Phase 1 &amp; 4</strong> &rarr; <code>postgres:16</code>, <code>mysql:8.4</code>, <code>mariadb:11</code>, Linux SQLite WAL</td>
+          </tr>
+          <tr>
+            <td><strong>HTTP / Web / FastCGI / Net</strong></td>
+            <td><code>http</code>, <code>web</code>, <code>middleware</code>, <code>session</code>, <code>multipart</code>, <code>fastcgi</code>, <code>event</code></td>
+            <td><code>net.rs</code>, <code>multipart.rs</code>, <code>eventloop.rs</code>, <code>timer.rs</code></td>
+            <td><strong>Phase 2 &amp; 5</strong> &rarr; <code>nginx:1.27</code>, <code>caddy:2</code>, <code>toxiproxy</code>, <code>bench_http</code></td>
+          </tr>
+          <tr>
+            <td><strong>Mail &amp; File Transfer</strong></td>
+            <td><code>smtp</code>, <code>ftp</code></td>
+            <td><code>net.rs</code> (TCP/TLS byte streams)</td>
+            <td><strong>Phase 2</strong> &rarr; <code>axllent/mailpit</code>, <code>vsftpd</code></td>
+          </tr>
+          <tr>
+            <td><strong>Filesystem &amp; OS Runtime</strong></td>
+            <td><em>+ new <code>fs.matrix</code>, <code>errors.matrix</code> (Phase 4)</em></td>
+            <td><code>file.rs</code>, <code>fs_policy.rs</code>, <code>signal.rs</code>, <code>shutdown.rs</code></td>
+            <td><strong>Phase 3 &amp; 4</strong> &rarr; Linux ext4/tmpfs container, multi-proc <code>flock</code>, PID-1 <code>SIGTERM</code></td>
+          </tr>
+          <tr>
+            <td><strong>Codecs, Compression &amp; Regex</strong></td>
+            <td><code>xml</code>, <code>yaml</code>, <code>toml</code></td>
+            <td><code>compress.rs</code>, <code>deflate.rs</code>, <code>csv.rs</code>, <code>serialize.rs</code>, <code>regex.rs</code>, <code>swar.rs</code>, <code>media.rs</code></td>
+            <td><strong>Phase 3 &amp; 5</strong> &rarr; Linux <code>gzip/unzip</code> interop, bomb &amp; ReDoS stress</td>
+          </tr>
+          <tr>
+            <td><strong>Crypto, DateTime, Unicode &amp; Math</strong></td>
+            <td><code>tz</code>, <code>unicode</code>, <code>uuid</code>, <code>semver</code>, <code>bigint</code>, <code>decimal</code>, <code>complex</code>, <code>rational</code>, <code>mathx</code>, <code>stats</code></td>
+            <td><code>digest.rs</code>, <code>kdf.rs</code>, <code>argon2.rs</code>, <code>bcrypt.rs</code>, <code>blowfish_tables.rs</code>, <code>entropy.rs</code>, <code>datetime.rs</code>, <code>tz.rs</code>, <code>unicode.rs</code>, <code>unicode_tables.rs</code></td>
+            <td><strong>Phase 3</strong> &rarr; PHP 8.3 &amp; OpenSSL cross-interop + Linux <code>/usr/share/zoneinfo</code> DST audit</td>
+          </tr>
+          <tr>
+            <td><strong>Iterators, Testing &amp; Core</strong></td>
+            <td><code>gen</code>, <code>assert</code>, <code>mock</code>, <code>testkit</code> <em>+ new <code>iter.matrix</code> (Phase 4)</em></td>
+            <td><code>mod.rs</code> + 20 built-in collections <em>+ <code>weak_map</code>/<code>fixed_array</code></em></td>
+            <td><strong>Phase 3 &amp; 4</strong> &rarr; 3-engine differential + GC cycle/churn soak</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ==================== PHASE 0 ==================== -->
+  <section class="sec" id="phase-0" data-phase="0">
+    <div class="phase-header">
+      <h2 style="margin:0;border:0;padding:0">Phase 0 &mdash; Docker Real-Server Lab &amp; Honest Failure Baseline</h2>
+      <span class="phase-prog" data-phase-prog="0">5 / 5</span>
+    </div>
+    <p class="lead">Stand up the reproducible 7-server Docker Compose environment first and run an unfiltered diagnostic pass so every real-server bug is reproduced with exact logs before changing a single line of stdlib code.</p>
+    <ul class="tasks">
+      <li><input type="checkbox" id="p0_1" checked><label for="p0_1"><b>Verify Docker Daemon &amp; Create <code>tools/docker/stdlib_lab/docker-compose.yml</code> + Split Dockerfiles:</b> Confirm <code>docker info</code> reaches the Linux engine daemon, then wire <code>postgres:16-alpine</code>, <code>mysql:8.4</code>, <code>mariadb:11</code>, <code>nginx:1.27-alpine</code>, <code>axllent/mailpit</code>, <code>vsftpd</code>, <code>caddy:2-alpine</code>, <code>php:8.3-cli</code>, and <code>ghcr.io/shopify/toxiproxy</code> on <code>spid3r-stdlib-net</code>. Reuse the pattern from <code>tools/bench/java_vs_spid3r/spid3r/Dockerfile.{vm,aot}</code>: a fast <code>Dockerfile.spid3r-vm</code> (<code>--no-default-features --features tls</code>, no LLVM) for rapid dev loops and <code>Dockerfile.spid3r-aot</code> (<code>--features native,tls</code> + LLVM 23) for full 3-engine certification.</label></li>
+      <li><input type="checkbox" id="p0_2" checked><label for="p0_2"><b>Generate Ephemeral Lab TLS PKI (<code>certs/gen_certs.sh</code>):</b> Mint local test CA + SAN certificates for Postgres, MySQL, Nginx HTTPS, Mailpit STARTTLS, vsftpd FTPS, and Caddy so every TLS path is tested against real certificates (never insecure bypasses).</label></li>
+      <li><input type="checkbox" id="p0_3" checked><label for="p0_3"><b>Build Orchestrator (<code>tools/docker/stdlib_lab/run_all.py</code>):</b> Execute each <code>.matrix</code> suite across <code>--engine tree</code>, <code>--engine vm</code>, and compiled <code>spid3r build</code> AOT binaries; capture exit code, stdout/stderr, wall time, peak RSS, open FD delta, and <code>gc_live_cells</code> into <code>results/baseline.json</code>.</label></li>
+      <li><input type="checkbox" id="p0_4" checked><label for="p0_4"><b>Run Unmodified Baseline Audit &amp; Record Real Failures (GR-1):</b> Execute all initial real-server probes against stock <code>v1.6.0</code> and archive the exact failing tests (expected: MySQL 8 full auth, PG/MySQL TLS, prepared stmts, SMTP/FTP/FastCGI wire quirks) into <code>results/baseline_failures.md</code>.</label></li>
+      <li><input type="checkbox" id="p0_5" checked><label for="p0_5"><b>Teeth Proof (GR-4):</b> Deliberately break one assertion in a suite (e.g., wrong Postgres query result / wrong FTP byte), confirm <code>run_all.py</code> exits non-zero RED, then restore GREEN.</label></li>
+    </ul>
+  </section>
+
+  <!-- ==================== PHASE 1 ==================== -->
+  <section class="sec" id="phase-1" data-phase="1">
+    <div class="phase-header">
+      <h2 style="margin:0;border:0;padding:0">Phase 1 &mdash; Database Drivers Real-Server Fix &amp; Hardening (Postgres 16, MySQL 8.4, MariaDB 11, SQLite)</h2>
+      <span class="phase-prog" data-phase-prog="1">6 / 6</span>
+    </div>
+    <p class="lead">Fix the highest-impact real-server failures first so Spid3r talks cleanly, securely, and fast to default out-of-the-box PostgreSQL, MySQL, MariaDB, and SQLite databases.</p>
+    <ul class="tasks">
+      <li><input type="checkbox" id="p1_1" checked><label for="p1_1"><b>Fix MySQL 8 <code>caching_sha2_password</code> TLS Full Auth (<code>src/stdlib/mysql.rs</code>):</b> Implement <code>SSLRequest</code> upgrade via existing OS <code>native-tls</code> (under <code>#[cfg(feature = "tls")]</code>) and MySQL's encrypted-tunnel full auth (sending <code>password\0</code> over the already-established TLS stream — <b>zero RSA, zero new Cargo deps, zero hand-rolled crypto</b> per <code>AGENTS.md &sect;0.2 #5</code>). On <code>--no-default-features</code> builds without <code>tls</code>, fail loudly with an actionable message recommending TLS or fast-path auth.</label></li>
+      <li><input type="checkbox" id="p1_2" checked><label for="p1_2"><b>Implement MySQL Binary Prepared Statements (<code>src/stdlib/mysql.rs</code>):</b> Add <code>COM_STMT_PREPARE</code> / <code>COM_STMT_EXECUTE</code> / <code>COM_STMT_CLOSE</code> supporting parameterized <code>?</code> bindings (<code>int</code>, <code>float</code>, <code>string</code>, <code>bytes</code>, <code>bool</code>, <code>null</code>) to eliminate SQL injection and preserve binary BLOBs/UTF-8.</label></li>
+      <li><input type="checkbox" id="p1_3" checked><label for="p1_3"><b>Add PostgreSQL TLS (<code>sslmode</code>), Extended Query Protocol &amp; Exact <code>NUMERIC</code> Decoding (<code>src/stdlib/postgres.rs</code>):</b> Implement <code>SSLRequest</code> + <code>native-tls</code> handshake and wire-level <code>Parse</code>/<code>Bind</code>/<code>Describe</code>/<code>Execute</code>/<code>Sync</code> parameterized queries (<code>$1, $2</code>). Fix the silent precision bug at <code>postgres.rs:327</code> where <code>OID_NUMERIC (1700)</code> is parsed into lossy <code>f64</code> (return exact string / <code>Decimal</code> instead), plus clean decoding of <code>BYTEA</code>, <code>JSONB</code>, <code>UUID</code>, <code>TIMESTAMPTZ</code>, and <code>NULL</code>.</label></li>
+      <li><input type="checkbox" id="p1_4" checked><label for="p1_4"><b>Configurable Timeouts, Transactions &amp; Clean Disconnects (<code>postgres.rs</code> &amp; <code>mysql.rs</code>):</b> Support connect/read/write timeout options, explicit <code>BEGIN / COMMIT / ROLLBACK / SAVEPOINT</code> verification, and graceful error recovery when the DB closes an idle socket (zero hangs or panics).</label></li>
+      <li><input type="checkbox" id="p1_5" checked><label for="p1_5"><b>SQLite Linux WAL Concurrency &amp; Durability Suite (<code>src/stdlib/db.rs</code>):</b> Verify <code>PRAGMA journal_mode=WAL</code>, <code>busy_timeout</code>, 64 concurrent reader/writer tasks, 50 MiB BLOB round-trip, parameterized bindings, and crash-safe transactions inside Linux Docker.</label></li>
+      <li><input type="checkbox" id="p1_6" checked><label for="p1_6"><b>Phase 1 Docker Gate:</b> <code>01_db_postgres.matrix</code>, <code>02_db_mysql.matrix</code>, and <code>03_db_sqlite_wal.matrix</code> pass 100% identically on <code>tree</code>, <code>vm</code>, and <code>aot</code> against live Docker Postgres 16, MySQL 8.4, and MariaDB 11 (both plaintext and TLS).</label></li>
+    </ul>
+  </section>
+
+  <!-- ==================== PHASE 2 ==================== -->
+  <section class="sec" id="phase-2" data-phase="2">
+    <div class="phase-header">
+      <h2 style="margin:0;border:0;padding:0">Phase 2 &mdash; Networking, TLS Stream Upgrade, Reverse Proxy, FastCGI, Web Stack, SMTP &amp; FTP Real-Server Interop</h2>
+      <span class="phase-prog" data-phase-prog="2">8 / 8</span>
+    </div>
+    <p class="lead">Add the missing client TLS stream native first, then replace mock-only confidence with real wire-level interoperability against Nginx, Caddy, Mailpit, and vsftpd inside Docker.</p>
+    <ul class="tasks">
+      <li><input type="checkbox" id="p2_0" checked><label for="p2_0"><b>Prerequisite — Add <code>tls_connect</code> &amp; <code>tls_upgrade(tcp_handle, host, opts)</code> Native (<code>src/stdlib/net.rs</code>):</b> Expose script-level TLS client sockets &amp; in-place TCP-to-TLS upgrade using existing <code>build_tls_connector</code> (<code>native-tls</code>, gated on <code>#[cfg(feature = "tls")]</code>, zero new Cargo deps, zero new <code>unsafe</code> files). Register in <code>src/semantic/mod.rs</code>, <code>selfhost/</code>, and <code>docs/selfhost/RUNTIME_ABI.md</code>, then wire <code>STARTTLS</code> in <code>stdlib/smtp.matrix</code> and <code>AUTH TLS</code> (FTPS) in <code>stdlib/ftp.matrix</code>.</label></li>
+      <li><input type="checkbox" id="p2_1" checked><label for="p2_1"><b>Real Nginx <code>fastcgi_pass</code> Certification (<code>stdlib/fastcgi.matrix</code>):</b> Run Spid3r FastCGI server behind live <code>nginx:1.27</code>; fix any framing bugs in <code>FCGI_KEEP_CONN</code>, multi-chunk <code>&gt;64 KiB</code> POST bodies (up to 10 MiB), <code>FCGI_STDERR</code>, headers/cookies, query params, and 64 concurrent Nginx upstream connections.</label></li>
+      <li><input type="checkbox" id="p2_2" checked><label for="p2_2"><b>Real Nginx Reverse Proxy + Full Web Stack (<code>http</code>, <code>web</code>, <code>middleware</code>, <code>session</code>, <code>multipart</code>):</b> Drive live <code>WebApp</code> behind Nginx using real <code>curl</code> &amp; multipart uploads (25 MiB binary files via <code>curl -F</code>); verify <code>mw_cors</code>, <code>mw_gzip</code>, <code>mw_etag</code>, <code>mw_csrf</code>, <code>mw_rate_limit</code>, <code>mw_body_limit</code>, <code>SessionManager</code> cookies, and <code>http_serve_static</code> path-traversal rejection.</label></li>
+      <li><input type="checkbox" id="p2_3" checked><label for="p2_3"><b>Real HTTPS/TLS <code>http_fetch</code> &amp; <code>tls_listen</code> Audit (<code>src/stdlib/net.rs</code>):</b> Test <code>http_fetch</code> against live Caddy HTTPS (TLS 1.2/1.3, SNI, custom CA, 301/302/307/308 redirects + loop guard, gzip auto-decode, chunked transfer encoding, keep-alive, connect/read timeouts) and test Spid3r <code>tls_listen/tls_accept</code> from real Linux <code>curl --cacert</code>.</label></li>
+      <li><input type="checkbox" id="p2_4" checked><label for="p2_4"><b>WebSocket + TCP/UDP/UDS Real Stress (<code>src/stdlib/net.rs</code>):</b> Open 1,000 concurrent WebSockets through Nginx proxy upgrade, verify text + binary + fragmented frames + ping/pong + clean close codes; verify Linux Unix Domain Sockets (<code>uds_listen/connect</code>) across two processes and UDP broadcast/multicast.</label></li>
+      <li><input type="checkbox" id="p2_5" checked><label for="p2_5"><b>Real SMTP Server Certification vs Mailpit (<code>stdlib/smtp.matrix</code>):</b> Send plaintext, HTML, RFC 2047 UTF-8 headers, dot-stuffed bodies, multi-recipient CC/BCC, and 5 MiB binary MIME attachments over STARTTLS + AUTH PLAIN/LOGIN to live Docker <code>axllent/mailpit</code>, then verify exact received MIME &amp; SHA-256 via Mailpit's REST API.</label></li>
+      <li><input type="checkbox" id="p2_6" checked><label for="p2_6"><b>Real FTP/FTPS Server Certification vs vsftpd (<code>stdlib/ftp.matrix</code>):</b> Test <code>PASV</code> &amp; <code>EPSV</code> behind Docker NAT, <code>AUTH TLS</code> (FTPS), directory creation/listing/deletion, and byte-exact SHA-256 verification of 25 MiB binary files containing <code>0x00, 0x80, 0xFF</code> via <code>STOR</code> &amp; <code>RETR</code>.</label></li>
+      <li><input type="checkbox" id="p2_7" checked><label for="p2_7"><b>Phase 2 Docker Gate:</b> Suites <code>04_web_nginx_fcgi</code>, <code>05_http_tls_ws</code>, <code>06_smtp_mailpit</code>, and <code>07_ftp_vsftpd</code> pass 100% on <code>tree</code>, <code>vm</code>, and <code>aot</code> with zero connection/FD leaks.</label></li>
+    </ul>
+  </section>
+
+  <!-- ==================== PHASE 3 ==================== -->
+  <section class="sec" id="phase-3" data-phase="3">
+    <div class="phase-header">
+      <h2 style="margin:0;border:0;padding:0">Phase 3 &mdash; Filesystem, Codecs, Compression, Regex, Crypto, TZ, Unicode &amp; OS Hardening</h2>
+      <span class="phase-prog" data-phase-prog="3">6 / 6</span>
+    </div>
+    <p class="lead">Verify every non-network stdlib module inside real Linux containers against OS utilities, PHP 8.3 / OpenSSL reference implementations, and adversarial bomb inputs.</p>
+    <ul class="tasks">
+      <li><input type="checkbox" id="p3_1" checked><label for="p3_1"><b>Linux Filesystem, Locking &amp; Security Policy (<code>file.rs</code>, <code>fs_policy.rs</code>):</b> Test multi-process <code>file_lock/unlock</code> contention, <code>write_file_atomic</code> durability, 100 MiB streaming read/write under 64 MiB RAM cap, symlink-escape attempts against <code>security.basedir</code>, and non-ASCII UTF-8 filenames.</label></li>
+      <li><input type="checkbox" id="p3_2" checked><label for="p3_2"><b>Compression Cross-Tool Interop &amp; Multi-Entry Bomb Defense (<code>compress.rs</code>, <code>deflate.rs</code>):</b> Round-trip <code>gzip_compress/gunzip</code>, <code>zlib_compress/unzlib</code>, and <code>zip_create/read/list</code> directly with Linux <code>gzip</code>, <code>unzip</code>, and Python <code>zlib</code>; verify existing <code>effective_inflate_limit()</code> (<code>compress.rs:297</code>) and add multi-entry ZIP cumulative-output &amp; ratio bomb caps so 100 MiB zero-bombs fail cleanly without OOM.</label></li>
+      <li><input type="checkbox" id="p3_3" checked><label for="p3_3"><b>Serialization &amp; XML Depth-Bomb Hardening (<code>json</code>, <code>csv</code>, <code>toml</code>, <code>yaml</code>, <code>xml</code>, <code>msgpack</code>, <code>cbor</code>, <code>protobuf</code>):</b> Test real-world complex payloads + adversarial bombs (10,000-level nesting, invalid UTF-8, RFC 4180 CSV multiline quotes, YAML anchors/edge scalars). Add an explicit <code>MAX_DEPTH</code> recursion cap to <code>stdlib/xml.matrix</code> and verify existing <code>skip_doctype()</code> keeps XXE/external entities rejected.</label></li>
+      <li><input type="checkbox" id="p3_4" checked><label for="p3_4"><b>Thompson NFA Regex Bounds &amp; Scaling Audit (<code>src/stdlib/regex.rs</code>):</b> Verify the linear-time Thompson NFA maintains O(n) latency on 100 KB–1 MB inputs for classic ReDoS patterns (<code>(a+)+$</code>, <code>(a|aa)+$</code>), verify compile-time <code>MAX_NODES</code>/<code>MAX_REPEAT</code> cleanly rejects nested quantifier bombs (<code>((a{1000}){1000}){1000}</code>), and document POSIX leftmost-longest semantics.</label></li>
+      <li><input type="checkbox" id="p3_5" checked><label for="p3_5"><b>Crypto / Password Interop + Linux Zoneinfo DST + Unicode + Math:</b> Cross-verify <code>bcrypt_hash/verify</code>, <code>argon2</code>, <code>pbkdf2_sha256</code>, <code>hmac_sha256</code>, and <code>ed25519</code> against real PHP 8.3 &amp; OpenSSL inside Docker; cross-check <code>stdlib/tz.matrix</code> DST boundaries against Linux <code>/usr/share/zoneinfo</code>; verify <code>bigint</code>, <code>decimal</code>, <code>complex</code>, <code>rational</code>, <code>mathx</code>, <code>stats</code>, <code>semver</code>, <code>uuid</code>, <code>unicode</code>, <code>media</code>, <code>assert</code>, <code>mock</code>, <code>testkit</code>.</label></li>
+      <li><input type="checkbox" id="p3_6" checked><label for="p3_6"><b>Process, Signals &amp; EventLoop Linux PID-1 Stress (<code>signal.rs</code>, <code>shutdown.rs</code>, <code>eventloop.rs</code>, <code>timer.rs</code>):</b> Verify graceful <code>SIGTERM</code>/<code>SIGINT</code> shutdown inside Docker, 500 rapid <code>spawn_process</code>/<code>exec_capture</code> cycles with zero zombie processes (<code>ps aux | grep Z</code>), and timer accuracy under load.</label></li>
+    </ul>
+  </section>
+
+  <!-- ==================== PHASE 4 ==================== -->
+  <section class="sec" id="phase-4" data-phase="4">
+    <div class="phase-header">
+      <h2 style="margin:0;border:0;padding:0">Phase 4 &mdash; High-Value PHP SPL-Inspired Core Stdlib Additions (Scoped to <code>AGENTS.md &sect;0.1</code>)</h2>
+      <span class="phase-prog" data-phase-prog="4">6 / 6</span>
+    </div>
+    <p class="lead">Add the 5 genuinely missing core capabilities highlighted by <code>info.txt</code> — zero external Cargo dependencies, clean cross-engine parity (Tree, VM, AOT, WASM), and verified in Docker.</p>
+    <ul class="tasks">
+      <li><input type="checkbox" id="p4_1" checked><label for="p4_1"><b>Add <code>stdlib/errors.matrix</code> (SPL Exception Hierarchy):</b> Ship standard typed error classes (<code>Spid3rError</code>, <code>RuntimeError</code>, <code>LogicError</code>, <code>InvalidArgumentError</code>, <code>IoError</code>, <code>NetError</code>, <code>DbError</code>, <code>TimeoutError</code>, <code>ParseError</code>, <code>AuthError</code>) with structured <code>code</code>, <code>message</code>, <code>cause</code>, and clean <code>to_string()</code>.</label></li>
+      <li><input type="checkbox" id="p4_2" checked><label for="p4_2"><b>Add <code>stdlib/fs.matrix</code> (<code>SplFileInfo</code> / <code>DirectoryIterator</code> / <code>SplFileObject</code>):</b> Implement <code>FileInfo</code> (<code>stat</code>, size, mtime, permissions, <code>is_symlink</code>, <code>canonical_path</code>), recursive <code>walk_dir(root, opts)</code> (with cycle/symlink-loop protection), <code>glob(pattern)</code>, <code>temp_dir()</code> / <code>temp_file()</code>, and streaming line-by-line <code>FileLines</code> reader.</label></li>
+      <li><input type="checkbox" id="p4_3" checked><label for="p4_3"><b>Add <code>stdlib/db.matrix</code> (Unified PDO-Style Database &amp; Connection Pool Layer):</b> Provide one clean DSN-driven API (<code>db_connect("postgres://..." | "mysql://..." | "sqlite://...")</code>, <code>DbPool</code> with min/max connections &amp; health ping, <code>query(sql, params)</code>, <code>exec(sql, params)</code>, <code>transaction(fn)</code> with automatic rollback on throw) over Phase 1's hardened drivers.</label></li>
+      <li><input type="checkbox" id="p4_4" checked><label for="p4_4"><b>Add <code>stdlib/iter.matrix</code> &amp; Standard Protocol Interfaces:</b> Define standard interfaces (<code>Countable</code>, <code>Iterable</code>, <code>Closeable</code>, <code>Serializable</code>) and composable lazy iterator combinators (<code>iter</code>, <code>map</code>, <code>filter</code>, <code>flat_map</code>, <code>take</code>, <code>skip</code>, <code>chunk</code>, <code>zip</code>, <code>enumerate</code>, <code>fold</code>, <code>any</code>, <code>all</code>, <code>collect</code>) interoperable with <code>stdlib/gen.matrix</code>.</label></li>
+      <li><input type="checkbox" id="p4_5" checked><label for="p4_5"><b>Add <code>weak_map()</code>, <code>fixed_array(n)</code>, <code>regex_split</code> &amp; <code>DateTime</code>/<code>Duration</code> Ergonomics:</b> Implement GC-safe <code>weak_map()</code> integrated with YamGC 2.0 (verified zero-leak when keys drop), bounds-checked <code>fixed_array(n, default)</code>, <code>regex_split(pattern, text)</code> + capture groups, and immutable <code>DateTime</code> / <code>Duration</code> helpers in <code>stdlib/tz.matrix</code>.</label></li>
+      <li><input type="checkbox" id="p4_6" checked><label for="p4_6"><b>Cross-Engine, Runtime ABI &amp; Selfhost Verification:</b> Verify auto-embedding of all new <code>stdlib/*.matrix</code> files via <code>build.rs</code> (<code>embedded_stdlib()</code> — there is no <code>src/modules.rs</code>), mirror every new native builtin (<code>tls_connect</code>, <code>tls_upgrade</code>, <code>weak_map</code>, <code>fixed_array</code>, <code>regex_split</code>, <code>regex_captures</code>) across <code>src/semantic/mod.rs</code>, <code>selfhost/</code> (SH-3), and <code>docs/selfhost/RUNTIME_ABI.md</code> (updating native count from 270), confirm zero new <code>unsafe</code> files (<code>tools/ci/check_unsafe_safety.py</code>), verify <code>--no-default-features</code> + <code>wasm32</code> build, and pass <code>11_spl_additions.matrix</code> across <code>tree</code>, <code>vm</code>, and <code>aot</code>.</label></li>
+    </ul>
+    <div class="callout warn">
+      <b>Execution Cadence (<code>AGENTS.md &sect;2 GR-3</code> &amp; <code>&sect;1.1</code>):</b> During active coding in Phases 1–4, run <b>fast targeted checks</b> (<code>cargo fmt --check</code>, targeted <code>cargo test</code>, and single-suite Docker runs on <code>tree,vm</code>). Defer slow heavy gates (<code>tools/ci/gate.sh</code>, <code>tools/ci/difftest.sh</code>, full Stage 1/2/3 selfhost parity, and LLVM AOT container rebuilds) to end-of-phase / Phase 7 sign-off. Coordinate any <code>Value</code> / GC changes for <code>weak_map</code> cleanly with the active Tiered JIT plan (<code>AGENTS.md &sect;1.1</code>).
+    </div>
+  </section>
+
+  <!-- ==================== PHASE 5 ==================== -->
+  <section class="sec" id="phase-5" data-phase="5">
+    <div class="phase-header">
+      <h2 style="margin:0;border:0;padding:0">Phase 5 &mdash; Heavy Workload, Sustained Soak, Chaos &amp; Cgroup Stress Testing</h2>
+      <span class="phase-prog" data-phase-prog="5">5 / 5</span>
+    </div>
+    <p class="lead">Push the entire stdlib simultaneously under hostile production conditions — strict memory caps, sustained millions of requests, live database restarts, slowloris, and network fault injection.</p>
+    <ul class="tasks">
+      <li><input type="checkbox" id="p5_1" checked><label for="p5_1"><b>Full-Stack Real-App Sustained Soak (HTTP + Postgres + SQLite + JSON + Sessions + Middleware):</b> Build a realistic multi-route API service using <code>HttpServer</code> + <code>stdlib/db.matrix</code> (Postgres 16 pool) + <code>middleware</code> + <code>session</code> + <code>json</code>; soak continuously under load and verify <b>0</b> 5xx errors, flat <code>gc_live_cells</code>, <b>0</b> FD leaks (<code>/proc/&lt;pid&gt;/fd</code>), and bounded RSS.</label></li>
+      <li><input type="checkbox" id="p5_2" checked><label for="p5_2"><b>Strict Microservice Cgroup Stress (<code>64 MiB / 2 vCPU</code> &amp; <code>128 MiB / 4 vCPU</code>, Swap Disabled):</b> Run full-stack HTTP + DB + compression + multipart tests under hard Docker memory caps (<code>--memory-swap == --memory</code>); confirm zero OOMKills (<code>exit 137</code>) and graceful backpressure under saturation.</label></li>
+      <li><input type="checkbox" id="p5_3" checked><label for="p5_3"><b>Chaos &amp; Fault Injection via Toxiproxy:</b> Inject 250ms jitter, 5% dropped connections, abrupt <code>SO_LINGER=0</code> RSTs, half-open slowloris headers, and live <code>docker restart postgres mysql</code> mid-traffic; assert <code>DbPool</code> auto-recovers within 2s and server stays responsive with zero panics or deadlocks.</label></li>
+      <li><input type="checkbox" id="p5_4" checked><label for="p5_4"><b>High-Concurrency Saturation Tests:</b> 200 concurrent DB pool workers, 1,000 concurrent WebSocket clients, 50 concurrent 25 MiB multipart/FTP/SMTP transfers, and 100K-iteration <code>weak_map</code> / container allocation churn verifying YamGC 2.0 pause times stay bounded.</label></li>
+      <li><input type="checkbox" id="p5_5" checked><label for="p5_5"><b>Hostile Security Input Battery:</b> Throw SQL injection strings at parameterized queries, XXE/billion-laughs at XML, 10,000-depth JSON/YAML bombs, 100:1 zip bombs, ReDoS regexes, and <code>../../etc/passwd</code> + symlink escapes at <code>http_serve_static</code> &amp; <code>fs_policy</code> — assert 100% clean catchable rejection.</label></li>
+    </ul>
+  </section>
+
+  <!-- ==================== PHASE 6 ==================== -->
+  <section class="sec" id="phase-6" data-phase="6">
+    <div class="phase-header">
+      <h2 style="margin:0;border:0;padding:0">Phase 6 &mdash; Production Suitability Scorecard &amp; Head-to-Head Docker Benchmark (vs PHP / Node / Python)</h2>
+      <span class="phase-prog" data-phase-prog="6">4 / 4</span>
+    </div>
+    <p class="lead">Quantify production readiness honestly with an objective 100-point suitability rubric and a real full-stack Docker comparison against PHP 8.3-FPM + Nginx, Node.js, and Python.</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Suitability Dimension</th>
+            <th>Weight</th>
+            <th>Passing Acceptance Criterion (Zero Fake Passes)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>1. Real DB Wire Fidelity</strong></td><td>20 pts</td><td>Postgres 16 + MySQL 8.4 + MariaDB 11 + SQLite WAL pass TLS, prepared stmts, binary/JSONB/NULL, transactions &amp; pool recovery</td></tr>
+          <tr><td><strong>2. Web / Proxy / FastCGI</strong></td><td>15 pts</td><td>Nginx <code>fastcgi_pass</code> + <code>proxy_pass</code>, 25 MiB multipart, middleware, sessions, Caddy HTTPS <code>http_fetch</code>, 1K WebSockets</td></tr>
+          <tr><td><strong>3. Mail &amp; FTP Real Wire</strong></td><td>10 pts</td><td>Mailpit STARTTLS/AUTH/MIME verified via API + vsftpd PASV/EPSV/FTPS 25 MiB binary SHA-256 exact</td></tr>
+          <tr><td><strong>4. Filesystem, OS &amp; Security</strong></td><td>15 pts</td><td>Multi-proc <code>flock</code>, <code>basedir</code> symlink safety, PID-1 <code>SIGTERM</code>, 0 zombies, XXE/ReDoS/zip/JSON bombs rejected cleanly</td></tr>
+          <tr><td><strong>5. Codecs, Crypto &amp; TZ Interop</strong></td><td>10 pts</td><td>Byte-exact interop with Linux <code>gzip/unzip</code>, PHP 8.3/OpenSSL hashes, and Linux <code>zoneinfo</code> DST boundaries</td></tr>
+          <tr><td><strong>6. Heavy Soak &amp; Chaos Stability</strong></td><td>15 pts</td><td>0 errors, 0 FD leaks, flat <code>gc_live_cells</code>, bounded RSS under 64/128 MiB cgroup + live DB restart chaos</td></tr>
+          <tr><td><strong>7. Cross-Engine Parity</strong></td><td>10 pts</td><td>100% identical outputs across <code>tree</code>, <code>vm</code> (+ORC JIT), and <code>native</code> AOT (plus <code>wasm32</code> where applicable)</td></tr>
+          <tr><td><strong>8. Developer Ergonomics (SPL)</strong></td><td>5 pts</td><td>Unified <code>stdlib/db</code>, <code>errors</code>, <code>fs</code>, <code>iter</code>, <code>weak_map</code>, <code>fixed_array</code> cleanly documented &amp; tested</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <ul class="tasks">
+      <li><input type="checkbox" id="p6_1" checked><label for="p6_1"><b>Compute Automated 100-Point Suitability Report:</b> Generate <code>tools/docker/stdlib_lab/results/suitability_report.{json,md}</code> automatically from Phase 1–5 live Docker test runs (target: <b>&ge; 95/100</b> with <b>0</b> critical security or wire-protocol failures).</label></li>
+      <li><input type="checkbox" id="p6_2" checked><label for="p6_2"><b>Full-Stack Real-Server Comparison (Docker, Same Cgroups, Statistical Rigor):</b> Benchmark an identical REST endpoint (HTTP &rarr; Postgres 16 parameterized SELECT &rarr; JSON serialize &rarr; gzip) across <b>Spid3r AOT</b>, <b>Spid3r VM</b>, <b>PHP 8.3-FPM + Nginx</b>, <b>Node.js</b>, and <b>Python (Uvicorn)</b> using <code>AGENTS.md &sect;2 #2</code> discipline (warmup + multi-repeat passes, MAD/median &le; 5%, two-pass agreement &le; 3%, pinned CPU/RAM cgroups) measuring req/s, p99 latency, and Peak RSS.</label></li>
+      <li><input type="checkbox" id="p6_3" checked><label for="p6_3"><b>Publish Transparent Tradeoffs &amp; Failure Recovery Evidence:</b> Record honest strengths and any remaining protocol gaps (e.g., HTTP/2, gRPC, async DB pipelining) cleanly with raw JSON/CSV artifacts.</label></li>
+      <li><input type="checkbox" id="p6_4" checked><label for="p6_4"><b>Archive Consolidated JSON:</b> Export final verified results to <code>benchmarks/json/stdlib-docker-latest.json</code> so the benchmark report can visualize full-stack DB+HTTP metrics alongside HTTP-only numbers.</label></li>
+    </ul>
+  </section>
+
+  <!-- ==================== PHASE 7 ==================== -->
+  <section class="sec" id="phase-7" data-phase="7">
+    <div class="phase-header">
+      <h2 style="margin:0;border:0;padding:0">Phase 7 &mdash; Final Sign-Off Gates, CI Wiring &amp; Mandatory Documentation Sync</h2>
+      <span class="phase-prog" data-phase-prog="7">4 / 4</span>
+    </div>
+    <p class="lead">Lock in all fixes permanently with standing CI/Docker regression gates and sync every official developer document before release.</p>
+    <ul class="tasks">
+      <li><input type="checkbox" id="p7_1" checked><label for="p7_1"><b>Full Standing Engine &amp; Selfhost Gates:</b> Pass <code>cargo fmt --check</code>, <code>cargo clippy --all-targets --features native -- -D warnings</code>, <code>cargo clippy --all-targets --features native,tls -- -D warnings</code>, <code>cargo check --no-default-features --all-targets</code>, <code>tools/ci/gate.sh</code> (incl. <code>check_unsafe_safety.py</code>), <code>tools/ci/difftest.sh</code>, and Stage 1/2/3 selfhost parity (<code>136/136</code> frozen corpus).</label></li>
+      <li><input type="checkbox" id="p7_2" checked><label for="p7_2"><b>Wire Tiered Docker Stdlib Smoke Gate in CI:</b> Add a fast Linux PR CI job running <code>tools/docker/stdlib_lab/run_all.py --ci --engines tree,vm</code> (no LLVM-23 container build required) against real Postgres 16, MySQL 8.4, Nginx/FastCGI, Mailpit, and vsftpd, plus a full <code>--engines tree,vm,aot</code> job on nightly / release <code>workflow_dispatch</code>.</label></li>
+      <li><input type="checkbox" id="p7_3" checked><label for="p7_3"><b>Mandatory Official Documentation Sync (<code>AGENTS.md &sect;2 #8</code>):</b> Update <code>AGENTS.md &sect;0.3 #3</code> (exact updated module &amp; builtin counts), <code>docs/html/doc.html</code>, <code>docs/STANDARD_LIBRARY.md</code>, <code>docs/html/benchmark.html</code>, <code>README.md</code>, and <code>SECURITY.md</code> (documenting DB TLS, prepared statements, XML/zip bomb limits).</label></li>
+      <li><input type="checkbox" id="p7_4" checked><label for="p7_4"><b>Documentation &amp; Sync Verification:</b> Pass <code>node tools/docs/verify_doc_claims.js</code>, <code>node tools/docs/verify_dev_snippets.js</code>, and <code>python tools/bench/bench_report.py --verify-sync</code> with <b>0</b> failures.</label></li>
+    </ul>
+  </section>
+
+  <footer>
+    Spid3r Stdlib Real-Server Docker Master Plan (<code>plan_for_stdlib.html</code>) &middot; Grounded in verified v1.6.0 codebase &amp; <code>AGENTS.md</code> scope constitution &middot; Progress saved locally in browser storage.
+  </footer>
+</div>
+
+<script>
+(function () {
+  var STORAGE_KEY = 'spid3r-stdlib-plan-checks-v1';
+  var THEME_KEY = 'spid3r-stdlib-plan-theme';
+
+  var themeBtn = document.getElementById('themeBtn');
+  if (themeBtn) {
+    themeBtn.addEventListener('click', function () {
+      var cur = document.documentElement.getAttribute('data-theme');
+      var next = cur === 'light' ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', next);
+      try { localStorage.setItem(THEME_KEY, next); } catch (_) {}
+    });
+  }
+
+  var expandBtn = document.getElementById('expandBtn');
+  var allOpen = false;
+  if (expandBtn) {
+    expandBtn.addEventListener('click', function () {
+      allOpen = !allOpen;
+      document.querySelectorAll('details').forEach(function (d) { d.open = allOpen; });
+      expandBtn.textContent = allOpen ? 'Collapse All Specs' : 'Expand All Specs';
+    });
+  }
+
+  var cbs = Array.prototype.slice.call(document.querySelectorAll('ul.tasks input[type="checkbox"]'));
+  function loadState() {
+    var saved = {};
+    try { saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}') || {}; } catch (_) {}
+    cbs.forEach(function (cb) {
+      if (saved[cb.id] === true) cb.checked = true;
+      cb.parentElement.classList.toggle('done', cb.checked);
+    });
+  }
+  function saveState() {
+    var obj = {};
+    cbs.forEach(function (cb) { obj[cb.id] = cb.checked; });
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(obj)); } catch (_) {}
+  }
+  function updateProgress() {
+    var done = 0;
+    cbs.forEach(function (cb) {
+      cb.parentElement.classList.toggle('done', cb.checked);
+      if (cb.checked) done++;
+    });
+    var total = cbs.length || 1;
+    var pct = Math.round((done / total) * 100);
+    var pt = document.getElementById('progText');
+    var pb = document.getElementById('progBar');
+    if (pt) pt.textContent = done + ' / ' + cbs.length + ' tasks (' + pct + '%)';
+    if (pb) pb.style.width = pct + '%';
+
+    document.querySelectorAll('section[data-phase]').forEach(function (sec) {
+      var p = sec.getAttribute('data-phase');
+      var pCbs = sec.querySelectorAll('ul.tasks input[type="checkbox"]');
+      var pDone = 0;
+      pCbs.forEach(function (c) { if (c.checked) pDone++; });
+      var el = document.querySelector('[data-phase-prog="' + p + '"]');
+      if (el) el.textContent = pDone + ' / ' + pCbs.length;
+    });
+  }
+
+  cbs.forEach(function (cb) {
+    cb.addEventListener('change', function () {
+      saveState();
+      updateProgress();
+    });
+  });
+
+  var resetBtn = document.getElementById('resetBtn');
+  if (resetBtn) {
+    resetBtn.addEventListener('click', function () {
+      if (!confirm('Reset all phase checklist items?')) return;
+      cbs.forEach(function (cb) { cb.checked = false; });
+      saveState();
+      updateProgress();
+    });
+  }
+
+  // PHP Matrix filter buttons
+  document.querySelectorAll('#phpFilters .f-btn').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      document.querySelectorAll('#phpFilters .f-btn').forEach(function (b) { b.classList.remove('active'); });
+      btn.classList.add('active');
+      var f = btn.getAttribute('data-f');
+      document.querySelectorAll('#phpMatrix tbody tr').forEach(function (tr) {
+        tr.style.display = (f === 'all' || tr.getAttribute('data-cat') === f) ? '' : 'none';
+      });
+    });
+  });
+
+  loadState();
+  updateProgress();
+})();
+</script>
+</body>
+</html>

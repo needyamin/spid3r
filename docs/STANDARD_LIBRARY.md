@@ -9,7 +9,7 @@ Standard library natives signal failure in one of three documented ways:
 
 | Failure mode | Meaning | Builtins |
 |---|---|---|
-| **`result`** (`ok(v)` / `err(msg)`) | Expected operational, filesystem, process, network, database, or binary-decoding failure that callers handle explicitly (`.is_ok()`, `.unwrap()`, `.unwrap_or(...)`). | **Files & env:** `read_file`, `write_file`, `write_file_atomic`, `read_bytes`, `write_bytes`, `rename`, `copy_file`, `file_size`, `file_mtime`, `list_dir`, `file_delete`, `remove_file`, `dir_create`, `dir_remove`, `cwd`, `exe_path`, `chdir`, `env_set` · **Process & entropy:** `spawn_process`, `exec_capture`, `random_bytes` · **Codecs & compression:** `read_csv`, `parse_csv`, `deflate`, `inflate`, `gzip_compress`, `gunzip`, `zlib_compress`, `unzlib`, `zip_list`, `zip_read`, `msgpack_decode`, `cbor_decode`, `pb_decode`, `png_decode`, `wav_decode`, `tz_info`, `jwt_verify`, `bytes.to_string` · **Network & DB:** `tcp_*`, `udp_*`, `http_*`, `ws_*`, `db_*`, `smtp_*`, `ftp_*` |
+| **`result`** (`ok(v)` / `err(msg)`) | Expected operational, filesystem, process, network, database, or binary-decoding failure that callers handle explicitly (`.is_ok()`, `.unwrap()`, `.unwrap_or(...)`). | **Files & env:** `read_file`, `write_file`, `write_file_atomic`, `read_bytes`, `write_bytes`, `rename`, `copy_file`, `file_size`, `file_mtime`, `fs_stat`, `list_dir`, `file_delete`, `remove_file`, `dir_create`, `dir_remove`, `cwd`, `exe_path`, `chdir`, `env_set`, `file_open`..`file_close` · **Process & entropy:** `spawn_process`, `exec_capture`, `exec_shell`, `random_bytes` · **Codecs & compression:** `read_csv`, `parse_csv`, `deflate`, `inflate`, `gzip_compress`, `gunzip`, `zlib_compress`, `unzlib`, `zip_list`, `zip_read`, `msgpack_decode`, `cbor_decode`, `pb_decode`, `png_decode`, `wav_decode`, `tz_info`, `jwt_verify`, `bytes.to_string` · **Network & DB:** `tcp_*`, `udp_*`, `http_*`, `ws_*`, `db_*`, `smtp_*`, `ftp_*` |
 | **`option`** (`some(v)` / `none`) | Lookup or non-blocking probe with a normal "absent" outcome (`.is_some()`, `.unwrap()`, `.unwrap_or(...)`). | `env`, `regex_find`, `channel.try_recv` |
 | **`throws`** (catchable via `try`/`catch`) | Programmer error, invalid text/syntax/pattern/encoding, missing map key, arity/type mismatch, or security policy denial. | `json_parse`, `json_write`, `toml_parse`, `int`, `float`, `base64_decode`, `base64_url_decode`, `hex_decode`, `base32_decode`, `regex_match`, `regex_find` (bad pattern), `regex_replace` (bad pattern), `clamp`, `jwt_sign` (empty secret), `assert`, `assert_eq`, `map.get` / `m["k"]` (missing key), wrong argument count/type |
 | **`infallible`** | Always returns a plain value for valid argument types. | `bytes.to_hex`, `is_dir`, `is_file`, `file_exists`, `sha256`, `sha512`, `now`, `now_ms`, `now_us`, `now_ns`, `unix_time`, `unix_ms`, `path_join`, `basename`, `dirname`, `path_ext` |
@@ -43,7 +43,7 @@ policy covers `db_open`, `tcp_recv_to_file` and `tcp_send_file`.
 | Function | Description |
 |---|---|
 | `read_file(path)` | Read a text file; returns `Result` (`ok(text)` / `err(msg)`). |
-| `write_file(path, text[, opts])` | Write a text file; returns `Result` (`ok(null)` / `err(msg)`). Optional 3rd `opts` map supports `"eol"` (`"crlf"`, `"lf"`, or `"native"`) and `"executable"` (`bool`, sets execute bits on Unix). |
+| `write_file(path, text[, opts])` | Write a text file; returns `Result` (`ok(null)` / `err(msg)`). Optional 3rd `opts` map supports `"eol"` (`"crlf"`, `"lf"`, or `"native"`), `"executable"` (`bool`, sets execute bits on Unix), and `"append"` (`bool`). |
 | `read_bytes(path)` | Read a binary file; returns `Result` (`ok(bytes)` / `err(msg)`). |
 | `write_bytes(path, bytes)` | Write a `bytes` buffer to a file; returns `Result` (`ok(null)` / `err(msg)`). |
 | `write_file_atomic(path, text[, opts])` | Durable save: write to a temp file in the same directory, then rename it over `path`. Accepts the same optional `opts` map (`"eol"`, `"executable"`) as `write_file`; returns `Result` (`ok(null)` / `err(msg)`). |
@@ -65,6 +65,26 @@ policy covers `db_open`, `tcp_recv_to_file` and `tcp_send_file`.
 | `env(name)` | Read an environment variable as an `option` (`some(value)` / `none`). |
 | `env_set(name, value)` | Set an environment variable for `env()` and subsequently spawned processes; `ok(null)` / `err(msg)` for a name containing `=` or NUL. Process-global (deny the Environment capability to block it in embeds). |
 | `args()` | The arguments passed to the program: everything after the script path on the `spid3r run` or `spid3r gui` command line. |
+
+### Streaming File Handles
+
+For large or binary files that should not be buffered whole, `src/stdlib/file.rs` provides 11 opaque `i64` handle natives (capped at 1,024 simultaneously open handles). Every function returns `ok(...)` / `err(msg)`, and `file_open` enforces `security.basedir` and rejects reserved Windows device names:
+
+| Function | Description |
+|---|---|
+| `file_open(path[, mode])` | Open a file handle (`"r"`/`"rb"`, `"w"`/`"wb"`, `"a"`/`"ab"`, `"r+"`, `"w+"`, `"a+"`; default `"r"`); returns `ok(handle_id)`. |
+| `file_read(id, max_bytes)` | Read up to `max_bytes` (cap 64 MiB); returns `ok(bytes)` (empty `bytes` at EOF). |
+| `file_read_line(id)` | Read one LF/CRLF-trimmed line (cap 8 MiB); returns `ok(string)` or `ok(null)` at EOF. |
+| `file_write(id, text_or_bytes)` | Write a `string` or `bytes` buffer; returns `ok(bytes_written)`. |
+| `file_seek(id, pos[, whence])` | Seek within the file (`whence`: `"start"`/`0`, `"cur"`/`1`, `"end"`/`2`, default `"start"`); returns `ok(new_pos)`. |
+| `file_tell(id)` | Current byte offset as `ok(pos)`. |
+| `file_flush(id)` | Flush OS write buffers; returns `ok(true)`. |
+| `file_fsync(id)` | Sync file data to disk; returns `ok(true)`. |
+| `file_lock(id[, exclusive])` | Acquire an OS file lock (`exclusive` defaults to `true`; `LockFileEx` on Windows, `flock` on Unix); returns `ok(true)`. |
+| `file_unlock(id)` | Release an OS file lock; returns `ok(true)`. |
+| `file_close(id)` | Close an open file handle; returns `ok(true)`. |
+
+Higher-level wrappers (`FileInfo`, `walk_dir`, `glob`, `temp_dir`, `temp_file`, and streaming `FileLines` / `file_lines(path)`) live in `import "fs";` (`stdlib/fs.matrix`).
 
 ### Lexical path helpers
 
@@ -97,7 +117,7 @@ name, not an extension (`path_ext(".gitignore")` = `""`).
 
 | Function | Clock Type | Description |
 |---|---|---|
-| `now()` / `now_ms()` / `elapsed_ms()` | Monotonic | Millisecond timestamp starting at 0 from the process's first monotonic call. NOT a wall clock — a date built from `now()` is 1970; use `unix_time()` for the date. All three share one origin, so `now_ms() - now()` is 0 at the same instant. |
+| `now()` / `now_ms()` / `now_us()` / `now_ns()` / `elapsed_ms()` | Monotonic | Monotonic timestamp starting at 0 from the process's first monotonic call (`now()` / `now_ms()` / `elapsed_ms()` in milliseconds, `now_us()` in microseconds, `now_ns()` in nanoseconds). NOT a wall clock — a date built from `now()` is 1970; use `unix_time()` for the date. |
 | `unix_time()` | Wall clock | Current Unix epoch timestamp in whole seconds (`int`). |
 | `unix_ms()` | Wall clock | Current Unix epoch timestamp in milliseconds (`int`). |
 | `sleep_ms(n)` | Timer | Sleep for `n` milliseconds (yields the task). |
@@ -107,6 +127,24 @@ name, not an extension (`path_ext(".gitignore")` = `""`).
 | `yield()` | Scheduler | Cooperatively yield the current task to the scheduler. |
 | `task_count()` | Number of live scheduler tasks. |
 | `task.cancel()` (task method) | Request cancellation: the task stops at its next cancellation point (instruction boundary in the VM, statement boundary in the tree engine, loop poll every 2048 iterations in the native backend, or a channel wait) and its result becomes the error "task cancelled". Returns `true` when the request was accepted (the task was still running), `false` when it had already finished. `task.status()` reports `"cancelled"`. |
+
+### Monotonic Timers & Kernel Event Loop
+
+Monotonic timers (`src/stdlib/timer.rs`) and the kernel-backed I/O + timer event loop (`epoll` on Linux, `kqueue` on macOS, `WSAPoll` on Windows; `src/stdlib/eventloop.rs`):
+
+| Function | Description |
+|---|---|
+| `after_ms(delay_ms)` | Schedule a one-shot monotonic timer; returns `timer_id`. |
+| `every_ms(interval_ms)` | Schedule a repeating monotonic timer; returns `timer_id`. |
+| `timer_cancel(id)` | Cancel a pending timer (`true` if it was active). |
+| `timer_pending(id)` | Return `true` if timer `id` is still active. |
+| `timer_check()` | Pop and return a `list` of expired unwatched timer IDs. |
+| `on_readable(sock_id, cb)` | Register a readable callback `cb(sock_id)` on the event loop. |
+| `on_writable(sock_id, cb)` | Register a writable callback `cb(sock_id)` on the event loop. |
+| `on_timer(timer_id, cb)` | Bind timer `timer_id` to fire `cb(timer_id)` on the event loop. |
+| `event_loop_unwatch(sock_id)` | Unregister socket watchers for `sock_id`. |
+| `event_loop_run()` | Run the event loop until `event_loop_stop()` or no watchers remain. |
+| `event_loop_stop()` | Signal `event_loop_run()` to stop cleanly. |
 
 ## Math & numbers
 
