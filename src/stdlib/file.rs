@@ -935,6 +935,7 @@ mod fs_watch_impl {
             self.cv.notify_all();
         }
 
+        #[allow(dead_code)]
         fn set_backend_error(&self, msg: String) {
             let mut st = self.state.lock().unwrap();
             if !st.closed && st.backend_err.is_none() {
@@ -2162,7 +2163,7 @@ mod fs_watch_impl {
         } else {
             O_RDONLY
         };
-        let register_vnode = |kq_raw: i32, p: &Path| -> Option<FdCloser> {
+        let register_vnode = move |kq_raw: i32, p: &Path| -> Option<FdCloser> {
             let cstr = CString::new(p.as_os_str().as_bytes()).ok()?;
             // SAFETY: `cstr` is NUL-terminated and opens node for vnode event monitoring.
             let fd = unsafe { open(cstr.as_ptr(), open_flag) };
@@ -2227,6 +2228,9 @@ mod fs_watch_impl {
                         let e = std::io::Error::last_os_error();
                         if n < 0 && e.kind() == std::io::ErrorKind::Interrupted {
                             continue;
+                        }
+                        if n < 0 {
+                            shared_thread.set_backend_error(format!("kevent failed: {}", e));
                         }
                         break;
                     }
