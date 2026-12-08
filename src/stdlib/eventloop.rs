@@ -612,7 +612,7 @@ fn loop_thread_main(rx: Receiver<LoopCmd>) {
 }
 
 #[cfg(target_os = "macos")]
-mod kqueue_sys {
+pub(crate) mod kqueue_sys {
     use std::ffi::c_void;
     #[repr(C)]
     #[derive(Clone, Copy)]

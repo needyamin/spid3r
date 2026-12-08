@@ -1994,6 +1994,11 @@ mod fs_watch_impl {
         const NOTE_ATTRIB: u32 = 0x0008;
         const NOTE_RENAME: u32 = 0x0020;
 
+        #[cfg(target_os = "macos")]
+        use crate::stdlib::eventloop::kqueue_sys::{kevent, kqueue, Kevent as KEvent};
+
+        #[cfg(not(target_os = "macos"))]
+        #[allow(dead_code)]
         #[repr(C)]
         #[derive(Clone, Copy)]
         struct KEvent {
@@ -2005,12 +2010,15 @@ mod fs_watch_impl {
             udata: *mut std::ffi::c_void,
         }
 
+        #[cfg(not(target_os = "macos"))]
+        #[allow(dead_code)]
         #[repr(C)]
         struct Timespec {
             tv_sec: isize,
             tv_nsec: isize,
         }
 
+        #[cfg(not(target_os = "macos"))]
         extern "C" {
             fn kqueue() -> i32;
             fn kevent(
@@ -2021,6 +2029,9 @@ mod fs_watch_impl {
                 nevents: i32,
                 timeout: *const Timespec,
             ) -> i32;
+        }
+
+        extern "C" {
             fn open(
                 path: *const std::os::raw::c_char,
                 oflag: std::os::raw::c_int,
@@ -3023,6 +3034,9 @@ pub(crate) mod pty_os {
         }
 
         extern "C" {
+            #[cfg(target_os = "macos")]
+            fn _NSGetEnviron() -> *mut *mut *mut c_char;
+            #[cfg(not(target_os = "macos"))]
             static mut environ: *mut *mut c_char;
             fn posix_openpt(flags: c_int) -> c_int;
             fn grantpt(fd: c_int) -> c_int;
@@ -3329,7 +3343,14 @@ pub(crate) mod pty_os {
                             _exit(127);
                         }
                     }
-                    environ = env_ptrs.as_mut_ptr();
+                    #[cfg(target_os = "macos")]
+                    {
+                        *_NSGetEnviron() = env_ptrs.as_mut_ptr();
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        environ = env_ptrs.as_mut_ptr();
+                    }
                     execvp(cmd_c.as_ptr(), argv_ptrs.as_ptr());
                     _exit(127);
                 }
