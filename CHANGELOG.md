@@ -2,6 +2,22 @@
 
 All notable user-visible and security-relevant changes to the Spid3r language toolchain are documented in this file.
 
+## v1.7.1 (2026-12-09)
+
+### Stdlib Expansion (`310` Natives), Native FFI / Self-Host Fixes, Interactive PTY, `fs_watch`, Binary Networking & Async GUI
+- **Native FFI & Self-Host Fixes (`src/native/`, `src/semantic/mod.rs`, `src/vm/mod.rs`, `src/interpreter/mod.rs`, `selfhost/`):**
+  - Preserved opaque `Value::Ptr` / `TAG_PTR` representation across `tree`, `vm`, `native`, and `selfhost/` (`spid3r_ptr_slot_set`, null checks `p == null`, strict non-integer pointer validation).
+  - Fixed AOT `fn` scalar call fallbacks, `void` `extern fn` return checks, aliased `extern fn` linking (`link_name`), object link arguments on MSVC/GNU/Apple toolchains, and string hook dispatch across engines.
+- **Interactive Subprocesses, PTY & Filesystem Watcher (`src/stdlib/proc.rs`, `src/stdlib/file.rs`):**
+  - Added streaming subprocess handles (`proc_spawn`..`proc_close`) and cross-platform pseudo-terminal support (`pty: true`, `proc_resize`) backed by Windows ConPTY and POSIX PTY (`_NSGetEnviron()` on macOS).
+  - Added native recursive filesystem watcher (`fs_watch`, `fs_watch_poll`, `fs_watch_close`, capped at `64` watches) using `ReadDirectoryChangesW` (Windows), `inotify` (Linux), and race-free `kqueue` (macOS/BSD) with ignore globbing and debouncing.
+- **Binary Networking, DNS, UDS, HTTP Range & Vetted TLS / Hashing (`src/stdlib/net.rs`, `src/stdlib/kdf.rs`, `src/value/collections/misc.rs`, `stdlib/http.matrix`):**
+  - Added `dns_lookup`, `tcp_read_bytes`/`tcp_write_bytes`, `tcp_shutdown`, `tcp_set_nodelay`, `udp_recv_bytes`, `udp_set_timeout`, HTTP Unix domain socket (`unix_socket`), `timeout_ms`, streaming `out_file`, and HTTP `206` / `416` `http_serve_static` range responses.
+  - Audited TLS transport options (`min_protocol`, `client_pkcs12`, `tls_peer_cert`), added NIST SHA-384, HMAC-SHA512, RFC 5869 `hkdf_sha256`, and `bytes.zeroize()`.
+- **Async GUI IPC, Generators, Scheduler & CI Parity (`src/gui/`, `src/sched/mod.rs`, `src/vm/`, `stdlib/gen.matrix`, `tests/`):**
+  - Added bidirectional async GUI IPC (`gui_ipc_handle`), in-memory `gui_blob_put` bridge, `spid3r://app/` `206` range serving, and opt-in capture controls, plus generator/DX improvements and scheduler `live_tasks` race fix.
+  - Fixed `--no-default-features` CI test gating across integration suites and macOS `kqueue` / `extern "C"` FFI portability.
+
 ## v1.7.0 (2026-12-08)
 
 ### Production Stdlib Hardening, Real-Server DB/TLS Interop, SPL Additions & Full-Stack Docker Verification

@@ -4,7 +4,7 @@
 
 ⚡ One Frontend. Four Backends. Zero Runtime Dependencies.
 
-[![Version](https://img.shields.io/badge/version-1.7.0-6f42c1)](https://github.com/needyamin/spid3r/releases)
+[![Version](https://img.shields.io/badge/version-1.7.1-6f42c1)](https://github.com/needyamin/spid3r/releases)
 [![Backends](https://img.shields.io/badge/backends-4-3366cc)](#%EF%B8%8F-architecture--backends)
 [![Dependencies](https://img.shields.io/badge/core%20deps-0-brightgreen)](#-install)
 [![Stdlib](https://img.shields.io/badge/stdlib-30%20modules%20·%20310%20natives-brightgreen)](#-quick-start--language)

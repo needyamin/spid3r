@@ -1,7 +1,7 @@
 # Spid3r Enterprise Readiness Evidence Table (`plan1.html` Phase 5 / H1)
 
 > **Date (UTC):** 2026-12-07
-> **Baseline:** `spid3r` Stage 0 (`v1.7.0`, Phase 7 release gates verified) · LLVM `23.1.0` · `30` embedded stdlib modules & `280` built-in stdlib natives · `49` `spid3r.ini` keys across `13` sections · `14` allowlisted `unsafe` files (`506` `unsafe` blocks, `526` `// SAFETY:` comments) · `100.0/100` Real-Server Docker Stdlib Suitability Scorecard.
+> **Baseline:** `spid3r` Stage 0 (`v1.7.1`, Phase 7 release gates verified) · LLVM `23.1.0` · `30` embedded stdlib modules & `310` built-in stdlib natives · `49` `spid3r.ini` keys across `13` sections · `14` allowlisted `unsafe` files (`579` `unsafe` blocks, `605` `// SAFETY:` comments) · `100.0/100` Real-Server Docker Stdlib Suitability Scorecard.
 > **Policy (GR-1):** Every pass count below was executed and observed on this repository; multi-OS / CI-only runs that require Linux/macOS GitHub Actions runners are marked **CI-Wired (Pending Runner Execution)** rather than claimed locally.
 
 ---
