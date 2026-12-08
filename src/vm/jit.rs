@@ -409,6 +409,7 @@ fn analyze_chunk(
                 | DecodedOp::JumpIfTrue
                 | DecodedOp::Loop
                 | DecodedOp::IncCmpJumpLocal
+                | DecodedOp::AddLocalIncCmpJump
                 | DecodedOp::IncMulCmpJumpLocal
                 | DecodedOp::CmpJumpLocal2
                 | DecodedOp::CmpJumpLocalConst
@@ -630,6 +631,15 @@ fn analyze_chunk(
                     return None;
                 }
             }
+            DecodedOp::AddLocalIncCmpJump => {
+                let lim_is_const = (inst.aux & 1) != 0;
+                if (inst.a as usize) >= depth || (inst.b as usize) >= depth {
+                    return None;
+                }
+                if !lim_is_const && (inst.c as usize) >= depth {
+                    return None;
+                }
+            }
             DecodedOp::IncMulCmpJumpLocal => {
                 if (inst.a as usize) >= depth || (inst.c as usize) >= depth {
                     return None;
@@ -666,6 +676,7 @@ fn analyze_chunk(
             DecodedOp::JumpIfFalse
             | DecodedOp::JumpIfTrue
             | DecodedOp::IncCmpJumpLocal
+            | DecodedOp::AddLocalIncCmpJump
             | DecodedOp::IncMulCmpJumpLocal
             | DecodedOp::CmpJumpLocal2
             | DecodedOp::CmpJumpLocalConst
@@ -715,6 +726,7 @@ fn is_supported_op(chunk: &Chunk, inst: super::decode::DecodedInst) -> bool {
         | DecodedOp::BinConstPush
         | DecodedOp::BinOpLocal2Set
         | DecodedOp::IncCmpJumpLocal
+        | DecodedOp::AddLocalIncCmpJump
         | DecodedOp::IncMulCmpJumpLocal
         | DecodedOp::CmpJumpLocal2
         | DecodedOp::CmpJumpLocalConst
@@ -808,6 +820,7 @@ fn stack_effect(inst: super::decode::DecodedInst) -> (usize, usize) {
         | DecodedOp::BinConstPush
         | DecodedOp::BinOpLocal2Set
         | DecodedOp::CmpJumpLocal2
+        | DecodedOp::AddLocalIncCmpJump
         | DecodedOp::CmpJumpLocalConst
         | DecodedOp::MulCmpJumpLocal3
         | DecodedOp::ModEqZeroJump
@@ -889,7 +902,7 @@ enum InlinedMethodArgs {
 #[cfg(feature = "native")]
 struct InlinedMethodPlan {
     pc: usize,
-    method: Arc<crate::value::VmFunc>,
+    method: OsrFnSnapshot,
     method_dec: Arc<DecodedChunk>,
     depths: Vec<Option<usize>>,
     max_slots: usize,
@@ -898,6 +911,55 @@ struct InlinedMethodPlan {
     args: InlinedMethodArgs,
     /// `(method_name_cidx, outer_hoisted_jit_slot)`
     field_map: Vec<(u16, u16)>,
+}
+
+/// Immutable, lock-free function metadata snapshot for Tier-1 OSR lowering (`p7_5`).
+/// Carries no `VmFunc`/`FastMutex` handles so background compilation stays isolated.
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+#[derive(Clone)]
+pub struct OsrFnSnapshot {
+    pub func_ptr: usize,
+    pub arity: usize,
+    pub min_arity: usize,
+    pub own_upvalues: u8,
+    pub has_upvalues: bool,
+    pub chunk: Arc<Chunk>,
+}
+
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+impl OsrFnSnapshot {
+    #[inline]
+    pub fn from_vm_func(f: &crate::value::VmFunc, ptr: usize) -> Self {
+        Self {
+            func_ptr: ptr,
+            arity: f.arity,
+            min_arity: f.min_arity,
+            own_upvalues: f.own_upvalues,
+            has_upvalues: !f.upvalues.is_empty(),
+            chunk: Arc::clone(&f.chunk),
+        }
+    }
+}
+
+/// Cached monomorphic invoke target `(class_id, fn_snapshot, field_map)`.
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub type OsrInvokeTarget = (
+    u64,
+    OsrFnSnapshot,
+    Arc<std::collections::HashMap<String, usize>>,
+);
+
+/// Map of `(local_slot, method_const_idx)` to resolved `OsrInvokeTarget`.
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub type OsrInvokesMap = crate::value::collections::FxHashMap<(u16, u16), OsrInvokeTarget>;
+
+/// Snapshot of resolved globals, receiver method targets, and field slots for async background OSR (`p7_5`).
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+#[derive(Clone)]
+pub struct BgOsrSnapshot {
+    pub globals: crate::value::collections::FxHashMap<u16, OsrFnSnapshot>,
+    pub invokes: OsrInvokesMap,
+    pub fields: crate::value::collections::FxHashMap<(u16, u16), (u64, u16)>,
 }
 
 #[cfg(feature = "native")]
@@ -1777,6 +1839,40 @@ fn emit_ir_body(
                 b.position_at_end(taken_bb);
                 emit_jump(b, pc, inst.d as usize, depth - pops, &mut make_deopt_bb);
             }
+            DecodedOp::AddLocalIncCmpJump => {
+                let sum_s = inst.a as usize;
+                let idx_s = inst.b as usize;
+                let lim_is_const = (inst.aux & 1) != 0;
+                let is_jtrue = (inst.aux & 2) != 0;
+                let cmp = CmpKind::from_u8(inst.aux >> 2);
+                let deopt_bb = make_deopt_bb(b, orig_ip, depth, pc_restore(pc));
+                b.position_at_end(bb);
+                guard_local_int(b, sum_s, deopt_bb);
+                guard_local_int(b, idx_s, deopt_bb);
+                let lim_val = if lim_is_const {
+                    b.const_i64(dec.int_consts[inst.c as usize])
+                } else {
+                    let lc = inst.c as usize;
+                    guard_local_int(b, lc, deopt_bb);
+                    b.load_i64(slot_vals[lc])
+                };
+                let cur_s = b.load_i64(slot_vals[sum_s]);
+                let cur_i = b.load_i64(slot_vals[idx_s]);
+                let next_s = emit_i64_binop(b, BinKind::Add, cur_s, cur_i, deopt_bb);
+                let next_i = emit_i64_binop(b, BinKind::Add, cur_i, b.const_i64(1), deopt_bb);
+                b.store(next_s, slot_vals[sum_s]);
+                b.store(next_i, slot_vals[idx_s]);
+                let c = emit_i64_cmp(b, cmp, next_i, lim_val);
+                let take = if is_jtrue {
+                    c
+                } else {
+                    b.icmp(ICmp::Eq, c, b.const_i1(false))
+                };
+                let taken_bb = b.append_block(func, "aicj_t");
+                b.cond_br(take, taken_bb, pc_blocks[next_pc].unwrap());
+                b.position_at_end(taken_bb);
+                emit_jump(b, pc, inst.d as usize, depth, &mut make_deopt_bb);
+            }
             DecodedOp::IncMulCmpJumpLocal => {
                 let slot = inst.a as usize;
                 let step = dec.int_consts[inst.b as usize];
@@ -2535,6 +2631,18 @@ pub fn compile_chunk(
     arity: usize,
     code_cache_mb: usize,
 ) -> Option<Arc<CompiledJitFn>> {
+    compile_chunk_inner(chunk, dec, fn_name, arity, code_cache_mb, false)
+}
+
+#[cfg(feature = "native")]
+fn compile_chunk_inner(
+    chunk: &Chunk,
+    dec: &DecodedChunk,
+    fn_name: Option<&str>,
+    arity: usize,
+    code_cache_mb: usize,
+    from_bg: bool,
+) -> Option<Arc<CompiledJitFn>> {
     use crate::native::llvm::orc;
 
     if !orc::is_available() {
@@ -2548,10 +2656,14 @@ pub fn compile_chunk(
 
     let mut deopt_points: Vec<JitDeoptPoint> = Vec::new();
 
-    // Release active GC participation during LLVM ORC IR/machine-code compile
-    // (pure Rust/LLVM work with zero Spid3r Value/Arc mutation) so a compiling
-    // worker never delays cooperative STW cycle collection on sibling threads.
-    let _gc_blocked = crate::sched::enter_blocked();
+    // Release active GC participation during LLVM ORC IR/machine-code compile on
+    // the executing VM/worker thread (pure Rust/LLVM work with zero Value/Arc mutation)
+    // so compiling never delays cooperative STW cycle collection on sibling workers.
+    let _gc_blocked = if from_bg {
+        None
+    } else {
+        Some(crate::sched::enter_blocked())
+    };
     let native = match orc::compile_module(base_name, est_bytes, code_cache_mb, |b, sym| {
         let ptr_ty = b.ty_ptr();
         let i64_ty = b.ty_i64();
@@ -2818,6 +2930,54 @@ where
     FI: Fn(u16, u16) -> Option<(u64, Arc<crate::value::VmFunc>, Arc<crate::value::VmClass>)>,
     FF: Fn(u16, u16) -> Option<(u64, u16)>,
 {
+    compile_osr_loop_inner(
+        chunk,
+        dec,
+        header_pc,
+        header_depth,
+        code_cache_mb,
+        false,
+        |gidx| {
+            lookup_global(gidx).map(|f| OsrFnSnapshot::from_vm_func(&f, Arc::as_ptr(&f) as usize))
+        },
+        |slot, cidx| {
+            lookup_invoke0(slot, cidx).map(|(cid, f, cls)| {
+                (
+                    cid,
+                    OsrFnSnapshot::from_vm_func(&f, Arc::as_ptr(&f) as usize),
+                    Arc::new(cls.slot_index.clone()),
+                )
+            })
+        },
+        lookup_field,
+    )
+}
+
+#[cfg(feature = "native")]
+#[allow(clippy::too_many_arguments)]
+fn compile_osr_loop_inner<FG, FI, FF>(
+    chunk: &Chunk,
+    dec: &DecodedChunk,
+    header_pc: usize,
+    header_depth: usize,
+    code_cache_mb: usize,
+    from_bg: bool,
+    lookup_global: FG,
+    lookup_invoke0: FI,
+    lookup_field: FF,
+) -> Option<Arc<CompiledOsrLoop>>
+where
+    FG: Fn(u16) -> Option<OsrFnSnapshot>,
+    FI: Fn(
+        u16,
+        u16,
+    ) -> Option<(
+        u64,
+        OsrFnSnapshot,
+        Arc<std::collections::HashMap<String, usize>>,
+    )>,
+    FF: Fn(u16, u16) -> Option<(u64, u16)>,
+{
     use crate::native::llvm::orc;
 
     if !orc::is_available() || header_depth > MAX_JIT_SLOTS || header_pc >= dec.insts.len() {
@@ -2835,6 +2995,7 @@ where
                 | DecodedOp::JumpIfTrue
                 | DecodedOp::Loop
                 | DecodedOp::IncCmpJumpLocal
+                | DecodedOp::AddLocalIncCmpJump
                 | DecodedOp::IncMulCmpJumpLocal
                 | DecodedOp::CmpJumpLocal2
                 | DecodedOp::CmpJumpLocalConst
@@ -2893,6 +3054,7 @@ where
                 | DecodedOp::JumpIfTrue
                 | DecodedOp::Loop
                 | DecodedOp::IncCmpJumpLocal
+                | DecodedOp::AddLocalIncCmpJump
                 | DecodedOp::IncMulCmpJumpLocal
                 | DecodedOp::CmpJumpLocal2
                 | DecodedOp::CmpJumpLocalConst
@@ -2911,7 +3073,7 @@ where
         pc: usize,
         argc: u8,
         gidx: u16,
-        func: Arc<crate::value::VmFunc>,
+        func: OsrFnSnapshot,
         dec: Arc<DecodedChunk>,
         analysis: Analysis,
     }
@@ -2980,7 +3142,7 @@ where
                     if callee.arity != argc
                         || callee.min_arity != argc
                         || callee.own_upvalues != 0
-                        || !callee.upvalues.is_empty()
+                        || callee.has_upvalues
                     {
                         return None;
                     }
@@ -3004,7 +3166,7 @@ where
                     pre_callee_spans.push((gg_pc, pc, gidx));
                     push_guard(JitEntryGuard::GlobalVFunc {
                         gidx,
-                        func_ptr: Arc::as_ptr(&callee) as usize,
+                        func_ptr: callee.func_ptr,
                     });
                     inl_globals.push(InlGlobalInfo {
                         pc,
@@ -3086,7 +3248,7 @@ where
         obj_slot: u16,
         args: InlinedMethodArgs,
         class_id: u64,
-        method: Arc<crate::value::VmFunc>,
+        method: OsrFnSnapshot,
         method_dec: Arc<DecodedChunk>,
         depths: Vec<Option<usize>>,
         max_slots: usize,
@@ -3160,7 +3322,7 @@ where
                     if callee.arity != 1
                         || callee.min_arity != 1
                         || callee.own_upvalues != 0
-                        || !callee.upvalues.is_empty()
+                        || callee.has_upvalues
                     {
                         return None;
                     }
@@ -3183,7 +3345,7 @@ where
                     }
                     push_guard(JitEntryGuard::GlobalVFunc {
                         gidx: ins.a,
-                        func_ptr: Arc::as_ptr(&callee) as usize,
+                        func_ptr: callee.func_ptr,
                     });
                     inl_globals.push(InlGlobalInfo {
                         pc,
@@ -3211,11 +3373,11 @@ where
                     pre_invoke_sites.iter().find(|&&(_, p, _, _)| p == pc)?;
                 if !pending_methods.iter().any(|m| m.pc == pc) {
                     let expected_arity = (argc as usize) + 1;
-                    let (class_id, method, class) = lookup_invoke0(obj_slot, ins.a)?;
+                    let (class_id, method, slot_index) = lookup_invoke0(obj_slot, ins.a)?;
                     if method.arity != expected_arity
                         || method.min_arity != expected_arity
                         || method.own_upvalues != 0
-                        || !method.upvalues.is_empty()
+                        || method.has_upvalues
                     {
                         return None;
                     }
@@ -3229,7 +3391,7 @@ where
                         &method.chunk,
                         &method_dec,
                         expected_arity,
-                        &|fname| class.slot_index.get(fname).map(|&idx| idx as u16),
+                        &|fname| slot_index.get(fname).map(|&idx| idx as u16),
                     )?;
                     let receiver_pos = depth.checked_sub(expected_arity)?;
                     pending_methods.push(PendingMethod {
@@ -3262,11 +3424,11 @@ where
                     mark_r(ins.d as usize, &mut read_mask);
                 }
                 if !pending_methods.iter().any(|m| m.pc == pc) {
-                    let (class_id, method, class) = lookup_invoke0(ins.a, ins.b)?;
+                    let (class_id, method, slot_index) = lookup_invoke0(ins.a, ins.b)?;
                     if method.arity != expected_arity
                         || method.min_arity != expected_arity
                         || method.own_upvalues != 0
-                        || !method.upvalues.is_empty()
+                        || method.has_upvalues
                     {
                         return None;
                     }
@@ -3280,7 +3442,7 @@ where
                         &method.chunk,
                         &method_dec,
                         expected_arity,
-                        &|fname| class.slot_index.get(fname).map(|&idx| idx as u16),
+                        &|fname| slot_index.get(fname).map(|&idx| idx as u16),
                     )?;
                     pending_methods.push(PendingMethod {
                         pc,
@@ -3401,6 +3563,23 @@ where
                     mark_int_req(ins.c as usize, &mut int_req_mask);
                 }
             }
+            DecodedOp::AddLocalIncCmpJump => {
+                let lim_is_const = (ins.aux & 1) != 0;
+                if (ins.a as usize) >= depth || (ins.b as usize) >= depth {
+                    return None;
+                }
+                mark_r(ins.a as usize, &mut read_mask);
+                mark_w(ins.a as usize, &mut write_mask);
+                mark_r(ins.b as usize, &mut read_mask);
+                mark_w(ins.b as usize, &mut write_mask);
+                if !lim_is_const {
+                    if (ins.c as usize) >= depth {
+                        return None;
+                    }
+                    mark_r(ins.c as usize, &mut read_mask);
+                    mark_int_req(ins.c as usize, &mut int_req_mask);
+                }
+            }
             DecodedOp::IncMulCmpJumpLocal => {
                 if (ins.a as usize) >= depth || (ins.c as usize) >= depth {
                     return None;
@@ -3447,6 +3626,7 @@ where
             DecodedOp::JumpIfFalse
             | DecodedOp::JumpIfTrue
             | DecodedOp::IncCmpJumpLocal
+            | DecodedOp::AddLocalIncCmpJump
             | DecodedOp::IncMulCmpJumpLocal
             | DecodedOp::CmpJumpLocal2
             | DecodedOp::CmpJumpLocalConst
@@ -3557,7 +3737,11 @@ where
         .unwrap_or_default();
     let mut deopt_points: Vec<JitDeoptPoint> = Vec::new();
 
-    let _gc_blocked = crate::sched::enter_blocked();
+    let _gc_blocked = if from_bg {
+        None
+    } else {
+        Some(crate::sched::enter_blocked())
+    };
     let native = match orc::compile_module("osr", est_bytes, code_cache_mb, |b, sym| {
         let ptr_ty = b.ty_ptr();
         let i64_ty = b.ty_i64();
@@ -3573,7 +3757,7 @@ where
         let mut emitted_by_ptr: Vec<(usize, orc::IrVal)> = Vec::new();
         let mut inlined_global_ir: Vec<InlinedGlobalIr> = Vec::new();
         for (idx, ig) in inl_globals.iter().enumerate() {
-            let fptr = Arc::as_ptr(&ig.func) as usize;
+            let fptr = ig.func.func_ptr;
             let callee_fn =
                 if let Some(&(_, existing)) = emitted_by_ptr.iter().find(|&&(p, _)| p == fptr) {
                     existing
@@ -3673,6 +3857,145 @@ where
         deopt_points,
         guards,
     }))
+}
+
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+enum BgJitJob {
+    Chunk {
+        chunk: Arc<Chunk>,
+        dec: Arc<DecodedChunk>,
+        fn_name: Option<String>,
+        arity: usize,
+        code_cache_mb: usize,
+    },
+    Osr {
+        chunk: Arc<Chunk>,
+        dec: Arc<DecodedChunk>,
+        header_pc: usize,
+        header_depth: usize,
+        code_cache_mb: usize,
+        snap: BgOsrSnapshot,
+    },
+}
+
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+fn bg_jit_sender() -> Option<&'static std::sync::mpsc::SyncSender<BgJitJob>> {
+    if !crate::native::llvm::orc::is_available() {
+        return None;
+    }
+    static TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<BgJitJob>> =
+        std::sync::OnceLock::new();
+    Some(TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<BgJitJob>(64);
+        let _ = std::thread::Builder::new()
+            .name("spid3r-jit-bg".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        BgJitJob::Chunk {
+                            chunk,
+                            dec,
+                            fn_name,
+                            arity,
+                            code_cache_mb,
+                        } => {
+                            if dec.jit.get().is_some() {
+                                continue;
+                            }
+                            let slot = match compile_chunk_inner(
+                                &chunk,
+                                &dec,
+                                fn_name.as_deref(),
+                                arity,
+                                code_cache_mb,
+                                true,
+                            ) {
+                                Some(compiled) => JitCacheSlot::Compiled(compiled),
+                                None => JitCacheSlot::Ineligible,
+                            };
+                            let _ = dec.jit.set(slot);
+                        }
+                        BgJitJob::Osr {
+                            chunk,
+                            dec,
+                            header_pc,
+                            header_depth,
+                            code_cache_mb,
+                            snap,
+                        } => {
+                            let Some(osr_cell) = dec.osr_slot(header_pc) else {
+                                continue;
+                            };
+                            if osr_cell.get().is_some() {
+                                continue;
+                            }
+                            let slot = match compile_osr_loop_inner(
+                                &chunk,
+                                &dec,
+                                header_pc,
+                                header_depth,
+                                code_cache_mb,
+                                true,
+                                |gidx| snap.globals.get(&gidx).cloned(),
+                                |obj_slot, name_cidx| {
+                                    snap.invokes.get(&(obj_slot, name_cidx)).cloned()
+                                },
+                                |obj_slot, name_cidx| {
+                                    snap.fields.get(&(obj_slot, name_cidx)).copied()
+                                },
+                            ) {
+                                Some(compiled) => OsrCacheSlot::Compiled(compiled),
+                                None => OsrCacheSlot::Ineligible,
+                            };
+                            let _ = osr_cell.set(slot);
+                        }
+                    }
+                }
+            });
+        tx
+    }))
+}
+
+/// Non-blocking enqueue for `JitMode::Auto` function compilation (`p7_5`).
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub fn enqueue_bg_chunk(
+    chunk: Arc<Chunk>,
+    dec: Arc<DecodedChunk>,
+    fn_name: Option<String>,
+    arity: usize,
+    code_cache_mb: usize,
+) {
+    if let Some(tx) = bg_jit_sender() {
+        let _ = tx.try_send(BgJitJob::Chunk {
+            chunk,
+            dec,
+            fn_name,
+            arity,
+            code_cache_mb,
+        });
+    }
+}
+
+/// Non-blocking enqueue for `JitMode::Auto` Loop-OSR compilation (`p7_5`).
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub fn enqueue_bg_osr(
+    chunk: Arc<Chunk>,
+    dec: Arc<DecodedChunk>,
+    header_pc: usize,
+    header_depth: usize,
+    code_cache_mb: usize,
+    snap: BgOsrSnapshot,
+) {
+    if let Some(tx) = bg_jit_sender() {
+        let _ = tx.try_send(BgJitJob::Osr {
+            chunk,
+            dec,
+            header_pc,
+            header_depth,
+            code_cache_mb,
+            snap,
+        });
+    }
 }
 
 #[cfg(test)]
@@ -4175,7 +4498,7 @@ fn main() {
             let compiled_osr_count = main_dec
                 .osr_entries
                 .iter()
-                .filter(|(_, cell)| matches!(cell.get(), Some(OsrCacheSlot::Compiled(_))))
+                .filter(|(_, _, cell)| matches!(cell.get(), Some(OsrCacheSlot::Compiled(_))))
                 .count();
             assert!(
                 compiled_osr_count >= 4,
@@ -4254,7 +4577,7 @@ fn main() {
             let compiled_osr = main_dec
                 .osr_entries
                 .iter()
-                .filter(|(_, cell)| matches!(cell.get(), Some(OsrCacheSlot::Compiled(_))))
+                .filter(|(_, _, cell)| matches!(cell.get(), Some(OsrCacheSlot::Compiled(_))))
                 .count();
             assert!(
                 compiled_osr >= 1,
@@ -4355,7 +4678,7 @@ fn main() {
             let compiled_osr = main_dec
                 .osr_entries
                 .iter()
-                .filter(|(_, cell)| matches!(cell.get(), Some(OsrCacheSlot::Compiled(_))))
+                .filter(|(_, _, cell)| matches!(cell.get(), Some(OsrCacheSlot::Compiled(_))))
                 .count();
             assert!(
                 compiled_osr >= 2,
@@ -4409,7 +4732,7 @@ fn main() {
             let compiled_osr = drive_dec
                 .osr_entries
                 .iter()
-                .filter(|(_, cell)| matches!(cell.get(), Some(OsrCacheSlot::Compiled(_))))
+                .filter(|(_, _, cell)| matches!(cell.get(), Some(OsrCacheSlot::Compiled(_))))
                 .count();
             assert!(
                 compiled_osr >= 1,

@@ -6304,46 +6304,54 @@ mod http_reactor {
         // (covers `http_text`, `http_json`, `http_html`, and `http_respond_json`).
         if status == 200 {
             if let Value::Map(m) = headers_val {
-                let guard = m.lock().unwrap();
-                if guard.entries.is_empty() {
-                    out.extend_from_slice(b"HTTP/1.1 200 OK\r\ncontent-type: ");
-                    out.extend_from_slice(default_ct);
-                    out.extend_from_slice(b"\r\ndate: ");
-                    with_cached_http_date(|d| out.extend_from_slice(d));
-                    out.extend_from_slice(b"\r\ncontent-length: ");
-                    push_usize_decimal(body.len(), out);
-                    out.extend_from_slice(if keep_alive {
-                        b"\r\nconnection: keep-alive\r\nserver: spid3r\r\n\r\n"
-                    } else {
-                        b"\r\nconnection: close\r\nserver: spid3r\r\n\r\n"
-                    });
-                    out.extend_from_slice(body);
-                    return Ok(());
-                }
-                if guard.entries.len() == 1 {
-                    if let (MapKey::Str(k), Value::Str(v)) =
-                        (&guard.entries[0].0, &guard.entries[0].1)
-                    {
-                        if k.as_str().eq_ignore_ascii_case("content-type")
-                            && !v.as_str().contains(['\r', '\n'])
+                let fast_done = crate::value::with_ref(m, |guard| {
+                    if guard.entries.is_empty() {
+                        out.reserve(128 + default_ct.len() + body.len());
+                        out.extend_from_slice(b"HTTP/1.1 200 OK\r\ncontent-type: ");
+                        out.extend_from_slice(default_ct);
+                        out.extend_from_slice(b"\r\ndate: ");
+                        with_cached_http_date(|d| out.extend_from_slice(d));
+                        out.extend_from_slice(b"\r\ncontent-length: ");
+                        push_usize_decimal(body.len(), out);
+                        out.extend_from_slice(if keep_alive {
+                            b"\r\nconnection: keep-alive\r\nserver: spid3r\r\n\r\n"
+                        } else {
+                            b"\r\nconnection: close\r\nserver: spid3r\r\n\r\n"
+                        });
+                        out.extend_from_slice(body);
+                        return true;
+                    }
+                    if guard.entries.len() == 1 {
+                        if let (MapKey::Str(k), Value::Str(v)) =
+                            (&guard.entries[0].0, &guard.entries[0].1)
                         {
-                            out.extend_from_slice(b"HTTP/1.1 200 OK\r\ncontent-type: ");
-                            out.extend_from_slice(v.as_bytes());
-                            out.extend_from_slice(b"\r\ndate: ");
-                            with_cached_http_date(|d| out.extend_from_slice(d));
-                            out.extend_from_slice(b"\r\ncontent-length: ");
-                            push_usize_decimal(body.len(), out);
-                            out.extend_from_slice(if keep_alive {
-                                b"\r\nconnection: keep-alive\r\nserver: spid3r\r\n\r\n"
-                            } else {
-                                b"\r\nconnection: close\r\nserver: spid3r\r\n\r\n"
-                            });
-                            out.extend_from_slice(body);
-                            return Ok(());
+                            if k.as_str().eq_ignore_ascii_case("content-type")
+                                && !v.as_str().contains(['\r', '\n'])
+                            {
+                                out.reserve(128 + v.len() + body.len());
+                                out.extend_from_slice(b"HTTP/1.1 200 OK\r\ncontent-type: ");
+                                out.extend_from_slice(v.as_bytes());
+                                out.extend_from_slice(b"\r\ndate: ");
+                                with_cached_http_date(|d| out.extend_from_slice(d));
+                                out.extend_from_slice(b"\r\ncontent-length: ");
+                                push_usize_decimal(body.len(), out);
+                                out.extend_from_slice(if keep_alive {
+                                    b"\r\nconnection: keep-alive\r\nserver: spid3r\r\n\r\n"
+                                } else {
+                                    b"\r\nconnection: close\r\nserver: spid3r\r\n\r\n"
+                                });
+                                out.extend_from_slice(body);
+                                return true;
+                            }
                         }
                     }
+                    false
+                });
+                if fast_done {
+                    return Ok(());
                 }
             } else if matches!(headers_val, Value::Null) {
+                out.reserve(128 + default_ct.len() + body.len());
                 out.extend_from_slice(b"HTTP/1.1 200 OK\r\ncontent-type: ");
                 out.extend_from_slice(default_ct);
                 out.extend_from_slice(b"\r\ndate: ");
@@ -7209,41 +7217,42 @@ mod http_reactor {
             } else {
                 match self.hdr_map.as_ref() {
                     Some(h) if Arc::strong_count(h) == 1 => {
-                        let mut g = h.lock().unwrap();
-                        let unchanged = g.entries.len() == hdr_ranges.len()
-                            && g.entries.iter().zip(hdr_ranges.iter()).all(
-                                |((ek, ev), (k, (s, e)))| {
-                                    matches!(
-                                        (ek, ev),
-                                        (MapKey::Str(eks), Value::Str(evs))
-                                            if eks.as_str() == k.as_str()
-                                                && evs.as_bytes() == &req_buf[*s..*e]
-                                    )
-                                },
-                            );
-                        if !unchanged {
-                            g.entries.clear();
-                            for (k, (s, e)) in hdr_ranges {
-                                let v = std::str::from_utf8(&req_buf[*s..*e]).unwrap_or("");
-                                if let Some((_, existing)) = g.entries.iter_mut().find(
-                                    |(ek, _)| matches!(ek, MapKey::Str(es) if es.as_str() == k.as_str()),
-                                ) {
-                                    if let Value::Str(prev) = existing {
-                                        *existing = Value::Str(ThinArcStr::from(format!(
-                                            "{}, {}",
-                                            prev.as_str(),
-                                            v
-                                        )));
+                        crate::value::with_mut_exclusive(h, |g| {
+                            let unchanged = g.entries.len() == hdr_ranges.len()
+                                && g.entries.iter().zip(hdr_ranges.iter()).all(
+                                    |((ek, ev), (k, (s, e)))| {
+                                        matches!(
+                                            (ek, ev),
+                                            (MapKey::Str(eks), Value::Str(evs))
+                                                if eks.as_str() == k.as_str()
+                                                    && evs.as_bytes() == &req_buf[*s..*e]
+                                        )
+                                    },
+                                );
+                            if !unchanged {
+                                g.entries.clear();
+                                for (k, (s, e)) in hdr_ranges {
+                                    let v = std::str::from_utf8(&req_buf[*s..*e]).unwrap_or("");
+                                    if let Some((_, existing)) = g.entries.iter_mut().find(
+                                        |(ek, _)| matches!(ek, MapKey::Str(es) if es.as_str() == k.as_str()),
+                                    ) {
+                                        if let Value::Str(prev) = existing {
+                                            *existing = Value::Str(ThinArcStr::from(format!(
+                                                "{}, {}",
+                                                prev.as_str(),
+                                                v
+                                            )));
+                                        }
+                                    } else {
+                                        g.entries.push((
+                                            MapKey::Str(k.clone()),
+                                            Value::Str(fast_header_val(v, ck)),
+                                        ));
                                     }
-                                } else {
-                                    g.entries.push((
-                                        MapKey::Str(k.clone()),
-                                        Value::Str(fast_header_val(v, ck)),
-                                    ));
                                 }
+                                g.sync_index();
                             }
-                            g.sync_index();
-                        }
+                        });
                         h.clone()
                     }
                     _ => {
@@ -7279,39 +7288,44 @@ mod http_reactor {
             let query_val = match self.query_map.as_ref() {
                 Some(q) if Arc::strong_count(q) == 1 => {
                     if parsed.raw_query != self.last_raw_query.as_str() {
-                        let mut g = q.lock().unwrap();
-                        g.entries.clear();
-                        if !parsed.raw_query.is_empty() {
-                            let plain =
-                                super::super::swar::find_byte(parsed.raw_query.as_bytes(), b'%')
-                                    .is_none()
+                        crate::value::with_mut_exclusive(q, |g| {
+                            g.entries.clear();
+                            if !parsed.raw_query.is_empty() {
+                                let plain = super::super::swar::find_byte(
+                                    parsed.raw_query.as_bytes(),
+                                    b'%',
+                                )
+                                .is_none()
                                     && super::super::swar::find_byte(
                                         parsed.raw_query.as_bytes(),
                                         b'+',
                                     )
                                     .is_none();
-                            for part in parsed.raw_query.split('&').filter(|p| !p.is_empty()) {
-                                let (k, v) = part.split_once('=').unwrap_or((part, ""));
-                                let mk = if plain {
-                                    MapKey::Str(collections::intern_key(k))
-                                } else {
-                                    MapKey::Str(collections::intern_key(&percent_decode(k, true)))
-                                };
-                                let mv = if plain {
-                                    Value::Str(ThinArcStr::from(v))
-                                } else {
-                                    Value::Str(ThinArcStr::from(percent_decode(v, true)))
-                                };
-                                if let Some((_, existing)) =
-                                    g.entries.iter_mut().find(|(ek, _)| ek == &mk)
-                                {
-                                    *existing = mv;
-                                } else {
-                                    g.entries.push((mk, mv));
+                                for part in parsed.raw_query.split('&').filter(|p| !p.is_empty()) {
+                                    let (k, v) = part.split_once('=').unwrap_or((part, ""));
+                                    let mk = if plain {
+                                        MapKey::Str(collections::intern_key(k))
+                                    } else {
+                                        MapKey::Str(collections::intern_key(&percent_decode(
+                                            k, true,
+                                        )))
+                                    };
+                                    let mv = if plain {
+                                        Value::Str(ThinArcStr::from(v))
+                                    } else {
+                                        Value::Str(ThinArcStr::from(percent_decode(v, true)))
+                                    };
+                                    if let Some((_, existing)) =
+                                        g.entries.iter_mut().find(|(ek, _)| ek == &mk)
+                                    {
+                                        *existing = mv;
+                                    } else {
+                                        g.entries.push((mk, mv));
+                                    }
                                 }
                             }
-                        }
-                        g.sync_index();
+                            g.sync_index();
+                        });
                         self.last_raw_query.clear();
                         self.last_raw_query.push_str(parsed.raw_query);
                     }
@@ -7338,12 +7352,13 @@ mod http_reactor {
             // 3. Params map (reused in-place when strong_count == 1)
             let params_ref = match self.params_map.as_ref() {
                 Some(p) if Arc::strong_count(p) == 1 => {
-                    let mut g = p.lock().unwrap();
-                    if !g.entries.is_empty() || !self.params_scratch.is_empty() {
-                        g.entries.clear();
-                        g.entries.append(&mut self.params_scratch);
-                        g.sync_index();
-                    }
+                    crate::value::with_mut_exclusive(p, |g| {
+                        if !g.entries.is_empty() || !self.params_scratch.is_empty() {
+                            g.entries.clear();
+                            g.entries.append(&mut self.params_scratch);
+                            g.sync_index();
+                        }
+                    });
                     p.clone()
                 }
                 _ => {
@@ -7371,10 +7386,11 @@ mod http_reactor {
             } else {
                 let b_ref = match self.empty_bytes.as_ref() {
                     Some(b) if Arc::strong_count(b) == 1 => {
-                        let mut g = b.lock().unwrap();
-                        if !g.is_empty() {
-                            g.clear();
-                        }
+                        crate::value::with_mut_exclusive(b, |g| {
+                            if !g.is_empty() {
+                                g.clear();
+                            }
+                        });
                         b.clone()
                     }
                     _ => {
@@ -7390,115 +7406,116 @@ mod http_reactor {
             //    redundant `Arc` swaps when child maps or strings already match!)
             let req_ref = match self.req_map.as_ref() {
                 Some(r) if Arc::strong_count(r) == 1 => {
-                    let mut g = r.lock().unwrap();
-                    if g.entries.len() == 11
-                        && g.entries[0].0 == ck.k_method
-                        && g.entries[10].0 == ck.k_params
-                    {
-                        let same_m = matches!(
-                            &g.entries[0].1,
-                            Value::Str(a) if a.as_bytes() == parsed.method.as_bytes()
-                        );
-                        if !same_m {
-                            g.entries[0].1 = Value::Str(parsed.method.clone());
-                        }
-                        let same_path = matches!(
-                            &g.entries[1].1,
-                            Value::Str(a) if a.as_bytes() == parsed.path.as_bytes()
-                        );
-                        if !same_path {
+                    crate::value::with_mut_exclusive(r, |g| {
+                        if g.entries.len() == 11
+                            && g.entries[0].0 == ck.k_method
+                            && g.entries[10].0 == ck.k_params
+                        {
+                            let same_m = matches!(
+                                &g.entries[0].1,
+                                Value::Str(a) if a.as_bytes() == parsed.method.as_bytes()
+                            );
+                            if !same_m {
+                                g.entries[0].1 = Value::Str(parsed.method.clone());
+                            }
+                            let same_path = matches!(
+                                &g.entries[1].1,
+                                Value::Str(a) if a.as_bytes() == parsed.path.as_bytes()
+                            );
+                            if !same_path {
+                                let path_val = match cached_path {
+                                    Some(p) => p.clone(),
+                                    None => ThinArcStr::from(parsed.path.as_ref()),
+                                };
+                                g.entries[1].1 = Value::Str(path_val);
+                            }
+                            let same_q = matches!(
+                                (&g.entries[2].1, &query_val),
+                                (Value::Map(a), Value::Map(b)) if Arc::ptr_eq(a, b)
+                            );
+                            if !same_q {
+                                g.entries[2].1 = query_val;
+                            }
+                            let same_rq = matches!(
+                                &g.entries[3].1,
+                                Value::Str(a) if a.as_bytes() == parsed.raw_query.as_bytes()
+                            );
+                            if !same_rq {
+                                let raw_query_val = if parsed.raw_query.is_empty() {
+                                    ThinArcStr::empty()
+                                } else {
+                                    ThinArcStr::from(parsed.raw_query)
+                                };
+                                g.entries[3].1 = Value::Str(raw_query_val);
+                            }
+                            let same_ver = matches!(
+                                &g.entries[4].1,
+                                Value::Str(a) if a.as_bytes() == parsed.version.as_bytes()
+                            );
+                            if !same_ver {
+                                g.entries[4].1 = Value::Str(parsed.version.clone());
+                            }
+                            let same_h = matches!(
+                                &g.entries[5].1,
+                                Value::Map(a) if Arc::ptr_eq(a, &hdr_ref)
+                            );
+                            if !same_h {
+                                g.entries[5].1 = Value::Map(hdr_ref);
+                            }
+                            g.entries[6].1 = Value::Str(body_str);
+                            let same_bb = matches!(
+                                (&g.entries[7].1, &body_bytes_val),
+                                (Value::Bytes(a), Value::Bytes(b)) if Arc::ptr_eq(a, b)
+                            );
+                            if !same_bb {
+                                g.entries[7].1 = body_bytes_val;
+                            }
+                            let same_rem = matches!(
+                                &g.entries[8].1,
+                                Value::Str(a) if a.as_str() == remote.as_str()
+                            );
+                            if !same_rem {
+                                g.entries[8].1 = Value::Str(remote.clone());
+                            }
+                            g.entries[9].1 = Value::Bool(pipelined);
+                            let same_p = matches!(
+                                &g.entries[10].1,
+                                Value::Map(a) if Arc::ptr_eq(a, &params_ref)
+                            );
+                            if !same_p {
+                                g.entries[10].1 = Value::Map(params_ref);
+                            }
+                        } else {
                             let path_val = match cached_path {
                                 Some(p) => p.clone(),
                                 None => ThinArcStr::from(parsed.path.as_ref()),
                             };
-                            g.entries[1].1 = Value::Str(path_val);
-                        }
-                        let same_q = matches!(
-                            (&g.entries[2].1, &query_val),
-                            (Value::Map(a), Value::Map(b)) if Arc::ptr_eq(a, b)
-                        );
-                        if !same_q {
-                            g.entries[2].1 = query_val;
-                        }
-                        let same_rq = matches!(
-                            &g.entries[3].1,
-                            Value::Str(a) if a.as_bytes() == parsed.raw_query.as_bytes()
-                        );
-                        if !same_rq {
                             let raw_query_val = if parsed.raw_query.is_empty() {
                                 ThinArcStr::empty()
                             } else {
                                 ThinArcStr::from(parsed.raw_query)
                             };
-                            g.entries[3].1 = Value::Str(raw_query_val);
+                            g.entries.clear();
+                            g.entries
+                                .push((ck.k_method.clone(), Value::Str(parsed.method.clone())));
+                            g.entries.push((ck.k_path.clone(), Value::Str(path_val)));
+                            g.entries.push((ck.k_query.clone(), query_val));
+                            g.entries
+                                .push((ck.k_raw_query.clone(), Value::Str(raw_query_val)));
+                            g.entries
+                                .push((ck.k_version.clone(), Value::Str(parsed.version.clone())));
+                            g.entries.push((ck.k_headers.clone(), Value::Map(hdr_ref)));
+                            g.entries.push((ck.k_body.clone(), Value::Str(body_str)));
+                            g.entries.push((ck.k_body_bytes.clone(), body_bytes_val));
+                            g.entries
+                                .push((ck.k_remote.clone(), Value::Str(remote.clone())));
+                            g.entries
+                                .push((ck.k_pipelined.clone(), Value::Bool(pipelined)));
+                            g.entries
+                                .push((ck.k_params.clone(), Value::Map(params_ref)));
+                            g.sync_index();
                         }
-                        let same_ver = matches!(
-                            &g.entries[4].1,
-                            Value::Str(a) if a.as_bytes() == parsed.version.as_bytes()
-                        );
-                        if !same_ver {
-                            g.entries[4].1 = Value::Str(parsed.version.clone());
-                        }
-                        let same_h = matches!(
-                            &g.entries[5].1,
-                            Value::Map(a) if Arc::ptr_eq(a, &hdr_ref)
-                        );
-                        if !same_h {
-                            g.entries[5].1 = Value::Map(hdr_ref);
-                        }
-                        g.entries[6].1 = Value::Str(body_str);
-                        let same_bb = matches!(
-                            (&g.entries[7].1, &body_bytes_val),
-                            (Value::Bytes(a), Value::Bytes(b)) if Arc::ptr_eq(a, b)
-                        );
-                        if !same_bb {
-                            g.entries[7].1 = body_bytes_val;
-                        }
-                        let same_rem = matches!(
-                            &g.entries[8].1,
-                            Value::Str(a) if a.as_str() == remote.as_str()
-                        );
-                        if !same_rem {
-                            g.entries[8].1 = Value::Str(remote.clone());
-                        }
-                        g.entries[9].1 = Value::Bool(pipelined);
-                        let same_p = matches!(
-                            &g.entries[10].1,
-                            Value::Map(a) if Arc::ptr_eq(a, &params_ref)
-                        );
-                        if !same_p {
-                            g.entries[10].1 = Value::Map(params_ref);
-                        }
-                    } else {
-                        let path_val = match cached_path {
-                            Some(p) => p.clone(),
-                            None => ThinArcStr::from(parsed.path.as_ref()),
-                        };
-                        let raw_query_val = if parsed.raw_query.is_empty() {
-                            ThinArcStr::empty()
-                        } else {
-                            ThinArcStr::from(parsed.raw_query)
-                        };
-                        g.entries.clear();
-                        g.entries
-                            .push((ck.k_method.clone(), Value::Str(parsed.method.clone())));
-                        g.entries.push((ck.k_path.clone(), Value::Str(path_val)));
-                        g.entries.push((ck.k_query.clone(), query_val));
-                        g.entries
-                            .push((ck.k_raw_query.clone(), Value::Str(raw_query_val)));
-                        g.entries
-                            .push((ck.k_version.clone(), Value::Str(parsed.version.clone())));
-                        g.entries.push((ck.k_headers.clone(), Value::Map(hdr_ref)));
-                        g.entries.push((ck.k_body.clone(), Value::Str(body_str)));
-                        g.entries.push((ck.k_body_bytes.clone(), body_bytes_val));
-                        g.entries
-                            .push((ck.k_remote.clone(), Value::Str(remote.clone())));
-                        g.entries
-                            .push((ck.k_pipelined.clone(), Value::Bool(pipelined)));
-                        g.entries
-                            .push((ck.k_params.clone(), Value::Map(params_ref)));
-                        g.sync_index();
-                    }
+                    });
                     r.clone()
                 }
                 _ => {
@@ -7571,6 +7588,9 @@ mod http_reactor {
             body: Value,
             default_ct: &'static [u8],
         },
+        JsonValue {
+            val: Value,
+        },
         Stream {
             status: i64,
             headers: Value,
@@ -7600,8 +7620,7 @@ mod http_reactor {
                 let mut headers = Value::Null;
                 let mut body = Value::Str(ThinArcStr::empty());
                 let mut stream_src: Option<Value> = None;
-                {
-                    let g = m.lock().unwrap();
+                crate::value::with_ref(&m, |g| {
                     if g.entries.len() == 4
                         && g.entries[0].0 == ck.k_mark
                         && g.entries[1].0 == ck.k_status
@@ -7634,7 +7653,7 @@ mod http_reactor {
                             }
                         }
                     }
-                }
+                });
                 if is_resp {
                     if let Some(source) = stream_src {
                         return DispatchOutput::Stream {
@@ -7650,25 +7669,9 @@ mod http_reactor {
                         default_ct: b"text/plain; charset=utf-8",
                     };
                 }
-                let json = super::super::json_write_arc(&Value::Map(m))
-                    .unwrap_or_else(|_| ThinArcStr::from("{}"));
-                DispatchOutput::Standard {
-                    status: 200,
-                    headers: Value::Null,
-                    body: Value::Str(json),
-                    default_ct: b"application/json; charset=utf-8",
-                }
+                DispatchOutput::JsonValue { val: Value::Map(m) }
             }
-            other => {
-                let json = super::super::json_write_arc(&other)
-                    .unwrap_or_else(|_| ThinArcStr::from("null"));
-                DispatchOutput::Standard {
-                    status: 200,
-                    headers: Value::Null,
-                    body: Value::Str(json),
-                    default_ct: b"application/json; charset=utf-8",
-                }
-            }
+            other => DispatchOutput::JsonValue { val: other },
         }
     }
 
@@ -8003,6 +8006,57 @@ mod http_reactor {
                     write_error_500(wbuf, false);
                 }
                 status
+            }
+            DispatchOutput::JsonValue { val } => {
+                if is_head {
+                    let _ = write_http_head_and_body(
+                        wbuf,
+                        200,
+                        &Value::Null,
+                        b"",
+                        b"application/json; charset=utf-8",
+                        keep_alive,
+                    );
+                } else {
+                    thread_local! {
+                        static TL_REACTOR_JSON_BODY: std::cell::RefCell<Vec<u8>> =
+                            const { std::cell::RefCell::new(Vec::new()) };
+                    }
+                    let fallback = if let Value::Map(_) = val {
+                        b"{}".as_slice()
+                    } else {
+                        b"null".as_slice()
+                    };
+                    let mut tmp = Vec::new();
+                    TL_REACTOR_JSON_BODY.with(|cell| {
+                        let mut borrowed = cell.try_borrow_mut();
+                        let jbuf: &mut Vec<u8> = match &mut borrowed {
+                            Ok(v) => v,
+                            Err(_) => &mut tmp,
+                        };
+                        let bytes = if super::super::json_write_into_bytes(&val, jbuf).is_ok() {
+                            jbuf.as_slice()
+                        } else {
+                            fallback
+                        };
+                        if write_http_head_and_body(
+                            wbuf,
+                            200,
+                            &Value::Null,
+                            bytes,
+                            b"application/json; charset=utf-8",
+                            keep_alive,
+                        )
+                        .is_err()
+                        {
+                            write_error_500(wbuf, false);
+                        }
+                        if jbuf.capacity() > CONN_BUF_SHRINK_CAP {
+                            *jbuf = Vec::with_capacity(CONN_BUF_INIT_CAP);
+                        }
+                    });
+                }
+                200
             }
             DispatchOutput::Stream {
                 status,

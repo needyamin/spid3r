@@ -1255,6 +1255,67 @@ public fn lex_all_depth(src, depth) {
             toks.push([sk, null, sl, sc, 1]);
             continue;
         }
+        let nb = -1;
+        if start + 1 < n {
+            nb = bs[start + 1];
+        }
+        if c == 61 {
+            if nb == 61 {
+                p = start + 2;
+                col = sc + 2;
+                toks.push([K_EQEQ, null, sl, sc, 2]);
+                continue;
+            }
+            if nb != 62 {
+                p = start + 1;
+                col = sc + 1;
+                toks.push([K_ASSIGN, null, sl, sc, 1]);
+                continue;
+            }
+        } else if c == 43 {
+            if nb == 61 {
+                p = start + 2;
+                col = sc + 2;
+                toks.push([K_PLUSEQ, null, sl, sc, 2]);
+                continue;
+            }
+            p = start + 1;
+            col = sc + 1;
+            toks.push([K_PLUS, null, sl, sc, 1]);
+            continue;
+        } else if c == 45 and nb != 61 and nb != 62 {
+            p = start + 1;
+            col = sc + 1;
+            toks.push([K_MINUS, null, sl, sc, 1]);
+            continue;
+        } else if c == 42 and nb != 61 {
+            p = start + 1;
+            col = sc + 1;
+            toks.push([K_STAR, null, sl, sc, 1]);
+            continue;
+        } else if c == 60 and nb != 60 {
+            if nb == 61 {
+                p = start + 2;
+                col = sc + 2;
+                toks.push([K_LE, null, sl, sc, 2]);
+                continue;
+            }
+            p = start + 1;
+            col = sc + 1;
+            toks.push([K_LT, null, sl, sc, 1]);
+            continue;
+        } else if c == 62 and nb != 62 {
+            if nb == 61 {
+                p = start + 2;
+                col = sc + 2;
+                toks.push([K_GE, null, sl, sc, 2]);
+                continue;
+            }
+            p = start + 1;
+            col = sc + 1;
+            toks.push([K_GT, null, sl, sc, 1]);
+            continue;
+        }
         POS = p;
         LINE = line;
         COL = col;

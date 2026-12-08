@@ -162,11 +162,23 @@ pub fn fx_hash_str(s: &str) -> u64 {
     fx_hash_bytes(s.as_bytes())
 }
 
+/// Fast FxHash of an integer map key, matching `fx_hash_map_key(&MapKey::Int(i))`.
+#[inline]
+pub fn fx_hash_i64(i: i64) -> u64 {
+    let mut h = FxHasher::default();
+    h.write_u8(2);
+    h.write_u64(i as u64);
+    h.finish()
+}
+
 /// Fast FxHash of a `MapKey` without going through `std::hash::Hash`.
 #[inline]
 pub fn fx_hash_map_key(k: &crate::value::MapKey) -> u64 {
     if let crate::value::MapKey::Str(s) = k {
         return fx_hash_str(s.as_str());
+    }
+    if let crate::value::MapKey::Int(i) = k {
+        return fx_hash_i64(*i);
     }
     let mut h = FxHasher::default();
     match k {
@@ -175,11 +187,7 @@ pub fn fx_hash_map_key(k: &crate::value::MapKey) -> u64 {
             h.write_u8(1);
             h.write_u8(*b as u8);
         }
-        crate::value::MapKey::Int(i) => {
-            h.write_u8(2);
-            h.write_u64(*i as u64);
-        }
-        crate::value::MapKey::Str(_) => unreachable!(),
+        crate::value::MapKey::Int(_) | crate::value::MapKey::Str(_) => unreachable!(),
     }
     h.finish()
 }

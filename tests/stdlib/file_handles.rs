@@ -255,3 +255,94 @@ fn main() {{
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn file_read_chunks_and_file_lines_close_deterministically() {
+    let dir = scratch_dir("chunks_and_lines");
+    let data_path = dir.join("chunks.bin");
+    std::fs::write(&data_path, "ABCDEFGHIJ").expect("write chunks.bin");
+    let lines_path = dir.join("lines.txt");
+    std::fs::write(&lines_path, "first\nsecond\nthird\n").expect("write lines.txt");
+    let spid3r_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    let src = format!(
+        r#"import "fs";
+
+fn main() {{
+    // 1. Invalid chunk_bytes returns Err cleanly
+    let bad = file_read_chunks({:?}, 0);
+    assert(bad.is_err());
+    let missing = file_read_chunks({:?}, 4);
+    assert(missing.is_err());
+
+    // 2. Full streaming chunk iteration via `for chunk in ...`
+    let sizes = [];
+    let reassembled = "";
+    for chunk in file_read_chunks({:?}, 4).unwrap() {{
+        sizes.push(len(chunk));
+        reassembled = reassembled + chunk.utf8();
+    }}
+    println(sizes);
+    println(reassembled);
+
+    // 3. Early break closes handle & allows immediate file removal on Windows
+    for chunk in file_read_chunks({:?}, 3).unwrap() {{
+        println(len(chunk));
+        break;
+    }}
+    assert(remove_file({:?}).is_ok());
+
+    // 4. FileLines deterministic close on collect()
+    let fl = file_lines({:?}).unwrap();
+    let collected = fl.collect();
+    println(collected);
+    assert(remove_file({:?}).is_ok());
+    return 0;
+}}
+"#,
+        data_path.to_str().unwrap(),
+        dir.join("does_not_exist.bin").to_str().unwrap(),
+        data_path.to_str().unwrap(),
+        data_path.to_str().unwrap(),
+        data_path.to_str().unwrap(),
+        lines_path.to_str().unwrap(),
+        lines_path.to_str().unwrap(),
+    );
+
+    let script = dir.join("chunks_test.matrix");
+    std::fs::write(&script, src).expect("write chunks_test.matrix");
+    let expected = "[4, 4, 2]\nABCDEFGHIJ\n3\n[first, second, third]\n";
+
+    for engine in ["vm", "tree"] {
+        std::fs::write(&data_path, "ABCDEFGHIJ").expect("rewrite chunks.bin");
+        std::fs::write(&lines_path, "first\nsecond\nthird\n").expect("rewrite lines.txt");
+        let out = Command::new(bin())
+            .args(["run", "--engine", engine, script.to_str().unwrap()])
+            .env("SPID3R_PATH", spid3r_root.join("stdlib").to_str().unwrap())
+            .env("SPID3R_TASK_DRAIN_MS", "300")
+            .current_dir(&dir)
+            .output()
+            .expect("spawn chunks_test");
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "[{}] stderr: {}",
+            engine,
+            stderr
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+            expected,
+            "[{}] stdout mismatch",
+            engine
+        );
+        assert!(
+            !stderr.contains("still running"),
+            "[{}] leaked generator task: {}",
+            engine,
+            stderr
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

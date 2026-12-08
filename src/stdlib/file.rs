@@ -718,7 +718,7 @@ mod fs_watch_impl {
     use std::collections::{HashMap, VecDeque};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicI64, Ordering};
-    use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1418,7 +1418,7 @@ mod fs_watch_impl {
             .chain(std::iter::once(0))
             .collect();
 
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
         let jh = std::thread::Builder::new()
             .name("spid3r-fs-watch".into())
@@ -1681,9 +1681,9 @@ mod fs_watch_impl {
             fn inotify_init1(flags: i32) -> i32;
             fn inotify_add_watch(fd: i32, pathname: *const i8, mask: u32) -> i32;
             fn pipe2(fds: *mut i32, flags: i32) -> i32;
-            fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
-            fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
-            fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+            fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+            fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+            fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
             fn close(fd: i32) -> i32;
         }
 
@@ -1707,7 +1707,7 @@ mod fs_watch_impl {
                     let b: [u8; 1] = [1];
                     // SAFETY: `wfd.0` is the write end of our nonblocking wake pipe.
                     unsafe {
-                        let _ = write(wfd.0, b.as_ptr(), 1);
+                        let _ = write(wfd.0, b.as_ptr() as *const std::ffi::c_void, 1);
                     }
                 }
             }
@@ -1792,6 +1792,42 @@ mod fs_watch_impl {
 
         let root_buf = root.to_path_buf();
         let shared_thread = Arc::clone(shared);
+        let attach_new_dir_and_scan =
+            move |ino_fd: i32,
+                  root_buf: &Path,
+                  sub_rel: &Path,
+                  wd_map: &mut HashMap<i32, PathBuf>,
+                  shared: &Arc<WatchShared>| {
+                let mut stack = vec![(root_buf.join(sub_rel), sub_rel.to_path_buf())];
+                while let Some((cur_abs, cur_rel)) = stack.pop() {
+                    let rel_str = cur_rel.to_string_lossy().replace('\\', "/");
+                    if matches_ignore(&rel_str, &shared.ignore) {
+                        continue;
+                    }
+                    if let Ok(cstr) = CString::new(cur_abs.as_os_str().as_bytes()) {
+                        // SAFETY: `ino_fd` is live inotify fd and `cstr` is NUL-terminated.
+                        let sub_wd = unsafe { inotify_add_watch(ino_fd, cstr.as_ptr(), mask) };
+                        if sub_wd >= 0 {
+                            wd_map.insert(sub_wd, cur_rel.clone());
+                        }
+                    }
+                    if let Ok(entries) = std::fs::read_dir(&cur_abs) {
+                        for entry in entries.flatten() {
+                            let child_rel = cur_rel.join(entry.file_name());
+                            let child_rel_str = child_rel.to_string_lossy().replace('\\', "/");
+                            if matches_ignore(&child_rel_str, &shared.ignore) {
+                                continue;
+                            }
+                            if let Ok(ft) = entry.file_type() {
+                                shared.push_event("create", &child_rel_str, None);
+                                if ft.is_dir() && !ft.is_symlink() {
+                                    stack.push((cur_abs.join(entry.file_name()), child_rel));
+                                }
+                            }
+                        }
+                    }
+                }
+            };
         let jh = std::thread::Builder::new()
             .name("spid3r-fs-watch".into())
             .spawn(move || {
@@ -1834,7 +1870,13 @@ mod fs_watch_impl {
                         continue;
                     }
                     // SAFETY: Reading up to `buf.len()` bytes into `buf` from nonblocking inotify fd.
-                    let n = unsafe { read(_ino_guard.0, buf.as_mut_ptr(), buf.len()) };
+                    let n = unsafe {
+                        read(
+                            _ino_guard.0,
+                            buf.as_mut_ptr() as *mut std::ffi::c_void,
+                            buf.len(),
+                        )
+                    };
                     if n <= 0 {
                         continue;
                     }
@@ -1885,16 +1927,13 @@ mod fs_watch_impl {
                                 && (emask & IN_ISDIR != 0)
                                 && !matches_ignore(&rel_str, &shared_thread.ignore)
                             {
-                                let abs = root_buf.join(&rel_path);
-                                if let Ok(cstr) = CString::new(abs.as_os_str().as_bytes()) {
-                                    // SAFETY: `_ino_guard.0` is live inotify fd and `cstr` is NUL-terminated.
-                                    let sub_wd = unsafe {
-                                        inotify_add_watch(_ino_guard.0, cstr.as_ptr(), mask)
-                                    };
-                                    if sub_wd >= 0 {
-                                        wd_map.insert(sub_wd, rel_path);
-                                    }
-                                }
+                                attach_new_dir_and_scan(
+                                    _ino_guard.0,
+                                    &root_buf,
+                                    &rel_path,
+                                    &mut wd_map,
+                                    &shared_thread,
+                                );
                             }
                         } else if emask & IN_CREATE != 0 {
                             shared_thread.push_event("create", &rel_str, None);
@@ -1902,16 +1941,13 @@ mod fs_watch_impl {
                                 && (emask & IN_ISDIR != 0)
                                 && !matches_ignore(&rel_str, &shared_thread.ignore)
                             {
-                                let abs = root_buf.join(&rel_path);
-                                if let Ok(cstr) = CString::new(abs.as_os_str().as_bytes()) {
-                                    // SAFETY: `_ino_guard.0` is live inotify fd and `cstr` is NUL-terminated.
-                                    let sub_wd = unsafe {
-                                        inotify_add_watch(_ino_guard.0, cstr.as_ptr(), mask)
-                                    };
-                                    if sub_wd >= 0 {
-                                        wd_map.insert(sub_wd, rel_path);
-                                    }
-                                }
+                                attach_new_dir_and_scan(
+                                    _ino_guard.0,
+                                    &root_buf,
+                                    &rel_path,
+                                    &mut wd_map,
+                                    &shared_thread,
+                                );
                             }
                         } else if emask & IN_DELETE != 0 {
                             shared_thread.push_event("remove", &rel_str, None);
@@ -2258,5 +2294,1064 @@ mod fs_watch_impl {
         _shared: &Arc<WatchShared>,
     ) -> Result<(Box<dyn StopSignal>, JoinHandle<()>), String> {
         Err("fs_watch: unsupported platform".to_string())
+    }
+}
+
+// ============================================================================
+// Pseudo-Terminal (PTY) Host Backend (`pty: true` / `proc_resize`)
+//
+// Confined inside already-allowlisted `src/stdlib/file.rs` so `src/stdlib/proc.rs`
+// stays 100% `unsafe`-free (`AGENTS.md §3`).
+// ============================================================================
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod pty_os {
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+
+    pub(crate) struct PtySpawnConfig<'a> {
+        pub cmd: &'a str,
+        pub argv: &'a [String],
+        pub cwd: Option<&'a str>,
+        pub clear_env: bool,
+        pub env_pairs: &'a [(String, String)],
+        pub cols: u16,
+        pub rows: u16,
+    }
+
+    pub(crate) struct PtySpawned {
+        pub pid: i64,
+        pub writer: Box<dyn Write + Send>,
+        pub reader: Box<dyn Read + Send>,
+        pub controller: Arc<PtyController>,
+        pub child: PtyChild,
+    }
+
+    #[cfg(windows)]
+    pub(crate) use win_pty::{spawn_pty, PtyChild, PtyController};
+
+    #[cfg(unix)]
+    pub(crate) use unix_pty::{spawn_pty, PtyChild, PtyController};
+
+    #[cfg(not(any(windows, unix)))]
+    pub(crate) struct PtyController;
+    #[cfg(not(any(windows, unix)))]
+    impl PtyController {
+        pub(crate) fn resize(&self, _cols: u16, _rows: u16) -> Result<(), String> {
+            Err("PTY not supported on this platform".to_string())
+        }
+        pub(crate) fn close_pty(&self) {}
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    pub(crate) struct PtyChild;
+    #[cfg(not(any(windows, unix)))]
+    impl PtyChild {
+        pub(crate) fn try_wait(&mut self) -> Result<Option<i64>, String> {
+            Err("PTY not supported on this platform".to_string())
+        }
+        pub(crate) fn kill(&mut self) -> Result<(), String> {
+            Err("PTY not supported on this platform".to_string())
+        }
+        pub(crate) fn wait(&mut self) -> Result<i64, String> {
+            Err("PTY not supported on this platform".to_string())
+        }
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    pub(crate) fn spawn_pty(_cfg: &PtySpawnConfig<'_>) -> Result<PtySpawned, String> {
+        Err("PTY not supported on this platform".to_string())
+    }
+
+    // ------------------------------------------------------------------------
+    // Windows ConPTY Backend
+    // ------------------------------------------------------------------------
+    #[cfg(windows)]
+    mod win_pty {
+        use super::{PtySpawnConfig, PtySpawned};
+        use std::collections::BTreeMap;
+        use std::ffi::c_void;
+        use std::fs::File;
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::FromRawHandle;
+        use std::sync::{Arc, Mutex};
+
+        const INFINITE: u32 = 0xFFFF_FFFF;
+        const WAIT_OBJECT_0: u32 = 0;
+        const STILL_ACTIVE: u32 = 259;
+        const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+        const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+        const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+        const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+        const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
+        const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Coord {
+            x: i16,
+            y: i16,
+        }
+
+        #[repr(C)]
+        struct SecurityAttributes {
+            n_length: u32,
+            lp_security_descriptor: *mut c_void,
+            b_inherit_handle: i32,
+        }
+
+        #[repr(C)]
+        struct StartupInfoW {
+            cb: u32,
+            lp_reserved: *mut u16,
+            lp_desktop: *mut u16,
+            lp_title: *mut u16,
+            dw_x: u32,
+            dw_y: u32,
+            dw_x_size: u32,
+            dw_y_size: u32,
+            dw_x_count_chars: u32,
+            dw_y_count_chars: u32,
+            dw_fill_attribute: u32,
+            dw_flags: u32,
+            w_show_window: u16,
+            cb_reserved2: u16,
+            lp_reserved2: *mut u8,
+            h_std_input: isize,
+            h_std_output: isize,
+            h_std_error: isize,
+        }
+
+        #[repr(C)]
+        struct StartupInfoExW {
+            startup_info: StartupInfoW,
+            lp_attribute_list: *mut c_void,
+        }
+
+        #[repr(C)]
+        struct ProcessInformation {
+            h_process: isize,
+            h_thread: isize,
+            dw_process_id: u32,
+            dw_thread_id: u32,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+            fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+            fn CreatePipe(
+                h_read_pipe: *mut isize,
+                h_write_pipe: *mut isize,
+                lp_pipe_attributes: *const SecurityAttributes,
+                n_size: u32,
+            ) -> i32;
+            fn SetHandleInformation(h_object: isize, dw_mask: u32, dw_flags: u32) -> i32;
+            fn InitializeProcThreadAttributeList(
+                lp_attribute_list: *mut c_void,
+                dw_attribute_count: u32,
+                dw_flags: u32,
+                lp_size: *mut usize,
+            ) -> i32;
+            fn UpdateProcThreadAttribute(
+                lp_attribute_list: *mut c_void,
+                dw_flags: u32,
+                attribute: usize,
+                lp_value: *mut c_void,
+                cb_size: usize,
+                lp_previous_value: *mut c_void,
+                lp_return_size: *mut usize,
+            ) -> i32;
+            fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
+            fn CreateProcessW(
+                lp_application_name: *const u16,
+                lp_command_line: *mut u16,
+                lp_process_attributes: *const SecurityAttributes,
+                lp_thread_attributes: *const SecurityAttributes,
+                b_inherit_handles: i32,
+                dw_creation_flags: u32,
+                lp_environment: *const u16,
+                lp_current_directory: *const u16,
+                lp_startup_info: *const StartupInfoExW,
+                lp_process_information: *mut ProcessInformation,
+            ) -> i32;
+            fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+            fn GetExitCodeProcess(h_process: isize, lp_exit_code: *mut u32) -> i32;
+            fn TerminateProcess(h_process: isize, u_exit_code: u32) -> i32;
+            fn CloseHandle(h_object: isize) -> i32;
+        }
+
+        type FnCreatePseudoConsole =
+            unsafe extern "system" fn(Coord, isize, isize, u32, *mut isize) -> i32;
+        type FnResizePseudoConsole = unsafe extern "system" fn(isize, Coord) -> i32;
+        type FnClosePseudoConsole = unsafe extern "system" fn(isize);
+
+        struct ConPtyApi {
+            create: FnCreatePseudoConsole,
+            resize: FnResizePseudoConsole,
+            close: FnClosePseudoConsole,
+        }
+
+        fn load_conpty_api() -> Result<ConPtyApi, String> {
+            let k32_name: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+            // SAFETY: `k32_name` is a static NUL-terminated UTF-16 module name.
+            let k32 = unsafe { GetModuleHandleW(k32_name.as_ptr()) };
+            if k32.is_null() {
+                return Err("ConPTY unavailable: kernel32.dll module not found".to_string());
+            }
+            // SAFETY: `k32` is kernel32.dll and the symbol names are NUL-terminated ASCII;
+            // each transmute matches the exact documented Win32 ConPTY ABI signature.
+            unsafe {
+                let p_create = GetProcAddress(k32, c"CreatePseudoConsole".as_ptr().cast::<u8>());
+                let p_resize = GetProcAddress(k32, c"ResizePseudoConsole".as_ptr().cast::<u8>());
+                let p_close = GetProcAddress(k32, c"ClosePseudoConsole".as_ptr().cast::<u8>());
+                if p_create.is_null() || p_resize.is_null() || p_close.is_null() {
+                    return Err("ConPTY API unavailable (requires Windows 10 1809+)".to_string());
+                }
+                Ok(ConPtyApi {
+                    create: std::mem::transmute::<*mut c_void, FnCreatePseudoConsole>(p_create),
+                    resize: std::mem::transmute::<*mut c_void, FnResizePseudoConsole>(p_resize),
+                    close: std::mem::transmute::<*mut c_void, FnClosePseudoConsole>(p_close),
+                })
+            }
+        }
+
+        struct WinHandle(isize);
+        impl WinHandle {
+            fn into_raw(mut self) -> isize {
+                let h = self.0;
+                self.0 = 0;
+                h
+            }
+        }
+        impl Drop for WinHandle {
+            fn drop(&mut self) {
+                if self.0 != 0 {
+                    // SAFETY: `self.0` is an owned Win32 HANDLE closed once on drop.
+                    unsafe {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        struct AttrListGuard(*mut c_void);
+        impl Drop for AttrListGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` was initialized by `InitializeProcThreadAttributeList`.
+                    unsafe {
+                        DeleteProcThreadAttributeList(self.0);
+                    }
+                }
+            }
+        }
+
+        struct WinProcHandle(isize);
+        // SAFETY: Win32 process HANDLEs are thread-safe kernel handles.
+        unsafe impl Send for WinProcHandle {}
+        // SAFETY: Win32 process HANDLEs are thread-safe kernel handles.
+        unsafe impl Sync for WinProcHandle {}
+        impl Drop for WinProcHandle {
+            fn drop(&mut self) {
+                if self.0 != 0 {
+                    // SAFETY: `self.0` is an owned child process HANDLE closed once.
+                    unsafe {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        pub(crate) struct PtyController {
+            hpc: Mutex<Option<isize>>,
+            resize_fn: FnResizePseudoConsole,
+            close_fn: FnClosePseudoConsole,
+        }
+        // SAFETY: `HPCON` is an opaque Win32 handle protected by `Mutex<Option<isize>>`.
+        unsafe impl Send for PtyController {}
+        // SAFETY: `HPCON` is an opaque Win32 handle protected by `Mutex<Option<isize>>`.
+        unsafe impl Sync for PtyController {}
+
+        impl PtyController {
+            pub(crate) fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
+                let guard = self.hpc.lock().unwrap();
+                let Some(h) = *guard else {
+                    return Err("proc_resize: pseudo-console is already closed".to_string());
+                };
+                let size = Coord {
+                    x: cols.min(i16::MAX as u16) as i16,
+                    y: rows.min(i16::MAX as u16) as i16,
+                };
+                // SAFETY: `h` is a live HPCON and `self.resize_fn` points to kernel32!ResizePseudoConsole.
+                let hr = unsafe { (self.resize_fn)(h, size) };
+                if hr == 0 {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "ResizePseudoConsole failed (HRESULT 0x{:08x})",
+                        hr as u32
+                    ))
+                }
+            }
+
+            pub(crate) fn close_pty(&self) {
+                let h_opt = {
+                    let mut guard = self.hpc.lock().unwrap();
+                    guard.take()
+                };
+                if let Some(h) = h_opt {
+                    // SAFETY: `h` is a valid HPCON taken cleanly once under mutex.
+                    unsafe {
+                        (self.close_fn)(h);
+                    }
+                }
+            }
+        }
+
+        impl Drop for PtyController {
+            fn drop(&mut self) {
+                self.close_pty();
+            }
+        }
+
+        pub(crate) struct PtyChild {
+            proc_handle: Arc<WinProcHandle>,
+            controller: Arc<PtyController>,
+            exit_code: Option<i64>,
+        }
+
+        impl PtyChild {
+            pub(crate) fn try_wait(&mut self) -> Result<Option<i64>, String> {
+                if let Some(code) = self.exit_code {
+                    return Ok(Some(code));
+                }
+                // SAFETY: `self.proc_handle.0` is a live Win32 process handle.
+                let w = unsafe { WaitForSingleObject(self.proc_handle.0, 0) };
+                if w == WAIT_OBJECT_0 {
+                    let mut code: u32 = 0;
+                    // SAFETY: `self.proc_handle.0` has signaled completion.
+                    let ok = unsafe { GetExitCodeProcess(self.proc_handle.0, &mut code) };
+                    if ok == 0 {
+                        return Err(format!(
+                            "GetExitCodeProcess failed: {}",
+                            std::io::Error::last_os_error()
+                        ));
+                    }
+                    let c = if code == STILL_ACTIVE {
+                        -1
+                    } else {
+                        code as i32 as i64
+                    };
+                    self.exit_code = Some(c);
+                    Ok(Some(c))
+                } else {
+                    Ok(None)
+                }
+            }
+
+            pub(crate) fn kill(&mut self) -> Result<(), String> {
+                if self.exit_code.is_some() {
+                    return Ok(());
+                }
+                // SAFETY: `self.proc_handle.0` is a live process HANDLE.
+                let ok = unsafe { TerminateProcess(self.proc_handle.0, 1) };
+                // SAFETY: Wait briefly for process termination to register cleanly.
+                let _ = unsafe { WaitForSingleObject(self.proc_handle.0, 5000) };
+                self.controller.close_pty();
+                let mut code: u32 = 1;
+                // SAFETY: Query exit code after wait.
+                let _ = unsafe { GetExitCodeProcess(self.proc_handle.0, &mut code) };
+                self.exit_code = Some(if ok != 0 { 1 } else { code as i32 as i64 });
+                Ok(())
+            }
+        }
+
+        fn push_quoted_win_arg(cmd: &mut String, arg: &str) {
+            let needs_quotes =
+                arg.is_empty() || arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"'));
+            if !needs_quotes {
+                cmd.push_str(arg);
+                return;
+            }
+            cmd.push('"');
+            let mut backslashes = 0usize;
+            for ch in arg.chars() {
+                if ch == '\\' {
+                    backslashes += 1;
+                } else if ch == '"' {
+                    for _ in 0..(backslashes * 2 + 1) {
+                        cmd.push('\\');
+                    }
+                    cmd.push('"');
+                    backslashes = 0;
+                } else {
+                    for _ in 0..backslashes {
+                        cmd.push('\\');
+                    }
+                    backslashes = 0;
+                    cmd.push(ch);
+                }
+            }
+            for _ in 0..(backslashes * 2) {
+                cmd.push('\\');
+            }
+            cmd.push('"');
+        }
+
+        fn build_win_cmdline(prog: &str, argv: &[String]) -> Vec<u16> {
+            let mut s = String::new();
+            push_quoted_win_arg(&mut s, prog);
+            for a in argv {
+                s.push(' ');
+                push_quoted_win_arg(&mut s, a);
+            }
+            std::ffi::OsStr::new(&s)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        }
+
+        fn build_win_env_block(clear_env: bool, overrides: &[(String, String)]) -> Vec<u16> {
+            let mut map: BTreeMap<String, (String, String)> = BTreeMap::new();
+            if !clear_env {
+                for (k, v) in std::env::vars() {
+                    map.insert(k.to_ascii_uppercase(), (k, v));
+                }
+            }
+            for (k, v) in overrides {
+                map.insert(k.to_ascii_uppercase(), (k.clone(), v.clone()));
+            }
+            map.entry("TERM".to_string())
+                .or_insert_with(|| ("TERM".to_string(), "xterm-256color".to_string()));
+
+            let mut wide = Vec::new();
+            for (_, (k, v)) in map {
+                let entry = format!("{}={}", k, v);
+                wide.extend(std::ffi::OsStr::new(&entry).encode_wide());
+                wide.push(0);
+            }
+            if wide.is_empty() {
+                wide.push(0);
+            }
+            wide.push(0);
+            wide
+        }
+
+        pub(crate) fn spawn_pty(cfg: &PtySpawnConfig<'_>) -> Result<PtySpawned, String> {
+            let api = load_conpty_api()?;
+
+            let sa = SecurityAttributes {
+                n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+                lp_security_descriptor: std::ptr::null_mut(),
+                b_inherit_handle: 0,
+            };
+
+            let (mut in_r, mut in_w, mut out_r, mut out_w) = (0isize, 0isize, 0isize, 0isize);
+            // SAFETY: Pointers receive freshly created pipe HANDLEs.
+            if unsafe { CreatePipe(&mut in_r, &mut in_w, &sa, 0) } == 0 {
+                return Err(format!(
+                    "CreatePipe failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let in_r_guard = WinHandle(in_r);
+            let in_w_guard = WinHandle(in_w);
+
+            // SAFETY: Pointers receive freshly created pipe HANDLEs.
+            if unsafe { CreatePipe(&mut out_r, &mut out_w, &sa, 0) } == 0 {
+                return Err(format!(
+                    "CreatePipe failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let out_r_guard = WinHandle(out_r);
+            let out_w_guard = WinHandle(out_w);
+
+            // Ensure parent ends are non-inheritable.
+            // SAFETY: `in_w` and `out_r` are valid owned pipe HANDLEs.
+            unsafe {
+                let _ = SetHandleInformation(in_w_guard.0, HANDLE_FLAG_INHERIT, 0);
+                let _ = SetHandleInformation(out_r_guard.0, HANDLE_FLAG_INHERIT, 0);
+            }
+
+            let size = Coord {
+                x: cfg.cols.min(i16::MAX as u16) as i16,
+                y: cfg.rows.min(i16::MAX as u16) as i16,
+            };
+            let mut hpc: isize = 0;
+            // SAFETY: `in_r_guard.0` and `out_w_guard.0` are open pipe handles for ConPTY.
+            let hr = unsafe { (api.create)(size, in_r_guard.0, out_w_guard.0, 0, &mut hpc) };
+            if hr != 0 || hpc == 0 {
+                return Err(format!(
+                    "CreatePseudoConsole failed (HRESULT 0x{:08x})",
+                    hr as u32
+                ));
+            }
+            // ConPTY duplicated the child-side pipe ends internally; close ours so EOF works cleanly.
+            drop(in_r_guard);
+            drop(out_w_guard);
+
+            let controller = Arc::new(PtyController {
+                hpc: Mutex::new(Some(hpc)),
+                resize_fn: api.resize,
+                close_fn: api.close,
+            });
+
+            let mut attr_size: usize = 0;
+            // SAFETY: Standard Win32 two-step query for attribute list size.
+            unsafe {
+                let _ =
+                    InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size);
+            }
+            if attr_size == 0 {
+                return Err(format!(
+                    "InitializeProcThreadAttributeList size query failed (os error {:?})",
+                    std::io::Error::last_os_error().raw_os_error()
+                ));
+            }
+            let words = attr_size.div_ceil(std::mem::size_of::<usize>());
+            let mut attr_buf = vec![0usize; words];
+            let attr_ptr = attr_buf.as_mut_ptr() as *mut c_void;
+            // SAFETY: `attr_buf` is `usize`-aligned and sized >= `attr_size`.
+            if unsafe { InitializeProcThreadAttributeList(attr_ptr, 1, 0, &mut attr_size) } == 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER) {
+                    return Err(format!("InitializeProcThreadAttributeList failed: {}", err));
+                }
+            }
+            let _attr_guard = AttrListGuard(attr_ptr);
+
+            // SAFETY: `UpdateProcThreadAttribute` with `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`
+            // takes the `HPCON` value directly as `lp_value`.
+            if unsafe {
+                UpdateProcThreadAttribute(
+                    attr_ptr,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                    hpc as *mut c_void,
+                    std::mem::size_of::<isize>(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(format!(
+                    "UpdateProcThreadAttribute failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+
+            let mut cmdline_w = build_win_cmdline(cfg.cmd, cfg.argv);
+            let cwd_w: Option<Vec<u16>> = cfg.cwd.map(|d| {
+                std::ffi::OsStr::new(d)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect()
+            });
+            let env_w = build_win_env_block(cfg.clear_env, cfg.env_pairs);
+
+            let si_ex = StartupInfoExW {
+                startup_info: StartupInfoW {
+                    cb: std::mem::size_of::<StartupInfoExW>() as u32,
+                    lp_reserved: std::ptr::null_mut(),
+                    lp_desktop: std::ptr::null_mut(),
+                    lp_title: std::ptr::null_mut(),
+                    dw_x: 0,
+                    dw_y: 0,
+                    dw_x_size: 0,
+                    dw_y_size: 0,
+                    dw_x_count_chars: 0,
+                    dw_y_count_chars: 0,
+                    dw_fill_attribute: 0,
+                    dw_flags: STARTF_USESTDHANDLES,
+                    w_show_window: 0,
+                    cb_reserved2: 0,
+                    lp_reserved2: std::ptr::null_mut(),
+                    h_std_input: 0,
+                    h_std_output: 0,
+                    h_std_error: 0,
+                },
+                lp_attribute_list: attr_ptr,
+            };
+            let mut pi = ProcessInformation {
+                h_process: 0,
+                h_thread: 0,
+                dw_process_id: 0,
+                dw_thread_id: 0,
+            };
+
+            // SAFETY: All pointers (`cmdline_w`, `env_w`, `cwd_w`, `si_ex`, `pi`) are valid and live.
+            let ok = unsafe {
+                CreateProcessW(
+                    std::ptr::null(),
+                    cmdline_w.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                    env_w.as_ptr(),
+                    cwd_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+                    &si_ex,
+                    &mut pi,
+                )
+            };
+            if ok == 0 {
+                return Err(format!(
+                    "CreateProcessW '{}' failed: {}",
+                    cfg.cmd,
+                    std::io::Error::last_os_error()
+                ));
+            }
+            if pi.h_thread != 0 {
+                // SAFETY: Child primary thread handle is no longer needed.
+                unsafe {
+                    CloseHandle(pi.h_thread);
+                }
+            }
+
+            let proc_handle = Arc::new(WinProcHandle(pi.h_process));
+            let reap_proc = Arc::clone(&proc_handle);
+            let reap_ctrl = Arc::clone(&controller);
+            let _ = std::thread::Builder::new()
+                .name("spid3r-pty-reap".into())
+                .spawn(move || {
+                    // SAFETY: `reap_proc.0` is kept alive by `Arc<WinProcHandle>`.
+                    unsafe {
+                        WaitForSingleObject(reap_proc.0, INFINITE);
+                    }
+                    // Close ConPTY once child exits so queued VT output flushes and reader sees EOF.
+                    reap_ctrl.close_pty();
+                });
+
+            let writer_raw = in_w_guard.into_raw();
+            let reader_raw = out_r_guard.into_raw();
+            // SAFETY: `writer_raw` and `reader_raw` are uniquely owned valid Win32 pipe HANDLEs.
+            let writer_file = unsafe { File::from_raw_handle(writer_raw as *mut c_void) };
+            // SAFETY: `reader_raw` is a uniquely owned valid Win32 pipe HANDLE.
+            let reader_file = unsafe { File::from_raw_handle(reader_raw as *mut c_void) };
+
+            Ok(PtySpawned {
+                pid: pi.dw_process_id as i64,
+                writer: Box::new(writer_file),
+                reader: Box::new(reader_file),
+                controller: Arc::clone(&controller),
+                child: PtyChild {
+                    proc_handle,
+                    controller,
+                    exit_code: None,
+                },
+            })
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // POSIX PTY Backend (Linux / macOS / BSD)
+    // ------------------------------------------------------------------------
+    #[cfg(unix)]
+    mod unix_pty {
+        use super::{PtySpawnConfig, PtySpawned};
+        use std::ffi::{CStr, CString};
+        use std::fs::File;
+        use std::io::{self, Read};
+        use std::os::raw::{c_char, c_int, c_ulong, c_void};
+        use std::os::unix::io::{FromRawFd, RawFd};
+        use std::sync::{Arc, Mutex};
+
+        const O_RDWR: c_int = 2;
+        #[cfg(target_os = "linux")]
+        const O_NOCTTY: c_int = 0x100;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        const O_NOCTTY: c_int = 0x20000;
+        const F_SETFD: c_int = 2;
+        const FD_CLOEXEC: c_int = 1;
+        const WNOHANG: c_int = 1;
+        const SIGHUP: c_int = 1;
+        const SIGKILL: c_int = 9;
+        const EIO_ERRNO: i32 = 5;
+
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        const TIOCSWINSZ: c_ulong = 0x8008_7467;
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
+        const TIOCSWINSZ: c_ulong = 0x5414;
+
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        const TIOCSCTTY: c_ulong = 0x2000_7461;
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
+        const TIOCSCTTY: c_ulong = 0x540E;
+
+        #[repr(C)]
+        struct Winsize {
+            ws_row: u16,
+            ws_col: u16,
+            ws_xpixel: u16,
+            ws_ypixel: u16,
+        }
+
+        extern "C" {
+            static mut environ: *mut *mut c_char;
+            fn posix_openpt(flags: c_int) -> c_int;
+            fn grantpt(fd: c_int) -> c_int;
+            fn unlockpt(fd: c_int) -> c_int;
+            fn ptsname(fd: c_int) -> *const c_char;
+            fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+            fn dup(oldfd: c_int) -> c_int;
+            fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+            fn close(fd: c_int) -> c_int;
+            fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+            fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+            fn fork() -> c_int;
+            fn setsid() -> c_int;
+            fn chdir(path: *const c_char) -> c_int;
+            fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int;
+            fn _exit(status: c_int) -> !;
+            fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+            fn kill(pid: c_int, sig: c_int) -> c_int;
+        }
+
+        static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
+
+        struct FdGuard(RawFd);
+        impl FdGuard {
+            fn into_raw(mut self) -> RawFd {
+                let fd = self.0;
+                self.0 = -1;
+                fd
+            }
+        }
+        impl Drop for FdGuard {
+            fn drop(&mut self) {
+                if self.0 >= 0 {
+                    // SAFETY: `self.0` is a uniquely owned open fd.
+                    unsafe {
+                        close(self.0);
+                    }
+                }
+            }
+        }
+
+        pub(crate) struct PtyController {
+            master_fd: Mutex<Option<RawFd>>,
+        }
+
+        impl PtyController {
+            pub(crate) fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
+                let guard = self.master_fd.lock().unwrap();
+                let Some(fd) = *guard else {
+                    return Err("proc_resize: pseudo-terminal master fd is closed".to_string());
+                };
+                let ws = Winsize {
+                    ws_row: rows,
+                    ws_col: cols,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                };
+                // SAFETY: `fd` is a valid PTY master fd and `ws` is initialized.
+                let rc = unsafe { ioctl(fd, TIOCSWINSZ, &ws as *const Winsize as *const c_void) };
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "proc_resize ioctl(TIOCSWINSZ) failed: {}",
+                        io::Error::last_os_error()
+                    ))
+                }
+            }
+
+            pub(crate) fn close_pty(&self) {
+                let fd_opt = {
+                    let mut guard = self.master_fd.lock().unwrap();
+                    guard.take()
+                };
+                if let Some(fd) = fd_opt {
+                    // SAFETY: `fd` is an owned master PTY fd closed once.
+                    unsafe {
+                        close(fd);
+                    }
+                }
+            }
+        }
+
+        impl Drop for PtyController {
+            fn drop(&mut self) {
+                self.close_pty();
+            }
+        }
+
+        struct UnixPtyReader(File);
+        impl Read for UnixPtyReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.0.read(buf) {
+                    Ok(n) => Ok(n),
+                    Err(e) if e.raw_os_error() == Some(EIO_ERRNO) => Ok(0),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+
+        pub(crate) struct PtyChild {
+            pid: c_int,
+            controller: Arc<PtyController>,
+            exit_code: Option<i64>,
+        }
+
+        fn decode_wait_status(status: c_int) -> i64 {
+            let sig = status & 0x7f;
+            if sig == 0 {
+                ((status >> 8) & 0xff) as i64
+            } else {
+                128 + (sig as i64)
+            }
+        }
+
+        impl PtyChild {
+            pub(crate) fn try_wait(&mut self) -> Result<Option<i64>, String> {
+                if let Some(code) = self.exit_code {
+                    return Ok(Some(code));
+                }
+                let mut status: c_int = 0;
+                // SAFETY: Non-blocking `waitpid` on owned child pid.
+                let rc = unsafe { waitpid(self.pid, &mut status, WNOHANG) };
+                if rc == 0 {
+                    Ok(None)
+                } else if rc == self.pid {
+                    let c = decode_wait_status(status);
+                    self.exit_code = Some(c);
+                    Ok(Some(c))
+                } else {
+                    Err(format!("waitpid failed: {}", io::Error::last_os_error()))
+                }
+            }
+
+            pub(crate) fn kill(&mut self) -> Result<(), String> {
+                if self.exit_code.is_some() {
+                    return Ok(());
+                }
+                // SAFETY: Send SIGHUP then SIGKILL to child process group and pid.
+                unsafe {
+                    let _ = kill(-self.pid, SIGHUP);
+                    let _ = kill(-self.pid, SIGKILL);
+                    let _ = kill(self.pid, SIGKILL);
+                }
+                self.controller.close_pty();
+                let mut status: c_int = 0;
+                // SAFETY: Reap child after SIGKILL.
+                let rc = unsafe { waitpid(self.pid, &mut status, 0) };
+                self.exit_code = Some(if rc == self.pid {
+                    decode_wait_status(status)
+                } else {
+                    137
+                });
+                Ok(())
+            }
+        }
+
+        pub(crate) fn spawn_pty(cfg: &PtySpawnConfig<'_>) -> Result<PtySpawned, String> {
+            // SAFETY: Standard POSIX PTY allocation.
+            let master_raw = unsafe { posix_openpt(O_RDWR | O_NOCTTY) };
+            if master_raw < 0 {
+                return Err(format!(
+                    "posix_openpt failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let master = FdGuard(master_raw);
+            // SAFETY: `master.0` is an open PTY master descriptor.
+            unsafe {
+                let _ = fcntl(master.0, F_SETFD, FD_CLOEXEC);
+                if grantpt(master.0) != 0 {
+                    return Err(format!("grantpt failed: {}", io::Error::last_os_error()));
+                }
+                if unlockpt(master.0) != 0 {
+                    return Err(format!("unlockpt failed: {}", io::Error::last_os_error()));
+                }
+            }
+
+            let slave_cpath = {
+                let _pts_lock = PTSNAME_LOCK.lock().unwrap();
+                // SAFETY: Serialized via `PTSNAME_LOCK`; copies returned NUL-terminated slave name.
+                let ptr = unsafe { ptsname(master.0) };
+                if ptr.is_null() {
+                    return Err(format!("ptsname failed: {}", io::Error::last_os_error()));
+                }
+                // SAFETY: `ptsname` returned non-null C string for live PTY master.
+                unsafe { CStr::from_ptr(ptr).to_owned() }
+            };
+
+            // SAFETY: `slave_cpath` is a valid PTY slave path.
+            let slave_raw = unsafe { open(slave_cpath.as_ptr(), O_RDWR | O_NOCTTY) };
+            if slave_raw < 0 {
+                return Err(format!(
+                    "open slave PTY failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let slave = FdGuard(slave_raw);
+            // SAFETY: `slave.0` is an open fd.
+            unsafe {
+                let _ = fcntl(slave.0, F_SETFD, FD_CLOEXEC);
+            }
+
+            let ws = Winsize {
+                ws_row: cfg.rows,
+                ws_col: cfg.cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: Sets initial terminal size on `master.0`.
+            unsafe {
+                let _ = ioctl(master.0, TIOCSWINSZ, &ws as *const Winsize as *const c_void);
+            }
+
+            let cmd_c = CString::new(cfg.cmd)
+                .map_err(|_| "proc_spawn: command contains interior NUL".to_string())?;
+            let mut argv_c = Vec::with_capacity(cfg.argv.len() + 1);
+            argv_c.push(cmd_c.clone());
+            for a in cfg.argv {
+                argv_c.push(
+                    CString::new(a.as_str())
+                        .map_err(|_| "proc_spawn: argv contains interior NUL".to_string())?,
+                );
+            }
+            let mut argv_ptrs: Vec<*const c_char> = argv_c.iter().map(|c| c.as_ptr()).collect();
+            argv_ptrs.push(std::ptr::null());
+
+            let cwd_c = match cfg.cwd {
+                Some(d) => Some(
+                    CString::new(d)
+                        .map_err(|_| "proc_spawn: cwd contains interior NUL".to_string())?,
+                ),
+                None => None,
+            };
+
+            let mut env_map = std::collections::BTreeMap::<String, String>::new();
+            if !cfg.clear_env {
+                for (k, v) in std::env::vars() {
+                    env_map.insert(k, v);
+                }
+            }
+            for (k, v) in cfg.env_pairs {
+                env_map.insert(k.clone(), v.clone());
+            }
+            env_map
+                .entry("TERM".to_string())
+                .or_insert_with(|| "xterm-256color".to_string());
+            let mut env_c = Vec::with_capacity(env_map.len());
+            for (k, v) in env_map {
+                if let Ok(cs) = CString::new(format!("{}={}", k, v)) {
+                    env_c.push(cs);
+                }
+            }
+            let mut env_ptrs: Vec<*mut c_char> =
+                env_c.iter().map(|c| c.as_ptr() as *mut c_char).collect();
+            env_ptrs.push(std::ptr::null_mut());
+
+            // SAFETY: Duplicating `master.0` for independent writer & reader streams before fork.
+            let write_fd_raw = unsafe { dup(master.0) };
+            if write_fd_raw < 0 {
+                return Err(format!(
+                    "dup(master) failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let writer_guard = FdGuard(write_fd_raw);
+            // SAFETY: Duplicating `master.0` for reader stream.
+            let read_fd_raw = unsafe { dup(master.0) };
+            if read_fd_raw < 0 {
+                return Err(format!(
+                    "dup(master) failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let reader_guard = FdGuard(read_fd_raw);
+            // SAFETY: Mark duplicated fds CLOEXEC so child doesn't inherit them.
+            unsafe {
+                let _ = fcntl(writer_guard.0, F_SETFD, FD_CLOEXEC);
+                let _ = fcntl(reader_guard.0, F_SETFD, FD_CLOEXEC);
+            }
+
+            // SAFETY: Forking child process with all allocations (`cmd_c`, `argv_ptrs`, `cwd_c`, `env_ptrs`) prepared beforehand.
+            let pid = unsafe { fork() };
+            if pid < 0 {
+                return Err(format!("fork failed: {}", io::Error::last_os_error()));
+            }
+            if pid == 0 {
+                // Child process: async-signal-safe calls only, then execvp / _exit.
+                // SAFETY: Inside freshly forked child process before `execvp`.
+                unsafe {
+                    if setsid() < 0 {
+                        _exit(127);
+                    }
+                    let _ = ioctl(slave.0, TIOCSCTTY, 0 as c_int);
+                    let _ = dup2(slave.0, 0);
+                    let _ = dup2(slave.0, 1);
+                    let _ = dup2(slave.0, 2);
+                    if slave.0 > 2 {
+                        let _ = close(slave.0);
+                    }
+                    let _ = close(master.0);
+                    if let Some(ref c) = cwd_c {
+                        if chdir(c.as_ptr()) != 0 {
+                            _exit(127);
+                        }
+                    }
+                    environ = env_ptrs.as_mut_ptr();
+                    execvp(cmd_c.as_ptr(), argv_ptrs.as_ptr());
+                    _exit(127);
+                }
+            }
+
+            drop(slave);
+            let master_fd = master.into_raw();
+            let controller = Arc::new(PtyController {
+                master_fd: Mutex::new(Some(master_fd)),
+            });
+            // SAFETY: `writer_guard` and `reader_guard` are uniquely owned valid fds.
+            let writer_file = unsafe { File::from_raw_fd(writer_guard.into_raw()) };
+            // SAFETY: `reader_guard` is a uniquely owned valid fd.
+            let reader_file = unsafe { File::from_raw_fd(reader_guard.into_raw()) };
+
+            Ok(PtySpawned {
+                pid: pid as i64,
+                writer: Box::new(writer_file),
+                reader: Box::new(UnixPtyReader(reader_file)),
+                controller: Arc::clone(&controller),
+                child: PtyChild {
+                    pid,
+                    controller,
+                    exit_code: None,
+                },
+            })
+        }
     }
 }

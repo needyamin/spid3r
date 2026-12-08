@@ -1132,6 +1132,7 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "proc_kill",
     "proc_pid",
     "proc_close",
+    "proc_resize",
 ];
 
 /// GUI natives known to this build (enabled when `feature = "gui"` or compiling
@@ -1187,10 +1188,10 @@ fn builtin_return_type(name: &str) -> Option<Ty> {
         | "spawn_process" | "exec_capture" | "exec_shell" | "proc_spawn" | "proc_write"
         | "proc_close_stdin" | "proc_read" | "proc_read_err" | "proc_read_line"
         | "proc_try_wait" | "proc_wait" | "proc_kill" | "proc_pid" | "proc_close"
-        | "tcp_read_bytes" | "tcp_shutdown" | "tcp_set_nodelay" | "udp_recv_bytes"
-        | "udp_set_timeout" | "dns_lookup" | "tls_peer_cert" | "hkdf_sha256" | "random_bytes"
-        | "read_csv" | "parse_csv" | "deflate" | "inflate" | "gzip_compress" | "gunzip"
-        | "zlib_compress" | "unzlib" | "zip_list" | "zip_read" | "msgpack_decode"
+        | "proc_resize" | "tcp_read_bytes" | "tcp_shutdown" | "tcp_set_nodelay"
+        | "udp_recv_bytes" | "udp_set_timeout" | "dns_lookup" | "tls_peer_cert" | "hkdf_sha256"
+        | "random_bytes" | "read_csv" | "parse_csv" | "deflate" | "inflate" | "gzip_compress"
+        | "gunzip" | "zlib_compress" | "unzlib" | "zip_list" | "zip_read" | "msgpack_decode"
         | "cbor_decode" | "pb_decode" | "png_decode" | "wav_decode" | "tz_info" | "jwt_verify"
         | "gui_blob_put" | "gui_blob_delete" => Ty::Coll("result".to_string(), None),
         // Lookup builtins with an absent outcome return Option.

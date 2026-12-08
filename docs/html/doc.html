@@ -1688,7 +1688,7 @@
         <p class="page-subtitle">
           Concise, complete manual for <strong>Spid3r v<span data-spid3r-version="plain">1.7.0</span></strong> — zero-dependency core VM,
           <strong>YamLLVM</strong> native AOT, <strong>YamGC</strong> memory management, 30 embedded stdlib modules,
-          309 native builtins, and interactive browser WASM examples.
+          310 native builtins, and interactive browser WASM examples.
         </p>
       </header>
 
@@ -1711,7 +1711,7 @@
           </div>
           <div class="feature-card">
             <h4>🧰 Batteries Included</h4>
-            <p>30 embedded stdlib modules, 309 native builtins (SQLite, PostgreSQL 16, MySQL 8.4/MariaDB 11, HTTP/WS/TLS, JSON/CSV/MsgPack/CBOR/Protobuf), 22+ containers &amp; BLAS.</p>
+            <p>30 embedded stdlib modules, 310 native builtins (SQLite, PostgreSQL 16, MySQL 8.4/MariaDB 11, HTTP/WS/TLS, JSON/CSV/MsgPack/CBOR/Protobuf), 22+ containers &amp; BLAS.</p>
           </div>
           <div class="feature-card">
             <h4>🔁 Self-Hosted AOT</h4>
@@ -1762,7 +1762,7 @@
               <tr>
                 <td><strong>Runtime &amp; GC</strong></td>
                 <td><code>spid3r_lang</code> · <strong>YamGC 2.0</strong></td>
-                <td>135 C-ABI AOT exports (124 trampolines + 11 split-staticlib registrars), 309 natives, 16-byte RC values (7-byte SSO), YamGC 2.0 generational 16-shard parallel cycle collector, and 4 KiB slab <code>AOT_HEAP</code> arenas.</td>
+                <td>137 C-ABI AOT exports (126 trampolines + 11 split-staticlib registrars), 310 natives, 16-byte RC values (7-byte SSO), YamGC 2.0 generational 16-shard parallel cycle collector, and 4 KiB slab <code>AOT_HEAP</code> arenas.</td>
               </tr>
             </tbody>
           </table>
@@ -2037,7 +2037,7 @@ fn main() {
         <h3 class="section-h3" id="ecosystem">The Ecosystem: Packages &amp; Trust</h3>
         <figure class="diagram">
           <img src="../diagrams/ecosystem.svg"
-            alt="A Spid3r program receives code through four core routes: the 30 embedded standard library modules and 309 built-in natives, project source files, vendored packages, and native FFI (extern fn) in AOT builds.">
+            alt="A Spid3r program receives code through four core routes: the 30 embedded standard library modules and 310 built-in natives, project source files, vendored packages, and native FFI (extern fn) in AOT builds.">
           <figcaption>Four supported code routes by trust tier. Hosts embed via <code>spid3r_lang::embed::Engine</code>; external CLI tools run as <code>spidr-&lt;name&gt;</code> on <code>PATH</code>.</figcaption>
         </figure>
         <div class="table-wrap">
@@ -2053,7 +2053,7 @@ fn main() {
               <tr>
                 <td><strong>T0</strong></td>
                 <td>Embedded stdlib</td>
-                <td>30 compiled-in <code>.matrix</code> modules + 309 native builtins.</td>
+                <td>30 compiled-in <code>.matrix</code> modules + 310 native builtins.</td>
               </tr>
               <tr>
                 <td><strong>T1</strong></td>
@@ -2313,7 +2313,7 @@ yamc app.matrix -o App.exe --release --icon app.ico \
           </table>
         </div>
         <p style="font-size: 13px;">
-          *<strong><code>yield</code> note:</strong> consume generators via <code>import "gen"</code> and <code>next(it)</code>; a bare <code>for x in gen()</code> iterates the generator wrapper rather than yielding items.
+          *<strong><code>yield</code> note:</strong> generators created with <code>yield</code> or <code>import "gen"</code> can be iterated lazily via <code>for x in gen()</code> (or <code>for (i, x) in gen()</code>) and auto-close on exhaustion, <code>break</code>, <code>return</code>, or thrown errors (or consumed manually via <code>next(it)</code> / <code>close(it)</code>).
         </p>
       </section>
 
@@ -3064,7 +3064,7 @@ fn main() {
       <section class="chapter" id="stdlib">
         <h2 class="chapter-title"><span class="ch-num">14.</span> Standard Library &amp; System API</h2>
         <p class="chapter-lead">
-          <strong>309</strong> compiled-in native builtins plus <strong>30</strong> embedded <code>.matrix</code> modules — available across CLI, VM, AOT, and WASM (OS/network builtins omit cleanly in browser sandboxes). Use <code>log_escape(s)</code> and <code>ansi_strip(s)</code> to neutralize newlines and ANSI escape sequences before logging untrusted strings with <code>println</code>/<code>eprintln</code>.
+          <strong>310</strong> compiled-in native builtins plus <strong>30</strong> embedded <code>.matrix</code> modules — available across CLI, VM, AOT, and WASM (OS/network builtins omit cleanly in browser sandboxes). Use <code>log_escape(s)</code> and <code>ansi_strip(s)</code> to neutralize newlines and ANSI escape sequences before logging untrusted strings with <code>println</code>/<code>eprintln</code>.
         </p>
 
         <h3 class="section-h3" id="stdlib-console">System, Filesystem, Networking &amp; Databases</h3>
@@ -3090,8 +3090,8 @@ fn main() {
               </tr>
               <tr>
                 <td><strong>Process, Poll &amp; Signals</strong></td>
-                <td><code>spawn_process</code>, <code>exec_capture</code>, <code>exec_shell</code>, <code>proc_spawn</code>/<code>write</code>/<code>close_stdin</code>/<code>read</code>/<code>read_err</code>/<code>read_line</code>/<code>try_wait</code>/<code>wait</code>/<code>kill</code>/<code>pid</code>/<code>close</code>, <code>poll_create</code>/<code>wait</code>, <code>after_ms</code>, <code>signal_requested</code>, <code>shutdown_requested</code></td>
-                <td><code>spawn_process</code> runs synchronous/detached commands; <code>proc_spawn</code>..<code>proc_close</code> provide streaming piped child stdio + timeouts + clean reaping (zero zombies); <code>exec_shell</code> runs shell commands; <code>epoll</code>/<code>kqueue</code>/<code>WSAPoll</code>.</td>
+                <td><code>spawn_process</code>, <code>exec_capture</code>, <code>exec_shell</code>, <code>proc_spawn</code>/<code>write</code>/<code>close_stdin</code>/<code>read</code>/<code>read_err</code>/<code>read_line</code>/<code>resize</code>/<code>try_wait</code>/<code>wait</code>/<code>kill</code>/<code>pid</code>/<code>close</code>, <code>poll_create</code>/<code>wait</code>, <code>after_ms</code>, <code>signal_requested</code>, <code>shutdown_requested</code></td>
+                <td><code>spawn_process</code> runs synchronous/detached commands; <code>proc_spawn</code>..<code>proc_close</code> provide streaming piped or PTY (<code>pty: true</code>, <code>cols</code>, <code>rows</code> via ConPTY / POSIX PTY + <code>proc_resize</code>) child stdio + timeouts + clean reaping (zero zombies); <code>exec_shell</code> runs shell commands; <code>epoll</code>/<code>kqueue</code>/<code>WSAPoll</code>.</td>
               </tr>
               <tr>
                 <td><strong>HTTP, TLS, WS, DNS &amp; Sockets</strong></td>
@@ -3218,7 +3218,7 @@ fn main() {
               <tr>
                 <td><strong>Database, FS &amp; Errors</strong></td>
                 <td><code>db</code>, <code>fs</code>, <code>errors</code></td>
-                <td>Unified PDO-style DSN + thread-safe <code>DbPool</code> (Postgres 16, MySQL 8.4/MariaDB 11, SQLite WAL with idle-TTL health checks &amp; auto-recovery), SPL-style <code>FileInfo</code>/<code>DirEntry</code>/<code>walk_dir</code>/<code>glob</code>, and typed <code>Error</code>/<code>IoError</code>/<code>NetError</code>/<code>DbError</code>/<code>ValueError</code>/<code>TimeoutError</code>/<code>ParseError</code> hierarchy.</td>
+                <td>Unified PDO-style DSN + thread-safe <code>DbPool</code> (Postgres 16, MySQL 8.4/MariaDB 11, SQLite WAL with idle-TTL health checks &amp; auto-recovery), SPL-style <code>FileInfo</code>/<code>DirEntry</code>/<code>walk_dir</code>/<code>glob</code>/<code>FileLines</code>/<code>file_read_chunks</code> (streaming generators), and typed <code>Error</code>/<code>IoError</code>/<code>NetError</code>/<code>DbError</code>/<code>ValueError</code>/<code>TimeoutError</code>/<code>ParseError</code> hierarchy.</td>
               </tr>
               <tr>
                 <td><strong>Data Formats</strong></td>
@@ -3426,7 +3426,7 @@ code_cache_mb = 64</div>
 
         <h3 class="section-h3" id="selfhost-arch">Self-Hosted Compiler Architecture</h3>
         <p>
-          <code>selfhost/</code> hosts the self-hosted compiler and dev CLI (<code>spid3r-self</code>) built with zero Cargo/Rust calls after Stage 0 bootstrap, validated bit-identically (Stage 1 → 2 → 3) across the <strong>136-program</strong> frozen corpus and coupled cleanly to Rust's <strong>135 C-ABI exports</strong> (124 runtime trampolines + 11 split-staticlib registrars) and 309 natives.
+          <code>selfhost/</code> hosts the self-hosted compiler and dev CLI (<code>spid3r-self</code>) built with zero Cargo/Rust calls after Stage 0 bootstrap, validated bit-identically (Stage 1 → 2 → 3) across the <strong>136-program</strong> frozen corpus and coupled cleanly to Rust's <strong>137 C-ABI exports</strong> (126 runtime trampolines + 11 split-staticlib registrars) and 310 natives.
         </p>
 
         <figure class="diagram">
@@ -3441,7 +3441,7 @@ code_cache_mb = 64</div>
         </figure>
         <figure class="diagram">
           <img src="../selfhost/diagrams/rust-vs-selfhost-boundary.svg"
-            alt="Ownership boundary between pure self-hosted compiler/CLI builds (zero cargo/rustc), the SHA-256-pinned spid3r_lang runtime staticlib ABI (135 C-ABI exports and 296 stdlib natives in src/native/rt.rs), and permanently retained Rust Stage 0 oracle, runtime, Tier-0/Tier-1 ORC JIT VM, and non-AOT tooling.">
+            alt="Ownership boundary between pure self-hosted compiler/CLI builds (zero cargo/rustc), the SHA-256-pinned spid3r_lang runtime staticlib ABI (137 C-ABI exports and 310 stdlib natives in src/native/rt.rs), and permanently retained Rust Stage 0 oracle, runtime, Tier-0/Tier-1 ORC JIT VM, and non-AOT tooling.">
           <figcaption>Stage 0 Rust vs self-hosted Spid3r boundary over the SHA-256-verified <code>spid3r_lang</code> ABI.</figcaption>
         </figure>
 
@@ -3450,7 +3450,7 @@ code_cache_mb = 64</div>
           A <strong><code>Chunk</code></strong> packs 65 opcodes, constant pools, nested <code>Arc</code> prototypes, and source spans inside a SHA-256-verified v3 <code>.matrixc</code> container (exits <code>4</code> on tamper; forward <code>1.x</code> compatible). <strong>Frames</strong> preserve lexical module globals and cap recursion at <strong>1,000</strong> catchable frames, while <code>try</code>/<code>catch</code>/<code>finally</code> restores operand-stack depth cleanly.
         </p>
         <p id="vm-optimizer">
-          The <strong>optimizer</strong> applies oracle-identical constant folding, peepholes, dead-code elimination, and <code>while</code> loop rotation, backed by pre-decoded <code>DecodedOp</code> Tier-0 dispatch (with 4-entry field/method PICs, dense <code>i64</code>/<code>f64</code> list fast paths, zero-upvalue frame pooling, monomorphic map caching, and rollback-safe <code>O(N)</code> linear string append) plus lazy <strong>Tier-1 LLVM 23 ORC v2 LLJIT</strong> (<code>--jit[=off|auto|eager]</code>, hot-function compilation, Loop-OSR, speculative monomorphic 1–4 arg global function &amp; 0–4 arg leaf method inlining, direct monomorphic <code>VInstance</code> field slot inline caches, loop-invariant <code>int</code> guard hoisting, checked overflow intrinsics, and exact <code>JitDeoptPoint</code> bailout back to Tier-0; <code>--no-opt</code> disables optimization, superinstructions, and JIT cleanly). Both Stage-0 Rust and Stage-1/2 self-hosted LLVM AOT apply slot-indexed instance fields, static devirtualization, function-local escape analysis, guarded unannotated <code>(int...) -&gt; int|bool</code> specialization, and inline bitwise lowering with catchable recursion-depth guards.
+          The <strong>optimizer</strong> applies oracle-identical constant folding, peepholes, dead-code elimination, and <code>while</code> loop rotation, backed by pre-decoded <code>DecodedOp</code> Tier-0 dispatch (with 4-entry field/method PICs, dense <code>i64</code>/<code>f64</code> list fast paths, zero-upvalue frame pooling, monomorphic map caching, fused <code>AddLocalIncCmpJump</code> loops, and rollback-safe <code>O(N)</code> linear string append) plus lazy <strong>Tier-1 LLVM 23 ORC v2 LLJIT</strong> (<code>--jit[=off|auto|eager]</code>, non-blocking async background compilation under <code>--jit=auto</code> so short Tier-0 runs incur zero compile pause while synchronous <code>--jit=eager</code> compiles immediately, Loop-OSR, speculative monomorphic 1–4 arg global function &amp; 0–4 arg leaf method inlining, direct monomorphic <code>VInstance</code> field slot inline caches, loop-invariant <code>int</code> guard hoisting, checked overflow intrinsics, and exact <code>JitDeoptPoint</code> bailout back to Tier-0; <code>--no-opt</code> disables optimization, superinstructions, and JIT cleanly). Both Stage-0 Rust and Stage-1/2 self-hosted LLVM AOT apply slot-indexed instance fields, static devirtualization, function-local escape analysis, guarded unannotated <code>(int...) -&gt; int|bool</code> specialization, and inline bitwise lowering with catchable recursion-depth guards.
         </p>
         <figure class="diagram">
           <img src="../diagrams/jit-architecture.svg"
@@ -3715,7 +3715,7 @@ println("SHA-256 of sum: " + sha256(string(sum)));
           '(?<type>\\b(?:int|float|string|bool|list|list_view|vec|tuple|map|set|bag|bytes|bigint|ptr|usize|stack|queue|deque|heap|priority_queue|binary_tree|bst|trie|graph|matrix|vector|ring_buffer|linked_list|hash_table|option|result|ref|weak|any|void)\\b)',
           '(?<kw>\\b(?:fn|let|const|if|elif|else|while|for|in|return|break|continue|throw|try|catch|finally|spawn|async|await|class|struct|extern|static|extends|implements|public|private|new|import|as|self|super|match|enum|interface|abstract|yield|and|or|not)\\b)',
           '(?<lit>\\b(?:true|false|null|some|none|ok|err)\\b)',
-          '(?<builtin>\\b(?:println|print|eprint|read_line|read_file|write_file|write_file_atomic|file_exists|file_open|file_read|file_read_line|file_write|file_seek|file_tell|file_flush|file_fsync|file_lock|file_unlock|file_close|fs_watch|fs_watch_poll|fs_watch_close|spawn_process|exec_capture|exec_shell|proc_spawn|proc_write|proc_close_stdin|proc_read|proc_read_err|proc_read_line|proc_try_wait|proc_wait|proc_kill|proc_pid|proc_close|os_name|os_arch|os_pid|os_hostname|os_cpu_count|signal_requested|shutdown_requested|uds_listen|uds_connect|tcp_read_bytes|tcp_shutdown|tcp_set_nodelay|udp_recv_bytes|udp_set_timeout|dns_lookup|tls_peer_cert|poll_create|poll_add|poll_mod|poll_del|poll_wait|poll_close|after_ms|timer_check|timer_cancel|http_fetch|http_write_response_chunk|gui_ipc_handle_async|gui_ipc_reply|gui_ipc_reject|gui_send|gui_blob_put|gui_blob_delete|len|type_of|range|view_of|join|format|to_fixed|to_sci|float_bits|bits_float|float32_bits|bits_float32|now|now_ms|now_us|now_ns|abs|sqrt|pow|min|max|clamp|round|random_int|random_float|sha256|sha384|sha512|hmac_sha256|hmac_sha512|pbkdf2_sha256|hkdf_sha256|base64_encode|base64_decode|hex_encode|hex_decode|ed25519_keypair|ed25519_sign|ed25519_verify|json_parse|json_write|json_stringify|parse_csv|write_csv|regex_match|regex_find|regex_find_all|regex_replace|datetime_parts|format_datetime|gc_collect|gc_live_cells|vector|matrix|stack|queue|heap|trie|graph|channel|mutex|atomic_int|spid3rinfo|config_get|config_set|config_reload|db_open|pg_connect|mysql_connect|msgpack_encode|cbor_encode|pb_encode)\\b)',
+          '(?<builtin>\\b(?:println|print|eprint|read_line|read_file|write_file|write_file_atomic|file_exists|file_open|file_read|file_read_line|file_write|file_seek|file_tell|file_flush|file_fsync|file_lock|file_unlock|file_close|fs_watch|fs_watch_poll|fs_watch_close|spawn_process|exec_capture|exec_shell|proc_spawn|proc_write|proc_close_stdin|proc_read|proc_read_err|proc_read_line|proc_try_wait|proc_wait|proc_kill|proc_pid|proc_close|proc_resize|os_name|os_arch|os_pid|os_hostname|os_cpu_count|signal_requested|shutdown_requested|uds_listen|uds_connect|tcp_read_bytes|tcp_shutdown|tcp_set_nodelay|udp_recv_bytes|udp_set_timeout|dns_lookup|tls_peer_cert|poll_create|poll_add|poll_mod|poll_del|poll_wait|poll_close|after_ms|timer_check|timer_cancel|http_fetch|http_write_response_chunk|gui_ipc_handle_async|gui_ipc_reply|gui_ipc_reject|gui_send|gui_blob_put|gui_blob_delete|len|type_of|range|view_of|join|format|to_fixed|to_sci|float_bits|bits_float|float32_bits|bits_float32|now|now_ms|now_us|now_ns|abs|sqrt|pow|min|max|clamp|round|random_int|random_float|sha256|sha384|sha512|hmac_sha256|hmac_sha512|pbkdf2_sha256|hkdf_sha256|base64_encode|base64_decode|hex_encode|hex_decode|ed25519_keypair|ed25519_sign|ed25519_verify|json_parse|json_write|json_stringify|parse_csv|write_csv|regex_match|regex_find|regex_find_all|regex_replace|datetime_parts|format_datetime|gc_collect|gc_live_cells|vector|matrix|stack|queue|heap|trie|graph|channel|mutex|atomic_int|spid3rinfo|config_get|config_set|config_reload|db_open|pg_connect|mysql_connect|msgpack_encode|cbor_encode|pb_encode)\\b)',
           '(?<fn>\\b[A-Za-z_][A-Za-z0-9_]*(?=\\s*\\())',
           '(?<op>==|!=|<=|>=|=>|->|\\.\\.|\\+\\+|--|\\+=|-=|\\*=|\\/=|%=|&&|\\|\\||\\?\\.|\\?\\?|[+\\-*\\/%!=<>~&|^?:])'
         ].join('|'),

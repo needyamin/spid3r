@@ -1,0 +1,271 @@
+{
+  "schema": "spid3r.phase0.baseline/1",
+  "generated_utc": "2026-12-08T15:04:03+00:00",
+  "commit_sha": "601767f",
+  "frozen": false,
+  "status": "ADVISORY_ONLY",
+  "reason": "Unpinned shared host: medians are advisory and MUST NOT be frozen as a baseline.",
+  "rebaseline_rule": "Re-baseline only within +/-5% with matching checksums; never delete a floor.",
+  "host": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "system": "Windows",
+    "machine": "AMD64",
+    "cpu": "Intel(R) Core(TM) Ultra 7 265K",
+    "cores": 20,
+    "python": "3.15.0"
+  },
+  "toolchain": {
+    "spid3r": "spid3r 1.7.0 (language 1.7.0)",
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "python": "3.15.0",
+    "php": "8.3.33",
+    "php_opcache_enable_cli": null,
+    "php_opcache_jit": null,
+    "node": "v26.11.1"
+  },
+  "fairness": {
+    "cpu_pinning": {
+      "pinned": false,
+      "requested_core": null,
+      "method": null,
+      "cpuset": null,
+      "host_isolation": "shared / unpinned host",
+      "disclosure": "No CPU pinning applied. Absolute milliseconds are host-specific; only ratios and deltas are portable."
+    },
+    "idle_baseline_ms": {
+      "n": 21,
+      "min": 2.0,
+      "max": 2.0187,
+      "median": 2.0001,
+      "p95": 2.0014,
+      "p95_method": "nearest-rank ceil(0.95*n)",
+      "mad": 0.0,
+      "stdev": 0.003952203094104831,
+      "stdev_method": "population (statistics.pstdev)",
+      "mad_over_median": 0.0,
+      "method": "busy-spin overshoot proxy (NOT a calibrated idle-baseline subtraction)"
+    },
+    "warmup": 9,
+    "wsl_docker_stopped": "not verified - disclosed",
+    "disclosure": "Shared unpinned Windows desktop unless pinning is reported applied. Use ratios and deltas, not absolute ms."
+  },
+  "checksums": {
+    "prime": "RESULT 5133 121013308",
+    "json": "RESULT 249868800 9163",
+    "map": "RESULT 44432313 100000",
+    "set": "RESULT 10000 20000",
+    "equality": "RESULT 4124 200000"
+  },
+  "source_sha256": {
+    "nodejs/compute/json.js": "f1b0a398d9272c9a4ad57869d19eae98d645f9469ecd374e938d22f54de110ba",
+    "spid3r/compute/json.matrix": "09013969c831f0c3cb0351656f195a31e78c90c23cfc75e2d02220dcaf699176",
+    "php/compute/json.php": "6fddd786f8818896c06eaba4c01fd969c605bffa716a88e3eea44af14b3346de",
+    "python/compute/json.py": "95689f6e7d00b517eb365df79091bdec1b49c2582c417d9a2a75a722f43d2cc2",
+    "nodejs/compute/map.js": "06c3e5f1a07ba9db07b32e2f01a38db5a8ed0578cacccc7b18daa8f8dca97c5d",
+    "spid3r/compute/map.matrix": "cf1c96af4d151ada545f1a3e2c28a0fa2dd65e344f2999ba3a496bca3c0b756b",
+    "php/compute/map.php": "196f5745ee3469bb288ed7e8111e0b08befac6bed6f5bbb48ee793e985d4d38b",
+    "python/compute/map.py": "554e4ad56db13115217eb69e62b4e5c931040ef52a492af59bee78e9046ad2f7",
+    "nodejs/compute/prime.js": "ec19b81d9a6f42a6cd49ba9bc8b95d8bede6bac51552de30bf8f92ea5a0b7b56",
+    "spid3r/compute/prime.matrix": "614987f0865f4130b53a40c39812c469b0bbf251b1e021322a8f7c0e69fd526f",
+    "php/compute/prime.php": "d595afc8bbed572093f36c891563dafdc08f40fc535a2069f81e9dfa2a3e5fd3",
+    "python/compute/prime.py": "6af89a11cb693c238b4a47431c4724e24cd284b5fcaea97164066479d8f74796",
+    "rust/compute/prime.rs": "19d14f6bfe1c4c0806d7ed538989973743daf738de52703b963bfdfa5ed603de",
+    "spid3r/compute/phase0_calibration.matrix": "f437fbb7bcdb51b2c0b4d643a511dcde877af7595f740a7046f8684417d7a596",
+    "spid3r/compute/set.matrix": "a70009112fc3fcdd74d36789c554b2c5987d02d27cf3318280be9ebf0b40033a",
+    "spid3r/compute/equality.matrix": "0a1d42d21404a8c000df737f845178cdb5c2c6f2f9126b5730b9ad2ec84d5d83"
+  },
+  "startup_baseline_ms": 11.3024,
+  "startup_mad_ms": 0.4065,
+  "medians": {
+    "prime": {
+      "vm": {
+        "compute_ms": 5.378299999999998,
+        "wall_ms": 16.49,
+        "mad": 0.22299999999999898,
+        "p95": 6.2432,
+        "min": 4.895200000000001,
+        "stdev": 3.0326009158376297,
+        "verdict": "PASS"
+      },
+      "no-opt": {
+        "compute_ms": 121.4916,
+        "wall_ms": 134.0951,
+        "mad": 0.6366999999999905,
+        "p95": 125.275,
+        "min": 120.30940000000001,
+        "stdev": 3.0220390446055094,
+        "verdict": "PASS"
+      },
+      "tree": {
+        "compute_ms": 36.8451,
+        "wall_ms": 48.7203,
+        "mad": 0.4030999999999949,
+        "p95": 49.4146,
+        "min": 36.0643,
+        "stdev": 8.928456100756122,
+        "verdict": "INVALID_RERUN"
+      },
+      "exec": {
+        "compute_ms": 5.0861,
+        "wall_ms": 16.0945,
+        "mad": 0.1551000000000009,
+        "p95": 5.541500000000001,
+        "min": 4.6013,
+        "stdev": 0.26029467576439724,
+        "verdict": "INVALID_RERUN"
+      }
+    },
+    "json": {
+      "vm": {
+        "compute_ms": 39.3776,
+        "wall_ms": 51.5663,
+        "mad": 0.44889999999999475,
+        "p95": 42.792500000000004,
+        "min": 38.565200000000004,
+        "stdev": 3.034048941065396,
+        "verdict": "PASS"
+      },
+      "no-opt": {
+        "compute_ms": 48.2059,
+        "wall_ms": 60.3334,
+        "mad": 0.3310999999999993,
+        "p95": 49.314,
+        "min": 47.5619,
+        "stdev": 2.3046626123534972,
+        "verdict": "PASS"
+      },
+      "tree": {
+        "compute_ms": 37.4438,
+        "wall_ms": 49.4624,
+        "mad": 0.39809999999999945,
+        "p95": 40.2143,
+        "min": 36.678200000000004,
+        "stdev": 1.0977843645569738,
+        "verdict": "PASS"
+      },
+      "exec": {
+        "compute_ms": 38.4443,
+        "wall_ms": 50.6086,
+        "mad": 0.3796999999999997,
+        "p95": 39.1211,
+        "min": 37.810900000000004,
+        "stdev": 0.410017507894534,
+        "verdict": "PASS"
+      }
+    },
+    "map": {
+      "vm": {
+        "compute_ms": 0.9500000000000011,
+        "wall_ms": 11.836,
+        "mad": 0.18900000000000006,
+        "p95": 1.8800000000000008,
+        "min": 0.46080000000000076,
+        "stdev": 2.3468205195584106,
+        "verdict": "INVALID_RERUN"
+      },
+      "no-opt": {
+        "compute_ms": 22.4482,
+        "wall_ms": 33.6267,
+        "mad": 0.32509999999999906,
+        "p95": 23.658700000000003,
+        "min": 21.5865,
+        "stdev": 0.708307608656526,
+        "verdict": "PASS"
+      },
+      "tree": {
+        "compute_ms": 15.883300000000002,
+        "wall_ms": 26.827,
+        "mad": 0.19569999999999865,
+        "p95": 21.4022,
+        "min": 15.5077,
+        "stdev": 2.578306460149564,
+        "verdict": "PASS"
+      },
+      "exec": {
+        "compute_ms": 0.5676000000000005,
+        "wall_ms": 11.5248,
+        "mad": 0.1847999999999992,
+        "p95": 0.9702000000000002,
+        "min": 0.05069999999999908,
+        "stdev": 0.2776383524285307,
+        "verdict": "BLOCK"
+      }
+    },
+    "set": {
+      "vm": {
+        "compute_ms": 2.4024,
+        "wall_ms": 13.343,
+        "mad": 0.08999999999999986,
+        "p95": 2.7158999999999995,
+        "min": 2.0961,
+        "stdev": 0.19493944091328155,
+        "verdict": "BLOCK"
+      },
+      "no-opt": {
+        "compute_ms": 4.065600000000002,
+        "wall_ms": 15.2085,
+        "mad": 0.13349999999999973,
+        "p95": 4.517000000000001,
+        "min": 3.8480000000000008,
+        "stdev": 2.3226120723040897,
+        "verdict": "PASS"
+      },
+      "tree": {
+        "compute_ms": 2.2234,
+        "wall_ms": 13.4307,
+        "mad": 0.33779999999999966,
+        "p95": 3.2116000000000007,
+        "min": 1.4240999999999993,
+        "stdev": 2.4431081905625156,
+        "verdict": "INVALID_RERUN"
+      },
+      "exec": {
+        "compute_ms": 2.287799999999999,
+        "wall_ms": 13.6373,
+        "mad": 0.2530000000000001,
+        "p95": 3.1279999999999983,
+        "min": 1.5945,
+        "stdev": 0.8392209074877873,
+        "verdict": "INVALID_RERUN"
+      }
+    },
+    "equality": {
+      "vm": {
+        "compute_ms": 5.6145,
+        "wall_ms": 16.6037,
+        "mad": 0.15869999999999962,
+        "p95": 5.930800000000001,
+        "min": 5.055,
+        "stdev": 0.24280731337538314,
+        "verdict": "PASS"
+      },
+      "no-opt": {
+        "compute_ms": 39.6324,
+        "wall_ms": 51.6256,
+        "mad": 0.405300000000004,
+        "p95": 41.6477,
+        "min": 38.6873,
+        "stdev": 2.63397004836646,
+        "verdict": "PASS"
+      },
+      "tree": {
+        "compute_ms": 18.8578,
+        "wall_ms": 29.8687,
+        "mad": 0.25670000000000215,
+        "p95": 22.851599999999998,
+        "min": 18.2066,
+        "stdev": 1.2560691618557787,
+        "verdict": "PASS"
+      },
+      "exec": {
+        "compute_ms": 5.08,
+        "wall_ms": 16.3503,
+        "mad": 0.20690000000000097,
+        "p95": 6.2857,
+        "min": 4.3241,
+        "stdev": 0.6071106856835925,
+        "verdict": "INVALID_RERUN"
+      }
+    }
+  }
+}

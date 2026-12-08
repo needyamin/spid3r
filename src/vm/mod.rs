@@ -152,6 +152,15 @@ impl FrameLabel {
 }
 
 /// One function activation.
+struct ForInGenState {
+    slot: usize,
+    marker_ptr: usize,
+    gen: Value,
+    fetched_idx: Option<i64>,
+    fetched_val: Value,
+    done: bool,
+}
+
 struct CallFrame {
     func: Arc<VmFunc>,
     /// The globals this frame resolves names against: the defining module's
@@ -189,6 +198,8 @@ struct CallFrame {
     /// When `Some`, `OpReturn` from this frame pushes this value instead of
     /// the function's own return (used by class constructors).
     ctor_result: Option<Value>,
+    /// Active lazy generator iterators in `for x in gen()` loops (`DX-1`).
+    forin_gens: Vec<ForInGenState>,
 }
 
 /// The virtual machine.
@@ -1525,11 +1536,88 @@ impl Vm {
             })
     }
 
+    fn close_all_forin_gens(gens: Vec<ForInGenState>) {
+        for g in gens.into_iter().rev() {
+            if !g.done {
+                let _ = collections::gen_close(&g.gen);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn close_dropped_forin_gens(&mut self, nf: usize) {
+        if !self.frames[nf].forin_gens.is_empty() {
+            self.close_dropped_forin_gens_cold(nf);
+        }
+    }
+
+    #[cold]
+    fn close_dropped_forin_gens_cold(&mut self, nf: usize) {
+        let slen = self.frames[nf].slots.len();
+        while let Some(last) = self.frames[nf].forin_gens.last() {
+            if last.slot < slen {
+                break;
+            }
+            let g = self.frames[nf].forin_gens.pop().unwrap();
+            if !g.done {
+                let _ = collections::gen_close(&g.gen);
+            }
+        }
+    }
+
+    #[inline]
+    fn take_forin_gen_item(
+        gens: &mut [ForInGenState],
+        t: &crate::value::Ref<crate::value::TupleData>,
+        idx: i64,
+    ) -> Option<Value> {
+        let ptr = Arc::as_ptr(t) as usize;
+        if let Some(entry) = gens.iter_mut().rev().find(|g| g.marker_ptr == ptr) {
+            if entry.fetched_idx == Some(idx) {
+                entry.fetched_idx = None;
+                return Some(std::mem::replace(&mut entry.fetched_val, Value::Null));
+            }
+        }
+        None
+    }
+
+    fn forin_gen_len_step(&mut self, nf: usize, gi: usize, idx: i64) -> Result<i64, String> {
+        let done = self.frames[nf].forin_gens[gi].done;
+        if done {
+            return Ok(idx);
+        }
+        if self.frames[nf].forin_gens[gi].fetched_idx == Some(idx) {
+            return Ok(idx + 1);
+        }
+        let g = self.frames[nf].forin_gens[gi].gen.clone();
+        match collections::gen_pull_next(&g) {
+            Ok(Some(item)) => {
+                let entry = &mut self.frames[nf].forin_gens[gi];
+                entry.fetched_idx = Some(idx);
+                entry.fetched_val = item;
+                Ok(idx + 1)
+            }
+            Ok(None) => {
+                self.frames[nf].forin_gens[gi].done = true;
+                Ok(idx)
+            }
+            Err(msg) => {
+                self.frames[nf].forin_gens[gi].done = true;
+                Err(msg)
+            }
+        }
+    }
+
     fn pop_frame(&mut self) -> Option<CallFrame> {
-        let popped = self.frames.pop();
-        if popped.is_some() && (self.obs & OBS_PROF != 0) {
-            if let Some(p) = self.prof.as_mut() {
-                p.exit_frame();
+        let mut popped = self.frames.pop();
+        if let Some(ref mut f) = popped {
+            if !f.forin_gens.is_empty() {
+                Self::close_all_forin_gens(std::mem::take(&mut f.forin_gens));
+            }
+            if self.obs & OBS_PROF != 0 {
+                if let Some(p) = self.prof.as_mut() {
+                    p.exit_frame();
+                }
             }
         }
         popped
@@ -1760,6 +1848,7 @@ impl Vm {
                 OpCode::Pop => {
                     self.frames[nf].ip = ip + 1;
                     let _ = self.pop_top();
+                    self.close_dropped_forin_gens(nf);
                 }
                 OpCode::GetLocal => {
                     let slot = self.code_u8(nf, ip + 1) as usize;
@@ -4310,6 +4399,16 @@ impl Vm {
                     self.frames[nf].ip = ip + 1;
                     let idx = self.pop_top();
                     let obj = self.pop_top();
+                    if !self.frames[nf].forin_gens.is_empty() {
+                        if let (Value::Tuple(ref t), Value::Int(n)) = (&obj, &idx) {
+                            if let Some(item) =
+                                Self::take_forin_gen_item(&mut self.frames[nf].forin_gens, t, *n)
+                            {
+                                self.frames[nf].slots.push(item);
+                                continue;
+                            }
+                        }
+                    }
                     // N1.2 Map fast path: for the two hot key shapes (string
                     // / int) this inlines the exact lock -> find -> clone
                     // sequence and the exact `missing key {}` text of
@@ -4635,6 +4734,7 @@ impl Vm {
                         let stack_len = h.stack_len;
                         let finally_target = h.finally_target;
                         self.frames[nf].slots.truncate(stack_len);
+                        self.close_dropped_forin_gens(nf);
                         self.frames[nf].ip = finally_target;
                         continue;
                     }
@@ -4778,6 +4878,7 @@ impl Vm {
                             let stack_len = outer.stack_len;
                             let finally_target = outer.finally_target;
                             self.frames[nf].slots.truncate(stack_len);
+                            self.close_dropped_forin_gens(nf);
                             self.frames[nf].ip = finally_target;
                             continue;
                         }
@@ -5047,14 +5148,52 @@ impl Vm {
                 OpCode::ForEachInit => {
                     self.frames[nf].ip = ip + 1;
                     let v = self.pop_top();
-                    match collections::iter_values(&v) {
-                        Ok(items) => self.frames[nf].slots.push(Value::tuple(items)),
-                        Err(msg) => self.fail(msg),
+                    if collections::is_generator_map(&v) {
+                        let marker = Value::tuple(Vec::new());
+                        let Value::Tuple(ref t) = marker else {
+                            unreachable!()
+                        };
+                        let marker_ptr = Arc::as_ptr(t) as usize;
+                        let slot = self.frames[nf].slots.len();
+                        self.frames[nf].forin_gens.push(ForInGenState {
+                            slot,
+                            marker_ptr,
+                            gen: v,
+                            fetched_idx: None,
+                            fetched_val: Value::Null,
+                            done: false,
+                        });
+                        self.frames[nf].slots.push(marker);
+                    } else {
+                        match collections::iter_values(&v) {
+                            Ok(items) => self.frames[nf].slots.push(Value::tuple(items)),
+                            Err(msg) => self.fail(msg),
+                        }
                     }
                 }
                 OpCode::Len => {
                     self.frames[nf].ip = ip + 1;
                     let v = self.pop_top();
+                    if !self.frames[nf].forin_gens.is_empty() {
+                        if let Value::Tuple(ref t) = v {
+                            let ptr = Arc::as_ptr(t) as usize;
+                            if let Some(gi) = self.frames[nf]
+                                .forin_gens
+                                .iter()
+                                .rposition(|g| g.marker_ptr == ptr)
+                            {
+                                if let Some(&Value::Int(idx)) = self.frames[nf].slots.last() {
+                                    if idx >= 0 {
+                                        match self.forin_gen_len_step(nf, gi, idx) {
+                                            Ok(n) => self.frames[nf].slots.push(Value::Int(n)),
+                                            Err(msg) => self.fail(msg),
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     match collections::len_of(&v) {
                         Ok(n) => self.frames[nf].slots.push(Value::Int(n as i64)),
                         Err(msg) => self.fail(msg),
@@ -5544,6 +5683,7 @@ impl Vm {
             own_cells,
             guards: Vec::new(),
             ctor_result: None,
+            forin_gens: Vec::new(),
         });
         Ok(())
     }
@@ -5829,8 +5969,9 @@ impl Vm {
                 self.depth = self.depth.saturating_sub(1);
             }
             {
-                let top = self.frames.last_mut().unwrap();
-                top.slots.truncate(h.stack_len);
+                let top_nf = self.frames.len() - 1;
+                self.frames[top_nf].slots.truncate(h.stack_len);
+                self.close_dropped_forin_gens(top_nf);
             }
             let thrown = err
                 .thrown
@@ -5884,6 +6025,11 @@ impl Vm {
                 HandlerPhase::Finally => {
                     continue;
                 }
+            }
+        }
+        for f in &mut self.frames[self.stop..] {
+            if !f.forin_gens.is_empty() {
+                Self::close_all_forin_gens(std::mem::take(&mut f.forin_gens));
             }
         }
         self.error = Some(err.clone());
@@ -6938,6 +7084,21 @@ impl Vm {
                 if !hot {
                     return None;
                 }
+                if self.jit_config.mode == jit::JitMode::Auto {
+                    if !dec
+                        .jit_queued
+                        .swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        jit::enqueue_bg_chunk(
+                            func.chunk.clone(),
+                            dec.clone(),
+                            func.name.clone(),
+                            func.arity,
+                            self.jit_config.code_cache_mb,
+                        );
+                    }
+                    return None;
+                }
                 dec.jit.get_or_init(|| {
                     match jit::compile_chunk(
                         &func.chunk,
@@ -7018,6 +7179,135 @@ impl Vm {
         Some(Err((dp.orig_ip as usize, slots)))
     }
 
+    /// Snapshot globals, method targets, and field slot layouts referenced in
+    /// `[header_pc .. end_pc_excl]` so background OSR compiles cleanly (`p7_5`).
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    fn snapshot_osr_loop(
+        chunk: &bytecode::Chunk,
+        dec: &decode::DecodedChunk,
+        header_pc: usize,
+        globals: &crate::value::Ref<std::collections::HashMap<String, Value>>,
+        slots_ref: &[Value],
+    ) -> jit::BgOsrSnapshot {
+        use crate::value::collections::FxHashMap;
+        let mut loop_end_pc = header_pc;
+        for (pc, ins) in dec.insts.iter().enumerate().skip(header_pc) {
+            if matches!(
+                ins.op,
+                decode::DecodedOp::Jump
+                    | decode::DecodedOp::JumpIfFalse
+                    | decode::DecodedOp::JumpIfTrue
+                    | decode::DecodedOp::Loop
+                    | decode::DecodedOp::IncCmpJumpLocal
+                    | decode::DecodedOp::AddLocalIncCmpJump
+                    | decode::DecodedOp::IncMulCmpJumpLocal
+                    | decode::DecodedOp::CmpJumpLocal2
+                    | decode::DecodedOp::CmpJumpLocalConst
+                    | decode::DecodedOp::MulCmpJumpLocal3
+                    | decode::DecodedOp::ModEqZeroJump
+                    | decode::DecodedOp::CallGlobal1CmpConstJump
+            ) && ins.d as usize == header_pc
+            {
+                loop_end_pc = pc;
+            }
+        }
+        let end_excl = (loop_end_pc + 1).min(dec.insts.len());
+        let mut globals_map: FxHashMap<u16, jit::OsrFnSnapshot> = FxHashMap::default();
+        let mut invokes_map: jit::OsrInvokesMap = FxHashMap::default();
+        let mut fields_map: FxHashMap<(u16, u16), (u64, u16)> = FxHashMap::default();
+        let mut gidx_list: Vec<u16> = Vec::new();
+        let mut invoke_req: Vec<(u16, u16)> = Vec::new();
+        let mut field_req: Vec<(u16, u16)> = Vec::new();
+        let mut recent_locals: Vec<u16> = Vec::new();
+
+        for ins in &dec.insts[header_pc..end_excl] {
+            match ins.op {
+                decode::DecodedOp::GetGlobal | decode::DecodedOp::CallGlobal1 => {
+                    if !gidx_list.contains(&ins.a) {
+                        gidx_list.push(ins.a);
+                    }
+                }
+                decode::DecodedOp::GetLocal => {
+                    recent_locals.push(ins.a);
+                    if recent_locals.len() > 8 {
+                        recent_locals.remove(0);
+                    }
+                }
+                decode::DecodedOp::InvokeLocal0 | decode::DecodedOp::InvokeLocal1 => {
+                    let pair = (ins.a, ins.b);
+                    if !invoke_req.contains(&pair) {
+                        invoke_req.push(pair);
+                    }
+                }
+                decode::DecodedOp::Invoke => {
+                    for &ls in &recent_locals {
+                        let pair = (ls, ins.a);
+                        if !invoke_req.contains(&pair) {
+                            invoke_req.push(pair);
+                        }
+                    }
+                    recent_locals.clear();
+                }
+                decode::DecodedOp::FieldGetLocal
+                | decode::DecodedOp::FieldSetLocalPop
+                | decode::DecodedOp::FieldAugLocalPop => {
+                    let pair = (ins.a, ins.b);
+                    if !field_req.contains(&pair) {
+                        field_req.push(pair);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !gidx_list.is_empty() {
+            crate::value::with_ref(globals, |g| {
+                for &gidx in &gidx_list {
+                    if let Some(Value::Str(name)) = chunk.constants.get(gidx as usize) {
+                        if let Some(Value::VFunc(vf)) = g.get(name.as_ref()) {
+                            globals_map.insert(
+                                gidx,
+                                jit::OsrFnSnapshot::from_vm_func(vf, Arc::as_ptr(vf) as usize),
+                            );
+                        }
+                    }
+                }
+            });
+        }
+        for (obj_slot, name_cidx) in invoke_req {
+            if let Some(Value::Str(mname)) = chunk.constants.get(name_cidx as usize) {
+                if let Some(Value::VInstance(inst_ref)) = slots_ref.get(obj_slot as usize) {
+                    if let Some(val) = inst_ref.with_ref(|ib| {
+                        let (_, mfunc) = ib.class.flat_methods.get(mname.as_ref())?;
+                        Some((
+                            ib.class.id,
+                            jit::OsrFnSnapshot::from_vm_func(mfunc, Arc::as_ptr(mfunc) as usize),
+                            Arc::new(ib.class.slot_index.clone()),
+                        ))
+                    }) {
+                        invokes_map.insert((obj_slot, name_cidx), val);
+                    }
+                }
+            }
+        }
+        for (obj_slot, name_cidx) in field_req {
+            if let Some(Value::Str(fname)) = chunk.constants.get(name_cidx as usize) {
+                if let Some(Value::VInstance(inst_ref)) = slots_ref.get(obj_slot as usize) {
+                    if let Some(pair) = inst_ref.with_ref(|ib| {
+                        let &fidx = ib.class.slot_index.get(fname.as_ref())?;
+                        Some((ib.class.id, fidx as u16))
+                    }) {
+                        fields_map.insert((obj_slot, name_cidx), pair);
+                    }
+                }
+            }
+        }
+        jit::BgOsrSnapshot {
+            globals: globals_map,
+            invokes: invokes_map,
+            fields: fields_map,
+        }
+    }
+
     /// Attempt to enter a Tier-1 Loop-OSR compiled loop at decoded `header_pc` (`Phase 4`).
     /// Returns:
     /// - `None`: not hot / ineligible / guard miss -> continue Tier-0 at `header_pc`.
@@ -7033,10 +7323,13 @@ impl Vm {
         cancel_poll: &mut u32,
         poll_limit: u32,
     ) -> Option<Option<usize>> {
-        if !self.jit_effectively_enabled() || self.pending_str.is_some() {
+        if !self.jit_effectively_enabled()
+            || self.pending_str.is_some()
+            || !self.frames[nf].forin_gens.is_empty()
+        {
             return None;
         }
-        let osr_cell = cur_dec.osr_slot(header_pc)?;
+        let (osr_queued, osr_cell) = cur_dec.osr_entry(header_pc)?;
         let header_depth = self.frames[nf].slots.len();
         if header_depth > jit::MAX_JIT_SLOTS {
             return None;
@@ -7052,6 +7345,26 @@ impl Vm {
                 let func = self.frames[nf].func.clone();
                 let globals = self.frames[nf].globals.clone();
                 let slots_ref = &self.frames[nf].slots;
+                if self.jit_config.mode == jit::JitMode::Auto {
+                    if !osr_queued.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        let snap = Self::snapshot_osr_loop(
+                            &func.chunk,
+                            cur_dec,
+                            header_pc,
+                            &globals,
+                            slots_ref,
+                        );
+                        jit::enqueue_bg_osr(
+                            func.chunk.clone(),
+                            cur_dec.clone(),
+                            header_pc,
+                            header_depth,
+                            self.jit_config.code_cache_mb,
+                            snap,
+                        );
+                    }
+                    return None;
+                }
                 osr_cell.get_or_init(|| {
                     match jit::compile_osr_loop(
                         &func.chunk,
@@ -7385,6 +7698,7 @@ impl Vm {
                         }
                         if self.jit_config.mode != jit::JitMode::Off
                             && self.pending_str.is_none()
+                            && self.frames[nf].forin_gens.is_empty()
                             && (!is_mt
                                 || (*cancel_poll & 63) == 0
                                 || self.jit_config.mode == jit::JitMode::Eager)
@@ -7744,6 +8058,7 @@ impl Vm {
                         slots.truncate(slen - pops);
                     }
                     set_int_slot!(slots, slot, next_v);
+                    self.close_dropped_forin_gens(nf);
                     if (prod <= lim) == is_jtrue {
                         jump_to!(inst.d as usize);
                     } else {
@@ -7784,7 +8099,42 @@ impl Vm {
                         slots.truncate(slen - pops);
                     }
                     set_int_slot!(slots, slot, next_v);
+                    self.close_dropped_forin_gens(nf);
                     if cmp.eval_i64(next_v, lim) == is_jtrue {
+                        jump_to!(inst.d as usize);
+                    } else {
+                        pc_u += 1;
+                    }
+                }
+                DecodedOp::AddLocalIncCmpJump => {
+                    let sum_slot = inst.a as usize;
+                    let idx_slot = inst.b as usize;
+                    let lim_is_const = (inst.aux & 1) != 0;
+                    let is_jtrue = (inst.aux & 2) != 0;
+                    let cmp = CmpKind::from_u8(inst.aux >> 2);
+                    let slots = &mut self.frames[nf].slots;
+                    let (Some(&Value::Int(cur_s)), Some(&Value::Int(cur_i))) =
+                        (slots.get(sum_slot), slots.get(idx_slot))
+                    else {
+                        fallback!();
+                    };
+                    let Some(next_s) = cur_s.checked_add(cur_i) else {
+                        fallback!();
+                    };
+                    let Some(next_i) = cur_i.checked_add(1) else {
+                        fallback!();
+                    };
+                    let lim = if lim_is_const {
+                        cur_dec.int_consts[inst.c as usize]
+                    } else {
+                        let Some(&Value::Int(l)) = slots.get(inst.c as usize) else {
+                            fallback!();
+                        };
+                        l
+                    };
+                    set_int_slot!(slots, sum_slot, next_s);
+                    set_int_slot!(slots, idx_slot, next_i);
+                    if cmp.eval_i64(next_i, lim) == is_jtrue {
                         jump_to!(inst.d as usize);
                     } else {
                         pc_u += 1;
@@ -8085,6 +8435,26 @@ impl Vm {
                 DecodedOp::IndexGetLocal2 => {
                     flush_if!(inst.a as usize);
                     flush_if!(inst.b as usize);
+                    if !self.frames[nf].forin_gens.is_empty() {
+                        let maybe_t = match (
+                            self.frames[nf].slots.get(inst.a as usize),
+                            self.frames[nf].slots.get(inst.b as usize),
+                        ) {
+                            (Some(Value::Tuple(t)), Some(&Value::Int(idx))) => {
+                                Some((Arc::clone(t), idx))
+                            }
+                            _ => None,
+                        };
+                        if let Some((t, idx)) = maybe_t {
+                            if let Some(item) =
+                                Self::take_forin_gen_item(&mut self.frames[nf].forin_gens, &t, idx)
+                            {
+                                self.frames[nf].slots.push(item);
+                                pc_u += 1;
+                                continue;
+                            }
+                        }
+                    }
                     let slots = &mut self.frames[nf].slots;
                     let val_opt = match (slots.get(inst.a as usize), slots.get(inst.b as usize)) {
                         (Some(Value::Map(m)), Some(Value::Str(k))) => {
@@ -8093,6 +8463,9 @@ impl Vm {
                                     .find_str(k.as_ref())
                                     .map(|i| guard.entries[i].1.clone())
                             })
+                        }
+                        (Some(Value::Map(m)), Some(&Value::Int(k))) => {
+                            crate::value::with_ref(m, |guard| guard.get_int(k).cloned())
                         }
                         (Some(Value::List(d) | Value::VecDyn(d)), Some(&Value::Int(idx))) => {
                             crate::value::with_ref(d, |guard| {
@@ -8242,6 +8615,9 @@ impl Vm {
                                     crate::value::with_ref(m, |guard| {
                                         guard.data.get(idx as usize).copied().map(Value::Float)
                                     })
+                                }
+                                (Some(Value::Map(m)), Some(&Value::Int(idx))) => {
+                                    crate::value::with_ref(m, |guard| guard.get_int(idx).cloned())
                                 }
                                 _ => None,
                             }
@@ -9127,6 +9503,7 @@ impl Vm {
                                                     own_cells: Vec::new(),
                                                     guards: Vec::new(),
                                                     ctor_result: None,
+                                                    forin_gens: Vec::new(),
                                                 });
                                                 return None;
                                             }
@@ -9240,6 +9617,7 @@ impl Vm {
                                     own_cells: Vec::new(),
                                     guards: Vec::new(),
                                     ctor_result: None,
+                                    forin_gens: Vec::new(),
                                 });
                                 nf = self.frames.len() - 1;
                                 cur_dec = callee_dec;
@@ -9434,11 +9812,10 @@ impl Vm {
                     if non_scalar {
                         crate::value::collections::seq::track_if_untracked(&v);
                     }
-                    let push_res = {
-                        let mut g = crate::value::lock_ref(d);
+                    let push_res = d.with_mut(|g| {
                         let nt = non_scalar && g.needs_track_for(&v);
                         g.try_push_item(v).map(|()| nt)
-                    };
+                    });
                     match push_res {
                         Ok(track_self) => {
                             if track_self {
@@ -9464,11 +9841,10 @@ impl Vm {
                     if non_scalar {
                         crate::value::collections::seq::track_if_untracked(&v);
                     }
-                    let push_res = {
-                        let mut g = crate::value::lock_ref(d);
+                    let push_res = d.with_mut(|g| {
                         let nt = non_scalar && g.needs_track_for(&v);
                         g.try_push_item(v).map(|()| nt)
-                    };
+                    });
                     match push_res {
                         Ok(track_self) => {
                             if track_self {
@@ -9501,6 +9877,52 @@ impl Vm {
                     if idx < 0 {
                         fallback!();
                     }
+                    if !self.frames[nf].forin_gens.is_empty() {
+                        let ptr = Arc::as_ptr(t) as usize;
+                        if let Some(gi) = self.frames[nf]
+                            .forin_gens
+                            .iter()
+                            .rposition(|g| g.marker_ptr == ptr)
+                        {
+                            let pulled = if self.frames[nf].forin_gens[gi].done {
+                                Ok(None)
+                            } else if self.frames[nf].forin_gens[gi].fetched_idx == Some(idx) {
+                                self.frames[nf].forin_gens[gi].fetched_idx = None;
+                                Ok(Some(std::mem::replace(
+                                    &mut self.frames[nf].forin_gens[gi].fetched_val,
+                                    Value::Null,
+                                )))
+                            } else {
+                                let g = self.frames[nf].forin_gens[gi].gen.clone();
+                                collections::gen_pull_next(&g)
+                            };
+                            match pulled {
+                                Ok(Some(elem)) => {
+                                    if self
+                                        .pending_str
+                                        .as_ref()
+                                        .is_some_and(|&(f, ps, _)| f == nf && ps == var_slot)
+                                    {
+                                        self.pending_str = None;
+                                    }
+                                    self.frames[nf].slots[var_slot] = elem;
+                                    pc_u += 1;
+                                    continue;
+                                }
+                                Ok(None) => {
+                                    self.frames[nf].forin_gens[gi].done = true;
+                                    jump_to!(inst.d as usize);
+                                    continue;
+                                }
+                                Err(msg) => {
+                                    self.frames[nf].forin_gens[gi].done = true;
+                                    self.frames[nf].inst_ip = inst.orig_ip as usize;
+                                    self.fail(msg);
+                                    return None;
+                                }
+                            }
+                        }
+                    }
                     let elem_opt = crate::value::with_ref(t, |items| {
                         let u = idx as usize;
                         if u < items.len() {
@@ -9531,6 +9953,37 @@ impl Vm {
                     pc_u += 1;
                 }
                 DecodedOp::Len => {
+                    if !self.frames[nf].forin_gens.is_empty() && self.frames[nf].slots.len() >= 2 {
+                        let slen = self.frames[nf].slots.len();
+                        let maybe_pair = match (
+                            self.frames[nf].slots.get(slen - 2),
+                            self.frames[nf].slots.get(slen - 1),
+                        ) {
+                            (Some(&Value::Int(idx)), Some(Value::Tuple(t))) if idx >= 0 => {
+                                let ptr = Arc::as_ptr(t) as usize;
+                                self.frames[nf]
+                                    .forin_gens
+                                    .iter()
+                                    .rposition(|g| g.marker_ptr == ptr)
+                                    .map(|gi| (gi, idx))
+                            }
+                            _ => None,
+                        };
+                        if let Some((gi, idx)) = maybe_pair {
+                            match self.forin_gen_len_step(nf, gi, idx) {
+                                Ok(n) => {
+                                    *self.frames[nf].slots.last_mut().unwrap() = Value::Int(n);
+                                    pc_u += 1;
+                                    continue;
+                                }
+                                Err(msg) => {
+                                    self.frames[nf].inst_ip = inst.orig_ip as usize;
+                                    self.fail(msg);
+                                    return None;
+                                }
+                            }
+                        }
+                    }
                     let slots = &mut self.frames[nf].slots;
                     let Some(top) = slots.last() else {
                         fallback!();
@@ -9797,6 +10250,7 @@ impl Vm {
                                                     own_cells: Vec::new(),
                                                     guards: Vec::new(),
                                                     ctor_result: None,
+                                                    forin_gens: Vec::new(),
                                                 });
                                                 return None;
                                             }
@@ -9905,6 +10359,7 @@ impl Vm {
                                     own_cells: Vec::new(),
                                     guards: Vec::new(),
                                     ctor_result: None,
+                                    forin_gens: Vec::new(),
                                 });
                                 nf = self.frames.len() - 1;
                                 cur_dec = callee_dec_c;
@@ -9995,6 +10450,27 @@ impl Vm {
                     }
                 }
                 DecodedOp::IndexGet => {
+                    if !self.frames[nf].forin_gens.is_empty() && self.frames[nf].slots.len() >= 2 {
+                        let slen = self.frames[nf].slots.len();
+                        let maybe_t = match (
+                            &self.frames[nf].slots[slen - 2],
+                            &self.frames[nf].slots[slen - 1],
+                        ) {
+                            (Value::Tuple(t), Value::Int(idx)) => Some((Arc::clone(t), *idx)),
+                            _ => None,
+                        };
+                        if let Some((t, idx)) = maybe_t {
+                            if let Some(item) =
+                                Self::take_forin_gen_item(&mut self.frames[nf].forin_gens, &t, idx)
+                            {
+                                let slots = &mut self.frames[nf].slots;
+                                slots.truncate(slen - 2);
+                                slots.push(item);
+                                pc_u += 1;
+                                continue;
+                            }
+                        }
+                    }
                     let slots = &mut self.frames[nf].slots;
                     let slen = slots.len();
                     if slen < 2 {
@@ -10008,6 +10484,10 @@ impl Vm {
                                     .find_str(k.as_ref())
                                     .map(|i| guard.entries[i].1.clone())
                             })
+                        }
+                        (Value::Map(m), Value::Int(k)) => {
+                            cur_dec.feedback.record_type(inst.c, decode::FB_TYPE_INT);
+                            crate::value::with_ref(m, |guard| guard.get_int(*k).cloned())
                         }
                         (Value::List(d) | Value::VecDyn(d), Value::Int(idx)) => {
                             cur_dec.feedback.record_type(inst.c, decode::FB_TYPE_INT);
@@ -10074,7 +10554,7 @@ impl Vm {
                     }
                     let handled = matches!(
                         (&slots[slen - 3], &slots[slen - 2]),
-                        (Value::Map(_), Value::Str(_))
+                        (Value::Map(_), Value::Str(_) | Value::Int(_))
                             | (Value::List(_) | Value::VecDyn(_), Value::Int(_))
                             | (Value::Vector(_), Value::Int(_))
                             | (Value::Matrix(_), Value::Int(_))
@@ -10091,8 +10571,7 @@ impl Vm {
                                 crate::value::collections::seq::track_if_untracked(v_ref);
                             }
                             let mut need_track_map = false;
-                            let written = {
-                                let mut g = crate::value::lock_ref(m);
+                            let written = m.with_mut(|g| {
                                 if g.namespace || g.enum_variant {
                                     false
                                 } else {
@@ -10107,12 +10586,9 @@ impl Vm {
                                             other => other.clone(),
                                         }
                                     };
-                                    let ks = crate::value::collections::intern_key(k.as_ref());
-                                    if g.try_set_key(crate::value::collections::MapKey::Str(ks), v)
-                                        .is_ok()
-                                    {
-                                        if non_scalar && !g.gc_tracked {
-                                            g.gc_tracked = true;
+                                    let nt = g.needs_track_for(&v);
+                                    if g.try_set_str_fast(k.as_ref(), v).is_ok() {
+                                        if nt {
                                             need_track_map = true;
                                         }
                                         true
@@ -10120,7 +10596,46 @@ impl Vm {
                                         false
                                     }
                                 }
-                            };
+                            });
+                            if written && need_track_map {
+                                crate::value::gc::track(m.clone());
+                            }
+                            written
+                        }
+                        (Value::Map(m), Value::Int(k), v_ref) => {
+                            let non_scalar =
+                                !crate::value::collections::seq::is_non_recursive_scalar(v_ref);
+                            if non_scalar {
+                                crate::value::collections::seq::track_if_untracked(v_ref);
+                            }
+                            let mut need_track_map = false;
+                            let key_i = *k;
+                            let written = m.with_mut(|g| {
+                                if g.namespace || g.enum_variant {
+                                    false
+                                } else {
+                                    let v = if keep_val {
+                                        v_ref.clone()
+                                    } else {
+                                        match v_ref {
+                                            Value::Int(i) => Value::Int(*i),
+                                            Value::Float(x) => Value::Float(*x),
+                                            Value::Bool(b) => Value::Bool(*b),
+                                            Value::Null => Value::Null,
+                                            other => other.clone(),
+                                        }
+                                    };
+                                    let nt = g.needs_track_for(&v);
+                                    if g.try_set_int(key_i, v).is_ok() {
+                                        if nt {
+                                            need_track_map = true;
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                            });
                             if written && need_track_map {
                                 crate::value::gc::track(m.clone());
                             }
@@ -10134,8 +10649,7 @@ impl Vm {
                                 crate::value::collections::seq::track_if_untracked(v_ref);
                             }
                             let mut need_track_list = false;
-                            let written = {
-                                let mut g = crate::value::lock_ref(d);
+                            let written = d.with_mut(|g| {
                                 let len = g.len();
                                 let res = if idx < 0 { len as i64 + idx } else { idx };
                                 if res >= 0 && (res as usize) < len {
@@ -10149,7 +10663,7 @@ impl Vm {
                                 } else {
                                     false
                                 }
-                            };
+                            });
                             if written && need_track_list {
                                 crate::value::gc::track(d.clone());
                             }
@@ -10163,15 +10677,16 @@ impl Vm {
                             };
                             if let Some(fv) = num {
                                 let idx = *idx;
-                                let mut g = crate::value::lock_ref(vec_ref);
-                                let len = g.data.len();
-                                let res = if idx < 0 { len as i64 + idx } else { idx };
-                                if res >= 0 && (res as usize) < len {
-                                    g.data[res as usize] = fv;
-                                    true
-                                } else {
-                                    false
-                                }
+                                vec_ref.with_mut(|g| {
+                                    let len = g.data.len();
+                                    let res = if idx < 0 { len as i64 + idx } else { idx };
+                                    if res >= 0 && (res as usize) < len {
+                                        g.data[res as usize] = fv;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
                             } else {
                                 false
                             }
@@ -10184,13 +10699,14 @@ impl Vm {
                             };
                             if let Some(fv) = num {
                                 let u = *idx as usize;
-                                let mut g = crate::value::lock_ref(mat_ref);
-                                if let Some(cell) = g.data.get_mut(u) {
-                                    *cell = fv;
-                                    true
-                                } else {
-                                    false
-                                }
+                                mat_ref.with_mut(|g| {
+                                    if let Some(cell) = g.data.get_mut(u) {
+                                        *cell = fv;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
                             } else {
                                 false
                             }
@@ -10219,6 +10735,7 @@ impl Vm {
                         .is_some_and(|h| h.frame_depth == self.frames.len())
                         || !self.frames[nf].guards.is_empty()
                         || self.frames[nf].ctor_result.is_some()
+                        || !self.frames[nf].forin_gens.is_empty()
                     {
                         fallback!();
                     }
@@ -10250,6 +10767,7 @@ impl Vm {
                             && popped.own_cells.is_empty()
                             && popped.guards.is_empty()
                             && popped.ctor_result.is_none()
+                            && popped.forin_gens.is_empty()
                         {
                             popped.slots.clear();
                             popped.ip = 0;
@@ -10682,6 +11200,7 @@ impl Vm {
                     if self.frames[nf].slots.pop().is_none() {
                         fallback!();
                     }
+                    self.close_dropped_forin_gens(nf);
                     pc_u += 1;
                 }
                 DecodedOp::NoneVal => {
@@ -11196,23 +11715,109 @@ impl Vm {
                                     own_cells: Vec::new(),
                                     guards: Vec::new(),
                                     ctor_result: None,
+                                    forin_gens: Vec::new(),
                                 });
                                 nf = self.frames.len() - 1;
                                 cur_dec = callee_dec_c;
                                 pc_u = 0;
                             }
                         }
-                        Some(Value::List(d) | Value::VecDyn(d)) if !is_arg1 => {
+                        Some(Value::List(d) | Value::VecDyn(d)) => {
                             let Some(Value::Str(name)) =
                                 self.frames[nf].func.chunk.constants.get(name_idx)
                             else {
                                 fallback!();
                             };
-                            if name.as_ref() == "pop" {
+                            let mname = name.as_ref();
+                            if !is_arg1 && mname == "len" {
+                                let n = d.with_ref(|g| g.len() as i64);
+                                self.frames[nf].slots.push(Value::Int(n));
+                                pc_u += 1;
+                            } else if !is_arg1 && mname == "pop" {
                                 let Some(v) = d.with_mut(|g| g.pop_item()) else {
                                     fallback!();
                                 };
                                 self.frames[nf].slots.push(v);
+                                pc_u += 1;
+                            } else if is_arg1 && mname == "push" {
+                                let d_arc = d.clone();
+                                let val = self.frames[nf].slots[arg1_slot].clone();
+                                let non_scalar =
+                                    !crate::value::collections::seq::is_non_recursive_scalar(&val);
+                                if non_scalar {
+                                    crate::value::collections::seq::track_if_untracked(&val);
+                                }
+                                let mut need_track = false;
+                                let push_res = d_arc.with_mut(|g| {
+                                    let nt = non_scalar && g.needs_track_for(&val);
+                                    g.try_push_item(val).map(|()| {
+                                        if nt {
+                                            need_track = true;
+                                        }
+                                    })
+                                });
+                                if let Err(msg) = push_res {
+                                    self.frames[nf].ip = inst.orig_ip as usize;
+                                    self.frames[nf].inst_ip = inst.orig_ip as usize;
+                                    self.fail(msg);
+                                    return None;
+                                }
+                                if need_track {
+                                    crate::value::gc::track(d_arc);
+                                }
+                                self.frames[nf].slots.push(Value::Null);
+                                pc_u += 1;
+                            } else {
+                                fallback!();
+                            }
+                        }
+                        Some(Value::Map(m)) => {
+                            let Some(Value::Str(name)) =
+                                self.frames[nf].func.chunk.constants.get(name_idx)
+                            else {
+                                fallback!();
+                            };
+                            let mname = name.as_ref();
+                            if m.with_ref(|g| g.namespace || g.enum_variant) {
+                                fallback!();
+                            }
+                            if !is_arg1 && mname == "len" {
+                                let n = m.with_ref(|g| g.entries.len() as i64);
+                                self.frames[nf].slots.push(Value::Int(n));
+                                pc_u += 1;
+                            } else if is_arg1 && mname == "get" {
+                                let found = match &self.frames[nf].slots[arg1_slot] {
+                                    Value::Str(s) => m.with_ref(|g| {
+                                        g.find_str(s.as_ref()).map(|i| g.entries[i].1.clone())
+                                    }),
+                                    Value::Int(k) => m.with_ref(|g| g.get_int(*k).cloned()),
+                                    other_k => {
+                                        crate::value::as_map_key(other_k).ok().and_then(|mk| {
+                                            m.with_ref(|g| {
+                                                g.find(&mk).map(|i| g.entries[i].1.clone())
+                                            })
+                                        })
+                                    }
+                                };
+                                let Some(v) = found else {
+                                    fallback!();
+                                };
+                                self.frames[nf].slots.push(v);
+                                pc_u += 1;
+                            } else if is_arg1 && mname == "has" {
+                                let has_opt = match &self.frames[nf].slots[arg1_slot] {
+                                    Value::Str(s) => {
+                                        Some(m.with_ref(|g| g.find_str(s.as_ref()).is_some()))
+                                    }
+                                    Value::Int(k) => Some(m.with_ref(|g| g.find_int(*k).is_some())),
+                                    other_k => crate::value::as_map_key(other_k)
+                                        .ok()
+                                        .map(|mk| m.with_ref(|g| g.find(&mk).is_some())),
+                                };
+                                let Some(b) = has_opt else {
+                                    fallback!();
+                                };
+                                self.frames[nf].slots.push(Value::Bool(b));
                                 pc_u += 1;
                             } else {
                                 fallback!();
@@ -11377,6 +11982,7 @@ impl Vm {
                                     own_cells: Vec::new(),
                                     guards: Vec::new(),
                                     ctor_result: None,
+                                    forin_gens: Vec::new(),
                                 });
                                 nf = self.frames.len() - 1;
                                 cur_dec = callee_dec_c;
@@ -11403,6 +12009,7 @@ impl Vm {
                                     Value::Str(s) => m.with_ref(|g| {
                                         g.find_str(s.as_ref()).map(|i| g.entries[i].1.clone())
                                     }),
+                                    Value::Int(k) => m.with_ref(|g| g.get_int(*k).cloned()),
                                     other_k => {
                                         crate::value::as_map_key(other_k).ok().and_then(|mk| {
                                             m.with_ref(|g| {
@@ -11422,6 +12029,7 @@ impl Vm {
                                     Value::Str(s) => {
                                         Some(m.with_ref(|g| g.find_str(s.as_ref()).is_some()))
                                     }
+                                    Value::Int(k) => Some(m.with_ref(|g| g.find_int(*k).is_some())),
                                     other_k => crate::value::as_map_key(other_k)
                                         .ok()
                                         .map(|mk| m.with_ref(|g| g.find(&mk).is_some())),
@@ -11433,26 +12041,34 @@ impl Vm {
                                 self.frames[nf].slots[recv_idx] = Value::Bool(b);
                                 pc_u += 1;
                             } else if mname == "set" && argc == 2 {
-                                let Ok(mk) =
-                                    crate::value::as_map_key(&self.frames[nf].slots[recv_idx + 1])
-                                else {
-                                    fallback!();
+                                let k_ref = &self.frames[nf].slots[recv_idx + 1];
+                                let fast_kind = match k_ref {
+                                    Value::Str(_) | Value::Int(_) => true,
+                                    other => crate::value::as_map_key(other).is_ok(),
                                 };
-                                let val_ref = &self.frames[nf].slots[recv_idx + 2];
-                                let non_scalar =
-                                    !crate::value::collections::seq::is_non_recursive_scalar(
-                                        val_ref,
-                                    );
+                                if !fast_kind {
+                                    fallback!();
+                                }
                                 let m_arc = m.clone();
                                 let val = self.frames[nf].slots.pop().unwrap();
-                                self.frames[nf].slots.pop();
+                                let key_val = self.frames[nf].slots.pop().unwrap();
+                                let non_scalar =
+                                    !crate::value::collections::seq::is_non_recursive_scalar(&val);
                                 if non_scalar {
                                     crate::value::collections::seq::track_if_untracked(&val);
                                 }
                                 let mut need_track = false;
                                 let set_res = m_arc.with_mut(|g| {
-                                    let nt = non_scalar && g.needs_track_for(&val);
-                                    g.try_set_key(mk, val).map(|()| {
+                                    let nt = g.needs_track_for(&val);
+                                    let r = match &key_val {
+                                        Value::Str(s) => g.try_set_str_fast(s.as_ref(), val),
+                                        Value::Int(k) => g.try_set_int(*k, val),
+                                        other => g.try_set_key(
+                                            crate::value::as_map_key(other).unwrap(),
+                                            val,
+                                        ),
+                                    };
+                                    r.map(|()| {
                                         if nt {
                                             need_track = true;
                                         }
@@ -11567,6 +12183,16 @@ impl Vm {
                             return None;
                         }
                     }
+                }
+                DecodedOp::Closure => {
+                    if self.pending_str.is_some() {
+                        self.flush_pending_str();
+                    }
+                    let idx = inst.a as usize;
+                    let fproto = self.func_proto_at(nf, idx);
+                    let closure = self.make_closure(fproto, nf);
+                    self.frames[nf].slots.push(Value::VFunc(closure));
+                    pc_u += 1;
                 }
                 DecodedOp::Fallback => {
                     fallback!();
@@ -11990,6 +12616,35 @@ impl Vm {
                     }
                     set_int_slot!(slot, next_v);
                     if cmp.eval_i64(next_v, lim) == is_jtrue {
+                        jump_to!(inst.d as usize);
+                    } else {
+                        pc_u += 1;
+                    }
+                }
+                DecodedOp::AddLocalIncCmpJump => {
+                    let sum_slot = inst.a as usize;
+                    let idx_slot = inst.b as usize;
+                    let lim_is_const = (inst.aux & 1) != 0;
+                    let is_jtrue = (inst.aux & 2) != 0;
+                    let cmp = CmpKind::from_u8(inst.aux >> 2);
+                    let (Some(&Value::Int(cur_s)), Some(&Value::Int(cur_i))) =
+                        (slots.get(sum_slot), slots.get(idx_slot))
+                    else {
+                        return None;
+                    };
+                    let next_s = cur_s.checked_add(cur_i)?;
+                    let next_i = cur_i.checked_add(1)?;
+                    let lim = if lim_is_const {
+                        int_consts[inst.c as usize]
+                    } else {
+                        let &Value::Int(l) = slots.get(inst.c as usize)? else {
+                            return None;
+                        };
+                        l
+                    };
+                    set_int_slot!(sum_slot, next_s);
+                    set_int_slot!(idx_slot, next_i);
+                    if cmp.eval_i64(next_i, lim) == is_jtrue {
                         jump_to!(inst.d as usize);
                     } else {
                         pc_u += 1;

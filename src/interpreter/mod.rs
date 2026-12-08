@@ -1007,12 +1007,51 @@ impl Interp {
             Stmt::ForIn {
                 var, iter, body, ..
             } => {
-                let items = match self.eval(iter, env) {
-                    Ok(v) => match collections::iter_values(&v) {
-                        Ok(items) => items,
-                        Err(msg) => return self.rt(iter.span(), msg),
-                    },
+                let iter_val = match self.eval(iter, env) {
+                    Ok(v) => v,
                     Err(f) => return f,
+                };
+                if collections::is_generator_map(&iter_val) {
+                    loop {
+                        if let Some(flow) = self.charge_budget(iter.span()) {
+                            let _ = collections::gen_close(&iter_val);
+                            return flow;
+                        }
+                        if let Some(flow) = self.check_limits(iter.span()) {
+                            let _ = collections::gen_close(&iter_val);
+                            return flow;
+                        }
+                        let item = match collections::gen_pull_next(&iter_val) {
+                            Ok(Some(v)) => v,
+                            Ok(None) => return Flow::Value(Value::Null),
+                            Err(msg) => {
+                                let _ = collections::gen_close(&iter_val);
+                                return self.rt(iter.span(), msg);
+                            }
+                        };
+                        let ienv = environment::child(env);
+                        environment::define(&ienv, var, item);
+                        let mark = self.guard_mark();
+                        match self.exec_block(&body.stmts, &ienv) {
+                            Flow::Value(_) | Flow::Continue => {
+                                self.release_guards(mark);
+                            }
+                            Flow::Break => {
+                                self.release_guards(mark);
+                                let _ = collections::gen_close(&iter_val);
+                                return Flow::Value(Value::Null);
+                            }
+                            other => {
+                                self.release_guards(mark);
+                                let _ = collections::gen_close(&iter_val);
+                                return other;
+                            }
+                        }
+                    }
+                }
+                let items = match collections::iter_values(&iter_val) {
+                    Ok(items) => items,
+                    Err(msg) => return self.rt(iter.span(), msg),
                 };
                 for item in items {
                     // Budget: one unit per iteration (an empty body still

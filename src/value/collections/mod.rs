@@ -9,7 +9,8 @@ pub mod nodes;
 pub mod seq;
 
 pub use fxhash::{
-    fx_hash_bytes, fx_hash_map_key, fx_hash_sso_tag_le, fx_hash_str, FxHashMap, FxHashSet, FxHasher,
+    fx_hash_bytes, fx_hash_i64, fx_hash_map_key, fx_hash_sso_tag_le, fx_hash_str, FxHashMap,
+    FxHashSet, FxHasher,
 };
 pub use intern::{bytes_eq_short, intern_key, intern_key_with_hash, KeyStr};
 
@@ -2626,6 +2627,103 @@ pub fn index_set(obj: &Value, idx: &Value, v: Value) -> Result<(), String> {
 
 /// Values produced by `for x in <expr>`, in each structure's natural order.
 ///
+/// Returns `true` when `v` is a `stdlib/gen.matrix` generator map (`DX-1`).
+pub fn is_generator_map(v: &Value) -> bool {
+    match v {
+        Value::Map(m) => crate::value::with_ref(m, |g| {
+            matches!(g.get_str("__spid3r_gen"), Some(Value::Bool(true)))
+        }),
+        _ => false,
+    }
+}
+
+/// Pull the next yielded value from a generator map (`DX-1`). Returns
+/// `Ok(None)` when exhausted or already closed. Releases the map lock before
+/// blocking on channel receive/ack send.
+pub fn gen_pull_next(v: &Value) -> Result<Option<Value>, String> {
+    let Value::Map(m) = v else {
+        return Err(format!(
+            "gen_pull_next: expected generator, found {}",
+            type_name(v)
+        ));
+    };
+    let (closed, out_ch, ack_ch) = crate::value::with_ref(m, |g| {
+        if matches!(g.get_str("closed"), Some(Value::Bool(true))) {
+            return Ok((true, None, None));
+        }
+        let out_ch = match g.get_str("out") {
+            Some(Value::Channel(c)) => Arc::clone(c),
+            _ => return Err("gen.next() on malformed generator (missing 'out')".to_string()),
+        };
+        let ack_ch = match g.get_str("ack") {
+            Some(Value::Channel(c)) => Arc::clone(c),
+            _ => return Err("gen.next() on malformed generator (missing 'ack')".to_string()),
+        };
+        Ok((false, Some(out_ch), Some(ack_ch)))
+    })?;
+    if closed {
+        return Ok(None);
+    }
+    let out_ch = out_ch.unwrap();
+    let ack_ch = ack_ch.unwrap();
+    let item = out_ch.recv_checked()?;
+    if matches!(item, Value::Null) {
+        m.with_mut(|g| {
+            if let Some(i) = g.find_str("closed") {
+                g.entries[i].1 = Value::Bool(true);
+            } else {
+                g.set_key(MapKey::Str(intern_key("closed")), Value::Bool(true));
+            }
+        });
+        return Ok(None);
+    }
+    ack_ch.send_checked(Value::Bool(true))?;
+    Ok(Some(item))
+}
+
+/// Close an abandoned generator map idempotently (`DX-1`), unwinding its
+/// spawned producer task so no parked task lingers until drain.
+pub fn gen_close(v: &Value) -> Result<(), String> {
+    let Value::Map(m) = v else {
+        return Ok(());
+    };
+    let channels = m.with_mut(|g| {
+        if matches!(g.get_str("closed"), Some(Value::Bool(true))) {
+            return Ok(None);
+        }
+        if let Some(i) = g.find_str("closed") {
+            g.entries[i].1 = Value::Bool(true);
+        } else {
+            g.set_key(MapKey::Str(intern_key("closed")), Value::Bool(true));
+        }
+        let cancel_ch = match g.get_str("cancel") {
+            Some(Value::Channel(c)) => Arc::clone(c),
+            _ => return Err("gen.close() on malformed generator (missing 'cancel')".to_string()),
+        };
+        let ack_ch = match g.get_str("ack") {
+            Some(Value::Channel(c)) => Arc::clone(c),
+            _ => return Err("gen.close() on malformed generator (missing 'ack')".to_string()),
+        };
+        let out_ch = match g.get_str("out") {
+            Some(Value::Channel(c)) => Arc::clone(c),
+            _ => return Err("gen.close() on malformed generator (missing 'out')".to_string()),
+        };
+        Ok(Some((cancel_ch, ack_ch, out_ch)))
+    })?;
+    let Some((cancel_ch, ack_ch, out_ch)) = channels else {
+        return Ok(());
+    };
+    cancel_ch.send_checked(Value::Bool(true))?;
+    ack_ch.send_checked(Value::Bool(true))?;
+    loop {
+        let item = out_ch.recv_checked()?;
+        if matches!(item, Value::Null) {
+            return Ok(());
+        }
+        ack_ch.send_checked(Value::Bool(true))?;
+    }
+}
+
 /// Lock discipline (audit F3/p01): every arm that deep-clones items first
 /// snapshots the contents under the container's lock and releases it before
 /// any `deep_clone` recursion. An item can be (or reach, through a cycle) the

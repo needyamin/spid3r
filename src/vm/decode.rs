@@ -9,7 +9,7 @@
 //! records with direct `pc` jump targets and general multi-opcode fusions.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::value::Value;
@@ -131,6 +131,10 @@ pub enum DecodedOp {
     /// `a = slot`, `b = step_ic`, `c = lim_slot_or_ic`, `d = target_pc`,
     /// `aux = (lim_is_const: bit0) | (is_jtrue: bit1) | ((cmp as u8) << 2)`, `ext = pops`.
     IncCmpJumpLocal,
+    /// Fused `s = s + i; i += 1; i <cmp> lim -> JumpIf*` self-loop (`p7_6`):
+    /// `a = s`, `b = i`, `c = lim_slot_or_ic`, `d = self_pc`,
+    /// `aux = (lim_is_const: bit0) | (is_jtrue: bit1) | ((cmp as u8) << 2)`.
+    AddLocalIncCmpJump,
     /// `GetLocal slot; Const step; Add; SetLocal slot; Pop; [0..=4 Pop]; GetLocal slot; GetLocal slot; Mul; GetLocal lim; LessEq; JumpIf* target`
     /// `a = slot`, `b = step_ic`, `c = lim_slot`, `d = target_pc`,
     /// `aux = is_jtrue as u8`, `ext = pops`.
@@ -292,6 +296,8 @@ pub enum DecodedOp {
     SetGlobal,
     /// `Construct name_cidx argc` (`a = name_cidx`, `aux = argc`).
     Construct,
+    /// `Closure fproto_idx` (`a = idx`, `ext = byte_len`) (`p7_6`).
+    Closure,
     /// Delegate this original bytecode instruction at `orig_ip` to `run_loop`.
     Fallback,
 }
@@ -559,8 +565,14 @@ pub struct DecodedChunk {
     pub feedback: FeedbackVector,
     /// Lazily-populated Tier-1 LLVM ORC v2 LLJIT compiled entry (`Phase 3`).
     pub jit: std::sync::OnceLock<super::jit::JitCacheSlot>,
+    /// Ensures `JitMode::Auto` enqueues at most one background compile per chunk (`p7_5`).
+    pub jit_queued: AtomicBool,
     /// Lazily-populated Tier-1 Loop-OSR entries keyed by loop header decoded `pc` (`Phase 4`).
-    pub osr_entries: Vec<(u32, std::sync::OnceLock<super::jit::OsrCacheSlot>)>,
+    pub osr_entries: Vec<(
+        u32,
+        AtomicBool,
+        std::sync::OnceLock<super::jit::OsrCacheSlot>,
+    )>,
 }
 
 impl DecodedChunk {
@@ -571,9 +583,24 @@ impl DecodedChunk {
         header_pc: usize,
     ) -> Option<&std::sync::OnceLock<super::jit::OsrCacheSlot>> {
         let h = header_pc as u32;
-        for (pc, slot) in &self.osr_entries {
+        for (pc, _, slot) in &self.osr_entries {
             if *pc == h {
                 return Some(slot);
+            }
+        }
+        None
+    }
+
+    /// Look up the queued flag and lazy OSR cache slot for a decoded loop header `pc` (`p7_5`).
+    #[inline]
+    pub fn osr_entry(
+        &self,
+        header_pc: usize,
+    ) -> Option<(&AtomicBool, &std::sync::OnceLock<super::jit::OsrCacheSlot>)> {
+        let h = header_pc as u32;
+        for (pc, queued, slot) in &self.osr_entries {
+            if *pc == h {
+                return Some((queued, slot));
             }
         }
         None
@@ -964,17 +991,68 @@ impl DecodedChunk {
                                     let flags = (lim_is_const as u8)
                                         | ((is_jtrue as u8) << 1)
                                         | ((cmp as u8) << 2);
-                                    pending_jumps.push((pc, target_off));
-                                    insts.push(DecodedInst {
-                                        orig_ip,
-                                        op: DecodedOp::IncCmpJumpLocal,
-                                        aux: flags,
-                                        a: slot as u16,
-                                        b: step_ic,
-                                        c: lim_val,
-                                        d: 0,
-                                        ext: pops as u16,
-                                    });
+                                    let fused_sum = if pops == 0
+                                        && !targets.contains(&(orig_ip as usize))
+                                        && int_consts.get(step_ic as usize) == Some(&1)
+                                    {
+                                        insts.last().and_then(|prev| {
+                                            if prev.op == DecodedOp::BinOpLocal2Set
+                                                && prev.aux == BinKind::Add as u8
+                                                && prev.orig_ip as usize == target_off
+                                            {
+                                                let sum_slot = prev.a;
+                                                let other = if prev.b == sum_slot {
+                                                    prev.c
+                                                } else if prev.c == sum_slot {
+                                                    prev.b
+                                                } else {
+                                                    return None;
+                                                };
+                                                if other == slot as u16
+                                                    && sum_slot != slot as u16
+                                                    && (lim_is_const
+                                                        || (lim_val != sum_slot
+                                                            && lim_val != slot as u16))
+                                                {
+                                                    Some(sum_slot)
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(sum_slot) = fused_sum {
+                                        let prev_pc = insts.len() - 1;
+                                        let prev_orig_ip = insts[prev_pc].orig_ip;
+                                        ip_to_pc[orig_ip as usize] = u32::MAX;
+                                        insts[prev_pc] = DecodedInst {
+                                            orig_ip: prev_orig_ip,
+                                            op: DecodedOp::AddLocalIncCmpJump,
+                                            aux: flags,
+                                            a: sum_slot,
+                                            b: slot as u16,
+                                            c: lim_val,
+                                            d: 0,
+                                            ext: 0,
+                                        };
+                                        pending_jumps.push((prev_pc, target_off));
+                                    } else {
+                                        pending_jumps.push((pc, target_off));
+                                        insts.push(DecodedInst {
+                                            orig_ip,
+                                            op: DecodedOp::IncCmpJumpLocal,
+                                            aux: flags,
+                                            a: slot as u16,
+                                            b: step_ic,
+                                            c: lim_val,
+                                            d: 0,
+                                            ext: pops as u16,
+                                        });
+                                    }
                                     k += 5 + pops + 4;
                                     continue;
                                 }
@@ -2165,6 +2243,16 @@ impl DecodedChunk {
                     d: 0,
                     ext: 0,
                 },
+                OpCode::Closure => DecodedInst {
+                    orig_ip,
+                    op: DecodedOp::Closure,
+                    aux: 0,
+                    a: raw[k].a_u16,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    ext: raw[k].len as u16,
+                },
                 OpCode::IndexGet => DecodedInst {
                     orig_ip,
                     op: DecodedOp::IndexGet,
@@ -2344,6 +2432,7 @@ impl DecodedChunk {
                         | DecodedOp::BinLocalConstPush
                         | DecodedOp::BinConstPush
                         | DecodedOp::IncCmpJumpLocal
+                        | DecodedOp::AddLocalIncCmpJump
                         | DecodedOp::IncMulCmpJumpLocal
                         | DecodedOp::CmpJumpLocal2
                         | DecodedOp::CmpJumpLocalConst
@@ -2397,6 +2486,7 @@ impl DecodedChunk {
                         | DecodedOp::BinLocalConstPush
                         | DecodedOp::BinConstPush
                         | DecodedOp::IncCmpJumpLocal
+                        | DecodedOp::AddLocalIncCmpJump
                         | DecodedOp::IncMulCmpJumpLocal
                         | DecodedOp::CmpJumpLocal2
                         | DecodedOp::CmpJumpLocalConst
@@ -2454,6 +2544,7 @@ impl DecodedChunk {
                     | DecodedOp::JumpIfTrue
                     | DecodedOp::Loop
                     | DecodedOp::IncCmpJumpLocal
+                    | DecodedOp::AddLocalIncCmpJump
                     | DecodedOp::IncMulCmpJumpLocal
                     | DecodedOp::CmpJumpLocal2
                     | DecodedOp::CmpJumpLocalConst
@@ -2470,7 +2561,7 @@ impl DecodedChunk {
         osr_headers.sort_unstable();
         let osr_entries = osr_headers
             .into_iter()
-            .map(|h| (h, std::sync::OnceLock::new()))
+            .map(|h| (h, AtomicBool::new(false), std::sync::OnceLock::new()))
             .collect();
 
         Some(Arc::new(DecodedChunk {
@@ -2483,6 +2574,7 @@ impl DecodedChunk {
             is_method_leaf,
             feedback: FeedbackVector::new(field_pic_count, type_fb_count, invoke_sites),
             jit: std::sync::OnceLock::new(),
+            jit_queued: AtomicBool::new(false),
             osr_entries,
         }))
     }
@@ -2645,9 +2737,12 @@ fn main() {
             .expect("main proto");
         let dec = DecodedChunk::compile(&main_fn.chunk).expect("decode succeeds");
         assert!(
-            dec.insts
-                .iter()
-                .any(|i| matches!(i.op, DecodedOp::IncCmpJumpLocal | DecodedOp::BinOpLocal2Set)),
+            dec.insts.iter().any(|i| matches!(
+                i.op,
+                DecodedOp::IncCmpJumpLocal
+                    | DecodedOp::AddLocalIncCmpJump
+                    | DecodedOp::BinOpLocal2Set
+            )),
             "expected loop superinstructions in {:?}",
             dec.insts.iter().map(|i| i.op).collect::<Vec<_>>()
         );
@@ -2655,6 +2750,7 @@ fn main() {
             if matches!(
                 inst.op,
                 DecodedOp::IncCmpJumpLocal
+                    | DecodedOp::AddLocalIncCmpJump
                     | DecodedOp::CmpJumpLocal2
                     | DecodedOp::CmpJumpLocalConst
                     | DecodedOp::MulCmpJumpLocal3

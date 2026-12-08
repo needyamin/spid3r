@@ -2035,3 +2035,102 @@ fn main() {
 "#;
     assert_native_matches_tree("p2_hoisted_dunder_safety", src);
 }
+
+#[test]
+fn p8_dx1_generator_for_in_matches_tree() {
+    let dir = std::env::temp_dir().join(format!("spid3r_nat_dx1_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let data_path = dir.join("chunks.bin");
+    std::fs::write(&data_path, "HELLOWORLD!").expect("write chunks");
+    let src = format!(
+        r#"import "gen" as g;
+import "fs";
+
+fn inf_gen() {{
+    let i = 0;
+    while true {{
+        yield i;
+        i = i + 1;
+    }}
+}}
+
+fn early_ret() {{
+    for x in inf_gen() {{
+        if x == 3 {{
+            return x * 10;
+        }}
+    }}
+    return -1;
+}}
+
+fn try_ret(log) {{
+    try {{
+        for x in g.range_gen(1000000) {{
+            if x == 2 {{
+                return x + 50;
+            }}
+        }}
+    }} finally {{
+        log.push("fin");
+    }}
+    return -1;
+}}
+
+fn main() {{
+    let out = [];
+    for x in g.range_gen(5) {{
+        out.push(x);
+    }}
+    println(out);
+
+    let pairs = [];
+    for (i, v) in g.range_gen(10, 13) {{
+        pairs.push(i * 100 + v);
+    }}
+    println(pairs);
+
+    let brk = [];
+    for x in inf_gen() {{
+        if x == 4 {{ break; }}
+        brk.push(x);
+    }}
+    println(brk);
+
+    println(early_ret());
+    let log = [];
+    println(try_ret(log));
+    println(log);
+
+    let caught = false;
+    try {{
+        for x in inf_gen() {{
+            if x == 1 {{ throw "stop"; }}
+        }}
+    }} catch (e) {{
+        caught = (e == "stop");
+    }}
+    println(caught);
+
+    let s = "";
+    for chunk in file_read_chunks({:?}, 5).unwrap() {{
+        s = s + chunk.utf8();
+    }}
+    println(s);
+    return 0;
+}}
+"#,
+        data_path.to_str().unwrap()
+    );
+    let src_path = dir.join("dx1.matrix");
+    let exe_path = dir.join(if cfg!(windows) { "dx1.exe" } else { "dx1" });
+    std::fs::write(&src_path, &src).expect("write dx1.matrix");
+    let src_s = src_path.to_str().unwrap().to_string();
+    let exe_s = exe_path.to_str().unwrap().to_string();
+    let tree = out(&["run", "--engine", "tree", &src_s]).expect("tree run");
+    out(&["build", &src_s, "-o", &exe_s]).expect("native build");
+    let native = run_exe(&exe_s).expect("native run");
+    assert_eq!(tree, native, "tree vs native mismatch for p8_dx1");
+    assert!(tree.contains("HELLOWORLD!"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

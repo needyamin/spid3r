@@ -36,7 +36,7 @@ Spid3r follows the **core programming language model of PHP, Python, and Java**:
 2. **Respect `removed.txt`:** Never cite, import, or recommend any removed subsystem (`kernel`, `oci`, `container`, `agent`, `admin`, `crypto`, `plugin`, `plugins-wasm`, `wasmi`, `redis`, `ml`, `dataframe`, `ssh`) as if it exists.
 3. **Use real, current numbers (verify if changed):**
    - `30` embedded `.matrix` stdlib modules (`stdlib/`)
-   - `309` built-in native stdlib functions (`src/stdlib/`)
+   - `310` built-in native stdlib functions (`src/stdlib/`)
    - `49` `spid3r.ini` schema keys across `13` sections (`src/config/schema.rs`)
    - `3` optional Cargo features: `gui`, `native`, `tls` (zero external deps with `--no-default-features`)
    - `136` frozen selfhost corpus programs (`137` files in `selfhost/corpus/MANIFEST.sha256`)
@@ -108,7 +108,7 @@ Stage 2  spid3r-self-2 = Stage 1 compiling selfhost/main.matrix (bit-identical f
 ```
 
 - Selfhost pipeline (`selfhost/main.matrix`): `parse → check → flatten → lower → codegen (LLVM-C) → verify → emit object → link.matrix`.
-- Runtime staticlib: `spid3r_lang.lib` (`135` AOT exports + `309` stdlib natives; see `docs/selfhost/RUNTIME_ABI.md`).
+- Runtime staticlib: `spid3r_lang.lib` (`135` AOT exports + `310` stdlib natives; see `docs/selfhost/RUNTIME_ABI.md`).
 - Retained in Rust (SH-2): Stage 0 oracle, runtime staticlib, VM, tree interpreter, LSP, GUI, `spid3r-control`, debugger, REPL, WASM target.
 
 ---

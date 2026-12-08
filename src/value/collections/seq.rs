@@ -2083,6 +2083,49 @@ impl MapData {
         self.find_str_bytes_with_hash(s, super::fxhash::fx_hash_bytes(s))
     }
 
+    /// Zero-allocation lookup for integer keys using `fx_hash_i64`.
+    #[inline]
+    pub fn find_int(&self, k: i64) -> Option<usize> {
+        let h = super::fxhash::fx_hash_i64(k);
+        if self.slots.is_empty() {
+            let tag = map_tag(h);
+            let n = self.entries.len().min(SMALL_MAP_MAX);
+            let tags = &self.small_tags[..n];
+            for i in (0..n).rev() {
+                if tags[i] == tag {
+                    if let super::MapKey::Int(existing) = self.entries[i].0 {
+                        if existing == k {
+                            return Some(i);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        let h32 = (h >> 32) as u32;
+        let mask = self.slots.len() - 1;
+        let mut pos = (h as usize) & mask;
+        loop {
+            let (sh, idx1) = self.slots[pos];
+            if idx1 == 0 {
+                return None;
+            }
+            if sh == h32 {
+                if let super::MapKey::Int(existing) = self.entries[(idx1 - 1) as usize].0 {
+                    if existing == k {
+                        return Some((idx1 - 1) as usize);
+                    }
+                }
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline]
+    pub fn get_int(&self, k: i64) -> Option<&Value> {
+        self.find_int(k).map(|i| &self.entries[i].1)
+    }
+
     pub(crate) fn clear_for_pool(&mut self, out: &mut Vec<Value>) -> bool {
         if self.gc_tracked
             || self.namespace
@@ -2165,6 +2208,81 @@ impl MapData {
         self.entries
             .try_reserve(extra)
             .map_err(|_| "out of memory: map allocation failed".to_string())
+    }
+
+    /// Insert or update `(k, val)` while enforcing memory/allocation caps on growth.
+    #[inline]
+    pub fn try_set_int(&mut self, k: i64, val: Value) -> Result<(), String> {
+        self.try_set_key(super::MapKey::Int(k), val)
+    }
+
+    /// Insert or update a string key `(s, val)` without interning on update hits.
+    #[inline]
+    pub fn try_set_str_fast(&mut self, s: &str, val: Value) -> Result<(), String> {
+        let h = super::fxhash::fx_hash_str(s);
+        let raw = s.as_bytes();
+        if self.slots.is_empty() {
+            let tag = map_tag(h);
+            for i in (0..self.entries.len()).rev() {
+                if self.small_tags[i] == tag {
+                    if let super::MapKey::Str(existing) = &self.entries[i].0 {
+                        if existing.as_bytes() == raw {
+                            self.bump_generation();
+                            self.entries[i].1 = val;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            if self.entries.len() == self.entries.capacity() {
+                self.try_reserve_entries(1)?;
+            }
+            let idx = self.entries.len();
+            let ks = super::intern_key_with_hash(s, h);
+            self.entries.push((super::MapKey::Str(ks), val));
+            if idx < SMALL_MAP_MAX {
+                self.small_tags[idx] = tag;
+            } else if let Err(e) = self.try_rebuild_slots() {
+                self.entries.pop();
+                return Err(e);
+            }
+            self.bump_generation();
+            return Ok(());
+        }
+        let h32 = (h >> 32) as u32;
+        let mask = self.slots.len() - 1;
+        let mut pos = (h as usize) & mask;
+        loop {
+            let (sh, idx1) = self.slots[pos];
+            if idx1 == 0 {
+                if self.entries.len() == self.entries.capacity() {
+                    self.try_reserve_entries(1)?;
+                }
+                let idx = self.entries.len();
+                let ks = super::intern_key_with_hash(s, h);
+                self.entries.push((super::MapKey::Str(ks), val));
+                if self.entries.len() * 10 >= self.slots.len() * 7 {
+                    if let Err(e) = self.try_rebuild_slots() {
+                        self.entries.pop();
+                        return Err(e);
+                    }
+                } else {
+                    self.slots[pos] = (h32, (idx + 1) as u32);
+                }
+                self.bump_generation();
+                return Ok(());
+            }
+            if sh == h32 {
+                if let super::MapKey::Str(existing) = &self.entries[(idx1 - 1) as usize].0 {
+                    if existing.as_bytes() == raw {
+                        self.bump_generation();
+                        self.entries[(idx1 - 1) as usize].1 = val;
+                        return Ok(());
+                    }
+                }
+            }
+            pos = (pos + 1) & mask;
+        }
     }
 
     /// Insert or update `(k, val)` while enforcing memory/allocation caps on growth.

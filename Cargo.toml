@@ -371,6 +371,9 @@ path = "tests/stdlib/fs_watch.rs"
 name = "proc_os"
 path = "tests/stdlib/proc_os.rs"
 [[test]]
+name = "proc_pty"
+path = "tests/stdlib/proc_pty.rs"
+[[test]]
 name = "fs_path_pack"
 path = "tests/stdlib/fs_path_pack.rs"
 [[test]]

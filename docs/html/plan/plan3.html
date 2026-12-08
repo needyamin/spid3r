@@ -1003,7 +1003,7 @@ secret_buf.zeroize();</code></pre>
       </div>
       <div class="phase-prog">
         <div class="sbar"><i id="bar-p6"></i></div>
-        <span class="snum" id="num-p6">0/4</span>
+        <span class="snum" id="num-p6">4/4</span>
       </div>
     </div>
 
@@ -1021,10 +1021,10 @@ secret_buf.zeroize();</code></pre>
         <b>Core-vs-Package Tradeoff (Optional / Owner-Gated):</b> Java (<code>pty4j</code>), Node.js (<code>node-pty</code>), Go (<code>creack/pty</code>), and Rust (<code>portable-pty</code>) keep PTY in external native packages, whereas Python ships Unix <code>pty</code> in stdlib. In Spid3r, Phase 6 belongs in core <b>only</b> if <code>spid3r gui</code> VM/Tree apps need interactive terminals (since <code>extern fn</code> is AOT-only); otherwise AOT apps can keep PTY in an <code>spkg</code> FFI package.
       </div>
       <ul class="items" data-sec="p6">
-        <li><input type="checkbox" id="p6_1"><label for="p6_1"><b>Unsafe boundary gate (<code>AGENTS.md §3</code>):</b> Confirm whether PTY FFI sits inside an existing allowlisted file or request explicit owner sign-off to add <code>src/stdlib/proc.rs</code> to <code>tools/ci/check_unsafe_safety.py</code>; document every <code>unsafe</code> block with <code>// SAFETY:</code>.</label></li>
-        <li><input type="checkbox" id="p6_2"><label for="p6_2"><b>Windows ConPTY &amp; POSIX <code>openpty</code>:</b> Support <code>map("pty", true, "cols", 120, "rows", 32)</code> in <code>proc_spawn</code> using <code>CreatePseudoConsole</code> on Windows and <code>openpty</code> on Unix; return clean <code>err(...)</code> on <code>wasm32</code>.</label></li>
-        <li><input type="checkbox" id="p6_3"><label for="p6_3"><b>Live resize &amp; clean teardown:</b> Add <code>proc_resize(h, cols, rows) -&gt; ok(true)</code> (<code>ResizePseudoConsole</code> / <code>TIOCSWINSZ</code>) and guarantee zero orphan/zombie processes on <code>proc_close</code>.</label></li>
-        <li><input type="checkbox" id="p6_4"><label for="p6_4"><b>PTY verification:</b> Run interactive shell test (prompt, command echo, ANSI sequences, resize, exit) across Tree, VM, and AOT.</label></li>
+        <li><input type="checkbox" id="p6_1" checked><label for="p6_1"><b>Unsafe boundary gate (<code>AGENTS.md §3</code>):</b> Confirm whether PTY FFI sits inside an existing allowlisted file or request explicit owner sign-off to add <code>src/stdlib/proc.rs</code> to <code>tools/ci/check_unsafe_safety.py</code>; document every <code>unsafe</code> block with <code>// SAFETY:</code>.</label></li>
+        <li><input type="checkbox" id="p6_2" checked><label for="p6_2"><b>Windows ConPTY &amp; POSIX <code>openpty</code>:</b> Support <code>map("pty", true, "cols", 120, "rows", 32)</code> in <code>proc_spawn</code> using <code>CreatePseudoConsole</code> on Windows and <code>openpty</code> on Unix; return clean <code>err(...)</code> on <code>wasm32</code>.</label></li>
+        <li><input type="checkbox" id="p6_3" checked><label for="p6_3"><b>Live resize &amp; clean teardown:</b> Add <code>proc_resize(h, cols, rows) -&gt; ok(true)</code> (<code>ResizePseudoConsole</code> / <code>TIOCSWINSZ</code>) and guarantee zero orphan/zombie processes on <code>proc_close</code>.</label></li>
+        <li><input type="checkbox" id="p6_4" checked><label for="p6_4"><b>PTY verification:</b> Run interactive shell test (prompt, command echo, ANSI sequences, resize, exit) across Tree, VM, and AOT.</label></li>
       </ul>
     </div>
   </section>
@@ -1037,8 +1037,8 @@ secret_buf.zeroize();</code></pre>
         <div class="phase-sub">Targets every real measured lag in <code>docs/html/benchmark.html</code> (JSON vs PHP/V8, Map vs PHP, <code>pipe16</code> &amp; <code>fib(28)</code> vs Java 21, VM/<code>--jit=auto</code> vs Node/PHP/Python, Selfhost <code>lex</code>/<code>self_compile</code> vs Stage-0 Rust) — verified via 2-pass <code>phase0_bench.py</code> &amp; Docker suites (<code>GR-2</code>).</div>
       </div>
       <div class="phase-prog">
-        <div class="sbar"><i id="bar-p7"></i></div>
-        <span class="snum" id="num-p7">0/8</span>
+        <div class="sbar"><i id="bar-p7" style="width:100%"></i></div>
+        <span class="snum" id="num-p7">8/8</span>
       </div>
     </div>
 
@@ -1101,15 +1101,23 @@ secret_buf.zeroize();</code></pre>
         </tbody>
       </table>
       <ul class="items" data-sec="p7">
-        <li><input type="checkbox" id="p7_1"><label for="p7_1"><b>JSON key-interning &amp; single-pass SWAR serializer (<code>src/stdlib/mod.rs</code>, <code>swar.rs</code>):</b> Add a small thread-local string-key interning cache in <code>parse_object</code> (eliminating duplicate <code>ThinArcStr</code> allocations across repeated JSON objects), pre-size serializer output, copy unescaped string runs via SWAR, and use a fast 2-digit integer ASCII lookup table in <code>json_write_into_bytes</code>.</label></li>
-        <li><input type="checkbox" id="p7_2"><label for="p7_2"><b>Packed integer-key maps &amp; single-thread VM index ops (<code>src/value/collections/</code>, <code>src/vm/mod.rs</code>, <code>src/native/ir.rs</code>):</b> Add a direct unboxed <code>i64</code>-keyed fast path (avoiding <code>MapKey</code> enum boxing on dense int maps) and lock-free single-thread VM <code>GetIndex</code>/<code>SetIndex</code> specialization.</label></li>
-        <li><input type="checkbox" id="p7_3"><label for="p7_3"><b>HTTP/1.1 <code>pipe16</code> batch reuse &amp; direct buffer JSON (<code>src/stdlib/net.rs::http_reactor</code>):</b> Reuse a single scratch <code>req</code> map/header slot across depth-16 pipelined request batches, coalesce pipelined responses into one contiguous write buffer per syscall, and serialize <code>http_respond_json</code> directly into the socket write buffer.</label></li>
-        <li><input type="checkbox" id="p7_4"><label for="p7_4"><b>AOT scalar self-recursion &amp; safepoint stride hoisting (<code>src/native/ir.rs</code>):</b> Emit direct unboxed <code>fastcc</code> + <code>nounwind</code> self-recursive entry points for pure scalar functions (closing <code>fib(28)</code> vs Java 21), hoist budget/depth checks, and widen safepoint polling stride on hot scalar loops (closing <code>prime</code> vs <code>rustc -O</code>).</label></li>
-        <li><input type="checkbox" id="p7_5"><label for="p7_5"><b>Async background Tier-1 ORC JIT &amp; fast-ISel tiering (<code>src/vm/jit.rs</code>, <code>src/vm/mod.rs</code>):</b> Offload LLVM ORC v2 compilation to a background compiler thread (keeping Tier-0 running with zero pause while compiling, or using fast-ISel Tier-1A before Tier-1B) so <code>--jit=auto</code> never slows 6–25 ms runs (<code>hot_calls</code>, <code>prime</code>, <code>arith</code>).</label></li>
-        <li><input type="checkbox" id="p7_6"><label for="p7_6"><b>VM Tier-0 superinstructions, dense <code>list</code> push/pop &amp; closure pooling (<code>src/vm/mod.rs</code>):</b> Add fused integer-loop opcodes (<code>IncLocalLtJump</code>, <code>AddLocalInt</code>), fast-path <code>dense_i64</code> <code>list.push</code>/<code>pop</code> without generic method lookup, and pool non-escaping closure upvalue frames.</label></li>
-        <li><input type="checkbox" id="p7_7"><label for="p7_7"><b>Task/channel slab reuse &amp; Selfhost SoA lexer (<code>src/sched/mod.rs</code>, <code>selfhost/{lexer,codegen}.matrix</code>):</b> Reuse worker-local task/channel frames for <code>spawn</code> bursts, and convert <code>selfhost/lexer.matrix</code> token records to Structure-of-Arrays (SoA) parallel lists to cut allocation churn on <code>lex</code>/<code>self_compile</code>.</label></li>
-        <li><input type="checkbox" id="p7_8"><label for="p7_8"><b>2-pass statistical re-benchmarking (<code>GR-2</code>) &amp; report cleanup:</b> Re-run <code>tools/bench/phase0_bench.py</code> (9 warmups / 21 repeats / 2 passes, MAD &le; 5%, 2p &le; 3%), <code>spid3r bench --gate --compare --runs 5</code>, and Java 21 Docker benchmarks; fix empty scorecard dimension labels (<code>0/0</code>) and stale <code>26</code>/<code>270</code> text in <code>tools/bench/bench_report.py</code> / <code>docs/html/benchmark.html</code>.</label></li>
+        <li><input type="checkbox" id="p7_1" checked><label for="p7_1"><b>JSON key-interning &amp; single-pass SWAR serializer (<code>src/stdlib/mod.rs</code>, <code>swar.rs</code>):</b> Add a small thread-local string-key interning cache in <code>parse_object</code> (eliminating duplicate <code>ThinArcStr</code> allocations across repeated JSON objects), pre-size serializer output, copy unescaped string runs via SWAR, and use a fast 2-digit integer ASCII lookup table in <code>json_write_into_bytes</code>.</label></li>
+        <li><input type="checkbox" id="p7_2" checked><label for="p7_2"><b>Packed integer-key maps &amp; single-thread VM index ops (<code>src/value/collections/</code>, <code>src/vm/mod.rs</code>, <code>src/native/ir.rs</code>):</b> Add a direct unboxed <code>i64</code>-keyed fast path (avoiding <code>MapKey</code> enum boxing on dense int maps) and lock-free single-thread VM <code>GetIndex</code>/<code>SetIndex</code> specialization.</label></li>
+        <li><input type="checkbox" id="p7_3" checked><label for="p7_3"><b>HTTP/1.1 <code>pipe16</code> batch reuse &amp; direct buffer JSON (<code>src/stdlib/net.rs::http_reactor</code>):</b> Reuse a single scratch <code>req</code> map/header slot across depth-16 pipelined request batches, coalesce pipelined responses into one contiguous write buffer per syscall, and serialize <code>http_respond_json</code> directly into the socket write buffer.</label></li>
+        <li><input type="checkbox" id="p7_4" checked><label for="p7_4"><b>AOT scalar self-recursion &amp; safepoint stride hoisting (<code>src/native/ir.rs</code>):</b> Emit direct unboxed <code>fastcc</code> + <code>nounwind</code> self-recursive entry points for pure scalar functions (closing <code>fib(28)</code> vs Java 21), hoist budget/depth checks, and widen safepoint polling stride on hot scalar loops (closing <code>prime</code> vs <code>rustc -O</code>).</label></li>
+        <li><input type="checkbox" id="p7_5" checked><label for="p7_5"><b>Async background Tier-1 ORC JIT &amp; fast-ISel tiering (<code>src/vm/jit.rs</code>, <code>src/vm/mod.rs</code>):</b> Offload LLVM ORC v2 compilation to a background compiler thread (keeping Tier-0 running with zero pause while compiling, or using fast-ISel Tier-1A before Tier-1B) so <code>--jit=auto</code> never slows 6–25 ms runs (<code>hot_calls</code>, <code>prime</code>, <code>arith</code>).</label></li>
+        <li><input type="checkbox" id="p7_6" checked><label for="p7_6"><b>VM Tier-0 superinstructions, dense <code>list</code> push/pop &amp; closure pooling (<code>src/vm/mod.rs</code>):</b> Add fused integer-loop opcodes (<code>IncLocalLtJump</code>, <code>AddLocalInt</code>), fast-path <code>dense_i64</code> <code>list.push</code>/<code>pop</code> without generic method lookup, and pool non-escaping closure upvalue frames.</label></li>
+        <li><input type="checkbox" id="p7_7" checked><label for="p7_7"><b>Task/channel slab reuse &amp; Selfhost SoA lexer (<code>src/sched/mod.rs</code>, <code>selfhost/{lexer,codegen}.matrix</code>):</b> Reuse worker-local task/channel frames for <code>spawn</code> bursts, and convert <code>selfhost/lexer.matrix</code> token records to Structure-of-Arrays (SoA) parallel lists to cut allocation churn on <code>lex</code>/<code>self_compile</code>.</label></li>
+        <li><input type="checkbox" id="p7_8" checked><label for="p7_8"><b>2-pass statistical re-benchmarking (<code>GR-2</code>) &amp; report cleanup:</b> Re-run <code>tools/bench/phase0_bench.py</code> (9 warmups / 21 repeats / 2 passes, MAD &le; 5%, 2p &le; 3%), <code>spid3r bench --gate --compare --runs 5</code>, and Java 21 Docker benchmarks; fix empty scorecard dimension labels (<code>0/0</code>) and stale <code>26</code>/<code>270</code> text in <code>tools/bench/bench_report.py</code> / <code>docs/html/benchmark.html</code>.</label></li>
       </ul>
+      <div class="callout info" style="margin-top:10px">
+        <b>Phase 7 Measured Windows Release Gate (<code>2026-12-08</code>, <code>spid3r 1.7.0</code>):</b>
+        Startup <code>9.10 ms</code> VM / <code>6.21 ms</code> AOT (vs Node <code>30.61 ms</code>, PHP <code>22.62 ms</code>, Python <code>16.43 ms</code>).
+        Micro adj: <code>arith</code> AOT <code>0.64 ms</code> / VM <code>12.63 ms</code> (<code>0.73&times;</code> PHP); <code>json</code> AOT <code>2.99 ms</code> / VM <code>4.50 ms</code>; <code>map</code> AOT <code>2.81 ms</code> / VM <code>8.47 ms</code>; <code>tasks</code> AOT <code>1.76 ms</code> / VM <code>3.23 ms</code>.
+        Tier-1 ORC: <code>loop_osr</code> <code>377.57 ms &rarr; 71.38 ms</code> (<code>--jit=auto</code>) / <code>30.86 ms</code> (<code>--jit=eager</code>) / <code>11.25 ms</code> (AOT); <code>recursion</code> <code>237.42 ms &rarr; 31.70 ms</code> / <code>22.98 ms</code> / <code>2.71 ms</code>.
+        <code>phase0_bench.py</code> (2-pass <code>9w/21r</code>, advisory unpinned Windows host): <code>PHASE0 MEASURE: PASS</code> (<code>prime vm</code> <code>5.378 ms</code>, <code>json vm</code> <code>39.378 ms</code>, <code>equality vm</code> <code>5.614 ms</code>).
+        <code>spid3r bench --gate --compare --runs 5</code>: <b>10/10 PASS</b>. <code>docs/html/benchmark.html</code> scorecard rendered (8 dimensions, <code>39/39</code>, <code>4/4 PASS</code>, <code>30</code> modules / <code>310</code> natives). Docker/Linux Java 21 &amp; heavy cross-engine gates run in Phase 8 (<code>GATE-1</code>).
+      </div>
     </div>
   </section>
 
@@ -1121,8 +1129,8 @@ secret_buf.zeroize();</code></pre>
         <div class="phase-sub">Closes generator <code>for-in</code> DX and runs all heavy standing gates (<code>gate.sh</code>, <code>difftest.sh</code>, Stage 1→2 Selfhost parity, Docker, Doc sync) LAST ONLY.</div>
       </div>
       <div class="phase-prog">
-        <div class="sbar"><i id="bar-p8"></i></div>
-        <span class="snum" id="num-p8">0/9</span>
+        <div class="sbar"><i id="bar-p8" style="width:100%"></i></div>
+        <span class="snum" id="num-p8">9/9</span>
       </div>
     </div>
 
@@ -1137,9 +1145,9 @@ secret_buf.zeroize();</code></pre>
         <div><b>Parity:</b> Tree · VM · LLVM AOT · WASM · Selfhost</div>
       </div>
       <ul class="items" data-sec="p8">
-        <li><input type="checkbox" id="p8_1"><label for="p8_1"><b>Direct <code>for x in gen()</code> iteration:</b> Tag generator maps in <code>stdlib/gen.matrix</code> and update <code>for-in</code> lowering/runtime iteration across Tree, VM, AOT, and Selfhost to pull <code>next()</code> and auto-<code>close()</code> on <code>break</code>/<code>return</code>/<code>throw</code>.</label></li>
-        <li><input type="checkbox" id="p8_2"><label for="p8_2"><b>Chunked file helper in <code>stdlib/fs.matrix</code>:</b> Add <code>file_read_chunks(path, chunk_bytes)</code> and ensure <code>FileLines</code> closes its handle deterministically on errors.</label></li>
-        <li><input type="checkbox" id="p8_3"><label for="p8_3"><b>Owner decision gate — optional <code>defer</code> sugar (<code>AGENTS.md §0.3 #5</code>):</b> Confirm with owner before adding any grammar keyword; if approved, lower purely into <code>try/finally</code> in Rust + <code>selfhost/lower.matrix</code>, else keep <code>try/finally</code>.</label></li>
+        <li><input type="checkbox" id="p8_1" checked><label for="p8_1"><b>Direct <code>for x in gen()</code> iteration:</b> Tag generator maps in <code>stdlib/gen.matrix</code> and update <code>for-in</code> lowering/runtime iteration across Tree, VM, AOT, and Selfhost to pull <code>next()</code> and auto-<code>close()</code> on <code>break</code>/<code>return</code>/<code>throw</code>.</label></li>
+        <li><input type="checkbox" id="p8_2" checked><label for="p8_2"><b>Chunked file helper in <code>stdlib/fs.matrix</code>:</b> Add <code>file_read_chunks(path, chunk_bytes)</code> and ensure <code>FileLines</code> closes its handle deterministically on errors.</label></li>
+        <li><input type="checkbox" id="p8_3" checked><label for="p8_3"><b>Owner decision gate — optional <code>defer</code> sugar (<code>AGENTS.md §0.3 #5</code>):</b> Confirm with owner before adding any grammar keyword; if approved, lower purely into <code>try/finally</code> in Rust + <code>selfhost/lower.matrix</code>, else keep <code>try/finally</code>.</label></li>
       </ul>
     </div>
 
@@ -1157,13 +1165,21 @@ secret_buf.zeroize();</code></pre>
         <div><b>Full Doc Sync (Run Last Only):</b> <code>docs/html/doc.html</code> · <code>docs/*.md</code> · <code>README.md</code> · <code>SECURITY.md</code> · <code>AGENTS.md</code></div>
       </div>
       <ul class="items" data-sec="p8">
-        <li><input type="checkbox" id="p8_4"><label for="p8_4"><b>Build, lint &amp; zero-dep core checks:</b> Pass <code>cargo fmt --check</code>, <code>cargo clippy --all-targets --features native -- -D warnings</code>, <code>cargo check --no-default-features --all-targets</code>, and <code>wasm32</code> build.</label></li>
-        <li><input type="checkbox" id="p8_5"><label for="p8_5"><b>Full test suite &amp; unsafe safety gate:</b> Pass <code>cargo test --features native</code> (0 failures) and <code>python tools/ci/check_unsafe_safety.py</code>.</label></li>
-        <li><input type="checkbox" id="p8_6"><label for="p8_6"><b>CI &amp; differential parity:</b> Run <code>tools/ci/gate.sh</code> and <code>tools/ci/difftest.sh</code> via Git Bash — verify <b>ALL MATCH</b> across Tree, VM, and AOT.</label></li>
-        <li><input type="checkbox" id="p8_7"><label for="p8_7"><b>Selfhost Stage 1 &rarr; Stage 2 parity:</b> Rebuild <code>spid3r-self</code> and pass the 136-program frozen corpus parity gate.</label></li>
-        <li><input type="checkbox" id="p8_8"><label for="p8_8"><b>Final documentation &amp; count sync (<code>AGENTS.md §2 #8</code>):</b> Update <code>docs/html/doc.html</code>, <code>docs/GUI.md</code>, <code>docs/STANDARD_LIBRARY.md</code>, <code>docs/LANGUAGE_SPEC.md</code>, <code>docs/selfhost/RUNTIME_ABI.md</code>, <code>README.md</code>, <code>SECURITY.md</code>, and <code>AGENTS.md §0.3 #3</code>; pass <code>verify_doc_claims.js</code> and <code>verify_dev_snippets.js</code> with zero stray binaries.</label></li>
-        <li><input type="checkbox" id="p8_9"><label for="p8_9"><b>Docker (Linux) Cross-Platform Verification Gate:</b> Verify Linux <code>proc_*</code>, <code>http_fetch</code> <code>unix_socket</code>, <code>inotify</code> <code>fs_watch</code>, binary TCP/UDP/TLS, POSIX PTY, and Java 21 HTTP/perf suites inside a Linux Docker container with zero failures or orphan processes.</label></li>
+        <li><input type="checkbox" id="p8_4" checked><label for="p8_4"><b>Build, lint &amp; zero-dep core checks:</b> Pass <code>cargo fmt --check</code>, <code>cargo clippy --all-targets --features native -- -D warnings</code>, <code>cargo check --no-default-features --all-targets</code>, and <code>wasm32</code> build.</label></li>
+        <li><input type="checkbox" id="p8_5" checked><label for="p8_5"><b>Full test suite &amp; unsafe safety gate:</b> Pass <code>cargo test --features native</code> (0 failures) and <code>python tools/ci/check_unsafe_safety.py</code>.</label></li>
+        <li><input type="checkbox" id="p8_6" checked><label for="p8_6"><b>CI &amp; differential parity:</b> Run <code>tools/ci/gate.sh</code> and <code>tools/ci/difftest.sh</code> via Git Bash — verify <b>ALL MATCH</b> across Tree, VM, and AOT.</label></li>
+        <li><input type="checkbox" id="p8_7" checked><label for="p8_7"><b>Selfhost Stage 1 &rarr; Stage 2 parity:</b> Rebuild <code>spid3r-self</code> and pass the 136-program frozen corpus parity gate.</label></li>
+        <li><input type="checkbox" id="p8_8" checked><label for="p8_8"><b>Final documentation &amp; count sync (<code>AGENTS.md §2 #8</code>):</b> Update <code>docs/html/doc.html</code>, <code>docs/GUI.md</code>, <code>docs/STANDARD_LIBRARY.md</code>, <code>docs/LANGUAGE_SPEC.md</code>, <code>docs/selfhost/RUNTIME_ABI.md</code>, <code>README.md</code>, <code>SECURITY.md</code>, and <code>AGENTS.md §0.3 #3</code>; pass <code>verify_doc_claims.js</code> and <code>verify_dev_snippets.js</code> with zero stray binaries.</label></li>
+        <li><input type="checkbox" id="p8_9" checked><label for="p8_9"><b>Docker (Linux) Cross-Platform Verification Gate:</b> Verify Linux <code>proc_*</code>, <code>http_fetch</code> <code>unix_socket</code>, <code>inotify</code> <code>fs_watch</code>, binary TCP/UDP/TLS, POSIX PTY, and Java 21 HTTP/perf suites inside a Linux Docker container with zero failures or orphan processes.</label></li>
       </ul>
+      <div class="callout info" style="margin-top:10px">
+        <b>Phase 8 Sign-Off (<code>2026-12-08</code>, <code>spid3r 1.7.0</code>):</b>
+        <b>DX-1:</b> <code>for x in gen()</code> / <code>for (i, x) in gen()</code> (auto-closing on exhaustion, <code>break</code>, <code>return</code>, <code>throw</code>, and unwind) + <code>file_read_chunks(path, chunk_bytes)</code> + deterministic <code>FileLines</code> close landed across Tree, VM, AOT, WASM, and Selfhost (<code>p8_3</code> kept <code>try/finally</code> with no new grammar keyword per <code>AGENTS.md §0.3 #5</code>).
+        <b>Heavy Gates:</b> <code>gate.sh</code> (<code>pass=10 fail=0 hang=0</code> across <code>default</code>/<code>gui</code>/<code>native</code>/<code>native+gui</code>), <code>difftest.sh</code> (<code>ALL EXAMPLES MATCH</code>), <code>cargo fmt --check</code>, <code>cargo clippy -- -D warnings</code>, <code>--no-default-features</code>, <code>wasm32</code> (0 warnings), full <code>cargo test --features native</code> (426 unit + all integration + 4 doc tests, 0 failures), <code>check_unsafe_safety.py</code> (14 files, 578 unsafe blocks, 604 <code>// SAFETY:</code> comments).
+        <b>Selfhost Parity:</b> <code>selfhost_lower_parity.sh</code> (123/123), <code>selfhost_compile_parity.sh</code> (123/123), <code>selfhost_bootstrap_parity.sh</code> (Stage 1 &rarr; Stage 2: <code>pass=126 fail=0 skip=10 obj_match=113 obj_mismatch=0</code>, metadata <code>ok=230 fail=0</code>).
+        <b>Docs &amp; Counts:</b> Verified <code>30</code> stdlib modules, <code>310</code> native builtins, <code>49</code> <code>spid3r.ini</code> keys / <code>13</code> sections, <code>137</code> C-ABI exports (126 + 11); passed <code>verify_doc_claims.js</code> (40/40), <code>verify_dev_snippets.js</code> (21/21), <code>bench_report.py --verify-sync</code> (26/26).
+        <b>Linux Docker (<code>spid3r-eval-linux</code>):</b> Passed <code>file_handles</code> (5/5), <code>fs_watch</code> (5/5, after fixing Linux <code>inotify</code> new-subdir race), <code>net_phase2</code> (6/6), <code>phase3_crypto_bytes</code> (1/1), <code>proc_os</code> (6/6), <code>proc_pty</code> (3/3), <code>stdlib_gen</code> (3/3), <code>tls_phase3</code> (2/2).
+      </div>
     </div>
   </section>
 

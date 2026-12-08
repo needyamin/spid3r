@@ -86,7 +86,7 @@ const BUILTIN_FUNCTIONS_2 = [
 "float_bits", "bits_float", "float32_bits", "bits_float32", "log_escape", "ansi_strip",
 "os_name", "os_arch", "os_pid", "os_hostname", "os_cpu_count",
 "proc_spawn", "proc_write", "proc_close_stdin", "proc_read", "proc_read_err",
-"proc_read_line", "proc_try_wait", "proc_wait", "proc_kill", "proc_pid", "proc_close",
+"proc_read_line", "proc_try_wait", "proc_wait", "proc_kill", "proc_pid", "proc_close", "proc_resize",
 ];
 
 let CONS_MAP = null;
@@ -206,7 +206,7 @@ fn builtin_return_type(name) {
     or name == "proc_spawn" or name == "proc_write" or name == "proc_close_stdin"
     or name == "proc_read" or name == "proc_read_err" or name == "proc_read_line"
     or name == "proc_try_wait" or name == "proc_wait" or name == "proc_kill"
-    or name == "proc_pid" or name == "proc_close"
+    or name == "proc_pid" or name == "proc_close" or name == "proc_resize"
     or name == "tcp_read_bytes" or name == "tcp_shutdown" or name == "tcp_set_nodelay"
     or name == "udp_recv_bytes" or name == "udp_set_timeout" or name == "dns_lookup"
     or name == "tls_peer_cert" or name == "hkdf_sha256"

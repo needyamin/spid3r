@@ -5984,32 +5984,70 @@ pub extern "C" fn spid3r_map_set_local(
     let ov = read_v2(obj);
     if let Some(Value::Map(m)) = deref_heap(ov) {
         let kv = read_v2(key);
-        let mk_res = if kv.tag == ValueV2::TAG_INT {
-            Ok(crate::value::MapKey::Int(kv.payload as i64))
-        } else if kv.tag == ValueV2::TAG_BOOL {
-            Ok(crate::value::MapKey::Bool(kv.payload != 0))
-        } else if let Some(s) = with_str_v2(kv, |s| crate::value::MapKey::Str(s.into())) {
-            Ok(s)
-        } else {
-            let owned_k = v2_to_value(kv);
-            crate::value::as_map_key(&owned_k)
-        };
-        let owned_v = to_owned_v2(val);
+        let mut owned_v_opt = Some(to_owned_v2(val));
         let cap_mb = crate::budget::active_mem_cap_mb();
         let mut need_track = false;
-        let res = match mk_res {
-            Ok(k) => crate::value::with_mut_exclusive(m, |g| {
-                if let Some(e) = g.mutation_error(Some(&k), "assign") {
-                    return Err(e);
+        let res = if kv.tag == ValueV2::TAG_INT {
+            let k_int = kv.payload as i64;
+            let owned_v = owned_v_opt.take().unwrap();
+            crate::value::with_mut_exclusive(m, |g| {
+                if g.namespace || g.enum_variant {
+                    if let Some(e) =
+                        g.mutation_error(Some(&crate::value::MapKey::Int(k_int)), "assign")
+                    {
+                        return Err(e);
+                    }
                 }
-                let r = g.try_set_key(k, owned_v);
+                let r = g.try_set_int(k_int, owned_v);
                 if r.is_ok() && cap_mb > 0 && !g.gc_tracked && g.entries.len() >= 256 {
                     g.gc_tracked = true;
                     need_track = true;
                 }
                 r
-            }),
-            Err(e) => Err(e),
+            })
+        } else if let Some(r_str) = with_str_v2(kv, |s| {
+            let owned_v = owned_v_opt.take().unwrap();
+            crate::value::with_mut_exclusive(m, |g| {
+                if g.namespace || g.enum_variant {
+                    if let Some(e) =
+                        g.mutation_error(Some(&crate::value::MapKey::Str(s.into())), "assign")
+                    {
+                        return Err(e);
+                    }
+                }
+                let r = g.try_set_str_fast(s, owned_v);
+                if r.is_ok() && cap_mb > 0 && !g.gc_tracked && g.entries.len() >= 256 {
+                    g.gc_tracked = true;
+                    need_track = true;
+                }
+                r
+            })
+        }) {
+            r_str
+        } else {
+            let mk_res = if kv.tag == ValueV2::TAG_BOOL {
+                Ok(crate::value::MapKey::Bool(kv.payload != 0))
+            } else {
+                let owned_k = v2_to_value(kv);
+                crate::value::as_map_key(&owned_k)
+            };
+            match mk_res {
+                Ok(k) => {
+                    let owned_v = owned_v_opt.take().unwrap();
+                    crate::value::with_mut_exclusive(m, |g| {
+                        if let Some(e) = g.mutation_error(Some(&k), "assign") {
+                            return Err(e);
+                        }
+                        let r = g.try_set_key(k, owned_v);
+                        if r.is_ok() && cap_mb > 0 && !g.gc_tracked && g.entries.len() >= 256 {
+                            g.gc_tracked = true;
+                            need_track = true;
+                        }
+                        r
+                    })
+                }
+                Err(e) => Err(e),
+            }
         };
         if need_track {
             crate::value::gc::track(m.clone());
@@ -6084,28 +6122,25 @@ pub extern "C" fn spid3r_map_set(
     }
     if let Some(Value::Map(m)) = deref_heap(ov) {
         let kv = read_v2(key);
-        let mk_res = if kv.tag == ValueV2::TAG_INT {
-            Ok(crate::value::MapKey::Int(kv.payload as i64))
-        } else if kv.tag == ValueV2::TAG_BOOL {
-            Ok(crate::value::MapKey::Bool(kv.payload != 0))
-        } else if let Some(s) = with_str_v2(kv, |s| crate::value::MapKey::Str(s.into())) {
-            Ok(s)
-        } else {
-            let owned_k = v2_to_value(kv);
-            crate::value::as_map_key(&owned_k)
-        };
         let owned_v = to_owned_v2(val);
         let non_scalar = !collections::seq::is_non_recursive_scalar(&owned_v);
         if non_scalar {
             collections::seq::track_if_untracked(&owned_v);
         }
+        let mut owned_v_opt = Some(owned_v);
         let mut need_track = false;
-        let res = match mk_res {
-            Ok(k) => m.with_mut(|g| {
-                if let Some(e) = g.mutation_error(Some(&k), "assign") {
-                    return Err(e);
+        let res = if kv.tag == ValueV2::TAG_INT {
+            let k_int = kv.payload as i64;
+            let owned_v = owned_v_opt.take().unwrap();
+            m.with_mut(|g| {
+                if g.namespace || g.enum_variant {
+                    if let Some(e) =
+                        g.mutation_error(Some(&crate::value::MapKey::Int(k_int)), "assign")
+                    {
+                        return Err(e);
+                    }
                 }
-                let r = g.try_set_key(k, owned_v);
+                let r = g.try_set_int(k_int, owned_v);
                 if r.is_ok()
                     && !g.gc_tracked
                     && (non_scalar
@@ -6115,8 +6150,59 @@ pub extern "C" fn spid3r_map_set(
                     need_track = true;
                 }
                 r
-            }),
-            Err(e) => Err(e),
+            })
+        } else if let Some(r_str) = with_str_v2(kv, |s| {
+            let owned_v = owned_v_opt.take().unwrap();
+            m.with_mut(|g| {
+                if g.namespace || g.enum_variant {
+                    if let Some(e) =
+                        g.mutation_error(Some(&crate::value::MapKey::Str(s.into())), "assign")
+                    {
+                        return Err(e);
+                    }
+                }
+                let r = g.try_set_str_fast(s, owned_v);
+                if r.is_ok()
+                    && !g.gc_tracked
+                    && (non_scalar
+                        || (g.entries.len() >= 256 && crate::budget::active_mem_cap_mb() > 0))
+                {
+                    g.gc_tracked = true;
+                    need_track = true;
+                }
+                r
+            })
+        }) {
+            r_str
+        } else {
+            let mk_res = if kv.tag == ValueV2::TAG_BOOL {
+                Ok(crate::value::MapKey::Bool(kv.payload != 0))
+            } else {
+                let owned_k = v2_to_value(kv);
+                crate::value::as_map_key(&owned_k)
+            };
+            match mk_res {
+                Ok(k) => {
+                    let owned_v = owned_v_opt.take().unwrap();
+                    m.with_mut(|g| {
+                        if let Some(e) = g.mutation_error(Some(&k), "assign") {
+                            return Err(e);
+                        }
+                        let r = g.try_set_key(k, owned_v);
+                        if r.is_ok()
+                            && !g.gc_tracked
+                            && (non_scalar
+                                || (g.entries.len() >= 256
+                                    && crate::budget::active_mem_cap_mb() > 0))
+                        {
+                            g.gc_tracked = true;
+                            need_track = true;
+                        }
+                        r
+                    })
+                }
+                Err(e) => Err(e),
+            }
         };
         if need_track {
             crate::value::gc::track(m.clone());
@@ -6199,9 +6285,30 @@ pub extern "C" fn spid3r_map_get(out: *mut ValueV2, obj: *const ValueV2, key: *c
             }
             return;
         }
-        let mk_res = if kv.tag == ValueV2::TAG_INT {
-            Ok(crate::value::MapKey::Int(kv.payload as i64))
-        } else if kv.tag == ValueV2::TAG_BOOL {
+        if kv.tag == ValueV2::TAG_INT {
+            let k_int = kv.payload as i64;
+            let res = if let Some(g) = m.try_borrow_single_thread() {
+                match g.get_int(k_int) {
+                    Some(v) => Ok(value_ref_to_v2(v)),
+                    None => Err(collections::missing_map_key_key(
+                        &crate::value::MapKey::Int(k_int),
+                    )),
+                }
+            } else {
+                crate::value::with_ref(m, |g| match g.get_int(k_int) {
+                    Some(v) => Ok(value_ref_to_v2(v)),
+                    None => Err(collections::missing_map_key_key(
+                        &crate::value::MapKey::Int(k_int),
+                    )),
+                })
+            };
+            match res {
+                Ok(v) => write_out(out, v),
+                Err(msg) => write_out(out, rt_throw_v2(&msg)),
+            }
+            return;
+        }
+        let mk_res = if kv.tag == ValueV2::TAG_BOOL {
             Ok(crate::value::MapKey::Bool(kv.payload != 0))
         } else {
             let owned_k = v2_to_value(kv);
@@ -6246,11 +6353,10 @@ pub extern "C" fn spid3r_field_get_soft(
     }
     if let Some(Value::Map(m)) = deref_heap(ov) {
         let name_s = cstr_ref(name);
-        let guard = crate::value::lock_ref(m);
-        let v = match guard.find_str(name_s.as_ref()) {
+        let v = m.with_ref(|guard| match guard.find_str(name_s.as_ref()) {
             Some(i) => value_ref_to_v2(&guard.entries[i].1),
             None => ValueV2::NULL,
-        };
+        });
         write_out(out, v);
         return;
     }
@@ -6283,21 +6389,29 @@ pub extern "C" fn spid3r_len(v: *const ValueV2) -> i64 {
     }
 }
 
-struct ForInState {
-    items: Vec<Value>,
-    next: usize,
+enum ForInState {
+    Slice { items: Vec<Value>, next: usize },
+    Generator { map: Value, done: bool },
 }
 
 #[no_mangle]
 pub extern "C" fn spid3r_forin_start(obj: *const ValueV2) -> *mut c_void {
     let ov = read_v2(obj);
-    let res = if let Some(val) = deref_heap(ov) {
-        collections::iter_values(val)
+    let owned;
+    let val = if let Some(v) = deref_heap(ov) {
+        v
     } else {
-        collections::iter_values(&v2_to_value(ov))
+        owned = v2_to_value(ov);
+        &owned
     };
-    match res {
-        Ok(items) => Box::into_raw(Box::new(ForInState { items, next: 0 })) as *mut c_void,
+    if collections::is_generator_map(val) {
+        return Box::into_raw(Box::new(ForInState::Generator {
+            map: val.clone(),
+            done: false,
+        })) as *mut c_void;
+    }
+    match collections::iter_values(val) {
+        Ok(items) => Box::into_raw(Box::new(ForInState::Slice { items, next: 0 })) as *mut c_void,
         Err(msg) => {
             rt_throw_v2(&msg);
             std::ptr::null_mut()
@@ -6311,22 +6425,49 @@ pub extern "C" fn spid3r_forin_next(out: *mut ValueV2, iter: *mut c_void) -> u8 
     if iter.is_null() {
         return 0;
     }
-    // SAFETY: iter is a live Box<ForInState> pointer created by spid3r_iter_new and freed once in spid3r_iter_free.
+    // SAFETY: iter is a live Box<ForInState> pointer created by spid3r_forin_start and freed once in spid3r_forin_end.
     let st = unsafe { &mut *(iter as *mut ForInState) };
-    if st.next >= st.items.len() {
-        return 0;
+    match st {
+        ForInState::Slice { items, next } => {
+            if *next >= items.len() {
+                return 0;
+            }
+            let v = items[*next].clone();
+            *next += 1;
+            write_out(out, from_value_v2(v));
+            1
+        }
+        ForInState::Generator { map, done } => {
+            if *done {
+                return 0;
+            }
+            match collections::gen_pull_next(map) {
+                Ok(Some(v)) => {
+                    write_out(out, from_value_v2(v));
+                    1
+                }
+                Ok(None) => {
+                    *done = true;
+                    0
+                }
+                Err(msg) => {
+                    *done = true;
+                    rt_throw_v2(&msg);
+                    0
+                }
+            }
+        }
     }
-    let v = st.items[st.next].clone();
-    st.next += 1;
-    write_out(out, from_value_v2(v));
-    1
 }
 
 #[no_mangle]
 pub extern "C" fn spid3r_forin_end(iter: *mut c_void) {
     if !iter.is_null() {
-        // SAFETY: iter is a live Box<ForInState> pointer created by spid3r_iter_new and freed once in spid3r_iter_free.
-        unsafe { drop(Box::from_raw(iter as *mut ForInState)) };
+        // SAFETY: iter is a live Box<ForInState> pointer created by spid3r_forin_start and freed once in spid3r_forin_end.
+        let boxed = unsafe { Box::from_raw(iter as *mut ForInState) };
+        if let ForInState::Generator { map, done: false } = *boxed {
+            let _ = collections::gen_close(&map);
+        }
     }
 }
 

@@ -58,9 +58,21 @@ const LINKAGE_INTERNAL = 8;
 // indices — in Spid3r space all are Ints). Returns the raw base address.
 // Negative i64s walk out as their two's-complement bytes: peel the low byte
 // with mod-256 arithmetic (truncating division would corrupt negatives).
+let CG_CARR_BUFS = null;
+let CG_CARR_IDX = 0;
+
 fn cg_write_ptr(slot: int, val: int) {
     let m = val;
     let j = 0;
+    if m >= 0 {
+        while j < 8 {
+            let b = m & 255;
+            memset(slot + j, b, 1);
+            m = m / 256;
+            j += 1;
+        }
+        return;
+    }
     while j < 8 {
         let b = ((m % 256) + 256) % 256;
         memset(slot + j, b, 1);
@@ -71,7 +83,16 @@ fn cg_write_ptr(slot: int, val: int) {
 
 fn carr(vals) {
     let n = vals.len();
-    let base = malloc(n * 8 + 8);
+    let base = 0;
+    if n <= 64 {
+        if CG_CARR_BUFS == null {
+            CG_CARR_BUFS = [malloc(520), malloc(520), malloc(520), malloc(520)];
+        }
+        base = CG_CARR_BUFS[CG_CARR_IDX];
+        CG_CARR_IDX = (CG_CARR_IDX + 1) & 3;
+    } else {
+        base = malloc(n * 8 + 8);
+    }
     let i = 0;
     while i < n {
         cg_write_ptr(base + i * 8, vals[i]);
@@ -131,6 +152,14 @@ fn init_types(st) {
     st["void"] = LLVMVoidTypeInContext(ctx);
     st["ptr"] = LLVMPointerTypeInContext(ctx, 0);
     st["v2"] = LLVMStructTypeInContext(ctx, carr([st["i64"], st["i64"]]), 2, 0);
+    let gep00 = malloc(16);
+    cg_write_ptr(gep00, i64c(st, 0));
+    cg_write_ptr(gep00 + 8, i32c(st, 0));
+    st["gep_0_0"] = gep00;
+    let gep01 = malloc(16);
+    cg_write_ptr(gep01, i64c(st, 0));
+    cg_write_ptr(gep01 + 8, i32c(st, 1));
+    st["gep_0_1"] = gep01;
 }
 
 fn i64c(st, v) {
@@ -326,9 +355,9 @@ fn cg_alloc_v2_slot(st) {
 }
 
 fn cg_store_v2_inline(st, slot, tag, payload) {
-    let tp = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], slot, carr([i64c(st, 0), i32c(st, 0)]), 2, "v2.t");
+    let tp = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], slot, st["gep_0_0"], 2, "v2.t");
     LLVMBuildStore(st["builder"], i64c(st, tag), tp);
-    let pp = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], slot, carr([i64c(st, 0), i32c(st, 1)]), 2, "v2.p");
+    let pp = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], slot, st["gep_0_1"], 2, "v2.p");
     LLVMBuildStore(st["builder"], payload, pp);
     return;
 }
@@ -740,8 +769,8 @@ fn cg_emit_v2_bitop(st, name, lhs_e, rhs_e) {
     let a = cg_compile_expr(st, lhs_e);
     let b = cg_compile_expr(st, rhs_e);
     let out = cg_alloc_v2_slot(st);
-    let lt_p = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], a, carr([i64c(st, 0), i32c(st, 0)]), 2, "v2bit.ltp");
-    let rt_p = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], b, carr([i64c(st, 0), i32c(st, 0)]), 2, "v2bit.rtp");
+    let lt_p = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], a, st["gep_0_0"], 2, "v2bit.ltp");
+    let rt_p = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], b, st["gep_0_0"], 2, "v2bit.rtp");
     let lt = LLVMBuildLoad2(st["builder"], st["i64"], lt_p, "v2bit.lt");
     let rt = LLVMBuildLoad2(st["builder"], st["i64"], rt_p, "v2bit.rt");
     let li = LLVMBuildICmp(st["builder"], ICMP_EQ, lt, i64c(st, 2), "v2bit.li");
@@ -753,8 +782,8 @@ fn cg_emit_v2_bitop(st, name, lhs_e, rhs_e) {
     LLVMBuildCondBr(st["builder"], both, fast_bb, slow_bb);
 
     LLVMPositionBuilderAtEnd(st["builder"], fast_bb);
-    let lp_p = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], a, carr([i64c(st, 0), i32c(st, 1)]), 2, "v2bit.lpp");
-    let rp_p = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], b, carr([i64c(st, 0), i32c(st, 1)]), 2, "v2bit.rpp");
+    let lp_p = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], a, st["gep_0_1"], 2, "v2bit.lpp");
+    let rp_p = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], b, st["gep_0_1"], 2, "v2bit.rpp");
     let lhs = LLVMBuildLoad2(st["builder"], st["i64"], lp_p, "v2bit.lp");
     let rhs = LLVMBuildLoad2(st["builder"], st["i64"], rp_p, "v2bit.rp");
     if name == "bit_and" or name == "bit_or" or name == "bit_xor" {
@@ -3504,6 +3533,7 @@ fn compile_forin(st, s) {
     let next = cg_alloc_v2_slot(st);
     let f_next = tramp(st, "spid3r_forin_next", [st["ptr"], st["ptr"]], st["i8"]);
     let has_next = emit_call(st, f_next, [next, it2], "forin.has");
+    throw_guard(st);
     let is_end = LLVMBuildICmp(st["builder"], ICMP_EQ, has_next, i8c(st, 0), "forin.done");
     LLVMBuildCondBr(st["builder"], is_end, end_bb, body_bb);
     LLVMPositionBuilderAtEnd(st["builder"], body_bb);

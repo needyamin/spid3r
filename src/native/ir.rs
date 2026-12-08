@@ -2303,7 +2303,12 @@ impl<'ctx> Ir<'ctx> {
     /// iterations, so a cancelled native task stops promptly without paying
     /// a runtime call on every iteration.
     fn emit_cancel_poll(&mut self, counter: PointerValue<'ctx>) {
-        self.emit_cancel_poll_interval(counter, 2048);
+        let interval = if self.budget_counter_gv.is_some() {
+            2048
+        } else {
+            16384
+        };
+        self.emit_cancel_poll_interval(counter, interval);
     }
 
     fn emit_cancel_poll_interval(&mut self, counter: PointerValue<'ctx>, interval: i64) {
@@ -7873,8 +7878,10 @@ impl<'ctx> Ir<'ctx> {
         self.init_entry_slot(counter, self.i64c(0));
         let poll_interval = if block_contains_call_or_alloc(&body.stmts) {
             64
-        } else {
+        } else if self.budget_counter_gv.is_some() {
             2048
+        } else {
+            16384
         };
         self.emit_cancel_poll_interval(counter, poll_interval);
         self.loops.push(LoopFrame {
@@ -10102,10 +10109,11 @@ impl<'ctx> Ir<'ctx> {
                 let slow_def_bb = self.cur_block();
                 self.br_to(merge_bb);
                 self.builder.position_at_end(check_bb);
-                let is_m1 = self
+                let is_m1_raw = self
                     .builder
                     .build_int_compare(IntPredicate::EQ, rhs, self.i64c(-1), "modm1")
                     .unwrap();
+                let is_m1 = self.expect_i1(is_m1_raw, false);
                 self.builder
                     .build_conditional_branch(is_m1, zero_bb, srem_bb)
                     .unwrap();
@@ -10745,8 +10753,10 @@ impl<'ctx> Ir<'ctx> {
                                 self.init_entry_slot(counter, self.i64c(0));
                                 let poll_interval = if block_contains_call_or_alloc(&body.stmts) {
                                     64
-                                } else {
+                                } else if self.budget_counter_gv.is_some() {
                                     2048
+                                } else {
+                                    16384
                                 };
                                 self.emit_cancel_poll_interval(counter, poll_interval);
 
@@ -10871,6 +10881,7 @@ impl<'ctx> Ir<'ctx> {
                     Some(self.i8_ty().into()),
                 );
                 let has_next = call_int(self.emit_call(f, &[next.into(), it.into()], "forin.has"));
+                self.throw_guard();
                 let is_end = self
                     .builder
                     .build_int_compare(IntPredicate::EQ, has_next, self.i8c(0), "forin.done")
@@ -10928,8 +10939,10 @@ impl<'ctx> Ir<'ctx> {
                 self.init_entry_slot(counter, self.i64c(0));
                 let poll_interval = if block_contains_call_or_alloc(&body.stmts) {
                     64
-                } else {
+                } else if self.budget_counter_gv.is_some() {
                     2048
+                } else {
+                    16384
                 };
                 self.emit_cancel_poll_interval(counter, poll_interval);
                 self.loops.push(LoopFrame {
@@ -15350,118 +15363,277 @@ impl<'ctx> Ir<'ctx> {
             return Ok(None);
         };
         let f64_t = self.ctx.f64_type();
-        let (fv, ret_sc, param_scs, callee_has_depth) = if let Some(cached) =
-            self.raw_compiled.get(name).cloned()
-        {
-            (
-                cached.0,
-                cached.1,
-                cached.2,
-                self.raw_has_depth.contains(name),
-            )
-        } else {
-            if self.raw_compiled.len() >= 128 {
-                return Ok(None);
-            }
-            let ret_sc = proto
-                .ret
-                .as_deref()
-                .and_then(is_scalar_type_expr)
-                .map(|s| s.to_string());
-            let param_scs: Vec<Option<String>> = proto
-                .params
-                .iter()
-                .map(|p| {
-                    p.ty.as_deref()
-                        .and_then(is_scalar_type_expr)
-                        .map(|s| s.to_string())
-                })
-                .collect();
-            let needs_depth = block_has_calls(&proto.body.stmts);
-            let has_loops = block_has_loops(&proto.body.stmts);
-            let base_ret_ty: BasicTypeEnum<'ctx> = match ret_sc.as_deref() {
-                Some("int") => self.i64_ty().into(),
-                Some("float") => f64_t.into(),
-                Some("bool") => self.i8_ty().into(),
-                _ => self.val_v2_ty().into(),
-            };
-            let ret_struct_ty = self
-                .ctx
-                .struct_type(&[base_ret_ty, self.ctx.bool_type().into()], false);
-            let mut llvm_params: Vec<inkwell::types::BasicMetadataTypeEnum<'ctx>> = param_scs
-                .iter()
-                .map(|sc| match sc.as_deref() {
+        let (fv, ret_sc, param_scs, callee_has_depth) =
+            if let Some(cached) = self.raw_compiled.get(name).cloned() {
+                (
+                    cached.0,
+                    cached.1,
+                    cached.2,
+                    self.raw_has_depth.contains(name),
+                )
+            } else {
+                if self.raw_compiled.len() >= 128 {
+                    return Ok(None);
+                }
+                let ret_sc = proto
+                    .ret
+                    .as_deref()
+                    .and_then(is_scalar_type_expr)
+                    .map(|s| s.to_string());
+                let param_scs: Vec<Option<String>> = proto
+                    .params
+                    .iter()
+                    .map(|p| {
+                        p.ty.as_deref()
+                            .and_then(is_scalar_type_expr)
+                            .map(|s| s.to_string())
+                    })
+                    .collect();
+                let needs_depth = block_has_calls(&proto.body.stmts);
+                let has_loops = block_has_loops(&proto.body.stmts);
+                let base_ret_ty: BasicTypeEnum<'ctx> = match ret_sc.as_deref() {
                     Some("int") => self.i64_ty().into(),
                     Some("float") => f64_t.into(),
                     Some("bool") => self.i8_ty().into(),
-                    _ => self.ptr_ty().into(),
-                })
-                .collect();
-            if needs_depth {
-                llvm_params.push(self.i64_ty().into());
-            }
-            let fty = ret_struct_ty.fn_type(&llvm_params, false);
-            let raw_name = format!("spid3r_fn_raw__{}", name);
-            let fv = self
-                .module
-                .add_function(&raw_name, fty, Some(Linkage::Internal));
-            // SRV-PERF1: `fastcc` lets LLVM keep `(args, depth)` and `{ val, i1 }`
-            // in registers and aggressively optimize recursive scalar functions (`fib`).
-            fv.set_call_conventions(8);
-            self.add_fn_enum_attr(fv, "nounwind", 0);
-            if !needs_depth && !has_loops {
-                self.add_fn_enum_attr(fv, "willreturn", 0);
-            }
-            self.add_fn_enum_attr(fv, "inlinehint", 0);
-            self.raw_compiled
-                .insert(name.to_string(), (fv, ret_sc.clone(), param_scs.clone()));
-            if needs_depth {
-                self.raw_has_depth.insert(name.to_string());
-            }
+                    _ => self.val_v2_ty().into(),
+                };
+                let ret_struct_ty = self
+                    .ctx
+                    .struct_type(&[base_ret_ty, self.ctx.bool_type().into()], false);
+                let mut llvm_params: Vec<inkwell::types::BasicMetadataTypeEnum<'ctx>> = param_scs
+                    .iter()
+                    .map(|sc| match sc.as_deref() {
+                        Some("int") => self.i64_ty().into(),
+                        Some("float") => f64_t.into(),
+                        Some("bool") => self.i8_ty().into(),
+                        _ => self.ptr_ty().into(),
+                    })
+                    .collect();
+                if needs_depth {
+                    llvm_params.push(self.i64_ty().into());
+                }
+                let fty = ret_struct_ty.fn_type(&llvm_params, false);
+                let raw_name = format!("spid3r_fn_raw__{}", name);
+                let fv = self
+                    .module
+                    .add_function(&raw_name, fty, Some(Linkage::Internal));
+                // SRV-PERF1: `fastcc` lets LLVM keep `(args, depth)` and `{ val, i1 }`
+                // in registers and aggressively optimize recursive scalar functions (`fib`).
+                fv.set_call_conventions(8);
+                self.add_fn_enum_attr(fv, "nounwind", 0);
+                if !needs_depth && !has_loops {
+                    self.add_fn_enum_attr(fv, "willreturn", 0);
+                }
+                self.add_fn_enum_attr(fv, "inlinehint", 0);
+                self.raw_compiled
+                    .insert(name.to_string(), (fv, ret_sc.clone(), param_scs.clone()));
+                if needs_depth {
+                    self.raw_has_depth.insert(name.to_string());
+                }
 
-            let caller_bb = self.builder.get_insert_block();
-            let entry_bb = self.ctx.append_basic_block(fv, "entry");
-            let ret_bb = self.ctx.append_basic_block(fv, "ret");
-            let propagate_bb = self.ctx.append_basic_block(fv, "propagate");
-            self.builder.position_at_end(entry_bb);
+                let caller_bb = self.builder.get_insert_block();
+                let entry_bb = self.ctx.append_basic_block(fv, "entry");
+                let ret_bb = self.ctx.append_basic_block(fv, "ret");
+                let propagate_bb = self.ctx.append_basic_block(fv, "propagate");
+                self.builder.position_at_end(entry_bb);
 
-            let ret_int_slot = if ret_sc.as_deref() == Some("int") {
-                Some(self.builder.build_alloca(self.i64_ty(), "rret.i").unwrap())
-            } else {
-                None
-            };
-            let ret_float_slot = if ret_sc.as_deref() == Some("float") {
-                Some(self.builder.build_alloca(f64_t, "rret.f").unwrap())
-            } else {
-                None
-            };
-            let ret_bool_slot = if ret_sc.as_deref() == Some("bool") {
-                Some(self.builder.build_alloca(self.i8_ty(), "rret.b").unwrap())
-            } else {
-                None
-            };
-            let saved_frame_ph = self.frame_base_placeholder.take();
-            let saved_frame_cnt = std::mem::replace(&mut self.frame_slot_count, 0);
-            let saved_forin_slots = std::mem::take(&mut self.forin_slots);
-            let saved_field_cache = self.self_field_cache.take();
-            let saved_local_classes = std::mem::take(&mut self.local_classes);
-            let saved_nonesc_ptrs = std::mem::take(&mut self.nonesc_closure_ptrs);
-            let saved_nonesc_closures = std::mem::take(&mut self.nonesc_closures);
-            self.begin_v2_frame();
-            let ret_val_slot = if ret_sc.is_none() {
-                self.alloc_v2_slot()
-            } else {
+                let ret_int_slot = if ret_sc.as_deref() == Some("int") {
+                    Some(self.builder.build_alloca(self.i64_ty(), "rret.i").unwrap())
+                } else {
+                    None
+                };
+                let ret_float_slot = if ret_sc.as_deref() == Some("float") {
+                    Some(self.builder.build_alloca(f64_t, "rret.f").unwrap())
+                } else {
+                    None
+                };
+                let ret_bool_slot = if ret_sc.as_deref() == Some("bool") {
+                    Some(self.builder.build_alloca(self.i8_ty(), "rret.b").unwrap())
+                } else {
+                    None
+                };
+                let saved_frame_ph = self.frame_base_placeholder.take();
+                let saved_frame_cnt = std::mem::replace(&mut self.frame_slot_count, 0);
+                let saved_forin_slots = std::mem::take(&mut self.forin_slots);
+                let saved_field_cache = self.self_field_cache.take();
+                let saved_local_classes = std::mem::take(&mut self.local_classes);
+                let saved_nonesc_ptrs = std::mem::take(&mut self.nonesc_closure_ptrs);
+                let saved_nonesc_closures = std::mem::take(&mut self.nonesc_closures);
+                self.begin_v2_frame();
+                let ret_val_slot = if ret_sc.is_none() {
+                    Some(self.alloc_v2_slot())
+                } else {
+                    None
+                };
+                let ret_threw_slot = self.builder.build_alloca(self.i8_ty(), "rret.ex").unwrap();
                 self.builder
-                    .build_alloca(self.val_v2_ty(), "rret.v")
-                    .unwrap()
-            };
-            let ret_threw_slot = self.builder.build_alloca(self.i8_ty(), "rret.ex").unwrap();
-            self.builder
-                .build_store(ret_threw_slot, self.i8c(0))
-                .unwrap();
+                    .build_store(ret_threw_slot, self.i8c(0))
+                    .unwrap();
 
-            {
-                self.builder.position_at_end(propagate_bb);
+                {
+                    self.builder.position_at_end(propagate_bb);
+                    if let Some(rs) = ret_int_slot {
+                        self.builder.build_store(rs, self.i64c(0)).unwrap();
+                    }
+                    if let Some(rs) = ret_float_slot {
+                        self.builder
+                            .build_store(rs, f64_t.const_float(0.0))
+                            .unwrap();
+                    }
+                    if let Some(rs) = ret_bool_slot {
+                        self.builder.build_store(rs, self.i8c(0)).unwrap();
+                    }
+                    if let Some(rvs) = ret_val_slot {
+                        self.store_v2_inline(rvs, crate::value::ValueV2::TAG_NULL, self.i64c(0));
+                    }
+                    self.builder
+                        .build_store(ret_threw_slot, self.i8c(1))
+                        .unwrap();
+                    self.builder.build_unconditional_branch(ret_bb).unwrap();
+                    self.builder.position_at_end(entry_bb);
+                }
+
+                let depth_val = if needs_depth {
+                    let dv = fv
+                        .get_nth_param(proto.params.len() as u32)
+                        .unwrap()
+                        .into_int_value();
+                    let over_raw = self
+                        .builder
+                        .build_int_compare(
+                            IntPredicate::SGT,
+                            dv,
+                            self.i64c(crate::vm::MAX_CALL_DEPTH as i64),
+                            "rdepth.ov",
+                        )
+                        .unwrap();
+                    let over = self.expect_i1(over_raw, false);
+                    let ov_bb = self.ctx.append_basic_block(fv, "rdepth.throw");
+                    let ok_bb = self.ctx.append_basic_block(fv, "rdepth.ok");
+                    self.builder
+                        .build_conditional_branch(over, ov_bb, ok_bb)
+                        .unwrap();
+                    self.builder.position_at_end(ov_bb);
+                    // SRV-PERF1: call cold `spid3r_throw_stack_overflow` instead of a
+                    // non-entry `build_alloca` so LLVM keeps a fixed frame without frame
+                    // pointer spills on every recursive call.
+                    let f_ov = self.tramp("spid3r_throw_stack_overflow", &[], None);
+                    self.builder.build_call(f_ov, &[], "").unwrap();
+                    self.builder
+                        .build_unconditional_branch(propagate_bb)
+                        .unwrap();
+                    self.builder.position_at_end(ok_bb);
+                    Some(dv)
+                } else {
+                    None
+                };
+
+                let boxed_set = boxing_set(&proto);
+                let mut int_params = HashSet::new();
+                let mut float_params = HashSet::new();
+                for (i, p) in proto.params.iter().enumerate() {
+                    if param_scs[i].as_deref() == Some("int") {
+                        int_params.insert(p.name.clone());
+                    } else if param_scs[i].as_deref() == Some("float") {
+                        float_params.insert(p.name.clone());
+                    }
+                }
+                let (int_locals, float_locals, ulists, str_locals) = analyze_fn_locals(
+                    &proto,
+                    &boxed_set,
+                    &int_params,
+                    &float_params,
+                    &self.shadowed_builtins,
+                    &self.raw_fns,
+                );
+                let saved = (
+                    self.env_param.take(),
+                    self.ret_bb.replace(ret_bb),
+                    std::mem::take(&mut self.ret_slots),
+                    std::mem::take(&mut self.caps),
+                    self.boxed.replace(boxed_set.clone()),
+                    std::mem::take(&mut self.scopes),
+                    std::mem::take(&mut self.loops),
+                    std::mem::take(&mut self.exc),
+                    std::mem::take(&mut self.finally_stack),
+                    self.is_entry,
+                    self.int_locals.replace(int_locals.clone()),
+                    self.float_locals.replace(float_locals.clone()),
+                    self.unboxed_lists.replace(ulists),
+                    std::mem::replace(&mut self.mono_ret_int_slot, ret_int_slot),
+                    std::mem::replace(&mut self.mono_ret_float_slot, ret_float_slot),
+                    std::mem::replace(&mut self.mono_ret_bool_slot, ret_bool_slot),
+                    self.mono_ret_threw_slot.replace(ret_threw_slot),
+                    std::mem::replace(
+                        &mut self.float_hint_vars,
+                        collect_float_hint_vars(&proto.params, &proto.body.stmts),
+                    ),
+                    self.str_locals.replace(str_locals),
+                    std::mem::replace(&mut self.raw_depth_param, depth_val),
+                );
+                let saved_non_escaping =
+                    self.non_escaping_locals
+                        .replace(analyze_non_escaping_locals(
+                            &proto,
+                            &boxed_set,
+                            &self.shadowed_builtins,
+                        ));
+                if let Some(rvs) = ret_val_slot {
+                    self.ret_slots.push(rvs);
+                }
+                self.exc = vec![propagate_bb];
+                self.is_entry = false;
+                self.push_scope();
+                for (i, p) in proto.params.iter().enumerate() {
+                    let raw = fv.get_nth_param(i as u32).unwrap();
+                    if int_locals.contains(&p.name) {
+                        let slot = self.builder.build_alloca(self.i64_ty(), "rp.i").unwrap();
+                        self.builder
+                            .build_store(slot, raw.into_int_value())
+                            .unwrap();
+                        self.declare(&p.name, VarLoc::LocalInt(slot));
+                    } else if float_locals.contains(&p.name) {
+                        let slot = self.builder.build_alloca(f64_t, "rp.f").unwrap();
+                        self.builder
+                            .build_store(slot, raw.into_float_value())
+                            .unwrap();
+                        self.declare(&p.name, VarLoc::LocalFloat(slot));
+                    } else {
+                        let pv = match param_scs[i].as_deref() {
+                            Some("int") => self.v_int_from_i64(raw.into_int_value()),
+                            Some("float") => self.v_float_from_f64(raw.into_float_value()),
+                            Some("bool") => {
+                                let c = self
+                                    .builder
+                                    .build_int_compare(
+                                        IntPredicate::NE,
+                                        raw.into_int_value(),
+                                        self.i8c(0),
+                                        "pb1",
+                                    )
+                                    .unwrap();
+                                self.v_bool_from_i1(c)
+                            }
+                            _ => raw.into_pointer_value(),
+                        };
+                        if boxed_set.contains(&p.name) {
+                            let cell = self.call1p("spid3r_cell_new", pv);
+                            let slot = self.builder.build_alloca(self.ptr_ty(), "rpc").unwrap();
+                            self.builder.build_store(slot, cell).unwrap();
+                            self.declare(&p.name, VarLoc::Cell(slot));
+                        } else {
+                            let slot = self.alloc_v2_slot();
+                            self.copy_v2(slot, pv);
+                            self.declare(&p.name, VarLoc::Local(slot));
+                        }
+                    }
+                }
+                self.compile_block(&proto.body.stmts)?;
+                self.pop_scope();
+                self.ensure_open();
+                self.builder
+                    .build_store(ret_threw_slot, self.i8c(0))
+                    .unwrap();
                 if let Some(rs) = ret_int_slot {
                     self.builder.build_store(rs, self.i64c(0)).unwrap();
                 }
@@ -15473,247 +15645,89 @@ impl<'ctx> Ir<'ctx> {
                 if let Some(rs) = ret_bool_slot {
                     self.builder.build_store(rs, self.i8c(0)).unwrap();
                 }
-                self.store_v2_inline(ret_val_slot, crate::value::ValueV2::TAG_NULL, self.i64c(0));
-                self.builder
-                    .build_store(ret_threw_slot, self.i8c(1))
-                    .unwrap();
+                if let Some(rvs) = ret_val_slot {
+                    let null = self.v_null();
+                    self.copy_v2(rvs, null);
+                }
                 self.builder.build_unconditional_branch(ret_bb).unwrap();
-                self.builder.position_at_end(entry_bb);
-            }
 
-            let depth_val = if needs_depth {
-                let dv = fv
-                    .get_nth_param(proto.params.len() as u32)
+                self.builder.position_at_end(ret_bb);
+                let out_val: inkwell::values::BasicValueEnum<'ctx> = match ret_sc.as_deref() {
+                    Some("int") => self
+                        .builder
+                        .build_load(self.i64_ty(), ret_int_slot.unwrap(), "rret.iv")
+                        .unwrap(),
+                    Some("float") => self
+                        .builder
+                        .build_load(f64_t, ret_float_slot.unwrap(), "rret.fv")
+                        .unwrap(),
+                    Some("bool") => self
+                        .builder
+                        .build_load(self.i8_ty(), ret_bool_slot.unwrap(), "rret.bv")
+                        .unwrap(),
+                    _ => self
+                        .builder
+                        .build_load(self.val_v2_ty(), ret_val_slot.unwrap(), "rret.pv")
+                        .unwrap(),
+                };
+                let threw_i8 = self
+                    .builder
+                    .build_load(self.i8_ty(), ret_threw_slot, "rret.ex8")
                     .unwrap()
                     .into_int_value();
-                let over_raw = self
+                let threw_i1 = self
                     .builder
-                    .build_int_compare(
-                        IntPredicate::SGT,
-                        dv,
-                        self.i64c(crate::vm::MAX_CALL_DEPTH as i64),
-                        "rdepth.ov",
-                    )
+                    .build_int_compare(IntPredicate::NE, threw_i8, self.i8c(0), "rret.ex1")
                     .unwrap();
-                let over = self.expect_i1(over_raw, false);
-                let ov_bb = self.ctx.append_basic_block(fv, "rdepth.throw");
-                let ok_bb = self.ctx.append_basic_block(fv, "rdepth.ok");
-                self.builder
-                    .build_conditional_branch(over, ov_bb, ok_bb)
-                    .unwrap();
-                self.builder.position_at_end(ov_bb);
-                // SRV-PERF1: call cold `spid3r_throw_stack_overflow` instead of a
-                // non-entry `build_alloca` so LLVM keeps a fixed frame without frame
-                // pointer spills on every recursive call.
-                let f_ov = self.tramp("spid3r_throw_stack_overflow", &[], None);
-                self.builder.build_call(f_ov, &[], "").unwrap();
-                self.builder
-                    .build_unconditional_branch(propagate_bb)
-                    .unwrap();
-                self.builder.position_at_end(ok_bb);
-                Some(dv)
-            } else {
-                None
-            };
+                let agg0 = ret_struct_ty.const_zero();
+                let agg1 = self
+                    .builder
+                    .build_insert_value(agg0, out_val, 0, "ragg.v")
+                    .unwrap()
+                    .into_struct_value();
+                let agg2 = self
+                    .builder
+                    .build_insert_value(agg1, threw_i1, 1, "ragg.ex")
+                    .unwrap()
+                    .into_struct_value();
+                self.builder.build_return(Some(&agg2)).unwrap();
 
-            let boxed_set = boxing_set(&proto);
-            let mut int_params = HashSet::new();
-            let mut float_params = HashSet::new();
-            for (i, p) in proto.params.iter().enumerate() {
-                if param_scs[i].as_deref() == Some("int") {
-                    int_params.insert(p.name.clone());
-                } else if param_scs[i].as_deref() == Some("float") {
-                    float_params.insert(p.name.clone());
+                self.emit_forin_cleanup_in_block(ret_bb);
+                self.finish_v2_frame_if_used(fv, ret_bb);
+                self.nonesc_closures = saved_nonesc_closures;
+                self.nonesc_closure_ptrs = saved_nonesc_ptrs;
+                self.local_classes = saved_local_classes;
+                self.self_field_cache = saved_field_cache;
+                self.forin_slots = saved_forin_slots;
+                self.frame_slot_count = saved_frame_cnt;
+                self.frame_base_placeholder = saved_frame_ph;
+
+                self.non_escaping_locals = saved_non_escaping;
+                self.raw_depth_param = saved.19;
+                self.str_locals = saved.18;
+                self.float_hint_vars = saved.17;
+                self.mono_ret_threw_slot = saved.16;
+                self.mono_ret_bool_slot = saved.15;
+                self.mono_ret_float_slot = saved.14;
+                self.mono_ret_int_slot = saved.13;
+                self.unboxed_lists = saved.12;
+                self.float_locals = saved.11;
+                self.int_locals = saved.10;
+                self.is_entry = saved.9;
+                self.finally_stack = saved.8;
+                self.exc = saved.7;
+                self.loops = saved.6;
+                self.scopes = saved.5;
+                self.boxed = saved.4;
+                self.caps = saved.3;
+                self.ret_slots = saved.2;
+                self.ret_bb = saved.1;
+                self.env_param = saved.0;
+                if let Some(bb) = caller_bb {
+                    self.builder.position_at_end(bb);
                 }
-            }
-            let (int_locals, float_locals, ulists, str_locals) = analyze_fn_locals(
-                &proto,
-                &boxed_set,
-                &int_params,
-                &float_params,
-                &self.shadowed_builtins,
-                &self.raw_fns,
-            );
-            let saved = (
-                self.env_param.take(),
-                self.ret_bb.replace(ret_bb),
-                std::mem::take(&mut self.ret_slots),
-                std::mem::take(&mut self.caps),
-                self.boxed.replace(boxed_set.clone()),
-                std::mem::take(&mut self.scopes),
-                std::mem::take(&mut self.loops),
-                std::mem::take(&mut self.exc),
-                std::mem::take(&mut self.finally_stack),
-                self.is_entry,
-                self.int_locals.replace(int_locals.clone()),
-                self.float_locals.replace(float_locals.clone()),
-                self.unboxed_lists.replace(ulists),
-                std::mem::replace(&mut self.mono_ret_int_slot, ret_int_slot),
-                std::mem::replace(&mut self.mono_ret_float_slot, ret_float_slot),
-                std::mem::replace(&mut self.mono_ret_bool_slot, ret_bool_slot),
-                self.mono_ret_threw_slot.replace(ret_threw_slot),
-                std::mem::replace(
-                    &mut self.float_hint_vars,
-                    collect_float_hint_vars(&proto.params, &proto.body.stmts),
-                ),
-                self.str_locals.replace(str_locals),
-                std::mem::replace(&mut self.raw_depth_param, depth_val),
-            );
-            let saved_non_escaping = self
-                .non_escaping_locals
-                .replace(analyze_non_escaping_locals(
-                    &proto,
-                    &boxed_set,
-                    &self.shadowed_builtins,
-                ));
-            self.ret_slots.push(ret_val_slot);
-            self.exc = vec![propagate_bb];
-            self.is_entry = false;
-            self.push_scope();
-            for (i, p) in proto.params.iter().enumerate() {
-                let raw = fv.get_nth_param(i as u32).unwrap();
-                if int_locals.contains(&p.name) {
-                    let slot = self.builder.build_alloca(self.i64_ty(), "rp.i").unwrap();
-                    self.builder
-                        .build_store(slot, raw.into_int_value())
-                        .unwrap();
-                    self.declare(&p.name, VarLoc::LocalInt(slot));
-                } else if float_locals.contains(&p.name) {
-                    let slot = self.builder.build_alloca(f64_t, "rp.f").unwrap();
-                    self.builder
-                        .build_store(slot, raw.into_float_value())
-                        .unwrap();
-                    self.declare(&p.name, VarLoc::LocalFloat(slot));
-                } else {
-                    let pv = match param_scs[i].as_deref() {
-                        Some("int") => self.v_int_from_i64(raw.into_int_value()),
-                        Some("float") => self.v_float_from_f64(raw.into_float_value()),
-                        Some("bool") => {
-                            let c = self
-                                .builder
-                                .build_int_compare(
-                                    IntPredicate::NE,
-                                    raw.into_int_value(),
-                                    self.i8c(0),
-                                    "pb1",
-                                )
-                                .unwrap();
-                            self.v_bool_from_i1(c)
-                        }
-                        _ => raw.into_pointer_value(),
-                    };
-                    if boxed_set.contains(&p.name) {
-                        let cell = self.call1p("spid3r_cell_new", pv);
-                        let slot = self.builder.build_alloca(self.ptr_ty(), "rpc").unwrap();
-                        self.builder.build_store(slot, cell).unwrap();
-                        self.declare(&p.name, VarLoc::Cell(slot));
-                    } else {
-                        let slot = self.alloc_v2_slot();
-                        self.copy_v2(slot, pv);
-                        self.declare(&p.name, VarLoc::Local(slot));
-                    }
-                }
-            }
-            self.compile_block(&proto.body.stmts)?;
-            self.pop_scope();
-            self.ensure_open();
-            self.builder
-                .build_store(ret_threw_slot, self.i8c(0))
-                .unwrap();
-            if let Some(rs) = ret_int_slot {
-                self.builder.build_store(rs, self.i64c(0)).unwrap();
-            }
-            if let Some(rs) = ret_float_slot {
-                self.builder
-                    .build_store(rs, f64_t.const_float(0.0))
-                    .unwrap();
-            }
-            if let Some(rs) = ret_bool_slot {
-                self.builder.build_store(rs, self.i8c(0)).unwrap();
-            }
-            if ret_sc.is_none() {
-                let null = self.v_null();
-                self.copy_v2(ret_val_slot, null);
-            }
-            self.builder.build_unconditional_branch(ret_bb).unwrap();
-
-            self.builder.position_at_end(ret_bb);
-            let out_val: inkwell::values::BasicValueEnum<'ctx> = match ret_sc.as_deref() {
-                Some("int") => self
-                    .builder
-                    .build_load(self.i64_ty(), ret_int_slot.unwrap(), "rret.iv")
-                    .unwrap(),
-                Some("float") => self
-                    .builder
-                    .build_load(f64_t, ret_float_slot.unwrap(), "rret.fv")
-                    .unwrap(),
-                Some("bool") => self
-                    .builder
-                    .build_load(self.i8_ty(), ret_bool_slot.unwrap(), "rret.bv")
-                    .unwrap(),
-                _ => self
-                    .builder
-                    .build_load(self.val_v2_ty(), ret_val_slot, "rret.pv")
-                    .unwrap(),
+                (fv, ret_sc, param_scs, needs_depth)
             };
-            let threw_i8 = self
-                .builder
-                .build_load(self.i8_ty(), ret_threw_slot, "rret.ex8")
-                .unwrap()
-                .into_int_value();
-            let threw_i1 = self
-                .builder
-                .build_int_compare(IntPredicate::NE, threw_i8, self.i8c(0), "rret.ex1")
-                .unwrap();
-            let agg0 = ret_struct_ty.const_zero();
-            let agg1 = self
-                .builder
-                .build_insert_value(agg0, out_val, 0, "ragg.v")
-                .unwrap()
-                .into_struct_value();
-            let agg2 = self
-                .builder
-                .build_insert_value(agg1, threw_i1, 1, "ragg.ex")
-                .unwrap()
-                .into_struct_value();
-            self.builder.build_return(Some(&agg2)).unwrap();
-
-            self.emit_forin_cleanup_in_block(ret_bb);
-            self.finish_v2_frame_if_used(fv, ret_bb);
-            self.nonesc_closures = saved_nonesc_closures;
-            self.nonesc_closure_ptrs = saved_nonesc_ptrs;
-            self.local_classes = saved_local_classes;
-            self.self_field_cache = saved_field_cache;
-            self.forin_slots = saved_forin_slots;
-            self.frame_slot_count = saved_frame_cnt;
-            self.frame_base_placeholder = saved_frame_ph;
-
-            self.non_escaping_locals = saved_non_escaping;
-            self.raw_depth_param = saved.19;
-            self.str_locals = saved.18;
-            self.float_hint_vars = saved.17;
-            self.mono_ret_threw_slot = saved.16;
-            self.mono_ret_bool_slot = saved.15;
-            self.mono_ret_float_slot = saved.14;
-            self.mono_ret_int_slot = saved.13;
-            self.unboxed_lists = saved.12;
-            self.float_locals = saved.11;
-            self.int_locals = saved.10;
-            self.is_entry = saved.9;
-            self.finally_stack = saved.8;
-            self.exc = saved.7;
-            self.loops = saved.6;
-            self.scopes = saved.5;
-            self.boxed = saved.4;
-            self.caps = saved.3;
-            self.ret_slots = saved.2;
-            self.ret_bb = saved.1;
-            self.env_param = saved.0;
-            if let Some(bb) = caller_bb {
-                self.builder.position_at_end(bb);
-            }
-            (fv, ret_sc, param_scs, needs_depth)
-        };
         Ok(Some((fv, ret_sc, param_scs, callee_has_depth)))
     }
 

@@ -173,6 +173,7 @@ impl Capability {
                 "proc_kill",
                 "proc_pid",
                 "proc_close",
+                "proc_resize",
             ],
             Capability::Network => &[
                 "tcp_listen",

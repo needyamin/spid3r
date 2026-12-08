@@ -1,5 +1,5 @@
 // stdlib/fs.matrix - SPL-inspired filesystem helpers (FileInfo, walk_dir, glob,
-// temp_dir/temp_file, and streaming FileLines).
+// temp_dir/temp_file, streaming FileLines, and file_read_chunks).
 //
 //   import "fs";
 //
@@ -7,6 +7,8 @@
 //   println(info.size(), info.is_symlink(), info.canonical_path());
 //   let entries = walk_dir("./src", map("max_depth", 3));
 //   let matches = glob("**/*.matrix", "./stdlib");
+
+import "gen" as _gen;
 
 fn opt(m, key, dflt) {
     if m == null or type_of(m) != "map" {
@@ -309,27 +311,33 @@ public class FileLines {
     }
 
     /// Return the next line (trailing CR/LF trimmed), or `null` at EOF.
+    /// Deterministically closes the underlying handle on EOF or error.
     public fn next(self) {
         if self.closed {
             return null;
         }
-        let r = file_read_line(self.handle);
-        if r.is_err() {
+        try {
+            let r = file_read_line(self.handle);
+            if r.is_err() {
+                self.close();
+                return null;
+            }
+            let line = r.unwrap();
+            if line == null or line == "" {
+                self.close();
+                return null;
+            }
+            if line.ends_with("\r\n") {
+                return line.slice(0, len(line) - 2);
+            }
+            if line.ends_with("\n") {
+                return line.slice(0, len(line) - 1);
+            }
+            return line;
+        } catch (e) {
             self.close();
-            return null;
+            throw e;
         }
-        let line = r.unwrap();
-        if line == null or line == "" {
-            self.close();
-            return null;
-        }
-        if line.ends_with("\r\n") {
-            return line.slice(0, len(line) - 2);
-        }
-        if line.ends_with("\n") {
-            return line.slice(0, len(line) - 1);
-        }
-        return line;
     }
 
     /// Close the underlying file handle (idempotent).
@@ -341,15 +349,19 @@ public class FileLines {
         return true;
     }
 
-    /// Read all remaining lines into a list and close the handle.
+    /// Read all remaining lines into a list and deterministically close the handle.
     public fn collect(self) {
         let out = list();
-        while true {
-            let line = self.next();
-            if line == null {
-                return out;
+        try {
+            while true {
+                let line = self.next();
+                if line == null {
+                    return out;
+                }
+                out.push(line);
             }
-            out.push(line);
+        } finally {
+            self.close();
         }
     }
 }
@@ -361,4 +373,36 @@ public fn file_lines(path) {
         return err(fh.unwrap_err());
     }
     return ok(new FileLines(path, fh.unwrap()));
+}
+
+/// Open `path` for lazy chunked binary streaming as a generator of `bytes`
+/// buffers of up to `chunk_bytes` bytes (`ok(generator)` / `err(msg)`).
+/// Intended for direct `for chunk in file_read_chunks(path, n).unwrap() { ... }`:
+/// early `break`, `return`, or thrown exceptions close the handle cleanly.
+public fn file_read_chunks(path, chunk_bytes = 65536) {
+    if chunk_bytes <= 0 {
+        return err("file_read_chunks: chunk_bytes must be > 0, got " + string(chunk_bytes));
+    }
+    let fh = file_open(string(path), "r");
+    if fh.is_err() {
+        return err(fh.unwrap_err());
+    }
+    let handle = fh.unwrap();
+    return ok(_gen.gen(fn(emit) {
+        try {
+            while true {
+                let r = file_read(handle, chunk_bytes);
+                if r.is_err() {
+                    return;
+                }
+                let chunk = r.unwrap();
+                if len(chunk) == 0 {
+                    return;
+                }
+                emit(chunk);
+            }
+        } finally {
+            file_close(handle);
+        }
+    }));
 }

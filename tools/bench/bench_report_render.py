@@ -108,12 +108,15 @@ def _render_stdlib_docker_section(sec_num, doc):
     dim_rows = []
     for d in dims:
         st_cls = "pass" if d.get("status") == "PASS" else "fail"
+        dim_name = d.get("dimension") or d.get("name", "")
+        chk_pass = d.get("checks_passed", d.get("passed", 0))
+        chk_tot = d.get("checks_total", d.get("total", 0))
         dim_rows.append(
             f"""<tr>
-            <td class="name"><b>{esc(d.get('name', ''))}</b></td>
+            <td class="name"><b>{esc(dim_name)}</b></td>
             <td class="mono">{d.get('weight', 0)}</td>
             <td class="mono"><b>{d.get('score', 0.0):.1f}</b></td>
-            <td class="mono">{d.get('passed', 0)}/{d.get('total', 0)}</td>
+            <td class="mono">{chk_pass}/{chk_tot}</td>
             <td><span class="badge {st_cls}">{esc(d.get('status', ''))}</span></td>
           </tr>"""
         )
@@ -121,11 +124,17 @@ def _render_stdlib_docker_section(sec_num, doc):
     score_val = sc.get("total_score", 0.0)
     score_max = sc.get("max_score", 100)
     verdict = sc.get("verdict", "UNKNOWN")
-    lab_pass = lab.get("passed", 0)
-    lab_tot = lab.get("total", 0)
+    suite_sum = sc.get("suite_summary") or {}
+    stress_sum = sc.get("stress_summary") or {}
+    lab_pass = lab.get("passed", suite_sum.get("passed", 0))
+    lab_tot = lab.get("total", suite_sum.get("total", 0))
     stress_results = stress.get("results") or []
-    stress_pass = sum(1 for s in stress_results if s.get("passed"))
-    stress_tot = len(stress_results)
+    if stress_results:
+        stress_pass = sum(1 for s in stress_results if s.get("passed"))
+        stress_tot = len(stress_results)
+    else:
+        stress_pass = stress_sum.get("passed", 0)
+        stress_tot = stress_sum.get("total", 0)
 
     return f"""
     <h2 id="sec-stdlib-docker"><span class="num">{sec_num}</span>Full-Stack Docker Benchmark (HTTP + PostgreSQL 16 + JSON + Gzip) &amp; Suitability Scorecard</h2>
@@ -2335,7 +2344,7 @@ def _render_scorecard_section(ref_p1, ref_p2, latest_compute=None, sec_num="07")
     <p class="section-lead">
       One unified front end feeds four parity-pinned engines (AST oracle, 65-opcode bytecode VM + lazy Tier-1 LLVM 23
       ORC v2 LLJIT, <strong>YamLLVM</strong> LLVM 23 AOT, and zero-dep <code>wasm32</code>), backed by
-      <strong>26</strong> embedded stdlib modules and <strong>270</strong> native builtins with zero external core dependencies.
+      <strong>30</strong> embedded stdlib modules and <strong>310</strong> native builtins with zero external core dependencies.
     </p>
     <div class="grid-2">
       <div class="panel">

@@ -1599,7 +1599,9 @@ fn lower_for_in(st, s) {
         let for_seq = n_for_in(item, null, n_ident(src, sp), n_block(body_seq_stmts, body[2]), sp);
 
         let type_call = n_call(n_ident("type_of", sp), [n_ident(src, sp)], sp);
-        let is_map = n_binary("Eq", type_call, n_str("map", sp), sp);
+        let is_map_type = n_binary("Eq", type_call, n_str("map", sp), sp);
+        let not_gen = n_unary("Not", n_method("has", n_ident(src, sp), [n_str("__spid3r_gen", sp)], sp), sp);
+        let is_map = n_logical("And", is_map_type, not_gen, sp);
         let type_call2 = n_call(n_ident("type_of", sp), [n_ident(src, sp)], sp);
         let is_hash_table = n_binary("Eq", type_call2, n_str("hash_table", sp), sp);
         let cond = n_logical("Or", is_map, is_hash_table, sp);

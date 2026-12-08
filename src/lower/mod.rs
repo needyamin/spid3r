@@ -754,10 +754,26 @@ impl Lower {
                         args: vec![Expr::Ident(src.clone(), span.clone())],
                         span: span.clone(),
                     };
-                    let is_map = Expr::Binary {
+                    let is_map_type = Expr::Binary {
                         l: Box::new(call_type_of.clone()),
                         op: BinOp::Eq,
                         r: Box::new(Expr::Str("map".to_string(), span.clone())),
+                        span: span.clone(),
+                    };
+                    let not_gen = Expr::Unary {
+                        op: UnOp::Not,
+                        expr: Box::new(Expr::Method {
+                            object: Box::new(Expr::Ident(src.clone(), span.clone())),
+                            name: "has".to_string(),
+                            args: vec![Expr::Str("__spid3r_gen".to_string(), span.clone())],
+                            span: span.clone(),
+                        }),
+                        span: span.clone(),
+                    };
+                    let is_map = Expr::Logical {
+                        op: crate::ast::LogOp::And,
+                        l: Box::new(is_map_type),
+                        r: Box::new(not_gen),
                         span: span.clone(),
                     };
                     let is_hash_table = Expr::Binary {

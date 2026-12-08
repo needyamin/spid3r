@@ -348,7 +348,7 @@ pub fn stdlib_group_for_name(name: &str) -> Option<&'static str> {
         | "file_unlock" | "file_close" | "fs_watch" | "fs_watch_poll" | "fs_watch_close"
         | "proc_spawn" | "proc_write" | "proc_close_stdin" | "proc_read" | "proc_read_err"
         | "proc_read_line" | "proc_try_wait" | "proc_wait" | "proc_kill" | "proc_pid"
-        | "proc_close" => Some("fs"),
+        | "proc_close" | "proc_resize" => Some("fs"),
         "tcp_listen"
         | "tcp_listen_opts"
         | "tcp_accept"
@@ -4776,13 +4776,24 @@ pub fn json_parse_text(s: &str) -> Result<Value, String> {
 // `json_byte_parity_tests`.
 
 const JSON_STR_CACHE_LEN: usize = 1024;
+const JSON_KEY_CACHE_LEN: usize = 256;
 
-thread_local! {
-    static JSON_STR_CACHE: std::cell::RefCell<Vec<(u64, Option<crate::value::ThinArcStr>)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+struct JsonParserCaches {
+    strs: Vec<(u64, Option<crate::value::ThinArcStr>)>,
+    keys: Vec<(u64, u8, Option<crate::value::collections::KeyStr>)>,
 }
 
-struct JsonParser<'a, 'c, 'p> {
+thread_local! {
+    static JSON_PARSER_CACHES: std::cell::RefCell<JsonParserCaches> =
+        const {
+            std::cell::RefCell::new(JsonParserCaches {
+                strs: Vec::new(),
+                keys: Vec::new(),
+            })
+        };
+}
+
+struct JsonParser<'a, 'c, 'k, 'p> {
     /// The input, kept for diagnostics: an "unexpected …" message names the
     /// decoded `char` exactly as the character-based parser did.
     s: &'a str,
@@ -4797,25 +4808,36 @@ struct JsonParser<'a, 'c, 'p> {
     key_intern_len: usize,
     /// Cross-parse 2-way set-associative cache for short strings (`<= 15` bytes).
     str_cache: &'c mut [(u64, Option<crate::value::ThinArcStr>)],
+    /// Cross-parse direct-mapped cache for interned object keys (`p7_1`).
+    /// Eliminates global `KEY_INTERNER` locks on repeated keys across `json_parse` calls.
+    key_cache: &'k mut [(u64, u8, Option<crate::value::collections::KeyStr>)],
     /// Borrowed once per parse from thread-local untracked pools.
     map_pool: &'p mut Vec<crate::value::Ref<crate::value::collections::MapData>>,
     list_pool: &'p mut Vec<crate::value::Ref<crate::value::collections::VecData>>,
 }
 
+type JsonStrSlot = (u64, Option<crate::value::ThinArcStr>);
+type JsonKeySlot = (u64, u8, Option<crate::value::collections::KeyStr>);
+
 /// One shared entry point behind the `json_parse` builtin and the host-side
 /// `json_parse_text` (the LSP / agent wire path) — one parser, not two.
 pub fn json_parse_str(s: &str) -> Result<Value, String> {
-    JSON_STR_CACHE.with(|cache_cell| {
-        let mut fallback = Vec::new();
+    JSON_PARSER_CACHES.with(|cache_cell| {
+        let mut fallback_strs = Vec::new();
+        let mut fallback_keys = Vec::new();
         let mut guard = cache_cell.try_borrow_mut();
-        let cache_slice: &mut [(u64, Option<crate::value::ThinArcStr>)] = match &mut guard {
-            Ok(vec) => {
-                if vec.is_empty() {
-                    vec.resize_with(JSON_STR_CACHE_LEN, || (0, None));
+        let (str_cache, key_cache): (&mut [JsonStrSlot], &mut [JsonKeySlot]) = match &mut guard {
+            Ok(caches) => {
+                let c = &mut **caches;
+                if c.strs.is_empty() {
+                    c.strs.resize_with(JSON_STR_CACHE_LEN, || (0, None));
                 }
-                vec.as_mut_slice()
+                if c.keys.is_empty() {
+                    c.keys.resize_with(JSON_KEY_CACHE_LEN, || (0, 0, None));
+                }
+                (c.strs.as_mut_slice(), c.keys.as_mut_slice())
             }
-            Err(_) => &mut fallback[..],
+            Err(_) => (&mut fallback_strs[..], &mut fallback_keys[..]),
         };
         crate::value::collections::seq::with_container_pools(|map_pool, list_pool| {
             let mut parser = JsonParser {
@@ -4825,7 +4847,8 @@ pub fn json_parse_str(s: &str) -> Result<Value, String> {
                 depth: 0,
                 key_intern: [const { ("", None, 0) }; 16],
                 key_intern_len: 0,
-                str_cache: cache_slice,
+                str_cache,
+                key_cache,
                 map_pool,
                 list_pool,
             };
@@ -4839,7 +4862,7 @@ pub fn json_parse_str(s: &str) -> Result<Value, String> {
     })
 }
 
-impl JsonParser<'_, '_, '_> {
+impl JsonParser<'_, '_, '_, '_> {
     #[inline]
     fn intern_short(&mut self, raw: &str, h: u64) -> crate::value::ThinArcStr {
         if self.str_cache.len() == JSON_STR_CACHE_LEN {
@@ -5096,6 +5119,27 @@ impl JsonParser<'_, '_, '_> {
     }
 
     #[inline]
+    fn intern_key_cached(&mut self, raw: &str) -> (crate::value::collections::KeyStr, u8) {
+        let h = crate::value::collections::fx_hash_str(raw);
+        let tag = (h >> 56) as u8;
+        if self.key_cache.len() == JSON_KEY_CACHE_LEN {
+            let idx = (h as usize) & (JSON_KEY_CACHE_LEN - 1);
+            if self.key_cache[idx].0 == h {
+                if let Some(cached) = &self.key_cache[idx].2 {
+                    if crate::value::collections::bytes_eq_short(cached.as_bytes(), raw.as_bytes())
+                    {
+                        return (cached.clone(), self.key_cache[idx].1);
+                    }
+                }
+            }
+            let key = crate::value::collections::intern_key_with_hash(raw, h);
+            self.key_cache[idx] = (h, tag, Some(key.clone()));
+            return (key, tag);
+        }
+        (crate::value::collections::intern_key_with_hash(raw, h), tag)
+    }
+
+    #[inline]
     fn parse_object_key(
         &mut self,
         hint_idx: usize,
@@ -5123,9 +5167,7 @@ impl JsonParser<'_, '_, '_> {
                     }
                 }
             }
-            let h = crate::value::collections::fx_hash_str(raw);
-            let tag = (h >> 56) as u8;
-            let key = crate::value::collections::intern_key_with_hash(raw, h);
+            let (key, tag) = self.intern_key_cached(raw);
             if self.key_intern_len < 16 {
                 self.key_intern[self.key_intern_len] = (raw, Some(key.clone()), tag);
                 self.key_intern_len += 1;
@@ -5136,10 +5178,7 @@ impl JsonParser<'_, '_, '_> {
         let mut out: Vec<u8> = Vec::with_capacity((hit - start) + 16);
         out.extend_from_slice(&self.b[start..hit]);
         let s = self.parse_string_escaped(out)?;
-        let h = crate::value::collections::fx_hash_str(&s);
-        let tag = (h >> 56) as u8;
-        let key = crate::value::collections::intern_key_with_hash(&s, h);
-        Ok((key, tag))
+        Ok(self.intern_key_cached(&s))
     }
     fn parse_string_escaped(&mut self, mut out: Vec<u8>) -> Result<String, String> {
         loop {
@@ -6088,7 +6127,7 @@ mod json_byte_parity_tests {
             }
         }
         let all = builtin_defs();
-        assert_eq!(all.len(), 309);
+        assert_eq!(all.len(), 310);
         assert_eq!(seen.len(), all.len());
         for &(name, _) in &all {
             assert!(

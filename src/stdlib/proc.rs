@@ -1,5 +1,5 @@
-//! Piped child process supervision (`proc_spawn`, `proc_write`, `proc_close_stdin`,
-//! `proc_read`, `proc_read_err`, `proc_read_line`, `proc_try_wait`, `proc_wait`,
+//! Piped & PTY child process supervision (`proc_spawn`, `proc_write`, `proc_close_stdin`,
+//! `proc_read`, `proc_read_err`, `proc_read_line`, `proc_resize`, `proc_try_wait`, `proc_wait`,
 //! `proc_kill`, `proc_pid`, `proc_close`) and minimal OS identity natives
 //! (`os_name`, `os_arch`, `os_pid`, `os_hostname`, `os_cpu_count`).
 //!
@@ -13,7 +13,7 @@ use std::collections::{HashMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{Read, Write};
 #[cfg(not(target_arch = "wasm32"))]
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicI64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -26,7 +26,7 @@ use super::{apply_spawn_flags, argv_list, want_int, want_str};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::value::{collections, type_name, MapKey};
 
-/// All 11 piped child process supervision builtins (`fs` group / `Capability::Process`).
+/// All 12 piped/PTY child process supervision builtins (`fs` group / `Capability::Process`).
 pub fn proc_native_defs() -> Vec<NativeDef> {
     vec![
         ("proc_spawn", n_proc_spawn),
@@ -35,6 +35,7 @@ pub fn proc_native_defs() -> Vec<NativeDef> {
         ("proc_read", n_proc_read),
         ("proc_read_err", n_proc_read_err),
         ("proc_read_line", n_proc_read_line),
+        ("proc_resize", n_proc_resize),
         ("proc_try_wait", n_proc_try_wait),
         ("proc_wait", n_proc_wait),
         ("proc_kill", n_proc_kill),
@@ -251,6 +252,15 @@ fn n_proc_close(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     wasm_err("proc_close")
 }
 
+#[cfg(target_arch = "wasm32")]
+fn n_proc_resize(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    check_arity_exact("proc_resize", &args, 3)?;
+    let _id = super::want_int(&args[0], "proc_resize")?;
+    let _cols = super::want_int(&args[1], "proc_resize")?;
+    let _rows = super::want_int(&args[2], "proc_resize")?;
+    wasm_err("proc_resize")
+}
+
 // ---------------------------------------------------------------------------
 // Host implementation (`proc_spawn`..`proc_close`)
 // ---------------------------------------------------------------------------
@@ -300,16 +310,61 @@ mod host {
         }
     }
 
+    enum ProcChild {
+        Pipe(Child),
+        Pty(crate::stdlib::file::pty_os::PtyChild),
+    }
+
+    impl ProcChild {
+        fn try_wait(&mut self) -> Result<Option<i64>, String> {
+            match self {
+                ProcChild::Pipe(c) => match c.try_wait() {
+                    Ok(Some(st)) => Ok(Some(st.code().unwrap_or(-1) as i64)),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e.to_string()),
+                },
+                ProcChild::Pty(p) => p.try_wait(),
+            }
+        }
+
+        fn kill_and_wait(&mut self) -> Result<i64, String> {
+            match self {
+                ProcChild::Pipe(c) => {
+                    let k_res = c.kill();
+                    let _blocked = crate::sched::enter_blocked();
+                    let code = c
+                        .wait()
+                        .map(|st| st.code().unwrap_or(-1) as i64)
+                        .unwrap_or(-1);
+                    drop(_blocked);
+                    match k_res {
+                        Ok(()) => Ok(code),
+                        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(code),
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                ProcChild::Pty(p) => {
+                    let _blocked = crate::sched::enter_blocked();
+                    let k_res = p.kill();
+                    drop(_blocked);
+                    let code = p.try_wait().ok().flatten().unwrap_or(-1);
+                    k_res.map(|_| code)
+                }
+            }
+        }
+    }
+
     struct ChildState {
-        child: Option<Child>,
+        child: Option<ProcChild>,
         exit_code: Option<i64>,
     }
 
     struct ProcHandle {
         pid: i64,
-        stdin: Mutex<Option<ChildStdin>>,
+        stdin: Mutex<Option<Box<dyn Write + Send>>>,
         stdout: Arc<StreamBuf>,
         stderr: Option<Arc<StreamBuf>>,
+        pty: Option<Arc<crate::stdlib::file::pty_os::PtyController>>,
         state: Mutex<ChildState>,
         state_cv: Condvar,
     }
@@ -562,6 +617,9 @@ mod host {
         let mut hidden = false;
         let mut merge_stderr = false;
         let mut clear_env = false;
+        let mut use_pty = false;
+        let mut cols: u16 = 80;
+        let mut rows: u16 = 24;
         let mut cwd_opt: Option<String> = None;
         let mut env_pairs: Vec<(String, String)> = Vec::new();
 
@@ -601,6 +659,43 @@ mod host {
                                     WHO,
                                     type_name(&other)
                                 ));
+                            }
+                        },
+                        "pty" => match v {
+                            Value::Bool(b) => use_pty = b,
+                            Value::Null => {}
+                            other => {
+                                return Err(format!(
+                                    "{}: 'pty' must be a bool, found {}",
+                                    WHO,
+                                    type_name(&other)
+                                ));
+                            }
+                        },
+                        "cols" => match v {
+                            Value::Null => {}
+                            other => {
+                                let c = want_int(&other, WHO)?;
+                                if !(1..=65535).contains(&c) {
+                                    return Err(format!(
+                                        "{}: 'cols' must be between 1 and 65535, got {}",
+                                        WHO, c
+                                    ));
+                                }
+                                cols = c as u16;
+                            }
+                        },
+                        "rows" => match v {
+                            Value::Null => {}
+                            other => {
+                                let r = want_int(&other, WHO)?;
+                                if !(1..=65535).contains(&r) {
+                                    return Err(format!(
+                                        "{}: 'rows' must be between 1 and 65535, got {}",
+                                        WHO, r
+                                    ));
+                                }
+                                rows = r as u16;
                             }
                         },
                         "cwd" => match v {
@@ -677,67 +772,101 @@ mod host {
             }
         }
 
-        let mut command = Command::new(&cmd);
-        command.args(&argv);
-        if let Some(ref dir) = cwd_opt {
-            command.current_dir(dir);
-        }
-        if clear_env {
-            command.env_clear();
-        }
-        if !env_pairs.is_empty() {
-            command.envs(env_pairs);
-        }
-        apply_spawn_flags(&mut command, hidden);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = match command.spawn() {
-            Ok(c) => c,
-            Err(e) => return err(format!("{} '{}': {}", WHO, cmd, e)),
-        };
-
-        let pid = child.id() as i64;
-        let stdin_pipe = child.stdin.take();
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-
-        let (stdout_buf, stderr_buf) = if merge_stderr {
-            let writer_count =
-                usize::from(stdout_pipe.is_some()) + usize::from(stderr_pipe.is_some());
-            let merged = StreamBuf::new(writer_count);
-            if let Some(out) = stdout_pipe {
-                spawn_pipe_reader(out, Arc::clone(&merged), "spid3r-proc-out");
-            }
-            if let Some(err_p) = stderr_pipe {
-                spawn_pipe_reader(err_p, Arc::clone(&merged), "spid3r-proc-err");
-            }
-            (merged, None)
+        let handle = if use_pty {
+            let pty_cfg = crate::stdlib::file::pty_os::PtySpawnConfig {
+                cmd: &cmd,
+                argv: &argv,
+                cwd: cwd_opt.as_deref(),
+                clear_env,
+                env_pairs: &env_pairs,
+                cols,
+                rows,
+            };
+            let spawned = match crate::stdlib::file::pty_os::spawn_pty(&pty_cfg) {
+                Ok(s) => s,
+                Err(e) => return err(format!("{} '{}': {}", WHO, cmd, e)),
+            };
+            let out_buf = StreamBuf::new(1);
+            spawn_pipe_reader(spawned.reader, Arc::clone(&out_buf), "spid3r-proc-out");
+            Arc::new(ProcHandle {
+                pid: spawned.pid,
+                stdin: Mutex::new(Some(spawned.writer)),
+                stdout: out_buf,
+                stderr: None,
+                pty: Some(spawned.controller),
+                state: Mutex::new(ChildState {
+                    child: Some(ProcChild::Pty(spawned.child)),
+                    exit_code: None,
+                }),
+                state_cv: Condvar::new(),
+            })
         } else {
-            let out_buf = StreamBuf::new(usize::from(stdout_pipe.is_some()));
-            if let Some(out) = stdout_pipe {
-                spawn_pipe_reader(out, Arc::clone(&out_buf), "spid3r-proc-out");
+            let mut command = Command::new(&cmd);
+            command.args(&argv);
+            if let Some(ref dir) = cwd_opt {
+                command.current_dir(dir);
             }
-            let err_buf = StreamBuf::new(usize::from(stderr_pipe.is_some()));
-            if let Some(err_p) = stderr_pipe {
-                spawn_pipe_reader(err_p, Arc::clone(&err_buf), "spid3r-proc-err");
+            if clear_env {
+                command.env_clear();
             }
-            (out_buf, Some(err_buf))
-        };
+            if !env_pairs.is_empty() {
+                command.envs(env_pairs);
+            }
+            apply_spawn_flags(&mut command, hidden);
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
 
-        let handle = Arc::new(ProcHandle {
-            pid,
-            stdin: Mutex::new(stdin_pipe),
-            stdout: stdout_buf,
-            stderr: stderr_buf,
-            state: Mutex::new(ChildState {
-                child: Some(child),
-                exit_code: None,
-            }),
-            state_cv: Condvar::new(),
-        });
+            let mut child = match command.spawn() {
+                Ok(c) => c,
+                Err(e) => return err(format!("{} '{}': {}", WHO, cmd, e)),
+            };
+
+            let pid = child.id() as i64;
+            let stdin_pipe: Option<Box<dyn Write + Send>> = child
+                .stdin
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Write + Send>);
+            let stdout_pipe = child.stdout.take();
+            let stderr_pipe = child.stderr.take();
+
+            let (stdout_buf, stderr_buf) = if merge_stderr {
+                let writer_count =
+                    usize::from(stdout_pipe.is_some()) + usize::from(stderr_pipe.is_some());
+                let merged = StreamBuf::new(writer_count);
+                if let Some(out) = stdout_pipe {
+                    spawn_pipe_reader(out, Arc::clone(&merged), "spid3r-proc-out");
+                }
+                if let Some(err_p) = stderr_pipe {
+                    spawn_pipe_reader(err_p, Arc::clone(&merged), "spid3r-proc-err");
+                }
+                (merged, None)
+            } else {
+                let out_buf = StreamBuf::new(usize::from(stdout_pipe.is_some()));
+                if let Some(out) = stdout_pipe {
+                    spawn_pipe_reader(out, Arc::clone(&out_buf), "spid3r-proc-out");
+                }
+                let err_buf = StreamBuf::new(usize::from(stderr_pipe.is_some()));
+                if let Some(err_p) = stderr_pipe {
+                    spawn_pipe_reader(err_p, Arc::clone(&err_buf), "spid3r-proc-err");
+                }
+                (out_buf, Some(err_buf))
+            };
+
+            Arc::new(ProcHandle {
+                pid,
+                stdin: Mutex::new(stdin_pipe),
+                stdout: stdout_buf,
+                stderr: stderr_buf,
+                pty: None,
+                state: Mutex::new(ChildState {
+                    child: Some(ProcChild::Pipe(child)),
+                    exit_code: None,
+                }),
+                state_cv: Condvar::new(),
+            })
+        };
 
         let id = {
             let mut t = table().lock().unwrap();
@@ -747,10 +876,11 @@ mod host {
                 if let Some(ref e) = handle.stderr {
                     e.close_by_parent();
                 }
+                if let Some(ref pty) = handle.pty {
+                    pty.close_pty();
+                }
                 if let Some(mut c) = handle.state.lock().unwrap().child.take() {
-                    let _ = c.kill();
-                    let _blocked = crate::sched::enter_blocked();
-                    let _ = c.wait();
+                    let _ = c.kill_and_wait();
                 }
                 return err(format!(
                     "{}: too many open process handles (limit {})",
@@ -883,8 +1013,7 @@ mod host {
                 Ok(Some(code))
             } else if let Some(child) = st.child.as_mut() {
                 match child.try_wait() {
-                    Ok(Some(status)) => {
-                        let code = status.code().unwrap_or(-1) as i64;
+                    Ok(Some(code)) => {
                         st.exit_code = Some(code);
                         st.child = None;
                         h.state_cv.notify_all();
@@ -925,8 +1054,7 @@ mod host {
             }
             if let Some(child) = st.child.as_mut() {
                 match child.try_wait() {
-                    Ok(Some(status)) => {
-                        let code = status.code().unwrap_or(-1) as i64;
+                    Ok(Some(code)) => {
                         st.exit_code = Some(code);
                         st.child = None;
                         h.state_cv.notify_all();
@@ -980,26 +1108,21 @@ mod host {
                 Ok(())
             } else if let Some(mut child) = st.child.take() {
                 drop(st);
-                let k_res = child.kill();
-                let _blocked = crate::sched::enter_blocked();
-                let wait_status = child.wait();
-                drop(_blocked);
+                let res = child.kill_and_wait();
                 let mut st2 = h.state.lock().unwrap();
-                match wait_status {
-                    Ok(status) => {
-                        st2.exit_code = Some(status.code().unwrap_or(-1) as i64);
+                match res {
+                    Ok(code) => {
+                        st2.exit_code = Some(code);
+                        h.state_cv.notify_all();
+                        Ok(())
                     }
-                    Err(_) => {
+                    Err(msg) => {
                         if st2.exit_code.is_none() {
                             st2.exit_code = Some(-1);
                         }
+                        h.state_cv.notify_all();
+                        Err(format!("{}: {}", WHO, msg))
                     }
-                }
-                h.state_cv.notify_all();
-                match k_res {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
-                    Err(e) => Err(format!("{}: {}", WHO, e)),
                 }
             } else {
                 Ok(())
@@ -1008,6 +1131,34 @@ mod host {
         match kill_res {
             Ok(()) => ok(Value::Bool(true)),
             Err(m) => err(m),
+        }
+    }
+
+    pub(crate) fn n_proc_resize(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+        const WHO: &str = "proc_resize";
+        check_arity_exact(WHO, &args, 3)?;
+        let id = want_int(&args[0], WHO)?;
+        let cols = want_int(&args[1], WHO)?;
+        let rows = want_int(&args[2], WHO)?;
+        if !(1..=65535).contains(&cols) || !(1..=65535).contains(&rows) {
+            return err(format!(
+                "{}: cols and rows must be between 1 and 65535, got {}x{}",
+                WHO, cols, rows
+            ));
+        }
+        let h = match lookup(id, WHO) {
+            Ok(h) => h,
+            Err(m) => return err(m),
+        };
+        let Some(ref pty) = h.pty else {
+            return err(format!(
+                "{}: process handle {} was not spawned with pty: true",
+                WHO, id
+            ));
+        };
+        match pty.resize(cols as u16, rows as u16) {
+            Ok(()) => ok(Value::Bool(true)),
+            Err(msg) => err(format!("{}: {}", WHO, msg)),
         }
     }
 
@@ -1044,16 +1195,16 @@ mod host {
         };
         if let Some(mut child) = child_opt {
             if let Ok(None) = child.try_wait() {
-                let _ = child.kill();
-                let _blocked = crate::sched::enter_blocked();
-                let _ = child.wait();
-                drop(_blocked);
+                let _ = child.kill_and_wait();
             }
             let mut st = h.state.lock().unwrap();
             if st.exit_code.is_none() {
                 st.exit_code = Some(-1);
             }
             h.state_cv.notify_all();
+        }
+        if let Some(ref pty) = h.pty {
+            pty.close_pty();
         }
         ok(Value::Bool(true))
     }
@@ -1112,4 +1263,9 @@ fn n_proc_pid(ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
 #[cfg(not(target_arch = "wasm32"))]
 fn n_proc_close(ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     host::n_proc_close(ctx, args)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn n_proc_resize(ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    host::n_proc_resize(ctx, args)
 }

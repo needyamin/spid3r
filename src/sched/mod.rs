@@ -470,6 +470,8 @@ fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
 struct ChannelState {
     queue: VecDeque<Value>,
     closed: bool,
+    recv_waiters: usize,
+    space_waiters: usize,
 }
 
 /// Message queue between tasks. `cap == None` is unbounded (`channel()` /
@@ -492,6 +494,8 @@ impl ChannelData {
             state: Mutex::new(ChannelState {
                 queue: VecDeque::new(),
                 closed: false,
+                recv_waiters: 0,
+                space_waiters: 0,
             }),
             cv: Condvar::new(),
             space_cv: Condvar::new(),
@@ -517,11 +521,14 @@ impl ChannelData {
             if st.queue.len() >= cap && !st.closed {
                 ensure_deadlock_watchdog();
                 let _untimed = enter_untimed_park();
+                st.space_waiters += 1;
                 while st.queue.len() >= cap && !st.closed {
                     if current_task_cancelled() {
+                        st.space_waiters = st.space_waiters.saturating_sub(1);
                         return Err("task cancelled".to_string());
                     }
                     if let Some(msg) = crate::budget::active_wall_message() {
+                        st.space_waiters = st.space_waiters.saturating_sub(1);
                         return Err(msg);
                     }
                     let _blocked = enter_blocked();
@@ -531,10 +538,14 @@ impl ChannelData {
                         .unwrap();
                     st = guard;
                 }
+                st.space_waiters = st.space_waiters.saturating_sub(1);
             }
             if let Some(msg) = crate::budget::active_wall_message() {
+                let wake = st.space_waiters > 0;
                 drop(st);
-                self.space_cv.notify_one();
+                if wake {
+                    self.space_cv.notify_one();
+                }
                 return Err(msg);
             }
             if st.closed {
@@ -543,7 +554,11 @@ impl ChannelData {
         }
         st.queue.push_back(v);
         note_wait_progress();
-        self.cv.notify_one();
+        let wake = st.recv_waiters > 0;
+        drop(st);
+        if wake {
+            self.cv.notify_one();
+        }
         Ok(())
     }
 
@@ -561,7 +576,11 @@ impl ChannelData {
         }
         st.queue.push_back(v);
         note_wait_progress();
-        self.cv.notify_one();
+        let wake = st.recv_waiters > 0;
+        drop(st);
+        if wake {
+            self.cv.notify_one();
+        }
         Ok(true)
     }
 
@@ -572,8 +591,15 @@ impl ChannelData {
         let mut st = self.state.lock().unwrap();
         st.closed = true;
         note_wait_progress();
-        self.cv.notify_all();
-        self.space_cv.notify_all();
+        let wake_r = st.recv_waiters > 0;
+        let wake_s = st.space_waiters > 0;
+        drop(st);
+        if wake_r {
+            self.cv.notify_all();
+        }
+        if wake_s {
+            self.space_cv.notify_all();
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -599,12 +625,15 @@ impl ChannelData {
             // watchdog is running (a program that never spawns still has one).
             ensure_deadlock_watchdog();
             let _untimed = enter_untimed_park();
+            st.recv_waiters += 1;
             while st.queue.is_empty() && !st.closed {
                 if current_task_cancelled() {
+                    st.recv_waiters = st.recv_waiters.saturating_sub(1);
                     return Err("task cancelled".to_string());
                 }
                 // SEC-V2: enforce armed wall-clock deadlines while parked.
                 if let Some(msg) = crate::budget::active_wall_message() {
+                    st.recv_waiters = st.recv_waiters.saturating_sub(1);
                     return Err(msg);
                 }
                 let _blocked = enter_blocked();
@@ -614,20 +643,28 @@ impl ChannelData {
                     .unwrap();
                 st = guard;
             }
+            st.recv_waiters = st.recv_waiters.saturating_sub(1);
         }
         // SEC-V2: close the exit race where a sender wakes the channel right as
         // (or after) the wall-clock deadline expires — fail without consuming
         // the queued item, passing any wakeup along.
         if let Some(msg) = crate::budget::active_wall_message() {
+            let wake = st.recv_waiters > 0;
             drop(st);
-            self.cv.notify_one();
+            if wake {
+                self.cv.notify_one();
+            }
             return Err(msg);
         }
         match st.queue.pop_front() {
             Some(v) => {
                 if self.cap.is_some() {
                     note_wait_progress();
-                    self.space_cv.notify_one();
+                    let wake = st.space_waiters > 0;
+                    drop(st);
+                    if wake {
+                        self.space_cv.notify_one();
+                    }
                 }
                 Ok(v)
             }
@@ -640,7 +677,11 @@ impl ChannelData {
         let v = st.queue.pop_front();
         if v.is_some() && self.cap.is_some() {
             note_wait_progress();
-            self.space_cv.notify_one();
+            let wake = st.space_waiters > 0;
+            drop(st);
+            if wake {
+                self.space_cv.notify_one();
+            }
         }
         v
     }
@@ -872,6 +913,8 @@ pub(crate) struct TaskState {
     /// Set by `TaskHandle::join()` so program exit knows whether an error from
     /// this task was already observed by the caller (`N4`).
     joined: std::sync::atomic::AtomicBool,
+    /// Number of callers currently parked in `join()` waiting on `cv` (`p7_7`).
+    join_waiters: AtomicUsize,
 }
 
 impl TaskHandle {
@@ -927,9 +970,17 @@ impl TaskHandle {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut r = self.state.result.lock().unwrap();
         if r.is_none() {
+            struct WaiterDec<'a>(&'a AtomicUsize);
+            impl Drop for WaiterDec<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Release);
+                }
+            }
             // The joined task is the only thing that can end this wait, so it
             // counts as an untimed park for the deadlock watchdog.
             let _untimed = enter_untimed_park();
+            self.state.join_waiters.fetch_add(1, Ordering::AcqRel);
+            let _waiter_guard = WaiterDec(&self.state.join_waiters);
             // SEC-V2: time-slice when a wall-clock deadline is armed so
             // `t.join()` on a wedged task cannot outwait the deadline.
             let mut sliced = false;
@@ -985,10 +1036,20 @@ type Job = Box<dyn FnOnce() -> TaskOutcome + Send + 'static>;
 /// `saturating_sub` keeps a double decrement (which would wrap `usize` and
 /// turn into a huge bogus live count) from corrupting the accounting.
 fn task_finished(inner: &Arc<SchedInner>) {
-    let mut n = inner.live.lock().unwrap();
-    *n = n.saturating_sub(1);
+    let mut cur = inner.live.load(Ordering::Acquire);
+    let _prev = loop {
+        let next = cur.saturating_sub(1);
+        match inner
+            .live
+            .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::Acquire)
+        {
+            Ok(_) => break cur,
+            Err(actual) => cur = actual,
+        }
+    };
     #[cfg(not(target_arch = "wasm32"))]
-    if *n == 0 {
+    if _prev <= 1 && inner.drain_waiters.load(Ordering::SeqCst) > 0 {
+        let _g = inner.drain_lock.lock().unwrap_or_else(|e| e.into_inner());
         inner.idle.notify_all();
     }
 }
@@ -1088,7 +1149,11 @@ struct SchedInner {
     #[cfg(not(target_arch = "wasm32"))]
     watch_cv: Condvar,
     next_id: AtomicUsize,
-    live: Mutex<usize>,
+    live: AtomicUsize,
+    #[cfg(not(target_arch = "wasm32"))]
+    drain_waiters: AtomicUsize,
+    #[cfg(not(target_arch = "wasm32"))]
+    drain_lock: Mutex<()>,
     /// Workers in this pool currently parked in untimed waits (`recv`/`mutex.lock`/`join`).
     #[cfg(not(target_arch = "wasm32"))]
     worker_untimed: AtomicUsize,
@@ -1267,7 +1332,9 @@ impl Scheduler {
             watch: Mutex::new(()),
             watch_cv: Condvar::new(),
             next_id: AtomicUsize::new(1),
-            live: Mutex::new(0),
+            live: AtomicUsize::new(0),
+            drain_waiters: AtomicUsize::new(0),
+            drain_lock: Mutex::new(()),
             worker_untimed: AtomicUsize::new(0),
             failed_tasks: Mutex::new(Vec::new()),
             idle: Condvar::new(),
@@ -1321,7 +1388,7 @@ impl Scheduler {
             inner: Arc::new(SchedInner {
                 stopping: AtomicBool::new(false),
                 next_id: AtomicUsize::new(1),
-                live: Mutex::new(0),
+                live: AtomicUsize::new(0),
                 failed_tasks: Mutex::new(Vec::new()),
             }),
         })
@@ -1402,12 +1469,13 @@ impl Scheduler {
             cv: Condvar::new(),
             cancelled: std::sync::atomic::AtomicBool::new(false),
             joined: std::sync::atomic::AtomicBool::new(false),
+            join_waiters: AtomicUsize::new(0),
         });
         let handle = Arc::new(TaskHandle {
             id,
             state: state.clone(),
         });
-        *self.inner.live.lock().unwrap() += 1;
+        self.inner.live.fetch_add(1, Ordering::SeqCst);
 
         #[cfg(target_arch = "wasm32")]
         {
@@ -1513,7 +1581,11 @@ impl Scheduler {
                     if state.joined.load(Ordering::SeqCst) {
                         note_wait_progress();
                     }
-                    state.cv.notify_all();
+                    let wake = state.join_waiters.load(Ordering::Acquire) > 0;
+                    drop(r);
+                    if wake {
+                        state.cv.notify_all();
+                    }
                 }
                 TaskOutcome {
                     result: Ok(Value::Null),
@@ -1781,7 +1853,7 @@ impl Scheduler {
     }
 
     pub fn live_tasks(&self) -> usize {
-        *self.inner.live.lock().unwrap()
+        self.inner.live.load(Ordering::SeqCst)
     }
 
     /// Jobs waiting in the ready queue (diagnostic; used by tests).
@@ -1851,22 +1923,38 @@ impl Scheduler {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if self.inner.live.load(Ordering::SeqCst) == 0 {
+                return 0;
+            }
+            struct DrainDec<'a>(&'a AtomicUsize);
+            impl Drop for DrainDec<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            self.inner.drain_waiters.fetch_add(1, Ordering::SeqCst);
+            let _waiter_guard = DrainDec(&self.inner.drain_waiters);
             let deadline = std::time::Instant::now() + timeout;
-            let mut n = self.inner.live.lock().unwrap();
+            let mut g = self
+                .inner
+                .drain_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             loop {
-                if *n == 0 {
+                let n = self.inner.live.load(Ordering::SeqCst);
+                if n == 0 {
                     return 0;
                 }
                 let now = std::time::Instant::now();
                 if now >= deadline {
-                    return *n;
+                    return n;
                 }
-                let (guard, _) = self
+                g = self
                     .inner
                     .idle
-                    .wait_timeout(n, deadline - now)
-                    .unwrap_or_else(|e| e.into_inner());
-                n = guard;
+                    .wait_timeout(g, deadline - now)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
             }
         }
     }
@@ -2245,7 +2333,7 @@ fn watchdog_loop(inner: Arc<SchedInner>) {
         //     a joined task makes zero wait-unblocking progress and must NOT
         //     silence the deadlock watchdog (`V2`).
         let untimed = untimed_parked();
-        let live = *inner.live.lock().unwrap();
+        let live = inner.live.load(Ordering::SeqCst);
         let w_untimed = inner.worker_untimed.load(Ordering::SeqCst);
         let io_watchers = crate::stdlib::eventloop::has_io_watchers();
         let timer_watchers = crate::stdlib::eventloop::has_timer_watchers();
@@ -2482,6 +2570,7 @@ mod wall_race_tests {
             cv: Condvar::new(),
             cancelled: AtomicBool::new(false),
             joined: AtomicBool::new(false),
+            join_waiters: AtomicUsize::new(0),
         });
         let handle = TaskHandle { id: 1, state };
         let err = handle.join().unwrap_err();

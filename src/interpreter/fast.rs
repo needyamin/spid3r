@@ -1592,12 +1592,52 @@ impl Interp {
                 body,
                 span,
             } => {
-                let items = match self.eval_r(ctx, *iter, slots, env) {
-                    Ok(v) => match collections::iter_values(&v) {
-                        Ok(items) => items,
-                        Err(msg) => return self.rt(span, msg),
-                    },
+                let iter_val = match self.eval_r(ctx, *iter, slots, env) {
+                    Ok(v) => v,
                     Err(f) => return f,
+                };
+                if collections::is_generator_map(&iter_val) {
+                    loop {
+                        if self.budget.is_some() {
+                            if let Some(flow) = self.charge_budget(span) {
+                                let _ = collections::gen_close(&iter_val);
+                                return flow;
+                            }
+                        }
+                        if self.wall_clock.is_some() || self.mem_limit.is_some() {
+                            if let Some(flow) = self.check_limits(span) {
+                                let _ = collections::gen_close(&iter_val);
+                                return flow;
+                            }
+                        }
+                        let item = match collections::gen_pull_next(&iter_val) {
+                            Ok(Some(v)) => v,
+                            Ok(None) => return Flow::Value(Value::Null),
+                            Err(msg) => {
+                                let _ = collections::gen_close(&iter_val);
+                                return self.rt(span, msg);
+                            }
+                        };
+                        slots.set(*slot, item);
+                        let mark = self.guard_mark();
+                        let res = self.exec_r_block(ctx, body, slots, env, poll);
+                        self.release_guards(mark);
+                        match res {
+                            Flow::Value(_) | Flow::Continue => {}
+                            Flow::Break => {
+                                let _ = collections::gen_close(&iter_val);
+                                return Flow::Value(Value::Null);
+                            }
+                            other => {
+                                let _ = collections::gen_close(&iter_val);
+                                return other;
+                            }
+                        }
+                    }
+                }
+                let items = match collections::iter_values(&iter_val) {
+                    Ok(items) => items,
+                    Err(msg) => return self.rt(span, msg),
                 };
                 for item in items {
                     if self.budget.is_some() {
