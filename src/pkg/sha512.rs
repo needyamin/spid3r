@@ -89,18 +89,31 @@ const K: [u64; 80] = [
     0x6c44198c4a475817,
 ];
 
-/// SHA-512 of `data` as the raw 64-byte digest (FIPS 180-4).
-pub fn sha512_bytes(data: &[u8]) -> [u8; 64] {
-    let mut h: [u64; 8] = [
-        0x6a09e667f3bcc908,
-        0xbb67ae8584caa73b,
-        0x3c6ef372fe94f82b,
-        0xa54ff53a5f1d36f1,
-        0x510e527fade682d1,
-        0x9b05688c2b3e6c1f,
-        0x1f83d9abfb41bd6b,
-        0x5be0cd19137e2179,
-    ];
+const SHA512_IV: [u64; 8] = [
+    0x6a09e667f3bcc908,
+    0xbb67ae8584caa73b,
+    0x3c6ef372fe94f82b,
+    0xa54ff53a5f1d36f1,
+    0x510e527fade682d1,
+    0x9b05688c2b3e6c1f,
+    0x1f83d9abfb41bd6b,
+    0x5be0cd19137e2179,
+];
+
+/// FIPS 180-4 §5.3.4 initial hash values for SHA-384.
+const SHA384_IV: [u64; 8] = [
+    0xcbbb9d5dc1059ed8,
+    0x629a292a367cd507,
+    0x9159015a3070dd17,
+    0x152fecd8f70e5939,
+    0x67332667ffc00b31,
+    0x8eb44a8768581511,
+    0xdb0c2e0d64f98fa7,
+    0x47b5481dbefa4fa4,
+];
+
+fn sha512_core(data: &[u8], iv: [u64; 8]) -> [u64; 8] {
+    let mut h = iv;
     let mut msg = data.to_vec();
     let bit_len = (data.len() as u128).wrapping_mul(8);
     msg.push(0x80);
@@ -156,6 +169,12 @@ pub fn sha512_bytes(data: &[u8]) -> [u8; 64] {
         h[7] = h[7].wrapping_add(hh);
     }
 
+    h
+}
+
+/// SHA-512 of `data` as the raw 64-byte digest (FIPS 180-4).
+pub fn sha512_bytes(data: &[u8]) -> [u8; 64] {
+    let h = sha512_core(data, SHA512_IV);
     let mut out = [0u8; 64];
     for (i, word) in h.iter().enumerate() {
         out[i * 8..i * 8 + 8].copy_from_slice(&word.to_be_bytes());
@@ -166,6 +185,21 @@ pub fn sha512_bytes(data: &[u8]) -> [u8; 64] {
 /// SHA-512 of `data`, lowercase hex. Exposed to Spid3r programs as `sha512`.
 pub fn sha512_hex(data: &[u8]) -> String {
     crate::pkg::hex_encode(&sha512_bytes(data))
+}
+
+/// SHA-384 of `data` as the raw 48-byte digest (FIPS 180-4).
+pub fn sha384_bytes(data: &[u8]) -> [u8; 48] {
+    let h = sha512_core(data, SHA384_IV);
+    let mut out = [0u8; 48];
+    for (i, word) in h[..6].iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// SHA-384 of `data`, lowercase hex. Exposed to Spid3r programs as `sha384`.
+pub fn sha384_hex(data: &[u8]) -> String {
+    crate::pkg::hex_encode(&sha384_bytes(data))
 }
 
 #[cfg(test)]
@@ -345,5 +379,26 @@ mod tests {
             let m: Vec<u8> = (0..len).map(|i| b'A' + (i % 26) as u8).collect();
             assert_eq!(sha512_hex(&m), expected, "length {}", len);
         }
+    }
+
+    #[test]
+    fn sha384_matches_nist_vectors() {
+        assert_eq!(
+            sha384_hex(b""),
+            "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da\
+             274edebfe76f65fbd51ad2f14898b95b"
+        );
+        assert_eq!(
+            sha384_hex(b"abc"),
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed\
+             8086072ba1e7cc2358baeca134c825a7"
+        );
+        let two_block = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno\
+                          ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+        assert_eq!(
+            sha384_hex(two_block),
+            "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712\
+             fcc7c71a557e2db966c3e9fa91746039"
+        );
     }
 }

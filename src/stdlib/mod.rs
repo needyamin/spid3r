@@ -20,6 +20,7 @@ pub mod multipart;
 pub mod mysql;
 pub mod net;
 pub mod postgres;
+pub mod proc;
 pub mod regex;
 pub mod serialize;
 pub mod shutdown;
@@ -93,7 +94,7 @@ pub fn freestanding_defs() -> Vec<NativeDef> {
 
 /// Core language builtins always registered in slim AOT builds (`spid3r_reg_core`).
 pub fn core_defs() -> Vec<NativeDef> {
-    vec![
+    let mut defs: Vec<NativeDef> = vec![
         ("print", n_print),
         ("println", n_println),
         ("assert", n_assert),
@@ -178,7 +179,9 @@ pub fn core_defs() -> Vec<NativeDef> {
         ("bits_float32", n_bits_float32),
         ("log_escape", n_log_escape),
         ("ansi_strip", n_ansi_strip),
-    ]
+    ];
+    defs.extend(proc::os_native_defs());
+    defs
 }
 
 pub fn json_defs() -> Vec<NativeDef> {
@@ -226,6 +229,7 @@ pub fn fs_defs() -> Vec<NativeDef> {
         ("exec_shell", n_exec_shell),
     ];
     defs.extend(file::native_defs());
+    defs.extend(proc::proc_native_defs());
     defs
 }
 
@@ -272,11 +276,13 @@ pub fn crypto_defs() -> Vec<NativeDef> {
             "sha256",
             n_sha256 as fn(&NativeCtx, Vec<Value>) -> Result<Value, String>,
         ),
+        ("sha384", n_sha384),
         ("sha512", n_sha512),
         ("ed25519_keypair", n_ed25519_keypair),
         ("ed25519_sign", n_ed25519_sign),
         ("ed25519_verify", n_ed25519_verify),
         ("hmac_sha256", n_hmac_sha256),
+        ("hmac_sha512", n_hmac_sha512),
         ("pbkdf2_sha256", n_pbkdf2_sha256),
         ("secure_compare", n_secure_compare),
         ("base64_encode", n_base64_encode),
@@ -339,7 +345,10 @@ pub fn stdlib_group_for_name(name: &str) -> Option<&'static str> {
         | "write_bytes" | "spawn_process" | "run_payload" | "run_payload_strict"
         | "exec_capture" | "exec_shell" | "file_open" | "file_read" | "file_read_line"
         | "file_write" | "file_seek" | "file_tell" | "file_flush" | "file_fsync" | "file_lock"
-        | "file_unlock" | "file_close" => Some("fs"),
+        | "file_unlock" | "file_close" | "fs_watch" | "fs_watch_poll" | "fs_watch_close"
+        | "proc_spawn" | "proc_write" | "proc_close_stdin" | "proc_read" | "proc_read_err"
+        | "proc_read_line" | "proc_try_wait" | "proc_wait" | "proc_kill" | "proc_pid"
+        | "proc_close" => Some("fs"),
         "tcp_listen"
         | "tcp_listen_opts"
         | "tcp_accept"
@@ -348,12 +357,16 @@ pub fn stdlib_group_for_name(name: &str) -> Option<&'static str> {
         | "tls_accept"
         | "tls_connect"
         | "tls_upgrade"
+        | "tls_peer_cert"
         | "uds_listen"
         | "uds_connect"
         | "tcp_connect"
         | "tcp_read"
+        | "tcp_read_bytes"
         | "tcp_write"
         | "tcp_close"
+        | "tcp_shutdown"
+        | "tcp_set_nodelay"
         | "tcp_local_addr"
         | "tcp_peer_addr"
         | "tcp_set_timeout"
@@ -362,6 +375,7 @@ pub fn stdlib_group_for_name(name: &str) -> Option<&'static str> {
         | "tcp_write_bytes"
         | "tcp_recv_to_file"
         | "tcp_send_file"
+        | "dns_lookup"
         | "ws_connect"
         | "ws_accept"
         | "ws_send"
@@ -373,9 +387,11 @@ pub fn stdlib_group_for_name(name: &str) -> Option<&'static str> {
         | "udp_leave_multicast"
         | "udp_set_multicast_ttl"
         | "udp_set_broadcast"
+        | "udp_set_timeout"
         | "udp_local_addr"
         | "udp_send_to"
         | "udp_recv_from"
+        | "udp_recv_bytes"
         | "udp_close"
         | "http_read_request"
         | "http_write_response"
@@ -427,10 +443,10 @@ pub fn stdlib_group_for_name(name: &str) -> Option<&'static str> {
         | "unicode_strip_marks"
         | "unicode_combining_class"
         | "unicode_version" => Some("unicode"),
-        "sha256" | "sha512" | "ed25519_keypair" | "ed25519_sign" | "ed25519_verify"
-        | "hmac_sha256" | "pbkdf2_sha256" | "secure_compare" | "base64_encode"
-        | "base64_decode" | "base64_url_encode" | "base64_url_decode" | "hex_encode"
-        | "hex_decode" | "base32_encode" | "base32_decode" | "scrypt" | "argon2"
+        "sha256" | "sha384" | "sha512" | "ed25519_keypair" | "ed25519_sign" | "ed25519_verify"
+        | "hmac_sha256" | "hmac_sha512" | "pbkdf2_sha256" | "hkdf_sha256" | "secure_compare"
+        | "base64_encode" | "base64_decode" | "base64_url_encode" | "base64_url_decode"
+        | "hex_encode" | "hex_decode" | "base32_encode" | "base32_decode" | "scrypt" | "argon2"
         | "bcrypt_hash" | "bcrypt_verify" | "random_bytes" => Some("crypto"),
         "save_npy" | "load_npy" | "read_csv" | "parse_csv" | "write_csv" | "regex_match"
         | "regex_find" | "regex_find_all" | "regex_replace" | "regex_split" | "regex_captures"
@@ -533,6 +549,11 @@ pub fn is_known_builtin_name(name: &str) -> bool {
             | "bits_float32"
             | "log_escape"
             | "ansi_strip"
+            | "os_name"
+            | "os_arch"
+            | "os_pid"
+            | "os_hostname"
+            | "os_cpu_count"
     ) || stdlib_group_for_name(name).is_some()
 }
 
@@ -1760,7 +1781,7 @@ fn n_args(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
 /// Extract a list/vec of strings. Process argument vectors must be strings:
 /// a number in the list would otherwise be silently stringified differently
 /// by each engine.
-fn argv_list(v: &Value, who: &str) -> Result<Vec<String>, String> {
+pub(crate) fn argv_list(v: &Value, who: &str) -> Result<Vec<String>, String> {
     match v {
         Value::List(d) | Value::VecDyn(d) => {
             let d = d.lock().unwrap();
@@ -1932,7 +1953,7 @@ fn n_spawn_process(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
 /// Windows, so a windowless launcher would still flash a terminal. Only the
 /// creation flags can prevent that; there is no equivalent on Unix, where a
 /// process simply inherits the parent's terminal (or none).
-fn apply_spawn_flags(command: &mut std::process::Command, hidden: bool) {
+pub(crate) fn apply_spawn_flags(command: &mut std::process::Command, hidden: bool) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -2503,6 +2524,12 @@ pub const GUI_NATIVE_NAMES: &[&str] = &[
     "gui_on",
     "gui_emit",
     "gui_ipc_handle",
+    "gui_ipc_handle_async",
+    "gui_ipc_reply",
+    "gui_ipc_reject",
+    "gui_send",
+    "gui_blob_put",
+    "gui_blob_delete",
     "gui_title",
     "gui_icon",
     "gui_size",
@@ -3360,6 +3387,13 @@ fn n_sha256(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     ))
 }
 
+/// `sha384(s)` — FIPS 180-4 SHA-384 digest of `s` (string or `bytes`), lowercase hex.
+fn n_sha384(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    let data = want_b64_input(&one("sha384", &args)?, "sha384")?;
+    crate::budget::charge_active_budget_bytes(data.len())?;
+    Ok(Value::Str(crate::pkg::sha384_hex(&data).into()))
+}
+
 /// `sha512(s)` — FIPS 180-4 SHA-512 of the UTF-8 bytes of `s`, lowercase
 /// hex. Same argument handling as `sha256` (string or `bytes`); this is also
 /// the hash every Ed25519 operation is built on.
@@ -3515,6 +3549,55 @@ pub(crate) fn hmac_sha256_bytes(key: &[u8], msg: &[u8]) -> [u8; 32] {
     outer.extend_from_slice(&opad);
     outer.extend_from_slice(&inner_hash);
     sha256_bytes(&outer)
+}
+
+/// `hmac_sha512(key, msg)` — RFC 2104 HMAC-SHA512 over a 128-byte block, lowercase hex.
+/// Both arguments may be strings or `bytes`.
+fn n_hmac_sha512(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!(
+            "hmac_sha512 expects 2 arguments, got {}",
+            args.len()
+        ));
+    }
+    let key = want_b64_input(&args[0], "hmac_sha512")?;
+    let msg = want_b64_input(&args[1], "hmac_sha512")?;
+    crate::budget::charge_active_budget_bytes(key.len().saturating_add(msg.len()))?;
+    Ok(Value::Str(
+        crate::pkg::hex_encode(&hmac_sha512_bytes(&key, &msg)).into(),
+    ))
+}
+
+/// HMAC-SHA512 (RFC 2104) over a 128-byte block.
+pub(crate) fn hmac_sha512_bytes(key: &[u8], msg: &[u8]) -> [u8; 64] {
+    const BLOCK: usize = 128;
+    let mut k = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        k[..64].copy_from_slice(&crate::pkg::sha512_bytes(key));
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK];
+    let mut opad = [0x5cu8; BLOCK];
+    for i in 0..BLOCK {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    let mut inner = Vec::with_capacity(BLOCK + msg.len());
+    inner.extend_from_slice(&ipad);
+    inner.extend_from_slice(msg);
+    let inner_hash = crate::pkg::sha512_bytes(&inner);
+    let mut outer = Vec::with_capacity(BLOCK + 64);
+    outer.extend_from_slice(&opad);
+    outer.extend_from_slice(&inner_hash);
+    let out = crate::pkg::sha512_bytes(&outer);
+    k.fill(0);
+    ipad.fill(0);
+    opad.fill(0);
+    inner.fill(0);
+    outer.fill(0);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    out
 }
 
 // ------------------------------------------------------ pbkdf2 / base64
@@ -6005,7 +6088,7 @@ mod json_byte_parity_tests {
             }
         }
         let all = builtin_defs();
-        assert_eq!(all.len(), 280);
+        assert_eq!(all.len(), 309);
         assert_eq!(seen.len(), all.len());
         for &(name, _) in &all {
             assert!(

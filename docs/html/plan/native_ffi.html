@@ -1,0 +1,1265 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Spid3r Native FFI (extern fn) — Architecture, ABI &amp; Ecosystem Guide</title>
+  <meta name="description" content="Complete developer guide for Spid3r Native FFI (extern fn): C/C++/Rust/Zig ABI, scalars, POD structs, varargs, ffi_callback, --allow-dlopen, spkg [ffi] packaging, and what you can build with it.">
+  <link rel="icon" type="image/png" href="../../../src/assets/spid3r.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;1,400&family=Outfit:wght@500;600;700;800&display=swap" rel="stylesheet">
+  <script>
+    (function () {
+      var t = null;
+      try { t = localStorage.getItem('spid3r-dev-theme'); } catch (_) { }
+      if (!t) {
+        t = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+      }
+      document.documentElement.setAttribute('data-theme', t);
+    })();
+  </script>
+  <style>
+    :root {
+      --font-body: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-heading: 'Outfit', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: 'JetBrains Mono', "SF Mono", Consolas, monospace;
+
+      --bg-base: #0b0f17;
+      --bg-surface: #111722;
+      --bg-card: #161e2e;
+      --bg-card-alt: #1a2335;
+      --bg-code: #080c13;
+      --bg-terminal: #05080e;
+      --border-subtle: rgba(255, 255, 255, 0.08);
+      --border-line: #1e293b;
+      --border-hover: rgba(56, 189, 248, 0.38);
+
+      --fg-primary: #f1f5f9;
+      --fg-secondary: #94a3b8;
+      --fg-muted: #64748b;
+
+      --w3-green: #04AA6D;
+      --w3-green-hover: #059862;
+      --w3-green-light: rgba(4, 170, 109, 0.14);
+      --w3-green-border: rgba(4, 170, 109, 0.42);
+
+      --cyan: #38bdf8;
+      --cyan-glow: rgba(56, 189, 248, 0.14);
+      --indigo: #818cf8;
+      --purple: #c084fc;
+      --amber: #fbbf24;
+      --rose: #fb7185;
+      --emerald: #34d399;
+
+      --shadow-sm: 0 2px 4px rgba(0, 0, 0, 0.3);
+      --shadow-md: 0 10px 24px rgba(0, 0, 0, 0.38);
+      --sidebar-width: 280px;
+      --topbar-height: 60px;
+    }
+
+    html[data-theme="light"] {
+      --bg-base: #f8fafc;
+      --bg-surface: #ffffff;
+      --bg-card: #ffffff;
+      --bg-card-alt: #f1f5f9;
+      --bg-code: #0f172a;
+      --bg-terminal: #090d16;
+      --border-subtle: rgba(15, 23, 42, 0.08);
+      --border-line: #e2e8f0;
+      --border-hover: rgba(14, 165, 233, 0.45);
+      --fg-primary: #0f172a;
+      --fg-secondary: #334155;
+      --fg-muted: #64748b;
+      --cyan-glow: rgba(14, 165, 233, 0.12);
+      --shadow-sm: 0 2px 6px rgba(15, 23, 42, 0.06);
+      --shadow-md: 0 10px 24px rgba(15, 23, 42, 0.08);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: var(--font-body);
+      background: var(--bg-base);
+      color: var(--fg-primary);
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code, pre { font-family: var(--font-mono); }
+
+    /* Topbar */
+    .topbar {
+      position: fixed;
+      top: 0; left: 0; right: 0;
+      height: var(--topbar-height);
+      background: color-mix(in srgb, var(--bg-surface) 90%, transparent);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border-line);
+      z-index: 40;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 24px;
+      gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-family: var(--font-heading);
+      font-weight: 700;
+      font-size: 1.05rem;
+      color: var(--fg-primary);
+    }
+    .brand-badge {
+      font-size: 0.72rem;
+      font-family: var(--font-mono);
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--w3-green-light);
+      color: var(--emerald);
+      border: 1px solid var(--w3-green-border);
+    }
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .btn-pill {
+      appearance: none;
+      border: 1px solid var(--border-line);
+      background: var(--bg-card);
+      color: var(--fg-primary);
+      font-family: var(--font-body);
+      font-size: 0.82rem;
+      font-weight: 600;
+      padding: 7px 13px;
+      border-radius: 999px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: border-color 0.15s, transform 0.15s;
+    }
+    .btn-pill:hover {
+      border-color: var(--cyan);
+      transform: translateY(-1px);
+    }
+
+    /* Layout */
+    .layout {
+      display: flex;
+      padding-top: var(--topbar-height);
+      min-height: 100vh;
+    }
+    .sidebar {
+      position: fixed;
+      top: var(--topbar-height);
+      bottom: 0;
+      left: 0;
+      width: var(--sidebar-width);
+      background: var(--bg-surface);
+      border-right: 1px solid var(--border-line);
+      overflow-y: auto;
+      padding: 20px 14px 40px;
+      z-index: 30;
+    }
+    .nav-group { margin-bottom: 18px; }
+    .nav-title {
+      font-size: 0.7rem;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--fg-muted);
+      padding: 0 10px 6px;
+    }
+    .nav-link {
+      display: block;
+      padding: 6px 10px;
+      border-radius: 8px;
+      color: var(--fg-secondary);
+      font-size: 0.86rem;
+      font-weight: 500;
+      transition: background 0.15s, color 0.15s;
+    }
+    .nav-link:hover, .nav-link.active {
+      background: var(--cyan-glow);
+      color: var(--cyan);
+      text-decoration: none;
+    }
+
+    .main {
+      margin-left: var(--sidebar-width);
+      flex: 1;
+      padding: 34px 42px 84px;
+      max-width: 1220px;
+    }
+
+    /* Hero */
+    .hero {
+      background: radial-gradient(circle at top right, rgba(56, 189, 248, 0.16), transparent 55%),
+                  radial-gradient(circle at bottom left, rgba(4, 170, 109, 0.14), transparent 55%),
+                  var(--bg-card);
+      border: 1px solid var(--border-line);
+      border-radius: 18px;
+      padding: 32px 34px;
+      box-shadow: var(--shadow-md);
+      margin-bottom: 30px;
+    }
+    .hero-eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: var(--cyan);
+      text-transform: uppercase;
+      letter-spacing: 0.09em;
+      margin-bottom: 8px;
+    }
+    .hero h1 {
+      font-family: var(--font-heading);
+      font-size: clamp(1.8rem, 3vw, 2.55rem);
+      line-height: 1.15;
+      margin: 0 0 14px;
+    }
+    .hero p {
+      margin: 0 0 18px;
+      color: var(--fg-secondary);
+      font-size: 1.02rem;
+      max-width: 860px;
+    }
+    .chip-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .chip {
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      padding: 4px 10px;
+      border-radius: 8px;
+      background: var(--bg-card-alt);
+      border: 1px solid var(--border-line);
+      color: var(--fg-primary);
+    }
+
+    /* Headings & Sections */
+    section {
+      margin-top: 38px;
+      scroll-margin-top: 78px;
+    }
+    h2 {
+      font-family: var(--font-heading);
+      font-size: 1.55rem;
+      margin: 0 0 12px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border-line);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    h3 {
+      font-family: var(--font-heading);
+      font-size: 1.15rem;
+      margin: 22px 0 8px;
+      color: var(--fg-primary);
+    }
+    p { color: var(--fg-secondary); margin: 0 0 12px; }
+    ul { color: var(--fg-secondary); padding-left: 20px; margin: 0 0 14px; }
+    li { margin-bottom: 6px; }
+
+    /* Callouts */
+    .callout {
+      border-radius: 12px;
+      padding: 14px 18px;
+      margin: 16px 0;
+      border: 1px solid var(--border-line);
+      background: var(--bg-card);
+    }
+    .callout.info { border-left: 4px solid var(--cyan); }
+    .callout.warn { border-left: 4px solid var(--amber); }
+    .callout.good { border-left: 4px solid var(--emerald); }
+    .callout.danger { border-left: 4px solid var(--rose); }
+    .callout strong { color: var(--fg-primary); }
+
+    /* Architecture pipeline */
+    .pipeline {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px;
+      margin: 18px 0;
+    }
+    .pipe-step {
+      background: var(--bg-card);
+      border: 1px solid var(--border-line);
+      border-radius: 12px;
+      padding: 15px 16px;
+      position: relative;
+    }
+    .pipe-num {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      color: var(--cyan);
+      margin-bottom: 4px;
+    }
+    .pipe-title {
+      font-family: var(--font-heading);
+      font-weight: 700;
+      font-size: 0.98rem;
+      margin-bottom: 6px;
+    }
+    .pipe-desc {
+      font-size: 0.85rem;
+      color: var(--fg-secondary);
+      margin: 0;
+    }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border-line);
+      border-radius: 12px;
+      background: var(--bg-card);
+      margin: 14px 0 18px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.9rem;
+    }
+    th, td {
+      padding: 11px 14px;
+      text-align: left;
+      border-bottom: 1px solid var(--border-line);
+      vertical-align: top;
+    }
+    th {
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--fg-muted);
+      background: var(--bg-card-alt);
+    }
+    tr:last-child td { border-bottom: none; }
+    td code {
+      background: var(--bg-card-alt);
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-size: 0.84em;
+      color: var(--cyan);
+    }
+
+    /* Filterable Use-Case Catalog */
+    .filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin: 16px 0 18px;
+    }
+    .search-input {
+      flex: 1;
+      min-width: 220px;
+      background: var(--bg-card);
+      border: 1px solid var(--border-line);
+      color: var(--fg-primary);
+      padding: 9px 14px;
+      border-radius: 10px;
+      font-family: var(--font-body);
+      font-size: 0.9rem;
+      outline: none;
+    }
+    .search-input:focus { border-color: var(--cyan); }
+    .filter-btn {
+      background: var(--bg-card);
+      border: 1px solid var(--border-line);
+      color: var(--fg-secondary);
+      padding: 7px 12px;
+      border-radius: 999px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .filter-btn.active {
+      background: var(--cyan-glow);
+      color: var(--cyan);
+      border-color: var(--cyan);
+    }
+    .cards-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 16px;
+    }
+    .domain-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-line);
+      border-radius: 14px;
+      padding: 18px 18px 16px;
+      box-shadow: var(--shadow-sm);
+      transition: border-color 0.16s, transform 0.16s;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .domain-card:hover {
+      border-color: var(--border-hover);
+      transform: translateY(-2px);
+    }
+    .domain-card.hidden { display: none; }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .card-title {
+      font-family: var(--font-heading);
+      font-weight: 700;
+      font-size: 1.04rem;
+      margin: 0;
+    }
+    .tag {
+      font-family: var(--font-mono);
+      font-size: 0.7rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border-line);
+      color: var(--fg-secondary);
+    }
+    .tag.ai { color: var(--purple); border-color: rgba(192,132,252,0.35); }
+    .tag.data { color: var(--cyan); border-color: rgba(56,189,248,0.35); }
+    .tag.media { color: var(--amber); border-color: rgba(251,191,36,0.35); }
+    .tag.sys { color: var(--emerald); border-color: rgba(52,211,153,0.35); }
+    .tag.plug { color: var(--rose); border-color: rgba(251,113,133,0.35); }
+    .tag.rust { color: #fb923c; border-color: rgba(251,146,60,0.35); }
+
+    .lib-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .lib-pill {
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: var(--bg-card-alt);
+      border: 1px solid var(--border-subtle);
+      color: var(--fg-primary);
+    }
+    .card-desc {
+      font-size: 0.88rem;
+      color: var(--fg-secondary);
+      margin: 0;
+    }
+
+    /* Code blocks */
+    .code-block {
+      background: var(--bg-code);
+      border: 1px solid var(--border-line);
+      border-radius: 12px;
+      margin: 12px 0 18px;
+      overflow: hidden;
+    }
+    .code-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 14px;
+      background: rgba(255, 255, 255, 0.03);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      color: #94a3b8;
+    }
+    .copy-btn {
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      color: #e2e8f0;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      padding: 3px 9px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .copy-btn:hover { border-color: var(--cyan); color: var(--cyan); }
+    pre {
+      margin: 0;
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-size: 0.85rem;
+      line-height: 1.55;
+      color: #e2e8f0;
+    }
+
+    /* Tabs */
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .tab-btn {
+      background: var(--bg-card);
+      border: 1px solid var(--border-line);
+      color: var(--fg-secondary);
+      font-family: var(--font-body);
+      font-size: 0.84rem;
+      font-weight: 600;
+      padding: 7px 14px;
+      border-radius: 9px;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--w3-green-light);
+      color: var(--emerald);
+      border-color: var(--w3-green-border);
+    }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    /* Mobile toggle */
+    .menu-btn { display: none; }
+    @media (max-width: 960px) {
+      .menu-btn { display: inline-flex; }
+      .sidebar {
+        transform: translateX(-100%);
+        transition: transform 0.2s ease;
+      }
+      .sidebar.open { transform: translateX(0); }
+      .main { margin-left: 0; padding: 24px 18px 64px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div style="display:flex;align-items:center;gap:10px;">
+      <button class="btn-pill menu-btn" id="menuToggle" type="button">☰ Menu</button>
+      <div class="brand">
+        <span>Spid3r Native FFI</span>
+        <span class="brand-badge">extern fn · ABI v1.7.0</span>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <a class="btn-pill" href="../../FFI.md">docs/FFI.md</a>
+      <button class="btn-pill" id="themeToggle" type="button">Toggle Theme</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar">
+      <div class="nav-group">
+        <div class="nav-title">Core Model</div>
+        <a class="nav-link active" href="#overview">Overview</a>
+        <a class="nav-link" href="#pipeline">1. How Native FFI Works</a>
+        <a class="nav-link" href="#types">2. Types, POD &amp; Varargs</a>
+        <a class="nav-link" href="#marshalling">3. Ownership &amp; Marshalling</a>
+        <a class="nav-link" href="#callbacks-dlopen">4. Callbacks &amp; --allow-dlopen</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-title">What You Can Build</div>
+        <a class="nav-link" href="#catalog">5. Domain Ecosystem Catalog</a>
+        <a class="nav-link" href="#bridge-pattern">6. Bridging C++ &amp; Rust</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-title">Recipes &amp; Shipping</div>
+        <a class="nav-link" href="#recipes">7. Copyable Code Recipes</a>
+        <a class="nav-link" href="#spkg-ffi">8. Shipping via spkg [ffi]</a>
+        <a class="nav-link" href="#vs-freestanding">9. FFI vs --freestanding</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-title">Safety &amp; Internals</div>
+        <a class="nav-link" href="#security">10. Trust Tier T5 &amp; Limits</a>
+        <a class="nav-link" href="#compiler-map">11. Compiler Source Map</a>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div class="hero" id="overview">
+        <div class="hero-eyebrow">Spid3r AOT Native Interoperability · Tier T5</div>
+        <h1>Build Almost Anything With Spid3r Native FFI (<code>extern fn</code>)</h1>
+        <p>
+          With Spid3r's Native FFI (<code>docs/FFI.md</code>) — <code>extern fn</code> (<code>int</code>, <code>float</code>,
+          <code>bool</code>, <code>string</code>, <code>ptr</code>, <code>usize</code>, 1–2 field POD structs, varargs),
+          <code>ffi_callback</code> (C calling back into Spid3r), and optional <code>--allow-dlopen</code> — you can wrap
+          virtually any <strong>C</strong>, <strong>Rust</strong> (<code>extern "C"</code>), <strong>Zig</strong>, or
+          <strong>C++</strong> (via a thin <code>extern "C"</code> shim) library and run it natively in compiled Spid3r binaries
+          (<code>spid3r build</code>).
+        </p>
+        <div class="chip-row">
+          <span class="chip">AOT Only (spid3r build)</span>
+          <span class="chip">6 Boundary Scalars</span>
+          <span class="chip">1–2 Field POD Structs (R9.1)</span>
+          <span class="chip">Varargs (...)</span>
+          <span class="chip">ffi_callback (R9.2)</span>
+          <span class="chip">--allow-dlopen (DP-5)</span>
+          <span class="chip">spkg [ffi] Packaging</span>
+        </div>
+      </div>
+
+      <section id="pipeline">
+        <h2>1. How Spid3r Native FFI Works</h2>
+        <p>
+          Spid3r calls C/Rust/Zig ABI symbols directly from its LLVM 23 AOT code generator without generating intermediate wrapper VMs.
+          The declaration name in <code>extern fn &lt;c_symbol&gt;(...);</code> is emitted verbatim into LLVM IR as an external C symbol — zero
+          name mangling, zero underscore prefixing, and immediate link-time verification via the system linker.
+        </p>
+
+        <div class="pipeline">
+          <div class="pipe-step">
+            <div class="pipe-num">STEP 1 · DECLARE</div>
+            <div class="pipe-title"><code>extern fn</code> in .matrix</div>
+            <p class="pipe-desc">Declare exact C symbol names terminated by <code>;</code> using the 6 scalars, 1–2 scalar-field POD classes, or trailing <code>...</code> varargs.</p>
+          </div>
+          <div class="pipe-step">
+            <div class="pipe-num">STEP 2 · COMPILE</div>
+            <div class="pipe-title">LLVM Marshal Stubs</div>
+            <p class="pipe-desc">Spid3r AOT unboxes <code>ValueV2</code> arguments on the stack, converts strings/PODs, emits native calls, and reboxes return values.</p>
+          </div>
+          <div class="pipe-step">
+            <div class="pipe-num">STEP 3 · LINK</div>
+            <div class="pipe-title"><code>--link-lib</code> / <code>spkg [ffi]</code></div>
+            <p class="pipe-desc">Link static archives (<code>.a</code>/<code>.lib</code>), import libs, objects (<code>.o</code>), or system shared libraries at build time.</p>
+          </div>
+          <div class="pipe-step">
+            <div class="pipe-num">STEP 4 · RUN</div>
+            <div class="pipe-title">Zero-VM Machine Code</div>
+            <p class="pipe-desc">Compiled executable runs at full native C/Rust speed. Missing symbols fail at link time, never silently at runtime.</p>
+          </div>
+        </div>
+
+        <div class="callout warn">
+          <strong>AOT-Only by Design:</strong> Both the tree interpreter and bytecode VM (<code>spid3r run</code>) reject <code>extern fn</code>,
+          <code>ffi_callback</code>, and <code>dl_open</code> before executing any statement with <code>error[usage]</code> (exit code <code>2</code>).
+          Always compile FFI programs with <code>spid3r build</code>.
+        </div>
+      </section>
+
+      <section id="types">
+        <h2>2. Complete Type Mapping, POD Structs &amp; Varargs</h2>
+        <p>
+          Only these six scalar types, 1–2 scalar-field POD structs (R9.1), and trailing varargs cross the boundary.
+          Heap containers (<code>list</code>, <code>map</code>, closures, inheritance hierarchies) are rejected at build time with clear diagnostics.
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Spid3r Type</th>
+                <th>C ABI Type</th>
+                <th>Rust <code>extern "C"</code></th>
+                <th>Marshalling &amp; Runtime Rules</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>int</code></td>
+                <td><code>int64_t</code> / <code>long long</code></td>
+                <td><code>i64</code></td>
+                <td>64-bit signed integer. Passed/returned directly in GPR register. Non-int throws <code>expected integer</code>.</td>
+              </tr>
+              <tr>
+                <td><code>float</code></td>
+                <td><code>double</code></td>
+                <td><code>f64</code></td>
+                <td>IEEE-754 64-bit float (XMM0). A Spid3r <code>int</code> argument is widened automatically to <code>double</code>.</td>
+              </tr>
+              <tr>
+                <td><code>bool</code></td>
+                <td><code>bool</code> / <code>_Bool</code> (1 byte)</td>
+                <td><code>bool</code> / <code>u8</code></td>
+                <td><code>0</code> is <code>false</code>; any non-zero byte returned from C becomes <code>true</code>.</td>
+              </tr>
+              <tr>
+                <td><code>string</code></td>
+                <td><code>const char*</code></td>
+                <td><code>*const c_char</code></td>
+                <td>UTF-8, NUL-terminated. Argument copied to temporary C buffer &amp; freed immediately after call returns; returned <code>const char*</code> is copied into Spid3r without freeing.</td>
+              </tr>
+              <tr>
+                <td><code>ptr</code></td>
+                <td><code>void*</code></td>
+                <td><code>*mut c_void</code></td>
+                <td>Opaque 64-bit pointer handle (boxed via <code>spid3r_value_from_ptr</code> without dereferencing). Non-pointer throws <code>expected pointer</code>.</td>
+              </tr>
+              <tr>
+                <td><code>usize</code></td>
+                <td><code>size_t</code></td>
+                <td><code>usize</code></td>
+                <td>64-bit unsigned size type; ABI-identical to <code>int</code> on 64-bit platforms.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Register-Class POD Structs by Value (R9.1) &amp; Varargs</h3>
+        <ul>
+          <li><strong>1–2 Field POD Classes:</strong> A <code>class</code> with <strong>no parent</strong> and <code>1</code> or <code>2</code> typed scalar fields (<code>int</code>, <code>float</code>, <code>bool</code>, <code>usize</code>, <code>ptr</code>) can pass and return by value across <code>extern fn</code>. Spid3r lowers Win64 (<code>i64</code> / <code>ptr</code> + <code>sret</code>) and SysV x86-64/ARM64 struct ABIs automatically.</li>
+          <li><strong>Varargs (<code>...</code>):</strong> <code>extern fn printf(fmt: string, ...) -&gt; int;</code> accepts trailing arguments of type <code>int</code>, <code>float</code>, <code>string</code>, or <code>ptr</code> (with <code>bool</code> promoted to <code>int</code> per C promotion rules).</li>
+          <li><strong>All parameters must be typed:</strong> Untyped parameters in <code>extern fn</code> are a build error.</li>
+        </ul>
+      </section>
+
+      <section id="marshalling">
+        <h2>3. Memory Ownership &amp; Marshalling Costs</h2>
+        <div class="callout info">
+          <strong>Crucial Lifetime Rule for C/Rust Authors:</strong>
+          <ul>
+            <li><strong>String arguments:</strong> Spid3r allocates a temporary NUL-terminated C buffer per call and frees it right when the C function returns. <em>Never</em> store a passed <code>const char*</code> after your C function returns — copy it if you need to retain it.</li>
+            <li><strong>String return values:</strong> Spid3r copies the bytes into a managed Spid3r string and does <em>not</em> <code>free()</code> your C pointer (so you can safely return string literals or static/engine buffers without double-freeing). For heap-allocated strings from C, provide an explicit free function or static/arena pool.</li>
+            <li><strong><code>ptr</code> handles:</strong> Zero copying, zero automatic freeing. C/Rust retains full ownership; expose a matching <code>*_free(h: ptr)</code> destructor function.</li>
+          </ul>
+        </div>
+      </section>
+
+      <section id="callbacks-dlopen">
+        <h2>4. C Callbacks (<code>ffi_callback</code>) &amp; Runtime Plugins (<code>--allow-dlopen</code>)</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Mechanism</th>
+                <th>API Surface</th>
+                <th>Behavior &amp; Safety Guarantees</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>C Calling Into Spid3r</strong><br>(R9.2)</td>
+                <td><code>ffi_callback(fn_val, "fn(int, int) -&gt; int") -&gt; ptr</code></td>
+                <td>
+                  Emits an <code>extern "C"</code> thunk pointer callable by C libraries (audio callbacks, GUI hooks, <code>qsort</code>, parser events, SQLite custom functions).
+                  Supports scalars <code>int</code>, <code>float</code>, <code>bool</code>, <code>string</code>, <code>ptr</code>, <code>usize</code>, and <code>void</code>.
+                  Callback slots live for process lifetime; if a callback executes <code>throw</code>, the thunk returns a zero/null sentinel to C and the enclosing <code>extern fn</code> call re-raises cleanly through <code>try</code>/<code>catch</code>.
+                </td>
+              </tr>
+              <tr>
+                <td><strong>Dynamic Library Loading</strong><br>(DP-5)</td>
+                <td>
+                  <code>dl_open(path)</code><br>
+                  <code>dl_sym(lib, symbol)</code><br>
+                  <code>dl_call(fn_ptr, sig, ...args)</code><br>
+                  <code>dl_close(lib)</code>
+                </td>
+                <td>
+                  <strong>Disabled by default.</strong> Requires passing <code>--allow-dlopen</code> to <code>spid3r build</code>. Refused at compile time without the flag, and rejected on <code>tree</code>, <code>vm</code>, and <code>--sandbox</code>. Ideal for optional plugin architectures (<code>.dll</code> / <code>.so</code> / <code>.dylib</code>).
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="catalog">
+        <h2>5. What You Can Build With Native FFI</h2>
+        <p>Filter by capability category or search for any C, C++, Rust, or OS library below.</p>
+
+        <div class="filter-bar">
+          <input class="search-input" id="catalogSearch" type="search" placeholder="Search libraries or use cases (e.g. llama, duckdb, raylib, pdf, tokio, zstd)...">
+          <button class="filter-btn active" data-cat="all" type="button">All (6)</button>
+          <button class="filter-btn" data-cat="ai" type="button">AI &amp; ML</button>
+          <button class="filter-btn" data-cat="data" type="button">Data &amp; Search</button>
+          <button class="filter-btn" data-cat="media" type="button">Graphics &amp; Media</button>
+          <button class="filter-btn" data-cat="sys" type="button">Systems &amp; Net</button>
+          <button class="filter-btn" data-cat="plug" type="button">Callbacks &amp; Plugins</button>
+          <button class="filter-btn" data-cat="rust" type="button">Rust Bridges</button>
+        </div>
+
+        <div class="cards-grid" id="cardsGrid">
+          <article class="domain-card" data-cat="ai">
+            <div class="card-head">
+              <h3 class="card-title">AI &amp; Machine Learning Engines</h3>
+              <span class="tag ai">AI / ML</span>
+            </div>
+            <div class="lib-list">
+              <span class="lib-pill">llama.cpp</span>
+              <span class="lib-pill">ggml</span>
+              <span class="lib-pill">whisper.cpp</span>
+              <span class="lib-pill">ONNX Runtime</span>
+              <span class="lib-pill">OpenBLAS</span>
+              <span class="lib-pill">LAPACK</span>
+              <span class="lib-pill">FFTW</span>
+            </div>
+            <p class="card-desc">
+              Run local GGUF LLMs, embeddings, speech-to-text, or TTS directly in-process with CPU/GPU acceleration.
+              Accelerate <code>landlord</code> N-D matrix math and <code>bhalu</code> ML pipelines by 10x–100x via BLAS/LAPACK/FFTW C kernels without rewriting algorithms in Spid3r.
+            </p>
+          </article>
+
+          <article class="domain-card" data-cat="data">
+            <div class="card-head">
+              <h3 class="card-title">Data &amp; Analytics Engines</h3>
+              <span class="tag data">DATA / DB</span>
+            </div>
+            <div class="lib-list">
+              <span class="lib-pill">DuckDB</span>
+              <span class="lib-pill">Apache Arrow</span>
+              <span class="lib-pill">Parquet</span>
+              <span class="lib-pill">LMDB</span>
+              <span class="lib-pill">RocksDB</span>
+              <span class="lib-pill">Tantivy (Rust)</span>
+              <span class="lib-pill">SQLite FTS5</span>
+            </div>
+            <p class="card-desc">
+              Embed analytical columnar SQL queries, zero-copy Arrow/Parquet pipelines, high-throughput key-value engines (LMDB/RocksDB), and full-text search engines right inside your Spid3r backend binary.
+            </p>
+          </article>
+
+          <article class="domain-card" data-cat="media">
+            <div class="card-head">
+              <h3 class="card-title">Graphics, Games, Audio, Media &amp; PDF</h3>
+              <span class="tag media">MEDIA / 3D</span>
+            </div>
+            <div class="lib-list">
+              <span class="lib-pill">SDL3</span>
+              <span class="lib-pill">Raylib</span>
+              <span class="lib-pill">GLFW</span>
+              <span class="lib-pill">Vulkan / OpenGL</span>
+              <span class="lib-pill">wgpu-native</span>
+              <span class="lib-pill">Box2D / Jolt</span>
+              <span class="lib-pill">miniaudio / PortAudio</span>
+              <span class="lib-pill">libavcodec / libavformat</span>
+              <span class="lib-pill">libvips / stb_image / Skia</span>
+              <span class="lib-pill">PDFium / MuPDF</span>
+              <span class="lib-pill">HarfBuzz / FreeType</span>
+            </div>
+            <p class="card-desc">
+              Build native windowed apps, 2D/3D renderers, physics simulations, real-time audio/video decoders/encoders without spawning CLI processes, and ultra-fast PDF rasterization &amp; font shaping engines.
+            </p>
+          </article>
+
+          <article class="domain-card" data-cat="sys">
+            <div class="card-head">
+              <h3 class="card-title">Systems, Hardware, Networking &amp; Crypto</h3>
+              <span class="tag sys">SYS / NET</span>
+            </div>
+            <div class="lib-list">
+              <span class="lib-pill">Win32 user32/kernel32</span>
+              <span class="lib-pill">Linux libc/ioctl/epoll/libudev</span>
+              <span class="lib-pill">macOS CoreFoundation</span>
+              <span class="lib-pill">libusb / hidapi</span>
+              <span class="lib-pill">libpcap / Npcap</span>
+              <span class="lib-pill">libcurl / libssh2</span>
+              <span class="lib-pill">quiche (HTTP/3)</span>
+              <span class="lib-pill">ZeroMQ / hiredis</span>
+              <span class="lib-pill">zstd / lz4</span>
+              <span class="lib-pill">libsodium / OpenSSL</span>
+            </div>
+            <p class="card-desc">
+              Access OS trays, hotkeys, clipboards, USB/HID hardware sensors, raw packet sniffers/injectors, SSH/SFTP, QUIC/HTTP3 servers, Redis, and vetted crypto/compression libraries cleanly via external <code>spkg</code> packages.
+            </p>
+          </article>
+
+          <article class="domain-card" data-cat="plug">
+            <div class="card-head">
+              <h3 class="card-title">Callback-Driven &amp; Plugin Architectures</h3>
+              <span class="tag plug">CALLBACKS</span>
+            </div>
+            <div class="lib-list">
+              <span class="lib-pill">ffi_callback(...)</span>
+              <span class="lib-pill">--allow-dlopen</span>
+              <span class="lib-pill">dl_open / dl_sym / dl_call</span>
+              <span class="lib-pill">Audio DSP Hooks</span>
+              <span class="lib-pill">GUI Event Loops</span>
+              <span class="lib-pill">SQLite UDFs</span>
+            </div>
+            <p class="card-desc">
+              Pass Spid3r closures directly into C audio mixers, GUI callbacks, HTTP parsers, <code>qsort</code> comparators, or SQLite custom functions — and dynamically load optional <code>.dll</code>/<code>.so</code>/<code>.dylib</code> native plugins when built with <code>--allow-dlopen</code>.
+            </p>
+          </article>
+
+          <article class="domain-card" data-cat="rust">
+            <div class="card-head">
+              <h3 class="card-title">Bridging Rust Crates Into Spid3r</h3>
+              <span class="tag rust">RUST CRATES</span>
+            </div>
+            <div class="lib-list">
+              <span class="lib-pill">tokio</span>
+              <span class="lib-pill">polars</span>
+              <span class="lib-pill">candle</span>
+              <span class="lib-pill">wgpu</span>
+              <span class="lib-pill">git2</span>
+              <span class="lib-pill">image</span>
+              <span class="lib-pill">rodio</span>
+              <span class="lib-pill">russh</span>
+            </div>
+            <p class="card-desc">
+              Compile any Rust crate as a <code>cdylib</code> or <code>staticlib</code> exporting flat <code>#[no_mangle] pub extern "C" fn ...</code> entry points, wrap opaque handles in Spid3r <code>ptr</code> objects, and ship per-target libs inside an <code>spkg</code> package's <code>[ffi]</code> section.
+            </p>
+          </article>
+        </div>
+      </section>
+
+      <section id="bridge-pattern">
+        <h2>6. Bridging C++ &amp; Rust Libraries (Opaque Handle Pattern)</h2>
+        <p>
+          Because Spid3r intentionally avoids fragile C++ name mangling and arbitrary large C++ object layouts across the boundary, wrapping complex engines (PDFium, MuPDF, llama.cpp, DuckDB, OpenCV, or Rust crates like <code>tokio</code>, <code>polars</code>, <code>candle</code>, <code>wgpu</code>, <code>git2</code>, <code>image</code>, <code>rodio</code>, <code>russh</code>) follows one universal idiom:
+          <strong>Opaque Handle (<code>ptr</code>) + Flat C Functions</strong>.
+        </p>
+        <div class="callout good">
+          <strong>3-Step Opaque Handle Pattern:</strong>
+          <ol style="margin:6px 0 0;padding-left:20px;">
+            <li>Define an opaque handle in C/C++/Rust: <code>typedef struct Engine Engine;</code> (or Rust <code>Box::into_raw</code>).</li>
+            <li>Expose lifecycle &amp; operations via <code>extern "C"</code> / <code>#[no_mangle] pub extern "C" fn</code>: <code>engine_new() -&gt; ptr</code>, <code>engine_eval(h: ptr, ...) -&gt; int</code>, <code>engine_free(h: ptr)</code>.</li>
+            <li>Wrap the handle inside a clean Spid3r <code>class</code> so callers write idiomatic high-level Spid3r code while getting 100% native execution underneath.</li>
+          </ol>
+        </div>
+      </section>
+
+      <section id="recipes">
+        <h2>7. Copyable Implementation Recipes</h2>
+        <div class="tabs" role="tablist">
+          <button class="tab-btn active" data-tab="rec-c" type="button">C Static/Shared</button>
+          <button class="tab-btn" data-tab="rec-cpp" type="button">C++ Engine Shim</button>
+          <button class="tab-btn" data-tab="rec-rust" type="button">Rust Crate Bridge</button>
+          <button class="tab-btn" data-tab="rec-cb" type="button">ffi_callback &amp; dlopen</button>
+        </div>
+
+        <div class="tab-panel active" id="rec-c">
+          <div class="code-block">
+            <div class="code-head"><span>1. c_engine.c + app.matrix — Direct C &amp; POD Struct ABI</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre>// c_engine.c
+#include &lt;stdint.h&gt;
+typedef struct { int64_t x; int64_t y; } Vec2;
+Vec2 vec2_add(Vec2 a, Vec2 b) { return (Vec2){ a.x + b.x, a.y + b.y }; }
+
+// app.matrix
+class Vec2 { let x: int; let y: int; }
+extern fn vec2_add(a: Vec2, b: Vec2) -> Vec2;
+
+fn main() -> int {
+    let r = vec2_add(Vec2(10, 20), Vec2(32, 22));
+    println(string(r.x) + "," + string(r.y)); // 42,42
+    return 0;
+}
+
+// Build:
+//   clang -c c_engine.c -o c_engine.o
+//   spid3r build app.matrix -o app --link-lib c_engine.o</pre>
+          </div>
+        </div>
+
+        <div class="tab-panel" id="rec-cpp">
+          <div class="code-block">
+            <div class="code-head"><span>2. Wrapping C++ (e.g. PDFium / llama.cpp / DuckDB) via extern "C"</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre>// cpp_shim.cpp
+#include &lt;cstdint&gt;
+#include &lt;string&gt;
+
+struct EngineImpl { std::string model; };
+
+extern "C" {
+    void* eng_create(const char* path) {
+        return new EngineImpl{ path ? std::string(path) : "" };
+    }
+    int64_t eng_infer(void* h, const char* prompt) {
+        auto* e = static_cast&lt;EngineImpl*&gt;(h);
+        if (!e || !prompt) return -1;
+        return static_cast&lt;int64_t&gt;(e-&gt;model.size() + std::string(prompt).size());
+    }
+    void eng_destroy(void* h) {
+        delete static_cast&lt;EngineImpl*&gt;(h);
+    }
+}
+
+// spid3r_wrap.matrix
+extern fn eng_create(path: string) -> ptr;
+extern fn eng_infer(h: ptr, prompt: string) -> int;
+extern fn eng_destroy(h: ptr);
+
+class LocalEngine {
+    let handle: ptr;
+    fn init(path: string) { this.handle = eng_create(path); }
+    fn infer(prompt: string) -> int { return eng_infer(this.handle, prompt); }
+    fn close() { eng_destroy(this.handle); }
+}</pre>
+          </div>
+        </div>
+
+        <div class="tab-panel" id="rec-rust">
+          <div class="code-block">
+            <div class="code-head"><span>3. Rust Crate Bridge (Cargo.toml + src/lib.rs + Spid3r)</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre># Cargo.toml
+[lib]
+crate-type = ["staticlib"] # or ["cdylib"] for shared library
+
+// src/lib.rs
+use std::ffi::{CStr, c_char, c_void};
+
+pub struct IndexHandle { docs: usize }
+
+#[no_mangle]
+pub unsafe extern "C" fn idx_open(path: *const c_char) -&gt; *mut c_void {
+    let _p = if path.is_null() { "" } else { CStr::from_ptr(path).to_str().unwrap_or("") };
+    Box::into_raw(Box::new(IndexHandle { docs: 42 })) as *mut c_void
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn idx_count(h: *mut c_void) -&gt; i64 {
+    if h.is_null() { return -1; }
+    (*(h as *const IndexHandle)).docs as i64
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn idx_close(h: *mut c_void) {
+    if !h.is_null() { drop(Box::from_raw(h as *mut IndexHandle)); }
+}</pre>
+          </div>
+        </div>
+
+        <div class="tab-panel" id="rec-cb">
+          <div class="code-block">
+            <div class="code-head"><span>4. ffi_callback &amp; Optional --allow-dlopen Plugins</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre>// C callback into Spid3r
+extern fn run_twice(cb: ptr, a: int, b: int) -> int;
+
+fn add_cb(x: int, y: int) -> int {
+    return x + y;
+}
+
+fn main() -> int {
+    let thunk = ffi_callback(add_cb, "fn(int, int) -> int");
+    let res = run_twice(thunk, 20, 22);
+
+    // Optional runtime plugin loading (requires `spid3r build --allow-dlopen`)
+    let lib = dl_open("./my_plugin.dll");
+    let sym = dl_sym(lib, "plugin_score");
+    let score = dl_call(sym, "fn(int) -> int", res);
+    dl_close(lib);
+    return score;
+}</pre>
+          </div>
+        </div>
+      </section>
+
+      <section id="spkg-ffi">
+        <h2>8. Shipping Native Libraries via <code>spkg</code> (<code>spider.toml</code>)</h2>
+        <p>
+          External <code>spkg</code> packages declare system and prebuilt native dependencies in the <code>[ffi]</code> section of
+          <code>spider.toml</code> (validated by <code>src/pkg/manifest.rs</code>). Put per-platform artifacts under <code>native/&lt;target&gt;/</code>.
+        </p>
+        <div class="code-block">
+          <div class="code-head"><span>spider.toml — Validated [ffi] Manifest Layout</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre>[package]
+name = "spid3r-llama"
+version = "0.1.0"
+entry = "src/lib.matrix"
+description = "Local GGUF LLM inference engine powered by llama.cpp"
+license = "MIT"
+spid3r = "&gt;=1.7.0"
+categories = ["ai", "ml", "ffi"]
+targets = ["windows", "linux", "macos"]
+
+[ffi]
+# System libraries linked with -l&lt;name&gt; (Unix) or &lt;name&gt;.lib (MSVC)
+libs = ["m"]
+# Prebuilt static/import libraries or headers (.lib .a .dll .so .dylib .h .def .o .obj)
+bundled = ["native/windows-x86_64/llama.lib", "native/linux-x86_64/libllama.a"]
+# Companion shared libraries staged beside built executables
+runtime_libs = ["native/windows-x86_64/llama.dll", "native/linux-x86_64/libllama.so"]</pre>
+        </div>
+        <div class="callout warn">
+          <strong>Manifest Security Rules:</strong> Linker flag injection strings (such as <code>-Wl,...</code> or <code>@resp.txt</code>) in <code>libs</code> and path traversal (<code>..</code>) in <code>bundled</code>/<code>runtime_libs</code> are strictly rejected by <code>spkg</code>. Allowed extensions for <code>bundled</code> are <code>.lib</code>, <code>.a</code>, <code>.dll</code>, <code>.so</code>, <code>.dylib</code>, <code>.h</code>, <code>.def</code>, <code>.o</code>, <code>.obj</code> (source <code>.c</code> files are not compiled automatically by <code>[ffi]</code> — ship prebuilt target archives).
+        </div>
+      </section>
+
+      <section id="vs-freestanding">
+        <h2>9. Hosted Native FFI vs. <code>--freestanding</code></h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Question</th>
+                <th>Hosted AOT FFI (<code>spid3r build</code>)</th>
+                <th>Freestanding (<code>--freestanding --emit-obj</code>)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Best for</strong></td>
+                <td>C/C++/Rust engines: LLMs (<code>llama.cpp</code>), OpenBLAS, DuckDB, PDFium/MuPDF, SDL3/Raylib, FFmpeg libs, OS APIs.</td>
+                <td>Bare-metal unikernels (<code>baremetal</code>), hardware packet filters, firmware, zero-OS real-time scalar kernels.</td>
+              </tr>
+              <tr>
+                <td><strong>Host OS, Heap &amp; GPU</strong></td>
+                <td><strong>Full OS support:</strong> <code>malloc</code>, OS threads, sockets, files, Vulkan/CUDA/Metal, <code>libstdc++</code>.</td>
+                <td><strong>No OS runtime:</strong> Zero libc, zero host scheduler, static buffers / custom shim only.</td>
+              </tr>
+              <tr>
+                <td><strong>Spid3r Language Features</strong></td>
+                <td>Full Spid3r language + 280 stdlib natives + GC + <code>map</code>/<code>list</code> + <code>spawn</code>.</td>
+                <td>Scalar types, loops, <code>extern fn</code>, and whichever ABI hooks your custom C shim provides.</td>
+              </tr>
+              <tr>
+                <td><strong>Rule of Thumb</strong></td>
+                <td>Use this for <strong>95%</strong> of native ecosystem packages (ML, Data, Media, PDF, GUI, Drivers).</td>
+                <td>Use this <strong>only</strong> when targeting environments without a host OS or GC.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="security">
+        <h2>10. Security Trust Model (Tier T5) &amp; Scope Boundaries</h2>
+        <ul>
+          <li><strong>Tier T5 Trusted Code:</strong> Any linked C/Rust/Zig library executes in-process with the full OS authority of the compiled binary. <code>ptr</code> handles carry raw memory authority.</li>
+          <li><strong><code>--sandbox</code> Boundary:</strong> Application-level capability filters (<code>--sandbox</code>, <code>Engine::deny_all()</code>, <code>spid3r.ini [security]</code>) govern script engines (<code>tree</code> and <code>vm</code>) — they do not sandbox compiled AOT executables. Untrusted third-party code should run as pure <code>.matrix</code> scripts inside <code>Engine::deny_all()</code> or in OS containers/seccomp/job objects.</li>
+          <li><strong>Core Language Scope:</strong> Heavy third-party ecosystems (ML, DataFrames, Redis, SSH, PDFium, Raylib, BareMetal OS) belong in external <code>spkg</code> packages — never bundled into Spid3r's core compiler/runtime repository (<code>AGENTS.md §0.2</code>).</li>
+          <li><strong>Intentionally Unsupported Directly:</strong> Passing C++ mangled symbols directly (write a tiny <code>extern "C"</code> shim), passing non-POD structs or structs &gt; 2 scalar fields by value, and calling C libraries from <code>spid3r run</code>.</li>
+        </ul>
+      </section>
+
+      <section id="compiler-map">
+        <h2>11. Compiler &amp; Toolchain Source Map</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Component</th>
+                <th>Repository Path</th>
+                <th>Responsibility</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Parser</td>
+                <td><code>src/parser/mod.rs</code></td>
+                <td>Parses <code>extern fn ...;</code>, parameter types, and trailing <code>...</code> varargs.</td>
+              </tr>
+              <tr>
+                <td>LLVM IR Codegen</td>
+                <td><code>src/native/ir.rs</code></td>
+                <td><code>declare_externs</code>, scalar/POD marshalling, <code>ffi_callback</code> thunks, <code>dl_call</code>.</td>
+              </tr>
+              <tr>
+                <td>AOT Runtime</td>
+                <td><code>src/native/rt.rs</code></td>
+                <td><code>spid3r_to_*</code>, <code>spid3r_struct_box</code>, <code>spid3r_dl_open</code>/<code>sym</code>/<code>close</code>, callback error propagation.</td>
+              </tr>
+              <tr>
+                <td>Driver &amp; Linker</td>
+                <td><code>src/native/link.rs</code></td>
+                <td>Handles <code>--link-lib</code>, <code>--allow-dlopen</code>, <code>--freestanding</code>, <code>--emit-obj</code>, <code>--sysroot</code>.</td>
+              </tr>
+              <tr>
+                <td>spkg Manifest</td>
+                <td><code>src/pkg/manifest.rs</code></td>
+                <td>Parses and validates <code>[ffi]</code> (<code>libs</code>, <code>bundled</code>, <code>runtime_libs</code>) against injection &amp; traversal.</td>
+              </tr>
+              <tr>
+                <td>Documentation</td>
+                <td><code>docs/FFI.md</code></td>
+                <td>Official concise specification of Spid3r Native FFI semantics &amp; exit codes.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      var themeBtn = document.getElementById('themeToggle');
+      if (themeBtn) {
+        themeBtn.addEventListener('click', function () {
+          var cur = document.documentElement.getAttribute('data-theme') || 'dark';
+          var next = cur === 'dark' ? 'light' : 'dark';
+          document.documentElement.setAttribute('data-theme', next);
+          try { localStorage.setItem('spid3r-dev-theme', next); } catch (_) { }
+        });
+      }
+
+      var menuBtn = document.getElementById('menuToggle');
+      var sidebar = document.getElementById('sidebar');
+      if (menuBtn && sidebar) {
+        menuBtn.addEventListener('click', function () {
+          sidebar.classList.toggle('open');
+        });
+      }
+
+      // Catalog filtering + live search
+      var searchInput = document.getElementById('catalogSearch');
+      var filterBtns = document.querySelectorAll('.filter-btn');
+      var cards = document.querySelectorAll('.domain-card');
+      var activeCat = 'all';
+
+      function applyFilter() {
+        var q = searchInput ? searchInput.value.trim().toLowerCase() : '';
+        cards.forEach(function (card) {
+          var cat = card.getAttribute('data-cat') || '';
+          var text = card.textContent.toLowerCase();
+          var catOk = activeCat === 'all' || cat === activeCat;
+          var qOk = !q || text.indexOf(q) !== -1;
+          card.classList.toggle('hidden', !(catOk && qOk));
+        });
+      }
+
+      filterBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          filterBtns.forEach(function (b) { b.classList.remove('active'); });
+          btn.classList.add('active');
+          activeCat = btn.getAttribute('data-cat') || 'all';
+          applyFilter();
+        });
+      });
+      if (searchInput) {
+        searchInput.addEventListener('input', applyFilter);
+      }
+
+      // Tabs
+      var tabBtns = document.querySelectorAll('.tab-btn');
+      var tabPanels = document.querySelectorAll('.tab-panel');
+      tabBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var id = btn.getAttribute('data-tab');
+          tabBtns.forEach(function (b) { b.classList.remove('active'); });
+          tabPanels.forEach(function (p) { p.classList.remove('active'); });
+          btn.classList.add('active');
+          var target = document.getElementById(id);
+          if (target) target.classList.add('active');
+        });
+      });
+
+      // Copy buttons
+      document.querySelectorAll('.copy-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var block = btn.closest('.code-block');
+          var pre = block ? block.querySelector('pre') : null;
+          if (!pre || !navigator.clipboard) return;
+          navigator.clipboard.writeText(pre.textContent || '').then(function () {
+            var old = btn.textContent;
+            btn.textContent = 'Copied';
+            setTimeout(function () { btn.textContent = old; }, 1200);
+          });
+        });
+      });
+
+      // Active sidebar highlight on scroll
+      var navLinks = document.querySelectorAll('.nav-link');
+      var sections = Array.from(navLinks).map(function (a) {
+        var id = a.getAttribute('href').slice(1);
+        return { link: a, el: document.getElementById(id) };
+      }).filter(function (x) { return x.el; });
+
+      window.addEventListener('scroll', function () {
+        var pos = window.scrollY + 120;
+        var current = sections[0];
+        for (var i = 0; i < sections.length; i++) {
+          if (sections[i].el.offsetTop <= pos) {
+            current = sections[i];
+          }
+        }
+        if (current) {
+          navLinks.forEach(function (l) { l.classList.remove('active'); });
+          current.link.classList.add('active');
+        }
+      }, { passive: true });
+    })();
+  </script>
+</body>
+</html>

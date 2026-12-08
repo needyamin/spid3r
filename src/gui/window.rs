@@ -2,6 +2,7 @@
 //! plus the headless `--dry-run` replay the tests assert against.
 
 use std::borrow::Cow;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -29,18 +30,35 @@ pub const DEFAULT_PAGE: &str = r#"<!doctype html>
 </body>
 </html>"#;
 
-/// Injected before any page script. Provides:
+/// Build the initialization script injected before any page script. Provides:
 /// - `window.spid3r.emit(event, payload)`: fire-and-forget event to `gui_on`
-/// - `await window.spid3r.invoke(method, args)`: async request/response RPC to `gui_ipc_handle`
-const INIT_SCRIPT: &str = r#"window.spid3r = (function () {
+/// - `await window.spid3r.invoke(method, args)`: async request/response RPC to `gui_ipc_handle*`
+/// - `window.spid3r.on(event, fn)` / `off(event[, fn])`: structured push listeners for `gui_send`
+/// - `window.spid3r.permissions.mediaCapture`: read-only capture policy status
+pub(crate) fn build_init_script(media_capture: bool) -> String {
+    let base = r#"window.spid3r = (function () {
   var nextId = 1;
   var pending = Object.create(null);
+  var listeners = Object.create(null);
   function __reply(id, ok, payload) {
     var entry = pending[id];
     if (!entry) return;
     delete pending[id];
     if (ok) entry.resolve(payload);
     else entry.reject(new Error(typeof payload === 'string' ? payload : String(payload)));
+  }
+  function __dispatch(event, payload) {
+    var key = String(event);
+    var list = listeners[key];
+    if (!list || list.length === 0) return;
+    var snapshot = list.slice();
+    for (var i = 0; i < snapshot.length; i++) {
+      try {
+        snapshot[i](payload, key);
+      } catch (e) {
+        if (typeof console !== 'undefined' && console.error) console.error(e);
+      }
+    }
   }
   return {
     emit: function (event, payload) {
@@ -64,9 +82,66 @@ const INIT_SCRIPT: &str = r#"window.spid3r = (function () {
         }
       });
     },
-    __reply: __reply
+    on: function (event, fn) {
+      if (typeof fn !== 'function') {
+        throw new TypeError('window.spid3r.on expects a callback function');
+      }
+      var key = String(event);
+      if (!listeners[key]) listeners[key] = [];
+      listeners[key].push(fn);
+      return function () {
+        var arr = listeners[key];
+        if (!arr) return;
+        var idx = arr.indexOf(fn);
+        if (idx !== -1) arr.splice(idx, 1);
+      };
+    },
+    off: function (event, fn) {
+      var key = String(event);
+      var arr = listeners[key];
+      if (!arr) return;
+      if (fn === undefined) {
+        delete listeners[key];
+        return;
+      }
+      var idx = arr.indexOf(fn);
+      if (idx !== -1) arr.splice(idx, 1);
+    },
+    permissions: Object.freeze({ mediaCapture: __MEDIA_CAPTURE__ }),
+    __reply: __reply,
+    __dispatch: __dispatch
   };
 })();"#;
+    let mut script = base.replace(
+        "__MEDIA_CAPTURE__",
+        if media_capture { "true" } else { "false" },
+    );
+    if !media_capture {
+        script.push_str(
+            r#"
+(function () {
+  if (typeof navigator !== 'undefined' && navigator.mediaDevices) {
+    var deny = function () {
+      return Promise.reject(new DOMException("Media capture disabled by host policy (launch with --media-capture to enable)", "NotAllowedError"));
+    };
+    try { navigator.mediaDevices.getUserMedia = deny; } catch (e) {}
+    try { navigator.mediaDevices.getDisplayMedia = deny; } catch (e) {}
+    try { navigator.mediaDevices.enumerateDevices = function () { return Promise.resolve([]); }; } catch (e) {}
+  }
+})();"#,
+        );
+    }
+    script
+}
+
+pub(crate) fn effective_media_capture(requested: bool, sandboxed: bool) -> bool {
+    requested && !sandboxed
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_media_capture_browser_args() -> &'static str {
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --use-fake-ui-for-media-stream"
+}
 
 /// Wakes the window's event loop when the page, a worker thread, or shutdown notifies it.
 pub enum Msg {
@@ -95,6 +170,7 @@ pub struct WindowOptions {
     pub icon: Option<String>,
     pub devtools: bool,
     pub clipboard: bool,
+    pub media_capture: bool,
     pub zoom: bool,
 }
 
@@ -117,6 +193,7 @@ impl Default for WindowOptions {
             icon: None,
             devtools: cfg!(debug_assertions),
             clipboard: true,
+            media_capture: false,
             zoom: false,
         }
     }
@@ -351,8 +428,13 @@ pub fn open(
     #[cfg(target_os = "windows")]
     let builder_base = wry::WebViewBuilder::new();
 
+    let allow_media_capture = effective_media_capture(
+        opts.media_capture,
+        crate::stdlib::sandbox_armed() || bridge::is_explicit_sandbox(),
+    );
+
     let mut builder = builder_base
-        .with_initialization_script(INIT_SCRIPT)
+        .with_initialization_script(build_init_script(allow_media_capture))
         .with_incognito(ephemeral)
         .with_devtools(opts.devtools)
         .with_clipboard(opts.clipboard)
@@ -422,6 +504,9 @@ pub fn open(
     {
         use wry::WebViewBuilderExtWindows;
         builder = builder.with_https_scheme(true);
+        if allow_media_capture {
+            builder = builder.with_additional_browser_args(windows_media_capture_browser_args());
+        }
     }
 
     // The page is served through the `spid3r://app/` custom protocol instead
@@ -905,9 +990,9 @@ fn dispatch_ipc_one(
     id: u64,
     method: &str,
     args_json: &str,
-    entry: Option<bridge::HandlerEntry>,
+    ipc_entry: Option<bridge::IpcHandlerEntry>,
 ) {
-    let Some(entry) = entry else {
+    let Some(ipc_entry) = ipc_entry else {
         let msg = format!("no IPC handler registered for '{}'", method);
         bridge::push_js(&format!(
             "window.spid3r.__reply({}, false, {});",
@@ -916,6 +1001,11 @@ fn dispatch_ipc_one(
         ));
         return;
     };
+    let entry = ipc_entry.entry;
+    let is_async = ipc_entry.mode == bridge::IpcMode::Async;
+    if is_async {
+        bridge::register_pending_ipc(id);
+    }
     let arg_val = if args_json.trim().is_empty() {
         Value::Null
     } else {
@@ -923,9 +1013,13 @@ fn dispatch_ipc_one(
     };
     let fallback_span = Span::new(Arc::from("<gui-ipc>"), 0, 0, 0);
     let span = entry.span.clone().unwrap_or(fallback_span);
-    let args = match entry.arity {
-        bridge::HandlerArity::OneArg => vec![arg_val],
-        bridge::HandlerArity::TwoArgs => vec![Value::Str(method.into()), arg_val],
+    let args = if is_async {
+        vec![Value::Int(id as i64), arg_val]
+    } else {
+        match entry.arity {
+            bridge::HandlerArity::OneArg => vec![arg_val],
+            bridge::HandlerArity::TwoArgs => vec![Value::Str(method.into()), arg_val],
+        }
     };
 
     let outcome: Result<Value, String> = match runtime {
@@ -955,6 +1049,34 @@ fn dispatch_ipc_one(
         },
     };
 
+    if is_async {
+        match outcome {
+            Ok(Value::Result(res)) => {
+                if let Err(err_v) = &**res.as_ref() {
+                    if bridge::take_pending_ipc(id) {
+                        let msg = crate::value::display_value(err_v);
+                        bridge::push_js(&format!(
+                            "window.spid3r.__reply({}, false, {});",
+                            id,
+                            bridge::json_quote(&msg)
+                        ));
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(msg) => {
+                if bridge::take_pending_ipc(id) {
+                    bridge::push_js(&format!(
+                        "window.spid3r.__reply({}, false, {});",
+                        id,
+                        bridge::json_quote(&msg)
+                    ));
+                }
+            }
+        }
+        return;
+    }
+
     match outcome {
         Ok(val) => {
             // Unwrap `Value::Result` (`ok(v)` / `err(e)`) cleanly so Spid3r handlers
@@ -964,7 +1086,8 @@ fn dispatch_ipc_one(
                     Ok(inner) => match crate::stdlib::json_write_text(inner) {
                         Ok(json) => bridge::push_js(&format!(
                             "window.spid3r.__reply({}, true, {});",
-                            id, json
+                            id,
+                            bridge::escape_js_json(&json)
                         )),
                         Err(e) => bridge::push_js(&format!(
                             "window.spid3r.__reply({}, false, {});",
@@ -985,7 +1108,11 @@ fn dispatch_ipc_one(
             }
             match crate::stdlib::json_write_text(&val) {
                 Ok(json) => {
-                    bridge::push_js(&format!("window.spid3r.__reply({}, true, {});", id, json));
+                    bridge::push_js(&format!(
+                        "window.spid3r.__reply({}, true, {});",
+                        id,
+                        bridge::escape_js_json(&json)
+                    ));
                 }
                 Err(e) => {
                     bridge::push_js(&format!(
@@ -1185,43 +1312,134 @@ impl StaticSite {
         }
     }
 
-    /// Fulfil one `spid3r://app/...` resource request.
+    /// Fulfil one `spid3r://app/...` resource request (including `/__ipc_blob/<token>`
+    /// and RFC 9110 `Range: bytes=...` `206 Partial Content` streaming).
     fn serve(&self, request: HttpRequest<Vec<u8>>) -> HttpResponse<Cow<'static, [u8]>> {
+        let range_hdr = request.headers().get("range").and_then(|v| v.to_str().ok());
         let path = request.uri().path();
         let Some(rel) = percent_decode(path) else {
             return Self::text_response(400, "bad request: malformed percent-encoding");
         };
         let rel = rel.trim_start_matches('/');
+        if let Some(token) = rel.strip_prefix("__ipc_blob/") {
+            return Self::serve_blob(token, range_hdr);
+        }
         // The bare `/` page is the entry document (or the built-in page).
         if rel.is_empty() {
             match &self.entry {
-                Some(entry) => return self.serve_path(entry),
+                Some(entry) => return self.serve_path(entry, range_hdr),
                 None => return Self::html_response(DEFAULT_PAGE),
             }
         }
-        self.serve_path(rel)
+        self.serve_path(rel, range_hdr)
+    }
+
+    fn serve_blob(token: &str, range_hdr: Option<&str>) -> HttpResponse<Cow<'static, [u8]>> {
+        let Some((bytes, mime)) = bridge::get_blob(token) else {
+            return Self::text_response(404, "not found");
+        };
+        Self::serve_slice(bytes.as_slice(), &mime, Some("no-store"), range_hdr)
+    }
+
+    fn serve_slice(
+        bytes: &[u8],
+        ctype: &str,
+        cache_ctrl: Option<&str>,
+        range_hdr: Option<&str>,
+    ) -> HttpResponse<Cow<'static, [u8]>> {
+        let total = bytes.len() as u64;
+        let range = range_hdr
+            .map(|h| parse_byte_range(h, total))
+            .unwrap_or(RangeResult::None);
+        match range {
+            RangeResult::Satisfiable {
+                start,
+                end,
+                open_ended,
+            } => {
+                let cap = if open_ended {
+                    MAX_OPEN_RANGE_CHUNK
+                } else {
+                    MAX_EXPLICIT_RANGE_CHUNK
+                };
+                let want_len = (end - start + 1).min(cap);
+                let s = start as usize;
+                let e = (start + want_len) as usize;
+                let slice = &bytes[s..e];
+                let actual_end = if slice.is_empty() {
+                    start
+                } else {
+                    start + (slice.len() as u64) - 1
+                };
+                let mut b = HttpResponse::builder()
+                    .status(206)
+                    .header("Content-Type", ctype)
+                    .header("Accept-Ranges", "bytes")
+                    .header(
+                        "Content-Range",
+                        format!("bytes {}-{}/{}", start, actual_end, total),
+                    )
+                    .header("Content-Length", slice.len().to_string());
+                if let Some(cc) = cache_ctrl {
+                    b = b.header("Cache-Control", cc);
+                }
+                b.body(Cow::Owned(slice.to_vec()))
+                    .expect("static response builder")
+            }
+            RangeResult::Unsatisfiable => Self::unsatisfiable_range_response(total, cache_ctrl),
+            RangeResult::None => {
+                let mut b = HttpResponse::builder()
+                    .status(200)
+                    .header("Content-Type", ctype)
+                    .header("Accept-Ranges", "bytes")
+                    .header("Content-Length", total.to_string());
+                if let Some(cc) = cache_ctrl {
+                    b = b.header("Cache-Control", cc);
+                }
+                b.body(Cow::Owned(bytes.to_vec()))
+                    .expect("static response builder")
+            }
+        }
+    }
+
+    fn unsatisfiable_range_response(
+        total: u64,
+        cache_ctrl: Option<&str>,
+    ) -> HttpResponse<Cow<'static, [u8]>> {
+        let mut b = HttpResponse::builder()
+            .status(416)
+            .header("Content-Type", "text/plain; charset=utf-8")
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Range", format!("bytes */{}", total))
+            .header("Content-Length", "0");
+        if let Some(cc) = cache_ctrl {
+            b = b.header("Cache-Control", cc);
+        }
+        b.body(Cow::Borrowed(b"" as &[u8]))
+            .expect("static response builder")
     }
 
     /// Resolve one request against the embedded payload, then the disk root.
-    fn serve_path(&self, rel: &str) -> HttpResponse<Cow<'static, [u8]>> {
+    fn serve_path(&self, rel: &str, range_hdr: Option<&str>) -> HttpResponse<Cow<'static, [u8]>> {
         if let Some(files) = &self.files {
             return match files.get(rel) {
-                Some(bytes) => HttpResponse::builder()
-                    .status(200)
-                    .header("Content-Type", content_type(rel))
-                    .body(Cow::Owned(bytes.clone()))
-                    .expect("static response builder"),
+                Some(bytes) => Self::serve_slice(bytes, content_type(rel), None, range_hdr),
                 None => Self::text_response(404, "not found"),
             };
         }
         match &self.root {
-            Some(root) => self.serve_file(root, rel),
+            Some(root) => self.serve_file(root, rel, range_hdr),
             None => Self::text_response(404, "not found"),
         }
     }
 
-    /// Read one file under `root`, rejecting anything that escapes it.
-    fn serve_file(&self, root: &Path, rel: &str) -> HttpResponse<Cow<'static, [u8]>> {
+    /// Read one file (or byte range via `File::seek`) under `root`, rejecting anything that escapes it.
+    fn serve_file(
+        &self,
+        root: &Path,
+        rel: &str,
+        range_hdr: Option<&str>,
+    ) -> HttpResponse<Cow<'static, [u8]>> {
         if rel.split('/').any(|seg| seg == "..") {
             return Self::text_response(403, "forbidden");
         }
@@ -1232,13 +1450,71 @@ impl StaticSite {
         if !canonical.starts_with(root) {
             return Self::text_response(403, "forbidden");
         }
-        match std::fs::read(&canonical) {
-            Ok(bytes) => HttpResponse::builder()
-                .status(200)
-                .header("Content-Type", content_type(rel))
-                .body(Cow::Owned(bytes))
-                .expect("static response builder"),
-            Err(_) => Self::text_response(404, "not found"),
+        let Ok(mut file) = std::fs::File::open(&canonical) else {
+            return Self::text_response(404, "not found");
+        };
+        let Ok(meta) = file.metadata() else {
+            return Self::text_response(404, "not found");
+        };
+        if !meta.is_file() {
+            return Self::text_response(404, "not found");
+        }
+        let total = meta.len();
+        let ctype = content_type(rel);
+        let range = range_hdr
+            .map(|h| parse_byte_range(h, total))
+            .unwrap_or(RangeResult::None);
+
+        match range {
+            RangeResult::Satisfiable {
+                start,
+                end,
+                open_ended,
+            } => {
+                let cap = if open_ended {
+                    MAX_OPEN_RANGE_CHUNK
+                } else {
+                    MAX_EXPLICIT_RANGE_CHUNK
+                };
+                let want_len = (end - start + 1).min(cap);
+                if file.seek(SeekFrom::Start(start)).is_err() {
+                    return Self::text_response(500, "internal read error");
+                }
+                let mut buf = Vec::with_capacity(want_len as usize);
+                if file.take(want_len).read_to_end(&mut buf).is_err() {
+                    return Self::text_response(500, "internal read error");
+                }
+                let actual_end = if buf.is_empty() {
+                    start
+                } else {
+                    start + (buf.len() as u64) - 1
+                };
+                HttpResponse::builder()
+                    .status(206)
+                    .header("Content-Type", ctype)
+                    .header("Accept-Ranges", "bytes")
+                    .header(
+                        "Content-Range",
+                        format!("bytes {}-{}/{}", start, actual_end, total),
+                    )
+                    .header("Content-Length", buf.len().to_string())
+                    .body(Cow::Owned(buf))
+                    .expect("static response builder")
+            }
+            RangeResult::Unsatisfiable => Self::unsatisfiable_range_response(total, None),
+            RangeResult::None => {
+                let mut buf = Vec::with_capacity(total.min(16 * 1024 * 1024) as usize);
+                if file.read_to_end(&mut buf).is_err() {
+                    return Self::text_response(404, "not found");
+                }
+                HttpResponse::builder()
+                    .status(200)
+                    .header("Content-Type", ctype)
+                    .header("Accept-Ranges", "bytes")
+                    .header("Content-Length", buf.len().to_string())
+                    .body(Cow::Owned(buf))
+                    .expect("static response builder")
+            }
         }
     }
 
@@ -1256,6 +1532,80 @@ impl StaticSite {
             .header("Content-Type", "text/plain; charset=utf-8")
             .body(Cow::Borrowed(text.as_bytes()))
             .expect("static response builder")
+    }
+}
+
+const MAX_OPEN_RANGE_CHUNK: u64 = 4 * 1024 * 1024;
+const MAX_EXPLICIT_RANGE_CHUNK: u64 = 32 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum RangeResult {
+    None,
+    Satisfiable {
+        start: u64,
+        end: u64,
+        open_ended: bool,
+    },
+    Unsatisfiable,
+}
+
+fn parse_byte_range(header: &str, total: u64) -> RangeResult {
+    let trimmed = header.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+        return RangeResult::None;
+    }
+    let spec = trimmed[6..].trim();
+    if spec.is_empty() || spec.contains(',') {
+        return RangeResult::None;
+    }
+    if total == 0 {
+        return RangeResult::Unsatisfiable;
+    }
+    let Some((start_s, end_s)) = spec.split_once('-') else {
+        return RangeResult::None;
+    };
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    if start_s.is_empty() && end_s.is_empty() {
+        return RangeResult::None;
+    }
+    if start_s.is_empty() {
+        let Ok(suffix) = end_s.parse::<u64>() else {
+            return RangeResult::None;
+        };
+        if suffix == 0 {
+            return RangeResult::Unsatisfiable;
+        }
+        let start = total.saturating_sub(suffix);
+        return RangeResult::Satisfiable {
+            start,
+            end: total - 1,
+            open_ended: false,
+        };
+    }
+    let Ok(start) = start_s.parse::<u64>() else {
+        return RangeResult::None;
+    };
+    if start >= total {
+        return RangeResult::Unsatisfiable;
+    }
+    if end_s.is_empty() {
+        return RangeResult::Satisfiable {
+            start,
+            end: total - 1,
+            open_ended: true,
+        };
+    }
+    let Ok(end_raw) = end_s.parse::<u64>() else {
+        return RangeResult::None;
+    };
+    if start > end_raw {
+        return RangeResult::Unsatisfiable;
+    }
+    RangeResult::Satisfiable {
+        start,
+        end: end_raw.min(total - 1),
+        open_ended: false,
     }
 }
 
@@ -1493,6 +1843,118 @@ mod tests {
                 .unwrap();
             self.serve(request)
         }
+
+        fn serve_request_with_range(
+            &self,
+            path: &str,
+            range: &str,
+        ) -> HttpResponse<Cow<'static, [u8]>> {
+            let request = HttpRequest::builder()
+                .uri(format!("spid3r://app{}", path))
+                .header("Range", range)
+                .body(Vec::new())
+                .unwrap();
+            self.serve(request)
+        }
+    }
+
+    #[test]
+    fn serve_file_supports_http_206_range_and_416_without_full_read() {
+        let base = std::env::temp_dir().join(format!("spid3r_gui_range_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("index.html"), "<h1>range</h1>").unwrap();
+        std::fs::write(base.join("clip.mp4"), b"0123456789ABCDEF").unwrap();
+        std::fs::write(base.join("empty.bin"), b"").unwrap();
+
+        let site = StaticSite::from_html_path(base.join("index.html").to_str().unwrap()).unwrap();
+
+        let full = site.serve_request("/clip.mp4");
+        assert_eq!(full.status(), 200);
+        assert_eq!(full.headers().get("Accept-Ranges").unwrap(), "bytes");
+        assert_eq!(full.headers().get("Content-Type").unwrap(), "video/mp4");
+        assert_eq!(full.body().as_ref(), b"0123456789ABCDEF");
+
+        let r1 = site.serve_request_with_range("/clip.mp4", "bytes=0-4");
+        assert_eq!(r1.status(), 206);
+        assert_eq!(r1.headers().get("Content-Range").unwrap(), "bytes 0-4/16");
+        assert_eq!(r1.headers().get("Accept-Ranges").unwrap(), "bytes");
+        assert_eq!(r1.body().as_ref(), b"01234");
+
+        let r2 = site.serve_request_with_range("/clip.mp4", "bytes=5-");
+        assert_eq!(r2.status(), 206);
+        assert_eq!(r2.headers().get("Content-Range").unwrap(), "bytes 5-15/16");
+        assert_eq!(r2.body().as_ref(), b"56789ABCDEF");
+
+        let r3 = site.serve_request_with_range("/clip.mp4", "bytes=-4");
+        assert_eq!(r3.status(), 206);
+        assert_eq!(r3.headers().get("Content-Range").unwrap(), "bytes 12-15/16");
+        assert_eq!(r3.body().as_ref(), b"CDEF");
+
+        let r4 = site.serve_request_with_range("/clip.mp4", "bytes=10-9999");
+        assert_eq!(r4.status(), 206);
+        assert_eq!(r4.headers().get("Content-Range").unwrap(), "bytes 10-15/16");
+        assert_eq!(r4.body().as_ref(), b"ABCDEF");
+
+        let bad = site.serve_request_with_range("/clip.mp4", "bytes=999-1000");
+        assert_eq!(bad.status(), 416);
+        assert_eq!(bad.headers().get("Content-Range").unwrap(), "bytes */16");
+        assert_eq!(bad.headers().get("Accept-Ranges").unwrap(), "bytes");
+
+        let empty_r = site.serve_request_with_range("/empty.bin", "bytes=0-0");
+        assert_eq!(empty_r.status(), 416);
+        assert_eq!(empty_r.headers().get("Content-Range").unwrap(), "bytes */0");
+
+        assert_eq!(
+            site.serve_request_with_range("/../secret.txt", "bytes=0-1")
+                .status(),
+            403
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn serve_ipc_blob_supports_mime_range_and_delete() {
+        let _serial = bridge::test_lock();
+        bridge::reset();
+        let site = StaticSite::builtin();
+        let url = bridge::put_blob(b"BLOBDATA0123".to_vec(), "video/webm".to_string()).unwrap();
+
+        let full = site.serve_request(&url);
+        assert_eq!(full.status(), 200);
+        assert_eq!(full.headers().get("Content-Type").unwrap(), "video/webm");
+        assert_eq!(full.headers().get("Cache-Control").unwrap(), "no-store");
+        assert_eq!(full.headers().get("Accept-Ranges").unwrap(), "bytes");
+        assert_eq!(full.body().as_ref(), b"BLOBDATA0123");
+
+        let part = site.serve_request_with_range(&url, "bytes=4-7");
+        assert_eq!(part.status(), 206);
+        assert_eq!(part.headers().get("Content-Range").unwrap(), "bytes 4-7/12");
+        assert_eq!(part.body().as_ref(), b"DATA");
+
+        assert!(bridge::delete_blob(&url).unwrap());
+        assert_eq!(site.serve_request(&url).status(), 404);
+        bridge::reset();
+    }
+
+    #[test]
+    fn init_script_and_media_capture_policy_respect_sandbox() {
+        let disabled = build_init_script(false);
+        assert!(disabled.contains("on: function"));
+        assert!(disabled.contains("off: function"));
+        assert!(disabled.contains("__dispatch"));
+        assert!(disabled.contains("mediaCapture: false"));
+        assert!(disabled.contains("NotAllowedError"));
+        assert!(disabled.contains("getUserMedia"));
+
+        let enabled = build_init_script(true);
+        assert!(enabled.contains("mediaCapture: true"));
+        assert!(!enabled.contains("NotAllowedError"));
+
+        assert!(!effective_media_capture(false, false));
+        assert!(!effective_media_capture(true, true));
+        assert!(effective_media_capture(true, false));
+        assert!(windows_media_capture_browser_args().contains("--use-fake-ui-for-media-stream"));
     }
 
     #[test]

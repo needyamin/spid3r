@@ -116,7 +116,13 @@ The built-in page contains `<div id="spid3r-root">`, the element
 | `gui_set_html(html)` | Set `#spid3r-root`'s content (JSON-quoted into the JS command). |
 | `gui_on(event, handler)` | Call `handler(event, payload)` (or `handler(payload)` when `handler` takes 1 parameter) for every `event` the page emits. Re-registering replaces. Handlers taking 0 or >= 3 required parameters are rejected at registration. Parameters the handler does not read never trigger the unused-parameter lint; prefixing unused parameters with `_` also works. |
 | `gui_emit(event, payload)` | Queue an event as if the page emitted it (program-driven UI updates; also how tests drive handlers). |
-| `gui_ipc_handle(method, handler)` | Register a bidirectional RPC handler invoked from JS via `await window.spid3r.invoke(method, args)`. Accepts a 1-arg `(args)` or 2-arg `(method, args)` handler; returning `ok(v)` or a plain value resolves the JS Promise with JSON, while `err(msg)` or throwing rejects it. |
+| `gui_ipc_handle(method, handler)` | Register a synchronous bidirectional RPC handler invoked from JS via `await window.spid3r.invoke(method, args)`. Accepts a 1-arg `(args)` or 2-arg `(method, args)` handler; returning `ok(v)` or a plain value resolves the JS Promise with JSON, while `err(msg)` or throwing rejects it. |
+| `gui_ipc_handle_async(method, handler)` | Register a deferred async RPC handler `(req_id, args)` so background `spawn` tasks can settle `window.spid3r.invoke` later via `gui_ipc_reply(req_id, value)` or `gui_ipc_reject(req_id, msg)`. Throwing or returning `err(msg)` synchronously auto-rejects if still pending. |
+| `gui_ipc_reply(req_id, value)` | Settle a pending `gui_ipc_handle_async` call (serializes plain values/unwraps `ok`/`err` to JSON and escapes `U+2028`/`U+2029`); returns `true` once and `false` if already settled or unknown. |
+| `gui_ipc_reject(req_id, message)` | Reject a pending `gui_ipc_handle_async` call with `message`; returns `true` once and `false` if already settled or unknown. |
+| `gui_send(event, value)` | Push a JSON-serialized structured value to page listeners subscribed via `window.spid3r.on(event, fn)` / `off(event[, fn])`. |
+| `gui_blob_put(bytes_or_str[, mime])` | Store an in-memory binary/string payload (caps: 64 MiB single, 128 MiB total, 256 blobs) served on-demand over `spid3r://app/__ipc_blob/<token>` (and `https://spid3r.app/__ipc_blob/<token>` on Windows WebView2) with `Cache-Control: no-store` and `206` Range support; returns `ok(url_path)`. |
+| `gui_blob_delete(url_path)` | Delete an in-memory blob created by `gui_blob_put`; returns `ok(true)` if removed or `ok(false)` if absent. |
 | `gui_title(text)` | Window title (read when the window opens and applied live; default `spid3r gui`). |
 | `gui_icon(path)` | Set the window & taskbar icon from a `.ico` or `.png` file (disk path or embedded `--payload` entry). |
 | `gui_size(w, h)` | Set logical window size (default `920×640`). |
@@ -147,8 +153,7 @@ The 8 OS desktop controls (`gui_clipboard_*`, `gui_open_url`, `gui_*_dialog`, `g
 
 CLI window options on `spid3r gui` (or `sp gui`): `--icon <path>`, `--width <px>`,
 `--height <px>`, `--min-size <WxH>`, `--maximized`, `--fullscreen`,
-`--theme <light|dark|system>`, `--bg-color <#hex>`, `--devtools`,
-`--clipboard` / `--no-clipboard`, and `--zoom`.
+`--theme <light|dark|system>`, `--bg-color <#hex>`, `--devtools`, `--clipboard` / `--no-clipboard`, `--media-capture` / `--no-media-capture` (camera/mic/display capture permission, default off and auto-denied under `--sandbox`), and `--zoom`. Both `spid3r://app/` disk assets (`File::seek`) and `/__ipc_blob/<token>` blobs honor RFC 9110 `Range: bytes=...` (`206 Partial Content` / `416`) so large local media seeks without loading whole files into RAM.
 
 Window lifecycle events dispatched to `gui_on(...)` when registered:
 `ready`, `before_close` / `close` (opt-in cancellation via `gui_cancel_close()`),

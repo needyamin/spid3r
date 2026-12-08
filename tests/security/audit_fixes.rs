@@ -669,7 +669,7 @@ fn aud_t_07_all_254_builtins_panic_free_under_sandbox_and_bad_args() {
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     let defs = builtin_defs();
-    assert_eq!(defs.len(), 280, "expected 280 builtin natives");
+    assert_eq!(defs.len(), 309, "expected 309 builtin natives");
     let ctx = NativeCtx {
         sched: Scheduler::shared(),
     };

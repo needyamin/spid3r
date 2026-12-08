@@ -9,10 +9,10 @@ Standard library natives signal failure in one of three documented ways:
 
 | Failure mode | Meaning | Builtins |
 |---|---|---|
-| **`result`** (`ok(v)` / `err(msg)`) | Expected operational, filesystem, process, network, database, or binary-decoding failure that callers handle explicitly (`.is_ok()`, `.unwrap()`, `.unwrap_or(...)`). | **Files & env:** `read_file`, `write_file`, `write_file_atomic`, `read_bytes`, `write_bytes`, `rename`, `copy_file`, `file_size`, `file_mtime`, `fs_stat`, `list_dir`, `file_delete`, `remove_file`, `dir_create`, `dir_remove`, `cwd`, `exe_path`, `chdir`, `env_set`, `file_open`..`file_close` · **Process & entropy:** `spawn_process`, `exec_capture`, `exec_shell`, `random_bytes` · **Codecs & compression:** `read_csv`, `parse_csv`, `deflate`, `inflate`, `gzip_compress`, `gunzip`, `zlib_compress`, `unzlib`, `zip_list`, `zip_read`, `msgpack_decode`, `cbor_decode`, `pb_decode`, `png_decode`, `wav_decode`, `tz_info`, `jwt_verify`, `bytes.to_string` · **Network & DB:** `tcp_*`, `udp_*`, `http_*`, `ws_*`, `db_*`, `smtp_*`, `ftp_*` |
+| **`result`** (`ok(v)` / `err(msg)`) | Expected operational, filesystem, process, network, database, or binary-decoding failure that callers handle explicitly (`.is_ok()`, `.unwrap()`, `.unwrap_or(...)`). | **Files & env:** `read_file`, `write_file`, `write_file_atomic`, `read_bytes`, `write_bytes`, `rename`, `copy_file`, `file_size`, `file_mtime`, `fs_stat`, `list_dir`, `file_delete`, `remove_file`, `dir_create`, `dir_remove`, `cwd`, `exe_path`, `chdir`, `env_set`, `file_open`..`file_close`, `fs_watch`..`fs_watch_close` · **Process & entropy:** `spawn_process`, `exec_capture`, `exec_shell`, `proc_spawn`..`proc_close`, `random_bytes` · **Codecs & compression:** `read_csv`, `parse_csv`, `deflate`, `inflate`, `gzip_compress`, `gunzip`, `zlib_compress`, `unzlib`, `zip_list`, `zip_read`, `msgpack_decode`, `cbor_decode`, `pb_decode`, `png_decode`, `wav_decode`, `tz_info`, `jwt_verify`, `bytes.to_string` · **Network & DB:** `tcp_*`, `udp_*`, `http_*`, `ws_*`, `db_*`, `smtp_*`, `ftp_*` |
 | **`option`** (`some(v)` / `none`) | Lookup or non-blocking probe with a normal "absent" outcome (`.is_some()`, `.unwrap()`, `.unwrap_or(...)`). | `env`, `regex_find`, `channel.try_recv` |
 | **`throws`** (catchable via `try`/`catch`) | Programmer error, invalid text/syntax/pattern/encoding, missing map key, arity/type mismatch, or security policy denial. | `json_parse`, `json_write`, `toml_parse`, `int`, `float`, `base64_decode`, `base64_url_decode`, `hex_decode`, `base32_decode`, `regex_match`, `regex_find` (bad pattern), `regex_replace` (bad pattern), `clamp`, `jwt_sign` (empty secret), `assert`, `assert_eq`, `map.get` / `m["k"]` (missing key), wrong argument count/type |
-| **`infallible`** | Always returns a plain value for valid argument types. | `bytes.to_hex`, `is_dir`, `is_file`, `file_exists`, `sha256`, `sha512`, `now`, `now_ms`, `now_us`, `now_ns`, `unix_time`, `unix_ms`, `path_join`, `basename`, `dirname`, `path_ext` |
+| **`infallible`** | Always returns a plain value for valid argument types. | `bytes.to_hex`, `is_dir`, `is_file`, `file_exists`, `sha256`, `sha384`, `sha512`, `hmac_sha256`, `hmac_sha512`, `now`, `now_ms`, `now_us`, `now_ns`, `unix_time`, `unix_ms`, `path_join`, `basename`, `dirname`, `path_ext` |
 
 `spid3r check` warns (`result-in-string`) when a `Result` or `Option` is concatenated directly with a `string` via `+` (e.g. `cwd() + "/foo"`, which would otherwise format `"ok(...)/foo"`) or passed directly to `len(...)`. `spid3r doc --json` also emits a `"failure_mode"` field on extracted `.matrix` functions and methods (`"result"`, `"option"`, `"throws"`, `"result|throws"`, `"option|throws"`, or `"infallible"`).
 
@@ -83,6 +83,9 @@ For large or binary files that should not be buffered whole, `src/stdlib/file.rs
 | `file_lock(id[, exclusive])` | Acquire an OS file lock (`exclusive` defaults to `true`; `LockFileEx` on Windows, `flock` on Unix); returns `ok(true)`. |
 | `file_unlock(id)` | Release an OS file lock; returns `ok(true)`. |
 | `file_close(id)` | Close an open file handle; returns `ok(true)`. |
+| `fs_watch(path[, opts])` | Start a directory change watcher (`ReadDirectoryChangesW` on Windows, `inotify` on Linux, `kqueue` on macOS/BSD; `err(...)` on `wasm32`); options map `{recursive: bool = true, ignore: list<string> = [".git", "target", "node_modules"], debounce_ms: int = 0}`; max `64` open watchers; returns `ok(watch_id)`. Enforces `Capability::FileSystem`, `security.basedir`, and reserved DOS device rejection. |
+| `fs_watch_poll(h[, timeout_ms])` | Block (YamGC-quiescent via `enter_blocked`) up to `timeout_ms` (`null`/omitted = wait until events or close; `0` = non-blocking) for normalized events `{kind, path, rel, old_path, ts_ms}` (`"create"`, `"modify"`, `"remove"`, `"rename"`); returns `ok(list)` (`ok([])` on timeout or close wake). |
+| `fs_watch_close(h)` | Close watcher handle `h`, wake blocked pollers, cancel OS I/O cleanly, and join the watcher thread; returns `ok(true)`. |
 
 Higher-level wrappers (`FileInfo`, `walk_dir`, `glob`, `temp_dir`, `temp_file`, and streaming `FileLines` / `file_lines(path)`) live in `import "fs";` (`stdlib/fs.matrix`).
 
@@ -124,6 +127,14 @@ name, not an extension (`path_ext(".gitignore")` = `""`).
 | `spawn_process(cmd, args[, opts])` | Process | Run an external command (`argv` passed directly, no shell). By default waits for completion (synchronous) and returns `ok(exit_code)` / `err(msg)`. The optional `opts` map accepts `hidden` (bool, Windows `CREATE_NO_WINDOW`), `detached` (bool: when `true`, spawns without waiting and returns `ok(pid)` immediately), `cwd` (string), and `env` (map of strings). |
 | `exec_capture(cmd, args, stdin_text)` | Process | Run a command directly (no shell — argv is passed verbatim to the OS; invoke executables or `.bat` scripts directly with separate `args` rather than passing a combined string to `cmd /c`). `stdin_text` is written to stdin (`null` closes stdin immediately). Returns `ok(map("code", exit_code, "stdout", stdout_str, "stderr", stderr_str))` or `err(msg)`. Each pipe is capped at 64 MiB. |
 | `exec_shell(cmdline[, stdin_text])` | Process | Execute a shell command line (`cmd.exe /D /S /C` on Windows preserving quotes verbatim; `/bin/sh -c` on Unix). Returns the same `ok({"code", "stdout", "stderr"})` / `err(msg)` map as `exec_capture`. |
+| `os_name()` / `os_arch()` / `os_hostname()` | OS Identity | Return host OS name (`"windows"`, `"linux"`, `"macos"`, `"wasm"`), architecture (`"x86_64"`, `"aarch64"`, etc.), and hostname (`string`; `""` on `wasm32`). |
+| `os_pid()` / `os_cpu_count()` | OS Identity | Return current process ID (`int`) and logical CPU parallelism (`int >= 1`). |
+| `proc_spawn(cmd, args[, opts])` | Piped Process | Start a long-lived child process with piped `stdin`/`stdout`/`stderr` and dedicated background reader threads (capped at `256` open handles, `64 MiB` buffered per stream); returns `ok(proc_id)` / `err(msg)`. Optional `opts`: `cwd` (`security.basedir`-checked), `env` (map), `clear_env` (bool), `hidden` (bool, Windows `CREATE_NO_WINDOW`), `merge_stderr` (bool). Enforces `--sandbox` and `security.deny_process` (`err(...)` on `wasm32`). |
+| `proc_write(h, str_or_bytes)` / `proc_close_stdin(h)` | Piped Process | Write string or `bytes` to child stdin (`ok(bytes_written)`), or close stdin (`ok(true)`) so the child observes EOF. |
+| `proc_read(h, max_bytes[, timeout_ms])` / `proc_read_err(h, max_bytes[, timeout_ms])` | Piped Process | Read up to `max_bytes` from child `stdout` / `stderr` (`ok(bytes)` — empty `bytes` at EOF, `err(...timed out...)` on timeout). `proc_read_err` returns empty `bytes` immediately when `merge_stderr: true`. |
+| `proc_read_line(h[, timeout_ms])` | Piped Process | Read one `\n` / `\r\n`-terminated line from child `stdout` without over-consuming bytes past `\n` (LSP/JSON-RPC safe); returns `ok(string)`, `ok(null)` at EOF, or `err(...timed out...)`. |
+| `proc_try_wait(h)` / `proc_wait(h[, timeout_ms])` | Piped Process | Non-blocking (`ok(null)` while running, `ok(code)` when exited) or blocking wait (`ok(code)` / `err(...timed out...)`) yielding cleanly to YamGC while parked. |
+| `proc_kill(h)` / `proc_pid(h)` / `proc_close(h)` | Piped Process | Terminate and reap child (`ok(true)`), read child OS PID (`ok(pid)`), or close streams/handle and reap if still alive (`ok(true)` — zero zombies). |
 | `yield()` | Scheduler | Cooperatively yield the current task to the scheduler. |
 | `task_count()` | Number of live scheduler tasks. |
 | `task.cancel()` (task method) | Request cancellation: the task stops at its next cancellation point (instruction boundary in the VM, statement boundary in the tree engine, loop poll every 2048 iterations in the native backend, or a channel wait) and its result becomes the error "task cancelled". Returns `true` when the request was accepted (the task was still running), `false` when it had already finished. `task.status()` reports `"cancelled"`. |
@@ -190,6 +201,7 @@ rather than an infinity or a panic.
 | Function | Description |
 |---|---|
 | `sha256(s)` | SHA-256 (FIPS 180-4) of the UTF-8 bytes of `s`, lowercase hex — the same implementation the package layer uses to verify dependencies. |
+| `sha384(s)` | SHA-384 (FIPS 180-4) of `s` (string or `bytes`), returning 96 lowercase hex characters. |
 | `sha512(s)` | SHA-512 (FIPS 180-4) of the UTF-8 bytes of `s`, lowercase hex. `s` may be a string or `bytes`. Also the hash Ed25519 is built on. |
 | `ed25519_keypair(seed)` | RFC 8032 Ed25519 keypair from a 32-byte hex seed; with no argument the seed comes from the OS entropy source. Returns `{ "public": hex64, "secret": hex128 }` (`secret = seed \|\| public`). |
 | `ed25519_sign(secret_hex, msg)` | RFC 8032 Ed25519 signature of `msg` (string or `bytes`) under a 64-byte hex secret key; returns 128 lowercase hex chars. |
@@ -202,7 +214,9 @@ hostile environments. Verification is strict: it rejects non-canonical `S`
 values (`S >= L`, closing the `S + L` malleability class) and small-order
 public keys (order 1/2/4/8), which is stricter than RFC 8032.
 | `hmac_sha256(key, msg)` | RFC 2104 HMAC-SHA256 of `msg` under `key`, lowercase hex, over the standard 64-byte block. |
+| `hmac_sha512(key, msg)` | RFC 2104 HMAC-SHA512 of `msg` under `key` (string or `bytes`), lowercase hex, over the 128-byte block. |
 | `pbkdf2_sha256(password, salt, iterations)` | PBKDF2-HMAC-SHA256 (RFC 8018), 32-byte key as lowercase hex. `salt` is a string or bytes; `iterations` clamped to 1..=10_000_000. The primitive for password storage: store `(salt, iterations, hash)`. |
+| `hkdf_sha256(ikm, salt, info, len)` | RFC 5869 HKDF-SHA256 key derivation (`salt`/`info` accept `null`, `string`, or `bytes`; `len` in `1..=8160`); returns `ok(bytes)` / `err(msg)` and wipes temporary key buffers. |
 | `bcrypt_hash(password, cost=10)` | OpenBSD bcrypt password hash string (`$2b$...`). Cost must be 4..=18. |
 | `bcrypt_verify(password, hash)` | Constant-time verification of password against bcrypt hash (`bool`). |
 | `argon2(password, salt, time_cost, mem_cost_kib, parallelism, variant, key_len)` | Argon2 password hashing (RFC 9106); `variant` is `"i"`, `"d"`, or `"id"` (the aliases `"argon2i"`/`"argon2d"`/`"argon2id"` are accepted too). Returns lowercase hex string. |
@@ -299,10 +313,13 @@ Built directly on `std::net` with zero third-party dependencies. Sockets are rep
 | `tcp_listen(addr)` | Bind a TCP listener (`ok(listener_id)` / `err(msg)`). Use `"127.0.0.1:0"` to pick a free port. |
 | `tcp_accept(listener_id)` | Accept an incoming connection (`ok(conn_id)` / `err(msg)`). Blocks until a client connects. |
 | `tcp_accept_timeout(listener_id, timeout_ms)` | Bounded accept: `ok(conn_id)`, `null` when nothing connected before the deadline, or `err(msg)`. The listener is briefly non-blocking and restored afterwards. A server loop should use this rather than `tcp_accept`: a blocked `accept` cannot be interrupted reliably (closing the listener to wake it is best-effort, and failed on Windows), so polling gives shutdown a bound the loop owns. |
-| `tcp_connect(addr)` | Connect to a remote TCP host (`ok(conn_id)` / `err(msg)`). |
+| `tcp_connect(addr[, timeout_ms])` | Connect to a remote TCP host (`ok(conn_id)` / `err(msg)`), with optional positive `timeout_ms` connect deadline (default 10s). |
 | `tcp_read(conn_id, max_bytes)` | Read up to `max_bytes` (`ok(text)`). Returns `ok("")` on peer close. |
+| `tcp_read_bytes(conn_id, max_bytes)` | Read up to `max_bytes` raw bytes without UTF-8 lossy replacement (`ok(bytes)`); empty `bytes()` on peer close. |
 | `tcp_write(conn_id, text)` | Write UTF-8 string data (`ok(bytes_written)` / `err(msg)`). |
 | `tcp_close(handle)` | Close a connection or listener; returns `true` if handle was open. |
+| `tcp_shutdown(conn_id, how)` | Half-close `"read"`, `"write"`, or `"both"` direction (`ok(null)` / `err(msg)`). |
+| `tcp_set_nodelay(conn_id, on)` | Enable/disable `TCP_NODELAY` (`ok(null)` / `err(msg)`). |
 | `tcp_local_addr(handle)` | Bound local address string (`ok("127.0.0.1:port")`). |
 | `tcp_peer_addr(conn_id)` | Peer remote address string (`ok("ip:port")`). |
 | `tcp_set_timeout(conn_id, ms)` | Set socket read/write timeout in milliseconds (`0` disables). |
@@ -312,10 +329,13 @@ Built directly on `std::net` with zero third-party dependencies. Sockets are rep
 | `tcp_recv_to_file(conn_id, path)` | Stream the connection to a file until the peer closes; `ok(bytes_written)`. The bytes never pass through a Spid3r string, so a binary download is byte-exact (`tcp_read` is UTF-8 **lossy** and would replace `0x80`/`0xFF` with U+FFFD). A partial file is left on a read error, deliberately. |
 | `tcp_send_file(conn_id, path)` | Stream a file to the connection; `ok(bytes_written)`. Leaves the handle open — the caller closes it (FIN is what an FTP data connection needs). |
 | `tcp_poll([conn_ids], timeout_ms)` | Readiness wait: blocks until at least one listed connection is readable/writable or the timeout expires (`0` = do not wait); returns `ok(map("readable", [...], "writable", [...]))` with connection ids. Backed by the platform readiness call (`WSAPoll` on Windows, `poll(2)` on Unix) — the OS wakes the caller the moment a socket is ready, and nothing is read ahead. A probe-loop fallback covers a failed platform call. |
+| `dns_lookup(host)` | Resolve hostname to deduplicated deterministic list of IP strings (`ok([ip, ...])` / `err(msg)`). Enforces `--sandbox` / `deny_network` (`err` on `wasm32`). |
 | `udp_bind(addr)` | Bind a UDP socket (`port 0` = ephemeral); returns `ok(handle)`. |
 | `udp_local_addr(handle)` | Local address string (`ok("ip:port")`). |
-| `udp_send_to(handle, addr, text)` | Send one datagram (UTF-8 bytes of `text`); `ok(bytes_written)`. |
+| `udp_send_to(handle, addr, data)` | Send one datagram (`string` UTF-8 bytes or raw `bytes`); `ok(bytes_written)`. |
 | `udp_recv_from(handle, max)` | Block for one datagram; `ok([text, "sender-ip:port"])`. Invalid UTF-8 → U+FFFD. |
+| `udp_recv_bytes(handle, max)` | Block for one raw datagram; `ok([bytes, "sender-ip:port"])` without UTF-8 replacement. |
+| `udp_set_timeout(handle, ms)` | Set UDP socket read/write timeout in milliseconds (`0` disables); `ok(null)`. |
 | `udp_join_multicast(handle, group, iface)` / `udp_leave_multicast(...)` | Join/leave an IPv4 multicast group (`iface` `"0.0.0.0"` = default route). |
 | `udp_set_multicast_ttl(handle, ttl)` | Outgoing multicast hop count (0..=255). |
 | `udp_set_broadcast(handle, on)` | Enable/disable broadcast sends. |
@@ -328,7 +348,8 @@ Built directly on `std::net` with zero third-party dependencies. Sockets are rep
 | `udp_close(handle)` | Close the socket; `true` if it was open. |
 | `http_read_request(conn_id)` | Read and parse an HTTP 1.1 request (`ok(req)` map with method, path, query, headers, body). |
 | `http_write_response(conn_id, status, headers, body)` | Send an HTTP 1.1 response (`ok(bytes_sent)`). |
-| `http_fetch(method, url, headers?, body?, opts?)` | High-level HTTP client (`method` first, e.g. `"GET"`, then `url`). Returns `ok(res)` map with `status` (int), `headers` (map with lowercase keys), `body` (string), and `body_bytes` (bytes). Follows 301/302/303/307/308 redirects by default (up to 10 hops, stripping `Authorization`/`Cookie` cross-origin). Optional `opts` map accepts `"follow_redirects"` (bool), `"max_redirects"` (0..=20), `"ca_cert"`, and `"ca_pem"`. `https://` requires `--features tls`. |
+| `http_fetch(method, url, headers?, body?, opts?)` | High-level HTTP client (`method` first, e.g. `"GET"`, then `url`). Returns `ok(res)` map with `status` (int), `headers` (map with lowercase keys), `body` (string), and `body_bytes` (bytes). Follows 301/302/303/307/308 redirects by default (up to 10 hops, stripping `Authorization`/`Cookie` cross-origin). Optional `opts` map accepts `"follow_redirects"` (bool), `"max_redirects"` (0..=20), `"ca_cert"`, `"ca_pem"`, `"client_pkcs12"`, `"client_passphrase"`, `"min_protocol"` (`"tls1.2"`/`"tls1.3"`), `"insecure_skip_verify"` (bool, default `false`), `"timeout_ms"` (int > 0 per-request deadline), `"unix_socket"` (HTTP over `UnixStream` on Unix), and `"out_file"` (stream response straight to disk via `fs_policy` + Windows reserved-device check, returning `bytes_written` and `out_file`). `https://` requires `--features tls`. |
+| `tls_peer_cert(conn_id)` | Returns `ok(der_bytes | null)` (leaf peer certificate in DER format for SHA-256 fingerprint auditing) or `err(msg)` on TLS connections (`--features tls`). |
 | `url_decode(s)` | Decode percent-encoded string (with form `+` as space). |
 | `url_encode(s)` | Percent-encode string adhering to RFC 3986. |
 
@@ -785,7 +806,8 @@ server with keep-alive, body limits and graceful shutdown, built on the
 | `http_html(status, body)` | `text/html` response. |
 | `http_json(status, value)` | `application/json` response. |
 | `http_redirect(location)` | `302` redirect. |
-| `http_fetch(method, url, headers?, body?)` | HTTP client request; `ok(res)` with `status`, `headers`, `body`. |
+| `http_fetch(method, url, headers?, body?, opts?)` | HTTP client request; `ok(res)` with `status`, `headers`, `body`, `body_bytes` (and `opts`: `follow_redirects`, `max_redirects`, `ca_cert`, `ca_pem`, `timeout_ms`, `unix_socket`, `out_file`). |
+| `http_serve_static(root_dir, req_path, req_headers?)` | Static file server with traversal protection, `Accept-Ranges: bytes`, RFC 9110 `Range: bytes=start-end` (`206 Partial Content` / `416 Range Not Satisfiable` via `file_seek`), SHA-256 `ETag` (`304 Not Modified`), and `Cache-Control`. |
 | `http_body_json(req)` | Parse a request body as JSON. |
 | `serve_listener(listener, dispatch, opts, max_connections)` | Accept loop with keep-alive, per-request body limit (`413` above `max_body_bytes`), error isolation (`500` instead of a dropped connection) and graceful drain. Returns the number of accepted connections. |
 

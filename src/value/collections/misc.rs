@@ -3011,6 +3011,121 @@ pub fn resolve_bytes_index(idx: &Value, len: usize, who: &str) -> Result<usize, 
     }
 }
 
+fn check_bytes_span(offset: &Value, width: usize, len: usize, who: &str) -> Result<usize, String> {
+    let off = want_int(offset, who)?;
+    if off < 0 {
+        return Err(format!("{}: negative offset {}", who, off));
+    }
+    let start = off as usize;
+    match start.checked_add(width) {
+        Some(end) if end <= len => Ok(start),
+        _ => Err(format!(
+            "{}: offset {} (width {}) out of bounds for length {}",
+            who, off, width, len
+        )),
+    }
+}
+
+fn write_bytes_endian<const N: usize>(
+    cell: &Ref<Vec<u8>>,
+    method_name: &str,
+    args: &[Value],
+    bytes: [u8; N],
+) -> Result<Value, String> {
+    let mut b = cell.lock().unwrap();
+    if args.len() == 1 {
+        crate::budget::check_vec_grow::<u8>(b.len(), N)?;
+        b.try_reserve(N)
+            .map_err(|_| "out of memory: bytes allocation failed".to_string())?;
+        b.extend_from_slice(&bytes);
+    } else {
+        let start = check_bytes_span(&args[0], N, b.len(), method_name)?;
+        b[start..start + N].copy_from_slice(&bytes);
+    }
+    Ok(Value::Null)
+}
+
+fn write_endian_u16(
+    cell: &Ref<Vec<u8>>,
+    name: &str,
+    args: &[Value],
+    be: bool,
+) -> Result<Value, String> {
+    if args.len() != 1 && args.len() != 2 {
+        return Err(format!(
+            "bytes.{} expects 1 or 2 arguments, got {}",
+            name,
+            args.len()
+        ));
+    }
+    let who = format!("bytes.{}", name);
+    let val = want_int(if args.len() == 1 { &args[0] } else { &args[1] }, &who)?;
+    if !(0..=65535).contains(&val) {
+        return Err(format!(
+            "{}: value {} out of u16 range (0..=65535)",
+            who, val
+        ));
+    }
+    let arr = if be {
+        (val as u16).to_be_bytes()
+    } else {
+        (val as u16).to_le_bytes()
+    };
+    write_bytes_endian(cell, &who, args, arr)
+}
+
+fn write_endian_u32(
+    cell: &Ref<Vec<u8>>,
+    name: &str,
+    args: &[Value],
+    be: bool,
+) -> Result<Value, String> {
+    if args.len() != 1 && args.len() != 2 {
+        return Err(format!(
+            "bytes.{} expects 1 or 2 arguments, got {}",
+            name,
+            args.len()
+        ));
+    }
+    let who = format!("bytes.{}", name);
+    let val = want_int(if args.len() == 1 { &args[0] } else { &args[1] }, &who)?;
+    if !(0..=4_294_967_295).contains(&val) {
+        return Err(format!(
+            "{}: value {} out of u32 range (0..=4294967295)",
+            who, val
+        ));
+    }
+    let arr = if be {
+        (val as u32).to_be_bytes()
+    } else {
+        (val as u32).to_le_bytes()
+    };
+    write_bytes_endian(cell, &who, args, arr)
+}
+
+fn write_endian_i64(
+    cell: &Ref<Vec<u8>>,
+    name: &str,
+    args: &[Value],
+    be: bool,
+) -> Result<Value, String> {
+    if args.len() != 1 && args.len() != 2 {
+        return Err(format!(
+            "bytes.{} expects 1 or 2 arguments, got {}",
+            name,
+            args.len()
+        ));
+    }
+    let who = format!("bytes.{}", name);
+    let val = want_int(if args.len() == 1 { &args[0] } else { &args[1] }, &who)?;
+    let arr = if be {
+        val.to_be_bytes()
+    } else {
+        val.to_le_bytes()
+    };
+    write_bytes_endian(cell, &who, args, arr)
+}
+
 pub fn bytes_to_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -3270,6 +3385,86 @@ pub fn bytes_method(cell: &Ref<Vec<u8>>, name: &str, args: &[Value]) -> Result<V
             want(name, args, 0)?;
             let data = cell.lock().unwrap().clone();
             Ok(Value::Bytes(new_acyclic_ref(data)))
+        }
+        "read_u16_be" | "read_u16_le" => {
+            want(name, args, 1)?;
+            let b = cell.lock().unwrap();
+            let s = check_bytes_span(&args[0], 2, b.len(), &format!("bytes.{}", name))?;
+            let raw = [b[s], b[s + 1]];
+            let val = if name.ends_with("_be") {
+                u16::from_be_bytes(raw)
+            } else {
+                u16::from_le_bytes(raw)
+            };
+            Ok(Value::Int(val as i64))
+        }
+        "read_u32_be" | "read_u32_le" => {
+            want(name, args, 1)?;
+            let b = cell.lock().unwrap();
+            let s = check_bytes_span(&args[0], 4, b.len(), &format!("bytes.{}", name))?;
+            let raw = [b[s], b[s + 1], b[s + 2], b[s + 3]];
+            let val = if name.ends_with("_be") {
+                u32::from_be_bytes(raw)
+            } else {
+                u32::from_le_bytes(raw)
+            };
+            Ok(Value::Int(val as i64))
+        }
+        "read_i64_be" | "read_i64_le" => {
+            want(name, args, 1)?;
+            let b = cell.lock().unwrap();
+            let s = check_bytes_span(&args[0], 8, b.len(), &format!("bytes.{}", name))?;
+            let raw = [
+                b[s],
+                b[s + 1],
+                b[s + 2],
+                b[s + 3],
+                b[s + 4],
+                b[s + 5],
+                b[s + 6],
+                b[s + 7],
+            ];
+            let val = if name.ends_with("_be") {
+                i64::from_be_bytes(raw)
+            } else {
+                i64::from_le_bytes(raw)
+            };
+            Ok(Value::Int(val))
+        }
+        "write_u16_be" => write_endian_u16(cell, name, args, true),
+        "write_u16_le" => write_endian_u16(cell, name, args, false),
+        "write_u32_be" => write_endian_u32(cell, name, args, true),
+        "write_u32_le" => write_endian_u32(cell, name, args, false),
+        "write_i64_be" => write_endian_i64(cell, name, args, true),
+        "write_i64_le" => write_endian_i64(cell, name, args, false),
+        "extend" => {
+            want(name, args, 1)?;
+            // Snapshot source before locking `cell` so self-aliasing (`b.extend(b)`) cannot deadlock.
+            let data: Vec<u8> = match &args[0] {
+                Value::Bytes(other) => other.lock().unwrap().clone(),
+                Value::Str(s) => s.as_bytes().to_vec(),
+                other => {
+                    return Err(format!(
+                        "bytes.extend expects bytes or string, found {}",
+                        crate::value::type_name(other)
+                    ))
+                }
+            };
+            if !data.is_empty() {
+                let mut b = cell.lock().unwrap();
+                crate::budget::check_vec_grow::<u8>(b.len(), data.len())?;
+                b.try_reserve(data.len())
+                    .map_err(|_| "out of memory: bytes allocation failed".to_string())?;
+                b.extend_from_slice(&data);
+            }
+            Ok(Value::Null)
+        }
+        "zeroize" => {
+            want(name, args, 0)?;
+            let mut b = cell.lock().unwrap();
+            b.fill(0);
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            Ok(Value::Null)
         }
         _ => Err(unknown(name, "bytes")),
     }

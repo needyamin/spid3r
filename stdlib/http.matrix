@@ -95,9 +95,31 @@ public fn http_mime_type(path) {
     return "application/octet-stream";
 }
 
+fn http_parse_nonneg_int(s) {
+    let n = len(s);
+    if n == 0 {
+        return -1;
+    }
+    let val = 0;
+    let i = 0;
+    while i < n {
+        let c = ord(s[i]);
+        if c < 48 or c > 57 {
+            return -1;
+        }
+        if val > 900000000000000000 {
+            return -1;
+        }
+        val = val * 10 + (c - 48);
+        i += 1;
+    }
+    return val;
+}
+
 /// Serve a static file under `root_dir` for `req_path` with strict traversal
-/// protection, strong SHA-256 `ETag`, `If-None-Match` -> `304 Not Modified`,
-/// and `Cache-Control: public, max-age=3600`.
+/// protection, RFC 9110 single `Range: bytes=start-end` (`206 Partial Content` /
+/// `416 Range Not Satisfiable`), `Accept-Ranges: bytes`, strong SHA-256 `ETag`,
+/// `If-None-Match` -> `304 Not Modified`, and `Cache-Control: public, max-age=3600`.
 public fn http_serve_static(root_dir, req_path, req_headers = null) {
     let raw = string(req_path);
     let q_idx = raw.index_of("?");
@@ -140,6 +162,131 @@ public fn http_serve_static(root_dir, req_path, req_headers = null) {
     if not is_file(full) {
         return http_json_error(404, "not found");
     }
+    let range_hdr = null;
+    if type_of(req_headers) == "map" {
+        if req_headers.has("range") {
+            range_hdr = string(req_headers["range"]).trim();
+        } elif req_headers.has("Range") {
+            range_hdr = string(req_headers["Range"]).trim();
+        }
+    }
+    if range_hdr != null and range_hdr.lower().starts_with("bytes=") and not range_hdr.contains(",") {
+        let sz_res = file_size(full);
+        if sz_res.is_err() {
+            return http_json_error(404, "not found");
+        }
+        let total = sz_res.unwrap();
+        let spec = range_hdr.slice(6, len(range_hdr)).trim();
+        let dash = spec.index_of("-");
+        let invalid = false;
+        let start = 0;
+        let end = -1;
+        if dash < 0 {
+            invalid = true;
+        } else {
+            let start_s = spec.slice(0, dash).trim();
+            let end_s = spec.slice(dash + 1, len(spec)).trim();
+            if end_s.contains("-") or (start_s == "" and end_s == "") {
+                invalid = true;
+            } elif total == 0 {
+                invalid = true;
+            } elif start_s == "" {
+                let suffix = http_parse_nonneg_int(end_s);
+                if suffix <= 0 {
+                    invalid = true;
+                } else {
+                    if suffix >= total {
+                        start = 0;
+                    } else {
+                        start = total - suffix;
+                    }
+                    end = total - 1;
+                }
+            } else {
+                start = http_parse_nonneg_int(start_s);
+                if start < 0 or start >= total {
+                    invalid = true;
+                } elif end_s == "" {
+                    end = total - 1;
+                } else {
+                    end = http_parse_nonneg_int(end_s);
+                    if end < start {
+                        invalid = true;
+                    } elif end >= total {
+                        end = total - 1;
+                    }
+                }
+            }
+        }
+        if invalid {
+            return http_response(416, map(
+                "content-range", "bytes */" + string(total),
+                "accept-ranges", "bytes"
+            ), "");
+        }
+        let fh_res = file_open(full, "rb");
+        if fh_res.is_err() {
+            return http_json_error(404, "not found");
+        }
+        let fh = fh_res.unwrap();
+        let resp = null;
+        try {
+            let seek_res = file_seek(fh, start, "start");
+            if seek_res.is_err() {
+                resp = http_json_error(500, "range seek failed");
+            } else {
+                let want = end - start + 1;
+                let slice_bytes = null;
+                let chunks = null;
+                let rem = want;
+                let read_err = false;
+                while rem > 0 {
+                    let step = rem;
+                    if step > 67108864 {
+                        step = 67108864;
+                    }
+                    let rd = file_read(fh, step);
+                    if rd.is_err() {
+                        read_err = true;
+                        break;
+                    }
+                    let chunk = rd.unwrap();
+                    let got = len(chunk);
+                    if got == 0 {
+                        break;
+                    }
+                    if slice_bytes == null {
+                        slice_bytes = chunk;
+                    } else {
+                        if chunks == null {
+                            chunks = [slice_bytes];
+                        }
+                        chunks.push(chunk);
+                    }
+                    rem -= got;
+                }
+                if read_err {
+                    resp = http_json_error(500, "range read failed");
+                } else {
+                    if chunks != null {
+                        slice_bytes = bytes_concat(chunks);
+                    } elif slice_bytes == null {
+                        slice_bytes = bytes();
+                    }
+                    let hdrs = map(
+                        "content-type", http_mime_type(full),
+                        "accept-ranges", "bytes",
+                        "content-range", "bytes " + string(start) + "-" + string(end) + "/" + string(total),
+                        "cache-control", "public, max-age=3600"
+                    );
+                    resp = http_response(206, hdrs, slice_bytes);
+                }
+            }
+        } finally {
+            file_close(fh);
+        }
+        return resp;
+    }
     let data_res = read_bytes(full);
     if data_res.is_err() {
         return http_json_error(404, "not found");
@@ -148,6 +295,7 @@ public fn http_serve_static(root_dir, req_path, req_headers = null) {
     let etag = "\"" + sha256(data) + "\"";
     let hdrs = map(
         "content-type", http_mime_type(full),
+        "accept-ranges", "bytes",
         "etag", etag,
         "cache-control", "public, max-age=3600"
     );

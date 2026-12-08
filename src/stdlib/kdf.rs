@@ -258,7 +258,127 @@ fn n_scrypt(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
 }
 
 pub fn native_defs() -> Vec<crate::stdlib::NativeDef> {
-    vec![("scrypt", n_scrypt)]
+    vec![("scrypt", n_scrypt), ("hkdf_sha256", n_hkdf_sha256)]
+}
+
+/// RFC 5869 §2.3 maximum output length for HKDF-SHA256 (`255 * HashLen`).
+pub const HKDF_SHA256_MAX_LEN: usize = 255 * 32;
+
+#[inline]
+fn wipe_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// RFC 5869 HKDF-SHA256 Extract-then-Expand, returning raw derived bytes (`out_len`).
+pub fn hkdf_sha256_bytes(
+    ikm: &[u8],
+    salt: &[u8],
+    info: &[u8],
+    out_len: usize,
+) -> Result<Vec<u8>, String> {
+    if out_len == 0 || out_len > HKDF_SHA256_MAX_LEN {
+        return Err(format!(
+            "hkdf_sha256: len must be between 1 and {}, got {}",
+            HKDF_SHA256_MAX_LEN, out_len
+        ));
+    }
+    let zero_salt = [0u8; 32];
+    let effective_salt = if salt.is_empty() { &zero_salt } else { salt };
+    let mut prk = hmac_sha256(effective_salt, ikm);
+
+    let blocks = out_len.div_ceil(32);
+    let mut okm = Vec::with_capacity(blocks * 32);
+    let mut prev: Vec<u8> = Vec::new();
+    let mut input = Vec::with_capacity(32 + info.len() + 1);
+    for counter in 1..=blocks {
+        input.clear();
+        input.extend_from_slice(&prev);
+        input.extend_from_slice(info);
+        input.push(counter as u8);
+        let t = hmac_sha256(&prk, &input);
+        okm.extend_from_slice(&t);
+        prev.clear();
+        prev.extend_from_slice(&t);
+    }
+    okm.truncate(out_len);
+    wipe_bytes(&mut prk);
+    wipe_bytes(&mut prev);
+    wipe_bytes(&mut input);
+    Ok(okm)
+}
+
+fn want_hkdf_bytes(v: &Value, who: &str, field: &str, allow_null: bool) -> Result<Vec<u8>, String> {
+    match v {
+        Value::Null if allow_null => Ok(Vec::new()),
+        Value::Str(s) => Ok(s.as_bytes().to_vec()),
+        Value::Bytes(b) => Ok(b.lock().unwrap().clone()),
+        other => Err(format!(
+            "{}: {} must be a string{} or bytes, found {}",
+            who,
+            field,
+            if allow_null { ", null," } else { "" },
+            crate::value::type_name(other)
+        )),
+    }
+}
+
+/// `hkdf_sha256(ikm, salt, info, len)` -> `ok(bytes)` / `err(msg)` (RFC 5869).
+fn n_hkdf_sha256(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "hkdf_sha256";
+    if args.len() != 4 {
+        return Err(format!(
+            "{} expects 4 arguments (ikm, salt, info, len), got {}",
+            WHO,
+            args.len()
+        ));
+    }
+    let mut ikm = want_hkdf_bytes(&args[0], WHO, "ikm", false)?;
+    let mut salt = want_hkdf_bytes(&args[1], WHO, "salt", true)?;
+    let info = want_hkdf_bytes(&args[2], WHO, "info", true)?;
+    let out_len_i = match &args[3] {
+        Value::Int(n) => *n,
+        other => {
+            wipe_bytes(&mut ikm);
+            wipe_bytes(&mut salt);
+            return Err(format!(
+                "{}: len must be an int, found {}",
+                WHO,
+                crate::value::type_name(other)
+            ));
+        }
+    };
+    if out_len_i <= 0 || (out_len_i as usize) > HKDF_SHA256_MAX_LEN {
+        wipe_bytes(&mut ikm);
+        wipe_bytes(&mut salt);
+        return crate::value::collections::construct(
+            "err",
+            vec![Value::Str(
+                format!(
+                    "{}: len must be between 1 and {}, got {}",
+                    WHO, HKDF_SHA256_MAX_LEN, out_len_i
+                )
+                .into(),
+            )],
+        );
+    }
+    let out_len = out_len_i as usize;
+    crate::budget::charge_active_budget_bytes(
+        ikm.len()
+            .saturating_add(salt.len())
+            .saturating_add(info.len())
+            .saturating_add(out_len),
+    )?;
+    let okm = hkdf_sha256_bytes(&ikm, &salt, &info, out_len);
+    wipe_bytes(&mut ikm);
+    wipe_bytes(&mut salt);
+    match okm {
+        Ok(b) => crate::value::collections::construct(
+            "ok",
+            vec![Value::Bytes(crate::value::new_acyclic_ref(b))],
+        ),
+        Err(msg) => crate::value::collections::construct("err", vec![Value::Str(msg.into())]),
+    }
 }
 
 #[cfg(test)]
@@ -301,5 +421,41 @@ mod tests {
     fn hostile_dklen_is_a_clean_error() {
         let err = scrypt_hex(b"a", b"b", 16, 1, 1, 4_000_000_000).unwrap_err();
         assert!(err.contains("dklen"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn rfc5869_hkdf_sha256_vectors() {
+        // Test Case 1 (RFC 5869 Appendix A.1)
+        let ikm1 = vec![0x0bu8; 22];
+        let salt1: Vec<u8> = (0x00..=0x0c).collect();
+        let info1: Vec<u8> = (0xf0..=0xf9).collect();
+        let okm1 = hkdf_sha256_bytes(&ikm1, &salt1, &info1, 42).unwrap();
+        assert_eq!(
+            crate::pkg::hex_encode(&okm1),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        );
+
+        // Test Case 2 (RFC 5869 Appendix A.2, longer inputs/outputs)
+        let ikm2: Vec<u8> = (0x00u8..0x50).collect();
+        let salt2: Vec<u8> = (0x60u8..0xb0).collect();
+        let info2: Vec<u8> = (0xb0u8..=0xffu8).collect();
+        let okm2 = hkdf_sha256_bytes(&ikm2, &salt2, &info2, 82).unwrap();
+        assert_eq!(
+            crate::pkg::hex_encode(&okm2),
+            "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c\
+             59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71\
+             cc30c58179ec3e87c14c01d5c1f3434f1d87"
+        );
+
+        // Test Case 3 (RFC 5869 Appendix A.3, zero-length salt & info)
+        let ikm3 = vec![0x0bu8; 22];
+        let okm3 = hkdf_sha256_bytes(&ikm3, &[], &[], 42).unwrap();
+        assert_eq!(
+            crate::pkg::hex_encode(&okm3),
+            "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+        );
+
+        assert!(hkdf_sha256_bytes(b"ikm", b"salt", b"info", 0).is_err());
+        assert!(hkdf_sha256_bytes(b"ikm", b"salt", b"info", HKDF_SHA256_MAX_LEN + 1).is_err());
     }
 }

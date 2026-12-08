@@ -15,7 +15,7 @@ pub mod sha256;
 pub use sha256::{hex_decode, hex_encode, sha256_bytes, sha256_hex, Sha256Hasher};
 
 mod sha512;
-pub use sha512::{sha512_bytes, sha512_hex};
+pub use sha512::{sha384_bytes, sha384_hex, sha512_bytes, sha512_hex};
 
 pub mod audit;
 pub mod ed25519;

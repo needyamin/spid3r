@@ -415,8 +415,55 @@ basedir_guard!(g_tcp_recv_to_file, super::net::n_tcp_recv_to_file, [1]);
 basedir_guard!(g_tcp_send_file, super::net::n_tcp_send_file, [1]);
 basedir_guard!(g_tls_listen, super::net::n_tls_listen, [0]);
 basedir_guard!(g_file_open, super::file::n_file_open, [0]);
+basedir_guard!(g_fs_watch, super::file::n_fs_watch, [0]);
 basedir_guard!(g_uds_listen, super::net::n_uds_listen, [0]);
 basedir_guard!(g_uds_connect, super::net::n_uds_connect, [0]);
+
+/// Guard `http_fetch` / `__http_fetch` path options (`out_file`, `unix_socket`, `client_pkcs12`)
+/// against `security.basedir` via the fs_policy funnel (`ca_cert` is checked inside
+/// `net::build_tls_connector` so `http_fetch` returns `err(...)` cleanly).
+fn g_http_fetch(ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if let Some(Value::Map(opts)) = args.get(4) {
+        let paths: Vec<String> = {
+            let m = opts.lock().unwrap();
+            m.entries
+                .iter()
+                .filter_map(|(k, v)| {
+                    if matches!(
+                        k.display().as_str(),
+                        "out_file" | "unix_socket" | "client_pkcs12"
+                    ) {
+                        if let Value::Str(s) = v {
+                            return Some(s.to_string());
+                        }
+                    }
+                    None
+                })
+                .collect()
+        };
+        for p in &paths {
+            check_path(p)?;
+        }
+    }
+    super::net::n_http_fetch(ctx, args)
+}
+
+/// Guard `proc_spawn` `opts["cwd"]` against `security.basedir` via the fs_policy funnel.
+fn g_proc_spawn(ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if let Some(Value::Map(opts)) = args.get(2) {
+        let cwd_val = {
+            let m = opts.lock().unwrap();
+            m.entries
+                .iter()
+                .find(|(k, _)| k.display().as_str() == "cwd")
+                .map(|(_, v)| v.clone())
+        };
+        if let Some(Value::Str(s)) = cwd_val {
+            check_path(s.as_ref())?;
+        }
+    }
+    super::proc::n_proc_spawn(ctx, args)
+}
 
 /// Path-guarded native wrappers for the `fs` group.
 pub fn guarded_fs(name: &str) -> Option<crate::vm::NativeImpl> {
@@ -440,6 +487,8 @@ pub fn guarded_fs(name: &str) -> Option<crate::vm::NativeImpl> {
         "read_bytes" => Some(g_read_bytes),
         "write_bytes" => Some(g_write_bytes),
         "file_open" => Some(g_file_open),
+        "fs_watch" => Some(g_fs_watch),
+        "proc_spawn" => Some(g_proc_spawn),
         _ => None,
     }
 }
@@ -471,6 +520,8 @@ pub fn guarded_net(name: &str) -> Option<crate::vm::NativeImpl> {
         "tls_listen" => Some(g_tls_listen),
         "uds_listen" => Some(g_uds_listen),
         "uds_connect" => Some(g_uds_connect),
+        "http_fetch" => Some(g_http_fetch),
+        "__http_fetch" => Some(g_http_fetch),
         _ => None,
     }
 }
@@ -665,6 +716,8 @@ mod tests {
             "file_lock",
             "file_unlock",
             "file_close",
+            "fs_watch_poll",
+            "fs_watch_close",
         ];
         for name in crate::embed::Capability::FileSystem.natives() {
             if HANDLE_ONLY_FS_NATIVES.contains(name) {
@@ -679,11 +732,14 @@ mod tests {
         }
         for name in [
             "db_open",
+            "proc_spawn",
             "tcp_recv_to_file",
             "tcp_send_file",
             "tls_listen",
             "uds_listen",
             "uds_connect",
+            "http_fetch",
+            "__http_fetch",
         ] {
             assert!(guarded(name).is_some(), "{} must be guarded", name);
         }
@@ -716,12 +772,16 @@ mod tests {
             "read_csv",
             "write_csv",
             "file_open",
+            "fs_watch",
+            "proc_spawn",
             "db_open",
             "tcp_recv_to_file",
             "tcp_send_file",
             "tls_listen",
             "uds_listen",
             "uds_connect",
+            "http_fetch",
+            "__http_fetch",
         ] {
             assert!(
                 builtins.contains(name),

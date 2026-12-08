@@ -1,6 +1,7 @@
 //! Opaque integer file-handle natives (`file_open`, `file_read`,
 //! `file_read_line`, `file_write`, `file_seek`, `file_tell`, `file_flush`,
-//! `file_fsync`, `file_lock`, `file_unlock`, `file_close`).
+//! `file_fsync`, `file_lock`, `file_unlock`, `file_close`) and native
+//! filesystem watcher builtins (`fs_watch`, `fs_watch_poll`, `fs_watch_close`).
 //!
 //! Mirrors the `Sock` handle table in `src/stdlib/net.rs` (Phase R7.1):
 //! monotonic `i64` handle IDs (never reused), a cap on simultaneously open
@@ -75,6 +76,9 @@ pub fn native_defs() -> Vec<NativeDef> {
         ("file_lock", n_file_lock),
         ("file_unlock", n_file_unlock),
         ("file_close", n_file_close),
+        ("fs_watch", n_fs_watch),
+        ("fs_watch_poll", n_fs_watch_poll),
+        ("fs_watch_close", n_fs_watch_close),
     ]
 }
 
@@ -635,5 +639,1624 @@ fn n_file_close(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             "{}: handle {} is not open (already closed or invalid)",
             WHO, id
         )),
+    }
+}
+
+// ============================================================================
+// Native Filesystem Watcher (`fs_watch`, `fs_watch_poll`, `fs_watch_close`)
+// ============================================================================
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn n_fs_watch(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "fs_watch";
+    if !(1..=2).contains(&args.len()) {
+        return Err(format!(
+            "{} expects 1 or 2 arguments, got {}",
+            WHO,
+            args.len()
+        ));
+    }
+    let _path = want_str(&args[0], WHO)?;
+    if args.len() == 2 && !matches!(&args[1], Value::Null | Value::Map(_)) {
+        return Err(format!(
+            "{}: opts must be a map, found {}",
+            WHO,
+            type_name(&args[1])
+        ));
+    }
+    err(format!("{}: not supported on wasm32", WHO))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn n_fs_watch_poll(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "fs_watch_poll";
+    if !(1..=2).contains(&args.len()) {
+        return Err(format!(
+            "{} expects 1 or 2 arguments, got {}",
+            WHO,
+            args.len()
+        ));
+    }
+    let _id = want_int(&args[0], WHO)?;
+    if args.len() == 2 && !matches!(&args[1], Value::Null) {
+        let ms = want_int(&args[1], WHO)?;
+        if ms < 0 {
+            return Err(format!("{}: timeout_ms must be >= 0, got {}", WHO, ms));
+        }
+    }
+    err(format!("{}: not supported on wasm32", WHO))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn n_fs_watch_close(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "fs_watch_close";
+    arity(WHO, &args, 1)?;
+    let _id = want_int(&args[0], WHO)?;
+    err(format!("{}: not supported on wasm32", WHO))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn n_fs_watch(ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    fs_watch_impl::n_fs_watch(ctx, args)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn n_fs_watch_poll(ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    fs_watch_impl::n_fs_watch_poll(ctx, args)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn n_fs_watch_close(ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    fs_watch_impl::n_fs_watch_close(ctx, args)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod fs_watch_impl {
+    use super::{check_reserved_windows_device, err, ok};
+    use crate::stdlib::{want_int, want_str};
+    use crate::value::{collections, new_ref, type_name, MapKey, NativeCtx, Value};
+    use std::collections::{HashMap, VecDeque};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    const MAX_FS_WATCHERS: usize = 64;
+
+    #[derive(Clone, Debug)]
+    struct WatchEvent {
+        kind: &'static str,
+        path: String,
+        rel: String,
+        old_path: Option<String>,
+        ts_ms: u64,
+    }
+
+    struct PendingEvent {
+        last_updated: Instant,
+        event: WatchEvent,
+    }
+
+    struct WatchState {
+        queue: VecDeque<WatchEvent>,
+        pending: Vec<PendingEvent>,
+        closed: bool,
+        backend_err: Option<String>,
+    }
+
+    trait StopSignal: Send + Sync {
+        fn signal_stop(&self);
+    }
+
+    struct WatchShared {
+        root_display: PathBuf,
+        ignore: Vec<String>,
+        debounce_ms: u64,
+        state: Mutex<WatchState>,
+        cv: Condvar,
+    }
+
+    struct WatchHandle {
+        shared: Arc<WatchShared>,
+        stopper: Box<dyn StopSignal>,
+        thread: Mutex<Option<JoinHandle<()>>>,
+    }
+
+    static NEXT_WATCH_HANDLE: AtomicI64 = AtomicI64::new(1);
+
+    fn watch_table() -> &'static Mutex<HashMap<i64, Arc<WatchHandle>>> {
+        static T: OnceLock<Mutex<HashMap<i64, Arc<WatchHandle>>>> = OnceLock::new();
+        T.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn watch_lookup(id: i64, who: &str) -> Result<Arc<WatchHandle>, String> {
+        watch_table()
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "{}: watcher {} is not open (already closed or invalid)",
+                    who, id
+                )
+            })
+    }
+
+    fn now_epoch_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn strip_verbatim_prefix(s: String) -> String {
+        #[cfg(windows)]
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{}", rest);
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+        s
+    }
+
+    fn normalize_rel(raw: &str) -> String {
+        let mut s = raw.replace('\\', "/");
+        while let Some(rest) = s.strip_prefix("./") {
+            s = rest.to_string();
+        }
+        s.trim_start_matches('/').to_string()
+    }
+
+    fn glob_match(pattern: &str, text: &str) -> bool {
+        let p: Vec<char> = pattern.chars().collect();
+        let t: Vec<char> = text.chars().collect();
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let (mut star_p, mut star_t) = (None, 0usize);
+        while ti < t.len() {
+            if pi < p.len() && p[pi] == t[ti] {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == '*' {
+                star_p = Some(pi);
+                star_t = ti;
+                pi += 1;
+            } else if let Some(sp) = star_p {
+                pi = sp + 1;
+                star_t += 1;
+                ti = star_t;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == '*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+
+    fn matches_ignore(rel: &str, ignore: &[String]) -> bool {
+        if rel.is_empty() {
+            return false;
+        }
+        let file_name = rel.rsplit('/').next().unwrap_or(rel);
+        for raw_pat in ignore {
+            let pat = raw_pat.replace('\\', "/");
+            let pat = pat.trim_matches('/');
+            if pat.is_empty() {
+                continue;
+            }
+            if pat.contains('*') {
+                if glob_match(pat, rel) || glob_match(pat, file_name) {
+                    return true;
+                }
+                if rel.split('/').any(|seg| glob_match(pat, seg)) {
+                    return true;
+                }
+            } else if rel == pat
+                || (rel.starts_with(pat) && rel.as_bytes().get(pat.len()) == Some(&b'/'))
+                || rel.split('/').any(|seg| seg == pat)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    impl WatchShared {
+        fn full_path_for(&self, rel: &str) -> String {
+            if rel.is_empty() {
+                strip_verbatim_prefix(self.root_display.to_string_lossy().into_owned())
+            } else {
+                let mut pb = self.root_display.clone();
+                for seg in rel.split('/') {
+                    if !seg.is_empty() {
+                        pb.push(seg);
+                    }
+                }
+                strip_verbatim_prefix(pb.to_string_lossy().into_owned())
+            }
+        }
+
+        fn push_event(&self, kind: &'static str, rel_raw: &str, old_rel_raw: Option<&str>) {
+            let rel = normalize_rel(rel_raw);
+            let old_rel = old_rel_raw.map(normalize_rel);
+            let rel_ignored = matches_ignore(&rel, &self.ignore);
+            let old_ignored = old_rel
+                .as_deref()
+                .map(|r| matches_ignore(r, &self.ignore))
+                .unwrap_or(true);
+            if rel_ignored && old_ignored {
+                return;
+            }
+            let full_path = self.full_path_for(&rel);
+            let old_path = old_rel.as_deref().map(|r| self.full_path_for(r));
+            let ev = WatchEvent {
+                kind,
+                path: full_path,
+                rel,
+                old_path,
+                ts_ms: now_epoch_ms(),
+            };
+
+            let mut st = self.state.lock().unwrap();
+            if st.closed {
+                return;
+            }
+            if self.debounce_ms == 0 {
+                if let Some(back) = st.queue.back_mut() {
+                    if back.rel == ev.rel && back.kind == ev.kind && back.old_path == ev.old_path {
+                        back.ts_ms = ev.ts_ms;
+                        return;
+                    }
+                }
+                st.queue.push_back(ev);
+            } else {
+                let now = Instant::now();
+                if let Some(pos) = st.pending.iter().position(|p| p.event.rel == ev.rel) {
+                    let prev_kind = st.pending[pos].event.kind;
+                    st.pending[pos].last_updated = now;
+                    match (prev_kind, ev.kind) {
+                        ("create", "modify") => {
+                            st.pending[pos].event.ts_ms = ev.ts_ms;
+                        }
+                        _ => {
+                            st.pending[pos].event = ev;
+                        }
+                    }
+                } else {
+                    st.pending.push(PendingEvent {
+                        last_updated: now,
+                        event: ev,
+                    });
+                }
+            }
+            self.cv.notify_all();
+        }
+
+        fn set_backend_error(&self, msg: String) {
+            let mut st = self.state.lock().unwrap();
+            if !st.closed && st.backend_err.is_none() {
+                st.backend_err = Some(msg);
+                self.cv.notify_all();
+            }
+        }
+    }
+
+    fn flush_mature_pending(
+        st: &mut WatchState,
+        debounce: Duration,
+        now: Instant,
+    ) -> Option<Instant> {
+        if st.pending.is_empty() {
+            return None;
+        }
+        let mut next_ready: Option<Instant> = None;
+        let mut remaining = Vec::with_capacity(st.pending.len());
+        for p in st.pending.drain(..) {
+            let ready_at = p.last_updated + debounce;
+            if now >= ready_at {
+                st.queue.push_back(p.event);
+            } else {
+                next_ready = Some(match next_ready {
+                    Some(cur) if cur <= ready_at => cur,
+                    _ => ready_at,
+                });
+                remaining.push(p);
+            }
+        }
+        st.pending = remaining;
+        next_ready
+    }
+
+    fn event_to_value(ev: WatchEvent) -> Value {
+        let entries = vec![
+            (
+                MapKey::Str(collections::intern_key("kind")),
+                Value::Str(ev.kind.into()),
+            ),
+            (
+                MapKey::Str(collections::intern_key("path")),
+                Value::Str(ev.path.into()),
+            ),
+            (
+                MapKey::Str(collections::intern_key("rel")),
+                Value::Str(ev.rel.into()),
+            ),
+            (
+                MapKey::Str(collections::intern_key("old_path")),
+                match ev.old_path {
+                    Some(op) => Value::Str(op.into()),
+                    None => Value::Null,
+                },
+            ),
+            (
+                MapKey::Str(collections::intern_key("ts_ms")),
+                Value::Int(ev.ts_ms as i64),
+            ),
+        ];
+        Value::Map(new_ref(collections::MapData::from_entries(entries)))
+    }
+
+    struct WatchOpts {
+        recursive: bool,
+        ignore: Vec<String>,
+        debounce_ms: u64,
+    }
+
+    fn parse_watch_opts(args: &[Value], who: &str) -> Result<WatchOpts, String> {
+        let mut recursive = true;
+        let mut ignore = vec![
+            ".git".to_string(),
+            "target".to_string(),
+            "node_modules".to_string(),
+        ];
+        let mut debounce_ms = 0u64;
+
+        if args.len() == 2 && !matches!(&args[1], Value::Null) {
+            let Value::Map(opts) = &args[1] else {
+                return Err(format!(
+                    "{}: opts must be a map, found {}",
+                    who,
+                    type_name(&args[1])
+                ));
+            };
+            let entries = opts.lock().unwrap().entries.clone();
+            for (k, v) in entries {
+                match k.display().as_str() {
+                    "recursive" => match v {
+                        Value::Bool(b) => recursive = b,
+                        Value::Null => {}
+                        other => {
+                            return Err(format!(
+                                "{}: 'recursive' must be a bool, found {}",
+                                who,
+                                type_name(&other)
+                            ));
+                        }
+                    },
+                    "ignore" => match v {
+                        Value::List(list_ref) | Value::VecDyn(list_ref) => {
+                            let guard = list_ref.lock().unwrap();
+                            let items = guard.as_slice();
+                            let mut parsed = Vec::with_capacity(items.len());
+                            for item in items {
+                                parsed.push(want_str(item, who)?);
+                            }
+                            ignore = parsed;
+                        }
+                        Value::Null => {}
+                        other => {
+                            return Err(format!(
+                                "{}: 'ignore' must be a list<string>, found {}",
+                                who,
+                                type_name(&other)
+                            ));
+                        }
+                    },
+                    "debounce_ms" => match v {
+                        Value::Null => {}
+                        other => {
+                            let ms = want_int(&other, who)?;
+                            if ms < 0 {
+                                return Err(format!(
+                                    "{}: 'debounce_ms' must be >= 0, got {}",
+                                    who, ms
+                                ));
+                            }
+                            debounce_ms = ms as u64;
+                        }
+                    },
+                    other => {
+                        return Err(format!("{}: unknown option '{}'", who, other));
+                    }
+                }
+            }
+        }
+
+        Ok(WatchOpts {
+            recursive,
+            ignore,
+            debounce_ms,
+        })
+    }
+
+    pub(crate) fn n_fs_watch(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+        const WHO: &str = "fs_watch";
+        if !(1..=2).contains(&args.len()) {
+            return Err(format!(
+                "{} expects 1 or 2 arguments, got {}",
+                WHO,
+                args.len()
+            ));
+        }
+        let path_str = want_str(&args[0], WHO)?;
+        if let Err(msg) = check_reserved_windows_device(&path_str, WHO) {
+            return err(msg);
+        }
+        let opts = parse_watch_opts(&args, WHO)?;
+
+        let root_input = PathBuf::from(&path_str);
+        let meta = match std::fs::metadata(&root_input) {
+            Ok(m) => m,
+            Err(e) => return err(format!("{}: cannot watch '{}': {}", WHO, path_str, e)),
+        };
+        if !meta.is_dir() {
+            return err(format!("{}: '{}' is not a directory", WHO, path_str));
+        }
+        let root_canon = std::fs::canonicalize(&root_input).unwrap_or(root_input);
+
+        {
+            let tbl = watch_table().lock().unwrap();
+            if tbl.len() >= MAX_FS_WATCHERS {
+                return err(format!(
+                    "{}: too many open watchers (max {})",
+                    WHO, MAX_FS_WATCHERS
+                ));
+            }
+        }
+
+        let shared = Arc::new(WatchShared {
+            root_display: PathBuf::from(strip_verbatim_prefix(
+                root_canon.to_string_lossy().into_owned(),
+            )),
+            ignore: opts.ignore,
+            debounce_ms: opts.debounce_ms,
+            state: Mutex::new(WatchState {
+                queue: VecDeque::new(),
+                pending: Vec::new(),
+                closed: false,
+                backend_err: None,
+            }),
+            cv: Condvar::new(),
+        });
+
+        let (stopper, thread) = match start_backend(&root_canon, opts.recursive, &shared) {
+            Ok(pair) => pair,
+            Err(msg) => return err(format!("{}: {}", WHO, msg)),
+        };
+
+        let id = NEXT_WATCH_HANDLE.fetch_add(1, Ordering::Relaxed);
+        let handle = Arc::new(WatchHandle {
+            shared,
+            stopper,
+            thread: Mutex::new(Some(thread)),
+        });
+
+        {
+            let mut tbl = watch_table().lock().unwrap();
+            if tbl.len() >= MAX_FS_WATCHERS {
+                drop(tbl);
+                handle.stopper.signal_stop();
+                if let Some(jh) = handle.thread.lock().unwrap().take() {
+                    let _ = jh.join();
+                }
+                return err(format!(
+                    "{}: too many open watchers (max {})",
+                    WHO, MAX_FS_WATCHERS
+                ));
+            }
+            tbl.insert(id, handle);
+        }
+
+        ok(Value::Int(id))
+    }
+
+    pub(crate) fn n_fs_watch_poll(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+        const WHO: &str = "fs_watch_poll";
+        if !(1..=2).contains(&args.len()) {
+            return Err(format!(
+                "{} expects 1 or 2 arguments, got {}",
+                WHO,
+                args.len()
+            ));
+        }
+        let id = want_int(&args[0], WHO)?;
+        let timeout_ms: Option<u64> = match args.get(1) {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let ms = want_int(v, WHO)?;
+                if ms < 0 {
+                    return Err(format!("{}: timeout_ms must be >= 0, got {}", WHO, ms));
+                }
+                Some(ms as u64)
+            }
+        };
+
+        let handle = match watch_lookup(id, WHO) {
+            Ok(h) => h,
+            Err(m) => return err(m),
+        };
+
+        let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+        let debounce = Duration::from_millis(handle.shared.debounce_ms);
+        let mut st = handle.shared.state.lock().unwrap();
+
+        loop {
+            let now = Instant::now();
+            let next_pending = if handle.shared.debounce_ms > 0 {
+                flush_mature_pending(&mut st, debounce, now)
+            } else {
+                None
+            };
+
+            if !st.queue.is_empty() {
+                let events: Vec<Value> = st.queue.drain(..).map(event_to_value).collect();
+                drop(st);
+                return ok(collections::make_list(events));
+            }
+
+            if let Some(ref e) = st.backend_err {
+                let msg = format!("{}: {}", WHO, e);
+                drop(st);
+                return err(msg);
+            }
+
+            if st.closed {
+                drop(st);
+                return ok(collections::make_list(Vec::new()));
+            }
+
+            if let Some(dl) = deadline {
+                if now >= dl {
+                    drop(st);
+                    return ok(collections::make_list(Vec::new()));
+                }
+                let wake_at = match next_pending {
+                    Some(pr) if pr < dl => pr,
+                    _ => dl,
+                };
+                let wait_dur = wake_at.saturating_duration_since(now);
+                let _blocked = crate::sched::enter_blocked();
+                let (guard, _) = handle.shared.cv.wait_timeout(st, wait_dur).unwrap();
+                drop(_blocked);
+                st = guard;
+            } else if let Some(wake_at) = next_pending {
+                let wait_dur = wake_at.saturating_duration_since(now);
+                let _blocked = crate::sched::enter_blocked();
+                let (guard, _) = handle.shared.cv.wait_timeout(st, wait_dur).unwrap();
+                drop(_blocked);
+                st = guard;
+            } else {
+                let _blocked = crate::sched::enter_blocked();
+                st = handle.shared.cv.wait(st).unwrap();
+                drop(_blocked);
+            }
+        }
+    }
+
+    pub(crate) fn n_fs_watch_close(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+        const WHO: &str = "fs_watch_close";
+        if args.len() != 1 {
+            return Err(format!("{} expects 1 argument(s), got {}", WHO, args.len()));
+        }
+        let id = want_int(&args[0], WHO)?;
+        let removed = watch_table().lock().unwrap().remove(&id);
+        match removed {
+            Some(handle) => {
+                {
+                    let mut st = handle.shared.state.lock().unwrap();
+                    st.closed = true;
+                    handle.shared.cv.notify_all();
+                }
+                handle.stopper.signal_stop();
+                let jh = handle.thread.lock().unwrap().take();
+                if let Some(jh) = jh {
+                    let _blocked = crate::sched::enter_blocked();
+                    let _ = jh.join();
+                }
+                ok(Value::Bool(true))
+            }
+            None => err(format!(
+                "{}: watcher {} is not open (already closed or invalid)",
+                WHO, id
+            )),
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Windows Backend: ReadDirectoryChangesW + Overlapped + CancelIoEx
+    // ------------------------------------------------------------------------
+    #[cfg(windows)]
+    fn start_backend(
+        root: &Path,
+        recursive: bool,
+        shared: &Arc<WatchShared>,
+    ) -> Result<(Box<dyn StopSignal>, JoinHandle<()>), String> {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+
+        const INVALID_HANDLE_VALUE: isize = -1;
+        const FILE_LIST_DIRECTORY: u32 = 0x0001;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+        const OPEN_EXISTING: u32 = 3;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+        const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0000_0001;
+        const FILE_NOTIFY_CHANGE_DIR_NAME: u32 = 0x0000_0002;
+        const FILE_NOTIFY_CHANGE_SIZE: u32 = 0x0000_0008;
+        const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x0000_0010;
+        const WAIT_OBJECT_0: u32 = 0;
+        const INFINITE: u32 = 0xFFFF_FFFF;
+        const ERROR_IO_PENDING: i32 = 997;
+        const ERROR_OPERATION_ABORTED: i32 = 995;
+        const FILE_ACTION_ADDED: u32 = 1;
+        const FILE_ACTION_REMOVED: u32 = 2;
+        const FILE_ACTION_MODIFIED: u32 = 3;
+        const FILE_ACTION_RENAMED_OLD_NAME: u32 = 4;
+        const FILE_ACTION_RENAMED_NEW_NAME: u32 = 5;
+
+        #[repr(C)]
+        struct Overlapped {
+            internal: usize,
+            internal_high: usize,
+            offset: u32,
+            offset_high: u32,
+            hevent: isize,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateFileW(
+                lp_file_name: *const u16,
+                dw_desired_access: u32,
+                dw_share_mode: u32,
+                lp_security_attributes: *const c_void,
+                dw_creation_disposition: u32,
+                dw_flags_and_attributes: u32,
+                h_template_file: isize,
+            ) -> isize;
+            fn CreateEventW(
+                lp_event_attributes: *const c_void,
+                b_manual_reset: i32,
+                b_initial_state: i32,
+                lp_name: *const u16,
+            ) -> isize;
+            fn SetEvent(h_event: isize) -> i32;
+            fn ResetEvent(h_event: isize) -> i32;
+            fn ReadDirectoryChangesW(
+                h_directory: isize,
+                lp_buffer: *mut c_void,
+                n_buffer_length: u32,
+                b_watch_subtree: i32,
+                dw_notify_filter: u32,
+                lp_bytes_returned: *mut u32,
+                lp_overlapped: *mut Overlapped,
+                lp_completion_routine: *const c_void,
+            ) -> i32;
+            fn WaitForMultipleObjects(
+                n_count: u32,
+                lp_handles: *const isize,
+                b_wait_all: i32,
+                dw_milliseconds: u32,
+            ) -> u32;
+            fn GetOverlappedResult(
+                h_file: isize,
+                lp_overlapped: *mut Overlapped,
+                lp_number_of_bytes_transferred: *mut u32,
+                b_wait: i32,
+            ) -> i32;
+            fn CancelIoEx(h_file: isize, lp_overlapped: *mut Overlapped) -> i32;
+            fn CloseHandle(h_object: isize) -> i32;
+        }
+
+        struct WinEventHandle(isize);
+        // SAFETY: Win32 Event HANDLEs are thread-safe kernel objects for SetEvent/WaitForMultipleObjects/CloseHandle.
+        unsafe impl Send for WinEventHandle {}
+        // SAFETY: Win32 Event HANDLEs are thread-safe kernel objects for SetEvent/WaitForMultipleObjects/CloseHandle.
+        unsafe impl Sync for WinEventHandle {}
+        impl Drop for WinEventHandle {
+            fn drop(&mut self) {
+                if self.0 != 0 {
+                    // SAFETY: `self.0` was created by `CreateEventW` and is closed once on final Drop.
+                    unsafe {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        struct WinStopSignal(Arc<WinEventHandle>);
+        impl StopSignal for WinStopSignal {
+            fn signal_stop(&self) {
+                // SAFETY: `self.0.0` is kept alive by the Arc until after all holders drop.
+                unsafe {
+                    SetEvent(self.0 .0);
+                }
+            }
+        }
+
+        struct WinRawHandle(isize);
+        impl Drop for WinRawHandle {
+            fn drop(&mut self) {
+                if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
+                    // SAFETY: `self.0` is an owned Win32 HANDLE closed once on exit.
+                    unsafe {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        // SAFETY: Created cleanly with CreateEventW(manualReset=1, initialState=0).
+        let stop_raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if stop_raw == 0 {
+            return Err(format!(
+                "CreateEventW failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let stop_arc = Arc::new(WinEventHandle(stop_raw));
+        let stop_arc_thread = Arc::clone(&stop_arc);
+        let shared_thread = Arc::clone(shared);
+        let wide_root: Vec<u16> = root
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+
+        let jh = std::thread::Builder::new()
+            .name("spid3r-fs-watch".into())
+            .spawn(move || {
+                // SAFETY: `wide_root` is nul-terminated UTF-16 pointing to an existing directory.
+                let dir_raw = unsafe {
+                    CreateFileW(
+                        wide_root.as_ptr(),
+                        FILE_LIST_DIRECTORY,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        std::ptr::null(),
+                        OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                        0,
+                    )
+                };
+                if dir_raw == 0 || dir_raw == INVALID_HANDLE_VALUE {
+                    let _ = ready_tx.send(Err(format!(
+                        "CreateFileW failed: {}",
+                        std::io::Error::last_os_error()
+                    )));
+                    return;
+                }
+                let dir = WinRawHandle(dir_raw);
+
+                // SAFETY: Creates a manual-reset event for overlapped directory change I/O.
+                let io_raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+                if io_raw == 0 {
+                    let _ = ready_tx.send(Err(format!(
+                        "CreateEventW failed: {}",
+                        std::io::Error::last_os_error()
+                    )));
+                    return;
+                }
+                let io_ev = WinEventHandle(io_raw);
+
+                let mut buf = vec![0u32; 16384];
+                let filter = FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_DIR_NAME
+                    | FILE_NOTIFY_CHANGE_SIZE
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE;
+                let mut ov = Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: 0,
+                    offset_high: 0,
+                    hevent: io_ev.0,
+                };
+
+                let arm = |ov: &mut Overlapped, buf: &mut Vec<u32>| -> Result<(), i32> {
+                    // SAFETY: `io_ev.0` is a valid manual-reset event handle.
+                    unsafe {
+                        ResetEvent(io_ev.0);
+                    }
+                    ov.internal = 0;
+                    ov.internal_high = 0;
+                    ov.offset = 0;
+                    ov.offset_high = 0;
+                    ov.hevent = io_ev.0;
+                    // SAFETY: `dir.0` is an overlapped directory handle and `buf`/`ov` remain live
+                    // until `GetOverlappedResult` completes or `CancelIoEx`+`GetOverlappedResult` finishes.
+                    let ok_call = unsafe {
+                        ReadDirectoryChangesW(
+                            dir.0,
+                            buf.as_mut_ptr() as *mut c_void,
+                            (buf.len() * std::mem::size_of::<u32>()) as u32,
+                            if recursive { 1 } else { 0 },
+                            filter,
+                            std::ptr::null_mut(),
+                            ov as *mut Overlapped,
+                            std::ptr::null(),
+                        )
+                    };
+                    if ok_call != 0 {
+                        Ok(())
+                    } else {
+                        let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                        if code == ERROR_IO_PENDING {
+                            Ok(())
+                        } else {
+                            Err(code)
+                        }
+                    }
+                };
+
+                if let Err(code) = arm(&mut ov, &mut buf) {
+                    let _ = ready_tx.send(Err(format!(
+                        "ReadDirectoryChangesW failed (os error {})",
+                        code
+                    )));
+                    return;
+                }
+                let _ = ready_tx.send(Ok(()));
+
+                let handles = [io_ev.0, stop_arc_thread.0];
+                loop {
+                    // SAFETY: Both handles in `handles` are valid live event HANDLEs.
+                    let w = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                    if w != WAIT_OBJECT_0 {
+                        // Stop signaled or wait aborted: cancel pending overlapped I/O before dropping buf/ov.
+                        // SAFETY: `dir.0` and `ov` are valid and must finish cancellation before dropping `buf`.
+                        unsafe {
+                            CancelIoEx(dir.0, &mut ov);
+                            let mut ignored: u32 = 0;
+                            let _ = GetOverlappedResult(dir.0, &mut ov, &mut ignored, 1);
+                        }
+                        break;
+                    }
+
+                    let mut bytes: u32 = 0;
+                    // SAFETY: `dir.0` and `ov` are live and `io_ev.0` was just signaled.
+                    let res = unsafe { GetOverlappedResult(dir.0, &mut ov, &mut bytes, 1) };
+                    if res == 0 {
+                        let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                        if code != ERROR_OPERATION_ABORTED {
+                            shared_thread.set_backend_error(format!(
+                                "GetOverlappedResult failed (os error {})",
+                                code
+                            ));
+                        }
+                        break;
+                    }
+
+                    if bytes >= 12 {
+                        let byte_len = (bytes as usize).min(buf.len() * std::mem::size_of::<u32>());
+                        // SAFETY: `buf` is initialized with `u32` elements and covers at least `byte_len` bytes.
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(buf.as_ptr() as *const u8, byte_len)
+                        };
+                        let mut off = 0usize;
+                        let mut pending_old: Option<String> = None;
+                        loop {
+                            if off + 12 > slice.len() {
+                                break;
+                            }
+                            let next_off =
+                                u32::from_le_bytes(slice[off..off + 4].try_into().unwrap())
+                                    as usize;
+                            let action =
+                                u32::from_le_bytes(slice[off + 4..off + 8].try_into().unwrap());
+                            let name_bytes =
+                                u32::from_le_bytes(slice[off + 8..off + 12].try_into().unwrap())
+                                    as usize;
+                            let name_end = (off + 12 + name_bytes).min(slice.len());
+                            let utf16: Vec<u16> = slice[off + 12..name_end]
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|c| u16::from_le_bytes(*c))
+                                .collect();
+                            let rel = String::from_utf16_lossy(&utf16);
+
+                            match action {
+                                FILE_ACTION_ADDED => {
+                                    if let Some(old) = pending_old.take() {
+                                        shared_thread.push_event("remove", &old, None);
+                                    }
+                                    shared_thread.push_event("create", &rel, None);
+                                }
+                                FILE_ACTION_REMOVED => {
+                                    if let Some(old) = pending_old.take() {
+                                        shared_thread.push_event("remove", &old, None);
+                                    }
+                                    shared_thread.push_event("remove", &rel, None);
+                                }
+                                FILE_ACTION_MODIFIED => {
+                                    if let Some(old) = pending_old.take() {
+                                        shared_thread.push_event("remove", &old, None);
+                                    }
+                                    shared_thread.push_event("modify", &rel, None);
+                                }
+                                FILE_ACTION_RENAMED_OLD_NAME => {
+                                    if let Some(prev_old) = pending_old.take() {
+                                        shared_thread.push_event("remove", &prev_old, None);
+                                    }
+                                    pending_old = Some(rel);
+                                }
+                                FILE_ACTION_RENAMED_NEW_NAME => {
+                                    if let Some(old) = pending_old.take() {
+                                        shared_thread.push_event("rename", &rel, Some(&old));
+                                    } else {
+                                        shared_thread.push_event("create", &rel, None);
+                                    }
+                                }
+                                _ => {}
+                            }
+
+                            if next_off == 0
+                                || off + next_off <= off
+                                || off + next_off >= slice.len()
+                            {
+                                break;
+                            }
+                            off += next_off;
+                        }
+                        if let Some(dangling_old) = pending_old.take() {
+                            shared_thread.push_event("remove", &dangling_old, None);
+                        }
+                    }
+
+                    if let Err(code) = arm(&mut ov, &mut buf) {
+                        shared_thread.set_backend_error(format!(
+                            "ReadDirectoryChangesW failed (os error {})",
+                            code
+                        ));
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn watcher thread: {}", e))?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok((Box::new(WinStopSignal(stop_arc)), jh)),
+            Ok(Err(msg)) => {
+                let _ = jh.join();
+                Err(msg)
+            }
+            Err(_) => {
+                let _ = jh.join();
+                Err("watcher thread exited before initialization".to_string())
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Linux Backend: inotify_init1 + pipe2 + poll(2)
+    // ------------------------------------------------------------------------
+    #[cfg(target_os = "linux")]
+    fn start_backend(
+        root: &Path,
+        recursive: bool,
+        shared: &Arc<WatchShared>,
+    ) -> Result<(Box<dyn StopSignal>, JoinHandle<()>), String> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        const IN_NONBLOCK: i32 = 0o4000;
+        const IN_CLOEXEC: i32 = 0o200_0000;
+        const O_NONBLOCK: i32 = 0o4000;
+        const O_CLOEXEC: i32 = 0o200_0000;
+        const IN_MODIFY: u32 = 0x0000_0002;
+        const IN_ATTRIB: u32 = 0x0000_0004;
+        const IN_CLOSE_WRITE: u32 = 0x0000_0008;
+        const IN_MOVED_FROM: u32 = 0x0000_0040;
+        const IN_MOVED_TO: u32 = 0x0000_0080;
+        const IN_CREATE: u32 = 0x0000_0100;
+        const IN_DELETE: u32 = 0x0000_0200;
+        const IN_ISDIR: u32 = 0x4000_0000;
+        const IN_Q_OVERFLOW: u32 = 0x0000_4000;
+        const POLLIN: i16 = 0x0001;
+
+        #[repr(C)]
+        struct PollFd {
+            fd: i32,
+            events: i16,
+            revents: i16,
+        }
+
+        extern "C" {
+            fn inotify_init1(flags: i32) -> i32;
+            fn inotify_add_watch(fd: i32, pathname: *const i8, mask: u32) -> i32;
+            fn pipe2(fds: *mut i32, flags: i32) -> i32;
+            fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+            fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
+            fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+            fn close(fd: i32) -> i32;
+        }
+
+        struct FdCloser(i32);
+        impl Drop for FdCloser {
+            fn drop(&mut self) {
+                if self.0 >= 0 {
+                    // SAFETY: `self.0` is an open owned file descriptor.
+                    unsafe {
+                        close(self.0);
+                    }
+                }
+            }
+        }
+
+        struct PipeStop(Mutex<Option<FdCloser>>);
+        impl StopSignal for PipeStop {
+            fn signal_stop(&self) {
+                let guard = self.0.lock().unwrap();
+                if let Some(ref wfd) = *guard {
+                    let b: [u8; 1] = [1];
+                    // SAFETY: `wfd.0` is the write end of our nonblocking wake pipe.
+                    unsafe {
+                        let _ = write(wfd.0, b.as_ptr(), 1);
+                    }
+                }
+            }
+        }
+
+        // SAFETY: Standard Linux syscall with fixed kernel flags.
+        let ino_fd = unsafe { inotify_init1(IN_NONBLOCK | IN_CLOEXEC) };
+        if ino_fd < 0 {
+            return Err(format!(
+                "inotify_init1 failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let ino = FdCloser(ino_fd);
+
+        let mut pipe_fds = [-1i32; 2];
+        // SAFETY: `pipe_fds` points to a valid 2-element i32 buffer.
+        if unsafe { pipe2(pipe_fds.as_mut_ptr(), O_NONBLOCK | O_CLOEXEC) } != 0 {
+            return Err(format!("pipe2 failed: {}", std::io::Error::last_os_error()));
+        }
+        let wake_r = FdCloser(pipe_fds[0]);
+        let wake_w = Arc::new(PipeStop(Mutex::new(Some(FdCloser(pipe_fds[1])))));
+
+        struct ArcPipeStop(Arc<PipeStop>);
+        impl StopSignal for ArcPipeStop {
+            fn signal_stop(&self) {
+                self.0.signal_stop();
+            }
+        }
+
+        let mask = IN_CREATE
+            | IN_DELETE
+            | IN_MODIFY
+            | IN_CLOSE_WRITE
+            | IN_MOVED_FROM
+            | IN_MOVED_TO
+            | IN_ATTRIB;
+
+        let add_dir_watch = |dir_path: &Path,
+                             rel: &Path,
+                             wd_map: &mut HashMap<i32, PathBuf>|
+         -> Result<(), String> {
+            let cstr = CString::new(dir_path.as_os_str().as_bytes())
+                .map_err(|_| "invalid path with interior NUL".to_string())?;
+            // SAFETY: `ino.0` is an open inotify fd and `cstr` is NUL-terminated.
+            let wd = unsafe { inotify_add_watch(ino.0, cstr.as_ptr(), mask) };
+            if wd < 0 {
+                return Err(format!(
+                    "inotify_add_watch('{}') failed: {}",
+                    dir_path.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+            wd_map.insert(wd, rel.to_path_buf());
+            Ok(())
+        };
+
+        let mut wd_map: HashMap<i32, PathBuf> = HashMap::new();
+        add_dir_watch(root, Path::new(""), &mut wd_map)?;
+        if recursive {
+            let mut stack: Vec<(PathBuf, PathBuf)> = vec![(root.to_path_buf(), PathBuf::new())];
+            while let Some((cur_abs, cur_rel)) = stack.pop() {
+                if let Ok(entries) = std::fs::read_dir(&cur_abs) {
+                    for entry in entries.flatten() {
+                        if let Ok(ft) = entry.file_type() {
+                            if ft.is_dir() && !ft.is_symlink() {
+                                let name = entry.file_name();
+                                let next_abs = cur_abs.join(&name);
+                                let next_rel = cur_rel.join(&name);
+                                let rel_str = next_rel.to_string_lossy();
+                                if super::fs_watch_impl::matches_ignore(&rel_str, &shared.ignore) {
+                                    continue;
+                                }
+                                let _ = add_dir_watch(&next_abs, &next_rel, &mut wd_map);
+                                stack.push((next_abs, next_rel));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let root_buf = root.to_path_buf();
+        let shared_thread = Arc::clone(shared);
+        let jh = std::thread::Builder::new()
+            .name("spid3r-fs-watch".into())
+            .spawn(move || {
+                let _ino_guard = ino;
+                let _wake_r_guard = wake_r;
+                let mut buf = vec![0u8; 32768];
+                let mut moves: HashMap<u32, String> = HashMap::new();
+
+                loop {
+                    let mut pfds = [
+                        PollFd {
+                            fd: _ino_guard.0,
+                            events: POLLIN,
+                            revents: 0,
+                        },
+                        PollFd {
+                            fd: _wake_r_guard.0,
+                            events: POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let timeout = if moves.is_empty() { -1 } else { 50 };
+                    // SAFETY: `pfds` is valid with 2 live file descriptors.
+                    let rc = unsafe { poll(pfds.as_mut_ptr(), 2, timeout) };
+                    if rc < 0 {
+                        let e = std::io::Error::last_os_error();
+                        if e.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        shared_thread.set_backend_error(format!("poll failed: {}", e));
+                        break;
+                    }
+                    if pfds[1].revents != 0 {
+                        break;
+                    }
+                    if rc == 0 {
+                        for (_, old_rel) in moves.drain() {
+                            shared_thread.push_event("remove", &old_rel, None);
+                        }
+                        continue;
+                    }
+                    // SAFETY: Reading up to `buf.len()` bytes into `buf` from nonblocking inotify fd.
+                    let n = unsafe { read(_ino_guard.0, buf.as_mut_ptr(), buf.len()) };
+                    if n <= 0 {
+                        continue;
+                    }
+                    let bytes = &buf[..n as usize];
+                    let mut off = 0usize;
+                    while off + 16 <= bytes.len() {
+                        let wd = i32::from_ne_bytes(bytes[off..off + 4].try_into().unwrap());
+                        let emask = u32::from_ne_bytes(bytes[off + 4..off + 8].try_into().unwrap());
+                        let cookie =
+                            u32::from_ne_bytes(bytes[off + 8..off + 12].try_into().unwrap());
+                        let name_len =
+                            u32::from_ne_bytes(bytes[off + 12..off + 16].try_into().unwrap())
+                                as usize;
+                        off += 16;
+                        let name_slice = if name_len > 0 && off + name_len <= bytes.len() {
+                            let s = &bytes[off..off + name_len];
+                            off += name_len;
+                            let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+                            String::from_utf8_lossy(&s[..end]).into_owned()
+                        } else {
+                            String::new()
+                        };
+
+                        if emask & IN_Q_OVERFLOW != 0 {
+                            continue;
+                        }
+                        let Some(dir_rel) = wd_map.get(&wd).cloned() else {
+                            continue;
+                        };
+                        let rel_path = if name_slice.is_empty() {
+                            dir_rel.clone()
+                        } else {
+                            dir_rel.join(&name_slice)
+                        };
+                        let rel_str = rel_path.to_string_lossy().replace('\\', "/");
+
+                        if emask & IN_MOVED_FROM != 0 {
+                            if let Some(prev) = moves.insert(cookie, rel_str) {
+                                shared_thread.push_event("remove", &prev, None);
+                            }
+                        } else if emask & IN_MOVED_TO != 0 {
+                            if let Some(old_rel) = moves.remove(&cookie) {
+                                shared_thread.push_event("rename", &rel_str, Some(&old_rel));
+                            } else {
+                                shared_thread.push_event("create", &rel_str, None);
+                            }
+                            if recursive
+                                && (emask & IN_ISDIR != 0)
+                                && !matches_ignore(&rel_str, &shared_thread.ignore)
+                            {
+                                let abs = root_buf.join(&rel_path);
+                                if let Ok(cstr) = CString::new(abs.as_os_str().as_bytes()) {
+                                    // SAFETY: `_ino_guard.0` is live inotify fd and `cstr` is NUL-terminated.
+                                    let sub_wd = unsafe {
+                                        inotify_add_watch(_ino_guard.0, cstr.as_ptr(), mask)
+                                    };
+                                    if sub_wd >= 0 {
+                                        wd_map.insert(sub_wd, rel_path);
+                                    }
+                                }
+                            }
+                        } else if emask & IN_CREATE != 0 {
+                            shared_thread.push_event("create", &rel_str, None);
+                            if recursive
+                                && (emask & IN_ISDIR != 0)
+                                && !matches_ignore(&rel_str, &shared_thread.ignore)
+                            {
+                                let abs = root_buf.join(&rel_path);
+                                if let Ok(cstr) = CString::new(abs.as_os_str().as_bytes()) {
+                                    // SAFETY: `_ino_guard.0` is live inotify fd and `cstr` is NUL-terminated.
+                                    let sub_wd = unsafe {
+                                        inotify_add_watch(_ino_guard.0, cstr.as_ptr(), mask)
+                                    };
+                                    if sub_wd >= 0 {
+                                        wd_map.insert(sub_wd, rel_path);
+                                    }
+                                }
+                            }
+                        } else if emask & IN_DELETE != 0 {
+                            shared_thread.push_event("remove", &rel_str, None);
+                        } else if emask & (IN_MODIFY | IN_CLOSE_WRITE | IN_ATTRIB) != 0 {
+                            shared_thread.push_event("modify", &rel_str, None);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn watcher thread: {}", e))?;
+
+        Ok((Box::new(ArcPipeStop(wake_w)), jh))
+    }
+
+    // ------------------------------------------------------------------------
+    // macOS / BSD Backend: kqueue + EVFILT_VNODE + wake pipe
+    // ------------------------------------------------------------------------
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    fn start_backend(
+        root: &Path,
+        recursive: bool,
+        shared: &Arc<WatchShared>,
+    ) -> Result<(Box<dyn StopSignal>, JoinHandle<()>), String> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        use std::time::UNIX_EPOCH;
+
+        const O_RDONLY: i32 = 0;
+        const O_EVTONLY: i32 = 0x8000;
+        const EVFILT_READ: i16 = -1;
+        const EVFILT_VNODE: i16 = -4;
+        const EV_ADD: u16 = 0x0001;
+        const EV_CLEAR: u16 = 0x0020;
+        const NOTE_DELETE: u32 = 0x0001;
+        const NOTE_WRITE: u32 = 0x0002;
+        const NOTE_EXTEND: u32 = 0x0004;
+        const NOTE_ATTRIB: u32 = 0x0008;
+        const NOTE_RENAME: u32 = 0x0020;
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct KEvent {
+            ident: usize,
+            filter: i16,
+            flags: u16,
+            fflags: u32,
+            data: isize,
+            udata: *mut std::ffi::c_void,
+        }
+
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: isize,
+            tv_nsec: isize,
+        }
+
+        extern "C" {
+            fn kqueue() -> i32;
+            fn kevent(
+                kq: i32,
+                changelist: *const KEvent,
+                nchanges: i32,
+                eventlist: *mut KEvent,
+                nevents: i32,
+                timeout: *const Timespec,
+            ) -> i32;
+            fn open(path: *const i8, oflag: i32) -> i32;
+            fn pipe(fds: *mut i32) -> i32;
+            fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+            fn close(fd: i32) -> i32;
+        }
+
+        struct FdCloser(i32);
+        impl Drop for FdCloser {
+            fn drop(&mut self) {
+                if self.0 >= 0 {
+                    // SAFETY: `self.0` is an owned file descriptor.
+                    unsafe {
+                        close(self.0);
+                    }
+                }
+            }
+        }
+
+        struct PipeStop(Mutex<Option<FdCloser>>);
+        impl StopSignal for PipeStop {
+            fn signal_stop(&self) {
+                let guard = self.0.lock().unwrap();
+                if let Some(ref wfd) = *guard {
+                    let b: [u8; 1] = [1];
+                    // SAFETY: `wfd.0` is the write end of our wake pipe.
+                    unsafe {
+                        let _ = write(wfd.0, b.as_ptr(), 1);
+                    }
+                }
+            }
+        }
+        struct ArcPipeStop(Arc<PipeStop>);
+        impl StopSignal for ArcPipeStop {
+            fn signal_stop(&self) {
+                self.0.signal_stop();
+            }
+        }
+
+        #[derive(Clone)]
+        struct EntryMeta {
+            is_dir: bool,
+            len: u64,
+            mtime_ns: u128,
+            ino: u64,
+        }
+
+        fn scan_tree(
+            root: &Path,
+            recursive: bool,
+            ignore: &[String],
+        ) -> HashMap<String, EntryMeta> {
+            let mut map = HashMap::new();
+            let mut stack = vec![(root.to_path_buf(), PathBuf::new())];
+            while let Some((cur_abs, cur_rel)) = stack.pop() {
+                if let Ok(entries) = std::fs::read_dir(&cur_abs) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let next_abs = cur_abs.join(&name);
+                        let next_rel = cur_rel.join(&name);
+                        let rel_str = next_rel.to_string_lossy().replace('\\', "/");
+                        if matches_ignore(&rel_str, ignore) {
+                            continue;
+                        }
+                        if let Ok(md) = entry.metadata() {
+                            let mtime_ns = md
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_nanos())
+                                .unwrap_or(0);
+                            let is_dir = md.is_dir();
+                            map.insert(
+                                rel_str,
+                                EntryMeta {
+                                    is_dir,
+                                    len: md.len(),
+                                    mtime_ns,
+                                    ino: md.ino(),
+                                },
+                            );
+                            if recursive && is_dir {
+                                stack.push((next_abs, next_rel));
+                            }
+                        }
+                    }
+                }
+            }
+            map
+        }
+
+        // SAFETY: Creates a new kqueue instance.
+        let kq_fd = unsafe { kqueue() };
+        if kq_fd < 0 {
+            return Err(format!(
+                "kqueue failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let kq = FdCloser(kq_fd);
+
+        let mut pipe_fds = [-1i32; 2];
+        // SAFETY: `pipe_fds` has length 2.
+        if unsafe { pipe(pipe_fds.as_mut_ptr()) } != 0 {
+            return Err(format!("pipe failed: {}", std::io::Error::last_os_error()));
+        }
+        let wake_r = FdCloser(pipe_fds[0]);
+        let wake_w = Arc::new(PipeStop(Mutex::new(Some(FdCloser(pipe_fds[1])))));
+
+        let wake_ev = KEvent {
+            ident: wake_r.0 as usize,
+            filter: EVFILT_READ,
+            flags: EV_ADD | EV_CLEAR,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: Registers `wake_r` read event on valid `kq`.
+        unsafe {
+            kevent(kq.0, &wake_ev, 1, std::ptr::null_mut(), 0, std::ptr::null());
+        }
+
+        let open_flag = if cfg!(target_os = "macos") {
+            O_EVTONLY
+        } else {
+            O_RDONLY
+        };
+        let register_vnode = |kq_raw: i32, p: &Path| -> Option<FdCloser> {
+            let cstr = CString::new(p.as_os_str().as_bytes()).ok()?;
+            // SAFETY: `cstr` is NUL-terminated and opens node for vnode event monitoring.
+            let fd = unsafe { open(cstr.as_ptr(), open_flag) };
+            if fd < 0 {
+                return None;
+            }
+            let kev = KEvent {
+                ident: fd as usize,
+                filter: EVFILT_VNODE,
+                flags: EV_ADD | EV_CLEAR,
+                fflags: NOTE_DELETE | NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_RENAME,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            // SAFETY: `kq_raw` and `fd` are valid open descriptors.
+            unsafe {
+                kevent(kq_raw, &kev, 1, std::ptr::null_mut(), 0, std::ptr::null());
+            }
+            Some(FdCloser(fd))
+        };
+
+        let root_buf = root.to_path_buf();
+        let shared_thread = Arc::clone(shared);
+        let jh = std::thread::Builder::new()
+            .name("spid3r-fs-watch".into())
+            .spawn(move || {
+                let _kq_guard = kq;
+                let _wake_r_guard = wake_r;
+                let mut watched_fds: HashMap<String, FdCloser> = HashMap::new();
+                if let Some(rf) = register_vnode(_kq_guard.0, &root_buf) {
+                    watched_fds.insert(String::new(), rf);
+                }
+                let mut prev = scan_tree(&root_buf, recursive, &shared_thread.ignore);
+                for rel in prev.keys() {
+                    if let Some(fd) = register_vnode(_kq_guard.0, &root_buf.join(rel)) {
+                        watched_fds.insert(rel.clone(), fd);
+                    }
+                }
+
+                let mut events = [KEvent {
+                    ident: 0,
+                    filter: 0,
+                    flags: 0,
+                    fflags: 0,
+                    data: 0,
+                    udata: std::ptr::null_mut(),
+                }; 64];
+
+                loop {
+                    // SAFETY: `_kq_guard.0` is live and `events` can hold 64 KEvents.
+                    let n = unsafe {
+                        kevent(
+                            _kq_guard.0,
+                            std::ptr::null(),
+                            0,
+                            events.as_mut_ptr(),
+                            events.len() as i32,
+                            std::ptr::null(),
+                        )
+                    };
+                    if n <= 0 {
+                        let e = std::io::Error::last_os_error();
+                        if n < 0 && e.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break;
+                    }
+                    let mut stop = false;
+                    for ev in &events[..n as usize] {
+                        if ev.ident == _wake_r_guard.0 as usize {
+                            stop = true;
+                            break;
+                        }
+                    }
+                    if stop {
+                        break;
+                    }
+
+                    let curr = scan_tree(&root_buf, recursive, &shared_thread.ignore);
+                    let mut created: Vec<String> = Vec::new();
+                    let mut removed: Vec<String> = Vec::new();
+
+                    for (rel, meta) in &curr {
+                        match prev.get(rel) {
+                            None => created.push(rel.clone()),
+                            Some(old) => {
+                                if !meta.is_dir
+                                    && (meta.len != old.len || meta.mtime_ns != old.mtime_ns)
+                                {
+                                    shared_thread.push_event("modify", rel, None);
+                                }
+                            }
+                        }
+                    }
+                    for rel in prev.keys() {
+                        if !curr.contains_key(rel) {
+                            removed.push(rel.clone());
+                        }
+                    }
+
+                    let mut used_removed = vec![false; removed.len()];
+                    for c_rel in &created {
+                        let c_ino = curr[c_rel].ino;
+                        if let Some(r_idx) = removed
+                            .iter()
+                            .enumerate()
+                            .position(|(i, r_rel)| !used_removed[i] && prev[r_rel].ino == c_ino)
+                        {
+                            used_removed[r_idx] = true;
+                            shared_thread.push_event("rename", c_rel, Some(&removed[r_idx]));
+                        } else {
+                            shared_thread.push_event("create", c_rel, None);
+                        }
+                        if let Some(fd) = register_vnode(_kq_guard.0, &root_buf.join(c_rel)) {
+                            watched_fds.insert(c_rel.clone(), fd);
+                        }
+                    }
+                    for (i, r_rel) in removed.into_iter().enumerate() {
+                        if !used_removed[i] {
+                            shared_thread.push_event("remove", &r_rel, None);
+                        }
+                        watched_fds.remove(&r_rel);
+                    }
+                    prev = curr;
+                }
+            })
+            .map_err(|e| format!("failed to spawn watcher thread: {}", e))?;
+
+        Ok((Box::new(ArcPipeStop(wake_w)), jh))
+    }
+
+    #[cfg(not(any(
+        windows,
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    fn start_backend(
+        _root: &Path,
+        _recursive: bool,
+        _shared: &Arc<WatchShared>,
+    ) -> Result<(Box<dyn StopSignal>, JoinHandle<()>), String> {
+        Err("fs_watch: unsupported platform".to_string())
     }
 }

@@ -1,0 +1,956 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wrapping Pure C / C++ / Rust Engines as Zero-Python spkg Packages</title>
+  <meta name="description" content="Complete Option 3 guide for building external Spid3r spkg packages wrapping DuckDB, ONNX Runtime, llama.cpp, and OpenBLAS via Native FFI (extern fn) with zero Python dependency.">
+  <link rel="icon" type="image/png" href="../../../src/assets/spid3r.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;1,400&family=Outfit:wght@500;600;700;800&display=swap" rel="stylesheet">
+  <script>
+    (function () {
+      var t = null;
+      try { t = localStorage.getItem('spid3r-dev-theme'); } catch (_) { }
+      if (!t) {
+        t = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+      }
+      document.documentElement.setAttribute('data-theme', t);
+    })();
+  </script>
+  <style>
+    :root {
+      --font-body: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-heading: 'Outfit', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: 'JetBrains Mono', "SF Mono", Consolas, monospace;
+
+      --bg-base: #0b0f17;
+      --bg-surface: #111722;
+      --bg-card: #161e2e;
+      --bg-card-alt: #1a2335;
+      --bg-code: #080c13;
+      --border-subtle: rgba(255, 255, 255, 0.08);
+      --border-line: #1e293b;
+      --border-hover: rgba(56, 189, 248, 0.38);
+
+      --fg-primary: #f1f5f9;
+      --fg-secondary: #94a3b8;
+      --fg-muted: #64748b;
+
+      --w3-green: #04AA6D;
+      --w3-green-light: rgba(4, 170, 109, 0.14);
+      --w3-green-border: rgba(4, 170, 109, 0.42);
+
+      --cyan: #38bdf8;
+      --cyan-glow: rgba(56, 189, 248, 0.14);
+      --purple: #c084fc;
+      --amber: #fbbf24;
+      --rose: #fb7185;
+      --emerald: #34d399;
+
+      --shadow-sm: 0 2px 4px rgba(0, 0, 0, 0.3);
+      --shadow-md: 0 10px 24px rgba(0, 0, 0, 0.38);
+      --sidebar-width: 285px;
+      --topbar-height: 60px;
+    }
+
+    html[data-theme="light"] {
+      --bg-base: #f8fafc;
+      --bg-surface: #ffffff;
+      --bg-card: #ffffff;
+      --bg-card-alt: #f1f5f9;
+      --bg-code: #0f172a;
+      --border-subtle: rgba(15, 23, 42, 0.08);
+      --border-line: #e2e8f0;
+      --border-hover: rgba(14, 165, 233, 0.45);
+      --fg-primary: #0f172a;
+      --fg-secondary: #334155;
+      --fg-muted: #64748b;
+      --cyan-glow: rgba(14, 165, 233, 0.12);
+      --shadow-sm: 0 2px 6px rgba(15, 23, 42, 0.06);
+      --shadow-md: 0 10px 24px rgba(15, 23, 42, 0.08);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: var(--font-body);
+      background: var(--bg-base);
+      color: var(--fg-primary);
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code, pre { font-family: var(--font-mono); }
+
+    .topbar {
+      position: fixed;
+      top: 0; left: 0; right: 0;
+      height: var(--topbar-height);
+      background: color-mix(in srgb, var(--bg-surface) 90%, transparent);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border-line);
+      z-index: 40;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 24px;
+      gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-family: var(--font-heading);
+      font-weight: 700;
+      font-size: 1.04rem;
+    }
+    .brand-badge {
+      font-size: 0.72rem;
+      font-family: var(--font-mono);
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: var(--w3-green-light);
+      color: var(--emerald);
+      border: 1px solid var(--w3-green-border);
+    }
+    .topbar-actions { display: flex; align-items: center; gap: 10px; }
+    .btn-pill {
+      appearance: none;
+      border: 1px solid var(--border-line);
+      background: var(--bg-card);
+      color: var(--fg-primary);
+      font-family: var(--font-body);
+      font-size: 0.82rem;
+      font-weight: 600;
+      padding: 7px 13px;
+      border-radius: 999px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: border-color 0.15s, transform 0.15s;
+    }
+    .btn-pill:hover { border-color: var(--cyan); transform: translateY(-1px); text-decoration: none; }
+
+    .layout { display: flex; padding-top: var(--topbar-height); min-height: 100vh; }
+    .sidebar {
+      position: fixed;
+      top: var(--topbar-height);
+      bottom: 0;
+      left: 0;
+      width: var(--sidebar-width);
+      background: var(--bg-surface);
+      border-right: 1px solid var(--border-line);
+      overflow-y: auto;
+      padding: 20px 14px 40px;
+      z-index: 30;
+    }
+    .nav-group { margin-bottom: 18px; }
+    .nav-title {
+      font-size: 0.7rem;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--fg-muted);
+      padding: 0 10px 6px;
+    }
+    .nav-link {
+      display: block;
+      padding: 6px 10px;
+      border-radius: 8px;
+      color: var(--fg-secondary);
+      font-size: 0.86rem;
+      font-weight: 500;
+      transition: background 0.15s, color 0.15s;
+    }
+    .nav-link:hover, .nav-link.active {
+      background: var(--cyan-glow);
+      color: var(--cyan);
+      text-decoration: none;
+    }
+
+    .main {
+      margin-left: var(--sidebar-width);
+      flex: 1;
+      padding: 34px 42px 84px;
+      max-width: 1220px;
+    }
+
+    .hero {
+      background: radial-gradient(circle at top right, rgba(4, 170, 109, 0.16), transparent 55%),
+                  radial-gradient(circle at bottom left, rgba(56, 189, 248, 0.15), transparent 55%),
+                  var(--bg-card);
+      border: 1px solid var(--border-line);
+      border-radius: 18px;
+      padding: 32px 34px;
+      box-shadow: var(--shadow-md);
+      margin-bottom: 30px;
+    }
+    .hero-eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: var(--emerald);
+      text-transform: uppercase;
+      letter-spacing: 0.09em;
+      margin-bottom: 8px;
+    }
+    .hero h1 {
+      font-family: var(--font-heading);
+      font-size: clamp(1.8rem, 3vw, 2.5rem);
+      line-height: 1.15;
+      margin: 0 0 14px;
+    }
+    .hero p {
+      margin: 0 0 18px;
+      color: var(--fg-secondary);
+      font-size: 1.02rem;
+      max-width: 880px;
+    }
+    .chip-row { display: flex; flex-wrap: wrap; gap: 8px; }
+    .chip {
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      padding: 4px 10px;
+      border-radius: 8px;
+      background: var(--bg-card-alt);
+      border: 1px solid var(--border-line);
+      color: var(--fg-primary);
+    }
+
+    section { margin-top: 38px; scroll-margin-top: 78px; }
+    h2 {
+      font-family: var(--font-heading);
+      font-size: 1.52rem;
+      margin: 0 0 12px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border-line);
+    }
+    h3 {
+      font-family: var(--font-heading);
+      font-size: 1.14rem;
+      margin: 20px 0 8px;
+      color: var(--fg-primary);
+    }
+    p { color: var(--fg-secondary); margin: 0 0 12px; }
+    ul, ol { color: var(--fg-secondary); padding-left: 20px; margin: 0 0 14px; }
+    li { margin-bottom: 6px; }
+
+    .callout {
+      border-radius: 12px;
+      padding: 14px 18px;
+      margin: 16px 0;
+      border: 1px solid var(--border-line);
+      background: var(--bg-card);
+    }
+    .callout.info { border-left: 4px solid var(--cyan); }
+    .callout.warn { border-left: 4px solid var(--amber); }
+    .callout.good { border-left: 4px solid var(--emerald); }
+    .callout strong { color: var(--fg-primary); }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 14px;
+      margin: 16px 0;
+    }
+    .engine-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-line);
+      border-radius: 14px;
+      padding: 18px;
+      box-shadow: var(--shadow-sm);
+    }
+    .engine-badge {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      margin-bottom: 8px;
+    }
+    .badge-duck { background: rgba(251, 191, 36, 0.14); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.35); }
+    .badge-onnx { background: rgba(192, 132, 252, 0.14); color: var(--purple); border: 1px solid rgba(192, 132, 252, 0.35); }
+    .badge-blas { background: rgba(56, 189, 248, 0.14); color: var(--cyan); border: 1px solid rgba(56, 189, 248, 0.35); }
+    .engine-card h3 { margin: 2px 0 8px; }
+    .engine-card p { font-size: 0.9rem; margin: 0; }
+
+    .step-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 14px;
+      margin: 16px 0;
+    }
+    .step-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-line);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+    .step-num {
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      color: var(--cyan);
+      font-weight: 700;
+      margin-bottom: 4px;
+    }
+    .step-card h3 { margin: 0 0 6px; font-size: 1.02rem; }
+    .step-card p { margin: 0; font-size: 0.88rem; }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border-line);
+      border-radius: 12px;
+      background: var(--bg-card);
+      margin: 14px 0 18px;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    th, td {
+      padding: 11px 14px;
+      text-align: left;
+      border-bottom: 1px solid var(--border-line);
+      vertical-align: top;
+    }
+    th {
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--fg-muted);
+      background: var(--bg-card-alt);
+    }
+    tr:last-child td { border-bottom: none; }
+    td code {
+      background: var(--bg-card-alt);
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-size: 0.84em;
+      color: var(--cyan);
+    }
+
+    .code-block {
+      background: var(--bg-code);
+      border: 1px solid var(--border-line);
+      border-radius: 12px;
+      margin: 12px 0 18px;
+      overflow: hidden;
+    }
+    .code-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 14px;
+      background: rgba(255, 255, 255, 0.03);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      color: #94a3b8;
+    }
+    .copy-btn {
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      color: #e2e8f0;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      padding: 3px 9px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .copy-btn:hover { border-color: var(--cyan); color: var(--cyan); }
+    pre {
+      margin: 0;
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-size: 0.84rem;
+      line-height: 1.55;
+      color: #e2e8f0;
+    }
+
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 12px; }
+    .tab-btn {
+      background: var(--bg-card);
+      border: 1px solid var(--border-line);
+      color: var(--fg-secondary);
+      font-family: var(--font-body);
+      font-size: 0.86rem;
+      font-weight: 600;
+      padding: 8px 14px;
+      border-radius: 9px;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--w3-green-light);
+      color: var(--emerald);
+      border-color: var(--w3-green-border);
+    }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    .menu-btn { display: none; }
+    @media (max-width: 960px) {
+      .menu-btn { display: inline-flex; }
+      .sidebar { transform: translateX(-100%); transition: transform 0.2s ease; }
+      .sidebar.open { transform: translateX(0); }
+      .main { margin-left: 0; padding: 24px 18px 64px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div style="display:flex;align-items:center;gap:10px;">
+      <button class="btn-pill menu-btn" id="menuToggle" type="button">☰ Menu</button>
+      <div class="brand">
+        <span>Zero-Python Native Engine Packages (spkg)</span>
+        <span class="brand-badge">Option 3 Blueprint</span>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <a class="btn-pill" href="native_ffi.html">native_ffi.html</a>
+      <a class="btn-pill" href="../../FFI.md">docs/FFI.md</a>
+      <button class="btn-pill" id="themeToggle" type="button">Toggle Theme</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar">
+      <div class="nav-group">
+        <div class="nav-title">Strategy</div>
+        <a class="nav-link active" href="#overview">Overview · Zero Python</a>
+        <a class="nav-link" href="#stack">1. The 3 Replacement Engines</a>
+        <a class="nav-link" href="#layout">2. Standard spkg Layout</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-title">Build Workflow</div>
+        <a class="nav-link" href="#workflow">3. 6-Step Packaging Pipeline</a>
+        <a class="nav-link" href="#manifest-rules">4. Validated [ffi] Rules</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-title">Complete Blueprints</div>
+        <a class="nav-link" href="#blueprints">5. DuckDB · ONNX · OpenBLAS</a>
+        <a class="nav-link" href="#compile-publish">6. Compile, Link &amp; Publish</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-title">Correctness &amp; Trade-offs</div>
+        <a class="nav-link" href="#abi-checklist">7. ABI &amp; Lifetime Checklist</a>
+        <a class="nav-link" href="#tradeoffs">8. When to Use Option 3</a>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div class="hero" id="overview">
+        <div class="hero-eyebrow">Option 3 · Pure C / C++ / Rust Engine Wrappers · AOT Only</div>
+        <h1>Build Pandas, NumPy &amp; PyTorch Alternatives in <code>spkg</code> Without Rewriting Them</h1>
+        <p>
+          Instead of rewriting DataFrames, BLAS, or neural inference engines in pure Spid3r — and without requiring users to install Python —
+          wrap battle-tested standalone C libraries (<strong>DuckDB</strong>, <strong>ONNX Runtime / llama.cpp</strong>, <strong>OpenBLAS</strong>)
+          behind 50–150 lines of <code>extern "C"</code> glue, bundle prebuilt native archives in <code>spider.toml [ffi]</code>, and compile natively with
+          <code>spid3r build</code>.
+        </p>
+        <div class="chip-row">
+          <span class="chip">Zero Python Required at Runtime</span>
+          <span class="chip">spid3r build (AOT Only)</span>
+          <span class="chip">50–150 Lines C Shim</span>
+          <span class="chip">~2–4 Days per Engine Package</span>
+          <span class="chip">Validated via spkg [ffi]</span>
+        </div>
+      </div>
+
+      <section id="stack">
+        <h2>1. The Standalone C Engines That Replace the Python Stack</h2>
+        <p>
+          NumPy, Pandas, and PyTorch get their speed from native C/C++/Fortran libraries. By wrapping the standalone C APIs of those
+          engines directly, end-user Spid3r executables launch in milliseconds with zero Python installation required.
+        </p>
+
+        <div class="grid-3">
+          <div class="engine-card">
+            <span class="engine-badge badge-duck">Instead of Pandas</span>
+            <h3>DuckDB (<code>duckdb.h</code>)</h3>
+            <p>
+              Official single-header/shared C API. Reads CSV, Parquet, and JSON directly, executes vectorized analytical SQL, joins,
+              window functions, and aggregations faster than single-threaded Pandas — zero Python runtime.
+            </p>
+          </div>
+          <div class="engine-card">
+            <span class="engine-badge badge-onnx">Instead of PyTorch / sklearn</span>
+            <h3>ONNX Runtime / <code>llama.cpp</code></h3>
+            <p>
+              Train models anywhere (Python/PyTorch/sklearn) once, export standard <code>.onnx</code> or <code>.gguf</code> weights,
+              and run production CPU/GPU inference directly inside compiled Spid3r binaries via C API.
+            </p>
+          </div>
+          <div class="engine-card">
+            <span class="engine-badge badge-blas">Instead of NumPy Core Math</span>
+            <h3>OpenBLAS / LAPACK</h3>
+            <p>
+              Wraps multi-threaded SIMD kernels (<code>cblas_dgemm</code>, SVD, Cholesky, QR, Eigen solvers) over flat heap
+              <code>double*</code> arrays — giving <code>landlord</code> / <code>bhalu</code> 10x–100x speedup on large matrices.
+            </p>
+          </div>
+        </div>
+
+        <div class="callout info">
+          <strong>Works in:</strong> <code>spid3r build</code> (AOT native executables) — <em>not</em> <code>spid3r run</code> (script engines intentionally reject <code>extern fn</code> so <code>--sandbox</code> stays airtight).
+          Difficulty is <strong>Medium</strong> (~2–4 days per engine wrapper, zero C++ rewrite — only 50–150 lines of <code>extern "C"</code> glue).
+        </div>
+      </section>
+
+      <section id="layout">
+        <h2>2. Standard <code>spkg</code> Directory Layout for Native Engine Wrappers</h2>
+        <p>
+          Keep third-party C/C++ headers, shim source, and prebuilt target binaries cleanly separated so <code>spkg</code> publishes immutable,
+          signed per-target packages and rejects accidental source-tree bloat.
+        </p>
+        <div class="code-block">
+          <div class="code-head"><span>Recommended Package Tree (e.g. spid3r-duckdb / spid3r-onnx / spid3r-blas)</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre>spid3r-duckdb/
+├── spider.toml                  # [package] + [ffi] libs, bundled, runtime_libs
+├── icon.png                     # 256x256 RGBA PNG <= 64 KiB for registry catalog
+├── README.md
+├── THIRD_PARTY_LICENSES.md      # Attribution (DuckDB MIT / ONNX MIT / OpenBLAS BSD-3)
+├── csrc/
+│   ├── shim.h                   # Minimal flat C declarations matching src/ffi.matrix
+│   └── shim.c                   # 50-150 line opaque-handle C/extern-"C" adapter
+├── native/
+│   ├── windows-x86_64/
+│   │   ├── duckdb_shim.lib      # Built static/import archive (allowed in bundled)
+│   │   └── duckdb.dll           # Shared runtime lib staged beside exe (runtime_libs)
+│   ├── linux-x86_64/
+│   │   ├── libduckdb_shim.a
+│   │   └── libduckdb.so
+│   └── macos-aarch64/
+│       ├── libduckdb_shim.a
+│       └── libduckdb.dylib
+├── scripts/
+│   ├── build_native.ps1         # Compiles csrc/shim.c -> native/windows-x86_64/
+│   └── build_native.sh          # Compiles csrc/shim.c -> native/linux|macos/
+├── src/
+│   ├── ffi.matrix               # public extern fn declarations (mirrors csrc/shim.h)
+│   └── lib.matrix               # Safe high-level Spid3r class API wrapping ptr handles
+├── examples/
+│   └── query_parquet.matrix
+└── tests/
+    └── smoke.matrix</pre>
+        </div>
+      </section>
+
+      <section id="workflow">
+        <h2>3. The 6-Step Packaging Pipeline</h2>
+        <div class="step-list">
+          <div class="step-card">
+            <div class="step-num">STEP 1 · VENDOR PREBUILT ENGINE</div>
+            <h3>Download Official C Release</h3>
+            <p>Grab official prebuilt headers + shared/static libs from DuckDB, ONNX Runtime, OpenBLAS, or <code>llama.cpp</code> releases for Windows/Linux/macOS.</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">STEP 2 · WRITE 50–150L C SHIM</div>
+            <h3>Flatten Large Structs &amp; C++</h3>
+            <p>Expose opaque <code>void*</code> handles (mapped to Spid3r <code>ptr</code>), scalars (<code>int64_t</code>, <code>double</code>, <code>const char*</code>), and a thread-safe/handle-local <code>last_error()</code> string.</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">STEP 3 · COMPILE SHIM ARCHIVE</div>
+            <h3>Build <code>.lib</code> / <code>.a</code> per Target</h3>
+            <p>Compile <code>csrc/shim.c</code> with MSVC (<code>cl</code> + <code>lib</code>) on Windows and <code>clang</code> + <code>ar</code> on Linux/macOS into <code>native/&lt;target&gt;/</code>.</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">STEP 4 · DECLARE <code>[ffi]</code></div>
+            <h3>Configure <code>spider.toml</code></h3>
+            <p>List system deps in <code>libs</code>, static/import archives in <code>bundled</code>, and companion DLL/SO/DYLIB files in <code>runtime_libs</code>.</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">STEP 5 · SAFE SPID3R FACADE</div>
+            <h3>Wrap <code>ptr</code> Inside Classes</h3>
+            <p>Declare <code>public extern fn</code> in <code>src/ffi.matrix</code> and wrap handles in ergonomic Spid3r classes with null checks and <code>close()</code> destructors.</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">STEP 6 · BUILD, AUDIT &amp; PUBLISH</div>
+            <h3>Ship via <code>spkg</code> Registry</h3>
+            <p>Verify with <code>spid3r build</code>, run tests, check <code>spid3r audit --offline</code>, tag <code>v0.1.0</code>, and publish via <code>spkg publish --to-dir</code>.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="manifest-rules">
+        <h2>4. Strict <code>spider.toml [ffi]</code> Validation Rules</h2>
+        <p>
+          <code>src/pkg/manifest.rs</code> enforces strict validation on <code>[ffi]</code> so broken or unsafe paths never enter the registry:
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Field</th>
+                <th>Purpose</th>
+                <th>Validation Rules Enforced by <code>spkg</code></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>libs</code></td>
+                <td>System linker libraries (e.g. <code>"m"</code>, <code>"pthread"</code>, <code>"user32"</code>)</td>
+                <td>Becomes <code>-l&lt;name&gt;</code> on Unix / <code>&lt;name&gt;.lib</code> on MSVC. Linker flags like <code>-Wl,...</code> or <code>@resp.txt</code> are rejected.</td>
+              </tr>
+              <tr>
+                <td><code>bundled</code></td>
+                <td>Package-local static/import archives or headers under <code>native/&lt;target&gt;/</code></td>
+                <td>No <code>..</code> or absolute paths. Allowed extensions ONLY: <code>.lib</code>, <code>.a</code>, <code>.dll</code>, <code>.so</code>, <code>.dylib</code>, <code>.h</code>, <code>.def</code>, <code>.o</code>, <code>.obj</code> (<strong>not</strong> <code>.c</code>!).</td>
+              </tr>
+              <tr>
+                <td><code>runtime_libs</code></td>
+                <td>Companion shared libraries staged beside built binaries</td>
+                <td>Same safe relative path checks; executables (<code>.exe</code>) or path traversal are rejected.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="blueprints">
+        <h2>5. Three Complete Engine Blueprints (Copyable)</h2>
+        <p>
+          Notice how every blueprint avoids passing large C structs (&gt; 2 scalar fields) directly across <code>extern fn</code> by wrapping
+          state inside an opaque <code>ptr</code> handle owned by the C shim.
+        </p>
+
+        <div class="tabs" role="tablist">
+          <button class="tab-btn active" data-tab="bp-duckdb" type="button">A. DuckDB (Replaces Pandas)</button>
+          <button class="tab-btn" data-tab="bp-onnx" type="button">B. ONNX Runtime (Replaces PyTorch Inference)</button>
+          <button class="tab-btn" data-tab="bp-blas" type="button">C. OpenBLAS (Replaces NumPy Matmul)</button>
+        </div>
+
+        <div class="tab-panel active" id="bp-duckdb">
+          <div class="code-block">
+            <div class="code-head"><span>csrc/duckdb_shim.c — ~80-Line Flat Wrapper Over duckdb.h</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre>#include &lt;stdlib.h&gt;
+#include &lt;stdint.h&gt;
+#include &lt;string.h&gt;
+#include "duckdb.h"
+
+typedef struct {
+    duckdb_database db;
+    duckdb_connection con;
+    duckdb_result res;
+    int has_res;
+    char err[512];
+} BmDuck;
+
+void* sp_duck_open(const char* path) {
+    BmDuck* h = (BmDuck*)calloc(1, sizeof(BmDuck));
+    if (!h) return NULL;
+    if (duckdb_open(path && path[0] ? path : NULL, &amp;h-&gt;db) != DuckDBSuccess) {
+        snprintf(h-&gt;err, sizeof(h-&gt;err), "duckdb_open failed");
+        return h;
+    }
+    if (duckdb_connect(h-&gt;db, &amp;h-&gt;con) != DuckDBSuccess) {
+        snprintf(h-&gt;err, sizeof(h-&gt;err), "duckdb_connect failed");
+    }
+    return h;
+}
+
+int64_t sp_duck_query(void* ptr, const char* sql) {
+    BmDuck* h = (BmDuck*)ptr;
+    if (!h || !h-&gt;con || !sql) return -1;
+    if (h-&gt;has_res) { duckdb_destroy_result(&amp;h-&gt;res); h-&gt;has_res = 0; }
+    if (duckdb_query(h-&gt;con, sql, &amp;h-&gt;res) != DuckDBSuccess) {
+        const char* e = duckdb_result_error(&amp;h-&gt;res);
+        snprintf(h-&gt;err, sizeof(h-&gt;err), "%s", e ? e : "query failed");
+        duckdb_destroy_result(&amp;h-&gt;res);
+        return -1;
+    }
+    h-&gt;has_res = 1;
+    return (int64_t)duckdb_row_count(&amp;h-&gt;res);
+}
+
+int64_t sp_duck_cell_i64(void* ptr, int64_t col, int64_t row) {
+    BmDuck* h = (BmDuck*)ptr;
+    if (!h || !h-&gt;has_res) return 0;
+    return duckdb_value_int64(&amp;h-&gt;res, (idx_t)col, (idx_t)row);
+}
+
+double sp_duck_cell_f64(void* ptr, int64_t col, int64_t row) {
+    BmDuck* h = (BmDuck*)ptr;
+    if (!h || !h-&gt;has_res) return 0.0;
+    return duckdb_value_double(&amp;h-&gt;res, (idx_t)col, (idx_t)row);
+}
+
+const char* sp_duck_last_error(void* ptr) {
+    BmDuck* h = (BmDuck*)ptr;
+    return h ? h-&gt;err : "null handle";
+}
+
+void sp_duck_close(void* ptr) {
+    BmDuck* h = (BmDuck*)ptr;
+    if (!h) return;
+    if (h-&gt;has_res) duckdb_destroy_result(&amp;h-&gt;res);
+    if (h-&gt;con) duckdb_disconnect(&amp;h-&gt;con);
+    if (h-&gt;db) duckdb_close(&amp;h-&gt;db);
+    free(h);
+}</pre>
+          </div>
+          <div class="code-block">
+            <div class="code-head"><span>src/lib.matrix + examples/query_parquet.matrix — Spid3r DataFrame API</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre>extern fn sp_duck_open(path: string) -> ptr;
+extern fn sp_duck_query(h: ptr, sql: string) -> int;
+extern fn sp_duck_cell_i64(h: ptr, col: int, row: int) -> int;
+extern fn sp_duck_cell_f64(h: ptr, col: int, row: int) -> float;
+extern fn sp_duck_last_error(h: ptr) -> string;
+extern fn sp_duck_close(h: ptr);
+
+public class DuckEngine {
+    let handle: ptr;
+    fn init(db_path: string) { this.handle = sp_duck_open(db_path); }
+    fn query_rows(sql: string) -> int {
+        let rows = sp_duck_query(this.handle, sql);
+        if rows &lt; 0 { throw sp_duck_last_error(this.handle); }
+        return rows;
+    }
+    fn i64_at(col: int, row: int) -> int { return sp_duck_cell_i64(this.handle, col, row); }
+    fn f64_at(col: int, row: int) -> float { return sp_duck_cell_f64(this.handle, col, row); }
+    fn close() { sp_duck_close(this.handle); }
+}
+
+fn main() -> int {
+    let db = DuckEngine("");
+    let n = db.query_rows("SELECT category, COUNT(*), AVG(price) FROM 'sales.parquet' GROUP BY category");
+    println("Groups: " + string(n) + ", avg0=" + string(db.f64_at(2, 0)));
+    db.close();
+    return 0;
+}</pre>
+          </div>
+        </div>
+
+        <div class="tab-panel" id="bp-onnx">
+          <div class="code-block">
+            <div class="code-head"><span>Workflow: Train in Python Once → Export .onnx → Infer in Spid3r (Zero Python)</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre># 1. On developer machine only (one-time model export):
+#    torch.onnx.export(model, dummy_input, "classifier.onnx")
+
+// 2. csrc/onnx_shim.c — Exposes flat opaque OrtSession handles
+typedef struct SpOnnxSession SpOnnxSession;
+void* sp_onnx_load(const char* model_path, int64_t threads);
+void* sp_onnx_tensor_f32(int64_t len);
+void  sp_onnx_tensor_set(void* t, int64_t idx, double val);
+int64_t sp_onnx_run_1in_1out(void* sess, const char* in_name, void* in_buf,
+                             const char* out_name, void* out_buf);
+double sp_onnx_tensor_get(void* t, int64_t idx);
+void  sp_onnx_tensor_free(void* t);
+void  sp_onnx_close(void* sess);
+
+// 3. Spid3r usage (compiled standalone binary, ships NO Python)
+extern fn sp_onnx_load(path: string, threads: int) -> ptr;
+extern fn sp_onnx_tensor_f32(len: int) -> ptr;
+extern fn sp_onnx_tensor_set(t: ptr, idx: int, val: float);
+extern fn sp_onnx_run_1in_1out(s: ptr, in_name: string, in_buf: ptr, out_name: string, out_buf: ptr) -> int;
+extern fn sp_onnx_tensor_get(t: ptr, idx: int) -> float;
+extern fn sp_onnx_tensor_free(t: ptr);
+extern fn sp_onnx_close(s: ptr);
+
+fn main() -> int {
+    let sess = sp_onnx_load("classifier.onnx", 4);
+    let x = sp_onnx_tensor_f32(128);
+    let y = sp_onnx_tensor_f32(10);
+    sp_onnx_tensor_set(x, 0, 0.75);
+    sp_onnx_run_1in_1out(sess, "input", x, "logits", y);
+    println("score[0]=" + string(sp_onnx_tensor_get(y, 0)));
+    sp_onnx_tensor_free(x);
+    sp_onnx_tensor_free(y);
+    sp_onnx_close(sess);
+    return 0;
+}</pre>
+          </div>
+        </div>
+
+        <div class="tab-panel" id="bp-blas">
+          <div class="code-block">
+            <div class="code-head"><span>csrc/blas_shim.c + src/lib.matrix — Native OpenBLAS DGEMM</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre>// csrc/blas_shim.c
+#include &lt;stdlib.h&gt;
+#include &lt;stdint.h&gt;
+#include &lt;cblas.h&gt;
+
+void* sp_mat_alloc(int64_t rows, int64_t cols) {
+    if (rows &lt;= 0 || cols &lt;= 0) return NULL;
+    return calloc((size_t)(rows * cols), sizeof(double));
+}
+void sp_mat_set(void* m, int64_t idx, double v) {
+    if (m) ((double*)m)[idx] = v;
+}
+double sp_mat_get(void* m, int64_t idx) {
+    return m ? ((double*)m)[idx] : 0.0;
+}
+void sp_mat_matmul(void* A, void* B, void* C, int64_t M, int64_t K, int64_t N) {
+    if (!A || !B || !C) return;
+    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                (int)M, (int)N, (int)K, 1.0,
+                (const double*)A, (int)K,
+                (const double*)B, (int)N,
+                0.0, (double*)C, (int)N);
+}
+void sp_mat_free(void* m) { free(m); }
+
+// Spid3r caller
+extern fn sp_mat_alloc(rows: int, cols: int) -> ptr;
+extern fn sp_mat_set(m: ptr, idx: int, v: float);
+extern fn sp_mat_get(m: ptr, idx: int) -> float;
+extern fn sp_mat_matmul(a: ptr, b: ptr, c: ptr, m: int, k: int, n: int);
+extern fn sp_mat_free(m: ptr);
+
+fn main() -> int {
+    let n = 512;
+    let a = sp_mat_alloc(n, n);
+    let b = sp_mat_alloc(n, n);
+    let c = sp_mat_alloc(n, n);
+    sp_mat_set(a, 0, 2.0);
+    sp_mat_set(b, 0, 3.5);
+    sp_mat_matmul(a, b, c, n, n, n);
+    println("C[0,0]=" + string(sp_mat_get(c, 0))); // 7.0
+    sp_mat_free(a); sp_mat_free(b); sp_mat_free(c);
+    return 0;
+}</pre>
+          </div>
+        </div>
+      </section>
+
+      <section id="compile-publish">
+        <h2>6. Compile Shims, Test AOT &amp; Publish to <code>spkg</code></h2>
+        <div class="code-block">
+          <div class="code-head"><span>scripts/build_native (Windows MSVC &amp; Linux/macOS) + spkg Release</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre># Windows (x64 Native Tools Command Prompt / MSVC BuildTools):
+cl /O2 /c csrc\duckdb_shim.c /Inative\include /Fo:build\duckdb_shim.obj
+lib /OUT:native\windows-x86_64\duckdb_shim.lib build\duckdb_shim.obj
+
+# Linux / macOS:
+clang -O3 -fPIC -c csrc/duckdb_shim.c -Inative/include -o build/duckdb_shim.o
+ar rcs native/linux-x86_64/libduckdb_shim.a build/duckdb_shim.o
+
+# Compile &amp; test Spid3r AOT executable against the shim:
+spid3r build examples/query_parquet.matrix -o build/query_app ^
+  --link-lib native/windows-x86_64/duckdb_shim.lib ^
+  --link-lib native/windows-x86_64/duckdb.lib
+
+# Verify manifest, tag release, and publish to registry:
+spid3r audit --offline
+git tag -a v0.1.0 -m "v0.1.0"
+spkg publish --to-dir ../spid3r-spkg.github.io/packages</pre>
+        </div>
+      </section>
+
+      <section id="abi-checklist">
+        <h2>7. Memory Lifetime &amp; Cross-Platform ABI Checklist</h2>
+        <ul>
+          <li><strong>Never leak C buffers:</strong> Keep <code>create()</code> paired with <code>close()</code>/<code>free()</code> inside <code>try ... finally { handle.close(); }</code> in your Spid3r wrapper class.</li>
+          <li><strong>Never retain passed <code>const char*</code>:</strong> Spid3r frees string-argument temporary buffers right after the <code>extern fn</code> returns — copy the string inside C if it must outlive the call.</li>
+          <li><strong>Never return newly <code>malloc</code>'d strings expecting Spid3r to <code>free()</code> them:</strong> Spid3r copies returned C strings without freeing the pointer. Store error strings inside the handle struct (<code>h-&gt;err</code>) or a static buffer so there is zero leak.</li>
+          <li><strong>Bounds-check offsets in C:</strong> Even though Spid3r checks <code>ptr</code> type tags, passing invalid offsets or double-freeing a handle is UB on the C side (Tier T5 trusted code) — guard offsets and null out closed handles in your Spid3r wrapper class.</li>
+          <li><strong>Keep third-party licenses clean:</strong> Include upstream MIT/BSD/Apache notices in <code>THIRD_PARTY_LICENSES.md</code>.</li>
+        </ul>
+      </section>
+
+      <section id="tradeoffs">
+        <h2>8. Option 3 Trade-offs vs. Alternatives</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Criterion</th>
+                <th>Option 3: Pure C Engines (<code>extern fn</code>)</th>
+                <th>Option 1/2: Python Bridge (Worker / <code>libpython</code>)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>End-user dependency</strong></td>
+                <td><strong>Zero Python needed</strong> — ships as a single compiled native app + DLL/SO.</td>
+                <td>Requires Python + exact <code>pip</code> packages installed on user machine.</td>
+              </tr>
+              <tr>
+                <td><strong>Startup &amp; memory</strong></td>
+                <td>Sub-10ms startup, minimal RAM, true multi-core scaling.</td>
+                <td>CPython startup + GIL + higher baseline RAM.</td>
+              </tr>
+              <tr>
+                <td><strong>Library coverage</strong></td>
+                <td>Only the C engines you wrap (DuckDB, ONNX, <code>llama.cpp</code>, OpenBLAS).</td>
+                <td>100% of PyPI (<code>numpy</code>, <code>pandas</code>, <code>scikit-learn</code>, <code>pytorch</code>) immediately.</td>
+              </tr>
+              <tr>
+                <td><strong>Build time per package</strong></td>
+                <td>~2–4 days (write 50–150 line C shim + cross-compile targets).</td>
+                <td>~1 day (JSON/MsgPack worker over stdio or small CPython shim).</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      var themeBtn = document.getElementById('themeToggle');
+      if (themeBtn) {
+        themeBtn.addEventListener('click', function () {
+          var cur = document.documentElement.getAttribute('data-theme') || 'dark';
+          var next = cur === 'dark' ? 'light' : 'dark';
+          document.documentElement.setAttribute('data-theme', next);
+          try { localStorage.setItem('spid3r-dev-theme', next); } catch (_) { }
+        });
+      }
+
+      var menuBtn = document.getElementById('menuToggle');
+      var sidebar = document.getElementById('sidebar');
+      if (menuBtn && sidebar) {
+        menuBtn.addEventListener('click', function () {
+          sidebar.classList.toggle('open');
+        });
+      }
+
+      var tabBtns = document.querySelectorAll('.tab-btn');
+      var tabPanels = document.querySelectorAll('.tab-panel');
+      tabBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var id = btn.getAttribute('data-tab');
+          tabBtns.forEach(function (b) { b.classList.remove('active'); });
+          tabPanels.forEach(function (p) { p.classList.remove('active'); });
+          btn.classList.add('active');
+          var target = document.getElementById(id);
+          if (target) target.classList.add('active');
+        });
+      });
+
+      document.querySelectorAll('.copy-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var block = btn.closest('.code-block');
+          var pre = block ? block.querySelector('pre') : null;
+          if (!pre || !navigator.clipboard) return;
+          navigator.clipboard.writeText(pre.textContent || '').then(function () {
+            var old = btn.textContent;
+            btn.textContent = 'Copied';
+            setTimeout(function () { btn.textContent = old; }, 1200);
+          });
+        });
+      });
+
+      var navLinks = document.querySelectorAll('.nav-link');
+      var sections = Array.from(navLinks).map(function (a) {
+        var id = a.getAttribute('href').slice(1);
+        return { link: a, el: document.getElementById(id) };
+      }).filter(function (x) { return x.el; });
+
+      window.addEventListener('scroll', function () {
+        var pos = window.scrollY + 120;
+        var current = sections[0];
+        for (var i = 0; i < sections.length; i++) {
+          if (sections[i].el.offsetTop <= pos) current = sections[i];
+        }
+        if (current) {
+          navLinks.forEach(function (l) { l.classList.remove('active'); });
+          current.link.classList.add('active');
+        }
+      }, { passive: true });
+    })();
+  </script>
+</body>
+</html>

@@ -48,8 +48,8 @@ const BUILTIN_FUNCTIONS_1 = [
 "pow", "min", "max", "clamp", "floor", "ceil", "round", "trunc", "sign", "exp",
 "ln", "log10", "log2", "sin", "cos", "tan", "asin", "acos", "atan", "is_nan",
 "is_inf", "atan2", "hypot", "float_or", "nan", "inf", "random_float",
-"random_normal", "sha256", "sha512", "ed25519_keypair", "ed25519_sign",
-"ed25519_verify", "hmac_sha256", "pbkdf2_sha256", "secure_compare", "random_bytes",
+"random_normal", "sha256", "sha384", "sha512", "ed25519_keypair", "ed25519_sign",
+"ed25519_verify", "hmac_sha256", "hmac_sha512", "pbkdf2_sha256", "hkdf_sha256", "secure_compare", "random_bytes",
 "chr", "ord", "crc32", "adler32", "deflate", "inflate", "gzip_compress", "gunzip",
 "zlib_compress", "unzlib", "zip_create", "zip_read", "zip_list", "msgpack_encode",
 "msgpack_decode", "cbor_encode", "cbor_decode", "pb_encode", "pb_decode", "fft",
@@ -65,17 +65,17 @@ const BUILTIN_FUNCTIONS_1 = [
 ];
 
 const BUILTIN_FUNCTIONS_2 = [
-"tcp_listen", "tcp_listen_opts", "tcp_accept", "tcp_accept_timeout", "tls_listen", "tls_accept", "tls_connect", "tls_upgrade", "uds_listen", "uds_connect", "tcp_connect", "tcp_read",
-"tcp_read_exact", "tcp_write_bytes", "tcp_write", "tcp_close", "tcp_local_addr",
-"tcp_peer_addr", "tcp_set_timeout", "tcp_poll", "after_ms", "every_ms", "timer_cancel", "timer_pending", "timer_check", "event_loop_run", "event_loop_stop", "on_readable", "on_writable", "on_timer", "event_loop_unwatch", "tcp_recv_to_file", "tcp_send_file",
+"tcp_listen", "tcp_listen_opts", "tcp_accept", "tcp_accept_timeout", "tls_listen", "tls_accept", "tls_connect", "tls_upgrade", "tls_peer_cert", "uds_listen", "uds_connect", "tcp_connect", "tcp_read", "tcp_read_bytes",
+"tcp_read_exact", "tcp_write_bytes", "tcp_write", "tcp_close", "tcp_shutdown", "tcp_set_nodelay", "tcp_local_addr",
+"tcp_peer_addr", "tcp_set_timeout", "tcp_poll", "dns_lookup", "after_ms", "every_ms", "timer_cancel", "timer_pending", "timer_check", "event_loop_run", "event_loop_stop", "on_readable", "on_writable", "on_timer", "event_loop_unwatch", "tcp_recv_to_file", "tcp_send_file",
 "ws_connect", "ws_accept", "ws_send", "ws_send_bytes", "ws_recv", "ws_close",
-"udp_bind", "udp_local_addr", "udp_send_to", "udp_recv_from", "udp_join_multicast",
-"udp_leave_multicast", "udp_set_multicast_ttl", "udp_set_broadcast", "udp_close",
+"udp_bind", "udp_local_addr", "udp_send_to", "udp_recv_from", "udp_recv_bytes", "udp_join_multicast",
+"udp_leave_multicast", "udp_set_multicast_ttl", "udp_set_broadcast", "udp_set_timeout", "udp_close",
 "http_read_request", "http_write_response", "http_write_response_chunk", "http_respond_json", "__http_serve_reactor", "__http_text", "__http_json", "http_fetch", "__http_fetch",
 "multipart_parse", "__multipart_parse", "multipart_build", "__multipart_build",
 "shutdown_requested", "request_shutdown", "reset_shutdown", "signal_requested", "url_decode",
 "url_encode", "read_bytes", "bytes_concat", "write_bytes", "save_npy", "load_npy",
-"file_open", "file_read", "file_read_line", "file_write", "file_seek", "file_tell", "file_flush", "file_fsync", "file_lock", "file_unlock", "file_close",
+"file_open", "file_read", "file_read_line", "file_write", "file_seek", "file_tell", "file_flush", "file_fsync", "file_lock", "file_unlock", "file_close", "fs_watch", "fs_watch_poll", "fs_watch_close",
 "read_csv", "parse_csv", "write_csv", "regex_match", "regex_find", "regex_find_all",
 "regex_replace", "regex_split", "regex_captures", "unix_time", "now_ms", "now_us", "now_ns", "elapsed_ms", "unix_ms", "datetime_parts",
 "datetime_from_parts", "format_datetime", "tz_names", "tz_info", "tz_parts",
@@ -84,6 +84,9 @@ const BUILTIN_FUNCTIONS_2 = [
 "unicode_combining_class", "unicode_version", "db_open",
 "json_stringify", "exec_shell", "join", "range", "view_of", "format", "to_fixed", "to_sci",
 "float_bits", "bits_float", "float32_bits", "bits_float32", "log_escape", "ansi_strip",
+"os_name", "os_arch", "os_pid", "os_hostname", "os_cpu_count",
+"proc_spawn", "proc_write", "proc_close_stdin", "proc_read", "proc_read_err",
+"proc_read_line", "proc_try_wait", "proc_wait", "proc_kill", "proc_pid", "proc_close",
 ];
 
 let CONS_MAP = null;
@@ -128,7 +131,8 @@ const COLL_TYPES = [
 fn builtin_return_type(name) {
     if name == "int" or name == "len" or name == "abs" or name == "random_int"
     or name == "now" or name == "now_ms" or name == "now_us" or name == "now_ns" or name == "elapsed_ms" or name == "unix_time"
-    or name == "unix_ms" or name == "float_bits" or name == "float32_bits" {
+    or name == "unix_ms" or name == "float_bits" or name == "float32_bits"
+    or name == "os_pid" or name == "os_cpu_count" {
         return ["Int"];
     }
     if name == "float" or name == "sqrt" or name == "pow" or name == "clamp"
@@ -149,7 +153,8 @@ fn builtin_return_type(name) {
     }
     if name == "string" or name == "join" or name == "format" or name == "to_fixed"
     or name == "to_sci" or name == "json_write" or name == "json_stringify"
-    or name == "log_escape" or name == "ansi_strip" {
+    or name == "log_escape" or name == "ansi_strip"
+    or name == "os_name" or name == "os_arch" or name == "os_hostname" {
         return ["Str"];
     }
     if name == "range" {
@@ -158,7 +163,8 @@ fn builtin_return_type(name) {
     if name == "bit_and" or name == "bit_or" or name == "bit_xor" or name == "shl" or name == "shr" {
         return ["Int"];
     }
-    if name == "sha256" or name == "sha512" or name == "hmac_sha256"
+    if name == "sha256" or name == "sha384" or name == "sha512"
+    or name == "hmac_sha256" or name == "hmac_sha512"
     or name == "pbkdf2_sha256" or name == "ed25519_sign" {
         return ["Str"];
     }
@@ -195,13 +201,22 @@ fn builtin_return_type(name) {
     or name == "list_dir" or name == "file_delete" or name == "remove_file"
     or name == "dir_create" or name == "dir_remove" or name == "cwd"
     or name == "exe_path" or name == "chdir" or name == "env_set"
+    or name == "fs_watch" or name == "fs_watch_poll" or name == "fs_watch_close"
     or name == "spawn_process" or name == "exec_capture" or name == "exec_shell" or name == "random_bytes"
+    or name == "proc_spawn" or name == "proc_write" or name == "proc_close_stdin"
+    or name == "proc_read" or name == "proc_read_err" or name == "proc_read_line"
+    or name == "proc_try_wait" or name == "proc_wait" or name == "proc_kill"
+    or name == "proc_pid" or name == "proc_close"
+    or name == "tcp_read_bytes" or name == "tcp_shutdown" or name == "tcp_set_nodelay"
+    or name == "udp_recv_bytes" or name == "udp_set_timeout" or name == "dns_lookup"
+    or name == "tls_peer_cert" or name == "hkdf_sha256"
     or name == "read_csv" or name == "parse_csv" or name == "deflate"
     or name == "inflate" or name == "gzip_compress" or name == "gunzip"
     or name == "zlib_compress" or name == "unzlib" or name == "zip_list"
     or name == "zip_read" or name == "msgpack_decode" or name == "cbor_decode"
     or name == "pb_decode" or name == "png_decode" or name == "wav_decode"
-    or name == "tz_info" or name == "jwt_verify" {
+    or name == "tz_info" or name == "jwt_verify"
+    or name == "gui_blob_put" or name == "gui_blob_delete" {
         return ["Coll", "result", null];
     }
     if name == "env" {

@@ -1153,6 +1153,9 @@ OPTIONS:
     --devtools             Enable WebView DevTools (F12 / Inspect) in release builds
     --clipboard            Enable WebView clipboard auto-permission (default on)
     --no-clipboard         Disable WebView clipboard auto-permission
+    --media-capture        Enable camera/microphone/display capture in WebView
+                           (default off; auto-denied under --sandbox)
+    --no-media-capture     Disable WebView media capture permissions (default)
     --zoom                 Enable Ctrl+Plus/Minus webview zoom hotkeys
     --engine <tree|vm>     Engine to run the program on. `vm` is required for
                            .matrixc bytecode and runs the same engine as

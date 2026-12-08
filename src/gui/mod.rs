@@ -192,6 +192,8 @@ pub fn cmd_gui(args: &[String]) -> Result<i32, Diagnostic> {
             "--devtools" => win_opts.devtools = true,
             "--clipboard" => win_opts.clipboard = true,
             "--no-clipboard" => win_opts.clipboard = false,
+            "--media-capture" => win_opts.media_capture = true,
+            "--no-media-capture" => win_opts.media_capture = false,
             "--zoom" => win_opts.zoom = true,
             "--dry-run" => dry_run = true,
             "--persist" => persist = true,
@@ -312,6 +314,9 @@ pub fn cmd_gui(args: &[String]) -> Result<i32, Diagnostic> {
             }
         }
         i += 1;
+    }
+    if sandbox {
+        win_opts.media_capture = false;
     }
     if payload.is_some() && file.is_some() {
         return Err(usage(
@@ -972,6 +977,12 @@ const GUI_NATIVES: &[(&str, GuiNative)] = &[
     ("gui_on", n_on),
     ("gui_emit", n_emit),
     ("gui_ipc_handle", n_ipc_handle),
+    ("gui_ipc_handle_async", n_ipc_handle_async),
+    ("gui_ipc_reply", n_ipc_reply),
+    ("gui_ipc_reject", n_ipc_reject),
+    ("gui_send", n_send),
+    ("gui_blob_put", n_blob_put),
+    ("gui_blob_delete", n_blob_delete),
     ("gui_title", n_title),
     ("gui_icon", n_icon),
     ("gui_size", n_size),
@@ -1427,6 +1438,182 @@ fn n_ipc_handle(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         },
     );
     Ok(Value::Null)
+}
+
+/// `gui_ipc_handle_async(method, handler)` — register a deferred RPC handler
+/// `handler(req_id, args)` that settles `window.spid3r.invoke(method, args)`
+/// later via `gui_ipc_reply(req_id, value)` or `gui_ipc_reject(req_id, msg)`
+/// (including from background `spawn` workers).
+fn n_ipc_handle_async(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    arg_count("gui_ipc_handle_async", &args, 2)?;
+    let method = want_str("gui_ipc_handle_async", &args[0])?;
+    if method.trim().is_empty() {
+        return Err("gui_ipc_handle_async method name must not be empty".to_string());
+    }
+    if !is_callable(&args[1]) {
+        return Err(format!(
+            "gui_ipc_handle_async expects a function as the handler, found {}",
+            crate::value::type_name(&args[1])
+        ));
+    }
+    let span = match &args[1] {
+        Value::Function(f) => {
+            let min = f.proto.min_arity();
+            let max = if f.proto.is_variadic {
+                usize::MAX
+            } else {
+                f.proto.params.len()
+            };
+            if min > 2 || max < 2 {
+                return Err(format!(
+                    "gui_ipc_handle_async handler must accept 2 arguments (req_id, args), found {}..={}",
+                    min, max
+                ));
+            }
+            Some(f.proto.span.clone())
+        }
+        Value::VFunc(f) => {
+            if f.min_arity > 2 || f.arity < 2 {
+                return Err(format!(
+                    "gui_ipc_handle_async handler must accept 2 arguments (req_id, args), found {}..={}",
+                    f.min_arity, f.arity
+                ));
+            }
+            f.chunk.inst_spans.first().cloned()
+        }
+        _ => None,
+    };
+    bridge::set_ipc_handler_async(
+        &method,
+        bridge::HandlerEntry {
+            handler: args[1].clone(),
+            arity: bridge::HandlerArity::TwoArgs,
+            span,
+        },
+    );
+    Ok(Value::Null)
+}
+
+fn want_nonneg_req_id(who: &str, v: &Value) -> Result<u64, String> {
+    match v {
+        Value::Int(i) if *i >= 0 => Ok(*i as u64),
+        Value::Int(i) => Err(format!(
+            "{} expects a non-negative integer req_id, got {}",
+            who, i
+        )),
+        other => Err(format!(
+            "{} expects an integer req_id, found {}",
+            who,
+            crate::value::type_name(other)
+        )),
+    }
+}
+
+/// `gui_ipc_reply(req_id, value)` -> `bool`: resolve a pending async `invoke` request.
+fn n_ipc_reply(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    arg_count("gui_ipc_reply", &args, 2)?;
+    let req_id = want_nonneg_req_id("gui_ipc_reply", &args[0])?;
+    let (ok_flag, js_payload): (bool, String) = if let Value::Result(res) = &args[1] {
+        match &**res.as_ref() {
+            Ok(inner) => match crate::stdlib::json_write_text(inner) {
+                Ok(json) => (true, bridge::escape_js_json(&json)),
+                Err(e) => (false, bridge::json_quote(&e)),
+            },
+            Err(err_v) => (
+                false,
+                bridge::json_quote(&crate::value::display_value(err_v)),
+            ),
+        }
+    } else {
+        match crate::stdlib::json_write_text(&args[1]) {
+            Ok(json) => (true, bridge::escape_js_json(&json)),
+            Err(e) => (false, bridge::json_quote(&e)),
+        }
+    };
+    if !bridge::take_pending_ipc(req_id) {
+        return Ok(Value::Bool(false));
+    }
+    bridge::push_js(&format!(
+        "window.spid3r.__reply({}, {}, {});",
+        req_id,
+        if ok_flag { "true" } else { "false" },
+        js_payload
+    ));
+    Ok(Value::Bool(true))
+}
+
+/// `gui_ipc_reject(req_id, message)` -> `bool`: reject a pending async `invoke` request.
+fn n_ipc_reject(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    arg_count("gui_ipc_reject", &args, 2)?;
+    let req_id = want_nonneg_req_id("gui_ipc_reject", &args[0])?;
+    let msg = match &args[1] {
+        Value::Str(s) => s.to_string(),
+        other => crate::value::display_value(other),
+    };
+    if !bridge::take_pending_ipc(req_id) {
+        return Ok(Value::Bool(false));
+    }
+    bridge::push_js(&format!(
+        "window.spid3r.__reply({}, false, {});",
+        req_id,
+        bridge::json_quote(&msg)
+    ));
+    Ok(Value::Bool(true))
+}
+
+/// `gui_send(event, value)` — push structured JSON to page listeners registered via `window.spid3r.on(event, fn)`.
+fn n_send(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    arg_count("gui_send", &args, 2)?;
+    let event = want_str("gui_send", &args[0])?;
+    if event.trim().is_empty() {
+        return Err("gui_send event name must not be empty".to_string());
+    }
+    let json = crate::stdlib::json_write_text(&args[1])?;
+    let escaped = bridge::escape_js_json(&json);
+    bridge::push_js(&format!(
+        "window.spid3r.__dispatch({}, {});",
+        bridge::json_quote(&event),
+        escaped
+    ));
+    Ok(Value::Null)
+}
+
+/// `gui_blob_put(bytes_or_str[, mime])` -> `ok(url_path)` / `err(msg)` served over `/__ipc_blob/<token>`.
+fn n_blob_put(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if !(1..=2).contains(&args.len()) {
+        return Err(format!(
+            "gui_blob_put expects 1 or 2 argument(s), got {}",
+            args.len()
+        ));
+    }
+    let (data, default_mime) = match &args[0] {
+        Value::Bytes(b) => (b.lock().unwrap().clone(), "application/octet-stream"),
+        Value::Str(s) => (s.as_bytes().to_vec(), "application/octet-stream"),
+        other => {
+            return Err(format!(
+                "gui_blob_put expects bytes or string, found {}",
+                crate::value::type_name(other)
+            ));
+        }
+    };
+    let mime = match args.get(1) {
+        None | Some(Value::Null) => default_mime.to_string(),
+        Some(v) => want_str("gui_blob_put", v)?,
+    };
+    match bridge::put_blob(data, mime) {
+        Ok(url) => crate::value::collections::construct("ok", vec![Value::Str(url.into())]),
+        Err(msg) => crate::value::collections::construct("err", vec![Value::Str(msg.into())]),
+    }
+}
+
+/// `gui_blob_delete(url_path)` -> `ok(bool)` / `err(msg)`.
+fn n_blob_delete(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    arg_count("gui_blob_delete", &args, 1)?;
+    let url = want_str("gui_blob_delete", &args[0])?;
+    match bridge::delete_blob(&url) {
+        Ok(deleted) => crate::value::collections::construct("ok", vec![Value::Bool(deleted)]),
+        Err(msg) => crate::value::collections::construct("err", vec![Value::Str(msg.into())]),
+    }
 }
 
 /// `gui_minimize([bool])` — minimize or restore the window.
@@ -2029,6 +2216,7 @@ mod tests {
 
     #[test]
     fn ipc_invoke_rpc_success_and_error_propagation() {
+        let _serial = bridge::test_lock();
         let src = r#"
 fn main() -> int {
     gui_ipc_handle("add", fn(args) {
@@ -2115,6 +2303,76 @@ fn main() -> int {
                 priv_name
             );
         }
+        bridge::reset();
+    }
+
+    #[test]
+    fn async_ipc_spawn_reply_reject_and_structured_send() {
+        let _serial = bridge::test_lock();
+        let src = r#"
+fn main() -> int {
+    gui_ipc_handle_async("work", fn(req_id, args) {
+        spawn fn() {
+            if args["fail"] == true {
+                gui_ipc_reject(req_id, "worker rejected");
+            } else {
+                let first = gui_ipc_reply(req_id, map("doubled", args["n"] * 2));
+                let second = gui_ipc_reply(req_id, "duplicate");
+                gui_send("audit", map("first", first, "second", second));
+            }
+            return null;
+        };
+        return null;
+    });
+    gui_ipc_handle_async("boom_sync", fn(req_id, args) {
+        throw "immediate async fail";
+    });
+    return 0;
+}
+"#;
+        let prog = parser::parse_file(src, Arc::from("async_ipc_test.matrix")).unwrap();
+        let (vfunc, _) = crate::vm::compile_program(&prog, "async_ipc_test.matrix", &[]).unwrap();
+        let mut vm = crate::vm::Vm::new(Arc::from("async_ipc_test.matrix"), vec![]);
+        bridge::reset();
+        bridge::set_mode(true, false);
+        install_vm(&mut vm);
+        vm.run_compiled(Arc::new(vfunc)).unwrap();
+        let rt = Runtime::Vm(Rc::new(RefCell::new(vm)));
+
+        bridge::push_ipc_request(10, "work", r#"{"n":21,"fail":false}"#);
+        bridge::push_ipc_request(11, "work", r#"{"n":0,"fail":true}"#);
+        bridge::push_ipc_request(12, "boom_sync", "null");
+        window::dispatch(&rt);
+        crate::sched::join_tasks_at_exit();
+
+        let out = bridge::take_out();
+        assert!(
+            out.iter()
+                .any(|s| s == r#"window.spid3r.__reply(10, true, {"doubled":42});"#),
+            "missing async reply in {:?}",
+            out
+        );
+        assert!(
+            out.iter().any(|s| s
+                == r#"window.spid3r.__dispatch("audit", {"first":true,"second":false});"#
+                || s == r#"window.spid3r.__dispatch("audit", {"second":false,"first":true});"#),
+            "missing double-reply audit in {:?}",
+            out
+        );
+        assert!(
+            out.iter()
+                .any(|s| s == r#"window.spid3r.__reply(11, false, "worker rejected");"#),
+            "missing async reject in {:?}",
+            out
+        );
+        assert!(
+            out.iter().any(|s| {
+                s.starts_with("window.spid3r.__reply(12, false, ")
+                    && s.contains("immediate async fail")
+            }),
+            "missing sync throw auto-reject in {:?}",
+            out
+        );
         bridge::reset();
     }
 }

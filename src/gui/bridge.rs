@@ -13,6 +13,24 @@ use std::sync::{Arc, Mutex};
 use crate::diagnostics::Span;
 use crate::value::Value;
 
+pub const MAX_BLOBS: usize = 256;
+pub const MAX_BLOB_SINGLE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_BLOB_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+
+/// Dispatch mode for a `gui_ipc_handle*` handler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpcMode {
+    Sync,
+    Async,
+}
+
+/// Registered `gui_ipc_handle` / `gui_ipc_handle_async` entry.
+#[derive(Clone)]
+pub struct IpcHandlerEntry {
+    pub entry: HandlerEntry,
+    pub mode: IpcMode,
+}
+
 /// Whether a registered `gui_on` callback expects 1 arg `(payload)` or 2 args
 /// `(event, payload)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,10 +138,17 @@ struct Bridge {
     /// Handlers registered by `gui_on`: (event, entry). Re-registering an
     /// event replaces its handler.
     handlers: Vec<(String, HandlerEntry)>,
-    /// Bidirectional RPC handlers registered by `gui_ipc_handle(method, fn)`.
-    ipc_handlers: Vec<(String, HandlerEntry)>,
+    /// Bidirectional RPC handlers registered by `gui_ipc_handle(method, fn)`
+    /// or `gui_ipc_handle_async(method, fn)`.
+    ipc_handlers: Vec<(String, IpcHandlerEntry)>,
+    /// Active async `invoke` request IDs awaiting `gui_ipc_reply`/`gui_ipc_reject`.
+    pending_ipc: Vec<u64>,
     /// Queued page-to-host RPC calls `(id, method, args_json)`.
     ipc_requests: VecDeque<(u64, String, String)>,
+    /// In-memory large-payload blobs served at `/__ipc_blob/<token>`.
+    blobs: Vec<(String, Arc<Vec<u8>>, String)>,
+    blob_total_bytes: usize,
+    blob_seq: u64,
     /// Window title requested by `gui_title`.
     title: Option<String>,
     /// Window/webview configuration & runtime commands.
@@ -150,7 +175,11 @@ impl Bridge {
             inbound: VecDeque::new(),
             handlers: Vec::new(),
             ipc_handlers: Vec::new(),
+            pending_ipc: Vec::new(),
             ipc_requests: VecDeque::new(),
+            blobs: Vec::new(),
+            blob_total_bytes: 0,
+            blob_seq: 0,
             title: None,
             window_cmds: VecDeque::new(),
             close_cancelled: false,
@@ -181,7 +210,10 @@ pub fn reset() {
     b.inbound.clear();
     b.handlers.clear();
     b.ipc_handlers.clear();
+    b.pending_ipc.clear();
     b.ipc_requests.clear();
+    b.blobs.clear();
+    b.blob_total_bytes = 0;
     b.title = None;
     b.window_cmds.clear();
     b.close_cancelled = false;
@@ -214,11 +246,51 @@ pub fn mock_clipboard_set(text: &str) {
     lock().mock_clipboard = text.to_string();
 }
 
-/// Register (or replace) a `gui_ipc_handle(method, fn)` RPC handler.
+/// Register (or replace) a synchronous `gui_ipc_handle(method, fn)` RPC handler.
 pub fn set_ipc_handler(method: &str, entry: HandlerEntry) {
     let mut b = lock();
     b.ipc_handlers.retain(|(m, _)| m != method);
-    b.ipc_handlers.push((method.to_string(), entry));
+    b.ipc_handlers.push((
+        method.to_string(),
+        IpcHandlerEntry {
+            entry,
+            mode: IpcMode::Sync,
+        },
+    ));
+}
+
+/// Register (or replace) an async deferred `gui_ipc_handle_async(method, fn)` RPC handler.
+pub fn set_ipc_handler_async(method: &str, entry: HandlerEntry) {
+    let mut b = lock();
+    b.ipc_handlers.retain(|(m, _)| m != method);
+    b.ipc_handlers.push((
+        method.to_string(),
+        IpcHandlerEntry {
+            entry,
+            mode: IpcMode::Async,
+        },
+    ));
+}
+
+/// Track an async IPC `invoke` request ID as awaiting deferred resolution.
+pub fn register_pending_ipc(id: u64) {
+    let mut b = lock();
+    if b.closed || b.pending_ipc.contains(&id) {
+        return;
+    }
+    b.pending_ipc.push(id);
+}
+
+/// Consume a pending async IPC request ID. Returns `true` if `id` was still pending
+/// (preventing double resolution from concurrent `gui_ipc_reply`/`gui_ipc_reject`).
+pub fn take_pending_ipc(id: u64) -> bool {
+    let mut b = lock();
+    if let Some(pos) = b.pending_ipc.iter().position(|&p| p == id) {
+        b.pending_ipc.swap_remove(pos);
+        true
+    } else {
+        false
+    }
 }
 
 /// Queue an incoming `window.spid3r.invoke(method, args)` RPC request.
@@ -238,7 +310,7 @@ pub fn push_ipc_request(id: u64, method: &str, args_json: &str) {
 }
 
 /// Drain all queued RPC requests paired with their optional registered handler.
-pub fn take_ipc_requests() -> Vec<(u64, String, String, Option<HandlerEntry>)> {
+pub fn take_ipc_requests() -> Vec<(u64, String, String, Option<IpcHandlerEntry>)> {
     let mut b = lock();
     let reqs = std::mem::take(&mut b.ipc_requests);
     let handlers = &b.ipc_handlers;
@@ -253,6 +325,16 @@ pub fn take_ipc_requests() -> Vec<(u64, String, String, Option<HandlerEntry>)> {
         .collect()
 }
 
+/// Mark the bridge closed, drop pending state/blobs, and drop the event-loop waker.
+pub fn mark_closed() {
+    let mut b = lock();
+    b.closed = true;
+    b.waker = None;
+    b.pending_ipc.clear();
+    b.blobs.clear();
+    b.blob_total_bytes = 0;
+}
+
 /// Install or clear the event-loop wake callback invoked whenever `push_js`,
 /// `push_event`, or `set_title` updates the bridge while the window is open.
 pub fn set_waker(waker: Option<Arc<dyn Fn() + Send + Sync>>) {
@@ -260,11 +342,109 @@ pub fn set_waker(waker: Option<Arc<dyn Fn() + Send + Sync>>) {
     b.waker = waker;
 }
 
-/// Mark the bridge closed and drop the event-loop waker.
-pub fn mark_closed() {
+/// Store an in-memory blob for `spid3r://app/__ipc_blob/<token>`, returning its path `/__ipc_blob/<token>`.
+pub fn put_blob(data: Vec<u8>, mime: String) -> Result<String, String> {
+    put_blob_bounded(
+        data,
+        mime,
+        MAX_BLOB_SINGLE_BYTES,
+        MAX_BLOB_TOTAL_BYTES,
+        MAX_BLOBS,
+    )
+}
+
+fn put_blob_bounded(
+    data: Vec<u8>,
+    mime: String,
+    max_single: usize,
+    max_total: usize,
+    max_count: usize,
+) -> Result<String, String> {
+    if mime.contains(['\r', '\n', '\0']) {
+        return Err("gui_blob_put: mime type contains invalid control characters".to_string());
+    }
+    let clean_mime = if mime.trim().is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        mime.trim().to_string()
+    };
+    if data.len() > max_single {
+        return Err(format!(
+            "gui_blob_put: payload size {} bytes exceeds single-blob limit of {} bytes",
+            data.len(),
+            max_single
+        ));
+    }
+
+    let mut rnd = [0u8; 16];
+    crate::stdlib::entropy::fill_random(&mut rnd)?;
+    let mut rnd_hex = String::with_capacity(32);
+    for byte in rnd {
+        rnd_hex.push_str(&format!("{:02x}", byte));
+    }
+
     let mut b = lock();
-    b.closed = true;
-    b.waker = None;
+    if b.closed {
+        return Err("gui_blob_put: GUI bridge is closed".to_string());
+    }
+    if b.blobs.len() >= max_count {
+        return Err(format!(
+            "gui_blob_put: too many live blobs (max {})",
+            max_count
+        ));
+    }
+    if b.blob_total_bytes.saturating_add(data.len()) > max_total {
+        return Err(format!(
+            "gui_blob_put: total blob memory limit ({} bytes) exceeded",
+            max_total
+        ));
+    }
+    b.blob_seq = b.blob_seq.wrapping_add(1);
+    let token = format!("{}_{:x}", rnd_hex, b.blob_seq);
+    b.blob_total_bytes += data.len();
+    b.blobs.push((token.clone(), Arc::new(data), clean_mime));
+    Ok(format!("/__ipc_blob/{}", token))
+}
+
+fn validate_blob_token(token: &str) -> Option<&str> {
+    if token.is_empty() || token.contains('/') || token.contains('\\') || token.contains("..") {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+/// Look up an in-memory blob by raw token (`<token>`, without `/__ipc_blob/`).
+pub fn get_blob(token: &str) -> Option<(Arc<Vec<u8>>, String)> {
+    let token = validate_blob_token(token)?;
+    let b = lock();
+    b.blobs
+        .iter()
+        .find(|(t, _, _)| t == token)
+        .map(|(_, data, mime)| (Arc::clone(data), mime.clone()))
+}
+
+/// Remove an in-memory blob identified by `/__ipc_blob/<token>`, full `spid3r://app/...` URL,
+/// `https://spid3r.app/...` URL, or bare `<token>`.
+pub fn delete_blob(url_or_token: &str) -> Result<bool, String> {
+    let trimmed = url_or_token.trim();
+    let no_origin = trimmed
+        .strip_prefix("spid3r://app")
+        .or_else(|| trimmed.strip_prefix("https://spid3r.app"))
+        .unwrap_or(trimmed);
+    let no_slash = no_origin.trim_start_matches('/');
+    let raw_token = no_slash.strip_prefix("__ipc_blob/").unwrap_or(no_slash);
+    let token = validate_blob_token(raw_token)
+        .ok_or_else(|| format!("gui_blob_delete: invalid blob URL '{}'", url_or_token))?;
+
+    let mut b = lock();
+    if let Some(pos) = b.blobs.iter().position(|(t, _, _)| t == token) {
+        let (_, removed, _) = b.blobs.swap_remove(pos);
+        b.blob_total_bytes = b.blob_total_bytes.saturating_sub(removed.len());
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 /// Queue a JavaScript command for the page (evaluated in order).
@@ -430,7 +610,18 @@ pub fn reset_close_cancelled() {
 // strings, which is what `json_field` reads back.
 // ---------------------------------------------------------------------------
 
-/// Escape `s` as a JSON string literal (quotes included).
+/// Escape U+2028 / U+2029 inside already-serialized JSON before embedding directly
+/// inside a JavaScript script evaluation context.
+pub fn escape_js_json(json: &str) -> String {
+    if !json.contains(['\u{2028}', '\u{2029}']) {
+        return json.to_string();
+    }
+    json.replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// Escape `s` as a JSON string literal (quotes included), also escaping U+2028/U+2029
+/// so serialized strings are safe inside JS `evaluate_script`.
 pub fn json_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -443,6 +634,8 @@ pub fn json_quote(s: &str) -> String {
             '\t' => out.push_str("\\t"),
             '\u{08}' => out.push_str("\\b"),
             '\u{0c}' => out.push_str("\\f"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
@@ -814,6 +1007,15 @@ pub fn decode_ipc_envelope(body: &str) -> Result<IpcMessage, String> {
 }
 
 #[cfg(test)]
+#[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -860,11 +1062,6 @@ mod tests {
         assert_eq!(json_field(json, "event").as_deref(), Some("a\nb"));
         assert_eq!(json_field(json, "payload").as_deref(), Some("é\t\\"));
     }
-
-    /// The bridge keeps handlers and queues in process-wide statics, so the
-    /// tests below must not interleave: each takes this lock before `reset()`.
-    /// (Without it, `cargo test`'s parallel harness races the shared state.)
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn out_queue_keeps_order_and_drains() {
@@ -1059,5 +1256,73 @@ mod tests {
         }
         assert_eq!(next_seq, [100, 100, 100, 100]);
         reset();
+    }
+
+    #[test]
+    fn pending_ipc_single_resolution_prevents_double_reply() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        register_pending_ipc(77);
+        register_pending_ipc(77);
+        assert!(take_pending_ipc(77));
+        assert!(!take_pending_ipc(77), "second resolution must return false");
+        assert!(!take_pending_ipc(999), "unknown ID must return false");
+
+        register_pending_ipc(88);
+        mark_closed();
+        assert!(!take_pending_ipc(88), "mark_closed must clear pending IDs");
+        reset();
+    }
+
+    #[test]
+    fn blob_put_get_delete_and_bounds_enforced() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+
+        assert!(
+            put_blob_bounded(b"x".to_vec(), "text/plain\r\nEvil: 1".into(), 64, 128, 4).is_err()
+        );
+        assert!(
+            put_blob_bounded(vec![0u8; 65], "application/octet-stream".into(), 64, 128, 4).is_err()
+        );
+
+        let u1 = put_blob_bounded(vec![1u8; 40], "video/mp4".into(), 64, 80, 2).unwrap();
+        let token1 = u1.strip_prefix("/__ipc_blob/").unwrap();
+        let (d1, m1) = get_blob(token1).expect("blob present");
+        assert_eq!(d1.len(), 40);
+        assert_eq!(m1, "video/mp4");
+
+        // Total limit check: 40 + 50 > 80.
+        assert!(
+            put_blob_bounded(vec![2u8; 50], "application/octet-stream".into(), 64, 80, 2).is_err()
+        );
+
+        // Count limit check: 2nd fits (40+10 <= 80), 3rd blocked (max 2).
+        let u2 = put_blob_bounded(vec![2u8; 10], "".into(), 64, 80, 2).unwrap();
+        assert!(put_blob_bounded(vec![3u8; 10], "text/plain".into(), 64, 80, 2).is_err());
+
+        assert!(delete_blob(&format!("https://spid3r.app{}", u1)).unwrap());
+        assert!(!delete_blob(&format!("spid3r://app{}", u1)).unwrap());
+        assert!(get_blob(token1).is_none());
+        assert!(delete_blob("../escape").is_err());
+
+        let token2 = u2.strip_prefix("/__ipc_blob/").unwrap();
+        assert!(get_blob(token2).is_some());
+        mark_closed();
+        assert!(get_blob(token2).is_none(), "mark_closed must clear blobs");
+        reset();
+    }
+
+    #[test]
+    fn escape_js_json_and_json_quote_escape_line_separators() {
+        let raw = "{\"text\":\"a\u{2028}b\u{2029}c\"}";
+        let escaped = escape_js_json(raw);
+        assert!(!escaped.contains('\u{2028}'));
+        assert!(!escaped.contains('\u{2029}'));
+        assert!(escaped.contains("\\u2028"));
+        assert!(escaped.contains("\\u2029"));
+
+        let quoted = json_quote("x\u{2028}y\u{2029}z");
+        assert_eq!(quoted, "\"x\\u2028y\\u2029z\"");
     }
 }

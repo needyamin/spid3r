@@ -891,12 +891,15 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "random_float",
     "random_normal",
     "sha256",
+    "sha384",
     "sha512",
     "ed25519_keypair",
     "ed25519_sign",
     "ed25519_verify",
     "hmac_sha256",
+    "hmac_sha512",
     "pbkdf2_sha256",
+    "hkdf_sha256",
     "secure_compare",
     "random_bytes",
     "chr",
@@ -976,18 +979,23 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "tls_accept",
     "tls_connect",
     "tls_upgrade",
+    "tls_peer_cert",
     "uds_listen",
     "uds_connect",
     "tcp_connect",
     "tcp_read",
+    "tcp_read_bytes",
     "tcp_read_exact",
     "tcp_write_bytes",
     "tcp_write",
     "tcp_close",
+    "tcp_shutdown",
+    "tcp_set_nodelay",
     "tcp_local_addr",
     "tcp_peer_addr",
     "tcp_set_timeout",
     "tcp_poll",
+    "dns_lookup",
     "after_ms",
     "every_ms",
     "timer_cancel",
@@ -1011,10 +1019,12 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "udp_local_addr",
     "udp_send_to",
     "udp_recv_from",
+    "udp_recv_bytes",
     "udp_join_multicast",
     "udp_leave_multicast",
     "udp_set_multicast_ttl",
     "udp_set_broadcast",
+    "udp_set_timeout",
     "udp_close",
     "http_read_request",
     "http_write_response",
@@ -1052,6 +1062,9 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "file_lock",
     "file_unlock",
     "file_close",
+    "fs_watch",
+    "fs_watch_poll",
+    "fs_watch_close",
     // csv
     "read_csv",
     "parse_csv",
@@ -1103,6 +1116,22 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "bits_float32",
     "log_escape",
     "ansi_strip",
+    "os_name",
+    "os_arch",
+    "os_pid",
+    "os_hostname",
+    "os_cpu_count",
+    "proc_spawn",
+    "proc_write",
+    "proc_close_stdin",
+    "proc_read",
+    "proc_read_err",
+    "proc_read_line",
+    "proc_try_wait",
+    "proc_wait",
+    "proc_kill",
+    "proc_pid",
+    "proc_close",
 ];
 
 /// GUI natives known to this build (enabled when `feature = "gui"` or compiling
@@ -1123,7 +1152,8 @@ pub fn gui_builtins() -> &'static [&'static str] {
 fn builtin_return_type(name: &str) -> Option<Ty> {
     Some(match name {
         "int" | "len" | "abs" | "random_int" | "now" | "now_ms" | "now_us" | "now_ns"
-        | "elapsed_ms" | "unix_time" | "unix_ms" | "float_bits" | "float32_bits" => Ty::Int,
+        | "elapsed_ms" | "unix_time" | "unix_ms" | "float_bits" | "float32_bits" | "os_pid"
+        | "os_cpu_count" => Ty::Int,
         // Every 1-arg scalar math builtin (plus the 2-/3-arg float helpers
         // and the random float generators) answers with a float.
         "float" | "sqrt" | "pow" | "clamp" | "floor" | "ceil" | "round" | "trunc" | "sign"
@@ -1133,10 +1163,11 @@ fn builtin_return_type(name: &str) -> Option<Ty> {
         "is_nan" | "is_inf" | "is_ok" | "is_err" => Ty::Bool,
         "secure_compare" | "ed25519_verify" => Ty::Bool,
         "string" | "join" | "format" | "to_fixed" | "to_sci" | "json_write" | "json_stringify"
-        | "log_escape" | "ansi_strip" => Ty::Str,
+        | "log_escape" | "ansi_strip" | "os_name" | "os_arch" | "os_hostname" => Ty::Str,
         "range" => Ty::Coll("list".to_string(), Some(Box::new(Ty::Int))),
         "bit_and" | "bit_or" | "bit_xor" | "shl" | "shr" => Ty::Int,
-        "sha256" | "sha512" | "hmac_sha256" | "pbkdf2_sha256" | "ed25519_sign" => Ty::Str,
+        "sha256" | "sha384" | "sha512" | "hmac_sha256" | "hmac_sha512" | "pbkdf2_sha256"
+        | "ed25519_sign" => Ty::Str,
         "crc32" | "adler32" => Ty::Int,
         "scrypt" => Ty::Str,
         "argon2" => Ty::Str,
@@ -1152,12 +1183,16 @@ fn builtin_return_type(name: &str) -> Option<Ty> {
         "read_file" | "write_file" | "write_file_atomic" | "read_bytes" | "write_bytes"
         | "rename" | "copy_file" | "file_size" | "file_mtime" | "fs_stat" | "list_dir"
         | "file_delete" | "remove_file" | "dir_create" | "dir_remove" | "cwd" | "exe_path"
-        | "chdir" | "env_set" | "spawn_process" | "exec_capture" | "exec_shell"
-        | "random_bytes" | "read_csv" | "parse_csv" | "deflate" | "inflate" | "gzip_compress"
-        | "gunzip" | "zlib_compress" | "unzlib" | "zip_list" | "zip_read" | "msgpack_decode"
-        | "cbor_decode" | "pb_decode" | "png_decode" | "wav_decode" | "tz_info" | "jwt_verify" => {
-            Ty::Coll("result".to_string(), None)
-        }
+        | "fs_watch" | "fs_watch_poll" | "fs_watch_close" | "chdir" | "env_set"
+        | "spawn_process" | "exec_capture" | "exec_shell" | "proc_spawn" | "proc_write"
+        | "proc_close_stdin" | "proc_read" | "proc_read_err" | "proc_read_line"
+        | "proc_try_wait" | "proc_wait" | "proc_kill" | "proc_pid" | "proc_close"
+        | "tcp_read_bytes" | "tcp_shutdown" | "tcp_set_nodelay" | "udp_recv_bytes"
+        | "udp_set_timeout" | "dns_lookup" | "tls_peer_cert" | "hkdf_sha256" | "random_bytes"
+        | "read_csv" | "parse_csv" | "deflate" | "inflate" | "gzip_compress" | "gunzip"
+        | "zlib_compress" | "unzlib" | "zip_list" | "zip_read" | "msgpack_decode"
+        | "cbor_decode" | "pb_decode" | "png_decode" | "wav_decode" | "tz_info" | "jwt_verify"
+        | "gui_blob_put" | "gui_blob_delete" => Ty::Coll("result".to_string(), None),
         // Lookup builtins with an absent outcome return Option.
         "env" => Ty::Coll("option".to_string(), None),
         _ => return None,

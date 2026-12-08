@@ -279,12 +279,16 @@ pub fn native_defs() -> Vec<NativeDef> {
         ("tls_accept", n_tls_accept),
         ("tls_connect", n_tls_connect),
         ("tls_upgrade", n_tls_upgrade),
+        ("tls_peer_cert", n_tls_peer_cert),
         ("uds_listen", n_uds_listen),
         ("uds_connect", n_uds_connect),
         ("tcp_connect", n_tcp_connect),
         ("tcp_read", n_tcp_read),
+        ("tcp_read_bytes", n_tcp_read_bytes),
         ("tcp_write", n_tcp_write),
         ("tcp_close", n_tcp_close),
+        ("tcp_shutdown", n_tcp_shutdown),
+        ("tcp_set_nodelay", n_tcp_set_nodelay),
         ("tcp_local_addr", n_tcp_local_addr),
         ("tcp_peer_addr", n_tcp_peer_addr),
         ("tcp_set_timeout", n_tcp_set_timeout),
@@ -293,6 +297,7 @@ pub fn native_defs() -> Vec<NativeDef> {
         ("tcp_write_bytes", n_tcp_write_bytes),
         ("tcp_recv_to_file", n_tcp_recv_to_file),
         ("tcp_send_file", n_tcp_send_file),
+        ("dns_lookup", n_dns_lookup),
         ("ws_connect", n_ws_connect),
         ("ws_accept", n_ws_accept),
         ("ws_send", n_ws_send),
@@ -304,9 +309,11 @@ pub fn native_defs() -> Vec<NativeDef> {
         ("udp_leave_multicast", n_udp_leave_multicast),
         ("udp_set_multicast_ttl", n_udp_set_multicast_ttl),
         ("udp_set_broadcast", n_udp_set_broadcast),
+        ("udp_set_timeout", n_udp_set_timeout),
         ("udp_local_addr", n_udp_local_addr),
         ("udp_send_to", n_udp_send_to),
         ("udp_recv_from", n_udp_recv_from),
+        ("udp_recv_bytes", n_udp_recv_bytes),
         ("udp_close", n_udp_close),
         ("http_read_request", n_http_read_request),
         ("http_write_response", n_http_write_response),
@@ -389,11 +396,24 @@ impl ConnStream {
         }
     }
 
+    fn set_nodelay(&self, on: bool) -> std::io::Result<()> {
+        match self {
+            ConnStream::Plain(s) => s.set_nodelay(on),
+            #[cfg(feature = "tls")]
+            ConnStream::Tls(s) => s.get_ref().set_nodelay(on),
+            #[cfg(unix)]
+            ConnStream::Uds(_) => Ok(()),
+        }
+    }
+
     fn shutdown(&mut self, how: Shutdown) -> std::io::Result<()> {
         match self {
             ConnStream::Plain(s) => s.shutdown(how),
             #[cfg(feature = "tls")]
             ConnStream::Tls(s) => {
+                if matches!(how, Shutdown::Read) {
+                    return s.get_ref().shutdown(Shutdown::Read);
+                }
                 // Bidirectional TLS close_notify (RFC 5246 §7.2.1): flush, send
                 // our close_notify, and drain up to peer's close_notify/EOF
                 // (bounded to 500ms) so strict FTPS peers (vsftpd PROT P) read
@@ -409,7 +429,7 @@ impl ConnStream {
                         break;
                     }
                 }
-                let _ = s.get_ref().shutdown(Shutdown::Write);
+                let _ = s.get_ref().shutdown(how);
                 Ok(())
             }
             #[cfg(unix)]
@@ -1004,10 +1024,28 @@ fn ensure_io_timeout(stream: &ConnStream) -> Result<(), String> {
     ensure_io_timeout_cached(stream, None)
 }
 
+#[cfg_attr(not(feature = "tls"), allow(dead_code))]
 fn connect_with_timeout(addr: &str) -> std::io::Result<TcpStream> {
+    connect_with_custom_timeout(addr, CONNECT_TIMEOUT)
+}
+
+fn connect_with_custom_timeout(addr: &str, timeout: Duration) -> std::io::Result<TcpStream> {
+    let _blocked = crate::sched::enter_blocked();
+    #[cfg(not(target_arch = "wasm32"))]
+    let deadline = Instant::now() + timeout;
     let mut last = None;
     for sa in addr.to_socket_addrs()? {
-        match TcpStream::connect_timeout(&sa, CONNECT_TIMEOUT) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let rem = deadline.saturating_duration_since(Instant::now());
+        #[cfg(target_arch = "wasm32")]
+        let rem = timeout;
+        #[cfg(not(target_arch = "wasm32"))]
+        if rem.is_zero() {
+            return Err(last.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out")
+            }));
+        }
+        match TcpStream::connect_timeout(&sa, rem) {
             Ok(s) => return Ok(s),
             Err(e) => last = Some(e),
         }
@@ -1554,7 +1592,7 @@ fn n_tls_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             ))
         }
     };
-    let (tls_opts, _) = parse_http_fetch_opts(opts_arg, WHO)?;
+    let tls_opts = parse_http_fetch_opts(opts_arg, WHO)?.tls;
     let tcp = match connect_with_timeout(&addr) {
         Ok(s) => s,
         Err(e) => return err(format!("{} '{}': {}", WHO, addr, e)),
@@ -1604,7 +1642,7 @@ fn n_tls_upgrade(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     }
     let id = want_int(&args[0], WHO)?;
     let host = want_str(&args[1], WHO)?;
-    let (tls_opts, _) = parse_http_fetch_opts(args.get(2), WHO)?;
+    let tls_opts = parse_http_fetch_opts(args.get(2), WHO)?.tls;
 
     let removed = {
         let mut t = table().lock().unwrap();
@@ -1682,6 +1720,68 @@ fn n_tls_upgrade(_ctx: &NativeCtx, _args: Vec<Value>) -> Result<Value, String> {
     Err("tls_upgrade is not supported on WebAssembly".to_string())
 }
 
+/// `tls_peer_cert(conn)` -> `ok(der_bytes | null)` / `err(msg)`.
+/// Exposes the peer's leaf certificate in DER format on TLS connections.
+fn n_tls_peer_cert(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "tls_peer_cert";
+    arity(WHO, &args, 1)?;
+    let id = want_int(&args[0], WHO)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = id;
+        return err("tls_peer_cert: not supported on wasm32");
+    }
+    #[cfg(all(not(feature = "tls"), not(target_arch = "wasm32")))]
+    {
+        let _ = id;
+        return Err(
+            "tls_peer_cert needs the `tls` feature (rebuild the toolchain with --features tls); \
+             the zero-dependency core ships without a TLS stack"
+                .to_string(),
+        );
+    }
+    #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+    {
+        let conn = match lookup(id) {
+            Some(Sock::Stream(c)) | Some(Sock::Ws(c)) => c,
+            Some(Sock::Listener(_)) | Some(Sock::TlsListener(_, _)) => {
+                return Err(format!(
+                    "{}: handle {} is a listener, not a TLS stream",
+                    WHO, id
+                ));
+            }
+            #[cfg(unix)]
+            Some(Sock::UdsListener(_, _)) => {
+                return Err(format!(
+                    "{}: handle {} is a listener, not a TLS stream",
+                    WHO, id
+                ));
+            }
+            Some(Sock::Udp(_)) => {
+                return Err(format!(
+                    "{}: handle {} is a UDP socket, not a TLS stream",
+                    WHO, id
+                ));
+            }
+            None => return Err(format!("{}: handle {} is not open", WHO, id)),
+        };
+        let guard = conn.stream.lock().unwrap();
+        match &*guard {
+            ConnStream::Tls(s) => match s.peer_certificate() {
+                Ok(Some(cert)) => match cert.to_der() {
+                    Ok(der) => ok(Value::Bytes(new_acyclic_ref(der))),
+                    Err(e) => err(format!("{}: failed to encode certificate DER: {}", WHO, e)),
+                },
+                Ok(None) => ok(Value::Null),
+                Err(e) => err(format!("{}: {}", WHO, e)),
+            },
+            ConnStream::Plain(_) => err(format!("{}: handle {} is not a TLS connection", WHO, id)),
+            #[cfg(unix)]
+            ConnStream::Uds(_) => err(format!("{}: handle {} is not a TLS connection", WHO, id)),
+        }
+    }
+}
+
 /// `uds_listen(path)` -> `ok(listener_id)` / `err(msg)`.
 ///
 /// Binds a Unix Domain Socket listener at `path` on Unix platforms. On
@@ -1726,16 +1826,158 @@ pub(crate) fn n_uds_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value,
     }
 }
 
-/// `tcp_connect("example.com:80")` -> `ok(conn)` / `err(msg)`.
+/// `tcp_connect("example.com:80", timeout_ms?)` -> `ok(conn)` / `err(msg)`.
 fn n_tcp_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
-    arity("tcp_connect", &args, 1)?;
-    let addr = want_str(&args[0], "tcp_connect")?;
-    match connect_with_timeout(&addr) {
+    const WHO: &str = "tcp_connect";
+    if args.is_empty() || args.len() > 2 {
+        return Err(format!(
+            "{} expects 1 or 2 arguments (addr, timeout_ms?), got {}",
+            WHO,
+            args.len()
+        ));
+    }
+    let addr = want_str(&args[0], WHO)?;
+    let timeout = match args.get(1) {
+        None | Some(Value::Null) => CONNECT_TIMEOUT,
+        Some(v) => {
+            let ms = want_int(v, WHO)?;
+            if ms <= 0 {
+                return Err(format!("{}: timeout_ms must be > 0, got {}", WHO, ms));
+            }
+            Duration::from_millis(ms as u64)
+        }
+    };
+    match connect_with_custom_timeout(&addr, timeout) {
         Ok(s) => {
             let _ = s.set_nodelay(true);
             ok(Value::Int(register(Sock::Stream(Arc::new(Conn::new(s))))))
         }
-        Err(e) => err(format!("tcp_connect '{}': {}", addr, e)),
+        Err(e) => err(format!("{} '{}': {}", WHO, addr, e)),
+    }
+}
+
+/// `tcp_read_bytes(conn, max_bytes)` -> `ok(bytes)`; empty `bytes()` means EOF.
+/// Reads exact raw bytes without UTF-8 lossy replacement.
+fn n_tcp_read_bytes(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "tcp_read_bytes";
+    arity(WHO, &args, 2)?;
+    let id = want_int(&args[0], WHO)?;
+    let max = want_int(&args[1], WHO)?;
+    if max <= 0 || max > MAX_READ_BYTES {
+        return Err(format!(
+            "{}: max_bytes must be between 1 and {}",
+            WHO, MAX_READ_BYTES
+        ));
+    }
+    let conn = get_stream(id, WHO)?;
+    let ahead = {
+        let mut p = conn.pending.lock().unwrap();
+        if p.is_empty() {
+            Vec::new()
+        } else {
+            let take = p.len().min(max as usize);
+            p.drain(..take).collect::<Vec<u8>>()
+        }
+    };
+    if !ahead.is_empty() {
+        return ok(Value::Bytes(new_acyclic_ref(ahead)));
+    }
+    let mut buf = vec![0u8; max as usize];
+    let mut stream = conn.stream.lock().unwrap();
+    let res = {
+        let _blocked = crate::sched::enter_blocked();
+        stream.read(&mut buf)
+    };
+    match res {
+        Ok(n) => {
+            buf.truncate(n);
+            ok(Value::Bytes(new_acyclic_ref(buf)))
+        }
+        Err(e) => err(io_msg(WHO, &e)),
+    }
+}
+
+/// `tcp_shutdown(conn, how)` -> `ok(null)` / `err(msg)`.
+/// `how` must be `"read"`, `"write"`, or `"both"`.
+fn n_tcp_shutdown(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "tcp_shutdown";
+    arity(WHO, &args, 2)?;
+    let id = want_int(&args[0], WHO)?;
+    let how_str = want_str(&args[1], WHO)?;
+    let how = match how_str.as_str() {
+        "read" => Shutdown::Read,
+        "write" => Shutdown::Write,
+        "both" => Shutdown::Both,
+        other => {
+            return Err(format!(
+                "{}: how must be \"read\", \"write\", or \"both\", got '{}'",
+                WHO, other
+            ))
+        }
+    };
+    let conn = get_stream(id, WHO)?;
+    let mut stream = conn.stream.lock().unwrap();
+    match stream.shutdown(how) {
+        Ok(()) => ok(Value::Null),
+        Err(e) => err(io_msg(WHO, &e)),
+    }
+}
+
+/// `tcp_set_nodelay(conn, on)` -> `ok(null)` / `err(msg)`.
+fn n_tcp_set_nodelay(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "tcp_set_nodelay";
+    arity(WHO, &args, 2)?;
+    let id = want_int(&args[0], WHO)?;
+    let on = want_bool(&args[1], WHO)?;
+    let conn = get_stream(id, WHO)?;
+    let stream = conn.stream.lock().unwrap();
+    match stream.set_nodelay(on) {
+        Ok(()) => ok(Value::Null),
+        Err(e) => err(io_msg(WHO, &e)),
+    }
+}
+
+/// `dns_lookup(host)` -> `ok([ip_strings...])` / `err(msg)`.
+fn n_dns_lookup(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "dns_lookup";
+    arity(WHO, &args, 1)?;
+    let host = want_str(&args[0], WHO)?;
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || (c as u32) < 0x20 || c == '\u{7f}')
+    {
+        return err(format!("{}: invalid hostname '{}'", WHO, host));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = host;
+        err("dns_lookup: not supported on wasm32")
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let clean_host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&host);
+        let resolved = {
+            let _blocked = crate::sched::enter_blocked();
+            (clean_host, 0u16).to_socket_addrs()
+        };
+        match resolved {
+            Ok(iter) => {
+                let mut ips: Vec<std::net::IpAddr> = iter.map(|sa| sa.ip()).collect();
+                ips.sort_by_key(|ip| (ip.is_ipv6(), *ip));
+                ips.dedup();
+                if ips.is_empty() {
+                    return err(format!("{}: host '{}' resolved to no addresses", WHO, host));
+                }
+                let list_vals: Vec<Value> =
+                    ips.into_iter().map(|ip| str_val(ip.to_string())).collect();
+                ok(collections::construct("list", list_vals)?)
+            }
+            Err(e) => err(format!("{} '{}': {}", WHO, host, e)),
+        }
     }
 }
 
@@ -2341,6 +2583,29 @@ fn n_udp_set_broadcast(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, Stri
     }
 }
 
+/// `udp_set_timeout(handle, timeout_ms)` -> `ok(null)` / `err(msg)`; `0` disables timeout.
+fn n_udp_set_timeout(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "udp_set_timeout";
+    arity(WHO, &args, 2)?;
+    let sock = udp_socket(&args[0], WHO)?;
+    let ms = want_int(&args[1], WHO)?;
+    if ms < 0 {
+        return Err(format!("{}: timeout_ms must be >= 0, got {}", WHO, ms));
+    }
+    let dur = if ms == 0 {
+        None
+    } else {
+        Some(Duration::from_millis(ms as u64))
+    };
+    match sock
+        .set_read_timeout(dur)
+        .and_then(|_| sock.set_write_timeout(dur))
+    {
+        Ok(()) => ok(Value::Null),
+        Err(e) => err(io_msg(WHO, &e)),
+    }
+}
+
 // ----------------------------------------------------------- WebSockets
 
 /// SHA-1 (FIPS 180-4). Needed for the WebSocket handshake's
@@ -2534,10 +2799,118 @@ fn parse_ws_url(url: &str) -> Result<(bool, String, String, String), String> {
     Ok((secure, host, host_port, path.to_string()))
 }
 
+#[derive(Clone, Default)]
 #[cfg_attr(not(feature = "tls"), allow(dead_code))]
 pub(crate) struct TlsClientOpts {
     pub(crate) ca_cert: Option<String>,
     pub(crate) ca_pem: Option<String>,
+    pub(crate) client_pkcs12: Option<String>,
+    pub(crate) client_passphrase: Option<String>,
+    pub(crate) min_protocol: Option<String>,
+    pub(crate) insecure_skip_verify: bool,
+}
+
+impl TlsClientOpts {
+    fn is_default(&self) -> bool {
+        self.ca_cert.is_none()
+            && self.ca_pem.is_none()
+            && self.client_pkcs12.is_none()
+            && self.client_passphrase.is_none()
+            && self.min_protocol.is_none()
+            && !self.insecure_skip_verify
+    }
+}
+
+/// Apply one TLS client option key/value into `tls`. Returns `Ok(true)` if handled.
+fn apply_tls_opt(
+    key: &str,
+    val: &Value,
+    tls: &mut TlsClientOpts,
+    who: &str,
+) -> Result<bool, String> {
+    match key {
+        "ca_cert" => match val {
+            Value::Null => {}
+            Value::Str(s) => tls.ca_cert = Some(s.to_string()),
+            other => {
+                return Err(format!(
+                    "{}: opts['ca_cert'] must be a string path, found {}",
+                    who,
+                    type_name(other)
+                ))
+            }
+        },
+        "ca_pem" => match val {
+            Value::Null => {}
+            Value::Str(s) => tls.ca_pem = Some(s.to_string()),
+            other => {
+                return Err(format!(
+                    "{}: opts['ca_pem'] must be a string, found {}",
+                    who,
+                    type_name(other)
+                ))
+            }
+        },
+        "client_pkcs12" => match val {
+            Value::Null => {}
+            Value::Str(s) => {
+                if s.trim().is_empty() {
+                    return Err(format!("{}: opts['client_pkcs12'] cannot be empty", who));
+                }
+                tls.client_pkcs12 = Some(s.to_string());
+            }
+            other => {
+                return Err(format!(
+                    "{}: opts['client_pkcs12'] must be a string path, found {}",
+                    who,
+                    type_name(other)
+                ))
+            }
+        },
+        "client_passphrase" => match val {
+            Value::Null => {}
+            Value::Str(s) => tls.client_passphrase = Some(s.to_string()),
+            other => {
+                return Err(format!(
+                    "{}: opts['client_passphrase'] must be a string, found {}",
+                    who,
+                    type_name(other)
+                ))
+            }
+        },
+        "min_protocol" => match val {
+            Value::Null => {}
+            Value::Str(s) => {
+                let norm = s.trim().to_ascii_lowercase();
+                if norm != "tls1.2" && norm != "tls1.3" {
+                    return Err(format!(
+                        "{}: opts['min_protocol'] must be \"tls1.2\" or \"tls1.3\", got '{}'",
+                        who, s
+                    ));
+                }
+                tls.min_protocol = Some(norm);
+            }
+            other => {
+                return Err(format!(
+                    "{}: opts['min_protocol'] must be a string, found {}",
+                    who,
+                    type_name(other)
+                ))
+            }
+        },
+        "insecure_skip_verify" => match val {
+            Value::Bool(b) => tls.insecure_skip_verify = *b,
+            other => {
+                return Err(format!(
+                    "{}: opts['insecure_skip_verify'] must be a bool, found {}",
+                    who,
+                    type_name(other)
+                ))
+            }
+        },
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 fn parse_tls_client_opts(opts: Option<&Value>, who: &str) -> Result<Option<TlsClientOpts>, String> {
@@ -2548,43 +2921,14 @@ fn parse_tls_client_opts(opts: Option<&Value>, who: &str) -> Result<Option<TlsCl
         Value::Null => Ok(None),
         Value::Map(m) => {
             let guard = m.lock().unwrap();
-            let mut ca_cert = None;
-            let mut ca_pem = None;
+            let mut tls = TlsClientOpts::default();
             for (k, val) in &guard.entries {
                 let key = k.display();
-                match key.as_str() {
-                    "ca_cert" => match val {
-                        Value::Null => {}
-                        Value::Str(s) => ca_cert = Some(s.to_string()),
-                        other => {
-                            return Err(format!(
-                                "{}: opts['ca_cert'] must be a string path, found {}",
-                                who,
-                                type_name(other)
-                            ))
-                        }
-                    },
-                    "ca_pem" => match val {
-                        Value::Null => {}
-                        Value::Str(s) => ca_pem = Some(s.to_string()),
-                        other => {
-                            return Err(format!(
-                                "{}: opts['ca_pem'] must be a string, found {}",
-                                who,
-                                type_name(other)
-                            ))
-                        }
-                    },
-                    other => {
-                        return Err(format!("{}: unknown TLS option '{}'", who, other));
-                    }
+                if !apply_tls_opt(key.as_str(), val, &mut tls, who)? {
+                    return Err(format!("{}: unknown TLS option '{}'", who, key));
                 }
             }
-            if ca_cert.is_none() && ca_pem.is_none() {
-                Ok(None)
-            } else {
-                Ok(Some(TlsClientOpts { ca_cert, ca_pem }))
-            }
+            Ok(if tls.is_default() { None } else { Some(tls) })
         }
         other => Err(format!(
             "{} expects an opts map or null, found {}",
@@ -2634,6 +2978,38 @@ fn build_tls_connector(
         for cert in pem_certs {
             builder.add_root_certificate(cert);
         }
+    }
+    if let Some(ref p12_path) = opts.client_pkcs12 {
+        if crate::stdlib::sandbox_armed() || crate::stdlib::fs_policy::policy().deny_filesystem {
+            return Err("sandboxed: filesystem access denied".to_string());
+        }
+        crate::stdlib::fs_policy::check_path(p12_path)?;
+        let der = crate::stdlib::read_file_bytes_capped(p12_path, who)?;
+        let passphrase = opts.client_passphrase.as_deref().unwrap_or("");
+        let identity = native_tls::Identity::from_pkcs12(&der, passphrase).map_err(|e| {
+            format!(
+                "{} '{}': invalid client PKCS#12 identity: {}",
+                who, p12_path, e
+            )
+        })?;
+        builder.identity(identity);
+    }
+    if let Some(ref proto) = opts.min_protocol {
+        match proto.as_str() {
+            "tls1.2" => {
+                builder.min_protocol_version(Some(native_tls::Protocol::Tlsv12));
+            }
+            "tls1.3" => {
+                builder.min_protocol_version(Some(native_tls::Protocol::Tlsv13));
+            }
+            other => {
+                return Err(format!("{}: unsupported min_protocol '{}'", who, other));
+            }
+        }
+    }
+    if opts.insecure_skip_verify {
+        builder.danger_accept_invalid_certs(true);
+        builder.danger_accept_invalid_hostnames(true);
     }
     builder
         .build()
@@ -3135,15 +3511,26 @@ fn n_udp_local_addr(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String>
     }
 }
 
-/// `udp_send_to(handle, "127.0.0.1:9000", text)` -> `ok(bytes_written)`.
-/// The datagram carries the UTF-8 bytes of `text`.
+/// `udp_send_to(handle, "127.0.0.1:9000", data)` -> `ok(bytes_written)`.
+/// Accepts both `string` (UTF-8 bytes) and raw `bytes`.
 fn n_udp_send_to(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
-    arity("udp_send_to", &args, 3)?;
-    let id = want_int(&args[0], "udp_send_to")?;
-    let addr = want_str(&args[1], "udp_send_to")?;
-    let text = want_str(&args[2], "udp_send_to")?;
-    let sock = get_udp(id, "udp_send_to")?;
-    match sock.send_to(text.as_bytes(), &addr) {
+    const WHO: &str = "udp_send_to";
+    arity(WHO, &args, 3)?;
+    let id = want_int(&args[0], WHO)?;
+    let addr = want_str(&args[1], WHO)?;
+    let data: Vec<u8> = match &args[2] {
+        Value::Bytes(b) => b.lock().unwrap().clone(),
+        Value::Str(s) => s.as_bytes().to_vec(),
+        other => {
+            return Err(format!(
+                "{} expects a string or bytes, found {}",
+                WHO,
+                type_name(other)
+            ))
+        }
+    };
+    let sock = get_udp(id, WHO)?;
+    match sock.send_to(&data, &addr) {
         Ok(n) => ok(Value::Int(n as i64)),
         Err(e) => err(format!("udp_send_to '{}': {}", addr, e)),
     }
@@ -3164,7 +3551,11 @@ fn n_udp_recv_from(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
     }
     let sock = get_udp(id, "udp_recv_from")?;
     let mut buf = vec![0u8; max as usize];
-    match sock.recv_from(&mut buf) {
+    let res = {
+        let _blocked = crate::sched::enter_blocked();
+        sock.recv_from(&mut buf)
+    };
+    match res {
         Ok((n, sender)) => {
             let text = String::from_utf8_lossy(&buf[..n]).into_owned();
             ok(collections::construct(
@@ -3173,6 +3564,40 @@ fn n_udp_recv_from(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
             )?)
         }
         Err(e) => err(io_msg("udp_recv_from", &e)),
+    }
+}
+
+/// `udp_recv_bytes(handle, max_bytes)` -> `ok([bytes, "sender-ip:port"])`.
+/// Preserves exact datagram bytes without UTF-8 replacement.
+fn n_udp_recv_bytes(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "udp_recv_bytes";
+    arity(WHO, &args, 2)?;
+    let id = want_int(&args[0], WHO)?;
+    let max = want_int(&args[1], WHO)?;
+    if max <= 0 || max > MAX_READ_BYTES {
+        return Err(format!(
+            "{}: max_bytes must be between 1 and {}",
+            WHO, MAX_READ_BYTES
+        ));
+    }
+    let sock = get_udp(id, WHO)?;
+    let mut buf = vec![0u8; max as usize];
+    let res = {
+        let _blocked = crate::sched::enter_blocked();
+        sock.recv_from(&mut buf)
+    };
+    match res {
+        Ok((n, sender)) => {
+            buf.truncate(n);
+            ok(collections::construct(
+                "list",
+                vec![
+                    Value::Bytes(new_acyclic_ref(buf)),
+                    str_val(sender.to_string()),
+                ],
+            )?)
+        }
+        Err(e) => err(io_msg(WHO, &e)),
     }
 }
 
@@ -3202,19 +3627,97 @@ impl Head {
     }
 }
 
-/// Read up to and including the blank line that ends an HTTP head.
-/// Generic over the transport: a plain `TcpStream` or a TLS stream (the
-/// `tls` feature), which share the `Read` surface the framing needs.
-fn read_head<S: Read>(stream: S, who: &str) -> Result<Head, String> {
-    read_head_from(stream, Vec::new(), who)
+#[derive(Clone, Copy)]
+struct FetchDeadline {
+    #[cfg(not(target_arch = "wasm32"))]
+    deadline: Option<Instant>,
 }
 
-fn read_head_from<S: Read>(mut stream: S, mut buf: Vec<u8>, who: &str) -> Result<Head, String> {
+impl FetchDeadline {
+    fn none() -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self { deadline: None }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self {}
+        }
+    }
+
+    fn from_timeout_ms(timeout_ms: Option<u64>) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self {
+                deadline: timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms)),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = timeout_ms;
+            Self {}
+        }
+    }
+
+    fn io_timeout(&self, default: Duration, who: &str) -> Result<Duration, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(dl) = self.deadline else {
+                return Ok(default);
+            };
+            let now = Instant::now();
+            if now >= dl {
+                return Err(format!("{}: timed out", who));
+            }
+            Ok(dl
+                .saturating_duration_since(now)
+                .max(Duration::from_millis(1)))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = who;
+            Ok(default)
+        }
+    }
+
+    fn check(&self, who: &str) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(dl) = self.deadline {
+                if Instant::now() >= dl {
+                    return Err(format!("{}: timed out", who));
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = who;
+        Ok(())
+    }
+}
+
+/// Read up to and including the blank line that ends an HTTP head.
+/// Generic over the transport: a plain `TcpStream`, Unix stream, or TLS stream,
+/// which share the `Read` surface the framing needs.
+fn read_head_with_deadline<S: Read>(
+    stream: S,
+    deadline: FetchDeadline,
+    who: &str,
+) -> Result<Head, String> {
+    read_head_from_deadline(stream, Vec::new(), deadline, who)
+}
+
+fn read_head_from_deadline<S: Read>(
+    mut stream: S,
+    mut buf: Vec<u8>,
+    deadline: FetchDeadline,
+    who: &str,
+) -> Result<Head, String> {
     if buf.is_empty() {
         buf.reserve(4096);
     }
     let mut chunk = [0u8; 8192];
     let end = loop {
+        deadline.check(who)?;
         if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
             break pos;
         }
@@ -3264,10 +3767,11 @@ fn read_head_from<S: Read>(mut stream: S, mut buf: Vec<u8>, who: &str) -> Result
     })
 }
 
-fn read_exact_body<S: Read>(
+fn read_exact_body_with_deadline<S: Read>(
     mut stream: S,
     mut body: Vec<u8>,
     len: usize,
+    deadline: FetchDeadline,
     who: &str,
 ) -> Result<Vec<u8>, String> {
     let cap = max_body_bytes();
@@ -3279,6 +3783,7 @@ fn read_exact_body<S: Read>(
     }
     let mut chunk = [0u8; 8192];
     while body.len() < len {
+        deadline.check(who)?;
         let n = stream.read(&mut chunk).map_err(|e| io_msg(who, &e))?;
         if n == 0 {
             return Err(format!(
@@ -3294,10 +3799,16 @@ fn read_exact_body<S: Read>(
     Ok(body)
 }
 
-fn read_to_eof<S: Read>(mut stream: S, mut body: Vec<u8>, who: &str) -> Result<Vec<u8>, String> {
+fn read_to_eof_with_deadline<S: Read>(
+    mut stream: S,
+    mut body: Vec<u8>,
+    deadline: FetchDeadline,
+    who: &str,
+) -> Result<Vec<u8>, String> {
     let cap = max_body_bytes();
     let mut chunk = [0u8; 8192];
     loop {
+        deadline.check(who)?;
         if body.len() > cap {
             return Err(format!("{}: body exceeds the {} byte limit", who, cap));
         }
@@ -3314,6 +3825,15 @@ fn read_chunked<S: Read>(stream: S, leftover: Vec<u8>, who: &str) -> Result<Vec<
     read_chunked_ext(stream, leftover, who).map(|(b, _)| b)
 }
 
+fn read_chunked_with_deadline<S: Read>(
+    stream: S,
+    leftover: Vec<u8>,
+    deadline: FetchDeadline,
+    who: &str,
+) -> Result<Vec<u8>, String> {
+    read_chunked_ext_with_deadline(stream, leftover, deadline, who).map(|(b, _)| b)
+}
+
 /// Decode a `Transfer-Encoding: chunked` body and report whether extra
 /// pipelined bytes were already buffered after the terminating chunk.
 fn read_chunked_ext<S: Read>(
@@ -3321,11 +3841,21 @@ fn read_chunked_ext<S: Read>(
     leftover: Vec<u8>,
     who: &str,
 ) -> Result<(Vec<u8>, bool), String> {
+    read_chunked_ext_with_deadline(stream, leftover, FetchDeadline::none(), who)
+}
+
+fn read_chunked_ext_with_deadline<S: Read>(
+    stream: S,
+    leftover: Vec<u8>,
+    deadline: FetchDeadline,
+    who: &str,
+) -> Result<(Vec<u8>, bool), String> {
     let cap = max_body_bytes();
     let mut reader = ChunkReader {
         stream,
         buf: leftover,
         pos: 0,
+        deadline,
         who,
     };
     let mut body = Vec::new();
@@ -3360,15 +3890,129 @@ fn read_chunked_ext<S: Read>(
     }
 }
 
+fn stream_exact_to_writer<S: Read, W: Write>(
+    mut stream: S,
+    leftover: &[u8],
+    len: u64,
+    writer: &mut W,
+    deadline: FetchDeadline,
+    who: &str,
+) -> Result<u64, String> {
+    let mut written: u64 = 0;
+    if !leftover.is_empty() {
+        let take = (leftover.len() as u64).min(len) as usize;
+        writer
+            .write_all(&leftover[..take])
+            .map_err(|e| format!("{}: write failed: {}", who, e))?;
+        written += take as u64;
+    }
+    let mut buf = [0u8; 64 * 1024];
+    while written < len {
+        deadline.check(who)?;
+        let want = ((len - written).min(buf.len() as u64)) as usize;
+        let n = stream.read(&mut buf[..want]).map_err(|e| io_msg(who, &e))?;
+        if n == 0 {
+            return Err(format!(
+                "{}: connection closed mid-body ({} of {} bytes)",
+                who, written, len
+            ));
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("{}: write failed: {}", who, e))?;
+        written += n as u64;
+    }
+    Ok(written)
+}
+
+fn stream_to_eof_writer<S: Read, W: Write>(
+    mut stream: S,
+    leftover: &[u8],
+    writer: &mut W,
+    deadline: FetchDeadline,
+    who: &str,
+) -> Result<u64, String> {
+    let mut written: u64 = 0;
+    if !leftover.is_empty() {
+        writer
+            .write_all(leftover)
+            .map_err(|e| format!("{}: write failed: {}", who, e))?;
+        written += leftover.len() as u64;
+    }
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        deadline.check(who)?;
+        let n = stream.read(&mut buf).map_err(|e| io_msg(who, &e))?;
+        if n == 0 {
+            return Ok(written);
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("{}: write failed: {}", who, e))?;
+        written += n as u64;
+    }
+}
+
+fn stream_chunked_to_writer<S: Read, W: Write>(
+    stream: S,
+    leftover: Vec<u8>,
+    writer: &mut W,
+    deadline: FetchDeadline,
+    who: &str,
+) -> Result<u64, String> {
+    let mut reader = ChunkReader {
+        stream,
+        buf: leftover,
+        pos: 0,
+        deadline,
+        who,
+    };
+    let mut total: u64 = 0;
+    loop {
+        let size_line = reader.line()?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("{}: bad chunk size '{}'", who, size_hex));
+        }
+        let mut rem = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("{}: invalid chunk size '{}'", who, size_hex))?;
+        if rem == 0 {
+            while !reader.line()?.is_empty() {}
+            return Ok(total);
+        }
+        while rem > 0 {
+            if reader.pos >= reader.buf.len() {
+                reader.buf.clear();
+                reader.pos = 0;
+                reader.fill()?;
+            }
+            let avail = reader.buf.len() - reader.pos;
+            let take = avail.min(rem);
+            writer
+                .write_all(&reader.buf[reader.pos..reader.pos + take])
+                .map_err(|e| format!("{}: write failed: {}", who, e))?;
+            reader.pos += take;
+            rem -= take;
+            total += take as u64;
+            reader.compact();
+        }
+        if !reader.line()?.is_empty() {
+            return Err(format!("{}: bad chunk framing after data", who));
+        }
+    }
+}
+
 struct ChunkReader<'a, S: Read> {
     stream: S,
     buf: Vec<u8>,
     pos: usize,
+    deadline: FetchDeadline,
     who: &'a str,
 }
 
 impl<S: Read> ChunkReader<'_, S> {
     fn fill(&mut self) -> Result<(), String> {
+        self.deadline.check(self.who)?;
         let mut chunk = [0u8; 8192];
         let n = self
             .stream
@@ -3884,6 +4528,7 @@ fn reason_phrase(status: i64) -> &'static str {
         201 => "Created",
         202 => "Accepted",
         204 => "No Content",
+        206 => "Partial Content",
         301 => "Moved Permanently",
         302 => "Found",
         303 => "See Other",
@@ -3899,6 +4544,7 @@ fn reason_phrase(status: i64) -> &'static str {
         411 => "Length Required",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
         422 => "Unprocessable Content",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
@@ -4153,13 +4799,17 @@ fn n_http_write_response_chunk(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Val
 
 /// `http_fetch(method, url, headers?, body?, opts?)` -> `ok(response)` where
 /// the response map has `status` (int), `headers` (map with lowercase keys),
-/// `body` (string), and `body_bytes` (bytes).
+/// `body` (string), and `body_bytes` (bytes). When `opts["out_file"]` is set,
+/// the response body streams straight to disk (`body == ""`, `body_bytes == bytes()`,
+/// plus `bytes_written` and `out_file`).
 ///
 /// Follows HTTP 301/302/303/307/308 redirects by default (up to 10 hops).
 /// Optional `opts` map supports `"follow_redirects"` (bool, default `true`),
 /// `"max_redirects"` (int, 0..=20, default 10), `"ca_cert"` (path to PEM/DER
-/// root cert), and `"ca_pem"` (PEM string).
-fn n_http_fetch(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+/// root cert), `"ca_pem"` (PEM string), `"timeout_ms"` (int > 0),
+/// `"unix_socket"` (path to Unix domain socket for `http://` URLs), and
+/// `"out_file"` (file path to stream response body to disk).
+pub(crate) fn n_http_fetch(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     const WHO: &str = "http_fetch";
     if !(2..=5).contains(&args.len()) {
         return Err(format!(
@@ -4186,65 +4836,95 @@ fn n_http_fetch(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         Some(Value::Bytes(b)) => b.lock().unwrap().clone(),
         Some(v) => want_str(v, WHO)?.into_bytes(),
     };
-    let (tls_opts, max_redirects) = parse_http_fetch_opts(args.get(4), WHO)?;
+    let fetch_opts = parse_http_fetch_opts(args.get(4), WHO)?;
     if method.is_empty() || !method.bytes().all(|b| b.is_ascii_alphabetic()) {
         return Err(format!("{}: invalid method '{}'", WHO, method));
     }
-    match fetch_with_redirects(
-        &method,
-        &url,
-        &headers,
-        &body,
-        tls_opts.as_ref(),
-        max_redirects,
-    ) {
-        Ok(v) => ok(v),
+    if let Some(ref path) = fetch_opts.out_file {
+        if crate::stdlib::fs_policy::policy().deny_filesystem {
+            return Err(format!(
+                "{}: opts['out_file'] is denied by security.deny_filesystem",
+                WHO
+            ));
+        }
+        if let Err(msg) = super::file::check_reserved_windows_device(path, WHO) {
+            return err(msg);
+        }
+    }
+    let out_file = fetch_opts.out_file.clone();
+    let res = {
+        let _blocked = crate::sched::enter_blocked();
+        fetch_with_opts_redirects(&method, &url, &headers, &body, &fetch_opts)
+    };
+    match res {
+        Ok(fetched) => {
+            let mut pairs = vec![
+                ("status".to_string(), Value::Int(fetched.status as i64)),
+                ("headers".to_string(), headers_value(&fetched.headers)?),
+                (
+                    "body".to_string(),
+                    str_val(String::from_utf8_lossy(&fetched.body_bytes).into_owned()),
+                ),
+                (
+                    "body_bytes".to_string(),
+                    Value::Bytes(new_acyclic_ref(fetched.body_bytes)),
+                ),
+            ];
+            if let Some(path) = out_file {
+                pairs.push((
+                    "bytes_written".to_string(),
+                    Value::Int(fetched.bytes_written as i64),
+                ));
+                pairs.push(("out_file".to_string(), str_val(path)));
+            }
+            ok(make_map(pairs)?)
+        }
         Err(e) => err(e),
     }
 }
 
 const DEFAULT_MAX_REDIRECTS: usize = 10;
 
-fn parse_http_fetch_opts(
-    opts: Option<&Value>,
-    who: &str,
-) -> Result<(Option<TlsClientOpts>, usize), String> {
+struct HttpFetchOpts {
+    tls: Option<TlsClientOpts>,
+    max_redirects: usize,
+    timeout_ms: Option<u64>,
+    unix_socket: Option<String>,
+    out_file: Option<String>,
+}
+
+fn parse_http_fetch_opts(opts: Option<&Value>, who: &str) -> Result<HttpFetchOpts, String> {
     let Some(v) = opts else {
-        return Ok((None, DEFAULT_MAX_REDIRECTS));
+        return Ok(HttpFetchOpts {
+            tls: None,
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+            timeout_ms: None,
+            unix_socket: None,
+            out_file: None,
+        });
     };
     match v {
-        Value::Null => Ok((None, DEFAULT_MAX_REDIRECTS)),
+        Value::Null => Ok(HttpFetchOpts {
+            tls: None,
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+            timeout_ms: None,
+            unix_socket: None,
+            out_file: None,
+        }),
         Value::Map(m) => {
             let guard = m.lock().unwrap();
-            let mut ca_cert = None;
-            let mut ca_pem = None;
+            let mut tls_opts = TlsClientOpts::default();
             let mut follow_redirects: Option<bool> = None;
             let mut max_redirects: Option<usize> = None;
+            let mut timeout_ms: Option<u64> = None;
+            let mut unix_socket: Option<String> = None;
+            let mut out_file: Option<String> = None;
             for (k, val) in &guard.entries {
                 let key = k.display();
+                if apply_tls_opt(key.as_str(), val, &mut tls_opts, who)? {
+                    continue;
+                }
                 match key.as_str() {
-                    "ca_cert" => match val {
-                        Value::Null => {}
-                        Value::Str(s) => ca_cert = Some(s.to_string()),
-                        other => {
-                            return Err(format!(
-                                "{}: opts['ca_cert'] must be a string path, found {}",
-                                who,
-                                type_name(other)
-                            ))
-                        }
-                    },
-                    "ca_pem" => match val {
-                        Value::Null => {}
-                        Value::Str(s) => ca_pem = Some(s.to_string()),
-                        other => {
-                            return Err(format!(
-                                "{}: opts['ca_pem'] must be a string, found {}",
-                                who,
-                                type_name(other)
-                            ))
-                        }
-                    },
                     "follow_redirects" => match val {
                         Value::Bool(b) => follow_redirects = Some(*b),
                         other => {
@@ -4271,22 +4951,80 @@ fn parse_http_fetch_opts(
                             ))
                         }
                     },
+                    "timeout_ms" => match val {
+                        Value::Null => {}
+                        Value::Int(ms) if *ms > 0 => timeout_ms = Some(*ms as u64),
+                        Value::Int(ms) => {
+                            return Err(format!(
+                                "{}: opts['timeout_ms'] must be > 0, got {}",
+                                who, ms
+                            ))
+                        }
+                        other => {
+                            return Err(format!(
+                                "{}: opts['timeout_ms'] must be an int, found {}",
+                                who,
+                                type_name(other)
+                            ))
+                        }
+                    },
+                    "unix_socket" => match val {
+                        Value::Null => {}
+                        Value::Str(s) => {
+                            if s.trim().is_empty() {
+                                return Err(format!(
+                                    "{}: opts['unix_socket'] cannot be empty",
+                                    who
+                                ));
+                            }
+                            unix_socket = Some(s.to_string());
+                        }
+                        other => {
+                            return Err(format!(
+                                "{}: opts['unix_socket'] must be a string path, found {}",
+                                who,
+                                type_name(other)
+                            ))
+                        }
+                    },
+                    "out_file" => match val {
+                        Value::Null => {}
+                        Value::Str(s) => {
+                            if s.trim().is_empty() {
+                                return Err(format!("{}: opts['out_file'] cannot be empty", who));
+                            }
+                            out_file = Some(s.to_string());
+                        }
+                        other => {
+                            return Err(format!(
+                                "{}: opts['out_file'] must be a string path, found {}",
+                                who,
+                                type_name(other)
+                            ))
+                        }
+                    },
                     other => {
                         return Err(format!("{}: unknown option '{}'", who, other));
                     }
                 }
             }
-            let tls = if ca_cert.is_none() && ca_pem.is_none() {
+            let tls = if tls_opts.is_default() {
                 None
             } else {
-                Some(TlsClientOpts { ca_cert, ca_pem })
+                Some(tls_opts)
             };
             let hops = match (follow_redirects, max_redirects) {
                 (Some(false), _) => 0,
                 (_, Some(n)) => n,
                 _ => DEFAULT_MAX_REDIRECTS,
             };
-            Ok((tls, hops))
+            Ok(HttpFetchOpts {
+                tls,
+                max_redirects: hops,
+                timeout_ms,
+                unix_socket,
+                out_file,
+            })
         }
         other => Err(format!(
             "{} expects an opts map or null, found {}",
@@ -4354,50 +5092,66 @@ pub fn fetch_bytes(
     fetch_bytes_redirects(method, url, headers, body, None, DEFAULT_MAX_REDIRECTS)
 }
 
-pub(crate) fn fetch_bytes_redirects(
+struct FetchOutput {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body_bytes: Vec<u8>,
+    bytes_written: u64,
+}
+
+fn fetch_with_opts_redirects(
     method: &str,
     url: &str,
     headers: &[(String, String)],
     body: &[u8],
-    tls_opts: Option<&TlsClientOpts>,
-    max_redirects: usize,
-) -> Result<HttpBytesResponse, String> {
+    opts: &HttpFetchOpts,
+) -> Result<FetchOutput, String> {
     const WHO: &str = "http_fetch";
+    let deadline = FetchDeadline::from_timeout_ms(opts.timeout_ms);
     let mut cur_method = method.to_string();
     let mut cur_url = url.to_string();
     let mut cur_headers = headers.to_vec();
     let mut cur_body = body.to_vec();
-    for hop in 0..=max_redirects {
-        let (status, resp_headers, body_bytes) =
-            fetch_bytes_once(&cur_method, &cur_url, &cur_headers, &cur_body, tls_opts)?;
-        let is_redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
-        if !is_redirect || max_redirects == 0 {
-            return Ok((status, resp_headers, body_bytes));
+    for hop in 0..=opts.max_redirects {
+        deadline.check(WHO)?;
+        let suppress_out_file_on_redirect = opts.max_redirects > 0;
+        let fetched = fetch_once_ext(
+            &cur_method,
+            &cur_url,
+            &cur_headers,
+            &cur_body,
+            opts.tls.as_ref(),
+            opts.unix_socket.as_deref(),
+            opts.out_file.as_deref(),
+            suppress_out_file_on_redirect,
+            deadline,
+        )?;
+        let is_redirect = matches!(fetched.status, 301 | 302 | 303 | 307 | 308);
+        if !is_redirect || opts.max_redirects == 0 {
+            return Ok(fetched);
         }
-        let loc = resp_headers
+        let loc = fetched
+            .headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("location"))
             .map(|(_, v)| v.as_str());
         let Some(location) = loc else {
-            return Ok((status, resp_headers, body_bytes));
+            return Ok(fetched);
         };
-        if hop == max_redirects {
+        if hop == opts.max_redirects {
             return Err(format!(
                 "{}: too many redirects (exceeded max_redirects={})",
-                WHO, max_redirects
+                WHO, opts.max_redirects
             ));
         }
         let next_url = resolve_redirect_url(&cur_url, location)?;
-        // Strip sensitive credentials when crossing origins.
         if url_origin(&cur_url) != url_origin(&next_url) {
             cur_headers.retain(|(k, _)| {
                 !k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("cookie")
             });
         }
-        // RFC 9110 redirect method rewriting: 303 always becomes GET; 301/302
-        // rewrite non-GET/HEAD to GET; 307/308 preserve method and body.
-        if status == 303
-            || (matches!(status, 301 | 302) && cur_method != "GET" && cur_method != "HEAD")
+        if fetched.status == 303
+            || (matches!(fetched.status, 301 | 302) && cur_method != "GET" && cur_method != "HEAD")
         {
             cur_method = "GET".to_string();
             cur_body.clear();
@@ -4406,10 +5160,30 @@ pub(crate) fn fetch_bytes_redirects(
     }
     Err(format!(
         "{}: too many redirects (exceeded max_redirects={})",
-        WHO, max_redirects
+        WHO, opts.max_redirects
     ))
 }
 
+pub(crate) fn fetch_bytes_redirects(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    tls_opts: Option<&TlsClientOpts>,
+    max_redirects: usize,
+) -> Result<HttpBytesResponse, String> {
+    let opts = HttpFetchOpts {
+        tls: tls_opts.cloned(),
+        max_redirects,
+        timeout_ms: None,
+        unix_socket: None,
+        out_file: None,
+    };
+    let fetched = fetch_with_opts_redirects(method, url, headers, body, &opts)?;
+    Ok((fetched.status, fetched.headers, fetched.body_bytes))
+}
+
+#[allow(dead_code)]
 pub(crate) fn fetch_bytes_once(
     method: &str,
     url: &str,
@@ -4417,6 +5191,32 @@ pub(crate) fn fetch_bytes_once(
     body: &[u8],
     tls_opts: Option<&TlsClientOpts>,
 ) -> Result<HttpBytesResponse, String> {
+    let fetched = fetch_once_ext(
+        method,
+        url,
+        headers,
+        body,
+        tls_opts,
+        None,
+        None,
+        false,
+        FetchDeadline::none(),
+    )?;
+    Ok((fetched.status, fetched.headers, fetched.body_bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_once_ext(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    tls_opts: Option<&TlsClientOpts>,
+    unix_socket: Option<&str>,
+    out_file: Option<&str>,
+    skip_out_file_on_redirect: bool,
+    deadline: FetchDeadline,
+) -> Result<FetchOutput, String> {
     const WHO: &str = "http_fetch";
     let (secure, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
@@ -4428,6 +5228,12 @@ pub(crate) fn fetch_bytes_once(
             WHO, url
         ));
     };
+    if unix_socket.is_some() && secure {
+        return Err(format!(
+            "{}: opts['unix_socket'] requires an http:// URL ('{}')",
+            WHO, url
+        ));
+    }
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
@@ -4458,19 +5264,40 @@ pub(crate) fn fetch_bytes_once(
         _ => authority,
     };
 
-    // Both transports are boxed behind one Read+Write surface so the request
+    // Transports are boxed behind one Read+Write surface so the request
     // framing below is written once. I/O timeouts are set on the underlying
-    // TcpStream and survive the TLS handshake.
+    // stream and survive the TLS handshake.
     type Conn = Box<dyn ReadWrite>;
 
-    let mut stream: Conn = if secure {
+    let mut stream: Conn = if let Some(sock_path) = unix_socket {
+        let _ = (addr, tls_opts);
+        #[cfg(unix)]
+        {
+            let io_to = deadline.io_timeout(FETCH_IO_TIMEOUT, WHO)?;
+            let uds = std::os::unix::net::UnixStream::connect(sock_path)
+                .map_err(|e| format!("{} unix '{}': {}", WHO, sock_path, e))?;
+            let _ = uds.set_read_timeout(Some(io_to));
+            let _ = uds.set_write_timeout(Some(io_to));
+            Box::new(uds)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = sock_path;
+            return Err(format!(
+                "{}: opts['unix_socket'] is only supported on Unix platforms",
+                WHO
+            ));
+        }
+    } else if secure {
         #[cfg(feature = "tls")]
         {
             let connector = build_tls_connector(tls_opts, WHO)?;
-            let tcp =
-                connect_with_timeout(&addr).map_err(|e| format!("{} '{}': {}", WHO, url, e))?;
-            let _ = tcp.set_read_timeout(Some(FETCH_IO_TIMEOUT));
-            let _ = tcp.set_write_timeout(Some(FETCH_IO_TIMEOUT));
+            let connect_to = deadline.io_timeout(CONNECT_TIMEOUT, WHO)?;
+            let tcp = connect_with_custom_timeout(&addr, connect_to)
+                .map_err(|e| format!("{} '{}': {}", WHO, url, e))?;
+            let io_to = deadline.io_timeout(FETCH_IO_TIMEOUT, WHO)?;
+            let _ = tcp.set_read_timeout(Some(io_to));
+            let _ = tcp.set_write_timeout(Some(io_to));
             let tls = connector
                 .connect(host, tcp)
                 .map_err(|e| format!("{}: TLS handshake with '{}' failed: {}", WHO, host, e))?;
@@ -4487,9 +5314,12 @@ pub(crate) fn fetch_bytes_once(
         }
     } else {
         let _ = tls_opts;
-        let tcp = connect_with_timeout(&addr).map_err(|e| format!("{} '{}': {}", WHO, url, e))?;
-        let _ = tcp.set_read_timeout(Some(FETCH_IO_TIMEOUT));
-        let _ = tcp.set_write_timeout(Some(FETCH_IO_TIMEOUT));
+        let connect_to = deadline.io_timeout(CONNECT_TIMEOUT, WHO)?;
+        let tcp = connect_with_custom_timeout(&addr, connect_to)
+            .map_err(|e| format!("{} '{}': {}", WHO, url, e))?;
+        let io_to = deadline.io_timeout(FETCH_IO_TIMEOUT, WHO)?;
+        let _ = tcp.set_read_timeout(Some(io_to));
+        let _ = tcp.set_write_timeout(Some(io_to));
         Box::new(tcp)
     };
 
@@ -4523,14 +5353,16 @@ pub(crate) fn fetch_bytes_once(
         req.push_str(&format!("content-length: {}\r\n", body.len()));
     }
     req.push_str("\r\n");
+    deadline.check(WHO)?;
     stream
         .write_all(req.as_bytes())
         .map_err(|e| io_msg(WHO, &e))?;
     if !body.is_empty() {
+        deadline.check(WHO)?;
         stream.write_all(body).map_err(|e| io_msg(WHO, &e))?;
     }
 
-    let head = read_head(&mut *stream, WHO)?;
+    let head = read_head_with_deadline(&mut *stream, deadline, WHO)?;
     let mut parts = head.start_line.splitn(3, ' ');
     let version = parts.next().unwrap_or("");
     let status: i64 = parts
@@ -4539,8 +5371,57 @@ pub(crate) fn fetch_bytes_once(
         .filter(|_| version.starts_with("HTTP/"))
         .ok_or_else(|| format!("{}: malformed status line '{}'", WHO, head.start_line))?;
 
+    let is_followed_redirect =
+        matches!(status, 301 | 302 | 303 | 307 | 308) && head.header("location").is_some();
+    if is_followed_redirect && skip_out_file_on_redirect {
+        // Do not create or stream into out_file for followed redirect hops (or exceeded-hop errors).
+        return read_memory_response(&mut *stream, method, status as u16, head, deadline, WHO);
+    }
+
+    if let Some(path) = out_file {
+        let no_body =
+            method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status);
+        let mut file = std::fs::File::create(path)
+            .map_err(|e| format!("{}: cannot create '{}': {}", WHO, path, e))?;
+        let written = if no_body {
+            0
+        } else if head
+            .header("transfer-encoding")
+            .is_some_and(|te| te.to_ascii_lowercase().contains("chunked"))
+        {
+            stream_chunked_to_writer(&mut *stream, head.leftover, &mut file, deadline, WHO)?
+        } else if let Some(len) = head.header("content-length") {
+            let len = len
+                .parse::<u64>()
+                .map_err(|_| format!("{}: bad content-length '{}'", WHO, len))?;
+            stream_exact_to_writer(&mut *stream, &head.leftover, len, &mut file, deadline, WHO)?
+        } else {
+            stream_to_eof_writer(&mut *stream, &head.leftover, &mut file, deadline, WHO)?
+        };
+        file.flush()
+            .map_err(|e| format!("{}: flush '{}' failed: {}", WHO, path, e))?;
+        return Ok(FetchOutput {
+            status: status as u16,
+            headers: head.headers,
+            body_bytes: Vec::new(),
+            bytes_written: written,
+        });
+    }
+
+    read_memory_response(&mut *stream, method, status as u16, head, deadline, WHO)
+}
+
+fn read_memory_response<S: Read + ?Sized>(
+    stream: &mut S,
+    method: &str,
+    status: u16,
+    head: Head,
+    deadline: FetchDeadline,
+    who: &str,
+) -> Result<FetchOutput, String> {
+    let status_i = status as i64;
     let no_body =
-        method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status);
+        method == "HEAD" || status_i == 204 || status_i == 304 || (100..200).contains(&status_i);
     let leftover = head.leftover.clone();
     let body_bytes = if no_body {
         Vec::new()
@@ -4548,19 +5429,25 @@ pub(crate) fn fetch_bytes_once(
         .header("transfer-encoding")
         .is_some_and(|te| te.to_ascii_lowercase().contains("chunked"))
     {
-        read_chunked(&mut *stream, leftover, WHO)?
+        read_chunked_with_deadline(stream, leftover, deadline, who)?
     } else if let Some(len) = head.header("content-length") {
         let len = len
             .parse::<usize>()
-            .map_err(|_| format!("{}: bad content-length '{}'", WHO, len))?;
-        read_exact_body(&mut *stream, leftover, len, WHO)?
+            .map_err(|_| format!("{}: bad content-length '{}'", who, len))?;
+        read_exact_body_with_deadline(stream, leftover, len, deadline, who)?
     } else {
-        read_to_eof(&mut *stream, leftover, WHO)?
+        read_to_eof_with_deadline(stream, leftover, deadline, who)?
     };
-
-    Ok((status as u16, head.headers, body_bytes))
+    let bytes_written = body_bytes.len() as u64;
+    Ok(FetchOutput {
+        status,
+        headers: head.headers,
+        body_bytes,
+        bytes_written,
+    })
 }
 
+#[allow(dead_code)]
 pub(crate) fn fetch_with_redirects(
     method: &str,
     url: &str,

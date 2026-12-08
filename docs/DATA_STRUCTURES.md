@@ -34,7 +34,7 @@ let okv  = ok(1);  let errv = err("bad");   // result
 | `vec()` | Resizable array. `push`, `pop`, `get(i)`, `set(i, v)`, `contains`, `len`, `is_empty`, `clear`, `clone`. |
 | `deque()` | Double-ended queue. `push_front`/`push_back`, `pop_front`/`pop_back`, `peek_front`, `len`. |
 | `tuple(a, b, …)` | Fixed, immutable-length grouping; indexable by `t[i]`. |
-| `bytes(...)` | Contiguous 8-bit byte buffer (`0..255`). Indexable by `b[i]`. Methods: `len`, `get`, `set`, `push`, `slice`, `to_list`, `to_string`, `to_hex`, `from_hex`, `to_base64`, `from_base64`, `copy`. |
+| `bytes(...)` | Contiguous 8-bit byte buffer (`0..255`). Indexable by `b[i]`. Methods: `len`, `get`, `set`, `push`, `slice`, `to_list`, `to_string`, `to_hex`, `from_hex`, `to_base64`, `from_base64`, `copy`, `extend`, `zeroize`, `read_u16_be/le`, `read_u32_be/le`, `read_i64_be/le`, `write_u16_be/le`, `write_u32_be/le`, `write_i64_be/le`. |
 | `ring_buffer(n)` | Fixed-capacity circular queue (`1 <= n <= 16,777,216`, matching `bytes`/`matrix`); overwrites the oldest when full (`R9-5`). |
 
 ## Sorting with a comparator
@@ -343,6 +343,10 @@ A contiguous buffer of 8-bit unsigned integers (`u8`), capped at 16,777,216 byte
   - `b.from_hex(hex_str)`: Decodes hex string into new `bytes`.
   - `b.to_base64()`: Base64 encoded string (`"SGVsbG8="`).
   - `b.from_base64(b64_str)`: Decodes base64 string into new `bytes`.
+  - `b.read_u16_be(off)` / `read_u16_le(off)` / `read_u32_be(off)` / `read_u32_le(off)` / `read_i64_be(off)` / `read_i64_le(off)`: Bounds-checked multi-byte integer reads at byte offset `off`.
+  - `b.write_u16_be(v)` / `write_u16_le(v)` / `write_u32_be(v)` / `write_u32_le(v)` / `write_i64_be(v)` / `write_i64_le(v)`: Appends integer bytes (1 arg) or overwrites at byte offset `(off, v)` (2 args).
+  - `b.extend(other)`: Appends another `bytes` buffer or UTF-8 `string` in place (safe under self-extension `b.extend(b)`).
+  - `b.zeroize()`: Wipes buffer bytes to `0` in place with a compiler fence (preserving length).
 
 ### Binary File I/O & NumPy `.npy`
 

@@ -416,6 +416,97 @@ fn w_gui_ipc_handle(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String>
     Ok(Value::Null)
 }
 
+fn w_gui_send(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!("gui_send expects 2 arguments, got {}", args.len()));
+    }
+    let Value::Str(event) = &args[0] else {
+        return Err("gui_send expects an event name string".to_string());
+    };
+    let json = stdlib::json_write_text(&args[1])?;
+    let escaped = json
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    let stmt = format!(
+        "window.spid3r.__dispatch({},{});",
+        wasm_json_quote(event),
+        escaped
+    );
+    WASM_GUI.with(|g| g.borrow_mut().out_js.push_back(stmt));
+    Ok(Value::Null)
+}
+
+fn w_gui_ipc_handle_async(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!(
+            "gui_ipc_handle_async expects 2 arguments, got {}",
+            args.len()
+        ));
+    }
+    let Value::Str(method) = &args[0] else {
+        return Err("gui_ipc_handle_async expects a method name string".to_string());
+    };
+    if wasm_callable_arity(&args[1]).is_none() {
+        return Err("gui_ipc_handle_async expects a callable handler".to_string());
+    }
+    WASM_GUI.with(|g| {
+        let mut st = g.borrow_mut();
+        st.ipc_handlers.retain(|(m, _)| m != method.as_ref());
+        st.ipc_handlers.push((method.to_string(), args[1].clone()));
+    });
+    Ok(Value::Null)
+}
+
+fn w_gui_ipc_settle(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!(
+            "gui_ipc helper expects 2 arguments, got {}",
+            args.len()
+        ));
+    }
+    let Value::Int(_) = &args[0] else {
+        return Err("gui_ipc helper expects an integer req_id".to_string());
+    };
+    Ok(Value::Bool(false))
+}
+
+fn w_gui_blob_put(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if !(1..=2).contains(&args.len()) {
+        return Err(format!(
+            "gui_blob_put expects 1 or 2 arguments, got {}",
+            args.len()
+        ));
+    }
+    if !matches!(&args[0], Value::Bytes(_) | Value::Str(_)) {
+        return Err("gui_blob_put expects bytes or string".to_string());
+    }
+    if args.len() == 2 && !matches!(&args[1], Value::Null | Value::Str(_)) {
+        return Err("gui_blob_put expects mime string".to_string());
+    }
+    crate::value::collections::construct(
+        "err",
+        vec![Value::Str("gui_blob_put: not supported on wasm32".into())],
+    )
+}
+
+fn w_gui_blob_delete(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if args.len() != 1 {
+        return Err(format!(
+            "gui_blob_delete expects 1 argument, got {}",
+            args.len()
+        ));
+    }
+    let Value::Str(_) = &args[0] else {
+        return Err("gui_blob_delete expects a string".to_string());
+    };
+    crate::value::collections::construct(
+        "err",
+        vec![Value::Str(
+            "gui_blob_delete: not supported on wasm32".into(),
+        )],
+    )
+}
+
 fn w_gui_noop(_ctx: &NativeCtx, _args: Vec<Value>) -> Result<Value, String> {
     Ok(Value::Null)
 }
@@ -428,6 +519,12 @@ const WASM_GUI_NATIVES: &[stdlib::NativeDef] = &[
     ("gui_title", w_gui_title),
     ("gui_theme", w_gui_theme),
     ("gui_ipc_handle", w_gui_ipc_handle),
+    ("gui_ipc_handle_async", w_gui_ipc_handle_async),
+    ("gui_ipc_reply", w_gui_ipc_settle),
+    ("gui_ipc_reject", w_gui_ipc_settle),
+    ("gui_send", w_gui_send),
+    ("gui_blob_put", w_gui_blob_put),
+    ("gui_blob_delete", w_gui_blob_delete),
     ("gui_icon", w_gui_noop),
     ("gui_size", w_gui_noop),
     ("gui_min_size", w_gui_noop),

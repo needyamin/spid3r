@@ -505,3 +505,122 @@ fn main() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase5_gui_send_and_blob_bridge_dry_run() {
+    let src = r#"
+        fn on_ready(ev, payload) {
+            gui_send("frame", map("seq", 7, "tags", ["a", "b"], "line", "hi\u2028there"));
+            let b1 = gui_blob_put(bytes([65, 66, 67, 68]), "video/mp4").unwrap();
+            let b2 = gui_blob_put("hello blob", "text/plain").unwrap();
+            assert(b1.starts_with("/__ipc_blob/"));
+            assert(b2.starts_with("/__ipc_blob/"));
+            assert_eq(gui_blob_delete(b1), ok(true));
+            assert_eq(gui_blob_delete(b1), ok(false));
+            assert(gui_blob_put("bad", "text/plain\r\nX: 1").is_err());
+            assert(gui_blob_delete("../oops").is_err());
+            gui_eval("window.blobCheck = " + json_write(b2) + ";");
+            return null;
+        }
+        fn main() {
+            gui_on("ready", on_ready);
+            return 0;
+        }
+    "#;
+    let path = write_case("p5_send_blob", src);
+    for extra in [&[][..], &["--engine", "vm"][..]] {
+        let mut args = vec!["gui", path.as_str(), "--dry-run"];
+        args.extend_from_slice(extra);
+        let out = gui(&args).expect("phase5_gui_send_and_blob_bridge_dry_run must succeed");
+        assert!(
+            out.contains("js: window.spid3r.__dispatch(\"frame\", ")
+                && out.contains("\"seq\":7")
+                && out.contains("\\u2028"),
+            "missing structured gui_send output:\n{}",
+            out
+        );
+        assert!(
+            out.contains("js: window.blobCheck = \"/__ipc_blob/"),
+            "missing blob URL output:\n{}",
+            out
+        );
+    }
+}
+
+#[test]
+fn phase5_async_ipc_spawn_reply_and_reject_dry_run() {
+    let src = r#"
+        fn on_ready(ev, payload) {
+            // Unknown req_ids must safely return false instead of throwing.
+            assert_eq(gui_ipc_reply(999, ok(1)), false);
+            assert_eq(gui_ipc_reject(999, "no-such"), false);
+            let done = channel();
+            let task = spawn fn() {
+                gui_send("worker", map("status", "ok"));
+                done.send(1);
+                return null;
+            };
+            assert_eq(done.recv(), 1);
+            task.join();
+            gui_eval("window.asyncReady = true;");
+            return null;
+        }
+        fn main() {
+            gui_ipc_handle_async("transcode", fn(req_id, args) {
+                spawn fn() {
+                    gui_ipc_reply(req_id, ok(args));
+                    return null;
+                };
+                return null;
+            });
+            gui_on("ready", on_ready);
+            return 0;
+        }
+    "#;
+    let path = write_case("p5_async_ipc", src);
+    for extra in [&[][..], &["--engine", "vm"][..]] {
+        let mut args = vec!["gui", path.as_str(), "--dry-run"];
+        args.extend_from_slice(extra);
+        let out = gui(&args).expect("phase5_async_ipc must succeed");
+        assert!(
+            out.contains(r#"js: window.spid3r.__dispatch("worker", {"status":"ok"});"#),
+            "got:\n{}",
+            out
+        );
+        assert!(
+            out.contains("js: window.asyncReady = true;"),
+            "got:\n{}",
+            out
+        );
+    }
+}
+
+#[test]
+fn phase5_media_capture_cli_flags_accepted_and_help_documented() {
+    let help = gui(&["gui", "--help"]).expect("gui --help must succeed");
+    assert!(
+        help.contains("--media-capture") && help.contains("--no-media-capture"),
+        "gui --help must document media-capture flags:\n{}",
+        help
+    );
+
+    let src = r#"
+        fn on_ready(ev, payload) {
+            gui_eval("window.ok = true;");
+            return null;
+        }
+        fn main() {
+            gui_on("ready", on_ready);
+            return 0;
+        }
+    "#;
+    let path = write_case("p5_media_capture", src);
+    for flag in ["--media-capture", "--no-media-capture"] {
+        let out =
+            gui(&["gui", &path, flag, "--dry-run"]).expect("capture flag dry-run must succeed");
+        assert_eq!(out, "js: window.ok = true;\n");
+    }
+    let sb = gui(&["gui", &path, "--media-capture", "--sandbox", "--dry-run"])
+        .expect("capture+sandbox dry-run must succeed");
+    assert_eq!(sb, "js: window.ok = true;\n");
+}

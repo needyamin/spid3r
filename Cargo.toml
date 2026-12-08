@@ -359,8 +359,17 @@ path = "tests/stdlib/stdlib_toml.rs"
 name = "crypto_builtins"
 path = "tests/stdlib/crypto_builtins.rs"
 [[test]]
+name = "phase3_crypto_bytes"
+path = "tests/stdlib/phase3_crypto_bytes.rs"
+[[test]]
 name = "file_handles"
 path = "tests/stdlib/file_handles.rs"
+[[test]]
+name = "fs_watch"
+path = "tests/stdlib/fs_watch.rs"
+[[test]]
+name = "proc_os"
+path = "tests/stdlib/proc_os.rs"
 [[test]]
 name = "fs_path_pack"
 path = "tests/stdlib/fs_path_pack.rs"
@@ -380,10 +389,13 @@ path = "tests/stdlib/db_tests.rs"
 name = "db_drivers"
 path = "tests/stdlib/db_drivers.rs"
 
-# tests/net/ - Networking, TLS, mail/FTP, and HTTP/web framework (8)
+# tests/net/ - Networking, TLS, mail/FTP, and HTTP/web framework (9)
 [[test]]
 name = "net_tests"
 path = "tests/net/net_tests.rs"
+[[test]]
+name = "net_phase2"
+path = "tests/net/net_phase2.rs"
 [[test]]
 name = "net_timeout"
 path = "tests/net/net_timeout.rs"
@@ -396,6 +408,9 @@ path = "tests/net/tls_fetch.rs"
 [[test]]
 name = "tls_server"
 path = "tests/net/tls_server.rs"
+[[test]]
+name = "tls_phase3"
+path = "tests/net/tls_phase3.rs"
 [[test]]
 name = "mail_ftp_tests"
 path = "tests/net/mail_ftp_tests.rs"
