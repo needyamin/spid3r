@@ -186,6 +186,29 @@ Licensed under **GPL-3.0-or-later** with the **Spid3r Runtime Library Exception*
 
 ---
 
-<div align="center">
-<sub>One frontend · Four backends · Checked once, runs everywhere</sub>
-</div>
+## 🙏 Special Thanks & Acknowledgements
+
+### Powered by the Progress of Agentic AI
+
+A heartfelt thank you to the researchers, engineers, developers, and organizations advancing **Agentic AI and Large Language Models (LLMs)**.
+
+This project recognizes and appreciates the incredible work behind these AI models:
+
+### 🤖 AI Models & Contributors
+
+| Organization | AI Model | Model Version |
+|---|---|---|
+| Google | Gemini Flash | `Gemini 3.8 Flash` |
+| Google | Gemini Neon | `Gemini 4 Neon` |
+| Google | Gemini Argon | `Gemini 4 Argon` |
+| Google | Gemini Carbon | `Gemini 4 Carbon` |
+| Z.ai | GLM Flash | `GLM-4.7-Flash` |
+| DeepSeek | DeepSeek Flash | `DeepSeek-V4.1-Flash-1017` |
+
+### ❤️ Our Appreciation
+
+We sincerely appreciate everyone making advanced AI, agentic workflows, intelligent reasoning, and AI-powered development more accessible.
+
+**Thank you for pushing the boundaries of artificial intelligence and inspiring the next generation of software development.**
+
+---
