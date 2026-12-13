@@ -281,6 +281,21 @@ pub fn cpu_for_triple(triple: &str) -> String {
     }
 }
 
+/// Object-emission profile for YamLLVM (`spid3r build --profile ...`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmitProfile {
+    Standard,
+    Kernel,
+}
+
+/// Map a high-level Spid3r target triple to the underlying LLVM target triple.
+pub fn llvm_triple_for(triple: &str) -> &str {
+    match triple {
+        "x86_64-unknown-yamos" => "x86_64-unknown-elf",
+        other => other,
+    }
+}
+
 /// Emit a module to a native object file for the given triple.
 pub fn emit_object(
     module: &inkwell::module::Module,
@@ -288,7 +303,7 @@ pub fn emit_object(
     opt: bool,
     out: &std::path::Path,
 ) -> Result<(), String> {
-    emit_object_with_cpu(module, triple, None, opt, out)
+    emit_object_with_profile(module, triple, None, opt, EmitProfile::Standard, out)
 }
 
 /// Emit a module to a native object file for the given triple and optional
@@ -300,13 +315,25 @@ pub fn emit_object_with_cpu(
     opt: bool,
     out: &std::path::Path,
 ) -> Result<(), String> {
+    emit_object_with_profile(module, triple, target_cpu, opt, EmitProfile::Standard, out)
+}
+
+/// Emit a module to a native object file with explicit target triple, CPU, optimization, and profile.
+pub fn emit_object_with_profile(
+    module: &inkwell::module::Module,
+    triple: &str,
+    target_cpu: Option<&str>,
+    opt: bool,
+    profile: EmitProfile,
+    out: &std::path::Path,
+) -> Result<(), String> {
     // Initialize the two AOT target architectures directly (matching the
     // `target-x86` + `target-aarch64` features in Cargo.toml) instead of
     // `Target::initialize_all`, which calls `llvm-sys`'s `LLVM_InitializeAll*`
     // C wrappers that fail to link on `x86_64-apple-darwin` under
     // `llvm23-1-no-llvm-linking`.
     let init_cfg = InitializationConfig {
-        asm_parser: false,
+        asm_parser: true,
         asm_printer: true,
         base: true,
         disassembler: false,
@@ -315,7 +342,8 @@ pub fn emit_object_with_cpu(
     };
     Target::initialize_x86(&init_cfg);
     Target::initialize_aarch64(&init_cfg);
-    let triple_val = inkwell::targets::TargetTriple::create(triple);
+    let llvm_triple = llvm_triple_for(triple);
+    let triple_val = inkwell::targets::TargetTriple::create(llvm_triple);
     let target = Target::from_triple(&triple_val)
         .map_err(|e| format!("unknown target '{triple}': {e:?}"))?;
     let level = if opt {
@@ -323,29 +351,40 @@ pub fn emit_object_with_cpu(
     } else {
         OptimizationLevel::None
     };
-    let (cpu, features): (String, String) = match target_cpu {
-        Some("native") => (
-            TargetMachine::get_host_cpu_name().to_string(),
-            TargetMachine::get_host_cpu_features().to_string(),
-        ),
-        Some(c) => (c.to_string(), String::new()),
-        None => {
-            #[allow(unused_mut)]
-            let mut default_cpu = cpu_for_triple(triple);
-            if opt
-                && std::env::var_os("SPID3R_PORTABLE_CPU").is_none()
-                && triple == crate::native::link::default_triple()
-            {
-                #[cfg(target_arch = "x86_64")]
-                if std::arch::is_x86_feature_detected!("avx2")
-                    && std::arch::is_x86_feature_detected!("bmi2")
-                    && std::arch::is_x86_feature_detected!("fma")
+    let (cpu, features): (String, String) = if profile == EmitProfile::Kernel {
+        (
+            "x86-64".to_string(),
+            "-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,+soft-float".to_string(),
+        )
+    } else {
+        match target_cpu {
+            Some("native") => (
+                TargetMachine::get_host_cpu_name().to_string(),
+                TargetMachine::get_host_cpu_features().to_string(),
+            ),
+            Some(c) => (c.to_string(), String::new()),
+            None => {
+                #[allow(unused_mut)]
+                let mut default_cpu = cpu_for_triple(triple);
+                if opt
+                    && std::env::var_os("SPID3R_PORTABLE_CPU").is_none()
+                    && triple == crate::native::link::default_triple()
                 {
-                    default_cpu = "x86-64-v3".to_string();
+                    #[cfg(target_arch = "x86_64")]
+                    if std::arch::is_x86_feature_detected!("avx2")
+                        && std::arch::is_x86_feature_detected!("bmi2")
+                        && std::arch::is_x86_feature_detected!("fma")
+                    {
+                        default_cpu = "x86-64-v3".to_string();
+                    }
                 }
+                (default_cpu, String::new())
             }
-            (default_cpu, String::new())
         }
+    };
+    let (reloc, code_model) = match profile {
+        EmitProfile::Standard => (RelocMode::PIC, CodeModel::Default),
+        EmitProfile::Kernel => (RelocMode::Static, CodeModel::Kernel),
     };
     let tm: TargetMachine = target
         .create_target_machine(
@@ -353,18 +392,26 @@ pub fn emit_object_with_cpu(
             &cpu,
             &features,
             level,
-            RelocMode::PIC,
-            CodeModel::Default,
+            reloc,
+            code_model,
         )
         .ok_or_else(|| format!("cannot create a target machine for '{triple}'"))?;
+    module.set_triple(&triple_val);
+    module.set_data_layout(&tm.get_target_data().get_data_layout());
     if opt {
         let opts = inkwell::passes::PassBuilderOptions::create();
-        opts.set_loop_vectorization(true);
-        opts.set_loop_interleaving(true);
-        opts.set_loop_slp_vectorization(true);
+        let allow_vec = profile == EmitProfile::Standard;
+        opts.set_loop_vectorization(allow_vec);
+        opts.set_loop_interleaving(allow_vec);
+        opts.set_loop_slp_vectorization(allow_vec);
         opts.set_loop_unrolling(true);
-        opts.set_merge_functions(true);
-        let _ = module.run_passes("default<O3>", &tm, opts);
+        opts.set_merge_functions(profile == EmitProfile::Standard);
+        let pipeline = if profile == EmitProfile::Kernel {
+            "default<O2>"
+        } else {
+            "default<O3>"
+        };
+        let _ = module.run_passes(pipeline, &tm, opts);
     }
     tm.write_to_file(module, FileType::Object, out)
         .map_err(|e| format!("cannot emit '{triple}' object: {e:?}"))

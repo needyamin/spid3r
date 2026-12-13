@@ -589,7 +589,93 @@ fn link_unix(obj_path, out_path, staticlib_path, triple, opt) {
     return 2;
 }
 
+// YamOS static ELF64 linking driver for `x86_64-unknown-yamos`.
+public fn find_yamos_linker() {
+    let explicit = env("SPID3R_YAM_LINKER");
+    if explicit.is_some() {
+        let ep = explicit.unwrap().trim();
+        if ep != "" and is_file(ep) {
+            return ep;
+        }
+    }
+    if link_is_windows_host() {
+        for c in ["C:/Program Files/LLVM/bin/ld.lld.exe",
+                  "C:/LLVM-23/bin/ld.lld.exe",
+                  "C:/Program Files (x86)/LLVM/bin/ld.lld.exe"] {
+            if is_file(c) {
+                return c;
+            }
+        }
+        return "ld.lld";
+    }
+    for tool in ["ld.lld", "x86_64-elf-ld", "ld"] {
+        if link_which_unix(tool) {
+            return tool;
+        }
+    }
+    return "ld";
+}
+
+public fn link_yamos_target(obj_path, out_path, staticlib_path, sysroot, opt) {
+    let linker = find_yamos_linker();
+    let pal_lib = sysroot + "/lib/libyam_pal.a";
+    if not is_file(pal_lib) {
+        pal_lib = sysroot + "/libyam_pal.a";
+    }
+    if not is_file(pal_lib) {
+        eprint("error[usage]: YamOS sysroot missing libyam_pal.a in '" + sysroot + "'\n");
+        return 2;
+    }
+    let args = ["-nostdlib", "-static", "-z", "max-page-size=0x1000", "--gc-sections"];
+    let ld_script = sysroot + "/lib/yamos.ld";
+    if is_file(ld_script) {
+        args.push("-T");
+        args.push(ld_script);
+    }
+    if opt {
+        args.push("--strip-all");
+    }
+    let crt0 = sysroot + "/lib/crt0.o";
+    if is_file(crt0) {
+        args.push(crt0);
+    }
+    args.push(obj_path);
+    args.push("--start-group");
+    args.push(staticlib_path);
+    args.push(pal_lib);
+    let libgcc = sysroot + "/lib/libgcc.a";
+    if is_file(libgcc) {
+        args.push(libgcc);
+    }
+    args.push("--end-group");
+    args.push("-o");
+    args.push(out_path);
+    let r = exec_capture(linker, args, null);
+    if r.is_err() {
+        eprint("error[usage]: cannot invoke YamOS linker '" + linker + "'\n");
+        return 2;
+    }
+    let out = r.unwrap();
+    if out["code"] != 0 {
+        eprint("error[usage]: YamOS linking failed (" + linker + "):\n" + out["stderr"] + "\n");
+        return 2;
+    }
+    return 0;
+}
+
 public fn link_executable_for_target(obj_path, out_path, staticlib_path, triple, opt) {
+    if triple == "x86_64-unknown-yamos" {
+        let sr = env("SPID3R_SYSROOT");
+        let sysroot = "";
+        if sr.is_some() {
+            sysroot = sr.unwrap().trim();
+        }
+        if sysroot == "" {
+            eprint("error[usage]: --target x86_64-unknown-yamos requires SPID3R_SYSROOT or --sysroot\n");
+            return 2;
+        }
+        return link_yamos_target(obj_path, out_path, staticlib_path, sysroot, opt);
+    }
     let is_win = link_is_windows_host();
     if triple != null and triple != "" {
         is_win = triple.contains("windows");

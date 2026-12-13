@@ -255,6 +255,7 @@ fn is_yamc_build_flag(arg: &str) -> bool {
             | "--entry"
             | "--sysroot"
             | "--emit-obj"
+            | "--profile"
             | "--bytecode"
             | "--embed"
             | "--staging"
@@ -1082,10 +1083,15 @@ USAGE:
 OPTIONS:
     -o <path>              Output executable path (an extensionless path gains the
                            platform suffix: `-o app` writes `app.exe`)
-    --target <triple>      Target triple; must be the host's (cross-linking is not
-                           supported — build on the target OS)
+    --target <triple>      Target triple (host triple, or cross target such as
+                           x86_64-unknown-yamos with --sysroot or --emit-obj)
     --target-cpu <cpu>     LLVM target CPU: x86-64, x86-64-v2, x86-64-v3, or native
                            (--release defaults to x86-64-v3 on AVX2/BMI2/FMA hosts)
+    --sysroot <dir>        Sysroot directory holding lib/libspid3r_lang.a for cross-links
+    --emit-obj             Emit target object file + .sha256 without linking
+    --profile <mode>       Codegen profile: standard (default) or kernel (Ring-0 zero-GC)
+    --freestanding         Minimal freestanding runtime subset
+    --entry <sym>          Custom entry point symbol for freestanding builds
     --release              Compile with optimizations
     --icon <path>          Application icon (.ico); a missing or unreadable file is
                            an error, not a silently skipped step

@@ -150,3 +150,92 @@ fn r9_5_cross_target_emit_and_sysroot_validation() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn yamos_p2_kernel_profile_and_target_tests() {
+    let dir = std::env::temp_dir().join(format!("spid3r_yamos_p2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+
+    let valid_src = dir.join("khelper.matrix");
+    std::fs::write(
+        &valid_src,
+        "class Pod { public let a: int; public let b: int; }\n\
+         fn kadd(x: int, y: int) -> int {\n\
+             let p = new Pod();\n\
+             p.a = x;\n\
+             p.b = y;\n\
+             cpu_pause();\n\
+             return p.a + p.b;\n\
+         }\n",
+    )
+    .expect("write valid kernel src");
+
+    let obj = dir.join("khelper.o");
+    let ok = Command::new(bin())
+        .args([
+            "build",
+            valid_src.to_str().unwrap(),
+            "--target",
+            "x86_64-unknown-yamos",
+            "--profile=kernel",
+            "--release",
+            "--emit-obj",
+            "-o",
+            obj.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn spid3r kernel profile");
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let bytes = std::fs::read(&obj).expect("read kernel obj");
+    assert_eq!(&bytes[0..4], b"\x7fELF", "expected ELF magic");
+    assert_eq!(bytes[4], 2, "expected ELF64 class");
+    assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 62, "expected EM_X86_64");
+
+    for (tag, bad_code) in [
+        ("list", "fn f() -> int { let a = [1, 2]; return len(a); }"),
+        ("str", "fn f() -> int { let s = \"hi\"; return 1; }"),
+        ("fn", "fn f() -> int { let g = fn(x: int) -> int { return x; }; return g(1); }"),
+    ] {
+        let bad_src = dir.join(format!("bad_{tag}.matrix"));
+        let bad_obj = dir.join(format!("bad_{tag}.o"));
+        std::fs::write(&bad_src, bad_code).expect("write bad src");
+        let res = Command::new(bin())
+            .args([
+                "build",
+                bad_src.to_str().unwrap(),
+                "--target",
+                "x86_64-unknown-yamos",
+                "--profile=kernel",
+                "--emit-obj",
+                "-o",
+                bad_obj.to_str().unwrap(),
+            ])
+            .output()
+            .expect("spawn negative kernel test");
+        assert_eq!(res.status.code(), Some(2), "{tag} should fail with exit 2");
+        let err = String::from_utf8_lossy(&res.stderr);
+        assert!(err.contains("--profile=kernel"), "{tag} stderr: {err}");
+    }
+
+    let missing_sr = Command::new(bin())
+        .args([
+            "build",
+            "examples/freestanding/hello.matrix",
+            "--target",
+            "x86_64-unknown-yamos",
+            "-o",
+            dir.join("hello.elf").to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn missing sysroot check");
+    assert_eq!(missing_sr.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing_sr.stderr).contains("--sysroot"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

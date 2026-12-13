@@ -1135,6 +1135,25 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "proc_pid",
     "proc_close",
     "proc_resize",
+    // Kernel / freestanding hardware intrinsics (`--profile=kernel`)
+    "mmio_read8",
+    "mmio_read16",
+    "mmio_read32",
+    "mmio_read64",
+    "mmio_write8",
+    "mmio_write16",
+    "mmio_write32",
+    "mmio_write64",
+    "port_in8",
+    "port_in16",
+    "port_in32",
+    "port_out8",
+    "port_out16",
+    "port_out32",
+    "rdmsr",
+    "wrmsr",
+    "cpu_pause",
+    "memory_barrier",
 ];
 
 /// GUI natives known to this build (enabled when `feature = "gui"` or compiling

@@ -38,7 +38,7 @@ fn normalize_exe_path(out: String, triple: &str) -> String {
     if Path::new(&out).extension().is_some() {
         return out;
     }
-    if triple.contains("windows") || cfg!(windows) {
+    if triple.contains("windows") {
         format!("{}.exe", out)
     } else {
         out
@@ -190,6 +190,8 @@ pub struct BuildMeta {
     pub sysroot: Option<PathBuf>,
     /// R9.4/R9.5: emit target object file + `.sha256` without linking.
     pub emit_obj: bool,
+    /// Zero-GC freestanding Ring-0 kernel profile (`--profile=kernel`).
+    pub kernel_profile: bool,
 }
 
 /// Check whether a deserialized bytecode chunk (including nested functions and
@@ -326,6 +328,7 @@ pub fn cmd_build(args: &[String]) -> Result<i32, Diagnostic> {
     let mut entry: Option<String> = None;
     let mut sysroot: Option<PathBuf> = None;
     let mut emit_obj = false;
+    let mut kernel_profile = false;
     let mut bytecode: Option<PathBuf> = None;
     let mut embed: Vec<String> = Vec::new();
     let mut staging: Vec<String> = Vec::new();
@@ -461,6 +464,36 @@ pub fn cmd_build(args: &[String]) -> Result<i32, Diagnostic> {
                 ));
             }
             "--emit-obj" => emit_obj = true,
+            "--profile" => {
+                i += 1;
+                let prof = args
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| err("--profile needs 'standard' or 'kernel'"))?;
+                match prof.as_str() {
+                    "standard" => kernel_profile = false,
+                    "kernel" => kernel_profile = true,
+                    other => {
+                        return Err(err(format!(
+                            "--profile must be 'standard' or 'kernel', got '{}'",
+                            other
+                        )));
+                    }
+                }
+            }
+            other if other.starts_with("--profile=") => {
+                let prof = &other["--profile=".len()..];
+                match prof {
+                    "standard" => kernel_profile = false,
+                    "kernel" => kernel_profile = true,
+                    _ => {
+                        return Err(err(format!(
+                            "--profile must be 'standard' or 'kernel', got '{}'",
+                            prof
+                        )));
+                    }
+                }
+            }
             "--bytecode" => {
                 i += 1;
                 let v = args
@@ -648,8 +681,13 @@ pub fn cmd_build(args: &[String]) -> Result<i32, Diagnostic> {
             std::sync::Arc::from(file.as_str()),
         ),
     };
+    if kernel_profile {
+        freestanding = true;
+        emit_obj = true;
+    }
+
     let program: Program = crate::parser::parse_file(&src, file_id.clone())?;
-    crate::semantic::check_file(&program, true, &file)?;
+    crate::semantic::check_file(&program, !kernel_profile, &file)?;
 
     let mut gui_natives = has_gui_natives(&program);
     if gui_natives && !allow_gui {
@@ -737,6 +775,7 @@ pub fn cmd_build(args: &[String]) -> Result<i32, Diagnostic> {
         entry,
         sysroot,
         emit_obj,
+        kernel_profile,
     };
 
     // Collect and validate the payload *before* compiling and linking: a bad
@@ -1286,6 +1325,7 @@ pub fn build_native(
             enforce_budget: meta.enforce_budget,
             freestanding: meta.freestanding,
             entry_symbol: meta.entry.clone(),
+            kernel_profile: meta.kernel_profile,
         },
     )
     .map_err(|e| Diagnostic::new(Phase::Usage, e))?;
@@ -1309,11 +1349,12 @@ pub fn build_native(
     // 2. object file (COMP-02: content-addressed .o cache skips LLVM codegen on unchanged IR)
     let obj_target = if meta.emit_obj { out_path } else { obj_path };
     let cache_key = if obj_cache_enabled() {
-        Some(obj_cache_key(
+        Some(obj_cache_key_ext(
             triple,
             meta.target_cpu.as_deref(),
             opt,
             meta.freestanding,
+            meta.kernel_profile,
             meta.entry.as_deref(),
             &module.to_string(),
         ))
@@ -1324,11 +1365,17 @@ pub fn build_native(
         .as_deref()
         .is_some_and(|key| obj_cache_try_restore(key, obj_target));
     if !cache_hit {
-        crate::native::llvm::emit_object_with_cpu(
+        let profile = if meta.kernel_profile {
+            crate::native::llvm::EmitProfile::Kernel
+        } else {
+            crate::native::llvm::EmitProfile::Standard
+        };
+        crate::native::llvm::emit_object_with_profile(
             &module,
             triple,
             meta.target_cpu.as_deref(),
             opt,
+            profile,
             obj_target,
         )
         .map_err(|e| Diagnostic::new(Phase::Usage, e))?;
@@ -1680,6 +1727,97 @@ fn find_staticlib() -> Result<PathBuf, Diagnostic> {
     super::find_staticlib()
 }
 
+/// Locate an ELF64 linker for `x86_64-unknown-yamos` (`ld.lld`, `x86_64-elf-ld`, or `ld`).
+fn find_yamos_linker() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("SPID3R_YAM_LINKER") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let candidates: &[&str] = if cfg!(windows) {
+        &[
+            r"C:\Program Files\LLVM\bin\ld.lld.exe",
+            r"C:\LLVM-23\bin\ld.lld.exe",
+            r"C:\Program Files (x86)\LLVM\bin\ld.lld.exe",
+        ]
+    } else {
+        &["/usr/bin/ld.lld", "/usr/local/bin/ld.lld"]
+    };
+    for c in candidates {
+        let p = Path::new(c);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    for tool in ["ld.lld", "x86_64-elf-ld", "ld"] {
+        if let Some(p) = which_program(tool) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn find_sysroot_file(sysroot: &Path, name: &str) -> Option<PathBuf> {
+    [
+        sysroot.join("lib").join(name),
+        sysroot.join("usr").join("lib").join(name),
+        sysroot.join(name),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+}
+
+fn link_yamos(
+    obj: &Path,
+    out: &Path,
+    lib: &Path,
+    sysroot: &Path,
+    opt: bool,
+) -> Result<(), Diagnostic> {
+    let linker = find_yamos_linker().ok_or_else(|| {
+        err("cross-linking 'x86_64-unknown-yamos' requires 'ld.lld' (LLVM) or 'x86_64-elf-ld' on PATH (or SPID3R_YAM_LINKER)")
+    })?;
+    let pal_lib = find_sysroot_file(sysroot, "libyam_pal.a").ok_or_else(|| {
+        err(format!(
+            "YamOS cross-link requires 'libyam_pal.a' inside --sysroot '{}'",
+            sysroot.display()
+        ))
+    })?;
+    let crt0 = find_sysroot_file(sysroot, "crt0.o");
+    let ld_script = find_sysroot_file(sysroot, "yamos.ld");
+
+    let mut args: Vec<String> = vec![
+        "-nostdlib".to_string(),
+        "-static".to_string(),
+        "-z".to_string(),
+        "max-page-size=0x1000".to_string(),
+        "--gc-sections".to_string(),
+    ];
+    if let Some(ref script) = ld_script {
+        args.push("-T".to_string());
+        args.push(script.display().to_string());
+    }
+    if opt {
+        args.push("--strip-all".to_string());
+    }
+    if let Some(ref c0) = crt0 {
+        args.push(c0.display().to_string());
+    }
+    args.push(obj.display().to_string());
+    args.extend(user_link_args());
+    args.push("--start-group".to_string());
+    args.push(lib.display().to_string());
+    args.push(pal_lib.display().to_string());
+    if let Some(libgcc) = find_sysroot_file(sysroot, "libgcc.a") {
+        args.push(libgcc.display().to_string());
+    }
+    args.push("--end-group".to_string());
+    args.push("-o".to_string());
+    args.push(out.display().to_string());
+    run_linker(&linker, &args)
+}
+
 /// Link the emitted object + runtime staticlib into the final executable.
 fn link_executable(
     obj: &Path,
@@ -1695,6 +1833,9 @@ fn link_executable(
             .as_ref()
             .ok_or_else(|| err(format!("--target '{}' requires --sysroot <dir>", triple)))?;
         let lib = find_sysroot_staticlib(sr, triple)?;
+        if triple == "x86_64-unknown-yamos" {
+            return link_yamos(obj, out, &lib, sr, opt);
+        }
         let driver = which_program("clang").ok_or_else(|| {
             err(format!(
                 "cross-linking '{}' requires 'clang' on PATH",
@@ -2232,6 +2373,18 @@ fn obj_cache_key(
     entry: Option<&str>,
     ir_text: &str,
 ) -> String {
+    obj_cache_key_ext(triple, target_cpu, opt, freestanding, false, entry, ir_text)
+}
+
+fn obj_cache_key_ext(
+    triple: &str,
+    target_cpu: Option<&str>,
+    opt: bool,
+    freestanding: bool,
+    kernel_profile: bool,
+    entry: Option<&str>,
+    ir_text: &str,
+) -> String {
     let mut material = Vec::with_capacity(ir_text.len() + 192);
     material.extend_from_slice(b"spid3r-obj-cache-v1\0");
     material.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
@@ -2242,6 +2395,7 @@ fn obj_cache_key(
     material.push(0);
     material.push(if opt { b'1' } else { b'0' });
     material.push(if freestanding { b'1' } else { b'0' });
+    material.push(if kernel_profile { b'1' } else { b'0' });
     material.extend_from_slice(entry.unwrap_or("main").as_bytes());
     material.push(0);
     material.extend_from_slice(ir_text.as_bytes());

@@ -1,0 +1,74 @@
+// YamOS Native System & YamGraph IPC Bindings (`import "yamos";`)
+//
+// Typed wrappers over the YamOS PAL C-ABI (`libyam_pal.a`), providing
+// process control, YamGraph capability channels, OS/scheduler telemetry,
+// hardware MMIO/IRQ driver syscalls, and resource limits.
+
+extern fn yam_pal_getpid() -> int;
+extern fn yam_pal_getppid() -> int;
+extern fn yam_pal_yield() -> int;
+extern fn yam_pal_sleep_ms(ms: int) -> int;
+extern fn yam_pal_os_abi_version() -> int;
+extern fn yam_pal_os_flags() -> int;
+extern fn yam_pal_os_syscall_max() -> int;
+extern fn yam_pal_os_cpu_count() -> int;
+extern fn yam_pal_os_name() -> string;
+extern fn yam_pal_kernel_name() -> string;
+extern fn yam_pal_sched_detected_cpus() -> int;
+extern fn yam_pal_sched_schedulable_cpus() -> int;
+extern fn yam_pal_sched_total_tasks() -> int;
+extern fn yam_pal_sched_ticks() -> int;
+extern fn yam_pal_channel_create(name: string, peer_node: int) -> int;
+extern fn yam_pal_channel_lookup(name: string) -> int;
+extern fn yam_pal_channel_send(chan_node: int, msg_type: int, payload: string) -> int;
+extern fn yam_pal_channel_recv_str(chan_node: int) -> string;
+extern fn yam_pal_channel_last_msg_type() -> int;
+extern fn yam_pal_channel_last_sender() -> int;
+extern fn yam_pal_ioport_read(port: int, width: int) -> int;
+extern fn yam_pal_ioport_write(port: int, width: int, value: int) -> int;
+extern fn yam_pal_map_mmio(phys_addr: int, virt_addr: int, size: int) -> int;
+extern fn yam_pal_irq_subscribe(irq: int) -> int;
+extern fn yam_pal_rlimit_nofile() -> int;
+
+public fn yamos_getpid() -> int { return yam_pal_getpid(); }
+public fn yamos_getppid() -> int { return yam_pal_getppid(); }
+public fn yamos_yield() -> int { return yam_pal_yield(); }
+public fn yamos_sleep_ms(ms: int) -> int { return yam_pal_sleep_ms(ms); }
+
+public fn os_info_abi_version() -> int { return yam_pal_os_abi_version(); }
+public fn os_info_flags() -> int { return yam_pal_os_flags(); }
+public fn os_info_syscall_max() -> int { return yam_pal_os_syscall_max(); }
+public fn os_info_cpu_count() -> int { return yam_pal_os_cpu_count(); }
+public fn os_info_name() -> string { return yam_pal_os_name(); }
+public fn os_info_kernel_name() -> string { return yam_pal_kernel_name(); }
+
+public fn sched_detected_cpus() -> int { return yam_pal_sched_detected_cpus(); }
+public fn sched_schedulable_cpus() -> int { return yam_pal_sched_schedulable_cpus(); }
+public fn sched_total_tasks() -> int { return yam_pal_sched_total_tasks(); }
+public fn sched_ticks() -> int { return yam_pal_sched_ticks(); }
+
+public fn yamgraph_channel_create(name: string, peer_node: int = 0) -> int {
+    return yam_pal_channel_create(name, peer_node);
+}
+
+public fn yamgraph_channel_lookup(name: string) -> int {
+    return yam_pal_channel_lookup(name);
+}
+
+public fn yamgraph_channel_send(chan_node: int, msg_type: int, payload: string) -> int {
+    return yam_pal_channel_send(chan_node, msg_type, payload);
+}
+
+public fn yamgraph_channel_recv(chan_node: int) -> string {
+    return yam_pal_channel_recv_str(chan_node);
+}
+
+public fn yamgraph_last_msg_type() -> int { return yam_pal_channel_last_msg_type(); }
+public fn yamgraph_last_sender() -> int { return yam_pal_channel_last_sender(); }
+
+public fn driver_ioport_read(port: int, width: int) -> int { return yam_pal_ioport_read(port, width); }
+public fn driver_ioport_write(port: int, width: int, value: int) -> int { return yam_pal_ioport_write(port, width, value); }
+public fn driver_map_mmio(phys_addr: int, virt_addr: int, size: int) -> int { return yam_pal_map_mmio(phys_addr, virt_addr, size); }
+public fn driver_irq_subscribe(irq: int) -> int { return yam_pal_irq_subscribe(irq); }
+
+public fn yamos_rlimit_nofile() -> int { return yam_pal_rlimit_nofile(); }

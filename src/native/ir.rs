@@ -29,7 +29,7 @@ use inkwell::context::Context;
 use inkwell::module::{Linkage, Module};
 use inkwell::types::BasicType;
 use inkwell::types::BasicTypeEnum;
-use inkwell::values::{FunctionValue, PointerValue};
+use inkwell::values::{BasicValue, FunctionValue, PointerValue};
 use inkwell::AddressSpace;
 use inkwell::FloatPredicate;
 use inkwell::IntPredicate;
@@ -1475,6 +1475,7 @@ pub struct IrOptions {
     pub enforce_budget: Option<i64>,
     pub freestanding: bool,
     pub entry_symbol: Option<String>,
+    pub kernel_profile: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19257,6 +19258,9 @@ pub fn build_module_with_opts(
     // Same seam as the interpreters: the AOT backend lowers before codegen.
     let lowered = crate::lower::lower(program);
     let program = lowered.as_ref();
+    if opts.kernel_profile {
+        return build_kernel_module(program, module_name, opts);
+    }
     let ctx = Box::leak(Box::new(Context::create()));
     let mut ir = Ir::new(ctx, module_name);
     ir.target_triple = opts.target_triple.clone();
@@ -19297,4 +19301,1179 @@ pub fn build_module_with_opts(
         return Err(format!("internal error: generated LLVM IR is invalid: {e}"));
     }
     Ok(ir.module)
+}
+
+// ===========================================================================
+// Freestanding Zero-GC Ring-0 Kernel Dialect (`--profile=kernel`)
+// ===========================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KernelValKind {
+    I64,
+    Void,
+}
+
+#[derive(Clone)]
+struct KernelStructDef {
+    fields: Vec<(String, usize)>,
+}
+
+fn kernel_add_attr<'ctx>(ctx: &'ctx Context, f: FunctionValue<'ctx>, kind: &str) {
+    let id = inkwell::attributes::Attribute::get_named_enum_kind_id(kind);
+    if id != 0 {
+        let attr = ctx.create_enum_attribute(id, 0);
+        f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr);
+    }
+}
+
+fn kernel_add_str_attr<'ctx>(ctx: &'ctx Context, f: FunctionValue<'ctx>, kind: &str, val: &str) {
+    let attr = ctx.create_string_attribute(kind, val);
+    f.add_attribute(inkwell::attributes::AttributeLoc::Function, attr);
+}
+
+fn kernel_is_forbidden_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "list" | "vec" | "stack" | "queue" | "deque" | "linked_list"
+            | "singly_linked_list" | "doubly_linked_list" | "map" | "set"
+            | "tuple" | "binary_tree" | "bst" | "heap" | "priority_queue"
+            | "graph" | "hash_table" | "trie" | "matrix" | "matrix_from_list"
+            | "vector" | "bytes" | "ring_buffer" | "bag" | "ref"
+            | "weak_map" | "fixed_array" | "channel" | "mutex"
+            | "atomic_int" | "some" | "none" | "ok" | "err"
+            | "string" | "float" | "print" | "println" | "eprint"
+            | "weak" | "deref" | "gc_collect" | "gc_live_cells"
+    )
+}
+
+fn validate_kernel_type_expr(
+    te: &TypeExpr,
+    struct_names: &HashSet<String>,
+    owner_class: Option<&str>,
+) -> IrResult<()> {
+    if !te.args.is_empty() {
+        return Err(format!(
+            "--profile=kernel: generic/managed type '{}' is forbidden (zero-GC Ring-0 mode)",
+            te.name
+        ));
+    }
+    if !te.union.is_empty() || te.nullable {
+        return Err(format!(
+            "--profile=kernel: nullable/union type '{}' requires boxed runtime tags",
+            te.name
+        ));
+    }
+    if let Some(oc) = owner_class {
+        if te.name == oc {
+            return Err(format!(
+                "--profile=kernel: cyclic class/struct field referencing '{}' is forbidden (stack/slab value types only)",
+                oc
+            ));
+        }
+    }
+    match te.name.as_str() {
+        "int" | "bool" | "ptr" | "usize" | "void" => Ok(()),
+        "float" | "string" | "list" | "map" | "set" | "any" => Err(format!(
+            "--profile=kernel: GC-tracked/floating type '{}' is forbidden in Ring-0 kernel code",
+            te.name
+        )),
+        other if struct_names.contains(other) => {
+            if owner_class.is_some() {
+                Err(format!(
+                    "--profile=kernel: nested non-scalar struct field '{}' is forbidden in POD struct '{}'",
+                    other,
+                    owner_class.unwrap()
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        other => Err(format!(
+            "--profile=kernel: unsupported type '{}' in Ring-0 kernel mode (allowed: int, bool, ptr, usize, scalar value class)",
+            other
+        )),
+    }
+}
+
+fn validate_kernel_expr(e: &Expr, struct_names: &HashSet<String>) -> IrResult<()> {
+    match e {
+        Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Null(_) | Expr::Ident(_, _) => Ok(()),
+        Expr::Float(_, _) => Err(
+            "--profile=kernel: floating-point literals/operations are forbidden in Ring-0 (-mno-sse)"
+                .to_string(),
+        ),
+        Expr::Str(_, _) => Err(
+            "--profile=kernel: GC-tracked heap/string literal (TAG_HEAP) is forbidden under --profile=kernel"
+                .to_string(),
+        ),
+        Expr::List(_, _) => Err(
+            "--profile=kernel: GC-tracked heap allocation (TAG_HEAP list literal) is forbidden under --profile=kernel"
+                .to_string(),
+        ),
+        Expr::Fn(_) => Err(
+            "--profile=kernel: heap-allocated closures/lambdas (TAG_HEAP) are forbidden under --profile=kernel"
+                .to_string(),
+        ),
+        Expr::Spawn { .. } | Expr::Await(_, _) => Err(
+            "--profile=kernel: async/spawn scheduler constructs are forbidden under --profile=kernel"
+                .to_string(),
+        ),
+        Expr::Super { .. } | Expr::SuperCall { .. } => Err(
+            "--profile=kernel: dynamic OOP inheritance/super calls are forbidden under --profile=kernel"
+                .to_string(),
+        ),
+        Expr::Method { .. } => Err(
+            "--profile=kernel: dynamic method dispatch is forbidden under --profile=kernel"
+                .to_string(),
+        ),
+        Expr::Unary { expr, .. } => validate_kernel_expr(expr, struct_names),
+        Expr::Binary { l, r, .. } | Expr::Logical { l, r, .. } => {
+            validate_kernel_expr(l, struct_names)?;
+            validate_kernel_expr(r, struct_names)
+        }
+        Expr::Assign { target, value, .. } => {
+            match &**target {
+                Expr::Ident(_, _) | Expr::Field { .. } => {}
+                _ => {
+                    return Err(
+                        "--profile=kernel: assignment target must be a local/global variable or POD field"
+                            .to_string(),
+                    );
+                }
+            }
+            validate_kernel_expr(target, struct_names)?;
+            validate_kernel_expr(value, struct_names)
+        }
+        Expr::Call { callee, args, .. } => {
+            let Expr::Ident(cname, _) = &**callee else {
+                return Err(
+                    "--profile=kernel: indirect/dynamic calls require boxed closures and are forbidden"
+                        .to_string(),
+                );
+            };
+            if kernel_is_forbidden_builtin(cname) {
+                return Err(format!(
+                    "--profile=kernel: GC-tracked heap allocation / managed builtin '{}' (TAG_HEAP) is forbidden",
+                    cname
+                ));
+            }
+            for a in args {
+                validate_kernel_expr(a, struct_names)?;
+            }
+            Ok(())
+        }
+        Expr::New { class, args, .. } => {
+            if !struct_names.contains(class) {
+                return Err(format!(
+                    "--profile=kernel: unknown or GC-tracked class '{}' in 'new {}'",
+                    class, class
+                ));
+            }
+            for a in args {
+                validate_kernel_expr(a, struct_names)?;
+            }
+            Ok(())
+        }
+        Expr::Field { object, .. } => validate_kernel_expr(object, struct_names),
+        Expr::Index { .. } => Err(
+            "--profile=kernel: dynamic container indexing requires heap collections (TAG_HEAP) and is forbidden"
+                .to_string(),
+        ),
+        other => Err(format!(
+            "--profile=kernel: unsupported expression in Ring-0 kernel mode: {other:?}"
+        )),
+    }
+}
+
+fn validate_kernel_block(b: &Block, struct_names: &HashSet<String>) -> IrResult<()> {
+    for s in &b.stmts {
+        validate_kernel_stmt(s, struct_names)?;
+    }
+    Ok(())
+}
+
+fn validate_kernel_stmt(s: &Stmt, struct_names: &HashSet<String>) -> IrResult<()> {
+    match s {
+        Stmt::Import { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => Ok(()),
+        Stmt::Fn(f) => {
+            if f.is_async || !f.type_params.is_empty() {
+                return Err(format!(
+                    "--profile=kernel: async/generic function '{}' is forbidden in Ring-0",
+                    f.name.as_deref().unwrap_or("<anon>")
+                ));
+            }
+            for p in &f.params {
+                if let Some(te) = &p.ty {
+                    validate_kernel_type_expr(te, struct_names, None)?;
+                }
+            }
+            if let Some(te) = &f.ret {
+                validate_kernel_type_expr(te, struct_names, None)?;
+            }
+            if !f.is_extern {
+                validate_kernel_block(&f.body, struct_names)?;
+            }
+            Ok(())
+        }
+        Stmt::Class(c) => {
+            if c.parent.is_some() || !c.interfaces.is_empty() || !c.type_params.is_empty() || c.is_abstract {
+                return Err(format!(
+                    "--profile=kernel: OOP inheritance/interfaces on class '{}' are forbidden (use flat scalar POD struct)",
+                    c.name
+                ));
+            }
+            if !c.methods.is_empty() {
+                return Err(format!(
+                    "--profile=kernel: vtable methods on class '{}' are forbidden in Ring-0 (use top-level functions taking struct value)",
+                    c.name
+                ));
+            }
+            for fld in &c.fields {
+                if let Some(te) = &fld.ty {
+                    validate_kernel_type_expr(te, struct_names, Some(&c.name))?;
+                }
+            }
+            Ok(())
+        }
+        Stmt::Interface(_) | Stmt::Enum(_) => Err(
+            "--profile=kernel: interfaces and tagged enums require heap boxing and are forbidden"
+                .to_string(),
+        ),
+        Stmt::Let { ty, value, .. } => {
+            if let Some(te) = ty {
+                validate_kernel_type_expr(te, struct_names, None)?;
+            }
+            if let Some(v) = value {
+                validate_kernel_expr(v, struct_names)?;
+            }
+            Ok(())
+        }
+        Stmt::Const { ty, value, .. } => {
+            if let Some(te) = ty {
+                validate_kernel_type_expr(te, struct_names, None)?;
+            }
+            validate_kernel_expr(value, struct_names)
+        }
+        Stmt::LetTuple { .. } => Err(
+            "--profile=kernel: tuple destructuring requires heap list allocation (TAG_HEAP)"
+                .to_string(),
+        ),
+        Stmt::If { cond, then, elifs, els, .. } => {
+            validate_kernel_expr(cond, struct_names)?;
+            validate_kernel_block(then, struct_names)?;
+            for (c, b) in elifs {
+                validate_kernel_expr(c, struct_names)?;
+                validate_kernel_block(b, struct_names)?;
+            }
+            if let Some(b) = els {
+                validate_kernel_block(b, struct_names)?;
+            }
+            Ok(())
+        }
+        Stmt::While { cond, body, .. } => {
+            validate_kernel_expr(cond, struct_names)?;
+            validate_kernel_block(body, struct_names)
+        }
+        Stmt::ForIn { .. } => Err(
+            "--profile=kernel: for-in iterators allocate heap objects (TAG_HEAP) and are forbidden"
+                .to_string(),
+        ),
+        Stmt::ForC { init, cond, post, body, .. } => {
+            validate_kernel_stmt(init, struct_names)?;
+            validate_kernel_expr(cond, struct_names)?;
+            validate_kernel_expr(post, struct_names)?;
+            validate_kernel_block(body, struct_names)
+        }
+        Stmt::Return { value, .. } => {
+            if let Some(v) = value {
+                validate_kernel_expr(v, struct_names)?;
+            }
+            Ok(())
+        }
+        Stmt::Block(b) => validate_kernel_block(b, struct_names),
+        Stmt::Expr(e) => validate_kernel_expr(e, struct_names),
+        Stmt::Spawn { .. } | Stmt::Yield { .. } => Err(
+            "--profile=kernel: spawn/yield require runtime scheduler and are forbidden"
+                .to_string(),
+        ),
+        Stmt::Try { .. } | Stmt::Throw { .. } => Err(
+            "--profile=kernel: try/catch/throw exceptions require TLS unwind state and are forbidden"
+                .to_string(),
+        ),
+    }
+}
+
+struct KernelIr<'ctx> {
+    ctx: &'ctx Context,
+    module: Module<'ctx>,
+    builder: Builder<'ctx>,
+    structs: HashMap<String, KernelStructDef>,
+    fns: HashMap<String, (FunctionValue<'ctx>, KernelValKind)>,
+    globals: HashMap<String, PointerValue<'ctx>>,
+    locals: Vec<HashMap<String, (PointerValue<'ctx>, Option<String>)>>,
+    loops: Vec<(BasicBlock<'ctx>, BasicBlock<'ctx>)>,
+    current_ret: KernelValKind,
+}
+
+impl<'ctx> KernelIr<'ctx> {
+    fn i64_ty(&self) -> inkwell::types::IntType<'ctx> {
+        self.ctx.i64_type()
+    }
+
+    fn i8_ty(&self) -> inkwell::types::IntType<'ctx> {
+        self.ctx.i8_type()
+    }
+
+    fn i16_ty(&self) -> inkwell::types::IntType<'ctx> {
+        self.ctx.i16_type()
+    }
+
+    fn i32_ty(&self) -> inkwell::types::IntType<'ctx> {
+        self.ctx.i32_type()
+    }
+
+    fn i64c(&self, v: i64) -> inkwell::values::IntValue<'ctx> {
+        self.i64_ty().const_int(v as u64, true)
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<(PointerValue<'ctx>, Option<String>)> {
+        for scope in self.locals.iter().rev() {
+            if let Some(v) = scope.get(name) {
+                return Some(v.clone());
+            }
+        }
+        self.globals.get(name).map(|p| (*p, None))
+    }
+
+    fn current_fn(&self) -> FunctionValue<'ctx> {
+        self.builder
+            .get_insert_block()
+            .unwrap()
+            .get_parent()
+            .unwrap()
+    }
+
+    fn terminated(&self) -> bool {
+        self.builder
+            .get_insert_block()
+            .and_then(|bb| bb.get_terminator())
+            .is_some()
+    }
+
+    fn emit_inline_asm(
+        &self,
+        asm_str: &str,
+        constraints: &str,
+        param_tys: &[inkwell::types::BasicMetadataTypeEnum<'ctx>],
+        ret_ty: Option<inkwell::types::BasicTypeEnum<'ctx>>,
+        args: &[inkwell::values::BasicMetadataValueEnum<'ctx>],
+        call_name: &str,
+    ) -> IrResult<Option<inkwell::values::BasicValueEnum<'ctx>>> {
+        let fty = match ret_ty {
+            Some(rt) => rt.fn_type(param_tys, false),
+            None => self.ctx.void_type().fn_type(param_tys, false),
+        };
+        let ptr_val = self.ctx.create_inline_asm(
+            fty,
+            asm_str.to_string(),
+            constraints.to_string(),
+            true,
+            false,
+            Some(inkwell::InlineAsmDialect::Intel),
+            false,
+        );
+        let call = self
+            .builder
+            .build_indirect_call(fty, ptr_val, args, call_name)
+            .map_err(|e| format!("--profile=kernel: inline asm failed: {e}"))?;
+        Ok(call.try_as_basic_value().basic())
+    }
+
+    fn compile_kernel_intrinsic(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+    ) -> IrResult<Option<(inkwell::values::IntValue<'ctx>, KernelValKind)>> {
+        match name {
+            "mmio_read8" | "mmio_read16" | "mmio_read32" | "mmio_read64" => {
+                if args.len() != 1 {
+                    return Err(format!("--profile=kernel: {name} expects 1 arg (addr)"));
+                }
+                let (addr_val, _) = self.compile_expr(&args[0])?;
+                let ptr = self
+                    .builder
+                    .build_int_to_ptr(addr_val, self.ctx.ptr_type(AddressSpace::default()), "mmio.p")
+                    .unwrap();
+                let loaded = match name {
+                    "mmio_read8" => self.builder.build_load(self.i8_ty(), ptr, "mmio.r8").unwrap(),
+                    "mmio_read16" => self.builder.build_load(self.i16_ty(), ptr, "mmio.r16").unwrap(),
+                    "mmio_read32" => self.builder.build_load(self.i32_ty(), ptr, "mmio.r32").unwrap(),
+                    _ => self.builder.build_load(self.i64_ty(), ptr, "mmio.r64").unwrap(),
+                };
+                loaded.as_instruction_value().unwrap().set_volatile(true).unwrap();
+                let iv = loaded.into_int_value();
+                let res = if name == "mmio_read64" {
+                    iv
+                } else {
+                    self.builder.build_int_z_extend(iv, self.i64_ty(), "mmio.zext").unwrap()
+                };
+                Ok(Some((res, KernelValKind::I64)))
+            }
+            "mmio_write8" | "mmio_write16" | "mmio_write32" | "mmio_write64" => {
+                if args.len() != 2 {
+                    return Err(format!("--profile=kernel: {name} expects 2 args (addr, val)"));
+                }
+                let (addr_val, _) = self.compile_expr(&args[0])?;
+                let (val, _) = self.compile_expr(&args[1])?;
+                let ptr = self
+                    .builder
+                    .build_int_to_ptr(addr_val, self.ctx.ptr_type(AddressSpace::default()), "mmio.p")
+                    .unwrap();
+                let stored = match name {
+                    "mmio_write8" => {
+                        let t = self.builder.build_int_truncate(val, self.i8_ty(), "w8").unwrap();
+                        self.builder.build_store(ptr, t).unwrap()
+                    }
+                    "mmio_write16" => {
+                        let t = self.builder.build_int_truncate(val, self.i16_ty(), "w16").unwrap();
+                        self.builder.build_store(ptr, t).unwrap()
+                    }
+                    "mmio_write32" => {
+                        let t = self.builder.build_int_truncate(val, self.i32_ty(), "w32").unwrap();
+                        self.builder.build_store(ptr, t).unwrap()
+                    }
+                    _ => self.builder.build_store(ptr, val).unwrap(),
+                };
+                stored.set_volatile(true).unwrap();
+                Ok(Some((self.i64c(0), KernelValKind::Void)))
+            }
+            "port_in8" | "port_in16" | "port_in32" => {
+                if args.len() != 1 {
+                    return Err(format!("--profile=kernel: {name} expects 1 arg (port)"));
+                }
+                let (port_i64, _) = self.compile_expr(&args[0])?;
+                let port = self.builder.build_int_truncate(port_i64, self.i16_ty(), "port").unwrap();
+                let res = match name {
+                    "port_in8" => {
+                        let v = self.emit_inline_asm(
+                            "in al, dx",
+                            "={al},{dx},~{dirflag},~{fpsr},~{flags}",
+                            &[self.i16_ty().into()],
+                            Some(self.i8_ty().into()),
+                            &[port.into()],
+                            "inb",
+                        )?.unwrap().into_int_value();
+                        self.builder.build_int_z_extend(v, self.i64_ty(), "inb.z").unwrap()
+                    }
+                    "port_in16" => {
+                        let v = self.emit_inline_asm(
+                            "in ax, dx",
+                            "={ax},{dx},~{dirflag},~{fpsr},~{flags}",
+                            &[self.i16_ty().into()],
+                            Some(self.i16_ty().into()),
+                            &[port.into()],
+                            "inw",
+                        )?.unwrap().into_int_value();
+                        self.builder.build_int_z_extend(v, self.i64_ty(), "inw.z").unwrap()
+                    }
+                    _ => {
+                        let v = self.emit_inline_asm(
+                            "in eax, dx",
+                            "={eax},{dx},~{dirflag},~{fpsr},~{flags}",
+                            &[self.i16_ty().into()],
+                            Some(self.i32_ty().into()),
+                            &[port.into()],
+                            "inl",
+                        )?.unwrap().into_int_value();
+                        self.builder.build_int_z_extend(v, self.i64_ty(), "inl.z").unwrap()
+                    }
+                };
+                Ok(Some((res, KernelValKind::I64)))
+            }
+            "port_out8" | "port_out16" | "port_out32" => {
+                if args.len() != 2 {
+                    return Err(format!("--profile=kernel: {name} expects 2 args (port, val)"));
+                }
+                let (port_i64, _) = self.compile_expr(&args[0])?;
+                let (val_i64, _) = self.compile_expr(&args[1])?;
+                let port = self.builder.build_int_truncate(port_i64, self.i16_ty(), "port").unwrap();
+                match name {
+                    "port_out8" => {
+                        let v = self.builder.build_int_truncate(val_i64, self.i8_ty(), "v8").unwrap();
+                        self.emit_inline_asm(
+                            "out dx, al",
+                            "{dx},{al},~{dirflag},~{fpsr},~{flags}",
+                            &[self.i16_ty().into(), self.i8_ty().into()],
+                            None,
+                            &[port.into(), v.into()],
+                            "outb",
+                        )?;
+                    }
+                    "port_out16" => {
+                        let v = self.builder.build_int_truncate(val_i64, self.i16_ty(), "v16").unwrap();
+                        self.emit_inline_asm(
+                            "out dx, ax",
+                            "{dx},{ax},~{dirflag},~{fpsr},~{flags}",
+                            &[self.i16_ty().into(), self.i16_ty().into()],
+                            None,
+                            &[port.into(), v.into()],
+                            "outw",
+                        )?;
+                    }
+                    _ => {
+                        let v = self.builder.build_int_truncate(val_i64, self.i32_ty(), "v32").unwrap();
+                        self.emit_inline_asm(
+                            "out dx, eax",
+                            "{dx},{eax},~{dirflag},~{fpsr},~{flags}",
+                            &[self.i16_ty().into(), self.i32_ty().into()],
+                            None,
+                            &[port.into(), v.into()],
+                            "outl",
+                        )?;
+                    }
+                }
+                Ok(Some((self.i64c(0), KernelValKind::Void)))
+            }
+            "rdmsr" => {
+                if args.len() != 1 {
+                    return Err("--profile=kernel: rdmsr expects 1 arg (msr)".to_string());
+                }
+                let (msr_i64, _) = self.compile_expr(&args[0])?;
+                let msr = self.builder.build_int_truncate(msr_i64, self.i32_ty(), "msr").unwrap();
+                let lo = self.emit_inline_asm(
+                    "rdmsr\nshl rdx, 32\nor rax, rdx",
+                    "={rax},{ecx},~{rdx},~{dirflag},~{fpsr},~{flags}",
+                    &[self.i32_ty().into()],
+                    Some(self.i64_ty().into()),
+                    &[msr.into()],
+                    "rdmsr",
+                )?.unwrap().into_int_value();
+                Ok(Some((lo, KernelValKind::I64)))
+            }
+            "wrmsr" => {
+                if args.len() != 2 {
+                    return Err("--profile=kernel: wrmsr expects 2 args (msr, val)".to_string());
+                }
+                let (msr_i64, _) = self.compile_expr(&args[0])?;
+                let (val_i64, _) = self.compile_expr(&args[1])?;
+                let msr = self.builder.build_int_truncate(msr_i64, self.i32_ty(), "msr").unwrap();
+                let lo = self.builder.build_int_truncate(val_i64, self.i32_ty(), "lo").unwrap();
+                let hi_s = self.builder.build_right_shift(val_i64, self.i64c(32), false, "hi64").unwrap();
+                let hi = self.builder.build_int_truncate(hi_s, self.i32_ty(), "hi").unwrap();
+                self.emit_inline_asm(
+                    "wrmsr",
+                    "{ecx},{eax},{edx},~{dirflag},~{fpsr},~{flags}",
+                    &[self.i32_ty().into(), self.i32_ty().into(), self.i32_ty().into()],
+                    None,
+                    &[msr.into(), lo.into(), hi.into()],
+                    "wrmsr",
+                )?;
+                Ok(Some((self.i64c(0), KernelValKind::Void)))
+            }
+            "cpu_pause" => {
+                if !args.is_empty() {
+                    return Err("--profile=kernel: cpu_pause expects 0 args".to_string());
+                }
+                self.emit_inline_asm("pause", "~{memory}", &[], None, &[], "pause")?;
+                Ok(Some((self.i64c(0), KernelValKind::Void)))
+            }
+            "memory_barrier" => {
+                if !args.is_empty() {
+                    return Err("--profile=kernel: memory_barrier expects 0 args".to_string());
+                }
+                self.builder
+                    .build_fence(inkwell::AtomicOrdering::SequentiallyConsistent, false, "")
+                    .unwrap();
+                Ok(Some((self.i64c(0), KernelValKind::Void)))
+            }
+            "bit_and" | "bit_or" | "bit_xor" | "shl" | "shr" => {
+                if args.len() != 2 {
+                    return Err(format!("--profile=kernel: {name} expects 2 args"));
+                }
+                let (a, _) = self.compile_expr(&args[0])?;
+                let (b, _) = self.compile_expr(&args[1])?;
+                let res = match name {
+                    "bit_and" => self.builder.build_and(a, b, "band").unwrap(),
+                    "bit_or" => self.builder.build_or(a, b, "bor").unwrap(),
+                    "bit_xor" => self.builder.build_xor(a, b, "bxor").unwrap(),
+                    "shl" => self.builder.build_left_shift(a, b, "shl").unwrap(),
+                    _ => self.builder.build_right_shift(a, b, false, "shr").unwrap(),
+                };
+                Ok(Some((res, KernelValKind::I64)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn compile_expr(
+        &mut self,
+        e: &Expr,
+    ) -> IrResult<(inkwell::values::IntValue<'ctx>, Option<String>)> {
+        match e {
+            Expr::Int(n, _) => Ok((self.i64c(*n), None)),
+            Expr::Bool(b, _) => Ok((self.i64c(if *b { 1 } else { 0 }), None)),
+            Expr::Null(_) => Ok((self.i64c(0), None)),
+            Expr::Ident(name, _) => {
+                let (ptr, struct_ty) = self.lookup_var(name).ok_or_else(|| {
+                    format!("--profile=kernel: unknown identifier '{name}'")
+                })?;
+                if let Some(sname) = struct_ty {
+                    let addr = self
+                        .builder
+                        .build_ptr_to_int(ptr, self.i64_ty(), "struct.addr")
+                        .unwrap();
+                    Ok((addr, Some(sname)))
+                } else {
+                    let v = self
+                        .builder
+                        .build_load(self.i64_ty(), ptr, name)
+                        .unwrap()
+                        .into_int_value();
+                    Ok((v, None))
+                }
+            }
+            Expr::Unary { op, expr, .. } => {
+                let (v, _) = self.compile_expr(expr)?;
+                let out = match op {
+                    UnOp::Neg => self.builder.build_int_neg(v, "neg").unwrap(),
+                    UnOp::Not => {
+                        let z = self.builder.build_int_compare(IntPredicate::EQ, v, self.i64c(0), "is0").unwrap();
+                        self.builder.build_int_z_extend(z, self.i64_ty(), "not").unwrap()
+                    }
+                };
+                Ok((out, None))
+            }
+            Expr::Binary { op, l, r, .. } => {
+                let (lv, _) = self.compile_expr(l)?;
+                let (rv, _) = self.compile_expr(r)?;
+                let out = match op {
+                    BinOp::Add => self.builder.build_int_add(lv, rv, "add").unwrap(),
+                    BinOp::Sub => self.builder.build_int_sub(lv, rv, "sub").unwrap(),
+                    BinOp::Mul => self.builder.build_int_mul(lv, rv, "mul").unwrap(),
+                    BinOp::Div => self.builder.build_int_signed_div(lv, rv, "sdiv").unwrap(),
+                    BinOp::Mod => self.builder.build_int_signed_rem(lv, rv, "srem").unwrap(),
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        let pred = match op {
+                            BinOp::Eq => IntPredicate::EQ,
+                            BinOp::Ne => IntPredicate::NE,
+                            BinOp::Lt => IntPredicate::SLT,
+                            BinOp::Le => IntPredicate::SLE,
+                            BinOp::Gt => IntPredicate::SGT,
+                            BinOp::Ge => IntPredicate::SGE,
+                            _ => unreachable!(),
+                        };
+                        let c = self.builder.build_int_compare(pred, lv, rv, "cmp").unwrap();
+                        self.builder.build_int_z_extend(c, self.i64_ty(), "cmp.i64").unwrap()
+                    }
+                };
+                Ok((out, None))
+            }
+            Expr::Logical { op, l, r, .. } => {
+                let fn_v = self.current_fn();
+                let (lv, _) = self.compile_expr(l)?;
+                let l_bool = self
+                    .builder
+                    .build_int_compare(IntPredicate::NE, lv, self.i64c(0), "lb")
+                    .unwrap();
+                let lhs_bb = self.builder.get_insert_block().unwrap();
+                let rhs_bb = self.ctx.append_basic_block(fn_v, "log.rhs");
+                let merge_bb = self.ctx.append_basic_block(fn_v, "log.merge");
+                match op {
+                    LogOp::And => self.builder.build_conditional_branch(l_bool, rhs_bb, merge_bb).unwrap(),
+                    LogOp::Or => self.builder.build_conditional_branch(l_bool, merge_bb, rhs_bb).unwrap(),
+                };
+                self.builder.position_at_end(rhs_bb);
+                let (rv, _) = self.compile_expr(r)?;
+                let r_bool = self
+                    .builder
+                    .build_int_compare(IntPredicate::NE, rv, self.i64c(0), "rb")
+                    .unwrap();
+                let rhs_end = self.builder.get_insert_block().unwrap();
+                self.builder.build_unconditional_branch(merge_bb).unwrap();
+                self.builder.position_at_end(merge_bb);
+                let phi = self.builder.build_phi(self.ctx.bool_type(), "log.res").unwrap();
+                let short_val = self.ctx.bool_type().const_int(matches!(op, LogOp::Or) as u64, false);
+                phi.add_incoming(&[(&short_val, lhs_bb), (&r_bool, rhs_end)]);
+                let res = self
+                    .builder
+                    .build_int_z_extend(phi.as_basic_value().into_int_value(), self.i64_ty(), "log.i64")
+                    .unwrap();
+                Ok((res, None))
+            }
+            Expr::Assign { target, op, value, .. } => {
+                let (rhs, rhs_st) = self.compile_expr(value)?;
+                let slot = match &**target {
+                    Expr::Ident(name, _) => {
+                        let (p, _) = self.lookup_var(name).ok_or_else(|| {
+                            format!("--profile=kernel: assignment to unknown '{name}'")
+                        })?;
+                        p
+                    }
+                    Expr::Field { object, name, .. } => self.compile_field_ptr(object, name)?,
+                    _ => return Err("--profile=kernel: invalid assignment target".to_string()),
+                };
+                let new_val = if *op == AssignOp::Assign {
+                    rhs
+                } else {
+                    let cur = self
+                        .builder
+                        .build_load(self.i64_ty(), slot, "cur")
+                        .unwrap()
+                        .into_int_value();
+                    match op {
+                        AssignOp::AddAssign => self.builder.build_int_add(cur, rhs, "add").unwrap(),
+                        AssignOp::SubAssign => self.builder.build_int_sub(cur, rhs, "sub").unwrap(),
+                        AssignOp::MulAssign => self.builder.build_int_mul(cur, rhs, "mul").unwrap(),
+                        AssignOp::DivAssign => self.builder.build_int_signed_div(cur, rhs, "sdiv").unwrap(),
+                        AssignOp::ModAssign => self.builder.build_int_signed_rem(cur, rhs, "srem").unwrap(),
+                        AssignOp::Assign => unreachable!(),
+                    }
+                };
+                if let Some(ref sname) = rhs_st {
+                    let sz = self.structs.get(sname).map(|s| s.fields.len()).unwrap_or(0);
+                    let src_ptr = self
+                        .builder
+                        .build_int_to_ptr(rhs, self.ctx.ptr_type(AddressSpace::default()), "src.st")
+                        .unwrap();
+                    let arr_ty = self.i64_ty().array_type(sz as u32);
+                    for i in 0..sz {
+                        let sp = unsafe {
+                            self.builder.build_in_bounds_gep(arr_ty, src_ptr, &[self.i64c(0), self.i64c(i as i64)], "sf").unwrap()
+                        };
+                        let dp = unsafe {
+                            self.builder.build_in_bounds_gep(arr_ty, slot, &[self.i64c(0), self.i64c(i as i64)], "df").unwrap()
+                        };
+                        let v = self.builder.build_load(self.i64_ty(), sp, "sv").unwrap();
+                        self.builder.build_store(dp, v).unwrap();
+                    }
+                } else {
+                    self.builder.build_store(slot, new_val).unwrap();
+                }
+                Ok((new_val, rhs_st))
+            }
+            Expr::Call { callee, args, .. } => {
+                let Expr::Ident(cname, _) = &**callee else {
+                    return Err("--profile=kernel: non-identifier call forbidden".to_string());
+                };
+                if let Some((v, _)) = self.compile_kernel_intrinsic(cname, args)? {
+                    return Ok((v, None));
+                }
+                let (fv, ret_kind) = self.fns.get(cname).cloned().ok_or_else(|| {
+                    format!("--profile=kernel: unknown function '{cname}'")
+                })?;
+                let mut compiled_args: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+                    Vec::with_capacity(args.len());
+                for a in args {
+                    let (av, _) = self.compile_expr(a)?;
+                    compiled_args.push(av.into());
+                }
+                let call = self.builder.build_call(fv, &compiled_args, "kcall").unwrap();
+                let v = match ret_kind {
+                    KernelValKind::I64 => call.try_as_basic_value().basic().unwrap().into_int_value(),
+                    KernelValKind::Void => self.i64c(0),
+                };
+                Ok((v, None))
+            }
+            Expr::New { class, args, .. } => {
+                if !args.is_empty() {
+                    return Err(format!(
+                        "--profile=kernel: POD struct '{class}' takes 0 constructor args; assign fields directly"
+                    ));
+                }
+                let sdef = self.structs.get(class).ok_or_else(|| {
+                    format!("--profile=kernel: unknown POD struct '{class}'")
+                })?;
+                let arr_ty = self.i64_ty().array_type(sdef.fields.len().max(1) as u32);
+                let alloca = self.builder.build_alloca(arr_ty, class).unwrap();
+                self.builder.build_store(alloca, arr_ty.const_zero()).unwrap();
+                let addr = self
+                    .builder
+                    .build_ptr_to_int(alloca, self.i64_ty(), "pod.addr")
+                    .unwrap();
+                Ok((addr, Some(class.clone())))
+            }
+            Expr::Field { object, name, .. } => {
+                let ptr = self.compile_field_ptr(object, name)?;
+                let v = self
+                    .builder
+                    .build_load(self.i64_ty(), ptr, name)
+                    .unwrap()
+                    .into_int_value();
+                Ok((v, None))
+            }
+            _ => Err("--profile=kernel: unsupported expression".to_string()),
+        }
+    }
+
+    fn compile_field_ptr(&mut self, object: &Expr, field_name: &str) -> IrResult<PointerValue<'ctx>> {
+        let Expr::Ident(var_name, _) = object else {
+            return Err("--profile=kernel: POD struct field base must be a variable".to_string());
+        };
+        let (ptr, struct_ty) = self.lookup_var(var_name).ok_or_else(|| {
+            format!("--profile=kernel: unknown POD variable '{var_name}'")
+        })?;
+        let sname = struct_ty.ok_or_else(|| {
+            format!("--profile=kernel: variable '{var_name}' is not a scalar POD struct")
+        })?;
+        let sdef = self.structs.get(&sname).ok_or_else(|| {
+            format!("--profile=kernel: unknown POD struct '{sname}'")
+        })?;
+        let idx = sdef
+            .fields
+            .iter()
+            .find(|(n, _)| n == field_name)
+            .map(|(_, i)| *i)
+            .ok_or_else(|| format!("--profile=kernel: struct '{sname}' has no field '{field_name}'"))?;
+        let arr_ty = self.i64_ty().array_type(sdef.fields.len().max(1) as u32);
+        let fptr = unsafe {
+            self.builder
+                .build_in_bounds_gep(arr_ty, ptr, &[self.i64c(0), self.i64c(idx as i64)], field_name)
+                .unwrap()
+        };
+        Ok(fptr)
+    }
+
+    fn compile_block(&mut self, block: &Block) -> IrResult<()> {
+        self.locals.push(HashMap::new());
+        for st in &block.stmts {
+            if self.terminated() {
+                break;
+            }
+            self.compile_stmt(st)?;
+        }
+        self.locals.pop();
+        Ok(())
+    }
+
+    fn compile_stmt(&mut self, st: &Stmt) -> IrResult<()> {
+        if self.terminated() {
+            return Ok(());
+        }
+        match st {
+            Stmt::Import { .. } | Stmt::Class(_) | Stmt::Fn(_) => Ok(()),
+            Stmt::Let { name, ty, value, .. } => {
+                let decl_st = ty.as_ref().and_then(|t| {
+                    if self.structs.contains_key(&t.name) {
+                        Some(t.name.clone())
+                    } else {
+                        None
+                    }
+                });
+                let (init_val, val_st) = if let Some(v) = value {
+                    self.compile_expr(v)?
+                } else {
+                    (self.i64c(0), None)
+                };
+                let sname_opt = decl_st.or(val_st);
+                if let Some(sname) = sname_opt {
+                    let sz = self.structs.get(&sname).map(|s| s.fields.len().max(1)).unwrap_or(1);
+                    let arr_ty = self.i64_ty().array_type(sz as u32);
+                    let alloca = self.builder.build_alloca(arr_ty, name).unwrap();
+                    if let Some(Expr::New { .. }) = value {
+                        self.builder.build_store(alloca, arr_ty.const_zero()).unwrap();
+                    } else if value.is_some() {
+                        let src_ptr = self
+                            .builder
+                            .build_int_to_ptr(init_val, self.ctx.ptr_type(AddressSpace::default()), "src.p")
+                            .unwrap();
+                        for i in 0..sz {
+                            let sp = unsafe {
+                                self.builder.build_in_bounds_gep(arr_ty, src_ptr, &[self.i64c(0), self.i64c(i as i64)], "sf").unwrap()
+                            };
+                            let dp = unsafe {
+                                self.builder.build_in_bounds_gep(arr_ty, alloca, &[self.i64c(0), self.i64c(i as i64)], "df").unwrap()
+                            };
+                            let v = self.builder.build_load(self.i64_ty(), sp, "sv").unwrap();
+                            self.builder.build_store(dp, v).unwrap();
+                        }
+                    } else {
+                        self.builder.build_store(alloca, arr_ty.const_zero()).unwrap();
+                    }
+                    self.locals.last_mut().unwrap().insert(name.clone(), (alloca, Some(sname)));
+                } else {
+                    let alloca = self.builder.build_alloca(self.i64_ty(), name).unwrap();
+                    self.builder.build_store(alloca, init_val).unwrap();
+                    self.locals.last_mut().unwrap().insert(name.clone(), (alloca, None));
+                }
+                Ok(())
+            }
+            Stmt::Const { name, value, .. } => {
+                let (v, st_opt) = self.compile_expr(value)?;
+                let alloca = self.builder.build_alloca(self.i64_ty(), name).unwrap();
+                self.builder.build_store(alloca, v).unwrap();
+                self.locals.last_mut().unwrap().insert(name.clone(), (alloca, st_opt));
+                Ok(())
+            }
+            Stmt::Block(b) => self.compile_block(b),
+            Stmt::Expr(e) => {
+                let _ = self.compile_expr(e)?;
+                Ok(())
+            }
+            Stmt::If { cond, then, elifs, els, .. } => {
+                let fn_v = self.current_fn();
+                let merge_bb = self.ctx.append_basic_block(fn_v, "kif.end");
+                let mut cond_val = self.compile_expr(cond)?.0;
+                let mut cond_bool = self
+                    .builder
+                    .build_int_compare(IntPredicate::NE, cond_val, self.i64c(0), "kb")
+                    .unwrap();
+                let then_bb = self.ctx.append_basic_block(fn_v, "kif.then");
+                let mut next_bb = self.ctx.append_basic_block(fn_v, "kif.else");
+                self.builder.build_conditional_branch(cond_bool, then_bb, next_bb).unwrap();
+
+                self.builder.position_at_end(then_bb);
+                self.compile_block(then)?;
+                if !self.terminated() {
+                    self.builder.build_unconditional_branch(merge_bb).unwrap();
+                }
+
+                for (ec, eb) in elifs {
+                    self.builder.position_at_end(next_bb);
+                    cond_val = self.compile_expr(ec)?.0;
+                    cond_bool = self
+                        .builder
+                        .build_int_compare(IntPredicate::NE, cond_val, self.i64c(0), "keb")
+                        .unwrap();
+                    let ethen_bb = self.ctx.append_basic_block(fn_v, "kelif.then");
+                    let enext_bb = self.ctx.append_basic_block(fn_v, "kelif.next");
+                    self.builder.build_conditional_branch(cond_bool, ethen_bb, enext_bb).unwrap();
+                    self.builder.position_at_end(ethen_bb);
+                    self.compile_block(eb)?;
+                    if !self.terminated() {
+                        self.builder.build_unconditional_branch(merge_bb).unwrap();
+                    }
+                    next_bb = enext_bb;
+                }
+
+                self.builder.position_at_end(next_bb);
+                if let Some(eb) = els {
+                    self.compile_block(eb)?;
+                }
+                if !self.terminated() {
+                    self.builder.build_unconditional_branch(merge_bb).unwrap();
+                }
+                self.builder.position_at_end(merge_bb);
+                Ok(())
+            }
+            Stmt::While { cond, body, .. } => {
+                let fn_v = self.current_fn();
+                let cond_bb = self.ctx.append_basic_block(fn_v, "kw.cond");
+                let body_bb = self.ctx.append_basic_block(fn_v, "kw.body");
+                let end_bb = self.ctx.append_basic_block(fn_v, "kw.end");
+                self.builder.build_unconditional_branch(cond_bb).unwrap();
+
+                self.builder.position_at_end(cond_bb);
+                let (cv, _) = self.compile_expr(cond)?;
+                let cb = self.builder.build_int_compare(IntPredicate::NE, cv, self.i64c(0), "kwb").unwrap();
+                self.builder.build_conditional_branch(cb, body_bb, end_bb).unwrap();
+
+                self.builder.position_at_end(body_bb);
+                self.loops.push((end_bb, cond_bb));
+                self.compile_block(body)?;
+                self.loops.pop();
+                if !self.terminated() {
+                    self.builder.build_unconditional_branch(cond_bb).unwrap();
+                }
+                self.builder.position_at_end(end_bb);
+                Ok(())
+            }
+            Stmt::ForC { init, cond, post, body, .. } => {
+                self.locals.push(HashMap::new());
+                self.compile_stmt(init)?;
+                let fn_v = self.current_fn();
+                let cond_bb = self.ctx.append_basic_block(fn_v, "kf.cond");
+                let body_bb = self.ctx.append_basic_block(fn_v, "kf.body");
+                let step_bb = self.ctx.append_basic_block(fn_v, "kf.step");
+                let end_bb = self.ctx.append_basic_block(fn_v, "kf.end");
+                self.builder.build_unconditional_branch(cond_bb).unwrap();
+
+                self.builder.position_at_end(cond_bb);
+                let (cv, _) = self.compile_expr(cond)?;
+                let cb = self.builder.build_int_compare(IntPredicate::NE, cv, self.i64c(0), "kfb").unwrap();
+                self.builder.build_conditional_branch(cb, body_bb, end_bb).unwrap();
+
+                self.builder.position_at_end(body_bb);
+                self.loops.push((end_bb, step_bb));
+                self.compile_block(body)?;
+                self.loops.pop();
+                if !self.terminated() {
+                    self.builder.build_unconditional_branch(step_bb).unwrap();
+                }
+
+                self.builder.position_at_end(step_bb);
+                let _ = self.compile_expr(post)?;
+                if !self.terminated() {
+                    self.builder.build_unconditional_branch(cond_bb).unwrap();
+                }
+                self.builder.position_at_end(end_bb);
+                self.locals.pop();
+                Ok(())
+            }
+            Stmt::Break { .. } => {
+                let (brk, _) = *self.loops.last().ok_or_else(|| "--profile=kernel: break outside loop".to_string())?;
+                self.builder.build_unconditional_branch(brk).unwrap();
+                Ok(())
+            }
+            Stmt::Continue { .. } => {
+                let (_, cont) = *self.loops.last().ok_or_else(|| "--profile=kernel: continue outside loop".to_string())?;
+                self.builder.build_unconditional_branch(cont).unwrap();
+                Ok(())
+            }
+            Stmt::Return { value, .. } => {
+                match self.current_ret {
+                    KernelValKind::I64 => {
+                        let rv = match value {
+                            Some(e) => self.compile_expr(e)?.0,
+                            None => self.i64c(0),
+                        };
+                        self.builder.build_return(Some(&rv)).unwrap();
+                    }
+                    KernelValKind::Void => {
+                        if let Some(e) = value {
+                            let _ = self.compile_expr(e)?;
+                        }
+                        self.builder.build_return(None).unwrap();
+                    }
+                }
+                Ok(())
+            }
+            _ => Err("--profile=kernel: unsupported statement".to_string()),
+        }
+    }
+}
+
+fn kernel_const_eval(e: &Expr) -> IrResult<i64> {
+    match e {
+        Expr::Int(n, _) => Ok(*n),
+        Expr::Bool(b, _) => Ok(if *b { 1 } else { 0 }),
+        Expr::Null(_) => Ok(0),
+        Expr::Unary { op: UnOp::Neg, expr, .. } => Ok(-kernel_const_eval(expr)?),
+        Expr::Unary { op: UnOp::Not, expr, .. } => Ok(if kernel_const_eval(expr)? == 0 { 1 } else { 0 }),
+        _ => Err("--profile=kernel: top-level globals must use constant integer/bool initializers".to_string()),
+    }
+}
+
+fn build_kernel_module(
+    program: &Program,
+    module_name: &str,
+    _opts: &IrOptions,
+) -> IrResult<inkwell::module::Module<'static>> {
+    let mut struct_names: HashSet<String> = HashSet::new();
+    for s in &program.stmts {
+        if let Stmt::Class(c) = s {
+            struct_names.insert(c.name.clone());
+        }
+    }
+    for s in &program.stmts {
+        validate_kernel_stmt(s, &struct_names)?;
+    }
+
+    let ctx = Box::leak(Box::new(Context::create()));
+    let mut kir = KernelIr {
+        ctx,
+        module: ctx.create_module(module_name),
+        builder: ctx.create_builder(),
+        structs: HashMap::new(),
+        fns: HashMap::new(),
+        globals: HashMap::new(),
+        locals: Vec::new(),
+        loops: Vec::new(),
+        current_ret: KernelValKind::I64,
+    };
+
+    for s in &program.stmts {
+        if let Stmt::Class(c) = s {
+            let mut fields = Vec::with_capacity(c.fields.len());
+            for (idx, f) in c.fields.iter().enumerate() {
+                fields.push((f.name.clone(), idx));
+            }
+            kir.structs.insert(c.name.clone(), KernelStructDef { fields });
+        }
+    }
+
+    for s in &program.stmts {
+        match s {
+            Stmt::Const { name, value, .. } => {
+                let v = kernel_const_eval(value)?;
+                let gv = kir.module.add_global(kir.i64_ty(), None, name);
+                gv.set_initializer(&kir.i64c(v));
+                gv.set_constant(true);
+                gv.set_linkage(Linkage::Internal);
+                kir.globals.insert(name.clone(), gv.as_pointer_value());
+            }
+            Stmt::Let { name, value, .. } => {
+                let v = match value {
+                    Some(e) => kernel_const_eval(e)?,
+                    None => 0,
+                };
+                let gv = kir.module.add_global(kir.i64_ty(), None, name);
+                gv.set_initializer(&kir.i64c(v));
+                gv.set_linkage(Linkage::Internal);
+                kir.globals.insert(name.clone(), gv.as_pointer_value());
+            }
+            _ => {}
+        }
+    }
+
+    let mut fn_bodies: Vec<&FnProto> = Vec::new();
+    for s in &program.stmts {
+        if let Stmt::Fn(f) = s {
+            let Some(ref name) = f.name else { continue };
+            let ret_kind = match f.ret.as_ref().map(|t| t.name.as_str()) {
+                Some("void") => KernelValKind::Void,
+                _ => KernelValKind::I64,
+            };
+            let params: Vec<inkwell::types::BasicMetadataTypeEnum<'static>> =
+                vec![kir.i64_ty().into(); f.params.len()];
+            let fty = match ret_kind {
+                KernelValKind::I64 => kir.i64_ty().fn_type(&params, f.is_variadic),
+                KernelValKind::Void => kir.ctx.void_type().fn_type(&params, f.is_variadic),
+            };
+            let linkage = if f.is_extern {
+                Some(Linkage::External)
+            } else {
+                None
+            };
+            let fv = kir.module.add_function(name, fty, linkage);
+            kernel_add_attr(kir.ctx, fv, "noredzone");
+            kernel_add_str_attr(kir.ctx, fv, "no-red-zone", "true");
+            kir.fns.insert(name.clone(), (fv, ret_kind));
+            if !f.is_extern {
+                fn_bodies.push(f);
+            }
+        }
+    }
+
+    for f in fn_bodies {
+        let name = f.name.as_ref().unwrap();
+        let (fv, ret_kind) = kir.fns.get(name).cloned().unwrap();
+        kir.current_ret = ret_kind;
+        let entry_bb = kir.ctx.append_basic_block(fv, "entry");
+        kir.builder.position_at_end(entry_bb);
+        kir.locals.clear();
+        kir.locals.push(HashMap::new());
+        for (i, p) in f.params.iter().enumerate() {
+            let pval = fv.get_nth_param(i as u32).unwrap().into_int_value();
+            let alloca = kir.builder.build_alloca(kir.i64_ty(), &p.name).unwrap();
+            kir.builder.build_store(alloca, pval).unwrap();
+            kir.locals.last_mut().unwrap().insert(p.name.clone(), (alloca, None));
+        }
+        kir.compile_block(&f.body)?;
+        if !kir.terminated() {
+            match ret_kind {
+                KernelValKind::I64 => {
+                    kir.builder.build_return(Some(&kir.i64c(0))).unwrap();
+                }
+                KernelValKind::Void => {
+                    kir.builder.build_return(None).unwrap();
+                }
+            }
+        }
+        kir.locals.clear();
+    }
+
+    if let Err(e) = kir.module.verify() {
+        return Err(format!("--profile=kernel: internal error: invalid LLVM IR: {e}"));
+    }
+    Ok(kir.module)
 }
