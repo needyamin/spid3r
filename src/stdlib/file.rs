@@ -1023,7 +1023,7 @@ mod fs_watch_impl {
                     type_name(&args[1])
                 ));
             };
-            let entries = opts.lock().unwrap().entries.clone();
+            let entries = opts.lock().unwrap().clone_entries();
             for (k, v) in entries {
                 match k.display().as_str() {
                     "recursive" => match v {
@@ -1040,10 +1040,9 @@ mod fs_watch_impl {
                     "ignore" => match v {
                         Value::List(list_ref) | Value::VecDyn(list_ref) => {
                             let guard = list_ref.lock().unwrap();
-                            let items = guard.as_slice();
-                            let mut parsed = Vec::with_capacity(items.len());
-                            for item in items {
-                                parsed.push(want_str(item, who)?);
+                            let mut parsed = Vec::with_capacity(guard.len());
+                            for item in guard.iter_values() {
+                                parsed.push(want_str(&item, who)?);
                             }
                             ignore = parsed;
                         }

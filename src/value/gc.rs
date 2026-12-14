@@ -30,7 +30,6 @@
 //! `VmFunc -> cell -> VFunc(same VmFunc)` recursion cycle leaked one island
 //! per call (see the "VM mirror" note in GC.md).
 
-use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -41,23 +40,188 @@ use crate::value::collections::{
     HashTableData, HeapData, ListData, MapData, MatrixData, PrioQueueData, QueueData, RefBoxData,
     RingData, SetData, StackData, TrieData, VecData, VectorData, WeakMapData,
 };
-use crate::value::{CompiledInstanceData, InstanceData, Value, VmInstanceData};
+use crate::value::{CompiledInstanceData, FastMutex, InstanceData, Value, VmInstanceData};
 
-type TraceFn = fn(&Arc<dyn Any + Send + Sync>, &mut dyn FnMut(&Value), &mut dyn FnMut(usize));
-type ClearFn = fn(&Arc<dyn Any + Send + Sync>);
-type ApproxBytesFn = fn(&Arc<dyn Any + Send + Sync>) -> usize;
+/// Static-vtable-tagged weak cell handle (`P5-1`, YamGC 3.0): replaces
+/// `Weak<dyn Any>` (16 B) + 3 function pointers (24 B) + `id: usize` (8 B)
+/// with a 16-byte tagged `Weak` so [`Entry`] shrinks from 56 bytes to **24 bytes**
+/// (-57% metadata per live tracked object).
+#[doc(hidden)]
+#[derive(Clone)]
+pub enum GcWeak {
+    // 28 mutable `Weak<FastMutex<T>>` cells:
+    Vec(Weak<FastMutex<VecData>>),
+    Stack(Weak<FastMutex<StackData>>),
+    Queue(Weak<FastMutex<QueueData>>),
+    Deque(Weak<FastMutex<DequeData>>),
+    List(Weak<FastMutex<ListData>>),
+    Set(Weak<FastMutex<SetData>>),
+    Map(Weak<FastMutex<MapData>>),
+    Tuple(Weak<FastMutex<crate::value::TupleData>>),
+    BinTree(Weak<FastMutex<BinTreeData>>),
+    Bst(Weak<FastMutex<BstData>>),
+    Heap(Weak<FastMutex<HeapData>>),
+    PrioQueue(Weak<FastMutex<PrioQueueData>>),
+    Graph(Weak<FastMutex<GraphData>>),
+    HashTable(Weak<FastMutex<HashTableData>>),
+    Trie(Weak<FastMutex<TrieData>>),
+    Matrix(Weak<FastMutex<MatrixData>>),
+    Vector(Weak<FastMutex<VectorData>>),
+    Bytes(Weak<FastMutex<Vec<u8>>>),
+    Ring(Weak<FastMutex<RingData>>),
+    Bag(Weak<FastMutex<BagData>>),
+    RefBox(Weak<FastMutex<RefBoxData>>),
+    WeakMap(Weak<FastMutex<WeakMapData>>),
+    FixedArray(Weak<FastMutex<FixedArrayData>>),
+    Instance(Weak<FastMutex<InstanceData>>),
+    VmInstance(Weak<FastMutex<VmInstanceData>>),
+    CompiledInstance(Weak<FastMutex<CompiledInstanceData>>),
+    Environment(Weak<FastMutex<crate::environment::EnvironmentData>>),
+    Cell(Weak<FastMutex<Value>>),
+    // 6 immutable `Weak<T>` cells:
+    VmFunc(Weak<crate::value::VmFunc>),
+    VmClass(Weak<crate::value::VmClass>),
+    Function(Weak<crate::value::FunctionData>),
+    Class(Weak<crate::value::ClassData>),
+    Option(Weak<crate::value::OptionData>),
+    Result(Weak<crate::value::ResultData>),
+}
+
+macro_rules! for_each_gc_weak {
+    ($self:expr, $var:ident => $mut_arm:expr, $imm_arm:expr) => {
+        match $self {
+            GcWeak::Vec($var) => $mut_arm,
+            GcWeak::Stack($var) => $mut_arm,
+            GcWeak::Queue($var) => $mut_arm,
+            GcWeak::Deque($var) => $mut_arm,
+            GcWeak::List($var) => $mut_arm,
+            GcWeak::Set($var) => $mut_arm,
+            GcWeak::Map($var) => $mut_arm,
+            GcWeak::Tuple($var) => $mut_arm,
+            GcWeak::BinTree($var) => $mut_arm,
+            GcWeak::Bst($var) => $mut_arm,
+            GcWeak::Heap($var) => $mut_arm,
+            GcWeak::PrioQueue($var) => $mut_arm,
+            GcWeak::Graph($var) => $mut_arm,
+            GcWeak::HashTable($var) => $mut_arm,
+            GcWeak::Trie($var) => $mut_arm,
+            GcWeak::Matrix($var) => $mut_arm,
+            GcWeak::Vector($var) => $mut_arm,
+            GcWeak::Bytes($var) => $mut_arm,
+            GcWeak::Ring($var) => $mut_arm,
+            GcWeak::Bag($var) => $mut_arm,
+            GcWeak::RefBox($var) => $mut_arm,
+            GcWeak::WeakMap($var) => $mut_arm,
+            GcWeak::FixedArray($var) => $mut_arm,
+            GcWeak::Instance($var) => $mut_arm,
+            GcWeak::VmInstance($var) => $mut_arm,
+            GcWeak::CompiledInstance($var) => $mut_arm,
+            GcWeak::Environment($var) => $mut_arm,
+            GcWeak::Cell($var) => $mut_arm,
+            GcWeak::VmFunc($var) => $imm_arm,
+            GcWeak::VmClass($var) => $imm_arm,
+            GcWeak::Function($var) => $imm_arm,
+            GcWeak::Class($var) => $imm_arm,
+            GcWeak::Option($var) => $imm_arm,
+            GcWeak::Result($var) => $imm_arm,
+        }
+    };
+}
+
+impl GcWeak {
+    #[inline]
+    fn id(&self) -> usize {
+        for_each_gc_weak!(self, w => w.as_ptr() as *const () as usize, w.as_ptr() as *const () as usize)
+    }
+
+    #[inline]
+    fn strong_count(&self) -> usize {
+        for_each_gc_weak!(self, w => w.strong_count(), w.strong_count())
+    }
+
+    fn trace(&self, f: &mut dyn FnMut(&Value), cells: &mut dyn FnMut(usize)) {
+        for_each_gc_weak!(
+            self,
+            w => {
+                if let Some(arc) = w.upgrade() {
+                    if let Ok(g) = arc.lock() {
+                        g.gc_trace(f);
+                        g.gc_trace_cells(cells);
+                    }
+                }
+            },
+            {
+                if let Some(arc) = w.upgrade() {
+                    arc.gc_trace(f);
+                    arc.gc_trace_cells(cells);
+                }
+            }
+        );
+    }
+
+    fn clear(&self) {
+        for_each_gc_weak!(
+            self,
+            w => {
+                if let Some(arc) = w.upgrade() {
+                    if let Ok(mut g) = arc.lock() {
+                        g.gc_clear();
+                    }
+                }
+            },
+            {
+                let _ = w;
+            }
+        );
+    }
+
+    /// Non-blocking approximate size walk for a tracked cell (`try_lock()` so
+    /// `rescan_memory()` never blocks active worker threads, V6/V7).
+    fn approx_bytes(&self) -> usize {
+        for_each_gc_weak!(
+            self,
+            w => {
+                if let Some(arc) = w.upgrade() {
+                    if let Ok(g) = arc.try_lock() {
+                        let bytes = Cell::new(64usize.saturating_add(g.gc_extra_bytes()));
+                        g.gc_trace(&mut |v: &Value| {
+                            bytes.set(bytes.get().saturating_add(child_bytes(v)));
+                        });
+                        g.gc_trace_cells(&mut |_: usize| {
+                            bytes.set(bytes.get().saturating_add(8));
+                        });
+                        return bytes.get();
+                    }
+                }
+                64
+            },
+            {
+                if let Some(arc) = w.upgrade() {
+                    let bytes = Cell::new(64usize.saturating_add(arc.gc_extra_bytes()));
+                    arc.gc_trace(&mut |v: &Value| {
+                        bytes.set(bytes.get().saturating_add(child_bytes(v)));
+                    });
+                    arc.gc_trace_cells(&mut |_: usize| {
+                        bytes.set(bytes.get().saturating_add(8));
+                    });
+                    return bytes.get();
+                }
+                64
+            }
+        )
+    }
+}
 
 struct Entry {
-    /// Identity = the cell allocation's address (`Arc::as_ptr` of the cell).
-    id: usize,
-    weak: Weak<dyn Any + Send + Sync>,
-    trace: TraceFn,
-    clear: ClearFn,
-    approx_bytes: ApproxBytesFn,
+    weak: GcWeak,
     /// Generational age (`GC-02`): starts at 0 in `nursery`; promoted to
     /// `tenured` once `age >= PROMOTE_AGE`.
     age: u8,
 }
+
+/// Byte size of one YamGC 3.0 registry entry (`24` bytes on 64-bit, `12` bytes on wasm32).
+pub const ENTRY_SIZE_BYTES: usize = std::mem::size_of::<Entry>();
+const _: () = assert!(std::mem::size_of::<Entry>() <= 24);
 
 /// Number of surviving minor collections before a nursery cell promotes to Gen-1 (`tenured`).
 const PROMOTE_AGE: u8 = 2;
@@ -197,6 +361,19 @@ pub fn flush_local_registry() {
         .unwrap_or_else(|e| e.into_inner());
     shard.nursery.extend(drained);
     prune_shard_locked(&mut shard);
+}
+
+/// Flush pending registrations and release the thread-local buffer's capacity
+/// when a scheduler worker parks idle or retires (`P5-3`).
+pub fn flush_and_shrink_local_registry() {
+    flush_local_registry();
+    let _ = LOCAL_REGISTRY.try_with(|local| {
+        if let Ok(mut buf) = local.try_borrow_mut() {
+            if buf.entries.is_empty() && buf.entries.capacity() > 0 {
+                buf.entries.shrink_to_fit();
+            }
+        }
+    });
 }
 
 #[inline]
@@ -339,7 +516,8 @@ fn register_entry(entry: Entry) {
         _ => {
             // TLS already destroyed or re-entrantly borrowed: register directly.
             if let Some(e) = entry_opt {
-                let shard_idx = ((e.id >> 4) ^ (e.id >> 12)) & (NUM_SHARDS - 1);
+                let id = e.weak.id();
+                let shard_idx = ((id >> 4) ^ (id >> 12)) & (NUM_SHARDS - 1);
                 let mut shard = SHARDS[shard_idx]
                     .inner
                     .lock()
@@ -374,12 +552,28 @@ pub trait GcTrace {
     fn gc_extra_bytes(&self) -> usize {
         0
     }
+    #[doc(hidden)]
+    fn gc_weak_mut(_weak: Weak<FastMutex<Self>>) -> GcWeak
+    where
+        Self: Sized,
+    {
+        unreachable!("gc_weak_mut not implemented for immutable GcTrace type")
+    }
+    #[doc(hidden)]
+    fn gc_weak_immut(_weak: Weak<Self>) -> GcWeak
+    where
+        Self: Sized,
+    {
+        unreachable!("gc_weak_immut not implemented for mutable GcTrace type")
+    }
 }
 
 impl GcTrace for VecData {
     fn gc_trace(&self, f: &mut dyn FnMut(&Value)) {
-        for v in self.as_slice() {
-            f(v);
+        if let Some(items) = self.as_any_slice() {
+            for v in items {
+                f(v);
+            }
         }
     }
     fn gc_clear(&mut self) {
@@ -387,6 +581,9 @@ impl GcTrace for VecData {
     }
     fn gc_extra_bytes(&self) -> usize {
         self.heap_bytes()
+    }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::Vec(weak)
     }
 }
 
@@ -399,6 +596,9 @@ impl GcTrace for StackData {
     fn gc_clear(&mut self) {
         self.items.clear();
     }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::Stack(weak)
+    }
 }
 
 impl GcTrace for QueueData {
@@ -410,6 +610,9 @@ impl GcTrace for QueueData {
     fn gc_clear(&mut self) {
         self.items.clear();
     }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::Queue(weak)
+    }
 }
 
 impl GcTrace for DequeData {
@@ -420,6 +623,9 @@ impl GcTrace for DequeData {
     }
     fn gc_clear(&mut self) {
         self.items.clear();
+    }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::Deque(weak)
     }
 }
 
@@ -438,6 +644,9 @@ impl GcTrace for ListData {
     fn gc_clear(&mut self) {
         self.clear_nodes();
     }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::List(weak)
+    }
 }
 
 impl GcTrace for SetData {
@@ -449,23 +658,26 @@ impl GcTrace for SetData {
     fn gc_clear(&mut self) {
         self.items.clear();
     }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::Set(weak)
+    }
 }
 
 impl GcTrace for MapData {
     fn gc_trace(&self, f: &mut dyn FnMut(&Value)) {
         // Keys are `MapKey` (scalars), never containers, so only values matter.
-        for (_, v) in &self.entries {
+        for v in self.iter_values() {
             f(v);
         }
     }
     fn gc_clear(&mut self) {
-        // `index` holds no Values; it is dropped with the map.
-        self.entries.clear();
+        self.gc_clear_entries();
     }
     fn gc_extra_bytes(&self) -> usize {
-        self.entries
-            .capacity()
-            .saturating_mul(std::mem::size_of::<(crate::value::MapKey, Value)>())
+        self.heap_bytes()
+    }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::Map(weak)
     }
 }
 
@@ -477,6 +689,9 @@ impl GcTrace for crate::value::TupleData {
     }
     fn gc_clear(&mut self) {
         crate::value::collections::drop_iteratively(std::mem::take(&mut self.0));
+    }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::Tuple(weak)
     }
 }
 
@@ -503,6 +718,9 @@ impl GcTrace for BinTreeData {
         self.open.clear();
         self.len = 0;
     }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::BinTree(weak)
+    }
 }
 
 impl GcTrace for BstData {
@@ -527,6 +745,9 @@ impl GcTrace for BstData {
         self.root = None;
         self.len = 0;
     }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::Bst(weak)
+    }
 }
 
 impl GcTrace for HeapData {
@@ -537,6 +758,9 @@ impl GcTrace for HeapData {
     }
     fn gc_clear(&mut self) {
         self.items.clear();
+    }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::Heap(weak)
     }
 }
 
@@ -549,6 +773,9 @@ impl GcTrace for PrioQueueData {
     fn gc_clear(&mut self) {
         self.items.clear();
     }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::PrioQueue(weak)
+    }
 }
 
 impl GcTrace for GraphData {
@@ -560,6 +787,9 @@ impl GcTrace for GraphData {
     fn gc_clear(&mut self) {
         self.nodes.clear();
         self.adj.clear();
+    }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::Graph(weak)
     }
 }
 
@@ -577,6 +807,9 @@ impl GcTrace for HashTableData {
         }
         self.size = 0;
     }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::HashTable(weak)
+    }
 }
 
 impl GcTrace for TrieData {
@@ -587,6 +820,9 @@ impl GcTrace for TrieData {
             b.end = false;
         }
         self.count = 0;
+    }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::Trie(weak)
     }
 }
 
@@ -602,6 +838,9 @@ impl GcTrace for MatrixData {
             .capacity()
             .saturating_mul(std::mem::size_of::<f64>())
     }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::Matrix(weak)
+    }
 }
 
 impl GcTrace for VectorData {
@@ -614,6 +853,9 @@ impl GcTrace for VectorData {
             .capacity()
             .saturating_mul(std::mem::size_of::<f64>())
     }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::Vector(weak)
+    }
 }
 
 impl GcTrace for Vec<u8> {
@@ -623,6 +865,9 @@ impl GcTrace for Vec<u8> {
     }
     fn gc_extra_bytes(&self) -> usize {
         self.capacity()
+    }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::Bytes(weak)
     }
 }
 
@@ -635,6 +880,9 @@ impl GcTrace for RingData {
     fn gc_clear(&mut self) {
         self.items.clear();
     }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::Ring(weak)
+    }
 }
 
 impl GcTrace for BagData {
@@ -646,6 +894,9 @@ impl GcTrace for BagData {
     fn gc_clear(&mut self) {
         self.counts.clear();
     }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::Bag(weak)
+    }
 }
 
 impl GcTrace for RefBoxData {
@@ -654,6 +905,9 @@ impl GcTrace for RefBoxData {
     }
     fn gc_clear(&mut self) {
         self.value = Value::Null;
+    }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::RefBox(weak)
     }
 }
 
@@ -668,6 +922,9 @@ impl GcTrace for WeakMapData {
     fn gc_clear(&mut self) {
         self.entries.clear();
     }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::WeakMap(weak)
+    }
 }
 
 impl GcTrace for FixedArrayData {
@@ -678,6 +935,9 @@ impl GcTrace for FixedArrayData {
     }
     fn gc_clear(&mut self) {
         self.items.clear();
+    }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::FixedArray(weak)
     }
 }
 
@@ -690,6 +950,9 @@ impl GcTrace for InstanceData {
     fn gc_clear(&mut self) {
         self.slots.clear();
     }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::Instance(weak)
+    }
 }
 
 impl GcTrace for VmInstanceData {
@@ -700,6 +963,9 @@ impl GcTrace for VmInstanceData {
     }
     fn gc_clear(&mut self) {
         self.slots.clear();
+    }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::VmInstance(weak)
     }
 }
 
@@ -712,46 +978,9 @@ impl GcTrace for CompiledInstanceData {
     fn gc_clear(&mut self) {
         self.slots.clear();
     }
-}
-
-fn trace_erased<T: GcTrace + Send + 'static>(
-    arc: &Arc<dyn Any + Send + Sync>,
-    f: &mut dyn FnMut(&Value),
-    cells: &mut dyn FnMut(usize),
-) {
-    if let Some(m) = arc.downcast_ref::<crate::value::FastMutex<T>>() {
-        if let Ok(g) = m.lock() {
-            g.gc_trace(f);
-            g.gc_trace_cells(cells);
-        }
+    fn gc_weak_mut(weak: Weak<FastMutex<Self>>) -> GcWeak {
+        GcWeak::CompiledInstance(weak)
     }
-}
-
-fn clear_erased<T: GcTrace + Send + 'static>(arc: &Arc<dyn Any + Send + Sync>) {
-    if let Some(m) = arc.downcast_ref::<crate::value::FastMutex<T>>() {
-        if let Ok(mut g) = m.lock() {
-            g.gc_clear();
-        }
-    }
-}
-
-/// Non-blocking approximate size walk for a tracked cell: uses `try_lock()` so
-/// `rescan_memory()` can run safely across active worker threads without ever
-/// blocking or deadlocking on a container lock held by another task (V6/V7).
-fn approx_bytes_erased<T: GcTrace + Send + 'static>(arc: &Arc<dyn Any + Send + Sync>) -> usize {
-    if let Some(m) = arc.downcast_ref::<crate::value::FastMutex<T>>() {
-        if let Ok(g) = m.try_lock() {
-            let bytes = Cell::new(64usize.saturating_add(g.gc_extra_bytes()));
-            g.gc_trace(&mut |v: &Value| {
-                bytes.set(bytes.get().saturating_add(child_bytes(v)));
-            });
-            g.gc_trace_cells(&mut |_: usize| {
-                bytes.set(bytes.get().saturating_add(8));
-            });
-            return bytes.get();
-        }
-    }
-    64
 }
 
 /// Register a cell for cycle tracking and hand it back. Called at construction
@@ -760,16 +989,8 @@ pub fn track<T: GcTrace + Send + 'static>(
     cell: Arc<crate::value::FastMutex<T>>,
 ) -> Arc<crate::value::FastMutex<T>> {
     let id = Arc::as_ptr(&cell) as *const () as usize;
-    let weak: Weak<dyn Any + Send + Sync> =
-        Arc::downgrade(&cell) as Weak<crate::value::FastMutex<T>>;
-    let entry = Entry {
-        id,
-        weak,
-        trace: trace_erased::<T>,
-        clear: clear_erased::<T>,
-        approx_bytes: approx_bytes_erased::<T>,
-        age: 0,
-    };
+    let weak = T::gc_weak_mut(Arc::downgrade(&cell));
+    let entry = Entry { weak, age: 0 };
     // When `runtime.memory_limit_mb` is active and a newly created container
     // already holds a large payload (`>= 64 KiB`, e.g. `bytes(10_000_000)` or
     // `matrix(...)`), register it directly into a shared shard instead of
@@ -806,41 +1027,11 @@ pub fn track<T: GcTrace + Send + 'static>(
 /// refcounts once the cycle's mutable cells are cleared. An immutable cell
 /// that needed clearing could not use this path.
 pub fn track_immutable<T: GcTrace + Send + Sync + 'static>(cell: Arc<T>) -> Arc<T> {
-    fn trace_immutable<T: GcTrace + 'static>(
-        arc: &Arc<dyn Any + Send + Sync>,
-        f: &mut dyn FnMut(&Value),
-        cells: &mut dyn FnMut(usize),
-    ) {
-        if let Some(c) = arc.downcast_ref::<T>() {
-            c.gc_trace(f);
-            c.gc_trace_cells(cells);
-        }
-    }
-    fn approx_bytes_immutable<T: GcTrace + 'static>(arc: &Arc<dyn Any + Send + Sync>) -> usize {
-        if let Some(c) = arc.downcast_ref::<T>() {
-            let bytes = Cell::new(64usize.saturating_add(c.gc_extra_bytes()));
-            c.gc_trace(&mut |v: &Value| {
-                bytes.set(bytes.get().saturating_add(child_bytes(v)));
-            });
-            c.gc_trace_cells(&mut |_: usize| {
-                bytes.set(bytes.get().saturating_add(8));
-            });
-            return bytes.get();
-        }
-        64
-    }
-    fn no_clear(_arc: &Arc<dyn Any + Send + Sync>) {}
-
-    let id = Arc::as_ptr(&cell) as *const () as usize;
-    let weak: Weak<dyn Any + Send + Sync> = Arc::downgrade(&cell) as Weak<T>;
-    register_entry(Entry {
-        id,
-        weak,
-        trace: trace_immutable::<T>,
-        clear: no_clear,
-        approx_bytes: approx_bytes_immutable::<T>,
+    let entry = Entry {
+        weak: T::gc_weak_immut(Arc::downgrade(&cell)),
         age: 0,
-    });
+    };
+    register_entry(entry);
     cell
 }
 
@@ -904,10 +1095,10 @@ pub fn live_cells() -> usize {
         let mut shard = s.inner.lock().unwrap_or_else(|e| e.into_inner());
         shard
             .tenured
-            .retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
+            .retain(|e| e.weak.strong_count() > 0 && seen.insert(e.weak.id()));
         shard
             .nursery
-            .retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
+            .retain(|e| e.weak.strong_count() > 0 && seen.insert(e.weak.id()));
         total = total
             .saturating_add(shard.tenured.len())
             .saturating_add(shard.nursery.len());
@@ -915,7 +1106,7 @@ pub fn live_cells() -> usize {
     total
 }
 
-/// Snapshot of generational YamGC 2.0 telemetry (for tests and diagnostics).
+/// Snapshot of generational YamGC telemetry (for tests and diagnostics).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GcStats {
     pub minor_collections: usize,
@@ -926,6 +1117,8 @@ pub struct GcStats {
     pub max_full_us: u64,
     pub nursery_cells: usize,
     pub tenured_cells: usize,
+    pub tenured_next_gc: usize,
+    pub tenured_pacing_x10: usize,
 }
 
 static MINOR_COLLECTIONS: AtomicUsize = AtomicUsize::new(0);
@@ -953,6 +1146,8 @@ pub fn stats() -> GcStats {
         max_full_us: MAX_FULL_US.load(Ordering::Relaxed),
         nursery_cells,
         tenured_cells,
+        tenured_next_gc: TENURED_NEXT_GC.load(Ordering::Relaxed),
+        tenured_pacing_x10: TENURED_PACING_X10.load(Ordering::Relaxed),
     }
 }
 
@@ -966,7 +1161,7 @@ pub fn reset_pause_stats() {
     MAX_FULL_US.store(0, Ordering::Relaxed);
 }
 
-type SnapEntry = (usize, Weak<dyn Any + Send + Sync>, TraceFn, ClearFn);
+type SnapEntry = GcWeak;
 
 /// Threshold above which read-only CSR edge extraction fans out across scoped
 /// worker threads during multithreaded collections (`GC-02`, zero `unsafe`).
@@ -990,15 +1185,12 @@ fn collect_snapshot(snapshot: Vec<SnapEntry>) -> usize {
 
     // Strong counts, read before any upgrade (so our own temporary refs are not
     // counted).
-    let strong: Vec<usize> = snapshot
-        .iter()
-        .map(|(_, w, _, _)| w.strong_count())
-        .collect();
+    let strong: Vec<usize> = snapshot.iter().map(GcWeak::strong_count).collect();
 
     let mut index: FxHashMap<usize, usize> =
         FxHashMap::with_capacity_and_hasher(n, Default::default());
-    for (i, (id, _, _, _)) in snapshot.iter().enumerate() {
-        index.insert(*id, i);
+    for (i, w) in snapshot.iter().enumerate() {
+        index.insert(w.id(), i);
     }
 
     // Build flat CSR adjacency list (`MEM-1` + `GC-02`): parallelized across
@@ -1033,10 +1225,8 @@ fn collect_snapshot(snapshot: Vec<SnapEntry>) -> usize {
     let mut freed = 0;
     for i in 0..n {
         if !marked[i] {
-            if let Some(arc) = snapshot[i].1.upgrade() {
-                (snapshot[i].3)(&arc);
-                freed += 1;
-            }
+            snapshot[i].clear();
+            freed += 1;
         }
     }
     drop(snapshot);
@@ -1053,24 +1243,21 @@ fn trace_chunk_csr(
     let mut scratch_val_cids: Vec<usize> = Vec::with_capacity(16);
     let mut scratch_cell_cids: Vec<usize> = Vec::with_capacity(4);
     for snap in chunk {
-        if let Some(arc) = snap.1.upgrade() {
-            scratch_val_cids.clear();
-            scratch_cell_cids.clear();
-            (snap.2)(
-                &arc,
-                &mut |v: &Value| {
-                    for_each_cell_id(v, &mut |cid| scratch_val_cids.push(cid));
-                },
-                &mut |cid: usize| {
-                    // Non-`Value` children (a closure's environment, a class's
-                    // method cells) carry the same strong refs as `Value` ones.
-                    scratch_cell_cids.push(cid);
-                },
-            );
-            for &cid in scratch_val_cids.iter().chain(scratch_cell_cids.iter()) {
-                if let Some(&j) = index.get(&cid) {
-                    local_targets.push(j);
-                }
+        scratch_val_cids.clear();
+        scratch_cell_cids.clear();
+        snap.trace(
+            &mut |v: &Value| {
+                for_each_cell_id(v, &mut |cid| scratch_val_cids.push(cid));
+            },
+            &mut |cid: usize| {
+                // Non-`Value` children (a closure's environment, a class's
+                // method cells) carry the same strong refs as `Value` ones.
+                scratch_cell_cids.push(cid);
+            },
+        );
+        for &cid in scratch_val_cids.iter().chain(scratch_cell_cids.iter()) {
+            if let Some(&j) = index.get(&cid) {
+                local_targets.push(j);
             }
         }
         local_offsets.push(local_targets.len());
@@ -1129,23 +1316,20 @@ fn build_csr_edges(
     let mut scratch_cell_cids: Vec<usize> = Vec::with_capacity(4);
     edge_offsets.push(0);
     for snap in snapshot {
-        if let Some(arc) = snap.1.upgrade() {
-            scratch_val_cids.clear();
-            scratch_cell_cids.clear();
-            (snap.2)(
-                &arc,
-                &mut |v: &Value| {
-                    for_each_cell_id(v, &mut |cid| scratch_val_cids.push(cid));
-                },
-                &mut |cid: usize| {
-                    scratch_cell_cids.push(cid);
-                },
-            );
-            for &cid in scratch_val_cids.iter().chain(scratch_cell_cids.iter()) {
-                if let Some(&j) = index.get(&cid) {
-                    internal[j] += 1;
-                    edge_targets.push(j);
-                }
+        scratch_val_cids.clear();
+        scratch_cell_cids.clear();
+        snap.trace(
+            &mut |v: &Value| {
+                for_each_cell_id(v, &mut |cid| scratch_val_cids.push(cid));
+            },
+            &mut |cid: usize| {
+                scratch_cell_cids.push(cid);
+            },
+        );
+        for &cid in scratch_val_cids.iter().chain(scratch_cell_cids.iter()) {
+            if let Some(&j) = index.get(&cid) {
+                internal[j] += 1;
+                edge_targets.push(j);
             }
         }
         edge_offsets.push(edge_targets.len());
@@ -1178,10 +1362,10 @@ pub fn collect_minor() -> usize {
         let mut shard = s.inner.lock().unwrap_or_else(|e| e.into_inner());
         shard
             .nursery
-            .retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
+            .retain(|e| e.weak.strong_count() > 0 && seen.insert(e.weak.id()));
         snapshot.reserve(shard.nursery.len());
         for e in &shard.nursery {
-            snapshot.push((e.id, e.weak.clone(), e.trace, e.clear));
+            snapshot.push(e.weak.clone());
         }
     }
 
@@ -1265,6 +1449,28 @@ fn collect_minor_or_escalate() -> usize {
     freed
 }
 
+#[inline]
+const fn next_tenured_pacing_x10(
+    cur_x10: usize,
+    tenured_before: usize,
+    tenured_surviving: usize,
+    freed: usize,
+) -> usize {
+    if tenured_before >= 1024
+        && freed == 0
+        && tenured_surviving.saturating_mul(20) >= tenured_before.saturating_mul(19)
+    {
+        let next = cur_x10 + 10;
+        if next > 40 {
+            40
+        } else {
+            next
+        }
+    } else {
+        20
+    }
+}
+
 /// Run a **full (Gen-0 nursery + Gen-1 tenured)** cycle collection (`GC-02`),
 /// reclaiming both intra-generation and cross-generation closed cycles.
 pub fn collect_full() -> usize {
@@ -1278,23 +1484,26 @@ pub fn collect_full() -> usize {
 
     let mut snapshot: Vec<SnapEntry> = Vec::new();
     let mut seen = FxHashSet::default();
+    let mut tenured_before = 0usize;
     for s in &SHARDS {
         let mut shard = s.inner.lock().unwrap_or_else(|e| e.into_inner());
         shard
             .tenured
-            .retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
+            .retain(|e| e.weak.strong_count() > 0 && seen.insert(e.weak.id()));
+        tenured_before = tenured_before.saturating_add(shard.tenured.len());
         shard
             .nursery
-            .retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
+            .retain(|e| e.weak.strong_count() > 0 && seen.insert(e.weak.id()));
         snapshot.reserve(shard.tenured.len() + shard.nursery.len());
         for e in shard.tenured.iter().chain(shard.nursery.iter()) {
-            snapshot.push((e.id, e.weak.clone(), e.trace, e.clear));
+            snapshot.push(e.weak.clone());
         }
     }
     let n = snapshot.len();
     if n == 0 {
         MINOR_NEXT_GC.store(1024, Ordering::Relaxed);
         MT_MINOR_NEXT.store(16_384, Ordering::Relaxed);
+        TENURED_PACING_X10.store(20, Ordering::Relaxed);
         TENURED_NEXT_GC.store(32_768, Ordering::Relaxed);
         return 0;
     }
@@ -1309,11 +1518,11 @@ pub fn collect_full() -> usize {
         let mut shard = s.inner.lock().unwrap_or_else(|e| e.into_inner());
         shard
             .tenured
-            .retain(|e| e.weak.strong_count() > 0 && seen_post.insert(e.id));
+            .retain(|e| e.weak.strong_count() > 0 && seen_post.insert(e.weak.id()));
         let old_nursery = std::mem::take(&mut shard.nursery);
         let mut kept_nursery = Vec::with_capacity(old_nursery.len());
         for mut e in old_nursery {
-            if e.weak.strong_count() == 0 || !seen_post.insert(e.id) {
+            if e.weak.strong_count() == 0 || !seen_post.insert(e.weak.id()) {
                 continue;
             }
             e.age = e.age.saturating_add(1);
@@ -1336,6 +1545,17 @@ pub fn collect_full() -> usize {
         shard.tenured_prune_at = shard.tenured.len().saturating_mul(2).max(4096);
     }
 
+    // Survival-ratio adaptive tenured pacing (`P5-3`): step backoff from 2.0x up
+    // to 4.0x when >= 95% of tenured cells survived with 0 freed cycles; snap back
+    // immediately to 2.0x as soon as tenured cycles are reclaimed or survival drops.
+    let pacing_x10 = next_tenured_pacing_x10(
+        TENURED_PACING_X10.load(Ordering::Relaxed),
+        tenured_before,
+        tenured_surviving,
+        freed,
+    );
+    TENURED_PACING_X10.store(pacing_x10, Ordering::Relaxed);
+
     MINOR_NEXT_GC.store(
         nursery_surviving.saturating_mul(2).clamp(1024, 16_384),
         Ordering::Relaxed,
@@ -1345,7 +1565,7 @@ pub fn collect_full() -> usize {
         Ordering::Relaxed,
     );
     TENURED_NEXT_GC.store(
-        tenured_surviving.saturating_mul(2).max(32_768),
+        (tenured_surviving.saturating_mul(pacing_x10) / 10).max(32_768),
         Ordering::Relaxed,
     );
 
@@ -1498,15 +1718,12 @@ fn rescan_memory() {
         let mut shard = s.inner.lock().unwrap_or_else(|e| e.into_inner());
         shard
             .tenured
-            .retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
+            .retain(|e| e.weak.strong_count() > 0 && seen.insert(e.weak.id()));
         shard
             .nursery
-            .retain(|e| e.weak.strong_count() > 0 && seen.insert(e.id));
+            .retain(|e| e.weak.strong_count() > 0 && seen.insert(e.weak.id()));
         for e in shard.tenured.iter().chain(shard.nursery.iter()) {
-            let Some(arc) = e.weak.upgrade() else {
-                continue;
-            };
-            total = total.saturating_add((e.approx_bytes)(&arc));
+            total = total.saturating_add(e.weak.approx_bytes());
         }
     }
     MEM_BYTES.store(total, Ordering::Relaxed);
@@ -1657,9 +1874,12 @@ static MINOR_NEXT_GC: AtomicUsize = AtomicUsize::new(1024);
 /// STW minor collection while multiple worker threads are busy (`SRV-GC1` + `GC-02`).
 static MT_MINOR_NEXT: AtomicUsize = AtomicUsize::new(8_192);
 
-/// Adaptive 2× watermark for Gen-1 `tenured` cells before escalating to a full
-/// Gen-0+Gen-1 collection (`GC-02`).
+/// Adaptive watermark for Gen-1 `tenured` cells before escalating to a full
+/// Gen-0+Gen-1 collection (`GC-02` + `P5-3`).
 static TENURED_NEXT_GC: AtomicUsize = AtomicUsize::new(32_768);
+
+/// Tenured survival backoff multiplier in tenths (`20` = `2.0x` up to `40` = `4.0x`, `P5-3`).
+static TENURED_PACING_X10: AtomicUsize = AtomicUsize::new(20);
 
 /// Count of cells promoted from `nursery` to `tenured` since the last full GC.
 static PROMOTED_SINCE_FULL: AtomicUsize = AtomicUsize::new(0);
@@ -1728,14 +1948,17 @@ pub fn maybe_collect() {
     }
 }
 
+/// Serializes multithreaded GC cycle tests so a sibling STW collection (or
+/// `option_and_result_gc_cycles_and_shared_roots_are_sound`) does not sweep
+/// cycles before a test asserts pre-collection liveness.
+#[cfg(test)]
+pub(crate) static GC_TEST_SERIAL: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
+    use super::GC_TEST_SERIAL;
     use super::*;
     use crate::value::collections::seq::VecData;
-
-    /// Serializes multithreaded GC cycle tests so a sibling STW collection does
-    /// not sweep cycles before a test asserts pre-collection liveness.
-    static GC_TEST_SERIAL: Mutex<()> = Mutex::new(());
 
     #[test]
     fn multithreaded_batched_cycles_are_collected_after_worker_flush() {
@@ -1814,6 +2037,7 @@ mod tests {
 
     #[test]
     fn gc01_acyclic_containers_skip_registry_until_promoted() {
+        let _serial = GC_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         use crate::value::collections::seq::{make_list_ref, make_map_ref, make_set_ref, SetData};
         use crate::value::MapKey;
 
@@ -1873,6 +2097,7 @@ mod tests {
 
     #[test]
     fn gc02_minor_preserves_tenured_to_nursery_and_reclaims_young_cycles() {
+        let _serial = GC_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         // Build a tenured cell by surviving `PROMOTE_AGE` minor collections.
         let tenured = crate::value::new_ref(VecData::from_items(Vec::new()));
         let _ = collect_minor();
@@ -1911,8 +2136,7 @@ mod tests {
         // Now turn `tenured <-> young_kept` into a dead cross-generation cycle and
         // verify `collect_full()` reclaims both cleanly.
         let tenured_w = Arc::downgrade(&tenured);
-        if let Some(Value::List(yk)) = crate::value::lock_ref(&tenured).as_slice().first().cloned()
-        {
+        if let Some(Value::List(yk)) = crate::value::lock_ref(&tenured).first() {
             crate::value::lock_ref(&yk).push_item(Value::List(tenured.clone()));
         }
         drop(tenured);
@@ -2006,8 +2230,8 @@ mod tests {
         for (i, cell) in tenured_cache.iter().enumerate() {
             let g = crate::value::lock_ref(cell);
             assert!(matches!(
-                g.as_slice().first(),
-                Some(Value::Int(v)) if *v == i as i64
+                g.first(),
+                Some(Value::Int(v)) if v == i as i64
             ));
         }
         assert!(
@@ -2055,5 +2279,96 @@ mod tests {
                 st_mid.max_minor_us as f64 / 1000.0
             );
         }
+    }
+
+    #[test]
+    fn p5_1_entry_size_is_24_bytes_and_traces_all_types() {
+        let _serial = GC_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            std::mem::size_of::<Entry>() <= 24,
+            "gc::Entry grew to {} bytes (must be <= 24)",
+            std::mem::size_of::<Entry>()
+        );
+        assert!(
+            std::mem::size_of::<SnapEntry>() <= 16,
+            "gc::SnapEntry grew to {} bytes (must be <= 16)",
+            std::mem::size_of::<SnapEntry>()
+        );
+
+        use crate::value::collections::seq::make_map_ref;
+        use crate::value::MapKey;
+        let _ = collect_full();
+        let l = crate::value::new_ref(VecData::from_items(Vec::new()));
+        let m = track(make_map_ref(Vec::new()));
+        let rb = crate::value::new_ref(RefBoxData { value: Value::Null });
+        let wl = Arc::downgrade(&l);
+        let wm = Arc::downgrade(&m);
+        let wrb = Arc::downgrade(&rb);
+
+        crate::value::lock_ref(&l).push_item(Value::Map(m.clone()));
+        crate::value::lock_ref(&m).set_key(MapKey::Str("box".into()), Value::RefBox(rb.clone()));
+        crate::value::lock_ref(&rb).value = Value::some(Value::List(l.clone()));
+        drop(l);
+        drop(m);
+        drop(rb);
+        assert!(wl.strong_count() > 0 && wm.strong_count() > 0 && wrb.strong_count() > 0);
+        let freed = collect_full();
+        assert!(freed >= 3, "expected >= 3 freed cells, got {freed}");
+        assert_eq!(wl.strong_count(), 0);
+        assert_eq!(wm.strong_count(), 0);
+        assert_eq!(wrb.strong_count(), 0);
+    }
+
+    #[test]
+    fn p5_3_adaptive_tenured_pacing_backs_off_and_tightens() {
+        let _serial = GC_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // Unit verification of exact survival-ratio pacing thresholds (`2.0x -> 3.0x -> 4.0x`,
+        // tightening immediately to `2.0x` on freed cycles or <95% tenured survival).
+        assert_eq!(next_tenured_pacing_x10(20, 2000, 1950, 0), 30);
+        assert_eq!(next_tenured_pacing_x10(30, 2000, 1950, 0), 40);
+        assert_eq!(next_tenured_pacing_x10(40, 2000, 1950, 0), 40);
+        assert_eq!(next_tenured_pacing_x10(40, 2000, 1899, 0), 20);
+        assert_eq!(next_tenured_pacing_x10(40, 2000, 2000, 1), 20);
+
+        let _ = collect_full();
+        TENURED_PACING_X10.store(20, Ordering::Relaxed);
+        assert_eq!(stats().tenured_pacing_x10, 20);
+
+        let mut kept = Vec::with_capacity(1_100);
+        for i in 0..1_100usize {
+            kept.push(crate::value::new_ref(VecData::from_items(vec![
+                Value::Int(i as i64),
+            ])));
+        }
+        let _ = collect_minor();
+        let _ = collect_minor();
+        // Run high-survival full GCs until pacing climbs to 40 (4.0x); tolerate at most one
+        // extra pass if sibling tests left an unrelated closed cycle before the first pass.
+        for _ in 0..4 {
+            let _ = collect_full();
+            if stats().tenured_pacing_x10 == 40 {
+                break;
+            }
+        }
+        let s_hi = stats();
+        assert!(s_hi.tenured_cells >= 1_100);
+        assert_eq!(s_hi.tenured_pacing_x10, 40);
+
+        // Now build a tenured cycle and collect it -> pacing must reset immediately to 20.
+        let a = crate::value::new_ref(VecData::from_items(Vec::new()));
+        let b = crate::value::new_ref(VecData::from_items(Vec::new()));
+        crate::value::lock_ref(&a).push_item(Value::List(b.clone()));
+        crate::value::lock_ref(&b).push_item(Value::List(a.clone()));
+        let wa = Arc::downgrade(&a);
+        let wb = Arc::downgrade(&b);
+        let _ = collect_minor();
+        let _ = collect_minor();
+        drop(a);
+        drop(b);
+        let freed = collect_full();
+        assert!(freed >= 2 && wa.strong_count() == 0 && wb.strong_count() == 0);
+        assert_eq!(stats().tenured_pacing_x10, 20);
+        drop(kept);
+        let _ = collect_full();
     }
 }

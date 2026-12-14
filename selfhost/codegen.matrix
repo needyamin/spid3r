@@ -2552,6 +2552,17 @@ fn compile_expr_inner(st, e) {
                 return v_float_from_f64(st, fv);
             }
         }
+        if e[1][0] == "Index" and is_int_expr_now(st, e[1][2]) and (e[2][0] == "Ident" or e[2][0] == "Int") and is_int_expr_now(st, e[2]) {
+            let outer = cg_compile_expr(st, e[1][1]);
+            let i1 = cg_compile_expr_i64(st, e[1][2]);
+            let i2 = cg_compile_expr_i64(st, e[2]);
+            let out = cg_alloc_v2_slot(st);
+            let f = tramp(st, "spid3r_index2_get_i64_chk", [st["ptr"], st["ptr"], st["i64"], st["i64"]], st["i8"]);
+            let r = emit_call(st, f, [out, outer, i1, i2], "idx2.threw");
+            let threw_i1 = LLVMBuildICmp(st["builder"], ICMP_NE, r, i8c(st, 0), "idx2.exc");
+            cg_throw_guard_i1(st, threw_i1);
+            return out;
+        }
         let obj = cg_compile_expr(st, e[1]);
         if e[2][0] == "Str" {
             let out = cg_alloc_v2_slot(st);

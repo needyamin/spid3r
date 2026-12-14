@@ -65,6 +65,7 @@ required-features = ["gui"]
 #            LLVM 23.1+ installed to build (see docs/BUILDING.md).
 default = ["gui", "native", "tls"]
 native = ["dep:inkwell"]
+jit-x86 = []
 gui = ["dep:wry", "dep:tao"]
 # TLS for `http_fetch` (https://) via native-tls: schannel on Windows,
 # OpenSSL on Linux, Security.framework on macOS. Opt-in so the core

@@ -98,18 +98,18 @@ One checked front end powers four differential-tested backends:
 | Backend | Binary / Target | Role |
 | :--- | :--- | :--- |
 | **`tree`** | `spid3r run --engine tree` | Slot-indexed AST interpreter (`fast.rs`) & differential semantic reference oracle |
-| **`vm`** | `spvm` / `yamcvm` | 65-opcode Tier-0 decoded VM (4-entry PICs, dense `i64`/`f64` views) + lazy **Tier-1 LLVM 23 ORC v2 LLJIT** (`--jit=off\|auto\|eager`, Loop-OSR) |
-| **`native`** | `yamc` / `spid3r build` / `spid3r-self` | LLVM 23 AOT native compiler (slot-indexed instances, static devirt, unboxed lists, slim LLVM-free Linux binaries) + **YamGC** (16B RC/7B SSO + cooperative STW MT 32-type cycle GC) |
+| **`vm`** | `spvm` / `yamcvm` | 65-opcode Tier-0 decoded VM (4-entry PICs, Shape-ID map field IC, primary homogeneous `VecStorage`, fused index-set/aug-assign/2-D/string-char-cmp superinstructions, lazy compact child-VM caches, fused `ord(s[i])`) + lazy **Tier-1 LLVM 23 ORC v2 LLJIT** (`--jit=off\|auto\|eager`, zero-LLVM preflight, adaptive tiering, dense `VecStorage`/ASCII string Loop-OSR, `default<O1>` + LRU cache eviction) |
+| **`native`** | `yamc` / `spid3r build` / `spid3r-self` | LLVM 23 AOT native compiler (slot-indexed instances, static devirt, unboxed lists, 2-D LICM/BCE + fused indexing, slice-specialized recursion, 13-group split-staticlib slim binaries) + **YamGC 3.0** (16B RC/7B SSO + O(1) ASCII flag, `VecStorage`, `MapShape`/56B `MapData`, 24B `GcWeak` generational adaptive MT GC, 256-bit zero-alloc `AOT_HEAP` slabs, idle TLS trimming, & `spid3rinfo()["Memory"]`) |
 | **`wasm`** | `spid3r bundle --target wasm` (`wasm32`) | **Wasm-compiled Spid3r VM (`spid3r.wasm`, `wasm32`)** + JS SDK (`web/spid3r.js`) for browsers, Node.js & Workers |
 
 ### 🧠 Tiered VM Execution (Tier-0 + Lazy Tier-1 ORC v2 LLJIT)
 
 ![Spid3r tiered VM execution: Tier-0 interpreter, lazy Tier-1 LLVM 23 ORC v2 LLJIT, Loop-OSR and exact deopt](docs/diagrams/jit-architecture.svg)
 
-Scripts start immediately on the **Tier-0** decoded VM with zero LLVM load overhead. When hot functions (`60,000` calls) or loops (`250,000` OSR back-edges) cross threshold under default `--jit=auto` (or immediately and synchronously with `--jit=eager`), Spid3r compiles verified in-memory chunks via delay-loaded **LLVM 23 ORC v2 LLJIT** (`--jit=auto` compiles asynchronously on a background thread so short Tier-0 runs incur zero compile stall; `64 MiB` cache cap, checked overflow IR, speculative monomorphic inlining for 0- and 1-arg leaf methods) and deoptimizes cleanly via `JitDeoptPoint` back to Tier-0 on overflow, guard misses, or resource limits — auto-disabled under `--sandbox`, `--debug`, `--prof`, `--coverage`, `--no-opt`, or `wasm32`.
+Scripts start immediately on the **Tier-0** decoded VM with zero LLVM load overhead. When hot functions (`60,000` calls) or loops (`250,000` OSR back-edges) cross threshold and pass zero-LLVM eligibility preflight (keeping `<= 24`-inst loop-free pure leaves on Tier-0 standalone while still allowing inlining, plus adaptive cold-DLL gating before loading `LLVM-C.dll` and lower warm thresholds once loaded) under default `--jit=auto` (or immediately and synchronously with `--jit=eager`), Spid3r compiles verified in-memory chunks via delay-loaded **LLVM 23 ORC v2 LLJIT** (`--jit=auto` compiles asynchronously on a background thread so short Tier-0 runs incur zero compile stall; fast `default<O1>` pass pipeline, `64 MiB` cache cap with LRU `LLVMOrcResourceTracker` eviction, checked overflow IR, guarded dense `VecStorage::Int/Float` & ASCII string OSR lowering, and speculative monomorphic inlining for 0- and 1-arg leaf methods) and deoptimizes cleanly via `JitDeoptPoint` back to Tier-0 on overflow, guard misses, or resource limits — auto-disabled under `--sandbox`, `--debug`, `--prof`, `--coverage`, `--no-opt`, or `wasm32`.
 
 > **📖 Deep dive:** [docs/JIT.md](docs/JIT.md) ·
-> **Self-Hosting:** Stage 1→2→3 self-hosted compiler (`spid3r-self` in `selfhost/`) drives `build`, `compile`, `check`, `test`, `fmt`, and artifact verification against the SHA-256-pinned `spid3r_lang` runtime (`137` C-ABI exports: `126` trampolines + `11` split-staticlib registrars, `310` natives — [docs/selfhost/](docs/selfhost/README.md)).
+> **Self-Hosting:** Stage 1→2→3 self-hosted compiler (`spid3r-self` in `selfhost/`) drives `build`, `compile`, `check`, `test`, `fmt`, and artifact verification against the SHA-256-pinned `spid3r_lang` runtime (`147` C-ABI exports: `134` trampolines + `13` split-staticlib registrars, `310` natives — [docs/selfhost/](docs/selfhost/README.md)).
 
 ---
 
@@ -157,7 +157,7 @@ All commands accept `.matrix` and `.mt` files (`run`, `exec`, and `gui` also run
 
 | Binary | Role | Key Commands |
 | :--- | :--- | :--- |
-| **`spid3r`** / **`sp`** | Unified CLI | `run` (`--prof=flamegraph\|json`, `--watch`), `check` (`--error-format=json`, `--watch`), `compile`, `build`, `exec`, `disasm`, `test` (`--jobs`, `--format json\|junit`, `--watch`), `bench`, `fmt`, `doc`, `lsp` (`signatureHelp`/`inlayHint`/`prepareRename`/FixIts), `repl`, `debug` (`--dap`, conditional breakpoints), `init` (`--template cli\|http-api\|gui-app\|lib`), `gui`, `bundle`, `info`, `config`, `control` |
+| **`spid3r`** / **`sp`** | Unified CLI | `run` (`--prof=flamegraph\|json`, `--watch`, transitive-import LRU `.matrixc` cache), `check` (`--error-format=json`, `--watch`, `unhoisted-loop-work` lint), `compile`, `build`, `exec`, `disasm`, `test` (`--jobs`, `--format json\|junit`, `--watch`), `bench`, `fmt`, `doc`, `lsp` (`signatureHelp`/`inlayHint`/`prepareRename`/FixIts/`workspace/symbol`), `repl`, `debug` (`--dap`, conditional breakpoints), `init` (`--template cli\|http-api\|gui-app\|lib`), `gui`, `bundle`, `info`, `config`, `control` |
 | **`spkm`** / **`spkm-gui`** | Self-hosted Package Manager | `init`, `add`, `install`, `update`, `remove`, `verify`, `audit`, `tree`, `doctor`, `publish`, `gui` |
 | **`spkg`** | In-process Package Manager | `init`, `add`, `remove`, `install`, `list`, `show`, `outdated`, `audit`, `freeze`, `tree`, `verify`, `search`, `publish`, `tool`, `dist` |
 | **`spid3r-control`** | Desktop Control Panel | `spid3r-control`, `--gui <app.matrixc>`, `--compile <src> -o <out>`, `--version` |

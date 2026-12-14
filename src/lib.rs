@@ -59,3 +59,68 @@ pub const LANGUAGE_VERSION: &str = "1.7.1";
 
 // Embedding ergonomics: hosts work with `spid3r_lang::Value` (see spid3r_lang::embed).
 pub use value::Value;
+
+/// Pinned YamOS Phase-3 SEC-B runtime manifest Ed25519 public key.
+pub const YAMOS_RUNTIME_TRUST_PK_HEX: &str =
+    "164cde3efee9b183f93e93ff2bd8656943b751ad7184bf80f1aed2264fec0a4c";
+
+#[cfg(not(target_arch = "wasm32"))]
+static KEYRING_VERIFY_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(not(target_arch = "wasm32"))]
+#[no_mangle]
+pub extern "C" fn spid3r_set_keyring_verify_hook(hook: usize) {
+    KEYRING_VERIFY_HOOK.store(hook, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn verify_ed25519_with_os_hook(pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
+    let ptr = KEYRING_VERIFY_HOOK.load(std::sync::atomic::Ordering::Acquire);
+    if ptr != 0 {
+        type KeyringVerifyHook =
+            unsafe extern "C" fn(*const u8, usize, *const u8, *const u8, u32) -> i32;
+        // SAFETY: Registered once at process startup by YamOS PAL entry to delegate
+        // Ed25519 verification into `SYS_KEYRING_VERIFY` for `[SEC-AUDIT]` logging.
+        let hook_fn: KeyringVerifyHook = unsafe { std::mem::transmute(ptr) };
+        // SAFETY: `msg`, `sig` (64B), and `pk` (32B) remain valid for the synchronous FFI call.
+        let rc = unsafe { hook_fn(msg.as_ptr(), msg.len(), sig.as_ptr(), pk.as_ptr(), 0) };
+        return rc == 0;
+    }
+    crate::pkg::ed25519::verify(pk, msg, sig)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn verify_ed25519_with_os_hook(pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
+    crate::pkg::ed25519::verify(pk, msg, sig)
+}
+
+/// C-ABI multicall CLI entrypoint used by standalone native OS ports (such as YamOS
+/// `/usr/bin/spid3r` and `/usr/bin/spvm`). Dispatches `spid3r`, `spvm`, `yamc`,
+/// `yamcvm`, and `spkg` via `argv[0]`.
+///
+/// # Safety
+/// `argv` must be either null or a valid pointer to at least `argc` readable
+/// NUL-terminated C string pointers valid for the duration of this call.
+#[cfg(not(target_arch = "wasm32"))]
+#[no_mangle]
+pub unsafe extern "C" fn spid3r_cli_main(
+    argc: std::ffi::c_int,
+    argv: *const *const std::ffi::c_char,
+) -> std::ffi::c_int {
+    crate::value::enter_single_thread_process();
+    let mut args = Vec::with_capacity(argc.max(0) as usize);
+    if !argv.is_null() && argc > 0 {
+        for i in 0..(argc as isize) {
+            let p = *argv.offset(i);
+            if p.is_null() {
+                break;
+            }
+            let s = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
+            args.push(s);
+        }
+    }
+    let code = crate::cli::run(args);
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    code
+}

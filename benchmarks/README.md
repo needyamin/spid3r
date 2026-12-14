@@ -21,6 +21,7 @@ benchmarks/
 │   ├── equality.matrix          # Scalar equality churn (gated)
 │   ├── stress_suite.matrix      # Mixed correctness suite (ungated)
 │   ├── jit/                     # Tier-0 vs Tier-1 LLVM 23 ORC v2 LLJIT & Loop-OSR workloads
+│   ├── kernels/                 # Checksum-pinned 5-mode regression kernels (matmul, loops_unhoisted, levenshtein, quicksort)
 │   └── compute/                 # Checksum-pinned Phase 0 compute workloads + calibration
 ├── python/                      # Python 3 reference suite + compute/
 ├── php/                         # PHP 8 reference suite + compute/
@@ -32,6 +33,7 @@ benchmarks/
     ├── jit-suite.json           # Latest Tier-0 vs Tier-1 ORC v2 LLJIT (--jit=auto/eager) vs AOT
     ├── compute-baseline.json    # Frozen Phase 11 P-1 3-way compute baseline (VM, AOT, Node, Rust)
     ├── compute-latest.json      # Latest Phase 0 compute snapshot (median, ±MAD%, 2-pass agreement)
+    ├── kernel-baseline.json     # 5-mode (tree, vm_off, vm_auto, vm_eager, aot) + Peak RSS kernel baseline
     ├── selfhost-baseline.json   # Frozen Phase 11 P-2 Stage-0 vs Stage-1 compiler throughput baseline
     ├── selfhost-latest.json     # Latest Stage-0 vs Stage-1 self-host compiler snapshot
     ├── footprint-budgets.json   # Cold start, peak working set, commit & release binary size budgets
@@ -40,7 +42,7 @@ benchmarks/
     └── SOURCES.sha256           # sha256sum ledger for compute-manifest.json
 ```
 
-Containerized HTTP/1.1, microservice cgroup (`64 MiB` / `256 MiB`, swap disabled), and `10.75M`-request soak harnesses live in [`tools/bench/java_vs_spid3r/`](../tools/bench/java_vs_spid3r/) with raw per-round artifacts in [`tools/bench/java_vs_spid3r/results/`](../tools/bench/java_vs_spid3r/results/).
+Containerized HTTP/1.1, microservice cgroup (`64 MiB` / `256 MiB`, swap disabled), and `10.75M`-request soak harnesses live in [`tools/bench/java_vs_spid3r/`](../tools/bench/java_vs_spid3r/) with raw per-round artifacts in [`tools/bench/java_vs_spid3r/results/`](../tools/bench/java_vs_spid3r/results/). Cross-platform Peak RSS capture and 5-mode kernel regression harnesses live in [`tools/bench/rss_measure.py`](../tools/bench/rss_measure.py) and [`tools/bench/kernel_bench.py`](../tools/bench/kernel_bench.py).
 
 ## Quick Commands
 
@@ -65,7 +67,11 @@ python tools/bench/phase0_bench.py --verify
 python tools/bench/phase0_bench.py --verify-selfhost
 python tools/bench/phase0_bench.py --measure --advisory --bin target/release/spid3r --out benchmarks/json/compute-latest.json
 
-# 6. Containerized Spid3r vs Java 21 HTTP/1.1, Cgroup & 10.75M Soak Suite (requires Docker)
+# 6. Regression kernels (5 modes: tree, vm_off, vm_auto, vm_eager, aot + Peak RSS)
+python tools/bench/kernel_bench.py --verify --bin target/release/spid3r
+python tools/bench/kernel_bench.py --measure --bin target/release/spid3r --out benchmarks/json/kernel-baseline.json
+
+# 7. Containerized Spid3r vs Java 21 HTTP/1.1, Cgroup & 10.75M Soak Suite (requires Docker)
 python tools/bench/java_vs_spid3r/run_suite.py --round round6_final_7stack --duration 5
 python tools/bench/java_vs_spid3r/run_cgroup_matrix.py --round round6_cgroup_matrix
 python tools/bench/java_vs_spid3r/run_soak_chaos.py --round round6_soak_chaos
@@ -77,3 +83,9 @@ python tools/bench/java_vs_spid3r/run_soak_chaos.py --round round6_soak_chaos
 - **Robust statistics (Phase 0):** `9` warmups + `21` measured repeats across `2` independent passes, reporting **median** and **MAD** (Median Absolute Deviation) with `MAD/median <= 5%` and two-pass agreement `<= 3%`, plus calibrated `internal hr` fallback when external spawn jitter dominates sub-2 ms runs.
 - **Checksum-first acceptance:** Every workload prints a deterministic output or pinned `RESULT` checksum verified before a sample is accepted; `spid3r bench --compare` enforces byte-identical stdout across `spvm` and the `tree` oracle.
 - **Strict container cgroups:** Docker benchmarks pin `--cpus` and `--memory == --memory-swap` (swap disabled) against a single native C `epoll` load generator (`bench_http.c`) and archive raw JSON/CSV/Markdown evidence.
+
+## External Suite & JIT Mode Separation Standard
+
+- **Explicit `--jit=` flags:** `spid3r run` defaults to `--jit=auto`. External harnesses (such as `realTools/benchmarks/scripts/run_benchmarks.py`) and in-repo suites MUST explicitly pass `--jit=off` for `spid3r-vm` (pure Tier-0 bytecode interpreter), `--jit=auto` for adaptive Tier-1 compilation, and `--jit=eager` for eager Tier-1 compilation so Tier-0 RSS (`~11–12 MiB`) and JIT load/compile trade-offs are never conflated.
+- **Tier-0 startup calibration:** When computing startup-adjusted times for `vm_off`, `vm_auto`, and `vm_eager`, always calibrate `phase0_calibration.matrix` with `--jit=off` so `LLVM-C.dll` load and JIT compile costs stay attributed to the measured workload rather than being subtracted out.
+- **Exact Peak RSS capture:** [`tools/bench/rss_measure.py`](../tools/bench/rss_measure.py) records exact per-process Peak RSS alongside wall time via Windows `GetProcessMemoryInfo` (`PeakWorkingSetSize`) on the live `Popen` handle and POSIX `os.wait4` (`ru_maxrss`).

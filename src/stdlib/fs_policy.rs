@@ -426,8 +426,7 @@ fn g_http_fetch(ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     if let Some(Value::Map(opts)) = args.get(4) {
         let paths: Vec<String> = {
             let m = opts.lock().unwrap();
-            m.entries
-                .iter()
+            m.iter_entries()
                 .filter_map(|(k, v)| {
                     if matches!(
                         k.display().as_str(),
@@ -453,10 +452,7 @@ fn g_proc_spawn(ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     if let Some(Value::Map(opts)) = args.get(2) {
         let cwd_val = {
             let m = opts.lock().unwrap();
-            m.entries
-                .iter()
-                .find(|(k, _)| k.display().as_str() == "cwd")
-                .map(|(_, v)| v.clone())
+            m.get_str("cwd").cloned()
         };
         if let Some(Value::Str(s)) = cwd_val {
             check_path(s.as_ref())?;

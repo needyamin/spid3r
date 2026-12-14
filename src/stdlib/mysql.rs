@@ -401,8 +401,10 @@ fn parse_mysql_connect_opts(opts: Option<&Value>, who: &str) -> Result<(String, 
         ));
     };
     let guard = m.lock().unwrap();
-    for (k, val) in &guard.entries {
-        let MapKey::Str(ks) = k else { continue };
+    for (k, val) in guard.iter_entries() {
+        let crate::value::collections::seq::MapKeyRef::Str(ks) = k else {
+            continue;
+        };
         match ks.as_str() {
             "ssl" | "sslmode" => {
                 let Value::Str(s) = val else {

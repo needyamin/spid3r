@@ -847,8 +847,8 @@ fn header_pairs(v: &Value, who: &str) -> Result<Vec<(String, String)>, String> {
         Value::Null => Ok(Vec::new()),
         Value::Map(m) => {
             let m = m.lock().unwrap();
-            let mut out = Vec::with_capacity(m.entries.len());
-            for (k, val) in &m.entries {
+            let mut out = Vec::with_capacity(m.len());
+            for (k, val) in m.iter_entries() {
                 let name = k.display();
                 let value = match val {
                     Value::Str(s) => s.to_string(),
@@ -882,18 +882,8 @@ fn header_pairs(v: &Value, who: &str) -> Result<Vec<(String, String)>, String> {
                         ))
                     }
                 };
-                let name = m
-                    .entries
-                    .iter()
-                    .find(|(k, _)| k.display() == "name")
-                    .map(|(_, v)| display_value(v))
-                    .unwrap_or_default();
-                let value = m
-                    .entries
-                    .iter()
-                    .find(|(k, _)| k.display() == "value")
-                    .map(|(_, v)| display_value(v))
-                    .unwrap_or_default();
+                let name = m.get_str("name").map(display_value).unwrap_or_default();
+                let value = m.get_str("value").map(display_value).unwrap_or_default();
                 if name.contains(['\r', '\n']) || value.contains(['\r', '\n']) {
                     return Err(format!("{}: header '{}' contains a line break", who, name));
                 }
@@ -1092,8 +1082,8 @@ fn n_tcp_listen_opts(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String
     let mut backlog: i32 = 4096;
     if let Some(Value::Map(m)) = args.get(1) {
         let g = m.lock().unwrap();
-        for (k, v) in &g.entries {
-            if let MapKey::Str(ks) = k {
+        for (k, v) in g.iter_entries() {
+            if let collections::seq::MapKeyRef::Str(ks) = k {
                 match ks.as_str() {
                     "reuse_port" => {
                         if let Value::Bool(b) = v {
@@ -2922,7 +2912,7 @@ fn parse_tls_client_opts(opts: Option<&Value>, who: &str) -> Result<Option<TlsCl
         Value::Map(m) => {
             let guard = m.lock().unwrap();
             let mut tls = TlsClientOpts::default();
-            for (k, val) in &guard.entries {
+            for (k, val) in guard.iter_entries() {
                 let key = k.display();
                 if !apply_tls_opt(key.as_str(), val, &mut tls, who)? {
                     return Err(format!("{}: unknown TLS option '{}'", who, key));
@@ -4597,10 +4587,10 @@ fn n_http_write_response(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, St
         Value::Null => {}
         Value::Map(m) => {
             let guard = m.lock().unwrap();
-            for (k, val) in &guard.entries {
+            for (k, val) in guard.iter_entries() {
                 let name_owned;
                 let name = match k {
-                    MapKey::Str(ks) => ks.as_str(),
+                    collections::seq::MapKeyRef::Str(ks) => ks.as_str(),
                     other => {
                         name_owned = other.display();
                         name_owned.as_str()
@@ -4919,7 +4909,7 @@ fn parse_http_fetch_opts(opts: Option<&Value>, who: &str) -> Result<HttpFetchOpt
             let mut timeout_ms: Option<u64> = None;
             let mut unix_socket: Option<String> = None;
             let mut out_file: Option<String> = None;
-            for (k, val) in &guard.entries {
+            for (k, val) in guard.iter_entries() {
                 let key = k.display();
                 if apply_tls_opt(key.as_str(), val, &mut tls_opts, who)? {
                     continue;
@@ -6041,6 +6031,12 @@ fn n_http_serve_reactor(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, Str
     }
 }
 
+/// Trim worker-local HTTP reactor response map/string pool caches (`P6-4`).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn trim_net_scratch_bufs() {
+    http_reactor::trim_resp_pool();
+}
+
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod http_reactor {
     use super::*;
@@ -6074,6 +6070,18 @@ mod http_reactor {
                 last_text_body: None,
             })
         };
+    }
+
+    pub(super) fn trim_resp_pool() {
+        let _ = TL_RESP_POOL.try_with(|cell| {
+            if let Ok(mut pool) = cell.try_borrow_mut() {
+                pool.resp_map = None;
+                pool.hdr_map = None;
+                pool.ct_text = None;
+                pool.ct_json = None;
+                pool.last_text_body = None;
+            }
+        });
     }
 
     pub(super) fn intern_tl_text_body(body: &str) -> ThinArcStr {
@@ -6227,18 +6235,18 @@ mod http_reactor {
             let hdr_ref = match pool.hdr_map.as_ref() {
                 Some(h) if Arc::strong_count(h) == 1 => {
                     let mut g = h.lock().unwrap();
-                    if g.entries.len() == 1 && g.entries[0].0 == ck.k_ct {
+                    if g.len() == 1 && g.key_eq_at(0, &ck.k_ct) {
                         let same_ct = matches!(
-                            (&g.entries[0].1, &ct_val),
-                            (Value::Str(a), Value::Str(b)) if a.as_bytes() == b.as_bytes()
+                            (g.get_value_at(0), &ct_val),
+                            (Some(Value::Str(a)), Value::Str(b)) if a.as_bytes() == b.as_bytes()
                         );
                         if !same_ct {
-                            g.entries[0].1 = ct_val;
+                            if let Some(slot) = g.get_value_at_mut(0) {
+                                *slot = ct_val;
+                            }
                         }
                     } else {
-                        g.entries.clear();
-                        g.entries.push((ck.k_ct.clone(), ct_val));
-                        g.sync_index();
+                        g.reset_from_entries(vec![(ck.k_ct.clone(), ct_val)]);
                     }
                     h.clone()
                 }
@@ -6251,28 +6259,34 @@ mod http_reactor {
             let resp_ref = match pool.resp_map.as_ref() {
                 Some(r) if Arc::strong_count(r) == 1 => {
                     let mut g = r.lock().unwrap();
-                    if g.entries.len() == 4
-                        && g.entries[0].0 == ck.k_mark
-                        && g.entries[1].0 == ck.k_status
-                        && g.entries[2].0 == ck.k_headers
-                        && g.entries[3].0 == ck.k_body
+                    if g.len() == 4
+                        && g.key_eq_at(0, &ck.k_mark)
+                        && g.key_eq_at(1, &ck.k_status)
+                        && g.key_eq_at(2, &ck.k_headers)
+                        && g.key_eq_at(3, &ck.k_body)
                     {
-                        g.entries[1].1 = Value::Int(status);
+                        if let Some(slot) = g.get_value_at_mut(1) {
+                            *slot = Value::Int(status);
+                        }
                         let same_hdr = matches!(
-                            &g.entries[2].1,
-                            Value::Map(existing) if Arc::ptr_eq(existing, &hdr_ref)
+                            g.get_value_at(2),
+                            Some(Value::Map(existing)) if Arc::ptr_eq(existing, &hdr_ref)
                         );
                         if !same_hdr {
-                            g.entries[2].1 = Value::Map(hdr_ref);
+                            if let Some(slot) = g.get_value_at_mut(2) {
+                                *slot = Value::Map(hdr_ref);
+                            }
                         }
-                        g.entries[3].1 = body;
+                        if let Some(slot) = g.get_value_at_mut(3) {
+                            *slot = body;
+                        }
                     } else {
-                        g.entries.clear();
-                        g.entries.push((ck.k_mark.clone(), Value::Bool(true)));
-                        g.entries.push((ck.k_status.clone(), Value::Int(status)));
-                        g.entries.push((ck.k_headers.clone(), Value::Map(hdr_ref)));
-                        g.entries.push((ck.k_body.clone(), body));
-                        g.sync_index();
+                        g.reset_from_entries(vec![
+                            (ck.k_mark.clone(), Value::Bool(true)),
+                            (ck.k_status.clone(), Value::Int(status)),
+                            (ck.k_headers.clone(), Value::Map(hdr_ref)),
+                            (ck.k_body.clone(), body),
+                        ]);
                     }
                     r.clone()
                 }
@@ -6305,7 +6319,7 @@ mod http_reactor {
         if status == 200 {
             if let Value::Map(m) = headers_val {
                 let fast_done = crate::value::with_ref(m, |guard| {
-                    if guard.entries.is_empty() {
+                    if guard.is_empty() {
                         out.reserve(128 + default_ct.len() + body.len());
                         out.extend_from_slice(b"HTTP/1.1 200 OK\r\ncontent-type: ");
                         out.extend_from_slice(default_ct);
@@ -6321,9 +6335,9 @@ mod http_reactor {
                         out.extend_from_slice(body);
                         return true;
                     }
-                    if guard.entries.len() == 1 {
-                        if let (MapKey::Str(k), Value::Str(v)) =
-                            (&guard.entries[0].0, &guard.entries[0].1)
+                    if guard.len() == 1 {
+                        if let Some((collections::seq::MapKeyRef::Str(k), Value::Str(v))) =
+                            guard.iter_entries().next()
                         {
                             if k.as_str().eq_ignore_ascii_case("content-type")
                                 && !v.as_str().contains(['\r', '\n'])
@@ -6382,10 +6396,10 @@ mod http_reactor {
             Value::Null => {}
             Value::Map(m) => {
                 let guard = m.lock().unwrap();
-                for (k, val) in &guard.entries {
+                for (k, val) in guard.iter_entries() {
                     let name_owned;
                     let name = match k {
-                        MapKey::Str(ks) => ks.as_str(),
+                        collections::seq::MapKeyRef::Str(ks) => ks.as_str(),
                         other => {
                             name_owned = other.display();
                             name_owned.as_str()
@@ -6563,8 +6577,8 @@ mod http_reactor {
                     let mut method_s = String::new();
                     let mut pattern_s = String::new();
                     let mut handler_v = Value::Null;
-                    for (k, v) in &g.entries {
-                        if let MapKey::Str(ks) = k {
+                    for (k, v) in g.iter_entries() {
+                        if let collections::seq::MapKeyRef::Str(ks) = k {
                             match ks.as_str() {
                                 "method" => {
                                     if let Value::Str(s) = v {
@@ -6764,8 +6778,8 @@ mod http_reactor {
     fn opt_cfg_int_rust(opts: &Value, key: &str, cfg_key: &str, dflt: i64) -> i64 {
         if let Value::Map(m) = opts {
             let g = m.lock().unwrap();
-            for (k, v) in &g.entries {
-                if let MapKey::Str(ks) = k {
+            for (k, v) in g.iter_entries() {
+                if let collections::seq::MapKeyRef::Str(ks) = k {
                     if ks.as_str() == key {
                         match v {
                             Value::Int(n) => return *n,
@@ -6786,8 +6800,8 @@ mod http_reactor {
     fn opt_bool_rust(opts: &Value, key: &str, dflt: bool) -> bool {
         if let Value::Map(m) = opts {
             let g = m.lock().unwrap();
-            for (k, v) in &g.entries {
-                if let MapKey::Str(ks) = k {
+            for (k, v) in g.iter_entries() {
+                if let collections::seq::MapKeyRef::Str(ks) = k {
                     if ks.as_str() == key {
                         if let Value::Bool(b) = v {
                             return *b;
@@ -6803,8 +6817,8 @@ mod http_reactor {
     fn opt_val_rust(opts: &Value, key: &str) -> Option<Value> {
         if let Value::Map(m) = opts {
             let g = m.lock().unwrap();
-            for (k, v) in &g.entries {
-                if let MapKey::Str(ks) = k {
+            for (k, v) in g.iter_entries() {
+                if let collections::seq::MapKeyRef::Str(ks) = k {
                     if ks.as_str() == key && !matches!(v, Value::Null) {
                         return Some(v.clone());
                     }
@@ -7218,22 +7232,23 @@ mod http_reactor {
                 match self.hdr_map.as_ref() {
                     Some(h) if Arc::strong_count(h) == 1 => {
                         crate::value::with_mut_exclusive(h, |g| {
-                            let unchanged = g.entries.len() == hdr_ranges.len()
-                                && g.entries.iter().zip(hdr_ranges.iter()).all(
+                            let unchanged = g.len() == hdr_ranges.len()
+                                && g.iter_entries().zip(hdr_ranges.iter()).all(
                                     |((ek, ev), (k, (s, e)))| {
                                         matches!(
                                             (ek, ev),
-                                            (MapKey::Str(eks), Value::Str(evs))
+                                            (collections::seq::MapKeyRef::Str(eks), Value::Str(evs))
                                                 if eks.as_str() == k.as_str()
                                                     && evs.as_bytes() == &req_buf[*s..*e]
                                         )
                                     },
                                 );
                             if !unchanged {
-                                g.entries.clear();
+                                let mut entries: Vec<(MapKey, Value)> =
+                                    Vec::with_capacity(hdr_ranges.len());
                                 for (k, (s, e)) in hdr_ranges {
                                     let v = std::str::from_utf8(&req_buf[*s..*e]).unwrap_or("");
-                                    if let Some((_, existing)) = g.entries.iter_mut().find(
+                                    if let Some((_, existing)) = entries.iter_mut().find(
                                         |(ek, _)| matches!(ek, MapKey::Str(es) if es.as_str() == k.as_str()),
                                     ) {
                                         if let Value::Str(prev) = existing {
@@ -7244,13 +7259,13 @@ mod http_reactor {
                                             )));
                                         }
                                     } else {
-                                        g.entries.push((
+                                        entries.push((
                                             MapKey::Str(k.clone()),
                                             Value::Str(fast_header_val(v, ck)),
                                         ));
                                     }
                                 }
-                                g.sync_index();
+                                g.reset_from_entries(entries);
                             }
                         });
                         h.clone()
@@ -7289,7 +7304,7 @@ mod http_reactor {
                 Some(q) if Arc::strong_count(q) == 1 => {
                     if parsed.raw_query != self.last_raw_query.as_str() {
                         crate::value::with_mut_exclusive(q, |g| {
-                            g.entries.clear();
+                            let mut entries: Vec<(MapKey, Value)> = Vec::new();
                             if !parsed.raw_query.is_empty() {
                                 let plain = super::super::swar::find_byte(
                                     parsed.raw_query.as_bytes(),
@@ -7316,15 +7331,15 @@ mod http_reactor {
                                         Value::Str(ThinArcStr::from(percent_decode(v, true)))
                                     };
                                     if let Some((_, existing)) =
-                                        g.entries.iter_mut().find(|(ek, _)| ek == &mk)
+                                        entries.iter_mut().find(|(ek, _)| ek == &mk)
                                     {
                                         *existing = mv;
                                     } else {
-                                        g.entries.push((mk, mv));
+                                        entries.push((mk, mv));
                                     }
                                 }
                             }
-                            g.sync_index();
+                            g.reset_from_entries(entries);
                         });
                         self.last_raw_query.clear();
                         self.last_raw_query.push_str(parsed.raw_query);
@@ -7353,10 +7368,9 @@ mod http_reactor {
             let params_ref = match self.params_map.as_ref() {
                 Some(p) if Arc::strong_count(p) == 1 => {
                     crate::value::with_mut_exclusive(p, |g| {
-                        if !g.entries.is_empty() || !self.params_scratch.is_empty() {
-                            g.entries.clear();
-                            g.entries.append(&mut self.params_scratch);
-                            g.sync_index();
+                        if !g.is_empty() || !self.params_scratch.is_empty() {
+                            let new_entries = std::mem::take(&mut self.params_scratch);
+                            g.reset_from_entries(new_entries);
                         }
                     });
                     p.clone()
@@ -7407,38 +7421,38 @@ mod http_reactor {
             let req_ref = match self.req_map.as_ref() {
                 Some(r) if Arc::strong_count(r) == 1 => {
                     crate::value::with_mut_exclusive(r, |g| {
-                        if g.entries.len() == 11
-                            && g.entries[0].0 == ck.k_method
-                            && g.entries[10].0 == ck.k_params
+                        if g.len() == 11
+                            && g.key_eq_at(0, &ck.k_method)
+                            && g.key_eq_at(10, &ck.k_params)
                         {
                             let same_m = matches!(
-                                &g.entries[0].1,
-                                Value::Str(a) if a.as_bytes() == parsed.method.as_bytes()
+                                g.get_value_at(0),
+                                Some(Value::Str(a)) if a.as_bytes() == parsed.method.as_bytes()
                             );
                             if !same_m {
-                                g.entries[0].1 = Value::Str(parsed.method.clone());
+                                *g.get_value_at_mut(0).unwrap() = Value::Str(parsed.method.clone());
                             }
                             let same_path = matches!(
-                                &g.entries[1].1,
-                                Value::Str(a) if a.as_bytes() == parsed.path.as_bytes()
+                                g.get_value_at(1),
+                                Some(Value::Str(a)) if a.as_bytes() == parsed.path.as_bytes()
                             );
                             if !same_path {
                                 let path_val = match cached_path {
                                     Some(p) => p.clone(),
                                     None => ThinArcStr::from(parsed.path.as_ref()),
                                 };
-                                g.entries[1].1 = Value::Str(path_val);
+                                *g.get_value_at_mut(1).unwrap() = Value::Str(path_val);
                             }
                             let same_q = matches!(
-                                (&g.entries[2].1, &query_val),
-                                (Value::Map(a), Value::Map(b)) if Arc::ptr_eq(a, b)
+                                (g.get_value_at(2), &query_val),
+                                (Some(Value::Map(a)), Value::Map(b)) if Arc::ptr_eq(a, b)
                             );
                             if !same_q {
-                                g.entries[2].1 = query_val;
+                                *g.get_value_at_mut(2).unwrap() = query_val;
                             }
                             let same_rq = matches!(
-                                &g.entries[3].1,
-                                Value::Str(a) if a.as_bytes() == parsed.raw_query.as_bytes()
+                                g.get_value_at(3),
+                                Some(Value::Str(a)) if a.as_bytes() == parsed.raw_query.as_bytes()
                             );
                             if !same_rq {
                                 let raw_query_val = if parsed.raw_query.is_empty() {
@@ -7446,44 +7460,45 @@ mod http_reactor {
                                 } else {
                                     ThinArcStr::from(parsed.raw_query)
                                 };
-                                g.entries[3].1 = Value::Str(raw_query_val);
+                                *g.get_value_at_mut(3).unwrap() = Value::Str(raw_query_val);
                             }
                             let same_ver = matches!(
-                                &g.entries[4].1,
-                                Value::Str(a) if a.as_bytes() == parsed.version.as_bytes()
+                                g.get_value_at(4),
+                                Some(Value::Str(a)) if a.as_bytes() == parsed.version.as_bytes()
                             );
                             if !same_ver {
-                                g.entries[4].1 = Value::Str(parsed.version.clone());
+                                *g.get_value_at_mut(4).unwrap() =
+                                    Value::Str(parsed.version.clone());
                             }
                             let same_h = matches!(
-                                &g.entries[5].1,
-                                Value::Map(a) if Arc::ptr_eq(a, &hdr_ref)
+                                g.get_value_at(5),
+                                Some(Value::Map(a)) if Arc::ptr_eq(a, &hdr_ref)
                             );
                             if !same_h {
-                                g.entries[5].1 = Value::Map(hdr_ref);
+                                *g.get_value_at_mut(5).unwrap() = Value::Map(hdr_ref);
                             }
-                            g.entries[6].1 = Value::Str(body_str);
+                            *g.get_value_at_mut(6).unwrap() = Value::Str(body_str);
                             let same_bb = matches!(
-                                (&g.entries[7].1, &body_bytes_val),
-                                (Value::Bytes(a), Value::Bytes(b)) if Arc::ptr_eq(a, b)
+                                (g.get_value_at(7), &body_bytes_val),
+                                (Some(Value::Bytes(a)), Value::Bytes(b)) if Arc::ptr_eq(a, b)
                             );
                             if !same_bb {
-                                g.entries[7].1 = body_bytes_val;
+                                *g.get_value_at_mut(7).unwrap() = body_bytes_val;
                             }
                             let same_rem = matches!(
-                                &g.entries[8].1,
-                                Value::Str(a) if a.as_str() == remote.as_str()
+                                g.get_value_at(8),
+                                Some(Value::Str(a)) if a.as_str() == remote.as_str()
                             );
                             if !same_rem {
-                                g.entries[8].1 = Value::Str(remote.clone());
+                                *g.get_value_at_mut(8).unwrap() = Value::Str(remote.clone());
                             }
-                            g.entries[9].1 = Value::Bool(pipelined);
+                            *g.get_value_at_mut(9).unwrap() = Value::Bool(pipelined);
                             let same_p = matches!(
-                                &g.entries[10].1,
-                                Value::Map(a) if Arc::ptr_eq(a, &params_ref)
+                                g.get_value_at(10),
+                                Some(Value::Map(a)) if Arc::ptr_eq(a, &params_ref)
                             );
                             if !same_p {
-                                g.entries[10].1 = Value::Map(params_ref);
+                                *g.get_value_at_mut(10).unwrap() = Value::Map(params_ref);
                             }
                         } else {
                             let path_val = match cached_path {
@@ -7495,25 +7510,19 @@ mod http_reactor {
                             } else {
                                 ThinArcStr::from(parsed.raw_query)
                             };
-                            g.entries.clear();
-                            g.entries
-                                .push((ck.k_method.clone(), Value::Str(parsed.method.clone())));
-                            g.entries.push((ck.k_path.clone(), Value::Str(path_val)));
-                            g.entries.push((ck.k_query.clone(), query_val));
-                            g.entries
-                                .push((ck.k_raw_query.clone(), Value::Str(raw_query_val)));
-                            g.entries
-                                .push((ck.k_version.clone(), Value::Str(parsed.version.clone())));
-                            g.entries.push((ck.k_headers.clone(), Value::Map(hdr_ref)));
-                            g.entries.push((ck.k_body.clone(), Value::Str(body_str)));
-                            g.entries.push((ck.k_body_bytes.clone(), body_bytes_val));
-                            g.entries
-                                .push((ck.k_remote.clone(), Value::Str(remote.clone())));
-                            g.entries
-                                .push((ck.k_pipelined.clone(), Value::Bool(pipelined)));
-                            g.entries
-                                .push((ck.k_params.clone(), Value::Map(params_ref)));
-                            g.sync_index();
+                            g.reset_from_entries(vec![
+                                (ck.k_method.clone(), Value::Str(parsed.method.clone())),
+                                (ck.k_path.clone(), Value::Str(path_val)),
+                                (ck.k_query.clone(), query_val),
+                                (ck.k_raw_query.clone(), Value::Str(raw_query_val)),
+                                (ck.k_version.clone(), Value::Str(parsed.version.clone())),
+                                (ck.k_headers.clone(), Value::Map(hdr_ref)),
+                                (ck.k_body.clone(), Value::Str(body_str)),
+                                (ck.k_body_bytes.clone(), body_bytes_val),
+                                (ck.k_remote.clone(), Value::Str(remote.clone())),
+                                (ck.k_pipelined.clone(), Value::Bool(pipelined)),
+                                (ck.k_params.clone(), Value::Map(params_ref)),
+                            ]);
                         }
                     });
                     r.clone()
@@ -7621,21 +7630,24 @@ mod http_reactor {
                 let mut body = Value::Str(ThinArcStr::empty());
                 let mut stream_src: Option<Value> = None;
                 crate::value::with_ref(&m, |g| {
-                    if g.entries.len() == 4
-                        && g.entries[0].0 == ck.k_mark
-                        && g.entries[1].0 == ck.k_status
-                        && g.entries[2].0 == ck.k_headers
-                        && g.entries[3].0 == ck.k_body
+                    if g.len() == 4
+                        && g.key_eq_at(0, &ck.k_mark)
+                        && g.key_eq_at(1, &ck.k_status)
+                        && g.key_eq_at(2, &ck.k_headers)
+                        && g.key_eq_at(3, &ck.k_body)
                     {
                         is_resp = true;
-                        if let Value::Int(n) = g.entries[1].1 {
-                            status = n;
+                        if let Some(Value::Int(n)) = g.get_value_at(1) {
+                            status = *n;
                         }
-                        headers = g.entries[2].1.clone();
-                        body = g.entries[3].1.clone();
+                        headers = g.get_value_at(2).cloned().unwrap_or(Value::Null);
+                        body = g
+                            .get_value_at(3)
+                            .cloned()
+                            .unwrap_or_else(|| Value::Str(ThinArcStr::empty()));
                     } else {
-                        for (k, v) in &g.entries {
-                            if let MapKey::Str(ks) = k {
+                        for (k, v) in g.iter_entries() {
+                            if let collections::seq::MapKeyRef::Str(ks) = k {
                                 match ks.as_str() {
                                     "__http_response" => is_resp = true,
                                     "status" => {
@@ -7706,7 +7718,7 @@ mod http_reactor {
         let mut has_ct = false;
         if let Value::Map(m) = headers_val {
             let g = m.lock().unwrap();
-            for (k, v) in &g.entries {
+            for (k, v) in g.iter_entries() {
                 let name = k.display();
                 let val = match v {
                     Value::Str(s) => s.as_str().to_string(),
@@ -9598,8 +9610,8 @@ mod tests {
         };
         let hdrs = {
             let g = m.lock().unwrap();
-            assert_eq!(g.entries.len(), 4);
-            g.entries[2].1.clone()
+            assert_eq!(g.len(), 4);
+            g.get_value_at(2).unwrap().clone()
         };
         let mut wire = Vec::new();
         http_reactor::write_http_head_and_body(

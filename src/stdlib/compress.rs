@@ -590,15 +590,7 @@ fn map_field(
     m: &crate::value::Ref<crate::value::collections::seq::MapData>,
     key: &str,
 ) -> Option<Value> {
-    let guard = m.lock().unwrap();
-    for (k, v) in guard.entries.iter() {
-        if let crate::value::MapKey::Str(s) = k {
-            if &**s == key {
-                return Some(v.clone());
-            }
-        }
-    }
-    None
+    m.lock().unwrap().get_str(key).cloned()
 }
 
 /// `zip_create([{name, data}, ...])` -> archive bytes.

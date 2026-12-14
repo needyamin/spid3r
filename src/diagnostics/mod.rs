@@ -181,6 +181,8 @@ pub enum Phase {
     Usage,
     /// Native AOT compilation and link phase.
     Build,
+    /// Corrupted runtime artifact / failed SEC-B integrity verification (exit 4).
+    Corrupt,
 }
 
 impl Phase {
@@ -193,6 +195,7 @@ impl Phase {
             Phase::Vm => "vm",
             Phase::Usage => "usage",
             Phase::Build => "build",
+            Phase::Corrupt => "corrupt",
         }
     }
 }
@@ -241,6 +244,7 @@ pub enum Lint {
     SharedMutableCapture,
     UnsanitizedLogOutput,
     MutexWithTypeMismatch,
+    UnhoistedLoopWork,
 }
 
 impl Lint {
@@ -259,6 +263,7 @@ impl Lint {
             Lint::SharedMutableCapture => "shared-mutable-capture",
             Lint::UnsanitizedLogOutput => "unsanitized-log-output",
             Lint::MutexWithTypeMismatch => "mutex-with-type-mismatch",
+            Lint::UnhoistedLoopWork => "unhoisted-loop-work",
         }
     }
 }
@@ -437,6 +442,7 @@ impl Diagnostic {
                 Lint::SharedMutableCapture => "E1399",
                 Lint::UnsanitizedLogOutput => "E1400",
                 Lint::MutexWithTypeMismatch => "E1401",
+                Lint::UnhoistedLoopWork => "E1402",
                 Lint::None => {
                     if self.message.contains("unknown name") {
                         "E1301"
@@ -455,6 +461,7 @@ impl Diagnostic {
             Phase::Vm => "E1500",
             Phase::Usage => "E1600",
             Phase::Build => "E1700",
+            Phase::Corrupt => "E1800",
         }
     }
 

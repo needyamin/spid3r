@@ -1131,6 +1131,33 @@ fn link_load_runtime_manifest(mpath) {
         );
         return [4, null, null];
     }
+    let is_yamos_target = prov.has("target") and prov["target"] == "x86_64-unknown-yamos";
+    if is_yamos_target or m.has("sec_b") {
+        if not m.has("sec_b") or type_of(m["sec_b"]) != "map" {
+            eprint("error[corrupt]: runtime manifest missing required sec_b signature in '" + mpath + "'\n");
+            return [4, null, null];
+        }
+        let sb = m["sec_b"];
+        let trusted_pk = "164cde3efee9b183f93e93ff2bd8656943b751ad7184bf80f1aed2264fec0a4c";
+        let env_pk = env("SPID3R_RUNTIME_TRUST_PK");
+        if env_pk.is_some() and env_pk.unwrap().trim() != "" {
+            trusted_pk = link_lower_ascii(env_pk.unwrap().trim());
+        }
+        let pk_hex = if sb.has("pubkey_hex") { link_norm_hex64(sb["pubkey_hex"]) } else { null };
+        if pk_hex == null or pk_hex != trusted_pk {
+            eprint("error[corrupt]: runtime manifest signed by untrusted Ed25519 key\n");
+            return [4, null, null];
+        }
+        let exp_payload = "SPID3R-SEC-B-V1:" + m["staticlib_name"] + ":" + hex_pin;
+        if not sb.has("payload") or sb["payload"] != exp_payload {
+            eprint("error[corrupt]: runtime manifest sec_b payload mismatch\n");
+            return [4, null, null];
+        }
+        if not sb.has("sig_hex") or type_of(sb["sig_hex"]) != "string" or not ed25519_verify(pk_hex, exp_payload, sb["sig_hex"]) {
+            eprint("error[corrupt]: runtime manifest SEC-B Ed25519 signature verification failed\n");
+            return [4, null, null];
+        }
+    }
     return [0, m, hex_pin];
 }
 
@@ -1246,7 +1273,14 @@ fn link_verify_runtime_internal(explicit_manifest, explicit_lib) {
     }
 
     if expected_hex == null {
-        if link_env_truthy("SPID3R_RUNTIME_REQUIRE_PIN") {
+        let req_pin = link_env_truthy("SPID3R_RUNTIME_REQUIRE_PIN");
+        if not req_pin and is_file("/proc/version") {
+            let pv = read_file("/proc/version");
+            if pv.is_ok() and pv.unwrap().contains("YamOS") {
+                req_pin = true;
+            }
+        }
+        if req_pin {
             eprint(
                 "error[corrupt]: runtime staticlib '" + sl + "' has no SHA-256 pin (SPID3R_RUNTIME_REQUIRE_PIN)\n"
             );

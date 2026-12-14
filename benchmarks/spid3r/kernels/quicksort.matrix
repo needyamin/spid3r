@@ -1,0 +1,53 @@
+// benchmarks/spid3r/kernels/quicksort.matrix - 50,000-element MINSTD-random recursive quicksort.
+// Reproduces AOT interprocedural list escape/BCE overhead and --jit=eager compile cost.
+fn lcg_next(x) {
+    return (x * 48271) % 2147483647;
+}
+
+fn quicksort(arr, lo, hi) {
+    if lo >= hi {
+        return 0;
+    }
+    let pivot = arr[(lo + hi) / 2];
+    let i = lo;
+    let j = hi;
+    while i <= j {
+        while arr[i] < pivot {
+            i = i + 1;
+        }
+        while arr[j] > pivot {
+            j = j - 1;
+        }
+        if i <= j {
+            let t = arr[i];
+            arr[i] = arr[j];
+            arr[j] = t;
+            i = i + 1;
+            j = j - 1;
+        }
+    }
+    quicksort(arr, lo, j);
+    quicksort(arr, i, hi);
+    return 0;
+}
+
+fn main() {
+    let n = 50000;
+    let arr = list();
+    let x = 12345;
+    let i = 0;
+    while i < n {
+        x = lcg_next(x);
+        arr.push(x % 1000000);
+        i = i + 1;
+    }
+    quicksort(arr, 0, n - 1);
+    let sum = 0;
+    i = 0;
+    while i < n {
+        sum = sum + arr[i];
+        i = i + 1;
+    }
+    println(arr[n / 2] + sum);
+    return 0;
+}

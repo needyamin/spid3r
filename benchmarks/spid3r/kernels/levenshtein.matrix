@@ -1,0 +1,83 @@
+// benchmarks/spid3r/kernels/levenshtein.matrix - Wagner-Fischer edit distance over 16 built-in words.
+// Exercises tiny loop-free helper calls (min3 > 60K calls -> JIT tier-up) and string char indexing s[i].
+fn min3(a, b, c) {
+    let m = a;
+    if b < m {
+        m = b;
+    }
+    if c < m {
+        m = c;
+    }
+    return m;
+}
+
+fn levenshtein(s1, s2) {
+    let m = s1.len();
+    let n = s2.len();
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let prev = list();
+    let curr = list();
+    let j = 0;
+    while j <= n {
+        prev.push(j);
+        curr.push(0);
+        j = j + 1;
+    }
+    let i = 1;
+    while i <= m {
+        curr[0] = i;
+        j = 1;
+        while j <= n {
+            let cost = 1;
+            if s1[i - 1] == s2[j - 1] {
+                cost = 0;
+            }
+            curr[j] = min3(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+            j = j + 1;
+        }
+        let tmp = prev;
+        prev = curr;
+        curr = tmp;
+        i = i + 1;
+    }
+    return prev[n];
+}
+
+fn main() {
+    let words = [
+    "spid3r_bytecode_interpreter_kernel_01",
+    "spid3r_llvm_orc_v2_lljit_backend_02",
+    "deterministic_reference_counting_gc_03",
+    "monomorphic_inline_cache_dispatch_04",
+    "unboxed_dense_integer_vector_storage",
+    "string_character_indexing_utf8_ascii",
+    "loop_invariant_code_motion_bounds_chk",
+    "wagner_fischer_dynamic_programming_dp",
+    "incremental_cycle_collector_yamgc_v3",
+    "interprocedural_escape_analysis_pass",
+    "cross_engine_differential_parity_test",
+    "startup_baseline_calibration_harness",
+    "peak_working_set_memory_footprint_mb",
+    "speculative_guarded_deopt_safepoint",
+    "self_hosted_fixed_point_stage2_build",
+    "enterprise_runtime_throughput_target",
+    ];
+    let total = 0;
+    let i = 0;
+    let count = words.len();
+    while i < count {
+        let j = i + 1;
+        while j < count {
+            total = total + levenshtein(words[i], words[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    println(total);
+    return 0;
+}

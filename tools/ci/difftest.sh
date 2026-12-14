@@ -42,8 +42,40 @@ for f in examples/*.matrix; do
     timeout $TMO "$BIN" check "$f" </dev/null >/dev/null 2>&1 || { echo "CHECK FAIL: $base"; fail=1; }
   fi
 done
+for f in benchmarks/spid3r/kernels/*.matrix; do
+  [ -e "$f" ] || continue
+  base=$(basename "$f" .matrix)
+  echo "  ... kernel/$base"
+  timeout $TMO "$BIN" run --engine tree "$f" </dev/null > "$OUT/k_${base}.tree" 2>&1
+  tcode=$?
+  timeout $TMO "$BIN" run --engine vm --jit=off "$f" </dev/null > "$OUT/k_${base}.vmoff" 2>&1
+  voffcode=$?
+  timeout $TMO "$BIN" run --engine vm --jit=auto "$f" </dev/null > "$OUT/k_${base}.vmauto" 2>&1
+  vautocode=$?
+  mcpath="$OUT/k_${base}.matrixc"
+  timeout $TMO "$BIN" compile "$f" -o "$mcpath" </dev/null >/dev/null 2>&1
+  timeout $TMO "$BIN" exec "$mcpath" </dev/null > "$OUT/k_${base}.exec" 2>&1
+  ecode=$?
+  rm -f "$mcpath"
+  [ "$tcode" = 124 ] && { echo "TIMEOUT tree kernel/$base"; fail=1; }
+  [ "$voffcode" = 124 ] && { echo "TIMEOUT vm-off kernel/$base"; fail=1; }
+  [ "$vautocode" = 124 ] && { echo "TIMEOUT vm-auto kernel/$base"; fail=1; }
+  [ "$ecode" = 124 ] && { echo "TIMEOUT exec kernel/$base"; fail=1; }
+  if ! diff -q "$OUT/k_${base}.tree" "$OUT/k_${base}.vmoff" >/dev/null; then
+    echo "DIFF tree<->vm-off : kernel/$base (tree_exit=$tcode vmoff_exit=$voffcode)"
+    fail=1
+  fi
+  if ! diff -q "$OUT/k_${base}.tree" "$OUT/k_${base}.vmauto" >/dev/null; then
+    echo "DIFF tree<->vm-auto : kernel/$base (tree_exit=$tcode vmauto_exit=$vautocode)"
+    fail=1
+  fi
+  if ! diff -q "$OUT/k_${base}.tree" "$OUT/k_${base}.exec" >/dev/null; then
+    echo "DIFF tree<->exec : kernel/$base (exec_exit=$ecode)"
+    fail=1
+  fi
+done
 if [ "$fail" -eq 0 ]; then
-  echo "ALL EXAMPLES MATCH (tree == vm == exec)"
+  echo "ALL EXAMPLES MATCH (tree == vm == exec; + kernels verified)"
 else
   echo "FAILURES DETECTED"
 fi

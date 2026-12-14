@@ -29,14 +29,15 @@ CLI can never disagree about whether a file is correct.
 | `initialized` | ← client | Accepted, no reply |
 | `shutdown` / `exit` | ← client | `exit` returns 0 only when `shutdown` was called first |
 | `textDocument/didOpen` | ← client | Publishes diagnostics |
-| `textDocument/didChange` | ← client | Full-document sync; republishes diagnostics |
-| `textDocument/didClose` | ← client | Clears diagnostics for that file |
+| `textDocument/didChange` | ← client | Full-document sync (skips re-analysis when `content_hash` + text unchanged); republishes diagnostics |
+| `textDocument/didClose` | ← client | Frees open AST/tokens/comments and clears diagnostics while retaining compact `ExportSig` index |
 | `textDocument/hover` | → client | Kind, signature, and doc comment of the declaration under the cursor |
 | `textDocument/definition` | → client | `Location[]` of the declaration |
 | `textDocument/references` | → client | `Location[]` of all references to the symbol under the cursor |
 | `textDocument/rename` | → client | `WorkspaceEdit` renaming symbol across document references |
 | `textDocument/documentSymbol` | → client | Outline tree: functions, classes (with methods and fields), interfaces, enums (with variants), `let`/`const` |
-| `textDocument/completion` | → client | Every symbol in the file plus the keyword list |
+| `textDocument/completion` | → client | Symbols in the file, workspace exported declarations, and the keyword list |
+| `workspace/symbol` | → client | `SymbolInformation[]` queried across content-hashed `WorkspaceIndex` export signatures |
 | `textDocument/formatting` | → client | One whole-document `TextEdit`, from the same formatter as `spid3r fmt` |
 | `textDocument/semanticTokens/full` | → client | Delta-encoded tokens over the whole file (legend below) |
 | `textDocument/codeAction` | → client | Quick fixes for the diagnostics under the cursor |
@@ -121,8 +122,7 @@ covering diagnostics, hover, definition, symbols, completion, and formatting.
 
 - Incremental (`textDocumentSync` kinds 2/3) sync, and range-based semantic
   tokens (`semanticTokens/range`) — tokens are computed for the whole file.
-- Cross-file navigation, workspace symbols, `signatureHelp`, `inlayHint`, the
-  `debug` adapter (DAP).
+- Cross-file go-to-definition / find-references (workspace symbols use a lightweight top-level `ExportSig` cache without cross-file semantic linking), and `textDocument/rangeFormatting`.
 - `window/logMessage` / telemetry: the server is silent unless it is answering
   a request or publishing diagnostics.
 

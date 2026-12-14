@@ -15,7 +15,7 @@ use crate::value::{MapKey, NativeCtx, Value};
 const MAX_DEPTH: usize = 128;
 
 fn entries_of(m: &crate::value::Ref<MapData>) -> Vec<(MapKey, Value)> {
-    crate::value::lock_ref(m).entries.clone()
+    crate::value::lock_ref(m).clone_entries()
 }
 
 fn build_map(pairs: Vec<(MapKey, Value)>) -> Value {

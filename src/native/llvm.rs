@@ -387,14 +387,7 @@ pub fn emit_object_with_profile(
         EmitProfile::Kernel => (RelocMode::Static, CodeModel::Kernel),
     };
     let tm: TargetMachine = target
-        .create_target_machine(
-            &triple_val,
-            &cpu,
-            &features,
-            level,
-            reloc,
-            code_model,
-        )
+        .create_target_machine(&triple_val, &cpu, &features, level, reloc, code_model)
         .ok_or_else(|| format!("cannot create a target machine for '{triple}'"))?;
     module.set_triple(&triple_val);
     module.set_data_layout(&tm.get_target_data().get_data_layout());
@@ -428,7 +421,7 @@ pub mod orc {
     use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
     use std::ptr;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
     type Opaque = *mut c_void;
     type LLVMErrorRef = Opaque;
@@ -450,25 +443,10 @@ pub mod orc {
     type LLVMOrcJITTargetMachineBuilderRef = Opaque;
     type LLVMOrcExecutorAddress = u64;
 
-    /// Execution status returned by a Tier-1 JIT-compiled function.
-    pub const JIT_STATUS_RETURN: u64 = 0;
-    pub const JIT_STATUS_DEOPT: u64 = 1;
-
-    /// Tagged scalar encoding across the Tier-1 JIT ABI boundary.
-    pub const JIT_TAG_NULL: i64 = 0;
-    pub const JIT_TAG_BOOL: i64 = 1;
-    pub const JIT_TAG_INT: i64 = 2;
-    pub const JIT_TAG_FLOAT: i64 = 3;
-
-    /// Fixed-layout result written by every Tier-1 JIT entry function.
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Default)]
-    pub struct JitExecResult {
-        pub status: u64,
-        pub ret_tag: i64,
-        pub ret_bits: i64,
-        pub deopt_id: u64,
-    }
+    pub use crate::vm::jit::{
+        JitExecResult, JIT_STATUS_DEOPT, JIT_STATUS_RETURN, JIT_TAG_BOOL, JIT_TAG_FLOAT,
+        JIT_TAG_INT, JIT_TAG_NULL,
+    };
 
     /// Standard Tier-1 JIT entry signature:
     /// `(in_tags, in_vals, out_tags, out_vals, poll_ptr, poll_limit, depth, max_depth, out_res)`.
@@ -544,6 +522,7 @@ pub mod orc {
 
         fn LLVMVoidTypeInContext(ctx: LLVMContextRef) -> LLVMTypeRef;
         fn LLVMInt1TypeInContext(ctx: LLVMContextRef) -> LLVMTypeRef;
+        fn LLVMInt8TypeInContext(ctx: LLVMContextRef) -> LLVMTypeRef;
         fn LLVMInt64TypeInContext(ctx: LLVMContextRef) -> LLVMTypeRef;
         fn LLVMDoubleTypeInContext(ctx: LLVMContextRef) -> LLVMTypeRef;
         fn LLVMPointerTypeInContext(ctx: LLVMContextRef, address_space: c_uint) -> LLVMTypeRef;
@@ -661,6 +640,25 @@ pub mod orc {
             b: LLVMBuilderRef,
             lhs: LLVMValueRef,
             rhs: LLVMValueRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildLShr(
+            b: LLVMBuilderRef,
+            lhs: LLVMValueRef,
+            rhs: LLVMValueRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildIntToPtr(
+            b: LLVMBuilderRef,
+            val: LLVMValueRef,
+            dest_ty: LLVMTypeRef,
+            name: *const c_char,
+        ) -> LLVMValueRef;
+        fn LLVMBuildSelect(
+            b: LLVMBuilderRef,
+            if_val: LLVMValueRef,
+            then_val: LLVMValueRef,
+            else_val: LLVMValueRef,
             name: *const c_char,
         ) -> LLVMValueRef;
 
@@ -829,6 +827,19 @@ pub mod orc {
     static LLVM_DLL_READY: OnceLock<Result<(), String>> = OnceLock::new();
 
     /// Probe whether `LLVM-C.dll` (Windows) / linked LLVM 23 shared library
+    /// (Unix/macOS) is already loaded in this process without triggering `LoadLibraryW` (`P3-3`).
+    pub fn is_llvm_loaded() -> bool {
+        #[cfg(windows)]
+        {
+            LLVM_DLL_READY.get().is_some_and(|r| r.is_ok())
+        }
+        #[cfg(not(windows))]
+        {
+            ORC_SESSION.get().is_some_and(|r| r.is_ok())
+        }
+    }
+
+    /// Probe whether `LLVM-C.dll` (Windows) / linked LLVM 23 shared library
     /// (Unix/macOS) is loadable in this process. Never called when `--jit=off`,
     /// preserving zero cold-start overhead.
     pub fn is_available() -> bool {
@@ -887,6 +898,8 @@ pub mod orc {
         main_jd: LLVMOrcJITDylibRef,
         tm: LLVMTargetMachineRef,
         used_bytes: usize,
+        lru: Vec<Weak<OrcJitFn>>,
+        evictions: u64,
     }
 
     // SAFETY: `OrcSession` is stored inside a process-wide `Mutex<OrcSession>` so
@@ -895,6 +908,18 @@ pub mod orc {
 
     static ORC_SESSION: OnceLock<Result<Mutex<OrcSession>, String>> = OnceLock::new();
     static NEXT_SYMBOL_ID: AtomicU64 = AtomicU64::new(1);
+    static LRU_CLOCK: AtomicU64 = AtomicU64::new(1);
+
+    /// Return current ORC code cache `(used_bytes, eviction_count)` (`P3-5`).
+    pub fn cache_stats() -> (usize, u64) {
+        let Some(Ok(sess_lock)) = ORC_SESSION.get() else {
+            return (0, 0);
+        };
+        match sess_lock.lock() {
+            Ok(sess) => (sess.used_bytes, sess.evictions),
+            Err(_) => (0, 0),
+        }
+    }
 
     fn get_session() -> Result<&'static Mutex<OrcSession>, String> {
         ensure_llvm_loaded()?;
@@ -972,54 +997,73 @@ pub mod orc {
                     main_jd,
                     tm,
                     used_bytes: 0,
+                    lru: Vec::new(),
+                    evictions: 0,
                 }))
             }
         });
         res.as_ref().map_err(|e| e.clone())
     }
 
-    /// A live Tier-1 JIT-compiled native function backed by an ORC v2
-    /// `ResourceTracker`. Dropping the last `Arc<OrcJitFn>` removes and releases
-    /// its JITted code cleanly and returns its budget to `code_cache_mb`.
-    pub struct OrcJitFn {
+    struct OrcCodeSlot {
         addr: LLVMOrcExecutorAddress,
         rt: LLVMOrcResourceTrackerRef,
         est_bytes: usize,
     }
 
+    /// A live Tier-1 JIT-compiled native function backed by an ORC v2
+    /// `ResourceTracker`. Dropping the last `Arc<OrcJitFn>` or evicting via
+    /// LRU removes and releases its JITted code cleanly and returns its budget
+    /// to `code_cache_mb` (`P3-5`).
+    pub struct OrcJitFn {
+        id: u64,
+        slot: RwLock<Option<OrcCodeSlot>>,
+        last_used: AtomicU64,
+    }
+
     // SAFETY: Compiled machine code emitted by ORC v2 is read-only executable
-    // memory once materialized, and `Drop` synchronizes teardown under `ORC_SESSION`.
+    // memory while `slot` holds `Some`, and `RwLock`/`ORC_SESSION` synchronize eviction & teardown.
     unsafe impl Send for OrcJitFn {}
-    // SAFETY: Concurrent callers read the same immutable JIT machine code with
-    // disjoint per-call stack buffers.
+    // SAFETY: Concurrent callers acquire a shared `RwLock` read lock over `slot` and
+    // execute immutable native code with disjoint stack buffers.
     unsafe impl Sync for OrcJitFn {}
 
     impl std::fmt::Debug for OrcJitFn {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let (addr, est_bytes) = self
+                .slot
+                .try_read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|c| (c.addr, c.est_bytes)))
+                .unwrap_or((0, 0));
             f.debug_struct("OrcJitFn")
-                .field("addr", &format_args!("0x{:x}", self.addr))
-                .field("est_bytes", &self.est_bytes)
+                .field("id", &self.id)
+                .field("addr", &format_args!("0x{:x}", addr))
+                .field("est_bytes", &est_bytes)
                 .finish()
         }
     }
 
     impl Drop for OrcJitFn {
         fn drop(&mut self) {
-            if self.rt.is_null() {
+            let Some(code) = self.slot.get_mut().ok().and_then(|s| s.take()) else {
+                return;
+            };
+            if code.rt.is_null() {
                 return;
             }
             if let Ok(sess_lock) = get_session() {
                 if let Ok(mut sess) = sess_lock.lock() {
-                    // SAFETY: `self.rt` is owned exclusively by this `OrcJitFn` and
+                    // SAFETY: `code.rt` is owned exclusively by this `OrcJitFn` and
                     // was created on `sess.main_jd`; removing + releasing it frees the
                     // JITted machine code cleanly once the last `Arc<OrcJitFn>` drops.
                     unsafe {
-                        let err = LLVMOrcResourceTrackerRemove(self.rt);
+                        let err = LLVMOrcResourceTrackerRemove(code.rt);
                         let _ = take_llvm_error(err);
-                        LLVMOrcReleaseResourceTracker(self.rt);
+                        LLVMOrcReleaseResourceTracker(code.rt);
                     }
-                    sess.used_bytes = sess.used_bytes.saturating_sub(self.est_bytes);
-                    self.rt = ptr::null_mut();
+                    sess.used_bytes = sess.used_bytes.saturating_sub(code.est_bytes);
+                    crate::vm::jit::record_jit_cache_stats(sess.used_bytes, sess.evictions);
                 }
             }
         }
@@ -1041,13 +1085,29 @@ pub mod orc {
             depth: u64,
             max_depth: u64,
         ) -> JitExecResult {
+            let Ok(guard) = self.slot.read() else {
+                return JitExecResult {
+                    status: JIT_STATUS_DEOPT,
+                    deopt_id: u64::MAX,
+                    ..JitExecResult::default()
+                };
+            };
+            let Some(ref code) = *guard else {
+                return JitExecResult {
+                    status: JIT_STATUS_DEOPT,
+                    deopt_id: u64::MAX,
+                    ..JitExecResult::default()
+                };
+            };
+            self.last_used
+                .store(LRU_CLOCK.load(Ordering::Relaxed), Ordering::Relaxed);
             let mut res = JitExecResult::default();
-            // SAFETY: `self.addr` was resolved from LLVM ORC v2 for a verified IR
-            // function with the exact `JitEntryFn` C ABI signature; `self.rt` keeps
-            // the executable memory alive for the entire lifetime of `&self`, and all
-            // slice pointers are valid for the exact slot counts encoded at compile time.
+            // SAFETY: `code.addr` was resolved from LLVM ORC v2 for a verified IR
+            // function with the exact `JitEntryFn` C ABI signature; holding `guard`
+            // keeps `code.rt` alive across this call, and all slice pointers are valid
+            // for the exact slot counts encoded at compile time.
             unsafe {
-                let func: JitEntryFn = std::mem::transmute(self.addr as usize);
+                let func: JitEntryFn = std::mem::transmute(code.addr as usize);
                 func(
                     in_tags.as_ptr(),
                     in_vals.as_ptr(),
@@ -1073,6 +1133,7 @@ pub mod orc {
         builder: LLVMBuilderRef,
         ty_void: LLVMTypeRef,
         ty_i1: LLVMTypeRef,
+        ty_i8: LLVMTypeRef,
         ty_i64: LLVMTypeRef,
         ty_f64: LLVMTypeRef,
         ty_ptr: LLVMTypeRef,
@@ -1125,6 +1186,7 @@ pub mod orc {
                 }
                 let ty_void = LLVMVoidTypeInContext(ctx);
                 let ty_i1 = LLVMInt1TypeInContext(ctx);
+                let ty_i8 = LLVMInt8TypeInContext(ctx);
                 let ty_i64 = LLVMInt64TypeInContext(ctx);
                 let ty_f64 = LLVMDoubleTypeInContext(ctx);
                 let ty_ptr = LLVMPointerTypeInContext(ctx, 0);
@@ -1136,6 +1198,7 @@ pub mod orc {
                     builder,
                     ty_void,
                     ty_i1,
+                    ty_i8,
                     ty_i64,
                     ty_f64,
                     ty_ptr,
@@ -1277,6 +1340,68 @@ pub mod orc {
                     base_ptr.0,
                     &mut idx_val,
                     1,
+                    c"".as_ptr(),
+                ))
+            }
+        }
+        pub fn gep_i64_dyn(&self, base_ptr: IrVal, idx: IrVal) -> IrVal {
+            let mut idx_val = idx.0;
+            // SAFETY: `base_ptr` is an i64 element pointer and `idx` is a bounds-checked i64 offset.
+            unsafe {
+                IrVal(LLVMBuildInBoundsGEP2(
+                    self.builder,
+                    self.ty_i64,
+                    base_ptr.0,
+                    &mut idx_val,
+                    1,
+                    c"".as_ptr(),
+                ))
+            }
+        }
+        pub fn gep_i8_dyn(&self, base_ptr: IrVal, idx: IrVal) -> IrVal {
+            let mut idx_val = idx.0;
+            // SAFETY: `base_ptr` is an i8 byte pointer and `idx` is a bounds-checked i64 offset.
+            unsafe {
+                IrVal(LLVMBuildInBoundsGEP2(
+                    self.builder,
+                    self.ty_i8,
+                    base_ptr.0,
+                    &mut idx_val,
+                    1,
+                    c"".as_ptr(),
+                ))
+            }
+        }
+        pub fn load_i8_zext_i64(&self, ptr: IrVal) -> IrVal {
+            // SAFETY: `ptr` is a bounds-checked i8 pointer in `self.ctx`.
+            unsafe {
+                let b = LLVMBuildLoad2(self.builder, self.ty_i8, ptr.0, c"".as_ptr());
+                IrVal(LLVMBuildZExt(self.builder, b, self.ty_i64, c"".as_ptr()))
+            }
+        }
+        pub fn inttoptr(&self, val: IrVal) -> IrVal {
+            // SAFETY: `val` is a host pointer encoded as i64 in `self.ctx`.
+            unsafe {
+                IrVal(LLVMBuildIntToPtr(
+                    self.builder,
+                    val.0,
+                    self.ty_ptr,
+                    c"".as_ptr(),
+                ))
+            }
+        }
+        pub fn lshr(&self, a: IrVal, b: IrVal) -> IrVal {
+            // SAFETY: Caller guards `0 <= b < 64` prior to `lshr`.
+            unsafe { IrVal(LLVMBuildLShr(self.builder, a.0, b.0, c"".as_ptr())) }
+        }
+        pub fn select(&self, cond: IrVal, t: IrVal, f: IrVal) -> IrVal {
+            // SAFETY: `cond` is i1 and `t`/`f` have matching types in `self.ctx`.
+            unsafe {
+                IrVal(LLVMBuildSelect(
+                    self.builder,
+                    cond.0,
+                    t.0,
+                    f.0,
                     c"".as_ptr(),
                 ))
             }
@@ -1513,16 +1638,28 @@ pub mod orc {
         }
     }
 
-    /// Build, verify, optimize (`function(mem2reg,instcombine,simplifycfg,gvn)`),
-    /// and materialize one Tier-1 JIT function into LLVM 23 ORC v2 LLJIT.
+    /// Build, verify, optimize (`default<O1>`), and materialize one Tier-1 JIT
+    /// function into LLVM 23 ORC v2 LLJIT, enforcing LRU eviction at `code_cache_mb`.
     pub fn compile_module(
         base_name: &str,
         est_bytes: usize,
         code_cache_mb: usize,
         build: impl FnOnce(&mut OrcIrBuilder, &str) -> Result<(), String>,
     ) -> Result<Arc<OrcJitFn>, String> {
-        let sess_lock = get_session()?;
         let cap_bytes = code_cache_mb.max(1).saturating_mul(1024 * 1024);
+        compile_module_with_cap_bytes(base_name, est_bytes, cap_bytes, build)
+    }
+
+    /// Build, verify, optimize (`default<O1>`), and materialize one Tier-1 JIT
+    /// function with an explicit byte cap for LRU `LLVMOrcResourceTracker` eviction (`P3-5`).
+    pub fn compile_module_with_cap_bytes(
+        base_name: &str,
+        est_bytes: usize,
+        cap_bytes: usize,
+        build: impl FnOnce(&mut OrcIrBuilder, &str) -> Result<(), String>,
+    ) -> Result<Arc<OrcJitFn>, String> {
+        let sess_lock = get_session()?;
+        let cap_bytes = cap_bytes.max(1);
         let id = NEXT_SYMBOL_ID.fetch_add(1, Ordering::Relaxed);
         let sym_name = format!("__spid3r_jit_{id}");
         let mod_name = format!("jit_{base_name}_{id}");
@@ -1558,23 +1695,56 @@ pub mod orc {
         let mut sess = sess_lock
             .lock()
             .map_err(|_| "ORC session mutex poisoned".to_string())?;
+        // Prune dropped entries and evict LRU idle modules until within `cap_bytes` (`P3-5`).
+        sess.lru.retain(|w| w.strong_count() > 0);
+        while sess.used_bytes.saturating_add(est_bytes) > cap_bytes {
+            let mut victim_pos: Option<usize> = None;
+            let mut oldest_ts = u64::MAX;
+            for (idx, w) in sess.lru.iter().enumerate() {
+                let Some(arc) = w.upgrade() else {
+                    continue;
+                };
+                let ts = arc.last_used.load(Ordering::Relaxed);
+                if ts <= oldest_ts && arc.slot.try_read().map(|g| g.is_some()).unwrap_or(false) {
+                    oldest_ts = ts;
+                    victim_pos = Some(idx);
+                }
+            }
+            let Some(pos) = victim_pos else {
+                break;
+            };
+            let weak = sess.lru.swap_remove(pos);
+            let Some(victim_arc) = weak.upgrade() else {
+                continue;
+            };
+            let Ok(mut write_guard) = victim_arc.slot.try_write() else {
+                continue;
+            };
+            let Some(code) = write_guard.take() else {
+                continue;
+            };
+            if !code.rt.is_null() {
+                // SAFETY: `code.rt` belongs to `sess.main_jd` and `write_guard`
+                // guarantees no concurrent `OrcJitFn::call` holds a read lock on it.
+                unsafe {
+                    let err = LLVMOrcResourceTrackerRemove(code.rt);
+                    let _ = take_llvm_error(err);
+                    LLVMOrcReleaseResourceTracker(code.rt);
+                }
+            }
+            sess.used_bytes = sess.used_bytes.saturating_sub(code.est_bytes);
+            sess.evictions += 1;
+            crate::vm::jit::record_jit_cache_stats(sess.used_bytes, sess.evictions);
+        }
         if sess.used_bytes.saturating_add(est_bytes) > cap_bytes {
             return Err("JIT code cache limit reached".to_string());
         }
 
-        // Run the lightweight ~1 ms Tier-1 pass pipeline verified in Spike S1.
-        // J1: use `instcombine<no-verify-fixpoint>` so LLVM 23 never calls
-        // `report_fatal_error` on non-convergent checked-overflow/modulo IR.
+        // Run fast `default<O1>` Tier-1 pass pipeline (`P3-5`).
         // SAFETY: `ir.module` is verified and `sess.tm` is valid under the session lock.
         let pass_err = unsafe {
             let opts = LLVMCreatePassBuilderOptions();
-            let err = LLVMRunPasses(
-                ir.module,
-                c"function(mem2reg),cgscc(inline),function(mem2reg,instcombine<no-verify-fixpoint>,simplifycfg,gvn)"
-                    .as_ptr(),
-                sess.tm,
-                opts,
-            );
+            let err = LLVMRunPasses(ir.module, c"default<O1>".as_ptr(), sess.tm, opts);
             LLVMDisposePassBuilderOptions(opts);
             take_llvm_error(err)
         };
@@ -1621,11 +1791,19 @@ pub mod orc {
                 return Err("LLVMOrcLLJITLookup returned zero address".to_string());
             }
             sess.used_bytes = sess.used_bytes.saturating_add(est_bytes);
-            Ok(Arc::new(OrcJitFn {
-                addr,
-                rt,
-                est_bytes,
-            }))
+            crate::vm::jit::record_jit_cache_stats(sess.used_bytes, sess.evictions);
+            let clock = LRU_CLOCK.fetch_add(1, Ordering::Relaxed);
+            let fn_arc = Arc::new(OrcJitFn {
+                id,
+                slot: RwLock::new(Some(OrcCodeSlot {
+                    addr,
+                    rt,
+                    est_bytes,
+                })),
+                last_used: AtomicU64::new(clock),
+            });
+            sess.lru.push(Arc::downgrade(&fn_arc));
+            Ok(fn_arc)
         }
     }
 }
@@ -1694,5 +1872,84 @@ mod tests {
         assert_eq!(res.status, super::orc::JIT_STATUS_RETURN);
         assert_eq!(res.ret_tag, super::orc::JIT_TAG_INT);
         assert_eq!(res.ret_bits, 42);
+    }
+
+    #[test]
+    fn orc_lljit_lru_eviction_reclaims_tracker_and_deopts_cleanly() {
+        if !super::orc::is_available() {
+            return;
+        }
+        let build_add = |add_k: i64| {
+            move |b: &mut super::orc::OrcIrBuilder, sym: &str| {
+                let ptr_ty = b.ty_ptr();
+                let i64_ty = b.ty_i64();
+                let fty = b.fn_type(
+                    b.ty_void(),
+                    &[
+                        ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, i64_ty, i64_ty, i64_ty, ptr_ty,
+                    ],
+                );
+                let f = b.add_function(sym, fty);
+                let entry = b.append_block(f, "entry");
+                b.position_at_end(entry);
+                let in_vals = b.get_param(f, 1);
+                let out_res = b.get_param(f, 8);
+                let x = b.load_i64(b.gep_i64(in_vals, 0));
+                let sum = b.add(x, b.const_i64(add_k));
+                b.store(
+                    b.const_i64(super::orc::JIT_STATUS_RETURN as i64),
+                    b.gep_i64(out_res, 0),
+                );
+                b.store(b.const_i64(super::orc::JIT_TAG_INT), b.gep_i64(out_res, 1));
+                b.store(sum, b.gep_i64(out_res, 2));
+                b.store(b.const_i64(0), b.gep_i64(out_res, 3));
+                b.ret_void();
+                Ok(())
+            }
+        };
+
+        let f1 = super::orc::compile_module_with_cap_bytes("lru1", 8192, 12288, build_add(10))
+            .expect("first LRU module compiles");
+        let (_, ev0) = super::orc::cache_stats();
+        let f2 = super::orc::compile_module_with_cap_bytes("lru2", 8192, 12288, build_add(20))
+            .expect("second LRU module evicts oldest and compiles");
+        let (used_after, ev1) = super::orc::cache_stats();
+        assert!(
+            ev1 > ev0,
+            "expected LRU eviction (before={ev0}, after={ev1})"
+        );
+        assert!(
+            used_after >= 8192,
+            "expected live byte tracking after eviction, got {used_after}"
+        );
+
+        let mut out_tags = [0i64; 4];
+        let mut out_vals = [0i64; 4];
+        let mut poll = 0u64;
+        let r1 = f1.call(
+            &[super::orc::JIT_TAG_INT],
+            &[1],
+            &mut out_tags,
+            &mut out_vals,
+            &mut poll,
+            1000,
+            0,
+            1000,
+        );
+        assert_eq!(r1.status, super::orc::JIT_STATUS_DEOPT);
+        assert_eq!(r1.deopt_id, u64::MAX);
+
+        let r2 = f2.call(
+            &[super::orc::JIT_TAG_INT],
+            &[1],
+            &mut out_tags,
+            &mut out_vals,
+            &mut poll,
+            1000,
+            0,
+            1000,
+        );
+        assert_eq!(r2.status, super::orc::JIT_STATUS_RETURN);
+        assert_eq!(r2.ret_bits, 21);
     }
 }

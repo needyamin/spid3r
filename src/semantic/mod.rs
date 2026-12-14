@@ -3856,6 +3856,9 @@ impl Checker {
                 self.loop_depth += 1;
                 self.push_narrowed_layer(&true_map);
                 let r = self.check_block(body);
+                if r.is_ok() {
+                    self.check_loop_perf_advisory(cond, body, None);
+                }
                 self.pop_narrowed_layer();
                 self.loop_depth -= 1;
                 r
@@ -3968,6 +3971,9 @@ impl Checker {
                 self.loop_depth += 1;
                 let r = self.check_stmts(&body.stmts);
                 self.loop_depth -= 1;
+                if r.is_ok() {
+                    self.check_loop_perf_advisory(cond, body, Some(post));
+                }
                 self.pop_scope();
                 r
             }
@@ -6549,6 +6555,381 @@ impl Checker {
         }
         Ok(())
     }
+
+    /// Performance advisory lint (`P6-3`, `Lint::UnhoistedLoopWork`):
+    /// warns on invariant `a[idx]` read-modify-write inside a loop and repeated
+    /// `len(invariant_str)` inside a loop condition.
+    fn check_loop_perf_advisory(&mut self, cond: &Expr, body: &Block, post: Option<&Expr>) {
+        if body.stmts.is_empty() {
+            return;
+        }
+        let mut mutated: HashSet<String> = HashSet::new();
+        collect_loop_mutations_expr(cond, &mut mutated);
+        if let Some(p) = post {
+            collect_loop_mutations_expr(p, &mut mutated);
+        }
+        collect_loop_mutations_block(body, &mut mutated);
+
+        if let Some((span, arr, idx)) = find_unhoisted_index_rmw(body, &mutated) {
+            self.warnings.push(Diagnostic::warning(
+                Lint::UnhoistedLoopWork,
+                span,
+                format!(
+                    "unhoisted loop indexing '{arr}[{idx}]': both '{arr}' and '{idx}' are loop-invariant; \
+                     hoist '{arr}[{idx}]' into a local accumulator before the loop"
+                ),
+            ));
+        }
+
+        if let Some((span, name)) = self.find_invariant_str_len_in_cond(cond, &mutated) {
+            self.warnings.push(Diagnostic::warning(
+                Lint::UnhoistedLoopWork,
+                span,
+                format!(
+                    "repeated 'len({name})' on invariant string '{name}' in loop condition; \
+                     hoist 'let n = len({name});' before the loop"
+                ),
+            ));
+        }
+    }
+
+    fn find_invariant_str_len_in_cond(
+        &self,
+        e: &Expr,
+        mutated: &HashSet<String>,
+    ) -> Option<(Span, String)> {
+        match e {
+            Expr::Call {
+                callee, args, span, ..
+            } => {
+                if let Expr::Ident(fn_name, _) = callee.as_ref() {
+                    if fn_name == "len" && args.len() == 1 {
+                        if let Expr::Ident(arg_name, _) = &args[0] {
+                            if !mutated.contains(arg_name)
+                                && matches!(self.type_of(&args[0]), Ty::Str)
+                            {
+                                return Some((span.clone(), arg_name.clone()));
+                            }
+                        }
+                    }
+                }
+                self.find_invariant_str_len_in_cond(callee, mutated)
+                    .or_else(|| {
+                        args.iter()
+                            .find_map(|a| self.find_invariant_str_len_in_cond(a, mutated))
+                    })
+            }
+            Expr::Unary { expr, .. } | Expr::Await(expr, _) | Expr::Propagate(expr, _) => {
+                self.find_invariant_str_len_in_cond(expr, mutated)
+            }
+            Expr::Binary { l, r, .. }
+            | Expr::Logical { l, r, .. }
+            | Expr::Coalesce { l, r, .. } => self
+                .find_invariant_str_len_in_cond(l, mutated)
+                .or_else(|| self.find_invariant_str_len_in_cond(r, mutated)),
+            Expr::Index { object, index, .. } => self
+                .find_invariant_str_len_in_cond(object, mutated)
+                .or_else(|| self.find_invariant_str_len_in_cond(index, mutated)),
+            Expr::Field { object, .. } | Expr::OptField { object, .. } => {
+                self.find_invariant_str_len_in_cond(object, mutated)
+            }
+            Expr::Method { object, args, .. } => self
+                .find_invariant_str_len_in_cond(object, mutated)
+                .or_else(|| {
+                    args.iter()
+                        .find_map(|a| self.find_invariant_str_len_in_cond(a, mutated))
+                }),
+            _ => None,
+        }
+    }
+}
+
+fn collect_loop_mutations_block(b: &Block, out: &mut HashSet<String>) {
+    for s in &b.stmts {
+        collect_loop_mutations_stmt(s, out);
+    }
+}
+
+fn collect_loop_mutations_stmt(s: &Stmt, out: &mut HashSet<String>) {
+    match s {
+        Stmt::Let { name, value, .. } => {
+            out.insert(name.clone());
+            if let Some(v) = value {
+                collect_loop_mutations_expr(v, out);
+            }
+        }
+        Stmt::Const { value, .. } => collect_loop_mutations_expr(value, out),
+        Stmt::LetTuple { names, value, .. } => {
+            for n in names {
+                out.insert(n.clone());
+            }
+            collect_loop_mutations_expr(value, out);
+        }
+        Stmt::If {
+            cond,
+            then,
+            elifs,
+            els,
+            ..
+        } => {
+            collect_loop_mutations_expr(cond, out);
+            collect_loop_mutations_block(then, out);
+            for (c, blk) in elifs {
+                collect_loop_mutations_expr(c, out);
+                collect_loop_mutations_block(blk, out);
+            }
+            if let Some(blk) = els {
+                collect_loop_mutations_block(blk, out);
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            collect_loop_mutations_expr(cond, out);
+            collect_loop_mutations_block(body, out);
+        }
+        Stmt::ForIn {
+            var,
+            var2,
+            iter,
+            body,
+            ..
+        } => {
+            out.insert(var.clone());
+            if let Some(v2) = var2 {
+                out.insert(v2.clone());
+            }
+            collect_loop_mutations_expr(iter, out);
+            collect_loop_mutations_block(body, out);
+        }
+        Stmt::ForC {
+            init,
+            cond,
+            post,
+            body,
+            ..
+        } => {
+            collect_loop_mutations_stmt(init, out);
+            collect_loop_mutations_expr(cond, out);
+            collect_loop_mutations_expr(post, out);
+            collect_loop_mutations_block(body, out);
+        }
+        Stmt::Block(b) => collect_loop_mutations_block(b, out),
+        Stmt::Try {
+            body,
+            catch,
+            finally,
+            ..
+        } => {
+            collect_loop_mutations_block(body, out);
+            if let Some(c) = catch {
+                out.insert(c.name.clone());
+                collect_loop_mutations_block(&c.body, out);
+            }
+            if let Some(fb) = finally {
+                collect_loop_mutations_block(fb, out);
+            }
+        }
+        Stmt::Expr(e) | Stmt::Throw { value: e, .. } | Stmt::Spawn { callable: e, .. } => {
+            collect_loop_mutations_expr(e, out)
+        }
+        Stmt::Yield { value, .. } => collect_loop_mutations_expr(value, out),
+        Stmt::Return { value: Some(e), .. } => collect_loop_mutations_expr(e, out),
+        Stmt::Fn(_) => {}
+        Stmt::Return { value: None, .. }
+        | Stmt::Import { .. }
+        | Stmt::Class(_)
+        | Stmt::Interface(_)
+        | Stmt::Enum(_)
+        | Stmt::Break { .. }
+        | Stmt::Continue { .. } => {}
+    }
+}
+
+fn collect_loop_mutations_expr(e: &Expr, out: &mut HashSet<String>) {
+    match e {
+        Expr::Assign { target, value, .. } => {
+            if let Expr::Ident(name, _) = target.as_ref() {
+                out.insert(name.clone());
+            } else if let Expr::Field { object, .. } = target.as_ref() {
+                if let Expr::Ident(name, _) = object.as_ref() {
+                    out.insert(name.clone());
+                }
+            }
+            collect_loop_mutations_expr(target, out);
+            collect_loop_mutations_expr(value, out);
+        }
+        Expr::Method {
+            object, name, args, ..
+        } => {
+            if matches!(
+                name.as_str(),
+                "push"
+                    | "pop"
+                    | "set"
+                    | "clear"
+                    | "remove"
+                    | "insert"
+                    | "sort"
+                    | "reverse"
+                    | "append"
+                    | "extend"
+            ) {
+                if let Expr::Ident(obj_name, _) = object.as_ref() {
+                    out.insert(obj_name.clone());
+                }
+            }
+            collect_loop_mutations_expr(object, out);
+            for a in args {
+                // Any bare container passed by reference to a call could be mutated.
+                if let Expr::Ident(arg_name, _) = a {
+                    out.insert(arg_name.clone());
+                }
+                collect_loop_mutations_expr(a, out);
+            }
+        }
+        Expr::Call { callee, args, .. } => {
+            collect_loop_mutations_expr(callee, out);
+            let is_len = matches!(callee.as_ref(), Expr::Ident(n, _) if n == "len");
+            for a in args {
+                if !is_len {
+                    if let Expr::Ident(arg_name, _) = a {
+                        out.insert(arg_name.clone());
+                    }
+                }
+                collect_loop_mutations_expr(a, out);
+            }
+        }
+        Expr::Unary { expr, .. } | Expr::Await(expr, _) | Expr::Propagate(expr, _) => {
+            collect_loop_mutations_expr(expr, out);
+        }
+        Expr::Binary { l, r, .. } | Expr::Logical { l, r, .. } | Expr::Coalesce { l, r, .. } => {
+            collect_loop_mutations_expr(l, out);
+            collect_loop_mutations_expr(r, out);
+        }
+        Expr::Index { object, index, .. } => {
+            collect_loop_mutations_expr(object, out);
+            collect_loop_mutations_expr(index, out);
+        }
+        Expr::Field { object, .. } | Expr::OptField { object, .. } => {
+            collect_loop_mutations_expr(object, out);
+        }
+        Expr::List(items, _) => {
+            for it in items {
+                collect_loop_mutations_expr(it, out);
+            }
+        }
+        Expr::New { args, .. } | Expr::SuperCall { args, .. } => {
+            for a in args {
+                collect_loop_mutations_expr(a, out);
+            }
+        }
+        Expr::NamedArg { value, .. } => collect_loop_mutations_expr(value, out),
+        Expr::Fn(_) => {}
+        _ => {}
+    }
+}
+
+fn expr_reads_ident_index(e: &Expr, arr: &str, idx: &str) -> bool {
+    match e {
+        Expr::Index { object, index, .. } => {
+            matches!(
+                (object.as_ref(), index.as_ref()),
+                (Expr::Ident(a, _), Expr::Ident(i, _)) if a == arr && i == idx
+            ) || expr_reads_ident_index(object, arr, idx)
+                || expr_reads_ident_index(index, arr, idx)
+        }
+        Expr::Unary { expr, .. } | Expr::Await(expr, _) | Expr::Propagate(expr, _) => {
+            expr_reads_ident_index(expr, arr, idx)
+        }
+        Expr::Binary { l, r, .. } | Expr::Logical { l, r, .. } | Expr::Coalesce { l, r, .. } => {
+            expr_reads_ident_index(l, arr, idx) || expr_reads_ident_index(r, arr, idx)
+        }
+        Expr::Call { callee, args, .. } => {
+            expr_reads_ident_index(callee, arr, idx)
+                || args.iter().any(|a| expr_reads_ident_index(a, arr, idx))
+        }
+        Expr::Method { object, args, .. } => {
+            expr_reads_ident_index(object, arr, idx)
+                || args.iter().any(|a| expr_reads_ident_index(a, arr, idx))
+        }
+        Expr::Field { object, .. } | Expr::OptField { object, .. } => {
+            expr_reads_ident_index(object, arr, idx)
+        }
+        _ => false,
+    }
+}
+
+fn find_unhoisted_index_rmw(
+    b: &Block,
+    mutated: &HashSet<String>,
+) -> Option<(Span, String, String)> {
+    for s in &b.stmts {
+        match s {
+            Stmt::Expr(Expr::Assign {
+                target,
+                op,
+                value,
+                span,
+            }) => {
+                if let Expr::Index { object, index, .. } = target.as_ref() {
+                    if let (Expr::Ident(arr, _), Expr::Ident(idx, _)) =
+                        (object.as_ref(), index.as_ref())
+                    {
+                        if !mutated.contains(arr) && !mutated.contains(idx) {
+                            let is_rmw = *op != crate::ast::AssignOp::Assign
+                                || expr_reads_ident_index(value, arr, idx);
+                            if is_rmw {
+                                return Some((span.clone(), arr.clone(), idx.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::If {
+                then, elifs, els, ..
+            } => {
+                if let Some(hit) = find_unhoisted_index_rmw(then, mutated) {
+                    return Some(hit);
+                }
+                for (_, blk) in elifs {
+                    if let Some(hit) = find_unhoisted_index_rmw(blk, mutated) {
+                        return Some(hit);
+                    }
+                }
+                if let Some(blk) = els {
+                    if let Some(hit) = find_unhoisted_index_rmw(blk, mutated) {
+                        return Some(hit);
+                    }
+                }
+            }
+            Stmt::Block(blk) => {
+                if let Some(hit) = find_unhoisted_index_rmw(blk, mutated) {
+                    return Some(hit);
+                }
+            }
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+                ..
+            } => {
+                if let Some(hit) = find_unhoisted_index_rmw(body, mutated) {
+                    return Some(hit);
+                }
+                if let Some(c) = catch {
+                    if let Some(hit) = find_unhoisted_index_rmw(&c.body, mutated) {
+                        return Some(hit);
+                    }
+                }
+                if let Some(fb) = finally {
+                    if let Some(hit) = find_unhoisted_index_rmw(fb, mutated) {
+                        return Some(hit);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]

@@ -625,7 +625,7 @@ mod host {
 
         if args.len() == 3 {
             if let Value::Map(opts) = &args[2] {
-                let entries = opts.lock().unwrap().entries.clone();
+                let entries = opts.lock().unwrap().clone_entries();
                 for (k, v) in entries {
                     match k.display().as_str() {
                         "hidden" => match v {
@@ -715,7 +715,7 @@ mod host {
                         },
                         "env" => match v {
                             Value::Map(em) => {
-                                let em_entries = em.lock().unwrap().entries.clone();
+                                let em_entries = em.lock().unwrap().clone_entries();
                                 for (ek, ev) in em_entries {
                                     let k_str = match ek {
                                         MapKey::Str(s) => s,

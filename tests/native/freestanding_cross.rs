@@ -195,12 +195,19 @@ fn yamos_p2_kernel_profile_and_target_tests() {
     let bytes = std::fs::read(&obj).expect("read kernel obj");
     assert_eq!(&bytes[0..4], b"\x7fELF", "expected ELF magic");
     assert_eq!(bytes[4], 2, "expected ELF64 class");
-    assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 62, "expected EM_X86_64");
+    assert_eq!(
+        u16::from_le_bytes([bytes[18], bytes[19]]),
+        62,
+        "expected EM_X86_64"
+    );
 
     for (tag, bad_code) in [
         ("list", "fn f() -> int { let a = [1, 2]; return len(a); }"),
         ("str", "fn f() -> int { let s = \"hi\"; return 1; }"),
-        ("fn", "fn f() -> int { let g = fn(x: int) -> int { return x; }; return g(1); }"),
+        (
+            "fn",
+            "fn f() -> int { let g = fn(x: int) -> int { return x; }; return g(1); }",
+        ),
     ] {
         let bad_src = dir.join(format!("bad_{tag}.matrix"));
         let bad_obj = dir.join(format!("bad_{tag}.o"));

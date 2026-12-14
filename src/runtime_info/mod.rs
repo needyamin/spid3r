@@ -462,6 +462,7 @@ fn collect_with(redact: bool, remote: bool) -> Vec<Section> {
 
     {
         let st = crate::native::rt::slab_alloc_stats();
+        let aot_heap = crate::native::rt::aot_heap_stats();
         let mut s = Section::new("AOT Memory");
         s.push(
             "Slab capacity",
@@ -475,6 +476,10 @@ fn collect_with(redact: bool, remote: bool) -> Vec<Section> {
             "Completed call allocs",
             st.completed_call_allocs.to_string(),
         );
+        s.push("Live slabs", aot_heap.live_slabs.to_string());
+        s.push("Pooled slabs", aot_heap.pooled_slabs.to_string());
+        s.push("Live heap slots", aot_heap.live_slots.to_string());
+        s.push("Heap sweeps", aot_heap.sweeps.to_string());
         out.push(s);
     }
 
@@ -537,6 +542,39 @@ fn collect_with(redact: bool, remote: bool) -> Vec<Section> {
             };
             s.push(&k, shown);
         }
+        out.push(s);
+    }
+
+    {
+        let gc_st = crate::value::gc::stats();
+        let aot_heap = crate::native::rt::aot_heap_stats();
+        let (jit_resident_bytes, jit_evictions) = crate::vm::jit::jit_cache_stats();
+        let mut s = Section::new("Memory");
+        s.push("gc nursery cells", gc_st.nursery_cells.to_string());
+        s.push("gc tenured cells", gc_st.tenured_cells.to_string());
+        s.push("gc minor collections", gc_st.minor_collections.to_string());
+        s.push("gc full collections", gc_st.full_collections.to_string());
+        s.push("gc max minor pause us", gc_st.max_minor_us.to_string());
+        s.push("gc max full pause us", gc_st.max_full_us.to_string());
+        s.push("gc tenured next", gc_st.tenured_next_gc.to_string());
+        s.push(
+            "gc tenured pacing",
+            format!(
+                "{}.{}x",
+                gc_st.tenured_pacing_x10 / 10,
+                gc_st.tenured_pacing_x10 % 10
+            ),
+        );
+        s.push(
+            "gc entry bytes",
+            crate::value::gc::ENTRY_SIZE_BYTES.to_string(),
+        );
+        s.push("aot live slabs", aot_heap.live_slabs.to_string());
+        s.push("aot pooled slabs", aot_heap.pooled_slabs.to_string());
+        s.push("aot live slots", aot_heap.live_slots.to_string());
+        s.push("aot sweeps", aot_heap.sweeps.to_string());
+        s.push("jit resident bytes", jit_resident_bytes.to_string());
+        s.push("jit evictions", jit_evictions.to_string());
         out.push(s);
     }
 

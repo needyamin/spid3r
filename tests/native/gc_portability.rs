@@ -1472,3 +1472,68 @@ fn main() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Phase 5 (`P5-4`): `spid3rinfo()["Memory"]` exposes enterprise GC, AOT slab,
+/// and JIT cache telemetry identically across `tree`, `vm`, and `aot`.
+#[test]
+fn p5_4_spid3rinfo_memory_telemetry_across_engines() {
+    let dir = std::env::temp_dir().join(format!("spid3r_p5_4_mem_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create p5_4 workdir");
+
+    let src = dir.join("mem_info.matrix");
+    std::fs::write(
+        &src,
+        r#"fn main() {
+    let _ = gc_collect();
+    let info = spid3rinfo();
+    let mem = info["Memory"];
+    let aot_mem = info["AOT Memory"];
+    let entry_b = int(mem["gc entry bytes"]);
+    let live_slabs = int(mem["aot live slabs"]);
+    let jit_b = int(mem["jit resident bytes"]);
+    let ok = entry_b > 0 and entry_b <= 24
+        and mem["gc tenured pacing"].contains(".")
+        and live_slabs >= 0
+        and jit_b >= 0
+        and aot_mem["Live slabs"] == mem["aot live slabs"]
+        and aot_mem["Heap sweeps"] == mem["aot sweeps"];
+    println("entry=" + string(entry_b) + " pacing=" + mem["gc tenured pacing"] + " ok=" + string(ok));
+    if ok {
+        println("OK");
+    } else {
+        println("BAD");
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    for engine in ["tree", "vm"] {
+        let (code, out, err) =
+            run(Command::new(bin()).args(["run", "--engine", engine, src.to_str().unwrap()]));
+        assert_eq!(code, 0, "p5_4 {engine} run failed:\n{err}");
+        assert!(out.contains("OK"), "p5_4 {engine} bad telemetry:\n{out}");
+    }
+
+    if native_available() {
+        let exe = dir.join(if cfg!(windows) {
+            "mem_info.exe"
+        } else {
+            "mem_info"
+        });
+        let (bc, _, berr) = run(Command::new(bin()).args([
+            "build",
+            src.to_str().unwrap(),
+            "-o",
+            exe.to_str().unwrap(),
+        ]));
+        assert_eq!(bc, 0, "p5_4 AOT build failed:\n{berr}");
+        let (ac, aout, aerr) = run(&mut Command::new(&exe));
+        assert_eq!(ac, 0, "p5_4 AOT run failed:\n{aerr}");
+        assert!(aout.contains("OK"), "p5_4 AOT bad telemetry:\n{aout}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

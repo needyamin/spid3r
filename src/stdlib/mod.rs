@@ -71,6 +71,11 @@ pub(crate) fn inline_len_impl() -> crate::vm::NativeImpl {
     n_len
 }
 
+/// Canonical `ord` implementation; see [`inline_string_impl`].
+pub(crate) fn inline_ord_impl() -> crate::vm::NativeImpl {
+    n_ord
+}
+
 /// Canonical bitwise builtin implementations for zero-alloc inline dispatch (`SH-2`).
 pub(crate) fn inline_bit_and_impl() -> crate::vm::NativeImpl {
     n_bit_and
@@ -100,33 +105,42 @@ pub fn freestanding_defs() -> Vec<NativeDef> {
     ]
 }
 
-/// Core language builtins always registered in slim AOT builds (`spid3r_reg_core`).
-pub fn core_defs() -> Vec<NativeDef> {
-    let mut defs: Vec<NativeDef> = vec![
+/// Minimal CLI I/O + core pure scalar builtins (`spid3r_reg_io`) so pure-compute
+/// slim AOT binaries avoid linking heavy stdlib subsystems (`P4-4`).
+pub fn io_defs() -> Vec<NativeDef> {
+    vec![
         ("print", n_print),
         ("println", n_println),
+        ("eprint", n_eprint),
+        ("string", n_string),
+        ("int", n_int),
+        ("float", n_float),
+        ("bool", n_bool),
+        ("len", n_len),
+        ("type_of", n_type_of),
         ("assert", n_assert),
         ("assert_eq", n_assert_eq),
-        ("weak", n_weak),
-        ("deref", n_deref),
-        ("eprint", n_eprint),
-        ("read_line", n_read_line),
-        ("env_set", n_env_set),
-        ("is_ok", n_is_ok),
-        ("is_err", n_is_err),
-        ("sleep_ms", n_sleep_ms),
-        ("now", n_now),
-        ("env", n_env),
-        ("args", n_args),
-        ("gui_args", n_args),
-        ("yield", n_yield),
-        ("task_count", n_task_count),
-        ("len", n_len),
+        ("ord", n_ord),
+        ("chr", n_chr),
+        ("bit_and", n_bit_and),
+        ("bit_or", n_bit_or),
+        ("bit_xor", n_bit_xor),
+        ("shl", n_shl),
+        ("shr", n_shr),
         ("abs", n_abs),
-        ("sqrt", n_sqrt),
-        ("pow", n_pow),
         ("min", n_min),
         ("max", n_max),
+        ("is_ok", n_is_ok),
+        ("is_err", n_is_err),
+        ("is_failure", n_is_failure),
+    ]
+}
+
+/// Math and PRNG builtins (`spid3r_reg_math`) registered only when used (`P4-4`).
+pub fn math_defs() -> Vec<NativeDef> {
+    vec![
+        ("sqrt", n_sqrt),
+        ("pow", n_pow),
         ("clamp", n_clamp),
         ("floor", n_floor),
         ("ceil", n_ceil),
@@ -143,29 +157,37 @@ pub fn core_defs() -> Vec<NativeDef> {
         ("asin", n_asin),
         ("acos", n_acos),
         ("atan", n_atan),
-        ("is_nan", n_is_nan),
-        ("is_inf", n_is_inf),
         ("atan2", n_atan2),
         ("hypot", n_hypot),
-        ("float_or", n_float_or),
+        ("is_nan", n_is_nan),
+        ("is_inf", n_is_inf),
         ("nan", n_nan),
         ("inf", n_inf),
+        ("float_or", n_float_or),
         ("random_float", n_random_float),
         ("random_normal", n_random_normal),
-        ("chr", n_chr),
-        ("ord", n_ord),
-        ("int", n_int),
-        ("float", n_float),
-        ("string", n_string),
-        ("bool", n_bool),
-        ("bit_and", n_bit_and),
-        ("bit_or", n_bit_or),
-        ("bit_xor", n_bit_xor),
-        ("shl", n_shl),
-        ("shr", n_shr),
         ("random_int", n_random_int),
-        ("type_of", n_type_of),
-        ("is_failure", n_is_failure),
+        ("float_bits", n_float_bits),
+        ("bits_float", n_bits_float),
+        ("float32_bits", n_float32_bits),
+        ("bits_float32", n_bits_float32),
+    ]
+}
+
+/// Core language builtins always registered in slim AOT builds (`spid3r_reg_core`).
+pub fn core_defs() -> Vec<NativeDef> {
+    let mut defs: Vec<NativeDef> = vec![
+        ("weak", n_weak),
+        ("deref", n_deref),
+        ("read_line", n_read_line),
+        ("env_set", n_env_set),
+        ("sleep_ms", n_sleep_ms),
+        ("now", n_now),
+        ("env", n_env),
+        ("args", n_args),
+        ("gui_args", n_args),
+        ("yield", n_yield),
+        ("task_count", n_task_count),
         ("gc_collect", n_gc_collect),
         ("gc_live_cells", n_gc_live_cells),
         ("bytes_concat", n_bytes_concat),
@@ -181,10 +203,6 @@ pub fn core_defs() -> Vec<NativeDef> {
         ("format", n_format),
         ("to_fixed", n_to_fixed),
         ("to_sci", n_to_sci),
-        ("float_bits", n_float_bits),
-        ("bits_float", n_bits_float),
-        ("float32_bits", n_float32_bits),
-        ("bits_float32", n_bits_float32),
         ("log_escape", n_log_escape),
         ("ansi_strip", n_ansi_strip),
     ];
@@ -463,6 +481,14 @@ pub fn stdlib_group_for_name(name: &str) -> Option<&'static str> {
         | "msgpack_encode" | "msgpack_decode" | "cbor_encode" | "cbor_decode" | "pb_encode"
         | "pb_decode" => Some("data"),
         "spid3rinfo" | "config_get" | "config_set" | "config_reload" => Some("info"),
+        "print" | "println" | "eprint" | "string" | "int" | "float" | "bool" | "len"
+        | "type_of" | "assert" | "assert_eq" | "ord" | "chr" | "bit_and" | "bit_or" | "bit_xor"
+        | "shl" | "shr" | "abs" | "min" | "max" | "is_ok" | "is_err" | "is_failure" => Some("io"),
+        "sqrt" | "pow" | "clamp" | "floor" | "ceil" | "round" | "trunc" | "sign" | "exp" | "ln"
+        | "log10" | "log2" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2"
+        | "hypot" | "is_nan" | "is_inf" | "nan" | "inf" | "float_or" | "random_float"
+        | "random_normal" | "random_int" | "float_bits" | "bits_float" | "float32_bits"
+        | "bits_float32" => Some("math"),
         _ => None,
     }
 }
@@ -571,6 +597,8 @@ pub fn is_known_builtin_name(name: &str) -> bool {
 /// function names against the builtins without recursing into itself.
 fn build_builtin_defs() -> Vec<NativeDef> {
     let mut defs = core_defs();
+    defs.extend(io_defs());
+    defs.extend(math_defs());
     defs.extend(json_defs());
     defs.extend(fs_defs());
     defs.extend(net_defs());
@@ -991,7 +1019,7 @@ fn parse_write_file_opts(opt: Option<&Value>, who: &str) -> Result<WriteFileOpts
         Value::Null => Ok(out),
         Value::Map(m) => {
             let guard = m.lock().unwrap();
-            for (k, val) in &guard.entries {
+            for (k, val) in guard.iter_entries() {
                 match k.display().as_str() {
                     "eol" => match val {
                         Value::Null => {}
@@ -1793,10 +1821,9 @@ pub(crate) fn argv_list(v: &Value, who: &str) -> Result<Vec<String>, String> {
     match v {
         Value::List(d) | Value::VecDyn(d) => {
             let d = d.lock().unwrap();
-            let items = d.as_slice();
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(want_str(item, who)?);
+            let mut out = Vec::with_capacity(d.len());
+            for item in d.iter_values() {
+                out.push(want_str(&item, who)?);
             }
             Ok(out)
         }
@@ -1826,7 +1853,7 @@ fn n_spawn_process(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
     let mut env_pairs: Vec<(String, String)> = Vec::new();
     if args.len() == 3 {
         if let Value::Map(opts) = &args[2] {
-            let entries = opts.lock().unwrap().entries.clone();
+            let entries = opts.lock().unwrap().clone_entries();
             for (k, v) in entries {
                 match k.display().as_str() {
                     "hidden" => match v {
@@ -1865,7 +1892,7 @@ fn n_spawn_process(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
                     },
                     "env" => match v {
                         Value::Map(em) => {
-                            let em_entries = em.lock().unwrap().entries.clone();
+                            let em_entries = em.lock().unwrap().clone_entries();
                             for (ek, ev) in em_entries {
                                 let k_str = match ek {
                                     MapKey::Str(s) => s,
@@ -3510,7 +3537,7 @@ fn n_ed25519_verify(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String>
     pk_arr.copy_from_slice(&pk);
     let mut sig_arr = [0u8; 64];
     sig_arr.copy_from_slice(&sig);
-    Ok(Value::Bool(crate::pkg::ed25519_verify(
+    Ok(Value::Bool(crate::verify_ed25519_with_os_hook(
         &pk_arr, &msg, &sig_arr,
     )))
 }
@@ -4336,17 +4363,9 @@ fn n_type_of(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         Value::CInstance(inst) => std::borrow::Cow::Owned(inst.lock().unwrap().class.name.clone()),
         Value::Map(m) => {
             let guard = m.lock().unwrap();
-            let has_sign = guard
-                .entries
-                .iter()
-                .any(|(k, _)| matches!(k, crate::value::MapKey::Str(s) if s.as_str() == "sign"));
-            let has_limbs = guard
-                .entries
-                .iter()
-                .any(|(k, _)| matches!(k, crate::value::MapKey::Str(s) if s.as_str() == "limbs"));
-            let has_display = guard.entries.iter().any(
-                |(k, _)| matches!(k, crate::value::MapKey::Str(s) if s.as_str() == "__display__"),
-            );
+            let has_sign = guard.find_str("sign").is_some();
+            let has_limbs = guard.find_str("limbs").is_some();
+            let has_display = guard.find_str("__display__").is_some();
             if has_sign && has_limbs && has_display {
                 std::borrow::Cow::Borrowed("bigint")
             } else {
@@ -4489,15 +4508,37 @@ fn n_random_int(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
 fn json_write_capacity(v: &Value) -> usize {
     let n = match v {
         Value::List(d) | Value::VecDyn(d) => crate::value::with_ref(d, |g| g.len()),
-        Value::Map(m) => crate::value::with_ref(m, |g| g.entries.len()),
+        Value::Map(m) => crate::value::with_ref(m, |g| g.len()),
         _ => 0,
     };
     n.saturating_mul(64).min(1 << 20)
 }
 
+const JSON_SCRATCH_CAP_BYTES: usize = 64 * 1024;
+
 thread_local! {
     static JSON_WRITE_BUF: std::cell::RefCell<Vec<u8>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Shrink an oversized thread-local JSON write buffer back down after a burst (`P6-4`).
+#[inline]
+fn cap_json_scratch(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > JSON_SCRATCH_CAP_BYTES {
+        *buf = Vec::with_capacity(4096);
+    }
+}
+
+/// Trim this worker's pooled JSON serialization buffer (`P6-4`).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn trim_json_scratch_buf() {
+    let _ = JSON_WRITE_BUF.try_with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            buf.clear();
+            buf.shrink_to_fit();
+        }
+    });
 }
 
 fn n_json_parse(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
@@ -4551,10 +4592,13 @@ pub fn json_write_into_bytes(v: &Value, out: &mut Vec<u8>) -> Result<(), String>
 pub fn json_write_arc(v: &Value) -> Result<crate::value::ThinArcStr, String> {
     JSON_WRITE_BUF.with(|cell| {
         if let Ok(mut buf) = cell.try_borrow_mut() {
-            json_write_into_bytes(v, &mut buf)?;
-            let s = std::str::from_utf8(&buf)
-                .map_err(|_| "json_write: invalid UTF-8 output".to_string())?;
-            Ok(crate::value::ThinArcStr::from(s))
+            let res = json_write_into_bytes(v, &mut buf).and_then(|()| {
+                std::str::from_utf8(&buf)
+                    .map(crate::value::ThinArcStr::from)
+                    .map_err(|_| "json_write: invalid UTF-8 output".to_string())
+            });
+            cap_json_scratch(&mut buf);
+            res
         } else {
             let mut out = Vec::with_capacity(json_write_capacity(v));
             write_json(v, &mut out, 0)?;
@@ -4594,7 +4638,7 @@ fn n_json_write(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         }
         Value::Map(m) => {
             let guard = m.lock().unwrap();
-            for (k, v) in &guard.entries {
+            for (k, v) in guard.iter_entries() {
                 match k.display().as_str() {
                     "indent" => match v {
                         Value::Null => {}
@@ -4718,7 +4762,7 @@ fn write_json_pretty(
             out.push(b']');
         }
         Value::Map(d) => {
-            let entries = d.lock().unwrap().entries.clone();
+            let entries = d.lock().unwrap().clone_entries();
             if entries.is_empty() {
                 out.extend_from_slice(b"{}");
                 return Ok(());
@@ -4756,9 +4800,23 @@ fn write_json_pretty(
 
 /// Host-code JSON writer over the same `write_json` the builtin uses.
 pub fn json_write_text(v: &Value) -> Result<String, String> {
-    let mut out = Vec::with_capacity(json_write_capacity(v));
-    write_json(v, &mut out, 0)?;
-    String::from_utf8(out).map_err(|_| "json_write: invalid UTF-8 output".to_string())
+    JSON_WRITE_BUF.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            buf.clear();
+            buf.reserve(json_write_capacity(v));
+            let res = write_json(v, &mut buf, 0).and_then(|()| {
+                std::str::from_utf8(&buf)
+                    .map(str::to_string)
+                    .map_err(|_| "json_write: invalid UTF-8 output".to_string())
+            });
+            cap_json_scratch(&mut buf);
+            res
+        } else {
+            let mut out = Vec::with_capacity(json_write_capacity(v));
+            write_json(v, &mut out, 0)?;
+            String::from_utf8(out).map_err(|_| "json_write: invalid UTF-8 output".to_string())
+        }
+    })
 }
 
 /// Text → JSON `Value`, for host code that speaks JSON over a wire (the LSP
@@ -5415,7 +5473,7 @@ impl JsonParser<'_, '_, '_, '_> {
                 if self.pos < self.b.len() && self.b[self.pos] <= b' ' {
                     self.skip_ws();
                 }
-                let hint_idx = d.entries.len();
+                let hint_idx = d.len();
                 let (key, tag) = if let Some(kt) = self.try_fast_object_key(hint_idx) {
                     kt
                 } else {
@@ -6035,6 +6093,9 @@ mod json_byte_parity_tests {
 
     #[test]
     fn json_parsed_cycle_is_lazily_tracked_and_collected() {
+        let _serial = crate::value::gc::GC_TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use std::sync::Arc;
         let (wm, wn, wi, wa) = {
             let m = json_parse_str("{}").expect("empty object");
@@ -6090,14 +6151,36 @@ mod json_byte_parity_tests {
     }
 
     #[test]
+    fn p6_4_json_scratch_buffer_caps_at_64kib() {
+        let big = crate::value::Value::Str("x".repeat(160 * 1024).into());
+        let arc_out = super::json_write_arc(&big).expect("json_write_arc");
+        assert!(arc_out.len() > 160 * 1024);
+        super::JSON_WRITE_BUF.with(|cell| {
+            let cap = cell.borrow().capacity();
+            assert!(
+                cap <= super::JSON_SCRATCH_CAP_BYTES,
+                "JSON_WRITE_BUF retained {cap} bytes > 64 KiB cap"
+            );
+        });
+        let text_out = super::json_write_text(&big).expect("json_write_text");
+        assert_eq!(text_out.len(), arc_out.len());
+        super::trim_json_scratch_buf();
+        super::JSON_WRITE_BUF.with(|cell| {
+            assert_eq!(cell.borrow().capacity(), 0);
+        });
+    }
+
+    #[test]
     fn slim_stdlib_groups_partition_all_builtins_exclusively() {
         use crate::stdlib::{
-            builtin_defs, core_defs, crypto_defs, data_defs, db_defs, fs_defs, info_defs,
-            is_known_builtin_name, json_defs, media_defs, net_defs, stdlib_group_for_name, tz_defs,
-            unicode_defs, NativeDef,
+            builtin_defs, core_defs, crypto_defs, data_defs, db_defs, fs_defs, info_defs, io_defs,
+            is_known_builtin_name, json_defs, math_defs, media_defs, net_defs,
+            stdlib_group_for_name, tz_defs, unicode_defs, NativeDef,
         };
         use std::collections::HashSet;
-        let groups: [(&str, Vec<NativeDef>); 10] = [
+        let groups: [(&str, Vec<NativeDef>); 12] = [
+            ("io", io_defs()),
+            ("math", math_defs()),
             ("json", json_defs()),
             ("fs", fs_defs()),
             ("net", net_defs()),
@@ -6267,6 +6350,21 @@ fn write_json_str(s: &str, out: &mut Vec<u8>) {
 /// spellings below are byte-identical to the old path. String keys keep the
 /// exact same escaping routine.
 #[cfg_attr(not(debug_assertions), inline(always))]
+fn write_json_key_ref(k: crate::value::collections::seq::MapKeyRef<'_>, out: &mut Vec<u8>) {
+    match k {
+        crate::value::collections::seq::MapKeyRef::Str(s) => write_json_str(s.as_str(), out),
+        crate::value::collections::seq::MapKeyRef::Null => out.extend_from_slice(b"\"null\""),
+        crate::value::collections::seq::MapKeyRef::Bool(b) => {
+            out.extend_from_slice(if b { b"\"true\"" } else { b"\"false\"" })
+        }
+        crate::value::collections::seq::MapKeyRef::Int(i) => {
+            out.push(b'"');
+            push_i64_decimal(i, out);
+            out.push(b'"');
+        }
+    }
+}
+
 fn write_json_key(k: &MapKey, out: &mut Vec<u8>) {
     match k {
         MapKey::Str(s) => write_json_str(s.as_str(), out),
@@ -6327,6 +6425,44 @@ fn write_json_float(f: f64, out: &mut Vec<u8>) -> Result<(), String> {
 }
 
 #[cfg_attr(not(debug_assertions), inline(always))]
+fn write_json_vec(
+    d: &crate::value::collections::VecData,
+    out: &mut Vec<u8>,
+    depth: usize,
+) -> Result<(), String> {
+    match d.storage() {
+        crate::value::collections::VecStorage::Empty => {
+            out.extend_from_slice(b"[]");
+            Ok(())
+        }
+        crate::value::collections::VecStorage::Int(ints) => {
+            out.reserve(ints.len().saturating_mul(4).min(65536).saturating_add(2));
+            out.push(b'[');
+            for (i, &n) in ints.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                push_i64_decimal(n, out);
+            }
+            out.push(b']');
+            Ok(())
+        }
+        crate::value::collections::VecStorage::Float(floats) => {
+            out.reserve(floats.len().saturating_mul(6).min(65536).saturating_add(2));
+            out.push(b'[');
+            for (i, &f) in floats.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_json_float(f, out)?;
+            }
+            out.push(b']');
+            Ok(())
+        }
+        crate::value::collections::VecStorage::Any(items) => write_json_slice(items, out, depth),
+    }
+}
+
 fn write_json_slice(items: &[Value], out: &mut Vec<u8>, depth: usize) -> Result<(), String> {
     out.reserve(items.len().saturating_mul(4).min(65536).saturating_add(2));
     out.push(b'[');
@@ -6341,7 +6477,7 @@ fn write_json_slice(items: &[Value], out: &mut Vec<u8>, depth: usize) -> Result<
             Value::Str(s) => write_json_str(s, out),
             Value::Map(d) if depth < JSON_MAX_DEPTH => {
                 if let Some(guard) = d.try_borrow_single_thread() {
-                    write_json_entries(&guard.entries, out, depth + 1)?;
+                    write_json_map(guard, out, depth + 1)?;
                 } else {
                     write_json(item, out, depth + 1)?;
                 }
@@ -6350,6 +6486,48 @@ fn write_json_slice(items: &[Value], out: &mut Vec<u8>, depth: usize) -> Result<
         }
     }
     out.push(b']');
+    Ok(())
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn write_json_map(
+    m: &crate::value::collections::seq::MapData,
+    out: &mut Vec<u8>,
+    depth: usize,
+) -> Result<(), String> {
+    if !m.is_empty() && depth >= JSON_MAX_DEPTH {
+        return Err(json_cycle_err());
+    }
+    out.push(b'{');
+    for (i, (k, val)) in m.iter_entries().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        write_json_key_ref(k, out);
+        out.push(b':');
+        match val {
+            Value::Null => out.extend_from_slice(b"null"),
+            Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+            Value::Int(n) => push_i64_decimal(*n, out),
+            Value::Str(s) => write_json_str(s, out),
+            Value::List(d) | Value::VecDyn(d) if depth < JSON_MAX_DEPTH => {
+                if let Some(guard) = d.try_borrow_single_thread() {
+                    write_json_vec(guard, out, depth + 1)?;
+                } else {
+                    write_json(val, out, depth + 1)?;
+                }
+            }
+            Value::Map(sub) if depth < JSON_MAX_DEPTH => {
+                if let Some(guard) = sub.try_borrow_single_thread() {
+                    write_json_map(guard, out, depth + 1)?;
+                } else {
+                    write_json(val, out, depth + 1)?;
+                }
+            }
+            other => write_json(other, out, depth + 1)?,
+        }
+    }
+    out.push(b'}');
     Ok(())
 }
 
@@ -6376,14 +6554,14 @@ fn write_json_entries(
             Value::Str(s) => write_json_str(s, out),
             Value::List(d) | Value::VecDyn(d) if depth < JSON_MAX_DEPTH => {
                 if let Some(guard) = d.try_borrow_single_thread() {
-                    write_json_slice(guard.as_slice(), out, depth + 1)?;
+                    write_json_vec(guard, out, depth + 1)?;
                 } else {
                     write_json(val, out, depth + 1)?;
                 }
             }
             Value::Map(m) if depth < JSON_MAX_DEPTH => {
                 if let Some(guard) = m.try_borrow_single_thread() {
-                    write_json_entries(&guard.entries, out, depth + 1)?;
+                    write_json_map(guard, out, depth + 1)?;
                 } else {
                     write_json(val, out, depth + 1)?;
                 }
@@ -6409,7 +6587,7 @@ fn write_json(v: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), String> 
         Value::Str(s) => write_json_str(s, out),
         Value::List(d) | Value::VecDyn(d) => {
             if let Some(guard) = d.try_borrow_single_thread() {
-                return write_json_slice(guard.as_slice(), out, depth);
+                return write_json_vec(guard, out, depth);
             }
             if !crate::value::is_multithreaded() {
                 let guard = match d.try_lock() {
@@ -6417,12 +6595,14 @@ fn write_json(v: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), String> 
                     Err(std::sync::TryLockError::WouldBlock) => return Err(json_cycle_err()),
                     Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
                 };
-                return write_json_slice(guard.as_slice(), out, depth);
+                return write_json_vec(&guard, out, depth);
             }
             let guard = crate::value::lock_ref(d);
-            let slice = guard.as_slice();
-            if slice.iter().all(json_is_scalar) {
-                write_json_slice(slice, out, depth)?;
+            if guard
+                .as_any_slice()
+                .is_none_or(|s| s.iter().all(json_is_scalar))
+            {
+                write_json_vec(&guard, out, depth)?;
             } else {
                 let items = guard.clone_items();
                 drop(guard);
@@ -6431,7 +6611,7 @@ fn write_json(v: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), String> 
         }
         Value::Map(d) => {
             if let Some(guard) = d.try_borrow_single_thread() {
-                return write_json_entries(&guard.entries, out, depth);
+                return write_json_map(guard, out, depth);
             }
             if !crate::value::is_multithreaded() {
                 let guard = match d.try_lock() {
@@ -6439,13 +6619,13 @@ fn write_json(v: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), String> 
                     Err(std::sync::TryLockError::WouldBlock) => return Err(json_cycle_err()),
                     Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
                 };
-                return write_json_entries(&guard.entries, out, depth);
+                return write_json_map(&guard, out, depth);
             }
             let guard = crate::value::lock_ref(d);
-            if guard.entries.iter().all(|(_, v)| json_is_scalar(v)) {
-                write_json_entries(&guard.entries, out, depth)?;
+            if guard.iter_values().all(json_is_scalar) {
+                write_json_map(&guard, out, depth)?;
             } else {
-                let entries = guard.entries.clone();
+                let entries = guard.clone_entries();
                 drop(guard);
                 write_json_entries(&entries, out, depth)?;
             }
@@ -6750,19 +6930,19 @@ fn n_parse_csv(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             Value::Map(m) => {
                 let m = m.lock().unwrap();
                 if let Some(i) = m.find(&MapKey::Str("delimiter".into())) {
-                    if let Value::Str(s) = &m.entries[i].1 {
+                    if let Some(Value::Str(s)) = m.get_value_at(i) {
                         if let Some(ch) = s.chars().next() {
                             delimiter = ch;
                         }
                     }
                 }
                 if let Some(i) = m.find(&MapKey::Str("has_header".into())) {
-                    if let Value::Bool(b) = &m.entries[i].1 {
+                    if let Some(Value::Bool(b)) = m.get_value_at(i) {
                         has_header = *b;
                     }
                 }
                 if let Some(i) = m.find(&MapKey::Str("infer_types".into())) {
-                    if let Value::Bool(b) = &m.entries[i].1 {
+                    if let Some(Value::Bool(b)) = m.get_value_at(i) {
                         infer_types = *b;
                     }
                 }
@@ -6837,7 +7017,7 @@ fn n_write_csv(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             Value::Null => {}
             Value::Map(m) => {
                 let g = m.lock().unwrap();
-                for (k, v) in &g.entries {
+                for (k, v) in g.iter_entries() {
                     match k.display().as_str() {
                         "sanitize" => match v {
                             Value::Bool(b) => sanitize = *b,

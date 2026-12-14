@@ -1983,8 +1983,8 @@ impl Interp {
             }
             Value::Map(m) => {
                 let guard = m.lock().unwrap();
-                match guard.find_str(name) {
-                    Some(i) => Ok(guard.entries[i].1.clone()),
+                match guard.get_str(name) {
+                    Some(v) => Ok(v.clone()),
                     None => {
                         Err(self.rt(span, crate::value::collections::missing_map_key_str(name)))
                     }

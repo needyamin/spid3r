@@ -629,14 +629,7 @@ fn parse_payload_app_meta(raw: &[u8]) -> Option<PayloadAppMeta> {
         return None;
     };
     let guard = crate::value::lock_ref(&map);
-    let get = |k: &str| -> Option<&Value> {
-        let mk = crate::value::MapKey::Str(k.into());
-        guard
-            .entries
-            .iter()
-            .find(|(ek, _)| *ek == mk)
-            .map(|(_, v)| v)
-    };
+    let get = |k: &str| -> Option<&Value> { guard.get_str(k) };
     let get_str = |k: &str| -> Option<String> {
         match get(k)? {
             Value::Str(s) if !s.trim().is_empty() => Some(s.to_string()),
@@ -1835,14 +1828,10 @@ fn dialog_opt_str(args: &[Value], key: &str) -> Option<String> {
         return None;
     };
     let g = crate::value::lock_ref(m);
-    let mk = crate::value::MapKey::Str(key.into());
-    g.entries.iter().find(|(k, _)| *k == mk).and_then(|(_, v)| {
-        if let Value::Str(s) = v {
-            Some(s.to_string())
-        } else {
-            None
-        }
-    })
+    match g.get_str(key) {
+        Some(Value::Str(s)) => Some(s.to_string()),
+        _ => None,
+    }
 }
 
 fn run_dialog_and_validate(

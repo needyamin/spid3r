@@ -19,12 +19,16 @@ import os
 import platform
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rss_measure  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 BENCH = ROOT / "benchmarks"
@@ -170,22 +174,28 @@ def run_bench(engine: str, runs: int, compare: bool = False):
     return parse_bench_table(proc.stdout), proc.stdout
 
 
+def best_of_measured(cmd, runs, expected_stdout=None):
+    """Best wall-clock (ms) and median Peak RSS (MiB) over N fresh process runs."""
+    best = float("inf")
+    rss_samples = []
+    for _ in range(runs):
+        res = rss_measure.run_subprocess_measured(cmd, cwd=ROOT)
+        if res["rc"] != 0:
+            raise RuntimeError(f"command {cmd} failed (exit {res['rc']}): {res['stderr'].strip()}")
+        if expected_stdout is not None and res["stdout"].strip() != expected_stdout:
+            raise RuntimeError(
+                f"checksum mismatch for {cmd}: got {res['stdout'].strip()!r}, expected {expected_stdout!r}"
+            )
+        best = min(best, res["wall_ms"])
+        if res.get("peak_rss_mib") is not None:
+            rss_samples.append(res["peak_rss_mib"])
+    med_rss = round(statistics.median(rss_samples), 3) if rss_samples else None
+    return best, med_rss
+
+
 def best_of(cmd, runs, expected_stdout=None):
     """Best wall-clock of N fresh process runs, in ms (checking stdout if supplied)."""
-    best = float("inf")
-    for _ in range(runs):
-        t0 = time.perf_counter()
-        proc = subprocess.run(
-            cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace"
-        )
-        elapsed = (time.perf_counter() - t0) * 1000
-        if proc.returncode != 0:
-            raise RuntimeError(f"command {cmd} failed (exit {proc.returncode}): {proc.stderr.strip()}")
-        if expected_stdout is not None and proc.stdout.strip() != expected_stdout:
-            raise RuntimeError(
-                f"checksum mismatch for {cmd}: got {proc.stdout.strip()!r}, expected {expected_stdout!r}"
-            )
-        best = min(best, elapsed)
+    best, _ = best_of_measured(cmd, runs, expected_stdout=expected_stdout)
     return best
 
 
@@ -207,7 +217,7 @@ def startup_stats(cmd, runs=9):
     return best, mad
 
 
-def measure_aot(binp: str, stems, runs_aot: int):
+def measure_aot(binp: str, stems, runs_aot: int, rss_out: dict | None = None):
     """Build release AOT executables for each micro workload and measure them."""
     results = {}
     aot_startup = None
@@ -252,7 +262,10 @@ def measure_aot(binp: str, stems, runs_aot: int):
             )
             if b.returncode != 0:
                 continue
-            results[stem] = best_of([str(out_exe)], runs_aot, expected_stdout=expected)
+            best_ms, med_rss = best_of_measured([str(out_exe)], runs_aot, expected_stdout=expected)
+            results[stem] = best_ms
+            if rss_out is not None and med_rss is not None:
+                rss_out[stem] = med_rss
     return results, aot_startup, None
 
 
@@ -333,23 +346,27 @@ def measure_jit(binp: str, runs: int = 5):
 
             def best_checked(cmd):
                 best = float("inf")
+                rss_samples = []
                 for _ in range(runs):
-                    t0 = time.perf_counter()
-                    p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
-                    dt = (time.perf_counter() - t0) * 1000.0
-                    if p.returncode != 0:
-                        raise RuntimeError(f"{cmd} failed: {p.stderr.strip()}")
-                    if check_stdout is not None and p.stdout.strip() != check_stdout:
-                        raise RuntimeError(f"checksum mismatch for {cmd}: {p.stdout.strip()!r} != {check_stdout!r}")
-                    if expected_result is not None and expected_result not in p.stdout:
+                    res = rss_measure.run_subprocess_measured(cmd, cwd=ROOT)
+                    if res["rc"] != 0:
+                        raise RuntimeError(f"{cmd} failed: {res['stderr'].strip()}")
+                    if check_stdout is not None and res["stdout"].strip() != check_stdout:
+                        raise RuntimeError(
+                            f"checksum mismatch for {cmd}: {res['stdout'].strip()!r} != {check_stdout!r}"
+                        )
+                    if expected_result is not None and expected_result not in res["stdout"]:
                         raise RuntimeError(f"RESULT mismatch for {cmd}: missing {expected_result!r}")
-                    best = min(best, dt)
-                return best
+                    best = min(best, res["wall_ms"])
+                    if res.get("peak_rss_mib") is not None:
+                        rss_samples.append(res["peak_rss_mib"])
+                med_rss = round(statistics.median(rss_samples), 3) if rss_samples else None
+                return best, med_rss
 
-            t0_wall = best_checked([binp, "run", "--engine", "vm", "--jit=off", str(src)])
-            auto_wall = best_checked([binp, "run", "--engine", "vm", "--jit=auto", str(src)])
-            eager_wall = best_checked([binp, "run", "--engine", "vm", "--jit=eager", str(src)])
-            aot_wall = None
+            t0_wall, t0_rss = best_checked([binp, "run", "--engine", "vm", "--jit=off", str(src)])
+            auto_wall, auto_rss = best_checked([binp, "run", "--engine", "vm", "--jit=auto", str(src)])
+            eager_wall, eager_rss = best_checked([binp, "run", "--engine", "vm", "--jit=eager", str(src)])
+            aot_wall, aot_rss = None, None
             if aot_ok:
                 out_exe = tmp / f"{stem}{exe_suf}"
                 b = subprocess.run(
@@ -359,7 +376,7 @@ def measure_jit(binp: str, runs: int = 5):
                     text=True,
                 )
                 if b.returncode == 0:
-                    aot_wall = best_checked([str(out_exe)])
+                    aot_wall, aot_rss = best_checked([str(out_exe)])
 
             t0_adj = max(0.01, t0_wall - sp_startup)
             auto_adj = max(0.01, auto_wall - sp_startup)
@@ -383,6 +400,12 @@ def measure_jit(binp: str, runs: int = 5):
                         "jit_auto": auto_adj,
                         "jit_eager": eager_adj,
                         "aot": aot_adj,
+                    },
+                    "peak_rss_mib": {
+                        "tier0": t0_rss,
+                        "jit_auto": auto_rss,
+                        "jit_eager": eager_rss,
+                        "aot": aot_rss,
                     },
                     "speedup_auto_vs_tier0": t0_adj / auto_adj,
                     "speedup_eager_vs_tier0": t0_adj / eager_adj,
@@ -417,11 +440,14 @@ def measure(runs_spid3r=5, runs_tree=3, runs_other=3):
         "startup_mad": {},
         "resolution": {},
         "vm": {},
+        "vm_jit_mode": "auto",
+        "vm_tier0": {},
         "aot": {},
         "tree": {},
         "nodejs": {},
         "php": {},
         "python": {},
+        "peak_rss_mib": {"vm": {}, "vm_tier0": {}, "tree": {}, "aot": {}},
         "gate": [],
     }
 
@@ -456,8 +482,34 @@ def measure(runs_spid3r=5, runs_tree=3, runs_other=3):
     for stem, row in tree_rows.items():
         data["tree"][stem] = row["ms"]
 
+    # Explicit JIT-off Tier-0 isolation + Peak RSS per engine
+    for stem in vm_rows:
+        if stem not in ITERS:
+            continue
+        src = SPID3R_DIR / f"{stem}.matrix"
+        if not src.is_file():
+            continue
+        t0_ms, t0_rss = best_of_measured(
+            [binp, "run", "--engine", "vm", "--jit=off", str(src)], runs_spid3r
+        )
+        data["vm_tier0"][stem] = t0_ms
+        if t0_rss is not None:
+            data["peak_rss_mib"]["vm_tier0"][stem] = t0_rss
+        _, auto_rss = best_of_measured(
+            [binp, "run", "--engine", "vm", "--jit=auto", str(src)], min(3, runs_spid3r)
+        )
+        if auto_rss is not None:
+            data["peak_rss_mib"]["vm"][stem] = auto_rss
+        _, tree_rss = best_of_measured(
+            [binp, "run", "--engine", "tree", str(src)], min(3, runs_tree)
+        )
+        if tree_rss is not None:
+            data["peak_rss_mib"]["tree"][stem] = tree_rss
+
     # Measure Spid3r Native AOT (YamLLVM) on the same gated workloads
-    aot_res, aot_st, aot_note = measure_aot(binp, [s for s in vm_rows if s in ITERS], runs_spid3r)
+    aot_res, aot_st, aot_note = measure_aot(
+        binp, [s for s in vm_rows if s in ITERS], runs_spid3r, rss_out=data["peak_rss_mib"]["aot"]
+    )
     if aot_res:
         data["aot"] = aot_res
     if aot_st:
@@ -675,14 +727,20 @@ def main():
             import phase0_bench
 
             sys.exit(phase0_bench.main(rest))
+        if i + 1 < len(argv) and argv[i + 1] == "kernels":
+            rest = argv[:i] + argv[i + 2:]
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import kernel_bench
+
+            sys.exit(kernel_bench.main(rest))
         if i + 1 >= len(argv):
-            sys.exit("--mode needs a value: report | compute")
+            sys.exit("--mode needs a value: report | compute | kernels")
         if argv[i + 1] != "report":
-            sys.exit(f"unknown --mode value: {argv[i + 1]} (expected report | compute)")
+            sys.exit(f"unknown --mode value: {argv[i + 1]} (expected report | compute | kernels)")
         argv = argv[:i] + argv[i + 2:]
 
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["report", "compute"], default="report")
+    ap.add_argument("--mode", choices=["report", "compute", "kernels"], default="report")
     ap.add_argument("--measure", action="store_true")
     ap.add_argument("--render", action="store_true")
     ap.add_argument("--check-startup-floor", action="store_true")

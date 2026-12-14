@@ -78,17 +78,16 @@ fn numbers(v: &Value, who: &str) -> Result<Vec<f64>, String> {
         Value::Vector(d) => Ok(d.lock().unwrap().data.clone()),
         Value::List(items) => {
             let items = items.lock().unwrap();
-            let slice = items.as_slice();
-            let mut out = Vec::with_capacity(slice.len());
-            for it in slice.iter() {
+            let mut out = Vec::with_capacity(items.len());
+            for it in items.iter_values() {
                 match it {
-                    Value::Int(i) => out.push(*i as f64),
-                    Value::Float(f) => out.push(*f),
+                    Value::Int(i) => out.push(i as f64),
+                    Value::Float(f) => out.push(f),
                     other => {
                         return Err(format!(
                             "{} expects numbers, found {}",
                             who,
-                            crate::value::type_name(other)
+                            crate::value::type_name(&other)
                         ))
                     }
                 }
@@ -148,10 +147,10 @@ fn n_ifft(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             let (re_val, im_val) = {
                 let g = m.lock().unwrap();
                 let re_v = g
-                    .find_str("re")
-                    .map(|i| g.entries[i].1.clone())
+                    .get_str("re")
+                    .cloned()
                     .ok_or_else(|| "ifft map argument is missing 're' key".to_string())?;
-                let im_v = g.find_str("im").map(|i| g.entries[i].1.clone());
+                let im_v = g.get_str("im").cloned();
                 (re_v, im_v)
             };
             let re_nums = numbers(&re_val, "ifft")?;

@@ -623,3 +623,64 @@ fn bytecode_cache_only_applies_to_the_vm_engine() {
         "an empty cache.bytecode_dir disables the cache"
     );
 }
+
+#[test]
+fn bytecode_cache_invalidates_on_transitive_import_edit() {
+    let dir = scratch_dir("bc_transitive");
+    let bc = dir.join("bc");
+    let ini = write_in(
+        &dir,
+        "spid3r.ini",
+        &format!("[cache]\nbytecode_dir = {}\n", fwd(&bc)),
+    );
+    let lib_b = write_in(
+        &dir,
+        "lib_b.matrix",
+        "public fn val() -> int { return 10; }\n",
+    );
+    let _lib_a = write_in(
+        &dir,
+        "lib_a.matrix",
+        "import { val } from \"lib_b\";\npublic fn get() -> int { return val() + 1; }\n",
+    );
+    let main_script = write_in(
+        &dir,
+        "main.matrix",
+        "import { get } from \"lib_a\";\nfn main() { println(string(get())); return 0; }\n",
+    );
+    let env = [("SPID3R_INI", ini.as_str())];
+
+    let (c1, o1, e1) = run_with(
+        &env,
+        PATH_ENV_VARS,
+        &["run", "--engine", "vm", &main_script],
+    );
+    assert_eq!(c1, 0, "err={e1}");
+    assert_eq!(o1.trim(), "11");
+    assert_eq!(std::fs::read_dir(&bc).unwrap().count(), 1);
+
+    // Hit with unchanged transitive dependency keeps count at 1.
+    let (c2, o2, e2) = run_with(
+        &env,
+        PATH_ENV_VARS,
+        &["run", "--engine", "vm", &main_script],
+    );
+    assert_eq!(c2, 0, "err={e2}");
+    assert_eq!(o2.trim(), "11");
+    assert_eq!(std::fs::read_dir(&bc).unwrap().count(), 1);
+
+    // Edit transitive dependency lib_b without touching main.matrix -> cache must miss and recompile!
+    std::fs::write(&lib_b, "public fn val() -> int { return 99; }\n").unwrap();
+    let (c3, o3, e3) = run_with(
+        &env,
+        PATH_ENV_VARS,
+        &["run", "--engine", "vm", &main_script],
+    );
+    assert_eq!(c3, 0, "err={e3}");
+    assert_eq!(
+        o3.trim(),
+        "100",
+        "transitive import edit must invalidate cached .matrixc"
+    );
+    assert_eq!(std::fs::read_dir(&bc).unwrap().count(), 2);
+}

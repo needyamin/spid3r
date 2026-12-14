@@ -2198,3 +2198,676 @@ throwstr = str-boom\n";
         );
     }
 }
+
+#[test]
+fn p1_fused_ord_index_parity() {
+    let src = r#"
+fn test_shadow() {
+    let ord = fn(x) { return 999; };
+    let s = "abc";
+    let i = 1;
+    return ord(s[i]);
+}
+
+fn main() -> int {
+    let s = "hello_🦀_world";
+    let i = 0;
+    let total = 0;
+    let n = s.len();
+    while i < n {
+        total = total + ord(s[i]);
+        i = i + 1;
+    }
+    let neg = -1;
+    let last = ord(s[neg]);
+    let ch = "Z";
+    let direct = ord(ch);
+    let oob_msg = "";
+    try {
+        let bad = 99;
+        let _x = ord(s[bad]);
+    } catch (e) {
+        oob_msg = string(e);
+    }
+    println(string(total) + "|" + string(last) + "|" + string(direct) + "|" + string(test_shadow()) + "|" + oob_msg);
+    return 0;
+}
+"#;
+    let expected = "130682|100|90|999|index 99 out of bounds for length 13\n";
+    for engine in ["tree", "vm"] {
+        let (code, out, err) = run_engine(engine, "p1_ord_index", src);
+        assert_eq!(code, 0, "[{engine}] exit {code}: {err}");
+        assert_eq!(
+            out.replace("\r\n", "\n"),
+            expected,
+            "[{engine}] stdout mismatch"
+        );
+    }
+}
+
+#[test]
+fn p2_vm_superinstructions_2d_aug_and_str_parity() {
+    let src = r#"
+fn test_sets_and_aug() -> string {
+    let a = [1, 2, 3, 4];
+    let i = 1;
+    let x = 10;
+    a[0] = 5;
+    a[i] = x + 4;
+    a[i] = a[i] + x;
+    a[2] = a[2] + (x % 3);
+    a[-1] += 6;
+    a[2] -= 1;
+    a[0] *= 3;
+
+    let fa = [1.5, 2.5];
+    fa[0] += 0.5;
+    fa[1] = fa[1] + 1.25;
+
+    let m = {"k": 7, 1: 8};
+    m["k"] = 70;
+    m[1] = 80;
+    let key = "k";
+    let ikey = 1;
+
+    let div_oob_err = "";
+    try {
+        let b = [10];
+        let zero = 0;
+        b[9] = b[9] / zero;
+    } catch (e) {
+        div_oob_err = string(e);
+    }
+    let div0_err = "";
+    try {
+        let b = [10];
+        let zero = 0;
+        b[0] = b[0] / zero;
+    } catch (e) {
+        div0_err = string(e);
+    }
+
+    return string(a[0]) + "," + string(a[1]) + "," + string(a[2]) + "," + string(a[3])
+        + "|" + string(fa[0]) + "," + string(fa[1])
+        + "|" + string(m[key]) + "," + string(m[ikey])
+        + "|" + div_oob_err + "|" + div0_err;
+}
+
+fn test_2d_and_selfref() -> string {
+    let a = [[1, 2, 3], [4, 5, 6]];
+    let b = [[7, 8], [9, 10], [11, 12]];
+    let i = 0;
+    let j = 1;
+    let k = 0;
+    let s = 0;
+    while k < 3 {
+        s = s + a[i][k] * b[k][j];
+        k = k + 1;
+    }
+    let i2 = 1;
+    let k2 = 2;
+    let v2d = a[i2][k2];
+
+    let self_list = [10, 20];
+    self_list[0] = self_list;
+    let circular = self_list[0][1];
+
+    return string(s) + "|" + string(v2d) + "|" + string(circular);
+}
+
+fn test_str_indexing_and_cmp() -> string {
+    let s1 = "ab🦀de";
+    let s2 = "ax🦀dz";
+    let n = s1.len();
+    let i = 1;
+    let j = 1;
+    let out = "";
+    while i <= n {
+        if s1[i - 1] == s2[j - 1] {
+            out = out + "1";
+        } else {
+            out = out + "0";
+        }
+        i = i + 1;
+        j = j + 1;
+    }
+    let idx = 2;
+    let neg = -1;
+    let c_const = s1[2];
+    let c_dyn = s1[idx];
+    let c_neg = s1[neg];
+    let diff = s1[0] != s2[1];
+    return out + "|" + c_const + "|" + c_dyn + "|" + c_neg + "|" + string(diff);
+}
+
+fn test_spawn_child_vm() -> int {
+    let t = spawn fn() {
+        let arr = [1, 2, 3];
+        arr[1] += 40;
+        let s = "🦀ok";
+        let ok = s[0] == "🦀" && s[1] != "z";
+        if ok {
+            return arr[1] + 1;
+        }
+        return -1;
+    };
+    return t.join();
+}
+
+fn main() -> int {
+    println(test_sets_and_aug());
+    println(test_2d_and_selfref());
+    println(test_str_indexing_and_cmp());
+    println(string(test_spawn_child_vm()));
+    return 0;
+}
+"#;
+    let expected = concat!(
+        "15,24,3,10|2.0,3.75|70,80|index 9 out of bounds for length 1|division by zero\n",
+        "64|6|20\n",
+        "10110|🦀|🦀|e|true\n",
+        "43\n"
+    );
+    for engine in ["tree", "vm"] {
+        let (code, out, err) = run_engine(engine, "p2_super", src);
+        assert_eq!(code, 0, "[{engine}] exit {code}: {err}");
+        assert_eq!(
+            out.replace("\r\n", "\n"),
+            expected,
+            "[{engine}] stdout mismatch"
+        );
+    }
+    let dir = std::env::temp_dir().join("spid3r_matrix_treem");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let no_opt_path = dir.join("p2_super_no_opt.matrix");
+    std::fs::write(&no_opt_path, src).expect("write no-opt case");
+    let no_opt_out = Command::new(bin())
+        .args([
+            "run",
+            "--engine",
+            "vm",
+            "--no-opt",
+            no_opt_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn spid3r --no-opt");
+    let _ = std::fs::remove_file(&no_opt_path);
+    assert_eq!(
+        no_opt_out.status.code().unwrap_or(-1),
+        0,
+        "[vm --no-opt] stderr: {}",
+        String::from_utf8_lossy(&no_opt_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&no_opt_out.stdout).replace("\r\n", "\n"),
+        expected,
+        "[vm --no-opt] stdout mismatch"
+    );
+    #[cfg(feature = "native")]
+    if let Some((code, out, err)) = run_aot("p2_super", src) {
+        assert_eq!(code, 0, "[native] exit {code}: {err}");
+        assert_eq!(
+            out.replace("\r\n", "\n"),
+            expected,
+            "[native] stdout mismatch"
+        );
+    }
+}
+
+#[test]
+fn p3_tier1_jit_auto_eager_container_and_string_parity() {
+    let src = r#"
+fn min3(a: int, b: int, c: int) -> int {
+    let m = a;
+    if b < m { m = b; }
+    if c < m { m = c; }
+    return m;
+}
+fn lcg_next(x: int) -> int {
+    return (x * 48271) % 2147483647;
+}
+fn quicksort(arr, lo: int, hi: int) -> int {
+    if lo >= hi {
+        return 0;
+    }
+    let pivot = arr[(lo + hi) / 2];
+    let i = lo;
+    let j = hi;
+    while i <= j {
+        while arr[i] < pivot { i = i + 1; }
+        while arr[j] > pivot { j = j - 1; }
+        if i <= j {
+            let t = arr[i];
+            arr[i] = arr[j];
+            arr[j] = t;
+            i = i + 1;
+            j = j - 1;
+        }
+    }
+    quicksort(arr, lo, j);
+    quicksort(arr, i, hi);
+    return 0;
+}
+fn edit_dist(s1: string, s2: string) -> int {
+    let m = s1.len();
+    let n = s2.len();
+    let prev = list();
+    let curr = list();
+    let j = 0;
+    while j <= n {
+        prev.push(j);
+        curr.push(0);
+        j = j + 1;
+    }
+    let i = 1;
+    while i <= m {
+        curr[0] = i;
+        j = 1;
+        while j <= n {
+            let cost = 1;
+            if s1[i - 1] == s2[j - 1] {
+                cost = 0;
+            }
+            curr[j] = min3(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+            j = j + 1;
+        }
+        let tmp = prev;
+        prev = curr;
+        curr = tmp;
+        i = i + 1;
+    }
+    return prev[n];
+}
+fn main() -> int {
+    let a = list();
+    let i = 0;
+    while i < 32 {
+        a.push(0);
+        i = i + 1;
+    }
+    let u = 7;
+    i = 0;
+    while i < 32 {
+        let j = 0;
+        while j < 40 {
+            a[i] = a[i] + (j % u);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let fa = [1.5, 2.5];
+    i = 0;
+    while i < 20 {
+        fa[i % 2] += 0.25;
+        i = i + 1;
+    }
+    let arr = list();
+    let x = 12345;
+    i = 0;
+    while i < 64 {
+        x = lcg_next(x);
+        arr.push(x % 1000);
+        i = i + 1;
+    }
+    quicksort(arr, 0, 63);
+    let qsum = 0;
+    i = 0;
+    while i < 64 {
+        qsum = qsum + arr[i];
+        i = i + 1;
+    }
+    let d1 = edit_dist("spid3r_llvm_orc_v2", "spid3r_lljit_tier1");
+    let d2 = edit_dist("ab🦀de", "ax🦀dz");
+    let oob_caught = 0;
+    try {
+        let b = [1];
+        let k = 5;
+        let _ = b[k];
+    } catch (e) {
+        oob_caught = 1;
+    }
+    println(string(a[11]) + "|" + string(fa[0]) + "," + string(fa[1]) + "|" + string(qsum) + "|" + string(arr[32]) + "|" + string(d1) + "|" + string(d2) + "|" + string(oob_caught));
+    return 0;
+}
+"#;
+    let (tree_code, tree_out, tree_err) = run_engine("tree", "p3_parity_tree", src);
+    assert_eq!(tree_code, 0, "[tree] exit {tree_code}: {tree_err}");
+    let expected = tree_out.replace("\r\n", "\n");
+
+    let dir = std::env::temp_dir().join("spid3r_matrix_treem");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("p3_parity_vm.matrix");
+    std::fs::write(&path, src).expect("write case");
+    for jit_flag in ["--jit=off", "--jit=auto", "--jit=eager"] {
+        let o = Command::new(bin())
+            .args(["run", "--engine", "vm", jit_flag, path.to_str().unwrap()])
+            .output()
+            .expect("spawn spid3r vm");
+        assert_eq!(
+            o.status.code().unwrap_or(-1),
+            0,
+            "[vm {jit_flag}] stderr: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n"),
+            expected,
+            "[vm {jit_flag}] stdout mismatch"
+        );
+    }
+    let _ = std::fs::remove_file(&path);
+
+    #[cfg(feature = "native")]
+    if let Some((code, out, err)) = run_aot("p3_parity", src) {
+        assert_eq!(code, 0, "[native] exit {code}: {err}");
+        assert_eq!(
+            out.replace("\r\n", "\n"),
+            expected,
+            "[native] stdout mismatch"
+        );
+    }
+}
+
+fn assert_tree_vm_aot_match(name: &str, src: &str) {
+    let (tree_code, tree_out, tree_err) = run_engine("tree", &format!("{name}_tree"), src);
+    let expected_out = tree_out.replace("\r\n", "\n");
+
+    let (vm_code, vm_out, vm_err) = run_engine("vm", &format!("{name}_vm"), src);
+    assert_eq!(
+        vm_code, tree_code,
+        "[{name} vm] exit mismatch: vm=({vm_code}, {vm_err:?}) vs tree=({tree_code}, {tree_err:?})"
+    );
+    assert_eq!(
+        vm_out.replace("\r\n", "\n"),
+        expected_out,
+        "[{name} vm] stdout mismatch"
+    );
+    if tree_code != 0 {
+        assert_eq!(vm_err, tree_err, "[{name} vm] stderr mismatch");
+    }
+
+    #[cfg(feature = "native")]
+    if let Some((aot_code, aot_out, aot_err)) = run_aot(name, src) {
+        assert_eq!(
+            aot_code, tree_code,
+            "[{name} aot] exit mismatch: aot=({aot_code}, {aot_err:?}) vs tree=({tree_code}, {tree_err:?})"
+        );
+        assert_eq!(
+            aot_out.replace("\r\n", "\n"),
+            expected_out,
+            "[{name} aot] stdout mismatch"
+        );
+        if tree_code != 0 {
+            assert_eq!(aot_err, tree_err, "[{name} aot] stderr mismatch");
+        }
+    }
+}
+
+#[test]
+fn p4_1_2_aot_2d_index_hoisting_and_edge_cases() {
+    let src = r#"
+fn main() -> int {
+    // 1. Dense integer matmul + self-aliasing a[i][k] * a[k][j]
+    let n = 10;
+    let a = list();
+    let b = list();
+    let i = 0;
+    while i < n {
+        let ra = list();
+        let rb = list();
+        let j = 0;
+        while j < n {
+            ra.push((i * 5 + j * 3) - 12);
+            rb.push((i * 7 - j * 2) + 4);
+            j = j + 1;
+        }
+        a.push(ra);
+        b.push(rb);
+        i = i + 1;
+    }
+    let isum = 0;
+    let self_sum = 0;
+    i = 0;
+    while i < n {
+        let j = 0;
+        while j < n {
+            let s = 0;
+            let s2 = 0;
+            let k = 0;
+            while k < n {
+                s = s + a[i][k] * b[k][j];
+                s2 = s2 + a[i][k] * a[k][j];
+                k = k + 1;
+            }
+            isum = isum + s;
+            self_sum = self_sum + s2;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+
+    // 2. Dense float 2-D matmul (hoisted RowViewF64 / ColGatherF64)
+    let fn_n = 6;
+    let fa = list();
+    let fb = list();
+    i = 0;
+    while i < fn_n {
+        let rfa = list();
+        let rfb = list();
+        let j = 0;
+        while j < fn_n {
+            rfa.push(float(i) * 0.5 + float(j) * 0.25);
+            rfb.push(float(i) * 0.125 - float(j) * 0.5);
+            j = j + 1;
+        }
+        fa.push(rfa);
+        fb.push(rfb);
+        i = i + 1;
+    }
+    let fsum = 0.0;
+    i = 0;
+    while i < fn_n {
+        let j = 0;
+        while j < fn_n {
+            let s = 0.0;
+            let k = 0;
+            while k < fn_n {
+                s = s + fa[i][k] * fb[k][j];
+                k = k + 1;
+            }
+            fsum = fsum + s;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+
+    // 3. Ragged rows (falls back cleanly to checked 2-D lookup without miscompile)
+    let ragged = [[1, 2, 3], [4], [5, 6, 7]];
+    let rsum = 0;
+    i = 0;
+    while i < 3 {
+        let row = ragged[i];
+        let k = 0;
+        while k < row.len() {
+            rsum = rsum + ragged[i][k];
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+
+    // 4. Negative indices + zero-trip inner loop
+    let neg_val = ragged[-1][-2];
+    let zsum = 77;
+    i = 0;
+    while i < 0 {
+        let k = 0;
+        while k < n {
+            zsum = zsum + a[i][k];
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+
+    // 5. OOB throw-order parity: a[99][k] must throw index 99 (outer first)
+    let e_outer = "";
+    try {
+        let k = 999;
+        let _ = a[99][k];
+    } catch (e) {
+        e_outer = string(e);
+    }
+    let e_inner = "";
+    try {
+        let k = 999;
+        let _ = a[0][k];
+    } catch (e) {
+        e_inner = string(e);
+    }
+
+    // 6. Checked overflow inside hoisted 2-D loop
+    let big = [[4611686018427387904, 4611686018427387904]];
+    let ovf = 0;
+    try {
+        let acc = 0;
+        let r = 0;
+        let k = 0;
+        while k < 2 {
+            acc = acc + big[r][k] * big[r][k];
+            k = k + 1;
+        }
+    } catch (e) {
+        ovf = 1;
+    }
+
+    println(
+        string(isum)
+        + "|" + string(self_sum)
+        + "|" + string(fsum)
+        + "|" + string(rsum)
+        + "|" + string(neg_val)
+        + "|" + string(zsum)
+        + "|" + e_outer
+        + "|" + e_inner
+        + "|" + string(ovf)
+    );
+    return 0;
+}
+"#;
+    assert_tree_vm_aot_match("p4_1_2_2d_edge", src);
+}
+
+#[test]
+fn p4_3_aot_mutable_slice_and_recursive_quicksort_parity() {
+    let src = r#"
+fn qs_rec(arr, lo, hi) {
+    if lo >= hi {
+        return 0;
+    }
+    let pivot = arr[(lo + hi) / 2];
+    let i = lo;
+    let j = hi;
+    while i <= j {
+        while arr[i] < pivot {
+            i = i + 1;
+        }
+        while arr[j] > pivot {
+            j = j - 1;
+        }
+        if i <= j {
+            let t = arr[i];
+            arr[i] = arr[j];
+            arr[j] = t;
+            i = i + 1;
+            j = j - 1;
+        }
+    }
+    qs_rec(arr, lo, j);
+    qs_rec(arr, i, hi);
+    return 0;
+}
+
+fn bad_rec(arr, idx) {
+    let cur = arr[idx % arr.len()];
+    return bad_rec(arr, idx + 1) + cur * 0;
+}
+
+fn main() {
+    // 1. Mutable RowViewI64 (`=` and `+=`, `-=`, `*=`), aliased view `alias`, negative/OOB write fallback
+    let nums = [10, 20, 30, 40, 50];
+    let alias = nums;
+    let i = 0;
+    while i < 5 {
+        nums[i] += i * 2;
+        nums[i] -= 1;
+        i = i + 1;
+    }
+    nums[-1] += 100;
+    let oob_write = 0;
+    try {
+        nums[99] = 1;
+    } catch (e) {
+        oob_write = 1;
+    }
+
+    // 2. Mutable RowViewF64 inside hoisted while loop
+    let fnums = [1.0, 2.0, 4.0];
+    i = 0;
+    while i < 3 {
+        fnums[i] *= 1.5;
+        fnums[i] += 0.25;
+        i = i + 1;
+    }
+
+    // 3. Slice-specialized recursive `qs_rec` on ints + dynamic fallback on floats
+    let iv = [42, 7, 19, 1, 99, 7, 3, -5, 18, 0];
+    qs_rec(iv, 0, iv.len() - 1);
+    let fv = [3.5, -1.25, 2.0, 0.5];
+    qs_rec(fv, 0, fv.len() - 1);
+
+    // 4. Catchable recursion depth overflow in slice-rec function
+    let rec_ovf = 0;
+    try {
+        bad_rec(nums, 0);
+    } catch (e) {
+        rec_ovf = 1;
+    }
+
+    println(
+        string(alias[0]) + "," + string(alias[4])
+        + "|" + string(fnums[0]) + "," + string(fnums[2])
+        + "|" + string(iv[0]) + "," + string(iv[5]) + "," + string(iv[9])
+        + "|" + string(fv[0]) + "," + string(fv[3])
+        + "|" + string(oob_write)
+        + "|" + string(rec_ovf)
+    );
+    return 0;
+}
+"#;
+    assert_tree_vm_aot_match("p4_3_slice_rec", src);
+}
+
+#[test]
+fn p4_4_slim_aot_stdlib_groups_and_binary_size() {
+    // io-only executable program (touches only `spid3r_reg_io`)
+    let io_only = r#"
+fn main() -> int {
+    println(string(abs(-7) + min(10, 4) + bit_and(15, 6) + ord("A")) + "|" + chr(66));
+    return 0;
+}
+"#;
+    assert_tree_vm_aot_match("p4_4_io_only", io_only);
+
+    // Multi-group coverage (`io`, `math`, `core`, `json`, `net` lazy hook)
+    let multi = r#"
+fn main() -> int {
+    let m = sqrt(9.0) + floor(2.9) + float_bits(1.0) * 0.0;
+    let obj = json_parse("{\"a\":42}");
+    let u = url_encode("a b+c");
+    let d = url_decode(u);
+    let parts = "x,y,z".split(",");
+    println(string(int(m)) + "|" + string(obj["a"]) + "|" + u + "|" + d + "|" + string(parts.len()));
+    return 0;
+}
+"#;
+    assert_tree_vm_aot_match("p4_4_multi_groups", multi);
+}

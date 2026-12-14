@@ -16,6 +16,8 @@ pub mod dap;
 mod debug;
 pub mod decode;
 pub mod jit;
+#[cfg(all(feature = "jit-x86", target_arch = "x86_64"))]
+pub mod jit_x86_64;
 mod opt;
 pub mod prof_export;
 
@@ -286,13 +288,15 @@ pub struct Vm {
     /// `globals` mutex lock and `HashMap` lookup while no global binding has
     /// changed.
     global_cache: Vec<Option<GlobalCacheEntry>>,
-    /// 64-slot ring cache for `try_fused_prefix_string` (`prefix + string(i)`
+    /// Ring cache for `try_fused_prefix_string` (`prefix + string(i)`
     /// where `0 <= i < 64`), avoiding repeated formatting and `Arc<str>` heap
     /// allocation when keys cycle (e.g. `r % 64`).
     prefix_str_cache: Vec<Option<(usize, i64, crate::value::ThinArcStr, u64)>>,
     /// Cached `(globals_ptr, chunk_ptr, gidx, gen, is_string_native)` check for
     /// `try_fused_prefix_string`, `is_canonical_string_global`, and `CallGlobal1CmpConstJump`.
     prefix_global_cache: (usize, usize, u16, u64, bool),
+    /// True for child VMs created via `Vm::with_shared` (uses compact inline cache sizes).
+    is_child_vm: bool,
     /// 1-slot cache for non-escaping 1-upvalue closures (`make_closure`):
     /// `(fproto_ptr, globals_ptr, cell0_ptr, Arc<VmFunc>)`, reused only when
     /// `Arc::strong_count == 1` so identity comparisons (`f1 == f2`) on live
@@ -309,10 +313,20 @@ pub struct Vm {
     /// Set for one `run_loop` step after a JIT poll-limit deopt so Tier-0 advances
     /// past `orig_ip` without re-entering JIT at the exact same IP.
     jit_skip_next_entry: bool,
+    /// VM creation timestamp and dynamic JIT work counter for cold-DLL vs. warm-LLVM
+    /// adaptive tiering (`P3-3`).
+    pub(super) vm_start: std::time::Instant,
+    pub(super) jit_work_units: u64,
     /// Reusable deopt spill buffers for Tier-1 JIT calls (avoids zeroing 1 KiB per call).
-    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    #[cfg(any(
+        all(feature = "native", not(target_arch = "wasm32")),
+        all(feature = "jit-x86", target_arch = "x86_64")
+    ))]
     jit_out_tags: [i64; jit::MAX_JIT_SLOTS],
-    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    #[cfg(any(
+        all(feature = "native", not(target_arch = "wasm32")),
+        all(feature = "jit-x86", target_arch = "x86_64")
+    ))]
     jit_out_vals: [i64; jit::MAX_JIT_SLOTS],
     /// Recycled `CallFrame::slots` buffers to avoid malloc/free on every call.
     slot_pool: Vec<Vec<Value>>,
@@ -369,6 +383,9 @@ fn bump_global_gen() {
 }
 
 const GLOBAL_CACHE_SLOTS: usize = 256;
+const CHILD_GLOBAL_CACHE_SLOTS: usize = 32;
+const PREFIX_STR_CACHE_SLOTS: usize = 64;
+const CHILD_PREFIX_STR_CACHE_SLOTS: usize = 16;
 
 #[derive(Clone)]
 struct GlobalCacheEntry {
@@ -410,6 +427,7 @@ struct InvokeCache {
 }
 
 const INVOKE_PIC_SLOTS: usize = 256;
+const CHILD_INVOKE_PIC_SLOTS: usize = 32;
 
 #[derive(Clone)]
 struct InvokePicEntry {
@@ -428,22 +446,18 @@ struct InvokePicSlot {
     entries: [Option<InvokePicEntry>; decode::PIC_MAX_ENTRIES],
 }
 
-#[inline(always)]
-fn invoke_pic_index(chunk_ptr: usize, orig_ip: u32) -> usize {
-    ((chunk_ptr >> 4) ^ (orig_ip as usize)) & (INVOKE_PIC_SLOTS - 1)
-}
-
 /// Slots in the direct-mapped invoke cache. Must be a power of two. 1024
 /// entries of ~48 bytes is ~48 KB per VM; a real program has far fewer invoke
 /// sites than that, and a collision only costs one re-resolution.
 const INVOKE_CACHE_SLOTS: usize = 1024;
+const CHILD_INVOKE_CACHE_SLOTS: usize = 32;
 
 #[inline]
-fn invoke_cache_index(chunk_ptr: usize, ip: usize) -> usize {
+fn invoke_cache_index_masked(chunk_ptr: usize, ip: usize, len: usize) -> usize {
     // Arc allocations are at least 8-byte aligned, so the low bits of
     // `chunk_ptr` carry little information; shift them out and mix in the
     // instruction offset instead.
-    ((chunk_ptr >> 4) ^ ip) & (INVOKE_CACHE_SLOTS - 1)
+    ((chunk_ptr >> 4) ^ ip) & (len - 1)
 }
 
 /// One map-field inline-cache entry. `_chunk` is the same lifetime pin as
@@ -455,11 +469,14 @@ struct MapFieldCache {
     _chunk: Arc<Chunk>,
     chunk_ptr: usize,
     ip: usize,
-    map: crate::value::Ref<collections::MapData>,
+    /// Shared `MapShape::id` (`>= 1` for shaped maps, `0` for `General` fallback).
+    shape_id: u64,
+    /// Strong `Arc` identity pin used only when `shape_id == 0` (`General` fallback).
+    map: Option<crate::value::Ref<collections::MapData>>,
     name: crate::value::ThinArcStr,
     generation: u64,
-    /// `None` = the key was missing at fill time. A later insertion bumps the
-    /// generation, so the negative result is invalidated too.
+    /// `None` = the key was missing at fill time.
+    /// For `shape_id != 0`, `index` is uniquely determined by `(shape_id, name)`.
     index: Option<usize>,
 }
 
@@ -781,6 +798,174 @@ const OBS_DEBUG: u8 = 1;
 const OBS_COVERAGE: u8 = 2;
 const OBS_PROF: u8 = 4;
 
+#[inline(always)]
+fn vm_resolve_idx(len: usize, raw: i64) -> Option<usize> {
+    let res = if raw < 0 { len as i64 + raw } else { raw };
+    if res >= 0 && (res as usize) < len {
+        Some(res as usize)
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn vm_index_set_vec(d: &crate::value::Ref<collections::VecData>, idx: i64, v_ref: &Value) -> bool {
+    let non_scalar = !crate::value::collections::seq::is_non_recursive_scalar(v_ref);
+    if non_scalar {
+        let in_bounds = d.with_ref(|g| vm_resolve_idx(g.len(), idx).is_some());
+        if !in_bounds {
+            return false;
+        }
+        crate::value::collections::seq::track_if_untracked(v_ref);
+    }
+    let mut need_track_list = false;
+    let written = d.with_mut(|g| {
+        let Some(u) = vm_resolve_idx(g.len(), idx) else {
+            return false;
+        };
+        if non_scalar && !g.gc_tracked {
+            g.gc_tracked = true;
+            need_track_list = true;
+        }
+        match v_ref {
+            Value::Int(n) => {
+                g.set_i64_at(u, *n);
+            }
+            Value::Float(f) => {
+                g.set_f64_at(u, *f);
+            }
+            _ => {
+                g.set_item(u, v_ref.clone());
+            }
+        }
+        true
+    });
+    if written && need_track_list {
+        crate::value::gc::track(d.clone());
+    }
+    written
+}
+
+#[inline(always)]
+fn vm_index_set_map_str(
+    m: &crate::value::Ref<collections::MapData>,
+    k: &str,
+    v_ref: &Value,
+    keep_val: bool,
+) -> bool {
+    let non_scalar = !crate::value::collections::seq::is_non_recursive_scalar(v_ref);
+    if non_scalar {
+        crate::value::collections::seq::track_if_untracked(v_ref);
+    }
+    let mut need_track_map = false;
+    let written = m.with_mut(|g| {
+        if g.namespace || g.enum_variant {
+            false
+        } else {
+            let v = if keep_val {
+                v_ref.clone()
+            } else {
+                match v_ref {
+                    Value::Int(i) => Value::Int(*i),
+                    Value::Float(x) => Value::Float(*x),
+                    Value::Bool(b) => Value::Bool(*b),
+                    Value::Null => Value::Null,
+                    other => other.clone(),
+                }
+            };
+            let nt = g.needs_track_for(&v);
+            if g.try_set_str_fast(k, v).is_ok() {
+                if nt {
+                    need_track_map = true;
+                }
+                true
+            } else {
+                false
+            }
+        }
+    });
+    if written && need_track_map {
+        crate::value::gc::track(m.clone());
+    }
+    written
+}
+
+#[inline(always)]
+fn vm_index_set_map_int(
+    m: &crate::value::Ref<collections::MapData>,
+    key_i: i64,
+    v_ref: &Value,
+    keep_val: bool,
+) -> bool {
+    let non_scalar = !crate::value::collections::seq::is_non_recursive_scalar(v_ref);
+    if non_scalar {
+        crate::value::collections::seq::track_if_untracked(v_ref);
+    }
+    let mut need_track_map = false;
+    let written = m.with_mut(|g| {
+        if g.namespace || g.enum_variant {
+            false
+        } else {
+            let v = if keep_val {
+                v_ref.clone()
+            } else {
+                match v_ref {
+                    Value::Int(i) => Value::Int(*i),
+                    Value::Float(x) => Value::Float(*x),
+                    Value::Bool(b) => Value::Bool(*b),
+                    Value::Null => Value::Null,
+                    other => other.clone(),
+                }
+            };
+            let nt = g.needs_track_for(&v);
+            if g.try_set_int(key_i, v).is_ok() {
+                if nt {
+                    need_track_map = true;
+                }
+                true
+            } else {
+                false
+            }
+        }
+    });
+    if written && need_track_map {
+        crate::value::gc::track(m.clone());
+    }
+    written
+}
+
+#[inline(always)]
+fn vm_index2_get_vec(
+    outer: &crate::value::Ref<collections::VecData>,
+    i_idx: i64,
+    k_idx: i64,
+) -> Option<Value> {
+    crate::value::with_ref(outer, |g| {
+        let ri = vm_resolve_idx(g.len(), i_idx)?;
+        let collections::VecStorage::Any(rows) = g.storage() else {
+            return None;
+        };
+        match &rows[ri] {
+            Value::List(row) | Value::VecDyn(row) => {
+                if Arc::ptr_eq(outer, row) {
+                    let rk = vm_resolve_idx(g.len(), k_idx)?;
+                    g.get(rk)
+                } else {
+                    crate::value::with_ref(row, |rg| {
+                        let rk = vm_resolve_idx(rg.len(), k_idx)?;
+                        rg.get(rk)
+                    })
+                }
+            }
+            Value::Tuple(t) => crate::value::with_ref(t, |items| {
+                let rk = vm_resolve_idx(items.len(), k_idx)?;
+                Some(items[rk].clone())
+            }),
+            _ => None,
+        }
+    })
+}
+
 impl Vm {
     /// Create a VM with its own globals (natives + `Object`) and module cache.
     pub fn new(file: Arc<str>, module_dirs: Vec<PathBuf>) -> Self {
@@ -802,20 +987,29 @@ impl Vm {
             obs: 0,
             coverage: None,
             prof: None,
-            invoke_cache: vec![None; INVOKE_CACHE_SLOTS],
+            invoke_cache: Vec::new(),
             invoke_pics: Vec::new(),
-            instance_field_cache: vec![None; INVOKE_CACHE_SLOTS],
-            map_cache: vec![None; INVOKE_CACHE_SLOTS],
-            global_cache: vec![None; GLOBAL_CACHE_SLOTS],
-            prefix_str_cache: vec![None; 64],
+            instance_field_cache: Vec::new(),
+            map_cache: Vec::new(),
+            global_cache: Vec::new(),
+            prefix_str_cache: Vec::new(),
             prefix_global_cache: (0, 0, 0, 0, false),
+            is_child_vm: false,
             closure_cache: None,
             opt_enabled: true,
             jit_config: jit::JitConfig::default(),
             jit_skip_next_entry: false,
-            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            vm_start: std::time::Instant::now(),
+            jit_work_units: 0,
+            #[cfg(any(
+                all(feature = "native", not(target_arch = "wasm32")),
+                all(feature = "jit-x86", target_arch = "x86_64")
+            ))]
             jit_out_tags: [0i64; jit::MAX_JIT_SLOTS],
-            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            #[cfg(any(
+                all(feature = "native", not(target_arch = "wasm32")),
+                all(feature = "jit-x86", target_arch = "x86_64")
+            ))]
             jit_out_vals: [0i64; jit::MAX_JIT_SLOTS],
             slot_pool: Vec::with_capacity(16),
             frame_pool: Vec::with_capacity(32),
@@ -894,16 +1088,55 @@ impl Vm {
 
     #[inline]
     fn jit_effectively_enabled(&self) -> bool {
-        #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+        #[cfg(any(
+            all(feature = "native", not(target_arch = "wasm32")),
+            all(feature = "jit-x86", target_arch = "x86_64")
+        ))]
         {
             self.jit_config.is_enabled()
                 && self.obs == 0
                 && self.opt_enabled
                 && !crate::stdlib::sandbox_armed()
         }
-        #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
+        #[cfg(not(any(
+            all(feature = "native", not(target_arch = "wasm32")),
+            all(feature = "jit-x86", target_arch = "x86_64")
+        )))]
         {
             false
+        }
+    }
+
+    /// Adaptive cold-DLL vs. warm-LLVM threshold check for `JitMode::Auto` (`P3-3`).
+    #[inline]
+    pub(super) fn should_tier_up_auto(
+        &self,
+        counter: u32,
+        cfg_threshold: u32,
+        warm_threshold: u32,
+        default_threshold: u32,
+    ) -> bool {
+        if counter < cfg_threshold.min(warm_threshold) {
+            return false;
+        }
+        if jit::is_llvm_loaded() {
+            true
+        } else if cfg_threshold < default_threshold {
+            counter >= cfg_threshold
+        } else {
+            counter >= cfg_threshold
+                && (self.jit_work_units >= 1_500_000
+                    || (((self.jit_work_units & 4095) == 0
+                        || (crate::value::is_multithreaded()
+                            && (self.jit_work_units & 4095) < 64))
+                        && self.vm_start.elapsed() >= std::time::Duration::from_millis(12)))
+        }
+    }
+
+    #[inline]
+    fn note_jit_work(&mut self, delta: u64) {
+        if self.jit_config.mode == jit::JitMode::Auto && !jit::is_llvm_loaded() {
+            self.jit_work_units = self.jit_work_units.saturating_add(delta);
         }
     }
 
@@ -942,34 +1175,124 @@ impl Vm {
             obs: 0,
             coverage: None,
             prof: None,
-            invoke_cache: vec![None; INVOKE_CACHE_SLOTS],
+            invoke_cache: Vec::new(),
             invoke_pics: Vec::new(),
-            instance_field_cache: vec![None; INVOKE_CACHE_SLOTS],
-            map_cache: vec![None; INVOKE_CACHE_SLOTS],
-            global_cache: vec![None; GLOBAL_CACHE_SLOTS],
-            prefix_str_cache: vec![None; 64],
+            instance_field_cache: Vec::new(),
+            map_cache: Vec::new(),
+            global_cache: Vec::new(),
+            prefix_str_cache: Vec::new(),
             prefix_global_cache: (0, 0, 0, 0, false),
+            is_child_vm: true,
             closure_cache: None,
             opt_enabled: true,
             jit_config: jit::JitConfig::default(),
             jit_skip_next_entry: false,
-            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            vm_start: std::time::Instant::now(),
+            jit_work_units: 0,
+            #[cfg(any(
+                all(feature = "native", not(target_arch = "wasm32")),
+                all(feature = "jit-x86", target_arch = "x86_64")
+            ))]
             jit_out_tags: [0i64; jit::MAX_JIT_SLOTS],
-            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            #[cfg(any(
+                all(feature = "native", not(target_arch = "wasm32")),
+                all(feature = "jit-x86", target_arch = "x86_64")
+            ))]
             jit_out_vals: [0i64; jit::MAX_JIT_SLOTS],
-            slot_pool: Vec::with_capacity(8),
-            frame_pool: Vec::with_capacity(16),
-            leaf_slots: Vec::with_capacity(16),
+            slot_pool: Vec::new(),
+            frame_pool: Vec::new(),
+            leaf_slots: Vec::new(),
             budget: None,
             wall_clock: None,
             mem_limit: None,
             max_depth: MAX_CALL_DEPTH,
             pending_str: None,
             pending_str_tx: None,
-            scratch_str: String::with_capacity(128),
+            scratch_str: String::new(),
             defer_task_drain: false,
             extra_natives: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    #[inline(always)]
+    fn ensure_invoke_cache_slot(&mut self, chunk_ptr: usize, ip: usize) -> usize {
+        if self.invoke_cache.is_empty() {
+            let cap = if self.is_child_vm {
+                CHILD_INVOKE_CACHE_SLOTS
+            } else {
+                INVOKE_CACHE_SLOTS
+            };
+            self.invoke_cache = vec![None; cap];
+        }
+        invoke_cache_index_masked(chunk_ptr, ip, self.invoke_cache.len())
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    fn ensure_invoke_pic_slot(&mut self, chunk_ptr: usize, orig_ip: u32) -> usize {
+        if self.invoke_pics.is_empty() {
+            let cap = if self.is_child_vm {
+                CHILD_INVOKE_PIC_SLOTS
+            } else {
+                INVOKE_PIC_SLOTS
+            };
+            self.invoke_pics = vec![InvokePicSlot::default(); cap];
+        }
+        ((chunk_ptr >> 4) ^ (orig_ip as usize)) & (self.invoke_pics.len() - 1)
+    }
+
+    #[inline(always)]
+    fn ensure_instance_field_cache_slot(&mut self, chunk_ptr: usize, ip: usize) -> usize {
+        if self.instance_field_cache.is_empty() {
+            let cap = if self.is_child_vm {
+                CHILD_INVOKE_CACHE_SLOTS
+            } else {
+                INVOKE_CACHE_SLOTS
+            };
+            self.instance_field_cache = vec![None; cap];
+        }
+        invoke_cache_index_masked(chunk_ptr, ip, self.instance_field_cache.len())
+    }
+
+    #[inline(always)]
+    fn ensure_map_cache_slot(&mut self, chunk_ptr: usize, ip: usize) -> usize {
+        if self.map_cache.is_empty() {
+            let cap = if self.is_child_vm {
+                CHILD_INVOKE_CACHE_SLOTS
+            } else {
+                INVOKE_CACHE_SLOTS
+            };
+            self.map_cache = vec![None; cap];
+        }
+        invoke_cache_index_masked(chunk_ptr, ip, self.map_cache.len())
+    }
+
+    #[inline(always)]
+    fn ensure_global_cache_slot(&mut self, chunk_ptr: usize, idx: usize) -> usize {
+        if self.global_cache.is_empty() {
+            let cap = if self.is_child_vm {
+                CHILD_GLOBAL_CACHE_SLOTS
+            } else {
+                GLOBAL_CACHE_SLOTS
+            };
+            self.global_cache = vec![None; cap];
+        }
+        ((chunk_ptr >> 4) ^ idx) & (self.global_cache.len() - 1)
+    }
+
+    #[inline(always)]
+    fn ensure_prefix_str_cache(
+        &mut self,
+    ) -> &mut Vec<Option<(usize, i64, crate::value::ThinArcStr, u64)>> {
+        if self.prefix_str_cache.is_empty() {
+            let cap = if self.is_child_vm {
+                CHILD_PREFIX_STR_CACHE_SLOTS
+            } else {
+                PREFIX_STR_CACHE_SLOTS
+            };
+            self.prefix_str_cache = vec![None; cap];
+        }
+        &mut self.prefix_str_cache
     }
 
     /// Resolve a constant-name map field read (`FieldGet` / `FieldGetSoft`)
@@ -998,27 +1321,27 @@ impl Vm {
         name: &crate::value::ThinArcStr,
     ) -> Option<Value> {
         let chunk_ptr = Arc::as_ptr(&self.frames[nf].func.chunk) as usize;
-        let slot_idx = invoke_cache_index(chunk_ptr, ip);
+        let slot_idx = self.ensure_map_cache_slot(chunk_ptr, ip);
         let guard = crate::value::lock_ref(map);
+        let sid = guard.shape_id();
         let hit: Option<Option<usize>> = self.map_cache[slot_idx].as_ref().and_then(|c| {
-            if c.chunk_ptr != chunk_ptr
-                || c.ip != ip
-                || !Arc::ptr_eq(&c.map, map)
-                || c.name.as_ref() != name.as_ref()
+            if c.chunk_ptr != chunk_ptr || c.ip != ip || c.name.as_ref() != name.as_ref() {
+                return None;
+            }
+            if sid != 0 {
+                if c.shape_id == sid {
+                    return Some(c.index);
+                }
+                return None;
+            }
+            if c.shape_id != 0
+                || !c.map.as_ref().is_some_and(|cm| Arc::ptr_eq(cm, map))
                 || c.generation != guard.generation
             {
                 return None;
             }
             match c.index {
-                Some(i)
-                    if guard.entries.get(i).is_some_and(
-                        |(k, _): &(crate::value::MapKey, Value)| {
-                            matches!(k, crate::value::MapKey::Str(s) if s.as_ref() == name.as_ref())
-                        },
-                    ) =>
-                {
-                    Some(Some(i))
-                }
+                Some(i) if guard.key_str_eq_at(i, name.as_ref()) => Some(Some(i)),
                 None => Some(None),
                 _ => None,
             }
@@ -1032,7 +1355,8 @@ impl Vm {
                     _chunk: chunk,
                     chunk_ptr,
                     ip,
-                    map: map.clone(),
+                    shape_id: sid,
+                    map: if sid != 0 { None } else { Some(map.clone()) },
                     name: name.clone(),
                     generation: guard.generation,
                     index: found,
@@ -1040,7 +1364,7 @@ impl Vm {
                 found
             }
         };
-        index.map(|i| guard.entries[i].1.clone())
+        index.and_then(|i| guard.get_value_at(i).cloned())
     }
 
     fn install_stdlib(&mut self) {
@@ -2226,27 +2550,22 @@ impl Vm {
                                         ) {
                                             (Some(Value::Map(m)), Some(Value::Str(k))) => {
                                                 let guard = crate::value::lock_ref(m);
-                                                guard
-                                                    .find_str(k.as_ref())
-                                                    .map(|i| guard.entries[i].1.clone())
+                                                guard.get_str(k.as_ref()).cloned()
                                             }
                                             (Some(Value::Map(m)), Some(Value::Int(n))) => {
                                                 let guard = crate::value::lock_ref(m);
-                                                guard
-                                                    .find(&crate::value::MapKey::Int(*n))
-                                                    .map(|i| guard.entries[i].1.clone())
+                                                guard.get_int(*n).cloned()
                                             }
                                             (
                                                 Some(Value::List(d) | Value::VecDyn(d)),
                                                 Some(Value::Int(n)),
                                             ) => {
                                                 let guard = crate::value::lock_ref(d);
-                                                let items = guard.as_slice();
-                                                let len = items.len();
+                                                let len = guard.len();
                                                 let resolved =
                                                     if *n < 0 { len as i64 + *n } else { *n };
                                                 if resolved >= 0 && (resolved as usize) < len {
-                                                    Some(items[resolved as usize].clone())
+                                                    guard.get(resolved as usize)
                                                 } else {
                                                     None
                                                 }
@@ -2383,8 +2702,8 @@ impl Vm {
                                                         Some(Value::List(d) | Value::VecDyn(d)),
                                                     ) => {
                                                         let mut guard = crate::value::lock_ref(d);
-                                                        match guard.as_slice().last() {
-                                                            Some(&Value::Int(last_i)) => {
+                                                        match guard.last() {
+                                                            Some(Value::Int(last_i)) => {
                                                                 if let Some(sum) =
                                                                     acc.checked_add(last_i)
                                                                 {
@@ -3020,7 +3339,7 @@ impl Vm {
                     let chunk_ptr = Arc::as_ptr(&self.frames[nf].func.chunk) as usize;
                     let globals_ptr = Arc::as_ptr(&self.frames[nf].globals) as usize;
                     let cur_gen = VM_GLOBAL_GEN.load(std::sync::atomic::Ordering::Relaxed);
-                    let cache_slot = ((chunk_ptr >> 4) ^ idx) & (GLOBAL_CACHE_SLOTS - 1);
+                    let cache_slot = self.ensure_global_cache_slot(chunk_ptr, idx);
                     let cached = match &self.global_cache[cache_slot] {
                         Some(c)
                             if c.globals_ptr == globals_ptr
@@ -4002,7 +4321,7 @@ impl Vm {
                                 Value::VClass(c) => Arc::as_ptr(c) as usize,
                                 _ => unreachable!(),
                             };
-                            let slot_idx = invoke_cache_index(chunk_ptr, ip);
+                            let slot_idx = self.ensure_invoke_cache_slot(chunk_ptr, ip);
                             let hit = match &self.invoke_cache[slot_idx] {
                                 Some(c)
                                     if c.chunk_ptr == chunk_ptr
@@ -4211,14 +4530,15 @@ impl Vm {
                                     let found = match (&self.frames[nf].slots[recv_idx], &key) {
                                         (Value::Map(m), Value::Str(s)) => {
                                             let guard = crate::value::lock_ref(m);
-                                            guard
-                                                .find_str(s.as_ref())
-                                                .map(|i| guard.entries[i].1.clone())
+                                            guard.get_str(s.as_ref()).cloned()
                                         }
                                         (Value::Map(m), other_k) => {
                                             if let Ok(mk) = crate::value::as_map_key(other_k) {
                                                 let guard = crate::value::lock_ref(m);
-                                                guard.find(&mk).map(|i| guard.entries[i].1.clone())
+                                                guard
+                                                    .find(&mk)
+                                                    .and_then(|i| guard.get_value_at(i))
+                                                    .cloned()
                                             } else {
                                                 None
                                             }
@@ -4232,7 +4552,7 @@ impl Vm {
                                         self.frames[nf].slots.push(key);
                                     }
                                 } else if mname == "len" && argc == 0 {
-                                    let n = crate::value::lock_ref(m).entries.len() as i64;
+                                    let n = crate::value::lock_ref(m).len() as i64;
                                     self.frames[nf].slots[recv_idx] = Value::Int(n);
                                     continue;
                                 } else if mname == "has" && argc == 1 {
@@ -4257,14 +4577,13 @@ impl Vm {
                                         self.frames[nf].slots.push(key);
                                     }
                                 } else if !collections::seq::is_builtin_map_method(mname) {
-                                    let found = if let Value::Map(m) =
-                                        &self.frames[nf].slots[recv_idx]
-                                    {
-                                        let guard = crate::value::lock_ref(m);
-                                        guard.find_str(mname).map(|i| guard.entries[i].1.clone())
-                                    } else {
-                                        None
-                                    };
+                                    let found =
+                                        if let Value::Map(m) = &self.frames[nf].slots[recv_idx] {
+                                            let guard = crate::value::lock_ref(m);
+                                            guard.get_str(mname).cloned()
+                                        } else {
+                                            None
+                                        };
                                     match found {
                                         Some(callee) => {
                                             let mut call_args = self.alloc_slots(argc);
@@ -4354,7 +4673,7 @@ impl Vm {
                                 };
                                 let chunk_ptr = Arc::as_ptr(&self.frames[nf].func.chunk) as usize;
                                 let class_id = Arc::as_ptr(&class) as usize;
-                                let slot_idx = invoke_cache_index(chunk_ptr, ip);
+                                let slot_idx = self.ensure_invoke_cache_slot(chunk_ptr, ip);
                                 let resolved = match find_method_vclass(&class, &name) {
                                     Some(fd) => {
                                         self.invoke_cache[slot_idx] = Some(InvokeCache {
@@ -4506,25 +4825,24 @@ impl Vm {
                     let res = match (&obj, &idx) {
                         (Value::Map(m), Value::Str(k)) => {
                             let guard = crate::value::lock_ref(m);
-                            match guard.find_str(k.as_ref()) {
-                                Some(i) => Ok(guard.entries[i].1.clone()),
+                            match guard.get_str(k.as_ref()) {
+                                Some(v) => Ok(v.clone()),
                                 None => Err(collections::missing_map_key_str(k.as_ref())),
                             }
                         }
                         (Value::Map(m), Value::Int(n)) => {
                             let guard = crate::value::lock_ref(m);
-                            match guard.find(&crate::value::MapKey::Int(*n)) {
-                                Some(i) => Ok(guard.entries[i].1.clone()),
+                            match guard.get_int(*n) {
+                                Some(v) => Ok(v.clone()),
                                 None => Err(collections::missing_map_key_int(*n)),
                             }
                         }
                         (Value::List(d) | Value::VecDyn(d), Value::Int(n)) => {
                             let guard = crate::value::lock_ref(d);
-                            let items = guard.as_slice();
-                            let len = items.len();
+                            let len = guard.len();
                             let resolved = if *n < 0 { len as i64 + *n } else { *n };
                             if resolved >= 0 && (resolved as usize) < len {
-                                Ok(items[resolved as usize].clone())
+                                Ok(guard.get(resolved as usize).unwrap())
                             } else {
                                 Err(format!("index {} out of bounds for length {}", n, len))
                             }
@@ -4570,7 +4888,7 @@ impl Vm {
                     match obj {
                         Value::VInstance(inst) => {
                             let chunk_ptr = Arc::as_ptr(&self.frames[nf].func.chunk) as usize;
-                            let cache_idx = invoke_cache_index(chunk_ptr, ip);
+                            let cache_idx = self.ensure_instance_field_cache_slot(chunk_ptr, ip);
                             let ib = crate::value::lock_ref(&inst);
                             let class_ptr = Arc::as_ptr(&ib.class) as usize;
                             if let Some(c) = &self.instance_field_cache[cache_idx] {
@@ -4663,7 +4981,8 @@ impl Vm {
                         other => match other {
                             Value::VInstance(inst) => {
                                 let chunk_ptr = Arc::as_ptr(&self.frames[nf].func.chunk) as usize;
-                                let cache_idx = invoke_cache_index(chunk_ptr, ip);
+                                let cache_idx =
+                                    self.ensure_instance_field_cache_slot(chunk_ptr, ip);
                                 let ib = crate::value::lock_ref(&inst);
                                 let class_ptr = Arc::as_ptr(&ib.class) as usize;
                                 if let Some(c) = &self.instance_field_cache[cache_idx] {
@@ -4712,7 +5031,7 @@ impl Vm {
                     match obj {
                         Value::VInstance(inst) => {
                             let chunk_ptr = Arc::as_ptr(&self.frames[nf].func.chunk) as usize;
-                            let cache_idx = invoke_cache_index(chunk_ptr, ip);
+                            let cache_idx = self.ensure_instance_field_cache_slot(chunk_ptr, ip);
                             let mut ib = crate::value::lock_ref(&inst);
                             let class_ptr = Arc::as_ptr(&ib.class) as usize;
                             if let Some(c) = &self.instance_field_cache[cache_idx] {
@@ -5490,7 +5809,7 @@ impl Vm {
                             Some(Value::Map(m)) => {
                                 let guard = crate::value::lock_ref(m);
                                 if !guard.namespace {
-                                    guard.find_str(s).map(|i| guard.entries[i].1.clone())
+                                    guard.get_str(s).cloned()
                                 } else {
                                     None
                                 }
@@ -5579,20 +5898,21 @@ impl Vm {
                 }
                 let p_ptr = prefix.as_ptr() as usize;
                 let arc_s = if (0..64).contains(&value) {
-                    let cslot = value as usize;
-                    if let Some((cp, cv, ref cs, _ch)) = self.prefix_str_cache[cslot] {
+                    let cache = self.ensure_prefix_str_cache();
+                    let cslot = (value as usize) & (cache.len() - 1);
+                    if let Some((cp, cv, ref cs, _ch)) = cache[cslot] {
                         if cp == p_ptr && cv == value {
                             cs.clone()
                         } else {
                             let h = crate::value::collections::fx_hash_str(s);
                             let a = crate::value::ThinArcStr::from(s);
-                            self.prefix_str_cache[cslot] = Some((p_ptr, value, a.clone(), h));
+                            cache[cslot] = Some((p_ptr, value, a.clone(), h));
                             a
                         }
                     } else {
                         let h = crate::value::collections::fx_hash_str(s);
                         let a = crate::value::ThinArcStr::from(s);
-                        self.prefix_str_cache[cslot] = Some((p_ptr, value, a.clone(), h));
+                        cache[cslot] = Some((p_ptr, value, a.clone(), h));
                         a
                     }
                 } else {
@@ -6655,7 +6975,7 @@ impl Vm {
         let chunk_ptr = Arc::as_ptr(&self.frames[nf].func.chunk) as usize;
         let globals_ptr = Arc::as_ptr(&self.frames[nf].globals) as usize;
         let cur_gen = VM_GLOBAL_GEN.load(std::sync::atomic::Ordering::Relaxed);
-        let cache_slot = ((chunk_ptr >> 4) ^ idx) & (GLOBAL_CACHE_SLOTS - 1);
+        let cache_slot = self.ensure_global_cache_slot(chunk_ptr, idx);
         if let Some(c) = &self.global_cache[cache_slot] {
             if c.globals_ptr == globals_ptr
                 && c.chunk_ptr == chunk_ptr
@@ -6769,8 +7089,8 @@ impl Vm {
         p_ptr: usize,
         val: i64,
     ) -> (crate::value::ThinArcStr, u64) {
-        if (0..64).contains(&val) {
-            let cslot = val as usize;
+        if (0..64).contains(&val) && !cache.is_empty() {
+            let cslot = (val as usize) & (cache.len() - 1);
             if let Some((cp, cv, ref cs, ch)) = cache[cslot] {
                 if cp == p_ptr && cv == val {
                     return (cs.clone(), ch);
@@ -6903,6 +7223,7 @@ impl Vm {
         }
 
         let need_last_key = str_dst != u16::MAX as usize;
+        let _ = self.ensure_prefix_str_cache();
         let cache = &mut self.prefix_str_cache;
         let scratch = &mut self.scratch_str;
         let mut steps: u32 = 0;
@@ -6918,7 +7239,7 @@ impl Vm {
                     break LoopEnd::Fallback(last_key);
                 };
                 let (key_val_opt, cached_arc_opt) = if (0..64).contains(&val) {
-                    let cslot = val as usize;
+                    let cslot = (val as usize) & (cache.len() - 1);
                     let hit = matches!(
                         cache[cslot],
                         Some((cp, cv, _, _)) if cp == p_ptr && cv == val
@@ -7037,7 +7358,10 @@ impl Vm {
 
     /// Verify all entry preconditions (`SelfGlobal`, `CanonicalStringGlobal`,
     /// `BitwiseGlobal`) for a compiled Tier-1 JIT chunk before executing native code.
-    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    #[cfg(any(
+        all(feature = "native", not(target_arch = "wasm32")),
+        all(feature = "jit-x86", target_arch = "x86_64")
+    ))]
     fn verify_jit_guards(
         &self,
         func: &Arc<VmFunc>,
@@ -7118,7 +7442,10 @@ impl Vm {
 
     /// Resolve a global constant name from an arbitrary `(chunk, globals)` pair
     /// (used when materializing an elided `GetGlobal` slot during JIT deopt).
-    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    #[cfg(any(
+        all(feature = "native", not(target_arch = "wasm32")),
+        all(feature = "jit-x86", target_arch = "x86_64")
+    ))]
     fn lookup_global_for_deopt(
         func: &VmFunc,
         globals: &crate::value::Ref<HashMap<String, Value>>,
@@ -7140,7 +7467,10 @@ impl Vm {
     /// - `Some(Ok(ret_val))`: completed natively!
     /// - `Some(Err((orig_ip, slots)))`: deopted natively; caller must materialize
     ///   `(orig_ip, slots)` into a `CallFrame` and resume Tier-0.
-    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    #[cfg(any(
+        all(feature = "native", not(target_arch = "wasm32")),
+        all(feature = "jit-x86", target_arch = "x86_64")
+    ))]
     #[allow(clippy::too_many_arguments)]
     fn try_exec_jit_direct(
         &mut self,
@@ -7163,9 +7493,29 @@ impl Vm {
         let slot = match dec.jit.get() {
             Some(s) => s,
             None => {
+                if self.jit_config.mode == jit::JitMode::Auto
+                    && dec.jit_queued.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return None;
+                }
                 let hot = self.jit_config.mode == jit::JitMode::Eager
-                    || dec.feedback.calls() >= self.jit_config.threshold_calls;
+                    || self.should_tier_up_auto(
+                        dec.feedback.calls(),
+                        self.jit_config.threshold_calls,
+                        4_096,
+                        60_000,
+                    );
                 if !hot {
+                    return None;
+                }
+                if !jit::is_chunk_eligible(
+                    &func.chunk,
+                    dec,
+                    func.name.as_deref(),
+                    func.arity,
+                    self.jit_config.mode,
+                ) {
+                    dec.jit.get_or_init(|| jit::JitCacheSlot::Ineligible);
                     return None;
                 }
                 if self.jit_config.mode == jit::JitMode::Auto {
@@ -7240,7 +7590,7 @@ impl Vm {
         } else {
             *cancel_poll = (*cancel_poll).saturating_add(1).min(poll_limit);
         }
-        if res.status == crate::native::llvm::orc::JIT_STATUS_RETURN {
+        if res.status == jit::JIT_STATUS_RETURN {
             return Some(Ok(jit::decode_scalar(res.ret_tag, res.ret_bits)));
         }
         // Exact Tier-0 deoptimization recovery (`JitDeoptPoint`).
@@ -7265,7 +7615,10 @@ impl Vm {
 
     /// Snapshot globals, method targets, and field slot layouts referenced in
     /// `[header_pc .. end_pc_excl]` so background OSR compiles cleanly (`p7_5`).
-    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    #[cfg(any(
+        all(feature = "native", not(target_arch = "wasm32")),
+        all(feature = "jit-x86", target_arch = "x86_64")
+    ))]
     fn snapshot_osr_loop(
         chunk: &bytecode::Chunk,
         dec: &decode::DecodedChunk,
@@ -7276,7 +7629,7 @@ impl Vm {
         use crate::value::collections::FxHashMap;
         let mut loop_end_pc = header_pc;
         for (pc, ins) in dec.insts.iter().enumerate().skip(header_pc) {
-            if matches!(
+            if (matches!(
                 ins.op,
                 decode::DecodedOp::Jump
                     | decode::DecodedOp::JumpIfFalse
@@ -7290,7 +7643,8 @@ impl Vm {
                     | decode::DecodedOp::MulCmpJumpLocal3
                     | decode::DecodedOp::ModEqZeroJump
                     | decode::DecodedOp::CallGlobal1CmpConstJump
-            ) && ins.d as usize == header_pc
+            ) || (ins.op == decode::DecodedOp::CmpEqStrIndexLocal && (ins.aux & 2) != 0))
+                && ins.d as usize == header_pc
             {
                 loop_end_pc = pc;
             }
@@ -7398,7 +7752,10 @@ impl Vm {
     /// - `Some(Some(exit_pc))`: normal loop exit; caller jumps directly to `exit_pc`.
     /// - `Some(None)`: poll safepoint / overflow / div0 / guard deopt; frame IP & slots
     ///   are restored and caller returns `None` from `run_decoded_loop`.
-    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    #[cfg(any(
+        all(feature = "native", not(target_arch = "wasm32")),
+        all(feature = "jit-x86", target_arch = "x86_64")
+    ))]
     fn try_exec_osr_loop(
         &mut self,
         nf: usize,
@@ -7421,9 +7778,28 @@ impl Vm {
         let slot = match osr_cell.get() {
             Some(s) => s,
             None => {
+                if self.jit_config.mode == jit::JitMode::Auto
+                    && osr_queued.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return None;
+                }
                 let hot = self.jit_config.mode == jit::JitMode::Eager
-                    || cur_dec.feedback.backedges() >= self.jit_config.threshold_osr;
+                    || self.should_tier_up_auto(
+                        cur_dec.feedback.backedges(),
+                        self.jit_config.threshold_osr,
+                        32_768,
+                        250_000,
+                    );
                 if !hot {
+                    return None;
+                }
+                if !jit::is_osr_eligible(
+                    &self.frames[nf].func.chunk,
+                    cur_dec,
+                    header_pc,
+                    header_depth,
+                ) {
+                    osr_cell.get_or_init(|| jit::OsrCacheSlot::Ineligible);
                     return None;
                 }
                 let func = self.frames[nf].func.clone();
@@ -7551,6 +7927,66 @@ impl Vm {
             }
         }
 
+        let mut str_pins: Vec<crate::value::ThinArcStr> =
+            Vec::with_capacity(compiled.hoisted_strs.len());
+        for hs in &compiled.hoisted_strs {
+            let Some(Value::Str(s)) = self.frames[nf].slots.get(hs.local_slot as usize) else {
+                return None;
+            };
+            if !s.is_ascii() {
+                return None;
+            }
+            in_tags[hs.jit_slot as usize] = s.len() as i64;
+            in_vals[hs.jit_slot as usize] = s.as_bytes().as_ptr() as usize as i64;
+            str_pins.push(s.clone());
+        }
+        let mut vec_meta: Vec<(usize, crate::value::Ref<collections::VecData>, bool)> =
+            Vec::with_capacity(compiled.hoisted_vecs.len());
+        for hv in &compiled.hoisted_vecs {
+            let Some(Value::List(d) | Value::VecDyn(d)) =
+                self.frames[nf].slots.get(hv.local_slot as usize)
+            else {
+                return None;
+            };
+            let ptr_id = Arc::as_ptr(d) as usize;
+            if let Some(entry) = vec_meta.iter_mut().find(|(p, _, _)| *p == ptr_id) {
+                entry.2 |= hv.writable;
+            } else {
+                vec_meta.push((ptr_id, d.clone(), hv.writable));
+            }
+        }
+        vec_meta.sort_unstable_by_key(|(p, _, _)| *p);
+        let mut locked_vecs: Vec<(
+            usize,
+            bool,
+            crate::value::FastMutexGuard<'_, collections::VecData>,
+        )> = Vec::with_capacity(vec_meta.len());
+        for (ptr_id, ref arc, writable) in &vec_meta {
+            locked_vecs.push((*ptr_id, *writable, crate::value::lock_ref(arc)));
+        }
+        for hv in &compiled.hoisted_vecs {
+            let Some(Value::List(d) | Value::VecDyn(d)) =
+                self.frames[nf].slots.get(hv.local_slot as usize)
+            else {
+                return None;
+            };
+            let ptr_id = Arc::as_ptr(d) as usize;
+            let (_, _, guard) = locked_vecs.iter_mut().find(|(p, _, _)| *p == ptr_id)?;
+            match guard.storage_mut() {
+                collections::VecStorage::Int(v) => {
+                    in_tags[hv.jit_slot as usize] = (v.len() as i64) << 1;
+                    in_vals[hv.jit_slot as usize] = v.as_mut_ptr() as usize as i64;
+                }
+                collections::VecStorage::Float(v) => {
+                    in_tags[hv.jit_slot as usize] = ((v.len() as i64) << 1) | 1;
+                    in_vals[hv.jit_slot as usize] = v.as_mut_ptr() as usize as i64;
+                }
+                _ => {
+                    return None;
+                }
+            }
+        }
+
         let has_limits =
             self.budget.is_some() || self.wall_clock.is_some() || self.mem_limit.is_some();
         let effective_poll_limit = if has_limits {
@@ -7573,6 +8009,14 @@ impl Vm {
             self.depth as u64,
             self.max_depth as u64,
         );
+        for (_, writable, ref mut guard) in &mut locked_vecs {
+            if *writable {
+                guard.bump_data();
+            }
+        }
+        drop(locked_vecs);
+        drop(vec_meta);
+        drop(str_pins);
         if has_limits {
             *cancel_poll = poll_u64.min(u32::MAX as u64) as u32;
         } else if poll_u64 >= effective_poll_limit {
@@ -7631,7 +8075,10 @@ impl Vm {
         Some(None)
     }
 
-    #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
+    #[cfg(not(any(
+        all(feature = "native", not(target_arch = "wasm32")),
+        all(feature = "jit-x86", target_arch = "x86_64")
+    )))]
     fn try_exec_osr_loop(
         &mut self,
         _nf: usize,
@@ -7643,7 +8090,10 @@ impl Vm {
         None
     }
 
-    #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
+    #[cfg(not(any(
+        all(feature = "native", not(target_arch = "wasm32")),
+        all(feature = "jit-x86", target_arch = "x86_64")
+    )))]
     #[allow(clippy::too_many_arguments)]
     fn try_exec_jit_direct(
         &mut self,
@@ -7676,7 +8126,26 @@ impl Vm {
             cur_dec
                 .feedback
                 .bump_call_capped(self.jit_config.threshold_calls.max(1024));
-            if self.jit_effectively_enabled()
+            self.note_jit_work(1);
+            let queued_auto = self.jit_config.mode == jit::JitMode::Auto
+                && cur_dec.jit.get().is_none()
+                && cur_dec
+                    .jit_queued
+                    .load(std::sync::atomic::Ordering::Relaxed);
+            let ready = !queued_auto
+                && (cur_dec.jit.get().is_some()
+                    || self.jit_config.mode == jit::JitMode::Eager
+                    || self.should_tier_up_auto(
+                        cur_dec.feedback.calls(),
+                        self.jit_config.threshold_calls,
+                        4_096,
+                        60_000,
+                    ));
+            if ready
+                && self.jit_effectively_enabled()
+                && !matches!(cur_dec.jit.get(), Some(jit::JitCacheSlot::Ineligible))
+                && !(self.jit_config.mode == jit::JitMode::Auto
+                    && jit::is_tiny_loop_free_leaf(&cur_dec))
                 && !self
                     .handlers
                     .last()
@@ -7774,6 +8243,9 @@ impl Vm {
                         } else if (*cancel_poll & 63) == 0 {
                             cur_dec.feedback.add_backedges_capped(64, osr_cap);
                         }
+                        if (*cancel_poll & 63) == 0 {
+                            self.note_jit_work(64);
+                        }
                         if *cancel_poll >= poll_limit {
                             let next_ip = cur_dec.insts[target].orig_ip as usize;
                             self.frames[nf].ip = next_ip;
@@ -7783,23 +8255,44 @@ impl Vm {
                         if self.jit_config.mode != jit::JitMode::Off
                             && self.pending_str.is_none()
                             && self.frames[nf].forin_gens.is_empty()
-                            && (!is_mt
-                                || (*cancel_poll & 63) == 0
-                                || self.jit_config.mode == jit::JitMode::Eager)
                         {
-                            if let Some(osr_res) = self.try_exec_osr_loop(
-                                nf,
-                                &cur_dec,
-                                target,
-                                cancel_poll,
-                                poll_limit,
-                            ) {
-                                match osr_res {
-                                    Some(exit_pc) => {
-                                        pc_u = exit_pc;
-                                        continue;
+                            let try_osr = match cur_dec.osr_entry(target) {
+                                Some((queued, cell)) => match cell.get() {
+                                    Some(jit::OsrCacheSlot::Compiled(_)) => true,
+                                    Some(jit::OsrCacheSlot::Ineligible) => false,
+                                    None => {
+                                        if self.jit_config.mode == jit::JitMode::Eager {
+                                            true
+                                        } else {
+                                            (!is_mt || (*cancel_poll & 63) == 0)
+                                                && !queued
+                                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                                && self.should_tier_up_auto(
+                                                    cur_dec.feedback.backedges(),
+                                                    self.jit_config.threshold_osr,
+                                                    32_768,
+                                                    250_000,
+                                                )
+                                        }
                                     }
-                                    None => return None,
+                                },
+                                None => false,
+                            };
+                            if try_osr {
+                                if let Some(osr_res) = self.try_exec_osr_loop(
+                                    nf,
+                                    &cur_dec,
+                                    target,
+                                    cancel_poll,
+                                    poll_limit,
+                                ) {
+                                    match osr_res {
+                                        Some(exit_pc) => {
+                                            pc_u = exit_pc;
+                                            continue;
+                                        }
+                                        None => return None,
+                                    }
                                 }
                             }
                         }
@@ -8542,22 +9035,17 @@ impl Vm {
                     let slots = &mut self.frames[nf].slots;
                     let val_opt = match (slots.get(inst.a as usize), slots.get(inst.b as usize)) {
                         (Some(Value::Map(m)), Some(Value::Str(k))) => {
-                            crate::value::with_ref(m, |guard| {
-                                guard
-                                    .find_str(k.as_ref())
-                                    .map(|i| guard.entries[i].1.clone())
-                            })
+                            crate::value::with_ref(m, |guard| guard.get_str(k.as_ref()).cloned())
                         }
                         (Some(Value::Map(m)), Some(&Value::Int(k))) => {
                             crate::value::with_ref(m, |guard| guard.get_int(k).cloned())
                         }
                         (Some(Value::List(d) | Value::VecDyn(d)), Some(&Value::Int(idx))) => {
                             crate::value::with_ref(d, |guard| {
-                                let items = guard.as_slice();
-                                let len = items.len();
+                                let len = guard.len();
                                 let res = if idx < 0 { len as i64 + idx } else { idx };
                                 if res >= 0 && (res as usize) < len {
-                                    Some(items[res as usize].clone())
+                                    guard.get(res as usize)
                                 } else {
                                     None
                                 }
@@ -8585,6 +9073,9 @@ impl Vm {
                                 }
                             })
                         }
+                        (Some(Value::Str(s)), Some(&Value::Int(idx))) => {
+                            s.index_char_str(idx).ok().map(Value::Str)
+                        }
                         (Some(Value::Matrix(m)), Some(&Value::Int(idx))) if idx >= 0 => {
                             crate::value::with_ref(m, |guard| {
                                 guard.data.get(idx as usize).copied().map(Value::Float)
@@ -8600,6 +9091,7 @@ impl Vm {
                 }
                 DecodedOp::IndexGetLocalConst => {
                     let cont = inst.a as usize;
+                    flush_if!(cont);
                     let val_opt = match inst.aux {
                         1 => {
                             let map_ref = match self.frames[nf].slots.get(cont) {
@@ -8609,41 +9101,72 @@ impl Vm {
                             if let Some(m) = map_ref {
                                 let chunk_ptr = Arc::as_ptr(&self.frames[nf].func.chunk) as usize;
                                 let orig_ip = inst.orig_ip as usize;
-                                let cache_idx = invoke_cache_index(chunk_ptr, orig_ip);
-                                let (ref ks, h) = cur_dec.str_keys[inst.c as usize];
-                                let cached_idx = self.map_cache[cache_idx].as_ref().and_then(|c| {
-                                    if c.chunk_ptr == chunk_ptr
-                                        && c.ip == orig_ip
-                                        && Arc::ptr_eq(&c.map, m)
-                                        && c.name.as_str() == ks.as_str()
-                                    {
-                                        Some((c.generation, c.index))
+                                if self.map_cache.is_empty() {
+                                    let cap = if self.is_child_vm {
+                                        CHILD_INVOKE_CACHE_SLOTS
                                     } else {
-                                        None
-                                    }
-                                });
+                                        INVOKE_CACHE_SLOTS
+                                    };
+                                    self.map_cache = vec![None; cap];
+                                }
+                                let cache_idx = invoke_cache_index_masked(
+                                    chunk_ptr,
+                                    orig_ip,
+                                    self.map_cache.len(),
+                                );
+                                let (ref ks, h) = cur_dec.str_keys[inst.c as usize];
+                                let cache_snapshot =
+                                    self.map_cache[cache_idx].as_ref().and_then(|c| {
+                                        if c.chunk_ptr == chunk_ptr
+                                            && c.ip == orig_ip
+                                            && c.name.as_str() == ks.as_str()
+                                        {
+                                            Some((
+                                                c.shape_id,
+                                                c.map.as_ref().map(|mp| Arc::as_ptr(mp) as usize),
+                                                c.generation,
+                                                c.index,
+                                            ))
+                                        } else {
+                                            None
+                                        }
+                                    });
                                 let (val, fill_info) = crate::value::with_ref(m, |guard| {
-                                    if let Some((gen, idx_opt)) = cached_idx {
-                                        if gen == guard.generation {
+                                    let sid = guard.shape_id();
+                                    if let Some((csid, cmap_ptr, cgen, idx_opt)) = cache_snapshot {
+                                        if sid != 0 && csid == sid {
+                                            return (
+                                                idx_opt
+                                                    .and_then(|i| guard.get_value_at(i).cloned()),
+                                                None,
+                                            );
+                                        }
+                                        if sid == 0
+                                            && csid == 0
+                                            && cmap_ptr == Some(Arc::as_ptr(m) as usize)
+                                            && cgen == guard.generation
+                                        {
                                             if let Some(idx) = idx_opt {
-                                                if let Some((_, v)) = guard.entries.get(idx) {
+                                                if let Some(v) = guard.get_value_at(idx) {
                                                     return (Some(v.clone()), None);
                                                 }
+                                            } else {
+                                                return (None, None);
                                             }
                                         }
                                     }
                                     let found = guard.find_str_with_hash(ks.as_str(), h);
-                                    let v = found.map(|i| guard.entries[i].1.clone());
-                                    (v, Some((guard.generation, found)))
+                                    let v = found.and_then(|i| guard.get_value_at(i).cloned());
+                                    (v, Some((sid, guard.generation, found)))
                                 });
-                                if let Some((gen, found)) = fill_info {
-                                    let m_arc = Arc::clone(m);
+                                if let Some((sid, gen, found)) = fill_info {
                                     let chunk_arc = Arc::clone(&self.frames[nf].func.chunk);
                                     self.map_cache[cache_idx] = Some(MapFieldCache {
                                         _chunk: chunk_arc,
                                         chunk_ptr,
                                         ip: orig_ip,
-                                        map: m_arc,
+                                        shape_id: sid,
+                                        map: if sid != 0 { None } else { Some(Arc::clone(m)) },
                                         name: crate::value::ThinArcStr::from(ks.as_str()),
                                         generation: gen,
                                         index: found,
@@ -8664,11 +9187,10 @@ impl Vm {
                                     Some(Value::List(d) | Value::VecDyn(d)),
                                     Some(&Value::Int(idx)),
                                 ) => crate::value::with_ref(d, |guard| {
-                                    let items = guard.as_slice();
-                                    let len = items.len();
+                                    let len = guard.len();
                                     let res = if idx < 0 { len as i64 + idx } else { idx };
                                     if res >= 0 && (res as usize) < len {
-                                        Some(items[res as usize].clone())
+                                        guard.get(res as usize)
                                     } else {
                                         None
                                     }
@@ -8694,6 +9216,9 @@ impl Vm {
                                             None
                                         }
                                     })
+                                }
+                                (Some(Value::Str(s)), Some(&Value::Int(idx))) => {
+                                    s.index_char_str(idx).ok().map(Value::Str)
                                 }
                                 (Some(Value::Matrix(m)), Some(&Value::Int(idx))) if idx >= 0 => {
                                     crate::value::with_ref(m, |guard| {
@@ -8786,8 +9311,7 @@ impl Vm {
                                                 s_cur = ns;
                                                 j_cur += 1;
                                             }
-                                        } else {
-                                            let sa = ga.as_slice();
+                                        } else if let Some(sa) = ga.as_any_slice() {
                                             while j_cur < end {
                                                 if let Value::Int(x) = sa[j_cur as usize] {
                                                     let Some(p) = x.checked_mul(x) else { break };
@@ -8820,9 +9344,8 @@ impl Vm {
                                         }
                                     }
                                 }
-                                let sa = ga.as_slice();
-                                if (j_cur as usize) < sa.len() {
-                                    if let Value::Int(x) = sa[j_cur as usize] {
+                                if (j_cur as usize) < ga.len() {
+                                    if let Some(x) = ga.get_i64(j_cur as usize) {
                                         if let Some(p) =
                                             x.checked_mul(x).and_then(|p| s_cur.checked_add(p))
                                         {
@@ -8859,12 +9382,12 @@ impl Vm {
                                                 j_cur += 1;
                                             }
                                         } else {
-                                            let (sa, sb) = (ga.as_slice(), gb.as_slice());
                                             while j_cur < end {
-                                                if let (Value::Int(x), Value::Int(y)) =
-                                                    (&sa[j_cur as usize], &sb[j_cur as usize])
-                                                {
-                                                    let Some(p) = x.checked_mul(*y) else { break };
+                                                if let (Some(x), Some(y)) = (
+                                                    ga.get_i64(j_cur as usize),
+                                                    gb.get_i64(j_cur as usize),
+                                                ) {
+                                                    let Some(p) = x.checked_mul(y) else { break };
                                                     let Some(ns) = s_cur.checked_add(p) else {
                                                         break;
                                                     };
@@ -8895,13 +9418,12 @@ impl Vm {
                                         }
                                     }
                                 }
-                                let (sa, sb) = (ga.as_slice(), gb.as_slice());
-                                if (j_cur as usize) < sa.len() && (j_cur as usize) < sb.len() {
-                                    if let (Value::Int(x), Value::Int(y)) =
-                                        (&sa[j_cur as usize], &sb[j_cur as usize])
+                                if (j_cur as usize) < ga.len() && (j_cur as usize) < gb.len() {
+                                    if let (Some(x), Some(y)) =
+                                        (ga.get_i64(j_cur as usize), gb.get_i64(j_cur as usize))
                                     {
                                         if let Some(p) =
-                                            x.checked_mul(*y).and_then(|p| s_cur.checked_add(p))
+                                            x.checked_mul(y).and_then(|p| s_cur.checked_add(p))
                                         {
                                             drop(gb);
                                             drop(ga);
@@ -9122,25 +9644,17 @@ impl Vm {
                     };
                     let sum_opt = match (slots.get(cont), slots.get(key_s)) {
                         (Some(Value::Map(m)), Some(Value::Str(k))) => {
-                            crate::value::with_ref(m, |guard| {
-                                guard
-                                    .find_str(k.as_ref())
-                                    .and_then(|i| match &guard.entries[i].1 {
-                                        Value::Int(v) => acc.checked_add(*v),
-                                        _ => None,
-                                    })
+                            crate::value::with_ref(m, |guard| match guard.get_str(k.as_ref()) {
+                                Some(Value::Int(v)) => acc.checked_add(*v),
+                                _ => None,
                             })
                         }
                         (Some(Value::List(d) | Value::VecDyn(d)), Some(&Value::Int(idx))) => {
                             crate::value::with_ref(d, |guard| {
-                                let items = guard.as_slice();
-                                let len = items.len();
+                                let len = guard.len();
                                 let res = if idx < 0 { len as i64 + idx } else { idx };
                                 if res >= 0 && (res as usize) < len {
-                                    match items[res as usize] {
-                                        Value::Int(v) => acc.checked_add(v),
-                                        _ => None,
-                                    }
+                                    guard.get_i64(res as usize).and_then(|v| acc.checked_add(v))
                                 } else {
                                     None
                                 }
@@ -9190,6 +9704,7 @@ impl Vm {
                     let Some(val) = raw_i.checked_rem(div) else {
                         fallback!();
                     };
+                    let _ = self.ensure_prefix_str_cache();
                     let arc_s = match self.frames[nf].func.chunk.constants.get(str_cidx) {
                         Some(Value::Str(s)) => {
                             let p_ptr = s.as_ptr() as usize;
@@ -9276,6 +9791,7 @@ impl Vm {
                             let Some(val) = raw_i.checked_rem(div) else {
                                 fallback!();
                             };
+                            let _ = self.ensure_prefix_str_cache();
                             let arc_s =
                                 match self.frames[nf].func.chunk.constants.get(str_cidx as usize) {
                                     Some(Value::Str(s)) => {
@@ -9420,7 +9936,7 @@ impl Vm {
                         }
                         Some(Value::Map(m)) => crate::value::with_ref(m, |g| {
                             if !g.namespace {
-                                Some(g.entries.len() as i64)
+                                Some(g.len() as i64)
                             } else {
                                 None
                             }
@@ -9450,7 +9966,7 @@ impl Vm {
                         }
                         Some(Value::Map(m)) => crate::value::with_ref(m, |g| {
                             if !g.namespace {
-                                Some(g.entries.len() as i64)
+                                Some(g.len() as i64)
                             } else {
                                 None
                             }
@@ -9470,7 +9986,7 @@ impl Vm {
                     let chunk_ptr = Arc::as_ptr(&self.frames[nf].func.chunk) as usize;
                     let globals_ptr = Arc::as_ptr(&self.frames[nf].globals) as usize;
                     let cur_gen = VM_GLOBAL_GEN.load(std::sync::atomic::Ordering::Relaxed);
-                    let cache_slot = ((chunk_ptr >> 4) ^ gidx) & (GLOBAL_CACHE_SLOTS - 1);
+                    let cache_slot = self.ensure_global_cache_slot(chunk_ptr, gidx);
                     let cache_hit = match &self.global_cache[cache_slot] {
                         Some(c)
                             if c.globals_ptr == globals_ptr
@@ -9507,10 +10023,29 @@ impl Vm {
                                 fallback!();
                             }
                             if let Some(callee_dec) = cached_entry.decoded.as_ref() {
-                                callee_dec
+                                let calls = callee_dec
                                     .feedback
                                     .bump_call_capped(self.jit_config.threshold_calls.max(1024));
+                                let jit_candidate = !matches!(
+                                    callee_dec.jit.get(),
+                                    Some(jit::JitCacheSlot::Ineligible)
+                                ) && !(self.jit_config.mode
+                                    == jit::JitMode::Auto
+                                    && (jit::is_tiny_loop_free_leaf(callee_dec)
+                                        || (callee_dec.jit.get().is_none()
+                                            && callee_dec
+                                                .jit_queued
+                                                .load(std::sync::atomic::Ordering::Relaxed))))
+                                    && (callee_dec.jit.get().is_some()
+                                        || self.jit_config.mode == jit::JitMode::Eager
+                                        || self.should_tier_up_auto(
+                                            calls,
+                                            self.jit_config.threshold_calls,
+                                            4_096,
+                                            60_000,
+                                        ));
                                 if self.jit_effectively_enabled()
+                                    && jit_candidate
                                     && matches!(
                                         arg_val,
                                         Value::Int(_)
@@ -9732,8 +10267,75 @@ impl Vm {
                             self.frames[nf].slots.push(Value::Int(len as i64));
                             pc_u += 1;
                         }
+                        Value::Native(n)
+                            if std::ptr::fn_addr_eq(n.func, crate::stdlib::inline_ord_impl()) =>
+                        {
+                            let Value::Str(ref st) = arg_val else {
+                                fallback!();
+                            };
+                            let s = st.as_str();
+                            let bytes = s.as_bytes();
+                            let cp = if bytes.len() == 1 && bytes[0] < 0x80 {
+                                bytes[0] as i64
+                            } else {
+                                let mut chars = s.chars();
+                                let Some(first) = chars.next() else {
+                                    fallback!();
+                                };
+                                if chars.next().is_some() {
+                                    fallback!();
+                                }
+                                first as i64
+                            };
+                            self.frames[nf].slots.push(Value::Int(cp));
+                            pc_u += 1;
+                        }
                         _ => fallback!(),
                     }
+                }
+                DecodedOp::CallGlobalIndexGetLocal2 => {
+                    let gidx = inst.a as usize;
+                    let s_slot = inst.b as usize;
+                    let i_slot = inst.c as usize;
+                    flush_if!(s_slot);
+                    flush_if!(i_slot);
+                    let chunk_ptr = Arc::as_ptr(&self.frames[nf].func.chunk) as usize;
+                    let globals_ptr = Arc::as_ptr(&self.frames[nf].globals) as usize;
+                    let cur_gen = VM_GLOBAL_GEN.load(std::sync::atomic::Ordering::Relaxed);
+                    let cache_slot = self.ensure_global_cache_slot(chunk_ptr, gidx);
+                    let cache_hit = match &self.global_cache[cache_slot] {
+                        Some(c)
+                            if c.globals_ptr == globals_ptr
+                                && c.chunk_ptr == chunk_ptr
+                                && c.const_idx == gidx as u16
+                                && c.gen == cur_gen =>
+                        {
+                            Some(c)
+                        }
+                        _ => None,
+                    };
+                    if cache_hit.is_none() && self.resolve_global_fast(nf, gidx).is_none() {
+                        fallback!();
+                    }
+                    let is_ord = matches!(
+                        &self.global_cache[cache_slot].as_ref().unwrap().val,
+                        Value::Native(n)
+                            if std::ptr::fn_addr_eq(n.func, crate::stdlib::inline_ord_impl())
+                    );
+                    if !is_ord {
+                        fallback!();
+                    }
+                    let slots = &mut self.frames[nf].slots;
+                    let (Some(Value::Str(ref st)), Some(&Value::Int(idx))) =
+                        (slots.get(s_slot), slots.get(i_slot))
+                    else {
+                        fallback!();
+                    };
+                    let Ok(cp) = st.char_code_at(idx) else {
+                        fallback!();
+                    };
+                    slots.push(Value::Int(cp));
+                    pc_u += 1;
                 }
                 DecodedOp::CallGlobal1CmpConstJump => {
                     let gidx = inst.a as usize;
@@ -9751,7 +10353,7 @@ impl Vm {
                     {
                         self.prefix_global_cache.4
                     } else {
-                        let cache_slot = ((chunk_ptr >> 4) ^ gidx) & (GLOBAL_CACHE_SLOTS - 1);
+                        let cache_slot = self.ensure_global_cache_slot(chunk_ptr, gidx);
                         let cache_hit = match &self.global_cache[cache_slot] {
                             Some(c)
                                 if c.globals_ptr == globals_ptr
@@ -10078,7 +10680,7 @@ impl Vm {
                         Value::List(d) | Value::VecDyn(d) => {
                             Some(crate::value::with_ref(d, |g| g.len()))
                         }
-                        Value::Map(m) => Some(crate::value::with_ref(m, |g| g.entries.len())),
+                        Value::Map(m) => Some(crate::value::with_ref(m, |g| g.len())),
                         Value::Vector(v) => Some(crate::value::with_ref(v, |g| g.data.len())),
                         Value::Matrix(m) => Some(crate::value::with_ref(m, |g| g.rows * g.cols)),
                         Value::Bytes(b) => Some(crate::value::with_ref(b, |g| g.len())),
@@ -10097,7 +10699,7 @@ impl Vm {
                     let chunk_ptr = Arc::as_ptr(&self.frames[nf].func.chunk) as usize;
                     let globals_ptr = Arc::as_ptr(&self.frames[nf].globals) as usize;
                     let cur_gen = VM_GLOBAL_GEN.load(std::sync::atomic::Ordering::Relaxed);
-                    let cache_slot = ((chunk_ptr >> 4) ^ gidx) & (GLOBAL_CACHE_SLOTS - 1);
+                    let cache_slot = self.ensure_global_cache_slot(chunk_ptr, gidx);
                     // PERF-JIT2: Tier-0 peek-fusion for unshadowed 2-arg bitwise ops
                     // (`GetGlobal bit_*; GetLocal v; IntConst|GetLocal|Const rhs; Call 2`)
                     // avoiding `Arc<NativeFn>` refcount churn and 4-op dispatch.
@@ -10247,10 +10849,34 @@ impl Vm {
                                 Some(d) => d,
                                 None => fallback!(),
                             };
-                            callee_dec
+                            let calls = callee_dec
                                 .feedback
                                 .bump_call_capped(self.jit_config.threshold_calls.max(1024));
+                            let jit_candidate = !matches!(
+                                callee_dec.jit.get(),
+                                Some(jit::JitCacheSlot::Ineligible)
+                            ) && !(self.jit_config.mode == jit::JitMode::Auto
+                                && (jit::is_tiny_loop_free_leaf(callee_dec)
+                                    || (callee_dec.jit.get().is_none()
+                                        && callee_dec
+                                            .jit_queued
+                                            .load(std::sync::atomic::Ordering::Relaxed))))
+                                && (callee_dec.jit.get().is_some()
+                                    || self.jit_config.mode == jit::JitMode::Eager
+                                    || self.should_tier_up_auto(
+                                        calls,
+                                        self.jit_config.threshold_calls,
+                                        4_096,
+                                        60_000,
+                                    ));
+                            if (*cancel_poll & 63) == 0
+                                && self.jit_config.mode == jit::JitMode::Auto
+                                && !jit::is_llvm_loaded()
+                            {
+                                self.jit_work_units = self.jit_work_units.saturating_add(64);
+                            }
                             if self.jit_effectively_enabled()
+                                && jit_candidate
                                 && fd.upvalues.is_empty()
                                 && argc <= jit::MAX_JIT_ARITY
                             {
@@ -10264,16 +10890,26 @@ impl Vm {
                                             | Value::Null
                                     )
                                 }) {
+                                    let mut stack_args: [Value; jit::MAX_JIT_ARITY] =
+                                        std::array::from_fn(|_| Value::Null);
+                                    for (k, a) in args_slice.iter().enumerate() {
+                                        stack_args[k] = match a {
+                                            Value::Int(i) => Value::Int(*i),
+                                            Value::Bool(b) => Value::Bool(*b),
+                                            Value::Float(x) => Value::Float(*x),
+                                            Value::Null => Value::Null,
+                                            _ => a.clone(),
+                                        };
+                                    }
                                     let fd_c = Arc::clone(fd);
                                     let callee_dec_c = Arc::clone(callee_dec);
                                     let expected_globals =
                                         fd_c.globals.as_ref().unwrap_or(&self.globals).clone();
-                                    let args_copy: Vec<Value> = args_slice.to_vec();
                                     if let Some(jit_out) = self.try_exec_jit_direct(
                                         &fd_c,
                                         &expected_globals,
                                         &callee_dec_c,
-                                        &args_copy,
+                                        &stack_args[..argc],
                                         self.depth + 1,
                                         cancel_poll,
                                         poll_limit,
@@ -10570,11 +11206,7 @@ impl Vm {
                     let val_opt = match (&slots[slen - 2], &slots[slen - 1]) {
                         (Value::Map(m), Value::Str(k)) => {
                             cur_dec.feedback.record_type(inst.c, decode::FB_TYPE_STR);
-                            crate::value::with_ref(m, |guard| {
-                                guard
-                                    .find_str(k.as_ref())
-                                    .map(|i| guard.entries[i].1.clone())
-                            })
+                            crate::value::with_ref(m, |guard| guard.get_str(k.as_ref()).cloned())
                         }
                         (Value::Map(m), Value::Int(k)) => {
                             cur_dec.feedback.record_type(inst.c, decode::FB_TYPE_INT);
@@ -10584,11 +11216,10 @@ impl Vm {
                             cur_dec.feedback.record_type(inst.c, decode::FB_TYPE_INT);
                             let idx = *idx;
                             crate::value::with_ref(d, |guard| {
-                                let items = guard.as_slice();
-                                let len = items.len();
+                                let len = guard.len();
                                 let res = if idx < 0 { len as i64 + idx } else { idx };
                                 if res >= 0 && (res as usize) < len {
-                                    Some(items[res as usize].clone())
+                                    guard.get(res as usize)
                                 } else {
                                     None
                                 }
@@ -10606,6 +11237,10 @@ impl Vm {
                                     None
                                 }
                             })
+                        }
+                        (Value::Str(s), Value::Int(idx)) => {
+                            cur_dec.feedback.record_type(inst.c, decode::FB_TYPE_STR);
+                            s.index_char_str(*idx).ok().map(Value::Str)
                         }
                         (Value::Vector(v), Value::Int(idx)) => {
                             cur_dec.feedback.record_type(inst.c, decode::FB_TYPE_FLOAT);
@@ -10656,109 +11291,13 @@ impl Vm {
                     // Check bounds/namespace before popping so a bailout leaves stack untouched for `fallback!()`.
                     let ok = match (&slots[slen - 3], &slots[slen - 2], &slots[slen - 1]) {
                         (Value::Map(m), Value::Str(k), v_ref) => {
-                            let non_scalar =
-                                !crate::value::collections::seq::is_non_recursive_scalar(v_ref);
-                            if non_scalar {
-                                crate::value::collections::seq::track_if_untracked(v_ref);
-                            }
-                            let mut need_track_map = false;
-                            let written = m.with_mut(|g| {
-                                if g.namespace || g.enum_variant {
-                                    false
-                                } else {
-                                    let v = if keep_val {
-                                        v_ref.clone()
-                                    } else {
-                                        match v_ref {
-                                            Value::Int(i) => Value::Int(*i),
-                                            Value::Float(x) => Value::Float(*x),
-                                            Value::Bool(b) => Value::Bool(*b),
-                                            Value::Null => Value::Null,
-                                            other => other.clone(),
-                                        }
-                                    };
-                                    let nt = g.needs_track_for(&v);
-                                    if g.try_set_str_fast(k.as_ref(), v).is_ok() {
-                                        if nt {
-                                            need_track_map = true;
-                                        }
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                }
-                            });
-                            if written && need_track_map {
-                                crate::value::gc::track(m.clone());
-                            }
-                            written
+                            vm_index_set_map_str(m, k.as_ref(), v_ref, keep_val)
                         }
                         (Value::Map(m), Value::Int(k), v_ref) => {
-                            let non_scalar =
-                                !crate::value::collections::seq::is_non_recursive_scalar(v_ref);
-                            if non_scalar {
-                                crate::value::collections::seq::track_if_untracked(v_ref);
-                            }
-                            let mut need_track_map = false;
-                            let key_i = *k;
-                            let written = m.with_mut(|g| {
-                                if g.namespace || g.enum_variant {
-                                    false
-                                } else {
-                                    let v = if keep_val {
-                                        v_ref.clone()
-                                    } else {
-                                        match v_ref {
-                                            Value::Int(i) => Value::Int(*i),
-                                            Value::Float(x) => Value::Float(*x),
-                                            Value::Bool(b) => Value::Bool(*b),
-                                            Value::Null => Value::Null,
-                                            other => other.clone(),
-                                        }
-                                    };
-                                    let nt = g.needs_track_for(&v);
-                                    if g.try_set_int(key_i, v).is_ok() {
-                                        if nt {
-                                            need_track_map = true;
-                                        }
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                }
-                            });
-                            if written && need_track_map {
-                                crate::value::gc::track(m.clone());
-                            }
-                            written
+                            vm_index_set_map_int(m, *k, v_ref, keep_val)
                         }
                         (Value::List(d) | Value::VecDyn(d), Value::Int(idx), v_ref) => {
-                            let idx = *idx;
-                            let non_scalar =
-                                !crate::value::collections::seq::is_non_recursive_scalar(v_ref);
-                            if non_scalar {
-                                crate::value::collections::seq::track_if_untracked(v_ref);
-                            }
-                            let mut need_track_list = false;
-                            let written = d.with_mut(|g| {
-                                let len = g.len();
-                                let res = if idx < 0 { len as i64 + idx } else { idx };
-                                if res >= 0 && (res as usize) < len {
-                                    let v = v_ref.clone();
-                                    if non_scalar && !g.gc_tracked {
-                                        g.gc_tracked = true;
-                                        need_track_list = true;
-                                    }
-                                    g.set_item(res as usize, v);
-                                    true
-                                } else {
-                                    false
-                                }
-                            });
-                            if written && need_track_list {
-                                crate::value::gc::track(d.clone());
-                            }
-                            written
+                            vm_index_set_vec(d, *idx, v_ref)
                         }
                         (Value::Vector(vec_ref), Value::Int(idx), v_ref) => {
                             let num = match v_ref {
@@ -10769,14 +11308,11 @@ impl Vm {
                             if let Some(fv) = num {
                                 let idx = *idx;
                                 vec_ref.with_mut(|g| {
-                                    let len = g.data.len();
-                                    let res = if idx < 0 { len as i64 + idx } else { idx };
-                                    if res >= 0 && (res as usize) < len {
-                                        g.data[res as usize] = fv;
-                                        true
-                                    } else {
-                                        false
-                                    }
+                                    let Some(u) = vm_resolve_idx(g.data.len(), idx) else {
+                                        return false;
+                                    };
+                                    g.data[u] = fv;
+                                    true
                                 })
                             } else {
                                 false
@@ -10815,6 +11351,443 @@ impl Vm {
                         slots.truncate(slen - 3);
                     }
                     pc_u += 1;
+                }
+                DecodedOp::IndexSetLocal3 => {
+                    let a_slot = inst.a as usize;
+                    let i_slot = inst.b as usize;
+                    let v_slot = inst.c as usize;
+                    flush_if!(a_slot);
+                    flush_if!(i_slot);
+                    flush_if!(v_slot);
+                    let slots = &self.frames[nf].slots;
+                    let ok = match (slots.get(a_slot), slots.get(i_slot), slots.get(v_slot)) {
+                        (
+                            Some(Value::List(d) | Value::VecDyn(d)),
+                            Some(&Value::Int(idx)),
+                            Some(v),
+                        ) => vm_index_set_vec(d, idx, v),
+                        (Some(Value::Map(m)), Some(Value::Str(k)), Some(v)) => {
+                            vm_index_set_map_str(m, k.as_ref(), v, false)
+                        }
+                        (Some(Value::Map(m)), Some(&Value::Int(k)), Some(v)) => {
+                            vm_index_set_map_int(m, k, v, false)
+                        }
+                        (Some(Value::Vector(vec_ref)), Some(&Value::Int(idx)), Some(v)) => {
+                            let num = match v {
+                                Value::Float(f) => Some(*f),
+                                Value::Int(n) => Some(*n as f64),
+                                _ => None,
+                            };
+                            if let Some(fv) = num {
+                                vec_ref.with_mut(|g| {
+                                    let Some(u) = vm_resolve_idx(g.data.len(), idx) else {
+                                        return false;
+                                    };
+                                    g.data[u] = fv;
+                                    true
+                                })
+                            } else {
+                                false
+                            }
+                        }
+                        (Some(Value::Matrix(mat_ref)), Some(&Value::Int(idx)), Some(v))
+                            if idx >= 0 =>
+                        {
+                            let num = match v {
+                                Value::Float(f) => Some(*f),
+                                Value::Int(n) => Some(*n as f64),
+                                _ => None,
+                            };
+                            if let Some(fv) = num {
+                                mat_ref.with_mut(|g| {
+                                    if let Some(cell) = g.data.get_mut(idx as usize) {
+                                        *cell = fv;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        fallback!();
+                    }
+                    pc_u += 1;
+                }
+                DecodedOp::IndexSetLocalPop => {
+                    let a_slot = inst.a as usize;
+                    let i_slot = inst.b as usize;
+                    flush_if!(a_slot);
+                    flush_if!(i_slot);
+                    let slots = &mut self.frames[nf].slots;
+                    let ok = match (slots.get(a_slot), slots.get(i_slot), slots.last()) {
+                        (
+                            Some(Value::List(d) | Value::VecDyn(d)),
+                            Some(&Value::Int(idx)),
+                            Some(v),
+                        ) => vm_index_set_vec(d, idx, v),
+                        (Some(Value::Map(m)), Some(Value::Str(k)), Some(v)) => {
+                            vm_index_set_map_str(m, k.as_ref(), v, false)
+                        }
+                        (Some(Value::Map(m)), Some(&Value::Int(k)), Some(v)) => {
+                            vm_index_set_map_int(m, k, v, false)
+                        }
+                        (Some(Value::Vector(vec_ref)), Some(&Value::Int(idx)), Some(v)) => {
+                            let num = match v {
+                                Value::Float(f) => Some(*f),
+                                Value::Int(n) => Some(*n as f64),
+                                _ => None,
+                            };
+                            if let Some(fv) = num {
+                                vec_ref.with_mut(|g| {
+                                    let Some(u) = vm_resolve_idx(g.data.len(), idx) else {
+                                        return false;
+                                    };
+                                    g.data[u] = fv;
+                                    true
+                                })
+                            } else {
+                                false
+                            }
+                        }
+                        (Some(Value::Matrix(mat_ref)), Some(&Value::Int(idx)), Some(v))
+                            if idx >= 0 =>
+                        {
+                            let num = match v {
+                                Value::Float(f) => Some(*f),
+                                Value::Int(n) => Some(*n as f64),
+                                _ => None,
+                            };
+                            if let Some(fv) = num {
+                                mat_ref.with_mut(|g| {
+                                    if let Some(cell) = g.data.get_mut(idx as usize) {
+                                        *cell = fv;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        fallback!();
+                    }
+                    slots.pop();
+                    pc_u += 1;
+                }
+                DecodedOp::IndexSetLocalConst => {
+                    let a_slot = inst.a as usize;
+                    flush_if!(a_slot);
+                    let slots = &mut self.frames[nf].slots;
+                    let ok = match (inst.aux, slots.get(a_slot), slots.last()) {
+                        (1, Some(Value::Map(m)), Some(v)) => {
+                            let (ref ks, _) = cur_dec.str_keys[inst.c as usize];
+                            vm_index_set_map_str(m, ks.as_str(), v, false)
+                        }
+                        (2, Some(Value::List(d) | Value::VecDyn(d)), Some(v)) => {
+                            let idx = cur_dec.int_consts[inst.c as usize];
+                            vm_index_set_vec(d, idx, v)
+                        }
+                        (2, Some(Value::Map(m)), Some(v)) => {
+                            let key_i = cur_dec.int_consts[inst.c as usize];
+                            vm_index_set_map_int(m, key_i, v, false)
+                        }
+                        (2, Some(Value::Vector(vec_ref)), Some(v)) => {
+                            let idx = cur_dec.int_consts[inst.c as usize];
+                            let num = match v {
+                                Value::Float(f) => Some(*f),
+                                Value::Int(n) => Some(*n as f64),
+                                _ => None,
+                            };
+                            if let Some(fv) = num {
+                                vec_ref.with_mut(|g| {
+                                    let Some(u) = vm_resolve_idx(g.data.len(), idx) else {
+                                        return false;
+                                    };
+                                    g.data[u] = fv;
+                                    true
+                                })
+                            } else {
+                                false
+                            }
+                        }
+                        (2, Some(Value::Matrix(mat_ref)), Some(v)) => {
+                            let idx = cur_dec.int_consts[inst.c as usize];
+                            let num = match v {
+                                Value::Float(f) => Some(*f),
+                                Value::Int(n) => Some(*n as f64),
+                                _ => None,
+                            };
+                            if idx >= 0 {
+                                if let Some(fv) = num {
+                                    mat_ref.with_mut(|g| {
+                                        if let Some(cell) = g.data.get_mut(idx as usize) {
+                                            *cell = fv;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    })
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        fallback!();
+                    }
+                    slots.pop();
+                    pc_u += 1;
+                }
+                DecodedOp::IndexAugLocal => {
+                    let op1 = decode::BinKind::from_u8(inst.aux & 7);
+                    let mode = inst.aux >> 3;
+                    let a_slot = inst.a as usize;
+                    let i_slot = inst.b as usize;
+                    flush_if!(a_slot);
+                    flush_if!(i_slot);
+                    if mode == 1 {
+                        flush_if!(inst.c as usize);
+                    } else if mode == 3 {
+                        flush_if!((inst.c >> 8) as usize);
+                        flush_if!((inst.c & 0xff) as usize);
+                    }
+                    let slots = &mut self.frames[nf].slots;
+                    enum AugRhs {
+                        Int(i64),
+                        Float(f64),
+                    }
+                    let rhs_opt = match mode {
+                        0 => match slots.last() {
+                            Some(&Value::Int(n)) => Some(AugRhs::Int(n)),
+                            Some(&Value::Float(f)) => Some(AugRhs::Float(f)),
+                            _ => None,
+                        },
+                        1 => match slots.get(inst.c as usize) {
+                            Some(&Value::Int(n)) => Some(AugRhs::Int(n)),
+                            Some(&Value::Float(f)) => Some(AugRhs::Float(f)),
+                            _ => None,
+                        },
+                        2 => Some(AugRhs::Int(cur_dec.int_consts[inst.c as usize])),
+                        3 => {
+                            let op2 = decode::BinKind::from_u8(inst.ext as u8);
+                            let j_slot = (inst.c >> 8) as usize;
+                            let u_slot = (inst.c & 0xff) as usize;
+                            match (slots.get(j_slot), slots.get(u_slot)) {
+                                (Some(&Value::Int(jv)), Some(&Value::Int(uv))) => {
+                                    op2.eval_i64(jv, uv).map(AugRhs::Int)
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    let Some(rhs) = rhs_opt else {
+                        fallback!();
+                    };
+                    let ok = match (slots.get(a_slot), slots.get(i_slot), rhs) {
+                        (
+                            Some(Value::List(d) | Value::VecDyn(d)),
+                            Some(&Value::Int(idx)),
+                            AugRhs::Int(rv),
+                        ) => d.with_mut(|g| {
+                            let Some(u) = vm_resolve_idx(g.len(), idx) else {
+                                return false;
+                            };
+                            g.aug_i64_at(u, rv, |cur, r| op1.eval_i64(cur, r))
+                        }),
+                        (
+                            Some(Value::List(d) | Value::VecDyn(d)),
+                            Some(&Value::Int(idx)),
+                            AugRhs::Float(rf),
+                        ) => d.with_mut(|g| {
+                            let Some(u) = vm_resolve_idx(g.len(), idx) else {
+                                return false;
+                            };
+                            g.aug_f64_at(u, rf, |cur, r| op1.eval_f64(cur, r))
+                        }),
+                        _ => false,
+                    };
+                    if !ok {
+                        fallback!();
+                    }
+                    if mode == 0 {
+                        slots.pop();
+                    }
+                    pc_u += 1;
+                }
+                DecodedOp::Index2GetLocal3 => {
+                    let a_slot = inst.a as usize;
+                    let i_slot = inst.b as usize;
+                    let k_slot = inst.c as usize;
+                    flush_if!(a_slot);
+                    flush_if!(i_slot);
+                    flush_if!(k_slot);
+                    let slots = &self.frames[nf].slots;
+                    let val_opt = match (slots.get(a_slot), slots.get(i_slot), slots.get(k_slot)) {
+                        (
+                            Some(Value::List(outer) | Value::VecDyn(outer)),
+                            Some(&Value::Int(i_idx)),
+                            Some(&Value::Int(k_idx)),
+                        ) => vm_index2_get_vec(outer, i_idx, k_idx),
+                        _ => None,
+                    };
+                    let Some(v) = val_opt else {
+                        fallback!();
+                    };
+                    self.frames[nf].slots.push(v);
+                    pc_u += 1;
+                }
+                DecodedOp::AddLocalMulIndex2D => {
+                    let a_slot = (inst.a >> 8) as usize;
+                    let i_slot = (inst.a & 0xff) as usize;
+                    let b_slot = (inst.b >> 8) as usize;
+                    let j_slot = (inst.b & 0xff) as usize;
+                    let s_slot = (inst.c >> 8) as usize;
+                    let k_slot = (inst.c & 0xff) as usize;
+                    let slots = &mut self.frames[nf].slots;
+                    let next_int = match (
+                        slots.get(s_slot),
+                        slots.get(a_slot),
+                        slots.get(i_slot),
+                        slots.get(k_slot),
+                        slots.get(b_slot),
+                        slots.get(j_slot),
+                    ) {
+                        (
+                            Some(&Value::Int(acc)),
+                            Some(Value::List(la) | Value::VecDyn(la)),
+                            Some(&Value::Int(ii)),
+                            Some(&Value::Int(kk)),
+                            Some(Value::List(lb) | Value::VecDyn(lb)),
+                            Some(&Value::Int(jj)),
+                        ) => {
+                            let va = crate::value::with_ref(la, |g| {
+                                let ri = vm_resolve_idx(g.len(), ii)?;
+                                let collections::VecStorage::Any(rows) = g.storage() else {
+                                    return None;
+                                };
+                                match &rows[ri] {
+                                    Value::List(row) | Value::VecDyn(row) => {
+                                        if Arc::ptr_eq(la, row) {
+                                            let rk = vm_resolve_idx(g.len(), kk)?;
+                                            g.get_i64(rk)
+                                        } else {
+                                            crate::value::with_ref(row, |rg| {
+                                                let rk = vm_resolve_idx(rg.len(), kk)?;
+                                                rg.get_i64(rk)
+                                            })
+                                        }
+                                    }
+                                    _ => None,
+                                }
+                            });
+                            let vb = if va.is_some() {
+                                crate::value::with_ref(lb, |g| {
+                                    let rk = vm_resolve_idx(g.len(), kk)?;
+                                    let collections::VecStorage::Any(rows) = g.storage() else {
+                                        return None;
+                                    };
+                                    match &rows[rk] {
+                                        Value::List(row) | Value::VecDyn(row) => {
+                                            if Arc::ptr_eq(lb, row) {
+                                                let rj = vm_resolve_idx(g.len(), jj)?;
+                                                g.get_i64(rj)
+                                            } else {
+                                                crate::value::with_ref(row, |rg| {
+                                                    let rj = vm_resolve_idx(rg.len(), jj)?;
+                                                    rg.get_i64(rj)
+                                                })
+                                            }
+                                        }
+                                        _ => None,
+                                    }
+                                })
+                            } else {
+                                None
+                            };
+                            match (va, vb) {
+                                (Some(a_v), Some(b_v)) => {
+                                    a_v.checked_mul(b_v).and_then(|p| acc.checked_add(p))
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    let Some(sum) = next_int else {
+                        fallback!();
+                    };
+                    set_int_slot!(slots, s_slot, sum);
+                    pc_u += 1;
+                }
+                DecodedOp::CmpEqStrIndexLocal => {
+                    let s1_slot = (inst.a >> 8) as usize;
+                    let i_slot = (inst.a & 0xff) as usize;
+                    let s2_slot = (inst.b >> 8) as usize;
+                    let j_slot = (inst.b & 0xff) as usize;
+                    let off1 = ((inst.c >> 8) as u8 as i8) as i64;
+                    let off2 = ((inst.c & 0xff) as u8 as i8) as i64;
+                    let is_ne = (inst.aux & 1) != 0;
+                    let has_jump = (inst.aux & 2) != 0;
+                    let is_jtrue = (inst.aux & 4) != 0;
+                    flush_if!(s1_slot);
+                    flush_if!(s2_slot);
+                    flush_if!(i_slot);
+                    flush_if!(j_slot);
+                    let slots = &mut self.frames[nf].slots;
+                    let cond_opt = match (
+                        slots.get(s1_slot),
+                        slots.get(i_slot),
+                        slots.get(s2_slot),
+                        slots.get(j_slot),
+                    ) {
+                        (
+                            Some(Value::Str(s1)),
+                            Some(&Value::Int(iv)),
+                            Some(Value::Str(s2)),
+                            Some(&Value::Int(jv)),
+                        ) => {
+                            if let (Some(idx1), Some(idx2)) =
+                                (iv.checked_add(off1), jv.checked_add(off2))
+                            {
+                                match (s1.char_code_at(idx1), s2.char_code_at(idx2)) {
+                                    (Ok(c1), Ok(c2)) => {
+                                        Some(if is_ne { c1 != c2 } else { c1 == c2 })
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    let Some(cond) = cond_opt else {
+                        fallback!();
+                    };
+                    if has_jump {
+                        if cond == is_jtrue {
+                            jump_to!(inst.d as usize);
+                        } else {
+                            pc_u += 1;
+                        }
+                    } else {
+                        slots.push(Value::Bool(cond));
+                        pc_u += 1;
+                    }
                 }
                 DecodedOp::ReturnFalse
                 | DecodedOp::ReturnTrue
@@ -11379,7 +12352,7 @@ impl Vm {
                                 fallback!();
                             };
                             let name_ref = name.as_ref();
-                            m.with_ref(|g| g.find_str(name_ref).map(|i| g.entries[i].1.clone()))
+                            m.with_ref(|g| g.get_str(name_ref).cloned())
                         }
                         _ => None,
                     };
@@ -11418,9 +12391,7 @@ impl Vm {
                                 fallback!();
                             };
                             let name_ref = name.as_ref();
-                            match m
-                                .with_ref(|g| g.find_str(name_ref).map(|i| g.entries[i].1.clone()))
-                            {
+                            match m.with_ref(|g| g.get_str(name_ref).cloned()) {
                                 Some(v) => Some(v),
                                 None if soft => Some(Value::Null),
                                 None => None,
@@ -11626,10 +12597,16 @@ impl Vm {
                         Some(Value::VInstance(inst_ref)) => {
                             let class_id = inst_ref.with_ref(|ib| ib.class.id);
                             let chunk_ptr = Arc::as_ptr(&self.frames[nf].func.chunk) as usize;
-                            let pic_slot_idx = invoke_pic_index(chunk_ptr, inst.orig_ip);
                             if self.invoke_pics.is_empty() {
-                                self.invoke_pics = vec![InvokePicSlot::default(); INVOKE_PIC_SLOTS];
+                                let cap = if self.is_child_vm {
+                                    CHILD_INVOKE_PIC_SLOTS
+                                } else {
+                                    INVOKE_PIC_SLOTS
+                                };
+                                self.invoke_pics = vec![InvokePicSlot::default(); cap];
                             }
+                            let pic_slot_idx = ((chunk_ptr >> 4) ^ (inst.orig_ip as usize))
+                                & (self.invoke_pics.len() - 1);
                             let pic_hit = {
                                 let pslot = &self.invoke_pics[pic_slot_idx];
                                 if pslot.chunk_ptr == chunk_ptr && pslot.orig_ip == inst.orig_ip {
@@ -11873,19 +12850,17 @@ impl Vm {
                                 fallback!();
                             }
                             if !is_arg1 && mname == "len" {
-                                let n = m.with_ref(|g| g.entries.len() as i64);
+                                let n = m.with_ref(|g| g.len() as i64);
                                 self.frames[nf].slots.push(Value::Int(n));
                                 pc_u += 1;
                             } else if is_arg1 && mname == "get" {
                                 let found = match &self.frames[nf].slots[arg1_slot] {
-                                    Value::Str(s) => m.with_ref(|g| {
-                                        g.find_str(s.as_ref()).map(|i| g.entries[i].1.clone())
-                                    }),
+                                    Value::Str(s) => m.with_ref(|g| g.get_str(s.as_ref()).cloned()),
                                     Value::Int(k) => m.with_ref(|g| g.get_int(*k).cloned()),
                                     other_k => {
                                         crate::value::as_map_key(other_k).ok().and_then(|mk| {
                                             m.with_ref(|g| {
-                                                g.find(&mk).map(|i| g.entries[i].1.clone())
+                                                g.find(&mk).and_then(|i| g.get_value_at(i)).cloned()
                                             })
                                         })
                                     }
@@ -11929,10 +12904,16 @@ impl Vm {
                         Value::VInstance(inst_ref) => {
                             let class_id = inst_ref.with_ref(|ib| ib.class.id);
                             let chunk_ptr = Arc::as_ptr(&self.frames[nf].func.chunk) as usize;
-                            let pic_slot_idx = invoke_pic_index(chunk_ptr, inst.orig_ip);
                             if self.invoke_pics.is_empty() {
-                                self.invoke_pics = vec![InvokePicSlot::default(); INVOKE_PIC_SLOTS];
+                                let cap = if self.is_child_vm {
+                                    CHILD_INVOKE_PIC_SLOTS
+                                } else {
+                                    INVOKE_PIC_SLOTS
+                                };
+                                self.invoke_pics = vec![InvokePicSlot::default(); cap];
                             }
+                            let pic_slot_idx = ((chunk_ptr >> 4) ^ (inst.orig_ip as usize))
+                                & (self.invoke_pics.len() - 1);
                             let pic_hit = {
                                 let pslot = &self.invoke_pics[pic_slot_idx];
                                 if pslot.chunk_ptr == chunk_ptr && pslot.orig_ip == inst.orig_ip {
@@ -12092,19 +13073,17 @@ impl Vm {
                                 fallback!();
                             }
                             if mname == "len" && argc == 0 {
-                                let n = m.with_ref(|g| g.entries.len() as i64);
+                                let n = m.with_ref(|g| g.len() as i64);
                                 self.frames[nf].slots[recv_idx] = Value::Int(n);
                                 pc_u += 1;
                             } else if mname == "get" && argc == 1 {
                                 let found = match &self.frames[nf].slots[recv_idx + 1] {
-                                    Value::Str(s) => m.with_ref(|g| {
-                                        g.find_str(s.as_ref()).map(|i| g.entries[i].1.clone())
-                                    }),
+                                    Value::Str(s) => m.with_ref(|g| g.get_str(s.as_ref()).cloned()),
                                     Value::Int(k) => m.with_ref(|g| g.get_int(*k).cloned()),
                                     other_k => {
                                         crate::value::as_map_key(other_k).ok().and_then(|mk| {
                                             m.with_ref(|g| {
-                                                g.find(&mk).map(|i| g.entries[i].1.clone())
+                                                g.find(&mk).and_then(|i| g.get_value_at(i)).cloned()
                                             })
                                         })
                                     }
@@ -13528,5 +14507,56 @@ pub(crate) fn vm_eval_unary(op: UnOp, v: Value) -> Result<Value, String> {
             )),
             other => Err(format!("cannot negate {}", type_name(&other))),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p2_child_vm_lazy_compact_caches() {
+        let parent = Vm::new(Arc::from("<test>"), Vec::new());
+        assert!(parent.invoke_cache.is_empty());
+        assert!(parent.invoke_pics.is_empty());
+        assert!(parent.instance_field_cache.is_empty());
+        assert!(parent.map_cache.is_empty());
+        assert!(parent.global_cache.is_empty());
+        assert!(parent.prefix_str_cache.is_empty());
+
+        let mut child = Vm::with_shared(
+            parent.globals.clone(),
+            parent.global_consts.clone(),
+            parent.consts.clone(),
+            parent.sched.clone(),
+            parent.modules.clone(),
+            parent.embedded.clone(),
+            parent.file.clone(),
+            parent.module_dirs.clone(),
+        );
+        assert!(child.is_child_vm);
+        assert!(child.invoke_cache.is_empty());
+        assert!(child.invoke_pics.is_empty());
+        assert!(child.instance_field_cache.is_empty());
+        assert!(child.map_cache.is_empty());
+        assert!(child.global_cache.is_empty());
+        assert!(child.prefix_str_cache.is_empty());
+        assert_eq!(child.slot_pool.capacity(), 0);
+        assert_eq!(child.frame_pool.capacity(), 0);
+        assert_eq!(child.leaf_slots.capacity(), 0);
+
+        let _ = child.ensure_invoke_cache_slot(0x1000, 3);
+        let _ = child.ensure_invoke_pic_slot(0x1000, 3);
+        let _ = child.ensure_instance_field_cache_slot(0x1000, 3);
+        let _ = child.ensure_map_cache_slot(0x1000, 3);
+        let _ = child.ensure_global_cache_slot(0x1000, 3);
+        let _ = child.ensure_prefix_str_cache();
+
+        assert_eq!(child.invoke_cache.len(), CHILD_INVOKE_CACHE_SLOTS);
+        assert_eq!(child.invoke_pics.len(), CHILD_INVOKE_PIC_SLOTS);
+        assert_eq!(child.instance_field_cache.len(), CHILD_INVOKE_CACHE_SLOTS);
+        assert_eq!(child.map_cache.len(), CHILD_INVOKE_CACHE_SLOTS);
+        assert_eq!(child.global_cache.len(), CHILD_GLOBAL_CACHE_SLOTS);
+        assert_eq!(child.prefix_str_cache.len(), CHILD_PREFIX_STR_CACHE_SLOTS);
     }
 }

@@ -439,7 +439,8 @@ COMMANDS:
                                            unused-import, unreachable-code,
                                            bitwise-xor-literal, builtin-shadow,
                                            void-method-result, result-in-string,
-                                           shared-mutable-capture
+                                           shared-mutable-capture,
+                                           unhoisted-loop-work
     compile <file.matrix> [-o out] [--dump] [--no-opt]
                                            Write bytecode (.matrixc); --dump prints it;
                                            --no-opt disables bytecode optimizations
@@ -963,6 +964,8 @@ fn outcome_code(outcome: Result<i32, Diagnostic>, json: bool, cmd: &str) -> i32 
             }
             if d.phase == Phase::Usage {
                 EXIT_USAGE
+            } else if d.phase == Phase::Corrupt {
+                EXIT_BYTECODE
             } else {
                 // Compile and runtime failures share exit 1 on purpose (the
                 // long-standing contract; renumbering would break every
@@ -1059,7 +1062,7 @@ OPTIONS:
     --error-format=<fmt>   Diagnostic format: human (default) or json
     --watch, -w            Watch source files and re-check on change
     --deny-warnings        Treat warnings as errors
-    --allow <lint>         Silence a specific lint (unused-variable, unused-parameter, unused-import, unreachable-code, shared-mutable-capture)
+    --allow <lint>         Silence a specific lint (unused-variable, unused-parameter, unused-import, unreachable-code, shared-mutable-capture, unhoisted-loop-work)
     -h, --help             Print help information
 "),
         "compile" => Some("\
@@ -2538,13 +2541,13 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
                     let (script, _public) = crate::vm::compile_program(&program, &file, &dirs)?;
                     (file_name, script)
                 } else {
-                    match bytecode_cache_lookup_bytes(&file, src.as_bytes()) {
+                    match bytecode_cache_lookup_bytes(&file, src.as_bytes(), &dirs) {
                         Some(hit) => hit,
                         None => {
                             let (program, file_name) = front_end_source(&file, &src, file_arc)?;
                             let (script, _public) =
                                 crate::vm::compile_program(&program, &file, &dirs)?;
-                            bytecode_cache_store_bytes(src.as_bytes(), &script);
+                            bytecode_cache_store_bytes(&file, src.as_bytes(), &dirs, &script);
                             (file_name, script)
                         }
                     }
@@ -2931,46 +2934,315 @@ fn bytecode_cache_dir() -> Option<PathBuf> {
 /// hash invalidates every entry in one step; the old files are just orphans.
 /// Bump this whenever a pass in `src/vm/opt.rs` (or the compiler itself)
 /// changes what it emits for unchanged source.
-const BYTECODE_CACHE_EPOCH: &[u8] = b"spid3r-bytecode-cache-v2";
+const BYTECODE_CACHE_EPOCH: &[u8] = b"spid3r-bytecode-cache-v3";
 
-/// Cache key: SHA-256 of the source bytes plus the compiler epoch. Still 64
-/// lowercase hex characters, so the on-disk shape and `tests/phase4_paths.rs`
-/// invariants are unchanged.
-fn bytecode_cache_key(src: &[u8]) -> String {
-    let mut keyed = Vec::with_capacity(src.len() + BYTECODE_CACHE_EPOCH.len());
+/// Maximum total size of cached `.matrixc` entries in `cache.bytecode_dir` (`P6-1`, 128 MiB).
+const BYTECODE_CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Skip leading whitespace, `//` line comments, and `/* ... */` block comments.
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                return bytes.len();
+            }
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+/// Parse a double-quoted string literal at `bytes[i] == b'"'`, returning `(value, next_index)`.
+fn scan_quoted_import_spec(bytes: &[u8], mut i: usize) -> Option<(String, usize)> {
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            return Some((out, i + 1));
+        }
+        if b == b'\\' {
+            i += 1;
+            let esc = *bytes.get(i)?;
+            match esc {
+                b'\\' => out.push('\\'),
+                b'"' => out.push('"'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                other => {
+                    out.push('\\');
+                    out.push(other as char);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        if b.is_ascii() {
+            out.push(b as char);
+            i += 1;
+        } else {
+            let s = std::str::from_utf8(&bytes[i..]).ok()?;
+            let ch = s.chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    None
+}
+
+/// Fast leading-import scanner for bytecode cache invalidation (`P6-1`): Spid3r
+/// requires all `import` statements to precede declarations, so scanning stops
+/// at the first non-import top-level token without full parsing.
+fn scan_leading_import_specs(src: &str) -> Vec<String> {
+    let mut s = src.strip_prefix('\u{FEFF}').unwrap_or(src);
+    if s.starts_with("#!") {
+        if let Some(nl) = s.find('\n') {
+            s = &s[nl + 1..];
+        } else {
+            return Vec::new();
+        }
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut specs = Vec::new();
+    loop {
+        i = skip_ws_and_comments(bytes, i);
+        if i >= bytes.len() || !bytes[i..].starts_with(b"import") {
+            break;
+        }
+        let after_kw = i + b"import".len();
+        let next_b = bytes.get(after_kw).copied().unwrap_or(0);
+        if !(next_b.is_ascii_whitespace() || next_b == b'{' || next_b == b'/') {
+            break;
+        }
+        i = skip_ws_and_comments(bytes, after_kw);
+        if bytes.get(i) == Some(&b'{') {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'}' {
+                i += 1;
+            }
+            if bytes.get(i) != Some(&b'}') {
+                break;
+            }
+            i = skip_ws_and_comments(bytes, i + 1);
+            if !bytes[i..].starts_with(b"from") {
+                break;
+            }
+            let after_from = i + b"from".len();
+            let from_next = bytes.get(after_from).copied().unwrap_or(0);
+            if !(from_next.is_ascii_whitespace() || from_next == b'"' || from_next == b'/') {
+                break;
+            }
+            i = skip_ws_and_comments(bytes, after_from);
+        }
+        let Some((spec, after_str)) = scan_quoted_import_spec(bytes, i) else {
+            break;
+        };
+        specs.push(spec);
+        i = after_str;
+        while i < bytes.len() && bytes[i] != b';' {
+            if bytes[i] == b'\n' {
+                // Keep scanning if `as alias\n;` spans lines, unless another token starts.
+                let next = skip_ws_and_comments(bytes, i + 1);
+                if next >= bytes.len() {
+                    i = next;
+                    break;
+                }
+                if bytes[next] != b';' && !bytes[next..].starts_with(b"as") {
+                    i = next;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b';') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    specs
+}
+
+/// Collect sorted `(canonical_path, sha256_hex)` pairs for all transitive disk
+/// imports of `(entry_file, entry_src)`. Returns `None` if resolution or reading
+/// fails so compilation falls back cleanly to normal frontend error reporting.
+fn collect_transitive_import_digests(
+    entry_file: &str,
+    entry_src: &str,
+    dirs: &[PathBuf],
+) -> Option<Vec<(String, String)>> {
+    let initial_specs = scan_leading_import_specs(entry_src);
+    if initial_specs.is_empty() {
+        return Some(Vec::new());
+    }
+    let entry_path = PathBuf::from(entry_file);
+    let entry_canon = std::fs::canonicalize(&entry_path).unwrap_or(entry_path);
+    let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    visited.insert(entry_canon);
+
+    let mut queue: std::collections::VecDeque<(String, Vec<String>)> =
+        std::collections::VecDeque::new();
+    queue.push_back((entry_file.to_string(), initial_specs));
+    let mut deps: Vec<(String, String)> = Vec::new();
+
+    while let Some((importer, specs)) = queue.pop_front() {
+        for spec in specs {
+            let resolved = crate::modules::resolve::resolve_module(&importer, &spec, dirs).ok()?;
+            if resolved.origin == crate::modules::resolve::ModuleOrigin::Embedded {
+                continue;
+            }
+            let canon =
+                std::fs::canonicalize(&resolved.path).unwrap_or_else(|_| resolved.path.clone());
+            if !visited.insert(canon.clone()) {
+                continue;
+            }
+            let dep_bytes = std::fs::read(&resolved.path).ok()?;
+            let digest = crate::pkg::sha256_hex(&dep_bytes);
+            deps.push((canon.to_string_lossy().into_owned(), digest));
+            if let Ok(dep_src) = std::str::from_utf8(&dep_bytes) {
+                let sub_specs = scan_leading_import_specs(dep_src);
+                if !sub_specs.is_empty() {
+                    queue.push_back((resolved.path.to_string_lossy().into_owned(), sub_specs));
+                }
+            }
+        }
+    }
+    deps.sort();
+    Some(deps)
+}
+
+/// Cache key: SHA-256 of the source bytes, compiler epoch, and sorted transitive
+/// import `(canonical_path, sha256)` digests (`P6-1`).
+fn bytecode_cache_key_with_deps(src: &[u8], deps: &[(String, String)]) -> String {
+    let extra: usize = deps.iter().map(|(p, h)| 6 + p.len() + h.len()).sum();
+    let mut keyed = Vec::with_capacity(src.len() + BYTECODE_CACHE_EPOCH.len() + extra);
     keyed.extend_from_slice(src);
     keyed.extend_from_slice(BYTECODE_CACHE_EPOCH);
+    for (p, h) in deps {
+        keyed.extend_from_slice(b"\0dep\0");
+        keyed.extend_from_slice(p.as_bytes());
+        keyed.push(b'=');
+        keyed.extend_from_slice(h.as_bytes());
+    }
     crate::pkg::sha256_hex(&keyed)
 }
 
+/// Enforce `max_bytes` total size on `.matrixc` entries inside `dir` by evicting
+/// oldest-mtime entries (never deleting `keep_path`).
+fn evict_bytecode_cache_lru(dir: &Path, keep_path: &Path, max_bytes: u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("matrixc") {
+            continue;
+        }
+        let Ok(meta) = ent.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        total = total.saturating_add(len);
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        entries.push((p, len, mtime));
+    }
+    if total <= max_bytes {
+        return;
+    }
+    entries.sort_by_key(|(_, _, mtime)| *mtime);
+    let keep_name = keep_path.file_name();
+    for (p, len, _) in entries {
+        if total <= max_bytes {
+            break;
+        }
+        if p == keep_path || (keep_name.is_some() && p.file_name() == keep_name) {
+            continue;
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
 /// Look up the compiled container for `file`, keyed by the SHA-256 of the
-/// source bytes plus the compiler epoch (the OPcache analog: changing either
-/// the source or the compiler invalidates the entry). A corrupt container
-/// fails `deserialize_vmfunc`'s v3 checksum and is treated as a miss; the
-/// caller compiles fresh and writes the entry back.
-fn bytecode_cache_lookup_bytes(file: &str, src: &[u8]) -> Option<(Arc<str>, crate::value::VmFunc)> {
+/// entry source bytes, compiler epoch, and all transitive disk imports (`P6-1`).
+/// A corrupt or unverified entry falls back to fresh compilation.
+fn bytecode_cache_lookup_bytes(
+    file: &str,
+    src: &[u8],
+    dirs: &[PathBuf],
+) -> Option<(Arc<str>, crate::value::VmFunc)> {
     let dir = bytecode_cache_dir()?;
-    let key = bytecode_cache_key(src);
-    let bytes = std::fs::read(dir.join(format!("{}.matrixc", key))).ok()?;
+    let src_str = std::str::from_utf8(src).ok()?;
+    let deps = collect_transitive_import_digests(file, src_str, dirs)?;
+    let key = bytecode_cache_key_with_deps(src, &deps);
+    let path = dir.join(format!("{}.matrixc", key));
+    let bytes = std::fs::read(&path).ok()?;
     let script = deserialize_vmfunc(&bytes).ok()?;
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
     Some((Arc::from(file), script))
 }
 
-/// Store the compiled container for `file`, keyed by the source hash
-/// (write-back mode). Best effort: any failure simply means the next run
-/// recompiles, which is the correct behavior for a cache.
-fn bytecode_cache_store_bytes(src: &[u8], script: &crate::value::VmFunc) {
+/// Store the compiled container for `file` keyed by entry + transitive imports
+/// and enforce LRU size bounding (`BYTECODE_CACHE_MAX_BYTES`).
+fn bytecode_cache_store_bytes(
+    file: &str,
+    src: &[u8],
+    dirs: &[PathBuf],
+    script: &crate::value::VmFunc,
+) {
     let Some(dir) = bytecode_cache_dir() else {
         return;
     };
-    let key = bytecode_cache_key(src);
+    let Ok(src_str) = std::str::from_utf8(src) else {
+        return;
+    };
+    let Some(deps) = collect_transitive_import_digests(file, src_str, dirs) else {
+        return;
+    };
+    let key = bytecode_cache_key_with_deps(src, &deps);
     let path = dir.join(format!("{}.matrixc", key));
     if let Some(parent) = path.parent() {
         if std::fs::create_dir_all(parent).is_err() {
             return;
         }
     }
-    let _ = std::fs::write(&path, serialize_vmfunc(script));
+    if std::fs::write(&path, serialize_vmfunc(script)).is_ok() {
+        evict_bytecode_cache_lru(&dir, &path, BYTECODE_CACHE_MAX_BYTES);
+    }
 }
 
 #[cfg(test)]
@@ -4798,6 +5070,11 @@ struct RuntimeManifestInfo {
     version: String,
     git_commit: String,
     llvm_version: String,
+    target: String,
+    sec_b_alg: Option<String>,
+    sec_b_pubkey: Option<String>,
+    sec_b_payload: Option<String>,
+    sec_b_sig: Option<String>,
 }
 
 fn load_runtime_manifest(path: &Path) -> Result<RuntimeManifestInfo, i32> {
@@ -4831,8 +5108,8 @@ fn load_runtime_manifest(path: &Path) -> Result<RuntimeManifestInfo, i32> {
     };
     let get_str = |map: &crate::value::collections::MapData, key: &str| -> Option<String> {
         let idx = map.find(&crate::value::MapKey::Str(key.into()))?;
-        match &map.entries[idx].1 {
-            crate::value::Value::Str(s) => Some(s.to_string()),
+        match map.get_value_at(idx) {
+            Some(crate::value::Value::Str(s)) => Some(s.to_string()),
             _ => None,
         }
     };
@@ -4844,18 +5121,34 @@ fn load_runtime_manifest(path: &Path) -> Result<RuntimeManifestInfo, i32> {
         .or_else(|| get_str(&guard, "sha256"))
         .unwrap_or_default();
     let version = get_str(&guard, "version").unwrap_or_default();
-    let (git_commit, llvm_version) = match guard
+    let (git_commit, llvm_version, target) = match guard
         .find(&crate::value::MapKey::Str("provenance".into()))
-        .map(|i| &guard.entries[i].1)
+        .and_then(|i| guard.get_value_at(i))
     {
         Some(crate::value::Value::Map(pm)) => {
             let pg = pm.lock().unwrap();
             (
                 get_str(&pg, "git_commit").unwrap_or_default(),
                 get_str(&pg, "llvm_version").unwrap_or_default(),
+                get_str(&pg, "target").unwrap_or_default(),
             )
         }
-        _ => (String::new(), String::new()),
+        _ => (String::new(), String::new(), String::new()),
+    };
+    let (sec_b_alg, sec_b_pubkey, sec_b_payload, sec_b_sig) = match guard
+        .find(&crate::value::MapKey::Str("sec_b".into()))
+        .and_then(|i| guard.get_value_at(i))
+    {
+        Some(crate::value::Value::Map(sm)) => {
+            let sg = sm.lock().unwrap();
+            (
+                get_str(&sg, "alg"),
+                get_str(&sg, "pubkey_hex"),
+                get_str(&sg, "payload"),
+                get_str(&sg, "sig_hex"),
+            )
+        }
+        _ => (None, None, None, None),
     };
     let Some(sha256) = norm_hex64(&sha_raw) else {
         eprintln!(
@@ -4877,7 +5170,87 @@ fn load_runtime_manifest(path: &Path) -> Result<RuntimeManifestInfo, i32> {
         version,
         git_commit,
         llvm_version,
+        target,
+        sec_b_alg,
+        sec_b_pubkey,
+        sec_b_payload,
+        sec_b_sig,
     })
+}
+
+fn trusted_runtime_pubkeys() -> Vec<String> {
+    if let Ok(raw) = std::env::var("SPID3R_RUNTIME_TRUST_PK") {
+        let mut out = Vec::new();
+        for tok in raw.split(',') {
+            if let Some(norm) = norm_hex64(tok.trim()) {
+                out.push(norm);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    vec![crate::YAMOS_RUNTIME_TRUST_PK_HEX.to_string()]
+}
+
+fn verify_sec_b_manifest_info(m: &RuntimeManifestInfo, require_pin: bool) -> Result<(), String> {
+    let has_sec_b = m.sec_b_alg.is_some()
+        || m.sec_b_pubkey.is_some()
+        || m.sec_b_payload.is_some()
+        || m.sec_b_sig.is_some();
+    if !has_sec_b {
+        if require_pin {
+            return Err("runtime manifest missing required SEC-B Ed25519 signature block".into());
+        }
+        return Ok(());
+    }
+    if m.sec_b_alg.as_deref() != Some("ed25519") {
+        return Err(format!(
+            "unsupported SEC-B signature algorithm '{:?}' (expected 'ed25519')",
+            m.sec_b_alg
+        ));
+    }
+    let pk_hex = m
+        .sec_b_pubkey
+        .as_deref()
+        .and_then(norm_hex64)
+        .ok_or_else(|| "runtime manifest SEC-B block has invalid pubkey_hex".to_string())?;
+    let trusted = trusted_runtime_pubkeys();
+    if !trusted.iter().any(|t| t == &pk_hex) {
+        return Err(format!(
+            "runtime manifest signed by untrusted Ed25519 key {}",
+            pk_hex
+        ));
+    }
+    let payload = m
+        .sec_b_payload
+        .as_deref()
+        .ok_or_else(|| "runtime manifest SEC-B block is missing payload".to_string())?;
+    let expected_payload = format!("SPID3R-SEC-B-V1:{}:{}", m.staticlib_name, m.sha256);
+    if payload != expected_payload {
+        return Err(format!(
+            "runtime manifest SEC-B payload mismatch (expected '{}', got '{}')",
+            expected_payload, payload
+        ));
+    }
+    let sig_raw = m
+        .sec_b_sig
+        .as_deref()
+        .ok_or_else(|| "runtime manifest SEC-B block is missing sig_hex".to_string())?;
+    let sig_bytes = crate::pkg::sha256::hex_decode(sig_raw.trim())
+        .filter(|b| b.len() == 64)
+        .ok_or_else(|| "runtime manifest SEC-B sig_hex must be 128 hex chars".to_string())?;
+    let pk_bytes = crate::pkg::sha256::hex_decode(&pk_hex)
+        .filter(|b| b.len() == 32)
+        .ok_or_else(|| "runtime manifest SEC-B pubkey decode failed".to_string())?;
+    let mut pk_arr = [0u8; 32];
+    pk_arr.copy_from_slice(&pk_bytes);
+    let mut sig_arr = [0u8; 64];
+    sig_arr.copy_from_slice(&sig_bytes);
+    if !crate::verify_ed25519_with_os_hook(&pk_arr, payload.as_bytes(), &sig_arr) {
+        return Err("runtime manifest SEC-B Ed25519 signature verification failed".to_string());
+    }
+    Ok(())
 }
 
 fn find_default_runtime_staticlib() -> Option<PathBuf> {
@@ -5110,7 +5483,15 @@ fn cmd_verify_runtime(args: &[String]) -> Result<i32, Diagnostic> {
         return Ok(EXIT_BYTECODE);
     }
 
-    if let Some(m) = manifest_info {
+    if let Some(ref m) = manifest_info {
+        let require_sec_b = m.target == "x86_64-unknown-yamos"
+            || std::env::var("SPID3R_RUNTIME_REQUIRE_PIN")
+                .map(|v| !matches!(v.trim(), "" | "0" | "false" | "FALSE"))
+                .unwrap_or(false);
+        if let Err(msg) = verify_sec_b_manifest_info(m, require_sec_b) {
+            eprintln!("error[corrupt]: {}", msg);
+            return Ok(EXIT_BYTECODE);
+        }
         println!(
             "verified runtime staticlib: {} (sha256={}, version={}, commit={}, llvm={})",
             sl_path.display(),
@@ -7729,6 +8110,40 @@ mod tests {
         let http_rc = super::cmd_run(&[http_script.to_string_lossy().into_owned()]).unwrap();
         assert_eq!(http_rc, super::EXIT_OK);
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p6_1_leading_import_scanner_and_lru_eviction() {
+        let src = "#!/usr/bin/env spid3r\n\
+            // header comment\n\
+            /* block\ncomment */\n\
+            import \"math_util\" as mu;\n\
+            import { a, b as c } from \"lib/sub\";\n\
+            fn main() { import \"ignored\"; return 0; }\n";
+        let specs = super::scan_leading_import_specs(src);
+        assert_eq!(specs, vec!["math_util", "lib/sub"]);
+
+        let base = std::env::temp_dir().join(format!("spid3r_p6_1_lru_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let old = base.join("aaaa.matrixc");
+        let mid = base.join("bbbb.matrixc");
+        let newest = base.join("cccc.matrixc");
+        std::fs::write(&old, vec![1u8; 64]).unwrap();
+        std::fs::write(&mid, vec![2u8; 64]).unwrap();
+        std::fs::write(&newest, vec![3u8; 64]).unwrap();
+        let now = std::time::SystemTime::now();
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&old) {
+            let _ = f.set_modified(now - std::time::Duration::from_secs(30));
+        }
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&mid) {
+            let _ = f.set_modified(now - std::time::Duration::from_secs(15));
+        }
+        super::evict_bytecode_cache_lru(&base, &newest, 128);
+        assert!(!old.exists(), "oldest cache entry must be evicted first");
+        assert!(mid.exists(), "newer entry within cap must remain");
+        assert!(newest.exists(), "kept entry must never be evicted");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

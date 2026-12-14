@@ -260,6 +260,71 @@ pub fn infer_csv_value(field: &str) -> Value {
     }
 }
 
+const CSV_SCRATCH_CAP_BYTES: usize = 64 * 1024;
+
+thread_local! {
+    static CSV_SCRATCH_BUF: std::cell::RefCell<String> =
+        const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Shrink an oversized thread-local CSV serialization buffer back below 64 KiB (`P6-4`).
+#[inline]
+fn cap_csv_scratch(buf: &mut String) {
+    buf.clear();
+    if buf.capacity() > CSV_SCRATCH_CAP_BYTES {
+        *buf = String::with_capacity(4096);
+    }
+}
+
+/// Trim this worker's pooled CSV formatting buffer (`P6-4`).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn trim_csv_scratch_buf() {
+    let _ = CSV_SCRATCH_BUF.try_with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            buf.clear();
+            buf.shrink_to_fit();
+        }
+    });
+}
+
+#[inline]
+fn push_csv_raw(out: &mut String, raw: &str, delimiter: char, sanitize_prefix: bool) {
+    let need_san = sanitize_prefix && raw.starts_with(['=', '+', '-', '@', '\t', '\r']);
+    let need_quote = raw.contains(delimiter) || raw.contains(['"', '\n', '\r']);
+    if !need_quote {
+        if need_san {
+            out.push('\'');
+        }
+        out.push_str(raw);
+        return;
+    }
+    out.push('"');
+    if need_san {
+        out.push('\'');
+    }
+    let mut first = true;
+    for chunk in raw.split('"') {
+        if !first {
+            out.push_str("\"\"");
+        }
+        first = false;
+        out.push_str(chunk);
+    }
+    out.push('"');
+}
+
+/// Format a CSV cell directly into `out` without temporary per-cell heap strings (`P6-4`).
+pub fn write_csv_field_into(out: &mut String, val: &Value, delimiter: char, sanitize: bool) {
+    match val {
+        Value::Null => {}
+        Value::Str(s) => push_csv_raw(out, s.as_ref(), delimiter, sanitize),
+        other => {
+            let s = crate::value::display_value(other);
+            push_csv_raw(out, &s, delimiter, false);
+        }
+    }
+}
+
 pub fn format_csv_field(val: &Value, delimiter: char) -> String {
     format_csv_field_opts(val, delimiter, false)
 }
@@ -269,24 +334,51 @@ pub fn format_csv_field(val: &Value, delimiter: char) -> String {
 /// with a single quote (`'`) so spreadsheet applications do not evaluate them as
 /// formulas. Numeric `Int`/`Float` cells remain unescaped numbers.
 pub fn format_csv_field_opts(val: &Value, delimiter: char, sanitize: bool) -> String {
-    let mut s = match val {
-        Value::Null => String::new(),
-        Value::Str(s) => s.to_string(),
-        other => crate::value::display_value(other),
-    };
-    if sanitize && matches!(val, Value::Str(_)) && s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
-        s.insert(0, '\'');
-    }
-    if s.contains(delimiter) || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        let escaped = s.replace('"', "\"\"");
-        format!("\"{}\"", escaped)
-    } else {
-        s
-    }
+    let mut out = String::new();
+    write_csv_field_into(&mut out, val, delimiter, sanitize);
+    out
 }
 
 pub fn write_csv_file(path: &str, headers: &[Value], rows: &[Value]) -> Result<Value, String> {
     write_csv_file_opts(path, headers, rows, ',', false)
+}
+
+fn format_csv_document_into(
+    out: &mut String,
+    headers: &[Value],
+    rows: &[Value],
+    delimiter: char,
+    sanitize: bool,
+) -> Result<(), String> {
+    out.clear();
+    for (idx, h) in headers.iter().enumerate() {
+        if idx > 0 {
+            out.push(delimiter);
+        }
+        write_csv_field_into(out, h, delimiter, sanitize);
+    }
+    out.push('\n');
+
+    for row_val in rows {
+        let row_items = match row_val {
+            Value::List(l) | Value::VecDyn(l) => l.lock().unwrap().clone_items(),
+            Value::Tuple(t) => t.lock().unwrap().0.clone(),
+            other => {
+                return Err(format!(
+                    "write_csv row expects a list or tuple, found {}",
+                    crate::value::type_name(other)
+                ));
+            }
+        };
+        for (idx, cell) in row_items.iter().enumerate() {
+            if idx > 0 {
+                out.push(delimiter);
+            }
+            write_csv_field_into(out, cell, delimiter, sanitize);
+        }
+        out.push('\n');
+    }
+    Ok(())
 }
 
 pub fn write_csv_file_opts(
@@ -299,43 +391,32 @@ pub fn write_csv_file_opts(
     if let Err(msg) = super::file::check_reserved_windows_device(path, "write_csv") {
         return Ok(Value::err(Value::Str(msg.into())));
     }
-    let delim_str = delimiter.to_string();
-    let mut out = String::new();
-
-    // Headers
-    let header_strs: Vec<String> = headers
-        .iter()
-        .map(|h| format_csv_field_opts(h, delimiter, sanitize))
-        .collect();
-    out.push_str(&header_strs.join(&delim_str));
-    out.push('\n');
-
-    // Rows
-    for row_val in rows {
-        let row_items = match row_val {
-            Value::List(l) | Value::VecDyn(l) => l.lock().unwrap().clone_items(),
-            Value::Tuple(t) => t.lock().unwrap().0.clone(),
-            other => {
-                return Err(format!(
-                    "write_csv row expects a list or tuple, found {}",
-                    crate::value::type_name(other)
-                ));
+    CSV_SCRATCH_BUF.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            let fmt_res = format_csv_document_into(&mut buf, headers, rows, delimiter, sanitize);
+            if let Err(e) = fmt_res {
+                cap_csv_scratch(&mut buf);
+                return Err(e);
             }
-        };
-        let line: Vec<String> = row_items
-            .iter()
-            .map(|cell| format_csv_field_opts(cell, delimiter, sanitize))
-            .collect();
-        out.push_str(&line.join(&delim_str));
-        out.push('\n');
-    }
-
-    match std::fs::write(path, out) {
-        Ok(()) => Ok(Value::ok(Value::Null)),
-        Err(e) => Ok(Value::err(Value::Str(
-            format!("cannot write csv to '{}': {}", path, e).into(),
-        ))),
-    }
+            let write_res = std::fs::write(path, buf.as_bytes());
+            cap_csv_scratch(&mut buf);
+            match write_res {
+                Ok(()) => Ok(Value::ok(Value::Null)),
+                Err(e) => Ok(Value::err(Value::Str(
+                    format!("cannot write csv to '{}': {}", path, e).into(),
+                ))),
+            }
+        } else {
+            let mut out = String::new();
+            format_csv_document_into(&mut out, headers, rows, delimiter, sanitize)?;
+            match std::fs::write(path, out.as_bytes()) {
+                Ok(()) => Ok(Value::ok(Value::Null)),
+                Err(e) => Ok(Value::err(Value::Str(
+                    format!("cannot write csv to '{}': {}", path, e).into(),
+                ))),
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -349,12 +430,51 @@ mod tests {
         if let Value::Result(inner) = res {
             if let Ok(Value::Map(map_ref)) = &inner.0 {
                 let map = map_ref.lock().unwrap();
-                assert_eq!(map.entries.len(), 2);
+                assert_eq!(map.len(), 2);
             } else {
                 panic!("expected map");
             }
         } else {
             panic!("expected ok result");
         }
+    }
+
+    #[test]
+    fn p6_4_csv_scratch_buffer_formats_and_caps_at_64kib() {
+        assert_eq!(
+            format_csv_field_opts(&Value::Str("=SUM(A1)".into()), ',', true),
+            "'=SUM(A1)"
+        );
+        assert_eq!(
+            format_csv_field_opts(&Value::Str("a, \"b\"".into()), ',', false),
+            "\"a, \"\"b\"\"\""
+        );
+        let dir = std::env::temp_dir().join(format!("spid3r_p6_4_csv_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("burst.csv");
+        let headers = vec![Value::Str("col".into()), Value::Str("payload".into())];
+        let big = Value::Str("z".repeat(160 * 1024).into());
+        let rows = vec![Value::List(crate::value::new_ref(
+            crate::value::collections::seq::VecData::from_items(vec![
+                Value::Str("=1+1".into()),
+                big,
+            ]),
+        ))];
+        let res = write_csv_file_opts(path.to_str().unwrap(), &headers, &rows, ',', true).unwrap();
+        assert!(matches!(res, Value::Result(_)));
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.starts_with("col,payload\n'=1+1,"));
+        CSV_SCRATCH_BUF.with(|cell| {
+            let cap = cell.borrow().capacity();
+            assert!(
+                cap <= CSV_SCRATCH_CAP_BYTES,
+                "CSV_SCRATCH_BUF retained {cap} bytes > 64 KiB cap"
+            );
+        });
+        trim_csv_scratch_buf();
+        CSV_SCRATCH_BUF.with(|cell| {
+            assert_eq!(cell.borrow().capacity(), 0);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

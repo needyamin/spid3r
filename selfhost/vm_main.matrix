@@ -1,0 +1,155 @@
+// selfhost/vm_main.matrix — Minimal bytecode-safe self-hosted Spid3r compiler entry
+// Runs inside Tier-0/Tier-1 Spid3r VM on YamOS for Stage-3 deterministic bootstrap.
+
+import "token";
+import "lexer";
+import "ast";
+import "parser";
+import "semantic";
+import "lower";
+import "bytecode_matrix";
+import "vmc";
+import "flatten";
+
+fn sh_strip_source_ext(name) {
+    if name.len() > 7 and name.slice(name.len() - 7, name.len()) == ".matrix" {
+        return name.slice(0, name.len() - 7);
+    }
+    if name.len() > 3 and name.slice(name.len() - 3, name.len()) == ".mt" {
+        return name.slice(0, name.len() - 3);
+    }
+    return name;
+}
+
+fn sh_compile_file(path, out_path) {
+    if not file_exists(path) {
+        eprint("error[usage]: '" + path + "' is not a file\n");
+        return 2;
+    }
+    let r = read_file(path);
+    if r.is_err() {
+        eprint("error[usage]: cannot read '" + path + "'\n");
+        return 2;
+    }
+    let src = r.unwrap();
+
+    let toks = null;
+    try {
+        toks = lex_all(src);
+    } catch (e) {
+        eprint("error[lexer]: " + e[0] + "\n");
+        return 1;
+    }
+
+    let prog = null;
+    try {
+        let st = new_state(toks);
+        prog = parse_program(st);
+    } catch (e2) {
+        eprint("error[parser]: " + string(e2) + "\n");
+        return 1;
+    }
+
+    let has_main = false;
+    for s in prog[0] {
+        if s[0] == "Fn" and s[1][4] == "main" {
+            has_main = true;
+        }
+    }
+    let cst = new_checker(has_main, path);
+    try {
+        check_program(cst, prog);
+    } catch (e3) {
+        eprint("error[semantic]: " + msg_of(e3) + "\n");
+        return 1;
+    }
+
+    let lst = new_lower();
+    let lowered = lower_program(lst, prog);
+    let embedded = [];
+    let keys = map();
+    let in_progress = [path];
+    let fr = null;
+    try {
+        fr = compile_one(cst, lowered, path, embedded, keys, in_progress, true);
+    } catch (e4) {
+        eprint("error[compile]: " + msg_of(e4) + "\n");
+        return 1;
+    }
+
+    let func = make_vmfunc(fr);
+    let bytes_out = serialize_vmfunc(func);
+    let target = out_path;
+    if target == null {
+        target = sh_strip_source_ext(path) + ".matrixc";
+    }
+    let wb = write_bytes(target, bytes_from_ints(bytes_out));
+    if wb.is_err() {
+        eprint("error[vm]: cannot write '" + target + "'\n");
+        return 1;
+    }
+    println("wrote " + target);
+    return 0;
+}
+
+fn main() {
+    set_hole_check(hole_check);
+    let a = args();
+    if a.len() < 1 {
+        eprint("usage: spid3r-self compile|check|version <file.matrix> [-o <out>]\n");
+        return 2;
+    }
+    let mode = a[0];
+    if mode == "--version" or mode == "-V" or mode == "version" {
+        println("spid3r-self 1.7.1");
+        return 0;
+    }
+    if mode == "compile" {
+        let path = null;
+        let out_path = null;
+        let i = 1;
+        while i < a.len() {
+            let arg = a[i];
+            if arg == "-o" {
+                i += 1;
+                if i >= a.len() {
+                    eprint("error[usage]: -o needs a path\n");
+                    return 2;
+                }
+                out_path = a[i];
+            } else if path == null {
+                path = arg;
+            } else if out_path == null {
+                out_path = arg;
+            }
+            i += 1;
+        }
+        if path == null {
+            eprint("usage: spid3r-self compile <file.matrix> [-o <out>]\n");
+            return 2;
+        }
+        return sh_compile_file(path, out_path);
+    }
+    if mode == "check" and a.len() >= 2 {
+        let path = a[1];
+        if not file_exists(path) {
+            eprint("error[usage]: '" + path + "' is not a file\n");
+            return 2;
+        }
+        let src = read_file(path).unwrap();
+        let toks = lex_all(src);
+        let prog = parse_program(new_state(toks));
+        let has_main = false;
+        for s in prog[0] {
+            if s[0] == "Fn" and s[1][4] == "main" {
+                has_main = true;
+            }
+        }
+        let cst = new_checker(has_main, path);
+        check_program(cst, prog);
+        println(path + ": ok");
+        return 0;
+    }
+    eprint("usage: spid3r-self compile|check|version <file.matrix> [-o <out>]\n");
+    return 2;
+}

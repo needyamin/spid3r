@@ -5,7 +5,8 @@
 
 use std::collections::VecDeque;
 
-use super::{deep_clone, key_to_value, new_ref, values_equal, Value};
+use super::{deep_clone, new_ref, values_equal, Value};
+use std::sync::Arc;
 
 // ---------------------------------------------------------------- list, vec
 
@@ -18,41 +19,201 @@ pub fn is_non_recursive_scalar(v: &Value) -> bool {
 }
 
 #[derive(Debug)]
+pub enum VecStorage {
+    Empty,
+    Int(Vec<i64>),
+    Float(Vec<f64>),
+    Any(Vec<Value>),
+}
+
+#[derive(Debug)]
 pub struct VecData {
-    items: Vec<Value>,
-    gen: u64,
-    dense_i64: Option<Vec<i64>>,
-    dense_f64: Option<Vec<f64>>,
+    storage: VecStorage,
+    shape_gen: u64,
+    data_gen: u64,
     pub gc_tracked: bool,
+}
+
+pub enum VecValueIter<'a> {
+    Empty,
+    Int(std::slice::Iter<'a, i64>),
+    Float(std::slice::Iter<'a, f64>),
+    Any(std::slice::Iter<'a, Value>),
+}
+
+impl Iterator for VecValueIter<'_> {
+    type Item = Value;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            VecValueIter::Empty => None,
+            VecValueIter::Int(it) => it.next().copied().map(Value::Int),
+            VecValueIter::Float(it) => it.next().copied().map(Value::Float),
+            VecValueIter::Any(it) => it.next().cloned(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for VecValueIter<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            VecValueIter::Empty => 0,
+            VecValueIter::Int(it) => it.len(),
+            VecValueIter::Float(it) => it.len(),
+            VecValueIter::Any(it) => it.len(),
+        }
+    }
+}
+
+impl DoubleEndedIterator for VecValueIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            VecValueIter::Empty => None,
+            VecValueIter::Int(it) => it.next_back().copied().map(Value::Int),
+            VecValueIter::Float(it) => it.next_back().copied().map(Value::Float),
+            VecValueIter::Any(it) => it.next_back().cloned(),
+        }
+    }
 }
 
 impl Default for VecData {
     fn default() -> Self {
-        Self::from_items(Vec::new())
+        Self::new()
     }
 }
 
 impl Drop for VecData {
     fn drop(&mut self) {
-        if self.items.iter().all(is_non_recursive_scalar) {
-            return;
+        if let VecStorage::Any(ref mut items) = self.storage {
+            if items.iter().all(is_non_recursive_scalar) {
+                return;
+            }
+            // F4/A-17: drain nested containers iteratively; the shared helper knows
+            // every container type, so mixed chains (list -> stack -> map -> ...)
+            // are covered too.
+            super::drop_iteratively(std::mem::take(items));
         }
-        self.dense_i64 = None;
-        self.dense_f64 = None;
-        // F4/A-17: drain nested containers iteratively; the shared helper knows
-        // every container type, so mixed chains (list -> stack -> map -> ...)
-        // are covered too.
-        super::drop_iteratively(std::mem::take(&mut self.items));
     }
 }
 
 impl VecData {
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            storage: VecStorage::Empty,
+            shape_gen: 0,
+            data_gen: 0,
+            gc_tracked: true,
+        }
+    }
+
+    #[inline]
+    pub fn new_untracked() -> Self {
+        Self {
+            storage: VecStorage::Empty,
+            shape_gen: 0,
+            data_gen: 0,
+            gc_tracked: false,
+        }
+    }
+
+    #[inline]
+    pub fn from_i64(items: Vec<i64>) -> Self {
+        Self {
+            storage: if items.is_empty() {
+                VecStorage::Empty
+            } else {
+                VecStorage::Int(items)
+            },
+            shape_gen: 0,
+            data_gen: 0,
+            gc_tracked: true,
+        }
+    }
+
+    #[inline]
+    pub fn from_i64_untracked(items: Vec<i64>) -> Self {
+        Self {
+            storage: if items.is_empty() {
+                VecStorage::Empty
+            } else {
+                VecStorage::Int(items)
+            },
+            shape_gen: 0,
+            data_gen: 0,
+            gc_tracked: false,
+        }
+    }
+
+    #[inline]
+    pub fn from_f64(items: Vec<f64>) -> Self {
+        Self {
+            storage: if items.is_empty() {
+                VecStorage::Empty
+            } else {
+                VecStorage::Float(items)
+            },
+            shape_gen: 0,
+            data_gen: 0,
+            gc_tracked: true,
+        }
+    }
+
+    #[inline]
+    pub fn from_f64_untracked(items: Vec<f64>) -> Self {
+        Self {
+            storage: if items.is_empty() {
+                VecStorage::Empty
+            } else {
+                VecStorage::Float(items)
+            },
+            shape_gen: 0,
+            data_gen: 0,
+            gc_tracked: false,
+        }
+    }
+
+    fn classify_storage(items: Vec<Value>) -> VecStorage {
+        if items.is_empty() {
+            return VecStorage::Empty;
+        }
+        if items.iter().all(|v| matches!(v, Value::Int(_))) {
+            let ints = items
+                .into_iter()
+                .map(|v| match v {
+                    Value::Int(n) => n,
+                    _ => unreachable!(),
+                })
+                .collect();
+            return VecStorage::Int(ints);
+        }
+        if items.iter().all(|v| matches!(v, Value::Float(_))) {
+            let floats = items
+                .into_iter()
+                .map(|v| match v {
+                    Value::Float(f) => f,
+                    _ => unreachable!(),
+                })
+                .collect();
+            return VecStorage::Float(floats);
+        }
+        VecStorage::Any(items)
+    }
+
     pub fn from_items(items: Vec<Value>) -> Self {
         Self {
-            items,
-            gen: 0,
-            dense_i64: None,
-            dense_f64: None,
+            storage: Self::classify_storage(items),
+            shape_gen: 0,
+            data_gen: 0,
             gc_tracked: true,
         }
     }
@@ -60,19 +221,29 @@ impl VecData {
     #[inline]
     pub fn from_items_untracked(items: Vec<Value>) -> Self {
         Self {
-            items,
-            gen: 0,
-            dense_i64: None,
-            dense_f64: None,
+            storage: Self::classify_storage(items),
+            shape_gen: 0,
+            data_gen: 0,
             gc_tracked: false,
         }
+    }
+
+    #[inline]
+    pub(crate) fn bump_data(&mut self) {
+        self.data_gen = self.data_gen.wrapping_add(1);
+    }
+
+    #[inline]
+    fn bump_shape(&mut self) {
+        self.shape_gen = self.shape_gen.wrapping_add(1);
+        self.data_gen = self.data_gen.wrapping_add(1);
     }
 
     #[inline]
     pub fn needs_track_for(&mut self, v: &Value) -> bool {
         if !self.gc_tracked
             && (!is_non_recursive_scalar(v)
-                || (self.items.len() >= 256 && crate::budget::active_mem_cap_mb() > 0))
+                || (self.len() >= 256 && crate::budget::active_mem_cap_mb() > 0))
         {
             self.gc_tracked = true;
             true
@@ -85,277 +256,755 @@ impl VecData {
     /// accounting (V6).
     #[inline]
     pub fn heap_bytes(&self) -> usize {
-        self.items
-            .capacity()
-            .saturating_mul(std::mem::size_of::<Value>())
-            .saturating_add(self.dense_i64.as_ref().map_or(0, |v| {
-                v.capacity().saturating_mul(std::mem::size_of::<i64>())
-            }))
-            .saturating_add(self.dense_f64.as_ref().map_or(0, |v| {
-                v.capacity().saturating_mul(std::mem::size_of::<f64>())
-            }))
+        match &self.storage {
+            VecStorage::Empty => 0,
+            VecStorage::Int(v) => v.capacity().saturating_mul(std::mem::size_of::<i64>()),
+            VecStorage::Float(v) => v.capacity().saturating_mul(std::mem::size_of::<f64>()),
+            VecStorage::Any(v) => v.capacity().saturating_mul(std::mem::size_of::<Value>()),
+        }
     }
 
     #[inline]
-    pub fn as_slice(&self) -> &[Value] {
-        &self.items
+    pub fn storage(&self) -> &VecStorage {
+        &self.storage
+    }
+
+    #[inline]
+    pub fn storage_mut(&mut self) -> &mut VecStorage {
+        &mut self.storage
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.items.len()
+        match &self.storage {
+            VecStorage::Empty => 0,
+            VecStorage::Int(v) => v.len(),
+            VecStorage::Float(v) => v.len(),
+            VecStorage::Any(v) => v.len(),
+        }
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        match &self.storage {
+            VecStorage::Empty => 0,
+            VecStorage::Int(v) => v.capacity(),
+            VecStorage::Float(v) => v.capacity(),
+            VecStorage::Any(v) => v.capacity(),
+        }
     }
 
     #[inline]
     pub fn generation(&self) -> u64 {
-        self.gen
+        self.data_gen
+    }
+
+    #[inline]
+    pub fn shape_generation(&self) -> u64 {
+        self.shape_gen
+    }
+
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<Value> {
+        match &self.storage {
+            VecStorage::Empty => None,
+            VecStorage::Int(v) => v.get(idx).copied().map(Value::Int),
+            VecStorage::Float(v) => v.get(idx).copied().map(Value::Float),
+            VecStorage::Any(v) => v.get(idx).cloned(),
+        }
+    }
+
+    #[inline]
+    pub fn get_i64(&self, idx: usize) -> Option<i64> {
+        match &self.storage {
+            VecStorage::Int(v) => v.get(idx).copied(),
+            VecStorage::Any(v) => match v.get(idx) {
+                Some(&Value::Int(n)) => Some(n),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn first(&self) -> Option<Value> {
+        self.get(0)
+    }
+
+    #[inline]
+    pub fn last(&self) -> Option<Value> {
+        match &self.storage {
+            VecStorage::Empty => None,
+            VecStorage::Int(v) => v.last().copied().map(Value::Int),
+            VecStorage::Float(v) => v.last().copied().map(Value::Float),
+            VecStorage::Any(v) => v.last().cloned(),
+        }
+    }
+
+    #[inline]
+    pub fn as_i64_slice(&self) -> Option<&[i64]> {
+        match &self.storage {
+            VecStorage::Empty => Some(&[]),
+            VecStorage::Int(v) => Some(v.as_slice()),
+            VecStorage::Float(v) if v.is_empty() => Some(&[]),
+            VecStorage::Any(v) if v.is_empty() => Some(&[]),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_f64_slice(&self) -> Option<&[f64]> {
+        match &self.storage {
+            VecStorage::Empty => Some(&[]),
+            VecStorage::Float(v) => Some(v.as_slice()),
+            VecStorage::Int(v) if v.is_empty() => Some(&[]),
+            VecStorage::Any(v) if v.is_empty() => Some(&[]),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_any_slice(&self) -> Option<&[Value]> {
+        match &self.storage {
+            VecStorage::Empty => Some(&[]),
+            VecStorage::Any(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn has_non_scalar_items(&self) -> bool {
+        match &self.storage {
+            VecStorage::Any(v) => !v.iter().all(is_non_recursive_scalar),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub fn iter_values(&self) -> VecValueIter<'_> {
+        match &self.storage {
+            VecStorage::Empty => VecValueIter::Empty,
+            VecStorage::Int(v) => VecValueIter::Int(v.iter()),
+            VecStorage::Float(v) => VecValueIter::Float(v.iter()),
+            VecStorage::Any(v) => VecValueIter::Any(v.iter()),
+        }
     }
 
     #[inline]
     pub fn clone_items(&self) -> Vec<Value> {
-        self.items.clone()
+        match &self.storage {
+            VecStorage::Empty => Vec::new(),
+            VecStorage::Int(v) => v.iter().copied().map(Value::Int).collect(),
+            VecStorage::Float(v) => v.iter().copied().map(Value::Float).collect(),
+            VecStorage::Any(v) => v.clone(),
+        }
+    }
+
+    pub fn deep_clone_data(&self) -> Option<Self> {
+        match &self.storage {
+            VecStorage::Empty => Some(Self::new()),
+            VecStorage::Int(v) => Some(Self::from_i64(v.clone())),
+            VecStorage::Float(v) => Some(Self::from_f64(v.clone())),
+            VecStorage::Any(_) => None,
+        }
+    }
+
+    fn promote_to_any(&mut self) -> &mut Vec<Value> {
+        if !matches!(self.storage, VecStorage::Any(_)) {
+            let owned = std::mem::replace(&mut self.storage, VecStorage::Empty);
+            let vec = match owned {
+                VecStorage::Empty => Vec::new(),
+                VecStorage::Int(v) => v.into_iter().map(Value::Int).collect(),
+                VecStorage::Float(v) => v.into_iter().map(Value::Float).collect(),
+                VecStorage::Any(v) => v,
+            };
+            self.storage = VecStorage::Any(vec);
+            self.bump_shape();
+        }
+        match &mut self.storage {
+            VecStorage::Any(v) => v,
+            _ => unreachable!(),
+        }
+    }
+
+    fn try_promote_to_any(&mut self, extra: usize) -> Result<&mut Vec<Value>, String> {
+        if !matches!(self.storage, VecStorage::Any(_)) {
+            let len = self.len();
+            crate::budget::check_vec_grow::<Value>(0, len.saturating_add(extra))?;
+            let mut vec = Vec::new();
+            vec.try_reserve_exact(len.saturating_add(extra))
+                .map_err(|_| "out of memory: list allocation failed".to_string())?;
+            let owned = std::mem::replace(&mut self.storage, VecStorage::Empty);
+            match owned {
+                VecStorage::Empty => {}
+                VecStorage::Int(v) => vec.extend(v.into_iter().map(Value::Int)),
+                VecStorage::Float(v) => vec.extend(v.into_iter().map(Value::Float)),
+                VecStorage::Any(v) => vec = v,
+            }
+            self.storage = VecStorage::Any(vec);
+            self.bump_shape();
+        } else if extra > 0 {
+            if let VecStorage::Any(ref mut v) = self.storage {
+                if v.capacity().saturating_sub(v.len()) < extra {
+                    crate::budget::check_vec_grow::<Value>(v.len(), extra)?;
+                    v.try_reserve(extra)
+                        .map_err(|_| "out of memory: list allocation failed".to_string())?;
+                }
+            }
+        }
+        match &mut self.storage {
+            VecStorage::Any(v) => Ok(v),
+            _ => unreachable!(),
+        }
     }
 
     #[inline]
     pub fn invalidate(&mut self) {
-        self.gen = self.gen.wrapping_add(1);
-        self.dense_i64 = None;
-        self.dense_f64 = None;
+        self.bump_shape();
     }
 
     #[inline]
     pub fn push_untracked(&mut self, v: Value) {
-        self.items.push(v);
+        match (&mut self.storage, &v) {
+            (VecStorage::Empty, &Value::Int(n)) => self.storage = VecStorage::Int(vec![n]),
+            (VecStorage::Empty, &Value::Float(f)) => self.storage = VecStorage::Float(vec![f]),
+            (VecStorage::Empty, _) => self.storage = VecStorage::Any(vec![v]),
+            (VecStorage::Int(vec), &Value::Int(n)) => vec.push(n),
+            (VecStorage::Int(vec), &Value::Float(f)) if vec.is_empty() => {
+                self.storage = VecStorage::Float(vec![f]);
+            }
+            (VecStorage::Int(vec), _) if vec.is_empty() => {
+                self.storage = VecStorage::Any(vec![v]);
+            }
+            (VecStorage::Float(vec), &Value::Float(f)) => vec.push(f),
+            (VecStorage::Float(vec), &Value::Int(n)) if vec.is_empty() => {
+                self.storage = VecStorage::Int(vec![n]);
+            }
+            (VecStorage::Float(vec), _) if vec.is_empty() => {
+                self.storage = VecStorage::Any(vec![v]);
+            }
+            (VecStorage::Any(vec), _) => vec.push(v),
+            _ => {
+                self.promote_to_any().push(v);
+            }
+        }
     }
 
     #[inline]
     pub fn push_item(&mut self, v: Value) {
-        self.gen = self.gen.wrapping_add(1);
-        if let Some(ref mut d) = self.dense_i64 {
-            if let Value::Int(n) = v {
-                d.push(n);
-            } else {
-                self.dense_i64 = None;
+        match (&mut self.storage, &v) {
+            (VecStorage::Empty, &Value::Int(n)) => {
+                self.storage = VecStorage::Int(vec![n]);
+                self.bump_shape();
+            }
+            (VecStorage::Empty, &Value::Float(f)) => {
+                self.storage = VecStorage::Float(vec![f]);
+                self.bump_shape();
+            }
+            (VecStorage::Empty, _) => {
+                self.storage = VecStorage::Any(vec![v]);
+                self.bump_shape();
+            }
+            (VecStorage::Int(vec), &Value::Int(n)) => {
+                vec.push(n);
+                self.bump_shape();
+            }
+            (VecStorage::Int(vec), &Value::Float(f)) if vec.is_empty() => {
+                self.storage = VecStorage::Float(vec![f]);
+                self.bump_shape();
+            }
+            (VecStorage::Int(vec), _) if vec.is_empty() => {
+                self.storage = VecStorage::Any(vec![v]);
+                self.bump_shape();
+            }
+            (VecStorage::Float(vec), &Value::Float(f)) => {
+                vec.push(f);
+                self.bump_shape();
+            }
+            (VecStorage::Float(vec), &Value::Int(n)) if vec.is_empty() => {
+                self.storage = VecStorage::Int(vec![n]);
+                self.bump_shape();
+            }
+            (VecStorage::Float(vec), _) if vec.is_empty() => {
+                self.storage = VecStorage::Any(vec![v]);
+                self.bump_shape();
+            }
+            (VecStorage::Any(vec), _) => {
+                vec.push(v);
+                self.bump_shape();
+            }
+            _ => {
+                self.promote_to_any().push(v);
             }
         }
-        if let Some(ref mut d) = self.dense_f64 {
-            if let Value::Float(f) = v {
-                d.push(f);
-            } else {
-                self.dense_f64 = None;
-            }
-        }
-        self.items.push(v);
     }
 
     #[inline]
     pub fn pop_item(&mut self) -> Option<Value> {
-        self.gen = self.gen.wrapping_add(1);
-        if let Some(ref mut d) = self.dense_i64 {
-            d.pop();
+        self.bump_shape();
+        match &mut self.storage {
+            VecStorage::Empty => None,
+            VecStorage::Int(v) => v.pop().map(Value::Int),
+            VecStorage::Float(v) => v.pop().map(Value::Float),
+            VecStorage::Any(v) => v.pop(),
         }
-        if let Some(ref mut d) = self.dense_f64 {
-            d.pop();
-        }
-        self.items.pop()
     }
 
     #[inline]
     pub fn set_item(&mut self, idx: usize, v: Value) {
-        self.gen = self.gen.wrapping_add(1);
-        if let Some(ref mut d) = self.dense_i64 {
-            if let Value::Int(n) = v {
-                if let Some(slot) = d.get_mut(idx) {
-                    *slot = n;
-                } else {
-                    self.dense_i64 = None;
-                }
-            } else {
-                self.dense_i64 = None;
+        match (&mut self.storage, &v) {
+            (VecStorage::Int(vec), &Value::Int(n)) => {
+                vec[idx] = n;
+                self.bump_data();
+            }
+            (VecStorage::Float(vec), &Value::Float(f)) => {
+                vec[idx] = f;
+                self.bump_data();
+            }
+            (VecStorage::Any(vec), _) => {
+                vec[idx] = v;
+                self.bump_data();
+            }
+            _ => {
+                self.promote_to_any()[idx] = v;
             }
         }
-        if let Some(ref mut d) = self.dense_f64 {
-            if let Value::Float(f) = v {
-                if let Some(slot) = d.get_mut(idx) {
-                    *slot = f;
-                } else {
-                    self.dense_f64 = None;
-                }
-            } else {
-                self.dense_f64 = None;
+    }
+
+    #[inline]
+    pub fn set_i64_at(&mut self, idx: usize, val: i64) -> bool {
+        if idx >= self.len() {
+            return false;
+        }
+        match &mut self.storage {
+            VecStorage::Int(vec) => {
+                vec[idx] = val;
+                self.bump_data();
+                true
+            }
+            VecStorage::Any(vec) => {
+                vec[idx] = Value::Int(val);
+                self.bump_data();
+                true
+            }
+            VecStorage::Empty | VecStorage::Float(_) => {
+                self.promote_to_any()[idx] = Value::Int(val);
+                true
             }
         }
-        self.items[idx] = v;
+    }
+
+    #[inline]
+    pub fn set_f64_at(&mut self, idx: usize, val: f64) -> bool {
+        if idx >= self.len() {
+            return false;
+        }
+        match &mut self.storage {
+            VecStorage::Float(vec) => {
+                vec[idx] = val;
+                self.bump_data();
+                true
+            }
+            VecStorage::Any(vec) => {
+                vec[idx] = Value::Float(val);
+                self.bump_data();
+                true
+            }
+            VecStorage::Empty | VecStorage::Int(_) => {
+                self.promote_to_any()[idx] = Value::Float(val);
+                true
+            }
+        }
+    }
+
+    #[inline]
+    pub fn aug_i64_at(
+        &mut self,
+        idx: usize,
+        rhs: i64,
+        op: impl FnOnce(i64, i64) -> Option<i64>,
+    ) -> bool {
+        match &mut self.storage {
+            VecStorage::Int(vec) if idx < vec.len() => {
+                let Some(next) = op(vec[idx], rhs) else {
+                    return false;
+                };
+                vec[idx] = next;
+                self.bump_data();
+                true
+            }
+            VecStorage::Any(vec) if idx < vec.len() => {
+                let Value::Int(cur) = vec[idx] else {
+                    return false;
+                };
+                let Some(next) = op(cur, rhs) else {
+                    return false;
+                };
+                vec[idx] = Value::Int(next);
+                self.bump_data();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub fn aug_f64_at(&mut self, idx: usize, rhs: f64, op: impl FnOnce(f64, f64) -> f64) -> bool {
+        match &mut self.storage {
+            VecStorage::Float(vec) if idx < vec.len() => {
+                vec[idx] = op(vec[idx], rhs);
+                self.bump_data();
+                true
+            }
+            VecStorage::Any(vec) if idx < vec.len() => {
+                let Value::Float(cur) = vec[idx] else {
+                    return false;
+                };
+                vec[idx] = Value::Float(op(cur, rhs));
+                self.bump_data();
+                true
+            }
+            _ => false,
+        }
     }
 
     #[inline]
     pub fn insert_item(&mut self, idx: usize, v: Value) {
-        self.invalidate();
-        self.items.insert(idx, v);
+        match (&mut self.storage, &v) {
+            (VecStorage::Empty, &Value::Int(n)) => {
+                let mut vec = vec![];
+                vec.insert(idx, n);
+                self.storage = VecStorage::Int(vec);
+                self.bump_shape();
+            }
+            (VecStorage::Empty, &Value::Float(f)) => {
+                let mut vec = vec![];
+                vec.insert(idx, f);
+                self.storage = VecStorage::Float(vec);
+                self.bump_shape();
+            }
+            (VecStorage::Empty, _) => {
+                let mut vec = vec![];
+                vec.insert(idx, v);
+                self.storage = VecStorage::Any(vec);
+                self.bump_shape();
+            }
+            (VecStorage::Int(vec), &Value::Int(n)) => {
+                vec.insert(idx, n);
+                self.bump_shape();
+            }
+            (VecStorage::Float(vec), &Value::Float(f)) => {
+                vec.insert(idx, f);
+                self.bump_shape();
+            }
+            (VecStorage::Any(vec), _) => {
+                vec.insert(idx, v);
+                self.bump_shape();
+            }
+            _ => {
+                self.promote_to_any().insert(idx, v);
+            }
+        }
     }
 
     #[inline]
     pub fn remove_item(&mut self, idx: usize) -> Value {
-        self.invalidate();
-        self.items.remove(idx)
+        self.bump_shape();
+        match &mut self.storage {
+            VecStorage::Empty => panic!("remove_item on empty VecData"),
+            VecStorage::Int(v) => Value::Int(v.remove(idx)),
+            VecStorage::Float(v) => Value::Float(v.remove(idx)),
+            VecStorage::Any(v) => v.remove(idx),
+        }
     }
 
     #[inline]
     pub fn clear_items(&mut self) {
-        self.invalidate();
-        self.items.clear();
+        self.bump_shape();
+        match &mut self.storage {
+            VecStorage::Empty => {}
+            VecStorage::Int(v) => v.clear(),
+            VecStorage::Float(v) => v.clear(),
+            VecStorage::Any(v) => v.clear(),
+        }
     }
 
     #[inline]
     pub fn extend_items(&mut self, extra: impl IntoIterator<Item = Value>) {
-        self.invalidate();
-        self.items.extend(extra);
+        for v in extra {
+            self.push_item(v);
+        }
     }
 
     /// Reserve capacity for `extra` additional elements under configured
     /// memory/allocation caps so container growth cannot abort the host process.
     #[inline]
     pub fn try_reserve_items(&mut self, extra: usize) -> Result<(), String> {
-        crate::budget::check_vec_grow::<Value>(self.items.len(), extra)?;
-        self.items
-            .try_reserve(extra)
-            .map_err(|_| "out of memory: list allocation failed".to_string())
+        match &mut self.storage {
+            VecStorage::Empty => crate::budget::check_vec_grow::<Value>(0, extra),
+            VecStorage::Int(v) => {
+                crate::budget::check_vec_grow::<i64>(v.len(), extra)?;
+                v.try_reserve(extra)
+                    .map_err(|_| "out of memory: list allocation failed".to_string())
+            }
+            VecStorage::Float(v) => {
+                crate::budget::check_vec_grow::<f64>(v.len(), extra)?;
+                v.try_reserve(extra)
+                    .map_err(|_| "out of memory: list allocation failed".to_string())
+            }
+            VecStorage::Any(v) => {
+                crate::budget::check_vec_grow::<Value>(v.len(), extra)?;
+                v.try_reserve(extra)
+                    .map_err(|_| "out of memory: list allocation failed".to_string())
+            }
+        }
     }
 
     /// Push one item, checking memory/allocation caps whenever the backing
     /// buffer is about to grow.
     #[inline]
     pub fn try_push_item(&mut self, v: Value) -> Result<(), String> {
-        if self.items.len() == self.items.capacity() {
-            self.try_reserve_items(1)?;
+        match (&mut self.storage, &v) {
+            (VecStorage::Empty, &Value::Int(n)) => {
+                crate::budget::check_vec_grow::<i64>(0, 1)?;
+                let mut vec = Vec::new();
+                vec.try_reserve(1)
+                    .map_err(|_| "out of memory: list allocation failed".to_string())?;
+                vec.push(n);
+                self.storage = VecStorage::Int(vec);
+                self.bump_shape();
+            }
+            (VecStorage::Empty, &Value::Float(f)) => {
+                crate::budget::check_vec_grow::<f64>(0, 1)?;
+                let mut vec = Vec::new();
+                vec.try_reserve(1)
+                    .map_err(|_| "out of memory: list allocation failed".to_string())?;
+                vec.push(f);
+                self.storage = VecStorage::Float(vec);
+                self.bump_shape();
+            }
+            (VecStorage::Empty, _) => {
+                crate::budget::check_vec_grow::<Value>(0, 1)?;
+                let mut vec = Vec::new();
+                vec.try_reserve(1)
+                    .map_err(|_| "out of memory: list allocation failed".to_string())?;
+                vec.push(v);
+                self.storage = VecStorage::Any(vec);
+                self.bump_shape();
+            }
+            (VecStorage::Int(vec), &Value::Int(n)) => {
+                if vec.len() == vec.capacity() {
+                    crate::budget::check_vec_grow::<i64>(vec.len(), 1)?;
+                    vec.try_reserve(1)
+                        .map_err(|_| "out of memory: list allocation failed".to_string())?;
+                }
+                vec.push(n);
+                self.bump_shape();
+            }
+            (VecStorage::Float(vec), &Value::Float(f)) => {
+                if vec.len() == vec.capacity() {
+                    crate::budget::check_vec_grow::<f64>(vec.len(), 1)?;
+                    vec.try_reserve(1)
+                        .map_err(|_| "out of memory: list allocation failed".to_string())?;
+                }
+                vec.push(f);
+                self.bump_shape();
+            }
+            (VecStorage::Any(vec), _) => {
+                if vec.len() == vec.capacity() {
+                    crate::budget::check_vec_grow::<Value>(vec.len(), 1)?;
+                    vec.try_reserve(1)
+                        .map_err(|_| "out of memory: list allocation failed".to_string())?;
+                }
+                vec.push(v);
+                self.bump_shape();
+            }
+            (VecStorage::Int(vec), _) if vec.is_empty() => {
+                self.storage = VecStorage::Empty;
+                return self.try_push_item(v);
+            }
+            (VecStorage::Float(vec), _) if vec.is_empty() => {
+                self.storage = VecStorage::Empty;
+                return self.try_push_item(v);
+            }
+            _ => {
+                self.try_promote_to_any(1)?.push(v);
+            }
         }
-        self.push_item(v);
         Ok(())
     }
 
     #[inline]
     pub fn set_items(&mut self, items: Vec<Value>) {
-        self.invalidate();
-        self.items = items;
+        self.storage = Self::classify_storage(items);
+        self.bump_shape();
     }
 
     #[inline]
     pub fn take_items(&mut self) -> Vec<Value> {
-        self.invalidate();
-        std::mem::take(&mut self.items)
+        self.bump_shape();
+        let owned = std::mem::replace(&mut self.storage, VecStorage::Empty);
+        match owned {
+            VecStorage::Empty => Vec::new(),
+            VecStorage::Int(v) => v.into_iter().map(Value::Int).collect(),
+            VecStorage::Float(v) => v.into_iter().map(Value::Float).collect(),
+            VecStorage::Any(v) => v,
+        }
     }
 
     pub(crate) fn clear_for_pool(&mut self, out: &mut Vec<Value>) -> bool {
-        if self.gc_tracked || self.items.capacity() > 4096 {
+        if self.gc_tracked || self.capacity() > 4096 {
             return false;
         }
-        if self.items.iter().all(is_non_recursive_scalar) {
-            self.items.clear();
-        } else {
-            for v in self.items.drain(..) {
-                if !is_non_recursive_scalar(&v) {
-                    out.push(v);
+        match &mut self.storage {
+            VecStorage::Empty => {}
+            VecStorage::Int(v) => v.clear(),
+            VecStorage::Float(v) => v.clear(),
+            VecStorage::Any(items) => {
+                if items.iter().all(is_non_recursive_scalar) {
+                    items.clear();
+                } else {
+                    for v in items.drain(..) {
+                        if !is_non_recursive_scalar(&v) {
+                            out.push(v);
+                        }
+                    }
                 }
             }
         }
-        self.gen = 0;
-        self.dense_i64 = None;
-        self.dense_f64 = None;
+        self.shape_gen = 0;
+        self.data_gen = 0;
         true
     }
 
-    /// Safe slice view over the unboxed dense `i64` mirror (materializes lazily
-    /// when every element is `Value::Int`, invalidated automatically on mutation).
+    /// Safe slice view over the unboxed `i64` storage (`Empty` yields `&[]`;
+    /// homogeneous `Any` of all `Int` compacts in-place to `VecStorage::Int`).
     #[inline]
     pub fn ensure_dense_i64_slice(&mut self) -> Option<&[i64]> {
-        if self.dense_i64.is_none() {
-            let mut buf = Vec::with_capacity(self.items.len());
-            for it in &self.items {
-                if let Value::Int(n) = *it {
-                    buf.push(n);
-                } else {
+        match &self.storage {
+            VecStorage::Empty => Some(&[]),
+            VecStorage::Int(_) => match &self.storage {
+                VecStorage::Int(v) => Some(v.as_slice()),
+                _ => unreachable!(),
+            },
+            VecStorage::Float(v) if v.is_empty() => {
+                self.storage = VecStorage::Empty;
+                self.bump_shape();
+                Some(&[])
+            }
+            VecStorage::Float(_) => None,
+            VecStorage::Any(items) => {
+                if items.is_empty() {
+                    self.storage = VecStorage::Empty;
+                    self.bump_shape();
+                    return Some(&[]);
+                }
+                if !items.iter().all(|it| matches!(it, Value::Int(_))) {
                     return None;
                 }
+                let VecStorage::Any(items) =
+                    std::mem::replace(&mut self.storage, VecStorage::Empty)
+                else {
+                    unreachable!();
+                };
+                let buf: Vec<i64> = items
+                    .into_iter()
+                    .map(|it| match it {
+                        Value::Int(n) => n,
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                self.storage = VecStorage::Int(buf);
+                self.bump_shape();
+                match &self.storage {
+                    VecStorage::Int(v) => Some(v.as_slice()),
+                    _ => unreachable!(),
+                }
             }
-            self.dense_f64 = None;
-            self.dense_i64 = Some(buf);
         }
-        self.dense_i64.as_deref()
     }
 
-    /// Safe slice view over the unboxed dense `f64` mirror (materializes lazily
-    /// when every element is `Value::Float`, invalidated automatically on mutation).
+    /// Safe slice view over the unboxed `f64` storage (`Empty` yields `&[]`;
+    /// homogeneous `Any` of all `Float` compacts in-place to `VecStorage::Float`).
     #[inline]
     pub fn ensure_dense_f64_slice(&mut self) -> Option<&[f64]> {
-        if self.dense_f64.is_none() {
-            let mut buf = Vec::with_capacity(self.items.len());
-            for it in &self.items {
-                if let Value::Float(f) = *it {
-                    buf.push(f);
-                } else {
+        match &self.storage {
+            VecStorage::Empty => Some(&[]),
+            VecStorage::Float(_) => match &self.storage {
+                VecStorage::Float(v) => Some(v.as_slice()),
+                _ => unreachable!(),
+            },
+            VecStorage::Int(v) if v.is_empty() => {
+                self.storage = VecStorage::Empty;
+                self.bump_shape();
+                Some(&[])
+            }
+            VecStorage::Int(_) => None,
+            VecStorage::Any(items) => {
+                if items.is_empty() {
+                    self.storage = VecStorage::Empty;
+                    self.bump_shape();
+                    return Some(&[]);
+                }
+                if !items.iter().all(|it| matches!(it, Value::Float(_))) {
                     return None;
                 }
+                let VecStorage::Any(items) =
+                    std::mem::replace(&mut self.storage, VecStorage::Empty)
+                else {
+                    unreachable!();
+                };
+                let buf: Vec<f64> = items
+                    .into_iter()
+                    .map(|it| match it {
+                        Value::Float(f) => f,
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                self.storage = VecStorage::Float(buf);
+                self.bump_shape();
+                match &self.storage {
+                    VecStorage::Float(v) => Some(v.as_slice()),
+                    _ => unreachable!(),
+                }
             }
-            self.dense_i64 = None;
-            self.dense_f64 = Some(buf);
         }
-        self.dense_f64.as_deref()
     }
 
-    /// Ensure an unboxed dense `i64` mirror of `items` exists when every
-    /// element is `Value::Int`, returning `(ptr, len, gen)`.
+    /// Ensure an unboxed `i64` backing view exists when every element is `Value::Int`,
+    /// returning `(ptr, len, data_gen)`.
     pub fn ensure_dense_i64(&mut self) -> Option<(*const i64, usize, u64)> {
-        if self.dense_i64.is_none() {
-            let mut buf = Vec::with_capacity(self.items.len());
-            for it in &self.items {
-                if let Value::Int(n) = *it {
-                    buf.push(n);
-                } else {
-                    return None;
-                }
-            }
-            self.dense_f64 = None;
-            self.dense_i64 = Some(buf);
-        }
-        self.dense_i64
-            .as_ref()
-            .map(|d| (d.as_ptr(), d.len(), self.gen))
+        let (ptr, len) = {
+            let s = self.ensure_dense_i64_slice()?;
+            (s.as_ptr(), s.len())
+        };
+        Some((ptr, len, self.data_gen))
     }
 
-    /// Ensure an unboxed dense `f64` mirror of `items` exists when every
-    /// element is `Value::Float`, returning `(ptr, len, gen)`.
+    /// Ensure an unboxed `f64` backing view exists when every element is `Value::Float`,
+    /// returning `(ptr, len, data_gen)`.
     pub fn ensure_dense_f64(&mut self) -> Option<(*const f64, usize, u64)> {
-        if self.dense_f64.is_none() {
-            let mut buf = Vec::with_capacity(self.items.len());
-            for it in &self.items {
-                if let Value::Float(f) = *it {
-                    buf.push(f);
-                } else {
-                    return None;
-                }
-            }
-            self.dense_i64 = None;
-            self.dense_f64 = Some(buf);
-        }
-        self.dense_f64
-            .as_ref()
-            .map(|d| (d.as_ptr(), d.len(), self.gen))
+        let (ptr, len) = {
+            let s = self.ensure_dense_f64_slice()?;
+            (s.as_ptr(), s.len())
+        };
+        Some((ptr, len, self.data_gen))
     }
 
     pub fn method(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
         match name {
             "len" => {
                 want(name, args, 0)?;
-                Ok(Value::Int(self.items.len() as i64))
+                Ok(Value::Int(self.len() as i64))
             }
             "is_empty" => {
                 want(name, args, 0)?;
-                Ok(Value::Bool(self.items.is_empty()))
+                Ok(Value::Bool(self.is_empty()))
             }
             "clear" => {
                 want(name, args, 0)?;
@@ -364,14 +1013,11 @@ impl VecData {
             }
             "capacity" => {
                 want(name, args, 0)?;
-                Ok(Value::Int(self.items.capacity() as i64))
+                Ok(Value::Int(self.capacity() as i64))
             }
             "push" => {
                 want(name, args, 1)?;
-                if self.items.len() == self.items.capacity() {
-                    self.try_reserve_items(1)?;
-                }
-                self.push_item(args[0].clone());
+                self.try_push_item(args[0].clone())?;
                 Ok(Value::Null)
             }
             "pop" => {
@@ -383,48 +1029,48 @@ impl VecData {
             }
             "peek" => {
                 want(name, args, 0)?;
-                match self.items.last() {
-                    Some(v) => Ok(v.clone()),
+                match self.last() {
+                    Some(v) => Ok(v),
                     None => Err("peek on an empty list".to_string()),
                 }
             }
             "get" => {
                 want(name, args, 1)?;
                 let i = want_index(&args[0], "list.get")?;
-                match self.items.get(i) {
-                    Some(v) => Ok(v.clone()),
+                match self.get(i) {
+                    Some(v) => Ok(v),
                     None => Err(format!(
                         "index {} out of bounds for length {}",
                         i,
-                        self.items.len()
+                        self.len()
                     )),
                 }
             }
             "set" => {
                 want(name, args, 2)?;
                 let i = want_index(&args[0], "list.set")?;
-                if i < self.items.len() {
+                if i < self.len() {
                     self.set_item(i, args[1].clone());
                     Ok(Value::Null)
                 } else {
                     Err(format!(
                         "index {} out of bounds for length {}",
                         i,
-                        self.items.len()
+                        self.len()
                     ))
                 }
             }
             "insert" => {
                 want(name, args, 2)?;
                 let i = want_index(&args[0], "list.insert")?;
-                if i > self.items.len() {
+                let len = self.len();
+                if i > len {
                     return Err(format!(
                         "index {} out of bounds for insert at length {}",
-                        i,
-                        self.items.len()
+                        i, len
                     ));
                 }
-                if self.items.len() == self.items.capacity() {
+                if len == self.capacity() {
                     self.try_reserve_items(1)?;
                 }
                 self.insert_item(i, args[1].clone());
@@ -433,18 +1079,15 @@ impl VecData {
             "remove_at" => {
                 want(name, args, 1)?;
                 let i = want_index(&args[0], "list.remove_at")?;
-                if i >= self.items.len() {
-                    return Err(format!(
-                        "index {} out of bounds for length {}",
-                        i,
-                        self.items.len()
-                    ));
+                let len = self.len();
+                if i >= len {
+                    return Err(format!("index {} out of bounds for length {}", i, len));
                 }
                 Ok(self.remove_item(i))
             }
             "remove" => {
                 want(name, args, 1)?;
-                let pos = self.items.iter().position(|v| values_equal(v, &args[0]));
+                let pos = self.iter_values().position(|v| values_equal(&v, &args[0]));
                 match pos {
                     Some(i) => Ok(self.remove_item(i)),
                     None => Err("value not in list".to_string()),
@@ -452,27 +1095,46 @@ impl VecData {
             }
             "index_of" => {
                 want(name, args, 1)?;
-                let pos = self.items.iter().position(|v| values_equal(v, &args[0]));
+                let pos = self.iter_values().position(|v| values_equal(&v, &args[0]));
                 Ok(Value::Int(pos.map(|p| p as i64).unwrap_or(-1)))
             }
             "contains" => {
                 want(name, args, 1)?;
                 Ok(Value::Bool(
-                    self.items.iter().any(|v| values_equal(v, &args[0])),
+                    self.iter_values().any(|v| values_equal(&v, &args[0])),
                 ))
             }
             "reverse" => {
                 want(name, args, 0)?;
-                self.invalidate();
-                self.items.reverse();
+                self.bump_shape();
+                match &mut self.storage {
+                    VecStorage::Empty => {}
+                    VecStorage::Int(v) => v.reverse(),
+                    VecStorage::Float(v) => v.reverse(),
+                    VecStorage::Any(v) => v.reverse(),
+                }
                 Ok(Value::Null)
             }
             "sort" => {
                 want(name, args, 0)?;
-                let n = self.items.len();
+                let n = self.len();
                 if n >= 128 {
                     let work = n.saturating_mul(n.ilog2().max(1) as usize) / 512;
                     crate::budget::charge_active_budget_work(work.max(1) as i64)?;
+                }
+                match &mut self.storage {
+                    VecStorage::Empty => return Ok(Value::Null),
+                    VecStorage::Int(v) => {
+                        v.sort_unstable();
+                        self.bump_shape();
+                        return Ok(Value::Null);
+                    }
+                    VecStorage::Float(v) => {
+                        v.sort_by(|a, b| a.total_cmp(b));
+                        self.bump_shape();
+                        return Ok(Value::Null);
+                    }
+                    VecStorage::Any(_) => {}
                 }
                 let mut vals = self.take_items();
                 let all_num = vals
@@ -496,35 +1158,40 @@ impl VecData {
                         args.len()
                     ));
                 }
+                let len = self.len();
                 let a = want_index(&args[0], "list.slice")?;
                 let b = if args.len() == 2 {
                     want_index(&args[1], "list.slice")?
                 } else {
-                    self.items.len()
+                    len
                 };
-                if a > b || b > self.items.len() {
+                if a > b || b > len {
                     return Err(format!("slice range {}..{} out of bounds", a, b));
                 }
-                Ok(Value::List(new_ref(VecData::from_items(
-                    self.items[a..b].iter().map(deep_clone).collect(),
-                ))))
+                let sliced = match &self.storage {
+                    VecStorage::Empty => VecData::new(),
+                    VecStorage::Int(v) => VecData::from_i64(v[a..b].to_vec()),
+                    VecStorage::Float(v) => VecData::from_f64(v[a..b].to_vec()),
+                    VecStorage::Any(v) => {
+                        VecData::from_items(v[a..b].iter().map(deep_clone).collect())
+                    }
+                };
+                Ok(Value::List(new_ref(sliced)))
             }
             "join" => {
                 want(name, args, 1)?;
                 let sep = want_str(&args[0], "list.join")?;
-                crate::budget::charge_active_budget_bytes(self.items.len().saturating_mul(8))?;
-                // F-6: non-string elements are auto-stringified with the same
-                // canonical representation as `print`/`string()`/interpolation
-                // (display_value), so `[1, 2].join("-")` is "1-2". All-string
-                // lists are byte-for-byte what they always were.
-                let joined = join_parts(&self.items, &sep)?;
+                let len = self.len();
+                crate::budget::charge_active_budget_bytes(len.saturating_mul(8))?;
+                let items = self.clone_items();
+                let joined = join_parts(&items, &sep)?;
                 crate::budget::charge_active_budget_bytes(joined.len())?;
                 Ok(Value::Str(joined.into()))
             }
             "append" => {
                 want(name, args, 1)?;
                 let other_len = match &args[0] {
-                    Value::List(d) | Value::VecDyn(d) => d.lock().unwrap().items.len(),
+                    Value::List(d) | Value::VecDyn(d) => d.lock().unwrap().len(),
                     other => {
                         return Err(format!(
                             "append expects a list, found {}",
@@ -542,18 +1209,36 @@ impl VecData {
             }
             "clone" => {
                 want(name, args, 0)?;
-                Ok(Value::List(new_ref(VecData::from_items(
-                    self.items.iter().map(deep_clone).collect(),
-                ))))
+                let cloned = match &self.storage {
+                    VecStorage::Empty => VecData::new(),
+                    VecStorage::Int(v) => VecData::from_i64(v.clone()),
+                    VecStorage::Float(v) => VecData::from_f64(v.clone()),
+                    VecStorage::Any(v) => VecData::from_items(v.iter().map(deep_clone).collect()),
+                };
+                Ok(Value::List(new_ref(cloned)))
             }
             "sorted" => {
                 want(name, args, 0)?;
-                let n = self.items.len();
+                let n = self.len();
                 if n >= 128 {
                     let work = n.saturating_mul(n.ilog2().max(1) as usize) / 512;
                     crate::budget::charge_active_budget_work(work.max(1) as i64)?;
                 }
-                let mut vals = self.items.clone();
+                match &self.storage {
+                    VecStorage::Empty => return Ok(Value::List(new_ref(VecData::new()))),
+                    VecStorage::Int(v) => {
+                        let mut out = v.clone();
+                        out.sort_unstable();
+                        return Ok(Value::List(new_ref(VecData::from_i64(out))));
+                    }
+                    VecStorage::Float(v) => {
+                        let mut out = v.clone();
+                        out.sort_by(|a, b| a.total_cmp(b));
+                        return Ok(Value::List(new_ref(VecData::from_f64(out))));
+                    }
+                    VecStorage::Any(_) => {}
+                }
+                let mut vals = self.clone_items();
                 let all_num = vals
                     .iter()
                     .all(|v| matches!(v, Value::Int(_) | Value::Float(_)));
@@ -568,116 +1253,145 @@ impl VecData {
             }
             "reversed" => {
                 want(name, args, 0)?;
-                let mut vals = self.items.clone();
-                vals.reverse();
-                Ok(Value::List(new_ref(VecData::from_items(vals))))
+                let rev = match &self.storage {
+                    VecStorage::Empty => VecData::new(),
+                    VecStorage::Int(v) => {
+                        let mut out = v.clone();
+                        out.reverse();
+                        VecData::from_i64(out)
+                    }
+                    VecStorage::Float(v) => {
+                        let mut out = v.clone();
+                        out.reverse();
+                        VecData::from_f64(out)
+                    }
+                    VecStorage::Any(v) => {
+                        let mut out = v.clone();
+                        out.reverse();
+                        VecData::from_items(out)
+                    }
+                };
+                Ok(Value::List(new_ref(rev)))
             }
             // Phase 5 / LB-34 & LB-47: native Rust numeric reduction kernels on flat lists.
             "sum" => {
                 want(name, args, 0)?;
-                if self.items.is_empty() {
-                    return Ok(Value::Int(0));
-                }
-                if let Some(ref df) = self.dense_f64 {
-                    let mut acc = 0.0f64;
-                    for &x in df {
-                        acc += x;
-                    }
-                    if acc == 0.0 {
-                        acc = 0.0;
-                    }
-                    return Ok(Value::Float(acc));
-                }
-                if let Some(ref di) = self.dense_i64 {
-                    let mut isum: i64 = 0;
-                    let mut overflowed = false;
-                    let mut fsum = 0.0f64;
-                    for &x in di {
-                        if !overflowed {
-                            if let Some(n) = isum.checked_add(x) {
-                                isum = n;
-                            } else {
-                                overflowed = true;
-                                fsum = (isum as f64) + (x as f64);
-                            }
-                        } else {
-                            fsum += x as f64;
+                match &self.storage {
+                    VecStorage::Empty => Ok(Value::Int(0)),
+                    VecStorage::Float(df) => {
+                        if df.is_empty() {
+                            return Ok(Value::Int(0));
                         }
+                        let mut acc = 0.0f64;
+                        for &x in df {
+                            acc += x;
+                        }
+                        if acc == 0.0 {
+                            acc = 0.0;
+                        }
+                        Ok(Value::Float(acc))
                     }
-                    return Ok(if overflowed {
-                        Value::Float(fsum)
-                    } else {
-                        Value::Int(isum)
-                    });
-                }
-                let mut all_int = true;
-                let mut isum: i64 = 0;
-                let mut fsum: f64 = 0.0;
-                for v in &self.items {
-                    match v {
-                        Value::Int(n) => {
-                            if all_int {
-                                if let Some(next) = isum.checked_add(*n) {
-                                    isum = next;
+                    VecStorage::Int(di) => {
+                        if di.is_empty() {
+                            return Ok(Value::Int(0));
+                        }
+                        let mut isum: i64 = 0;
+                        let mut overflowed = false;
+                        let mut fsum = 0.0f64;
+                        for &x in di {
+                            if !overflowed {
+                                if let Some(n) = isum.checked_add(x) {
+                                    isum = n;
                                 } else {
-                                    all_int = false;
-                                    fsum = (isum as f64) + (*n as f64);
+                                    overflowed = true;
+                                    fsum = (isum as f64) + (x as f64);
                                 }
                             } else {
-                                fsum += *n as f64;
+                                fsum += x as f64;
                             }
                         }
-                        Value::Float(f) => {
-                            if all_int {
-                                all_int = false;
-                                fsum = (isum as f64) + *f;
-                            } else {
-                                fsum += *f;
+                        Ok(if overflowed {
+                            Value::Float(fsum)
+                        } else {
+                            Value::Int(isum)
+                        })
+                    }
+                    VecStorage::Any(items) => {
+                        if items.is_empty() {
+                            return Ok(Value::Int(0));
+                        }
+                        let mut all_int = true;
+                        let mut isum: i64 = 0;
+                        let mut fsum: f64 = 0.0;
+                        for v in items {
+                            match v {
+                                Value::Int(n) => {
+                                    if all_int {
+                                        if let Some(next) = isum.checked_add(*n) {
+                                            isum = next;
+                                        } else {
+                                            all_int = false;
+                                            fsum = (isum as f64) + (*n as f64);
+                                        }
+                                    } else {
+                                        fsum += *n as f64;
+                                    }
+                                }
+                                Value::Float(f) => {
+                                    if all_int {
+                                        all_int = false;
+                                        fsum = (isum as f64) + *f;
+                                    } else {
+                                        fsum += *f;
+                                    }
+                                }
+                                other => {
+                                    return Err(format!(
+                                        "sum expects numeric elements, found {}",
+                                        super::type_name(other)
+                                    ));
+                                }
                             }
                         }
-                        other => {
-                            return Err(format!(
-                                "sum expects numeric elements, found {}",
-                                super::type_name(other)
-                            ));
+                        if all_int {
+                            Ok(Value::Int(isum))
+                        } else {
+                            if fsum == 0.0 {
+                                fsum = 0.0;
+                            }
+                            Ok(Value::Float(fsum))
                         }
                     }
-                }
-                if all_int {
-                    Ok(Value::Int(isum))
-                } else {
-                    if fsum == 0.0 {
-                        fsum = 0.0;
-                    }
-                    Ok(Value::Float(fsum))
                 }
             }
             "mean" => {
                 want(name, args, 0)?;
-                if self.items.is_empty() {
+                let len = self.len();
+                if len == 0 {
                     return Err("cannot compute mean of empty list".to_string());
                 }
-                let sum: f64 = if let Some(ref df) = self.dense_f64 {
-                    df.iter().copied().sum()
-                } else if let Some(ref di) = self.dense_i64 {
-                    di.iter().map(|&x| x as f64).sum()
-                } else {
-                    let mut acc = 0.0f64;
-                    for v in &self.items {
-                        match v {
-                            Value::Int(n) => acc += *n as f64,
-                            Value::Float(f) => acc += *f,
-                            other => {
-                                return Err(format!(
-                                    "mean expects numeric elements, found {}",
-                                    super::type_name(other)
-                                ));
+                let sum: f64 = match &self.storage {
+                    VecStorage::Empty => unreachable!(),
+                    VecStorage::Float(df) => df.iter().copied().sum(),
+                    VecStorage::Int(di) => di.iter().map(|&x| x as f64).sum(),
+                    VecStorage::Any(items) => {
+                        let mut acc = 0.0f64;
+                        for v in items {
+                            match v {
+                                Value::Int(n) => acc += *n as f64,
+                                Value::Float(f) => acc += *f,
+                                other => {
+                                    return Err(format!(
+                                        "mean expects numeric elements, found {}",
+                                        super::type_name(other)
+                                    ));
+                                }
                             }
                         }
+                        acc
                     }
-                    acc
                 };
-                let mut out = sum / (self.items.len() as f64);
+                let mut out = sum / (len as f64);
                 if out == 0.0 {
                     out = 0.0;
                 }
@@ -685,85 +1399,107 @@ impl VecData {
             }
             "min" => {
                 want(name, args, 0)?;
-                if self.items.is_empty() {
-                    return Err("cannot compute min of empty list".to_string());
-                }
-                if let Some(ref df) = self.dense_f64 {
-                    let mut best = df[0];
-                    for &x in &df[1..] {
-                        if x.total_cmp(&best) == std::cmp::Ordering::Less {
-                            best = x;
+                match &self.storage {
+                    VecStorage::Empty => Err("cannot compute min of empty list".to_string()),
+                    VecStorage::Float(df) => {
+                        if df.is_empty() {
+                            return Err("cannot compute min of empty list".to_string());
                         }
-                    }
-                    return Ok(Value::Float(best));
-                }
-                if let Some(ref di) = self.dense_i64 {
-                    let mut best = di[0];
-                    for &x in &di[1..] {
-                        if x < best {
-                            best = x;
+                        let mut best = df[0];
+                        for &x in &df[1..] {
+                            if x.total_cmp(&best) == std::cmp::Ordering::Less {
+                                best = x;
+                            }
                         }
+                        Ok(Value::Float(best))
                     }
-                    return Ok(Value::Int(best));
-                }
-                let all_num = self
-                    .items
-                    .iter()
-                    .all(|v| matches!(v, Value::Int(_) | Value::Float(_)));
-                let all_str = self.items.iter().all(|v| matches!(v, Value::Str(_)));
-                if !(all_num || all_str) {
-                    return Err(
-                        "cannot compute min: values are not all numbers or all strings".to_string(),
-                    );
-                }
-                let mut best = &self.items[0];
-                for v in &self.items[1..] {
-                    if natural_cmp(v, best) == std::cmp::Ordering::Less {
-                        best = v;
+                    VecStorage::Int(di) => {
+                        if di.is_empty() {
+                            return Err("cannot compute min of empty list".to_string());
+                        }
+                        let mut best = di[0];
+                        for &x in &di[1..] {
+                            if x < best {
+                                best = x;
+                            }
+                        }
+                        Ok(Value::Int(best))
+                    }
+                    VecStorage::Any(items) => {
+                        if items.is_empty() {
+                            return Err("cannot compute min of empty list".to_string());
+                        }
+                        let all_num = items
+                            .iter()
+                            .all(|v| matches!(v, Value::Int(_) | Value::Float(_)));
+                        let all_str = items.iter().all(|v| matches!(v, Value::Str(_)));
+                        if !(all_num || all_str) {
+                            return Err(
+                                "cannot compute min: values are not all numbers or all strings"
+                                    .to_string(),
+                            );
+                        }
+                        let mut best = &items[0];
+                        for v in &items[1..] {
+                            if natural_cmp(v, best) == std::cmp::Ordering::Less {
+                                best = v;
+                            }
+                        }
+                        Ok(best.clone())
                     }
                 }
-                Ok(best.clone())
             }
             "max" => {
                 want(name, args, 0)?;
-                if self.items.is_empty() {
-                    return Err("cannot compute max of empty list".to_string());
-                }
-                if let Some(ref df) = self.dense_f64 {
-                    let mut best = df[0];
-                    for &x in &df[1..] {
-                        if x.total_cmp(&best) == std::cmp::Ordering::Greater {
-                            best = x;
+                match &self.storage {
+                    VecStorage::Empty => Err("cannot compute max of empty list".to_string()),
+                    VecStorage::Float(df) => {
+                        if df.is_empty() {
+                            return Err("cannot compute max of empty list".to_string());
                         }
-                    }
-                    return Ok(Value::Float(best));
-                }
-                if let Some(ref di) = self.dense_i64 {
-                    let mut best = di[0];
-                    for &x in &di[1..] {
-                        if x > best {
-                            best = x;
+                        let mut best = df[0];
+                        for &x in &df[1..] {
+                            if x.total_cmp(&best) == std::cmp::Ordering::Greater {
+                                best = x;
+                            }
                         }
+                        Ok(Value::Float(best))
                     }
-                    return Ok(Value::Int(best));
-                }
-                let all_num = self
-                    .items
-                    .iter()
-                    .all(|v| matches!(v, Value::Int(_) | Value::Float(_)));
-                let all_str = self.items.iter().all(|v| matches!(v, Value::Str(_)));
-                if !(all_num || all_str) {
-                    return Err(
-                        "cannot compute max: values are not all numbers or all strings".to_string(),
-                    );
-                }
-                let mut best = &self.items[0];
-                for v in &self.items[1..] {
-                    if natural_cmp(v, best) == std::cmp::Ordering::Greater {
-                        best = v;
+                    VecStorage::Int(di) => {
+                        if di.is_empty() {
+                            return Err("cannot compute max of empty list".to_string());
+                        }
+                        let mut best = di[0];
+                        for &x in &di[1..] {
+                            if x > best {
+                                best = x;
+                            }
+                        }
+                        Ok(Value::Int(best))
+                    }
+                    VecStorage::Any(items) => {
+                        if items.is_empty() {
+                            return Err("cannot compute max of empty list".to_string());
+                        }
+                        let all_num = items
+                            .iter()
+                            .all(|v| matches!(v, Value::Int(_) | Value::Float(_)));
+                        let all_str = items.iter().all(|v| matches!(v, Value::Str(_)));
+                        if !(all_num || all_str) {
+                            return Err(
+                                "cannot compute max: values are not all numbers or all strings"
+                                    .to_string(),
+                            );
+                        }
+                        let mut best = &items[0];
+                        for v in &items[1..] {
+                            if natural_cmp(v, best) == std::cmp::Ordering::Greater {
+                                best = v;
+                            }
+                        }
+                        Ok(best.clone())
                     }
                 }
-                Ok(best.clone())
             }
             _ => Err(unknown(name, "list")),
         }
@@ -820,8 +1556,8 @@ pub fn vec_detached(
                     // matched (identity/scalar check — no locking), so a
                     // concurrent mutation cannot make us remove a different
                     // element. If it moved, the dispatcher retries.
-                    match g.as_slice().get(i) {
-                        Some(cur) if crate::value::same_slot(cur, &items[i]) => {
+                    match g.get(i) {
+                        Some(ref cur) if crate::value::same_slot(cur, &items[i]) => {
                             Ok(g.remove_item(i))
                         }
                         _ => Err(CONFLICT.to_string()),
@@ -956,23 +1692,30 @@ pub fn vec_detached(
     }
 }
 
-/// Extract a numeric list into a flat `Vec<f64>` (reusing `dense_f64` when
-/// already populated) for native Rust elementwise / dot kernels (LB-34/LB-47).
-fn list_to_f64_vec(items: &[Value], op: &str) -> Result<Vec<f64>, String> {
-    let mut out = Vec::with_capacity(items.len());
-    for v in items {
-        match v {
-            Value::Float(f) => out.push(*f),
-            Value::Int(n) => out.push(*n as f64),
-            other => {
-                return Err(format!(
-                    "{op} expects numeric list elements, found {}",
-                    super::type_name(other)
-                ));
+/// Extract a numeric `VecData` into a flat `Vec<f64>` (zero-copy clone on
+/// `VecStorage::Float`, direct cast on `VecStorage::Int`) for native Rust kernels.
+fn vec_to_f64_vec(data: &VecData, op: &str) -> Result<Vec<f64>, String> {
+    match &data.storage {
+        VecStorage::Empty => Ok(Vec::new()),
+        VecStorage::Float(df) => Ok(df.clone()),
+        VecStorage::Int(di) => Ok(di.iter().map(|&n| n as f64).collect()),
+        VecStorage::Any(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for v in items {
+                match v {
+                    Value::Float(f) => out.push(*f),
+                    Value::Int(n) => out.push(*n as f64),
+                    other => {
+                        return Err(format!(
+                            "{op} expects numeric list elements, found {}",
+                            super::type_name(other)
+                        ));
+                    }
+                }
             }
+            Ok(out)
         }
     }
-    Ok(out)
 }
 
 /// Phase 5 / LB-34 & LB-47: native Rust elementwise binary kernels
@@ -986,11 +1729,7 @@ pub fn vec_numeric_binary(
     want(name, args, 1)?;
     let lhs_f64: Vec<f64> = {
         let g = lhs_ref.lock().unwrap();
-        if let Some(ref df) = g.dense_f64 {
-            df.clone()
-        } else {
-            list_to_f64_vec(&g.items, name)?
-        }
+        vec_to_f64_vec(&g, name)?
     };
     let n = lhs_f64.len();
     match &args[0] {
@@ -999,11 +1738,7 @@ pub fn vec_numeric_binary(
                 lhs_f64.clone()
             } else {
                 let g = rhs_ref.lock().unwrap();
-                if let Some(ref df) = g.dense_f64 {
-                    df.clone()
-                } else {
-                    list_to_f64_vec(&g.items, name)?
-                }
+                vec_to_f64_vec(&g, name)?
             };
             if rhs_f64.len() != n {
                 return Err(format!(
@@ -1527,228 +2262,361 @@ pub struct DenseSsoI64Slot {
 /// Storage is an insertion-ordered `Vec` (what `display`, iteration and
 /// `keys`/`values`/`items` walk) plus a lightweight index for O(1) `find` and
 /// zero-allocation `find_str`:
-/// - For `entries.len() <= 16` (`slots.is_empty()`), a 16-byte inline hash-tag
-///   array avoids any heap allocation (huge win for small JSON objects).
-/// - Above 16 entries, a flat open-addressed `(hash, entry_idx + 1)` table
-///   (`0` = empty) stores only indices without cloning `MapKey`s.
-#[derive(Debug)]
-pub struct MapData {
-    pub entries: Vec<(super::MapKey, Value)>,
-    /// 1-byte hash tags used when `slots.is_empty()` (`entries.len() <= 16`).
-    small_tags: [u8; SMALL_MAP_MAX],
-    /// Open-addressed linear-probing index `(hash >> 32, entry_idx + 1)` (`0` = empty).
-    /// Capacity is always 0 or a power of two (8 bytes per slot).
-    slots: Vec<(u32, u32)>,
-    /// Lazily populated SSO+i64 open-addressed mirror invalidated by `bump_generation`.
-    dense_sso_i64: Option<Vec<DenseSsoI64Slot>>,
-    /// True when this map is a **module namespace** — the value bound to an
-    /// import alias (`import "m" as mu`). Such a map is a read-only view of
-    /// the module's exports: it cannot be mutated, and an exported name
-    /// shadows a built-in map method (`mu.get()` is the module's `get`, not
-    /// `map.get`).
-    pub namespace: bool,
-    /// True when this map is a sealed enum variant constructed by a lowered
-    /// `enum` constructor (`S1`). Plain map literals and `json_parse(...)`
-    /// never set this flag, so forged `{"__tag": ...}` maps cannot spoof enum
-    /// variants in `match`, and sealed variants are immutable.
-    pub enum_variant: bool,
-    /// Optional module alias name for a module namespace (`import "m" as core`
-    /// records `"core"` so missing-member errors name the module; LB-25).
+pub const MAX_SHAPE_TRANSITIONS: usize = 64;
+pub const MAX_GLOBAL_SHAPES: usize = 16_384;
+
+/// Cold metadata boxed out of `MapData` so common small runtime maps stay compact (`<= 72` B).
+#[derive(Debug, Default)]
+pub struct MapColdMeta {
     pub namespace_name: Option<String>,
-    pub gc_tracked: bool,
-    /// The module's `public const` exports. They are frozen: a namespace copy
-    /// of a constant must not be rebindable (`mu["VERSION"] = 9`).
     pub frozen: Option<Box<super::FxHashSet<super::MapKey>>>,
-    /// Monotonic mutation counter (Phase 5). Bumped by every value or
-    /// structural mutation so a future inline cache can detect invalidation.
-    /// `Value::Map` is `Ref<MapData>` (pointer-sized `Arc<Mutex<..>>`), so
-    /// adding this scalar does **not** change the `Value` layout and requires
-    /// no GC change. Wrapping (not `+= 1`) keeps `overflow-checks = true`
-    /// builds safe after 2^64 mutations.
-    pub generation: u64,
+    pub dense_sso_i64: Option<Vec<DenseSsoI64Slot>>,
 }
 
-impl Default for MapData {
-    fn default() -> Self {
-        Self::from_entries(Vec::new())
-    }
+/// Borrowed view of a map key across both `MapStorage::Shaped` and `MapStorage::General`.
+#[derive(Copy, Clone, Debug)]
+pub enum MapKeyRef<'a> {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Str(&'a super::KeyStr),
 }
 
-impl Drop for MapData {
-    fn drop(&mut self) {
-        self.dense_sso_i64 = None;
-        if self.entries.iter().all(|(_, v)| is_non_recursive_scalar(v)) {
-            return;
+impl MapKeyRef<'_> {
+    #[inline]
+    pub fn to_owned_key(&self) -> super::MapKey {
+        match *self {
+            MapKeyRef::Null => super::MapKey::Null,
+            MapKeyRef::Bool(b) => super::MapKey::Bool(b),
+            MapKeyRef::Int(i) => super::MapKey::Int(i),
+            MapKeyRef::Str(s) => super::MapKey::Str(s.clone()),
         }
-        // F4/A-17: iterative teardown through the shared helper. Only values are
-        // walked; keys (`MapKey`) are hashable scalars and drop inline.
-        let entries = std::mem::take(&mut self.entries);
-        super::drop_iteratively(entries.into_iter().map(|(_, v)| v).collect());
+    }
+
+    #[inline]
+    pub fn to_value(&self) -> Value {
+        match *self {
+            MapKeyRef::Null => Value::Null,
+            MapKeyRef::Bool(b) => Value::Bool(b),
+            MapKeyRef::Int(i) => Value::Int(i),
+            MapKeyRef::Str(s) => Value::Str(s.as_str().into()),
+        }
+    }
+
+    #[inline]
+    pub fn display(&self) -> String {
+        match *self {
+            MapKeyRef::Null => "null".to_string(),
+            MapKeyRef::Bool(b) => b.to_string(),
+            MapKeyRef::Int(i) => i.to_string(),
+            MapKeyRef::Str(s) => s.as_str().to_string(),
+        }
+    }
+
+    #[inline]
+    pub fn equals_key(&self, k: &super::MapKey) -> bool {
+        match (*self, k) {
+            (MapKeyRef::Null, super::MapKey::Null) => true,
+            (MapKeyRef::Bool(a), super::MapKey::Bool(b)) => a == *b,
+            (MapKeyRef::Int(a), super::MapKey::Int(b)) => a == *b,
+            (MapKeyRef::Str(a), super::MapKey::Str(b)) => a.as_bytes() == b.as_bytes(),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub fn equals_ref(&self, other: &MapKeyRef<'_>) -> bool {
+        match (*self, *other) {
+            (MapKeyRef::Null, MapKeyRef::Null) => true,
+            (MapKeyRef::Bool(a), MapKeyRef::Bool(b)) => a == b,
+            (MapKeyRef::Int(a), MapKeyRef::Int(b)) => a == b,
+            (MapKeyRef::Str(a), MapKeyRef::Str(b)) => a.as_bytes() == b.as_bytes(),
+            _ => false,
+        }
     }
 }
 
-impl MapData {
-    /// Build a map from entries (last duplicate wins, like the `map(...)`
-    /// constructor). The only sanctioned way to construct `MapData`.
-    pub fn from_entries(entries: Vec<(super::MapKey, Value)>) -> MapData {
-        let mut m = MapData {
+#[inline]
+fn swar_find_str_bytes(
+    small_tags: &[u8; SMALL_MAP_MAX],
+    n: usize,
+    tag: u8,
+    mut match_slot: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    let splat = (tag as u64).wrapping_mul(0x0101_0101_0101_0101);
+    let lo = u64::from_le_bytes([
+        small_tags[0],
+        small_tags[1],
+        small_tags[2],
+        small_tags[3],
+        small_tags[4],
+        small_tags[5],
+        small_tags[6],
+        small_tags[7],
+    ]);
+    let x = lo ^ splat;
+    let mut mask = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+    if n < 8 {
+        mask &= (1u64 << (n * 8)) - 1;
+    }
+    while mask != 0 {
+        let i = (mask.trailing_zeros() >> 3) as usize;
+        if match_slot(i) {
+            return Some(i);
+        }
+        mask &= mask - 1;
+    }
+    if n > 8 {
+        let hi = u64::from_le_bytes([
+            small_tags[8],
+            small_tags[9],
+            small_tags[10],
+            small_tags[11],
+            small_tags[12],
+            small_tags[13],
+            small_tags[14],
+            small_tags[15],
+        ]);
+        let x2 = hi ^ splat;
+        let mut mask2 = x2.wrapping_sub(0x0101_0101_0101_0101) & !x2 & 0x8080_8080_8080_8080;
+        if n < 16 {
+            mask2 &= (1u64 << ((n - 8) * 8)) - 1;
+        }
+        while mask2 != 0 {
+            let i = 8 + ((mask2.trailing_zeros() >> 3) as usize);
+            if match_slot(i) {
+                return Some(i);
+            }
+            mask2 &= mask2 - 1;
+        }
+    }
+    None
+}
+
+#[inline]
+fn swar_find_str_bytes_rev(
+    small_tags: &[u8; SMALL_MAP_MAX],
+    n: usize,
+    tag: u8,
+    mut match_slot: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    let splat = (tag as u64).wrapping_mul(0x0101_0101_0101_0101);
+    if n > 8 {
+        let hi = u64::from_le_bytes([
+            small_tags[8],
+            small_tags[9],
+            small_tags[10],
+            small_tags[11],
+            small_tags[12],
+            small_tags[13],
+            small_tags[14],
+            small_tags[15],
+        ]);
+        let x2 = hi ^ splat;
+        let mut mask2 = x2.wrapping_sub(0x0101_0101_0101_0101) & !x2 & 0x8080_8080_8080_8080;
+        if n < 16 {
+            mask2 &= (1u64 << ((n - 8) * 8)) - 1;
+        }
+        while mask2 != 0 {
+            let b = 7 - ((mask2.leading_zeros() >> 3) as usize);
+            if match_slot(8 + b) {
+                return Some(8 + b);
+            }
+            mask2 ^= 1u64 << (b * 8 + 7);
+        }
+    }
+    let lo = u64::from_le_bytes([
+        small_tags[0],
+        small_tags[1],
+        small_tags[2],
+        small_tags[3],
+        small_tags[4],
+        small_tags[5],
+        small_tags[6],
+        small_tags[7],
+    ]);
+    let x = lo ^ splat;
+    let mut mask = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+    if n < 8 {
+        mask &= (1u64 << (n * 8)) - 1;
+    }
+    while mask != 0 {
+        let b = 7 - ((mask.leading_zeros() >> 3) as usize);
+        if match_slot(b) {
+            return Some(b);
+        }
+        mask ^= 1u64 << (b * 8 + 7);
+    }
+    None
+}
+
+static NEXT_SHAPE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(2);
+static ROOT_MAP_SHAPE: std::sync::OnceLock<Arc<MapShape>> = std::sync::OnceLock::new();
+
+#[inline]
+fn alloc_map_shape_id() -> Option<u64> {
+    use std::sync::atomic::Ordering;
+    let mut cur = NEXT_SHAPE_ID.load(Ordering::Relaxed);
+    loop {
+        if cur > MAX_GLOBAL_SHAPES as u64 {
+            return None;
+        }
+        match NEXT_SHAPE_ID.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(id) => return Some(id),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Hidden class describing insertion-ordered string keys (`<= SMALL_MAP_MAX`)
+/// shared across map instances with identical key sequences.
+///
+/// Lock ordering: `transitions` is only acquired during structural key transitions
+/// while holding the owning `MapData` lock (never inside `transitions` and never on reads).
+#[derive(Debug)]
+pub struct MapShape {
+    pub id: u64,
+    pub keys: Box<[super::KeyStr]>,
+    pub hashes: Box<[u64]>,
+    pub small_tags: [u8; SMALL_MAP_MAX],
+    transitions: std::sync::Mutex<Vec<(super::KeyStr, Arc<MapShape>)>>,
+}
+
+impl MapShape {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Lock-free SWAR lookup for a UTF-8 key using a caller-provided hash.
+    #[inline(always)]
+    pub fn find_str_bytes_with_hash(&self, s: &[u8], h: u64) -> Option<usize> {
+        let n = self.keys.len();
+        swar_find_str_bytes(&self.small_tags, n, map_tag(h), |i| {
+            self.hashes[i] == h && self.keys[i].eq_bytes(s)
+        })
+    }
+
+    /// Advance or look up the child shape for appending `key` (whose hash is `hash`).
+    pub fn transition(self: &Arc<Self>, key: super::KeyStr, hash: u64) -> Option<Arc<Self>> {
+        let cur_len = self.keys.len();
+        if cur_len >= SMALL_MAP_MAX {
+            return None;
+        }
+        let mut trans = self.transitions.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, next) in trans.iter() {
+            if k.as_bytes() == key.as_bytes() {
+                return Some(Arc::clone(next));
+            }
+        }
+        if trans.len() >= MAX_SHAPE_TRANSITIONS {
+            return None;
+        }
+        let id = alloc_map_shape_id()?;
+        let mut keys = Vec::with_capacity(cur_len + 1);
+        keys.extend(self.keys.iter().cloned());
+        keys.push(key.clone());
+        let mut hashes = Vec::with_capacity(cur_len + 1);
+        hashes.extend_from_slice(&self.hashes);
+        hashes.push(hash);
+        let mut small_tags = self.small_tags;
+        small_tags[cur_len] = map_tag(hash);
+        let next = Arc::new(MapShape {
+            id,
+            keys: keys.into_boxed_slice(),
+            hashes: hashes.into_boxed_slice(),
+            small_tags,
+            transitions: std::sync::Mutex::new(Vec::new()),
+        });
+        trans.push((key, Arc::clone(&next)));
+        Some(next)
+    }
+
+    /// Build a shared shape for `keys_hashes` by walking from `root_map_shape()`.
+    pub fn from_keys(keys_hashes: &[(super::KeyStr, u64)]) -> Option<Arc<Self>> {
+        if keys_hashes.len() > SMALL_MAP_MAX {
+            return None;
+        }
+        let mut cur = root_map_shape();
+        for (k, h) in keys_hashes {
+            cur = cur.transition(k.clone(), *h)?;
+        }
+        Some(cur)
+    }
+}
+
+#[inline]
+pub fn root_map_shape() -> Arc<MapShape> {
+    ROOT_MAP_SHAPE
+        .get_or_init(|| {
+            Arc::new(MapShape {
+                id: 1,
+                keys: Box::default(),
+                hashes: Box::default(),
+                small_tags: [0; SMALL_MAP_MAX],
+                transitions: std::sync::Mutex::new(Vec::new()),
+            })
+        })
+        .clone()
+}
+
+/// Fallback representation for maps exceeding `SMALL_MAP_MAX` keys, containing
+/// non-string keys, having deletions/duplicates, or hitting shape caps.
+#[derive(Debug)]
+pub struct GeneralMapStorage {
+    pub entries: Vec<(super::MapKey, Value)>,
+    small_tags: [u8; SMALL_MAP_MAX],
+    slots: Vec<(u32, u32)>,
+}
+
+impl GeneralMapStorage {
+    fn from_entries(entries: Vec<(super::MapKey, Value)>) -> Self {
+        let mut g = GeneralMapStorage {
             entries,
             small_tags: [0; SMALL_MAP_MAX],
             slots: Vec::new(),
-            dense_sso_i64: None,
-            namespace: false,
-            enum_variant: false,
-            namespace_name: None,
-            gc_tracked: true,
-            frozen: None,
-            generation: 0,
         };
-        if m.entries.len() <= SMALL_MAP_MAX {
-            for (i, (k, _)) in m.entries.iter().enumerate() {
-                m.small_tags[i] = map_tag(super::fx_hash_map_key(k));
+        if g.entries.len() <= SMALL_MAP_MAX {
+            for (i, (k, _)) in g.entries.iter().enumerate() {
+                g.small_tags[i] = map_tag(super::fx_hash_map_key(k));
             }
         } else {
-            m.rebuild_slots();
+            g.rebuild_slots();
         }
-        m
+        g
     }
 
-    /// Build a map outside the cycle-GC registry (`gc_tracked: false`) when the
-    /// constructor knows its entries contain no cycles (e.g. `json_parse`).
-    #[inline]
-    pub fn from_entries_untracked(
-        entries: Vec<(super::MapKey, Value)>,
-        small_tags: [u8; SMALL_MAP_MAX],
-    ) -> MapData {
-        let mut m = MapData {
+    fn from_shape_and_values(shape: &MapShape, values: Vec<Value>) -> Self {
+        let entries: Vec<(super::MapKey, Value)> = shape
+            .keys
+            .iter()
+            .cloned()
+            .map(super::MapKey::Str)
+            .zip(values)
+            .collect();
+        GeneralMapStorage {
             entries,
-            small_tags,
+            small_tags: shape.small_tags,
             slots: Vec::new(),
-            dense_sso_i64: None,
-            namespace: false,
-            enum_variant: false,
-            namespace_name: None,
-            gc_tracked: false,
-            frozen: None,
-            generation: 0,
-        };
-        if m.entries.len() > SMALL_MAP_MAX {
-            m.rebuild_slots();
-        }
-        m
-    }
-
-    /// Re-synchronize `small_tags` / hash `slots` and bump `generation` after
-    /// in-place mutation of `self.entries` on an exclusively owned pooled map.
-    pub fn sync_index(&mut self) {
-        self.dense_sso_i64 = None;
-        self.frozen = None;
-        self.generation = self.generation.wrapping_add(1);
-        if self.entries.len() <= SMALL_MAP_MAX {
-            self.slots.clear();
-            for (i, (k, _)) in self.entries.iter().enumerate() {
-                self.small_tags[i] = map_tag(super::fx_hash_map_key(k));
-            }
-        } else {
-            self.rebuild_slots();
         }
     }
 
-    /// Build a small map (`entries.len() <= SMALL_MAP_MAX`) using pre-computed
-    /// 1-byte hash tags (Track 3 RT-3 / RT-4).
-    #[inline]
-    pub fn from_entries_with_tags(
-        entries: Vec<(super::MapKey, Value)>,
-        small_tags: [u8; SMALL_MAP_MAX],
-    ) -> MapData {
-        debug_assert!(entries.len() <= SMALL_MAP_MAX);
-        MapData {
-            entries,
-            small_tags,
-            slots: Vec::new(),
-            dense_sso_i64: None,
-            namespace: false,
-            enum_variant: false,
-            namespace_name: None,
-            gc_tracked: true,
-            frozen: None,
-            generation: 0,
-        }
-    }
-
-    #[inline]
-    pub fn needs_track_for(&mut self, v: &Value) -> bool {
-        if !self.gc_tracked
-            && (!is_non_recursive_scalar(v)
-                || (self.entries.len() >= 256 && crate::budget::active_mem_cap_mb() > 0))
-        {
-            self.gc_tracked = true;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Insert or update a parsed string-keyed entry while populating a freshly checked-out map.
-    #[inline]
-    pub fn set_parsed_str_entry(&mut self, key: super::KeyStr, tag: u8, value: Value) {
-        let len = self.entries.len();
-        if len <= SMALL_MAP_MAX {
-            for i in 0..len {
-                if self.small_tags[i] == tag {
-                    if let super::MapKey::Str(existing) = &self.entries[i].0 {
-                        if existing == &key {
-                            self.entries[i].1 = value;
-                            return;
-                        }
-                    }
-                }
-            }
-            if len < SMALL_MAP_MAX {
-                self.small_tags[len] = tag;
-            }
-            self.entries.push((super::MapKey::Str(key), value));
-            return;
-        }
-        let mk = super::MapKey::Str(key);
-        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &mk) {
-            self.entries[pos].1 = value;
-        } else {
-            self.entries.push((mk, value));
-        }
-    }
-
-    /// Fast path for `set_parsed_str_entry` using a per-object 64-bit `(tag & 63)` bloom mask
-    /// to skip scanning `small_tags` when keys have distinct tag bits.
-    #[inline]
-    pub fn set_parsed_str_entry_masked(
-        &mut self,
-        key: super::KeyStr,
-        tag: u8,
-        value: Value,
-        seen_mask: &mut u64,
-    ) {
-        let len = self.entries.len();
-        let bit = 1u64 << (tag & 63);
-        if len < SMALL_MAP_MAX && (*seen_mask & bit) == 0 {
-            *seen_mask |= bit;
-            self.small_tags[len] = tag;
-            self.entries.push((super::MapKey::Str(key), value));
-            return;
-        }
-        self.set_parsed_str_entry(key, tag, value);
-    }
-
-    /// Finalize open-addressed index when a parsed map exceeded `SMALL_MAP_MAX`.
-    #[inline]
-    pub fn finalize_parsed(&mut self) {
-        self.dense_sso_i64 = None;
-        if self.entries.len() > SMALL_MAP_MAX {
-            self.rebuild_slots();
-        }
-    }
-
-    /// Rebuild the open-addressed `slots` table from `self.entries`.
     fn rebuild_slots(&mut self) {
         let cap = (self.entries.len().saturating_mul(2))
             .next_power_of_two()
@@ -1776,381 +2644,6 @@ impl MapData {
         self.slots = slots;
     }
 
-    /// Invalidate any cached resolution for this map. Called from every
-    /// mutation path (`set_key`, `remove_at`, `clear`).
-    #[inline]
-    fn bump_generation(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        self.dense_sso_i64 = None;
-    }
-
-    /// Build or return an open-addressed table for `<= 15`-byte string keys -> `i64`
-    /// values, returning `(slots_ptr, mask)`. Returns `None` if any entry has a
-    /// non-string key, key length `> 15`, or non-int value.
-    pub fn ensure_dense_sso_i64(&mut self) -> Option<(*const DenseSsoI64Slot, usize)> {
-        if self.dense_sso_i64.is_none() {
-            for (k, v) in &self.entries {
-                let super::MapKey::Str(ks) = k else {
-                    return None;
-                };
-                if ks.as_bytes().len() > 15 || !matches!(v, Value::Int(_)) {
-                    return None;
-                }
-            }
-            let cap = (self.entries.len().saturating_mul(2))
-                .next_power_of_two()
-                .max(8);
-            let mask = cap - 1;
-            let mut slots = vec![
-                DenseSsoI64Slot {
-                    tag: 0,
-                    payload: 0,
-                    val: 0,
-                };
-                cap
-            ];
-            for (k, v) in &self.entries {
-                let (super::MapKey::Str(ks), Value::Int(n)) = (k, v) else {
-                    unreachable!("validated all entries above");
-                };
-                let v2 = crate::value::ValueV2::from_sso_bytes(ks.as_bytes());
-                let h = (v2.tag ^ v2.payload).wrapping_mul(0x517c_c1b7_2722_0a95);
-                let mut pos = (((h >> 32) ^ h) as usize) & mask;
-                loop {
-                    let s = &mut slots[pos];
-                    if s.tag == 0 || (s.tag == v2.tag && s.payload == v2.payload) {
-                        *s = DenseSsoI64Slot {
-                            tag: v2.tag,
-                            payload: v2.payload,
-                            val: *n,
-                        };
-                        break;
-                    }
-                    pos = (pos + 1) & mask;
-                }
-            }
-            self.dense_sso_i64 = Some(slots);
-        }
-        self.dense_sso_i64
-            .as_ref()
-            .map(|v| (v.as_ptr(), v.len() - 1))
-    }
-
-    /// Build a **module namespace**: the exported names of an imported module.
-    /// `frozen` holds the module's `public const` exports, which stay
-    /// immutable here exactly as they are in the module itself.
-    pub fn namespace(
-        entries: Vec<(super::MapKey, Value)>,
-        frozen: super::FxHashSet<super::MapKey>,
-    ) -> MapData {
-        Self::named_namespace(None, entries, frozen)
-    }
-
-    /// Build a **module namespace** carrying its import alias name for clearer
-    /// missing-member diagnostics (`module '<name>' has no public function …`, LB-25).
-    pub fn named_namespace(
-        name: Option<String>,
-        entries: Vec<(super::MapKey, Value)>,
-        frozen: super::FxHashSet<super::MapKey>,
-    ) -> MapData {
-        let mut m = MapData::from_entries(entries);
-        m.namespace = true;
-        m.namespace_name = name;
-        m.frozen = if frozen.is_empty() {
-            None
-        } else {
-            Some(Box::new(frozen))
-        };
-        m
-    }
-
-    /// Whether a key may not be rebound (a `public const` export).
-    #[inline]
-    pub fn is_frozen(&self, k: &super::MapKey) -> bool {
-        self.frozen.as_ref().is_some_and(|f| f.contains(k))
-    }
-
-    /// The error a mutation of this map must produce, or `None` when the
-    /// mutation is allowed. A namespace is a read-only view of a module's
-    /// exports; its constants are frozen even in principle.
-    pub fn mutation_error(&self, k: Option<&super::MapKey>, what: &str) -> Option<String> {
-        if self.enum_variant {
-            return Some(match k {
-                Some(k) => format!(
-                    "enum variant is immutable: cannot {} '{}'",
-                    what,
-                    k.display()
-                ),
-                None => "enum variant is immutable".to_string(),
-            });
-        }
-        if !self.namespace {
-            return None;
-        }
-        match k {
-            Some(k) if self.is_frozen(k) => Some(format!(
-                "cannot assign to constant '{}' (it is a public const of the module)",
-                k.display()
-            )),
-            Some(_) => Some(format!(
-                "module namespace is read-only: cannot {} '{}'",
-                what,
-                k.map(|k| k.display()).unwrap_or_default()
-            )),
-            None => Some("module namespace is read-only".to_string()),
-        }
-    }
-
-    #[inline]
-    pub fn find(&self, k: &super::MapKey) -> Option<usize> {
-        let h = super::fx_hash_map_key(k);
-        if self.slots.is_empty() {
-            let tag = map_tag(h);
-            let n = self.entries.len().min(SMALL_MAP_MAX);
-            let tags = &self.small_tags[..n];
-            for i in (0..n).rev() {
-                if tags[i] == tag && self.entries[i].0 == *k {
-                    return Some(i);
-                }
-            }
-            return None;
-        }
-        let h32 = (h >> 32) as u32;
-        let mask = self.slots.len() - 1;
-        let mut pos = (h as usize) & mask;
-        loop {
-            let (sh, idx1) = self.slots[pos];
-            if idx1 == 0 {
-                return None;
-            }
-            if sh == h32 && self.entries[(idx1 - 1) as usize].0 == *k {
-                return Some((idx1 - 1) as usize);
-            }
-            pos = (pos + 1) & mask;
-        }
-    }
-
-    /// Zero-allocation lookup for raw UTF-8 key bytes returning a direct value borrow.
-    #[inline(always)]
-    pub fn get_str_bytes_with_hash(&self, s: &[u8], h: u64) -> Option<&Value> {
-        if self.slots.is_empty() {
-            let tag = map_tag(h);
-            let n = self.entries.len().min(SMALL_MAP_MAX);
-            if n == 0 {
-                return None;
-            }
-            let splat = (tag as u64).wrapping_mul(0x0101_0101_0101_0101);
-            let lo = u64::from_le_bytes([
-                self.small_tags[0],
-                self.small_tags[1],
-                self.small_tags[2],
-                self.small_tags[3],
-                self.small_tags[4],
-                self.small_tags[5],
-                self.small_tags[6],
-                self.small_tags[7],
-            ]);
-            let x = lo ^ splat;
-            let mut mask = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
-            if n < 8 {
-                mask &= (1u64 << (n * 8)) - 1;
-            }
-            while mask != 0 {
-                let i = (mask.trailing_zeros() >> 3) as usize;
-                if let Some((super::MapKey::Str(k), val)) = self.entries.get(i) {
-                    if k.eq_bytes(s) {
-                        return Some(val);
-                    }
-                }
-                mask &= mask - 1;
-            }
-            if n > 8 {
-                let hi = u64::from_le_bytes([
-                    self.small_tags[8],
-                    self.small_tags[9],
-                    self.small_tags[10],
-                    self.small_tags[11],
-                    self.small_tags[12],
-                    self.small_tags[13],
-                    self.small_tags[14],
-                    self.small_tags[15],
-                ]);
-                let x2 = hi ^ splat;
-                let mut mask2 =
-                    x2.wrapping_sub(0x0101_0101_0101_0101) & !x2 & 0x8080_8080_8080_8080;
-                if n < 16 {
-                    mask2 &= (1u64 << ((n - 8) * 8)) - 1;
-                }
-                while mask2 != 0 {
-                    let i = 8 + ((mask2.trailing_zeros() >> 3) as usize);
-                    if let Some((super::MapKey::Str(k), val)) = self.entries.get(i) {
-                        if k.eq_bytes(s) {
-                            return Some(val);
-                        }
-                    }
-                    mask2 &= mask2 - 1;
-                }
-            }
-            return None;
-        }
-        let h32 = (h >> 32) as u32;
-        let mask = self.slots.len() - 1;
-        let mut pos = (h as usize) & mask;
-        loop {
-            let (sh, idx1) = self.slots[pos];
-            if idx1 == 0 {
-                return None;
-            }
-            if sh == h32 {
-                let idx = idx1.wrapping_sub(1) as usize;
-                if let Some((super::MapKey::Str(k), val)) = self.entries.get(idx) {
-                    if k.eq_bytes(s) {
-                        return Some(val);
-                    }
-                }
-            }
-            pos = (pos + 1) & mask;
-        }
-    }
-
-    #[inline]
-    pub fn get_str_with_hash(&self, s: &str, h: u64) -> Option<&Value> {
-        self.get_str_bytes_with_hash(s.as_bytes(), h)
-    }
-
-    #[inline]
-    pub fn get_str_bytes(&self, s: &[u8]) -> Option<&Value> {
-        self.get_str_bytes_with_hash(s, super::fxhash::fx_hash_bytes(s))
-    }
-
-    #[inline]
-    pub fn get_str(&self, s: &str) -> Option<&Value> {
-        self.get_str_bytes(s.as_bytes())
-    }
-
-    /// Zero-allocation lookup for string keys using a caller-provided hash.
-    #[inline]
-    pub fn find_str_with_hash(&self, s: &str, h: u64) -> Option<usize> {
-        self.find_str_bytes_with_hash(s.as_bytes(), h)
-    }
-
-    /// Zero-allocation lookup for raw UTF-8 key bytes using a caller-provided hash.
-    #[inline]
-    pub fn find_str_bytes_with_hash(&self, s: &[u8], h: u64) -> Option<usize> {
-        if self.slots.is_empty() {
-            let tag = map_tag(h);
-            let n = self.entries.len().min(SMALL_MAP_MAX);
-            let tags = &self.small_tags[..n];
-            for i in (0..n).rev() {
-                if tags[i] == tag {
-                    if let super::MapKey::Str(k) = &self.entries[i].0 {
-                        if k.as_bytes() == s {
-                            return Some(i);
-                        }
-                    }
-                }
-            }
-            return None;
-        }
-        let h32 = (h >> 32) as u32;
-        let mask = self.slots.len() - 1;
-        let mut pos = (h as usize) & mask;
-        loop {
-            let (sh, idx1) = self.slots[pos];
-            if idx1 == 0 {
-                return None;
-            }
-            if sh == h32 {
-                if let super::MapKey::Str(k) = &self.entries[(idx1 - 1) as usize].0 {
-                    if k.as_bytes() == s {
-                        return Some((idx1 - 1) as usize);
-                    }
-                }
-            }
-            pos = (pos + 1) & mask;
-        }
-    }
-
-    /// Zero-allocation lookup for string keys (Track 3 RT-3).
-    #[inline]
-    pub fn find_str(&self, s: &str) -> Option<usize> {
-        self.find_str_bytes(s.as_bytes())
-    }
-
-    /// Zero-allocation lookup for raw UTF-8 key bytes.
-    #[inline]
-    pub fn find_str_bytes(&self, s: &[u8]) -> Option<usize> {
-        self.find_str_bytes_with_hash(s, super::fxhash::fx_hash_bytes(s))
-    }
-
-    /// Zero-allocation lookup for integer keys using `fx_hash_i64`.
-    #[inline]
-    pub fn find_int(&self, k: i64) -> Option<usize> {
-        let h = super::fxhash::fx_hash_i64(k);
-        if self.slots.is_empty() {
-            let tag = map_tag(h);
-            let n = self.entries.len().min(SMALL_MAP_MAX);
-            let tags = &self.small_tags[..n];
-            for i in (0..n).rev() {
-                if tags[i] == tag {
-                    if let super::MapKey::Int(existing) = self.entries[i].0 {
-                        if existing == k {
-                            return Some(i);
-                        }
-                    }
-                }
-            }
-            return None;
-        }
-        let h32 = (h >> 32) as u32;
-        let mask = self.slots.len() - 1;
-        let mut pos = (h as usize) & mask;
-        loop {
-            let (sh, idx1) = self.slots[pos];
-            if idx1 == 0 {
-                return None;
-            }
-            if sh == h32 {
-                if let super::MapKey::Int(existing) = self.entries[(idx1 - 1) as usize].0 {
-                    if existing == k {
-                        return Some((idx1 - 1) as usize);
-                    }
-                }
-            }
-            pos = (pos + 1) & mask;
-        }
-    }
-
-    #[inline]
-    pub fn get_int(&self, k: i64) -> Option<&Value> {
-        self.find_int(k).map(|i| &self.entries[i].1)
-    }
-
-    pub(crate) fn clear_for_pool(&mut self, out: &mut Vec<Value>) -> bool {
-        if self.gc_tracked
-            || self.namespace
-            || self.frozen.is_some()
-            || self.entries.capacity() > 32
-        {
-            return false;
-        }
-        if self.entries.iter().all(|(_, v)| is_non_recursive_scalar(v)) {
-            self.entries.clear();
-        } else {
-            for (_, v) in self.entries.drain(..) {
-                if !is_non_recursive_scalar(&v) {
-                    out.push(v);
-                }
-            }
-        }
-        self.slots.clear();
-        self.dense_sso_i64 = None;
-        self.generation = 0;
-        true
-    }
-
-    /// Checked version of `rebuild_slots` that enforces memory/allocation caps
-    /// and uses fallible reservation so runaway map growth cannot abort the host.
     fn try_rebuild_slots(&mut self) -> Result<(), String> {
         let cap = (self.entries.len().saturating_mul(2))
             .next_power_of_two()
@@ -2188,10 +2681,142 @@ impl MapData {
         Ok(())
     }
 
-    /// Reserve capacity for `extra` additional map entries under configured
-    /// memory/allocation caps.
     #[inline]
-    pub fn try_reserve_entries(&mut self, extra: usize) -> Result<(), String> {
+    fn find(&self, k: &super::MapKey) -> Option<usize> {
+        let h = super::fx_hash_map_key(k);
+        if self.slots.is_empty() {
+            let tag = map_tag(h);
+            let n = self.entries.len().min(SMALL_MAP_MAX);
+            let tags = &self.small_tags[..n];
+            for i in (0..n).rev() {
+                if tags[i] == tag && self.entries[i].0 == *k {
+                    return Some(i);
+                }
+            }
+            return None;
+        }
+        let h32 = (h >> 32) as u32;
+        let mask = self.slots.len() - 1;
+        let mut pos = (h as usize) & mask;
+        loop {
+            let (sh, idx1) = self.slots[pos];
+            if idx1 == 0 {
+                return None;
+            }
+            if sh == h32 && self.entries[(idx1 - 1) as usize].0 == *k {
+                return Some((idx1 - 1) as usize);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline(always)]
+    fn get_str_bytes_with_hash(&self, s: &[u8], h: u64) -> Option<&Value> {
+        if self.slots.is_empty() {
+            let n = self.entries.len().min(SMALL_MAP_MAX);
+            let idx = swar_find_str_bytes_rev(
+                &self.small_tags,
+                n,
+                map_tag(h),
+                |i| matches!(&self.entries[i].0, super::MapKey::Str(k) if k.eq_bytes(s)),
+            )?;
+            return Some(&self.entries[idx].1);
+        }
+        let h32 = (h >> 32) as u32;
+        let mask = self.slots.len() - 1;
+        let mut pos = (h as usize) & mask;
+        loop {
+            let (sh, idx1) = self.slots[pos];
+            if idx1 == 0 {
+                return None;
+            }
+            if sh == h32 {
+                let idx = idx1.wrapping_sub(1) as usize;
+                if let Some((super::MapKey::Str(k), val)) = self.entries.get(idx) {
+                    if k.eq_bytes(s) {
+                        return Some(val);
+                    }
+                }
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn find_str_bytes_with_hash(&self, s: &[u8], h: u64) -> Option<usize> {
+        if self.slots.is_empty() {
+            let tag = map_tag(h);
+            let n = self.entries.len().min(SMALL_MAP_MAX);
+            let tags = &self.small_tags[..n];
+            for i in (0..n).rev() {
+                if tags[i] == tag {
+                    if let super::MapKey::Str(k) = &self.entries[i].0 {
+                        if k.as_bytes() == s {
+                            return Some(i);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        let h32 = (h >> 32) as u32;
+        let mask = self.slots.len() - 1;
+        let mut pos = (h as usize) & mask;
+        loop {
+            let (sh, idx1) = self.slots[pos];
+            if idx1 == 0 {
+                return None;
+            }
+            if sh == h32 {
+                if let super::MapKey::Str(k) = &self.entries[(idx1 - 1) as usize].0 {
+                    if k.as_bytes() == s {
+                        return Some((idx1 - 1) as usize);
+                    }
+                }
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn find_int(&self, k: i64) -> Option<usize> {
+        let h = super::fxhash::fx_hash_i64(k);
+        if self.slots.is_empty() {
+            let tag = map_tag(h);
+            let n = self.entries.len().min(SMALL_MAP_MAX);
+            let tags = &self.small_tags[..n];
+            for i in (0..n).rev() {
+                if tags[i] == tag {
+                    if let super::MapKey::Int(existing) = self.entries[i].0 {
+                        if existing == k {
+                            return Some(i);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        let h32 = (h >> 32) as u32;
+        let mask = self.slots.len() - 1;
+        let mut pos = (h as usize) & mask;
+        loop {
+            let (sh, idx1) = self.slots[pos];
+            if idx1 == 0 {
+                return None;
+            }
+            if sh == h32 {
+                if let super::MapKey::Int(existing) = self.entries[(idx1 - 1) as usize].0 {
+                    if existing == k {
+                        return Some((idx1 - 1) as usize);
+                    }
+                }
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn try_reserve_entries(&mut self, extra: usize) -> Result<(), String> {
         let new_len = self
             .entries
             .len()
@@ -2210,16 +2835,7 @@ impl MapData {
             .map_err(|_| "out of memory: map allocation failed".to_string())
     }
 
-    /// Insert or update `(k, val)` while enforcing memory/allocation caps on growth.
-    #[inline]
-    pub fn try_set_int(&mut self, k: i64, val: Value) -> Result<(), String> {
-        self.try_set_key(super::MapKey::Int(k), val)
-    }
-
-    /// Insert or update a string key `(s, val)` without interning on update hits.
-    #[inline]
-    pub fn try_set_str_fast(&mut self, s: &str, val: Value) -> Result<(), String> {
-        let h = super::fxhash::fx_hash_str(s);
+    fn try_set_str_fast(&mut self, s: &str, h: u64, val: Value) -> Result<(), String> {
         let raw = s.as_bytes();
         if self.slots.is_empty() {
             let tag = map_tag(h);
@@ -2227,7 +2843,6 @@ impl MapData {
                 if self.small_tags[i] == tag {
                     if let super::MapKey::Str(existing) = &self.entries[i].0 {
                         if existing.as_bytes() == raw {
-                            self.bump_generation();
                             self.entries[i].1 = val;
                             return Ok(());
                         }
@@ -2246,7 +2861,6 @@ impl MapData {
                 self.entries.pop();
                 return Err(e);
             }
-            self.bump_generation();
             return Ok(());
         }
         let h32 = (h >> 32) as u32;
@@ -2269,13 +2883,11 @@ impl MapData {
                 } else {
                     self.slots[pos] = (h32, (idx + 1) as u32);
                 }
-                self.bump_generation();
                 return Ok(());
             }
             if sh == h32 {
                 if let super::MapKey::Str(existing) = &self.entries[(idx1 - 1) as usize].0 {
                     if existing.as_bytes() == raw {
-                        self.bump_generation();
                         self.entries[(idx1 - 1) as usize].1 = val;
                         return Ok(());
                     }
@@ -2285,15 +2897,12 @@ impl MapData {
         }
     }
 
-    /// Insert or update `(k, val)` while enforcing memory/allocation caps on growth.
-    #[inline]
-    pub fn try_set_key(&mut self, k: super::MapKey, val: Value) -> Result<(), String> {
+    fn try_set_key(&mut self, k: super::MapKey, val: Value) -> Result<(), String> {
         let h = super::fx_hash_map_key(&k);
         if self.slots.is_empty() {
             let tag = map_tag(h);
             for i in (0..self.entries.len()).rev() {
                 if self.small_tags[i] == tag && self.entries[i].0 == k {
-                    self.bump_generation();
                     self.entries[i].1 = val;
                     return Ok(());
                 }
@@ -2309,7 +2918,6 @@ impl MapData {
                 self.entries.pop();
                 return Err(e);
             }
-            self.bump_generation();
             return Ok(());
         }
         let h32 = (h >> 32) as u32;
@@ -2331,11 +2939,9 @@ impl MapData {
                 } else {
                     self.slots[pos] = (h32, (idx + 1) as u32);
                 }
-                self.bump_generation();
                 return Ok(());
             }
             if sh == h32 && self.entries[(idx1 - 1) as usize].0 == k {
-                self.bump_generation();
                 self.entries[(idx1 - 1) as usize].1 = val;
                 return Ok(());
             }
@@ -2343,9 +2949,7 @@ impl MapData {
         }
     }
 
-    #[inline]
-    pub fn set_key(&mut self, k: super::MapKey, val: Value) {
-        self.bump_generation();
+    fn set_key(&mut self, k: super::MapKey, val: Value) {
         let h = super::fx_hash_map_key(&k);
         if self.slots.is_empty() {
             let tag = map_tag(h);
@@ -2387,9 +2991,7 @@ impl MapData {
         }
     }
 
-    /// Remove entry `i` (preserving insertion order of remaining entries) and
-    /// update the inline tags or open-addressed index.
-    fn remove_at(&mut self, _k: &super::MapKey, i: usize) -> Value {
+    fn remove_at(&mut self, i: usize) -> Value {
         let v = self.entries.remove(i).1;
         if self.slots.is_empty() {
             for j in i..self.entries.len() {
@@ -2403,26 +3005,1123 @@ impl MapData {
         } else {
             self.rebuild_slots();
         }
+        v
+    }
+}
+
+#[derive(Debug)]
+pub enum MapStorage {
+    Shaped {
+        shape: Arc<MapShape>,
+        values: Vec<Value>,
+    },
+    General(Box<GeneralMapStorage>),
+}
+
+pub enum MapEntriesIter<'a> {
+    Shaped {
+        keys: &'a [super::KeyStr],
+        values: &'a [Value],
+        pos: usize,
+    },
+    General {
+        entries: &'a [(super::MapKey, Value)],
+        pos: usize,
+    },
+}
+
+impl<'a> Iterator for MapEntriesIter<'a> {
+    type Item = (MapKeyRef<'a>, &'a Value);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            MapEntriesIter::Shaped { keys, values, pos } => {
+                if *pos < keys.len() && *pos < values.len() {
+                    let i = *pos;
+                    *pos = i + 1;
+                    Some((MapKeyRef::Str(&keys[i]), &values[i]))
+                } else {
+                    None
+                }
+            }
+            MapEntriesIter::General { entries, pos } => {
+                if *pos < entries.len() {
+                    let i = *pos;
+                    *pos = i + 1;
+                    let (ref k, ref v) = entries[i];
+                    let kr = match k {
+                        super::MapKey::Null => MapKeyRef::Null,
+                        super::MapKey::Bool(b) => MapKeyRef::Bool(*b),
+                        super::MapKey::Int(n) => MapKeyRef::Int(*n),
+                        super::MapKey::Str(s) => MapKeyRef::Str(s),
+                    };
+                    Some((kr, v))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = match self {
+            MapEntriesIter::Shaped { keys, values, pos } => {
+                keys.len().min(values.len()).saturating_sub(*pos)
+            }
+            MapEntriesIter::General { entries, pos } => entries.len().saturating_sub(*pos),
+        };
+        (rem, Some(rem))
+    }
+}
+
+pub enum MapValuesIter<'a> {
+    Shaped(std::slice::Iter<'a, Value>),
+    General(std::slice::Iter<'a, (super::MapKey, Value)>),
+}
+
+impl<'a> Iterator for MapValuesIter<'a> {
+    type Item = &'a Value;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            MapValuesIter::Shaped(it) => it.next(),
+            MapValuesIter::General(it) => it.next().map(|(_, v)| v),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            MapValuesIter::Shaped(it) => it.size_hint(),
+            MapValuesIter::General(it) => it.size_hint(),
+        }
+    }
+}
+
+/// Ordered key-value map (`MapStorage::Shaped` with shared hidden class `MapShape`
+/// for `<= 16` unique string keys; `MapStorage::General` fallback otherwise).
+/// Cold metadata (`namespace_name`, `frozen`, `dense_sso_i64`) is boxed into `cold`.
+#[derive(Debug)]
+pub struct MapData {
+    storage: MapStorage,
+    /// Cold metadata boxed out of the common hot-path map layout.
+    pub cold: Option<Box<MapColdMeta>>,
+    /// Monotonic mutation counter (Phase 5). Bumped by every value or
+    /// structural mutation so unshaped inline caches can detect invalidation.
+    pub generation: u64,
+    /// True when this map is a **module namespace** — the value bound to an
+    /// import alias (`import "m" as mu`).
+    pub namespace: bool,
+    /// True when this map is a sealed enum variant constructed by a lowered
+    /// `enum` constructor (`S1`).
+    pub enum_variant: bool,
+    pub gc_tracked: bool,
+}
+
+const _: () = assert!(std::mem::size_of::<MapData>() <= 72);
+
+impl Default for MapData {
+    fn default() -> Self {
+        Self::from_entries(Vec::new())
+    }
+}
+
+impl Drop for MapData {
+    fn drop(&mut self) {
+        if let Some(ref mut cold) = self.cold {
+            cold.dense_sso_i64 = None;
+        }
+        match &mut self.storage {
+            MapStorage::Shaped { values, .. } => {
+                if values.iter().all(is_non_recursive_scalar) {
+                    return;
+                }
+                let drained = std::mem::take(values);
+                super::drop_iteratively(drained);
+            }
+            MapStorage::General(g) => {
+                if g.entries.iter().all(|(_, v)| is_non_recursive_scalar(v)) {
+                    return;
+                }
+                // F4/A-17: iterative teardown through the shared helper. Only values are
+                // walked; keys (`MapKey`) are hashable scalars and drop inline.
+                let entries = std::mem::take(&mut g.entries);
+                super::drop_iteratively(entries.into_iter().map(|(_, v)| v).collect());
+            }
+        }
+    }
+}
+
+#[inline]
+fn try_reserve_values(values: &mut Vec<Value>, extra: usize) -> Result<(), String> {
+    if values.capacity().saturating_sub(values.len()) < extra {
+        let new_len = values
+            .len()
+            .checked_add(extra)
+            .ok_or_else(|| "out of memory: map size overflow".to_string())?;
+        let val_bytes = new_len
+            .checked_mul(std::mem::size_of::<Value>())
+            .ok_or_else(|| "out of memory: map allocation overflow".to_string())?;
+        crate::budget::check_alloc_fast(val_bytes)?;
+        values
+            .try_reserve(extra)
+            .map_err(|_| "out of memory: map allocation failed".to_string())?;
+    }
+    Ok(())
+}
+
+impl MapData {
+    fn build_storage(entries: Vec<(super::MapKey, Value)>) -> MapStorage {
+        if entries.is_empty() {
+            return MapStorage::Shaped {
+                shape: root_map_shape(),
+                values: Vec::with_capacity(entries.capacity().min(SMALL_MAP_MAX)),
+            };
+        }
+        if entries.len() <= SMALL_MAP_MAX {
+            let mut key_hashes: Vec<(super::KeyStr, u64)> = Vec::with_capacity(entries.len());
+            let mut all_unique_str = true;
+            'check: for (i, (k, _)) in entries.iter().enumerate() {
+                let super::MapKey::Str(ref ks) = k else {
+                    all_unique_str = false;
+                    break;
+                };
+                let h = super::fxhash::fx_hash_bytes(ks.as_bytes());
+                for prev in &key_hashes[..i] {
+                    if prev.1 == h && prev.0.as_bytes() == ks.as_bytes() {
+                        all_unique_str = false;
+                        break 'check;
+                    }
+                }
+                key_hashes.push((ks.clone(), h));
+            }
+            if all_unique_str {
+                if let Some(shape) = MapShape::from_keys(&key_hashes) {
+                    let values: Vec<Value> = entries.into_iter().map(|(_, v)| v).collect();
+                    return MapStorage::Shaped { shape, values };
+                }
+            }
+        }
+        MapStorage::General(Box::new(GeneralMapStorage::from_entries(entries)))
+    }
+
+    /// Build a map from entries (last duplicate wins for lookup, preserving raw length
+    /// on duplicate keys). The only sanctioned way to construct `MapData`.
+    pub fn from_entries(entries: Vec<(super::MapKey, Value)>) -> MapData {
+        MapData {
+            storage: Self::build_storage(entries),
+            cold: None,
+            generation: 0,
+            namespace: false,
+            enum_variant: false,
+            gc_tracked: true,
+        }
+    }
+
+    /// Build a map outside the cycle-GC registry (`gc_tracked: false`) when the
+    /// constructor knows its entries contain no cycles (e.g. `json_parse`).
+    #[inline]
+    pub fn from_entries_untracked(
+        entries: Vec<(super::MapKey, Value)>,
+        small_tags: [u8; SMALL_MAP_MAX],
+    ) -> MapData {
+        if entries.is_empty() {
+            return MapData {
+                storage: MapStorage::Shaped {
+                    shape: root_map_shape(),
+                    values: Vec::with_capacity(entries.capacity().min(SMALL_MAP_MAX)),
+                },
+                cold: None,
+                generation: 0,
+                namespace: false,
+                enum_variant: false,
+                gc_tracked: false,
+            };
+        }
+        let _ = small_tags;
+        MapData {
+            storage: Self::build_storage(entries),
+            cold: None,
+            generation: 0,
+            namespace: false,
+            enum_variant: false,
+            gc_tracked: false,
+        }
+    }
+
+    /// Build a small map (`entries.len() <= SMALL_MAP_MAX`).
+    #[inline]
+    pub fn from_entries_with_tags(
+        entries: Vec<(super::MapKey, Value)>,
+        small_tags: [u8; SMALL_MAP_MAX],
+    ) -> MapData {
+        debug_assert!(entries.len() <= SMALL_MAP_MAX);
+        let _ = small_tags;
+        Self::from_entries(entries)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.storage {
+            MapStorage::Shaped { values, .. } => values.len(),
+            MapStorage::General(g) => g.entries.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn shape_id(&self) -> u64 {
+        match &self.storage {
+            MapStorage::Shaped { shape, .. } => shape.id,
+            MapStorage::General(_) => 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_shaped(&self) -> bool {
+        matches!(self.storage, MapStorage::Shaped { .. })
+    }
+
+    #[inline]
+    pub fn has_hash_slots(&self) -> bool {
+        match &self.storage {
+            MapStorage::Shaped { .. } => false,
+            MapStorage::General(g) => !g.slots.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub fn storage(&self) -> &MapStorage {
+        &self.storage
+    }
+
+    #[inline]
+    pub fn namespace_name(&self) -> Option<&str> {
+        self.cold
+            .as_deref()
+            .and_then(|c| c.namespace_name.as_deref())
+    }
+
+    #[inline]
+    pub fn cloned_frozen(&self) -> super::FxHashSet<super::MapKey> {
+        self.cold
+            .as_deref()
+            .and_then(|c| c.frozen.as_deref())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[inline]
+    pub fn has_frozen(&self) -> bool {
+        self.cold.as_deref().is_some_and(|c| c.frozen.is_some())
+    }
+
+    #[inline]
+    pub fn get_value_at(&self, i: usize) -> Option<&Value> {
+        match &self.storage {
+            MapStorage::Shaped { values, .. } => values.get(i),
+            MapStorage::General(g) => g.entries.get(i).map(|(_, v)| v),
+        }
+    }
+
+    #[inline]
+    pub fn get_value_at_mut(&mut self, i: usize) -> Option<&mut Value> {
+        match &mut self.storage {
+            MapStorage::Shaped { values, .. } => values.get_mut(i),
+            MapStorage::General(g) => g.entries.get_mut(i).map(|(_, v)| v),
+        }
+    }
+
+    #[inline]
+    pub fn key_eq_at(&self, i: usize, k: &super::MapKey) -> bool {
+        match &self.storage {
+            MapStorage::Shaped { shape, .. } => match (shape.keys.get(i), k) {
+                (Some(sk), super::MapKey::Str(target)) => sk.as_bytes() == target.as_bytes(),
+                _ => false,
+            },
+            MapStorage::General(g) => g.entries.get(i).is_some_and(|(ek, _)| ek == k),
+        }
+    }
+
+    #[inline]
+    pub fn key_str_eq_at(&self, i: usize, s: &str) -> bool {
+        match &self.storage {
+            MapStorage::Shaped { shape, .. } => shape
+                .keys
+                .get(i)
+                .is_some_and(|sk| sk.as_bytes() == s.as_bytes()),
+            MapStorage::General(g) => g.entries.get(i).is_some_and(
+                |(ek, _)| matches!(ek, super::MapKey::Str(ks) if ks.as_bytes() == s.as_bytes()),
+            ),
+        }
+    }
+
+    #[inline]
+    pub fn iter_entries(&self) -> MapEntriesIter<'_> {
+        match &self.storage {
+            MapStorage::Shaped { shape, values } => MapEntriesIter::Shaped {
+                keys: &shape.keys,
+                values,
+                pos: 0,
+            },
+            MapStorage::General(g) => MapEntriesIter::General {
+                entries: &g.entries,
+                pos: 0,
+            },
+        }
+    }
+
+    #[inline]
+    pub fn iter_values(&self) -> MapValuesIter<'_> {
+        match &self.storage {
+            MapStorage::Shaped { values, .. } => MapValuesIter::Shaped(values.iter()),
+            MapStorage::General(g) => MapValuesIter::General(g.entries.iter()),
+        }
+    }
+
+    #[inline]
+    pub fn clone_entries(&self) -> Vec<(super::MapKey, Value)> {
+        match &self.storage {
+            MapStorage::Shaped { shape, values } => shape
+                .keys
+                .iter()
+                .cloned()
+                .map(super::MapKey::Str)
+                .zip(values.iter().cloned())
+                .collect(),
+            MapStorage::General(g) => g.entries.clone(),
+        }
+    }
+
+    #[inline]
+    pub fn clone_values(&self) -> Vec<Value> {
+        match &self.storage {
+            MapStorage::Shaped { values, .. } => values.clone(),
+            MapStorage::General(g) => g.entries.iter().map(|(_, v)| v.clone()).collect(),
+        }
+    }
+
+    #[inline]
+    pub fn has_non_scalar_values(&self) -> bool {
+        self.iter_values().any(|v| !is_non_recursive_scalar(v))
+    }
+
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        let cold_bytes = self
+            .cold
+            .as_deref()
+            .map(|c| {
+                std::mem::size_of::<MapColdMeta>()
+                    + c.dense_sso_i64
+                        .as_ref()
+                        .map_or(0, |v| v.capacity() * std::mem::size_of::<DenseSsoI64Slot>())
+            })
+            .unwrap_or(0);
+        let stor_bytes = match &self.storage {
+            MapStorage::Shaped { values, .. } => values.capacity() * std::mem::size_of::<Value>(),
+            MapStorage::General(g) => {
+                std::mem::size_of::<GeneralMapStorage>()
+                    + g.entries.capacity() * std::mem::size_of::<(super::MapKey, Value)>()
+                    + g.slots.capacity() * std::mem::size_of::<(u32, u32)>()
+            }
+        };
+        cold_bytes + stor_bytes
+    }
+
+    pub(crate) fn take_values_for_drop(&mut self, out: &mut Vec<Value>) {
+        match &mut self.storage {
+            MapStorage::Shaped { values, .. } => {
+                out.extend(std::mem::take(values));
+            }
+            MapStorage::General(g) => {
+                out.extend(std::mem::take(&mut g.entries).into_iter().map(|(_, v)| v));
+            }
+        }
+    }
+
+    pub fn gc_clear_entries(&mut self) {
+        if let Some(ref mut cold) = self.cold {
+            cold.dense_sso_i64 = None;
+        }
+        match &mut self.storage {
+            MapStorage::Shaped { shape, values } => {
+                values.clear();
+                *shape = root_map_shape();
+            }
+            MapStorage::General(g) => {
+                g.entries.clear();
+                g.slots.clear();
+            }
+        }
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn reset_from_entries(&mut self, entries: Vec<(super::MapKey, Value)>) {
+        self.storage = Self::build_storage(entries);
+        if let Some(ref mut cold) = self.cold {
+            cold.dense_sso_i64 = None;
+            cold.frozen = None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Re-synchronize internal index structures and bump `generation` after
+    /// external in-place mutation.
+    pub fn sync_index(&mut self) {
+        if let Some(ref mut cold) = self.cold {
+            cold.dense_sso_i64 = None;
+            cold.frozen = None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        if let MapStorage::General(g) = &mut self.storage {
+            if g.entries.len() <= SMALL_MAP_MAX {
+                g.slots.clear();
+                for (i, (k, _)) in g.entries.iter().enumerate() {
+                    g.small_tags[i] = map_tag(super::fx_hash_map_key(k));
+                }
+            } else {
+                g.rebuild_slots();
+            }
+        }
+    }
+
+    fn demote_to_general(&mut self) -> &mut GeneralMapStorage {
+        if !matches!(self.storage, MapStorage::General(_)) {
+            let old = std::mem::replace(
+                &mut self.storage,
+                MapStorage::Shaped {
+                    shape: root_map_shape(),
+                    values: Vec::new(),
+                },
+            );
+            let gen = match old {
+                MapStorage::Shaped { shape, values } => {
+                    Box::new(GeneralMapStorage::from_shape_and_values(&shape, values))
+                }
+                MapStorage::General(g) => g,
+            };
+            self.storage = MapStorage::General(gen);
+        }
+        match &mut self.storage {
+            MapStorage::General(g) => g,
+            _ => unreachable!(),
+        }
+    }
+
+    fn try_demote_to_general(&mut self, extra: usize) -> Result<&mut GeneralMapStorage, String> {
+        if !matches!(self.storage, MapStorage::General(_)) {
+            let cur_len = self.len();
+            let new_len = cur_len
+                .checked_add(extra)
+                .ok_or_else(|| "out of memory: map size overflow".to_string())?;
+            let entry_bytes = new_len
+                .checked_mul(std::mem::size_of::<(super::MapKey, Value)>())
+                .ok_or_else(|| "out of memory: map allocation overflow".to_string())?;
+            crate::budget::check_alloc_fast(
+                entry_bytes.saturating_add(std::mem::size_of::<GeneralMapStorage>()),
+            )?;
+            let mut vec = Vec::new();
+            vec.try_reserve(new_len)
+                .map_err(|_| "out of memory: map allocation failed".to_string())?;
+            let old = std::mem::replace(
+                &mut self.storage,
+                MapStorage::Shaped {
+                    shape: root_map_shape(),
+                    values: Vec::new(),
+                },
+            );
+            let small_tags = match old {
+                MapStorage::Shaped { shape, values } => {
+                    vec.extend(
+                        shape
+                            .keys
+                            .iter()
+                            .cloned()
+                            .map(super::MapKey::Str)
+                            .zip(values),
+                    );
+                    shape.small_tags
+                }
+                MapStorage::General(g) => {
+                    self.storage = MapStorage::General(g);
+                    return match &mut self.storage {
+                        MapStorage::General(g) => Ok(g),
+                        _ => unreachable!(),
+                    };
+                }
+            };
+            self.storage = MapStorage::General(Box::new(GeneralMapStorage {
+                entries: vec,
+                small_tags,
+                slots: Vec::new(),
+            }));
+        } else if extra > 0 {
+            if let MapStorage::General(ref mut g) = self.storage {
+                if g.entries.len() == g.entries.capacity() {
+                    g.try_reserve_entries(extra)?;
+                }
+            }
+        }
+        match &mut self.storage {
+            MapStorage::General(g) => Ok(g),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub fn needs_track_for(&mut self, v: &Value) -> bool {
+        if !self.gc_tracked
+            && (!is_non_recursive_scalar(v)
+                || (self.len() >= 256 && crate::budget::active_mem_cap_mb() > 0))
+        {
+            self.gc_tracked = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Insert or update a parsed string-keyed entry while populating a freshly checked-out map.
+    #[inline]
+    pub fn set_parsed_str_entry(&mut self, key: super::KeyStr, tag: u8, value: Value) {
+        let h = super::fxhash::fx_hash_bytes(key.as_bytes());
+        match &mut self.storage {
+            MapStorage::Shaped { shape, values } => {
+                if let Some(idx) = shape.find_str_bytes_with_hash(key.as_bytes(), h) {
+                    values[idx] = value;
+                    return;
+                }
+                if values.len() < SMALL_MAP_MAX {
+                    if let Some(next) = shape.transition(key.clone(), h) {
+                        *shape = next;
+                        values.push(value);
+                        return;
+                    }
+                }
+                let g = self.demote_to_general();
+                let mk = super::MapKey::Str(key);
+                if g.entries.len() == SMALL_MAP_MAX {
+                    g.entries.push((mk, value));
+                    g.rebuild_slots();
+                } else {
+                    g.set_key(mk, value);
+                }
+            }
+            MapStorage::General(g) => {
+                let len = g.entries.len();
+                if len <= SMALL_MAP_MAX {
+                    for i in 0..len {
+                        if g.small_tags[i] == tag {
+                            if let super::MapKey::Str(existing) = &g.entries[i].0 {
+                                if existing == &key {
+                                    g.entries[i].1 = value;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if len < SMALL_MAP_MAX {
+                        g.small_tags[len] = tag;
+                    }
+                    g.entries.push((super::MapKey::Str(key), value));
+                    return;
+                }
+                let mk = super::MapKey::Str(key);
+                if let Some(pos) = g.entries.iter().position(|(k, _)| k == &mk) {
+                    g.entries[pos].1 = value;
+                } else {
+                    g.entries.push((mk, value));
+                }
+            }
+        }
+    }
+
+    /// Fast path for `set_parsed_str_entry` using a per-object 64-bit `(tag & 63)` bloom mask
+    /// to skip duplicate-key checks when keys have distinct tag bits.
+    #[inline]
+    pub fn set_parsed_str_entry_masked(
+        &mut self,
+        key: super::KeyStr,
+        tag: u8,
+        value: Value,
+        seen_mask: &mut u64,
+    ) {
+        let bit = 1u64 << (tag & 63);
+        if let MapStorage::Shaped { shape, values } = &mut self.storage {
+            if values.len() < SMALL_MAP_MAX && (*seen_mask & bit) == 0 {
+                *seen_mask |= bit;
+                let h = super::fxhash::fx_hash_bytes(key.as_bytes());
+                if let Some(next) = shape.transition(key.clone(), h) {
+                    *shape = next;
+                    values.push(value);
+                    return;
+                }
+            }
+        } else if let MapStorage::General(g) = &mut self.storage {
+            let len = g.entries.len();
+            if len < SMALL_MAP_MAX && (*seen_mask & bit) == 0 {
+                *seen_mask |= bit;
+                g.small_tags[len] = tag;
+                g.entries.push((super::MapKey::Str(key), value));
+                return;
+            }
+        }
+        self.set_parsed_str_entry(key, tag, value);
+    }
+
+    /// Finalize open-addressed index when a parsed map exceeded `SMALL_MAP_MAX`.
+    #[inline]
+    pub fn finalize_parsed(&mut self) {
+        if let Some(ref mut cold) = self.cold {
+            cold.dense_sso_i64 = None;
+        }
+        if let MapStorage::General(g) = &mut self.storage {
+            if g.entries.len() > SMALL_MAP_MAX {
+                g.rebuild_slots();
+            }
+        }
+    }
+
+    /// Invalidate cached dense views and bump generation. Called on every
+    /// value or structural mutation.
+    #[inline]
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(ref mut cold) = self.cold {
+            cold.dense_sso_i64 = None;
+        }
+    }
+
+    /// Build or return an open-addressed table for `<= 15`-byte string keys -> `i64`
+    /// values, returning `(slots_ptr, mask)`. Returns `None` if any entry has a
+    /// non-string key, key length `> 15`, or non-int value.
+    pub fn ensure_dense_sso_i64(&mut self) -> Option<(*const DenseSsoI64Slot, usize)> {
+        let needs_build = self
+            .cold
+            .as_deref()
+            .and_then(|c| c.dense_sso_i64.as_ref())
+            .is_none();
+        if needs_build {
+            for (k, v) in self.iter_entries() {
+                let MapKeyRef::Str(ks) = k else {
+                    return None;
+                };
+                if ks.as_bytes().len() > 15 || !matches!(v, Value::Int(_)) {
+                    return None;
+                }
+            }
+            let cap = (self.len().saturating_mul(2)).next_power_of_two().max(8);
+            let mask = cap - 1;
+            let mut slots = vec![
+                DenseSsoI64Slot {
+                    tag: 0,
+                    payload: 0,
+                    val: 0,
+                };
+                cap
+            ];
+            for (k, v) in self.iter_entries() {
+                let (MapKeyRef::Str(ks), Value::Int(n)) = (k, v) else {
+                    unreachable!("validated all entries above");
+                };
+                let v2 = crate::value::ValueV2::from_sso_bytes(ks.as_bytes());
+                let h = (v2.tag ^ v2.payload).wrapping_mul(0x517c_c1b7_2722_0a95);
+                let mut pos = (((h >> 32) ^ h) as usize) & mask;
+                loop {
+                    let s = &mut slots[pos];
+                    if s.tag == 0 || (s.tag == v2.tag && s.payload == v2.payload) {
+                        *s = DenseSsoI64Slot {
+                            tag: v2.tag,
+                            payload: v2.payload,
+                            val: *n,
+                        };
+                        break;
+                    }
+                    pos = (pos + 1) & mask;
+                }
+            }
+            self.cold.get_or_insert_with(Default::default).dense_sso_i64 = Some(slots);
+        }
+        self.cold
+            .as_deref()
+            .and_then(|c| c.dense_sso_i64.as_ref())
+            .map(|v| (v.as_ptr(), v.len() - 1))
+    }
+
+    /// Build a **module namespace**: the exported names of an imported module.
+    pub fn namespace(
+        entries: Vec<(super::MapKey, Value)>,
+        frozen: super::FxHashSet<super::MapKey>,
+    ) -> MapData {
+        Self::named_namespace(None, entries, frozen)
+    }
+
+    /// Build a **module namespace** carrying its import alias name for clearer
+    /// missing-member diagnostics (`module '<name>' has no public function …`, LB-25).
+    pub fn named_namespace(
+        name: Option<String>,
+        entries: Vec<(super::MapKey, Value)>,
+        frozen: super::FxHashSet<super::MapKey>,
+    ) -> MapData {
+        let mut m = MapData::from_entries(entries);
+        m.namespace = true;
+        let frozen_box = if frozen.is_empty() {
+            None
+        } else {
+            Some(Box::new(frozen))
+        };
+        if name.is_some() || frozen_box.is_some() {
+            m.cold = Some(Box::new(MapColdMeta {
+                namespace_name: name,
+                frozen: frozen_box,
+                dense_sso_i64: None,
+            }));
+        }
+        m
+    }
+
+    /// Whether a key may not be rebound (a `public const` export).
+    #[inline]
+    pub fn is_frozen(&self, k: &super::MapKey) -> bool {
+        self.cold
+            .as_deref()
+            .and_then(|c| c.frozen.as_ref())
+            .is_some_and(|f| f.contains(k))
+    }
+
+    /// The error a mutation of this map must produce, or `None` when the
+    /// mutation is allowed.
+    pub fn mutation_error(&self, k: Option<&super::MapKey>, what: &str) -> Option<String> {
+        if self.enum_variant {
+            return Some(match k {
+                Some(k) => format!(
+                    "enum variant is immutable: cannot {} '{}'",
+                    what,
+                    k.display()
+                ),
+                None => "enum variant is immutable".to_string(),
+            });
+        }
+        if !self.namespace {
+            return None;
+        }
+        match k {
+            Some(k) if self.is_frozen(k) => Some(format!(
+                "cannot assign to constant '{}' (it is a public const of the module)",
+                k.display()
+            )),
+            Some(_) => Some(format!(
+                "module namespace is read-only: cannot {} '{}'",
+                what,
+                k.map(|k| k.display()).unwrap_or_default()
+            )),
+            None => Some("module namespace is read-only".to_string()),
+        }
+    }
+
+    #[inline]
+    pub fn find(&self, k: &super::MapKey) -> Option<usize> {
+        match &self.storage {
+            MapStorage::Shaped { shape, .. } => match k {
+                super::MapKey::Str(s) => {
+                    let h = super::fxhash::fx_hash_bytes(s.as_bytes());
+                    shape.find_str_bytes_with_hash(s.as_bytes(), h)
+                }
+                _ => None,
+            },
+            MapStorage::General(g) => g.find(k),
+        }
+    }
+
+    /// Zero-allocation lookup for raw UTF-8 key bytes returning a direct value borrow.
+    #[inline(always)]
+    pub fn get_str_bytes_with_hash(&self, s: &[u8], h: u64) -> Option<&Value> {
+        match &self.storage {
+            MapStorage::Shaped { shape, values } => {
+                let idx = shape.find_str_bytes_with_hash(s, h)?;
+                values.get(idx)
+            }
+            MapStorage::General(g) => g.get_str_bytes_with_hash(s, h),
+        }
+    }
+
+    #[inline]
+    pub fn get_str_with_hash(&self, s: &str, h: u64) -> Option<&Value> {
+        self.get_str_bytes_with_hash(s.as_bytes(), h)
+    }
+
+    #[inline]
+    pub fn get_str_bytes(&self, s: &[u8]) -> Option<&Value> {
+        self.get_str_bytes_with_hash(s, super::fxhash::fx_hash_bytes(s))
+    }
+
+    #[inline]
+    pub fn get_str(&self, s: &str) -> Option<&Value> {
+        self.get_str_bytes(s.as_bytes())
+    }
+
+    /// Zero-allocation lookup for string keys using a caller-provided hash.
+    #[inline]
+    pub fn find_str_with_hash(&self, s: &str, h: u64) -> Option<usize> {
+        self.find_str_bytes_with_hash(s.as_bytes(), h)
+    }
+
+    /// Zero-allocation lookup for raw UTF-8 key bytes using a caller-provided hash.
+    #[inline]
+    pub fn find_str_bytes_with_hash(&self, s: &[u8], h: u64) -> Option<usize> {
+        match &self.storage {
+            MapStorage::Shaped { shape, .. } => shape.find_str_bytes_with_hash(s, h),
+            MapStorage::General(g) => g.find_str_bytes_with_hash(s, h),
+        }
+    }
+
+    /// Zero-allocation lookup for string keys (Track 3 RT-3).
+    #[inline]
+    pub fn find_str(&self, s: &str) -> Option<usize> {
+        self.find_str_bytes(s.as_bytes())
+    }
+
+    /// Zero-allocation lookup for raw UTF-8 key bytes.
+    #[inline]
+    pub fn find_str_bytes(&self, s: &[u8]) -> Option<usize> {
+        self.find_str_bytes_with_hash(s, super::fxhash::fx_hash_bytes(s))
+    }
+
+    /// Zero-allocation lookup for integer keys using `fx_hash_i64`.
+    #[inline]
+    pub fn find_int(&self, k: i64) -> Option<usize> {
+        match &self.storage {
+            MapStorage::Shaped { .. } => None,
+            MapStorage::General(g) => g.find_int(k),
+        }
+    }
+
+    #[inline]
+    pub fn get_int(&self, k: i64) -> Option<&Value> {
+        match &self.storage {
+            MapStorage::Shaped { .. } => None,
+            MapStorage::General(g) => g.find_int(k).map(|i| &g.entries[i].1),
+        }
+    }
+
+    pub(crate) fn clear_for_pool(&mut self, out: &mut Vec<Value>) -> bool {
+        if self.gc_tracked || self.namespace || self.has_frozen() {
+            return false;
+        }
+        let cap_ok = match &self.storage {
+            MapStorage::Shaped { values, .. } => values.capacity() <= 32,
+            MapStorage::General(g) => g.entries.capacity() <= 32,
+        };
+        if !cap_ok {
+            return false;
+        }
+        match &mut self.storage {
+            MapStorage::Shaped { shape, values } => {
+                if values.iter().all(is_non_recursive_scalar) {
+                    values.clear();
+                } else {
+                    for v in values.drain(..) {
+                        if !is_non_recursive_scalar(&v) {
+                            out.push(v);
+                        }
+                    }
+                }
+                *shape = root_map_shape();
+            }
+            MapStorage::General(g) => {
+                for (_, v) in g.entries.drain(..) {
+                    if !is_non_recursive_scalar(&v) {
+                        out.push(v);
+                    }
+                }
+                self.storage = MapStorage::Shaped {
+                    shape: root_map_shape(),
+                    values: Vec::with_capacity(4),
+                };
+            }
+        }
+        self.cold = None;
+        self.enum_variant = false;
+        self.generation = 0;
+        true
+    }
+
+    /// Reserve capacity for `extra` additional map entries under configured
+    /// memory/allocation caps.
+    #[inline]
+    pub fn try_reserve_entries(&mut self, extra: usize) -> Result<(), String> {
+        match &mut self.storage {
+            MapStorage::Shaped { values, .. } => try_reserve_values(values, extra),
+            MapStorage::General(g) => g.try_reserve_entries(extra),
+        }
+    }
+
+    /// Insert or update `(k, val)` while enforcing memory/allocation caps on growth.
+    #[inline]
+    pub fn try_set_int(&mut self, k: i64, val: Value) -> Result<(), String> {
+        self.try_set_key(super::MapKey::Int(k), val)
+    }
+
+    /// Insert or update a string key `(s, val)` without interning on update hits.
+    #[inline]
+    pub fn try_set_str_fast(&mut self, s: &str, val: Value) -> Result<(), String> {
+        let h = super::fxhash::fx_hash_str(s);
+        let raw = s.as_bytes();
+        match &mut self.storage {
+            MapStorage::Shaped { shape, values } => {
+                if let Some(i) = shape.find_str_bytes_with_hash(raw, h) {
+                    self.generation = self.generation.wrapping_add(1);
+                    if let Some(ref mut cold) = self.cold {
+                        cold.dense_sso_i64 = None;
+                    }
+                    values[i] = val;
+                    return Ok(());
+                }
+                if values.len() < SMALL_MAP_MAX {
+                    try_reserve_values(values, 1)?;
+                    let ks = super::intern_key_with_hash(s, h);
+                    if let Some(next) = shape.transition(ks, h) {
+                        *shape = next;
+                        values.push(val);
+                        self.bump_generation();
+                        return Ok(());
+                    }
+                }
+                let g = self.try_demote_to_general(1)?;
+                g.try_set_str_fast(s, h, val)?;
+                self.bump_generation();
+                Ok(())
+            }
+            MapStorage::General(g) => {
+                g.try_set_str_fast(s, h, val)?;
+                self.bump_generation();
+                Ok(())
+            }
+        }
+    }
+
+    /// Insert or update `(k, val)` while enforcing memory/allocation caps on growth.
+    #[inline]
+    pub fn try_set_key(&mut self, k: super::MapKey, val: Value) -> Result<(), String> {
+        match k {
+            super::MapKey::Str(ks) => {
+                let h = super::fxhash::fx_hash_bytes(ks.as_bytes());
+                match &mut self.storage {
+                    MapStorage::Shaped { shape, values } => {
+                        if let Some(i) = shape.find_str_bytes_with_hash(ks.as_bytes(), h) {
+                            self.generation = self.generation.wrapping_add(1);
+                            if let Some(ref mut cold) = self.cold {
+                                cold.dense_sso_i64 = None;
+                            }
+                            values[i] = val;
+                            return Ok(());
+                        }
+                        if values.len() < SMALL_MAP_MAX {
+                            try_reserve_values(values, 1)?;
+                            if let Some(next) = shape.transition(ks.clone(), h) {
+                                *shape = next;
+                                values.push(val);
+                                self.bump_generation();
+                                return Ok(());
+                            }
+                        }
+                        let g = self.try_demote_to_general(1)?;
+                        g.try_set_key(super::MapKey::Str(ks), val)?;
+                        self.bump_generation();
+                        Ok(())
+                    }
+                    MapStorage::General(g) => {
+                        g.try_set_key(super::MapKey::Str(ks), val)?;
+                        self.bump_generation();
+                        Ok(())
+                    }
+                }
+            }
+            other => {
+                let g = self.try_demote_to_general(1)?;
+                g.try_set_key(other, val)?;
+                self.bump_generation();
+                Ok(())
+            }
+        }
+    }
+
+    #[inline]
+    pub fn set_key(&mut self, k: super::MapKey, val: Value) {
+        self.bump_generation();
+        match k {
+            super::MapKey::Str(ks) => {
+                let h = super::fxhash::fx_hash_bytes(ks.as_bytes());
+                match &mut self.storage {
+                    MapStorage::Shaped { shape, values } => {
+                        if let Some(i) = shape.find_str_bytes_with_hash(ks.as_bytes(), h) {
+                            values[i] = val;
+                            return;
+                        }
+                        if values.len() < SMALL_MAP_MAX {
+                            if let Some(next) = shape.transition(ks.clone(), h) {
+                                *shape = next;
+                                values.push(val);
+                                return;
+                            }
+                        }
+                        let g = self.demote_to_general();
+                        g.set_key(super::MapKey::Str(ks), val);
+                    }
+                    MapStorage::General(g) => {
+                        g.set_key(super::MapKey::Str(ks), val);
+                    }
+                }
+            }
+            other => {
+                let g = self.demote_to_general();
+                g.set_key(other, val);
+            }
+        }
+    }
+
+    /// Remove entry `i` (preserving insertion order of remaining entries) and
+    /// update the backing index. Demotes `Shaped` maps to `General`.
+    pub fn remove_at(&mut self, _k: &super::MapKey, i: usize) -> Value {
+        let g = self.demote_to_general();
+        let v = g.remove_at(i);
         self.bump_generation();
         v
     }
+
     pub fn method(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
         match name {
             "len" => {
                 want(name, args, 0)?;
-                Ok(Value::Int(self.entries.len() as i64))
+                Ok(Value::Int(self.len() as i64))
             }
             "is_empty" => {
                 want(name, args, 0)?;
-                Ok(Value::Bool(self.entries.is_empty()))
+                Ok(Value::Bool(self.is_empty()))
             }
             "clear" => {
                 want(name, args, 0)?;
                 if let Some(e) = self.mutation_error(None, "clear") {
                     return Err(e);
                 }
-                self.entries.clear();
-                self.slots.clear();
+                match &mut self.storage {
+                    MapStorage::Shaped { shape, values } => {
+                        values.clear();
+                        *shape = root_map_shape();
+                    }
+                    MapStorage::General(g) => {
+                        g.entries.clear();
+                        g.slots.clear();
+                    }
+                }
                 self.bump_generation();
                 Ok(Value::Null)
             }
@@ -2439,7 +4138,7 @@ impl MapData {
                 want(name, args, 1)?;
                 let k = as_key(&args[0])?;
                 match self.find(&k) {
-                    Some(i) => Ok(self.entries[i].1.clone()),
+                    Some(i) => Ok(self.get_value_at(i).unwrap().clone()),
                     None => Err(super::missing_map_key_key(&k)),
                 }
             }
@@ -2462,11 +4161,10 @@ impl MapData {
             "items" => {
                 want(name, args, 0)?;
                 Ok(Value::List(new_ref(VecData::from_items(
-                    self.entries
-                        .iter()
+                    self.iter_entries()
                         .map(|(k, v)| {
                             Value::Tuple(new_ref(crate::value::TupleData(vec![
-                                key_to_value(k),
+                                k.to_value(),
                                 v.clone(),
                             ])))
                         })
@@ -2481,19 +4179,18 @@ impl MapData {
             "keys" => {
                 want(name, args, 0)?;
                 Ok(Value::List(new_ref(VecData::from_items(
-                    self.entries.iter().map(|(k, _)| key_to_value(k)).collect(),
+                    self.iter_entries().map(|(k, _)| k.to_value()).collect(),
                 ))))
             }
             "values" => {
                 want(name, args, 0)?;
-                Ok(map_values_out(&self.entries))
+                Ok(map_values_iter_out(self.iter_values()))
             }
             "clone" => {
                 want(name, args, 0)?;
                 let mut cloned = MapData::from_entries(
-                    self.entries
-                        .iter()
-                        .map(|(k, v)| (k.clone(), deep_clone(v)))
+                    self.iter_entries()
+                        .map(|(k, v)| (k.to_owned_key(), deep_clone(v)))
                         .collect(),
                 );
                 cloned.enum_variant = self.enum_variant;
@@ -2516,9 +4213,9 @@ impl MapData {
                     Value::Str(s) => s.as_ref(),
                     _ => return Ok(Value::Bool(false)),
                 };
-                let matched = self.find_str("__tag").is_some_and(
-                    |i| matches!(&self.entries[i].1, Value::Str(t) if t.as_ref() == expected),
-                );
+                let matched = self.find_str("__tag").is_some_and(|i| {
+                    matches!(self.get_value_at(i), Some(Value::Str(t)) if t.as_ref() == expected)
+                });
                 Ok(Value::Bool(matched))
             }
             _ => Err(unknown(name, "map")),
@@ -2547,14 +4244,16 @@ pub fn is_builtin_map_method(name: &str) -> bool {
     )
 }
 
-/// `map.values()` list built from an entries snapshot. Method dispatch used to
-/// run this `deep_clone` loop while the map's mutex was held; a map containing
-/// itself as a value re-locked it and hung (audit F3/p05). Callers snapshot
-/// `entries` under the lock and build the result here without it.
-pub fn map_values_out(entries: &[(super::MapKey, Value)]) -> Value {
+/// `map.values()` list built from a values slice snapshot (used after unlocking `MapData`).
+pub fn map_values_slice_out(values: &[Value]) -> Value {
     Value::List(new_ref(VecData::from_items(
-        entries.iter().map(|(_, v)| deep_clone(v)).collect(),
+        values.iter().map(deep_clone).collect(),
     )))
+}
+
+#[inline]
+fn map_values_iter_out<'a>(it: MapValuesIter<'a>) -> Value {
+    Value::List(new_ref(VecData::from_items(it.map(deep_clone).collect())))
 }
 
 pub(crate) const MAP_POOL_CAP: usize = 4096;
@@ -2621,11 +4320,13 @@ pub fn clear_thread_local_pools() {
     let _ = MAP_POOL.try_with(|cell| {
         if let Ok(mut pool) = cell.try_borrow_mut() {
             pool.clear();
+            pool.shrink_to_fit();
         }
     });
     let _ = LIST_POOL.try_with(|cell| {
         if let Ok(mut pool) = cell.try_borrow_mut() {
             pool.clear();
+            pool.shrink_to_fit();
         }
     });
 }
@@ -2652,25 +4353,48 @@ pub fn recycle_aborted_map_arc(
     if let Some(fm) = std::sync::Arc::get_mut(&mut arc) {
         let d = fm.get_mut().unwrap_or_else(|e| e.into_inner());
         let mut work = Vec::new();
-        if !d.entries.iter().all(|(_, v)| is_non_recursive_scalar(v)) {
-            for (_, v) in d.entries.drain(..) {
-                if !is_non_recursive_scalar(&v) {
-                    work.push(v);
+        match &mut d.storage {
+            MapStorage::Shaped { shape, values } => {
+                if !values.iter().all(is_non_recursive_scalar) {
+                    for v in values.drain(..) {
+                        if !is_non_recursive_scalar(&v) {
+                            work.push(v);
+                        }
+                    }
+                } else {
+                    values.clear();
+                }
+                *shape = root_map_shape();
+                can_push = values.capacity() <= 32;
+            }
+            MapStorage::General(g) => {
+                if !g.entries.iter().all(|(_, v)| is_non_recursive_scalar(v)) {
+                    for (_, v) in g.entries.drain(..) {
+                        if !is_non_recursive_scalar(&v) {
+                            work.push(v);
+                        }
+                    }
+                } else {
+                    g.entries.clear();
+                }
+                can_push = g.entries.capacity() <= 32;
+                if can_push {
+                    d.storage = MapStorage::Shaped {
+                        shape: root_map_shape(),
+                        values: Vec::with_capacity(4),
+                    };
                 }
             }
-        } else {
-            d.entries.clear();
         }
         if !work.is_empty() {
             super::drop_iteratively(work);
         }
-        d.slots.clear();
-        d.dense_sso_i64 = None;
+        d.cold = None;
         d.namespace = false;
+        d.enum_variant = false;
         d.gc_tracked = false;
-        d.frozen = None;
         d.generation = 0;
-        can_push = d.entries.capacity() <= 32 && pool.len() < effective_map_pool_cap();
+        can_push = can_push && pool.len() < effective_map_pool_cap();
         if can_push {
             fm.reset_owner_tid();
         }
@@ -2685,9 +4409,8 @@ pub fn recycle_aborted_map_arc(
 pub fn pop_pooled_list_arc(
     pool: &mut Vec<crate::value::Ref<VecData>>,
 ) -> crate::value::Ref<VecData> {
-    pool.pop().unwrap_or_else(|| {
-        crate::value::new_untracked_ref(VecData::from_items_untracked(Vec::with_capacity(8)))
-    })
+    pool.pop()
+        .unwrap_or_else(|| crate::value::new_untracked_ref(VecData::new_untracked()))
 }
 
 /// Discard partial items on a failed pooled-list parse and return `arc` to `pool` if eligible.
@@ -2699,23 +4422,14 @@ pub fn recycle_aborted_list_arc(
     if let Some(fm) = std::sync::Arc::get_mut(&mut arc) {
         let d = fm.get_mut().unwrap_or_else(|e| e.into_inner());
         let mut work = Vec::new();
-        if !d.items.iter().all(is_non_recursive_scalar) {
-            for v in d.items.drain(..) {
-                if !is_non_recursive_scalar(&v) {
-                    work.push(v);
-                }
-            }
-        } else {
-            d.items.clear();
-        }
+        can_push = d.clear_for_pool(&mut work);
         if !work.is_empty() {
             super::drop_iteratively(work);
         }
-        d.gen = 0;
-        d.dense_i64 = None;
-        d.dense_f64 = None;
         d.gc_tracked = false;
-        can_push = d.items.capacity() <= 4096 && pool.len() < effective_list_pool_cap();
+        if can_push {
+            can_push = pool.len() < effective_list_pool_cap();
+        }
         if can_push {
             fm.reset_owner_tid();
         }
@@ -2774,7 +4488,14 @@ pub fn checkout_pooled_map() -> (crate::value::Ref<MapData>, Vec<(super::MapKey,
         if let Some(fm) = std::sync::Arc::get_mut(&mut arc) {
             fm.reset_owner_tid();
             let d = fm.get_mut().unwrap_or_else(|e| e.into_inner());
-            let entries = std::mem::take(&mut d.entries);
+            let entries = match &mut d.storage {
+                MapStorage::General(g) => std::mem::take(&mut g.entries),
+                MapStorage::Shaped { .. } => Vec::with_capacity(4),
+            };
+            d.storage = MapStorage::Shaped {
+                shape: root_map_shape(),
+                values: Vec::new(),
+            };
             return (arc, entries);
         }
     }
@@ -2794,19 +4515,10 @@ pub fn commit_pooled_map(
     entries: Vec<(super::MapKey, Value)>,
     small_tags: [u8; SMALL_MAP_MAX],
 ) -> Value {
+    let _ = small_tags;
     if let Some(fm) = std::sync::Arc::get_mut(&mut arc) {
         let d = fm.get_mut().unwrap_or_else(|e| e.into_inner());
-        d.entries = entries;
-        d.small_tags = small_tags;
-        d.slots.clear();
-        d.dense_sso_i64 = None;
-        d.namespace = false;
-        d.gc_tracked = false;
-        d.frozen = None;
-        d.generation = 0;
-        if d.entries.len() > SMALL_MAP_MAX {
-            d.rebuild_slots();
-        }
+        *d = MapData::from_entries_untracked(entries, small_tags);
         return Value::Map(arc);
     }
     Value::Map(crate::value::new_untracked_ref(
@@ -2836,12 +4548,14 @@ pub fn return_pooled_map(
         if let Some(fm) = std::sync::Arc::get_mut(&mut arc) {
             fm.reset_owner_tid();
             let d = fm.get_mut().unwrap_or_else(|e| e.into_inner());
-            d.entries = entries;
-            d.slots.clear();
-            d.dense_sso_i64 = None;
+            d.storage = MapStorage::Shaped {
+                shape: root_map_shape(),
+                values: Vec::with_capacity(entries.capacity().min(SMALL_MAP_MAX)),
+            };
+            d.cold = None;
             d.namespace = false;
+            d.enum_variant = false;
             d.gc_tracked = false;
-            d.frozen = None;
             d.generation = 0;
             push_pooled_map(arc);
         }
@@ -2859,12 +4573,17 @@ pub fn checkout_pooled_list() -> (crate::value::Ref<VecData>, Vec<Value>) {
         if let Some(fm) = std::sync::Arc::get_mut(&mut arc) {
             fm.reset_owner_tid();
             let d = fm.get_mut().unwrap_or_else(|e| e.into_inner());
-            let items = std::mem::take(&mut d.items);
+            let items = if let VecStorage::Any(ref mut v) = d.storage {
+                std::mem::take(v)
+            } else {
+                Vec::with_capacity(8)
+            };
+            d.storage = VecStorage::Empty;
             return (arc, items);
         }
     }
     (
-        crate::value::new_untracked_ref(VecData::from_items_untracked(Vec::new())),
+        crate::value::new_untracked_ref(VecData::new_untracked()),
         Vec::with_capacity(8),
     )
 }
@@ -2874,10 +4593,9 @@ pub fn checkout_pooled_list() -> (crate::value::Ref<VecData>, Vec<Value>) {
 pub fn commit_pooled_list(mut arc: crate::value::Ref<VecData>, items: Vec<Value>) -> Value {
     if let Some(fm) = std::sync::Arc::get_mut(&mut arc) {
         let d = fm.get_mut().unwrap_or_else(|e| e.into_inner());
-        d.items = items;
-        d.gen = 0;
-        d.dense_i64 = None;
-        d.dense_f64 = None;
+        d.storage = VecData::classify_storage(items);
+        d.shape_gen = 0;
+        d.data_gen = 0;
         d.gc_tracked = false;
         return Value::List(arc);
     }
@@ -2905,10 +4623,13 @@ pub fn return_pooled_list(mut arc: crate::value::Ref<VecData>, mut items: Vec<Va
         if let Some(fm) = std::sync::Arc::get_mut(&mut arc) {
             fm.reset_owner_tid();
             let d = fm.get_mut().unwrap_or_else(|e| e.into_inner());
-            d.items = items;
-            d.gen = 0;
-            d.dense_i64 = None;
-            d.dense_f64 = None;
+            d.storage = if items.capacity() > 0 {
+                VecStorage::Any(items)
+            } else {
+                VecStorage::Empty
+            };
+            d.shape_gen = 0;
+            d.data_gen = 0;
             d.gc_tracked = false;
             push_pooled_list(arc);
         }
@@ -2931,11 +4652,15 @@ pub fn track_reachable_untracked(root: &Value) {
                         None
                     } else {
                         let children: Vec<Value> = g
-                            .as_slice()
-                            .iter()
-                            .filter(|x| !is_non_recursive_scalar(x))
-                            .cloned()
-                            .collect();
+                            .as_any_slice()
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter(|x| !is_non_recursive_scalar(x))
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         if children.is_empty() {
                             // Out-degree 0: scalar-only leaf list cannot form or hold a cycle;
                             // `needs_track_for` will promote it if a container is ever inserted.
@@ -2958,10 +4683,9 @@ pub fn track_reachable_untracked(root: &Value) {
                         None
                     } else {
                         let children: Vec<Value> = g
-                            .entries
-                            .iter()
-                            .filter(|(_, x)| !is_non_recursive_scalar(x))
-                            .map(|(_, x)| x.clone())
+                            .iter_values()
+                            .filter(|x| !is_non_recursive_scalar(x))
+                            .cloned()
                             .collect();
                         if children.is_empty() {
                             // Out-degree 0: scalar-only leaf map cannot form or hold a cycle.
@@ -3019,10 +4743,10 @@ pub fn track_if_untracked(val: &Value) {
     match val {
         Value::List(d) | Value::VecDyn(d) => {
             let needs = if let Some(g) = d.try_borrow_single_thread() {
-                !g.gc_tracked && g.as_slice().iter().any(|x| !is_non_recursive_scalar(x))
+                !g.gc_tracked && g.has_non_scalar_items()
             } else {
                 let g = crate::value::lock_ref(d);
-                !g.gc_tracked && g.as_slice().iter().any(|x| !is_non_recursive_scalar(x))
+                !g.gc_tracked && g.has_non_scalar_items()
             };
             if needs {
                 track_reachable_untracked(val);
@@ -3030,10 +4754,10 @@ pub fn track_if_untracked(val: &Value) {
         }
         Value::Map(m) => {
             let needs = if let Some(g) = m.try_borrow_single_thread() {
-                !g.gc_tracked && g.entries.iter().any(|(_, x)| !is_non_recursive_scalar(x))
+                !g.gc_tracked && g.has_non_scalar_values()
             } else {
                 let g = crate::value::lock_ref(m);
-                !g.gc_tracked && g.entries.iter().any(|(_, x)| !is_non_recursive_scalar(x))
+                !g.gc_tracked && g.has_non_scalar_values()
             };
             if needs {
                 track_reachable_untracked(val);
@@ -3904,13 +5628,63 @@ mod tests {
     }
 
     #[test]
+    fn p1_vecdata_primary_storage_density_and_transitions() {
+        let mut v = VecData::new();
+        assert!(matches!(v.storage(), VecStorage::Empty));
+        assert_eq!(v.heap_bytes(), 0);
+        assert_eq!(v.shape_generation(), 0);
+
+        v.push_item(Value::Int(10));
+        v.push_item(Value::Int(20));
+        assert!(matches!(v.storage(), VecStorage::Int(_)));
+        let cap = v.capacity();
+        assert_eq!(v.heap_bytes(), cap * std::mem::size_of::<i64>());
+        let shape_before = v.shape_generation();
+        let data_before = v.generation();
+
+        // In-place matching-type update bumps data_gen only, keeping shape_gen stable.
+        v.set_item(1, Value::Int(42));
+        assert!(matches!(v.storage(), VecStorage::Int(_)));
+        assert_eq!(v.shape_generation(), shape_before);
+        assert!(v.generation() > data_before);
+        assert_eq!(v.get_i64(1), Some(42));
+
+        // 1 == 1.0 equality semantics must still hold on VecStorage::Int.
+        assert!(matches!(
+            v.method("contains", &[Value::Float(42.0)]).unwrap(),
+            Value::Bool(true)
+        ));
+        assert!(matches!(
+            v.method("index_of", &[Value::Float(10.0)]).unwrap(),
+            Value::Int(0)
+        ));
+
+        // Mixing in a non-Int promotes to VecStorage::Any cleanly.
+        v.push_item(s("str"));
+        assert!(matches!(v.storage(), VecStorage::Any(_)));
+        assert!(v.shape_generation() > shape_before);
+        assert_eq!(v.len(), 3);
+        assert!(matches!(v.get(0), Some(Value::Int(10))));
+        assert!(matches!(v.get(1), Some(Value::Int(42))));
+        assert!(matches!(v.get(2), Some(Value::Str(ref st)) if st.as_ref() == "str"));
+
+        // Float storage transitions to Any on non-Float, and preserves empty reuse.
+        let mut f = VecData::new();
+        f.push_item(Value::Float(1.5));
+        assert!(matches!(f.storage(), VecStorage::Float(_)));
+        assert!(matches!(f.pop_item(), Some(Value::Float(x)) if x == 1.5));
+        f.push_item(Value::Int(7));
+        assert!(matches!(f.storage(), VecStorage::Int(_)));
+    }
+
+    #[test]
     fn mapdata_compact_slots_and_prehashed_find_str() {
         let mut m = MapData::from_entries(Vec::new());
         for i in 0..10 {
             let k = format!("k{i}");
             m.set_key(super::super::MapKey::Str(k.into()), Value::Int(i));
         }
-        assert!(m.slots.is_empty());
+        assert!(!m.has_hash_slots());
         assert_eq!(
             m.find_str_with_hash("k7", super::super::fx_hash_str("k7")),
             Some(7)
@@ -3924,28 +5698,121 @@ mod tests {
             let k = format!("key_long_{i}");
             m.set_key(super::super::MapKey::Str(k.into()), Value::Int(i * 10));
         }
-        assert!(!m.slots.is_empty());
+        assert!(m.has_hash_slots());
         for i in 0..10 {
             let k = format!("k{i}");
             let h = super::super::fx_hash_str(&k);
             let idx = m.find_str_with_hash(&k, h).expect("small key still found");
-            assert!(matches!(m.entries[idx].1, Value::Int(v) if v == i));
+            assert!(matches!(m.get_value_at(idx), Some(Value::Int(v)) if *v == i));
             assert_eq!(m.find(&super::super::MapKey::Str(k.into())), Some(idx));
         }
         for i in 10..64 {
             let k = format!("key_long_{i}");
             let h = super::super::fx_hash_str(&k);
             let idx = m.find_str_with_hash(&k, h).expect("large key found");
-            assert!(matches!(m.entries[idx].1, Value::Int(v) if v == i * 10));
+            assert!(matches!(m.get_value_at(idx), Some(Value::Int(v)) if *v == i * 10));
         }
         m.set_key(super::super::MapKey::Str("k3".into()), Value::Int(333));
         assert!(matches!(
-            m.entries[m.find_str("k3").unwrap()].1,
-            Value::Int(333)
+            m.get_value_at(m.find_str("k3").unwrap()),
+            Some(Value::Int(333))
         ));
         m.remove_at(&super::super::MapKey::Str("key_long_20".into()), 20);
         assert!(m.find_str("key_long_20").is_none());
         assert_eq!(m.find_str_with_hash("k999", 0), None);
+    }
+
+    #[test]
+    fn p1_mapdata_cold_meta_and_shared_shapes() {
+        assert!(std::mem::size_of::<MapData>() <= 72);
+        let root_a = MapData::from_entries(Vec::new());
+        assert_eq!(root_a.shape_id(), 1);
+        assert!(root_a.cold.is_none());
+
+        // 1. Literal, incremental insertion, and JSON-parsed maps share identical Shape IDs.
+        let lit = MapData::from_entries(vec![
+            (super::super::MapKey::Str("p1_x".into()), Value::Int(10)),
+            (super::super::MapKey::Str("p1_y".into()), Value::Int(20)),
+        ]);
+        let mut inc = MapData::from_entries(Vec::new());
+        inc.try_set_str_fast("p1_x", Value::Int(100)).unwrap();
+        inc.try_set_str_fast("p1_y", Value::Int(200)).unwrap();
+        let mut parsed = MapData::from_entries_untracked(Vec::new(), [0; SMALL_MAP_MAX]);
+        let mut seen_mask = 0u64;
+        parsed.set_parsed_str_entry_masked(
+            super::super::intern_key("p1_x"),
+            map_tag(super::super::fx_hash_str("p1_x")),
+            Value::Int(1),
+            &mut seen_mask,
+        );
+        parsed.set_parsed_str_entry_masked(
+            super::super::intern_key("p1_y"),
+            map_tag(super::super::fx_hash_str("p1_y")),
+            Value::Int(2),
+            &mut seen_mask,
+        );
+        parsed.finalize_parsed();
+
+        assert!(lit.shape_id() >= 2);
+        assert_eq!(lit.shape_id(), inc.shape_id());
+        assert_eq!(lit.shape_id(), parsed.shape_id());
+
+        // 2. Updating values bumps generation without altering shape_id.
+        let sid_before = inc.shape_id();
+        let gen_before = inc.generation;
+        inc.try_set_str_fast("p1_x", Value::Int(999)).unwrap();
+        assert_eq!(inc.shape_id(), sid_before);
+        assert!(inc.generation > gen_before);
+        assert!(matches!(inc.get_str("p1_x"), Some(Value::Int(999))));
+
+        // 3. Removal demotes to General (shape_id == 0) while preserving values.
+        let idx_x = inc.find_str("p1_x").unwrap();
+        inc.remove_at(&super::super::MapKey::Str("p1_x".into()), idx_x);
+        assert_eq!(inc.shape_id(), 0);
+        assert!(inc.find_str("p1_x").is_none());
+        assert!(matches!(inc.get_str("p1_y"), Some(Value::Int(200))));
+
+        // 4. Non-string key demotes cleanly; duplicate keys in from_entries preserve raw len.
+        let mut non_str = MapData::from_entries(vec![(
+            super::super::MapKey::Str("p1_x".into()),
+            Value::Int(1),
+        )]);
+        assert!(non_str.shape_id() >= 2);
+        non_str
+            .try_set_key(super::super::MapKey::Int(5), Value::Bool(true))
+            .unwrap();
+        assert_eq!(non_str.shape_id(), 0);
+        assert!(matches!(non_str.get_int(5), Some(Value::Bool(true))));
+
+        let dup = MapData::from_entries(vec![
+            (super::super::MapKey::Str("k".into()), Value::Int(1)),
+            (super::super::MapKey::Str("k".into()), Value::Int(2)),
+        ]);
+        assert_eq!(dup.shape_id(), 0);
+        assert_eq!(dup.len(), 2);
+        assert!(matches!(dup.get_str("k"), Some(Value::Int(2))));
+
+        // 5. Fanout above MAX_SHAPE_TRANSITIONS cleanly falls back to General.
+        let base_shape = MapData::from_entries(vec![(
+            super::super::MapKey::Str("fanout_root_key".into()),
+            Value::Int(0),
+        )])
+        .shape_id();
+        assert!(base_shape >= 2);
+        let mut overflowed = false;
+        for i in 0..(MAX_SHAPE_TRANSITIONS + 4) {
+            let mut probe = MapData::from_entries(vec![(
+                super::super::MapKey::Str("fanout_root_key".into()),
+                Value::Int(0),
+            )]);
+            probe
+                .try_set_str_fast(&format!("fanout_branch_{i}"), Value::Int(i as i64))
+                .unwrap();
+            if probe.shape_id() == 0 {
+                overflowed = true;
+            }
+        }
+        assert!(overflowed);
     }
 
     #[test]
@@ -4023,7 +5890,7 @@ mod tests {
             .is_some());
         return_pooled_map(committed, Vec::new());
         let (rechecked, _) = checkout_pooled_map();
-        assert!(crate::value::lock_ref(&rechecked).dense_sso_i64.is_none());
+        assert!(crate::value::lock_ref(&rechecked).cold.is_none());
 
         let arc2 = crate::value::new_untracked_ref(MapData::from_entries_untracked(
             vec![(super::super::MapKey::Str("x".into()), Value::Int(7))],
@@ -4035,7 +5902,7 @@ mod tests {
         let mut pool = Vec::new();
         recycle_aborted_map_arc(&mut pool, arc2);
         let popped = pool.pop().expect("pooled map");
-        assert!(crate::value::lock_ref(&popped).dense_sso_i64.is_none());
+        assert!(crate::value::lock_ref(&popped).cold.is_none());
     }
 
     #[test]

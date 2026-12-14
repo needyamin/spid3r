@@ -1768,6 +1768,164 @@ fn find_sysroot_file(sysroot: &Path, name: &str) -> Option<PathBuf> {
     .find(|p| p.is_file())
 }
 
+/// SEC-B: Verify YamOS `libspid3r_lang.a` against `runtime-manifest.json` (SHA-256 + Ed25519).
+/// Defaults `SPID3R_RUNTIME_REQUIRE_PIN=1` for `x86_64-unknown-yamos` unless explicitly disabled.
+fn verify_yamos_runtime_manifest(lib: &Path, sysroot: &Path) -> Result<(), Diagnostic> {
+    let require_pin = match std::env::var("SPID3R_RUNTIME_REQUIRE_PIN") {
+        Ok(v) => !matches!(v.trim(), "0" | "false" | "FALSE" | "no" | "NO"),
+        Err(_) => true,
+    };
+    let manifest_path = [
+        lib.parent().map(|d| d.join("runtime-manifest.json")),
+        Some(sysroot.join("lib").join("runtime-manifest.json")),
+        Some(
+            sysroot
+                .join("usr")
+                .join("lib")
+                .join("runtime-manifest.json"),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| p.is_file());
+
+    let Some(mpath) = manifest_path else {
+        if require_pin {
+            return Err(Diagnostic::new(
+                Phase::Corrupt,
+                format!(
+                    "YamOS runtime staticlib '{}' has no signed runtime-manifest.json (SPID3R_RUNTIME_REQUIRE_PIN=1)",
+                    lib.display()
+                ),
+            ));
+        }
+        return Ok(());
+    };
+    let text = std::fs::read_to_string(&mpath).map_err(|e| {
+        Diagnostic::new(
+            Phase::Corrupt,
+            format!("cannot read runtime manifest '{}': {e}", mpath.display()),
+        )
+    })?;
+    let val = crate::stdlib::json_parse_str(&text).map_err(|e| {
+        Diagnostic::new(
+            Phase::Corrupt,
+            format!(
+                "invalid JSON in runtime manifest '{}': {e}",
+                mpath.display()
+            ),
+        )
+    })?;
+    let crate::value::Value::Map(m) = val else {
+        return Err(Diagnostic::new(
+            Phase::Corrupt,
+            format!(
+                "runtime manifest '{}' must be a JSON object",
+                mpath.display()
+            ),
+        ));
+    };
+    let get_str = |map: &crate::value::collections::MapData, key: &str| -> Option<String> {
+        let idx = map.find(&crate::value::MapKey::Str(key.into()))?;
+        match map.get_value_at(idx) {
+            Some(crate::value::Value::Str(s)) => Some(s.to_string()),
+            _ => None,
+        }
+    };
+    let guard = m.lock().unwrap();
+    let expected_sha = get_str(&guard, "staticlib_sha256")
+        .or_else(|| get_str(&guard, "sha256"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            Diagnostic::new(
+                Phase::Corrupt,
+                format!(
+                    "runtime manifest '{}' has invalid staticlib_sha256",
+                    mpath.display()
+                ),
+            )
+        })?;
+    let staticlib_name = get_str(&guard, "staticlib_name").unwrap_or_default();
+    let lib_bytes = std::fs::read(lib).map_err(|e| {
+        Diagnostic::new(
+            Phase::Corrupt,
+            format!("cannot read runtime staticlib '{}': {e}", lib.display()),
+        )
+    })?;
+    let actual_sha = crate::pkg::sha256_hex(&lib_bytes);
+    if actual_sha != expected_sha {
+        return Err(Diagnostic::new(
+            Phase::Corrupt,
+            format!(
+                "runtime staticlib integrity check failed for '{}': expected {}, got {}",
+                lib.display(),
+                expected_sha,
+                actual_sha
+            ),
+        ));
+    }
+
+    let sec_b = guard
+        .find(&crate::value::MapKey::Str("sec_b".into()))
+        .and_then(|i| guard.get_value_at(i));
+    if let Some(crate::value::Value::Map(sm)) = sec_b {
+        let sg = sm.lock().unwrap();
+        let pk_hex = get_str(&sg, "pubkey_hex")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .ok_or_else(|| {
+                Diagnostic::new(Phase::Corrupt, "runtime manifest sec_b missing pubkey_hex")
+            })?;
+        let payload = get_str(&sg, "payload").ok_or_else(|| {
+            Diagnostic::new(Phase::Corrupt, "runtime manifest sec_b missing payload")
+        })?;
+        let sig_hex = get_str(&sg, "sig_hex").ok_or_else(|| {
+            Diagnostic::new(Phase::Corrupt, "runtime manifest sec_b missing sig_hex")
+        })?;
+        let trusted_ok = match std::env::var("SPID3R_RUNTIME_TRUST_PK") {
+            Ok(v) if !v.trim().is_empty() => {
+                v.split(',').any(|k| k.trim().eq_ignore_ascii_case(&pk_hex))
+            }
+            _ => pk_hex == crate::YAMOS_RUNTIME_TRUST_PK_HEX,
+        };
+        if !trusted_ok {
+            return Err(Diagnostic::new(
+                Phase::Corrupt,
+                format!("runtime manifest signed by untrusted key {}", pk_hex),
+            ));
+        }
+        let expected_payload = format!("SPID3R-SEC-B-V1:{staticlib_name}:{expected_sha}");
+        if payload != expected_payload {
+            return Err(Diagnostic::new(
+                Phase::Corrupt,
+                "runtime manifest sec_b payload mismatch",
+            ));
+        }
+        let pk_b = crate::pkg::sha256::hex_decode(&pk_hex)
+            .filter(|b| b.len() == 32)
+            .ok_or_else(|| Diagnostic::new(Phase::Corrupt, "invalid sec_b pubkey_hex"))?;
+        let sig_b = crate::pkg::sha256::hex_decode(sig_hex.trim())
+            .filter(|b| b.len() == 64)
+            .ok_or_else(|| Diagnostic::new(Phase::Corrupt, "invalid sec_b sig_hex"))?;
+        let mut pk_arr = [0u8; 32];
+        pk_arr.copy_from_slice(&pk_b);
+        let mut sig_arr = [0u8; 64];
+        sig_arr.copy_from_slice(&sig_b);
+        if !crate::pkg::ed25519::verify(&pk_arr, payload.as_bytes(), &sig_arr) {
+            return Err(Diagnostic::new(
+                Phase::Corrupt,
+                "runtime manifest SEC-B Ed25519 signature verification failed",
+            ));
+        }
+    } else if require_pin {
+        return Err(Diagnostic::new(
+            Phase::Corrupt,
+            "runtime manifest missing SEC-B Ed25519 signature block",
+        ));
+    }
+    Ok(())
+}
+
 fn link_yamos(
     obj: &Path,
     out: &Path,
@@ -1775,6 +1933,7 @@ fn link_yamos(
     sysroot: &Path,
     opt: bool,
 ) -> Result<(), Diagnostic> {
+    verify_yamos_runtime_manifest(lib, sysroot)?;
     let linker = find_yamos_linker().ok_or_else(|| {
         err("cross-linking 'x86_64-unknown-yamos' requires 'ld.lld' (LLVM) or 'x86_64-elf-ld' on PATH (or SPID3R_YAM_LINKER)")
     })?;

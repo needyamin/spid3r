@@ -27,7 +27,6 @@ use crate::lexer::token::{Token, TokenKind};
 use crate::lexer::{Comment, Lexer};
 use crate::parser;
 use crate::semantic;
-use crate::value::collections::MapKey;
 use crate::value::Value;
 
 // ---------------------------------------------------------------- JSON layer
@@ -137,17 +136,17 @@ fn from_value(v: &Value) -> Json {
         Value::Str(s) => Json::Str(s.to_string()),
         Value::List(d) => {
             let guard = d.lock().unwrap();
-            Json::Arr(guard.as_slice().iter().map(from_value).collect())
+            Json::Arr(guard.iter_values().map(|v| from_value(&v)).collect())
         }
         Value::Map(d) => {
-            let entries = &d.lock().unwrap().entries;
-            let mut obj = Vec::new();
-            for (k, val) in entries {
+            let guard = d.lock().unwrap();
+            let mut obj = Vec::with_capacity(guard.len());
+            for (k, val) in guard.iter_entries() {
                 let key = match k {
-                    MapKey::Null => "null".to_string(),
-                    MapKey::Bool(b) => b.to_string(),
-                    MapKey::Int(i) => i.to_string(),
-                    MapKey::Str(s) => s.to_string(),
+                    crate::value::collections::MapKeyRef::Null => "null".to_string(),
+                    crate::value::collections::MapKeyRef::Bool(b) => b.to_string(),
+                    crate::value::collections::MapKeyRef::Int(i) => i.to_string(),
+                    crate::value::collections::MapKeyRef::Str(s) => s.as_str().to_string(),
                 };
                 obj.push((key, from_value(val)));
             }
@@ -778,6 +777,7 @@ fn build_index(program: &Program, comments: &[Comment], file_extent: Extent) -> 
 /// Everything the feature handlers need about one open file, computed once per
 /// edit so hover/definition/symbols/completion never re-parse.
 struct Doc {
+    content_hash: u64,
     text: String,
     program: Program,
     diags: Vec<Diagnostic>,
@@ -789,7 +789,187 @@ struct Doc {
     comments: Vec<Comment>,
 }
 
+/// Compact exported symbol signature retained per workspace file (`P6-2`)
+/// without keeping full ASTs, token streams, or comment vectors in memory.
+#[derive(Clone, Debug)]
+struct ExportSig {
+    name: String,
+    kind: SymKind,
+    detail: String,
+    range: Json,
+}
+
+/// Content-hashed incremental multi-file workspace symbol & export cache (`P6-2`).
+#[derive(Default)]
+struct WorkspaceIndex {
+    exports_by_uri: HashMap<String, (u64, Vec<ExportSig>)>,
+}
+
+impl WorkspaceIndex {
+    fn extract_exports(text: &str, decls: &[Decl], file_extent: Extent) -> Vec<ExportSig> {
+        let mut sigs = Vec::new();
+        for d in decls {
+            if d.extent == file_extent && !matches!(d.kind, SymKind::Parameter) {
+                sigs.push(ExportSig {
+                    name: d.name.clone(),
+                    kind: d.kind,
+                    detail: d.detail.clone(),
+                    range: span_range(text, &d.def_span),
+                });
+            }
+        }
+        sigs
+    }
+
+    fn index_doc(&mut self, uri: &str, doc: &Doc) {
+        if self
+            .exports_by_uri
+            .get(uri)
+            .is_some_and(|(h, _)| *h == doc.content_hash)
+        {
+            return;
+        }
+        let file_extent = whole_extent(&doc.text);
+        let sigs = Self::extract_exports(&doc.text, &doc.decls, file_extent);
+        self.exports_by_uri
+            .insert(uri.to_string(), (doc.content_hash, sigs));
+    }
+
+    /// Parse & extract top-level export signatures for a workspace file and
+    /// immediately drop its `Program`, `tokens`, `ranges`, and `comments`.
+    /// Returns `true` when the index entry was rebuilt, `false` on content-hash hit.
+    fn index_file_light(&mut self, uri: &str, text: &str) -> bool {
+        let hash = crate::value::collections::fx_hash_str(text);
+        if self
+            .exports_by_uri
+            .get(uri)
+            .is_some_and(|(h, _)| *h == hash)
+        {
+            return false;
+        }
+        let sigs = match Lexer::new(text, Arc::from(uri)).tokenize_with_comments() {
+            Err(_) => Vec::new(),
+            Ok(lexed) => {
+                let (p, _) = parser::parse_recovering(lexed.tokens);
+                let file_extent = whole_extent(text);
+                let decls = build_index(&p, &lexed.comments, file_extent);
+                Self::extract_exports(text, &decls, file_extent)
+            }
+        };
+        self.exports_by_uri.insert(uri.to_string(), (hash, sigs));
+        true
+    }
+
+    fn index_workspace_root(&mut self, root: &std::path::Path) {
+        const MAX_FILES: usize = 2000;
+        const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+        let mut stack = vec![root.to_path_buf()];
+        let mut indexed = 0usize;
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut paths: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for p in paths {
+                if indexed >= MAX_FILES {
+                    return;
+                }
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if p.is_dir() {
+                    if name.starts_with('.') || matches!(name, "target" | "node_modules") {
+                        continue;
+                    }
+                    stack.push(p);
+                } else if matches!(
+                    p.extension().and_then(|e| e.to_str()),
+                    Some("matrix" | "mt")
+                ) {
+                    if let Ok(meta) = p.metadata() {
+                        if meta.len() > MAX_FILE_BYTES {
+                            continue;
+                        }
+                    }
+                    if let Ok(text) = std::fs::read_to_string(&p) {
+                        let uri = path_to_file_uri(&p);
+                        self.index_file_light(&uri, &text);
+                        indexed += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn workspace_symbols(&self, query: &str) -> Json {
+        const MAX_RESULTS: usize = 500;
+        let q = query.to_ascii_lowercase();
+        let mut uris: Vec<&String> = self.exports_by_uri.keys().collect();
+        uris.sort();
+        let mut out = Vec::new();
+        for uri in uris {
+            let Some((_, sigs)) = self.exports_by_uri.get(uri) else {
+                continue;
+            };
+            for sig in sigs {
+                if !q.is_empty() && !sig.name.to_ascii_lowercase().contains(&q) {
+                    continue;
+                }
+                out.push(Json::Obj(vec![
+                    ("name".into(), Json::Str(sig.name.clone())),
+                    ("kind".into(), Json::Int(kind_num(sig.kind))),
+                    (
+                        "location".into(),
+                        Json::Obj(vec![
+                            ("uri".into(), Json::Str(uri.clone())),
+                            ("range".into(), sig.range.clone()),
+                        ]),
+                    ),
+                ]));
+                if out.len() >= MAX_RESULTS {
+                    return Json::Arr(out);
+                }
+            }
+        }
+        Json::Arr(out)
+    }
+}
+
+fn path_to_file_uri(p: &std::path::Path) -> String {
+    let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut s = abs.to_string_lossy().replace('\\', "/");
+    if let Some(stripped) = s.strip_prefix("//?/") {
+        s = stripped.to_string();
+    }
+    if s.starts_with('/') {
+        format!("file://{}", s)
+    } else {
+        format!("file:///{}", s)
+    }
+}
+
+fn file_uri_to_path(raw: &str) -> Option<std::path::PathBuf> {
+    let rest = raw.strip_prefix("file://").unwrap_or(raw);
+    #[cfg(windows)]
+    let cleaned = rest.strip_prefix('/').unwrap_or(rest);
+    #[cfg(not(windows))]
+    let cleaned = rest;
+    if cleaned.is_empty() {
+        return None;
+    }
+    let decoded = cleaned
+        .replace("%20", " ")
+        .replace("%3A", ":")
+        .replace("%3a", ":");
+    let p = std::path::PathBuf::from(decoded);
+    if p.exists() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
 fn analyze(text: &str) -> Doc {
+    let content_hash = crate::value::collections::fx_hash_str(text);
     let mut comments: Vec<Comment> = Vec::new();
     let mut tokens: Vec<Token> = Vec::new();
     let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -828,6 +1008,7 @@ fn analyze(text: &str) -> Doc {
     let file_extent = whole_extent(text);
     let decls = build_index(&program, &comments, file_extent);
     Doc {
+        content_hash,
         comments,
         text: text.to_string(),
         program,
@@ -1938,7 +2119,11 @@ const KEYWORDS: &[&str] = &[
     "enum",
 ];
 
-fn completion_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
+fn completion_result(
+    docs: &HashMap<String, Doc>,
+    workspace: &WorkspaceIndex,
+    params: &Json,
+) -> Json {
     let uri = uri_of(params);
     let doc = docs.get(&uri);
     let mut seen: HashSet<String> = HashSet::new();
@@ -1950,6 +2135,20 @@ fn completion_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
                     ("label".into(), Json::Str(d.name.clone())),
                     ("kind".into(), Json::Int(kind_num(d.kind))),
                     ("detail".into(), Json::Str(d.detail.clone())),
+                ]));
+            }
+        }
+    }
+    for (other_uri, (_, sigs)) in &workspace.exports_by_uri {
+        if other_uri == &uri {
+            continue;
+        }
+        for sig in sigs {
+            if seen.insert(sig.name.clone()) {
+                items.push(Json::Obj(vec![
+                    ("label".into(), Json::Str(sig.name.clone())),
+                    ("kind".into(), Json::Int(kind_num(sig.kind))),
+                    ("detail".into(), Json::Str(sig.detail.clone())),
                 ]));
             }
         }
@@ -2527,6 +2726,7 @@ fn capabilities() -> Json {
                 ),
                 ("inlayHintProvider".into(), Json::Bool(true)),
                 ("documentSymbolProvider".into(), Json::Bool(true)),
+                ("workspaceSymbolProvider".into(), Json::Bool(true)),
                 (
                     "completionProvider".into(),
                     Json::Obj(vec![
@@ -2596,6 +2796,7 @@ pub fn cmd_lsp() -> i32 {
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
     let mut docs: HashMap<String, Doc> = HashMap::new();
+    let mut workspace = WorkspaceIndex::default();
     let mut shutdown_requested = false;
 
     while let Some(raw) = read_message(&mut reader) {
@@ -2612,7 +2813,17 @@ pub fn cmd_lsp() -> i32 {
         let is_request = value.get("id").is_some();
 
         match method.as_str() {
-            "initialize" => send_result(&mut out, &id, capabilities()),
+            "initialize" => {
+                if let Some(root) = params
+                    .get("rootUri")
+                    .or_else(|| params.get("rootPath"))
+                    .and_then(|v| v.as_str())
+                    .and_then(file_uri_to_path)
+                {
+                    workspace.index_workspace_root(&root);
+                }
+                send_result(&mut out, &id, capabilities());
+            }
             "initialized" => {}
             "shutdown" => {
                 shutdown_requested = true;
@@ -2629,6 +2840,7 @@ pub fn cmd_lsp() -> i32 {
                     .unwrap_or("")
                     .to_string();
                 let doc = analyze(&text);
+                workspace.index_doc(&uri, &doc);
                 publish_diagnostics(&mut out, &uri, &doc);
                 docs.insert(uri, doc);
             }
@@ -2642,7 +2854,15 @@ pub fn cmd_lsp() -> i32 {
                     .and_then(|t| t.as_str())
                     .unwrap_or("")
                     .to_string();
+                let hash = crate::value::collections::fx_hash_str(&text);
+                if docs
+                    .get(&uri)
+                    .is_some_and(|prev| prev.content_hash == hash && prev.text == text)
+                {
+                    continue;
+                }
                 let doc = analyze(&text);
+                workspace.index_doc(&uri, &doc);
                 publish_diagnostics(&mut out, &uri, &doc);
                 docs.insert(uri, doc);
             }
@@ -2657,6 +2877,12 @@ pub fn cmd_lsp() -> i32 {
                         ("diagnostics".into(), Json::Arr(vec![])),
                     ]),
                 );
+            }
+            "workspace/symbol" => {
+                if is_request {
+                    let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    send_result(&mut out, &id, workspace.workspace_symbols(query));
+                }
             }
             "textDocument/hover" => {
                 if is_request {
@@ -2700,7 +2926,7 @@ pub fn cmd_lsp() -> i32 {
             }
             "textDocument/completion" => {
                 if is_request {
-                    send_result(&mut out, &id, completion_result(&docs, &params));
+                    send_result(&mut out, &id, completion_result(&docs, &workspace, &params));
                 }
             }
             "textDocument/formatting" => {
@@ -2945,5 +3171,64 @@ mod tests {
             "expected FixIt quickfix for 'counter', got {:?}",
             act_arr.len()
         );
+    }
+
+    #[test]
+    fn p6_2_incremental_workspace_export_index_and_content_hash() {
+        let mut ws = WorkspaceIndex::default();
+        let dir = std::env::temp_dir().join(format!("spid3r_p6_2_lsp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a_path = dir.join("mod_a.matrix");
+        let b_path = dir.join("mod_b.matrix");
+        std::fs::write(
+            &a_path,
+            "public fn compute_alpha(x: int) -> int { return x + 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(&b_path, "public class Widget { public let id: int; }\n").unwrap();
+
+        ws.index_workspace_root(&dir);
+        let a_uri = path_to_file_uri(&a_path);
+        // Second light index on identical content is an O(1) hash hit (false).
+        let text_a = std::fs::read_to_string(&a_path).unwrap();
+        assert!(!ws.index_file_light(&a_uri, &text_a));
+        // Updating content invalidates hash and rebuilds exports.
+        assert!(ws.index_file_light(
+            &a_uri,
+            "public fn compute_alpha(x: int) -> int { return x + 1; }\npublic fn beta_helper() -> int { return 2; }\n"
+        ));
+
+        let syms = ws.workspace_symbols("alpha");
+        let arr = syms.arr().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(
+            arr[0].get("name").and_then(|v| v.as_str()),
+            Some("compute_alpha")
+        );
+
+        let syms_all = ws.workspace_symbols("");
+        assert!(syms_all.arr().unwrap().len() >= 3);
+
+        // Cross-file completion picks up workspace exports even with empty open docs.
+        let docs = HashMap::new();
+        let comp = completion_result(
+            &docs,
+            &ws,
+            &Json::Obj(vec![(
+                "textDocument".into(),
+                Json::Obj(vec![(
+                    "uri".into(),
+                    Json::Str("file:///main.matrix".into()),
+                )]),
+            )]),
+        );
+        assert!(comp
+            .arr()
+            .unwrap()
+            .iter()
+            .any(|item| item.get("label").and_then(|v| v.as_str()) == Some("Widget")));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

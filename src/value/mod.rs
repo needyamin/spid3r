@@ -21,10 +21,13 @@ pub mod collections;
 pub mod gc;
 use crate::value::gc::GcTrace;
 
+const THIN_STR_ASCII_BIT: usize = 1usize << (usize::BITS - 1);
+const THIN_STR_LEN_MASK: usize = !THIN_STR_ASCII_BIT;
+
 #[repr(C)]
 struct ThinStrHeader {
     strong: std::sync::atomic::AtomicUsize,
-    len: usize,
+    len_and_flags: usize,
 }
 
 #[cfg(target_endian = "little")]
@@ -51,7 +54,7 @@ union ThinStrRepr {
 #[cfg(not(target_endian = "little"))]
 static EMPTY_THIN_STR: ThinStrHeader = ThinStrHeader {
     strong: std::sync::atomic::AtomicUsize::new(usize::MAX / 2),
-    len: 0,
+    len_and_flags: THIN_STR_ASCII_BIT,
 };
 
 /// Compact 8-byte immutable UTF-8 string with 7-byte inline SSO (`SH-1`).
@@ -118,13 +121,51 @@ impl ThinArcStr {
             }
         } else {
             // SAFETY: Non-inline `heap.ptr` points to an initialized `ThinStrHeader`
-            // with `strong >= 1` followed by `hdr.len` valid UTF-8 bytes.
+            // with `strong >= 1` followed by `len` valid UTF-8 bytes.
             unsafe {
                 let ptr = self.repr.heap.ptr;
                 let hdr = ptr.as_ref();
+                let len = hdr.len_and_flags & THIN_STR_LEN_MASK;
                 let data = (ptr.as_ptr() as *const u8).add(std::mem::size_of::<ThinStrHeader>());
-                std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, hdr.len))
+                std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len))
             }
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_ascii_fast(&self) -> bool {
+        if self.is_inline() {
+            // SAFETY: `is_inline()` guarantees `inline` arm is active, `inline[0]` is
+            // `((len << 1) | 1) <= 15` (MSB 0), and unused trailing bytes are zeroed.
+            let word = u64::from_ne_bytes(unsafe { self.repr.inline });
+            (word & 0x8080_8080_8080_8080) == 0
+        } else {
+            // SAFETY: Non-inline `heap.ptr` points to a live `ThinStrHeader`.
+            let hdr = unsafe { self.repr.heap.ptr.as_ref() };
+            (hdr.len_and_flags & THIN_STR_ASCII_BIT) != 0
+        }
+    }
+
+    #[inline(always)]
+    pub fn from_ascii_byte(b: u8) -> Self {
+        debug_assert!(b < 0x80);
+        Self {
+            repr: ThinStrRepr {
+                inline: [3, b, 0, 0, 0, 0, 0, 0],
+            },
+        }
+    }
+
+    #[inline(always)]
+    pub fn from_char(c: char) -> Self {
+        if c.is_ascii() {
+            return Self::from_ascii_byte(c as u8);
+        }
+        let mut buf = [0u8; 8];
+        let n = c.encode_utf8(&mut buf[1..5]).len();
+        buf[0] = ((n as u8) << 1) | 1;
+        Self {
+            repr: ThinStrRepr { inline: buf },
         }
     }
 }
@@ -154,13 +195,106 @@ impl ThinArcStr {
             return "";
         }
         // SAFETY: Non-empty `self.ptr` points to an initialized `ThinStrHeader`
-        // with `strong >= 1` followed by `hdr.len` valid UTF-8 bytes.
+        // with `strong >= 1` followed by `len` valid UTF-8 bytes.
         unsafe {
             let hdr = self.ptr.as_ref();
+            let len = hdr.len_and_flags & THIN_STR_LEN_MASK;
             let data = (self.ptr.as_ptr() as *const u8).add(std::mem::size_of::<ThinStrHeader>());
-            std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, hdr.len))
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len))
         }
     }
+
+    #[inline(always)]
+    pub fn is_ascii_fast(&self) -> bool {
+        // SAFETY: `self.ptr` always points to a live `ThinStrHeader` (`EMPTY_THIN_STR` or heap).
+        let hdr = unsafe { self.ptr.as_ref() };
+        (hdr.len_and_flags & THIN_STR_ASCII_BIT) != 0
+    }
+
+    #[inline(always)]
+    pub fn from_ascii_byte(b: u8) -> Self {
+        debug_assert!(b < 0x80);
+        let arr = [b];
+        // SAFETY: `b < 0x80` is a valid 1-byte UTF-8 string.
+        Self::from(unsafe { std::str::from_utf8_unchecked(&arr) })
+    }
+
+    #[inline(always)]
+    pub fn from_char(c: char) -> Self {
+        let mut tmp = [0u8; 4];
+        Self::from(c.encode_utf8(&mut tmp) as &str)
+    }
+}
+
+impl ThinArcStr {
+    #[inline(always)]
+    pub fn char_len(&self) -> usize {
+        if self.is_ascii_fast() {
+            self.as_str().len()
+        } else {
+            self.as_str().chars().count()
+        }
+    }
+
+    #[inline]
+    pub fn char_at(&self, raw: i64) -> Result<char, String> {
+        if self.is_ascii_fast() {
+            let bytes = self.as_str().as_bytes();
+            let len = bytes.len();
+            let u = resolve_char_index(raw, len)?;
+            return Ok(bytes[u] as char);
+        }
+        let s = self.as_str();
+        if raw >= 0 {
+            let target = raw as usize;
+            if let Some(ch) = s.chars().nth(target) {
+                return Ok(ch);
+            }
+            let len = s.chars().count();
+            return Err(format!("index {} out of bounds for length {}", raw, len));
+        }
+        let len = s.chars().count();
+        let u = resolve_char_index(raw, len)?;
+        s.chars()
+            .nth(u)
+            .ok_or_else(|| format!("index {} out of bounds for length {}", raw, len))
+    }
+
+    #[inline]
+    pub fn index_char_str(&self, raw: i64) -> Result<ThinArcStr, String> {
+        if self.is_ascii_fast() {
+            let bytes = self.as_str().as_bytes();
+            let u = resolve_char_index(raw, bytes.len())?;
+            return Ok(ThinArcStr::from_ascii_byte(bytes[u]));
+        }
+        self.char_at(raw).map(ThinArcStr::from_char)
+    }
+
+    #[inline]
+    pub fn char_code_at(&self, raw: i64) -> Result<i64, String> {
+        if self.is_ascii_fast() {
+            let bytes = self.as_str().as_bytes();
+            let u = resolve_char_index(raw, bytes.len())?;
+            return Ok(bytes[u] as i64);
+        }
+        self.char_at(raw).map(|c| c as u32 as i64)
+    }
+}
+
+#[inline(always)]
+fn resolve_char_index(raw: i64, len: usize) -> Result<usize, String> {
+    if raw >= 0 {
+        let u = raw as usize;
+        if u < len {
+            return Ok(u);
+        }
+    } else {
+        let abs = raw.unsigned_abs();
+        if abs <= len as u64 {
+            return Ok(len - abs as usize);
+        }
+    }
+    Err(format!("index {} out of bounds for length {}", raw, len))
 }
 
 impl Default for ThinArcStr {
@@ -225,7 +359,7 @@ impl Drop for ThinArcStr {
                     return;
                 }
                 std::sync::atomic::fence(Ordering::Acquire);
-                let len = ptr.as_ref().len;
+                let len = ptr.as_ref().len_and_flags & THIN_STR_LEN_MASK;
                 let total = std::mem::size_of::<ThinStrHeader>() + len;
                 let layout = std::alloc::Layout::from_size_align_unchecked(
                     total,
@@ -249,7 +383,7 @@ impl Drop for ThinArcStr {
                     return;
                 }
                 std::sync::atomic::fence(Ordering::Acquire);
-                let len = self.ptr.as_ref().len;
+                let len = self.ptr.as_ref().len_and_flags & THIN_STR_LEN_MASK;
                 let total = std::mem::size_of::<ThinStrHeader>() + len;
                 let layout = std::alloc::Layout::from_size_align_unchecked(
                     total,
@@ -373,6 +507,9 @@ impl From<&str> for ThinArcStr {
     #[inline]
     fn from(s: &str) -> Self {
         let len = s.len();
+        if len > THIN_STR_LEN_MASK {
+            std::process::abort();
+        }
         #[cfg(target_endian = "little")]
         if len <= Self::MAX_INLINE_LEN {
             let mut buf = [0u8; 8];
@@ -402,12 +539,13 @@ impl From<&str> for ThinArcStr {
             crate::value::gc::note_large_alloc(total);
         }
         let hdr = raw as *mut ThinStrHeader;
+        let len_and_flags = len | if s.is_ascii() { THIN_STR_ASCII_BIT } else { 0 };
         // SAFETY: `raw` is non-null, properly aligned for `ThinStrHeader` (LSB == 0),
         // and sized for `ThinStrHeader` + `len` bytes.
         unsafe {
             hdr.write(ThinStrHeader {
                 strong: std::sync::atomic::AtomicUsize::new(1),
-                len,
+                len_and_flags,
             });
             std::ptr::copy_nonoverlapping(s.as_ptr(), raw.add(hdr_size), len);
             #[cfg(target_endian = "little")]
@@ -1014,6 +1152,9 @@ impl GcTrace for Value {
     fn gc_clear(&mut self) {
         *self = Value::Null;
     }
+    fn gc_weak_mut(weak: std::sync::Weak<FastMutex<Self>>) -> gc::GcWeak {
+        gc::GcWeak::Cell(weak)
+    }
 }
 
 /// A function compiled to bytecode. `upvalues` holds the upvalue *cells*
@@ -1166,6 +1307,9 @@ impl GcTrace for VmFunc {
     /// clears): the cycle breaks from the capture-cell side, whose `gc_clear`
     /// drops the `VFunc` Arc holding this closure.
     fn gc_clear(&mut self) {}
+    fn gc_weak_immut(weak: std::sync::Weak<Self>) -> gc::GcWeak {
+        gc::GcWeak::VmFunc(weak)
+    }
 }
 
 impl GcTrace for VmClass {
@@ -1186,6 +1330,9 @@ impl GcTrace for VmClass {
     /// Empty on purpose: the class is reclaimed when its last reference
     /// outside the registry drops.
     fn gc_clear(&mut self) {}
+    fn gc_weak_immut(weak: std::sync::Weak<Self>) -> gc::GcWeak {
+        gc::GcWeak::VmClass(weak)
+    }
 }
 
 /// Keys allowed by `map`, `set`, `bag`, `hash_table`, and graph node ids:
@@ -1253,6 +1400,9 @@ impl GcTrace for FunctionData {
     }
     fn gc_trace(&self, _f: &mut dyn FnMut(&Value)) {}
     fn gc_clear(&mut self) {}
+    fn gc_weak_immut(weak: std::sync::Weak<Self>) -> gc::GcWeak {
+        gc::GcWeak::Function(weak)
+    }
 }
 
 /// Construct a **tracked** closure. The single sanctioned way to build a
@@ -1323,6 +1473,9 @@ impl GcTrace for ClassData {
     /// Empty on purpose: the class is reclaimed when its last instance (or
     /// the scope that declared it) drops its Arc.
     fn gc_clear(&mut self) {}
+    fn gc_weak_immut(weak: std::sync::Weak<Self>) -> gc::GcWeak {
+        gc::GcWeak::Class(weak)
+    }
 }
 
 /// Construct a **tracked** class (see [`new_function`] for why registration
@@ -1725,6 +1878,9 @@ impl GcTrace for OptionData {
     /// Immutable cell: cycles break from the mutable container holding this
     /// option, just like `FunctionData` / `ClassData`.
     fn gc_clear(&mut self) {}
+    fn gc_weak_immut(weak: std::sync::Weak<Self>) -> gc::GcWeak {
+        gc::GcWeak::Option(weak)
+    }
 }
 
 impl Drop for OptionData {
@@ -1765,6 +1921,9 @@ impl GcTrace for ResultData {
     /// Immutable cell: cycles break from the mutable container holding this
     /// result, just like `FunctionData` / `ClassData`.
     fn gc_clear(&mut self) {}
+    fn gc_weak_immut(weak: std::sync::Weak<Self>) -> gc::GcWeak {
+        gc::GcWeak::Result(weak)
+    }
 }
 
 impl Drop for ResultData {
@@ -1954,8 +2113,7 @@ impl ListViewData {
     /// Snapshot the current elements visible through this view.
     pub fn snapshot(&self) -> Result<Vec<Value>, String> {
         let g = self.data.lock().unwrap();
-        let items = g.as_slice();
-        let backing_len = items.len();
+        let backing_len = g.len();
         let mut out = Vec::with_capacity(self.len);
         for logical in 0..self.len {
             let phys = (self.offset as i128) + (logical as i128) * (self.stride as i128);
@@ -1965,7 +2123,7 @@ impl ListViewData {
                     logical, phys, backing_len
                 ));
             }
-            out.push(items[phys as usize].clone());
+            out.push(g.get(phys as usize).unwrap());
         }
         Ok(out)
     }
@@ -2729,8 +2887,21 @@ fn values_equal_inner(a: &Value, b: &Value, seen: &mut collections::FxHashSet<(u
         | (VecDyn(x), VecDyn(y))
         | (List(x), VecDyn(y))
         | (VecDyn(x), List(y)) => {
-            let xi = x.lock().unwrap().clone_items();
-            let yi = y.lock().unwrap().clone_items();
+            let xi = {
+                let gx = x.lock().unwrap();
+                let gy = y.lock().unwrap();
+                if let (Some(ax), Some(ay)) = (gx.as_i64_slice(), gy.as_i64_slice()) {
+                    return ax == ay;
+                }
+                if let (Some(ax), Some(ay)) = (gx.as_f64_slice(), gy.as_f64_slice()) {
+                    return ax == ay;
+                }
+                if gx.len() != gy.len() {
+                    return false;
+                }
+                (gx.clone_items(), gy.clone_items())
+            };
+            let (xi, yi) = xi;
             xi.len() == yi.len()
                 && xi
                     .iter()
@@ -2788,8 +2959,8 @@ fn values_equal_inner(a: &Value, b: &Value, seen: &mut collections::FxHashSet<(u
                     .all(|(a, b)| values_equal_inner(a, b, seen))
         }
         (Map(x), Map(y)) => {
-            let xe = x.lock().unwrap().entries.clone();
-            let ye = y.lock().unwrap().entries.clone();
+            let xe = x.lock().unwrap().clone_entries();
+            let ye = y.lock().unwrap().clone_entries();
             if xe.len() != ye.len() {
                 return false;
             }
@@ -3125,10 +3296,10 @@ fn display_value_inner(
         Value::List(d) | Value::VecDyn(d) => {
             let (items, omitted) = {
                 let g = d.lock().unwrap();
-                let slice = g.as_slice();
+                let len = g.len();
                 match elem_cap {
-                    Some(cap) if slice.len() > cap => (slice[..cap].to_vec(), slice.len() - cap),
-                    _ => (slice.to_vec(), 0),
+                    Some(cap) if len > cap => (g.iter_values().take(cap).collect(), len - cap),
+                    _ => (g.clone_items(), 0),
                 }
             };
             let mut rendered: Vec<String> = items
@@ -3235,7 +3406,7 @@ fn display_value_inner(
             let (display_override, visible, omitted) = {
                 let g = d.lock().unwrap();
                 let mut override_str = None;
-                for (k, v) in &g.entries {
+                for (k, v) in g.iter_entries() {
                     if k.display() == "__display__" {
                         if let Value::Str(s) = v {
                             override_str = Some(s.to_string());
@@ -3248,7 +3419,7 @@ fn display_value_inner(
                 } else {
                     let mut vis = Vec::new();
                     let mut om = 0usize;
-                    for (k, v) in &g.entries {
+                    for (k, v) in g.iter_entries() {
                         // V8: only hide known internal operator-hook callables
                         // (e.g. `__add__`..`__str__` on numeric stdlib maps);
                         // user data keys starting with `__` (such as `__secret`)
@@ -3257,7 +3428,7 @@ fn display_value_inner(
                             continue;
                         }
                         if elem_cap.is_none_or(|cap| vis.len() < cap) {
-                            vis.push((k.clone(), v.clone()));
+                            vis.push((k.to_owned_key(), v.clone()));
                         } else {
                             om += 1;
                         }
@@ -3677,6 +3848,11 @@ fn deep_clone_inner(v: &Value, memo: &mut collections::FxHashMap<u64, Value>) ->
         | Value::Null => v.clone(),
         Value::Weak(_) => v.clone(),
         Value::List(d) => {
+            if let Some(fast) = d.lock().unwrap().deep_clone_data() {
+                let nd = new_ref(fast);
+                register!(Value::List(nd.clone()));
+                return Value::List(nd);
+            }
             let items = d.lock().unwrap().clone_items();
             let nd = new_ref(c::VecData::default());
             register!(Value::List(nd.clone()));
@@ -3685,6 +3861,11 @@ fn deep_clone_inner(v: &Value, memo: &mut collections::FxHashMap<u64, Value>) ->
             Value::List(nd)
         }
         Value::VecDyn(d) => {
+            if let Some(fast) = d.lock().unwrap().deep_clone_data() {
+                let nd = new_ref(fast);
+                register!(Value::VecDyn(nd.clone()));
+                return Value::VecDyn(nd);
+            }
             let items = d.lock().unwrap().clone_items();
             let nd = new_ref(c::VecData::default());
             register!(Value::VecDyn(nd.clone()));
@@ -3757,10 +3938,10 @@ fn deep_clone_inner(v: &Value, memo: &mut collections::FxHashMap<u64, Value>) ->
             let (entries, namespace, ns_name, frozen, enum_variant) = {
                 let guard = d.lock().unwrap();
                 (
-                    guard.entries.clone(),
+                    guard.clone_entries(),
                     guard.namespace,
-                    guard.namespace_name.clone(),
-                    guard.frozen.as_deref().cloned().unwrap_or_default(),
+                    guard.namespace_name().map(str::to_string),
+                    guard.cloned_frozen(),
                     guard.enum_variant,
                 )
             };
@@ -4284,6 +4465,7 @@ mod tests {
     /// be reclaimed.
     #[test]
     fn option_and_result_gc_cycles_and_shared_roots_are_sound() {
+        let _serial = gc::GC_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         // 1. Live root reached through a shared Option cell must survive collect().
         let a = Value::List(new_ref(collections::VecData::from_items(vec![Value::Int(
             42,
@@ -4391,5 +4573,36 @@ mod tests {
         );
         assert!(rendered.contains("... 49984 more"), "got: {}", rendered);
         assert!(rendered.contains("... (500 chars)"), "got: {}", rendered);
+    }
+
+    #[test]
+    fn p1_thin_arc_str_ascii_flag_and_from_char() {
+        let ch_ascii = ThinArcStr::from_char('A');
+        assert_eq!(ch_ascii.as_str(), "A");
+        assert!(ch_ascii.is_ascii_fast());
+        assert_eq!(ch_ascii.char_len(), 1);
+
+        for (c, expected) in [('é', "é"), ('中', "中"), ('🦀', "🦀")] {
+            let s = ThinArcStr::from_char(c);
+            assert_eq!(s.as_str(), expected);
+            assert!(!s.is_ascii_fast());
+            assert_eq!(s.char_len(), 1);
+        }
+
+        let heap_ascii = ThinArcStr::from("abcdefghijkl");
+        assert!(heap_ascii.is_ascii_fast());
+        assert_eq!(heap_ascii.char_len(), 12);
+        assert_eq!(heap_ascii.index_char_str(0).unwrap().as_str(), "a");
+        assert_eq!(heap_ascii.index_char_str(-1).unwrap().as_str(), "l");
+        assert_eq!(heap_ascii.char_code_at(2).unwrap(), b'c' as i64);
+        assert!(heap_ascii.index_char_str(12).is_err());
+        assert!(heap_ascii.index_char_str(-13).is_err());
+
+        let heap_utf8 = ThinArcStr::from("hello_🦀_world");
+        assert!(!heap_utf8.is_ascii_fast());
+        assert_eq!(heap_utf8.char_len(), 13);
+        assert_eq!(heap_utf8.index_char_str(6).unwrap().as_str(), "🦀");
+        assert_eq!(heap_utf8.index_char_str(-1).unwrap().as_str(), "d");
+        assert_eq!(heap_utf8.char_code_at(6).unwrap(), '🦀' as u32 as i64);
     }
 }

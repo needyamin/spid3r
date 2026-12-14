@@ -59,6 +59,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     import phase0_manifest  # noqa: E402
     import phase0_fixtures  # noqa: E402
+    import rss_measure  # noqa: E402
     from phase0_workload import busy_spin_ns  # noqa: E402
 except ImportError as exc:  # fail CLOSED with a clean diagnostic, never a traceback
     sys.exit(f"PHASE0: FAIL-CLOSED - missing helper module: {exc}")
@@ -178,22 +179,21 @@ def run_timed(cmd: list, expected: str | None, timeout: float,
     elif role != "workload":
         raise GateError(f"unknown role {role!r}")
 
-    t0 = time.perf_counter_ns()
-    if inject_ns:
-        busy_spin_ns(inject_ns)
-    proc = subprocess.run(
-        [str(c) for c in cmd], cwd=ROOT, capture_output=True,
-        text=True, encoding="utf-8", errors="replace", timeout=timeout,
+    pre_fn = (lambda: busy_spin_ns(inject_ns)) if inject_ns else None
+    res = rss_measure.run_subprocess_measured(
+        cmd, cwd=ROOT, timeout=timeout, pre_timed_fn=pre_fn,
     )
-    wall_ms = (time.perf_counter_ns() - t0) / 1e6
     out = {
-        "wall_ms": wall_ms, "rc": proc.returncode, "stdout": proc.stdout,
-        "stderr": proc.stderr, "role": role, "inject_ns": inject_ns,
+        "wall_ms": res["wall_ms"], "rc": res["rc"], "stdout": res["stdout"],
+        "stderr": res["stderr"], "role": role, "inject_ns": inject_ns,
+        "peak_rss_bytes": res["peak_rss_bytes"],
+        "peak_rss_mib": res["peak_rss_mib"],
+        "rss_method": res["rss_method"],
     }
     if role == "workload":
         if expected is None:
             raise GateError("workload run requires a pinned RESULT expectation")
-        out.update(checksum_gate(proc.stdout, proc.returncode, expected))
+        out.update(checksum_gate(res["stdout"], res["rc"], expected))
     return out
 
 
@@ -421,6 +421,10 @@ class Session:
             cmd = self.js_cal_cmd()
         elif engine == "rust-exe":
             cmd = self.rust_cal_cmd()
+        elif engine in ("vm-off", "vm-auto", "vm-eager"):
+            # Calibrate pure Tier-0 VM startup so LLVM DLL load / JIT compile
+            # overhead stays attributed to the workload rather than subtracted out.
+            cmd = [self.binp, "run", "--engine", "vm", "--jit=off", str(self.cal_path)]
         else:
             cmd = [self.binp, "run", "--engine", engine, str(self.cal_path)]
         r = run_timed(cmd, None, self.timeout, role="calibration")
@@ -455,12 +459,18 @@ def measure_series(session: Session, cmd: list, expected: str, warmup: int,
     walls: list[float] = []
     self_us: list[int] = []
     cal_local: list[float] = []
+    rss_vals: list[int] = []
+    rss_method: str | None = None
     for _ in range(repeats):
         cal_local.append(session.calibrate_once(engine))
         r = run_timed(cmd, expected, session.timeout, role="workload",
                       inject_ns=inject_ns)
         walls.append(r["wall_ms"])
         self_us.append(r["time_us"])
+        if r.get("peak_rss_bytes") is not None:
+            rss_vals.append(int(r["peak_rss_bytes"]))
+        if rss_method is None and r.get("rss_method"):
+            rss_method = r["rss_method"]
     return {
         "label": label, "wall_ms": walls, "wall": stats(walls),
         "self_reported_time_us": self_us, "self_reported": stats(self_us),
@@ -468,6 +478,9 @@ def measure_series(session: Session, cmd: list, expected: str, warmup: int,
         "calibration_ms": cal_local,
         "startup_baseline_ms": statistics.median(cal_local),
         "startup_mad_ms": stats(cal_local)["mad"],
+        "peak_rss_bytes": stats([float(x) for x in rss_vals]) if rss_vals else None,
+        "peak_rss_mib_median": round(statistics.median(rss_vals) / (1024.0 * 1024.0), 3) if rss_vals else None,
+        "rss_method": rss_method,
         "checksum_ok": True, "inject_ns": inject_ns, "expected": expected,
     }
 
@@ -492,6 +505,9 @@ def build_commands(session: Session, binp: Path, workloads: list[str],
         src = COMPARE / f"{w}.matrix"
         all_v = {
             "vm": [binp, "run", "--engine", "vm", str(src)],
+            "vm-off": [binp, "run", "--engine", "vm", "--jit=off", str(src)],
+            "vm-auto": [binp, "run", "--engine", "vm", "--jit=auto", str(src)],
+            "vm-eager": [binp, "run", "--engine", "vm", "--jit=eager", str(src)],
             "no-opt": [binp, "run", "--engine", "vm", "--no-opt", str(src)],
             "tree": [binp, "run", "--engine", "tree", str(src)],
         }
@@ -650,6 +666,8 @@ def measure_baseline(args) -> dict:
                     engine = "node"
                 elif v == "rust":
                     engine = "rust-exe"
+                elif v in ("vm-off", "vm-auto", "vm-eager"):
+                    engine = v
                 else:
                     engine = "tree" if v == "tree" else "vm"
                 passes = []
@@ -704,6 +722,7 @@ def measure_baseline(args) -> dict:
                     "startup_baseline_ms": round(passes[0]["startup_baseline_ms"], 4),
                     "startup_share": passes[0]["startup_share"],
                     "low_confidence": passes[0]["low_confidence"],
+                    "peak_rss_mib_median": passes[0].get("peak_rss_mib_median"),
                     "verdict": "PASS" if (eff_band in ("PASS", "SINGLE_PASS") and eff_mad_ok and eff_startup_ok)
                                else ("BLOCK" if eff_band == "BLOCK" or not eff_startup_ok else "INVALID_RERUN"),
                 }

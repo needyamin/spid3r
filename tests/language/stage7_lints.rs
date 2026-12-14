@@ -647,3 +647,82 @@ fn lb31_bitwise_not_tilde_has_no_xor_literal_warning() {
         "LB-31: `~5` must not trigger bitwise-xor-literal warning:\n{err}"
     );
 }
+
+#[test]
+fn p6_3_unhoisted_loop_work_lint_catches_invariant_rmw_and_str_len_with_no_false_positives() {
+    // 1. Invariant a[idx] read-modify-write inside a loop fires unhoisted-loop-work.
+    let rmw_src = r#"fn main() -> int {
+    let a = [0, 0, 0];
+    let idx = 1;
+    let k = 0;
+    while k < 10 {
+        a[idx] = a[idx] + k;
+        k += 1;
+    }
+    return a[idx];
+}
+"#;
+    let rmw_f = write("p6_3_rmw", rmw_src);
+    let (code, _, err) = check(&rmw_f, &["--deny-warnings"]);
+    assert_ne!(code, 0, "expected unhoisted-loop-work on a[idx] RMW");
+    assert!(
+        err.contains("unhoisted loop indexing"),
+        "expected unhoisted loop indexing warning:\n{err}"
+    );
+    let (jcode, jout, jerr) = check(&write("p6_3_rmw_json", rmw_src), &["--json"]);
+    assert_eq!(jcode, 0, "json check err={jerr}");
+    assert!(
+        jout.contains("\"lint\":\"unhoisted-loop-work\"") && jout.contains("\"code\":\"E1402\""),
+        "expected E1402 / unhoisted-loop-work in --json output:\n{jout}"
+    );
+
+    // 2. Repeated len(s) on invariant string in loop condition fires unhoisted-loop-work.
+    let len_src = r#"fn scan(s: string) -> int {
+    let i = 0;
+    let c = 0;
+    while i < len(s) {
+        c += 1;
+        i += 1;
+    }
+    return c;
+}
+fn main() -> int { return scan("abc"); }
+"#;
+    let len_f = write("p6_3_len", len_src);
+    let (code2, _, err2) = check(&len_f, &["--deny-warnings"]);
+    assert_ne!(code2, 0, "expected unhoisted-loop-work on len(s) in cond");
+    assert!(
+        err2.contains("repeated 'len(s)'"),
+        "expected repeated len(s) warning:\n{err2}"
+    );
+
+    // 3. --allow unhoisted-loop-work silences both warnings cleanly.
+    let (allow_code, _, allow_err) = check(
+        &write("p6_3_rmw_allow", rmw_src),
+        &["--deny-warnings", "--allow", "unhoisted-loop-work"],
+    );
+    assert_eq!(allow_code, 0, "allow failed:\n{allow_err}");
+
+    // 4. Clean hoisted versions (variant index a[k] += 1 and `let n = len(s)`) produce ZERO warnings.
+    let ok_src = r#"fn ok_loops(s: string) -> int {
+    let a = [1, 2, 3, 4];
+    let k = 0;
+    while k < 4 {
+        a[k] = a[k] + 1;
+        k += 1;
+    }
+    let acc = a[0];
+    let n = len(s);
+    let i = 0;
+    while i < n {
+        acc += 1;
+        i += 1;
+    }
+    return acc;
+}
+fn main() -> int { return ok_loops("abcd"); }
+"#;
+    let ok_f = write("p6_3_clean", ok_src);
+    let (ok_code, _, ok_err) = check(&ok_f, &["--deny-warnings"]);
+    assert_eq!(ok_code, 0, "clean hoisted loops must not warn:\n{ok_err}");
+}

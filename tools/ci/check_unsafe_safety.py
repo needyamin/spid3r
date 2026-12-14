@@ -7,6 +7,7 @@ import re
 import sys
 
 ALLOWED_UNSAFE_FILES = {
+    "src/lib.rs",  # Protected YamOS keyring FFI hook & spid3r_cli_main C-ABI entrypoint
     "src/native/ir.rs",
     "src/native/link.rs",
     "src/native/llvm.rs",
@@ -21,6 +22,7 @@ ALLOWED_UNSAFE_FILES = {
     "src/stdlib/shutdown.rs",
     "src/value/collections/seq.rs",
     "src/value/mod.rs",
+    "src/vm/jit_x86_64.rs",  # Protected YamOS strict W^X Tier-1 x86-64 JIT backend
 }
 
 

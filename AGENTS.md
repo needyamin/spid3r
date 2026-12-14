@@ -35,13 +35,26 @@ Spid3r follows the **core programming language model of PHP, Python, and Java**:
 1. **Verify before claiming:** Never invent or assume file paths, function names, CLI flags, stdlib modules, config keys, or counts. Read the actual file or run the command first.
 2. **Respect `removed.txt`:** Never cite, import, or recommend any removed subsystem (`kernel`, `oci`, `container`, `agent`, `admin`, `crypto`, `plugin`, `plugins-wasm`, `wasmi`, `redis`, `ml`, `dataframe`, `ssh`) as if it exists.
 3. **Use real, current numbers (verify if changed):**
-   - `30` embedded `.matrix` stdlib modules (`stdlib/`)
+   - `31` embedded `.matrix` stdlib modules (`stdlib/`, including `yamos.matrix`)
    - `310` built-in native stdlib functions (`src/stdlib/`)
    - `49` `spid3r.ini` schema keys across `13` sections (`src/config/schema.rs`)
-   - `3` optional Cargo features: `gui`, `native`, `tls` (zero external deps with `--no-default-features`)
+   - `4` optional Cargo features: `gui`, `native`, `tls`, `jit-x86` (zero external deps with `--no-default-features` or `--no-default-features --features jit-x86`)
    - `136` frozen selfhost corpus programs (`137` files in `selfhost/corpus/MANIFEST.sha256`)
 4. **No fake passes, no silent stubs:** Never mark a task/test as passing without running it. Never write fake/stub implementations to satisfy a test. If something fails or is blocked, report it honestly (`FAIL` / `OPEN`) and stop.
 5. **No unrequested architectural changes:** If a requested fix seems to require adding a forbidden component from §0.2, adding a new Cargo dependency, or changing the language grammar/ABI, **STOP and ask the owner first**.
+
+### 0.4 Protected YamOS Compiler Target, VM/JIT & Selfhost Surface (NEVER REMOVE OR BREAK)
+
+Spid3r provides official cross-compilation, runtime PAL hooks, `SEC-B` signing verification, and zero-dep `W^X` Tier-1 JIT support for the sibling **YamOS** repository (`C:\Users\needyamin\OneDrive\Desktop\YamOS`). These are **compiler target / toolchain / runtime features** permitted under §0.2 #1 (not an embedded OS kernel) and MUST NEVER be deleted, stripped, broken, or treated as out-of-scope during Spid3r language work (detailed file/symbol ledger in `.agents/rules/yamos-protected-surface.md`):
+
+1. **YamOS Target Triple & Ring-0 `--profile=kernel` (`3819ef846a9c25281c10495080299e8dd5774b8f`):**
+   - `x86_64-unknown-yamos` sysroot linker & object emission in `src/native/{llvm.rs,link.rs}`, `selfhost/link.matrix`, `src/cli.rs`, `src/semantic/mod.rs`, `src/native/ir.rs` (`EmitProfile::Kernel`, `--profile=kernel`, `validate_kernel_ast`, `build_kernel_module`, `-mno-red-zone -mcmodel=kernel -mno-sse`), tested by `tests/native/freestanding_cross.rs` (`yamos_p2_kernel_profile_and_target_tests`).
+2. **YamOS Stdlib Bindings:** `stdlib/yamos.matrix` (process/sched helpers, `YamGraph` channels, MMIO/port/IRQ, `yam_pal_keyring_verify`, `yam_pal_jit_cap`).
+3. **Standalone OS CLI Entry & `#!` Shebang Lexing:** `spid3r_cli_main` (`src/lib.rs`) for multicall `/usr/bin/{spid3r,spvm}`, and line-1 `#!` skip in `src/lexer/mod.rs`.
+4. **`SEC-B` Ed25519 + SHA-256 Runtime Pinning:** `YAMOS_RUNTIME_TRUST_PK_HEX`, `spid3r_set_keyring_verify_hook`, `verify_ed25519_with_os_hook` (`src/lib.rs`, wired into `src/stdlib/mod.rs`), `Phase::Corrupt` (`E1800`, exit `4`) in `src/diagnostics/mod.rs`, `verify_sec_b_manifest_info` (`src/cli.rs`), and `SPID3R_RUNTIME_REQUIRE_PIN=1` default for `x86_64-unknown-yamos` (`src/native/link.rs`, `selfhost/link.matrix`).
+5. **Zero-Dep Strict `W^X` Tier-1 x86-64 JIT (`jit-x86`):** `jit-x86 = []` in `Cargo.toml`, `src/vm/jit_x86_64.rs`, and `#[cfg(feature = "jit-x86")]` integration in `src/vm/{jit.rs,mod.rs}` & `src/native/llvm.rs` (`RW -> mprotect(RX)` only; `--sandbox` falls back to Tier-0).
+6. **Bytecode Self-Host Compiler Entry:** `selfhost/vm_main.matrix` (pure-Spid3r 9-module bytecode self-hosting compiler for YamOS Stage-3 fixed-point bootstrap).
+7. **Mandatory Gate on Edits to These Files:** Whenever any change in `spid3r` touches one of the files above, run `python tools/ci/check_unsafe_safety.py`, `cargo check --no-default-features --all-targets`, `cargo test --no-default-features --features jit-x86 --lib vm::jit_x86_64`, `cargo test --features native --test freestanding_cross`, and `cargo test --features native --test ffi` before completing the task.
 
 ---
 
@@ -90,7 +103,7 @@ The owner has approved executing the 5-phase performance & tiered JIT roadmap do
 
 ## 3. Security Invariants (GR-3, SEC-A…D)
 
-- **Unsafe boundary:** Do not add new `unsafe` outside the 14 audited FFI/host-shim modules (`src/native/{ir,link,llvm,rt}.rs`, `src/repl/mod.rs`, `src/runtime_info/mod.rs`, `src/stdlib/{db,entropy,eventloop,file,net,shutdown}.rs`, `src/value/mod.rs`, `src/value/collections/seq.rs`), enforced by `tools/ci/check_unsafe_safety.py` in `tools/ci/gate.sh`. Every `unsafe` block requires a written `// SAFETY:` comment.
+- **Unsafe boundary:** Do not add new `unsafe` outside the 16 audited FFI/host-shim modules (`src/lib.rs` [YamOS keyring hook & `spid3r_cli_main`], `src/native/{ir,link,llvm,rt}.rs`, `src/repl/mod.rs`, `src/runtime_info/mod.rs`, `src/stdlib/{db,entropy,eventloop,file,net,shutdown}.rs`, `src/value/mod.rs`, `src/value/collections/seq.rs`, `src/vm/jit_x86_64.rs` [YamOS `jit-x86` `W^X` backend]), enforced by `tools/ci/check_unsafe_safety.py` in `tools/ci/gate.sh`. Every `unsafe` block requires a written `// SAFETY:` comment.
 - **Trust model:** `ptr`/`usize` FFI (`extern fn`) is T5 trusted code. `--sandbox` and `spid3r.ini` `[security]` switches are application-level policy filters for script engines (`tree`/`vm`) only — AOT executables run with full user authority by design (`docs/FFI.md`). Never claim `--sandbox` is an OS kernel sandbox.
 - **Tier-1 JIT safety boundary:** Tier-1 ORC v2 LLJIT compiles only verified in-memory `DecodedChunk`s (no unverified disk code cache), emits zero raw OS syscalls (routes privileged calls through the existing capability-filtered VM host bridge), preserves `overflow-checks = true` via LLVM overflow intrinsics, and deopts cleanly to Tier-0 `Vm::run_decoded_loop` at safepoints for `--budget`, `WallClock`, `MemLimit`, `--max-call-depth`, `--sandbox`, and `obs != 0` (debugger/profiler/coverage). All `LLVMOrc*` FFI stays inside audited `src/native/llvm.rs`.
 - **Integrity:** `.matrixc` bytecode and `spid3r_lang` staticlibs verify SHA-256 digests (`exit 4` on tamper).

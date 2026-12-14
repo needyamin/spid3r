@@ -1182,6 +1182,11 @@ const DEFAULT_MAX_WORKERS: usize = 256;
 #[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_QUEUE_CAP: usize = 65536;
 
+/// How long an idle worker trims its thread-local container, GC, and AOT slab
+/// pools before waiting the remainder of `RETIRE_AFTER` (`P5-3`).
+#[cfg(not(target_arch = "wasm32"))]
+const IDLE_TRIM_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// How long an idle worker above the base pool waits before retiring.
 #[cfg(not(target_arch = "wasm32"))]
 const RETIRE_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
@@ -2177,15 +2182,28 @@ fn on_job_dequeued(inner: &SchedInner) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn trim_worker_tls_pools() {
+    crate::value::collections::seq::clear_thread_local_pools();
+    crate::value::gc::flush_and_shrink_local_registry();
+    crate::native::rt::trim_worker_aot_tls();
+    crate::stdlib::trim_json_scratch_buf();
+    crate::stdlib::csv::trim_csv_scratch_buf();
+    crate::stdlib::net::trim_net_scratch_bufs();
+}
+
 /// Worker body (audit A-3 + `GC-03`): take jobs from local LIFO shard / steal
-/// FIFO from peers / global queue; when all queues stay empty past `RETIRE_AFTER`
-/// and the pool is above its base size, retire so bursts of blocked tasks grow
-/// the pool and idle growth shrinks back.
+/// FIFO from peers / global queue; trim worker TLS pools after `IDLE_TRIM_AFTER`
+/// and when all queues stay empty past `RETIRE_AFTER` and the pool is above its
+/// base size, retire so bursts of blocked tasks grow the pool and idle growth
+/// shrinks back.
 /// Returns when [`Scheduler::shutdown`] sets the stopping flag.
 #[cfg(not(target_arch = "wasm32"))]
 fn worker_loop(inner: Arc<SchedInner>, base: usize) {
     let my_slot = inner.next_worker_slot.fetch_add(1, Ordering::Relaxed) & (WORK_QUEUE_SHARDS - 1);
     let mut steal_cursor = 0usize;
+    let mut trimmed_while_idle = false;
     // Bind this thread to its owning pool so `enter_untimed_park` tracks
     // worker parks per-pool (`R4`) without leaking across isolated pools.
     struct PoolGuard;
@@ -2194,8 +2212,7 @@ fn worker_loop(inner: Arc<SchedInner>, base: usize) {
             let _ = CURRENT_POOL.try_with(|c| *c.borrow_mut() = None);
             let _ = CURRENT_WORKER_SLOT.try_with(|c| c.set(usize::MAX));
             clear_error_thrown();
-            crate::value::collections::seq::clear_thread_local_pools();
-            crate::value::gc::flush_local_registry();
+            trim_worker_tls_pools();
         }
     }
     let _ = CURRENT_POOL.try_with(|c| *c.borrow_mut() = Some(inner.clone()));
@@ -2240,7 +2257,12 @@ fn worker_loop(inner: Arc<SchedInner>, base: usize) {
                     inner.idle_waiters.fetch_sub(1, Ordering::SeqCst);
                     continue;
                 }
-                let (guard, timeout) = inner.cv.wait_timeout(q, RETIRE_AFTER).unwrap();
+                let wait_dur = if trimmed_while_idle {
+                    RETIRE_AFTER.saturating_sub(IDLE_TRIM_AFTER)
+                } else {
+                    IDLE_TRIM_AFTER
+                };
+                let (guard, timeout) = inner.cv.wait_timeout(q, wait_dur).unwrap();
                 inner.idle_waiters.fetch_sub(1, Ordering::SeqCst);
                 q = guard;
                 if timeout.timed_out()
@@ -2250,6 +2272,14 @@ fn worker_loop(inner: Arc<SchedInner>, base: usize) {
                     if inner.stopping.load(Ordering::SeqCst) {
                         inner.workers.lock().unwrap().alive -= 1;
                         return;
+                    }
+                    if !trimmed_while_idle {
+                        // Drop the queue mutex before flushing/trimming worker TLS pools.
+                        drop(q);
+                        trim_worker_tls_pools();
+                        trimmed_while_idle = true;
+                        q = inner.queue.lock().unwrap();
+                        continue;
                     }
                     let mut w = inner.workers.lock().unwrap();
                     if w.alive > base {
@@ -2261,6 +2291,7 @@ fn worker_loop(inner: Arc<SchedInner>, base: usize) {
         };
         match job {
             Some(job) => {
+                trimmed_while_idle = false;
                 inner.busy_count.fetch_add(1, Ordering::SeqCst);
                 let _ = job();
                 inner.busy_count.fetch_sub(1, Ordering::SeqCst);

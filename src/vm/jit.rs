@@ -11,17 +11,58 @@
 //! - Any guard miss or edge case spills the exact live slots at that bytecode IP
 //!   via `JitDeoptPoint` and resumes `Vm::run_decoded_loop` / `run_loop` at `orig_ip`.
 
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
+static JIT_RESIDENT_BYTES: AtomicUsize = AtomicUsize::new(0);
+static JIT_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Record current Tier-1 ORC code cache usage and cumulative LRU evictions (`P5-4`).
 #[cfg(feature = "native")]
+#[inline]
+pub(crate) fn record_jit_cache_stats(resident_bytes: usize, evictions: u64) {
+    JIT_RESIDENT_BYTES.store(resident_bytes, AtomicOrdering::Relaxed);
+    JIT_EVICTIONS.store(evictions, AtomicOrdering::Relaxed);
+}
+
+/// Read `(resident_bytes, evictions)` for the Tier-1 ORC code cache (`P5-4`).
+#[inline]
+pub fn jit_cache_stats() -> (usize, u64) {
+    (
+        JIT_RESIDENT_BYTES.load(AtomicOrdering::Relaxed),
+        JIT_EVICTIONS.load(AtomicOrdering::Relaxed),
+    )
+}
+
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
 use crate::value::Value;
 
 use super::bytecode::Chunk;
 use super::decode::DecodedChunk;
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
 use super::decode::DecodedOp;
 #[cfg(feature = "native")]
 use super::decode::{BinKind, CmpKind};
+
+/// Execution status returned by a Tier-1 JIT-compiled function.
+pub const JIT_STATUS_RETURN: u64 = 0;
+pub const JIT_STATUS_DEOPT: u64 = 1;
+
+/// Tagged scalar encoding across the Tier-1 JIT ABI boundary.
+pub const JIT_TAG_NULL: i64 = 0;
+pub const JIT_TAG_BOOL: i64 = 1;
+pub const JIT_TAG_INT: i64 = 2;
+pub const JIT_TAG_FLOAT: i64 = 3;
+
+/// Fixed-layout result written by every Tier-1 JIT entry function.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JitExecResult {
+    pub status: u64,
+    pub ret_tag: i64,
+    pub ret_bits: i64,
+    pub deopt_id: u64,
+}
 
 /// Maximum local + operand stack slots supported by Tier-1 scalar lowering.
 pub const MAX_JIT_SLOTS: usize = 48;
@@ -147,11 +188,26 @@ pub struct OsrHoistedInstance {
     pub fields: Vec<OsrHoistedField>,
 }
 
+/// Hoisted dense `VecStorage::Int/Float` local descriptor for Tier-1 Loop-OSR (`P3-4`).
+#[derive(Clone, Copy, Debug)]
+pub struct OsrHoistedVec {
+    pub local_slot: u16,
+    pub jit_slot: u16,
+    pub writable: bool,
+}
+
+/// Hoisted ASCII `Value::Str` local descriptor for Tier-1 Loop-OSR (`P3-4`).
+#[derive(Clone, Copy, Debug)]
+pub struct OsrHoistedStr {
+    pub local_slot: u16,
+    pub jit_slot: u16,
+}
+
 /// Type-erased native JIT handle (`SRV-LINK1`): breaks the static `Drop` edge
 /// from `Value::VFunc` -> `DecodedChunk` -> `OrcJitFn` -> `LLVMOrc*`, so
 /// standalone Linux AOT executables never pull `libLLVM.so.*` into `DT_NEEDED`
 /// when `Vm` / Tier-1 JIT code is dead-stripped by `--gc-sections`.
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
 pub trait JitCodeHandle: std::fmt::Debug + Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn call(
@@ -164,7 +220,7 @@ pub trait JitCodeHandle: std::fmt::Debug + Send + Sync {
         poll_limit: u64,
         depth: u64,
         max_depth: u64,
-    ) -> crate::native::llvm::orc::JitExecResult;
+    ) -> JitExecResult;
 }
 
 #[cfg(feature = "native")]
@@ -180,7 +236,7 @@ impl JitCodeHandle for crate::native::llvm::orc::OrcJitFn {
         poll_limit: u64,
         depth: u64,
         max_depth: u64,
-    ) -> crate::native::llvm::orc::JitExecResult {
+    ) -> JitExecResult {
         crate::native::llvm::orc::OrcJitFn::call(
             self,
             in_tags,
@@ -196,7 +252,7 @@ impl JitCodeHandle for crate::native::llvm::orc::OrcJitFn {
 }
 
 /// Compiled Tier-1 Loop-OSR native entry + deopt/exit side-table (`Phase 4`).
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
 #[derive(Debug)]
 pub struct CompiledOsrLoop {
     pub native: Arc<dyn JitCodeHandle>,
@@ -206,11 +262,13 @@ pub struct CompiledOsrLoop {
     pub read_mask: u64,
     pub write_mask: u64,
     pub hoisted_instance: Option<OsrHoistedInstance>,
+    pub hoisted_vecs: Vec<OsrHoistedVec>,
+    pub hoisted_strs: Vec<OsrHoistedStr>,
     pub deopt_points: Vec<JitDeoptPoint>,
     pub guards: Vec<JitEntryGuard>,
 }
 
-#[cfg(not(feature = "native"))]
+#[cfg(not(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64"))))]
 #[derive(Debug)]
 pub struct CompiledOsrLoop {
     pub header_pc: usize,
@@ -219,6 +277,8 @@ pub struct CompiledOsrLoop {
     pub read_mask: u64,
     pub write_mask: u64,
     pub hoisted_instance: Option<OsrHoistedInstance>,
+    pub hoisted_vecs: Vec<OsrHoistedVec>,
+    pub hoisted_strs: Vec<OsrHoistedStr>,
     pub deopt_points: Vec<JitDeoptPoint>,
     pub guards: Vec<JitEntryGuard>,
 }
@@ -231,7 +291,7 @@ pub enum OsrCacheSlot {
 }
 
 /// Compiled Tier-1 native entry + deopt side-table cached on `DecodedChunk`.
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
 #[derive(Debug)]
 pub struct CompiledJitFn {
     pub native: Arc<dyn JitCodeHandle>,
@@ -241,7 +301,7 @@ pub struct CompiledJitFn {
     pub guards: Vec<JitEntryGuard>,
 }
 
-#[cfg(not(feature = "native"))]
+#[cfg(not(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64"))))]
 #[derive(Debug)]
 pub struct CompiledJitFn {
     pub arity: usize,
@@ -285,10 +345,9 @@ const fn teeth_fault_active() -> bool {
 
 /// Encode a scalar `Value` into `(tag, bits)` for the Tier-1 JIT ABI.
 /// Returns `None` for non-scalar values (strings, lists, objects, etc.).
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
 #[inline]
 pub fn encode_scalar(v: &Value) -> Option<(i64, i64)> {
-    use crate::native::llvm::orc::{JIT_TAG_BOOL, JIT_TAG_FLOAT, JIT_TAG_INT, JIT_TAG_NULL};
     match v {
         Value::Null => Some((JIT_TAG_NULL, 0)),
         Value::Bool(b) => Some((JIT_TAG_BOOL, i64::from(*b))),
@@ -299,10 +358,9 @@ pub fn encode_scalar(v: &Value) -> Option<(i64, i64)> {
 }
 
 /// Decode a `(tag, bits)` pair produced by Tier-1 JIT back into a `Value`.
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
 #[inline]
 pub fn decode_scalar(tag: i64, bits: i64) -> Value {
-    use crate::native::llvm::orc::{JIT_TAG_BOOL, JIT_TAG_FLOAT, JIT_TAG_INT};
     match tag {
         JIT_TAG_BOOL => Value::Bool(bits != 0),
         JIT_TAG_INT => Value::Int(bits),
@@ -311,41 +369,200 @@ pub fn decode_scalar(tag: i64, bits: i64) -> Value {
     }
 }
 
-/// Whether Tier-1 ORC v2 LLJIT is available on this build and host.
+/// Maximum decoded instructions in a loop-free pure leaf before Tier-0 standalone
+/// promotion becomes eligible under `JitMode::Auto` (`P3-2`).
+pub const TINY_LEAF_MAX_INSTS: usize = 24;
+
+/// Whether `LLVM-C.dll` / native JIT backend is already initialized in-process without
+/// triggering a cold `LoadLibraryW` (`P3-3`).
+#[inline]
+pub fn is_llvm_loaded() -> bool {
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    {
+        crate::native::llvm::orc::is_llvm_loaded()
+    }
+    #[cfg(all(not(feature = "native"), feature = "jit-x86", target_arch = "x86_64"))]
+    {
+        true
+    }
+    #[cfg(not(any(
+        all(feature = "native", not(target_arch = "wasm32")),
+        all(feature = "jit-x86", target_arch = "x86_64")
+    )))]
+    {
+        false
+    }
+}
+
+/// True when a chunk is a small, loop-free pure scalar leaf better served by Tier-0
+/// `exec_pure_leaf_slice` (~10-15 ns) than standalone Tier-1 JIT entrypoints (`P3-2`).
+#[inline]
+pub fn is_tiny_loop_free_leaf(dec: &DecodedChunk) -> bool {
+    dec.is_pure_leaf && dec.osr_entries.is_empty() && dec.insts.len() <= TINY_LEAF_MAX_INSTS
+}
+
+/// Zero-LLVM static preflight for function-level Tier-1 JIT eligibility (`P3-1`/`P3-2`).
+pub fn is_chunk_eligible(
+    _chunk: &Chunk,
+    _dec: &DecodedChunk,
+    _fn_name: Option<&str>,
+    _arity: usize,
+    _mode: JitMode,
+) -> bool {
+    #[cfg(any(
+        all(feature = "native", not(target_arch = "wasm32")),
+        all(feature = "jit-x86", target_arch = "x86_64")
+    ))]
+    {
+        if _mode == JitMode::Auto && is_tiny_loop_free_leaf(_dec) {
+            return false;
+        }
+        analyze_chunk(_chunk, _dec, _fn_name, _arity).is_some()
+    }
+    #[cfg(not(any(
+        all(feature = "native", not(target_arch = "wasm32")),
+        all(feature = "jit-x86", target_arch = "x86_64")
+    )))]
+    {
+        false
+    }
+}
+
+/// Zero-LLVM static preflight for Tier-1 Loop-OSR eligibility at `header_pc` (`P3-1`).
+pub fn is_osr_eligible(
+    _chunk: &Chunk,
+    _dec: &DecodedChunk,
+    _header_pc: usize,
+    _header_depth: usize,
+) -> bool {
+    #[cfg(any(
+        all(feature = "native", not(target_arch = "wasm32")),
+        all(feature = "jit-x86", target_arch = "x86_64")
+    ))]
+    {
+        if _header_depth > MAX_JIT_SLOTS || _header_pc >= _dec.insts.len() {
+            return false;
+        }
+        let mut loop_end_pc = None;
+        for (pc, ins) in _dec.insts.iter().enumerate().skip(_header_pc) {
+            let is_cmp_jump_str = ins.op == DecodedOp::CmpEqStrIndexLocal && (ins.aux & 2) != 0;
+            if (is_cmp_jump_str
+                || matches!(
+                    ins.op,
+                    DecodedOp::Jump
+                        | DecodedOp::JumpIfFalse
+                        | DecodedOp::JumpIfTrue
+                        | DecodedOp::Loop
+                        | DecodedOp::IncCmpJumpLocal
+                        | DecodedOp::AddLocalIncCmpJump
+                        | DecodedOp::IncMulCmpJumpLocal
+                        | DecodedOp::CmpJumpLocal2
+                        | DecodedOp::CmpJumpLocalConst
+                        | DecodedOp::MulCmpJumpLocal3
+                        | DecodedOp::ModEqZeroJump
+                        | DecodedOp::CallGlobal1CmpConstJump
+                ))
+                && ins.d as usize == _header_pc
+            {
+                loop_end_pc = Some(pc);
+            }
+        }
+        let Some(end_pc) = loop_end_pc else {
+            return false;
+        };
+        let end_pc_excl = end_pc + 1;
+        if end_pc_excl - _header_pc > 256 {
+            return false;
+        }
+        for ins in &_dec.insts[_header_pc..end_pc_excl] {
+            if matches!(
+                ins.op,
+                DecodedOp::Return
+                    | DecodedOp::ReturnLocal
+                    | DecodedOp::ReturnTrue
+                    | DecodedOp::ReturnFalse
+            ) {
+                return false;
+            }
+            let supported = is_supported_op(_chunk, *ins)
+                || matches!(
+                    ins.op,
+                    DecodedOp::FieldGetLocal
+                        | DecodedOp::FieldSetLocalPop
+                        | DecodedOp::FieldAugLocalPop
+                        | DecodedOp::Invoke
+                        | DecodedOp::InvokeLocal0
+                        | DecodedOp::InvokeLocal1
+                        | DecodedOp::IndexGet
+                        | DecodedOp::IndexGetLocal2
+                        | DecodedOp::IndexSetLocal3
+                        | DecodedOp::IndexSetLocalPop
+                        | DecodedOp::IndexAugLocal
+                        | DecodedOp::CmpEqStrIndexLocal
+                )
+                || (matches!(
+                    ins.op,
+                    DecodedOp::IndexGetLocalConst | DecodedOp::IndexSetLocalConst
+                ) && ins.aux == 2);
+            if !supported {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(any(
+        all(feature = "native", not(target_arch = "wasm32")),
+        all(feature = "jit-x86", target_arch = "x86_64")
+    )))]
+    {
+        false
+    }
+}
+
+/// Whether Tier-1 ORC v2 LLJIT or `jit-x86` is available on this build and host.
 #[inline]
 pub fn is_available() -> bool {
     #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
     {
         crate::native::llvm::orc::is_available()
     }
-    #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
+    #[cfg(all(not(feature = "native"), feature = "jit-x86", target_arch = "x86_64"))]
+    {
+        super::jit_x86_64::is_available()
+    }
+    #[cfg(not(any(
+        all(feature = "native", not(target_arch = "wasm32")),
+        all(feature = "jit-x86", target_arch = "x86_64")
+    )))]
     {
         false
     }
 }
 
 /// Recognized 2-arg bitwise native call inside a decoded chunk.
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
-struct BitwiseCallSite {
-    kind: u8,
-    gidx: u16,
+pub(super) struct BitwiseCallSite {
+    pub kind: u8,
+    pub gidx: u16,
 }
 
 /// Pre-pass static stack-depth & eligibility analysis for one `DecodedChunk`.
-#[cfg(feature = "native")]
-struct Analysis {
-    depths: Vec<Option<usize>>,
-    max_slots: usize,
-    guards: Vec<JitEntryGuard>,
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
+#[allow(dead_code)]
+pub(super) struct Analysis {
+    pub depths: Vec<Option<usize>>,
+    pub max_slots: usize,
+    pub guards: Vec<JitEntryGuard>,
     /// Maps `pc` of a `GetGlobal` that feeds a recognized 2-arg bitwise `Call`
     /// or self-recursive `Call` so we can lower them without heap globals.
-    self_call_pcs: Vec<(usize, u8, u16)>,
-    bitwise_call_pcs: Vec<(usize, BitwiseCallSite)>,
+    pub self_call_pcs: Vec<(usize, u8, u16)>,
+    pub bitwise_call_pcs: Vec<(usize, BitwiseCallSite)>,
 }
 
-#[cfg(feature = "native")]
-fn bitwise_kind_of_name(name: &str) -> Option<u8> {
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
+pub(super) fn bitwise_kind_of_name(name: &str) -> Option<u8> {
     match name {
         "bit_and" => Some(0),
         "bit_or" => Some(1),
@@ -359,10 +576,10 @@ fn bitwise_kind_of_name(name: &str) -> Option<u8> {
 /// Maximum decoded instructions in a single function eligible for Tier-1 JIT
 /// compilation (`J2/J5`: raised from 512 to 2048 so medium hot functions promote
 /// while keeping ORC compile time bounded).
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
 const MAX_JIT_INSTS: usize = 2048;
 
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
 fn jit_trace_enabled() -> bool {
     if std::env::var_os("SPID3R_JIT_TRACE").is_some_and(|v| !v.is_empty() && v != "0") {
         return true;
@@ -370,7 +587,7 @@ fn jit_trace_enabled() -> bool {
     crate::config::snapshot().bool_of("debug.enabled")
 }
 
-#[cfg(feature = "native")]
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
 fn jit_trace(msg: impl std::fmt::Display) {
     if jit_trace_enabled() {
         let line = format!("[jit] {}", msg);
@@ -379,8 +596,8 @@ fn jit_trace(msg: impl std::fmt::Display) {
     }
 }
 
-#[cfg(feature = "native")]
-fn analyze_chunk(
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
+pub(super) fn analyze_chunk(
     chunk: &Chunk,
     dec: &DecodedChunk,
     fn_name: Option<&str>,
@@ -705,8 +922,8 @@ fn analyze_chunk(
     })
 }
 
-#[cfg(feature = "native")]
-fn is_supported_op(chunk: &Chunk, inst: super::decode::DecodedInst) -> bool {
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
+pub(super) fn is_supported_op(chunk: &Chunk, inst: super::decode::DecodedInst) -> bool {
     match inst.op {
         DecodedOp::IntConst
         | DecodedOp::True
@@ -776,8 +993,8 @@ fn is_supported_op(chunk: &Chunk, inst: super::decode::DecodedInst) -> bool {
     }
 }
 
-#[cfg(feature = "native")]
-fn stack_effect(inst: super::decode::DecodedInst) -> (usize, usize) {
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
+pub(super) fn stack_effect(inst: super::decode::DecodedInst) -> (usize, usize) {
     match inst.op {
         DecodedOp::IntConst
         | DecodedOp::Const
@@ -791,7 +1008,27 @@ fn stack_effect(inst: super::decode::DecodedInst) -> (usize, usize) {
         | DecodedOp::AddLocalConstPush
         | DecodedOp::SubLocalConstPush
         | DecodedOp::BinLocalConstPush
-        | DecodedOp::CallGlobal1 => (0, 1),
+        | DecodedOp::CallGlobal1
+        | DecodedOp::CallGlobalIndexGetLocal2
+        | DecodedOp::IndexGetLocal2
+        | DecodedOp::IndexGetLocalConst
+        | DecodedOp::Index2GetLocal3 => (0, 1),
+        DecodedOp::IndexGet => (2, 1),
+        DecodedOp::CmpEqStrIndexLocal => {
+            if (inst.aux & 2) != 0 {
+                (0, 0)
+            } else {
+                (0, 1)
+            }
+        }
+        DecodedOp::IndexSetLocalPop | DecodedOp::IndexSetLocalConst => (1, 0),
+        DecodedOp::IndexAugLocal => {
+            if (inst.aux >> 3) == 0 {
+                (1, 0)
+            } else {
+                (0, 0)
+            }
+        }
         DecodedOp::Dup2 => (0, 2),
         DecodedOp::Pop
         | DecodedOp::SetLocalPop
@@ -825,6 +1062,8 @@ fn stack_effect(inst: super::decode::DecodedInst) -> (usize, usize) {
         | DecodedOp::MulCmpJumpLocal3
         | DecodedOp::ModEqZeroJump
         | DecodedOp::CallGlobal1CmpConstJump
+        | DecodedOp::IndexSetLocal3
+        | DecodedOp::AddLocalMulIndex2D
         | DecodedOp::Not
         | DecodedOp::Neg
         | DecodedOp::Truthy
@@ -839,7 +1078,7 @@ fn stack_effect(inst: super::decode::DecodedInst) -> (usize, usize) {
 
 /// Compile a validated `DecodedChunk` to native machine code via LLVM 23 ORC v2 LLJIT.
 /// Returns `None` if the chunk is outside the Tier-1 scalar subset or LLVM ORC is unavailable.
-#[cfg(not(feature = "native"))]
+#[cfg(not(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64"))))]
 pub fn compile_chunk(
     _chunk: &Chunk,
     _dec: &DecodedChunk,
@@ -848,6 +1087,17 @@ pub fn compile_chunk(
     _code_cache_mb: usize,
 ) -> Option<Arc<CompiledJitFn>> {
     None
+}
+
+#[cfg(all(not(feature = "native"), feature = "jit-x86", target_arch = "x86_64"))]
+pub fn compile_chunk(
+    chunk: &Chunk,
+    dec: &DecodedChunk,
+    fn_name: Option<&str>,
+    arity: usize,
+    _code_cache_mb: usize,
+) -> Option<Arc<CompiledJitFn>> {
+    super::jit_x86_64::compile_chunk_x86(chunk, dec, fn_name, arity)
 }
 
 #[cfg(feature = "native")]
@@ -870,6 +1120,17 @@ enum IrInitMode<'a> {
         /// `GetLocal` PCs skipped because they load the hoisted `VInstance`
         /// receiver for an inlined multi-arg `Invoke` site.
         skip_getlocal_pcs: &'a [usize],
+        /// Precomputed rewind target `(orig_ip, live_slots)` for deopts inside
+        /// pure pre-computed `IndexGet` spans (`P3-4`).
+        rewind_deopts: &'a [(usize, u32, usize)],
+        /// Hoisted dense `VecStorage::Int/Float` slots (`P3-4`).
+        hoisted_vecs: &'a [OsrHoistedVec],
+        /// Direct container ops mapped to `(pc, vec_jit_slot, gl_pc)` (`P3-4`).
+        vec_op_slots: &'a [(usize, u16, usize)],
+        /// Hoisted ASCII `Value::Str` slots (`P3-4`).
+        hoisted_strs: &'a [OsrHoistedStr],
+        /// `CmpEqStrIndexLocal` sites mapped to `(pc, s1_jit_slot, s2_jit_slot)` (`P3-4`).
+        str_cmp_slots: &'a [(usize, u16, u16)],
         /// Active skipped-`GetGlobal` callee restore map `(pc, callee_pos, gidx)`
         /// so any deopt while evaluating arguments restores the callee slot.
         callee_restores: &'a [(usize, u16, u16)],
@@ -915,7 +1176,7 @@ struct InlinedMethodPlan {
 
 /// Immutable, lock-free function metadata snapshot for Tier-1 OSR lowering (`p7_5`).
 /// Carries no `VmFunc`/`FastMutex` handles so background compilation stays isolated.
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
 #[derive(Clone)]
 pub struct OsrFnSnapshot {
     pub func_ptr: usize,
@@ -926,7 +1187,7 @@ pub struct OsrFnSnapshot {
     pub chunk: Arc<Chunk>,
 }
 
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
 impl OsrFnSnapshot {
     #[inline]
     pub fn from_vm_func(f: &crate::value::VmFunc, ptr: usize) -> Self {
@@ -942,7 +1203,7 @@ impl OsrFnSnapshot {
 }
 
 /// Cached monomorphic invoke target `(class_id, fn_snapshot, field_map)`.
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
 pub type OsrInvokeTarget = (
     u64,
     OsrFnSnapshot,
@@ -950,11 +1211,11 @@ pub type OsrInvokeTarget = (
 );
 
 /// Map of `(local_slot, method_const_idx)` to resolved `OsrInvokeTarget`.
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
 pub type OsrInvokesMap = crate::value::collections::FxHashMap<(u16, u16), OsrInvokeTarget>;
 
 /// Snapshot of resolved globals, receiver method targets, and field slots for async background OSR (`p7_5`).
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
 #[derive(Clone)]
 pub struct BgOsrSnapshot {
     pub globals: crate::value::collections::FxHashMap<u16, OsrFnSnapshot>,
@@ -1024,10 +1285,14 @@ fn emit_ir_body(
                 header_depth,
                 active_mask,
                 hoisted_fields,
+                hoisted_vecs,
+                hoisted_strs,
                 ..
             } => {
                 (s < header_depth && ((active_mask & (1u64 << s)) != 0))
                     || hoisted_fields.iter().any(|f| f.jit_slot as usize == s)
+                    || hoisted_vecs.iter().any(|v| v.jit_slot as usize == s)
+                    || hoisted_strs.iter().any(|st| st.jit_slot as usize == s)
             }
         };
         if load_from_in {
@@ -1082,19 +1347,34 @@ fn emit_ir_body(
                         && !inlined_globals.iter().any(|g| g.pc == start_pc + i)
                 }));
 
-    let (hoisted_int_mask, direct_field_slots, skip_getlocal_pcs, callee_restores) = match init_mode
-    {
-        IrInitMode::FuncEntry { .. } => (0u64, &[][..], &[][..], &[][..]),
+    let (
+        hoisted_int_mask,
+        direct_field_slots,
+        skip_getlocal_pcs,
+        rewind_deopts,
+        vec_op_slots,
+        str_cmp_slots,
+        callee_restores,
+    ) = match init_mode {
+        IrInitMode::FuncEntry { .. } => {
+            (0u64, &[][..], &[][..], &[][..], &[][..], &[][..], &[][..])
+        }
         IrInitMode::OsrLoop {
             hoisted_int_mask,
             direct_field_slots,
             skip_getlocal_pcs,
+            rewind_deopts,
+            vec_op_slots,
+            str_cmp_slots,
             callee_restores,
             ..
         } => (
             hoisted_int_mask,
             direct_field_slots,
             skip_getlocal_pcs,
+            rewind_deopts,
+            vec_op_slots,
+            str_cmp_slots,
             callee_restores,
         ),
     };
@@ -1191,12 +1471,50 @@ fn emit_ir_body(
         }
     }
 
+    let pc_deopt_target = |pc: usize, orig_ip: u32, live_slots: usize| -> (u32, usize) {
+        if let Some(&(_, rw_ip, rw_depth)) = rewind_deopts.iter().find(|&&(p, _, _)| p == pc) {
+            (rw_ip, rw_depth)
+        } else {
+            (orig_ip, live_slots)
+        }
+    };
     let mut make_deopt_bb =
         |b: &OrcIrBuilder,
          orig_ip: u32,
          live_slots: usize,
          restore_callee: Option<(u16, u16)>|
          -> IrBlock { make_spill_bb(b, orig_ip, live_slots, restore_callee, None) };
+
+    // Helper: emit bounds check & negative index adjustment `(idx, len) -> unsigned_idx` (`P3-4`).
+    let emit_resolve_bounds =
+        |b: &OrcIrBuilder, idx_val: IrVal, len_val: IrVal, deopt_bb: IrBlock| -> IrVal {
+            let is_neg = b.icmp(ICmp::Slt, idx_val, b.const_i64(0));
+            let adj = b.add(idx_val, len_val);
+            let resolved = b.select(is_neg, adj, idx_val);
+            let oob = b.icmp(ICmp::Uge, resolved, len_val);
+            let ok_bb = b.append_block(func, "idx_ok");
+            b.cond_br(oob, deopt_bb, ok_bb);
+            b.position_at_end(ok_bb);
+            resolved
+        };
+    // Helper: decode hoisted `Vec` metadata `(ptr, len, is_f64)` from entry slot.
+    let load_hoisted_vec_meta = |b: &OrcIrBuilder, vec_js: usize| -> (IrVal, IrVal, IrVal) {
+        let meta = b.load_i64(slot_tags[vec_js]);
+        let ptr_i = b.load_i64(slot_vals[vec_js]);
+        let base_ptr = b.inttoptr(ptr_i);
+        let len = b.lshr(meta, b.const_i64(1));
+        let is_f64 = b.icmp(ICmp::Ne, b.bit_and(meta, b.const_i64(1)), b.const_i64(0));
+        (base_ptr, len, is_f64)
+    };
+    let emit_f64_binop = |b: &OrcIrBuilder, bk: BinKind, a: IrVal, rhs: IrVal| -> IrVal {
+        match bk {
+            BinKind::Add => b.fadd(a, rhs),
+            BinKind::Sub => b.fsub(a, rhs),
+            BinKind::Mul => b.fmul(a, rhs),
+            BinKind::Div => b.fdiv(a, rhs),
+            BinKind::Mod => b.frem(a, rhs),
+        }
+    };
 
     // Helper: emit checked int binop `(a, b) -> res` branching to `deopt_bb` on overflow/div0.
     let emit_i64_binop =
@@ -1361,6 +1679,12 @@ fn emit_ir_body(
         let orig_ip = inst.orig_ip;
         let next_pc = pc + 1;
 
+        let (deopt_orig_ip, deopt_depth) = pc_deopt_target(pc, orig_ip, depth);
+        let mut make_pc_deopt = |b: &OrcIrBuilder, rc: Option<(u16, u16)>| -> IrBlock {
+            make_deopt_bb(b, deopt_orig_ip, deopt_depth, rc)
+        };
+        let _ = &mut make_pc_deopt;
+
         match inst.op {
             DecodedOp::GetGlobal => {
                 // Paired with a recognized `Call` (self-recursive or bitwise): push Null placeholder.
@@ -1464,7 +1788,7 @@ fn emit_ir_body(
                 } else {
                     BinKind::Sub
                 };
-                let deopt_bb = make_deopt_bb(b, orig_ip, depth, None);
+                let deopt_bb = make_pc_deopt(b, pc_restore(pc));
                 b.position_at_end(bb);
                 let st = b.load_i64(slot_tags[src]);
                 guard_int(b, st, deopt_bb);
@@ -1483,7 +1807,7 @@ fn emit_ir_body(
                     DecodedOp::SubLocalConstPush => BinKind::Sub,
                     _ => BinKind::from_u8(inst.aux),
                 };
-                let deopt_bb = make_deopt_bb(b, orig_ip, depth, None);
+                let deopt_bb = make_pc_deopt(b, pc_restore(pc));
                 b.position_at_end(bb);
                 let st = b.load_i64(slot_tags[src]);
                 guard_int(b, st, deopt_bb);
@@ -1495,7 +1819,7 @@ fn emit_ir_body(
             DecodedOp::BinConstPush => {
                 let c = dec.int_consts[inst.a as usize];
                 let bk = BinKind::from_u8(inst.aux);
-                let deopt_bb = make_deopt_bb(b, orig_ip, depth, None);
+                let deopt_bb = make_pc_deopt(b, pc_restore(pc));
                 b.position_at_end(bb);
                 let st = b.load_i64(slot_tags[depth - 1]);
                 guard_int(b, st, deopt_bb);
@@ -1508,7 +1832,7 @@ fn emit_ir_body(
                 let sb = inst.b as usize;
                 let sc = inst.c as usize;
                 let bk = BinKind::from_u8(inst.aux);
-                let deopt_bb = make_deopt_bb(b, orig_ip, depth, None);
+                let deopt_bb = make_pc_deopt(b, pc_restore(pc));
                 b.position_at_end(bb);
                 let tb = b.load_i64(slot_tags[sb]);
                 let tc = b.load_i64(slot_tags[sc]);
@@ -1546,7 +1870,7 @@ fn emit_ir_body(
                 } else {
                     depth - 2
                 };
-                let deopt_bb = make_deopt_bb(b, orig_ip, depth, None);
+                let deopt_bb = make_pc_deopt(b, pc_restore(pc));
                 b.position_at_end(bb);
                 let lt = b.load_i64(slot_tags[depth - 2]);
                 let rt = b.load_i64(slot_tags[depth - 1]);
@@ -2562,6 +2886,226 @@ fn emit_ir_body(
                 }
                 b.position_at_end(m_done_bb);
             }
+            DecodedOp::IndexGetLocal2 => {
+                let deopt_bb = make_pc_deopt(b, pc_restore(pc));
+                b.position_at_end(bb);
+                let Some(&(_, vec_js, _)) = vec_op_slots.iter().find(|&&(p, _, _)| p == pc) else {
+                    b.br(deopt_bb);
+                    continue;
+                };
+                let idx_slot = inst.b as usize;
+                guard_local_int(b, idx_slot, deopt_bb);
+                let (base_ptr, len, is_f64) = load_hoisted_vec_meta(b, vec_js as usize);
+                let u = emit_resolve_bounds(b, b.load_i64(slot_vals[idx_slot]), len, deopt_bb);
+                let bits = b.load_i64(b.gep_i64_dyn(base_ptr, u));
+                let tag = b.select(is_f64, b.const_i64(JIT_TAG_FLOAT), b.const_i64(JIT_TAG_INT));
+                b.store(tag, slot_tags[depth]);
+                b.store(bits, slot_vals[depth]);
+            }
+            DecodedOp::IndexGetLocalConst => {
+                let deopt_bb = make_pc_deopt(b, pc_restore(pc));
+                b.position_at_end(bb);
+                let Some(&(_, vec_js, _)) = vec_op_slots.iter().find(|&&(p, _, _)| p == pc) else {
+                    b.br(deopt_bb);
+                    continue;
+                };
+                let Some(Value::Int(raw_i)) = chunk.constants.get(inst.b as usize) else {
+                    b.br(deopt_bb);
+                    continue;
+                };
+                let (base_ptr, len, is_f64) = load_hoisted_vec_meta(b, vec_js as usize);
+                let u = emit_resolve_bounds(b, b.const_i64(*raw_i), len, deopt_bb);
+                let bits = b.load_i64(b.gep_i64_dyn(base_ptr, u));
+                let tag = b.select(is_f64, b.const_i64(JIT_TAG_FLOAT), b.const_i64(JIT_TAG_INT));
+                b.store(tag, slot_tags[depth]);
+                b.store(bits, slot_vals[depth]);
+            }
+            DecodedOp::IndexGet => {
+                let deopt_bb = make_pc_deopt(b, pc_restore(pc));
+                b.position_at_end(bb);
+                let Some(&(_, vec_js, _)) = vec_op_slots.iter().find(|&&(p, _, _)| p == pc) else {
+                    b.br(deopt_bb);
+                    continue;
+                };
+                guard_int(b, b.load_i64(slot_tags[depth - 1]), deopt_bb);
+                let (base_ptr, len, is_f64) = load_hoisted_vec_meta(b, vec_js as usize);
+                let u = emit_resolve_bounds(b, b.load_i64(slot_vals[depth - 1]), len, deopt_bb);
+                let bits = b.load_i64(b.gep_i64_dyn(base_ptr, u));
+                let tag = b.select(is_f64, b.const_i64(JIT_TAG_FLOAT), b.const_i64(JIT_TAG_INT));
+                b.store(tag, slot_tags[depth - 2]);
+                b.store(bits, slot_vals[depth - 2]);
+            }
+            DecodedOp::IndexSetLocal3
+            | DecodedOp::IndexSetLocalPop
+            | DecodedOp::IndexSetLocalConst => {
+                let deopt_bb = make_pc_deopt(b, pc_restore(pc));
+                b.position_at_end(bb);
+                let Some(&(_, vec_js, _)) = vec_op_slots.iter().find(|&&(p, _, _)| p == pc) else {
+                    b.br(deopt_bb);
+                    continue;
+                };
+                let (idx_val, val_slot) = match inst.op {
+                    DecodedOp::IndexSetLocal3 => {
+                        let i_s = inst.b as usize;
+                        guard_local_int(b, i_s, deopt_bb);
+                        (b.load_i64(slot_vals[i_s]), inst.c as usize)
+                    }
+                    DecodedOp::IndexSetLocalPop => {
+                        let i_s = inst.b as usize;
+                        guard_local_int(b, i_s, deopt_bb);
+                        (b.load_i64(slot_vals[i_s]), depth - 1)
+                    }
+                    _ => (b.const_i64(dec.int_consts[inst.c as usize]), depth - 1),
+                };
+                let (base_ptr, len, is_f64) = load_hoisted_vec_meta(b, vec_js as usize);
+                let u = emit_resolve_bounds(b, idx_val, len, deopt_bb);
+                let vt = b.load_i64(slot_tags[val_slot]);
+                let expected_tag =
+                    b.select(is_f64, b.const_i64(JIT_TAG_FLOAT), b.const_i64(JIT_TAG_INT));
+                let tag_ok = b.icmp(ICmp::Eq, vt, expected_tag);
+                let store_bb = b.append_block(func, "vset_ok");
+                b.cond_br(tag_ok, store_bb, deopt_bb);
+                b.position_at_end(store_bb);
+                let vv = b.load_i64(slot_vals[val_slot]);
+                b.store(vv, b.gep_i64_dyn(base_ptr, u));
+            }
+            DecodedOp::IndexAugLocal => {
+                let deopt_bb = make_pc_deopt(b, pc_restore(pc));
+                b.position_at_end(bb);
+                let Some(&(_, vec_js, _)) = vec_op_slots.iter().find(|&&(p, _, _)| p == pc) else {
+                    b.br(deopt_bb);
+                    continue;
+                };
+                let op1 = BinKind::from_u8(inst.aux & 7);
+                let mode = inst.aux >> 3;
+                let i_slot = inst.b as usize;
+                guard_local_int(b, i_slot, deopt_bb);
+                let (base_ptr, len, is_f64) = load_hoisted_vec_meta(b, vec_js as usize);
+                let u = emit_resolve_bounds(b, b.load_i64(slot_vals[i_slot]), len, deopt_bb);
+
+                let (rhs_t, rhs_v) = match mode {
+                    0 => (
+                        b.load_i64(slot_tags[depth - 1]),
+                        b.load_i64(slot_vals[depth - 1]),
+                    ),
+                    1 => {
+                        let rs = inst.c as usize;
+                        (b.load_i64(slot_tags[rs]), b.load_i64(slot_vals[rs]))
+                    }
+                    2 => (
+                        b.const_i64(JIT_TAG_INT),
+                        b.const_i64(dec.int_consts[inst.c as usize]),
+                    ),
+                    3 => {
+                        let op2 = BinKind::from_u8(inst.ext as u8);
+                        let j_slot = (inst.c >> 8) as usize;
+                        let u_slot = (inst.c & 0xff) as usize;
+                        guard_local_int(b, j_slot, deopt_bb);
+                        guard_local_int(b, u_slot, deopt_bb);
+                        let iv = emit_i64_binop(
+                            b,
+                            op2,
+                            b.load_i64(slot_vals[j_slot]),
+                            b.load_i64(slot_vals[u_slot]),
+                            deopt_bb,
+                        );
+                        (b.const_i64(JIT_TAG_INT), iv)
+                    }
+                    _ => {
+                        b.br(deopt_bb);
+                        continue;
+                    }
+                };
+                let eptr = b.gep_i64_dyn(base_ptr, u);
+                let int_bb = b.append_block(func, "vaug_i");
+                let flt_bb = b.append_block(func, "vaug_f");
+                let done_bb = b.append_block(func, "vaug_done");
+                b.cond_br(is_f64, flt_bb, int_bb);
+
+                b.position_at_end(int_bb);
+                guard_int(b, rhs_t, deopt_bb);
+                let cur_i = b.load_i64(eptr);
+                let next_i = emit_i64_binop(b, op1, cur_i, rhs_v, deopt_bb);
+                b.store(next_i, eptr);
+                b.br(done_bb);
+
+                b.position_at_end(flt_bb);
+                let r_is_f = b.icmp(ICmp::Eq, rhs_t, b.const_i64(JIT_TAG_FLOAT));
+                let f_ok_bb = b.append_block(func, "vaug_fok");
+                b.cond_br(r_is_f, f_ok_bb, deopt_bb);
+                b.position_at_end(f_ok_bb);
+                let cur_f = b.bitcast_i64_to_f64(b.load_i64(eptr));
+                let rhs_f = b.bitcast_i64_to_f64(rhs_v);
+                let next_f = emit_f64_binop(b, op1, cur_f, rhs_f);
+                b.store(b.bitcast_f64_to_i64(next_f), eptr);
+                b.br(done_bb);
+
+                b.position_at_end(done_bb);
+            }
+            DecodedOp::CmpEqStrIndexLocal => {
+                let deopt_bb = make_pc_deopt(b, pc_restore(pc));
+                b.position_at_end(bb);
+                let Some(&(_, s1_js, s2_js)) = str_cmp_slots.iter().find(|&&(p, _, _)| p == pc)
+                else {
+                    b.br(deopt_bb);
+                    continue;
+                };
+                let i_slot = (inst.a & 0xff) as usize;
+                let j_slot = (inst.b & 0xff) as usize;
+                let off1 = ((inst.c >> 8) as u8 as i8) as i64;
+                let off2 = ((inst.c & 0xff) as u8 as i8) as i64;
+                let is_ne = (inst.aux & 1) != 0;
+                let has_jump = (inst.aux & 2) != 0;
+                let is_jtrue = (inst.aux & 4) != 0;
+
+                guard_local_int(b, i_slot, deopt_bb);
+                guard_local_int(b, j_slot, deopt_bb);
+                let idx1 = if off1 == 0 {
+                    b.load_i64(slot_vals[i_slot])
+                } else {
+                    let (v, ovf) = b.checked_sadd(b.load_i64(slot_vals[i_slot]), b.const_i64(off1));
+                    let ok = b.append_block(func, "scmp_o1");
+                    b.cond_br(ovf, deopt_bb, ok);
+                    b.position_at_end(ok);
+                    v
+                };
+                let idx2 = if off2 == 0 {
+                    b.load_i64(slot_vals[j_slot])
+                } else {
+                    let (v, ovf) = b.checked_sadd(b.load_i64(slot_vals[j_slot]), b.const_i64(off2));
+                    let ok = b.append_block(func, "scmp_o2");
+                    b.cond_br(ovf, deopt_bb, ok);
+                    b.position_at_end(ok);
+                    v
+                };
+                let len1 = b.load_i64(slot_tags[s1_js as usize]);
+                let ptr1 = b.inttoptr(b.load_i64(slot_vals[s1_js as usize]));
+                let len2 = b.load_i64(slot_tags[s2_js as usize]);
+                let ptr2 = b.inttoptr(b.load_i64(slot_vals[s2_js as usize]));
+                let u1 = emit_resolve_bounds(b, idx1, len1, deopt_bb);
+                let u2 = emit_resolve_bounds(b, idx2, len2, deopt_bb);
+                let ch1 = b.load_i8_zext_i64(b.gep_i8_dyn(ptr1, u1));
+                let ch2 = b.load_i8_zext_i64(b.gep_i8_dyn(ptr2, u2));
+                let cond = if is_ne {
+                    b.icmp(ICmp::Ne, ch1, ch2)
+                } else {
+                    b.icmp(ICmp::Eq, ch1, ch2)
+                };
+                if has_jump {
+                    let take = if is_jtrue {
+                        cond
+                    } else {
+                        b.icmp(ICmp::Eq, cond, b.const_i1(false))
+                    };
+                    let taken_bb = b.append_block(func, "scmp_t");
+                    b.cond_br(take, taken_bb, pc_blocks[next_pc].unwrap());
+                    b.position_at_end(taken_bb);
+                    emit_jump(b, pc, inst.d as usize, depth, &mut make_deopt_bb);
+                } else {
+                    b.store(b.const_i64(JIT_TAG_BOOL), slot_tags[depth]);
+                    b.store(b.zext_i1_to_i64(cond), slot_vals[depth]);
+                }
+            }
             DecodedOp::Return => {
                 let rt = b.load_i64(slot_tags[depth - 1]);
                 let rv = b.load_i64(slot_vals[depth - 1]);
@@ -2645,10 +3189,10 @@ fn compile_chunk_inner(
 ) -> Option<Arc<CompiledJitFn>> {
     use crate::native::llvm::orc;
 
+    let analysis = analyze_chunk(chunk, dec, fn_name, arity)?;
     if !orc::is_available() {
         return None;
     }
-    let analysis = analyze_chunk(chunk, dec, fn_name, arity)?;
     let n = dec.insts.len();
     let max_slots = analysis.max_slots;
     let est_bytes = (n * 64).max(4096);
@@ -2893,7 +3437,7 @@ fn analyze_leaf_method(
 /// Compile a hot loop region (`header_pc ..= loop_end_pc`) for Tier-1 Loop-OSR (`Phase 4` + `COMP-02`),
 /// with speculative monomorphic inlining of pure 1..=4-arg global functions, 0..=4-arg leaf methods,
 /// direct monomorphic `VInstance` field slot IC ops, and loop-invariant `int` guard hoisting.
-#[cfg(not(feature = "native"))]
+#[cfg(not(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64"))))]
 #[allow(clippy::too_many_arguments)]
 pub fn compile_osr_loop<FG, FI, FF>(
     _chunk: &Chunk,
@@ -2911,6 +3455,26 @@ where
     FF: Fn(u16, u16) -> Option<(u64, u16)>,
 {
     None
+}
+
+#[cfg(all(not(feature = "native"), feature = "jit-x86", target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+pub fn compile_osr_loop<FG, FI, FF>(
+    chunk: &Chunk,
+    dec: &DecodedChunk,
+    header_pc: usize,
+    header_depth: usize,
+    _code_cache_mb: usize,
+    _lookup_global: FG,
+    _lookup_invoke0: FI,
+    _lookup_field: FF,
+) -> Option<Arc<CompiledOsrLoop>>
+where
+    FG: Fn(u16) -> Option<Arc<crate::value::VmFunc>>,
+    FI: Fn(u16, u16) -> Option<(u64, Arc<crate::value::VmFunc>, Arc<crate::value::VmClass>)>,
+    FF: Fn(u16, u16) -> Option<(u64, u16)>,
+{
+    super::jit_x86_64::compile_osr_loop_x86(chunk, dec, header_pc, header_depth)
 }
 
 #[cfg(feature = "native")]
@@ -2980,7 +3544,7 @@ where
 {
     use crate::native::llvm::orc;
 
-    if !orc::is_available() || header_depth > MAX_JIT_SLOTS || header_pc >= dec.insts.len() {
+    if header_depth > MAX_JIT_SLOTS || header_pc >= dec.insts.len() {
         return None;
     }
     let n = dec.insts.len();
@@ -2988,21 +3552,24 @@ where
     // Find the farthest backward jump targeting `header_pc`.
     let mut loop_end_pc = None;
     for (pc, ins) in dec.insts.iter().enumerate().skip(header_pc) {
-        if matches!(
-            ins.op,
-            DecodedOp::Jump
-                | DecodedOp::JumpIfFalse
-                | DecodedOp::JumpIfTrue
-                | DecodedOp::Loop
-                | DecodedOp::IncCmpJumpLocal
-                | DecodedOp::AddLocalIncCmpJump
-                | DecodedOp::IncMulCmpJumpLocal
-                | DecodedOp::CmpJumpLocal2
-                | DecodedOp::CmpJumpLocalConst
-                | DecodedOp::MulCmpJumpLocal3
-                | DecodedOp::ModEqZeroJump
-                | DecodedOp::CallGlobal1CmpConstJump
-        ) && ins.d as usize == header_pc
+        let is_str_cmp_j = ins.op == DecodedOp::CmpEqStrIndexLocal && (ins.aux & 2) != 0;
+        if (is_str_cmp_j
+            || matches!(
+                ins.op,
+                DecodedOp::Jump
+                    | DecodedOp::JumpIfFalse
+                    | DecodedOp::JumpIfTrue
+                    | DecodedOp::Loop
+                    | DecodedOp::IncCmpJumpLocal
+                    | DecodedOp::AddLocalIncCmpJump
+                    | DecodedOp::IncMulCmpJumpLocal
+                    | DecodedOp::CmpJumpLocal2
+                    | DecodedOp::CmpJumpLocalConst
+                    | DecodedOp::MulCmpJumpLocal3
+                    | DecodedOp::ModEqZeroJump
+                    | DecodedOp::CallGlobal1CmpConstJump
+            ))
+            && ins.d as usize == header_pc
         {
             loop_end_pc = Some(pc);
         }
@@ -3047,21 +3614,24 @@ where
     // Pre-scan `GetGlobal` -> bitwise 2-arg `Call` within the loop region.
     let mut is_target = vec![false; n];
     for ins in &dec.insts[header_pc..end_pc_excl] {
-        if matches!(
-            ins.op,
-            DecodedOp::Jump
-                | DecodedOp::JumpIfFalse
-                | DecodedOp::JumpIfTrue
-                | DecodedOp::Loop
-                | DecodedOp::IncCmpJumpLocal
-                | DecodedOp::AddLocalIncCmpJump
-                | DecodedOp::IncMulCmpJumpLocal
-                | DecodedOp::CmpJumpLocal2
-                | DecodedOp::CmpJumpLocalConst
-                | DecodedOp::MulCmpJumpLocal3
-                | DecodedOp::ModEqZeroJump
-                | DecodedOp::CallGlobal1CmpConstJump
-        ) {
+        let is_str_cmp_j = ins.op == DecodedOp::CmpEqStrIndexLocal && (ins.aux & 2) != 0;
+        if is_str_cmp_j
+            || matches!(
+                ins.op,
+                DecodedOp::Jump
+                    | DecodedOp::JumpIfFalse
+                    | DecodedOp::JumpIfTrue
+                    | DecodedOp::Loop
+                    | DecodedOp::IncCmpJumpLocal
+                    | DecodedOp::AddLocalIncCmpJump
+                    | DecodedOp::IncMulCmpJumpLocal
+                    | DecodedOp::CmpJumpLocal2
+                    | DecodedOp::CmpJumpLocalConst
+                    | DecodedOp::MulCmpJumpLocal3
+                    | DecodedOp::ModEqZeroJump
+                    | DecodedOp::CallGlobal1CmpConstJump
+            )
+        {
             let t = ins.d as usize;
             if t >= n {
                 return None;
@@ -3083,6 +3653,7 @@ where
     let mut skip_getlocal_pcs: Vec<usize> = Vec::new();
     let mut pre_callee_spans: Vec<(usize, usize, u16)> = Vec::new(); // (gg_pc, call_pc, gidx)
     let mut pre_invoke_sites: Vec<(usize, usize, u16, u8)> = Vec::new(); // (gl_pc, inv_pc, obj_slot, argc)
+    let mut pre_index_gets: Vec<(usize, usize, u16)> = Vec::new(); // (gl_pc, ig_pc, vec_slot)
     {
         #[derive(Clone)]
         enum StackHint {
@@ -3210,11 +3781,63 @@ where
                 DecodedOp::CallGlobal1
                 | DecodedOp::InvokeLocal0
                 | DecodedOp::InvokeLocal1
-                | DecodedOp::FieldGetLocal => {
+                | DecodedOp::FieldGetLocal
+                | DecodedOp::IndexGetLocal2
+                | DecodedOp::IndexGetLocalConst => {
                     callee_stack.push(StackHint::None);
                 }
-                DecodedOp::FieldSetLocalPop | DecodedOp::FieldAugLocalPop => {
+                DecodedOp::IndexGet => {
+                    if callee_stack.len() < 2 {
+                        return None;
+                    }
+                    let obj_pos = callee_stack.len() - 2;
+                    let StackHint::Local(gl_pc, vec_slot) = callee_stack[obj_pos] else {
+                        return None;
+                    };
+                    let idx_pure = ((gl_pc + 1)..pc).all(|k| {
+                        !is_target[k]
+                            && matches!(
+                                dec.insts[k].op,
+                                DecodedOp::GetLocal
+                                    | DecodedOp::IntConst
+                                    | DecodedOp::Const
+                                    | DecodedOp::Add
+                                    | DecodedOp::Sub
+                                    | DecodedOp::Mul
+                                    | DecodedOp::Div
+                                    | DecodedOp::Mod
+                                    | DecodedOp::AddLocalConstPush
+                                    | DecodedOp::SubLocalConstPush
+                                    | DecodedOp::BinLocalConstPush
+                                    | DecodedOp::BinConstPush
+                                    | DecodedOp::Neg
+                                    | DecodedOp::Dup
+                            )
+                    });
+                    if !idx_pure {
+                        return None;
+                    }
+                    callee_stack.truncate(obj_pos);
+                    callee_stack.push(StackHint::None);
+                    skip_getlocal_pcs.push(gl_pc);
+                    pre_index_gets.push((gl_pc, pc, vec_slot));
+                }
+                DecodedOp::FieldSetLocalPop
+                | DecodedOp::FieldAugLocalPop
+                | DecodedOp::IndexSetLocalPop
+                | DecodedOp::IndexSetLocalConst => {
                     let _ = callee_stack.pop();
+                }
+                DecodedOp::IndexAugLocal => {
+                    if (ins.aux >> 3) == 0 {
+                        let _ = callee_stack.pop();
+                    }
+                }
+                DecodedOp::IndexSetLocal3 => {}
+                DecodedOp::CmpEqStrIndexLocal => {
+                    if (ins.aux & 2) == 0 {
+                        callee_stack.push(StackHint::None);
+                    }
                 }
                 DecodedOp::CallGlobal1CmpConstJump => {
                     push_guard(JitEntryGuard::CanonicalStringGlobal { gidx: ins.a });
@@ -3256,6 +3879,30 @@ where
     }
     let mut pending_methods: Vec<PendingMethod> = Vec::new();
     let mut pending_direct_fields: Vec<(usize, u16, u64, u16)> = Vec::new();
+    let mut vec_slots: Vec<(u16, bool)> = Vec::new(); // (local_slot, writable)
+    let mut vec_op_slots_raw: Vec<(usize, u16, usize)> = Vec::new(); // (pc, vec_local_slot, gl_pc)
+    let mut str_slots: Vec<u16> = Vec::new();
+    let mut str_cmp_slots_raw: Vec<(usize, u16, u16)> = Vec::new(); // (pc, s1_slot, s2_slot)
+    let mut record_vec = |slot: u16, writable: bool| -> bool {
+        if (slot as usize) >= header_depth {
+            return false;
+        }
+        if let Some(entry) = vec_slots.iter_mut().find(|(s, _)| *s == slot) {
+            entry.1 |= writable;
+        } else {
+            vec_slots.push((slot, writable));
+        }
+        true
+    };
+    let mut record_str = |slot: u16| -> bool {
+        if (slot as usize) >= header_depth {
+            return false;
+        }
+        if !str_slots.contains(&slot) {
+            str_slots.push(slot);
+        }
+        true
+    };
 
     let mark_r = |s: usize, rm: &mut u64| {
         if s < header_depth && s < 64 {
@@ -3461,6 +4108,108 @@ where
                     });
                 }
             }
+            DecodedOp::IndexGetLocal2 => {
+                if !record_vec(ins.a, false) || (ins.b as usize) >= depth {
+                    return None;
+                }
+                mark_r(ins.b as usize, &mut read_mask);
+                if !vec_op_slots_raw.iter().any(|&(p, _, _)| p == pc) {
+                    vec_op_slots_raw.push((pc, ins.a, usize::MAX));
+                }
+            }
+            DecodedOp::IndexGetLocalConst => {
+                if ins.aux != 2 || !record_vec(ins.a, false) {
+                    return None;
+                }
+                if !vec_op_slots_raw.iter().any(|&(p, _, _)| p == pc) {
+                    vec_op_slots_raw.push((pc, ins.a, usize::MAX));
+                }
+            }
+            DecodedOp::IndexGet => {
+                let &(gl_pc, _, vec_slot) = pre_index_gets.iter().find(|&&(_, p, _)| p == pc)?;
+                if !record_vec(vec_slot, false) {
+                    return None;
+                }
+                if !vec_op_slots_raw.iter().any(|&(p, _, _)| p == pc) {
+                    vec_op_slots_raw.push((pc, vec_slot, gl_pc));
+                }
+            }
+            DecodedOp::IndexSetLocal3 => {
+                if !record_vec(ins.a, true)
+                    || (ins.b as usize) >= depth
+                    || (ins.c as usize) >= depth
+                {
+                    return None;
+                }
+                mark_r(ins.b as usize, &mut read_mask);
+                mark_r(ins.c as usize, &mut read_mask);
+                if !vec_op_slots_raw.iter().any(|&(p, _, _)| p == pc) {
+                    vec_op_slots_raw.push((pc, ins.a, usize::MAX));
+                }
+            }
+            DecodedOp::IndexSetLocalPop => {
+                if !record_vec(ins.a, true) || (ins.b as usize) >= depth {
+                    return None;
+                }
+                mark_r(ins.b as usize, &mut read_mask);
+                if !vec_op_slots_raw.iter().any(|&(p, _, _)| p == pc) {
+                    vec_op_slots_raw.push((pc, ins.a, usize::MAX));
+                }
+            }
+            DecodedOp::IndexSetLocalConst => {
+                if ins.aux != 2 || !record_vec(ins.a, true) {
+                    return None;
+                }
+                if !vec_op_slots_raw.iter().any(|&(p, _, _)| p == pc) {
+                    vec_op_slots_raw.push((pc, ins.a, usize::MAX));
+                }
+            }
+            DecodedOp::IndexAugLocal => {
+                let mode = ins.aux >> 3;
+                if mode > 3 || !record_vec(ins.a, true) || (ins.b as usize) >= depth {
+                    return None;
+                }
+                mark_r(ins.b as usize, &mut read_mask);
+                match mode {
+                    1 => {
+                        if (ins.c as usize) >= depth {
+                            return None;
+                        }
+                        mark_r(ins.c as usize, &mut read_mask);
+                    }
+                    3 => {
+                        let js = (ins.c >> 8) as usize;
+                        let us = (ins.c & 0xff) as usize;
+                        if js >= depth || us >= depth {
+                            return None;
+                        }
+                        mark_r(js, &mut read_mask);
+                        mark_r(us, &mut read_mask);
+                    }
+                    _ => {}
+                }
+                if !vec_op_slots_raw.iter().any(|&(p, _, _)| p == pc) {
+                    vec_op_slots_raw.push((pc, ins.a, usize::MAX));
+                }
+            }
+            DecodedOp::CmpEqStrIndexLocal => {
+                let s1_slot = ins.a >> 8;
+                let i_slot = (ins.a & 0xff) as usize;
+                let s2_slot = ins.b >> 8;
+                let j_slot = (ins.b & 0xff) as usize;
+                if !record_str(s1_slot)
+                    || !record_str(s2_slot)
+                    || i_slot >= depth
+                    || j_slot >= depth
+                {
+                    return None;
+                }
+                mark_r(i_slot, &mut read_mask);
+                mark_r(j_slot, &mut read_mask);
+                if !str_cmp_slots_raw.iter().any(|&(p, _, _)| p == pc) {
+                    str_cmp_slots_raw.push((pc, s1_slot, s2_slot));
+                }
+            }
             _ => {
                 if !is_supported_op(chunk, ins) {
                     return None;
@@ -3638,6 +4387,12 @@ where
                     worklist.push((pc + 1, next_depth));
                 }
             }
+            DecodedOp::CmpEqStrIndexLocal if (ins.aux & 2) != 0 => {
+                worklist.push((ins.d as usize, next_depth));
+                if pc + 1 < n {
+                    worklist.push((pc + 1, next_depth));
+                }
+            }
             _ => {
                 if pc + 1 < n {
                     worklist.push((pc + 1, next_depth));
@@ -3716,6 +4471,79 @@ where
             class_id,
             fields,
         });
+    }
+
+    // Finalize hoisted containers (`Vec` & `Str`, `P3-4`). Reject if any hoisted
+    // container is read/written by scalar ops, overwritten, or exceeds `MAX_JIT_SLOTS`.
+    let mut hoisted_vecs: Vec<OsrHoistedVec> = Vec::with_capacity(vec_slots.len());
+    let mut hoisted_strs: Vec<OsrHoistedStr> = Vec::with_capacity(str_slots.len());
+    let mut vec_op_slots: Vec<(usize, u16, usize)> = Vec::with_capacity(vec_op_slots_raw.len());
+    let mut str_cmp_slots: Vec<(usize, u16, u16)> = Vec::with_capacity(str_cmp_slots_raw.len());
+    for &(slot, writable) in &vec_slots {
+        if ((read_mask | write_mask) & (1u64 << slot)) != 0
+            || hoisted_instance
+                .as_ref()
+                .is_some_and(|h| h.local_slot == slot)
+            || str_slots.contains(&slot)
+            || total_max_slots >= MAX_JIT_SLOTS
+        {
+            return None;
+        }
+        hoisted_vecs.push(OsrHoistedVec {
+            local_slot: slot,
+            jit_slot: total_max_slots as u16,
+            writable,
+        });
+        total_max_slots += 1;
+    }
+    for &slot in &str_slots {
+        if ((read_mask | write_mask) & (1u64 << slot)) != 0
+            || hoisted_instance
+                .as_ref()
+                .is_some_and(|h| h.local_slot == slot)
+            || total_max_slots >= MAX_JIT_SLOTS
+        {
+            return None;
+        }
+        hoisted_strs.push(OsrHoistedStr {
+            local_slot: slot,
+            jit_slot: total_max_slots as u16,
+        });
+        total_max_slots += 1;
+    }
+    for (pc, slot, gl_pc) in vec_op_slots_raw {
+        let js = hoisted_vecs
+            .iter()
+            .find(|v| v.local_slot == slot)
+            .map(|v| v.jit_slot)?;
+        vec_op_slots.push((pc, js, gl_pc));
+    }
+    for (pc, s1, s2) in str_cmp_slots_raw {
+        let js1 = hoisted_strs
+            .iter()
+            .find(|s| s.local_slot == s1)
+            .map(|s| s.jit_slot)?;
+        let js2 = hoisted_strs
+            .iter()
+            .find(|s| s.local_slot == s2)
+            .map(|s| s.jit_slot)?;
+        str_cmp_slots.push((pc, js1, js2));
+    }
+
+    // Check `orc::is_available()` only after full static eligibility & slot checks (`P3-1`).
+    if !orc::is_available() {
+        return None;
+    }
+
+    // Build per-PC rewind table for deopts inside skipped-`GetLocal` `IndexGet` spans (`P3-4`).
+    let mut rewind_deopts: Vec<(usize, u32, usize)> = Vec::new();
+    for &(gl_pc, ig_pc, _) in &pre_index_gets {
+        if let Some(gl_depth) = depths[gl_pc] {
+            let gl_orig_ip = dec.insts[gl_pc].orig_ip;
+            for k in (gl_pc + 1)..=ig_pc {
+                rewind_deopts.push((k, gl_orig_ip, gl_depth));
+            }
+        }
     }
 
     // Build per-PC callee-restore table for any deopt inside a skipped-`GetGlobal` span.
@@ -3819,6 +4647,11 @@ where
                 hoisted_fields: &hoisted_fields_ref,
                 direct_field_slots: &direct_field_slots,
                 skip_getlocal_pcs: &skip_getlocal_pcs,
+                rewind_deopts: &rewind_deopts,
+                hoisted_vecs: &hoisted_vecs,
+                vec_op_slots: &vec_op_slots,
+                hoisted_strs: &hoisted_strs,
+                str_cmp_slots: &str_cmp_slots,
                 callee_restores: &callee_restores,
                 exits: &exits,
             },
@@ -3854,6 +4687,8 @@ where
         read_mask,
         write_mask,
         hoisted_instance,
+        hoisted_vecs,
+        hoisted_strs,
         deopt_points,
         guards,
     }))
@@ -3954,6 +4789,47 @@ fn bg_jit_sender() -> Option<&'static std::sync::mpsc::SyncSender<BgJitJob>> {
             });
         tx
     }))
+}
+
+#[cfg(all(not(feature = "native"), feature = "jit-x86", target_arch = "x86_64"))]
+pub fn enqueue_bg_chunk(
+    chunk: Arc<Chunk>,
+    dec: Arc<DecodedChunk>,
+    fn_name: Option<String>,
+    arity: usize,
+    _code_cache_mb: usize,
+) {
+    if dec.jit.get().is_some() {
+        return;
+    }
+    let slot = match super::jit_x86_64::compile_chunk_x86(&chunk, &dec, fn_name.as_deref(), arity) {
+        Some(compiled) => JitCacheSlot::Compiled(compiled),
+        None => JitCacheSlot::Ineligible,
+    };
+    let _ = dec.jit.set(slot);
+}
+
+#[cfg(all(not(feature = "native"), feature = "jit-x86", target_arch = "x86_64"))]
+pub fn enqueue_bg_osr(
+    chunk: Arc<Chunk>,
+    dec: Arc<DecodedChunk>,
+    header_pc: usize,
+    header_depth: usize,
+    _code_cache_mb: usize,
+    _snap: BgOsrSnapshot,
+) {
+    let Some(osr_cell) = dec.osr_slot(header_pc) else {
+        return;
+    };
+    if osr_cell.get().is_some() {
+        return;
+    }
+    let slot = match super::jit_x86_64::compile_osr_loop_x86(&chunk, &dec, header_pc, header_depth)
+    {
+        Some(compiled) => OsrCacheSlot::Compiled(compiled),
+        None => OsrCacheSlot::Ineligible,
+    };
+    let _ = osr_cell.set(slot);
 }
 
 /// Non-blocking enqueue for `JitMode::Auto` function compilation (`p7_5`).
@@ -4805,5 +5681,397 @@ fn main() {
         assert_eq!(tr4, off4);
         assert_eq!(tr4, auto4);
         assert_eq!(tr4, eag4);
+    }
+
+    #[test]
+    fn p3_1_ineligible_preflight_caches_ineligible_without_loading_llvm() {
+        let src = r#"
+fn main() -> int {
+    let n = 8;
+    let a = list();
+    let b = list();
+    let i = 0;
+    while i < n {
+        let ra = list();
+        let rb = list();
+        let j = 0;
+        while j < n {
+            ra.push((i + j) % 5 + 1);
+            rb.push((i * 2 + j) % 4 + 1);
+            j = j + 1;
+        }
+        a.push(ra);
+        b.push(rb);
+        i = i + 1;
+    }
+    let total = 0;
+    i = 0;
+    while i < n {
+        let j = 0;
+        while j < n {
+            let s = 0;
+            let k = 0;
+            while k < n {
+                s = s + a[i][k] * b[k][j];
+                k = k + 1;
+            }
+            total = total + s;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+"#;
+        let prog = parser::parse_file(src, Arc::from("p3_1_preflight.matrix")).unwrap();
+        semantic::check_file(&prog, true, "p3_1_preflight.matrix").unwrap();
+        let tree_res =
+            crate::interpreter::Interp::new(Arc::from("p3_1_preflight.matrix"), Vec::new())
+                .run_program(&prog)
+                .unwrap();
+        let (f, _) = compile_program(&prog, "p3_1_preflight.matrix", &[]).unwrap();
+        let f_arc = Arc::new(f);
+
+        let mut vm_auto = Vm::new(Arc::from("p3_1_preflight.matrix"), Vec::new());
+        vm_auto.set_jit_config(JitConfig {
+            mode: JitMode::Auto,
+            threshold_calls: 1,
+            threshold_osr: 1,
+            code_cache_mb: 64,
+        });
+        assert_eq!(vm_auto.run_compiled(f_arc.clone()).unwrap(), tree_res);
+
+        let main_fn = f_arc
+            .chunk
+            .functions
+            .iter()
+            .find(|f| f.name.as_deref() == Some("main"))
+            .unwrap();
+        let main_dec = main_fn.chunk.decoded.get().unwrap().as_ref().unwrap();
+        assert!(
+            !main_dec.osr_entries.is_empty(),
+            "expected OSR loop entries in matmul-like main"
+        );
+        let mut ineligible_cached = 0usize;
+        for &(hpc, _, ref cell) in &main_dec.osr_entries {
+            assert!(
+                !is_osr_eligible(&main_fn.chunk, main_dec, hpc as usize, 10),
+                "2-D matrix loop @pc={hpc} must fail static OSR preflight"
+            );
+            assert!(
+                !matches!(cell.get(), Some(OsrCacheSlot::Compiled(_))),
+                "2-D matrix loop @pc={hpc} must never compile in Tier-1"
+            );
+            if matches!(cell.get(), Some(OsrCacheSlot::Ineligible)) {
+                ineligible_cached += 1;
+            }
+        }
+        assert!(
+            ineligible_cached >= 1,
+            "expected hot 2-D inner loop to cache OsrCacheSlot::Ineligible"
+        );
+    }
+
+    #[test]
+    fn p3_2_tiny_leaf_cost_guard_blocks_auto_allows_eager_and_osr_inlining() {
+        let src = r#"
+fn min3(a: int, b: int, c: int) -> int {
+    let m = a;
+    if b < m { m = b; }
+    if c < m { m = c; }
+    return m;
+}
+fn lcg_next(x: int) -> int {
+    return (x * 48271) % 2147483647;
+}
+fn run_loop(n: int) -> int {
+    let i = 0;
+    let acc = 0;
+    let seed = 12345;
+    while i < n {
+        seed = lcg_next(seed);
+        acc = acc + min3(seed % 7, i % 5, 3);
+        i = i + 1;
+    }
+    return acc;
+}
+fn main() -> int {
+    let i = 0;
+    let standalone = 0;
+    while i < 40 {
+        standalone = standalone + lcg_next(i + 1) + min3(i, 10, 5);
+        i = i + 1;
+    }
+    return run_loop(50) + standalone % 1000;
+}
+"#;
+        let prog = parser::parse_file(src, Arc::from("p3_2_leaf.matrix")).unwrap();
+        semantic::check_file(&prog, true, "p3_2_leaf.matrix").unwrap();
+        let tree_res = crate::interpreter::Interp::new(Arc::from("p3_2_leaf.matrix"), Vec::new())
+            .run_program(&prog)
+            .unwrap();
+
+        let (f_auto, _) = compile_program(&prog, "p3_2_leaf.matrix", &[]).unwrap();
+        let f_auto_arc = Arc::new(f_auto);
+        let mut vm_auto = Vm::new(Arc::from("p3_2_leaf.matrix"), Vec::new());
+        vm_auto.set_jit_config(JitConfig {
+            mode: JitMode::Auto,
+            threshold_calls: 5,
+            threshold_osr: 10,
+            code_cache_mb: 64,
+        });
+        let auto_res = vm_auto.run_compiled(f_auto_arc.clone()).unwrap();
+        assert_eq!(auto_res, tree_res);
+
+        for name in ["min3", "lcg_next"] {
+            let f_fn = f_auto_arc
+                .chunk
+                .functions
+                .iter()
+                .find(|f| f.name.as_deref() == Some(name))
+                .unwrap();
+            let f_dec = f_fn
+                .chunk
+                .decoded
+                .get_or_init(|| super::super::decode::DecodedChunk::compile(&f_fn.chunk))
+                .as_ref()
+                .unwrap();
+            assert!(is_tiny_loop_free_leaf(f_dec), "{name} should be tiny leaf");
+            assert!(
+                !is_chunk_eligible(&f_fn.chunk, f_dec, Some(name), f_fn.arity, JitMode::Auto),
+                "{name} must not promote standalone under JitMode::Auto"
+            );
+            assert!(
+                is_chunk_eligible(&f_fn.chunk, f_dec, Some(name), f_fn.arity, JitMode::Eager),
+                "{name} remains eligible under explicit JitMode::Eager"
+            );
+            assert!(
+                !matches!(f_dec.jit.get(), Some(JitCacheSlot::Compiled(_))),
+                "{name} must not have compiled standalone entry under Auto"
+            );
+        }
+
+        if is_available() {
+            let (f_eager, _) = compile_program(&prog, "p3_2_leaf.matrix", &[]).unwrap();
+            let f_eager_arc = Arc::new(f_eager);
+            let mut vm_eager = Vm::new(Arc::from("p3_2_leaf.matrix"), Vec::new());
+            vm_eager.set_jit_config(JitConfig {
+                mode: JitMode::Eager,
+                threshold_calls: 1,
+                threshold_osr: 10,
+                code_cache_mb: 64,
+            });
+            assert_eq!(
+                vm_eager.run_compiled(f_eager_arc.clone()).unwrap(),
+                tree_res
+            );
+            let loop_fn = f_eager_arc
+                .chunk
+                .functions
+                .iter()
+                .find(|f| f.name.as_deref() == Some("run_loop"))
+                .unwrap();
+            let loop_dec = loop_fn.chunk.decoded.get().unwrap().as_ref().unwrap();
+            let compiled_osr = loop_dec
+                .osr_entries
+                .iter()
+                .filter(|(_, _, cell)| matches!(cell.get(), Some(OsrCacheSlot::Compiled(_))))
+                .count();
+            assert!(
+                compiled_osr >= 1,
+                "tiny leaf helpers should still inline into compiled OSR loop, got {compiled_osr}"
+            );
+        }
+    }
+
+    #[test]
+    fn p3_3_adaptive_tiering_policy_cold_vs_warm() {
+        let mut vm = Vm::new(Arc::from("p3_3_policy.matrix"), Vec::new());
+        // Low custom test thresholds promote immediately.
+        assert!(vm.should_tier_up_auto(20, 20, 4_096, 60_000));
+        assert!(vm.should_tier_up_auto(1_000, 1_000, 32_768, 250_000));
+        if is_llvm_loaded() {
+            assert!(vm.should_tier_up_auto(4_096, 60_000, 4_096, 60_000));
+            assert!(!vm.should_tier_up_auto(4_095, 60_000, 4_096, 60_000));
+            assert!(vm.should_tier_up_auto(32_768, 250_000, 32_768, 250_000));
+            assert!(!vm.should_tier_up_auto(32_767, 250_000, 32_768, 250_000));
+        } else {
+            vm.jit_work_units = 100;
+            assert!(!vm.should_tier_up_auto(60_000, 60_000, 4_096, 60_000));
+            vm.jit_work_units = 1_500_000;
+            assert!(vm.should_tier_up_auto(60_000, 60_000, 4_096, 60_000));
+            assert!(vm.should_tier_up_auto(250_000, 250_000, 32_768, 250_000));
+        }
+    }
+
+    #[test]
+    fn p3_4_tier1_dense_vec_and_str_osr_parity_and_teeth_proof() {
+        let src = r#"
+fn min3(a: int, b: int, c: int) -> int {
+    let m = a;
+    if b < m { m = b; }
+    if c < m { m = c; }
+    return m;
+}
+fn dense_int_aug_and_alias() -> int {
+    let a = [0, 0, 0, 0, 0, 0, 0, 0];
+    let b = a;
+    let u = 5;
+    let i = 0;
+    while i < 8 {
+        let j = 0;
+        while j < 200 {
+            a[i] = a[i] + (j % u);
+            j = j + 1;
+        }
+        b[-1] = b[-1] + 1;
+        i = i + 1;
+    }
+    return a[0] + a[3] + a[-1];
+}
+fn dense_float_loop() -> int {
+    let fa = [1.0, 2.0, 3.0, 4.0];
+    let i = 0;
+    while i < 100 {
+        let k = i % 4;
+        fa[k] += 0.5;
+        i = i + 1;
+    }
+    if fa[0] == 13.5 && fa[3] == 16.5 {
+        return 100;
+    }
+    return 0;
+}
+fn ascii_and_utf8_str_loop(s1: string, s2: string) -> int {
+    let prev = [0, 1, 2, 3, 4, 5, 6];
+    let curr = [0, 0, 0, 0, 0, 0, 0];
+    let m = s1.len();
+    let n = s2.len();
+    let i = 1;
+    while i <= m {
+        curr[0] = i;
+        let j = 1;
+        while j <= n {
+            let cost = 1;
+            if s1[i - 1] == s2[j - 1] {
+                cost = 0;
+            }
+            curr[j] = min3(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+            j = j + 1;
+        }
+        let k = 0;
+        while k <= n {
+            prev[k] = curr[k];
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return prev[n];
+}
+fn deopt_edge_cases() -> int {
+    let arr = [10, 20, 30];
+    let idx = 0;
+    let sum = 0;
+    try {
+        while idx < 5 {
+            sum = sum + arr[idx];
+            idx = idx + 1;
+        }
+    } catch (e) {
+        sum = sum + 1000;
+    }
+    let w = [1, 2, 3];
+    let k = 0;
+    while k < 3 {
+        if k == 2 {
+            w[k] = 2.5;
+        } else {
+            w[k] = w[k] + 5;
+        }
+        k = k + 1;
+    }
+    if w[2] == 2.5 {
+        sum = sum + 7;
+    }
+    return sum + w[0];
+}
+fn main() -> int {
+    let r1 = dense_int_aug_and_alias();
+    let r2 = dense_float_loop();
+    let r3 = ascii_and_utf8_str_loop("kitten", "sittin");
+    let r4 = ascii_and_utf8_str_loop("a🦀cdex", "a🦀ydex");
+    let r5 = deopt_edge_cases();
+    return r1 + r2 + r3 * 10 + r4 * 100 + r5;
+}
+"#;
+        let (tr, off, auto, eag, eag_arc) = run_all_modes(src, "p3_4_dense_osr.matrix");
+        assert_eq!(tr, off);
+        assert_eq!(tr, auto);
+        assert_eq!(tr, eag);
+
+        if is_available() {
+            for fname in [
+                "dense_int_aug_and_alias",
+                "dense_float_loop",
+                "ascii_and_utf8_str_loop",
+            ] {
+                let func = eag_arc
+                    .chunk
+                    .functions
+                    .iter()
+                    .find(|f| f.name.as_deref() == Some(fname))
+                    .unwrap();
+                let dec = func.chunk.decoded.get().unwrap().as_ref().unwrap();
+                let compiled_osr = dec
+                    .osr_entries
+                    .iter()
+                    .filter(|(_, _, cell)| matches!(cell.get(), Some(OsrCacheSlot::Compiled(_))))
+                    .count();
+                assert!(
+                    compiled_osr >= 1,
+                    "expected {fname} to OSR-compile under Tier-1 container JIT, got {compiled_osr}"
+                );
+            }
+
+            // GR-4 teeth proof on dense `IndexAugLocal` OSR loop.
+            let aug_src = r#"
+fn main() -> int {
+    let a = [0, 0];
+    let i = 0;
+    while i < 2000 {
+        a[0] = a[0] + 1;
+        i = i + 1;
+    }
+    return a[0];
+}
+"#;
+            let aprog = parser::parse_file(aug_src, Arc::from("p3_4_teeth.matrix")).unwrap();
+            semantic::check_file(&aprog, true, "p3_4_teeth.matrix").unwrap();
+            let atree = crate::interpreter::Interp::new(Arc::from("p3_4_teeth.matrix"), Vec::new())
+                .run_program(&aprog)
+                .unwrap();
+            assert_eq!(atree, 2000);
+            let run_aug_eager = || {
+                let (f, _) = compile_program(&aprog, "p3_4_teeth.matrix", &[]).unwrap();
+                let mut vm = Vm::new(Arc::from("p3_4_teeth.matrix"), Vec::new());
+                vm.set_jit_config(JitConfig {
+                    mode: JitMode::Eager,
+                    threshold_calls: 1,
+                    threshold_osr: 100,
+                    code_cache_mb: 64,
+                });
+                vm.run_compiled(Arc::new(f)).unwrap()
+            };
+            set_teeth_proof_fault(false);
+            assert_eq!(run_aug_eager(), atree);
+            set_teeth_proof_fault(true);
+            let faulty = run_aug_eager();
+            set_teeth_proof_fault(false);
+            assert_ne!(
+                faulty, atree,
+                "GR-4 teeth proof failed: faulty dense IndexAugLocal JIT must diverge from tree oracle"
+            );
+            assert_eq!(run_aug_eager(), atree);
+        }
     }
 }

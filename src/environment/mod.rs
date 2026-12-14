@@ -84,6 +84,9 @@ impl GcTrace for EnvironmentData {
     fn gc_clear(&mut self) {
         self.vars.clear();
     }
+    fn gc_weak_mut(weak: std::sync::Weak<FastMutex<Self>>) -> gc::GcWeak {
+        gc::GcWeak::Environment(weak)
+    }
 }
 
 impl EnvironmentData {

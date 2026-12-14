@@ -31,7 +31,10 @@ pub use misc::{
     RefBoxData, RingData, TrieData, VectorData, WeakMapData,
 };
 pub use nodes::{BinTreeData, BstData, ListData};
-pub use seq::{DenseSsoI64Slot, DequeData, MapData, QueueData, SetData, StackData, VecData};
+pub use seq::{
+    DenseSsoI64Slot, DequeData, MapColdMeta, MapData, MapKeyRef, MapShape, MapStorage, QueueData,
+    SetData, StackData, VecData, VecStorage,
+};
 
 type DatabaseMethodFn = fn(
     &std::sync::Arc<std::sync::Mutex<crate::stdlib::db::DbData>>,
@@ -110,13 +113,17 @@ pub(crate) fn take_children_pooled(
             }
             if let Ok(data) = Arc::try_unwrap(a) {
                 let mut d = data.into_inner().unwrap_or_else(|e| e.into_inner());
-                out.extend(d.take_items());
+                if d.has_non_scalar_items() {
+                    out.extend(d.take_items());
+                }
             }
         }
         Value::VecDyn(a) => {
             if let Ok(data) = Arc::try_unwrap(a) {
                 let mut d = data.into_inner().unwrap_or_else(|e| e.into_inner());
-                out.extend(d.take_items());
+                if d.has_non_scalar_items() {
+                    out.extend(d.take_items());
+                }
             }
         }
         Value::Stack(a) => flat!(a, items),
@@ -153,7 +160,7 @@ pub(crate) fn take_children_pooled(
             }
             if let Ok(data) = Arc::try_unwrap(a) {
                 let mut d = data.into_inner().unwrap_or_else(|e| e.into_inner());
-                out.extend(std::mem::take(&mut d.entries).into_iter().map(|(_, v)| v));
+                d.take_values_for_drop(out);
             }
         }
         Value::Bag(a) => {
@@ -920,9 +927,12 @@ pub fn call_method_host(
                 None
             } else {
                 let key = super::MapKey::Str(name.to_string().into());
-                guard
-                    .find(&key)
-                    .map(|i| (guard.entries[i].1.clone(), guard.is_frozen(&key)))
+                guard.find(&key).map(|i| {
+                    (
+                        guard.get_value_at(i).unwrap().clone(),
+                        guard.is_frozen(&key),
+                    )
+                })
             }
         };
         if let Some((v, frozen)) = exported {
@@ -1074,13 +1084,13 @@ pub fn call_method_host(
                 // the values outside it: a value can be the map itself, and
                 // deep_clone would re-lock the mutex dispatch already holds
                 // (audit F3/p05).
-                let entries = d.lock().unwrap().entries.clone();
-                return Ok(seq::map_values_out(&entries));
+                let values = d.lock().unwrap().clone_values();
+                return Ok(seq::map_values_slice_out(&values));
             }
             if name == "items" && args.is_empty() {
                 // Snapshot entries under the map's lock before building tuples
                 // so `Value::tuple` / `track_if_untracked` never re-locks `d`.
-                let entries = d.lock().unwrap().entries.clone();
+                let entries = d.lock().unwrap().clone_entries();
                 return Ok(seq::make_list(
                     entries
                         .iter()
@@ -1102,7 +1112,7 @@ pub fn call_method_host(
                         && !g.gc_tracked
                         && (val_non_scalar
                             || (name == "set"
-                                && g.entries.len() >= 256
+                                && g.len() >= 256
                                 && crate::budget::active_mem_cap_mb() > 0))
                     {
                         g.gc_tracked = true;
@@ -1119,9 +1129,12 @@ pub fn call_method_host(
                 let (callable, is_ns, ns_name) = {
                     let guard = d.lock().unwrap();
                     (
-                        guard.find(&key).map(|i| guard.entries[i].1.clone()),
+                        guard
+                            .find(&key)
+                            .and_then(|i| guard.get_value_at(i))
+                            .cloned(),
                         guard.namespace,
-                        guard.namespace_name.clone(),
+                        guard.namespace_name().map(str::to_string),
                     )
                 };
                 match callable {
@@ -1341,7 +1354,7 @@ pub fn call_method_host(
             d.lock().unwrap().method(name, &args)
         }
         Value::RefBox(d) => d.lock().unwrap().method(name, &args),
-        Value::Str(s) => string_method(s, name, &args),
+        Value::Str(s) => string_method_thin(s, name, &args),
         Value::Tuple(t) => misc::tuple_method(&t.lock().unwrap(), name, &args),
         Value::Option(o) => option_method(host, o.as_ref().map(|b| &b.0), name, &args),
         Value::Result(r) => {
@@ -1499,7 +1512,7 @@ pub fn list_callback_method(
                         Value::Map(m) => {
                             let guard = crate::value::lock_ref(m);
                             match guard.find(&map_key) {
-                                Some(i) => guard.entries[i].1.clone(),
+                                Some(i) => guard.get_value_at(i).unwrap().clone(),
                                 None => return Err(missing_map_key_key(&map_key)),
                             }
                         }
@@ -1608,15 +1621,30 @@ pub fn list_callback_method(
 
 // ------------------------------------------------------------ string method
 
+#[inline]
+pub fn string_method_thin(
+    s: &crate::value::ThinArcStr,
+    name: &str,
+    args: &[Value],
+) -> Result<Value, String> {
+    string_method_inner(s.as_str(), Some(s.is_ascii_fast()), name, args)
+}
+
 pub fn string_method(s: &str, name: &str, args: &[Value]) -> Result<Value, String> {
+    string_method_inner(s, None, name, args)
+}
+
+fn string_method_inner(
+    s: &str,
+    ascii_hint: Option<bool>,
+    name: &str,
+    args: &[Value],
+) -> Result<Value, String> {
     match name {
         "len" => {
             want(name, args, 0)?;
-            let n = if s.is_ascii() {
-                s.len()
-            } else {
-                s.chars().count()
-            };
+            let is_ascii = ascii_hint.unwrap_or_else(|| s.is_ascii());
+            let n = if is_ascii { s.len() } else { s.chars().count() };
             Ok(Value::Int(n as i64))
         }
         "is_empty" => {
@@ -1631,7 +1659,8 @@ pub fn string_method(s: &str, name: &str, args: &[Value]) -> Result<Value, Strin
                 ));
             }
             let a = want_index(&args[0], "string.slice")?;
-            if s.is_ascii() {
+            let is_ascii = ascii_hint.unwrap_or_else(|| s.is_ascii());
+            if is_ascii {
                 let len = s.len();
                 let b = if args.len() == 2 {
                     want_index(&args[1], "string.slice")?
@@ -1696,7 +1725,7 @@ pub fn string_method(s: &str, name: &str, args: &[Value]) -> Result<Value, Strin
             let sep = want_str(&args[0], "string.split")?;
             let items: Vec<Value> = if sep.is_empty() {
                 s.chars()
-                    .map(|c| Value::Str(c.to_string().into()))
+                    .map(|c| Value::Str(crate::value::ThinArcStr::from_char(c)))
                     .collect()
             } else if sep.len() == 1 {
                 let delim = sep.as_bytes()[0];
@@ -1788,7 +1817,7 @@ pub fn string_method(s: &str, name: &str, args: &[Value]) -> Result<Value, Strin
             want(name, args, 0)?;
             Ok(make_list(
                 s.chars()
-                    .map(|c| Value::Str(c.to_string().into()))
+                    .map(|c| Value::Str(crate::value::ThinArcStr::from_char(c)))
                     .collect(),
             ))
         }
@@ -2382,21 +2411,20 @@ pub fn index_get(obj: &Value, idx: &Value) -> Result<Value, String> {
         Value::List(d) | Value::VecDyn(d) => {
             let d = d.lock().unwrap();
             let i = seq::resolve_index(idx, d.len(), "index")?;
-            Ok(d.as_slice()[i].clone())
+            Ok(d.get(i).unwrap())
         }
         Value::Tuple(t) => {
             let t = t.lock().unwrap();
             let i = seq::resolve_index(idx, t.len(), "index")?;
             Ok(t[i].clone())
         }
-        Value::Str(s) => {
-            let len = s.chars().count();
-            let i = seq::resolve_index(idx, len, "index")?;
-            match s.chars().nth(i) {
-                Some(c) => Ok(Value::Str(c.to_string().into())),
-                None => Err(format!("index {} out of bounds for length {}", i, len)),
-            }
-        }
+        Value::Str(s) => match idx {
+            Value::Int(raw) => s.index_char_str(*raw).map(Value::Str),
+            other => Err(format!(
+                "index expects an integer index, found {}",
+                crate::value::type_name(other)
+            )),
+        },
         Value::Matrix(m) => {
             let m = m.lock().unwrap();
             let i = want_index(idx, "index")?;
@@ -2424,9 +2452,8 @@ pub fn index_get(obj: &Value, idx: &Value) -> Result<Value, String> {
         Value::ListView(v) => {
             let i = want_int(idx, "list_view index")?;
             let g = v.data.lock().unwrap();
-            let items = g.as_slice();
-            let phys = v.resolve_physical(i, items.len())?;
-            Ok(items[phys].clone())
+            let phys = v.resolve_physical(i, g.len())?;
+            Ok(g.get(phys).unwrap())
         }
         Value::HashTable(h) => {
             let h = h.lock().unwrap();
@@ -2436,14 +2463,14 @@ pub fn index_get(obj: &Value, idx: &Value) -> Result<Value, String> {
         Value::Map(d) => {
             let d = crate::value::lock_ref(d);
             if let Value::Str(s) = idx {
-                return match d.find_str(s.as_ref()) {
-                    Some(i) => Ok(d.entries[i].1.clone()),
+                return match d.get_str(s.as_ref()) {
+                    Some(v) => Ok(v.clone()),
                     None => Err(missing_map_key_str(s.as_ref())),
                 };
             }
             let k = as_map_key(idx)?;
             match d.find(&k) {
-                Some(i) => Ok(d.entries[i].1.clone()),
+                Some(i) => Ok(d.get_value_at(i).unwrap().clone()),
                 None => Err(missing_map_key_key(&k)),
             }
         }
@@ -2587,7 +2614,7 @@ pub fn index_set(obj: &Value, idx: &Value, v: Value) -> Result<(), String> {
                 guard.method("set", &[idx.clone(), v])?;
                 if !guard.gc_tracked
                     && (non_scalar
-                        || (guard.entries.len() >= 256 && crate::budget::active_mem_cap_mb() > 0))
+                        || (guard.len() >= 256 && crate::budget::active_mem_cap_mb() > 0))
                 {
                     guard.gc_tracked = true;
                     need_track = true;
@@ -2669,11 +2696,7 @@ pub fn gen_pull_next(v: &Value) -> Result<Option<Value>, String> {
     let item = out_ch.recv_checked()?;
     if matches!(item, Value::Null) {
         m.with_mut(|g| {
-            if let Some(i) = g.find_str("closed") {
-                g.entries[i].1 = Value::Bool(true);
-            } else {
-                g.set_key(MapKey::Str(intern_key("closed")), Value::Bool(true));
-            }
+            let _ = g.try_set_str_fast("closed", Value::Bool(true));
         });
         return Ok(None);
     }
@@ -2691,11 +2714,7 @@ pub fn gen_close(v: &Value) -> Result<(), String> {
         if matches!(g.get_str("closed"), Some(Value::Bool(true))) {
             return Ok(None);
         }
-        if let Some(i) = g.find_str("closed") {
-            g.entries[i].1 = Value::Bool(true);
-        } else {
-            g.set_key(MapKey::Str(intern_key("closed")), Value::Bool(true));
-        }
+        let _ = g.try_set_str_fast("closed", Value::Bool(true));
         let cancel_ch = match g.get_str("cancel") {
             Some(Value::Channel(c)) => Arc::clone(c),
             _ => return Err("gen.close() on malformed generator (missing 'cancel')".to_string()),
@@ -2766,9 +2785,8 @@ pub fn iter_values(v: &Value) -> Result<Vec<Value>, String> {
         Value::Map(d) => Ok(d
             .lock()
             .unwrap()
-            .entries
-            .iter()
-            .map(|(k, _)| key_to_value(k))
+            .iter_entries()
+            .map(|(k, _)| k.to_value())
             .collect()),
         Value::Bst(d) => {
             let items = d.lock().unwrap().inorder();
@@ -2941,9 +2959,8 @@ fn list_view_method(
             }
             let i = want_int(&args[0], "list_view.get")?;
             let g = v.data.lock().unwrap();
-            let items = g.as_slice();
-            let phys = v.resolve_physical(i, items.len())?;
-            Ok(items[phys].clone())
+            let phys = v.resolve_physical(i, g.len())?;
+            Ok(g.get(phys).unwrap())
         }
         "set" => {
             if args.len() != 2 {
@@ -3006,9 +3023,8 @@ fn list_view_method(
                 return Err("list_view is empty".to_string());
             }
             let g = v.data.lock().unwrap();
-            let items = g.as_slice();
-            let phys = v.resolve_physical(0, items.len())?;
-            Ok(items[phys].clone())
+            let phys = v.resolve_physical(0, g.len())?;
+            Ok(g.get(phys).unwrap())
         }
         "last" => {
             if !args.is_empty() {
@@ -3021,9 +3037,8 @@ fn list_view_method(
                 return Err("list_view is empty".to_string());
             }
             let g = v.data.lock().unwrap();
-            let items = g.as_slice();
-            let phys = v.resolve_physical(v.len as i64 - 1, items.len())?;
-            Ok(items[phys].clone())
+            let phys = v.resolve_physical(v.len as i64 - 1, g.len())?;
+            Ok(g.get(phys).unwrap())
         }
         "contains" => {
             if args.len() != 1 {
@@ -3065,7 +3080,7 @@ pub fn len_of(v: &Value) -> Result<usize, String> {
         Value::Stack(d) => Ok(d.lock().unwrap().items.len()),
         Value::Queue(d) => Ok(d.lock().unwrap().items.len()),
         Value::Deque(d) => Ok(d.lock().unwrap().items.len()),
-        Value::Map(d) => Ok(d.lock().unwrap().entries.len()),
+        Value::Map(d) => Ok(d.lock().unwrap().len()),
         Value::Set(d) => Ok(d.lock().unwrap().items.len()),
         Value::Tuple(t) => Ok(t.lock().unwrap().len()),
         Value::Bst(d) => Ok(d.lock().unwrap().len),
@@ -3090,7 +3105,7 @@ pub fn len_of(v: &Value) -> Result<usize, String> {
         Value::LinkedList(d) | Value::SinglyList(d) | Value::DoublyList(d) => {
             Ok(d.lock().unwrap().len)
         }
-        Value::Str(s) => Ok(s.chars().count()),
+        Value::Str(s) => Ok(s.char_len()),
         Value::Option(o) => Ok(if o.is_some() { 1 } else { 0 }),
         Value::Result(_) => {
             Err("value is a result; call .unwrap() or handle the error".to_string())

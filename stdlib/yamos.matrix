@@ -29,6 +29,8 @@ extern fn yam_pal_ioport_write(port: int, width: int, value: int) -> int;
 extern fn yam_pal_map_mmio(phys_addr: int, virt_addr: int, size: int) -> int;
 extern fn yam_pal_irq_subscribe(irq: int) -> int;
 extern fn yam_pal_rlimit_nofile() -> int;
+extern fn yam_pal_keyring_verify(msg: string, sig_hex: string) -> int;
+extern fn yam_pal_jit_cap(op: int) -> int;
 
 public fn yamos_getpid() -> int { return yam_pal_getpid(); }
 public fn yamos_getppid() -> int { return yam_pal_getppid(); }
@@ -72,3 +74,7 @@ public fn driver_map_mmio(phys_addr: int, virt_addr: int, size: int) -> int { re
 public fn driver_irq_subscribe(irq: int) -> int { return yam_pal_irq_subscribe(irq); }
 
 public fn yamos_rlimit_nofile() -> int { return yam_pal_rlimit_nofile(); }
+public fn yamos_keyring_verify(msg: string, sig_hex: string) -> int {
+    return yam_pal_keyring_verify(msg, sig_hex);
+}
+public fn yamos_jit_cap(op: int) -> int { return yam_pal_jit_cap(op); }

@@ -17,7 +17,7 @@ use crate::diagnostics::{Diagnostic, Phase};
 use crate::modules;
 use crate::parser;
 use crate::semantic;
-use crate::value::{display_value, type_name, MapKey, Value};
+use crate::value::{display_value, type_name, Value};
 
 use super::debug::{DebugState, StepMode, DEBUG_QUIT};
 use super::{Vm, VmError};
@@ -45,11 +45,7 @@ fn map_get(v: &Value, key: &str) -> Option<Value> {
         return None;
     };
     let g = crate::value::lock_ref(m);
-    let mk = MapKey::Str(key.into());
-    g.entries
-        .iter()
-        .find(|(k, _)| *k == mk)
-        .map(|(_, val)| val.clone())
+    g.get_str(key).cloned()
 }
 
 fn as_str(v: Option<Value>) -> Option<String> {
@@ -174,12 +170,12 @@ fn parse_breakpoints_arg(args: &Option<Value>) -> (HashSet<u32>, HashMap<u32, St
     if let Some(a) = args {
         if let Some(Value::List(list)) = map_get(a, "breakpoints") {
             let g = crate::value::lock_ref(&list);
-            for item in g.as_slice() {
-                if let Some(line_num) = as_i64(map_get(item, "line")) {
+            for item in g.iter_values() {
+                if let Some(line_num) = as_i64(map_get(&item, "line")) {
                     if line_num > 0 {
                         let l = line_num as u32;
                         lines.insert(l);
-                        if let Some(cond) = as_str(map_get(item, "condition")) {
+                        if let Some(cond) = as_str(map_get(&item, "condition")) {
                             let c = cond.trim();
                             if !c.is_empty() {
                                 conds.insert(l, c.to_string());

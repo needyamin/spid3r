@@ -58,16 +58,26 @@ impl<'a> Lexer<'a> {
     /// validation (see `MAX_INTERP_DEPTH`).
     pub(crate) fn with_depth(src: &'a str, file: std::sync::Arc<str>, interp_depth: u32) -> Self {
         let bytes = src.as_bytes();
-        let start = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        let mut start = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
             3
         } else {
             0
         };
+        let mut init_line = 1u32;
+        if interp_depth == 0 && bytes[start..].starts_with(b"#!") {
+            while start < bytes.len() && bytes[start] != b'\n' {
+                start += 1;
+            }
+            if start < bytes.len() && bytes[start] == b'\n' {
+                start += 1;
+                init_line = 2;
+            }
+        }
         Lexer {
             src: bytes,
             file: FileRef::from(file),
             pos: start,
-            line: 1,
+            line: init_line,
             col: 1,
             comments: Vec::new(),
             ranges: Vec::new(),

@@ -29,6 +29,16 @@ use super::{Flow, Interp, InterpCallbackHost, TraceCallee};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ExprId(u32);
 
+#[inline(always)]
+fn resolve_fast_idx(len: usize, raw: i64) -> Option<usize> {
+    let resolved = if raw < 0 { len as i64 + raw } else { raw };
+    if resolved >= 0 && (resolved as usize) < len {
+        Some(resolved as usize)
+    } else {
+        None
+    }
+}
+
 /// Lock-free, ABA-free, write-once monomorphic field slot inline cache (`TR-1`).
 /// Stores `(class_id, slot)` where `class_id == 0` means empty.
 pub(super) struct FieldIc {
@@ -1383,6 +1393,57 @@ impl Interp {
                 }
                 None
             }
+            // Side-effect-free fast int read from 1-D / 2-D `VecStorage::I64` (`P2-5`).
+            RExpr::Index { object, index, .. } => match &ctx.exprs[object.0 as usize] {
+                RExpr::Local(obj_slot) if !slots.is_pending(*obj_slot) => {
+                    let idx = Self::eval_r_int(ctx, *index, slots)?;
+                    match &slots.vals[*obj_slot as usize] {
+                        Value::List(d) | Value::VecDyn(d) => crate::value::with_ref(d, |g| {
+                            let u = resolve_fast_idx(g.len(), idx)?;
+                            g.get_i64(u)
+                        }),
+                        _ => None,
+                    }
+                }
+                RExpr::Index {
+                    object: outer,
+                    index: row_idx,
+                    ..
+                } => {
+                    let RExpr::Local(obj_slot) = ctx.exprs[outer.0 as usize] else {
+                        return None;
+                    };
+                    if slots.is_pending(obj_slot) {
+                        return None;
+                    }
+                    let ri_raw = Self::eval_r_int(ctx, *row_idx, slots)?;
+                    let ci_raw = Self::eval_r_int(ctx, *index, slots)?;
+                    match &slots.vals[obj_slot as usize] {
+                        Value::List(d) | Value::VecDyn(d) => crate::value::with_ref(d, |g| {
+                            let ri = resolve_fast_idx(g.len(), ri_raw)?;
+                            let collections::VecStorage::Any(rows) = g.storage() else {
+                                return None;
+                            };
+                            match &rows[ri] {
+                                Value::List(row) | Value::VecDyn(row) => {
+                                    if Arc::ptr_eq(d, row) {
+                                        let ci = resolve_fast_idx(g.len(), ci_raw)?;
+                                        g.get_i64(ci)
+                                    } else {
+                                        crate::value::with_ref(row, |rg| {
+                                            let ci = resolve_fast_idx(rg.len(), ci_raw)?;
+                                            rg.get_i64(ci)
+                                        })
+                                    }
+                                }
+                                _ => None,
+                            }
+                        }),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -1428,6 +1489,46 @@ impl Interp {
                     BinOp::Eq => return Ok(a == b),
                     BinOp::Ne => return Ok(a != b),
                     _ => {}
+                }
+            }
+            if matches!(op, BinOp::Eq | BinOp::Ne) {
+                if let (
+                    RExpr::Index {
+                        object: lo,
+                        index: li,
+                        ..
+                    },
+                    RExpr::Index {
+                        object: ro,
+                        index: ri,
+                        ..
+                    },
+                ) = (&ctx.exprs[l.0 as usize], &ctx.exprs[r.0 as usize])
+                {
+                    if let (RExpr::Local(ls), RExpr::Local(rs)) =
+                        (&ctx.exprs[lo.0 as usize], &ctx.exprs[ro.0 as usize])
+                    {
+                        if !slots.is_pending(*ls) && !slots.is_pending(*rs) {
+                            if let (Value::Str(s1), Value::Str(s2)) =
+                                (&slots.vals[*ls as usize], &slots.vals[*rs as usize])
+                            {
+                                if let (Some(i1), Some(i2)) = (
+                                    Self::eval_r_int(ctx, *li, slots),
+                                    Self::eval_r_int(ctx, *ri, slots),
+                                ) {
+                                    if let (Ok(c1), Ok(c2)) =
+                                        (s1.char_code_at(i1), s2.char_code_at(i2))
+                                    {
+                                        return Ok(if op == BinOp::Eq {
+                                            c1 == c2
+                                        } else {
+                                            c1 != c2
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             let lv = self.eval_r_atom(ctx, l, slots, env)?;
@@ -1804,6 +1905,199 @@ impl Interp {
                         };
                     }
                     return match self.field_set(&obj, name.as_ref(), v, span) {
+                        Ok(()) => Flow::Value(Value::Null),
+                        Err(f) => f,
+                    };
+                }
+                // Statement-level list/vec index assignment fast path (`a[i] = expr;` / `a[i] += rhs;`):
+                // writes typed `VecStorage::I64`/`F64` in place with zero Arc clones (`P2-5`).
+                if let RExpr::AssignIndex {
+                    object,
+                    index,
+                    op,
+                    value,
+                    span,
+                } = &ctx.exprs[eid.0 as usize]
+                {
+                    let (object, index, op, value, span) =
+                        (*object, *index, *op, *value, span.clone());
+                    let v = if let Some(iv) = Self::eval_r_int(ctx, value, slots) {
+                        Value::Int(iv)
+                    } else {
+                        match self.eval_r_atom(ctx, value, slots, env) {
+                            Ok(v) => v,
+                            Err(f) => return f,
+                        }
+                    };
+                    if let RExpr::Local(obj_slot) = ctx.exprs[object.0 as usize] {
+                        let idx_val = if let Some(iv) = Self::eval_r_int(ctx, index, slots) {
+                            Value::Int(iv)
+                        } else {
+                            match self.eval_r_atom(ctx, index, slots, env) {
+                                Ok(v) => v,
+                                Err(f) => return f,
+                            }
+                        };
+                        if !slots.is_pending(obj_slot) {
+                            if let (Value::List(d) | Value::VecDyn(d), Value::Int(idx)) =
+                                (&slots.vals[obj_slot as usize], &idx_val)
+                            {
+                                let d = d.clone();
+                                let idx = *idx;
+                                if op == AssignOp::Assign {
+                                    let non_scalar =
+                                        !crate::value::collections::seq::is_non_recursive_scalar(
+                                            &v,
+                                        );
+                                    if non_scalar {
+                                        let len = d.with_ref(|g| g.len());
+                                        if resolve_fast_idx(len, idx).is_none() {
+                                            return self.rt(
+                                                &span,
+                                                format!(
+                                                    "index {} out of bounds for length {}",
+                                                    idx, len
+                                                ),
+                                            );
+                                        }
+                                        crate::value::collections::seq::track_if_untracked(&v);
+                                    }
+                                    let mut need_track_list = false;
+                                    let res = d.with_mut(|g| {
+                                        let len = g.len();
+                                        let Some(u) = resolve_fast_idx(len, idx) else {
+                                            return Err(format!(
+                                                "index {} out of bounds for length {}",
+                                                idx, len
+                                            ));
+                                        };
+                                        if non_scalar && !g.gc_tracked {
+                                            g.gc_tracked = true;
+                                            need_track_list = true;
+                                        }
+                                        match v {
+                                            Value::Int(n) => {
+                                                g.set_i64_at(u, n);
+                                            }
+                                            Value::Float(f) => {
+                                                g.set_f64_at(u, f);
+                                            }
+                                            other => {
+                                                g.set_item(u, other);
+                                            }
+                                        }
+                                        Ok(())
+                                    });
+                                    return match res {
+                                        Ok(()) => {
+                                            if need_track_list {
+                                                crate::value::gc::track(d);
+                                            }
+                                            Flow::Value(Value::Null)
+                                        }
+                                        Err(msg) => self.rt(&span, msg),
+                                    };
+                                } else if matches!(
+                                    op,
+                                    AssignOp::AddAssign
+                                        | AssignOp::SubAssign
+                                        | AssignOp::MulAssign
+                                        | AssignOp::DivAssign
+                                        | AssignOp::ModAssign
+                                ) {
+                                    let updated = d.with_mut(|g| {
+                                        let Some(u) = resolve_fast_idx(g.len(), idx) else {
+                                            return false;
+                                        };
+                                        match v {
+                                            Value::Int(rhs) => {
+                                                g.aug_i64_at(u, rhs, |a, b| match op {
+                                                    AssignOp::AddAssign => a.checked_add(b),
+                                                    AssignOp::SubAssign => a.checked_sub(b),
+                                                    AssignOp::MulAssign => a.checked_mul(b),
+                                                    AssignOp::DivAssign if b != 0 => {
+                                                        a.checked_div(b)
+                                                    }
+                                                    AssignOp::ModAssign if b != 0 => {
+                                                        Some(a.wrapping_rem(b))
+                                                    }
+                                                    _ => None,
+                                                })
+                                            }
+                                            Value::Float(rhs) => {
+                                                g.aug_f64_at(u, rhs, |a, b| match op {
+                                                    AssignOp::AddAssign => a + b,
+                                                    AssignOp::SubAssign => a - b,
+                                                    AssignOp::MulAssign => a * b,
+                                                    AssignOp::DivAssign => a / b,
+                                                    AssignOp::ModAssign => a % b,
+                                                    _ => unreachable!(),
+                                                })
+                                            }
+                                            _ => false,
+                                        }
+                                    });
+                                    if updated {
+                                        return Flow::Value(Value::Null);
+                                    }
+                                    let obj_val = Value::List(d);
+                                    let old = match self.index_get(&obj_val, &idx_val, &span) {
+                                        Ok(o) => o,
+                                        Err(f) => return f,
+                                    };
+                                    let new_v = match self.compound(op, old, v, &span) {
+                                        Ok(nv) => nv,
+                                        Err(f) => return f,
+                                    };
+                                    return match self.index_set(&obj_val, &idx_val, new_v, &span) {
+                                        Ok(()) => Flow::Value(Value::Null),
+                                        Err(f) => f,
+                                    };
+                                }
+                            }
+                        }
+                        let obj = slots.get(obj_slot);
+                        if op == AssignOp::Assign {
+                            return match self.index_set(&obj, &idx_val, v, &span) {
+                                Ok(()) => Flow::Value(Value::Null),
+                                Err(f) => f,
+                            };
+                        } else {
+                            let old = match self.index_get(&obj, &idx_val, &span) {
+                                Ok(o) => o,
+                                Err(f) => return f,
+                            };
+                            let new_v = match self.compound(op, old, v, &span) {
+                                Ok(nv) => nv,
+                                Err(f) => return f,
+                            };
+                            return match self.index_set(&obj, &idx_val, new_v, &span) {
+                                Ok(()) => Flow::Value(Value::Null),
+                                Err(f) => f,
+                            };
+                        }
+                    }
+                    let obj = match self.eval_r_atom(ctx, object, slots, env) {
+                        Ok(o) => o,
+                        Err(f) => return f,
+                    };
+                    let idx_val = match self.eval_r_atom(ctx, index, slots, env) {
+                        Ok(iv) => iv,
+                        Err(f) => return f,
+                    };
+                    let new_v = if op == AssignOp::Assign {
+                        v
+                    } else {
+                        let old = match self.index_get(&obj, &idx_val, &span) {
+                            Ok(o) => o,
+                            Err(f) => return f,
+                        };
+                        match self.compound(op, old, v, &span) {
+                            Ok(nv) => nv,
+                            Err(f) => return f,
+                        }
+                    };
+                    return match self.index_set(&obj, &idx_val, new_v, &span) {
                         Ok(()) => Flow::Value(Value::Null),
                         Err(f) => f,
                     };
@@ -2604,26 +2898,87 @@ impl Interp {
                 span,
             } => {
                 let (object, index) = (*object, *index);
+                if let RExpr::Local(obj_slot) = ctx.exprs[object.0 as usize] {
+                    let idx = if let Some(n) = Self::eval_r_int(ctx, index, slots) {
+                        Value::Int(n)
+                    } else {
+                        self.eval_r_atom(ctx, index, slots, env)?
+                    };
+                    if !slots.is_pending(obj_slot) {
+                        match (&slots.vals[obj_slot as usize], &idx) {
+                            (Value::List(d) | Value::VecDyn(d), Value::Int(n)) => {
+                                return d
+                                    .with_ref(|guard| {
+                                        if let Some(u) = resolve_fast_idx(guard.len(), *n) {
+                                            Ok(guard.get(u).unwrap())
+                                        } else {
+                                            Err(format!(
+                                                "index {} out of bounds for length {}",
+                                                n,
+                                                guard.len()
+                                            ))
+                                        }
+                                    })
+                                    .map_err(|msg| self.rt(span, msg));
+                            }
+                            (Value::Map(m), Value::Str(k)) => {
+                                return m
+                                    .with_ref(|guard| match guard.get_str(k.as_ref()) {
+                                        Some(v) => Ok(v.clone()),
+                                        None => {
+                                            Err(crate::value::collections::missing_map_key_str(
+                                                k.as_ref(),
+                                            ))
+                                        }
+                                    })
+                                    .map_err(|msg| self.rt(span, msg));
+                            }
+                            (Value::Map(m), Value::Int(k)) => {
+                                if let Some(v) = m.with_ref(|guard| guard.get_int(*k).cloned()) {
+                                    return Ok(v);
+                                }
+                            }
+                            (Value::Str(s), Value::Int(n)) => {
+                                return s
+                                    .index_char_str(*n)
+                                    .map(Value::Str)
+                                    .map_err(|msg| self.rt(span, msg));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let obj = slots.get(obj_slot);
+                    return self.index_get(&obj, &idx, span);
+                }
                 let obj = self.eval_r_atom(ctx, object, slots, env)?;
-                let idx = self.eval_r_atom(ctx, index, slots, env)?;
+                let idx = if let Some(n) = Self::eval_r_int(ctx, index, slots) {
+                    Value::Int(n)
+                } else {
+                    self.eval_r_atom(ctx, index, slots, env)?
+                };
                 match (&obj, &idx) {
                     (Value::Map(m), Value::Str(k)) => m
-                        .with_ref(|guard| match guard.find_str(k.as_ref()) {
-                            Some(i) => Ok(guard.entries[i].1.clone()),
+                        .with_ref(|guard| match guard.get_str(k.as_ref()) {
+                            Some(v) => Ok(v.clone()),
                             None => Err(crate::value::collections::missing_map_key_str(k.as_ref())),
                         })
                         .map_err(|msg| self.rt(span, msg)),
                     (Value::List(d) | Value::VecDyn(d), Value::Int(n)) => d
                         .with_ref(|guard| {
-                            let items = guard.as_slice();
-                            let len = items.len();
-                            let resolved = if *n < 0 { len as i64 + *n } else { *n };
-                            if resolved >= 0 && (resolved as usize) < len {
-                                Ok(items[resolved as usize].clone())
+                            if let Some(u) = resolve_fast_idx(guard.len(), *n) {
+                                Ok(guard.get(u).unwrap())
                             } else {
-                                Err(format!("index {} out of bounds for length {}", n, len))
+                                Err(format!(
+                                    "index {} out of bounds for length {}",
+                                    n,
+                                    guard.len()
+                                ))
                             }
                         })
+                        .map_err(|msg| self.rt(span, msg)),
+                    (Value::Str(s), Value::Int(n)) => s
+                        .index_char_str(*n)
+                        .map(Value::Str)
                         .map_err(|msg| self.rt(span, msg)),
                     _ => self.index_get(&obj, &idx, span),
                 }
@@ -2660,8 +3015,8 @@ impl Interp {
                             }
                             Value::Map(m) => {
                                 return m
-                                    .with_ref(|guard| match guard.find_str(name.as_ref()) {
-                                        Some(i) => Ok(guard.entries[i].1.clone()),
+                                    .with_ref(|guard| match guard.get_str(name.as_ref()) {
+                                        Some(v) => Ok(v.clone()),
                                         None => {
                                             Err(crate::value::collections::missing_map_key_str(
                                                 name.as_ref(),
