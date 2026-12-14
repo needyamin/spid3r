@@ -5766,10 +5766,19 @@ fn main() -> int {
                 ineligible_cached += 1;
             }
         }
+        #[cfg(any(
+            all(feature = "native", not(target_arch = "wasm32")),
+            all(feature = "jit-x86", target_arch = "x86_64")
+        ))]
         assert!(
             ineligible_cached >= 1,
             "expected hot 2-D inner loop to cache OsrCacheSlot::Ineligible"
         );
+        #[cfg(not(any(
+            all(feature = "native", not(target_arch = "wasm32")),
+            all(feature = "jit-x86", target_arch = "x86_64")
+        )))]
+        let _ = ineligible_cached;
     }
 
     #[test]
@@ -5841,6 +5850,10 @@ fn main() -> int {
                 !is_chunk_eligible(&f_fn.chunk, f_dec, Some(name), f_fn.arity, JitMode::Auto),
                 "{name} must not promote standalone under JitMode::Auto"
             );
+            #[cfg(any(
+                all(feature = "native", not(target_arch = "wasm32")),
+                all(feature = "jit-x86", target_arch = "x86_64")
+            ))]
             assert!(
                 is_chunk_eligible(&f_fn.chunk, f_dec, Some(name), f_fn.arity, JitMode::Eager),
                 "{name} remains eligible under explicit JitMode::Eager"
@@ -5851,6 +5864,7 @@ fn main() -> int {
             );
         }
 
+        #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
         if is_available() {
             let (f_eager, _) = compile_program(&prog, "p3_2_leaf.matrix", &[]).unwrap();
             let f_eager_arc = Arc::new(f_eager);
@@ -6004,18 +6018,19 @@ fn main() -> int {
     return r1 + r2 + r3 * 10 + r4 * 100 + r5;
 }
 "#;
-        let (tr, off, auto, eag, eag_arc) = run_all_modes(src, "p3_4_dense_osr.matrix");
+        let (tr, off, auto, eag, _eag_arc) = run_all_modes(src, "p3_4_dense_osr.matrix");
         assert_eq!(tr, off);
         assert_eq!(tr, auto);
         assert_eq!(tr, eag);
 
+        #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
         if is_available() {
             for fname in [
                 "dense_int_aug_and_alias",
                 "dense_float_loop",
                 "ascii_and_utf8_str_loop",
             ] {
-                let func = eag_arc
+                let func = _eag_arc
                     .chunk
                     .functions
                     .iter()

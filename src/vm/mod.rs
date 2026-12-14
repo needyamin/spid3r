@@ -315,6 +315,7 @@ pub struct Vm {
     jit_skip_next_entry: bool,
     /// VM creation timestamp and dynamic JIT work counter for cold-DLL vs. warm-LLVM
     /// adaptive tiering (`P3-3`).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) vm_start: std::time::Instant,
     pub(super) jit_work_units: u64,
     /// Reusable deopt spill buffers for Tier-1 JIT calls (avoids zeroing 1 KiB per call).
@@ -999,6 +1000,7 @@ impl Vm {
             opt_enabled: true,
             jit_config: jit::JitConfig::default(),
             jit_skip_next_entry: false,
+            #[cfg(not(target_arch = "wasm32"))]
             vm_start: std::time::Instant::now(),
             jit_work_units: 0,
             #[cfg(any(
@@ -1124,12 +1126,16 @@ impl Vm {
         } else if cfg_threshold < default_threshold {
             counter >= cfg_threshold
         } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            let elapsed_ready = self.vm_start.elapsed() >= std::time::Duration::from_millis(12);
+            #[cfg(target_arch = "wasm32")]
+            let elapsed_ready = false;
             counter >= cfg_threshold
                 && (self.jit_work_units >= 1_500_000
                     || (((self.jit_work_units & 4095) == 0
                         || (crate::value::is_multithreaded()
                             && (self.jit_work_units & 4095) < 64))
-                        && self.vm_start.elapsed() >= std::time::Duration::from_millis(12)))
+                        && elapsed_ready))
         }
     }
 
@@ -1187,6 +1193,7 @@ impl Vm {
             opt_enabled: true,
             jit_config: jit::JitConfig::default(),
             jit_skip_next_entry: false,
+            #[cfg(not(target_arch = "wasm32"))]
             vm_start: std::time::Instant::now(),
             jit_work_units: 0,
             #[cfg(any(

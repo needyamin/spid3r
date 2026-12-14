@@ -4,13 +4,14 @@ FROM rust:1.99-slim-trixie
 RUN apt-get update && apt-get install -y --no-install-recommends \
       pkg-config libssl-dev libsqlite3-dev \
       ca-certificates openssl tzdata python3 gzip \
-      wget gnupg lsb-release software-properties-common \
+      wget gnupg lsb-release \
       time procps iproute2 \
-    && wget -q -O /tmp/llvm.sh https://apt.llvm.org/llvm.sh \
-    && chmod +x /tmp/llvm.sh \
-    && /tmp/llvm.sh 23 \
+    && wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg \
+    && echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/trixie/ llvm-toolchain-trixie-23 main" > /etc/apt/sources.list.d/llvm-23.list \
+    && apt-get update \
     && apt-get install -y --no-install-recommends llvm-23-dev libllvm23 clang-23 lld-23 \
-    && rm -f /tmp/llvm.sh \
+    && echo "/usr/lib/llvm-23/lib" > /etc/ld.so.conf.d/llvm-23.conf \
+    && ldconfig \
     && rm -rf /var/lib/apt/lists/*
 
 ENV LLVM_SYS_231_PREFIX=/usr/lib/llvm-23
