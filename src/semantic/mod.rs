@@ -124,6 +124,9 @@ struct VarInfo {
     /// Where the binding was declared, for the warning's snippet. Filled by
     /// `declare`, which already receives the span.
     decl: Option<Span>,
+    /// Set when a typed non-nullable `let` binding was declared without an
+    /// initializer (`let x: int;`) and cleared once definitely assigned.
+    uninit: bool,
     /// For an import **alias** (`import "m" as mu`): the names the module
     /// exports as `public const`. A namespace is a read-only view of the
     /// module, so these must not be rebound through the alias
@@ -1264,6 +1267,55 @@ impl Checker {
     /// expected to be covered. Anything ambiguous (literals only, variants from
     /// two enums, a `_` or binding arm) is left alone — the runtime reports an
     /// unmatched value instead.
+    fn pattern_key(p: &Pattern) -> Option<String> {
+        match p {
+            Pattern::Wild | Pattern::Bind(_) => Some("_".to_string()),
+            Pattern::Literal(e) => match e {
+                Expr::Int(v, _) => Some(format!("I:{}", v)),
+                Expr::Float(v, _) => Some(format!("F:{}", v.to_bits())),
+                Expr::Str(s, _) => Some(format!("S:{}", s)),
+                Expr::Bool(b, _) => Some(format!("B:{}", b)),
+                Expr::Null(_) => Some("N".to_string()),
+                _ => None,
+            },
+            Pattern::Variant { name, args, .. } => {
+                let mut inner = Vec::with_capacity(args.len());
+                for a in args {
+                    inner.push(Self::pattern_key(a)?);
+                }
+                Some(format!("V:{}({})", name, inner.join(",")))
+            }
+        }
+    }
+
+    fn check_unreachable_match_arms(&mut self, arms: &[MatchArm]) {
+        let mut seen_catchall = false;
+        let mut seen_keys: FxHashSet<String> = FxHashSet::default();
+        for arm in arms {
+            if seen_catchall {
+                self.warnings.push(Diagnostic::warning(
+                    Lint::UnreachableCode,
+                    arm.span.clone(),
+                    "unreachable match arm (previous arm already matches all remaining values)",
+                ));
+                continue;
+            }
+            if arm.guard.is_none() {
+                if matches!(arm.pattern, Pattern::Wild | Pattern::Bind(_)) {
+                    seen_catchall = true;
+                } else if let Some(key) = Self::pattern_key(&arm.pattern) {
+                    if !seen_keys.insert(key) {
+                        self.warnings.push(Diagnostic::warning(
+                            Lint::UnreachableCode,
+                            arm.span.clone(),
+                            "unreachable match arm: duplicate pattern",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     fn check_exhaustive(&self, scrutinee: &Expr, arms: &[MatchArm], span: &Span) -> SpidResult<()> {
         for arm in arms {
             if matches!(arm.pattern, Pattern::Wild | Pattern::Bind(_)) {
@@ -1789,15 +1841,21 @@ impl Checker {
             .stmts
             .iter()
             .filter_map(|s| match s {
-                Stmt::Import { path, span, .. } => {
+                Stmt::Import { path, alias, span } => {
                     let src_file = if self.source_file.is_empty() {
                         span.file.as_ref()
                     } else {
                         self.source_file.as_str()
                     };
-                    crate::modules::resolve::resolve_module(src_file, path, &self.module_dirs)
-                        .ok()
-                        .map(|r| r.path)
+                    crate::modules::resolve::resolve_import(
+                        src_file,
+                        path,
+                        alias.as_deref(),
+                        span.file.as_ref(),
+                        &self.module_dirs,
+                    )
+                    .ok()
+                    .map(|r| r.path)
                 }
                 _ => None,
             })
@@ -1814,8 +1872,9 @@ impl Checker {
                 } else {
                     self.source_file.as_str()
                 };
-                let exports_res = crate::modules::module_exports_of_in_cached(
+                let exports_res = crate::modules::module_exports_of_in_cached_with_alias(
                     path,
+                    alias.as_deref(),
                     src_file,
                     span,
                     &self.module_dirs,
@@ -2086,6 +2145,97 @@ impl Checker {
                             name, method, owner
                         ),
                     ));
+                }
+            }
+        }
+        // Inheritance method override signature validation (BUG-06):
+        // check visibility, arity, parameter types, and return type against the
+        // nearest ancestor declaring each overridden method (excluding `new`).
+        for s in &program.stmts {
+            if let Stmt::Class(c) = s {
+                if c.parent.is_none() {
+                    continue;
+                }
+                let Some(sub_ci) = self.classes.get(&c.name).cloned() else {
+                    continue;
+                };
+                for (mname, sub_mi) in &sub_ci.methods {
+                    if mname == "new" {
+                        continue;
+                    }
+                    let mut cur = c.parent.clone();
+                    let mut seen_anc = HashSet::new();
+                    while let Some(anc_name) = cur {
+                        if !seen_anc.insert(anc_name.clone()) {
+                            break;
+                        }
+                        let Some(anc_ci) = self.class_info(&anc_name).cloned() else {
+                            break;
+                        };
+                        if let Some(anc_mi) = anc_ci.methods.get(mname) {
+                            if anc_mi.vis == Vis::Public && sub_mi.vis == Vis::Private {
+                                return Err(self.err(
+                                    &c.span,
+                                    format!(
+                                        "method '{}' in class '{}' cannot weaken visibility from public to private (inherited from '{}')",
+                                        mname, c.name, anc_name
+                                    ),
+                                ));
+                            }
+                            if sub_mi.min_arity > anc_mi.min_arity
+                                || sub_mi.arity() < anc_mi.arity()
+                            {
+                                return Err(self.err(
+                                    &c.span,
+                                    format!(
+                                        "override of method '{}' in class '{}' has incompatible arity (inherited from '{}')",
+                                        mname, c.name, anc_name
+                                    ),
+                                ));
+                            }
+                            let shared_params = anc_mi.params.len().min(sub_mi.params.len());
+                            for i in 1..shared_params {
+                                if let (Some(ap), Some(sp)) = (&anc_mi.params[i], &sub_mi.params[i])
+                                {
+                                    let anc_ty = self.resolve_type(ap);
+                                    let sub_ty = self.resolve_type(sp);
+                                    if !self.assignable(&anc_ty, &sub_ty) {
+                                        return Err(self.mismatch(
+                                            &c.span,
+                                            format!(
+                                                "override of method '{}' in class '{}' has incompatible parameter {} type: expected {}, got {} (inherited from '{}')",
+                                                mname,
+                                                c.name,
+                                                i,
+                                                anc_ty.name(),
+                                                sub_ty.name(),
+                                                anc_name
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                            if let (Some(ar), Some(sr)) = (&anc_mi.ret, &sub_mi.ret) {
+                                let anc_ret = self.resolve_type(ar);
+                                let sub_ret = self.resolve_type(sr);
+                                if !self.assignable(&sub_ret, &anc_ret) {
+                                    return Err(self.mismatch(
+                                        &c.span,
+                                        format!(
+                                            "override of method '{}' in class '{}' has incompatible return type: expected {}, got {} (inherited from '{}')",
+                                            mname,
+                                            c.name,
+                                            anc_ret.name(),
+                                            sub_ret.name(),
+                                            anc_name
+                                        ),
+                                    ));
+                                }
+                            }
+                            break;
+                        }
+                        cur = anc_ci.parent.clone();
+                    }
                 }
             }
         }
@@ -2968,6 +3118,254 @@ impl Checker {
         })
     }
 
+    fn ret_allows_implicit_null(te: &TypeExpr) -> bool {
+        te.nullable
+            || te.name.eq_ignore_ascii_case("null")
+            || te.name.eq_ignore_ascii_case("any")
+            || te.union.iter().any(|u| {
+                u.nullable
+                    || u.name.eq_ignore_ascii_case("null")
+                    || u.name.eq_ignore_ascii_case("any")
+            })
+    }
+
+    fn expr_contains_yield(e: &Expr) -> bool {
+        match e {
+            Expr::If { then, els, .. } => {
+                Self::stmts_contain_yield(&then.stmts)
+                    || els
+                        .as_ref()
+                        .is_some_and(|b| Self::stmts_contain_yield(&b.stmts))
+            }
+            Expr::Match { arms, .. } => arms
+                .iter()
+                .any(|a| Self::stmts_contain_yield(&a.body.stmts)),
+            _ => false,
+        }
+    }
+
+    fn stmts_contain_yield(stmts: &[Stmt]) -> bool {
+        for s in stmts {
+            let found = match s {
+                Stmt::Yield { .. } => true,
+                Stmt::Block(b) => Self::stmts_contain_yield(&b.stmts),
+                Stmt::If {
+                    then, elifs, els, ..
+                } => {
+                    Self::stmts_contain_yield(&then.stmts)
+                        || elifs
+                            .iter()
+                            .any(|(_, eb)| Self::stmts_contain_yield(&eb.stmts))
+                        || els
+                            .as_ref()
+                            .is_some_and(|b| Self::stmts_contain_yield(&b.stmts))
+                }
+                Stmt::While { body, .. } | Stmt::ForIn { body, .. } => {
+                    Self::stmts_contain_yield(&body.stmts)
+                }
+                Stmt::ForC { init, body, .. } => {
+                    Self::stmts_contain_yield(std::slice::from_ref(init.as_ref()))
+                        || Self::stmts_contain_yield(&body.stmts)
+                }
+                Stmt::Try {
+                    body,
+                    catch,
+                    finally,
+                    ..
+                } => {
+                    Self::stmts_contain_yield(&body.stmts)
+                        || catch
+                            .as_ref()
+                            .is_some_and(|c| Self::stmts_contain_yield(&c.body.stmts))
+                        || finally
+                            .as_ref()
+                            .is_some_and(|b| Self::stmts_contain_yield(&b.stmts))
+                }
+                Stmt::Expr(e) => Self::expr_contains_yield(e),
+                _ => false,
+            };
+            if found {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn stmts_can_break(stmts: &[Stmt]) -> bool {
+        for s in stmts {
+            let found = match s {
+                Stmt::Break { .. } => true,
+                Stmt::Block(b) => Self::stmts_can_break(&b.stmts),
+                Stmt::If {
+                    then, elifs, els, ..
+                } => {
+                    Self::stmts_can_break(&then.stmts)
+                        || elifs.iter().any(|(_, eb)| Self::stmts_can_break(&eb.stmts))
+                        || els
+                            .as_ref()
+                            .is_some_and(|b| Self::stmts_can_break(&b.stmts))
+                }
+                Stmt::Try {
+                    body,
+                    catch,
+                    finally,
+                    ..
+                } => {
+                    Self::stmts_can_break(&body.stmts)
+                        || catch
+                            .as_ref()
+                            .is_some_and(|c| Self::stmts_can_break(&c.body.stmts))
+                        || finally
+                            .as_ref()
+                            .is_some_and(|b| Self::stmts_can_break(&b.stmts))
+                }
+                Stmt::Expr(Expr::If { then, els, .. }) => {
+                    Self::stmts_can_break(&then.stmts)
+                        || els
+                            .as_ref()
+                            .is_some_and(|b| Self::stmts_can_break(&b.stmts))
+                }
+                Stmt::Expr(Expr::Match { arms, .. }) => {
+                    arms.iter().any(|a| Self::stmts_can_break(&a.body.stmts))
+                }
+                _ => false,
+            };
+            if found {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn match_always_returns(&self, arms: &[MatchArm]) -> bool {
+        if arms.is_empty() || !arms.iter().all(|a| self.stmts_always_return(&a.body.stmts)) {
+            return false;
+        }
+        let mut has_catch_all = false;
+        let mut owner: Option<&str> = None;
+        let mut covered: Vec<&str> = Vec::new();
+        for arm in arms {
+            if arm.guard.is_some() {
+                continue;
+            }
+            match &arm.pattern {
+                Pattern::Wild | Pattern::Bind(_) => {
+                    has_catch_all = true;
+                    break;
+                }
+                Pattern::Variant { name, .. } => {
+                    if let Some(e) = self.variant_enum.get(name) {
+                        match owner {
+                            None => owner = Some(e.as_str()),
+                            Some(prev) if prev != e.as_str() => return false,
+                            _ => {}
+                        }
+                        if !covered.contains(&name.as_str()) {
+                            covered.push(name.as_str());
+                        }
+                    }
+                }
+                Pattern::Literal(_) => {}
+            }
+        }
+        if has_catch_all {
+            return true;
+        }
+        let Some(e) = owner else {
+            return false;
+        };
+        let Some(all) = self.enums.get(e) else {
+            return false;
+        };
+        all.iter().all(|v| covered.contains(&v.as_str()))
+    }
+
+    fn stmt_always_returns(&self, s: &Stmt) -> bool {
+        match s {
+            Stmt::Return { .. } | Stmt::Throw { .. } => true,
+            Stmt::Block(b) => self.stmts_always_return(&b.stmts),
+            Stmt::If {
+                then,
+                elifs,
+                els: Some(els),
+                ..
+            } => {
+                self.stmts_always_return(&then.stmts)
+                    && elifs
+                        .iter()
+                        .all(|(_, eb)| self.stmts_always_return(&eb.stmts))
+                    && self.stmts_always_return(&els.stmts)
+            }
+            Stmt::While { cond, body, .. } => {
+                matches!(cond.as_ref(), Expr::Bool(true, _)) && !Self::stmts_can_break(&body.stmts)
+            }
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+                ..
+            } => {
+                if finally
+                    .as_ref()
+                    .is_some_and(|fb| self.stmts_always_return(&fb.stmts))
+                {
+                    return true;
+                }
+                if let Some(c) = catch {
+                    self.stmts_always_return(&body.stmts) && self.stmts_always_return(&c.body.stmts)
+                } else {
+                    self.stmts_always_return(&body.stmts)
+                }
+            }
+            Stmt::Expr(Expr::If {
+                then,
+                els: Some(els),
+                ..
+            }) => self.stmts_always_return(&then.stmts) && self.stmts_always_return(&els.stmts),
+            Stmt::Expr(Expr::Match { arms, .. }) => self.match_always_returns(arms),
+            _ => false,
+        }
+    }
+
+    fn stmts_always_return(&self, stmts: &[Stmt]) -> bool {
+        stmts.iter().any(|s| self.stmt_always_returns(s))
+    }
+
+    fn check_definite_return(
+        &self,
+        kind: &str,
+        name: &str,
+        ret: Option<&TypeExpr>,
+        stmts: &[Stmt],
+        span: &Span,
+    ) -> SpidResult<()> {
+        let Some(ret_te) = ret else {
+            return Ok(());
+        };
+        if Self::ret_allows_implicit_null(ret_te) || Self::stmts_contain_yield(stmts) {
+            return Ok(());
+        }
+        if self.stmts_always_return(stmts) {
+            return Ok(());
+        }
+        let resolved = self.resolve_type(ret_te);
+        let want_name = if matches!(resolved, Ty::Any) {
+            ret_te.name.clone()
+        } else {
+            resolved.name()
+        };
+        Err(self
+            .err(
+                span,
+                format!(
+                    "{kind} '{name}' declared to return {want_name} does not return a value on all code paths"
+                ),
+            )
+            .with_help(
+                "add a `return` statement on every path, or make the return type nullable (e.g. `-> int?`)",
+            ))
+    }
+
     fn infer_thrown_type(&self, b: &Block) -> Option<Ty> {
         let mut acc: Option<Ty> = None;
         for s in &b.stmts {
@@ -3026,6 +3424,60 @@ impl Checker {
                 v.used = true;
             }
         }
+    }
+
+    #[inline]
+    fn mark_initialized(&mut self, name: &str) {
+        let Some(id) = self.syms.lookup(name) else {
+            return;
+        };
+        for (sym, info) in self.ribs.iter_mut().rev() {
+            if *sym == id {
+                info.uninit = false;
+                return;
+            }
+        }
+        if self.globals_open {
+            if let Some(v) = self.globals.get_mut(&id) {
+                v.uninit = false;
+            }
+        }
+    }
+
+    fn snapshot_uninit(&self) -> Vec<bool> {
+        self.ribs.iter().map(|(_, v)| v.uninit).collect()
+    }
+
+    fn restore_uninit(&mut self, snap: &[bool]) {
+        let n = snap.len().min(self.ribs.len());
+        for i in 0..n {
+            self.ribs[i].1.uninit = snap[i];
+        }
+    }
+
+    fn merge_uninit_branches(&mut self, before: &[bool], branch_states: &[Vec<bool>]) {
+        if branch_states.is_empty() {
+            self.restore_uninit(before);
+            return;
+        }
+        let n = before.len().min(self.ribs.len());
+        for i in 0..n {
+            let all_init = branch_states.iter().all(|b| i < b.len() && !b[i]);
+            self.ribs[i].1.uninit = before[i] && !all_init;
+        }
+    }
+
+    fn enum_ident_variants(&self, e: &Expr) -> Option<(&str, &Vec<String>)> {
+        let Expr::Ident(name, _) = e else {
+            return None;
+        };
+        let (ename, variants) = self.enums.get_key_value(name)?;
+        if let Some(id) = self.syms.lookup(name) {
+            if self.ribs.iter().rev().any(|(sym, _)| *sym == id) {
+                return None;
+            }
+        }
+        Some((ename.as_str(), variants))
     }
 
     fn emit_unused_warning(&mut self, sym: SymId, info: VarInfo, top_level: bool) {
@@ -3172,8 +3624,9 @@ impl Checker {
             }
             Stmt::Import { path, alias, span } => {
                 let (names, unexported, mod_funcs) =
-                    crate::modules::module_info_with_funcs_in_cached(
+                    crate::modules::module_info_with_funcs_in_cached_with_alias(
                         path,
+                        alias.as_deref(),
                         &self.source_file,
                         span,
                         &self.module_dirs,
@@ -3345,6 +3798,11 @@ impl Checker {
             Stmt::Fn(f) => {
                 // Erased generics: make the parameter names visible to the
                 // return-type annotation and the body (so `-> T` resolves).
+                for (tp, bound_opt) in f.type_params.iter().zip(f.type_bounds.iter()) {
+                    if let Some(bound) = bound_opt {
+                        self.check_type_bound(tp, bound, &f.span)?;
+                    }
+                }
                 self.type_params.push(f.type_params.clone());
                 if f.params.iter().any(|p| p.name == "self") {
                     return Err(self.err(&f.span, "self is only allowed in methods"));
@@ -3433,7 +3891,7 @@ impl Checker {
                         }
                     }
                     if let Some(t) = &p.ty {
-                        self.mark_type_used(t);
+                        self.check_type_expr(t)?;
                     }
                     let class = p.ty.as_ref().and_then(|t| {
                         if self.classes.contains_key(&t.name) {
@@ -3461,6 +3919,17 @@ impl Checker {
                 let saved_ret = self.current_ret.take();
                 self.current_ret = f.ret.as_ref().map(|t| self.resolve_type(t));
                 let r = self.check_stmts(&f.body.stmts);
+                let ret_check = if r.is_ok() && !f.is_extern {
+                    self.check_definite_return(
+                        "function",
+                        f.name.as_deref().unwrap_or("<anonymous>"),
+                        f.ret.as_deref(),
+                        &f.body.stmts,
+                        &f.span,
+                    )
+                } else {
+                    Ok(())
+                };
                 self.in_main_fn = was_main_fn;
                 self.current_ret = saved_ret;
                 self.pop_scope();
@@ -3469,7 +3938,8 @@ impl Checker {
                 self.loop_depth = was_loop_depth;
                 self.fn_depth -= 1;
                 self.type_params.pop();
-                r
+                r?;
+                ret_check
             }
             Stmt::Class(c) => {
                 // LB-18: base class, implemented interfaces, field types, and
@@ -3480,24 +3950,31 @@ impl Checker {
                 for iface in &c.interfaces {
                     self.mark_used(iface);
                 }
-                for f in &c.fields {
-                    if let Some(t) = &f.ty {
-                        self.mark_type_used(t);
+                self.current_class = Some(c.name.clone());
+                for (tp, bound_opt) in c.type_params.iter().zip(c.type_bounds.iter()) {
+                    if let Some(bound) = bound_opt {
+                        self.check_type_bound(tp, bound, &c.span)?;
                     }
                 }
-                self.current_class = Some(c.name.clone());
                 self.type_params.push(c.type_params.clone());
+                for f in &c.fields {
+                    if let Some(t) = &f.ty {
+                        self.check_type_expr(t)?;
+                    }
+                }
                 // method bodies: self + fields in scope
                 for m in &c.methods {
+                    self.type_params.push(m.type_params.clone());
                     for p in &m.params {
                         if let Some(t) = &p.ty {
-                            self.mark_type_used(t);
+                            self.check_type_expr(t)?;
                         }
                     }
                     if let Some(ret) = &m.ret {
-                        self.mark_type_used(ret);
+                        self.check_type_expr(ret)?;
                     }
                     if m.params.len() > 255 {
+                        self.type_params.pop();
                         return Err(
                             self.err(&m.span, "too many parameters in one function (max 255)")
                         );
@@ -3512,14 +3989,7 @@ impl Checker {
                         .as_deref()
                         .is_some_and(|n| c.abstracts.iter().any(|a| a == n));
                     if is_decl {
-                        for p in &m.params {
-                            if let Some(t) = &p.ty {
-                                self.check_type_expr(t)?;
-                            }
-                        }
-                        if let Some(ret) = &m.ret {
-                            self.check_type_expr(ret)?;
-                        }
+                        self.type_params.pop();
                         continue;
                     }
                     self.fn_depth += 1;
@@ -3529,7 +3999,6 @@ impl Checker {
                     let was_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
                     self.fn_scope_base.push(self.scope_depth());
                     self.push_scope();
-                    self.type_params.push(m.type_params.clone());
                     let is_ctor = m.name.as_deref() == Some("new");
                     if is_ctor {
                         // constructor parameters do not include self, but the
@@ -3603,6 +4072,17 @@ impl Checker {
                     let saved_ret = self.current_ret.take();
                     self.current_ret = m.ret.as_ref().map(|t| self.resolve_type(t));
                     let r = self.check_stmts(&m.body.stmts);
+                    let ret_check = if r.is_ok() && !is_ctor {
+                        self.check_definite_return(
+                            "method",
+                            m.name.as_deref().unwrap_or("<method>"),
+                            m.ret.as_deref(),
+                            &m.body.stmts,
+                            &m.span,
+                        )
+                    } else {
+                        Ok(())
+                    };
                     self.current_ret = saved_ret;
                     self.pop_scope();
                     self.fn_scope_base.pop();
@@ -3611,12 +4091,37 @@ impl Checker {
                     self.loop_depth = was_loop_depth;
                     self.fn_depth -= 1;
                     r?;
+                    ret_check?;
                 }
                 self.current_class = None;
                 self.type_params.pop();
                 Ok(())
             }
-            Stmt::Interface(_) => Ok(()),
+            Stmt::Interface(i) => {
+                for (_, params, ret, _) in &i.methods {
+                    for p in params {
+                        if let Some(t) = &p.ty {
+                            self.check_type_expr(t)?;
+                        }
+                    }
+                    if let Some(r) = ret {
+                        self.check_type_expr(r)?;
+                    }
+                }
+                for dm in &i.default_methods {
+                    self.type_params.push(dm.type_params.clone());
+                    for p in &dm.params {
+                        if let Some(t) = &p.ty {
+                            self.check_type_expr(t)?;
+                        }
+                    }
+                    if let Some(r) = &dm.ret {
+                        self.check_type_expr(r)?;
+                    }
+                    self.type_params.pop();
+                }
+                Ok(())
+            }
             Stmt::Let {
                 name,
                 ty,
@@ -3721,6 +4226,10 @@ impl Checker {
                             // stays dynamically typed (Any).
                             ty: declared_ty.clone(),
                             is_import: false,
+                            uninit: value.is_none()
+                                && ty
+                                    .as_deref()
+                                    .is_some_and(|t| !Self::ret_allows_implicit_null(t)),
                             ..Default::default()
                         },
                     )?;
@@ -3821,12 +4330,18 @@ impl Checker {
                 ..
             } => {
                 self.check_expr(cond)?;
+                let before_uninit = self.snapshot_uninit();
+                let mut branch_states: Vec<Vec<bool>> = Vec::new();
                 let (true_map, mut false_map) = self.extract_null_guards(cond);
                 self.push_narrowed_layer(&true_map);
                 let r_then = self.check_block(then);
                 self.pop_narrowed_layer();
                 r_then?;
+                if !self.stmts_always_return(&then.stmts) {
+                    branch_states.push(self.snapshot_uninit());
+                }
                 for (c, b) in elifs {
+                    self.restore_uninit(&before_uninit);
                     self.push_narrowed_layer(&false_map);
                     let r_c = self.check_expr(c);
                     let (c_true, c_false) = self.extract_null_guards(c);
@@ -3838,20 +4353,32 @@ impl Checker {
                     let r_b = self.check_block(b);
                     self.pop_narrowed_layer();
                     r_b?;
+                    if !self.stmts_always_return(&b.stmts) {
+                        branch_states.push(self.snapshot_uninit());
+                    }
                     false_map.extend(c_false);
                 }
                 if let Some(b) = els {
+                    self.restore_uninit(&before_uninit);
                     self.push_narrowed_layer(&false_map);
                     let r_els = self.check_block(b);
                     self.pop_narrowed_layer();
                     r_els?;
-                } else if Self::block_always_diverges(then) && elifs.is_empty() {
-                    self.extend_top_narrowed(false_map);
+                    if !self.stmts_always_return(&b.stmts) {
+                        branch_states.push(self.snapshot_uninit());
+                    }
+                    self.merge_uninit_branches(&before_uninit, &branch_states);
+                } else {
+                    self.restore_uninit(&before_uninit);
+                    if Self::block_always_diverges(then) && elifs.is_empty() {
+                        self.extend_top_narrowed(false_map);
+                    }
                 }
                 Ok(())
             }
             Stmt::While { cond, body, .. } => {
                 self.check_expr(cond)?;
+                let before_uninit = self.snapshot_uninit();
                 let (true_map, _) = self.extract_null_guards(cond);
                 self.loop_depth += 1;
                 self.push_narrowed_layer(&true_map);
@@ -3861,6 +4388,7 @@ impl Checker {
                 }
                 self.pop_narrowed_layer();
                 self.loop_depth -= 1;
+                self.restore_uninit(&before_uninit);
                 r
             }
             Stmt::ForIn {
@@ -3910,10 +4438,12 @@ impl Checker {
                         },
                     )?;
                 }
+                let before_uninit = self.snapshot_uninit();
                 self.loop_depth += 1;
                 let r = self.check_stmts(&body.stmts);
                 self.loop_depth -= 1;
                 self.pop_scope();
+                self.restore_uninit(&before_uninit);
                 r
             }
             Stmt::ForC {
@@ -3968,6 +4498,7 @@ impl Checker {
                 }
                 self.check_expr(cond)?;
                 self.check_expr(post)?;
+                let before_uninit = self.snapshot_uninit();
                 self.loop_depth += 1;
                 let r = self.check_stmts(&body.stmts);
                 self.loop_depth -= 1;
@@ -3975,6 +4506,7 @@ impl Checker {
                     self.check_loop_perf_advisory(cond, body, Some(post));
                 }
                 self.pop_scope();
+                self.restore_uninit(&before_uninit);
                 r
             }
             Stmt::Return { value, span } => {
@@ -4920,19 +5452,6 @@ impl Checker {
         false
     }
 
-    fn mark_type_used(&mut self, t: &TypeExpr) {
-        self.mark_used(&t.name);
-        for arg in &t.args {
-            self.mark_type_used(arg);
-        }
-        for u in &t.union {
-            self.mark_used(&u.name);
-            for arg in &u.args {
-                self.mark_type_used(arg);
-            }
-        }
-    }
-
     fn check_type_expr(&mut self, t: &TypeExpr) -> SpidResult<()> {
         self.check_type_name(&t.name, &t.span)?;
         self.mark_used(&t.name);
@@ -4972,6 +5491,32 @@ impl Checker {
         self.resolve_type(t)
     }
 
+    fn check_type_bound(&self, tp: &str, bound: &str, span: &Span) -> SpidResult<()> {
+        if matches!(bound, "Numeric" | "Comparable" | "Printable")
+            || self.interfaces.contains_key(bound)
+            || self.classes.contains_key(bound)
+        {
+            return Ok(());
+        }
+        let mut d = self.err(
+            span,
+            format!(
+                "unknown generic constraint '{}' on type parameter '{}'",
+                bound, tp
+            ),
+        );
+        let builtins = ["Numeric", "Comparable", "Printable"];
+        let cands = builtins
+            .iter()
+            .copied()
+            .chain(self.interfaces.keys().map(String::as_str))
+            .chain(self.classes.keys().map(String::as_str));
+        if let Some(s) = crate::diagnostics::suggest_best(bound, cands) {
+            d = d.with_help(format!("did you mean constraint '{}'?", s));
+        }
+        Err(d)
+    }
+
     fn satisfies_type_bound(&self, ty: &Ty, bound: &str) -> bool {
         match bound {
             "Numeric" => matches!(ty, Ty::Int | Ty::Float | Ty::Any),
@@ -4979,11 +5524,122 @@ impl Checker {
             "Printable" => true,
             _ => match ty {
                 Ty::Any => true,
-                Ty::Class(cls) => self.implements(cls, bound),
+                Ty::Class(cls) => self.implements(cls, bound) || self.is_subclass(cls, bound),
                 Ty::Interface(iface) => iface == bound,
                 _ => false,
             },
         }
+    }
+
+    fn unify_generic_param(
+        &self,
+        name: &str,
+        tparams: &[String],
+        pt: &TypeExpr,
+        got: &Ty,
+        subst: &mut FxHashMap<String, Ty>,
+        arg_span: &Span,
+    ) -> SpidResult<()> {
+        if pt.union.is_empty() && pt.args.is_empty() && tparams.iter().any(|p| p == &pt.name) {
+            if matches!(got, Ty::Any) || (pt.nullable && matches!(got, Ty::Null)) {
+                return Ok(());
+            }
+            let eff_got = if pt.nullable {
+                if let Ty::Nullable(inner) = got {
+                    inner.as_ref()
+                } else {
+                    got
+                }
+            } else {
+                got
+            };
+            if let Some(prev) = subst.get(&pt.name).cloned() {
+                if self.assignable(eff_got, &prev) {
+                    return Ok(());
+                } else if self.assignable(&prev, eff_got) {
+                    subst.insert(pt.name.clone(), eff_got.clone());
+                    return Ok(());
+                } else {
+                    return Err(self.mismatch(
+                        arg_span,
+                        format!(
+                            "conflicting inferred types for generic parameter '{}' of '{}': {} vs {}",
+                            pt.name,
+                            name,
+                            prev.name(),
+                            eff_got.name()
+                        ),
+                    ));
+                }
+            } else {
+                subst.insert(pt.name.clone(), eff_got.clone());
+                return Ok(());
+            }
+        }
+        if !pt.args.is_empty() {
+            if let Ty::Coll(kind, Some(elem)) = got {
+                if pt.name.eq_ignore_ascii_case(kind) {
+                    return self.unify_generic_param(
+                        name,
+                        tparams,
+                        &pt.args[0],
+                        elem,
+                        subst,
+                        arg_span,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn infer_generic_subst(
+        &self,
+        name: &str,
+        tparams: &[String],
+        tbounds: &[Option<String>],
+        param_tys: &[Option<Box<TypeExpr>>],
+        param_names: &[String],
+        args: &[Expr],
+        call_span: &Span,
+    ) -> SpidResult<FxHashMap<String, Ty>> {
+        if tparams.is_empty() {
+            return Ok(FxHashMap::default());
+        }
+        let mut subst = FxHashMap::default();
+        for (i, a) in args.iter().enumerate() {
+            let (p_idx, val_expr) = match a {
+                Expr::NamedArg { name: n, value, .. } => {
+                    let Some(pi) = param_names.iter().position(|pn| pn == n) else {
+                        continue;
+                    };
+                    (pi, value.as_ref())
+                }
+                _ => (i, a),
+            };
+            if let Some(Some(pt)) = param_tys.get(p_idx) {
+                let got = self.type_of(val_expr);
+                self.unify_generic_param(name, tparams, pt, &got, &mut subst, val_expr.span())?;
+            }
+        }
+        for (i, tp) in tparams.iter().enumerate() {
+            if let (Some(Some(bound)), Some(inferred)) = (tbounds.get(i), subst.get(tp)) {
+                if !self.satisfies_type_bound(inferred, bound) {
+                    return Err(self.err(
+                        call_span,
+                        format!(
+                            "type argument {} ('{}') for '{}' does not satisfy constraint '{}'",
+                            inferred.name(),
+                            tp,
+                            name,
+                            bound
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(subst)
     }
 
     fn check_generic_instantiation(
@@ -5088,20 +5744,42 @@ impl Checker {
             Ok(())
         } else {
             let mut diag = self.err(span, format!("unknown type '{}'", name));
-            let cands = TYPES
-                .iter()
-                .copied()
-                .chain(self.classes.keys().map(String::as_str))
-                .chain(self.interfaces.keys().map(String::as_str))
-                .chain(self.enums.keys().map(String::as_str));
-            if let Some(suggestion) = crate::diagnostics::suggest_best(name, cands) {
-                diag = diag
-                    .with_help(format!("did you mean type '{}'?", suggestion))
-                    .with_fix(
-                        format!("Replace type '{}' with '{}'", name, suggestion),
-                        span.clone(),
-                        suggestion,
-                    );
+            let mapped: Option<(&str, &str)> = match name {
+                "void" => Some((
+                    "omit '-> void' for functions that return nothing, or use 'null'",
+                    "null",
+                )),
+                "boolean" => Some(("Spid3r's boolean type is 'bool'", "bool")),
+                "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize"
+                | "integer" | "long" | "short" => Some(("Spid3r's integer type is 'int'", "int")),
+                "f32" | "f64" | "double" | "number" => {
+                    Some(("Spid3r's floating-point type is 'float'", "float"))
+                }
+                "str" | "String" | "char" => Some(("Spid3r's string type is 'string'", "string")),
+                _ => None,
+            };
+            if let Some((help_msg, replacement)) = mapped {
+                diag = diag.with_help(help_msg).with_fix(
+                    format!("Replace '{}' with '{}'", name, replacement),
+                    span.clone(),
+                    replacement,
+                );
+            } else {
+                let cands = TYPES
+                    .iter()
+                    .copied()
+                    .chain(self.classes.keys().map(String::as_str))
+                    .chain(self.interfaces.keys().map(String::as_str))
+                    .chain(self.enums.keys().map(String::as_str));
+                if let Some(suggestion) = crate::diagnostics::suggest_best(name, cands) {
+                    diag = diag
+                        .with_help(format!("did you mean type '{}'?", suggestion))
+                        .with_fix(
+                            format!("Replace type '{}' with '{}'", name, suggestion),
+                            span.clone(),
+                            suggestion,
+                        );
+                }
             }
             Err(diag)
         }
@@ -5195,6 +5873,7 @@ impl Checker {
                     self.pop_scope();
                     r?;
                 }
+                self.check_unreachable_match_arms(arms);
                 self.check_exhaustive(scrutinee, arms, span)
             }
             Expr::Coalesce { l, r, .. } => {
@@ -5215,6 +5894,26 @@ impl Checker {
                     return Err(self.err(span, "self outside a method"));
                 }
                 if self.known(name) {
+                    if let Some(v) = self.lookup(name) {
+                        if v.uninit {
+                            let ty_name =
+                                v.ty.as_ref()
+                                    .map(|t| t.name())
+                                    .unwrap_or_else(|| "typed".to_string());
+                            return Err(self
+                                .err(
+                                    span,
+                                    format!(
+                                        "variable '{}' (declared as {}) is used before being initialized",
+                                        name, ty_name
+                                    ),
+                                )
+                                .with_help(format!(
+                                    "assign an initial value to '{}' before reading it",
+                                    name
+                                )));
+                        }
+                    }
                     self.mark_used(name);
                     Ok(())
                 } else {
@@ -5237,6 +5936,7 @@ impl Checker {
                 let was_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
                 self.fn_scope_base.push(self.scope_depth());
                 self.push_scope();
+                self.type_params.push(f.type_params.clone());
                 let mut names = FxHashSet::default();
                 if f.params.len() > 255 {
                     return Err(self.err(&f.span, "too many parameters in one function (max 255)"));
@@ -5257,6 +5957,9 @@ impl Checker {
                             ));
                         }
                     }
+                    if let Some(t) = &p.ty {
+                        self.check_type_expr(t)?;
+                    }
                     self.declare(
                         &p.name,
                         &p.span,
@@ -5274,16 +5977,32 @@ impl Checker {
                         },
                     )?;
                 }
+                if let Some(ret) = &f.ret {
+                    self.check_type_expr(ret)?;
+                }
                 let saved_ret = self.current_ret.take();
                 self.current_ret = f.ret.as_ref().map(|t| self.resolve_type(t));
                 let r = self.check_stmts(&f.body.stmts);
+                let ret_check = if r.is_ok() {
+                    self.check_definite_return(
+                        "closure",
+                        f.name.as_deref().unwrap_or("<closure>"),
+                        f.ret.as_deref(),
+                        &f.body.stmts,
+                        &f.span,
+                    )
+                } else {
+                    Ok(())
+                };
                 self.current_ret = saved_ret;
                 self.pop_scope();
+                self.type_params.pop();
                 self.fn_scope_base.pop();
                 self.in_async = was_async;
                 self.loop_depth = was_loop_depth;
                 self.fn_depth -= 1;
-                r
+                r?;
+                ret_check
             }
             Expr::Unary { op, expr, span } => {
                 self.check_expr(expr)?;
@@ -5328,10 +6047,33 @@ impl Checker {
                                 self.err(span, format!("cannot assign to const '{}'", name))
                             );
                         }
-                        let declared_ty = self.lookup(name).and_then(|v| v.ty.clone());
                         if self.lookup(name).is_none() && !self.known(name) {
                             return Err(self.unknown_name(span, name));
                         }
+                        if compound_op.is_some() {
+                            if let Some(v) = self.lookup(name) {
+                                if v.uninit {
+                                    let ty_name =
+                                        v.ty.as_ref()
+                                            .map(|t| t.name())
+                                            .unwrap_or_else(|| "typed".to_string());
+                                    return Err(self
+                                        .err(
+                                            span,
+                                            format!(
+                                                "variable '{}' (declared as {}) is used before being initialized",
+                                                name, ty_name
+                                            ),
+                                        )
+                                        .with_help(format!(
+                                            "assign an initial value to '{}' before reading it",
+                                            name
+                                        )));
+                                }
+                            }
+                        }
+                        self.check_expr(value)?;
+                        let declared_ty = self.lookup(name).and_then(|v| v.ty.clone());
                         let got = self.type_of(value);
                         if let Some(binop) = compound_op {
                             let lhs_ty = self.declared_or_narrowed_ty(name);
@@ -5360,6 +6102,10 @@ impl Checker {
                         } else if compound_op.is_none() {
                             self.clear_narrowed(name);
                         }
+                        if compound_op.is_none() {
+                            self.mark_initialized(name);
+                        }
+                        return Ok(());
                     }
                     // A10: the index expression is evaluated at run time
                     // (`a[ghost()] = 1`), so it must be checked statically too.
@@ -5638,14 +6384,26 @@ impl Checker {
                             }
                             return Err(d);
                         }
-                        let subst = self.check_generic_instantiation(
-                            "function",
-                            name,
-                            &fi.type_params,
-                            &fi.type_bounds,
-                            type_args,
-                            span,
-                        )?;
+                        let subst = if type_args.is_empty() {
+                            self.infer_generic_subst(
+                                name,
+                                &fi.type_params,
+                                &fi.type_bounds,
+                                &fi.params,
+                                &fi.param_names,
+                                args,
+                                span,
+                            )?
+                        } else {
+                            self.check_generic_instantiation(
+                                "function",
+                                name,
+                                &fi.type_params,
+                                &fi.type_bounds,
+                                type_args,
+                                span,
+                            )?
+                        };
                         if Self::has_named_args(args) {
                             self.check_named_args(args, &fi.param_names, fi.min_arity, name, span)?;
                         } else if args.len() < fi.min_arity
@@ -5874,6 +6632,26 @@ impl Checker {
                         }
                     }
                 }
+                if let Some((ename, variants)) = self.enum_ident_variants(object) {
+                    if !variants.iter().any(|v| v == name) {
+                        let mut d =
+                            self.err(span, format!("enum '{}' has no variant '{}'", ename, name));
+                        if let Some(s) = crate::diagnostics::suggest_best(
+                            name,
+                            variants.iter().map(String::as_str),
+                        ) {
+                            d = d
+                                .with_help(format!("did you mean variant '{}'?", s))
+                                .with_fix(
+                                    format!("Replace variant '{}' with '{}'", name, s),
+                                    span.clone(),
+                                    s,
+                                );
+                        }
+                        return Err(d);
+                    }
+                    return Ok(());
+                }
                 // When the receiver class is statically known, check it — for
                 // ANY receiver expression (F6), not only bare Idents. Compute
                 // `(recv_class, recv_ty)` once so fluent chains stay O(n) (BUG-37).
@@ -6059,6 +6837,29 @@ impl Checker {
                     cur = inner.as_ref();
                 }
                 self.check_expr(cur)?;
+                if let Some((ename, variants)) = self.enum_ident_variants(cur) {
+                    if let Some((fname, fspan)) = fields.pop() {
+                        if !variants.iter().any(|v| v == fname) {
+                            let mut d = self.err(
+                                fspan,
+                                format!("enum '{}' has no variant '{}'", ename, fname),
+                            );
+                            if let Some(s) = crate::diagnostics::suggest_best(
+                                fname,
+                                variants.iter().map(String::as_str),
+                            ) {
+                                d = d
+                                    .with_help(format!("did you mean variant '{}'?", s))
+                                    .with_fix(
+                                        format!("Replace variant '{}' with '{}'", fname, s),
+                                        fspan.clone(),
+                                        s,
+                                    );
+                            }
+                            return Err(d);
+                        }
+                    }
+                }
                 let mut recv_class = self.receiver_class(cur);
                 while let Some((fname, fspan)) = fields.pop() {
                     if let Some(cls) = recv_class {
@@ -6514,7 +7315,7 @@ impl Checker {
         span: &Span,
         label: &str,
     ) -> SpidResult<()> {
-        let _ = self.check_generic_instantiation(
+        let mut subst = self.check_generic_instantiation(
             "class",
             class,
             &ci.type_params,
@@ -6532,10 +7333,9 @@ impl Checker {
                 ),
             ));
         }
-        if let Some(mi) = self.method_sig(class, "new") {
+        if let Some(mi) = self.method_sig(class, "new").cloned() {
             if Self::has_named_args(args) {
-                let names = mi.param_names.clone();
-                self.check_named_args(args, &names, mi.min_arity, label, span)?;
+                self.check_named_args(args, &mi.param_names, mi.min_arity, label, span)?;
             } else if args.len() < mi.min_arity || args.len() > mi.arity() {
                 let want = if mi.min_arity == mi.arity() {
                     format!("{} argument(s)", mi.arity())
@@ -6546,6 +7346,46 @@ impl Checker {
                     span,
                     format!("{} expects {}, got {}", label, want, args.len()),
                 ));
+            }
+            if type_args.is_empty() && !ci.type_params.is_empty() && !mi.params.is_empty() {
+                subst = self.infer_generic_subst(
+                    class,
+                    &ci.type_params,
+                    &ci.type_bounds,
+                    &mi.params,
+                    &mi.param_names,
+                    args,
+                    span,
+                )?;
+            }
+            if !subst.is_empty() {
+                for (i, a) in args.iter().enumerate() {
+                    let (p_idx, val_expr) = match a {
+                        Expr::NamedArg { name: n, value, .. } => {
+                            let Some(pi) = mi.param_names.iter().position(|pn| pn == n) else {
+                                continue;
+                            };
+                            (pi, value.as_ref())
+                        }
+                        _ => (i, a),
+                    };
+                    if let Some(Some(pt)) = mi.params.get(p_idx) {
+                        let want = self.resolve_type_with_subst(pt, &subst);
+                        let got = self.type_of(val_expr);
+                        if !self.assignable(&got, &want) {
+                            return Err(self.err(
+                                val_expr.span(),
+                                format!(
+                                    "argument {} of '{}' expects {}, got {}",
+                                    p_idx + 1,
+                                    label,
+                                    want.name(),
+                                    got.name()
+                                ),
+                            ));
+                        }
+                    }
+                }
             }
         } else if !args.is_empty() {
             return Err(self.err(
@@ -7095,5 +7935,280 @@ fn main() {
             "help was: {:?}",
             mod_err.help()
         );
+    }
+
+    #[test]
+    fn bug01_rejects_unknown_types_at_all_seven_sites() {
+        let invalid = [
+            ("top_fn_param", "fn f(x: boolean) -> bool { return x; } fn main() {}"),
+            ("async_fn_param", "async fn f(x: FakeType) -> int { return 1; } fn main() {}"),
+            ("class_method_param", "class C { public fn m(self, x: FakeType) { println(x); } } fn main() {}"),
+            ("class_method_ret", "class C { public fn m(self) -> FakeType { return 1; } } fn main() {}"),
+            ("class_field", "class C { public let x: FakeType; fn new() { self.x = 1; } } fn main() {}"),
+            ("iface_method", "interface I { fn m(self, x: FakeA) -> FakeB; } fn main() {}"),
+            ("iface_default_method", "interface I { fn m(self) -> int { let x: int = 1; return x; } fn bad(self, y: FakeA) -> FakeB { return y; } } fn main() {}"),
+            ("closure_param", "fn main() { let f = fn(x: FakeA) -> int { return x; }; println(f); }"),
+            ("closure_ret", "fn main() { let f = fn(x: int) -> FakeB { return x; }; println(f); }"),
+        ];
+        for (label, src) in invalid {
+            let prog = crate::parser::parse_file(src, Arc::from("bug01.matrix")).unwrap();
+            let err = check(&prog, true)
+                .err()
+                .unwrap_or_else(|| panic!("{label}: expected error, got Ok(())"));
+            assert!(
+                err.message.contains("unknown type"),
+                "{label}: expected 'unknown type', got: {}",
+                err.message
+            );
+        }
+
+        let valid = [
+            ("generic_class_and_fn", "class Box<T> { public let x: T; fn new(v: T) { self.x = v; } public fn get(self) -> T { return self.x; } } fn id<U>(u: U) -> U { return u; } fn main() {}"),
+            ("enum_types", "enum Color { Red, Blue } interface Painter { fn paint(self, c: Color) -> Color; } fn use_c(c: Color) -> Color { return c; } fn main() { let f = fn(c: Color) -> Color { return c; }; println(use_c(Color.Red), f); }"),
+            ("forward_class_in_iface", "interface Maker { fn make(self) -> Widget; } class Widget {} fn main() {}"),
+        ];
+        for (label, src) in valid {
+            let prog = crate::parser::parse_file(src, Arc::from("bug01_ok.matrix")).unwrap();
+            check(&prog, true)
+                .unwrap_or_else(|e| panic!("{label} failed unexpectedly: {}", e.message));
+        }
+    }
+
+    #[test]
+    fn bug02_missing_return_rejected_and_exhaustive_accepted() {
+        let invalid = [
+            ("if_no_else_int", "fn f(b: bool) -> int { if b { return 1; } } fn main() {}"),
+            ("empty_float", "fn f() -> float {} fn main() {}"),
+            ("empty_bool", "fn f() -> bool { let x = 1; println(x); } fn main() {}"),
+            ("method_string", "class C { public fn m(self, b: bool) -> string { if b { return \"ok\"; } } } fn main() {}"),
+            ("closure_int", "fn main() { let f = fn(b: bool) -> int { if b { return 1; } }; println(f); }"),
+            ("try_catch_partial", "fn f(b: bool) -> int { try { if b { return 1; } } catch (e) { return 2; } } fn main() {}"),
+            ("match_non_exhaustive_return", "fn f(x: int) -> int { match (x) { 1 if x > 0 => { return 1; }, _ if false => { return 2; }, } } fn main() {}"),
+            ("generic_ret_T", "fn id<T>(b: bool, x: T) -> T { if b { return x; } } fn main() {}"),
+        ];
+        for (label, src) in invalid {
+            let prog = crate::parser::parse_file(src, Arc::from("bug02.matrix")).unwrap();
+            let err = check(&prog, true)
+                .err()
+                .unwrap_or_else(|| panic!("{label}: expected error, got Ok(())"));
+            assert!(
+                err.message
+                    .contains("does not return a value on all code paths"),
+                "{label}: expected missing-return diagnostic, got: {}",
+                err.message
+            );
+        }
+
+        let valid = [
+            ("if_else", "fn f(b: bool) -> int { if b { return 1; } else { return 2; } } fn main() {}"),
+            ("if_elif_else", "fn f(x: int) -> int { if x == 1 { return 1; } elif x == 2 { return 2; } else { return 3; } } fn main() {}"),
+            ("try_catch_both", "fn f() -> int { try { return 1; } catch (e) { return 2; } } fn main() {}"),
+            ("try_finally", "fn f() -> int { try { println(1); } finally { return 2; } } fn main() {}"),
+            ("while_true", "fn f() -> int { while true { return 1; } } fn main() {}"),
+            ("match_wild", "fn f(x: int) -> int { match (x) { 1 => { return 10; }, _ => { return 20; }, } } fn main() {}"),
+            ("match_enum", "enum Color { Red, Blue } fn f(c: Color) -> int { match (c) { Red() => { return 1; }, Blue() => { return 2; }, } } fn main() {}"),
+            ("nullable_int", "fn f(b: bool) -> int? { if b { return 1; } } fn main() {}"),
+            ("union_null", "fn f(b: bool) -> int | null { if b { return 1; } } fn main() {}"),
+            ("any_ret", "fn f() -> any { println(1); } fn main() {}"),
+            ("null_ret", "fn f() -> null { println(1); } fn main() {}"),
+            ("unannotated", "fn f(b: bool) { if b { return 1; } } fn main() {}"),
+            ("generator_yield", "fn f() -> int { yield 1; yield 2; } fn main() {}"),
+            ("extern_decl", "extern fn c_add(a: int, b: int) -> int; fn main() {}"),
+        ];
+        for (label, src) in valid {
+            let prog = crate::parser::parse_file(src, Arc::from("bug02_ok.matrix")).unwrap();
+            check(&prog, true)
+                .unwrap_or_else(|e| panic!("{label} failed unexpectedly: {}", e.message));
+        }
+    }
+
+    #[test]
+    fn bug05_generic_inferred_bounds_unification_and_unknown_bound() {
+        let invalid = [
+            (
+                "inferred_numeric_fail",
+                "fn f<T: Numeric>(x: T) -> T { return x; } fn main() { println(f(\"hi\")); }",
+                "does not satisfy constraint 'Numeric'",
+            ),
+            (
+                "inferred_comparable_fail",
+                "class Box {} fn cmp<T: Comparable>(a: T) -> T { return a; } fn main() { cmp(new Box()); }",
+                "does not satisfy constraint 'Comparable'",
+            ),
+            (
+                "inferred_conflict",
+                "fn same<T>(a: T, b: T) -> T { return a; } fn main() { println(same(1, \"hello\")); }",
+                "conflicting inferred types",
+            ),
+            (
+                "unknown_fn_bound",
+                "fn bad<T: FakeBound>(x: T) -> T { return x; } fn main() {}",
+                "unknown generic constraint 'FakeBound'",
+            ),
+            (
+                "unknown_class_bound",
+                "class Box<T: FakeBound> { public let x: T; fn new(x: T) { self.x = x; } } fn main() {}",
+                "unknown generic constraint 'FakeBound'",
+            ),
+            (
+                "inferred_ctor_bound_fail",
+                "class NumBox<T: Numeric> { public let v: T; fn new(v: T) { self.v = v; } } fn main() { let _ = new NumBox(\"hi\"); }",
+                "does not satisfy constraint 'Numeric'",
+            ),
+        ];
+        for (label, src, needle) in invalid {
+            let prog = crate::parser::parse_file(src, Arc::from("bug05.matrix")).unwrap();
+            let err = check(&prog, true)
+                .err()
+                .unwrap_or_else(|| panic!("{label}: expected error '{needle}', got Ok(())"));
+            assert!(
+                err.message.contains(needle),
+                "{label}: expected '{needle}', got: {}",
+                err.message
+            );
+        }
+
+        let valid = [
+            ("numeric_int", "fn f<T: Numeric>(x: T) -> T { return x; } fn main() { println(f(1), f(1.5)); }"),
+            ("same_int_float_widen", "fn same<T>(a: T, b: T) -> T { return a; } fn main() { println(same(1, 2.5)); }"),
+            ("iface_bound", "interface Named { fn name(self) -> string; } class User implements Named { public fn name(self) -> string { return \"u\"; } } fn show<T: Named>(x: T) -> T { return x; } fn main() { println(show(new User())); }"),
+            ("ctor_numeric_ok", "class NumBox<T: Numeric> { public let v: T; fn new(v: T) { self.v = v; } } fn main() { let _ = new NumBox(42); }"),
+        ];
+        for (label, src) in valid {
+            let prog = crate::parser::parse_file(src, Arc::from("bug05_ok.matrix")).unwrap();
+            check(&prog, true)
+                .unwrap_or_else(|e| panic!("{label} failed unexpectedly: {}", e.message));
+        }
+    }
+
+    #[test]
+    fn bug06_inheritance_method_override_validation() {
+        let invalid = [
+            (
+                "param_mismatch",
+                "class A { public fn foo(self, x: int) -> int { return x; } } class B extends A { public fn foo(self, x: string) -> int { return len(x); } } fn main() {}",
+                "incompatible parameter 1 type",
+            ),
+            (
+                "ret_mismatch",
+                "class A { public fn foo(self, x: int) -> int { return x; } } class B extends A { public fn foo(self, x: int) -> string { return string(x); } } fn main() {}",
+                "incompatible return type",
+            ),
+            (
+                "arity_mismatch",
+                "class A { public fn foo(self, x: int) -> int { return x; } } class B extends A { public fn foo(self, x: int, y: int) -> int { return x + y; } } fn main() {}",
+                "incompatible arity",
+            ),
+            (
+                "vis_weaken",
+                "class A { public fn foo(self, x: int) -> int { return x; } } class B extends A { private fn foo(self, x: int) -> int { return x; } } fn main() {}",
+                "cannot weaken visibility",
+            ),
+        ];
+        for (label, src, needle) in invalid {
+            let prog = crate::parser::parse_file(src, Arc::from("bug06.matrix")).unwrap();
+            let err = check(&prog, true)
+                .err()
+                .unwrap_or_else(|| panic!("{label}: expected error '{needle}', got Ok(())"));
+            assert!(
+                err.message.contains(needle),
+                "{label}: expected '{needle}', got: {}",
+                err.message
+            );
+        }
+
+        let valid = [
+            (
+                "matching_override",
+                "class A { public fn foo(self, x: int) -> int { return x; } } class B extends A { public fn foo(self, x: int) -> int { return x + 1; } } fn main() {}",
+            ),
+            (
+                "covariant_ret_and_default_extra_param",
+                "class Animal {} class Dog extends Animal {} class A { public fn pet(self, x: int) -> Animal { return new Animal(); } } class B extends A { public fn pet(self, x: int, extra: int = 0) -> Dog { println(x + extra); return new Dog(); } } fn main() {}",
+            ),
+            (
+                "different_ctor_arity",
+                "class A { fn new(x: int) { println(x); } } class B extends A { fn new(x: int, y: int) { super(x + y); } } fn main() {}",
+            ),
+        ];
+        for (label, src) in valid {
+            let prog = crate::parser::parse_file(src, Arc::from("bug06_ok.matrix")).unwrap();
+            check(&prog, true)
+                .unwrap_or_else(|e| panic!("{label} failed unexpectedly: {}", e.message));
+        }
+    }
+
+    #[test]
+    fn bug07_unknown_enum_variant_and_uninit_typed_let() {
+        let invalid = [
+            (
+                "enum_field_missing",
+                "enum E { A, B } fn main() { println(E.C); }",
+                "enum 'E' has no variant 'C'",
+            ),
+            (
+                "enum_method_missing",
+                "enum E { A(x), B } fn main() { println(E.Missing(1)); }",
+                "enum 'E' has no variant 'Missing'",
+            ),
+            (
+                "uninit_read",
+                "fn main() { let x: int; println(x + 1); }",
+                "used before being initialized",
+            ),
+            (
+                "uninit_compound",
+                "fn main() { let x: int; x += 1; println(x); }",
+                "used before being initialized",
+            ),
+            (
+                "uninit_self_assign",
+                "fn main() { let x: int; x = x + 1; println(x); }",
+                "used before being initialized",
+            ),
+            (
+                "uninit_if_no_else",
+                "fn main() { let x: int; if true { x = 1; } println(x); }",
+                "used before being initialized",
+            ),
+            (
+                "uninit_if_else_other_branch",
+                "fn main() { let x: int; if true { x = 1; } else { println(x); } }",
+                "used before being initialized",
+            ),
+        ];
+        for (label, src, needle) in invalid {
+            let prog = crate::parser::parse_file(src, Arc::from("bug07.matrix")).unwrap();
+            let err = check(&prog, true)
+                .err()
+                .unwrap_or_else(|| panic!("{label}: expected error '{needle}', got Ok(())"));
+            assert!(
+                err.message.contains(needle),
+                "{label}: expected '{needle}', got: {}",
+                err.message
+            );
+        }
+
+        let valid = [
+            (
+                "enum_valid",
+                "enum E { A, B(x) } fn main() { println(E.A, E.B(1)); }",
+            ),
+            (
+                "deferred_init",
+                "fn main() { let x: int; x = 42; println(x + 1); }",
+            ),
+            (
+                "if_else_both_init",
+                "fn main() { let x: int; if true { x = 1; } else { x = 2; } println(x); }",
+            ),
+            ("nullable_uninit", "fn main() { let x: int?; println(x); }"),
+            ("unannotated_uninit", "fn main() { let x; println(x); }"),
+        ];
+        for (label, src) in valid {
+            let prog = crate::parser::parse_file(src, Arc::from("bug07_ok.matrix")).unwrap();
+            check(&prog, true)
+                .unwrap_or_else(|e| panic!("{label} failed unexpectedly: {}", e.message));
+        }
     }
 }

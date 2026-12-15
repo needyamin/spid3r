@@ -123,7 +123,7 @@ fn fmt_needs_space(prev, next) {
     if nk == K_MINUS or nk == K_PLUS or nk == K_TILDE {
         return not (pk == K_LPAREN or pk == K_LBRACKET or pk == K_DOT);
     }
-    if pk == K_LPAREN or pk == K_LBRACKET or pk == K_DOT or pk == K_DOTDOT {
+    if pk == K_LPAREN or pk == K_LBRACKET or pk == K_DOT or pk == K_DOTDOT or pk == K_AT {
         return false;
     }
     return true;

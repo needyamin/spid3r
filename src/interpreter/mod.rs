@@ -782,75 +782,77 @@ impl Interp {
                 "internal error: an enum declaration reached the interpreter without \
                  lowering (this is a bug in spid3r)",
             ))),
-            Stmt::Import { path, alias, span } => match crate::modules::load(self, path, span) {
-                Ok(names) => {
-                    if let Some(selections) = alias
-                        .as_deref()
-                        .and_then(crate::modules::parse_import_selections)
-                    {
-                        for (export_name, local_name) in selections {
-                            if let Some((_, value, is_const)) =
-                                names.iter().find(|(n, _, _)| n == &export_name)
-                            {
-                                if *is_const {
-                                    environment::define_const(env, &local_name, value.clone());
+            Stmt::Import { path, alias, span } => {
+                match crate::modules::load_import(self, path, alias.as_deref(), span) {
+                    Ok(names) => {
+                        if let Some(selections) = alias
+                            .as_deref()
+                            .and_then(crate::modules::parse_import_selections)
+                        {
+                            for (export_name, local_name) in selections {
+                                if let Some((_, value, is_const)) =
+                                    names.iter().find(|(n, _, _)| n == &export_name)
+                                {
+                                    if *is_const {
+                                        environment::define_const(env, &local_name, value.clone());
+                                    } else {
+                                        environment::define(env, &local_name, value.clone());
+                                    }
+                                }
+                            }
+                        } else if let Some(alias_name) = alias {
+                            let mut entries = Vec::new();
+                            let mut frozen = crate::value::collections::FxHashSet::default();
+                            for (name, value, is_const) in names {
+                                let key = crate::value::MapKey::Str(name.into());
+                                if is_const {
+                                    // A `public const` export stays immutable
+                                    // through the namespace as well.
+                                    frozen.insert(key.clone());
+                                }
+                                entries.push((key, value));
+                            }
+                            // The alias is a **module namespace**: a read-only view
+                            // of the module's exports. `mu.get()` calls the
+                            // module's `get`, and the namespace cannot be mutated.
+                            let map_val = Value::Map(crate::value::new_ref(
+                                crate::value::collections::MapData::named_namespace(
+                                    Some(alias_name.clone()),
+                                    entries,
+                                    frozen,
+                                ),
+                            ));
+                            environment::define_const(env, alias_name, map_val);
+                        } else {
+                            for (name, value, is_const) in names {
+                                if is_const {
+                                    environment::define_const(env, &name, value);
                                 } else {
-                                    environment::define(env, &local_name, value.clone());
+                                    environment::define(env, &name, value);
                                 }
                             }
                         }
-                    } else if let Some(alias_name) = alias {
-                        let mut entries = Vec::new();
-                        let mut frozen = crate::value::collections::FxHashSet::default();
-                        for (name, value, is_const) in names {
-                            let key = crate::value::MapKey::Str(name.into());
-                            if is_const {
-                                // A `public const` export stays immutable
-                                // through the namespace as well.
-                                frozen.insert(key.clone());
-                            }
-                            entries.push((key, value));
-                        }
-                        // The alias is a **module namespace**: a read-only view
-                        // of the module's exports. `mu.get()` calls the
-                        // module's `get`, and the namespace cannot be mutated.
-                        let map_val = Value::Map(crate::value::new_ref(
-                            crate::value::collections::MapData::named_namespace(
-                                Some(alias_name.clone()),
-                                entries,
-                                frozen,
-                            ),
-                        ));
-                        environment::define_const(env, alias_name, map_val);
-                    } else {
-                        for (name, value, is_const) in names {
-                            if is_const {
-                                environment::define_const(env, &name, value);
-                            } else {
-                                environment::define(env, &name, value);
+                        Flow::Value(Value::Null)
+                    }
+                    Err(d) => {
+                        // A module whose initialization exhausted the shared
+                        // budget must surface as fatal, not as a catchable
+                        // import error. The same holds for the shared wall-clock
+                        // deadline.
+                        if let Some(b) = &self.budget {
+                            if b.exhausted() {
+                                return self.fatal(s.span(), "execution budget exhausted");
                             }
                         }
-                    }
-                    Flow::Value(Value::Null)
-                }
-                Err(d) => {
-                    // A module whose initialization exhausted the shared
-                    // budget must surface as fatal, not as a catchable
-                    // import error. The same holds for the shared wall-clock
-                    // deadline.
-                    if let Some(b) = &self.budget {
-                        if b.exhausted() {
-                            return self.fatal(s.span(), "execution budget exhausted");
+                        if let Some(wc) = &self.wall_clock {
+                            if wc.exceeded() {
+                                return self.fatal(s.span(), wc.message());
+                            }
                         }
+                        Flow::Error(Box::new(d))
                     }
-                    if let Some(wc) = &self.wall_clock {
-                        if wc.exceeded() {
-                            return self.fatal(s.span(), wc.message());
-                        }
-                    }
-                    Flow::Error(Box::new(d))
                 }
-            },
+            }
             Stmt::Fn(proto) => {
                 if let Some(name) = &proto.name {
                     let f =
@@ -1896,6 +1898,10 @@ impl Interp {
                 Ok(Bool(!crate::value::values_equal(&l, &r)))
             }
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let is_numeric_float = matches!(
+                    (&l, &r),
+                    (Float(_), Float(_)) | (Int(_), Float(_)) | (Float(_), Int(_))
+                );
                 let ord = match (&l, &r) {
                     (Int(a), Int(b)) => Some(a.cmp(b)),
                     (Int(a), Float(b)) => (*a as f64).partial_cmp(b),
@@ -1914,6 +1920,7 @@ impl Interp {
                         };
                         Ok(Bool(res))
                     }
+                    None if is_numeric_float => Ok(Bool(false)),
                     None => {
                         let (fwd, rev) = match op {
                             BinOp::Lt => ("__lt__", "__gt__"),

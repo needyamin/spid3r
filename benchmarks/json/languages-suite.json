@@ -1,0 +1,925 @@
+{
+  "schema": "spid3r.languages.bench/1",
+  "meta": {
+    "generated": "2026-12-15 04:19:40",
+    "git_sha": "88a6615",
+    "os": "Windows-11-10.0.26300-SP0",
+    "cpu": "Intel(R) Core(TM) Ultra 7 265K",
+    "cores": 20,
+    "protocol": "1 discarded warmup round + interleaved rounds across all runtimes (external wall clock + Peak RSS + in-process WORK_NS high-res timer)",
+    "lev_input": "benchmarks/data/input.txt",
+    "versions": {
+      "spid3r": "spid3r 1.7.1",
+      "selfhost": "spid3r-self 1.7.1",
+      "rust": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+      "nodejs": "v26.11.1",
+      "php": "PHP 8.3.33",
+      "python": "Python 3.15.0"
+    }
+  },
+  "runtime_order": [
+    "spid3r_aot",
+    "selfhost_aot",
+    "spid3r_vm",
+    "spid3r_vm_off",
+    "spid3r_tree",
+    "rust",
+    "nodejs",
+    "php",
+    "python"
+  ],
+  "runtime_labels": {
+    "spid3r_aot": "Spid3r AOT",
+    "selfhost_aot": "Self-Host AOT",
+    "spid3r_vm": "Spid3r VM (JIT)",
+    "spid3r_vm_off": "Spid3r VM (Tier-0)",
+    "spid3r_tree": "Spid3r Tree",
+    "rust": "Rust (-O3)",
+    "nodejs": "Node.js (V8)",
+    "php": "PHP 8",
+    "python": "Python 3"
+  },
+  "bench": {
+    "hello-world": {
+      "label": "Hello World",
+      "workload": "1 print (wall clock)",
+      "primary_metric": "wall",
+      "expected_result": "hello",
+      "langs": {
+        "spid3r_aot": {
+          "label": "Spid3r AOT",
+          "wall": {
+            "mean": 9.1427,
+            "median": 9.0248,
+            "min": 7.8256,
+            "max": 11.1479,
+            "mad": 0.3952,
+            "stddev": 0.9403,
+            "runs": 9
+          },
+          "work": {
+            "mean": 0.029,
+            "median": 0.0278,
+            "min": 0.0263,
+            "max": 0.0394,
+            "mad": 0.0003,
+            "stddev": 0.004,
+            "runs": 9
+          },
+          "startup_ms": 8.997,
+          "peak_rss_mib": 4.574,
+          "result": "hello"
+        },
+        "selfhost_aot": {
+          "label": "Self-Host AOT",
+          "wall": {
+            "mean": 10.792,
+            "median": 10.841,
+            "min": 9.1239,
+            "max": 13.8512,
+            "mad": 0.2019,
+            "stddev": 1.3433,
+            "runs": 9
+          },
+          "work": {
+            "mean": 0.0302,
+            "median": 0.0294,
+            "min": 0.022,
+            "max": 0.0499,
+            "mad": 0.0022,
+            "stddev": 0.0082,
+            "runs": 9
+          },
+          "startup_ms": 10.8116,
+          "peak_rss_mib": 6.363,
+          "result": "hello"
+        },
+        "spid3r_vm": {
+          "label": "Spid3r VM (JIT)",
+          "wall": {
+            "mean": 13.7733,
+            "median": 13.8683,
+            "min": 13.0843,
+            "max": 14.812,
+            "mad": 0.5475,
+            "stddev": 0.6201,
+            "runs": 9
+          },
+          "work": {
+            "mean": 0.0288,
+            "median": 0.029,
+            "min": 0.0227,
+            "max": 0.0346,
+            "mad": 0.0012,
+            "stddev": 0.0031,
+            "runs": 9
+          },
+          "startup_ms": 13.8393,
+          "peak_rss_mib": 11.352,
+          "result": "hello"
+        },
+        "spid3r_vm_off": {
+          "label": "Spid3r VM (Tier-0)",
+          "wall": {
+            "mean": 13.6172,
+            "median": 13.7321,
+            "min": 12.5156,
+            "max": 14.4776,
+            "mad": 0.6827,
+            "stddev": 0.7519,
+            "runs": 9
+          },
+          "work": {
+            "mean": 0.0275,
+            "median": 0.0273,
+            "min": 0.0233,
+            "max": 0.0324,
+            "mad": 0.0005,
+            "stddev": 0.0024,
+            "runs": 9
+          },
+          "startup_ms": 13.7048,
+          "peak_rss_mib": 11.348,
+          "result": "hello"
+        },
+        "spid3r_tree": {
+          "label": "Spid3r Tree",
+          "wall": {
+            "mean": 13.8464,
+            "median": 13.8053,
+            "min": 12.801,
+            "max": 14.9514,
+            "mad": 0.7447,
+            "stddev": 0.8111,
+            "runs": 9
+          },
+          "work": {
+            "mean": 0.0252,
+            "median": 0.0259,
+            "min": 0.0208,
+            "max": 0.0287,
+            "mad": 0.0012,
+            "stddev": 0.0022,
+            "runs": 9
+          },
+          "startup_ms": 13.7794,
+          "peak_rss_mib": 11.113,
+          "result": "hello"
+        },
+        "rust": {
+          "label": "Rust (-O3)",
+          "wall": {
+            "mean": 5.6087,
+            "median": 5.5116,
+            "min": 5.0262,
+            "max": 6.0676,
+            "mad": 0.1492,
+            "stddev": 0.3485,
+            "runs": 9
+          },
+          "work": {
+            "mean": 0.0203,
+            "median": 0.0183,
+            "min": 0.0176,
+            "max": 0.0301,
+            "mad": 0.0007,
+            "stddev": 0.0039,
+            "runs": 9
+          },
+          "startup_ms": 5.4933,
+          "peak_rss_mib": 4.07,
+          "result": "hello"
+        },
+        "nodejs": {
+          "label": "Node.js (V8)",
+          "wall": {
+            "mean": 39.8365,
+            "median": 40.224,
+            "min": 36.8511,
+            "max": 41.744,
+            "mad": 0.9005,
+            "stddev": 1.4481,
+            "runs": 9
+          },
+          "work": {
+            "mean": 2.27,
+            "median": 2.2366,
+            "min": 2.1745,
+            "max": 2.4382,
+            "mad": 0.0419,
+            "stddev": 0.0912,
+            "runs": 9
+          },
+          "startup_ms": 37.9874,
+          "peak_rss_mib": 35.172,
+          "result": "hello"
+        },
+        "php": {
+          "label": "PHP 8",
+          "wall": {
+            "mean": 33.2651,
+            "median": 33.4458,
+            "min": 29.4196,
+            "max": 35.1321,
+            "mad": 0.7237,
+            "stddev": 1.6639,
+            "runs": 9
+          },
+          "work": {
+            "mean": 0.0169,
+            "median": 0.0172,
+            "min": 0.0138,
+            "max": 0.0244,
+            "mad": 0.0022,
+            "stddev": 0.0033,
+            "runs": 9
+          },
+          "startup_ms": 33.4286,
+          "peak_rss_mib": 14.832,
+          "result": "hello"
+        },
+        "python": {
+          "label": "Python 3",
+          "wall": {
+            "mean": 22.0287,
+            "median": 22.6902,
+            "min": 19.3817,
+            "max": 24.7413,
+            "mad": 1.7689,
+            "stddev": 1.723,
+            "runs": 9
+          },
+          "work": {
+            "mean": 0.0036,
+            "median": 0.0037,
+            "min": 0.0029,
+            "max": 0.004,
+            "mad": 0.0002,
+            "stddev": 0.0004,
+            "runs": 9
+          },
+          "startup_ms": 22.6865,
+          "peak_rss_mib": 11.582,
+          "result": "hello"
+        }
+      }
+    },
+    "fibonacci": {
+      "label": "Naive Fibonacci",
+      "workload": "fib(32)",
+      "primary_metric": "work",
+      "expected_result": "2178309",
+      "langs": {
+        "spid3r_aot": {
+          "label": "Spid3r AOT",
+          "wall": {
+            "mean": 16.8973,
+            "median": 16.6989,
+            "min": 15.3935,
+            "max": 18.3502,
+            "mad": 0.8948,
+            "stddev": 1.1288,
+            "runs": 5
+          },
+          "work": {
+            "mean": 7.0803,
+            "median": 7.3422,
+            "min": 5.9927,
+            "max": 7.3788,
+            "mad": 0.0072,
+            "stddev": 0.6082,
+            "runs": 5
+          },
+          "startup_ms": 9.3567,
+          "peak_rss_mib": 4.637,
+          "result": "2178309"
+        },
+        "selfhost_aot": {
+          "label": "Self-Host AOT",
+          "wall": {
+            "mean": 155.336,
+            "median": 155.711,
+            "min": 153.7235,
+            "max": 156.5754,
+            "mad": 0.8644,
+            "stddev": 1.3261,
+            "runs": 5
+          },
+          "work": {
+            "mean": 142.8771,
+            "median": 142.9162,
+            "min": 142.497,
+            "max": 143.2638,
+            "mad": 0.3476,
+            "stddev": 0.3471,
+            "runs": 5
+          },
+          "startup_ms": 12.7948,
+          "peak_rss_mib": 6.477,
+          "result": "2178309"
+        },
+        "spid3r_vm": {
+          "label": "Spid3r VM (JIT)",
+          "wall": {
+            "mean": 182.8923,
+            "median": 182.5316,
+            "min": 180.2916,
+            "max": 185.8989,
+            "mad": 0.7689,
+            "stddev": 2.019,
+            "runs": 5
+          },
+          "work": {
+            "mean": 163.4591,
+            "median": 163.3028,
+            "min": 162.2576,
+            "max": 165.0999,
+            "mad": 0.6084,
+            "stddev": 1.1074,
+            "runs": 5
+          },
+          "startup_ms": 19.2288,
+          "peak_rss_mib": 31.477,
+          "result": "2178309"
+        },
+        "spid3r_vm_off": {
+          "label": "Spid3r VM (Tier-0)",
+          "wall": {
+            "mean": 836.5398,
+            "median": 837.0047,
+            "min": 832.3985,
+            "max": 839.9674,
+            "mad": 2.1795,
+            "stddev": 2.9962,
+            "runs": 5
+          },
+          "work": {
+            "mean": 820.7239,
+            "median": 820.0115,
+            "min": 817.8458,
+            "max": 823.369,
+            "mad": 2.1657,
+            "stddev": 2.4212,
+            "runs": 5
+          },
+          "startup_ms": 16.9932,
+          "peak_rss_mib": 11.527,
+          "result": "2178309"
+        },
+        "spid3r_tree": {
+          "label": "Spid3r Tree",
+          "wall": {
+            "mean": 1063.5541,
+            "median": 1066.0006,
+            "min": 1056.5966,
+            "max": 1070.1402,
+            "mad": 4.1396,
+            "stddev": 6.2774,
+            "runs": 5
+          },
+          "work": {
+            "mean": 1046.8402,
+            "median": 1046.7347,
+            "min": 1040.5682,
+            "max": 1053.9176,
+            "mad": 5.4804,
+            "stddev": 6.0107,
+            "runs": 5
+          },
+          "startup_ms": 19.2659,
+          "peak_rss_mib": 11.277,
+          "result": "2178309"
+        },
+        "rust": {
+          "label": "Rust (-O3)",
+          "wall": {
+            "mean": 10.3415,
+            "median": 10.6692,
+            "min": 8.8766,
+            "max": 11.6758,
+            "mad": 1.0066,
+            "stddev": 1.1762,
+            "runs": 5
+          },
+          "work": {
+            "mean": 3.9355,
+            "median": 4.5021,
+            "min": 2.8421,
+            "max": 4.5557,
+            "mad": 0.0536,
+            "stddev": 0.8172,
+            "runs": 5
+          },
+          "startup_ms": 6.1671,
+          "peak_rss_mib": 4.074,
+          "result": "2178309"
+        },
+        "nodejs": {
+          "label": "Node.js (V8)",
+          "wall": {
+            "mean": 55.329,
+            "median": 55.9807,
+            "min": 53.3398,
+            "max": 56.3844,
+            "mad": 0.4037,
+            "stddev": 1.2538,
+            "runs": 5
+          },
+          "work": {
+            "mean": 15.1578,
+            "median": 15.2727,
+            "min": 14.6456,
+            "max": 15.3506,
+            "mad": 0.0432,
+            "stddev": 0.2896,
+            "runs": 5
+          },
+          "startup_ms": 40.708,
+          "peak_rss_mib": 37.797,
+          "result": "2178309"
+        },
+        "php": {
+          "label": "PHP 8",
+          "wall": {
+            "mean": 219.6723,
+            "median": 219.8585,
+            "min": 213.2405,
+            "max": 226.4155,
+            "mad": 1.6475,
+            "stddev": 4.7418,
+            "runs": 5
+          },
+          "work": {
+            "mean": 184.9517,
+            "median": 184.3981,
+            "min": 182.0663,
+            "max": 190.7219,
+            "mad": 1.4275,
+            "stddev": 3.3902,
+            "runs": 5
+          },
+          "startup_ms": 35.4604,
+          "peak_rss_mib": 14.867,
+          "result": "2178309"
+        },
+        "python": {
+          "label": "Python 3",
+          "wall": {
+            "mean": 159.3831,
+            "median": 160.0814,
+            "min": 154.122,
+            "max": 162.323,
+            "mad": 0.3273,
+            "stddev": 3.091,
+            "runs": 5
+          },
+          "work": {
+            "mean": 134.9722,
+            "median": 136.3781,
+            "min": 129.9482,
+            "max": 137.0767,
+            "mad": 0.6986,
+            "stddev": 2.948,
+            "runs": 5
+          },
+          "startup_ms": 23.7033,
+          "peak_rss_mib": 11.586,
+          "result": "2178309"
+        }
+      }
+    },
+    "loops": {
+      "label": "100M Loop Iterations",
+      "workload": "10k x 10k, u=40, r=7919",
+      "primary_metric": "work",
+      "expected_result": "202919",
+      "langs": {
+        "spid3r_aot": {
+          "label": "Spid3r AOT",
+          "wall": {
+            "mean": 471.4417,
+            "median": 470.1051,
+            "min": 468.9932,
+            "max": 475.2268,
+            "mad": 1.1119,
+            "stddev": 3.3248,
+            "runs": 3
+          },
+          "work": {
+            "mean": 460.6876,
+            "median": 459.8016,
+            "min": 459.7805,
+            "max": 462.4807,
+            "mad": 0.0211,
+            "stddev": 1.5529,
+            "runs": 3
+          },
+          "startup_ms": 10.3035,
+          "peak_rss_mib": 4.906,
+          "result": "202919"
+        },
+        "selfhost_aot": {
+          "label": "Self-Host AOT",
+          "wall": {
+            "mean": 982.114,
+            "median": 982.3611,
+            "min": 981.0665,
+            "max": 982.9145,
+            "mad": 0.5534,
+            "stddev": 0.9485,
+            "runs": 3
+          },
+          "work": {
+            "mean": 969.7582,
+            "median": 969.8505,
+            "min": 968.8886,
+            "max": 970.5355,
+            "mad": 0.685,
+            "stddev": 0.8273,
+            "runs": 3
+          },
+          "startup_ms": 12.5106,
+          "peak_rss_mib": 6.703,
+          "result": "202919"
+        },
+        "spid3r_vm": {
+          "label": "Spid3r VM (JIT)",
+          "wall": {
+            "mean": 206.247,
+            "median": 205.1933,
+            "min": 204.2288,
+            "max": 209.3189,
+            "mad": 0.9645,
+            "stddev": 2.7037,
+            "runs": 3
+          },
+          "work": {
+            "mean": 185.8232,
+            "median": 185.0459,
+            "min": 184.8036,
+            "max": 187.6201,
+            "mad": 0.2423,
+            "stddev": 1.5609,
+            "runs": 3
+          },
+          "startup_ms": 20.1474,
+          "peak_rss_mib": 34.633,
+          "result": "202919"
+        },
+        "spid3r_vm_off": {
+          "label": "Spid3r VM (Tier-0)",
+          "wall": {
+            "mean": 3076.5648,
+            "median": 3063.4342,
+            "min": 3048.9607,
+            "max": 3117.2995,
+            "mad": 14.4735,
+            "stddev": 36.0119,
+            "runs": 3
+          },
+          "work": {
+            "mean": 3059.9171,
+            "median": 3047.7258,
+            "min": 3031.9024,
+            "max": 3100.123,
+            "mad": 15.8234,
+            "stddev": 35.7069,
+            "runs": 3
+          },
+          "startup_ms": 15.7084,
+          "peak_rss_mib": 11.668,
+          "result": "202919"
+        },
+        "rust": {
+          "label": "Rust (-O3)",
+          "wall": {
+            "mean": 109.07,
+            "median": 108.7847,
+            "min": 108.5394,
+            "max": 109.886,
+            "mad": 0.2453,
+            "stddev": 0.7172,
+            "runs": 3
+          },
+          "work": {
+            "mean": 101.4739,
+            "median": 101.6831,
+            "min": 100.6927,
+            "max": 102.0459,
+            "mad": 0.3628,
+            "stddev": 0.7004,
+            "runs": 3
+          },
+          "startup_ms": 7.1016,
+          "peak_rss_mib": 4.066,
+          "result": "202919"
+        },
+        "nodejs": {
+          "label": "Node.js (V8)",
+          "wall": {
+            "mean": 372.6764,
+            "median": 371.7627,
+            "min": 370.7299,
+            "max": 375.5367,
+            "mad": 1.0328,
+            "stddev": 2.5303,
+            "runs": 3
+          },
+          "work": {
+            "mean": 328.107,
+            "median": 327.6344,
+            "min": 327.2645,
+            "max": 329.4222,
+            "mad": 0.3699,
+            "stddev": 1.1539,
+            "runs": 3
+          },
+          "startup_ms": 44.1283,
+          "peak_rss_mib": 39.488,
+          "result": "202919"
+        },
+        "php": {
+          "label": "PHP 8",
+          "wall": {
+            "mean": 1097.5251,
+            "median": 1103.9782,
+            "min": 1069.308,
+            "max": 1119.2891,
+            "mad": 15.3109,
+            "stddev": 25.6078,
+            "runs": 3
+          },
+          "work": {
+            "mean": 1065.0735,
+            "median": 1075.7557,
+            "min": 1034.1903,
+            "max": 1085.2746,
+            "mad": 9.5189,
+            "stddev": 27.1658,
+            "runs": 3
+          },
+          "startup_ms": 28.2225,
+          "peak_rss_mib": 15.078,
+          "result": "202919"
+        },
+        "python": {
+          "label": "Python 3",
+          "wall": {
+            "mean": 1893.0901,
+            "median": 1886.4585,
+            "min": 1876.3969,
+            "max": 1916.415,
+            "mad": 10.0616,
+            "stddev": 20.817,
+            "runs": 3
+          },
+          "work": {
+            "mean": 1869.3061,
+            "median": 1863.747,
+            "min": 1852.6144,
+            "max": 1891.5569,
+            "mad": 11.1326,
+            "stddev": 20.0576,
+            "runs": 3
+          },
+          "startup_ms": 22.7115,
+          "peak_rss_mib": 11.953,
+          "result": "202919"
+        }
+      }
+    },
+    "levenshtein": {
+      "label": "Levenshtein (88w)",
+      "workload": "88 words, 3,828 pairs",
+      "primary_metric": "work",
+      "expected_result": "1454164",
+      "langs": {
+        "spid3r_aot": {
+          "label": "Spid3r AOT",
+          "wall": {
+            "mean": 13946.218,
+            "median": 13946.218,
+            "min": 13946.218,
+            "max": 13946.218,
+            "mad": 0.0,
+            "stddev": 0.0,
+            "runs": 1
+          },
+          "work": {
+            "mean": 13935.1634,
+            "median": 13935.1634,
+            "min": 13935.1634,
+            "max": 13935.1634,
+            "mad": 0.0,
+            "stddev": 0.0,
+            "runs": 1
+          },
+          "startup_ms": 11.0546,
+          "peak_rss_mib": 7.004,
+          "result": "1454164"
+        },
+        "selfhost_aot": {
+          "label": "Self-Host AOT",
+          "wall": {
+            "mean": 25991.4845,
+            "median": 25991.4845,
+            "min": 25991.4845,
+            "max": 25991.4845,
+            "mad": 0.0,
+            "stddev": 0.0,
+            "runs": 1
+          },
+          "work": {
+            "mean": 25977.7247,
+            "median": 25977.7247,
+            "min": 25977.7247,
+            "max": 25977.7247,
+            "mad": 0.0,
+            "stddev": 0.0,
+            "runs": 1
+          },
+          "startup_ms": 13.7598,
+          "peak_rss_mib": 8.953,
+          "result": "1454164"
+        },
+        "spid3r_vm": {
+          "label": "Spid3r VM (JIT)",
+          "wall": {
+            "mean": 1083.5429,
+            "median": 1083.5429,
+            "min": 1083.5429,
+            "max": 1083.5429,
+            "mad": 0.0,
+            "stddev": 0.0,
+            "runs": 1
+          },
+          "work": {
+            "mean": 1062.878,
+            "median": 1062.878,
+            "min": 1062.878,
+            "max": 1062.878,
+            "mad": 0.0,
+            "stddev": 0.0,
+            "runs": 1
+          },
+          "startup_ms": 20.6649,
+          "peak_rss_mib": 36.652,
+          "result": "1454164"
+        },
+        "spid3r_vm_off": {
+          "label": "Spid3r VM (Tier-0)",
+          "wall": {
+            "mean": 52303.8764,
+            "median": 52303.8764,
+            "min": 52303.8764,
+            "max": 52303.8764,
+            "mad": 0.0,
+            "stddev": 0.0,
+            "runs": 1
+          },
+          "work": {
+            "mean": 52287.6702,
+            "median": 52287.6702,
+            "min": 52287.6702,
+            "max": 52287.6702,
+            "mad": 0.0,
+            "stddev": 0.0,
+            "runs": 1
+          },
+          "startup_ms": 16.2062,
+          "peak_rss_mib": 11.879,
+          "result": "1454164"
+        },
+        "rust": {
+          "label": "Rust (-O3)",
+          "wall": {
+            "mean": 370.6703,
+            "median": 370.6703,
+            "min": 370.6703,
+            "max": 370.6703,
+            "mad": 0.0,
+            "stddev": 0.0,
+            "runs": 1
+          },
+          "work": {
+            "mean": 364.1639,
+            "median": 364.1639,
+            "min": 364.1639,
+            "max": 364.1639,
+            "mad": 0.0,
+            "stddev": 0.0,
+            "runs": 1
+          },
+          "startup_ms": 6.5064,
+          "peak_rss_mib": 4.227,
+          "result": "1454164"
+        },
+        "nodejs": {
+          "label": "Node.js (V8)",
+          "wall": {
+            "mean": 917.7833,
+            "median": 917.7833,
+            "min": 917.7833,
+            "max": 917.7833,
+            "mad": 0.0,
+            "stddev": 0.0,
+            "runs": 1
+          },
+          "work": {
+            "mean": 870.405,
+            "median": 870.405,
+            "min": 870.405,
+            "max": 870.405,
+            "mad": 0.0,
+            "stddev": 0.0,
+            "runs": 1
+          },
+          "startup_ms": 47.3783,
+          "peak_rss_mib": 42.906,
+          "result": "1454164"
+        },
+        "php": {
+          "label": "PHP 8",
+          "wall": {
+            "mean": 19663.762,
+            "median": 19663.762,
+            "min": 19663.762,
+            "max": 19663.762,
+            "mad": 0.0,
+            "stddev": 0.0,
+            "runs": 1
+          },
+          "work": {
+            "mean": 19632.5351,
+            "median": 19632.5351,
+            "min": 19632.5351,
+            "max": 19632.5351,
+            "mad": 0.0,
+            "stddev": 0.0,
+            "runs": 1
+          },
+          "startup_ms": 31.2269,
+          "peak_rss_mib": 15.238,
+          "result": "1454164"
+        },
+        "python": {
+          "label": "Python 3",
+          "wall": {
+            "mean": 17543.6605,
+            "median": 17543.6605,
+            "min": 17543.6605,
+            "max": 17543.6605,
+            "mad": 0.0,
+            "stddev": 0.0,
+            "runs": 1
+          },
+          "work": {
+            "mean": 17519.5385,
+            "median": 17519.5385,
+            "min": 17519.5385,
+            "max": 17519.5385,
+            "mad": 0.0,
+            "stddev": 0.0,
+            "runs": 1
+          },
+          "startup_ms": 24.122,
+          "peak_rss_mib": 11.633,
+          "result": "1454164"
+        }
+      }
+    }
+  },
+  "startup_summary_ms": {
+    "spid3r_aot": 10.303,
+    "selfhost_aot": 12.795,
+    "spid3r_vm": 20.147,
+    "spid3r_vm_off": 16.206,
+    "spid3r_tree": 19.266,
+    "rust": 6.506,
+    "nodejs": 44.128,
+    "php": 31.227,
+    "python": 23.703
+  },
+  "lev_variants_lev20": {
+    "baseline": {
+      "work_ms": 47.835,
+      "wall_ms": 67.163,
+      "result": "7877"
+    },
+    "inline_min": {
+      "work_ms": 35.102,
+      "wall_ms": 52.17,
+      "result": "7877"
+    },
+    "char_codes": {
+      "work_ms": 84.186,
+      "wall_ms": 103.306,
+      "result": "7877"
+    },
+    "char_codes_inline": {
+      "work_ms": 71.005,
+      "wall_ms": 89.859,
+      "result": "7877"
+    }
+  }
+}

@@ -537,11 +537,15 @@ fn lb24_check_reports_all_semantic_errors_in_one_pass() {
     let jpath = write("lb24_multi_json", src);
     let (jcode, jout, jerr) = check(&jpath, &["--json"]);
     assert_eq!(jcode, 1, "expected semantic check --json failure:\n{jerr}");
-    let lines: Vec<&str> = jout.lines().filter(|l| !l.trim().is_empty()).collect();
+    let doc = jout.trim();
     assert!(
-        lines.len() >= 3,
-        "expected >= 3 JSON diagnostics, got {}:\n{jout}",
-        lines.len()
+        doc.starts_with("{\"ok\":false,\"diagnostics\":["),
+        "expected JSON envelope:\n{doc}"
+    );
+    let diag_count = doc.matches("\"phase\":\"semantic\"").count();
+    assert!(
+        diag_count >= 3,
+        "expected >= 3 JSON diagnostics, got {diag_count}:\n{doc}"
     );
     assert!(jout.contains("alpha") && jout.contains("beta") && jout.contains("gamma"));
 }

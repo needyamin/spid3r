@@ -690,6 +690,14 @@ impl Parser {
                         "public/private must precede a fn, class, interface, const, or let",
                     ));
                 }
+                if matches!(self.kind(), TokenKind::Ident(s) if s == "function")
+                    && matches!(self.peek_kind(1), TokenKind::Ident(_))
+                {
+                    let sp = self.span();
+                    return Err(err_at(Phase::Parser, sp.clone(), "unexpected 'function'")
+                        .with_help("use 'fn' instead of 'function' to declare functions in Spid3r")
+                        .with_fix("Replace 'function' with 'fn'", sp, "fn"));
+                }
                 self.parse_statement()
             }
         }
@@ -1379,6 +1387,20 @@ impl Parser {
                 Ok(Stmt::Block(self.parse_block()?))
             }
             _ => {
+                if matches!(self.kind(), TokenKind::Ident(s) if s == "function")
+                    && matches!(self.peek_kind(1), TokenKind::Ident(_))
+                {
+                    let sp = self.span();
+                    return Err(err_at(Phase::Parser, sp.clone(), "unexpected 'function'")
+                        .with_help("use 'fn' instead of 'function' to declare functions in Spid3r")
+                        .with_fix("Replace 'function' with 'fn'", sp, "fn"));
+                }
+                if self.is_switch_stmt_lookahead() {
+                    let sp = self.span();
+                    return Err(err_at(Phase::Parser, sp.clone(), "unexpected 'switch'")
+                        .with_help("use 'match (expr) { ... }' instead of 'switch' in Spid3r")
+                        .with_fix("Replace 'switch' with 'match'", sp, "match"));
+                }
                 let e = self.parse_expr()?;
                 // The last expression of an `if`-expression branch is its
                 // value, so the `;` is optional there.
@@ -1387,6 +1409,38 @@ impl Parser {
                 }
                 Ok(Stmt::Expr(e))
             }
+        }
+    }
+
+    fn is_switch_stmt_lookahead(&self) -> bool {
+        if !matches!(self.kind(), TokenKind::Ident(s) if s == "switch") {
+            return false;
+        }
+        match self.peek_kind(1) {
+            TokenKind::Ident(_) => matches!(self.peek_kind(2), TokenKind::LBrace),
+            TokenKind::LParen => {
+                let mut idx = self.pos + 2;
+                let mut depth = 1i32;
+                while idx < self.toks.len() {
+                    match &self.toks[idx].kind {
+                        TokenKind::LParen => depth += 1,
+                        TokenKind::RParen => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return self
+                                    .toks
+                                    .get(idx + 1)
+                                    .is_some_and(|t| matches!(t.kind, TokenKind::LBrace));
+                            }
+                        }
+                        TokenKind::Eof | TokenKind::Semi => return false,
+                        _ => {}
+                    }
+                    idx += 1;
+                }
+                false
+            }
+            _ => false,
         }
     }
 
@@ -1429,6 +1483,16 @@ impl Parser {
         } else {
             self.prev_span()
         };
+        if matches!(self.kind(), TokenKind::Ident(s) if s == "mut")
+            && matches!(self.peek_kind(1), TokenKind::Ident(_))
+        {
+            let mut_sp = self.span();
+            return Err(err_at(Phase::Parser, mut_sp.clone(), "unexpected 'mut' after 'let'")
+                .with_help(
+                    "'let' bindings are mutable by default in Spid3r; remove 'mut' (use 'const' for immutable bindings)",
+                )
+                .with_fix("Remove 'mut'", mut_sp, ""));
+        }
         let (name, _) = self.expect_ident()?;
         let ty = if self.eat(&TokenKind::Colon) {
             Some(self.parse_type()?)
@@ -1441,6 +1505,20 @@ impl Parser {
             None
         };
         if with_semi {
+            if self.at(&TokenKind::Colon) {
+                let col_sp = self.span();
+                return Err(err_at(
+                    Phase::Parser,
+                    col_sp.clone(),
+                    "expected ';' after let, found ':'",
+                )
+                .with_help("type annotations go before '=': write 'let name: Type = value;'")
+                .with_fix(
+                    "Replace ':' with ';' (move type annotation before '=')",
+                    col_sp,
+                    ";",
+                ));
+            }
             self.expect_stmt_semi("let", &sp)?;
         }
         Ok(Stmt::Let {
@@ -1822,6 +1900,16 @@ impl Parser {
     fn parse_for(&mut self) -> SpidResult<Stmt> {
         let sp = self.expect_kw(Keyword::For)?;
         // `for x in …`, `for (k, v) in map`, or the C-style `for let i = …`.
+        if self.at(&TokenKind::LParen) && matches!(self.peek_kind(1), TokenKind::Kw(Keyword::Let)) {
+            let lp_sp = self.span();
+            return Err(
+                err_at(Phase::Parser, lp_sp.clone(), "unexpected '(' after 'for'")
+                    .with_help(
+                        "Spid3r C-style 'for' loops do not use parentheses: write 'for let i = 0; i < n; i += 1 { ... }'",
+                    )
+                    .with_fix("Remove '(' after 'for'", lp_sp, ""),
+            );
+        }
         // A `(` after `for` is always the two-variable form: the C-style header
         // starts with `let`, never with a parenthesis.
         // `for` is already consumed, so the current token is `(` or the variable.
@@ -2064,7 +2152,36 @@ impl Parser {
             if prec < min_prec {
                 break;
             }
+            let op_span = self.span();
             self.pos += 1;
+            if matches!(op, InfixOp::Bin(BinOp::Eq)) && self.at(&TokenKind::Assign) {
+                let bad_sp = self.span();
+                return Err(err_at(Phase::Parser, bad_sp.clone(), "unexpected '='")
+                    .with_help("Spid3r uses '==' for equality (there is no '===' operator)")
+                    .with_fix("Replace '===' with '=='", join(op_span, bad_sp), "=="));
+            }
+            if matches!(op, InfixOp::Bin(BinOp::Add)) && self.at(&TokenKind::Plus) {
+                let bad_sp = self.span();
+                return Err(err_at(Phase::Parser, bad_sp.clone(), "unexpected '+'")
+                    .with_help("Spid3r has no '++' operator; use '+= 1'")
+                    .with_fix("Replace '++' with '+= 1'", join(op_span, bad_sp), "+= 1"));
+            }
+            if matches!(op, InfixOp::Bin(BinOp::Sub))
+                && self.at(&TokenKind::Minus)
+                && matches!(
+                    self.peek_kind(1),
+                    TokenKind::Semi
+                        | TokenKind::RParen
+                        | TokenKind::Comma
+                        | TokenKind::RBrace
+                        | TokenKind::Eof
+                )
+            {
+                let bad_sp = self.span();
+                return Err(err_at(Phase::Parser, bad_sp.clone(), "unexpected '-'")
+                    .with_help("Spid3r has no '--' operator; use '-= 1'")
+                    .with_fix("Replace '--' with '-= 1'", join(op_span, bad_sp), "-= 1"));
+            }
             let right = self.parse_bin_prec(prec + 1)?;
             depth = depth.max(self.expr_depth) + 1;
             if depth > MAX_EXPR_CHAIN {
@@ -2966,16 +3083,53 @@ fn describe(k: &TokenKind) -> String {
         TokenKind::Kw(kw) => format!("keyword '{}'", kw.as_str()),
         TokenKind::Ident(s) => format!("'{}'", s),
         TokenKind::Int(v) => format!("integer {}", v),
+        TokenKind::BigIntLit(s) => format!("big integer {}n", s),
+        TokenKind::IntMinMagnitude => "integer 9223372036854775808".to_string(),
         TokenKind::Float(v) => format!("number {}", v),
         TokenKind::Str(s) => format!("string \"{}\"", s),
+        TokenKind::InterpStr(_) => "interpolated string".to_string(),
+        TokenKind::Plus => "'+'".to_string(),
+        TokenKind::Minus => "'-'".to_string(),
+        TokenKind::Star => "'*'".to_string(),
+        TokenKind::Slash => "'/'".to_string(),
+        TokenKind::Percent => "'%'".to_string(),
+        TokenKind::EqEq => "'=='".to_string(),
+        TokenKind::BangEq => "'!='".to_string(),
+        TokenKind::Lt => "'<'".to_string(),
+        TokenKind::Le => "'<='".to_string(),
+        TokenKind::Gt => "'>'".to_string(),
+        TokenKind::Ge => "'>='".to_string(),
         TokenKind::Assign => "'='".to_string(),
-        TokenKind::Semi => "';'".to_string(),
-        TokenKind::RParen => "')'".to_string(),
-        TokenKind::RBrace => "'}'".to_string(),
-        TokenKind::RBracket => "']'".to_string(),
+        TokenKind::At => "'@'".to_string(),
+        TokenKind::PlusEq => "'+='".to_string(),
+        TokenKind::MinusEq => "'-='".to_string(),
+        TokenKind::StarEq => "'*='".to_string(),
+        TokenKind::SlashEq => "'/='".to_string(),
+        TokenKind::PercentEq => "'%='".to_string(),
         TokenKind::LParen => "'('".to_string(),
+        TokenKind::RParen => "')'".to_string(),
         TokenKind::LBrace => "'{'".to_string(),
-        other => format!("{:?}", other),
+        TokenKind::RBrace => "'}'".to_string(),
+        TokenKind::LBracket => "'['".to_string(),
+        TokenKind::RBracket => "']'".to_string(),
+        TokenKind::Comma => "','".to_string(),
+        TokenKind::Colon => "':'".to_string(),
+        TokenKind::Semi => "';'".to_string(),
+        TokenKind::Dot => "'.'".to_string(),
+        TokenKind::Arrow => "'->'".to_string(),
+        TokenKind::Amp => "'&'".to_string(),
+        TokenKind::AmpAmp => "'&&'".to_string(),
+        TokenKind::Pipe => "'|'".to_string(),
+        TokenKind::PipePipe => "'||'".to_string(),
+        TokenKind::Caret => "'^'".to_string(),
+        TokenKind::Tilde => "'~'".to_string(),
+        TokenKind::DotDot => "'..'".to_string(),
+        TokenKind::Shl => "'<<'".to_string(),
+        TokenKind::Shr => "'>>'".to_string(),
+        TokenKind::Question => "'?'".to_string(),
+        TokenKind::QuestionDot => "'?.'".to_string(),
+        TokenKind::QuestionQuestion => "'??'".to_string(),
+        TokenKind::FatArrow => "'=>'".to_string(),
     }
 }
 
@@ -3489,5 +3643,26 @@ mod audit_fix_tests {
             .expect("spawn 2 MB test thread")
             .join()
             .expect("paren depth test must not overflow 2 MB stack");
+    }
+
+    #[test]
+    fn bug11_describe_never_leaks_debug_variant_names() {
+        let probes = [
+            ("let x = 1 => 2;", "'=>'", "FatArrow"),
+            ("let x = ..;", "'..'", "DotDot"),
+            ("let x = && 1;", "'&&'", "AmpAmp"),
+            ("let x = ? 1;", "'?'", "Question"),
+            ("let x = 1: int;", "':'", "Colon"),
+            ("i++;", "'+'", "Plus"),
+        ];
+        for (src, expect_tok, forbidden) in probes {
+            let file: std::sync::Arc<str> = std::sync::Arc::from("bug11.matrix");
+            let err = parse_file(src, file).expect_err("probe must fail parse");
+            assert!(
+                err.message.contains(expect_tok) && !err.message.contains(forbidden),
+                "probe {src:?}: expected {expect_tok} without {forbidden}, got: {}",
+                err.message
+            );
+        }
     }
 }

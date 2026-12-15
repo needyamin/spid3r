@@ -1,0 +1,9 @@
+[package]
+name = "spid3r-bench-rust"
+version = "1.7.1"
+edition = "2021"
+publish = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"

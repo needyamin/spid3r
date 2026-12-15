@@ -170,6 +170,51 @@ fn find_enclosing_package_root(importer: &std::path::Path) -> Option<PathBuf> {
     None
 }
 
+/// True when `import` was synthesized by the parser for a language literal or
+/// construct (`10n` -> `import "bigint" as __bigint`, `yield` -> `import "gen" as __gen`).
+pub fn is_synthetic_stdlib_import(spec: &str, alias: Option<&str>, span_file: &str) -> bool {
+    (spec == "bigint" && (alias == Some("__bigint") || span_file == "<bigint-literal>"))
+        || (spec == "gen" && (alias == Some("__gen") || span_file == "<yield>"))
+}
+
+/// Resolve a synthetic internal stdlib import (`bigint`, `gen`) directly against
+/// the embedded stdlib table, bypassing user workspace filenames so a user file
+/// named `bigint.matrix` or `gen.matrix` cannot trigger a false self-import.
+pub fn resolve_synthetic_stdlib(spec: &str) -> Result<ResolvedModule, Diagnostic> {
+    check_import_path(spec)?;
+    if let Some(reason) = crate::stdlib::fs_policy::module_disabled(spec) {
+        return Err(Diagnostic::new(Phase::Semantic, reason));
+    }
+    if let Some(path) = embedded_path(spec) {
+        return Ok(ResolvedModule {
+            path,
+            origin: ModuleOrigin::Embedded,
+        });
+    }
+    Err(Diagnostic::new(
+        Phase::Semantic,
+        format!(
+            "internal error: synthetic stdlib module '{}' not embedded",
+            spec
+        ),
+    ))
+}
+
+/// Resolve an `import` statement, routing compiler-synthesized `bigint` / `gen`
+/// imports directly to embedded stdlib and everything else to [`resolve_module`].
+pub fn resolve_import(
+    importer: &str,
+    spec: &str,
+    alias: Option<&str>,
+    span_file: &str,
+    extra_dirs: &[PathBuf],
+) -> Result<ResolvedModule, Diagnostic> {
+    if is_synthetic_stdlib_import(spec, alias, span_file) {
+        return resolve_synthetic_stdlib(spec);
+    }
+    resolve_module(importer, spec, extra_dirs)
+}
+
 /// Resolve an import spec to a module.
 ///
 /// `importer` is the *file* containing the `import` (not a directory); its
@@ -479,5 +524,51 @@ mod tests {
         let e = resolve_module("main.matrix", "definitely-not-a-module", &[]).unwrap_err();
         assert_eq!(e.phase, Phase::Semantic);
         assert!(e.message.contains("not found"), "{}", e.message);
+    }
+
+    #[test]
+    fn synthetic_bigint_and_gen_ignore_same_named_user_files() {
+        let dir = std::env::temp_dir().join(format!("spid3r_synth_imp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let u_bigint = dir.join("bigint.matrix");
+        let u_gen = dir.join("gen.matrix");
+        std::fs::write(&u_bigint, "fn main() { println(10n + 20n); }\n").expect("write");
+        std::fs::write(&u_gen, "fn g() { yield 1; }\nfn main() {}\n").expect("write");
+
+        let r1 = resolve_import(
+            u_bigint.to_str().unwrap(),
+            "bigint",
+            Some("__bigint"),
+            "<bigint-literal>",
+            &[],
+        )
+        .expect("synthetic bigint");
+        assert_eq!(r1.origin, ModuleOrigin::Embedded);
+        assert_eq!(r1.path, PathBuf::from("<stdlib>/bigint.matrix"));
+
+        let r2 = resolve_import(
+            u_gen.to_str().unwrap(),
+            "gen",
+            Some("__gen"),
+            "<yield>",
+            &[],
+        )
+        .expect("synthetic gen");
+        assert_eq!(r2.origin, ModuleOrigin::Embedded);
+        assert_eq!(r2.path, PathBuf::from("<stdlib>/gen.matrix"));
+
+        let explicit = resolve_import(
+            u_bigint.to_str().unwrap(),
+            "bigint",
+            None,
+            u_bigint.to_str().unwrap(),
+            &[],
+        )
+        .expect("explicit bigint");
+        assert_eq!(explicit.origin, ModuleOrigin::Disk);
+        assert_eq!(explicit.path, canonical_key(&u_bigint));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

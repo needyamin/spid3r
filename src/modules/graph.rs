@@ -18,7 +18,7 @@ use crate::ast::{Program, Stmt};
 use crate::diagnostics::{Diagnostic, Phase};
 use crate::parser;
 
-use super::resolve::{resolve_module, ModuleOrigin};
+use super::resolve::{resolve_import, ModuleOrigin};
 use super::{canonical_key, pre_parse_into_cache, ParsedModuleCache};
 
 /// One module in the graph.
@@ -107,18 +107,25 @@ pub fn build(entry: &Path, extra_dirs: &[PathBuf]) -> Result<ModuleGraph, Diagno
     let entry_str = entry_key.to_string_lossy().to_string();
     let child_paths: Vec<PathBuf> = imports
         .iter()
-        .filter_map(|(spec, _)| {
-            resolve_module(&entry_str, spec, extra_dirs)
-                .ok()
-                .map(|r| r.path)
+        .filter_map(|(spec, alias, span)| {
+            resolve_import(
+                &entry_str,
+                spec,
+                alias.as_deref(),
+                span.file.as_ref(),
+                extra_dirs,
+            )
+            .ok()
+            .map(|r| r.path)
         })
         .collect();
     pre_parse_into_cache(&child_paths, &mut parsed_cache);
     let mut edges: Vec<(usize, Vec<usize>)> = Vec::new();
-    for (spec, span) in imports {
+    for (spec, alias, span) in imports {
         let child = walk(
             &entry_key,
             &spec,
+            alias.as_deref(),
             &span,
             extra_dirs,
             &mut nodes,
@@ -149,6 +156,7 @@ fn attach(nodes: &mut [ModuleNode], edges: Vec<(usize, Vec<usize>)>) {
 fn walk(
     importer: &Path,
     spec: &str,
+    alias: Option<&str>,
     span: &crate::diagnostics::Span,
     extra_dirs: &[PathBuf],
     nodes: &mut Vec<ModuleNode>,
@@ -157,10 +165,11 @@ fn walk(
     parsed_cache: &mut ParsedModuleCache,
 ) -> Result<usize, Diagnostic> {
     let importer_str = importer.to_string_lossy().to_string();
-    let resolved = resolve_module(&importer_str, spec, extra_dirs).map_err(|mut e| {
-        e.span = Some(span.clone());
-        e
-    })?;
+    let resolved = resolve_import(&importer_str, spec, alias, span.file.as_ref(), extra_dirs)
+        .map_err(|mut e| {
+            e.span = Some(span.clone());
+            e
+        })?;
 
     // A module already in the graph is reused: one node per file, which is the
     // same identity rule the module cache uses.
@@ -190,18 +199,25 @@ fn walk(
     let resolved_str = resolved.path.to_string_lossy().to_string();
     let sub_paths: Vec<PathBuf> = children
         .iter()
-        .filter_map(|(s, _)| {
-            resolve_module(&resolved_str, s, extra_dirs)
-                .ok()
-                .map(|r| r.path)
+        .filter_map(|(s, al, sp)| {
+            resolve_import(
+                &resolved_str,
+                s,
+                al.as_deref(),
+                sp.file.as_ref(),
+                extra_dirs,
+            )
+            .ok()
+            .map(|r| r.path)
         })
         .collect();
     pre_parse_into_cache(&sub_paths, parsed_cache);
     let mut edges: Vec<(usize, Vec<usize>)> = Vec::new();
-    for (child_spec, child_span) in children {
+    for (child_spec, child_alias, child_span) in children {
         let child = walk(
             &resolved.path,
             &child_spec,
+            child_alias.as_deref(),
             &child_span,
             extra_dirs,
             nodes,
@@ -224,7 +240,7 @@ fn walk(
 fn imports_of(
     path: &Path,
     parsed_cache: &mut ParsedModuleCache,
-) -> Result<Vec<(String, crate::diagnostics::Span)>, Diagnostic> {
+) -> Result<Vec<(String, Option<String>, crate::diagnostics::Span)>, Diagnostic> {
     let canon = canonical_key(path);
     let program: Arc<Program> = if let Some(cached) = parsed_cache.get(&canon) {
         Arc::clone(cached)
@@ -244,7 +260,7 @@ fn imports_of(
         .stmts
         .iter()
         .filter_map(|s| match s {
-            Stmt::Import { path, span, .. } => Some((path.clone(), span.clone())),
+            Stmt::Import { path, alias, span } => Some((path.clone(), alias.clone(), span.clone())),
             _ => None,
         })
         .collect())

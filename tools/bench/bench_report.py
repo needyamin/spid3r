@@ -37,6 +37,7 @@ SPID3R_DIR = BENCH / "spid3r"
 OUT_HTML = ROOT / "docs" / "html" / "benchmark.html"
 OUT_JSON = JSON_DIR / "micro-suite.json"
 JIT_SUITE_JSON = JSON_DIR / "jit-suite.json"
+LANGUAGES_SUITE_JSON = JSON_DIR / "languages-suite.json"
 REF_P1_JSON = JSON_DIR / "compute-baseline.json"
 LATEST_COMPUTE_JSON = JSON_DIR / "compute-latest.json"
 REF_P2_JSON = JSON_DIR / "selfhost-baseline.json"
@@ -215,6 +216,95 @@ def startup_stats(cmd, runs=9):
     med = samples[len(samples) // 2]
     mad = sorted(abs(s - med) for s in samples)[len(samples) // 2]
     return best, mad
+
+
+def measure_selfhost(binp: str, stems, runs_sh: int, rss_out: dict | None = None):
+    """Build release AOT executables via Stage-1 `spid3r-self` and measure them."""
+    import languages_bench  # noqa: E402
+
+    sh_bin = languages_bench.ensure_selfhost_bin(Path(binp))
+    if not sh_bin:
+        return {}, None, "spid3r-self binary unavailable"
+    results = {}
+    sh_startup = None
+    exe_suf = ".exe" if os.name == "nt" else ""
+    with tempfile.TemporaryDirectory(prefix="spid3r_micro_sh_") as td:
+        tmp = Path(td)
+        empty_src = tmp / "empty.matrix"
+        empty_src.write_text("fn main() { return 0; }\n", encoding="utf-8")
+        empty_exe = tmp / f"empty{exe_suf}"
+        b0 = subprocess.run(
+            [str(sh_bin), "build", "--release", str(empty_src), "-o", str(empty_exe)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if b0.returncode == 0 and empty_exe.is_file():
+            sh_startup = startup_stats([str(empty_exe)], runs=9)
+
+        for stem in stems:
+            src = SPID3R_DIR / f"{stem}.matrix"
+            if not src.is_file():
+                continue
+            vm_ref = subprocess.run(
+                [binp, "run", "--engine", "vm", str(src)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if vm_ref.returncode != 0:
+                continue
+            expected = vm_ref.stdout.strip()
+            out_exe = tmp / f"{stem}{exe_suf}"
+            b = subprocess.run(
+                [str(sh_bin), "build", "--release", str(src), "-o", str(out_exe)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            if b.returncode != 0 or not out_exe.is_file():
+                continue
+            best_ms, med_rss = best_of_measured([str(out_exe)], runs_sh, expected_stdout=expected)
+            results[stem] = best_ms
+            if rss_out is not None and med_rss is not None:
+                rss_out[stem] = med_rss
+    return results, sh_startup, None
+
+
+def measure_rust_micro(binp: str, stems, runs_rust: int, rss_out: dict | None = None):
+    """Build benchmarks/rust and measure Rust (-O3) across micro-suite stems."""
+    import languages_bench  # noqa: E402
+
+    rust_bin = languages_bench.ensure_rust_bench_bin()
+    if not rust_bin:
+        return {}, None, "Rust micro benchmark binary unavailable"
+    rust_startup = startup_stats([str(rust_bin), "noop"], runs=9)
+    results = {}
+    for stem in stems:
+        src = SPID3R_DIR / f"{stem}.matrix"
+        if not src.is_file():
+            continue
+        vm_ref = subprocess.run(
+            [binp, "run", "--engine", "vm", str(src)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if vm_ref.returncode != 0:
+            continue
+        expected = vm_ref.stdout.strip()
+        try:
+            best_ms, med_rss = best_of_measured([str(rust_bin), stem], runs_rust, expected_stdout=expected)
+            results[stem] = best_ms
+            if rss_out is not None and med_rss is not None:
+                rss_out[stem] = med_rss
+        except RuntimeError:
+            continue
+    return results, rust_startup, None
 
 
 def measure_aot(binp: str, stems, runs_aot: int, rss_out: dict | None = None):
@@ -443,11 +533,13 @@ def measure(runs_spid3r=5, runs_tree=3, runs_other=3):
         "vm_jit_mode": "auto",
         "vm_tier0": {},
         "aot": {},
+        "selfhost": {},
         "tree": {},
+        "rust": {},
         "nodejs": {},
         "php": {},
         "python": {},
-        "peak_rss_mib": {"vm": {}, "vm_tier0": {}, "tree": {}, "aot": {}},
+        "peak_rss_mib": {"vm": {}, "vm_tier0": {}, "tree": {}, "aot": {}, "selfhost": {}, "rust": {}},
         "gate": [],
     }
 
@@ -520,6 +612,32 @@ def measure(runs_spid3r=5, runs_tree=3, runs_other=3):
     if aot_note:
         data["aot_note"] = aot_note
 
+    # Measure Self-Host Stage-1 (spid3r-self) AOT binaries on the same gated workloads
+    sh_res, sh_st, _ = measure_selfhost(
+        binp, [s for s in vm_rows if s in ITERS], runs_spid3r, rss_out=data["peak_rss_mib"]["selfhost"]
+    )
+    if sh_res:
+        data["selfhost"] = sh_res
+    if sh_st:
+        best_sh, mad_sh = sh_st
+        data["startup"]["selfhost"] = best_sh
+        data["startup_mad"]["selfhost"] = mad_sh
+        data["resolution"]["selfhost"] = max(RESOLUTION_ABS_MS, RESOLUTION_MAD_FACTOR * mad_sh)
+
+    # Measure Rust (-O3) on the same gated workloads
+    rs_res, rs_st, _ = measure_rust_micro(
+        binp, [s for s in vm_rows if s in ITERS], runs_other, rss_out=data["peak_rss_mib"]["rust"]
+    )
+    if rs_res:
+        data["rust"] = rs_res
+    if rs_st:
+        best_rs, mad_rs = rs_st
+        data["startup"]["rust"] = best_rs
+        data["startup_mad"]["rust"] = mad_rs
+        data["resolution"]["rust"] = max(RESOLUTION_ABS_MS, RESOLUTION_MAD_FACTOR * mad_rs)
+    if shutil.which("rustc"):
+        data["rust_version"] = subprocess.run(["rustc", "--version"], capture_output=True, text=True).stdout.strip()
+
     # Reference implementations in benchmarks/{nodejs,php,python}/
     for stem in vm_rows:
         if stem not in ITERS:
@@ -555,21 +673,23 @@ def measure(runs_spid3r=5, runs_tree=3, runs_other=3):
     for engine, startup_key in (
         ("vm", "spid3r"),
         ("aot", "aot"),
+        ("selfhost", "selfhost"),
         ("tree", "spid3r"),
+        ("rust", "rust"),
         ("nodejs", "nodejs"),
         ("php", "php"),
         ("python", "python"),
     ):
         startup = data["startup"].get(startup_key, 0.0) or 0.0
         data["adj"][engine] = {
-            stem: max(0.0, ms - startup) for stem, ms in data[engine].items()
+            stem: max(0.0, ms - startup) for stem, ms in (data.get(engine) or {}).items()
         }
 
     data["ratio_php"] = {}
     data["ratio_adj"] = {}
     data["ratio_ref"] = {}
     data["ratio_resolved"] = {}
-    for engine in ("vm", "aot", "tree"):
+    for engine in ("vm", "aot", "selfhost", "tree"):
         vs_php, vs_best, refs_used, resolved = {}, {}, {}, {}
         for stem, adj in data["adj"].get(engine, {}).items():
             php_adj = data["adj"]["php"].get(stem)
@@ -578,7 +698,7 @@ def measure(runs_spid3r=5, runs_tree=3, runs_other=3):
 
             usable = {
                 ref: data["adj"][ref][stem]
-                for ref in ("nodejs", "php", "python")
+                for ref in ("rust", "nodejs", "php", "python")
                 if stem in data["adj"][ref]
                 and data["adj"][ref][stem] > data["resolution"].get(ref, RESOLUTION_ABS_MS)
             }
@@ -709,6 +829,14 @@ def verify_doc_sync() -> int:
             pins.append(("Stdlib Suitability Score", f"{sc['total_score']:.1f}"))
         for rt in (sd.get("head_to_head_fullstack_benchmark") or {}).get("runtimes") or []:
             pins.append((f"Stdlib Docker {rt['runtime']}", f"{rt['median_rps']:,.1f}"))
+    if LANGUAGES_SUITE_JSON.is_file():
+        ls = json.loads(LANGUAGES_SUITE_JSON.read_text(encoding="utf-8"))
+        for bkey in ("fibonacci", "loops", "levenshtein"):
+            bentry = (ls.get("bench") or {}).get(bkey) or {}
+            vm_work = (((bentry.get("langs") or {}).get("spid3r_vm") or {}).get("work") or {}).get("median")
+            if vm_work is not None:
+                lbl = f"{vm_work:.2f}" if vm_work < 10 else f"{vm_work:.1f}"
+                pins.append((f"Languages {bkey} spid3r_vm", lbl))
     for name, val in pins:
         if val not in bench_txt:
             print(f"SYNC FAIL: {name} ({val}) missing in docs/html/benchmark.html", file=sys.stderr)
@@ -743,10 +871,13 @@ def main():
     ap.add_argument("--mode", choices=["report", "compute", "kernels"], default="report")
     ap.add_argument("--measure", action="store_true")
     ap.add_argument("--render", action="store_true")
+    ap.add_argument("--quick", action="store_true", help="Fast smoke parameters (lev20, reduced rounds)")
+    ap.add_argument("--all", action="store_true", help="Also refresh Phase 0 selfhost-latest.json and compute-latest.json")
+    ap.add_argument("--skip-languages", action="store_true", help="Skip interleaved Cross-Language suite measurement")
     ap.add_argument("--check-startup-floor", action="store_true")
     ap.add_argument("--verify-sync", action="store_true")
     ap.add_argument("--runs", type=int, default=5, help="spid3r runs (best of N)")
-    ap.add_argument("--other-runs", type=int, default=5, help="node/php/python runs (best of N)")
+    ap.add_argument("--other-runs", type=int, default=5, help="rust/node/php/python runs (best of N)")
     args = ap.parse_args(argv)
 
     if args.verify_sync:
@@ -758,17 +889,44 @@ def main():
     JSON_DIR.mkdir(parents=True, exist_ok=True)
 
     if do_measure:
-        print("measuring (spid3r aot, spid3r vm, spid3r tree, node, php, python)...")
-        data = measure(runs_spid3r=args.runs, runs_other=args.other_runs)
+        print("measuring (spid3r aot, selfhost aot, spid3r vm, spid3r tree, rust, node, php, python)...")
+        runs_sp = min(3, args.runs) if args.quick else args.runs
+        runs_oth = min(3, args.other_runs) if args.quick else args.other_runs
+        data = measure(runs_spid3r=runs_sp, runs_other=runs_oth)
         OUT_JSON.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
         print(f"wrote {OUT_JSON.relative_to(ROOT)}")
         print("measuring Tier-1 ORC v2 LLJIT suite (--jit=off vs --jit=auto vs --jit=eager vs AOT)...")
-        jit_data = measure_jit(str(bin_path()), runs=args.runs)
+        jit_data = measure_jit(str(bin_path()), runs=runs_sp)
         JIT_SUITE_JSON.write_text(json.dumps(jit_data, indent=2) + "\n", encoding="utf-8", newline="\n")
         print(f"wrote {JIT_SUITE_JSON.relative_to(ROOT)}")
+        if not args.skip_languages:
+            import languages_bench  # noqa: E402
+
+            print("measuring interleaved Cross-Language Languages suite (spid3r, selfhost, rust, node, php, python)...")
+            languages_data = languages_bench.measure_languages(quick=args.quick, full_lev=not args.quick, verbose=True)
+            LANGUAGES_SUITE_JSON.write_text(json.dumps(languages_data, indent=2) + "\n", encoding="utf-8", newline="\n")
+            print(f"wrote {LANGUAGES_SUITE_JSON.relative_to(ROOT)}")
+        else:
+            languages_data = json.loads(LANGUAGES_SUITE_JSON.read_text(encoding="utf-8")) if LANGUAGES_SUITE_JSON.is_file() else None
+        if args.all:
+            p0_py = Path(__file__).resolve().parent / "phase0_bench.py"
+            sh_cmd = [sys.executable, str(p0_py), "--selfhost-bench", "--advisory", "--out", str(LATEST_SELFHOST_JSON)]
+            cmp_cmd = [sys.executable, str(p0_py), "--measure", "--advisory", "--out", str(LATEST_COMPUTE_JSON)]
+            if args.quick:
+                sh_cmd.append("--quick")
+                cmp_cmd.append("--quick")
+            print("refreshing selfhost-latest.json (Stage-0 vs Stage-1 throughput)...")
+            sh_rc = subprocess.run(sh_cmd, cwd=ROOT).returncode
+            if sh_rc != 0:
+                print(f"WARN: phase0_bench --selfhost-bench exited {sh_rc}", file=sys.stderr)
+            print("refreshing compute-latest.json (Phase 0 compute suite)...")
+            cmp_rc = subprocess.run(cmp_cmd, cwd=ROOT).returncode
+            if cmp_rc != 0:
+                print(f"WARN: phase0_bench --measure exited {cmp_rc}", file=sys.stderr)
     else:
         data = json.loads(OUT_JSON.read_text(encoding="utf-8"))
         jit_data = json.loads(JIT_SUITE_JSON.read_text(encoding="utf-8")) if JIT_SUITE_JSON.is_file() else None
+        languages_data = json.loads(LANGUAGES_SUITE_JSON.read_text(encoding="utf-8")) if LANGUAGES_SUITE_JSON.is_file() else None
 
     if do_measure or not do_render:
         print_ratios(data)
@@ -809,6 +967,7 @@ def main():
             latest_selfhost=latest_selfhost,
             budgets=budgets,
             jit_suite=jit_data,
+            languages_suite=languages_data,
         )
         OUT_HTML.write_text(rendered, encoding="utf-8", newline="\n")
         print(f"wrote {OUT_HTML.relative_to(ROOT)} ({len(rendered):,} bytes)")

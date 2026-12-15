@@ -1048,110 +1048,262 @@ def svg_footprint_bullets(budgets, live_sp):
 # ---------------------------------------------------------------------------
 
 CSS = """
+    /* ==========================================================================
+       Spid3r Benchmark Report — Crimson & Slate Editorial Design System
+       ========================================================================== */
     :root {
-      --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-      --font-heading: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
-      --font-mono: "SF Mono", "Cascadia Code", Consolas, "Liberation Mono", monospace;
+      --font-body: 'Figtree', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-heading: 'Figtree', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-      --bg-base: #0b0f17;
-      --bg-surface: #111722;
-      --bg-card: #151d2c;
-      --bg-card-alt: #1b2538;
-      --bg-code: #080c13;
-      --border-subtle: rgba(255, 255, 255, 0.08);
-      --border-line: #1e293b;
+      --brand: #ff2d20;
+      --brand-hover: #e62216;
+      --brand-soft: rgba(255, 45, 32, 0.09);
+      --brand-border: rgba(255, 45, 32, 0.30);
+
+      --bg-base: #ffffff;
+      --bg-sidebar: #f8fafc;
+      --bg-surface: #ffffff;
+      --bg-card: #ffffff;
+      --bg-card-alt: #f8fafc;
+      --bg-subtle: #f1f5f9;
+      --bg-topbar: rgba(255, 255, 255, 0.94);
+      --bg-code: #0f172a;
+
+      --border-subtle: rgba(15, 23, 42, 0.07);
+      --border-line: #e2e8f0;
+      --border-strong: #cbd5e1;
+
+      --fg-primary: #0f172a;
+      --fg-secondary: #334155;
+      --fg-muted: #64748b;
+      --fg-code: #e2e8f0;
+
+      /* Semantic green for PASS / speedup badges & winning chart bars */
+      --w3-green: #16a34a;
+      --w3-green-light: rgba(22, 163, 74, 0.10);
+      --w3-green-border: rgba(22, 163, 74, 0.36);
+      --cyan: #0284c7;
+      --indigo: #6366f1;
+      --purple: #9333ea;
+      --amber: #b45309;
+      --rose: #e11d48;
+
+      --radius: 12px;
+      --topbar-height: 60px;
+      --sidebar-w: 244px;
+      --toc-w: 244px;
+      --max-width: 1920px;
+    }
+
+    html[data-theme="dark"] {
+      --bg-base: #0f131a;
+      --bg-sidebar: #131820;
+      --bg-surface: #171d27;
+      --bg-card: #171d27;
+      --bg-card-alt: #1d2532;
+      --bg-subtle: #1e2634;
+      --bg-topbar: rgba(15, 19, 26, 0.94);
+      --bg-code: #090d14;
+
+      --border-subtle: rgba(255, 255, 255, 0.07);
+      --border-line: #242e3e;
+      --border-strong: #334155;
 
       --fg-primary: #f1f5f9;
-      --fg-secondary: #94a3b8;
-      --fg-muted: #64748b;
+      --fg-secondary: #cbd5e1;
+      --fg-muted: #94a3b8;
 
-      --w3-green: #04AA6D;
-      --w3-green-light: rgba(4, 170, 109, 0.14);
-      --w3-green-border: rgba(4, 170, 109, 0.42);
+      --w3-green: #10b981;
+      --w3-green-light: rgba(16, 185, 129, 0.14);
+      --w3-green-border: rgba(16, 185, 129, 0.42);
       --cyan: #38bdf8;
       --indigo: #818cf8;
       --purple: #c084fc;
       --amber: #fbbf24;
       --rose: #fb7185;
-
-      --radius: 12px;
-      --topbar-height: 58px;
-      --max-width: 1240px;
-    }
-    html[data-theme="light"] {
-      --bg-base: #f8fafc;
-      --bg-surface: #ffffff;
-      --bg-card: #ffffff;
-      --bg-card-alt: #f1f5f9;
-      --bg-code: #f1f5f9;
-      --border-subtle: rgba(0, 0, 0, 0.08);
-      --border-line: #e2e8f0;
-      --fg-primary: #0f172a;
-      --fg-secondary: #475569;
-      --fg-muted: #64748b;
-      --w3-green-light: #e8f5e9;
-      --w3-green-border: #81c784;
-      --cyan: #0284c7;
-      --indigo: #6366f1;
-      --amber: #b45309;
-      --rose: #e11d48;
     }
 
-    * { box-sizing: border-box; }
+    *, *::before, *::after { box-sizing: border-box; }
     html { scroll-behavior: smooth; }
     body {
-      margin: 0; font-family: var(--font-body);
-      background: var(--bg-base); color: var(--fg-primary);
-      line-height: 1.6;
+      margin: 0;
+      font-family: var(--font-body);
+      background: var(--bg-base);
+      color: var(--fg-primary);
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
     }
-    h1, h2, h3, h4 { font-family: var(--font-heading); letter-spacing: -0.02em; }
-    a { color: var(--cyan); text-decoration: none; }
+    h1, h2, h3, h4 { font-family: var(--font-heading); letter-spacing: -0.02em; color: var(--fg-primary); }
+    a { color: var(--brand); text-decoration: none; }
     a:hover { text-decoration: underline; }
 
+    /* Scroll Progress Bar */
+    .progress-bar-container {
+      position: fixed; top: 0; left: 0; width: 100%; height: 2.5px;
+      z-index: 900; background: transparent; pointer-events: none;
+    }
+    .progress-bar {
+      height: 100%; width: 0%;
+      background: linear-gradient(90deg, var(--brand), #ff6b4a);
+      transition: width 0.08s linear;
+    }
+
+    /* Sticky Top Navigation Chrome */
     .topbar {
-      position: sticky; top: 0; z-index: 200;
+      position: sticky; top: 0; z-index: 300;
       height: var(--topbar-height);
-      background: rgba(11, 15, 23, 0.92);
-      backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+      background: var(--bg-topbar);
+      backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
       border-bottom: 1px solid var(--border-line);
       display: flex; align-items: center; justify-content: space-between;
-      padding: 0 22px; gap: 12px;
+      padding: 0 22px; gap: 16px;
     }
-    html[data-theme="light"] .topbar { background: rgba(255, 255, 255, 0.94); }
-    .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 1.12rem; color: var(--fg-primary); text-decoration: none !important; flex-shrink: 0; }
-    .brand img { width: 30px; height: 30px; border-radius: 7px; }
-    .brand .accent { color: var(--w3-green); }
-    .brand .sub { font-size: 12.5px; font-weight: 500; color: var(--fg-secondary); margin-left: 2px; }
-    .topbar-nav { display: flex; align-items: center; gap: 4px; overflow-x: auto; scrollbar-width: none; }
-    .topbar-nav::-webkit-scrollbar { display: none; }
-    .nav-tab {
-      font-size: 13px; font-weight: 600; color: var(--fg-secondary);
-      padding: 6px 10px; border-radius: 6px; white-space: nowrap; text-decoration: none !important;
+    .topbar-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .menu-toggle {
+      display: none; align-items: center; justify-content: center;
+      padding: 6px 10px; border-radius: 8px;
+      border: 1px solid var(--border-line); background: var(--bg-surface);
+      color: var(--fg-primary); font-family: inherit; font-weight: 600; font-size: 13px; cursor: pointer;
     }
-    .nav-tab:hover { background: var(--bg-card-alt); color: var(--fg-primary); }
+    .brand {
+      display: inline-flex; align-items: center; gap: 9px;
+      font-weight: 800; font-size: 1.08rem; color: var(--fg-primary);
+      text-decoration: none !important; flex-shrink: 0;
+    }
+    .brand img { width: 28px; height: 28px; border-radius: 7px; object-fit: cover; }
+    .brand .accent { color: var(--brand); }
+    .brand .sub {
+      font-size: 13px; font-weight: 500; color: var(--fg-muted);
+      padding-left: 10px; border-left: 1px solid var(--border-line);
+    }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 2px 10px; border-radius: 999px;
+      font-size: 11.5px; font-weight: 600; font-family: var(--font-mono);
+      border: 1px solid var(--border-line); background: var(--bg-subtle); color: var(--fg-primary);
+      white-space: nowrap;
+    }
+    .pill-brand {
+      background: var(--brand-soft); border-color: var(--brand-border); color: var(--brand);
+    }
+    .topbar-center { display: flex; align-items: center; gap: 18px; overflow-x: auto; scrollbar-width: none; }
+    .topbar-center::-webkit-scrollbar { display: none; }
+    .top-link {
+      font-size: 13.5px; font-weight: 600; color: var(--fg-muted);
+      text-decoration: none !important; white-space: nowrap;
+    }
+    .top-link:hover, .top-link.is-active { color: var(--brand); }
+    .topbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
     .btn-top {
-      height: 34px; width: 34px; border-radius: 8px;
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 6px 12px; border-radius: 8px;
       background: var(--bg-surface); border: 1px solid var(--border-line);
-      color: var(--fg-secondary); cursor: pointer;
-      display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+      color: var(--fg-primary); font-family: inherit; font-size: 12.5px; font-weight: 600;
+      cursor: pointer; text-decoration: none !important; white-space: nowrap;
     }
-    .btn-top:hover { border-color: var(--w3-green); color: var(--fg-primary); }
+    .btn-top:hover { border-color: var(--brand); color: var(--brand); background: var(--bg-subtle); }
 
-    main { max-width: var(--max-width); margin: 0 auto; padding: 28px 24px 80px; }
+    /* 3-Column Documentation & Benchmark Shell */
+    .shell {
+      display: grid;
+      grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--toc-w);
+      max-width: var(--max-width);
+      margin: 0 auto;
+      min-height: calc(100vh - var(--topbar-height));
+    }
+
+    /* Left Sticky Sidebar */
+    .sidebar {
+      position: sticky; top: var(--topbar-height);
+      height: calc(100vh - var(--topbar-height));
+      overflow-y: auto; padding: 20px 14px 36px;
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--border-line);
+    }
+    .nav-group { margin-bottom: 20px; }
+    .nav-group-label {
+      font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em;
+      color: var(--fg-muted); padding: 0 10px 7px;
+    }
+    .nav-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+    .nav-link {
+      display: flex; align-items: center; gap: 8px;
+      padding: 6.5px 10px; border-radius: 7px;
+      font-size: 13px; font-weight: 500; color: var(--fg-secondary);
+      text-decoration: none !important; border-left: 2px solid transparent;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .nav-link:hover { background: var(--bg-subtle); color: var(--fg-primary); }
+    .nav-link.active {
+      background: var(--brand-soft); color: var(--brand);
+      font-weight: 600; border-left-color: var(--brand);
+    }
+    .nav-num {
+      font-family: var(--font-mono); font-size: 11px; font-weight: 700;
+      color: var(--fg-muted); min-width: 22px;
+    }
+    .nav-link.active .nav-num { color: var(--brand); }
+
+    /* Main Content Column */
+    main.content {
+      min-width: 0; width: 100%; max-width: 1380px;
+      margin: 0 auto; padding: 30px 34px 76px;
+    }
+
+    /* Right Sticky On-This-Page TOC */
+    .toc-rail {
+      position: sticky; top: var(--topbar-height);
+      height: calc(100vh - var(--topbar-height));
+      overflow-y: auto; padding: 24px 18px;
+      border-left: 1px solid var(--border-line);
+    }
+    .toc-title {
+      font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em;
+      color: var(--fg-muted); margin-bottom: 10px;
+    }
+    .toc-list { list-style: none; margin: 0; padding: 0; border-left: 1px solid var(--border-line); }
+    .toc-link {
+      display: block; padding: 4px 0 4px 12px; margin-left: -1px;
+      border-left: 2px solid transparent;
+      font-size: 12.5px; color: var(--fg-muted);
+      text-decoration: none !important; line-height: 1.4;
+    }
+    .toc-link:hover { color: var(--fg-primary); }
+    .toc-link.active { color: var(--brand); border-left-color: var(--brand); font-weight: 600; }
+
+    @media (max-width: 1240px) {
+      .shell { grid-template-columns: var(--sidebar-w) minmax(0, 1fr); }
+      .toc-rail { display: none; }
+    }
+    @media (max-width: 900px) {
+      .shell { grid-template-columns: minmax(0, 1fr); }
+      .menu-toggle { display: inline-flex; }
+      .topbar-center { display: none; }
+      .brand .sub { display: none; }
+      .sidebar {
+        display: none; position: fixed; left: 0; top: var(--topbar-height);
+        width: 280px; max-width: 85vw; z-index: 290;
+        box-shadow: 0 18px 40px rgba(15, 23, 42, 0.22);
+      }
+      .sidebar.open { display: block; }
+      main.content { padding: 22px 18px 64px; }
+    }
+
     .hero { margin-bottom: 22px; border-bottom: 1px solid var(--border-line); padding-bottom: 20px; }
     .eyebrow {
       font-family: var(--font-mono); font-size: 11.5px; text-transform: uppercase;
-      letter-spacing: 0.09em; color: var(--w3-green); font-weight: 700; margin-bottom: 8px;
+      letter-spacing: 0.09em; color: var(--brand); font-weight: 700; margin-bottom: 8px;
     }
     h1 {
-      font-size: clamp(1.85rem, 3.1vw, 2.45rem); margin: 0 0 10px; line-height: 1.15;
-      color: var(--fg-primary);
+      font-size: clamp(1.85rem, 3vw, 2.4rem); margin: 0 0 10px; line-height: 1.15;
+      color: var(--fg-primary); font-weight: 800;
     }
     .lead { color: var(--fg-secondary); max-width: 86ch; margin: 0 0 14px; font-size: 15px; }
     .chips { display: flex; flex-wrap: wrap; gap: 8px; }
     .chip {
       font-family: var(--font-mono); font-size: 12px; color: var(--fg-secondary);
-      background: var(--bg-card); border: 1px solid var(--border-line);
+      background: var(--bg-subtle); border: 1px solid var(--border-line);
       border-radius: 999px; padding: 4px 12px;
     }
     .chip b { color: var(--fg-primary); font-weight: 600; }
@@ -1160,6 +1312,7 @@ CSS = """
     .card {
       background: var(--bg-card); border: 1px solid var(--border-line);
       border-radius: var(--radius); padding: 15px 16px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
     }
     .card .k { font-size: 11px; color: var(--fg-muted); text-transform: uppercase; letter-spacing: .06em; font-weight: 700; }
     .card .v { font-size: 1.55rem; font-weight: 800; margin: 4px 0 3px; font-variant-numeric: tabular-nums; }
@@ -1169,12 +1322,12 @@ CSS = """
 
     .guide-strip {
       display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px;
-      background: var(--bg-card); border: 1px solid var(--border-line);
+      background: var(--bg-card-alt); border: 1px solid var(--border-line);
       border-radius: var(--radius); padding: 12px 16px; margin-bottom: 24px; font-size: 13px; color: var(--fg-secondary);
     }
     .guide-strip b { color: var(--fg-primary); }
 
-    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; margin: 14px 0 20px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; margin: 14px 0 20px; }
     .panel {
       background: var(--bg-card); border: 1px solid var(--border-line);
       border-radius: var(--radius); padding: 16px 18px; margin-bottom: 18px;
@@ -1184,30 +1337,30 @@ CSS = """
     .panel-sub { font-size: 12.5px; color: var(--fg-muted); margin: 0 0 12px; }
 
     h2 {
-      font-size: 1.42rem; font-weight: 700; margin: 44px 0 10px;
-      padding-bottom: 8px; border-bottom: 2px solid var(--border-line);
+      font-size: 1.4rem; font-weight: 700; margin: 44px 0 10px;
+      padding-bottom: 8px; border-bottom: 1px solid var(--border-line);
       display: flex; align-items: baseline; gap: 10px;
       scroll-margin-top: calc(var(--topbar-height) + 18px);
     }
-    h2 .num { font-family: var(--font-mono); color: var(--w3-green); font-size: 1rem; }
+    h2 .num { font-family: var(--font-mono); color: var(--brand); font-size: 0.95rem; font-weight: 700; }
     h3 { font-size: 1.05rem; margin: 22px 0 10px; color: var(--fg-primary); }
     .section-lead { color: var(--fg-secondary); margin: 0 0 16px; max-width: 86ch; font-size: 14.5px; }
 
     .toolbar {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
       gap: 10px; margin: 0 0 14px;
-      padding: 10px 14px; background: var(--bg-card); border: 1px solid var(--border-line);
+      padding: 10px 14px; background: var(--bg-card-alt); border: 1px solid var(--border-line);
       border-radius: 10px;
     }
     .btn-group, .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
     .mode-btn, .tab-btn {
       font-family: var(--font-body); font-size: 12.5px; font-weight: 600;
       padding: 5px 11px; border-radius: 6px; cursor: pointer;
-      background: var(--bg-card-alt); color: var(--fg-secondary);
+      background: var(--bg-surface); color: var(--fg-secondary);
       border: 1px solid var(--border-line);
     }
-    .mode-btn:hover, .tab-btn:hover { color: var(--fg-primary); border-color: var(--cyan); }
-    .mode-btn.active, .tab-btn.active { background: var(--w3-green); color: #fff; border-color: var(--w3-green); }
+    .mode-btn:hover, .tab-btn:hover { color: var(--fg-primary); border-color: var(--brand); }
+    .mode-btn.active, .tab-btn.active { background: var(--brand); color: #fff; border-color: var(--brand); }
     .engine-toggles { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12.5px; color: var(--fg-secondary); }
     .engine-toggles label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
 
@@ -1227,10 +1380,10 @@ CSS = """
     .h2h-row { display: grid; grid-template-columns: 145px 1fr 185px; align-items: center; gap: 12px; }
     @media (max-width: 720px) { .h2h-row { grid-template-columns: 110px 1fr 125px; gap: 8px; } }
     .h2h-track {
-      height: 20px; background: var(--bg-card-alt); border-radius: 5px;
+      height: 20px; background: var(--bg-subtle); border-radius: 5px;
       overflow: hidden; position: relative; border: 1px solid var(--border-subtle);
     }
-    .h2h-fill-win { height: 100%; background: linear-gradient(90deg, #04AA6D, #10b981); border-radius: 4px; }
+    .h2h-fill-win { height: 100%; background: linear-gradient(90deg, #16a34a, #10b981); border-radius: 4px; }
     .h2h-fill-lose { height: 100%; background: linear-gradient(90deg, #e11d48, #fb7185); border-radius: 4px; }
 
     /* Interactive Java 21 7-Stack Bar Chart */
@@ -1240,11 +1393,11 @@ CSS = """
     .bar-name { font-weight: 700; font-size: 13px; color: var(--fg-primary); white-space: nowrap; }
     .bar-name small { display: block; font-weight: 400; font-size: 11px; color: var(--fg-muted); }
     .bar-track {
-      height: 20px; background: var(--bg-card-alt); border-radius: 6px;
+      height: 20px; background: var(--bg-subtle); border-radius: 6px;
       overflow: hidden; border: 1px solid var(--border-subtle);
     }
     .bar-fill { height: 100%; border-radius: 5px; transition: width 0.25s ease; }
-    .fill-spid3r-aot { background: linear-gradient(90deg, #04AA6D, #10b981); }
+    .fill-spid3r-aot { background: linear-gradient(90deg, #16a34a, #10b981); }
     .fill-spid3r-vm  { background: linear-gradient(90deg, #0284c7, #38bdf8); }
     .fill-java       { background: linear-gradient(90deg, #475569, #64748b); }
     .fill-spring     { background: linear-gradient(90deg, #b45309, #d97706); }
@@ -1291,17 +1444,17 @@ CSS = """
       font-family: var(--font-mono); white-space: nowrap;
     }
     .badge.pass { background: var(--w3-green-light); color: var(--w3-green); border: 1px solid var(--w3-green-border); }
-    .badge.fail { background: rgba(251, 113, 133, 0.14); color: var(--rose); border: 1px solid rgba(251, 113, 133, 0.4); }
-    .badge.info { background: rgba(56, 189, 248, 0.14); color: var(--cyan); border: 1px solid rgba(56, 189, 248, 0.4); }
-    .badge.warn { background: rgba(251, 191, 36, 0.14); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.4); }
-    .badge.muted { background: var(--bg-card-alt); color: var(--fg-muted); border: 1px solid var(--border-line); }
+    .badge.fail { background: rgba(225, 29, 72, 0.12); color: var(--rose); border: 1px solid rgba(225, 29, 72, 0.35); }
+    .badge.info { background: rgba(2, 132, 199, 0.12); color: var(--cyan); border: 1px solid rgba(2, 132, 199, 0.35); }
+    .badge.warn { background: rgba(180, 83, 9, 0.12); color: var(--amber); border: 1px solid rgba(180, 83, 9, 0.35); }
+    .badge.muted { background: var(--bg-subtle); color: var(--fg-muted); border: 1px solid var(--border-line); }
 
-    .track { position: relative; height: 8px; width: 100%; min-width: 96px; background: var(--bg-card-alt); border-radius: 999px; overflow: hidden; }
+    .track { position: relative; height: 8px; width: 100%; min-width: 96px; background: var(--bg-subtle); border-radius: 999px; overflow: hidden; }
     .track span { position: absolute; inset: 0 auto 0 0; border-radius: 999px; background: linear-gradient(90deg, var(--w3-green), var(--cyan)); }
 
-    .chart { width: 100%; max-width: 960px; height: auto; display: block; margin: 6px auto 0; }
-    .chart-band { fill: rgba(255, 255, 255, 0.025); }
-    html[data-theme="light"] .chart-band { fill: rgba(15, 23, 42, 0.03); }
+    .chart { width: 100%; max-width: 1180px; height: auto; display: block; margin: 6px auto 0; }
+    .chart-band { fill: rgba(15, 23, 42, 0.028); }
+    html[data-theme="dark"] .chart-band { fill: rgba(255, 255, 255, 0.025); }
     .chart-label { fill: var(--fg-primary); font-family: var(--font-mono); font-size: 11.5px; font-weight: 700; }
     .chart-val { fill: var(--fg-secondary); font-family: var(--font-mono); font-size: 10.5px; }
     .chart-val .val-eng { fill: var(--fg-muted); font-weight: 600; }
@@ -1310,57 +1463,98 @@ CSS = """
     .grid { stroke: var(--border-line); stroke-width: 1; stroke-dasharray: 2 3; }
 
     .bar.aot { fill: #10b981; }
+    .bar.selfhost { fill: #14b8a6; }
     .bar.spid3r { fill: #3b82f6; }
+    .bar.rust { fill: #f97316; }
     .bar.nodejs { fill: #a855f7; }
     .bar.php { fill: #f43f5e; }
-    .bar.python { fill: #f59e0b; }
+    .bar.python { fill: #eab308; }
 
     .legend { display: flex; gap: 8px; flex-wrap: wrap; margin: 4px 0 10px; font-size: 12px; color: var(--fg-primary); }
     .legend-item {
       display: inline-flex; align-items: center; gap: 6px;
       padding: 3px 10px; border-radius: 999px;
-      background: var(--bg-card-alt); border: 1px solid var(--border-line);
+      background: var(--bg-subtle); border: 1px solid var(--border-line);
       font-weight: 600; font-size: 11.5px;
     }
     .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; flex-shrink: 0; }
     .legend .aot { background: #10b981; }
+    .legend .selfhost { background: #14b8a6; }
     .legend .spid3r { background: #3b82f6; }
+    .legend .rust { background: #f97316; }
     .legend .nodejs { background: #a855f7; }
     .legend .php { background: #f43f5e; }
-    .legend .python { background: #f59e0b; }
+    .legend .python { background: #eab308; }
+
+    /* Cross-Language Suite (behchmark-style log-scale cards & startup comparison) */
+    .lang-setup {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+      border: 1px solid var(--border-line); border-radius: var(--radius);
+      overflow: hidden; background: var(--bg-card); margin-bottom: 18px;
+    }
+    .lang-setup div { padding: 12px 15px; border-right: 1px solid var(--border-line); }
+    .lang-setup div:last-child { border-right: 0; }
+    .lang-setup dt { font-size: 10.5px; text-transform: uppercase; letter-spacing: .07em; color: var(--fg-muted); margin-bottom: 3px; font-weight: 700; }
+    .lang-setup dd { margin: 0; font-size: 13px; font-weight: 600; color: var(--fg-primary); }
+    .lang-card {
+      background: var(--bg-card); border: 1px solid var(--border-line);
+      border-radius: var(--radius); padding: 16px 20px 14px; margin-bottom: 14px;
+    }
+    .lang-cardhead { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
+    .lang-cardhead h3 { margin: 0; font-size: 1rem; }
+    .lang-axis { display: grid; grid-template-columns: 155px 1fr 112px 140px; gap: 10px; align-items: end; margin: 6px 0 4px; }
+    .lang-ticks { position: relative; height: 14px; }
+    .lang-ticks span { position: absolute; transform: translateX(-50%); font-size: 9.5px; color: var(--fg-muted); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    .lang-row { display: grid; grid-template-columns: 155px 1fr 112px 140px; align-items: center; gap: 10px; padding: 4px 0; }
+    @media (max-width: 720px) {
+      .lang-axis, .lang-row { grid-template-columns: 112px 1fr 90px; }
+      .lang-rel, .lang-axis span:last-child { display: none; }
+    }
+    .lang-name { font-size: 13px; font-weight: 600; color: var(--fg-primary); display: flex; align-items: center; gap: 7px; white-space: nowrap; }
+    .lang-dot { width: 9px; height: 9px; border-radius: 3px; flex-shrink: 0; display: inline-block; }
+    .lang-track { height: 15px; background: var(--bg-subtle); border-radius: 4px; overflow: hidden; border: 1px solid var(--border-subtle); }
+    .lang-fill { height: 100%; border-radius: 3px; min-width: 3px; }
+    .lang-val { font-family: var(--font-mono); font-size: 12px; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; color: var(--fg-primary); }
+    .lang-val small { display: block; font-size: 10px; font-weight: 400; color: var(--fg-muted); }
+    .lang-rel { font-size: 11.5px; text-align: right; white-space: nowrap; font-family: var(--font-mono); }
+    .srow { display: grid; grid-template-columns: 145px 1fr 90px; align-items: center; gap: 10px; padding: 5px 0; font-size: 13px; }
+    .srow b { font-family: var(--font-mono); font-size: 12px; text-align: right; }
+    .strack { height: 12px; background: var(--bg-subtle); border-radius: 4px; overflow: hidden; }
+    .sfill { height: 100%; border-radius: 4px; }
 
     pre {
       background: var(--bg-code); border: 1px solid var(--border-line);
       border-radius: 10px; padding: 14px 16px; overflow-x: auto;
       font-family: var(--font-mono); font-size: 12.5px; line-height: 1.6;
-      color: var(--fg-primary);
+      color: var(--fg-code);
     }
     code { font-family: var(--font-mono); font-size: 0.9em; }
-    p code, li code, td code { background: var(--bg-card-alt); border: 1px solid var(--border-subtle); border-radius: 5px; padding: 1px 5px; }
+    p code, li code, td code { background: var(--bg-subtle); border: 1px solid var(--border-subtle); border-radius: 5px; padding: 1px 5px; }
 
     .note {
-      border-left: 3px solid var(--cyan); background: var(--bg-card);
+      border-left: 3px solid var(--brand); background: var(--bg-card-alt);
       padding: 12px 16px; border-radius: 0 10px 10px 0; margin: 14px 0;
       color: var(--fg-secondary); font-size: 13.5px;
     }
     .note b, .note strong { color: var(--fg-primary); }
     details { margin: 10px 0 20px; }
     details summary {
-      cursor: pointer; font-weight: 600; font-size: 13.5px; color: var(--cyan);
-      padding: 8px 12px; background: var(--bg-card); border: 1px solid var(--border-line); border-radius: 8px;
+      cursor: pointer; font-weight: 600; font-size: 13.5px; color: var(--brand);
+      padding: 8px 12px; background: var(--bg-card-alt); border: 1px solid var(--border-line); border-radius: 8px;
     }
     ul { padding-left: 20px; }
     li { margin: 5px 0; color: var(--fg-secondary); font-size: 14px; }
     li b, li strong { color: var(--fg-primary); }
 
     footer {
-      max-width: var(--max-width); margin: 0 auto; padding: 22px 24px;
+      margin-top: 48px; padding: 22px 0 0;
       border-top: 1px solid var(--border-line);
       color: var(--fg-muted); font-size: 12.5px;
       display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between;
     }
     @media print {
-      .topbar, .btn-top, .toolbar, .tabs, .h2h-controls { display: none !important; }
+      .progress-bar-container, .topbar, .sidebar, .toc-rail, .btn-top, .toolbar, .tabs, .h2h-controls { display: none !important; }
+      .shell { display: block; }
       body { background: #fff; color: #000; }
       .card, .panel, .table-wrap { break-inside: avoid; }
     }
@@ -1370,6 +1564,266 @@ CSS = """
 # ---------------------------------------------------------------------------
 # Section Renderers
 # ---------------------------------------------------------------------------
+
+
+def _render_languages_section(languages_suite, sec_num="02"):
+    """Render interleaved Cross-Language Suite (`behchmark`-style log-scale cards, startup & JIT delta)."""
+    if not languages_suite or not languages_suite.get("bench"):
+        return "", "null"
+
+    meta = languages_suite.get("meta") or {}
+    vers = meta.get("versions") or {}
+    bench = languages_suite["bench"]
+    order = [rt for rt in (languages_suite.get("runtime_order") or [])]
+    labels = languages_suite.get("runtime_labels") or {}
+    colors = {
+        "spid3r_aot": "#10b981",
+        "selfhost_aot": "#14b8a6",
+        "spid3r_vm": "#3b82f6",
+        "spid3r_vm_off": "#64748b",
+        "spid3r_tree": "#6366f1",
+        "rust": "#f97316",
+        "nodejs": "#a855f7",
+        "php": "#f43f5e",
+        "python": "#eab308",
+    }
+
+    def _ms_val(bkey, rt, mode="work"):
+        e = ((bench.get(bkey) or {}).get("langs") or {}).get(rt) or {}
+        if bkey == "hello-world":
+            m = e.get("wall") or {}
+        else:
+            m = e.get(mode) or e.get("wall") or {}
+        return m.get("median")
+
+    # Dynamic verdict cards from measured data
+    lp_vm = _ms_val("loops", "spid3r_vm")
+    lp_py = _ms_val("loops", "python")
+    lp_rs = _ms_val("loops", "rust")
+    fib_vm = _ms_val("fibonacci", "spid3r_vm")
+    fib_off = _ms_val("fibonacci", "spid3r_vm_off")
+    lev_vm = _ms_val("levenshtein", "spid3r_vm")
+    lev_off = _ms_val("levenshtein", "spid3r_vm_off")
+    lev_py = _ms_val("levenshtein", "python")
+    st_sum = languages_suite.get("startup_summary_ms") or {}
+    st_vm = st_sum.get("spid3r_vm")
+    st_py = st_sum.get("python")
+
+    v_cards = []
+    if lp_vm and lp_py and lp_vm > 0:
+        v_cards.append(
+            f'<div class="card"><div class="k">100M Loops vs Python</div>'
+            f'<div class="v green">{lp_py / lp_vm:.1f}&times; faster</div>'
+            f'<div class="n">Spid3r VM {fmt_ms(lp_vm)} ms vs Python {fmt_ms(lp_py)} ms</div></div>'
+        )
+    if lev_vm and lev_py and lev_vm > 0:
+        v_cards.append(
+            f'<div class="card"><div class="k">Levenshtein vs Python</div>'
+            f'<div class="v green">{lev_py / lev_vm:.1f}&times; faster</div>'
+            f'<div class="n">Spid3r VM (JIT) {fmt_ms(lev_vm)} ms vs Python {fmt_ms(lev_py)} ms</div></div>'
+        )
+    if fib_vm and fib_off and fib_vm > 0:
+        v_cards.append(
+            f'<div class="card"><div class="k">JIT Auto vs Tier-0</div>'
+            f'<div class="v cyan">{fib_off / fib_vm:.1f}&times; (fib)</div>'
+            f'<div class="n"><code>--jit=auto</code> {fmt_ms(fib_vm)} ms vs <code>--jit=off</code> {fmt_ms(fib_off)} ms</div></div>'
+        )
+    if st_vm is not None and st_py:
+        v_cards.append(
+            f'<div class="card"><div class="k">Startup vs Python</div>'
+            f'<div class="v green">{st_py / max(0.1, st_vm):.1f}&times; faster</div>'
+            f'<div class="n">Spid3r VM {st_vm:.1f} ms vs Python {st_py:.1f} ms</div></div>'
+        )
+
+    # Full cross-language matrix table rows
+    rt_cols = [rt for rt in order if any(rt in (bench[b]["langs"] or {}) and "work" in (bench[b]["langs"][rt] or {}) for b in bench)]
+    score_trs = []
+    jit_rows_html = []
+    for bkey in ("hello-world", "fibonacci", "loops", "levenshtein"):
+        if bkey not in bench:
+            continue
+        b = bench[bkey]
+        langs = b.get("langs") or {}
+        metric = "wall" if bkey == "hello-world" else "work"
+        vm_v = ((langs.get("spid3r_vm") or {}).get(metric) or {}).get("median")
+        cells = []
+        for rt in rt_cols:
+            e = langs.get(rt) or {}
+            mv = (e.get(metric) or {}).get("median")
+            if mv is None:
+                cells.append('<td class="mono dim">&mdash;</td>')
+            else:
+                rss = e.get("peak_rss_mib")
+                rss_s = f'<small class="dim">{rss:.1f} MiB</small>' if rss is not None else ""
+                cells.append(f'<td class="mono">{fmt_ms(mv)}&nbsp;ms{rss_s}</td>')
+        py_v = ((langs.get("python") or {}).get(metric) or {}).get("median")
+        ph_v = ((langs.get("php") or {}).get(metric) or {}).get("median")
+        vs_py = (
+            f'<span class="badge {"pass" if py_v >= vm_v else "fail"}">'
+            f'{(py_v / vm_v):.1f}&times; {"faster" if py_v >= vm_v else "slower"}</span>'
+            if (vm_v and py_v and vm_v > 0)
+            else '<span class="dim">&mdash;</span>'
+        )
+        if py_v and vm_v and vm_v > py_v:
+            vs_py = f'<span class="badge fail">{(vm_v / py_v):.1f}&times; slower</span>'
+        vs_ph = (
+            f'<span class="badge {"pass" if ph_v >= vm_v else "fail"}">'
+            f'{(ph_v / vm_v):.1f}&times; {"faster" if ph_v >= vm_v else "slower"}</span>'
+            if (vm_v and ph_v and vm_v > 0)
+            else '<span class="dim">&mdash;</span>'
+        )
+        if ph_v and vm_v and vm_v > ph_v:
+            vs_ph = f'<span class="badge fail">{(vm_v / ph_v):.1f}&times; slower</span>'
+        score_trs.append(
+            f'<tr><td class="name">{esc(b["label"])}<small>{esc(b["workload"])} &middot; <code>{esc(b.get("expected_result", ""))}</code></small></td>'
+            f'{"".join(cells)}<td>{vs_py}</td><td>{vs_ph}</td></tr>'
+        )
+
+        # JIT comparison table row (skip hello-world where JIT doesn't fire)
+        if bkey != "hello-world":
+            j_auto = ((langs.get("spid3r_vm") or {}).get("work") or {}).get("median")
+            j_off = ((langs.get("spid3r_vm_off") or {}).get("work") or {}).get("median")
+            j_aot = ((langs.get("spid3r_aot") or {}).get("work") or {}).get("median")
+            j_sh = ((langs.get("selfhost_aot") or {}).get("work") or {}).get("median")
+            if j_auto and j_off:
+                if j_off >= j_auto:
+                    eff = f'<span class="badge pass">{j_off / j_auto:.2f}&times; faster with JIT</span>'
+                else:
+                    eff = f'<span class="badge warn">{j_auto / j_off:.2f}&times; faster without JIT</span>'
+            else:
+                eff = "&mdash;"
+            jit_rows_html.append(
+                f'<tr><td class="name">{esc(b["label"])}<small>{esc(b["workload"])}</small></td>'
+                f'<td class="mono">{fmt_ms(j_aot) if j_aot else "&mdash;"} ms</td>'
+                f'<td class="mono">{fmt_ms(j_sh) if j_sh else "&mdash;"} ms</td>'
+                f'<td class="mono"><b>{fmt_ms(j_auto)} ms</b></td>'
+                f'<td class="mono">{fmt_ms(j_off)} ms</td>'
+                f'<td>{eff}</td></tr>'
+            )
+
+    # Startup bars (`wall - work`)
+    s_max = max(st_sum.values()) if st_sum else 1.0
+    startup_bars_html = []
+    for rt in order:
+        if rt not in st_sum:
+            continue
+        sv = st_sum[rt]
+        pct = max(2.0, (sv / s_max) * 100.0) if s_max > 0 else 2.0
+        col = colors.get(rt, "#64748b")
+        startup_bars_html.append(
+            f'<div class="srow"><span>{esc(labels.get(rt, rt))}</span>'
+            f'<div class="strack"><div class="sfill" style="width:{pct:.1f}%;background:{col}"></div></div>'
+            f'<b>{sv:.1f} ms</b></div>'
+        )
+
+    # Levenshtein 4-variant diagnostic strip if measured
+    lev_diag = languages_suite.get("lev_variants_lev20") or {}
+    diag_html = ""
+    if lev_diag and "baseline" in lev_diag:
+        base_d = lev_diag["baseline"]["work_ms"]
+        diag_rows = []
+        diag_labels = {
+            "baseline": ("0 &middot; Baseline", "<code>s[i]</code> string index + <code>min3()</code> call"),
+            "inline_min": ("1 &middot; Inline min", "Inlined 3-way min in loop body"),
+            "char_codes": ("2 &middot; Char codes", "Precomputed integer <code>ord(s[i])</code> list"),
+            "char_codes_inline": ("3 &middot; Codes + Inline", "Char-code list + inlined min"),
+        }
+        for dk, (dlbl, ddesc) in diag_labels.items():
+            if dk not in lev_diag:
+                continue
+            dv = lev_diag[dk]["work_ms"]
+            sp = base_d / dv if dv > 0 else 1.0
+            diag_rows.append(
+                f'<tr><td class="name">{dlbl}<small>{ddesc}</small></td>'
+                f'<td class="mono">{dv:.2f} ms</td>'
+                f'<td class="mono"><span class="badge {"pass" if sp >= 1.05 else "muted"}">{sp:.2f}&times;</span></td></tr>'
+            )
+        diag_html = f"""
+      <div class="panel">
+        <h3 style="margin-top:0;">Levenshtein Micro-Kernel Isolation (20-word VM JIT)</h3>
+        <p class="panel-sub">Isolating character-code precomputation vs helper call inlining on identical input.</p>
+        <div class="table-wrap" style="margin-bottom:0;">
+          <table>
+            <thead><tr><th>Variant</th><th>Work Time</th><th>Speedup vs Baseline</th></tr></thead>
+            <tbody>{''.join(diag_rows)}</tbody>
+          </table>
+        </div>
+      </div>"""
+
+    ver_parts = [v for v in (vers.get("spid3r"), vers.get("selfhost"), vers.get("rust"), vers.get("nodejs"), vers.get("php"), vers.get("python")) if v]
+    lang_json = json.dumps(languages_suite).replace("</", "<\\/")
+
+    html = f"""
+    <!-- SECTION {sec_num}: INTERLEAVED CROSS-LANGUAGE BENCHMARK SUITE -->
+    <h2 id="sec-languages"><span class="num">{sec_num}</span>Cross-Language Languages Suite (Spid3r, Self-Host, Rust, Node, PHP, Python)</h2>
+    <p class="section-lead">
+      Controlled interleaved multi-language benchmarks from <code>benchmarks/{{spid3r/languages,rust,nodejs,php,python}}/</code>
+      (<code>benchmarks/json/languages-suite.json</code>). Every runtime executes the identical algorithm, undergoes a
+      warmup pass, runs interleaved rounds to normalize thermal/OS drift, and passes a strict cross-language
+      <code>RESULT=</code> checksum gate.
+    </p>
+
+    <dl class="lang-setup">
+      <div><dt>Host Machine</dt><dd>{esc(meta.get('cpu', 'unknown'))} ({meta.get('cores', '?')} threads)</dd></div>
+      <div><dt>OS Platform</dt><dd>{esc(meta.get('os', 'unknown'))}</dd></div>
+      <div><dt>Toolchains</dt><dd>{esc(' · '.join(ver_parts[:4]))}</dd></div>
+      <div><dt>Script Peers &amp; Input</dt><dd>{esc(' · '.join(ver_parts[4:]))} &middot; <code>{esc(meta.get('lev_input', ''))}</code></dd></div>
+    </dl>
+
+    <div class="cards">{''.join(v_cards)}</div>
+
+    <div class="toolbar">
+      <div class="btn-group" id="langMetricGroup">
+        <button type="button" class="mode-btn active" data-lmetric="work">In-Process Work Time (WORK_NS, ms)</button>
+        <button type="button" class="mode-btn" data-lmetric="wall">External Wall Clock (incl. Startup &amp; JIT, ms)</button>
+      </div>
+      <span class="dim">Ratios compare every runtime against <b>Spid3r VM (--jit=auto)</b> &middot; Log scale</span>
+    </div>
+
+    <div id="langCards"></div>
+
+    <h3>{sec_num}.1 Cross-Language Scorecard &amp; Peak RSS</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Benchmark (<code>RESULT</code>)</th>
+            {''.join(f'<th>{esc(labels.get(rt, rt))}</th>' for rt in rt_cols)}
+            <th>VM vs Python</th>
+            <th>VM vs PHP</th>
+          </tr>
+        </thead>
+        <tbody>{''.join(score_trs)}</tbody>
+      </table>
+    </div>
+
+    <div class="grid-2">
+      <div class="panel">
+        <h3 style="margin-top:0;">Process Startup &amp; Compile Cost (<code>wall &minus; work</code>)</h3>
+        <p class="panel-sub">Median per-process launch/parse/compile overhead across compute benchmarks.</p>
+        {''.join(startup_bars_html)}
+      </div>
+      {diag_html if diag_html else ''}
+    </div>
+
+    <h3>{sec_num}.2 Stage-0 AOT, Self-Host AOT &amp; Tier-1 JIT Auto vs Tier-0 Delta</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Benchmark</th>
+            <th>Spid3r AOT (Stage 0)</th>
+            <th>Self-Host AOT (Stage 1)</th>
+            <th>Spid3r VM (<code>--jit=auto</code>)</th>
+            <th>Spid3r VM (<code>--jit=off</code>)</th>
+            <th>Tier-1 JIT Impact</th>
+          </tr>
+        </thead>
+        <tbody>{''.join(jit_rows_html)}</tbody>
+      </table>
+    </div>
+"""
+    return html, lang_json
 
 
 def _render_java_docker_section(sec_num, final_data, cgroup_data, soak_data, r0_data, r2_data):
@@ -2429,16 +2883,21 @@ def render(
     latest_selfhost=None,
     budgets=None,
     jit_suite=None,
+    languages_suite=None,
 ):
     st = data["startup"]
     adj = data["adj"]
     vm = data["vm"]
     aot = data.get("aot") or {}
+    selfhost = data.get("selfhost") or {}
+    rust = data.get("rust") or {}
     tree = data["tree"]
     nodejs = data.get("nodejs") or {}
     php = data.get("php") or {}
     py = data.get("python") or {}
     has_aot = bool(aot)
+    has_selfhost = bool(selfhost)
+    has_rust = bool(rust)
     has_node = bool(nodejs)
     has_php = bool(php)
 
@@ -2471,8 +2930,10 @@ def render(
         "startup": st,
         "wall": {
             "aot": aot,
+            "selfhost": selfhost,
             "vm": vm,
             "tree": tree,
+            "rust": rust,
             "nodejs": nodejs,
             "php": php,
             "python": py,
@@ -2488,6 +2949,10 @@ def render(
         vals = {"vm": adj["vm"][s]}
         if s in aot:
             vals["aot"] = adj["aot"][s]
+        if s in selfhost:
+            vals["selfhost"] = adj["selfhost"][s]
+        if s in rust:
+            vals["rust"] = adj["rust"][s]
         if s in nodejs:
             vals["nodejs"] = adj["nodejs"][s]
         if s in php:
@@ -2499,7 +2964,11 @@ def render(
     series = []
     if has_aot:
         series.append(("aot", "Spid3r AOT (YamLLVM)", "AOT", "aot"))
+    if has_selfhost:
+        series.append(("selfhost", "Self-Host AOT (spid3r-self)", "Self-Host", "selfhost"))
     series.append(("vm", "Spid3r VM (spvm)", "VM", "spid3r"))
+    if has_rust:
+        series.append(("rust", "Rust (-O3)", "Rust", "rust"))
     if has_node:
         series.append(("nodejs", f"Node.js {data.get('node_version', '')}".strip(), "Node", "nodejs"))
     if has_php:
@@ -2527,18 +2996,22 @@ def render(
     table_rows = []
     for s in order:
         vm_ms = adj["vm"][s]
-        aot_ms = adj.get("aot", {}).get(s)
+        aot_ms = (adj.get("aot") or {}).get(s)
+        sh_ms = (adj.get("selfhost") or {}).get(s)
         tr_ms = adj["tree"][s]
-        nd_ms = adj.get("nodejs", {}).get(s)
-        ph_ms = adj.get("php", {}).get(s)
-        py_ms = adj.get("python", {}).get(s)
+        rs_ms = (adj.get("rust") or {}).get(s)
+        nd_ms = (adj.get("nodejs") or {}).get(s)
+        ph_ms = (adj.get("php") or {}).get(s)
+        py_ms = (adj.get("python") or {}).get(s)
         ratio_php = (vm_ms / ph_ms) if (ph_ms and ph_ms > 0.5) else None
         table_rows.append(
             f"""<tr data-bench="{esc(s)}">
           <td class="name">{names.get(s, s)}<small>{descs.get(s, '')}</small></td>
           <td class="mono col-aot">{fmt_ms_cell(aot_ms)}</td>
+          <td class="mono col-selfhost">{fmt_ms_cell(sh_ms)}</td>
           <td class="mono col-vm">{fmt_ms_cell(vm_ms)}</td>
           <td class="mono col-tree">{fmt_ms_cell(tr_ms)}</td>
+          <td class="mono col-rust">{fmt_ms_cell(rs_ms)}</td>
           <td class="mono col-nodejs">{fmt_ms_cell(nd_ms)}</td>
           <td class="mono col-php">{fmt_ms_cell(ph_ms)}</td>
           <td class="mono col-python">{fmt_ms_cell(py_ms)}</td>
@@ -2549,6 +3022,10 @@ def render(
     startup_chips = [f"Spid3r CLI: <b>{vm_cold_ms:.1f} ms</b>"]
     if aot_cold_ms is not None:
         startup_chips.append(f"Spid3r AOT empty: <b>{aot_cold_ms:.1f} ms</b>")
+    if "selfhost" in st:
+        startup_chips.append(f"Self-Host empty: <b>{st['selfhost']:.1f} ms</b>")
+    if "rust" in st:
+        startup_chips.append(f"Rust (-O3): <b>{st['rust']:.1f} ms</b>")
     if "nodejs" in st:
         startup_chips.append(f"Node {esc(data.get('node_version', ''))}: <b>{st['nodejs']:.1f} ms</b>")
     if "php" in st:
@@ -2556,21 +3033,37 @@ def render(
     if "python" in st:
         startup_chips.append(f"Python {esc(data['host']['python'])}: <b>{st['python']:.1f} ms</b>")
 
-    java_html, java_json = _render_java_docker_section("02", final_docker, cgroup_docker, soak_docker, r0_docker, r2_docker)
+    sec_cursor = 2
+    languages_html, languages_json = _render_languages_section(languages_suite, f"{sec_cursor:02d}")
+    if languages_html:
+        sec_cursor += 1
+    java_num = f"{sec_cursor:02d}"
+    java_html, java_json = _render_java_docker_section(java_num, final_docker, cgroup_docker, soak_docker, r0_docker, r2_docker)
+    if java_html:
+        sec_cursor += 1
+    stdlib_num = f"{sec_cursor - 1:02d}b" if java_html else f"{sec_cursor:02d}"
     stdlib_docker_doc = _load_stdlib_docker_data()
-    stdlib_docker_html = _render_stdlib_docker_section("02b" if java_html else "02", stdlib_docker_doc)
-    jit_html = _render_jit_section(jit_suite, "03" if java_html else "02")
-    idx_base = 3 if java_html else 2
+    stdlib_docker_html = _render_stdlib_docker_section(stdlib_num, stdlib_docker_doc)
+    jit_num = f"{sec_cursor:02d}"
+    jit_html = _render_jit_section(jit_suite, jit_num)
     if jit_html:
-        idx_base += 1
+        sec_cursor += 1
+    idx_base = sec_cursor
     p1_html = _render_compute_section(ref_p1, latest_compute, f"{idx_base:02d}")
     p2_html = _render_selfhost_section(ref_p2, latest_selfhost, f"{idx_base + 1:02d}")
     foot_html = _render_footprint_section(budgets, data, f"{idx_base + 2:02d}")
     score_html = _render_scorecard_section(ref_p1, ref_p2, latest_compute, f"{idx_base + 3:02d}")
     method_num = f"{idx_base + 4:02d}"
 
-    java_nav = '<a href="#sec-java-docker" class="nav-tab">vs Java 21</a>' if java_html else ""
-    stdlib_nav = '<a href="#sec-stdlib-docker" class="nav-tab">Full-Stack DB</a>' if stdlib_docker_html else ""
+    lang_nav = f'<li><a href="#sec-languages" class="nav-link"><span class="nav-num">02</span>Languages Suite</a></li>' if languages_html else ""
+    java_nav = f'<li><a href="#sec-java-docker" class="nav-link"><span class="nav-num">{java_num}</span>vs Java 21 Docker</a></li>' if java_html else ""
+    stdlib_nav = f'<li><a href="#sec-stdlib-docker" class="nav-link"><span class="nav-num">{stdlib_num}</span>Full-Stack DB</a></li>' if stdlib_docker_html else ""
+    jit_nav = f'<li><a href="#sec-jit" class="nav-link"><span class="nav-num">{jit_num}</span>Tier-1 ORC JIT</a></li>' if jit_html else ""
+    lang_artifact_row = (
+        '          <tr><td class="mono"><a href="../../benchmarks/json/languages-suite.json">benchmarks/json/languages-suite.json</a></td><td>Controlled interleaved Cross-Language Suite (Hello World, Fibonacci, 100M Loops, Levenshtein) across Spid3r AOT, Self-Host AOT, Spid3r VM (JIT/Tier-0), Tree, Rust, Node.js, PHP, and Python</td></tr>\n'
+        if languages_html
+        else ""
+    )
     stdlib_artifact_rows = (
         '          <tr><td class="mono"><a href="../../benchmarks/json/stdlib-docker-latest.json">benchmarks/json/stdlib-docker-latest.json</a></td><td>Consolidated Real-Server Stdlib Lab (39/39 PASS), 100/100 Suitability Scorecard, and 5-runtime HTTP+Postgres 16+JSON+Gzip Docker benchmark</td></tr>\n'
         if stdlib_docker_html
@@ -2612,19 +3105,22 @@ def render(
       </div>"""
 
     return f"""<!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Spid3r Benchmarks &amp; Statistical Performance Report</title>
   <meta name="description" content="Reproducible, checksum-verified benchmark and statistical visualization report for Spid3r across YamLLVM AOT, spvm bytecode VM + Tier-1 ORC v2 LLJIT, AST oracle, Java 21, Node.js, PHP, Python, and Rust.">
   <link rel="icon" type="image/png" href="../../src/assets/spid3r.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700;800&family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
   <script>
     (function () {{
       var t = null;
-      try {{ t = localStorage.getItem('spid3r-dev-theme'); }} catch (_) {{ }}
+      try {{ t = localStorage.getItem('spid3r-developers-theme'); }} catch (_) {{ }}
       if (!t) {{
-        t = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+        t = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
       }}
       document.documentElement.setAttribute('data-theme', t);
     }})();
@@ -2632,29 +3128,60 @@ def render(
   <style>{CSS}</style>
 </head>
 <body>
+  <div class="progress-bar-container"><div class="progress-bar" id="progressBar"></div></div>
+
   <header class="topbar">
-    <a href="doc.html" class="brand">
-      <img src="../../src/assets/spid3r.png" alt="Spid3r Logo">
-      <div>Spid<span class="accent">3</span>r <span class="sub">Benchmarks</span></div>
-      <span class="chip" data-spid3r-version="v" style="padding:2px 9px;font-size:11px;">v1.7.1</span>
-    </a>
-    <nav class="topbar-nav">
-      <a href="#sec-micro" class="nav-tab">Head-to-Head</a>
-      {java_nav}
-      {stdlib_nav}
-      <a href="#sec-jit" class="nav-tab">Tier-1 JIT</a>
-      <a href="#sec-compute" class="nav-tab">Compute Stats</a>
-      <a href="#sec-selfhost" class="nav-tab">Self-Host</a>
-      <a href="#sec-footprint" class="nav-tab">Footprint</a>
-      <a href="#sec-scorecard" class="nav-tab">Scorecard</a>
-      <a href="#sec-method" class="nav-tab">Methodology</a>
-      <a href="doc.html" class="nav-tab">Docs</a>
-      <a href="playground.html" target="_blank" class="nav-tab">Playground</a>
+    <div class="topbar-left">
+      <button class="menu-toggle" id="menuToggle" type="button" aria-label="Toggle Sections Menu">&#9776; Sections</button>
+      <a href="developers.html" class="brand">
+        <img src="../../src/assets/spid3r.png" alt="Spid3r Logo">
+        <span>Spid<span class="accent">3</span>r</span>
+        <span class="sub">Benchmarks</span>
+      </a>
+      <span class="pill pill-brand" data-spid3r-version="v">v1.7.1</span>
+    </div>
+    <nav class="topbar-center" aria-label="Top Navigation">
+      <a href="developers.html" class="top-link">Developers</a>
+      <a href="doc.html" class="top-link">Docs</a>
+      <a href="benchmark.html" class="top-link is-active">Benchmarks</a>
+      <a href="package.html" class="top-link">Packages</a>
+      <a href="playground.html" target="_blank" class="top-link">Playground</a>
     </nav>
-    <button class="btn-top" id="themeBtn" title="Toggle Light/Dark Theme">&#127769;</button>
+    <div class="topbar-right">
+      <button class="btn-top" id="themeBtn" type="button" title="Toggle Light/Dark Theme">&#9788; / &#9790; Theme</button>
+    </div>
   </header>
 
-  <main>
+  <div class="shell">
+    <nav class="sidebar" id="sidebar" aria-label="Benchmark Sections">
+      <div class="nav-group">
+        <div class="nav-group-label">Benchmark Report</div>
+        <ul class="nav-list">
+          <li><a href="#sec-micro" class="nav-link active"><span class="nav-num">01</span>Head-to-Head</a></li>
+          {lang_nav}
+          {java_nav}
+          {stdlib_nav}
+          {jit_nav}
+          <li><a href="#sec-compute" class="nav-link"><span class="nav-num">{idx_base:02d}</span>Compute Stats</a></li>
+          <li><a href="#sec-selfhost" class="nav-link"><span class="nav-num">{idx_base + 1:02d}</span>Self-Host Compiler</a></li>
+          <li><a href="#sec-footprint" class="nav-link"><span class="nav-num">{idx_base + 2:02d}</span>Footprint &amp; RAM</a></li>
+          <li><a href="#sec-scorecard" class="nav-link"><span class="nav-num">{idx_base + 3:02d}</span>Scorecard</a></li>
+          <li><a href="#sec-method" class="nav-link"><span class="nav-num">{method_num}</span>Methodology</a></li>
+        </ul>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-label">Documentation</div>
+        <ul class="nav-list">
+          <li><a href="developers.html" class="nav-link">Developer Guide</a></li>
+          <li><a href="doc.html" class="nav-link">Reference Manual</a></li>
+          <li><a href="package.html" class="nav-link">Package Registry</a></li>
+          <li><a href="playground.html" target="_blank" class="nav-link">WASM Playground</a></li>
+          <li><a href="../../benchmarks/README.md" class="nav-link">Benchmarks README</a></li>
+        </ul>
+      </div>
+    </nav>
+
+    <main class="content" id="mainContent">
     <div class="hero">
       <div class="eyebrow">Checksum-Verified &middot; Zero Simulated Values &middot; Developer &amp; Researcher Benchmark Report</div>
       <h1>Spid3r Head-to-Head Performance &amp; Statistical Report</h1>
@@ -2700,8 +3227,9 @@ def render(
     <!-- SECTION 01: INTERACTIVE HEAD-TO-HEAD & MICRO-SUITE -->
     <h2 id="sec-micro"><span class="num">01</span>Interactive Head-to-Head Comparator &amp; Micro-Suite</h2>
     <p class="section-lead">
-      Measured fresh from <code>benchmarks/{{spid3r,nodejs,php,python}}/</code> (best of {data['runs']['spid3r']} fresh
-      processes for Spid3r, best of {data['runs']['other']} for peers; <code>benchmarks/json/micro-suite.json</code>).
+      Measured fresh from <code>benchmarks/{{spid3r,rust,nodejs,php,python}}/</code> plus Stage-1 <code>spid3r-self</code>
+      AOT binaries (best of {data['runs']['spid3r']} fresh processes for Spid3r/Self-Host, best of {data['runs']['other']}
+      for Rust/Node/PHP/Python; <code>benchmarks/json/micro-suite.json</code>).
       Measured process startup: {' &middot; '.join(startup_chips)}.
     </p>
 
@@ -2714,8 +3242,10 @@ def render(
         <label class="dim">Subject:</label>
         <select id="h2hLeft" class="h2h-select">
           <option value="aot" selected>Spid3r AOT (YamLLVM)</option>
+          <option value="selfhost">Self-Host AOT (spid3r-self)</option>
           <option value="vm">Spid3r VM (spvm)</option>
           <option value="tree">Spid3r Tree Oracle</option>
+          <option value="rust">Rust (-O3)</option>
           <option value="nodejs">Node.js (V8)</option>
           <option value="php">PHP</option>
           <option value="python">Python</option>
@@ -2723,18 +3253,20 @@ def render(
         <label class="dim">vs Baseline:</label>
         <select id="h2hRight" class="h2h-select">
           <option value="nodejs" selected>Node.js (V8)</option>
+          <option value="rust">Rust (-O3)</option>
           <option value="php">PHP</option>
           <option value="python">Python</option>
           <option value="vm">Spid3r VM (spvm)</option>
+          <option value="selfhost">Self-Host AOT (spid3r-self)</option>
           <option value="aot">Spid3r AOT (YamLLVM)</option>
           <option value="tree">Spid3r Tree Oracle</option>
         </select>
         <div class="btn-group" id="h2hPresets">
           <button type="button" class="mode-btn active" data-l="aot" data-r="nodejs">AOT vs Node</button>
+          <button type="button" class="mode-btn" data-l="aot" data-r="rust">AOT vs Rust</button>
+          <button type="button" class="mode-btn" data-l="selfhost" data-r="aot">Self-Host vs AOT</button>
           <button type="button" class="mode-btn" data-l="aot" data-r="python">AOT vs Python</button>
-          <button type="button" class="mode-btn" data-l="aot" data-r="vm">AOT vs VM</button>
           <button type="button" class="mode-btn" data-l="vm" data-r="php">VM vs PHP</button>
-          <button type="button" class="mode-btn" data-l="vm" data-r="python">VM vs Python</button>
         </div>
       </div>
       <div class="h2h-summary" id="h2hSummary"></div>
@@ -2759,8 +3291,10 @@ def render(
       </div>
       <div class="engine-toggles">
         <label><input type="checkbox" data-col="col-aot" checked> Spid3r AOT</label>
+        <label><input type="checkbox" data-col="col-selfhost" checked> Self-Host AOT</label>
         <label><input type="checkbox" data-col="col-vm" checked> Spid3r VM</label>
         <label><input type="checkbox" data-col="col-tree" checked> Spid3r Tree</label>
+        <label><input type="checkbox" data-col="col-rust" checked> Rust (-O3)</label>
         <label><input type="checkbox" data-col="col-nodejs" checked> Node.js</label>
         <label><input type="checkbox" data-col="col-php" checked> PHP</label>
         <label><input type="checkbox" data-col="col-python" checked> Python</label>
@@ -2773,8 +3307,10 @@ def render(
           <tr>
             <th>Workload</th>
             <th class="col-aot">Spid3r AOT</th>
+            <th class="col-selfhost">Self-Host AOT</th>
             <th class="col-vm">Spid3r VM</th>
             <th class="col-tree">Spid3r Tree</th>
+            <th class="col-rust">Rust (-O3)</th>
             <th class="col-nodejs">Node.js</th>
             <th class="col-php">PHP {esc(data.get('php_version', ''))}</th>
             <th class="col-python">Python {esc(data['host']['python'])}</th>
@@ -2809,6 +3345,7 @@ def render(
       </div>
     </details>
 
+    {languages_html}
     {java_html}
     {stdlib_docker_html}
     {jit_html}
@@ -2848,7 +3385,7 @@ def render(
         </thead>
         <tbody>
           <tr><td class="mono"><a href="../../benchmarks/json/micro-suite.json">benchmarks/json/micro-suite.json</a></td><td>Freshly measured micro-suite wall/adjusted ms, startup MADs, and perf gates</td></tr>
-          <tr><td class="mono"><a href="../../benchmarks/json/jit-suite.json">benchmarks/json/jit-suite.json</a></td><td>Freshly measured Tier-0 vs Tier-1 ORC v2 LLJIT (<code>--jit=auto|eager</code>) vs YamLLVM AOT speedups</td></tr>
+{lang_artifact_row}          <tr><td class="mono"><a href="../../benchmarks/json/jit-suite.json">benchmarks/json/jit-suite.json</a></td><td>Freshly measured Tier-0 vs Tier-1 ORC v2 LLJIT (<code>--jit=auto|eager</code>) vs YamLLVM AOT speedups</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/compute-baseline.json">benchmarks/json/compute-baseline.json</a></td><td>Frozen Phase 11 P-1 3-way compute baseline (VM, AOT, Node, Rust)</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/compute-latest.json">benchmarks/json/compute-latest.json</a></td><td>Latest Phase 0 compute snapshot with median, &plusmn;MAD%, and 2-pass agreement</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/selfhost-baseline.json">benchmarks/json/selfhost-baseline.json</a></td><td>Frozen Phase 11 P-2 Stage-0 vs Stage-1 self-host compiler throughput &amp; Tier-A floors</td></tr>
@@ -2864,17 +3401,23 @@ def render(
     <h3>Reproduce Locally</h3>
     <pre>cargo build --release --features native
 ./target/release/spid3r bench --gate --compare --runs 5
-python tools/bench/bench_report.py
+python benchmarks/run.py --all
 python tools/bench/bench_report.py --verify-sync{java_repro}</pre>
-  </main>
+      <footer>
+        <span>Generated by <code>tools/bench/bench_report.py</code> &middot; {esc(data['generated'])}</span>
+        <span><a href="developers.html">Developers</a> &middot; <a href="doc.html">Docs</a> &middot; <a href="package.html">Packages</a> &middot; <a href="playground.html">Playground</a> &middot; <a href="../../benchmarks/README.md">Benchmarks README</a> &middot; Developed by <a href="https://inside.ansnew.com/" target="_blank" rel="noopener noreferrer">ANSNEW TECH.</a></span>
+      </footer>
+    </main>
 
-  <footer>
-    <span>Generated by <code>tools/bench/bench_report.py</code> &middot; {esc(data['generated'])}</span>
-    <span><a href="doc.html">Documentation</a> &middot; <a href="playground.html">Playground</a> &middot; <a href="../../benchmarks/README.md">Benchmarks README</a> &middot; Developed by <a href="https://inside.ansnew.com/" target="_blank" rel="noopener noreferrer">ANSNEW TECH.</a></span>
-  </footer>
+    <aside class="toc-rail" aria-label="On This Page">
+      <div class="toc-title">On This Page</div>
+      <ul class="toc-list" id="tocList"></ul>
+    </aside>
+  </div>
 
   <script id="bench-data" type="application/json">{micro_json}</script>
   <script id="java-bench-data" type="application/json">{java_json}</script>
+  <script id="languages-bench-data" type="application/json">{languages_json}</script>
   <script src="version.js"></script>
   <script>
     (function () {{
@@ -2884,17 +3427,68 @@ python tools/bench/bench_report.py --verify-sync{java_repro}</pre>
         themeBtn.addEventListener('click', function () {{
           var next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
           root.setAttribute('data-theme', next);
-          try {{ localStorage.setItem('spid3r-dev-theme', next); }} catch (_) {{ }}
+          try {{ localStorage.setItem('spid3r-developers-theme', next); }} catch (_) {{ }}
         }});
       }}
+
+      // Mobile sidebar toggle
+      var menuBtn = document.getElementById('menuToggle');
+      var sidebarEl = document.getElementById('sidebar');
+      if (menuBtn && sidebarEl) {{
+        menuBtn.addEventListener('click', function () {{ sidebarEl.classList.toggle('open'); }});
+        sidebarEl.querySelectorAll('a').forEach(function (a) {{
+          a.addEventListener('click', function () {{ sidebarEl.classList.remove('open'); }});
+        }});
+      }}
+
+      // Dynamic Right-Rail TOC & Scroll Spy + Progress Bar
+      var mainEl = document.getElementById('mainContent');
+      var tocList = document.getElementById('tocList');
+      var progBar = document.getElementById('progressBar');
+      var headings = mainEl ? Array.prototype.slice.call(mainEl.querySelectorAll('h2[id]')) : [];
+      if (tocList && headings.length) {{
+        tocList.innerHTML = '';
+        headings.forEach(function (h) {{
+          var li = document.createElement('li');
+          var a = document.createElement('a');
+          a.setAttribute('href', '#' + h.id);
+          a.className = 'toc-link';
+          a.setAttribute('data-toc', h.id);
+          a.textContent = h.textContent.trim();
+          li.appendChild(a);
+          tocList.appendChild(li);
+        }});
+      }}
+      function updateScrollUI() {{
+        var docH = document.documentElement.scrollHeight - window.innerHeight;
+        if (progBar && docH > 0) {{
+          progBar.style.width = Math.min(100, Math.max(0, (window.scrollY / docH) * 100)).toFixed(1) + '%';
+        }}
+        if (!headings.length) return;
+        var activeId = headings[0].id;
+        var threshold = window.scrollY + 120;
+        for (var i = 0; i < headings.length; i++) {{
+          if (headings[i].offsetTop <= threshold) activeId = headings[i].id;
+        }}
+        document.querySelectorAll('.toc-link').forEach(function (el) {{
+          el.classList.toggle('active', el.getAttribute('data-toc') === activeId);
+        }});
+        if (sidebarEl) {{
+          sidebarEl.querySelectorAll('a[href^="#"]').forEach(function (el) {{
+            el.classList.toggle('active', el.getAttribute('href') === '#' + activeId);
+          }});
+        }}
+      }}
+      window.addEventListener('scroll', updateScrollUI, {{ passive: true }});
+      updateScrollUI();
 
       var payloadEl = document.getElementById('bench-data');
       var payload = payloadEl ? JSON.parse(payloadEl.textContent) : null;
       var currentMetric = 'adj';
       var table = document.getElementById('microTable');
       var ENG_NAMES = {{
-        aot: 'Spid3r AOT', vm: 'Spid3r VM', tree: 'Spid3r Tree',
-        nodejs: 'Node.js (V8)', php: 'PHP', python: 'Python'
+        aot: 'Spid3r AOT', selfhost: 'Self-Host AOT', vm: 'Spid3r VM', tree: 'Spid3r Tree',
+        rust: 'Rust (-O3)', nodejs: 'Node.js (V8)', php: 'PHP', python: 'Python'
       }};
 
       function fmtMs(v) {{
@@ -2991,7 +3585,7 @@ python tools/bench/bench_report.py --verify-sync{java_repro}</pre>
           var src = payload[currentMetric] || payload.adj;
           table.querySelectorAll('tbody tr').forEach(function (tr) {{
             var s = tr.getAttribute('data-bench');
-            ['aot', 'vm', 'tree', 'nodejs', 'php', 'python'].forEach(function (eng) {{
+            ['aot', 'selfhost', 'vm', 'tree', 'rust', 'nodejs', 'php', 'python'].forEach(function (eng) {{
               var td = tr.querySelector('.col-' + eng);
               if (td) td.innerHTML = fmtMs((src[eng] || {{}})[s]);
             }});
@@ -3092,6 +3686,89 @@ python tools/bench/bench_report.py --verify-sync{java_repro}</pre>
           }});
         }});
         renderPodCalc(1);
+      }}
+
+      // --- Interactive Cross-Language Languages Suite (behchmark-style log cards) ---
+      var langEl = document.getElementById('languages-bench-data');
+      var LANG_DATA = langEl ? JSON.parse(langEl.textContent) : null;
+      var langCardsEl = document.getElementById('langCards');
+      if (LANG_DATA && LANG_DATA.bench && langCardsEl) {{
+        var langMetric = 'work';
+        var LANG_COLORS = {{
+          spid3r_aot: '#10b981',
+          selfhost_aot: '#14b8a6',
+          spid3r_vm: '#3b82f6',
+          spid3r_vm_off: '#64748b',
+          spid3r_tree: '#6366f1',
+          rust: '#f97316',
+          nodejs: '#a855f7',
+          php: '#f43f5e',
+          python: '#eab308'
+        }};
+        var LANG_TICKS = [0.01, 0.1, 1, 10, 100, 1000, 10000, 100000];
+        var LO = Math.log10(0.008);
+        var HI = Math.log10(300000);
+        function lPct(v) {{
+          var x = Math.max(0.008, Math.min(300000, v));
+          return Math.max(1.5, ((Math.log10(x) - LO) / (HI - LO)) * 100);
+        }}
+        function fmtLangMs(v) {{
+          if (v >= 1000) return v.toLocaleString('en-US', {{ maximumFractionDigits: 0 }}) + ' ms';
+          if (v >= 10) return v.toFixed(1) + ' ms';
+          if (v >= 1) return v.toFixed(2) + ' ms';
+          return v.toFixed(3) + ' ms';
+        }}
+        function tickLbl(t) {{ return t >= 1000 ? (t / 1000) + 'k' : String(t); }}
+        function renderLangCards() {{
+          var orderKeys = ['hello-world', 'fibonacci', 'loops', 'levenshtein'];
+          var rtOrder = LANG_DATA.runtime_order || Object.keys(LANG_COLORS);
+          var ticksHtml = LANG_TICKS.map(function (t) {{
+            return '<span style="left:' + lPct(t).toFixed(2) + '%">' + tickLbl(t) + '</span>';
+          }}).join('');
+          langCardsEl.innerHTML = orderKeys.filter(function (k) {{ return LANG_DATA.bench[k]; }}).map(function (k) {{
+            var b = LANG_DATA.bench[k];
+            var useM = (k === 'hello-world') ? 'wall' : langMetric;
+            var vmObj = ((b.langs || {{}}).spid3r_vm || {{}})[useM];
+            var base = vmObj ? vmObj.median : null;
+            var rowsHtml = rtOrder.filter(function (rt) {{
+              var e = (b.langs || {{}})[rt];
+              return e && e[useM] && typeof e[useM].median === 'number';
+            }}).map(function (rt) {{
+              var e = b.langs[rt];
+              var v = e[useM].median;
+              var col = LANG_COLORS[rt] || '#64748b';
+              var lbl = (LANG_DATA.runtime_labels || {{}})[rt] || rt;
+              var rssTxt = e.peak_rss_mib != null ? '<small>' + e.peak_rss_mib.toFixed(1) + ' MiB RSS</small>' : '';
+              var note = '<span class="dim">baseline</span>';
+              if (rt !== 'spid3r_vm' && base && base > 0) {{
+                var sp = v / base;
+                if (sp > 1.02) note = '<span class="badge pass">Spid3r VM ' + sp.toFixed(1) + '&times; faster</span>';
+                else if (sp < 0.98) note = '<span class="badge warn">Spid3r VM ' + (1 / sp).toFixed(1) + '&times; slower</span>';
+                else note = '<span class="badge muted">parity</span>';
+              }}
+              return '<div class="lang-row">' +
+                '<div class="lang-name"><i class="lang-dot" style="background:' + col + '"></i>' + lbl + '</div>' +
+                '<div class="lang-track"><div class="lang-fill" style="width:' + lPct(v).toFixed(2) + '%;background:' + col + '"></div></div>' +
+                '<div class="lang-val">' + fmtLangMs(v) + rssTxt + '</div>' +
+                '<div class="lang-rel">' + note + '</div>' +
+                '</div>';
+            }}).join('');
+            return '<div class="lang-card">' +
+              '<div class="lang-cardhead"><h3>' + b.label + '</h3><span class="pill">' + b.workload + '</span></div>' +
+              '<div class="lang-axis"><span></span><div class="lang-ticks">' + ticksHtml + '</div><span></span><span></span></div>' +
+              rowsHtml +
+              '</div>';
+          }}).join('');
+        }}
+        document.querySelectorAll('#langMetricGroup .mode-btn').forEach(function (btn) {{
+          btn.addEventListener('click', function () {{
+            document.querySelectorAll('#langMetricGroup .mode-btn').forEach(function (b) {{ b.classList.remove('active'); }});
+            btn.classList.add('active');
+            langMetric = btn.getAttribute('data-lmetric') || 'work';
+            renderLangCards();
+          }});
+        }});
+        renderLangCards();
       }}
     }})();
   </script>

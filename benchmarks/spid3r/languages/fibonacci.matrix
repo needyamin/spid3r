@@ -1,0 +1,22 @@
+// Cross-Language Suite: Naive Double-Recursive Fibonacci
+// Usage: spid3r run benchmarks/spid3r/languages/fibonacci.matrix -- <n>
+fn fibonacci(n: int) -> int {
+    if n < 2 {
+        return n;
+    }
+    return fibonacci(n - 1) + fibonacci(n - 2);
+}
+
+fn main() {
+    let a = args();
+    let n = 32;
+    if len(a) > 0 {
+        n = int(a[0]);
+    }
+    let t0 = now_ns();
+    let r = fibonacci(n);
+    let t1 = now_ns();
+    println("RESULT=" + string(r));
+    println("WORK_NS=" + string(t1 - t0));
+    return 0;
+}

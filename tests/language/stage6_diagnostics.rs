@@ -216,7 +216,7 @@ fn parser_recovering_reports_multiple_errors_in_check() {
         err
     );
 
-    // JSON mode emits one JSON object per recovered error with code & end_col.
+    // JSON mode emits a single envelope containing both recovered errors with code & end_col.
     let path_json = write(
         "multi_err_json",
         "fn main() {\n    let a = ;\n    let b = ;\n    return 0;\n}\n",
@@ -224,15 +224,18 @@ fn parser_recovering_reports_multiple_errors_in_check() {
     let (jcode, jout, jerr) = check(&path_json, &["--json"]);
     assert_eq!(jcode, 1);
     assert!(jerr.is_empty());
-    let lines: Vec<&str> = jout.lines().collect();
-    assert_eq!(
-        lines.len(),
-        2,
-        "expected 2 JSON diagnostic lines, got: {jout}"
+    let doc = jout.trim();
+    assert!(
+        doc.starts_with("{\"ok\":false,\"diagnostics\":["),
+        "expected JSON envelope, got: {doc}"
     );
-    assert!(lines[0].contains("\"code\":\"E1027\""));
-    assert!(lines[0].contains("\"end_line\":2"));
-    assert!(lines[1].contains("\"line\":3"));
+    assert_eq!(
+        doc.matches("\"code\":\"E1027\"").count(),
+        2,
+        "expected 2 E1027 diagnostics in envelope: {doc}"
+    );
+    assert!(doc.contains("\"end_line\":2"), "{doc}");
+    assert!(doc.contains("\"line\":3"), "{doc}");
 }
 
 #[test]

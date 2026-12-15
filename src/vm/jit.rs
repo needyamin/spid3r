@@ -1990,18 +1990,10 @@ fn emit_ir_body(
                 let fc = match cmp {
                     CmpKind::Eq => b.fcmp(FCmp::Oeq, lf, rf),
                     CmpKind::Ne => b.fcmp(FCmp::Une, lf, rf),
-                    _ => {
-                        let ord = b.fcmp(FCmp::Ord, lf, rf);
-                        let ord_bb = b.append_block(func, "cmp_ord");
-                        b.cond_br(ord, ord_bb, deopt_bb);
-                        b.position_at_end(ord_bb);
-                        match cmp {
-                            CmpKind::Lt => b.fcmp(FCmp::Olt, lf, rf),
-                            CmpKind::Le => b.fcmp(FCmp::Ole, lf, rf),
-                            CmpKind::Gt => b.fcmp(FCmp::Ogt, lf, rf),
-                            _ => b.fcmp(FCmp::Oge, lf, rf),
-                        }
-                    }
+                    CmpKind::Lt => b.fcmp(FCmp::Olt, lf, rf),
+                    CmpKind::Le => b.fcmp(FCmp::Ole, lf, rf),
+                    CmpKind::Gt => b.fcmp(FCmp::Ogt, lf, rf),
+                    CmpKind::Ge => b.fcmp(FCmp::Oge, lf, rf),
                 };
                 b.store(b.const_i64(JIT_TAG_BOOL), slot_tags[depth - 2]);
                 b.store(b.zext_i1_to_i64(fc), slot_vals[depth - 2]);

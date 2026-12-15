@@ -2871,3 +2871,154 @@ fn main() -> int {
 "#;
     assert_tree_vm_aot_match("p4_4_multi_groups", multi);
 }
+
+#[test]
+fn bug02_nullable_fallthrough_returns_null() {
+    let src = r#"
+fn f(b: bool) -> int? {
+    if b { return 1; }
+}
+fn main() -> int {
+    println(f(false));
+    println(f(true));
+    return 0;
+}
+"#;
+    let (tree_code, tree_out, _) = run_engine("tree", "bug02_null_tree", src);
+    assert_eq!(tree_code, 0);
+    assert_eq!(tree_out.replace("\r\n", "\n"), "null\n1\n");
+    assert_tree_vm_aot_match("bug02_nullable_fallthrough", src);
+}
+
+#[test]
+fn bug03_compound_lvalue_single_eval_and_order() {
+    let src = r#"
+class Inner {
+    public let vals: list<int>;
+    fn new() { self.vals = [10, 20]; }
+}
+class Box {
+    public let x: int;
+    public let inner: Inner;
+    fn new(v: int) {
+        self.x = v;
+        self.inner = new Inner();
+    }
+}
+fn main() -> int {
+    let ticks = 0;
+    let arr = [10, 20];
+    let idx = fn() -> int { ticks += 1; return 1; };
+    arr[idx()] += 5;
+    println(string(ticks) + "|" + string(arr[1]));
+
+    let m = map();
+    m["k"] = 10;
+    let key = fn() -> string { ticks += 1; return "k"; };
+    m[key()] += 5;
+    println(string(ticks) + "|" + string(m["k"]));
+
+    let box = new Box(10);
+    let g = fn() -> Box { ticks += 1; return box; };
+    g().x += 5;
+    println(string(ticks) + "|" + string(box.x));
+
+    g().inner.vals[idx()] += 5;
+    println(string(ticks) + "|" + string(box.inner.vals[1]));
+
+    let log = [];
+    let get_arr = fn() { log.push("obj"); return arr; };
+    let get_idx = fn() -> int { log.push("idx"); return 0; };
+    let get_rhs = fn() -> int { log.push("rhs"); return 3; };
+    get_arr()[get_idx()] += get_rhs();
+    println(log.join(",") + "|" + string(arr[0]));
+    return 0;
+}
+"#;
+    let (tree_code, tree_out, tree_err) = run_engine("tree", "bug03_tree", src);
+    assert_eq!(tree_code, 0, "tree failed: {tree_err}");
+    assert_eq!(
+        tree_out.replace("\r\n", "\n"),
+        "1|25\n2|15\n3|15\n5|25\nrhs,obj,idx|13\n"
+    );
+    assert_tree_vm_aot_match("bug03_compound_lvalue", src);
+}
+
+#[test]
+fn bug04_ieee754_nan_comparisons_match_across_engines() {
+    let src = r#"
+fn neq(a: float, b: float) -> bool { return a != b; }
+fn hot_nan_cmp(n: float) -> string {
+    let lt_hits = 0;
+    let ne_hits = 0;
+    let i = 0;
+    while i < 1500 {
+        if n < 1.0 { lt_hits += 1; }
+        if n != 1.0 { ne_hits += 1; }
+        i += 1;
+    }
+    return string(lt_hits) + "|" + string(ne_hits);
+}
+fn main() -> int {
+    let n = 0.0 / 0.0;
+    let br = false;
+    if n != n { br = true; }
+    println(
+        string(n == n) + "|" + string(n != n) + "|" + string(neq(n, n)) + "|" + string(br)
+        + "|" + string(n != 1.0) + "|" + string(1.0 != n) + "|" + string(n == 1.0)
+    );
+    println(
+        string(n < 1.0) + "|" + string(n <= 1.0) + "|" + string(n > 1.0) + "|" + string(n >= 1.0)
+        + "|" + string(n < n) + "|" + string(n <= n) + "|" + string(n > n) + "|" + string(n >= n)
+        + "|" + string(n < 1) + "|" + string(1 < n)
+    );
+    println(hot_nan_cmp(n));
+    return 0;
+}
+"#;
+    let expected = "false|true|true|true|true|true|false\nfalse|false|false|false|false|false|false|false|false|false\n0|1500\n";
+    let (tree_code, tree_out, tree_err) = run_engine("tree", "bug04_tree", src);
+    assert_eq!(tree_code, 0, "tree failed: {tree_err}");
+    assert_eq!(tree_out.replace("\r\n", "\n"), expected);
+    assert_tree_vm_aot_match("bug04_nan", src);
+
+    // Also verify VM explicitly with --jit=off and --jit=auto.
+    let dir = std::env::temp_dir().join("spid3r_matrix_bug04");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let p = dir.join("nan.matrix");
+    std::fs::write(&p, src).expect("write");
+    for jit in ["off", "auto"] {
+        let o = Command::new(bin())
+            .args([
+                "run",
+                "--engine",
+                "vm",
+                &format!("--jit={jit}"),
+                p.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run vm");
+        assert_eq!(o.status.code(), Some(0), "vm --jit={jit} failed");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout).replace("\r\n", "\n"),
+            expected,
+            "vm --jit={jit} mismatch"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Ensure non-float incomparable types still raise "cannot compare string and int".
+    let err_src = "fn main() { println(\"a\" < 1); }\n";
+    let (c_t, _, e_t) = run_engine("tree", "bug04_bad_tree", err_src);
+    let (c_v, _, e_v) = run_engine("vm", "bug04_bad_vm", err_src);
+    assert_ne!(c_t, 0);
+    assert_ne!(c_v, 0);
+    assert!(
+        e_t.contains("cannot compare string and int"),
+        "tree err: {e_t}"
+    );
+    assert!(
+        e_v.contains("cannot compare string and int"),
+        "vm err: {e_v}"
+    );
+}

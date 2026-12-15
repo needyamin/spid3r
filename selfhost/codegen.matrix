@@ -6039,9 +6039,9 @@ fn cg_ul_scan_expr(e, cands, inferred_ints, int_locals, escaped) {
         return;
     }
     if t == "Assign" {
-        if e[2][0] == "Index" and e[1] == "Assign" {
+        if e[2][0] == "Index" {
             let allowed = false;
-            if e[2][1][0] == "Ident" and cands.has(e[2][1][1]) {
+            if e[1] == "Assign" and e[2][1][0] == "Ident" and cands.has(e[2][1][1]) {
                 let vname = e[2][1][1];
                 if (not inferred_ints.has(vname)) or ia_pure_int_expr(e[3], int_locals) {
                     allowed = true;

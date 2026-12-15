@@ -1,0 +1,35 @@
+// Cross-Language Suite: 100M Nested Loop Iterations (10k x 10k, u=40, pinned r=7919)
+// Usage: spid3r run benchmarks/spid3r/languages/loops.matrix -- <u>
+fn main() {
+    let a = args();
+    let u = 40;
+    if len(a) > 0 {
+        u = int(a[0]);
+    }
+    let r = 7919;
+
+    let arr = list();
+    let i = 0;
+    while i < 10000 {
+        arr.push(0);
+        i = i + 1;
+    }
+
+    let t0 = now_ns();
+    let oi = 0;
+    while oi < 10000 {
+        let acc = arr[oi];
+        let j = 0;
+        while j < 10000 {
+            acc = acc + (j % u);
+            j = j + 1;
+        }
+        arr[oi] = acc + r;
+        oi = oi + 1;
+    }
+    let t1 = now_ns();
+
+    println("RESULT=" + string(arr[r]));
+    println("WORK_NS=" + string(t1 - t0));
+    return 0;
+}

@@ -655,3 +655,196 @@ fn round2_b5_bundle_help_text_no_standalone_default() {
         "help text must not call the default standalone: {stdout}"
     );
 }
+
+// ---------------------------------------------------------------- BUG-10
+
+#[test]
+fn bug10_consistent_json_envelope_across_warnings_errors_and_cli() {
+    let dir = scratch("bug10_json");
+
+    // 1) 0 errors, 1 warning -> single JSON envelope with ok:true and 1 diagnostic
+    let one_warn = dir.join("one_warn.matrix");
+    std::fs::write(&one_warn, "fn main() {\n    let unused_a = 1;\n}\n").unwrap();
+    let (c1, out1, err1) =
+        run(Command::new(bin()).args(["check", "--json", one_warn.to_str().unwrap()]));
+    assert_eq!(c1, 0, "stderr: {err1}");
+    assert!(
+        err1.is_empty(),
+        "stderr should be empty in --json mode: {err1}"
+    );
+    assert_eq!(
+        out1.lines().count(),
+        1,
+        "must be single JSON document: {out1}"
+    );
+    assert!(
+        out1.contains("\"ok\":true,\"diagnostics\":[") && out1.contains("unused_a"),
+        "{out1}"
+    );
+
+    // 2) 0 errors, 2+ warnings -> single JSON envelope
+    let two_warn = dir.join("two_warn.matrix");
+    std::fs::write(
+        &two_warn,
+        "fn main() {\n    let unused_a = 1;\n    let unused_b = 2;\n}\n",
+    )
+    .unwrap();
+    let (c2, out2, err2) =
+        run(Command::new(bin()).args(["check", "--json", two_warn.to_str().unwrap()]));
+    assert_eq!(c2, 0, "stderr: {err2}");
+    assert_eq!(
+        out2.lines().count(),
+        1,
+        "must be single JSON document: {out2}"
+    );
+    assert!(
+        out2.contains("\"ok\":true") && out2.contains("unused_a") && out2.contains("unused_b"),
+        "{out2}"
+    );
+
+    // 3) 1 warning + --deny-warnings -> single JSON envelope with ok:false, exit 1
+    let (c3, out3, _err3) = run(Command::new(bin()).args([
+        "check",
+        "--json",
+        "--deny-warnings",
+        one_warn.to_str().unwrap(),
+    ]));
+    assert_eq!(c3, 1);
+    assert_eq!(
+        out3.lines().count(),
+        1,
+        "must be single JSON document: {out3}"
+    );
+    assert!(
+        out3.contains("\"ok\":false")
+            && out3.contains("unused_a")
+            && out3.contains("--deny-warnings"),
+        "{out3}"
+    );
+
+    // 4) 2+ errors -> single JSON envelope with ok:false, exit 1
+    let two_err = dir.join("two_err.matrix");
+    std::fs::write(
+        &two_err,
+        "fn main() {\n    let a = missing_one();\n    let b = missing_two();\n}\n",
+    )
+    .unwrap();
+    let (c4, out4, _err4) =
+        run(Command::new(bin()).args(["check", "--json", two_err.to_str().unwrap()]));
+    assert_eq!(c4, 1);
+    assert_eq!(
+        out4.lines().count(),
+        1,
+        "must be single JSON document: {out4}"
+    );
+    assert!(
+        out4.contains("\"ok\":false")
+            && out4.contains("missing_one")
+            && out4.contains("missing_two"),
+        "{out4}"
+    );
+
+    // 5) tokens --json nope.matrix -> exit 2 + JSON envelope on stdout
+    let missing = dir.join("nope_missing_xyz.matrix");
+    let (c5, out5, err5) =
+        run(Command::new(bin()).args(["tokens", "--json", missing.to_str().unwrap()]));
+    assert_eq!(c5, 2, "stdout={out5} stderr={err5}");
+    assert!(
+        out5.trim().starts_with("{\"ok\":false,\"diagnostics\":["),
+        "{out5}"
+    );
+
+    // 6) test --json does not fail with unknown argument
+    let (c6, out6, err6) = run(Command::new(bin()).args([
+        "test",
+        "--json",
+        "--filter",
+        "__nonexistent_bug10_filter__",
+    ]));
+    assert_eq!(c6, 0, "stdout={out6} stderr={err6}");
+    assert!(
+        out6.trim().starts_with("{\"ok\":true,\"passed\":0"),
+        "{out6}"
+    );
+}
+
+// ---------------------------------------------------------------- BUG-13
+
+#[test]
+fn bug13_cross_language_quick_fixes_and_unreachable_match_arm_lint() {
+    let dir = scratch("bug13_dx");
+    let typo_probes = [
+        ("void_return", "fn f() -> void {}", "null"),
+        (
+            "single_quote_string",
+            "fn main() { let s = 'hello'; }",
+            r#"\"hello\""#,
+        ),
+        (
+            "triple_equals",
+            "fn main() { let a = 1; if a === 1 {} }",
+            "==",
+        ),
+        ("increment_op", "fn main() { let i = 0; i++; }", "+= 1"),
+        (
+            "for_parens",
+            "fn main() { for (let i = 0; i < 3; i += 1) { println(i); } }",
+            "\"\"",
+        ),
+        ("let_mut", "fn main() { let mut x = 1; }", "\"\""),
+        ("rust_types", "fn f(a: int) -> i32 { return a; }", "int"),
+        (
+            "boolean_return",
+            "fn f(ok: bool) -> boolean { return ok; }",
+            "bool",
+        ),
+        ("inverted_type_annot", "fn main() { let x = 1: int; }", ";"),
+        ("function_kw", "function f() { return 1; }", "fn"),
+        (
+            "switch_kw",
+            "fn f(x: int) { switch x { case 1: return; } }",
+            "match",
+        ),
+    ];
+    for (name, src, expected_fix_frag) in typo_probes {
+        let p = dir.join(format!("{name}.matrix"));
+        std::fs::write(&p, src).unwrap();
+        let (code, stdout, stderr) =
+            run(Command::new(bin()).args(["check", "--json", p.to_str().unwrap()]));
+        assert_eq!(code, 1, "{name}: stderr={stderr} stdout={stdout}");
+        assert!(
+            stdout.contains("\"help\":\"") && stdout.contains("\"fix\":{"),
+            "{name}: expected non-null help and fix, got:\n{stdout}"
+        );
+        assert!(
+            stdout.contains(expected_fix_frag),
+            "{name}: expected fix containing {expected_fix_frag}, got:\n{stdout}"
+        );
+    }
+
+    // Valid negative subtract stays working (`x - -1`), and `function(1)` call still parses cleanly
+    let neg_sub = dir.join("neg_sub_valid.matrix");
+    std::fs::write(
+        &neg_sub,
+        "fn function(x: int) -> int { return x - -1; }\nfn main() { println(function(1)); }\n",
+    )
+    .unwrap();
+    let (cv, outv, errv) = run(Command::new(bin()).args(["check", neg_sub.to_str().unwrap()]));
+    assert_eq!(cv, 0, "stdout={outv} stderr={errv}");
+
+    // Duplicate match arm & arm after unguarded wildcard emit E1394 (`unreachable-code`)
+    let dup_match = dir.join("dup_match.matrix");
+    std::fs::write(
+        &dup_match,
+        "enum Color { Red, Green, Blue }\nfn f(c: Color) -> int {\n    return match (c) {\n        Color.Red => 1,\n        Color.Red => 2,\n        Color.Green => 3,\n        _ => 4,\n        Color.Blue => 5,\n    };\n}\nfn main() { println(f(Color.Red)); }\n",
+    )
+    .unwrap();
+    let (cm, outm, errm) =
+        run(Command::new(bin()).args(["check", "--json", dup_match.to_str().unwrap()]));
+    assert_eq!(cm, 0, "stderr={errm}");
+    assert_eq!(
+        outm.matches("\"lint\":\"unreachable-code\"").count(),
+        2,
+        "expected duplicate arm + post-wildcard unreachable warnings:\n{outm}"
+    );
+}

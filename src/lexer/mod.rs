@@ -471,7 +471,50 @@ impl<'a> Lexer<'a> {
                         for _ in 1..ch.len_utf8() {
                             self.bump();
                         }
-                        return Err(lex_err(format!("unexpected character '{}'", ch)));
+                        let mut diag = lex_err(format!("unexpected character '{}'", ch));
+                        if ch == '\'' {
+                            let after = &rest[1..];
+                            let mut inner = String::new();
+                            let mut closed = false;
+                            let mut chars = after.chars();
+                            while let Some(c2) = chars.next() {
+                                if c2 == '\n' || c2 == '\r' {
+                                    break;
+                                }
+                                if c2 == '\\' {
+                                    inner.push('\\');
+                                    if let Some(esc) = chars.next() {
+                                        if esc == '\n' || esc == '\r' {
+                                            break;
+                                        }
+                                        inner.push(esc);
+                                    }
+                                    continue;
+                                }
+                                if c2 == '\'' {
+                                    closed = true;
+                                    break;
+                                }
+                                inner.push(c2);
+                            }
+                            let (fix_span, rep) = if closed {
+                                let len_chars = (inner.chars().count() as u32) + 2;
+                                (
+                                    Span::new(file, line, col, len_chars),
+                                    format!("\"{}\"", inner.replace('"', "\\\"")),
+                                )
+                            } else {
+                                (Span::new(file, line, col, 1), "\"".to_string())
+                            };
+                            diag = diag
+                                .with_help("Spid3r uses double quotes for strings, e.g. \"hello\"")
+                                .with_fix(
+                                    "Replace single quotes with double quotes",
+                                    fix_span,
+                                    rep,
+                                );
+                        }
+                        return Err(diag);
                     }
                 }
                 return Err(lex_err(format!("unexpected byte 0x{:02X}", c)));

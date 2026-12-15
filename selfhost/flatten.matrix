@@ -43,8 +43,8 @@ import "vmc";
 // The module's resolved source path (sibling of the importer, then the
 // stdlib/ root — the same roots semantic.matrix's resolver uses). Returns
 // null when nothing matches.
-fn fl_resolve(path, importer_file) {
-    return resolve_module_path(path, importer_file);
+fn fl_resolve(path, alias, importer_file) {
+    return resolve_import_path(path, alias, importer_file);
 }
 
 // The cycle-chain text: file NAMES of the in-progress chain (the seeded
@@ -116,8 +116,8 @@ fn fl_load_resolved(resolved) {
     return [lowered, resolved];
 }
 
-fn fl_load_module(path, importer_file, sp) {
-    let resolved = fl_resolve(path, importer_file);
+fn fl_load_module(path, alias, importer_file, sp) {
+    let resolved = fl_resolve(path, alias, importer_file);
     if resolved == null {
         throw ["module '" + path + "' not found (looked next to the importing file and on SPID3R_PATH)", sp[0], sp[1], sp[2], "semantic"];
     }
@@ -624,7 +624,7 @@ fn fl_flatten_stmts(stmts, importer_file, st) {
         let alias = s[2];
         let sp = s[3];
         if alias != null {
-            let resolved = fl_resolve(path, importer_file);
+            let resolved = fl_resolve(path, alias, importer_file);
             if resolved == null {
                 throw ["module '" + path + "' not found (looked next to the importing file and on SPID3R_PATH)", sp[0], sp[1], sp[2], "semantic"];
             }
@@ -692,7 +692,7 @@ fn fl_flatten_stmts(stmts, importer_file, st) {
             continue;
         }
         // ---- plain import ----
-        let resolved = fl_resolve(path, importer_file);
+        let resolved = fl_resolve(path, null, importer_file);
         if resolved == null {
             throw ["module '" + path + "' not found (looked next to the importing file and on SPID3R_PATH)", sp[0], sp[1], sp[2], "semantic"];
         }

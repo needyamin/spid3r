@@ -58,11 +58,15 @@ fn flatten_stmts(
     let batch: Vec<PathBuf> = stmts
         .iter()
         .filter_map(|s| match s {
-            Stmt::Import { path, .. } => {
-                crate::modules::resolve::resolve_module(importer_file, path, &[])
-                    .ok()
-                    .map(|r| r.path)
-            }
+            Stmt::Import { path, alias, span } => crate::modules::resolve::resolve_import(
+                importer_file,
+                path,
+                alias.as_deref(),
+                span.file.as_ref(),
+                &[],
+            )
+            .ok()
+            .map(|r| r.path),
             _ => None,
         })
         .collect();
@@ -72,8 +76,14 @@ fn flatten_stmts(
             if let Some(alias_name) = alias {
                 // The one resolver, shared with the tree interpreter and
                 // both VM paths; see `crate::modules::resolve`.
-                let resolved =
-                    crate::modules::resolve::resolve_module(importer_file, path, &[])?.path;
+                let resolved = crate::modules::resolve::resolve_import(
+                    importer_file,
+                    path,
+                    Some(alias_name),
+                    span.file.as_ref(),
+                    &[],
+                )?
+                .path;
                 let canon = crate::modules::canonical_key(&resolved);
                 let key = (canon.clone(), alias_name.clone());
                 if done_aliased.contains(&key) {
@@ -174,7 +184,14 @@ fn flatten_stmts(
                 }
                 continue;
             }
-            let resolved = crate::modules::resolve::resolve_module(importer_file, path, &[])?.path;
+            let resolved = crate::modules::resolve::resolve_import(
+                importer_file,
+                path,
+                alias.as_deref(),
+                span.file.as_ref(),
+                &[],
+            )?
+            .path;
             let canon = crate::modules::canonical_key(&resolved);
             if done.contains(&canon) {
                 continue; // already inlined by another importer

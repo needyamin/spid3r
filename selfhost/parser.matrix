@@ -537,6 +537,20 @@ fn parse_params(st) {
     return params;
 }
 
+fn parse_type_arg_list(st) {
+    let args = [];
+    if not at_c(st, K_GT) {
+        while true {
+            args.push(parse_type(st));
+            if not eat_c(st, K_COMMA) {
+                break;
+            }
+        }
+    }
+    expect_c(st, K_GT, "'>'");
+    return args;
+}
+
 fn parse_single_type(st) {
     let name = null;
     let span = null;
@@ -1837,11 +1851,17 @@ fn parse_primary(st) {
                 mem = next_id[0];
                 mem_sp = next_id[1];
             }
+            if eat_c(st, K_LT) {
+                parse_type_arg_list(st);
+            }
             let args = parse_args(st);
             let depth = st[7] + 1;
             p_check_expr_depth(st, depth);
             st[7] = depth;
             return n_method(mem, obj, args, join(sp, prev_span(st)));
+        }
+        if eat_c(st, K_LT) {
+            parse_type_arg_list(st);
         }
         let args = parse_args(st);
         let depth = st[7] + 1;

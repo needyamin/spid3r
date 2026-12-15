@@ -693,3 +693,100 @@ fn phase8_lb29_lb55_package_src_resolution_studio_json_and_searched_dirs() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bug08_bigint_and_gen_files_do_not_self_import_on_literals_or_yield() {
+    let dir = scratch("bug08_synthetic_collision");
+
+    let bigint_file = dir.join("bigint.matrix");
+    std::fs::write(&bigint_file, "fn main() {\n    println(10n + 20n);\n}\n").expect("write");
+    let gen_file = dir.join("gen.matrix");
+    std::fs::write(
+        &gen_file,
+        "fn nums() {\n    yield 1;\n    yield 2;\n}\nfn main() {\n    for x in nums() {\n        println(x);\n    }\n}\n",
+    )
+    .expect("write");
+
+    for (file, expected) in [(&bigint_file, "30"), (&gen_file, "1\n2")] {
+        let chk = Command::new(bin())
+            .args(["check", file.to_str().unwrap()])
+            .output()
+            .expect("check");
+        assert_eq!(
+            chk.status.code(),
+            Some(0),
+            "check failed on {}: {}",
+            file.display(),
+            String::from_utf8_lossy(&chk.stderr)
+        );
+        for engine in ["tree", "vm"] {
+            let run = Command::new(bin())
+                .args(["run", "--engine", engine, file.to_str().unwrap()])
+                .output()
+                .expect("run");
+            assert_eq!(
+                run.status.code(),
+                Some(0),
+                "run [{engine}] failed on {}: {}",
+                file.display(),
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&run.stdout)
+                    .replace("\r\n", "\n")
+                    .trim(),
+                expected
+            );
+        }
+        if cfg!(feature = "native")
+            && bin()
+                .parent()
+                .map(|d| d.join("LLVM-C.dll").is_file())
+                .unwrap_or(false)
+        {
+            let exe = dir.join(format!(
+                "{}{}",
+                file.file_stem().unwrap().to_string_lossy(),
+                std::env::consts::EXE_SUFFIX
+            ));
+            let bld = Command::new(bin())
+                .args(["build", file.to_str().unwrap(), "-o", exe.to_str().unwrap()])
+                .output()
+                .expect("build");
+            assert_eq!(
+                bld.status.code(),
+                Some(0),
+                "build failed on {}: {}",
+                file.display(),
+                String::from_utf8_lossy(&bld.stderr)
+            );
+            let out = Command::new(&exe).output().expect("exec");
+            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout)
+                    .replace("\r\n", "\n")
+                    .trim(),
+                expected
+            );
+        }
+    }
+
+    // Explicit user `import "bigint";` inside bigint.matrix must still report circular import.
+    std::fs::write(
+        &bigint_file,
+        "import \"bigint\";\nfn main() { println(1); }\n",
+    )
+    .expect("write cyclic");
+    let cyc = Command::new(bin())
+        .args(["check", bigint_file.to_str().unwrap()])
+        .output()
+        .expect("check cyclic");
+    assert_ne!(cyc.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&cyc.stderr).contains("circular import"),
+        "expected circular import, got: {}",
+        String::from_utf8_lossy(&cyc.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -685,8 +685,11 @@ pub fn run_tool(tool: CliTool, args: Vec<String>) -> i32 {
     // `--json` makes the error printer emit one JSON object instead of the
     // human form. It is a *diagnostic* flag, so it is consumed here rather than
     // by a subcommand, and only for commands whose output is diagnostics.
-    let json = matches!(cmd.as_str(), "check" | "compile") && rest.iter().any(|a| a == "--json");
-    if json {
+    let json = matches!(cmd.as_str(), "check" | "compile" | "tokens" | "test")
+        && rest
+            .iter()
+            .any(|a| a == "--json" || (cmd == "check" && a == "--error-format=json"));
+    if matches!(cmd.as_str(), "check" | "compile") {
         rest.retain(|a| a != "--json");
     }
     // The parser caps expression nesting at MAX_PARSE_DEPTH, but the semantic
@@ -936,6 +939,11 @@ fn dispatch(cmd: String, rest: Vec<String>, json: bool) -> Result<i32, Diagnosti
     outcome
 }
 
+fn format_json_envelope(ok: bool, diags: &[Diagnostic]) -> String {
+    let items: Vec<String> = diags.iter().map(|d| d.to_json()).collect();
+    format!("{{\"ok\":{},\"diagnostics\":[{}]}}", ok, items.join(","))
+}
+
 fn outcome_code(outcome: Result<i32, Diagnostic>, json: bool, cmd: &str) -> i32 {
     match outcome {
         Ok(code) => code,
@@ -953,9 +961,8 @@ fn outcome_code(outcome: Result<i32, Diagnostic>, json: bool, cmd: &str) -> i32 
                 );
             }
             if json {
-                // One object per line: `spid3r check --json file.matrix` is
-                // consumable by an editor or a CI annotation step.
-                println!("{}", d.to_json());
+                // Single JSON envelope for editors, LSP clients, and CI.
+                println!("{}", format_json_envelope(false, std::slice::from_ref(&d)));
             } else {
                 // `render_stderr` adds the source snippet, help/note lines, and
                 // ANSI colors when stderr is a TTY and NO_COLOR is unset.
@@ -3265,13 +3272,30 @@ fn collect_matrix_files_recursive(dir: &Path, out: &mut Vec<String>) -> Result<(
     Ok(())
 }
 
-fn check_single_file(
+fn sort_diagnostics_for_json(diags: &mut [Diagnostic]) {
+    diags.sort_by(|a, b| {
+        let ka = a
+            .span
+            .as_ref()
+            .map(|s| (s.file.as_ref(), s.line, s.col))
+            .unwrap_or(("", u32::MAX, u32::MAX));
+        let kb = b
+            .span
+            .as_ref()
+            .map(|s| (s.file.as_ref(), s.line, s.col))
+            .unwrap_or(("", u32::MAX, u32::MAX));
+        ka.cmp(&kb).then_with(|| a.message.cmp(&b.message))
+    });
+}
+
+fn check_single_file_collect(
     file: &str,
     json: bool,
     dump: bool,
     dump_registry: bool,
     deny_warnings: bool,
     allow: &[String],
+    diags_out: &mut Vec<Diagnostic>,
 ) -> Result<i32, Diagnostic> {
     let (src, file_name) = read_source(file)?;
     let file_name_str = file_name.clone();
@@ -3280,12 +3304,12 @@ fn check_single_file(
     } else {
         let (prog, parse_errors) = parser::parse_file_recovering(&src, file_name);
         if !parse_errors.is_empty() {
-            let lines: Vec<&str> = src.lines().collect();
-            let mut err_out = std::io::BufWriter::new(std::io::stderr().lock());
-            for d in &parse_errors {
-                if json {
-                    println!("{}", d.to_json());
-                } else {
+            if json {
+                diags_out.extend(parse_errors);
+            } else {
+                let lines: Vec<&str> = src.lines().collect();
+                let mut err_out = std::io::BufWriter::new(std::io::stderr().lock());
+                for d in &parse_errors {
                     use std::io::Write;
                     let _ = writeln!(
                         err_out,
@@ -3316,12 +3340,12 @@ fn check_single_file(
     let warnings = match semantic::check_file_collect(&program, has_main, file) {
         Ok(w) => w,
         Err(errors) => {
-            let lines: Vec<&str> = src.lines().collect();
-            let mut err_out = std::io::BufWriter::new(std::io::stderr().lock());
-            for e in &errors {
-                if json {
-                    println!("{}", e.to_json());
-                } else {
+            if json {
+                diags_out.extend(errors);
+            } else {
+                let lines: Vec<&str> = src.lines().collect();
+                let mut err_out = std::io::BufWriter::new(std::io::stderr().lock());
+                for e in &errors {
                     use std::io::Write;
                     let _ = writeln!(
                         err_out,
@@ -3341,13 +3365,14 @@ fn check_single_file(
             src.lines().collect()
         };
         let mut err_out = std::io::BufWriter::new(std::io::stderr().lock());
+        let mut json_warnings = Vec::new();
         for w in &warnings {
             if allow.iter().any(|a| a == w.lint.as_str()) {
                 continue;
             }
             reported += 1;
             if json {
-                println!("{}", w.to_json());
+                json_warnings.push(w.clone());
             } else {
                 use std::io::Write;
                 let _ = writeln!(
@@ -3357,31 +3382,53 @@ fn check_single_file(
                 );
             }
         }
+        if json && !json_warnings.is_empty() {
+            sort_diagnostics_for_json(&mut json_warnings);
+            diags_out.extend(json_warnings);
+        }
     }
-    if dump {
+    if dump && !json {
         let lowered = crate::lower::lower(&program);
         println!("{:#?}", lowered.as_ref());
     }
     if deny_warnings && reported > 0 {
-        return Err(Diagnostic::new(
-            Phase::Semantic,
-            format!(
-                "{} warning(s) treated as errors because --deny-warnings was given",
-                reported
-            ),
-        ));
-    }
-    // N18: under `--json` stdout must always be valid machine-readable JSON:
-    // diagnostics emit one JSON object per line, and a clean file (0 errors,
-    // 0 warnings) emits `{"ok":true,"diagnostics":[]}` instead of empty stdout.
-    if json {
-        if reported == 0 {
-            println!("{{\"ok\":true,\"diagnostics\":[]}}");
+        let msg = format!(
+            "{} warning(s) treated as errors because --deny-warnings was given",
+            reported
+        );
+        if json {
+            diags_out.push(Diagnostic::new(Phase::Semantic, msg));
+            return Ok(EXIT_USER_ERROR);
         }
-    } else {
-        println!("{}: ok", file);
+        return Err(Diagnostic::new(Phase::Semantic, msg));
     }
     Ok(EXIT_OK)
+}
+
+fn check_single_file(
+    file: &str,
+    json: bool,
+    dump: bool,
+    dump_registry: bool,
+    deny_warnings: bool,
+    allow: &[String],
+) -> Result<i32, Diagnostic> {
+    let mut diags = Vec::new();
+    let code = check_single_file_collect(
+        file,
+        json,
+        dump,
+        dump_registry,
+        deny_warnings,
+        allow,
+        &mut diags,
+    )?;
+    if json && !dump_registry {
+        println!("{}", format_json_envelope(code == EXIT_OK, &diags));
+    } else if !json && !dump_registry && code == EXIT_OK {
+        println!("{}: ok", file);
+    }
+    Ok(code)
 }
 
 fn cmd_check_with(args: &[String], mut json: bool) -> Result<i32, Diagnostic> {
@@ -3474,18 +3521,37 @@ fn cmd_check_with(args: &[String], mut json: bool) -> Result<i32, Diagnostic> {
         return check_single_file(&files[0], json, dump, dump_registry, deny_warnings, &allow);
     }
     let mut failed = false;
-    for file in &files {
-        match check_single_file(file, json, false, false, deny_warnings, &allow) {
-            Ok(EXIT_OK) => {}
-            Ok(_) => failed = true,
-            Err(d) => {
-                if json {
-                    println!("{}", d.to_json());
-                } else {
+    if json {
+        let mut all_diags = Vec::new();
+        for file in &files {
+            match check_single_file_collect(
+                file,
+                true,
+                false,
+                false,
+                deny_warnings,
+                &allow,
+                &mut all_diags,
+            ) {
+                Ok(EXIT_OK) => {}
+                Ok(_) => failed = true,
+                Err(d) => {
+                    all_diags.push(d);
+                    failed = true;
+                }
+            }
+        }
+        println!("{}", format_json_envelope(!failed, &all_diags));
+    } else {
+        for file in &files {
+            match check_single_file(file, false, false, false, deny_warnings, &allow) {
+                Ok(EXIT_OK) => {}
+                Ok(_) => failed = true,
+                Err(d) => {
                     eprintln!("{}", d.render_stderr());
                     let _ = std::io::Write::flush(&mut std::io::stderr());
+                    failed = true;
                 }
-                failed = true;
             }
         }
     }
@@ -4306,6 +4372,10 @@ fn parse_test_args(args: &[String]) -> Result<TestOpts, Diagnostic> {
                 opts.jobs = n;
                 i += 1;
             }
+            "--json" => {
+                opts.format = TestFormat::Json;
+                i += 1;
+            }
             "--format" => {
                 let v = args
                     .get(i + 1)
@@ -4320,7 +4390,7 @@ fn parse_test_args(args: &[String]) -> Result<TestOpts, Diagnostic> {
             }
             other => {
                 return Err(usage(&format!(
-                    "test: unknown argument '{}' (supported: --filter SUBSTR, --list, --jobs N, --format text|json|junit, --watch)",
+                    "test: unknown argument '{}' (supported: --filter SUBSTR, --list, --jobs N, --json, --format text|json|junit, --watch)",
                     other
                 )))
             }

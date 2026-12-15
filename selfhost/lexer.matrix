@@ -339,7 +339,7 @@ fn next_token() {
     else if c == 44 { sk = K_COMMA; }
     else if c == 123 { sk = K_LBRACE; }
     else if c == 125 { sk = K_RBRACE; }
-    else if c == 46 { sk = K_DOT; }
+    else if c == 46 and not (start + 1 < n and bs[start + 1] == 46) { sk = K_DOT; }
     else if c == 91 { sk = K_LBRACKET; }
     else if c == 93 { sk = K_RBRACKET; }
     else if c == 58 { sk = K_COLON; }
@@ -1245,7 +1245,6 @@ public fn lex_all_depth(src, depth) {
         else if c == 44 { sk = K_COMMA; }
         else if c == 123 { sk = K_LBRACE; }
         else if c == 125 { sk = K_RBRACE; }
-        else if c == 46 { sk = K_DOT; }
         else if c == 91 { sk = K_LBRACKET; }
         else if c == 93 { sk = K_RBRACKET; }
         else if c == 58 { sk = K_COLON; }
@@ -1258,6 +1257,18 @@ public fn lex_all_depth(src, depth) {
         let nb = -1;
         if start + 1 < n {
             nb = bs[start + 1];
+        }
+        if c == 46 {
+            if nb == 46 {
+                p = start + 2;
+                col = sc + 2;
+                toks.push([K_DOTDOT, null, sl, sc, 2]);
+                continue;
+            }
+            p = start + 1;
+            col = sc + 1;
+            toks.push([K_DOT, null, sl, sc, 1]);
+            continue;
         }
         if c == 61 {
             if nb == 61 {

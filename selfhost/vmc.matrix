@@ -529,7 +529,7 @@ public fn compile_one(st_ck, prog, importer_file, embedded, keys, in_progress, t
             if import_keys.has(s[1]) {
                 continue;
             }
-            let resolved = resolve_module_path(s[1], importer_file);
+            let resolved = resolve_import_path(s[1], s[2], importer_file);
             if resolved == null {
                 throw ["module '" + s[1] + "' not found (looked next to the importing file and on SPID3R_PATH)", s[3][0], s[3][1], s[3][2], "semantic"];
             }

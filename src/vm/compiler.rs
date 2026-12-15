@@ -81,10 +81,10 @@ struct Compiler {
     /// `(stack_slot, own_upvalue_index)` pairs whose value must be copied from
     /// the operand stack into their cell before the capturing closure exists.
     pending_syncs: Vec<(usize, u8)>,
-    /// This program's import literals mapped to their resolved module paths.
+    /// This program's `(path, is_synthetic)` import keys mapped to resolved paths.
     /// Only the script compiler's map is populated; `Stmt::Import` emits the
     /// resolved path so every spelling of a module shares one embedded entry.
-    import_keys: HashMap<String, String>,
+    import_keys: HashMap<(String, bool), String>,
 }
 
 impl Compiler {
@@ -310,19 +310,31 @@ fn compile_one(
 ) -> Result<(crate::value::VmFunc, HashSet<String>), Diagnostic> {
     // Pre-resolve this program's imports: the `Import` ops will carry the
     // resolved path so every spelling of the same module shares one entry.
-    let mut import_keys: HashMap<String, String> = HashMap::new();
+    let mut import_keys: HashMap<(String, bool), String> = HashMap::new();
     for stmt in &program.stmts {
-        if let Stmt::Import { path, span, .. } = stmt {
-            if import_keys.contains_key(path) {
+        if let Stmt::Import { path, alias, span } = stmt {
+            let is_synth = crate::modules::resolve::is_synthetic_stdlib_import(
+                path,
+                alias.as_deref(),
+                span.file.as_ref(),
+            );
+            let k = (path.clone(), is_synth);
+            if import_keys.contains_key(&k) {
                 continue;
             }
-            let resolved =
-                resolve_module_path(importer_file, module_dirs, path).map_err(|mut e| {
-                    e.span = Some(span.clone());
-                    e
-                })?;
+            let resolved = resolve_module_path_for_import(
+                importer_file,
+                module_dirs,
+                path,
+                alias.as_deref(),
+                span.file.as_ref(),
+            )
+            .map_err(|mut e| {
+                e.span = Some(span.clone());
+                e
+            })?;
             import_keys.insert(
-                path.clone(),
+                k,
                 crate::modules::canonical_key(&resolved)
                     .to_string_lossy()
                     .to_string(),
@@ -355,9 +367,14 @@ fn compile_one(
 
     // Resolve and embed every import (directly, and transitively via recursion).
     for stmt in &program.stmts {
-        if let Stmt::Import { path, .. } = stmt {
+        if let Stmt::Import { path, alias, span } = stmt {
+            let is_synth = crate::modules::resolve::is_synthetic_stdlib_import(
+                path,
+                alias.as_deref(),
+                span.file.as_ref(),
+            );
             let rkey = import_keys
-                .get(path)
+                .get(&(path.clone(), is_synth))
                 .cloned()
                 .unwrap_or_else(|| path.clone());
             if keys.contains(&rkey) {
@@ -436,12 +453,15 @@ fn compile_one(
 /// resolver — so the compiler, the tree interpreter and the AOT flattener
 /// cannot disagree about which file an `import` names, or about which specs
 /// are legal. `module_dirs` is the VM's host-supplied extra root list.
-fn resolve_module_path(
+fn resolve_module_path_for_import(
     importer_file: &str,
     module_dirs: &[PathBuf],
     path: &str,
+    alias: Option<&str>,
+    span_file: &str,
 ) -> Result<PathBuf, Diagnostic> {
-    crate::modules::resolve::resolve_module(importer_file, path, module_dirs).map(|r| r.path)
+    crate::modules::resolve::resolve_import(importer_file, path, alias, span_file, module_dirs)
+        .map(|r| r.path)
 }
 
 // ------------------------------------------------------------- statements
@@ -657,12 +677,17 @@ fn compile_stmt(compilers: &mut Vec<Compiler>, ci: usize, stmt: &Stmt) -> Result
             compilers[ci].chunk.emit(OpCode::Spawn);
             compilers[ci].chunk.emit(OpCode::Pop);
         }
-        Stmt::Import { path, alias, .. } => {
+        Stmt::Import { path, alias, span } => {
             // Emit the resolved module path (the embedded table's key), so
             // two spellings of one module share a single entry and instance.
+            let is_synth = crate::modules::resolve::is_synthetic_stdlib_import(
+                path,
+                alias.as_deref(),
+                span.file.as_ref(),
+            );
             let key = compilers[ci]
                 .import_keys
-                .get(path)
+                .get(&(path.clone(), is_synth))
                 .cloned()
                 .unwrap_or_else(|| path.clone());
             let path_idx = compilers[ci].chunk.emit_str_const(&key);

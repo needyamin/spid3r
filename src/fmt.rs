@@ -642,9 +642,26 @@ fn needs_space(prev: &TokenKind, next: &TokenKind) -> bool {
             TokenKind::LParen | TokenKind::LBracket | TokenKind::Dot
         ),
         _ => match prev {
-            // Nothing after these on the same line is spaced (`(x`, `[x`).
-            TokenKind::LParen | TokenKind::LBracket | TokenKind::Dot | TokenKind::DotDot => false,
+            // Nothing after these on the same line is spaced (`(x`, `[x`, `@dec`).
+            TokenKind::LParen
+            | TokenKind::LBracket
+            | TokenKind::Dot
+            | TokenKind::DotDot
+            | TokenKind::At => false,
             _ => true,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_source;
+
+    #[test]
+    fn bug12_fmt_keeps_decorator_at_tight() {
+        let input = "@dec\nfn hi() {\n    println(1);\n}\n";
+        let file: std::sync::Arc<str> = std::sync::Arc::from("bug12.matrix");
+        let formatted = format_source(input, &file).expect("format decorator");
+        assert_eq!(formatted, input, "fmt must not insert space after '@'");
     }
 }

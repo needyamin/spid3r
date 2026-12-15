@@ -118,7 +118,41 @@ fn diag_to_json(sev, phase, lint, msg, path, sp, help) {
         help_js = jstr(help);
     }
     let code_js = jstr(diag_code(phase, lint, msg));
-    return "{\"severity\":" + jstr(sev) + ",\"code\":" + code_js + ",\"phase\":" + jstr(phase) + ",\"lint\":" + lint_js + ",\"message\":" + jstr(msg) + "," + span_js + ",\"help\":" + help_js + ",\"notes\":[],\"trace\":[]}";
+    return "{\"severity\":" + jstr(sev) + ",\"code\":" + code_js + ",\"phase\":" + jstr(phase) + ",\"lint\":" + lint_js + ",\"message\":" + jstr(msg) + "," + span_js + ",\"help\":" + help_js + ",\"notes\":[],\"labels\":[],\"fix\":null,\"trace\":[]}";
+}
+
+fn format_json_envelope(ok, items) {
+    let ok_s = "false";
+    if ok {
+        ok_s = "true";
+    }
+    return "{\"ok\":" + ok_s + ",\"diagnostics\":[" + items.join(",") + "]}";
+}
+
+fn sh_sort_warnings(warns) {
+    let i = 1;
+    while i < warns.len() {
+        let cur = warns[i];
+        let j = i - 1;
+        while j >= 0 {
+            let wj = warns[j];
+            let swap = false;
+            if wj[1][0] > cur[1][0] {
+                swap = true;
+            } else if wj[1][0] == cur[1][0] and wj[1][1] > cur[1][1] {
+                swap = true;
+            } else if wj[1][0] == cur[1][0] and wj[1][1] == cur[1][1] and wj[2] > cur[2] {
+                swap = true;
+            }
+            if not swap {
+                break;
+            }
+            warns[j + 1] = wj;
+            j -= 1;
+        }
+        warns[j + 1] = cur;
+        i += 1;
+    }
 }
 
 fn main() {
@@ -259,8 +293,11 @@ fn main() {
                 if ai >= a.len() {
                     let msg = "--allow needs a lint name (e.g. unused-variable)";
                     if chk_json {
-                        print(
-                            diag_to_json("error", "usage", null, msg, "", null, null) + "\n"
+                        println(
+                            format_json_envelope(
+                                false,
+                                [diag_to_json("error", "usage", null, msg, "", null, null)]
+                            )
                         );
                     } else {
                         eprint("error[usage]: " + msg + "\n");
@@ -271,7 +308,12 @@ fn main() {
             } else if arg.len() >= 2 and arg.slice(0, 2) == "--" {
                 let msg = "check: unknown flag '" + arg + "' (supported: --json, --dump-lowered, --dump-registry-json, --deny-warnings, --allow LINT)";
                 if chk_json {
-                    print(diag_to_json("error", "usage", null, msg, "", null, null) + "\n");
+                    println(
+                        format_json_envelope(
+                            false,
+                            [diag_to_json("error", "usage", null, msg, "", null, null)]
+                        )
+                    );
                 } else {
                     eprint("error[usage]: " + msg + "\n");
                 }
@@ -284,7 +326,12 @@ fn main() {
         if chk_paths.len() == 0 {
             let msg = "check needs at least one file or directory";
             if chk_json {
-                print(diag_to_json("error", "usage", null, msg, "", null, null) + "\n");
+                println(
+                    format_json_envelope(
+                        false,
+                        [diag_to_json("error", "usage", null, msg, "", null, null)]
+                    )
+                );
             } else {
                 eprint("error[usage]: " + msg + "\n");
             }
@@ -295,9 +342,17 @@ fn main() {
             if is_dir(cp) {
                 let found = sh_collect_matrix_files(cp);
                 if found.len() == 0 {
-                    eprint(
-                        "error[usage]: usage error: no .matrix files found in directory '" + cp + "'\n"
-                    );
+                    let msg = "usage error: no .matrix files found in directory '" + cp + "'";
+                    if chk_json {
+                        println(
+                            format_json_envelope(
+                                false,
+                                [diag_to_json("error", "usage", null, msg, "", null, null)]
+                            )
+                        );
+                    } else {
+                        eprint("error[usage]: " + msg + "\n");
+                    }
                     return 2;
                 }
                 for fp in found {
@@ -309,18 +364,33 @@ fn main() {
         }
         chk_paths = expanded_chk;
         if chk_paths.len() > 1 and (chk_dump or chk_dump_registry) {
-            eprint(
-                "error[usage]: usage error: check --dump-lowered and --dump-registry-json accept a single file\n"
-            );
+            let msg = "usage error: check --dump-lowered and --dump-registry-json accept a single file";
+            if chk_json {
+                println(
+                    format_json_envelope(
+                        false,
+                        [diag_to_json("error", "usage", null, msg, "", null, null)]
+                    )
+                );
+            } else {
+                eprint("error[usage]: " + msg + "\n");
+            }
             return 2;
         }
         if chk_paths.len() > 1 {
             let any_fail = false;
+            let all_diags = null;
+            if chk_json {
+                all_diags = [];
+            }
             for fp in chk_paths {
-                let rc = sh_check_one_file(fp, chk_json, chk_deny_warnings, chk_allow);
+                let rc = sh_check_one_file(fp, chk_json, chk_deny_warnings, chk_allow, all_diags);
                 if rc != 0 {
                     any_fail = true;
                 }
+            }
+            if chk_json {
+                println(format_json_envelope(not any_fail, all_diags));
             }
             if any_fail {
                 return 1;
@@ -371,12 +441,32 @@ fn main() {
         }
     }
     if not file_exists(path) {
-        eprint("error[usage]: usage error: '" + path + "' is not a file\n");
+        let msg = "usage error: '" + path + "' is not a file";
+        if chk_json {
+            println(
+                format_json_envelope(
+                    false,
+                    [diag_to_json("error", "usage", null, msg, "", null, null)]
+                )
+            );
+        } else {
+            eprint("error[usage]: " + msg + "\n");
+        }
         return 2;
     }
     let r = read_file(path);
     if r.is_err() {
-        eprint("error[usage]: usage error: cannot read '" + path + "'\n");
+        let msg = "usage error: cannot read '" + path + "'";
+        if chk_json {
+            println(
+                format_json_envelope(
+                    false,
+                    [diag_to_json("error", "usage", null, msg, "", null, null)]
+                )
+            );
+        } else {
+            eprint("error[usage]: " + msg + "\n");
+        }
         return 2;
     }
     let src = r.unwrap();
@@ -390,18 +480,21 @@ fn main() {
             pth = e[5];
         }
         if chk_json {
-            print(
-                diag_to_json(
-                    "error",
-                    "lexer",
-                    null,
-                    e[0],
-                    pth,
-                    [e[1],
-                    e[2],
-                    e[3]],
-                    null
-                ) + "\n"
+            println(
+                format_json_envelope(
+                    false,
+                    [diag_to_json(
+                        "error",
+                        "lexer",
+                        null,
+                        e[0],
+                        pth,
+                        [e[1],
+                        e[2],
+                        e[3]],
+                        null
+                    )]
+                )
             );
         } else {
             eprint("error[lexer]: " + e[0] + "\n");
@@ -432,7 +525,12 @@ fn main() {
         }
         if not is_list {
             if chk_json {
-                print(diag_to_json("error", "internal", null, e2, path, null, null) + "\n");
+                println(
+                    format_json_envelope(
+                        false,
+                        [diag_to_json("error", "internal", null, e2, path, null, null)]
+                    )
+                );
             } else {
                 eprint("error[internal]: " + e2 + "\n");
             }
@@ -447,18 +545,21 @@ fn main() {
             pth = e2[5];
         }
         if chk_json {
-            print(
-                diag_to_json(
-                    "error",
-                    phase,
-                    null,
-                    e2[0],
-                    pth,
-                    [e2[1],
-                    e2[2],
-                    e2[3]],
-                    null
-                ) + "\n"
+            println(
+                format_json_envelope(
+                    false,
+                    [diag_to_json(
+                        "error",
+                        phase,
+                        null,
+                        e2[0],
+                        pth,
+                        [e2[1],
+                        e2[2],
+                        e2[3]],
+                        null
+                    )]
+                )
             );
         } else {
             eprint("error[" + phase + "]: " + e2[0] + "\n");
@@ -758,8 +859,11 @@ fn main() {
             sp = [e3[1], e3[2], e3[3]];
         }
         if chk_json {
-            print(
-                diag_to_json("error", phase, null, msg_of(e3), pth, sp, help_of(e3)) + "\n"
+            println(
+                format_json_envelope(
+                    false,
+                    [diag_to_json("error", phase, null, msg_of(e3), pth, sp, help_of(e3))]
+                )
             );
         } else {
             eprint("error[" + phase + "]: " + msg_of(e3) + "\n");
@@ -779,6 +883,8 @@ fn main() {
             return 0;
         }
         let reported = 0;
+        let json_diags = [];
+        let filt_warns = [];
         for w in warnings_of(cst) {
             let skip = false;
             for al in chk_allow {
@@ -791,18 +897,24 @@ fn main() {
                 continue;
             }
             reported += 1;
-            if chk_json {
-                print(
-                    diag_to_json("warning", "semantic", w[0], w[2], path, w[1], null) + "\n"
+            filt_warns.push(w);
+        }
+        if chk_json {
+            sh_sort_warnings(filt_warns);
+            for w in filt_warns {
+                json_diags.push(
+                    diag_to_json("warning", "semantic", w[0], w[2], path, w[1], null)
                 );
-            } else {
+            }
+        } else {
+            for w in filt_warns {
                 eprint("warning[semantic]: " + w[2] + "\n");
                 eprint(
                     "  --> " + path + ":" + string(w[1][0]) + ":" + string(w[1][1]) + "\n"
                 );
             }
         }
-        if chk_dump {
+        if chk_dump and not chk_json {
             let lst = new_lower();
             let lowered = lower_program(lst, prog);
             print(program_to_json(path, lowered));
@@ -810,16 +922,15 @@ fn main() {
         if chk_deny_warnings and reported > 0 {
             let msg = string(reported) + " warning(s) treated as errors because --deny-warnings was given";
             if chk_json {
-                print(diag_to_json("error", "semantic", null, msg, path, null, null) + "\n");
+                json_diags.push(diag_to_json("error", "semantic", null, msg, "", null, null));
+                println(format_json_envelope(false, json_diags));
             } else {
                 eprint("error[semantic]: " + msg + "\n");
             }
             return 1;
         }
         if chk_json {
-            if reported == 0 {
-                println("{\"ok\":true,\"diagnostics\":[]}");
-            }
+            println(format_json_envelope(true, json_diags));
         } else {
             println(path + ": ok");
         }
@@ -874,14 +985,24 @@ fn sh_collect_matrix_files(dir) {
     return out;
 }
 
-fn sh_check_one_file(path, chk_json, chk_deny_warnings, chk_allow) {
+fn sh_check_one_file(path, chk_json, chk_deny_warnings, chk_allow, json_items) {
     if not file_exists(path) {
-        eprint("error[usage]: usage error: '" + path + "' is not a file\n");
+        let msg = "usage error: '" + path + "' is not a file";
+        if chk_json and json_items != null {
+            json_items.push(diag_to_json("error", "usage", null, msg, "", null, null));
+        } else {
+            eprint("error[usage]: " + msg + "\n");
+        }
         return 2;
     }
     let r = read_file(path);
     if r.is_err() {
-        eprint("error[usage]: usage error: cannot read '" + path + "'\n");
+        let msg = "usage error: cannot read '" + path + "'";
+        if chk_json and json_items != null {
+            json_items.push(diag_to_json("error", "usage", null, msg, "", null, null));
+        } else {
+            eprint("error[usage]: " + msg + "\n");
+        }
         return 2;
     }
     let src = r.unwrap();
@@ -889,7 +1010,17 @@ fn sh_check_one_file(path, chk_json, chk_deny_warnings, chk_allow) {
     try {
         toks = lex_all(src);
     } catch (e) {
-        eprint("error[lexer]: " + e[0] + "\n");
+        let pth = path;
+        if e.len() >= 6 {
+            pth = e[5];
+        }
+        if chk_json and json_items != null {
+            json_items.push(
+                diag_to_json("error", "lexer", null, e[0], pth, [e[1], e[2], e[3]], null)
+            );
+        } else {
+            eprint("error[lexer]: " + e[0] + "\n");
+        }
         return 1;
     }
     let prog = null;
@@ -897,7 +1028,11 @@ fn sh_check_one_file(path, chk_json, chk_deny_warnings, chk_allow) {
         let st = new_state(toks);
         prog = parse_program(st);
     } catch (e2) {
-        eprint("error[parser]: " + string(e2) + "\n");
+        if chk_json and json_items != null {
+            json_items.push(diag_to_json("error", "parser", null, string(e2), path, null, null));
+        } else {
+            eprint("error[parser]: " + string(e2) + "\n");
+        }
         return 1;
     }
     let has_main = false;
@@ -910,10 +1045,27 @@ fn sh_check_one_file(path, chk_json, chk_deny_warnings, chk_allow) {
     try {
         check_program(cst, prog);
     } catch (e3) {
-        eprint("error[semantic]: " + msg_of(e3) + "\n");
+        let phase = "semantic";
+        if e3.len() >= 5 {
+            phase = e3[4];
+        }
+        let pth = path;
+        if e3.len() >= 6 {
+            pth = e3[5];
+        }
+        let sp = null;
+        if e3[1] >= 0 {
+            sp = [e3[1], e3[2], e3[3]];
+        }
+        if chk_json and json_items != null {
+            json_items.push(diag_to_json("error", phase, null, msg_of(e3), pth, sp, help_of(e3)));
+        } else {
+            eprint("error[semantic]: " + msg_of(e3) + "\n");
+        }
         return 1;
     }
     let reported = 0;
+    let filt_warns = [];
     for w in warnings_of(cst) {
         let skip = false;
         for al in chk_allow {
@@ -924,17 +1076,27 @@ fn sh_check_one_file(path, chk_json, chk_deny_warnings, chk_allow) {
         }
         if not skip {
             reported += 1;
+            filt_warns.push(w);
+        }
+    }
+    if chk_json and json_items != null {
+        sh_sort_warnings(filt_warns);
+        for w in filt_warns {
+            json_items.push(diag_to_json("warning", "semantic", w[0], w[2], path, w[1], null));
+        }
+    } else {
+        for w in filt_warns {
             eprint("warning[semantic]: " + w[2] + "\n");
         }
     }
     if chk_deny_warnings and reported > 0 {
+        let msg = string(reported) + " warning(s) treated as errors because --deny-warnings was given";
+        if chk_json and json_items != null {
+            json_items.push(diag_to_json("error", "semantic", null, msg, "", null, null));
+        }
         return 1;
     }
-    if chk_json {
-        if reported == 0 {
-            println("{\"ok\":true,\"diagnostics\":[]}");
-        }
-    } else {
+    if not chk_json {
         println(path + ": ok");
     }
     return 0;

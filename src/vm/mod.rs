@@ -12095,7 +12095,7 @@ impl Vm {
                                         CmpKind::Gt => o.is_gt(),
                                         _ => o.is_ge(),
                                     },
-                                    None => fallback!(),
+                                    None => false,
                                 },
                             };
                             slots.pop();
@@ -12115,7 +12115,7 @@ impl Vm {
                                         CmpKind::Gt => o.is_gt(),
                                         _ => o.is_ge(),
                                     },
-                                    None => fallback!(),
+                                    None => false,
                                 },
                             };
                             slots.pop();
@@ -12135,7 +12135,7 @@ impl Vm {
                                         CmpKind::Gt => o.is_gt(),
                                         _ => o.is_ge(),
                                     },
-                                    None => fallback!(),
+                                    None => false,
                                 },
                             };
                             slots.pop();
@@ -14472,6 +14472,10 @@ pub(crate) fn vm_eval_binary(op: BinOp, l: Value, r: Value) -> Result<Value, Str
         BinOp::Eq => Ok(Bool(values_equal(&l, &r))),
         BinOp::Ne => Ok(Bool(!values_equal(&l, &r))),
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            let is_numeric_float = matches!(
+                (&l, &r),
+                (Float(_), Float(_)) | (Int(_), Float(_)) | (Float(_), Int(_))
+            );
             let ord = match (&l, &r) {
                 (Int(a), Int(b)) => Some(a.cmp(b)),
                 (Int(a), Float(b)) => (*a as f64).partial_cmp(b),
@@ -14490,6 +14494,7 @@ pub(crate) fn vm_eval_binary(op: BinOp, l: Value, r: Value) -> Result<Value, Str
                     };
                     Ok(Bool(res))
                 }
+                None if is_numeric_float => Ok(Bool(false)),
                 None => Err(format!(
                     "cannot compare {} and {}",
                     type_name(&l),

@@ -1,126 +1,281 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Spid3r Benchmarks &amp; Statistical Performance Report</title>
   <meta name="description" content="Reproducible, checksum-verified benchmark and statistical visualization report for Spid3r across YamLLVM AOT, spvm bytecode VM + Tier-1 ORC v2 LLJIT, AST oracle, Java 21, Node.js, PHP, Python, and Rust.">
   <link rel="icon" type="image/png" href="../../src/assets/spid3r.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700;800&family=JetBrains+Mono:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
   <script>
     (function () {
       var t = null;
-      try { t = localStorage.getItem('spid3r-dev-theme'); } catch (_) { }
+      try { t = localStorage.getItem('spid3r-developers-theme'); } catch (_) { }
       if (!t) {
-        t = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+        t = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
       }
       document.documentElement.setAttribute('data-theme', t);
     })();
   </script>
   <style>
+    /* ==========================================================================
+       Spid3r Benchmark Report — Crimson & Slate Editorial Design System
+       ========================================================================== */
     :root {
-      --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-      --font-heading: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
-      --font-mono: "SF Mono", "Cascadia Code", Consolas, "Liberation Mono", monospace;
+      --font-body: 'Figtree', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-heading: 'Figtree', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-      --bg-base: #0b0f17;
-      --bg-surface: #111722;
-      --bg-card: #151d2c;
-      --bg-card-alt: #1b2538;
-      --bg-code: #080c13;
-      --border-subtle: rgba(255, 255, 255, 0.08);
-      --border-line: #1e293b;
+      --brand: #ff2d20;
+      --brand-hover: #e62216;
+      --brand-soft: rgba(255, 45, 32, 0.09);
+      --brand-border: rgba(255, 45, 32, 0.30);
+
+      --bg-base: #ffffff;
+      --bg-sidebar: #f8fafc;
+      --bg-surface: #ffffff;
+      --bg-card: #ffffff;
+      --bg-card-alt: #f8fafc;
+      --bg-subtle: #f1f5f9;
+      --bg-topbar: rgba(255, 255, 255, 0.94);
+      --bg-code: #0f172a;
+
+      --border-subtle: rgba(15, 23, 42, 0.07);
+      --border-line: #e2e8f0;
+      --border-strong: #cbd5e1;
+
+      --fg-primary: #0f172a;
+      --fg-secondary: #334155;
+      --fg-muted: #64748b;
+      --fg-code: #e2e8f0;
+
+      /* Semantic green for PASS / speedup badges & winning chart bars */
+      --w3-green: #16a34a;
+      --w3-green-light: rgba(22, 163, 74, 0.10);
+      --w3-green-border: rgba(22, 163, 74, 0.36);
+      --cyan: #0284c7;
+      --indigo: #6366f1;
+      --purple: #9333ea;
+      --amber: #b45309;
+      --rose: #e11d48;
+
+      --radius: 12px;
+      --topbar-height: 60px;
+      --sidebar-w: 244px;
+      --toc-w: 244px;
+      --max-width: 1920px;
+    }
+
+    html[data-theme="dark"] {
+      --bg-base: #0f131a;
+      --bg-sidebar: #131820;
+      --bg-surface: #171d27;
+      --bg-card: #171d27;
+      --bg-card-alt: #1d2532;
+      --bg-subtle: #1e2634;
+      --bg-topbar: rgba(15, 19, 26, 0.94);
+      --bg-code: #090d14;
+
+      --border-subtle: rgba(255, 255, 255, 0.07);
+      --border-line: #242e3e;
+      --border-strong: #334155;
 
       --fg-primary: #f1f5f9;
-      --fg-secondary: #94a3b8;
-      --fg-muted: #64748b;
+      --fg-secondary: #cbd5e1;
+      --fg-muted: #94a3b8;
 
-      --w3-green: #04AA6D;
-      --w3-green-light: rgba(4, 170, 109, 0.14);
-      --w3-green-border: rgba(4, 170, 109, 0.42);
+      --w3-green: #10b981;
+      --w3-green-light: rgba(16, 185, 129, 0.14);
+      --w3-green-border: rgba(16, 185, 129, 0.42);
       --cyan: #38bdf8;
       --indigo: #818cf8;
       --purple: #c084fc;
       --amber: #fbbf24;
       --rose: #fb7185;
-
-      --radius: 12px;
-      --topbar-height: 58px;
-      --max-width: 1240px;
-    }
-    html[data-theme="light"] {
-      --bg-base: #f8fafc;
-      --bg-surface: #ffffff;
-      --bg-card: #ffffff;
-      --bg-card-alt: #f1f5f9;
-      --bg-code: #f1f5f9;
-      --border-subtle: rgba(0, 0, 0, 0.08);
-      --border-line: #e2e8f0;
-      --fg-primary: #0f172a;
-      --fg-secondary: #475569;
-      --fg-muted: #64748b;
-      --w3-green-light: #e8f5e9;
-      --w3-green-border: #81c784;
-      --cyan: #0284c7;
-      --indigo: #6366f1;
-      --amber: #b45309;
-      --rose: #e11d48;
     }
 
-    * { box-sizing: border-box; }
+    *, *::before, *::after { box-sizing: border-box; }
     html { scroll-behavior: smooth; }
     body {
-      margin: 0; font-family: var(--font-body);
-      background: var(--bg-base); color: var(--fg-primary);
-      line-height: 1.6;
+      margin: 0;
+      font-family: var(--font-body);
+      background: var(--bg-base);
+      color: var(--fg-primary);
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
     }
-    h1, h2, h3, h4 { font-family: var(--font-heading); letter-spacing: -0.02em; }
-    a { color: var(--cyan); text-decoration: none; }
+    h1, h2, h3, h4 { font-family: var(--font-heading); letter-spacing: -0.02em; color: var(--fg-primary); }
+    a { color: var(--brand); text-decoration: none; }
     a:hover { text-decoration: underline; }
 
+    /* Scroll Progress Bar */
+    .progress-bar-container {
+      position: fixed; top: 0; left: 0; width: 100%; height: 2.5px;
+      z-index: 900; background: transparent; pointer-events: none;
+    }
+    .progress-bar {
+      height: 100%; width: 0%;
+      background: linear-gradient(90deg, var(--brand), #ff6b4a);
+      transition: width 0.08s linear;
+    }
+
+    /* Sticky Top Navigation Chrome */
     .topbar {
-      position: sticky; top: 0; z-index: 200;
+      position: sticky; top: 0; z-index: 300;
       height: var(--topbar-height);
-      background: rgba(11, 15, 23, 0.92);
-      backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+      background: var(--bg-topbar);
+      backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
       border-bottom: 1px solid var(--border-line);
       display: flex; align-items: center; justify-content: space-between;
-      padding: 0 22px; gap: 12px;
+      padding: 0 22px; gap: 16px;
     }
-    html[data-theme="light"] .topbar { background: rgba(255, 255, 255, 0.94); }
-    .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 1.12rem; color: var(--fg-primary); text-decoration: none !important; flex-shrink: 0; }
-    .brand img { width: 30px; height: 30px; border-radius: 7px; }
-    .brand .accent { color: var(--w3-green); }
-    .brand .sub { font-size: 12.5px; font-weight: 500; color: var(--fg-secondary); margin-left: 2px; }
-    .topbar-nav { display: flex; align-items: center; gap: 4px; overflow-x: auto; scrollbar-width: none; }
-    .topbar-nav::-webkit-scrollbar { display: none; }
-    .nav-tab {
-      font-size: 13px; font-weight: 600; color: var(--fg-secondary);
-      padding: 6px 10px; border-radius: 6px; white-space: nowrap; text-decoration: none !important;
+    .topbar-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .menu-toggle {
+      display: none; align-items: center; justify-content: center;
+      padding: 6px 10px; border-radius: 8px;
+      border: 1px solid var(--border-line); background: var(--bg-surface);
+      color: var(--fg-primary); font-family: inherit; font-weight: 600; font-size: 13px; cursor: pointer;
     }
-    .nav-tab:hover { background: var(--bg-card-alt); color: var(--fg-primary); }
+    .brand {
+      display: inline-flex; align-items: center; gap: 9px;
+      font-weight: 800; font-size: 1.08rem; color: var(--fg-primary);
+      text-decoration: none !important; flex-shrink: 0;
+    }
+    .brand img { width: 28px; height: 28px; border-radius: 7px; object-fit: cover; }
+    .brand .accent { color: var(--brand); }
+    .brand .sub {
+      font-size: 13px; font-weight: 500; color: var(--fg-muted);
+      padding-left: 10px; border-left: 1px solid var(--border-line);
+    }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 2px 10px; border-radius: 999px;
+      font-size: 11.5px; font-weight: 600; font-family: var(--font-mono);
+      border: 1px solid var(--border-line); background: var(--bg-subtle); color: var(--fg-primary);
+      white-space: nowrap;
+    }
+    .pill-brand {
+      background: var(--brand-soft); border-color: var(--brand-border); color: var(--brand);
+    }
+    .topbar-center { display: flex; align-items: center; gap: 18px; overflow-x: auto; scrollbar-width: none; }
+    .topbar-center::-webkit-scrollbar { display: none; }
+    .top-link {
+      font-size: 13.5px; font-weight: 600; color: var(--fg-muted);
+      text-decoration: none !important; white-space: nowrap;
+    }
+    .top-link:hover, .top-link.is-active { color: var(--brand); }
+    .topbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
     .btn-top {
-      height: 34px; width: 34px; border-radius: 8px;
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 6px 12px; border-radius: 8px;
       background: var(--bg-surface); border: 1px solid var(--border-line);
-      color: var(--fg-secondary); cursor: pointer;
-      display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+      color: var(--fg-primary); font-family: inherit; font-size: 12.5px; font-weight: 600;
+      cursor: pointer; text-decoration: none !important; white-space: nowrap;
     }
-    .btn-top:hover { border-color: var(--w3-green); color: var(--fg-primary); }
+    .btn-top:hover { border-color: var(--brand); color: var(--brand); background: var(--bg-subtle); }
 
-    main { max-width: var(--max-width); margin: 0 auto; padding: 28px 24px 80px; }
+    /* 3-Column Documentation & Benchmark Shell */
+    .shell {
+      display: grid;
+      grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--toc-w);
+      max-width: var(--max-width);
+      margin: 0 auto;
+      min-height: calc(100vh - var(--topbar-height));
+    }
+
+    /* Left Sticky Sidebar */
+    .sidebar {
+      position: sticky; top: var(--topbar-height);
+      height: calc(100vh - var(--topbar-height));
+      overflow-y: auto; padding: 20px 14px 36px;
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--border-line);
+    }
+    .nav-group { margin-bottom: 20px; }
+    .nav-group-label {
+      font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em;
+      color: var(--fg-muted); padding: 0 10px 7px;
+    }
+    .nav-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+    .nav-link {
+      display: flex; align-items: center; gap: 8px;
+      padding: 6.5px 10px; border-radius: 7px;
+      font-size: 13px; font-weight: 500; color: var(--fg-secondary);
+      text-decoration: none !important; border-left: 2px solid transparent;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .nav-link:hover { background: var(--bg-subtle); color: var(--fg-primary); }
+    .nav-link.active {
+      background: var(--brand-soft); color: var(--brand);
+      font-weight: 600; border-left-color: var(--brand);
+    }
+    .nav-num {
+      font-family: var(--font-mono); font-size: 11px; font-weight: 700;
+      color: var(--fg-muted); min-width: 22px;
+    }
+    .nav-link.active .nav-num { color: var(--brand); }
+
+    /* Main Content Column */
+    main.content {
+      min-width: 0; width: 100%; max-width: 1380px;
+      margin: 0 auto; padding: 30px 34px 76px;
+    }
+
+    /* Right Sticky On-This-Page TOC */
+    .toc-rail {
+      position: sticky; top: var(--topbar-height);
+      height: calc(100vh - var(--topbar-height));
+      overflow-y: auto; padding: 24px 18px;
+      border-left: 1px solid var(--border-line);
+    }
+    .toc-title {
+      font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em;
+      color: var(--fg-muted); margin-bottom: 10px;
+    }
+    .toc-list { list-style: none; margin: 0; padding: 0; border-left: 1px solid var(--border-line); }
+    .toc-link {
+      display: block; padding: 4px 0 4px 12px; margin-left: -1px;
+      border-left: 2px solid transparent;
+      font-size: 12.5px; color: var(--fg-muted);
+      text-decoration: none !important; line-height: 1.4;
+    }
+    .toc-link:hover { color: var(--fg-primary); }
+    .toc-link.active { color: var(--brand); border-left-color: var(--brand); font-weight: 600; }
+
+    @media (max-width: 1240px) {
+      .shell { grid-template-columns: var(--sidebar-w) minmax(0, 1fr); }
+      .toc-rail { display: none; }
+    }
+    @media (max-width: 900px) {
+      .shell { grid-template-columns: minmax(0, 1fr); }
+      .menu-toggle { display: inline-flex; }
+      .topbar-center { display: none; }
+      .brand .sub { display: none; }
+      .sidebar {
+        display: none; position: fixed; left: 0; top: var(--topbar-height);
+        width: 280px; max-width: 85vw; z-index: 290;
+        box-shadow: 0 18px 40px rgba(15, 23, 42, 0.22);
+      }
+      .sidebar.open { display: block; }
+      main.content { padding: 22px 18px 64px; }
+    }
+
     .hero { margin-bottom: 22px; border-bottom: 1px solid var(--border-line); padding-bottom: 20px; }
     .eyebrow {
       font-family: var(--font-mono); font-size: 11.5px; text-transform: uppercase;
-      letter-spacing: 0.09em; color: var(--w3-green); font-weight: 700; margin-bottom: 8px;
+      letter-spacing: 0.09em; color: var(--brand); font-weight: 700; margin-bottom: 8px;
     }
     h1 {
-      font-size: clamp(1.85rem, 3.1vw, 2.45rem); margin: 0 0 10px; line-height: 1.15;
-      color: var(--fg-primary);
+      font-size: clamp(1.85rem, 3vw, 2.4rem); margin: 0 0 10px; line-height: 1.15;
+      color: var(--fg-primary); font-weight: 800;
     }
     .lead { color: var(--fg-secondary); max-width: 86ch; margin: 0 0 14px; font-size: 15px; }
     .chips { display: flex; flex-wrap: wrap; gap: 8px; }
     .chip {
       font-family: var(--font-mono); font-size: 12px; color: var(--fg-secondary);
-      background: var(--bg-card); border: 1px solid var(--border-line);
+      background: var(--bg-subtle); border: 1px solid var(--border-line);
       border-radius: 999px; padding: 4px 12px;
     }
     .chip b { color: var(--fg-primary); font-weight: 600; }
@@ -129,6 +284,7 @@
     .card {
       background: var(--bg-card); border: 1px solid var(--border-line);
       border-radius: var(--radius); padding: 15px 16px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
     }
     .card .k { font-size: 11px; color: var(--fg-muted); text-transform: uppercase; letter-spacing: .06em; font-weight: 700; }
     .card .v { font-size: 1.55rem; font-weight: 800; margin: 4px 0 3px; font-variant-numeric: tabular-nums; }
@@ -138,12 +294,12 @@
 
     .guide-strip {
       display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px;
-      background: var(--bg-card); border: 1px solid var(--border-line);
+      background: var(--bg-card-alt); border: 1px solid var(--border-line);
       border-radius: var(--radius); padding: 12px 16px; margin-bottom: 24px; font-size: 13px; color: var(--fg-secondary);
     }
     .guide-strip b { color: var(--fg-primary); }
 
-    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; margin: 14px 0 20px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; margin: 14px 0 20px; }
     .panel {
       background: var(--bg-card); border: 1px solid var(--border-line);
       border-radius: var(--radius); padding: 16px 18px; margin-bottom: 18px;
@@ -153,30 +309,30 @@
     .panel-sub { font-size: 12.5px; color: var(--fg-muted); margin: 0 0 12px; }
 
     h2 {
-      font-size: 1.42rem; font-weight: 700; margin: 44px 0 10px;
-      padding-bottom: 8px; border-bottom: 2px solid var(--border-line);
+      font-size: 1.4rem; font-weight: 700; margin: 44px 0 10px;
+      padding-bottom: 8px; border-bottom: 1px solid var(--border-line);
       display: flex; align-items: baseline; gap: 10px;
       scroll-margin-top: calc(var(--topbar-height) + 18px);
     }
-    h2 .num { font-family: var(--font-mono); color: var(--w3-green); font-size: 1rem; }
+    h2 .num { font-family: var(--font-mono); color: var(--brand); font-size: 0.95rem; font-weight: 700; }
     h3 { font-size: 1.05rem; margin: 22px 0 10px; color: var(--fg-primary); }
     .section-lead { color: var(--fg-secondary); margin: 0 0 16px; max-width: 86ch; font-size: 14.5px; }
 
     .toolbar {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
       gap: 10px; margin: 0 0 14px;
-      padding: 10px 14px; background: var(--bg-card); border: 1px solid var(--border-line);
+      padding: 10px 14px; background: var(--bg-card-alt); border: 1px solid var(--border-line);
       border-radius: 10px;
     }
     .btn-group, .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
     .mode-btn, .tab-btn {
       font-family: var(--font-body); font-size: 12.5px; font-weight: 600;
       padding: 5px 11px; border-radius: 6px; cursor: pointer;
-      background: var(--bg-card-alt); color: var(--fg-secondary);
+      background: var(--bg-surface); color: var(--fg-secondary);
       border: 1px solid var(--border-line);
     }
-    .mode-btn:hover, .tab-btn:hover { color: var(--fg-primary); border-color: var(--cyan); }
-    .mode-btn.active, .tab-btn.active { background: var(--w3-green); color: #fff; border-color: var(--w3-green); }
+    .mode-btn:hover, .tab-btn:hover { color: var(--fg-primary); border-color: var(--brand); }
+    .mode-btn.active, .tab-btn.active { background: var(--brand); color: #fff; border-color: var(--brand); }
     .engine-toggles { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12.5px; color: var(--fg-secondary); }
     .engine-toggles label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
 
@@ -196,10 +352,10 @@
     .h2h-row { display: grid; grid-template-columns: 145px 1fr 185px; align-items: center; gap: 12px; }
     @media (max-width: 720px) { .h2h-row { grid-template-columns: 110px 1fr 125px; gap: 8px; } }
     .h2h-track {
-      height: 20px; background: var(--bg-card-alt); border-radius: 5px;
+      height: 20px; background: var(--bg-subtle); border-radius: 5px;
       overflow: hidden; position: relative; border: 1px solid var(--border-subtle);
     }
-    .h2h-fill-win { height: 100%; background: linear-gradient(90deg, #04AA6D, #10b981); border-radius: 4px; }
+    .h2h-fill-win { height: 100%; background: linear-gradient(90deg, #16a34a, #10b981); border-radius: 4px; }
     .h2h-fill-lose { height: 100%; background: linear-gradient(90deg, #e11d48, #fb7185); border-radius: 4px; }
 
     /* Interactive Java 21 7-Stack Bar Chart */
@@ -209,11 +365,11 @@
     .bar-name { font-weight: 700; font-size: 13px; color: var(--fg-primary); white-space: nowrap; }
     .bar-name small { display: block; font-weight: 400; font-size: 11px; color: var(--fg-muted); }
     .bar-track {
-      height: 20px; background: var(--bg-card-alt); border-radius: 6px;
+      height: 20px; background: var(--bg-subtle); border-radius: 6px;
       overflow: hidden; border: 1px solid var(--border-subtle);
     }
     .bar-fill { height: 100%; border-radius: 5px; transition: width 0.25s ease; }
-    .fill-spid3r-aot { background: linear-gradient(90deg, #04AA6D, #10b981); }
+    .fill-spid3r-aot { background: linear-gradient(90deg, #16a34a, #10b981); }
     .fill-spid3r-vm  { background: linear-gradient(90deg, #0284c7, #38bdf8); }
     .fill-java       { background: linear-gradient(90deg, #475569, #64748b); }
     .fill-spring     { background: linear-gradient(90deg, #b45309, #d97706); }
@@ -260,17 +416,17 @@
       font-family: var(--font-mono); white-space: nowrap;
     }
     .badge.pass { background: var(--w3-green-light); color: var(--w3-green); border: 1px solid var(--w3-green-border); }
-    .badge.fail { background: rgba(251, 113, 133, 0.14); color: var(--rose); border: 1px solid rgba(251, 113, 133, 0.4); }
-    .badge.info { background: rgba(56, 189, 248, 0.14); color: var(--cyan); border: 1px solid rgba(56, 189, 248, 0.4); }
-    .badge.warn { background: rgba(251, 191, 36, 0.14); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.4); }
-    .badge.muted { background: var(--bg-card-alt); color: var(--fg-muted); border: 1px solid var(--border-line); }
+    .badge.fail { background: rgba(225, 29, 72, 0.12); color: var(--rose); border: 1px solid rgba(225, 29, 72, 0.35); }
+    .badge.info { background: rgba(2, 132, 199, 0.12); color: var(--cyan); border: 1px solid rgba(2, 132, 199, 0.35); }
+    .badge.warn { background: rgba(180, 83, 9, 0.12); color: var(--amber); border: 1px solid rgba(180, 83, 9, 0.35); }
+    .badge.muted { background: var(--bg-subtle); color: var(--fg-muted); border: 1px solid var(--border-line); }
 
-    .track { position: relative; height: 8px; width: 100%; min-width: 96px; background: var(--bg-card-alt); border-radius: 999px; overflow: hidden; }
+    .track { position: relative; height: 8px; width: 100%; min-width: 96px; background: var(--bg-subtle); border-radius: 999px; overflow: hidden; }
     .track span { position: absolute; inset: 0 auto 0 0; border-radius: 999px; background: linear-gradient(90deg, var(--w3-green), var(--cyan)); }
 
-    .chart { width: 100%; max-width: 960px; height: auto; display: block; margin: 6px auto 0; }
-    .chart-band { fill: rgba(255, 255, 255, 0.025); }
-    html[data-theme="light"] .chart-band { fill: rgba(15, 23, 42, 0.03); }
+    .chart { width: 100%; max-width: 1180px; height: auto; display: block; margin: 6px auto 0; }
+    .chart-band { fill: rgba(15, 23, 42, 0.028); }
+    html[data-theme="dark"] .chart-band { fill: rgba(255, 255, 255, 0.025); }
     .chart-label { fill: var(--fg-primary); font-family: var(--font-mono); font-size: 11.5px; font-weight: 700; }
     .chart-val { fill: var(--fg-secondary); font-family: var(--font-mono); font-size: 10.5px; }
     .chart-val .val-eng { fill: var(--fg-muted); font-weight: 600; }
@@ -279,86 +435,158 @@
     .grid { stroke: var(--border-line); stroke-width: 1; stroke-dasharray: 2 3; }
 
     .bar.aot { fill: #10b981; }
+    .bar.selfhost { fill: #14b8a6; }
     .bar.spid3r { fill: #3b82f6; }
+    .bar.rust { fill: #f97316; }
     .bar.nodejs { fill: #a855f7; }
     .bar.php { fill: #f43f5e; }
-    .bar.python { fill: #f59e0b; }
+    .bar.python { fill: #eab308; }
 
     .legend { display: flex; gap: 8px; flex-wrap: wrap; margin: 4px 0 10px; font-size: 12px; color: var(--fg-primary); }
     .legend-item {
       display: inline-flex; align-items: center; gap: 6px;
       padding: 3px 10px; border-radius: 999px;
-      background: var(--bg-card-alt); border: 1px solid var(--border-line);
+      background: var(--bg-subtle); border: 1px solid var(--border-line);
       font-weight: 600; font-size: 11.5px;
     }
     .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; flex-shrink: 0; }
     .legend .aot { background: #10b981; }
+    .legend .selfhost { background: #14b8a6; }
     .legend .spid3r { background: #3b82f6; }
+    .legend .rust { background: #f97316; }
     .legend .nodejs { background: #a855f7; }
     .legend .php { background: #f43f5e; }
-    .legend .python { background: #f59e0b; }
+    .legend .python { background: #eab308; }
+
+    /* Cross-Language Suite (behchmark-style log-scale cards & startup comparison) */
+    .lang-setup {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+      border: 1px solid var(--border-line); border-radius: var(--radius);
+      overflow: hidden; background: var(--bg-card); margin-bottom: 18px;
+    }
+    .lang-setup div { padding: 12px 15px; border-right: 1px solid var(--border-line); }
+    .lang-setup div:last-child { border-right: 0; }
+    .lang-setup dt { font-size: 10.5px; text-transform: uppercase; letter-spacing: .07em; color: var(--fg-muted); margin-bottom: 3px; font-weight: 700; }
+    .lang-setup dd { margin: 0; font-size: 13px; font-weight: 600; color: var(--fg-primary); }
+    .lang-card {
+      background: var(--bg-card); border: 1px solid var(--border-line);
+      border-radius: var(--radius); padding: 16px 20px 14px; margin-bottom: 14px;
+    }
+    .lang-cardhead { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
+    .lang-cardhead h3 { margin: 0; font-size: 1rem; }
+    .lang-axis { display: grid; grid-template-columns: 155px 1fr 112px 140px; gap: 10px; align-items: end; margin: 6px 0 4px; }
+    .lang-ticks { position: relative; height: 14px; }
+    .lang-ticks span { position: absolute; transform: translateX(-50%); font-size: 9.5px; color: var(--fg-muted); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    .lang-row { display: grid; grid-template-columns: 155px 1fr 112px 140px; align-items: center; gap: 10px; padding: 4px 0; }
+    @media (max-width: 720px) {
+      .lang-axis, .lang-row { grid-template-columns: 112px 1fr 90px; }
+      .lang-rel, .lang-axis span:last-child { display: none; }
+    }
+    .lang-name { font-size: 13px; font-weight: 600; color: var(--fg-primary); display: flex; align-items: center; gap: 7px; white-space: nowrap; }
+    .lang-dot { width: 9px; height: 9px; border-radius: 3px; flex-shrink: 0; display: inline-block; }
+    .lang-track { height: 15px; background: var(--bg-subtle); border-radius: 4px; overflow: hidden; border: 1px solid var(--border-subtle); }
+    .lang-fill { height: 100%; border-radius: 3px; min-width: 3px; }
+    .lang-val { font-family: var(--font-mono); font-size: 12px; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; color: var(--fg-primary); }
+    .lang-val small { display: block; font-size: 10px; font-weight: 400; color: var(--fg-muted); }
+    .lang-rel { font-size: 11.5px; text-align: right; white-space: nowrap; font-family: var(--font-mono); }
+    .srow { display: grid; grid-template-columns: 145px 1fr 90px; align-items: center; gap: 10px; padding: 5px 0; font-size: 13px; }
+    .srow b { font-family: var(--font-mono); font-size: 12px; text-align: right; }
+    .strack { height: 12px; background: var(--bg-subtle); border-radius: 4px; overflow: hidden; }
+    .sfill { height: 100%; border-radius: 4px; }
 
     pre {
       background: var(--bg-code); border: 1px solid var(--border-line);
       border-radius: 10px; padding: 14px 16px; overflow-x: auto;
       font-family: var(--font-mono); font-size: 12.5px; line-height: 1.6;
-      color: var(--fg-primary);
+      color: var(--fg-code);
     }
     code { font-family: var(--font-mono); font-size: 0.9em; }
-    p code, li code, td code { background: var(--bg-card-alt); border: 1px solid var(--border-subtle); border-radius: 5px; padding: 1px 5px; }
+    p code, li code, td code { background: var(--bg-subtle); border: 1px solid var(--border-subtle); border-radius: 5px; padding: 1px 5px; }
 
     .note {
-      border-left: 3px solid var(--cyan); background: var(--bg-card);
+      border-left: 3px solid var(--brand); background: var(--bg-card-alt);
       padding: 12px 16px; border-radius: 0 10px 10px 0; margin: 14px 0;
       color: var(--fg-secondary); font-size: 13.5px;
     }
     .note b, .note strong { color: var(--fg-primary); }
     details { margin: 10px 0 20px; }
     details summary {
-      cursor: pointer; font-weight: 600; font-size: 13.5px; color: var(--cyan);
-      padding: 8px 12px; background: var(--bg-card); border: 1px solid var(--border-line); border-radius: 8px;
+      cursor: pointer; font-weight: 600; font-size: 13.5px; color: var(--brand);
+      padding: 8px 12px; background: var(--bg-card-alt); border: 1px solid var(--border-line); border-radius: 8px;
     }
     ul { padding-left: 20px; }
     li { margin: 5px 0; color: var(--fg-secondary); font-size: 14px; }
     li b, li strong { color: var(--fg-primary); }
 
     footer {
-      max-width: var(--max-width); margin: 0 auto; padding: 22px 24px;
+      margin-top: 48px; padding: 22px 0 0;
       border-top: 1px solid var(--border-line);
       color: var(--fg-muted); font-size: 12.5px;
       display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between;
     }
     @media print {
-      .topbar, .btn-top, .toolbar, .tabs, .h2h-controls { display: none !important; }
+      .progress-bar-container, .topbar, .sidebar, .toc-rail, .btn-top, .toolbar, .tabs, .h2h-controls { display: none !important; }
+      .shell { display: block; }
       body { background: #fff; color: #000; }
       .card, .panel, .table-wrap { break-inside: avoid; }
     }
 </style>
 </head>
 <body>
+  <div class="progress-bar-container"><div class="progress-bar" id="progressBar"></div></div>
+
   <header class="topbar">
-    <a href="doc.html" class="brand">
-      <img src="../../src/assets/spid3r.png" alt="Spid3r Logo">
-      <div>Spid<span class="accent">3</span>r <span class="sub">Benchmarks</span></div>
-      <span class="chip" data-spid3r-version="v" style="padding:2px 9px;font-size:11px;">v1.7.1</span>
-    </a>
-    <nav class="topbar-nav">
-      <a href="#sec-micro" class="nav-tab">Head-to-Head</a>
-      <a href="#sec-java-docker" class="nav-tab">vs Java 21</a>
-      <a href="#sec-stdlib-docker" class="nav-tab">Full-Stack DB</a>
-      <a href="#sec-jit" class="nav-tab">Tier-1 JIT</a>
-      <a href="#sec-compute" class="nav-tab">Compute Stats</a>
-      <a href="#sec-selfhost" class="nav-tab">Self-Host</a>
-      <a href="#sec-footprint" class="nav-tab">Footprint</a>
-      <a href="#sec-scorecard" class="nav-tab">Scorecard</a>
-      <a href="#sec-method" class="nav-tab">Methodology</a>
-      <a href="doc.html" class="nav-tab">Docs</a>
-      <a href="playground.html" target="_blank" class="nav-tab">Playground</a>
+    <div class="topbar-left">
+      <button class="menu-toggle" id="menuToggle" type="button" aria-label="Toggle Sections Menu">&#9776; Sections</button>
+      <a href="developers.html" class="brand">
+        <img src="../../src/assets/spid3r.png" alt="Spid3r Logo">
+        <span>Spid<span class="accent">3</span>r</span>
+        <span class="sub">Benchmarks</span>
+      </a>
+      <span class="pill pill-brand" data-spid3r-version="v">v1.7.1</span>
+    </div>
+    <nav class="topbar-center" aria-label="Top Navigation">
+      <a href="developers.html" class="top-link">Developers</a>
+      <a href="doc.html" class="top-link">Docs</a>
+      <a href="benchmark.html" class="top-link is-active">Benchmarks</a>
+      <a href="package.html" class="top-link">Packages</a>
+      <a href="playground.html" target="_blank" class="top-link">Playground</a>
     </nav>
-    <button class="btn-top" id="themeBtn" title="Toggle Light/Dark Theme">&#127769;</button>
+    <div class="topbar-right">
+      <button class="btn-top" id="themeBtn" type="button" title="Toggle Light/Dark Theme">&#9788; / &#9790; Theme</button>
+    </div>
   </header>
 
-  <main>
+  <div class="shell">
+    <nav class="sidebar" id="sidebar" aria-label="Benchmark Sections">
+      <div class="nav-group">
+        <div class="nav-group-label">Benchmark Report</div>
+        <ul class="nav-list">
+          <li><a href="#sec-micro" class="nav-link active"><span class="nav-num">01</span>Head-to-Head</a></li>
+          <li><a href="#sec-languages" class="nav-link"><span class="nav-num">02</span>Languages Suite</a></li>
+          <li><a href="#sec-java-docker" class="nav-link"><span class="nav-num">03</span>vs Java 21 Docker</a></li>
+          <li><a href="#sec-stdlib-docker" class="nav-link"><span class="nav-num">03b</span>Full-Stack DB</a></li>
+          <li><a href="#sec-jit" class="nav-link"><span class="nav-num">04</span>Tier-1 ORC JIT</a></li>
+          <li><a href="#sec-compute" class="nav-link"><span class="nav-num">05</span>Compute Stats</a></li>
+          <li><a href="#sec-selfhost" class="nav-link"><span class="nav-num">06</span>Self-Host Compiler</a></li>
+          <li><a href="#sec-footprint" class="nav-link"><span class="nav-num">07</span>Footprint &amp; RAM</a></li>
+          <li><a href="#sec-scorecard" class="nav-link"><span class="nav-num">08</span>Scorecard</a></li>
+          <li><a href="#sec-method" class="nav-link"><span class="nav-num">09</span>Methodology</a></li>
+        </ul>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-label">Documentation</div>
+        <ul class="nav-list">
+          <li><a href="developers.html" class="nav-link">Developer Guide</a></li>
+          <li><a href="doc.html" class="nav-link">Reference Manual</a></li>
+          <li><a href="package.html" class="nav-link">Package Registry</a></li>
+          <li><a href="playground.html" target="_blank" class="nav-link">WASM Playground</a></li>
+          <li><a href="../../benchmarks/README.md" class="nav-link">Benchmarks README</a></li>
+        </ul>
+      </div>
+    </nav>
+
+    <main class="content" id="mainContent">
     <div class="hero">
       <div class="eyebrow">Checksum-Verified &middot; Zero Simulated Values &middot; Developer &amp; Researcher Benchmark Report</div>
       <h1>Spid3r Head-to-Head Performance &amp; Statistical Report</h1>
@@ -370,8 +598,8 @@
         committed JSON artifacts in <code>benchmarks/json/</code>.
       </p>
       <div class="chips">
-        <span class="chip"><b>2026-12-14 08:42:08</b></span>
-        <span class="chip">spid3r 1.7.1 (language 1.7.1) &middot; commit <code>cb0730a</code></span>
+        <span class="chip"><b>2026-12-15 04:18:42</b></span>
+        <span class="chip">spid3r 1.7.1 (language 1.7.1) &middot; commit <code>88a6615</code></span>
         <span class="chip">Intel(R) Core(TM) Ultra 7 265K &middot; 20 threads</span>
         <span class="chip">Windows-11-10.0.26300-SP0</span>
       </div>
@@ -396,12 +624,12 @@
       <div class="card">
         <div class="k">Perf Gate</div>
         <div class="v green">10/10 PASS</div>
-        <div class="n">12.6&times; min (set) &middot; 24.0&times; max (tasks)</div>
+        <div class="n">12.2&times; min (arith) &middot; 23.5&times; max (tasks)</div>
       </div>
       <div class="card">
         <div class="k">AOT vs VM Geomean</div>
-        <div class="v cyan">4.64&times;</div>
-        <div class="n">CLI cold start <b>9.28 ms</b> (&le; 8.5 ms floor)</div>
+        <div class="v cyan">3.56&times;</div>
+        <div class="n">CLI cold start <b>10.74 ms</b> (&le; 8.5 ms floor)</div>
       </div>
       <div class="card">
         <div class="k">Self-Host Fixed Point</div>
@@ -419,9 +647,10 @@
     <!-- SECTION 01: INTERACTIVE HEAD-TO-HEAD & MICRO-SUITE -->
     <h2 id="sec-micro"><span class="num">01</span>Interactive Head-to-Head Comparator &amp; Micro-Suite</h2>
     <p class="section-lead">
-      Measured fresh from <code>benchmarks/{spid3r,nodejs,php,python}/</code> (best of 5 fresh
-      processes for Spid3r, best of 5 for peers; <code>benchmarks/json/micro-suite.json</code>).
-      Measured process startup: Spid3r CLI: <b>9.3 ms</b> &middot; Spid3r AOT empty: <b>6.7 ms</b> &middot; Node 26.11.1: <b>32.2 ms</b> &middot; PHP 8.3.33: <b>26.7 ms</b> &middot; Python 3.15.0: <b>18.2 ms</b>.
+      Measured fresh from <code>benchmarks/{spid3r,rust,nodejs,php,python}/</code> plus Stage-1 <code>spid3r-self</code>
+      AOT binaries (best of 5 fresh processes for Spid3r/Self-Host, best of 5
+      for Rust/Node/PHP/Python; <code>benchmarks/json/micro-suite.json</code>).
+      Measured process startup: Spid3r CLI: <b>10.7 ms</b> &middot; Spid3r AOT empty: <b>7.4 ms</b> &middot; Self-Host empty: <b>10.9 ms</b> &middot; Rust (-O3): <b>5.0 ms</b> &middot; Node 26.11.1: <b>32.5 ms</b> &middot; PHP 8.3.33: <b>30.2 ms</b> &middot; Python 3.15.0: <b>18.8 ms</b>.
     </p>
 
     <div class="panel">
@@ -433,8 +662,10 @@
         <label class="dim">Subject:</label>
         <select id="h2hLeft" class="h2h-select">
           <option value="aot" selected>Spid3r AOT (YamLLVM)</option>
+          <option value="selfhost">Self-Host AOT (spid3r-self)</option>
           <option value="vm">Spid3r VM (spvm)</option>
           <option value="tree">Spid3r Tree Oracle</option>
+          <option value="rust">Rust (-O3)</option>
           <option value="nodejs">Node.js (V8)</option>
           <option value="php">PHP</option>
           <option value="python">Python</option>
@@ -442,18 +673,20 @@
         <label class="dim">vs Baseline:</label>
         <select id="h2hRight" class="h2h-select">
           <option value="nodejs" selected>Node.js (V8)</option>
+          <option value="rust">Rust (-O3)</option>
           <option value="php">PHP</option>
           <option value="python">Python</option>
           <option value="vm">Spid3r VM (spvm)</option>
+          <option value="selfhost">Self-Host AOT (spid3r-self)</option>
           <option value="aot">Spid3r AOT (YamLLVM)</option>
           <option value="tree">Spid3r Tree Oracle</option>
         </select>
         <div class="btn-group" id="h2hPresets">
           <button type="button" class="mode-btn active" data-l="aot" data-r="nodejs">AOT vs Node</button>
+          <button type="button" class="mode-btn" data-l="aot" data-r="rust">AOT vs Rust</button>
+          <button type="button" class="mode-btn" data-l="selfhost" data-r="aot">Self-Host vs AOT</button>
           <button type="button" class="mode-btn" data-l="aot" data-r="python">AOT vs Python</button>
-          <button type="button" class="mode-btn" data-l="aot" data-r="vm">AOT vs VM</button>
           <button type="button" class="mode-btn" data-l="vm" data-r="php">VM vs PHP</button>
-          <button type="button" class="mode-btn" data-l="vm" data-r="python">VM vs Python</button>
         </div>
       </div>
       <div class="h2h-summary" id="h2hSummary"></div>
@@ -466,9 +699,9 @@
         <span class="dim">Startup-adjusted compute time</span>
       </div>
       <div class="legend">
-        <span class="legend-item"><i class="aot"></i>Spid3r AOT (YamLLVM)</span><span class="legend-item"><i class="spid3r"></i>Spid3r VM (spvm)</span><span class="legend-item"><i class="nodejs"></i>Node.js 26.11.1</span><span class="legend-item"><i class="php"></i>PHP 8.3.33</span><span class="legend-item"><i class="python"></i>Python 3.15.0</span>
+        <span class="legend-item"><i class="aot"></i>Spid3r AOT (YamLLVM)</span><span class="legend-item"><i class="selfhost"></i>Self-Host AOT (spid3r-self)</span><span class="legend-item"><i class="spid3r"></i>Spid3r VM (spvm)</span><span class="legend-item"><i class="rust"></i>Rust (-O3)</span><span class="legend-item"><i class="nodejs"></i>Node.js 26.11.1</span><span class="legend-item"><i class="php"></i>PHP 8.3.33</span><span class="legend-item"><i class="python"></i>Python 3.15.0</span>
       </div>
-      <svg class="chart" viewBox="0 0 778 1178" role="img" aria-label="Startup-adjusted compute time per benchmark, log scale, lower is faster"><title>Startup-adjusted compute time per benchmark (ms, log scale)</title><rect x="0" y="6.0" width="778" height="104.0" rx="6" class="chart-band"/><rect x="0" y="234.0" width="778" height="104.0" rx="6" class="chart-band"/><rect x="0" y="462.0" width="778" height="104.0" rx="6" class="chart-band"/><rect x="0" y="690.0" width="778" height="104.0" rx="6" class="chart-band"/><rect x="0" y="918.0" width="778" height="104.0" rx="6" class="chart-band"/><line x1="141.9" y1="8" x2="141.9" y2="1140" class="grid"/><text x="141.9" y="1156.0" class="chart-tick" text-anchor="middle">0.3 ms</text><line x1="242.7" y1="8" x2="242.7" y2="1140" class="grid"/><text x="242.7" y="1156.0" class="chart-tick" text-anchor="middle">1 ms</text><line x1="334.6" y1="8" x2="334.6" y2="1140" class="grid"/><text x="334.6" y="1156.0" class="chart-tick" text-anchor="middle">3 ms</text><line x1="435.3" y1="8" x2="435.3" y2="1140" class="grid"/><text x="435.3" y="1156.0" class="chart-tick" text-anchor="middle">10 ms</text><line x1="527.3" y1="8" x2="527.3" y2="1140" class="grid"/><text x="527.3" y="1156.0" class="chart-tick" text-anchor="middle">30 ms</text><line x1="628.0" y1="8" x2="628.0" y2="1140" class="grid"/><text x="628.0" y="1156.0" class="chart-tick" text-anchor="middle">100 ms</text><text x="368.0" y="1174.0" class="chart-axis-cap" text-anchor="middle">Compute time (ms, logarithmic scale &mdash; shorter is faster)</text><text x="8" y="62.0" class="chart-label">arith</text><rect x="108.0" y="10.0" width="114.7" height="14" rx="3" class="bar aot"><title>arith &middot; Spid3r AOT (YamLLVM): 0.79 ms</title></rect><text x="229.7" y="22.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 0.79 ms</text><rect x="108.0" y="30.0" width="356.9" height="14" rx="3" class="bar spid3r"><title>arith &middot; Spid3r VM (spvm): 14.2 ms</title></rect><text x="471.9" y="42.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 14.2 ms</text><rect x="108.0" y="50.0" width="335.2" height="14" rx="3" class="bar nodejs"><title>arith &middot; Node.js 26.11.1: 11.0 ms</title></rect><text x="450.2" y="62.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 11.0 ms</text><rect x="108.0" y="70.0" width="393.7" height="14" rx="3" class="bar php"><title>arith &middot; PHP 8.3.33: 22.1 ms</title></rect><text x="508.7" y="82.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 22.1 ms</text><rect x="108.0" y="90.0" width="467.0" height="14" rx="3" class="bar python"><title>arith &middot; Python 3.15.0: 53.1 ms</title></rect><text x="582.0" y="102.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 53.1 ms</text><text x="8" y="176.0" class="chart-label">methods</text><rect x="108.0" y="124.0" width="176.8" height="14" rx="3" class="bar aot"><title>methods &middot; Spid3r AOT (YamLLVM): 1.66 ms</title></rect><text x="291.8" y="136.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 1.66 ms</text><rect x="108.0" y="144.0" width="347.7" height="14" rx="3" class="bar spid3r"><title>methods &middot; Spid3r VM (spvm): 12.8 ms</title></rect><text x="462.7" y="156.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 12.8 ms</text><rect x="108.0" y="164.0" width="286.1" height="14" rx="3" class="bar nodejs"><title>methods &middot; Node.js 26.11.1: 6.11 ms</title></rect><text x="401.1" y="176.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 6.11 ms</text><rect x="108.0" y="184.0" width="346.5" height="14" rx="3" class="bar php"><title>methods &middot; PHP 8.3.33: 12.6 ms</title></rect><text x="461.5" y="196.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 12.6 ms</text><rect x="108.0" y="204.0" width="317.2" height="14" rx="3" class="bar python"><title>methods &middot; Python 3.15.0: 8.86 ms</title></rect><text x="432.2" y="216.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 8.86 ms</text><text x="8" y="290.0" class="chart-label">strings</text><rect x="108.0" y="238.0" width="137.9" height="14" rx="3" class="bar aot"><title>strings &middot; Spid3r AOT (YamLLVM): 1.04 ms</title></rect><text x="252.9" y="250.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 1.04 ms</text><rect x="108.0" y="258.0" width="235.7" height="14" rx="3" class="bar spid3r"><title>strings &middot; Spid3r VM (spvm): 3.35 ms</title></rect><text x="350.7" y="270.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 3.35 ms</text><rect x="108.0" y="278.0" width="297.4" height="14" rx="3" class="bar nodejs"><title>strings &middot; Node.js 26.11.1: 6.99 ms</title></rect><text x="412.4" y="290.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 6.99 ms</text><rect x="108.0" y="298.0" width="334.1" height="14" rx="3" class="bar php"><title>strings &middot; PHP 8.3.33: 10.8 ms</title></rect><text x="449.1" y="310.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 10.8 ms</text><rect x="108.0" y="318.0" width="228.2" height="14" rx="3" class="bar python"><title>strings &middot; Python 3.15.0: 3.06 ms</title></rect><text x="343.2" y="330.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 3.06 ms</text><text x="8" y="404.0" class="chart-label">list</text><rect x="108.0" y="352.0" width="171.3" height="14" rx="3" class="bar aot"><title>list &middot; Spid3r AOT (YamLLVM): 1.55 ms</title></rect><text x="286.3" y="364.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 1.55 ms</text><rect x="108.0" y="372.0" width="319.1" height="14" rx="3" class="bar spid3r"><title>list &middot; Spid3r VM (spvm): 9.07 ms</title></rect><text x="434.1" y="384.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 9.07 ms</text><rect x="108.0" y="392.0" width="322.8" height="14" rx="3" class="bar nodejs"><title>list &middot; Node.js 26.11.1: 9.47 ms</title></rect><text x="437.8" y="404.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 9.47 ms</text><rect x="108.0" y="412.0" width="325.0" height="14" rx="3" class="bar php"><title>list &middot; PHP 8.3.33: 9.73 ms</title></rect><text x="440.0" y="424.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 9.73 ms</text><rect x="108.0" y="432.0" width="306.7" height="14" rx="3" class="bar python"><title>list &middot; Python 3.15.0: 7.82 ms</title></rect><text x="421.7" y="444.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 7.82 ms</text><text x="8" y="518.0" class="chart-label">map</text><rect x="108.0" y="466.0" width="250.4" height="14" rx="3" class="bar aot"><title>map &middot; Spid3r AOT (YamLLVM): 3.99 ms</title></rect><text x="365.4" y="478.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 3.99 ms</text><rect x="108.0" y="486.0" width="332.2" height="14" rx="3" class="bar spid3r"><title>map &middot; Spid3r VM (spvm): 10.6 ms</title></rect><text x="447.2" y="498.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 10.6 ms</text><rect x="108.0" y="506.0" width="342.7" height="14" rx="3" class="bar nodejs"><title>map &middot; Node.js 26.11.1: 12.0 ms</title></rect><text x="457.7" y="518.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 12.0 ms</text><rect x="108.0" y="526.0" width="224.4" height="14" rx="3" class="bar php"><title>map &middot; PHP 8.3.33: 2.92 ms</title></rect><text x="339.4" y="538.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 2.92 ms</text><rect x="108.0" y="546.0" width="279.4" height="14" rx="3" class="bar python"><title>map &middot; Python 3.15.0: 5.64 ms</title></rect><text x="394.4" y="558.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 5.64 ms</text><text x="8" y="632.0" class="chart-label">closures</text><rect x="108.0" y="580.0" width="44.8" height="14" rx="3" class="bar aot"><title>closures &middot; Spid3r AOT (YamLLVM): 0.34 ms</title></rect><text x="159.8" y="592.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 0.34 ms</text><rect x="108.0" y="600.0" width="271.6" height="14" rx="3" class="bar spid3r"><title>closures &middot; Spid3r VM (spvm): 5.14 ms</title></rect><text x="386.6" y="612.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 5.14 ms</text><rect x="108.0" y="620.0" width="284.6" height="14" rx="3" class="bar nodejs"><title>closures &middot; Node.js 26.11.1: 6.00 ms</title></rect><text x="399.6" y="632.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 6.00 ms</text><rect x="108.0" y="640.0" width="243.1" height="14" rx="3" class="bar php"><title>closures &middot; PHP 8.3.33: 3.66 ms</title></rect><text x="358.1" y="652.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 3.66 ms</text><rect x="108.0" y="660.0" width="259.5" height="14" rx="3" class="bar python"><title>closures &middot; Python 3.15.0: 4.45 ms</title></rect><text x="374.5" y="672.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 4.45 ms</text><text x="8" y="746.0" class="chart-label">json</text><rect x="108.0" y="694.0" width="259.5" height="14" rx="3" class="bar aot"><title>json &middot; Spid3r AOT (YamLLVM): 4.44 ms</title></rect><text x="374.5" y="706.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 4.44 ms</text><rect x="108.0" y="714.0" width="297.7" height="14" rx="3" class="bar spid3r"><title>json &middot; Spid3r VM (spvm): 7.02 ms</title></rect><text x="412.7" y="726.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 7.02 ms</text><rect x="108.0" y="734.0" width="312.0" height="14" rx="3" class="bar nodejs"><title>json &middot; Node.js 26.11.1: 8.32 ms</title></rect><text x="427.0" y="746.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 8.32 ms</text><rect x="108.0" y="754.0" width="292.8" height="14" rx="3" class="bar php"><title>json &middot; PHP 8.3.33: 6.62 ms</title></rect><text x="407.8" y="766.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 6.62 ms</text><rect x="108.0" y="774.0" width="386.7" height="14" rx="3" class="bar python"><title>json &middot; Python 3.15.0: 20.3 ms</title></rect><text x="501.7" y="786.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 20.3 ms</text><text x="8" y="860.0" class="chart-label">tasks</text><rect x="108.0" y="808.0" width="218.1" height="14" rx="3" class="bar aot"><title>tasks &middot; Spid3r AOT (YamLLVM): 2.71 ms</title></rect><text x="333.1" y="820.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 2.71 ms</text><rect x="108.0" y="828.0" width="262.2" height="14" rx="3" class="bar spid3r"><title>tasks &middot; Spid3r VM (spvm): 4.59 ms</title></rect><text x="377.2" y="840.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 4.59 ms</text><rect x="108.0" y="848.0" width="393.7" height="14" rx="3" class="bar nodejs"><title>tasks &middot; Node.js 26.11.1: 22.1 ms</title></rect><text x="508.7" y="860.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 22.1 ms</text><rect x="108.0" y="868.0" width="276.8" height="14" rx="3" class="bar php"><title>tasks &middot; PHP 8.3.33: 5.47 ms</title></rect><text x="391.8" y="880.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 5.47 ms</text><rect x="108.0" y="888.0" width="325.4" height="14" rx="3" class="bar python"><title>tasks &middot; Python 3.15.0: 9.77 ms</title></rect><text x="440.4" y="900.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 9.77 ms</text><text x="8" y="974.0" class="chart-label">equality</text><rect x="108.0" y="922.0" width="148.2" height="14" rx="3" class="bar aot"><title>equality &middot; Spid3r AOT (YamLLVM): 1.18 ms</title></rect><text x="263.2" y="934.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 1.18 ms</text><rect x="108.0" y="942.0" width="283.5" height="14" rx="3" class="bar spid3r"><title>equality &middot; Spid3r VM (spvm): 5.92 ms</title></rect><text x="398.5" y="954.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 5.92 ms</text><text x="8" y="1088.0" class="chart-label">set</text><rect x="108.0" y="1036.0" width="151.3" height="14" rx="3" class="bar aot"><title>set &middot; Spid3r AOT (YamLLVM): 1.22 ms</title></rect><text x="266.3" y="1048.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 1.22 ms</text><rect x="108.0" y="1056.0" width="250.2" height="14" rx="3" class="bar spid3r"><title>set &middot; Spid3r VM (spvm): 3.98 ms</title></rect><text x="365.2" y="1068.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 3.98 ms</text></svg>
+      <svg class="chart" viewBox="0 0 778 1578" role="img" aria-label="Startup-adjusted compute time per benchmark, log scale, lower is faster"><title>Startup-adjusted compute time per benchmark (ms, log scale)</title><rect x="0" y="6.0" width="778" height="144.0" rx="6" class="chart-band"/><rect x="0" y="314.0" width="778" height="144.0" rx="6" class="chart-band"/><rect x="0" y="622.0" width="778" height="144.0" rx="6" class="chart-band"/><rect x="0" y="930.0" width="778" height="144.0" rx="6" class="chart-band"/><rect x="0" y="1238.0" width="778" height="144.0" rx="6" class="chart-band"/><line x1="141.9" y1="8" x2="141.9" y2="1540" class="grid"/><text x="141.9" y="1556.0" class="chart-tick" text-anchor="middle">0.3 ms</text><line x1="242.7" y1="8" x2="242.7" y2="1540" class="grid"/><text x="242.7" y="1556.0" class="chart-tick" text-anchor="middle">1 ms</text><line x1="334.6" y1="8" x2="334.6" y2="1540" class="grid"/><text x="334.6" y="1556.0" class="chart-tick" text-anchor="middle">3 ms</text><line x1="435.3" y1="8" x2="435.3" y2="1540" class="grid"/><text x="435.3" y="1556.0" class="chart-tick" text-anchor="middle">10 ms</text><line x1="527.3" y1="8" x2="527.3" y2="1540" class="grid"/><text x="527.3" y="1556.0" class="chart-tick" text-anchor="middle">30 ms</text><line x1="628.0" y1="8" x2="628.0" y2="1540" class="grid"/><text x="628.0" y="1556.0" class="chart-tick" text-anchor="middle">100 ms</text><text x="368.0" y="1574.0" class="chart-axis-cap" text-anchor="middle">Compute time (ms, logarithmic scale &mdash; shorter is faster)</text><text x="8" y="82.0" class="chart-label">arith</text><rect x="108.0" y="10.0" width="73.5" height="14" rx="3" class="bar aot"><title>arith &middot; Spid3r AOT (YamLLVM): 0.48 ms</title></rect><text x="188.5" y="22.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 0.48 ms</text><rect x="108.0" y="30.0" width="17.4" height="14" rx="3" class="bar selfhost"><title>arith &middot; Self-Host AOT (spid3r-self): 0.25 ms</title></rect><text x="132.4" y="42.0" class="chart-val"><tspan class="val-eng">Self-Host</tspan> &middot; 0.25 ms</text><rect x="108.0" y="50.0" width="369.8" height="14" rx="3" class="bar spid3r"><title>arith &middot; Spid3r VM (spvm): 16.6 ms</title></rect><text x="484.8" y="62.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 16.6 ms</text><rect x="108.0" y="70.0" width="84.3" height="14" rx="3" class="bar rust"><title>arith &middot; Rust (-O3): 0.55 ms</title></rect><text x="199.3" y="82.0" class="chart-val"><tspan class="val-eng">Rust</tspan> &middot; 0.55 ms</text><rect x="108.0" y="90.0" width="373.4" height="14" rx="3" class="bar nodejs"><title>arith &middot; Node.js 26.11.1: 17.3 ms</title></rect><text x="488.4" y="102.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 17.3 ms</text><rect x="108.0" y="110.0" width="399.7" height="14" rx="3" class="bar php"><title>arith &middot; PHP 8.3.33: 23.7 ms</title></rect><text x="514.7" y="122.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 23.7 ms</text><rect x="108.0" y="130.0" width="458.3" height="14" rx="3" class="bar python"><title>arith &middot; Python 3.15.0: 47.8 ms</title></rect><text x="573.3" y="142.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 47.8 ms</text><text x="8" y="236.0" class="chart-label">methods</text><rect x="108.0" y="164.0" width="174.4" height="14" rx="3" class="bar aot"><title>methods &middot; Spid3r AOT (YamLLVM): 1.61 ms</title></rect><text x="289.4" y="176.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 1.61 ms</text><rect x="108.0" y="184.0" width="367.4" height="14" rx="3" class="bar selfhost"><title>methods &middot; Self-Host AOT (spid3r-self): 16.1 ms</title></rect><text x="482.4" y="196.0" class="chart-val"><tspan class="val-eng">Self-Host</tspan> &middot; 16.1 ms</text><rect x="108.0" y="204.0" width="341.1" height="14" rx="3" class="bar spid3r"><title>methods &middot; Spid3r VM (spvm): 11.8 ms</title></rect><text x="456.1" y="216.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 11.8 ms</text><rect x="108.0" y="224.0" width="204.6" height="14" rx="3" class="bar rust"><title>methods &middot; Rust (-O3): 2.31 ms</title></rect><text x="319.6" y="236.0" class="chart-val"><tspan class="val-eng">Rust</tspan> &middot; 2.31 ms</text><rect x="108.0" y="244.0" width="340.9" height="14" rx="3" class="bar nodejs"><title>methods &middot; Node.js 26.11.1: 11.8 ms</title></rect><text x="455.9" y="256.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 11.8 ms</text><rect x="108.0" y="264.0" width="295.5" height="14" rx="3" class="bar php"><title>methods &middot; PHP 8.3.33: 6.84 ms</title></rect><text x="410.5" y="276.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 6.84 ms</text><rect x="108.0" y="284.0" width="342.8" height="14" rx="3" class="bar python"><title>methods &middot; Python 3.15.0: 12.0 ms</title></rect><text x="457.8" y="296.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 12.0 ms</text><text x="8" y="390.0" class="chart-label">strings</text><rect x="108.0" y="318.0" width="171.1" height="14" rx="3" class="bar aot"><title>strings &middot; Spid3r AOT (YamLLVM): 1.55 ms</title></rect><text x="286.1" y="330.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 1.55 ms</text><rect x="108.0" y="338.0" width="171.9" height="14" rx="3" class="bar selfhost"><title>strings &middot; Self-Host AOT (spid3r-self): 1.56 ms</title></rect><text x="286.9" y="350.0" class="chart-val"><tspan class="val-eng">Self-Host</tspan> &middot; 1.56 ms</text><rect x="108.0" y="358.0" width="197.6" height="14" rx="3" class="bar spid3r"><title>strings &middot; Spid3r VM (spvm): 2.12 ms</title></rect><text x="312.6" y="370.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 2.12 ms</text><rect x="108.0" y="378.0" width="100.4" height="14" rx="3" class="bar rust"><title>strings &middot; Rust (-O3): 0.66 ms</title></rect><text x="215.4" y="390.0" class="chart-val"><tspan class="val-eng">Rust</tspan> &middot; 0.66 ms</text><rect x="108.0" y="398.0" width="318.3" height="14" rx="3" class="bar nodejs"><title>strings &middot; Node.js 26.11.1: 8.98 ms</title></rect><text x="433.3" y="410.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 8.98 ms</text><rect x="108.0" y="418.0" width="202.1" height="14" rx="3" class="bar php"><title>strings &middot; PHP 8.3.33: 2.24 ms</title></rect><text x="317.1" y="430.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 2.24 ms</text><rect x="108.0" y="438.0" width="210.6" height="14" rx="3" class="bar python"><title>strings &middot; Python 3.15.0: 2.48 ms</title></rect><text x="325.6" y="450.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 2.48 ms</text><text x="8" y="544.0" class="chart-label">list</text><rect x="108.0" y="472.0" width="159.7" height="14" rx="3" class="bar aot"><title>list &middot; Spid3r AOT (YamLLVM): 1.35 ms</title></rect><text x="274.7" y="484.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 1.35 ms</text><rect x="108.0" y="492.0" width="260.4" height="14" rx="3" class="bar selfhost"><title>list &middot; Self-Host AOT (spid3r-self): 4.49 ms</title></rect><text x="375.4" y="504.0" class="chart-val"><tspan class="val-eng">Self-Host</tspan> &middot; 4.49 ms</text><rect x="108.0" y="512.0" width="305.5" height="14" rx="3" class="bar spid3r"><title>list &middot; Spid3r VM (spvm): 7.70 ms</title></rect><text x="420.5" y="524.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 7.70 ms</text><rect x="108.0" y="532.0" width="107.6" height="14" rx="3" class="bar rust"><title>list &middot; Rust (-O3): 0.72 ms</title></rect><text x="222.6" y="544.0" class="chart-val"><tspan class="val-eng">Rust</tspan> &middot; 0.72 ms</text><rect x="108.0" y="552.0" width="358.8" height="14" rx="3" class="bar nodejs"><title>list &middot; Node.js 26.11.1: 14.6 ms</title></rect><text x="473.8" y="564.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 14.6 ms</text><rect x="108.0" y="572.0" width="293.7" height="14" rx="3" class="bar php"><title>list &middot; PHP 8.3.33: 6.69 ms</title></rect><text x="408.7" y="584.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 6.69 ms</text><rect x="108.0" y="592.0" width="324.3" height="14" rx="3" class="bar python"><title>list &middot; Python 3.15.0: 9.65 ms</title></rect><text x="439.3" y="604.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 9.65 ms</text><text x="8" y="698.0" class="chart-label">map</text><rect x="108.0" y="626.0" width="257.1" height="14" rx="3" class="bar aot"><title>map &middot; Spid3r AOT (YamLLVM): 4.32 ms</title></rect><text x="372.1" y="638.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 4.32 ms</text><rect x="108.0" y="646.0" width="244.8" height="14" rx="3" class="bar selfhost"><title>map &middot; Self-Host AOT (spid3r-self): 3.73 ms</title></rect><text x="359.8" y="658.0" class="chart-val"><tspan class="val-eng">Self-Host</tspan> &middot; 3.73 ms</text><rect x="108.0" y="666.0" width="321.4" height="14" rx="3" class="bar spid3r"><title>map &middot; Spid3r VM (spvm): 9.32 ms</title></rect><text x="436.4" y="678.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 9.32 ms</text><rect x="108.0" y="686.0" width="284.3" height="14" rx="3" class="bar rust"><title>map &middot; Rust (-O3): 5.98 ms</title></rect><text x="399.3" y="698.0" class="chart-val"><tspan class="val-eng">Rust</tspan> &middot; 5.98 ms</text><rect x="108.0" y="706.0" width="341.1" height="14" rx="3" class="bar nodejs"><title>map &middot; Node.js 26.11.1: 11.8 ms</title></rect><text x="456.1" y="718.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 11.8 ms</text><rect x="108.0" y="726.0" width="305.3" height="14" rx="3" class="bar php"><title>map &middot; PHP 8.3.33: 7.69 ms</title></rect><text x="420.3" y="738.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 7.69 ms</text><rect x="108.0" y="746.0" width="326.0" height="14" rx="3" class="bar python"><title>map &middot; Python 3.15.0: 9.84 ms</title></rect><text x="441.0" y="758.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 9.84 ms</text><text x="8" y="852.0" class="chart-label">closures</text><rect x="108.0" y="780.0" width="146.0" height="14" rx="3" class="bar aot"><title>closures &middot; Spid3r AOT (YamLLVM): 1.14 ms</title></rect><text x="261.0" y="792.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 1.14 ms</text><rect x="108.0" y="800.0" width="305.2" height="14" rx="3" class="bar selfhost"><title>closures &middot; Self-Host AOT (spid3r-self): 7.68 ms</title></rect><text x="420.2" y="812.0" class="chart-val"><tspan class="val-eng">Self-Host</tspan> &middot; 7.68 ms</text><rect x="108.0" y="820.0" width="267.9" height="14" rx="3" class="bar spid3r"><title>closures &middot; Spid3r VM (spvm): 4.91 ms</title></rect><text x="382.9" y="832.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 4.91 ms</text><rect x="108.0" y="840.0" width="3.0" height="14" rx="3" class="bar rust"><title>closures &middot; Rust (-O3): 0.00 ms</title></rect><text x="115.0" y="852.0" class="chart-val"><tspan class="val-eng">Rust</tspan> &middot; 0.00 ms</text><rect x="108.0" y="860.0" width="311.1" height="14" rx="3" class="bar nodejs"><title>closures &middot; Node.js 26.11.1: 8.24 ms</title></rect><text x="426.1" y="872.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 8.24 ms</text><rect x="108.0" y="880.0" width="204.1" height="14" rx="3" class="bar php"><title>closures &middot; PHP 8.3.33: 2.29 ms</title></rect><text x="319.1" y="892.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 2.29 ms</text><rect x="108.0" y="900.0" width="305.1" height="14" rx="3" class="bar python"><title>closures &middot; Python 3.15.0: 7.67 ms</title></rect><text x="420.1" y="912.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 7.67 ms</text><text x="8" y="1006.0" class="chart-label">json</text><rect x="108.0" y="934.0" width="246.1" height="14" rx="3" class="bar aot"><title>json &middot; Spid3r AOT (YamLLVM): 3.79 ms</title></rect><text x="361.1" y="946.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 3.79 ms</text><rect x="108.0" y="954.0" width="248.6" height="14" rx="3" class="bar selfhost"><title>json &middot; Self-Host AOT (spid3r-self): 3.90 ms</title></rect><text x="363.6" y="966.0" class="chart-val"><tspan class="val-eng">Self-Host</tspan> &middot; 3.90 ms</text><rect x="108.0" y="974.0" width="275.5" height="14" rx="3" class="bar spid3r"><title>json &middot; Spid3r VM (spvm): 5.38 ms</title></rect><text x="390.5" y="986.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 5.38 ms</text><rect x="108.0" y="994.0" width="3.0" height="14" rx="3" class="bar rust"><title>json &middot; Rust (-O3): 0.00 ms</title></rect><text x="115.0" y="1006.0" class="chart-val"><tspan class="val-eng">Rust</tspan> &middot; 0.00 ms</text><rect x="108.0" y="1014.0" width="368.9" height="14" rx="3" class="bar nodejs"><title>json &middot; Node.js 26.11.1: 16.4 ms</title></rect><text x="483.9" y="1026.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 16.4 ms</text><rect x="108.0" y="1034.0" width="3.0" height="14" rx="3" class="bar php"><title>json &middot; PHP 8.3.33: 0.00 ms</title></rect><text x="115.0" y="1046.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 0.00 ms</text><rect x="108.0" y="1054.0" width="403.9" height="14" rx="3" class="bar python"><title>json &middot; Python 3.15.0: 25.0 ms</title></rect><text x="518.9" y="1066.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 25.0 ms</text><text x="8" y="1160.0" class="chart-label">tasks</text><rect x="108.0" y="1088.0" width="224.9" height="14" rx="3" class="bar aot"><title>tasks &middot; Spid3r AOT (YamLLVM): 2.94 ms</title></rect><text x="339.9" y="1100.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 2.94 ms</text><rect x="108.0" y="1108.0" width="190.7" height="14" rx="3" class="bar selfhost"><title>tasks &middot; Self-Host AOT (spid3r-self): 1.95 ms</title></rect><text x="305.7" y="1120.0" class="chart-val"><tspan class="val-eng">Self-Host</tspan> &middot; 1.95 ms</text><rect x="108.0" y="1128.0" width="238.7" height="14" rx="3" class="bar spid3r"><title>tasks &middot; Spid3r VM (spvm): 3.47 ms</title></rect><text x="353.7" y="1140.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 3.47 ms</text><rect x="108.0" y="1148.0" width="165.5" height="14" rx="3" class="bar rust"><title>tasks &middot; Rust (-O3): 1.45 ms</title></rect><text x="280.5" y="1160.0" class="chart-val"><tspan class="val-eng">Rust</tspan> &middot; 1.45 ms</text><rect x="108.0" y="1168.0" width="391.2" height="14" rx="3" class="bar nodejs"><title>tasks &middot; Node.js 26.11.1: 21.5 ms</title></rect><text x="506.2" y="1180.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 21.5 ms</text><rect x="108.0" y="1188.0" width="276.3" height="14" rx="3" class="bar php"><title>tasks &middot; PHP 8.3.33: 5.44 ms</title></rect><text x="391.3" y="1200.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 5.44 ms</text><rect x="108.0" y="1208.0" width="357.9" height="14" rx="3" class="bar python"><title>tasks &middot; Python 3.15.0: 14.4 ms</title></rect><text x="472.9" y="1220.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 14.4 ms</text><text x="8" y="1314.0" class="chart-label">equality</text><rect x="108.0" y="1242.0" width="150.1" height="14" rx="3" class="bar aot"><title>equality &middot; Spid3r AOT (YamLLVM): 1.20 ms</title></rect><text x="265.1" y="1254.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 1.20 ms</text><rect x="108.0" y="1262.0" width="185.6" height="14" rx="3" class="bar selfhost"><title>equality &middot; Self-Host AOT (spid3r-self): 1.84 ms</title></rect><text x="300.6" y="1274.0" class="chart-val"><tspan class="val-eng">Self-Host</tspan> &middot; 1.84 ms</text><rect x="108.0" y="1282.0" width="276.7" height="14" rx="3" class="bar spid3r"><title>equality &middot; Spid3r VM (spvm): 5.46 ms</title></rect><text x="391.7" y="1294.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 5.46 ms</text><rect x="108.0" y="1302.0" width="181.0" height="14" rx="3" class="bar rust"><title>equality &middot; Rust (-O3): 1.74 ms</title></rect><text x="296.0" y="1314.0" class="chart-val"><tspan class="val-eng">Rust</tspan> &middot; 1.74 ms</text><rect x="108.0" y="1322.0" width="333.1" height="14" rx="3" class="bar nodejs"><title>equality &middot; Node.js 26.11.1: 10.7 ms</title></rect><text x="448.1" y="1334.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 10.7 ms</text><rect x="108.0" y="1342.0" width="196.1" height="14" rx="3" class="bar php"><title>equality &middot; PHP 8.3.33: 2.08 ms</title></rect><text x="311.1" y="1354.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 2.08 ms</text><rect x="108.0" y="1362.0" width="378.5" height="14" rx="3" class="bar python"><title>equality &middot; Python 3.15.0: 18.4 ms</title></rect><text x="493.5" y="1374.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 18.4 ms</text><text x="8" y="1468.0" class="chart-label">set</text><rect x="108.0" y="1396.0" width="135.0" height="14" rx="3" class="bar aot"><title>set &middot; Spid3r AOT (YamLLVM): 1.00 ms</title></rect><text x="250.0" y="1408.0" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 1.00 ms</text><rect x="108.0" y="1416.0" width="3.0" height="14" rx="3" class="bar selfhost"><title>set &middot; Self-Host AOT (spid3r-self): 0.00 ms</title></rect><text x="115.0" y="1428.0" class="chart-val"><tspan class="val-eng">Self-Host</tspan> &middot; 0.00 ms</text><rect x="108.0" y="1436.0" width="205.6" height="14" rx="3" class="bar spid3r"><title>set &middot; Spid3r VM (spvm): 2.33 ms</title></rect><text x="320.6" y="1448.0" class="chart-val"><tspan class="val-eng">VM</tspan> &middot; 2.33 ms</text><rect x="108.0" y="1456.0" width="152.0" height="14" rx="3" class="bar rust"><title>set &middot; Rust (-O3): 1.23 ms</title></rect><text x="267.0" y="1468.0" class="chart-val"><tspan class="val-eng">Rust</tspan> &middot; 1.23 ms</text><rect x="108.0" y="1476.0" width="320.4" height="14" rx="3" class="bar nodejs"><title>set &middot; Node.js 26.11.1: 9.21 ms</title></rect><text x="435.4" y="1488.0" class="chart-val"><tspan class="val-eng">Node</tspan> &middot; 9.21 ms</text><rect x="108.0" y="1496.0" width="3.0" height="14" rx="3" class="bar php"><title>set &middot; PHP 8.3.33: 0.00 ms</title></rect><text x="115.0" y="1508.0" class="chart-val"><tspan class="val-eng">PHP</tspan> &middot; 0.00 ms</text><rect x="108.0" y="1516.0" width="155.5" height="14" rx="3" class="bar python"><title>set &middot; Python 3.15.0: 1.28 ms</title></rect><text x="270.5" y="1528.0" class="chart-val"><tspan class="val-eng">Python</tspan> &middot; 1.28 ms</text></svg>
     </div>
 
     <div class="toolbar">
@@ -478,8 +711,10 @@
       </div>
       <div class="engine-toggles">
         <label><input type="checkbox" data-col="col-aot" checked> Spid3r AOT</label>
+        <label><input type="checkbox" data-col="col-selfhost" checked> Self-Host AOT</label>
         <label><input type="checkbox" data-col="col-vm" checked> Spid3r VM</label>
         <label><input type="checkbox" data-col="col-tree" checked> Spid3r Tree</label>
+        <label><input type="checkbox" data-col="col-rust" checked> Rust (-O3)</label>
         <label><input type="checkbox" data-col="col-nodejs" checked> Node.js</label>
         <label><input type="checkbox" data-col="col-php" checked> PHP</label>
         <label><input type="checkbox" data-col="col-python" checked> Python</label>
@@ -492,8 +727,10 @@
           <tr>
             <th>Workload</th>
             <th class="col-aot">Spid3r AOT</th>
+            <th class="col-selfhost">Self-Host AOT</th>
             <th class="col-vm">Spid3r VM</th>
             <th class="col-tree">Spid3r Tree</th>
+            <th class="col-rust">Rust (-O3)</th>
             <th class="col-nodejs">Node.js</th>
             <th class="col-php">PHP 8.3.33</th>
             <th class="col-python">Python 3.15.0</th>
@@ -503,93 +740,113 @@
         <tbody>
           <tr data-bench="arith">
           <td class="name">Arithmetic &amp; Loop<small>2M-iteration integer accumulation loop</small></td>
-          <td class="mono col-aot">0.79&nbsp;ms</td>
-          <td class="mono col-vm">14.2&nbsp;ms</td>
-          <td class="mono col-tree">70.9&nbsp;ms</td>
-          <td class="mono col-nodejs">11.0&nbsp;ms</td>
-          <td class="mono col-php">22.1&nbsp;ms</td>
-          <td class="mono col-python">53.1&nbsp;ms</td>
-          <td class="mono col-ratio">0.64&times;</td>
+          <td class="mono col-aot">0.48&nbsp;ms</td>
+          <td class="mono col-selfhost">0.25&nbsp;ms</td>
+          <td class="mono col-vm">16.6&nbsp;ms</td>
+          <td class="mono col-tree">69.5&nbsp;ms</td>
+          <td class="mono col-rust">0.55&nbsp;ms</td>
+          <td class="mono col-nodejs">17.3&nbsp;ms</td>
+          <td class="mono col-php">23.7&nbsp;ms</td>
+          <td class="mono col-python">47.8&nbsp;ms</td>
+          <td class="mono col-ratio">0.70&times;</td>
         </tr><tr data-bench="methods">
           <td class="name">Method Dispatch<small>200K method calls on objects</small></td>
-          <td class="mono col-aot">1.66&nbsp;ms</td>
-          <td class="mono col-vm">12.8&nbsp;ms</td>
-          <td class="mono col-tree">32.9&nbsp;ms</td>
-          <td class="mono col-nodejs">6.11&nbsp;ms</td>
-          <td class="mono col-php">12.6&nbsp;ms</td>
-          <td class="mono col-python">8.86&nbsp;ms</td>
-          <td class="mono col-ratio">1.01&times;</td>
+          <td class="mono col-aot">1.61&nbsp;ms</td>
+          <td class="mono col-selfhost">16.1&nbsp;ms</td>
+          <td class="mono col-vm">11.8&nbsp;ms</td>
+          <td class="mono col-tree">31.9&nbsp;ms</td>
+          <td class="mono col-rust">2.31&nbsp;ms</td>
+          <td class="mono col-nodejs">11.8&nbsp;ms</td>
+          <td class="mono col-php">6.84&nbsp;ms</td>
+          <td class="mono col-python">12.0&nbsp;ms</td>
+          <td class="mono col-ratio">1.72&times;</td>
         </tr><tr data-bench="strings">
           <td class="name">String Building<small>30K string concatenations and slices</small></td>
-          <td class="mono col-aot">1.04&nbsp;ms</td>
-          <td class="mono col-vm">3.35&nbsp;ms</td>
-          <td class="mono col-tree">4.16&nbsp;ms</td>
-          <td class="mono col-nodejs">6.99&nbsp;ms</td>
-          <td class="mono col-php">10.8&nbsp;ms</td>
-          <td class="mono col-python">3.06&nbsp;ms</td>
-          <td class="mono col-ratio">0.31&times;</td>
+          <td class="mono col-aot">1.55&nbsp;ms</td>
+          <td class="mono col-selfhost">1.56&nbsp;ms</td>
+          <td class="mono col-vm">2.12&nbsp;ms</td>
+          <td class="mono col-tree">3.20&nbsp;ms</td>
+          <td class="mono col-rust">0.66&nbsp;ms</td>
+          <td class="mono col-nodejs">8.98&nbsp;ms</td>
+          <td class="mono col-php">2.24&nbsp;ms</td>
+          <td class="mono col-python">2.48&nbsp;ms</td>
+          <td class="mono col-ratio">0.95&times;</td>
         </tr><tr data-bench="list">
           <td class="name">List Churn<small>200K pushes then pops, summing values</small></td>
-          <td class="mono col-aot">1.55&nbsp;ms</td>
-          <td class="mono col-vm">9.07&nbsp;ms</td>
-          <td class="mono col-tree">20.2&nbsp;ms</td>
-          <td class="mono col-nodejs">9.47&nbsp;ms</td>
-          <td class="mono col-php">9.73&nbsp;ms</td>
-          <td class="mono col-python">7.82&nbsp;ms</td>
-          <td class="mono col-ratio">0.93&times;</td>
+          <td class="mono col-aot">1.35&nbsp;ms</td>
+          <td class="mono col-selfhost">4.49&nbsp;ms</td>
+          <td class="mono col-vm">7.70&nbsp;ms</td>
+          <td class="mono col-tree">19.7&nbsp;ms</td>
+          <td class="mono col-rust">0.72&nbsp;ms</td>
+          <td class="mono col-nodejs">14.6&nbsp;ms</td>
+          <td class="mono col-php">6.69&nbsp;ms</td>
+          <td class="mono col-python">9.65&nbsp;ms</td>
+          <td class="mono col-ratio">1.15&times;</td>
         </tr><tr data-bench="map">
           <td class="name">Map / Dict<small>40K hash inserts and lookups</small></td>
-          <td class="mono col-aot">3.99&nbsp;ms</td>
-          <td class="mono col-vm">10.6&nbsp;ms</td>
-          <td class="mono col-tree">14.9&nbsp;ms</td>
-          <td class="mono col-nodejs">12.0&nbsp;ms</td>
-          <td class="mono col-php">2.92&nbsp;ms</td>
-          <td class="mono col-python">5.64&nbsp;ms</td>
-          <td class="mono col-ratio">3.63&times;</td>
+          <td class="mono col-aot">4.32&nbsp;ms</td>
+          <td class="mono col-selfhost">3.73&nbsp;ms</td>
+          <td class="mono col-vm">9.32&nbsp;ms</td>
+          <td class="mono col-tree">14.0&nbsp;ms</td>
+          <td class="mono col-rust">5.98&nbsp;ms</td>
+          <td class="mono col-nodejs">11.8&nbsp;ms</td>
+          <td class="mono col-php">7.69&nbsp;ms</td>
+          <td class="mono col-python">9.84&nbsp;ms</td>
+          <td class="mono col-ratio">1.21&times;</td>
         </tr><tr data-bench="closures">
           <td class="name">Closures<small>40K closure allocations and calls</small></td>
-          <td class="mono col-aot">0.34&nbsp;ms</td>
-          <td class="mono col-vm">5.14&nbsp;ms</td>
-          <td class="mono col-tree">5.41&nbsp;ms</td>
-          <td class="mono col-nodejs">6.00&nbsp;ms</td>
-          <td class="mono col-php">3.66&nbsp;ms</td>
-          <td class="mono col-python">4.45&nbsp;ms</td>
-          <td class="mono col-ratio">1.41&times;</td>
+          <td class="mono col-aot">1.14&nbsp;ms</td>
+          <td class="mono col-selfhost">7.68&nbsp;ms</td>
+          <td class="mono col-vm">4.91&nbsp;ms</td>
+          <td class="mono col-tree">3.65&nbsp;ms</td>
+          <td class="mono col-rust">0.00&nbsp;ms</td>
+          <td class="mono col-nodejs">8.24&nbsp;ms</td>
+          <td class="mono col-php">2.29&nbsp;ms</td>
+          <td class="mono col-python">7.67&nbsp;ms</td>
+          <td class="mono col-ratio">2.14&times;</td>
         </tr><tr data-bench="json">
           <td class="name">JSON Encode / Decode<small>2K encode/decode round-trips</small></td>
-          <td class="mono col-aot">4.44&nbsp;ms</td>
-          <td class="mono col-vm">7.02&nbsp;ms</td>
-          <td class="mono col-tree">6.97&nbsp;ms</td>
-          <td class="mono col-nodejs">8.32&nbsp;ms</td>
-          <td class="mono col-php">6.62&nbsp;ms</td>
-          <td class="mono col-python">20.3&nbsp;ms</td>
-          <td class="mono col-ratio">1.06&times;</td>
+          <td class="mono col-aot">3.79&nbsp;ms</td>
+          <td class="mono col-selfhost">3.90&nbsp;ms</td>
+          <td class="mono col-vm">5.38&nbsp;ms</td>
+          <td class="mono col-tree">5.75&nbsp;ms</td>
+          <td class="mono col-rust">0.00&nbsp;ms</td>
+          <td class="mono col-nodejs">16.4&nbsp;ms</td>
+          <td class="mono col-php">0.00&nbsp;ms</td>
+          <td class="mono col-python">25.0&nbsp;ms</td>
+          <td class="mono col-ratio">&mdash;</td>
         </tr><tr data-bench="tasks">
           <td class="name">Spawn &amp; Join<small>2K spawn/channel task round-trips</small></td>
-          <td class="mono col-aot">2.71&nbsp;ms</td>
-          <td class="mono col-vm">4.59&nbsp;ms</td>
-          <td class="mono col-tree">5.62&nbsp;ms</td>
-          <td class="mono col-nodejs">22.1&nbsp;ms</td>
-          <td class="mono col-php">5.47&nbsp;ms</td>
-          <td class="mono col-python">9.77&nbsp;ms</td>
-          <td class="mono col-ratio">0.84&times;</td>
+          <td class="mono col-aot">2.94&nbsp;ms</td>
+          <td class="mono col-selfhost">1.95&nbsp;ms</td>
+          <td class="mono col-vm">3.47&nbsp;ms</td>
+          <td class="mono col-tree">4.95&nbsp;ms</td>
+          <td class="mono col-rust">1.45&nbsp;ms</td>
+          <td class="mono col-nodejs">21.5&nbsp;ms</td>
+          <td class="mono col-php">5.44&nbsp;ms</td>
+          <td class="mono col-python">14.4&nbsp;ms</td>
+          <td class="mono col-ratio">0.64&times;</td>
         </tr><tr data-bench="equality">
           <td class="name">Scalar Equality<small>100K dynamic/scalar equality checks</small></td>
-          <td class="mono col-aot">1.18&nbsp;ms</td>
-          <td class="mono col-vm">5.92&nbsp;ms</td>
-          <td class="mono col-tree">14.2&nbsp;ms</td>
-          <td class="mono col-nodejs">&mdash;</td>
-          <td class="mono col-php">&mdash;</td>
-          <td class="mono col-python">&mdash;</td>
-          <td class="mono col-ratio">&mdash;</td>
+          <td class="mono col-aot">1.20&nbsp;ms</td>
+          <td class="mono col-selfhost">1.84&nbsp;ms</td>
+          <td class="mono col-vm">5.46&nbsp;ms</td>
+          <td class="mono col-tree">13.8&nbsp;ms</td>
+          <td class="mono col-rust">1.74&nbsp;ms</td>
+          <td class="mono col-nodejs">10.7&nbsp;ms</td>
+          <td class="mono col-php">2.08&nbsp;ms</td>
+          <td class="mono col-python">18.4&nbsp;ms</td>
+          <td class="mono col-ratio">2.62&times;</td>
         </tr><tr data-bench="set">
           <td class="name">Set Probes<small>5K hash set inserts and membership probes</small></td>
-          <td class="mono col-aot">1.22&nbsp;ms</td>
-          <td class="mono col-vm">3.98&nbsp;ms</td>
-          <td class="mono col-tree">3.54&nbsp;ms</td>
-          <td class="mono col-nodejs">&mdash;</td>
-          <td class="mono col-php">&mdash;</td>
-          <td class="mono col-python">&mdash;</td>
+          <td class="mono col-aot">1.00&nbsp;ms</td>
+          <td class="mono col-selfhost">0.00&nbsp;ms</td>
+          <td class="mono col-vm">2.33&nbsp;ms</td>
+          <td class="mono col-tree">2.68&nbsp;ms</td>
+          <td class="mono col-rust">1.23&nbsp;ms</td>
+          <td class="mono col-nodejs">9.21&nbsp;ms</td>
+          <td class="mono col-php">0.00&nbsp;ms</td>
+          <td class="mono col-python">1.28&nbsp;ms</td>
           <td class="mono col-ratio">&mdash;</td>
         </tr>
         </tbody>
@@ -615,82 +872,82 @@
             <tr>
           <td class="name">Arithmetic &amp; Loop<small>2M-iteration integer accumulation loop</small></td>
           <td class="mono">2,000,000</td>
-          <td class="mono">85.06M<span class="dim">/s</span></td>
+          <td class="mono">73.15M<span class="dim">/s</span></td>
           <td class="mono dim">6.00M/s</td>
-          <td class="mono">14.2&times;</td>
-          <td><div class="track"><span style="width:97.7%"></span></div></td>
+          <td class="mono">12.2&times;</td>
+          <td><div class="track"><span style="width:91.7%"></span></div></td>
           <td><span class="badge pass">PASS</span></td>
         </tr><tr>
           <td class="name">Method Dispatch<small>200K method calls on objects</small></td>
           <td class="mono">200,000</td>
-          <td class="mono">9.08M<span class="dim">/s</span></td>
+          <td class="mono">8.88M<span class="dim">/s</span></td>
           <td class="mono dim">500k/s</td>
-          <td class="mono">18.2&times;</td>
+          <td class="mono">17.8&times;</td>
           <td><div class="track"><span style="width:100.0%"></span></div></td>
           <td><span class="badge pass">PASS</span></td>
         </tr><tr>
           <td class="name">String Building<small>30K string concatenations and slices</small></td>
           <td class="mono">30,000</td>
-          <td class="mono">2.38M<span class="dim">/s</span></td>
+          <td class="mono">2.33M<span class="dim">/s</span></td>
           <td class="mono dim">140k/s</td>
-          <td class="mono">17.0&times;</td>
+          <td class="mono">16.7&times;</td>
           <td><div class="track"><span style="width:100.0%"></span></div></td>
           <td><span class="badge pass">PASS</span></td>
         </tr><tr>
           <td class="name">List Churn<small>200K pushes then pops, summing values</small></td>
           <td class="mono">200,000</td>
-          <td class="mono">10.90M<span class="dim">/s</span></td>
+          <td class="mono">10.85M<span class="dim">/s</span></td>
           <td class="mono dim">800k/s</td>
           <td class="mono">13.6&times;</td>
-          <td><div class="track"><span style="width:96.2%"></span></div></td>
+          <td><div class="track"><span style="width:96.0%"></span></div></td>
           <td><span class="badge pass">PASS</span></td>
         </tr><tr>
           <td class="name">Map / Dict<small>40K hash inserts and lookups</small></td>
           <td class="mono">40,000</td>
-          <td class="mono">2.01M<span class="dim">/s</span></td>
+          <td class="mono">1.99M<span class="dim">/s</span></td>
           <td class="mono dim">160k/s</td>
-          <td class="mono">12.6&times;</td>
-          <td><div class="track"><span style="width:93.0%"></span></div></td>
+          <td class="mono">12.5&times;</td>
+          <td><div class="track"><span style="width:92.6%"></span></div></td>
           <td><span class="badge pass">PASS</span></td>
         </tr><tr>
           <td class="name">Closures<small>40K closure allocations and calls</small></td>
           <td class="mono">40,000</td>
-          <td class="mono">2.77M<span class="dim">/s</span></td>
+          <td class="mono">2.56M<span class="dim">/s</span></td>
           <td class="mono dim">170k/s</td>
-          <td class="mono">16.3&times;</td>
+          <td class="mono">15.0&times;</td>
           <td><div class="track"><span style="width:100.0%"></span></div></td>
           <td><span class="badge pass">PASS</span></td>
         </tr><tr>
           <td class="name">JSON Encode / Decode<small>2K encode/decode round-trips</small></td>
           <td class="mono">2,000</td>
-          <td class="mono">123k<span class="dim">/s</span></td>
+          <td class="mono">124k<span class="dim">/s</span></td>
           <td class="mono dim">8k/s</td>
-          <td class="mono">15.3&times;</td>
+          <td class="mono">15.5&times;</td>
           <td><div class="track"><span style="width:100.0%"></span></div></td>
           <td><span class="badge pass">PASS</span></td>
         </tr><tr>
           <td class="name">Spawn &amp; Join<small>2K spawn/channel task round-trips</small></td>
           <td class="mono">2,000</td>
-          <td class="mono">144k<span class="dim">/s</span></td>
+          <td class="mono">141k<span class="dim">/s</span></td>
           <td class="mono dim">6k/s</td>
-          <td class="mono">24.0&times;</td>
+          <td class="mono">23.5&times;</td>
           <td><div class="track"><span style="width:100.0%"></span></div></td>
           <td><span class="badge pass">PASS</span></td>
         </tr><tr>
           <td class="name">Scalar Equality<small>100K dynamic/scalar equality checks</small></td>
           <td class="mono">100,000</td>
-          <td class="mono">6.58M<span class="dim">/s</span></td>
+          <td class="mono">6.18M<span class="dim">/s</span></td>
           <td class="mono dim">500k/s</td>
-          <td class="mono">13.2&times;</td>
-          <td><div class="track"><span style="width:94.8%"></span></div></td>
+          <td class="mono">12.4&times;</td>
+          <td><div class="track"><span style="width:92.2%"></span></div></td>
           <td><span class="badge pass">PASS</span></td>
         </tr><tr>
           <td class="name">Set Probes<small>5K hash set inserts and membership probes</small></td>
           <td class="mono">5,000</td>
-          <td class="mono">377k<span class="dim">/s</span></td>
+          <td class="mono">383k<span class="dim">/s</span></td>
           <td class="mono dim">30k/s</td>
-          <td class="mono">12.6&times;</td>
-          <td><div class="track"><span style="width:92.9%"></span></div></td>
+          <td class="mono">12.8&times;</td>
+          <td><div class="track"><span style="width:93.5%"></span></div></td>
           <td><span class="badge pass">PASS</span></td>
         </tr>
           </tbody>
@@ -699,7 +956,87 @@
     </details>
 
     
-    <h2 id="sec-java-docker"><span class="num">02</span>Spid3r vs Java 21 Containerized HTTP/1.1, Pareto Frontier &amp; Cgroup Density</h2>
+    <!-- SECTION 02: INTERLEAVED CROSS-LANGUAGE BENCHMARK SUITE -->
+    <h2 id="sec-languages"><span class="num">02</span>Cross-Language Languages Suite (Spid3r, Self-Host, Rust, Node, PHP, Python)</h2>
+    <p class="section-lead">
+      Controlled interleaved multi-language benchmarks from <code>benchmarks/{spid3r/languages,rust,nodejs,php,python}/</code>
+      (<code>benchmarks/json/languages-suite.json</code>). Every runtime executes the identical algorithm, undergoes a
+      warmup pass, runs interleaved rounds to normalize thermal/OS drift, and passes a strict cross-language
+      <code>RESULT=</code> checksum gate.
+    </p>
+
+    <dl class="lang-setup">
+      <div><dt>Host Machine</dt><dd>Intel(R) Core(TM) Ultra 7 265K (20 threads)</dd></div>
+      <div><dt>OS Platform</dt><dd>Windows-11-10.0.26300-SP0</dd></div>
+      <div><dt>Toolchains</dt><dd>spid3r 1.7.1 · spid3r-self 1.7.1 · rustc 1.99.1 (58cf8f9c3 2026-10-13) · v26.11.1</dd></div>
+      <div><dt>Script Peers &amp; Input</dt><dd>PHP 8.3.33 · Python 3.15.0 &middot; <code>benchmarks/data/input.txt</code></dd></div>
+    </dl>
+
+    <div class="cards"><div class="card"><div class="k">100M Loops vs Python</div><div class="v green">10.1&times; faster</div><div class="n">Spid3r VM 185.0 ms vs Python 1863.7 ms</div></div><div class="card"><div class="k">Levenshtein vs Python</div><div class="v green">16.5&times; faster</div><div class="n">Spid3r VM (JIT) 1062.9 ms vs Python 17519.5 ms</div></div><div class="card"><div class="k">JIT Auto vs Tier-0</div><div class="v cyan">5.0&times; (fib)</div><div class="n"><code>--jit=auto</code> 163.3 ms vs <code>--jit=off</code> 820.0 ms</div></div><div class="card"><div class="k">Startup vs Python</div><div class="v green">1.2&times; faster</div><div class="n">Spid3r VM 20.1 ms vs Python 23.7 ms</div></div></div>
+
+    <div class="toolbar">
+      <div class="btn-group" id="langMetricGroup">
+        <button type="button" class="mode-btn active" data-lmetric="work">In-Process Work Time (WORK_NS, ms)</button>
+        <button type="button" class="mode-btn" data-lmetric="wall">External Wall Clock (incl. Startup &amp; JIT, ms)</button>
+      </div>
+      <span class="dim">Ratios compare every runtime against <b>Spid3r VM (--jit=auto)</b> &middot; Log scale</span>
+    </div>
+
+    <div id="langCards"></div>
+
+    <h3>02.1 Cross-Language Scorecard &amp; Peak RSS</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Benchmark (<code>RESULT</code>)</th>
+            <th>Spid3r AOT</th><th>Self-Host AOT</th><th>Spid3r VM (JIT)</th><th>Spid3r VM (Tier-0)</th><th>Spid3r Tree</th><th>Rust (-O3)</th><th>Node.js (V8)</th><th>PHP 8</th><th>Python 3</th>
+            <th>VM vs Python</th>
+            <th>VM vs PHP</th>
+          </tr>
+        </thead>
+        <tbody><tr><td class="name">Hello World<small>1 print (wall clock) &middot; <code>hello</code></small></td><td class="mono">9.02&nbsp;ms<small class="dim">4.6 MiB</small></td><td class="mono">10.8&nbsp;ms<small class="dim">6.4 MiB</small></td><td class="mono">13.9&nbsp;ms<small class="dim">11.4 MiB</small></td><td class="mono">13.7&nbsp;ms<small class="dim">11.3 MiB</small></td><td class="mono">13.8&nbsp;ms<small class="dim">11.1 MiB</small></td><td class="mono">5.51&nbsp;ms<small class="dim">4.1 MiB</small></td><td class="mono">40.2&nbsp;ms<small class="dim">35.2 MiB</small></td><td class="mono">33.4&nbsp;ms<small class="dim">14.8 MiB</small></td><td class="mono">22.7&nbsp;ms<small class="dim">11.6 MiB</small></td><td><span class="badge pass">1.6&times; faster</span></td><td><span class="badge pass">2.4&times; faster</span></td></tr><tr><td class="name">Naive Fibonacci<small>fib(32) &middot; <code>2178309</code></small></td><td class="mono">7.34&nbsp;ms<small class="dim">4.6 MiB</small></td><td class="mono">142.9&nbsp;ms<small class="dim">6.5 MiB</small></td><td class="mono">163.3&nbsp;ms<small class="dim">31.5 MiB</small></td><td class="mono">820.0&nbsp;ms<small class="dim">11.5 MiB</small></td><td class="mono">1046.7&nbsp;ms<small class="dim">11.3 MiB</small></td><td class="mono">4.50&nbsp;ms<small class="dim">4.1 MiB</small></td><td class="mono">15.3&nbsp;ms<small class="dim">37.8 MiB</small></td><td class="mono">184.4&nbsp;ms<small class="dim">14.9 MiB</small></td><td class="mono">136.4&nbsp;ms<small class="dim">11.6 MiB</small></td><td><span class="badge fail">1.2&times; slower</span></td><td><span class="badge pass">1.1&times; faster</span></td></tr><tr><td class="name">100M Loop Iterations<small>10k x 10k, u=40, r=7919 &middot; <code>202919</code></small></td><td class="mono">459.8&nbsp;ms<small class="dim">4.9 MiB</small></td><td class="mono">969.9&nbsp;ms<small class="dim">6.7 MiB</small></td><td class="mono">185.0&nbsp;ms<small class="dim">34.6 MiB</small></td><td class="mono">3047.7&nbsp;ms<small class="dim">11.7 MiB</small></td><td class="mono dim">&mdash;</td><td class="mono">101.7&nbsp;ms<small class="dim">4.1 MiB</small></td><td class="mono">327.6&nbsp;ms<small class="dim">39.5 MiB</small></td><td class="mono">1075.8&nbsp;ms<small class="dim">15.1 MiB</small></td><td class="mono">1863.7&nbsp;ms<small class="dim">12.0 MiB</small></td><td><span class="badge pass">10.1&times; faster</span></td><td><span class="badge pass">5.8&times; faster</span></td></tr><tr><td class="name">Levenshtein (88w)<small>88 words, 3,828 pairs &middot; <code>1454164</code></small></td><td class="mono">13935.2&nbsp;ms<small class="dim">7.0 MiB</small></td><td class="mono">25977.7&nbsp;ms<small class="dim">9.0 MiB</small></td><td class="mono">1062.9&nbsp;ms<small class="dim">36.7 MiB</small></td><td class="mono">52287.7&nbsp;ms<small class="dim">11.9 MiB</small></td><td class="mono dim">&mdash;</td><td class="mono">364.2&nbsp;ms<small class="dim">4.2 MiB</small></td><td class="mono">870.4&nbsp;ms<small class="dim">42.9 MiB</small></td><td class="mono">19632.5&nbsp;ms<small class="dim">15.2 MiB</small></td><td class="mono">17519.5&nbsp;ms<small class="dim">11.6 MiB</small></td><td><span class="badge pass">16.5&times; faster</span></td><td><span class="badge pass">18.5&times; faster</span></td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="grid-2">
+      <div class="panel">
+        <h3 style="margin-top:0;">Process Startup &amp; Compile Cost (<code>wall &minus; work</code>)</h3>
+        <p class="panel-sub">Median per-process launch/parse/compile overhead across compute benchmarks.</p>
+        <div class="srow"><span>Spid3r AOT</span><div class="strack"><div class="sfill" style="width:23.3%;background:#10b981"></div></div><b>10.3 ms</b></div><div class="srow"><span>Self-Host AOT</span><div class="strack"><div class="sfill" style="width:29.0%;background:#14b8a6"></div></div><b>12.8 ms</b></div><div class="srow"><span>Spid3r VM (JIT)</span><div class="strack"><div class="sfill" style="width:45.7%;background:#3b82f6"></div></div><b>20.1 ms</b></div><div class="srow"><span>Spid3r VM (Tier-0)</span><div class="strack"><div class="sfill" style="width:36.7%;background:#64748b"></div></div><b>16.2 ms</b></div><div class="srow"><span>Spid3r Tree</span><div class="strack"><div class="sfill" style="width:43.7%;background:#6366f1"></div></div><b>19.3 ms</b></div><div class="srow"><span>Rust (-O3)</span><div class="strack"><div class="sfill" style="width:14.7%;background:#f97316"></div></div><b>6.5 ms</b></div><div class="srow"><span>Node.js (V8)</span><div class="strack"><div class="sfill" style="width:100.0%;background:#a855f7"></div></div><b>44.1 ms</b></div><div class="srow"><span>PHP 8</span><div class="strack"><div class="sfill" style="width:70.8%;background:#f43f5e"></div></div><b>31.2 ms</b></div><div class="srow"><span>Python 3</span><div class="strack"><div class="sfill" style="width:53.7%;background:#eab308"></div></div><b>23.7 ms</b></div>
+      </div>
+      
+      <div class="panel">
+        <h3 style="margin-top:0;">Levenshtein Micro-Kernel Isolation (20-word VM JIT)</h3>
+        <p class="panel-sub">Isolating character-code precomputation vs helper call inlining on identical input.</p>
+        <div class="table-wrap" style="margin-bottom:0;">
+          <table>
+            <thead><tr><th>Variant</th><th>Work Time</th><th>Speedup vs Baseline</th></tr></thead>
+            <tbody><tr><td class="name">0 &middot; Baseline<small><code>s[i]</code> string index + <code>min3()</code> call</small></td><td class="mono">47.84 ms</td><td class="mono"><span class="badge muted">1.00&times;</span></td></tr><tr><td class="name">1 &middot; Inline min<small>Inlined 3-way min in loop body</small></td><td class="mono">35.10 ms</td><td class="mono"><span class="badge pass">1.36&times;</span></td></tr><tr><td class="name">2 &middot; Char codes<small>Precomputed integer <code>ord(s[i])</code> list</small></td><td class="mono">84.19 ms</td><td class="mono"><span class="badge muted">0.57&times;</span></td></tr><tr><td class="name">3 &middot; Codes + Inline<small>Char-code list + inlined min</small></td><td class="mono">71.00 ms</td><td class="mono"><span class="badge muted">0.67&times;</span></td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <h3>02.2 Stage-0 AOT, Self-Host AOT &amp; Tier-1 JIT Auto vs Tier-0 Delta</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Benchmark</th>
+            <th>Spid3r AOT (Stage 0)</th>
+            <th>Self-Host AOT (Stage 1)</th>
+            <th>Spid3r VM (<code>--jit=auto</code>)</th>
+            <th>Spid3r VM (<code>--jit=off</code>)</th>
+            <th>Tier-1 JIT Impact</th>
+          </tr>
+        </thead>
+        <tbody><tr><td class="name">Naive Fibonacci<small>fib(32)</small></td><td class="mono">7.34 ms</td><td class="mono">142.9 ms</td><td class="mono"><b>163.3 ms</b></td><td class="mono">820.0 ms</td><td><span class="badge pass">5.02&times; faster with JIT</span></td></tr><tr><td class="name">100M Loop Iterations<small>10k x 10k, u=40, r=7919</small></td><td class="mono">459.8 ms</td><td class="mono">969.9 ms</td><td class="mono"><b>185.0 ms</b></td><td class="mono">3047.7 ms</td><td><span class="badge pass">16.47&times; faster with JIT</span></td></tr><tr><td class="name">Levenshtein (88w)<small>88 words, 3,828 pairs</small></td><td class="mono">13935.2 ms</td><td class="mono">25977.7 ms</td><td class="mono"><b>1062.9 ms</b></td><td class="mono">52287.7 ms</td><td><span class="badge pass">49.19&times; faster with JIT</span></td></tr></tbody>
+      </table>
+    </div>
+
+    
+    <h2 id="sec-java-docker"><span class="num">03</span>Spid3r vs Java 21 Containerized HTTP/1.1, Pareto Frontier &amp; Cgroup Density</h2>
     <p class="section-lead">
       Real Linux Docker benchmarks (<code>benchmarks/json/java-docker-latest.json</code>) comparing
       <strong>Spid3r AOT</strong> (bare <code>debian:trixie-slim</code>, <code>0</code> LLVM/Rust/Clang libs) and
@@ -741,7 +1078,7 @@
       </div>
     </div>
 
-    <h3>02.1 Full 7-Stack Head-to-Head Table (<code>--cpus=8 --memory=1g</code>, 5s/workload)</h3>
+    <h3>03.1 Full 7-Stack Head-to-Head Table (<code>--cpus=8 --memory=1g</code>, 5s/workload)</h3>
     <div class="table-wrap">
       <table>
         <thead>
@@ -774,7 +1111,7 @@
       other workloads and the 10.75M-request sustained soak).
     </p>
     
-    <h3>02.2 Microservice Cgroup Memory-Cap Matrix (Swap Disabled &middot; <code>64 MiB</code> &amp; <code>256 MiB</code>)</h3>
+    <h3>03.2 Microservice Cgroup Memory-Cap Matrix (Swap Disabled &middot; <code>64 MiB</code> &amp; <code>256 MiB</code>)</h3>
     <div class="panel">
       <h3>64 MiB / 2 vCPU Container Survival Graph</h3>
       <p class="panel-sub">Both Spid3r AOT (4.27 MiB) and Spid3r VM (6.79 MiB) serve hundreds of thousands of req/s well below the 64 MiB hard cap while 5/5 Java 21 stacks are OOMKilled (<code>exit 137</code>).</p>
@@ -817,7 +1154,7 @@
       </div>
     </details>
     
-    <h3>02.3 Engineering Progression (Round 0 &rarr; Round 6) &amp; 10.75M-Request Soak Stability</h3>
+    <h3>03.3 Engineering Progression (Round 0 &rarr; Round 6) &amp; 10.75M-Request Soak Stability</h3>
     <div class="grid-2">
       <div class="panel">
         <h3>Round 0 &rarr; Round 6 Net Speedup &amp; RAM Cut (<code>spid3r-aot</code>)</h3>
@@ -857,7 +1194,7 @@
     </details>
 
     
-    <h2 id="sec-stdlib-docker"><span class="num">02b</span>Full-Stack Docker Benchmark (HTTP + PostgreSQL 16 + JSON + Gzip) &amp; Suitability Scorecard</h2>
+    <h2 id="sec-stdlib-docker"><span class="num">03b</span>Full-Stack Docker Benchmark (HTTP + PostgreSQL 16 + JSON + Gzip) &amp; Suitability Scorecard</h2>
     <p class="section-lead">
       End-to-end real-server workload: <code>GET /item?name=precision-check (HTTP -&gt; Postgres 16 parameterized SELECT -&gt; JSON -&gt; gzip)</code> under identical Docker cgroup caps
       (<code>256m</code> RAM, swap disabled, <code>2</code> vCPU;
@@ -1013,7 +1350,7 @@
     </div>
 
     
-    <h2 id="sec-jit"><span class="num">03</span>Tier-1 LLVM 23 ORC v2 LLJIT &amp; Loop-OSR Suite</h2>
+    <h2 id="sec-jit"><span class="num">04</span>Tier-1 LLVM 23 ORC v2 LLJIT &amp; Loop-OSR Suite</h2>
     <p class="section-lead">
       Startup-subtracted compute times comparing <strong>Tier-0 (<code>--jit=off</code>)</strong>, default
       <strong>Tier-1 Auto (<code>--jit=auto</code></strong>: <code>60,000</code> calls / <code>250,000</code> OSR back-edges),
@@ -1029,7 +1366,7 @@
         <span class="legend-item"><i style="background:#a855f7"></i>Tier-1 Eager</span>
         <span class="legend-item"><i style="background:#10b981"></i>YamLLVM AOT</span>
       </div>
-      <svg class="chart" viewBox="0 0 800 668" role="img" aria-label="Tier-0 interpreter vs Tier-1 ORC v2 LLJIT vs YamLLVM AOT compute times"><title>Tier-0 vs Tier-1 ORC v2 LLJIT (--jit=auto/eager) vs YamLLVM AOT (ms, log scale)</title><rect x="0" y="6" width="800" height="80" rx="6" class="chart-band"/><rect x="0" y="186" width="800" height="80" rx="6" class="chart-band"/><rect x="0" y="366" width="800" height="80" rx="6" class="chart-band"/><rect x="0" y="546" width="800" height="80" rx="6" class="chart-band"/><line x1="188.3" y1="8" x2="188.3" y2="630" class="grid"/><text x="188.3" y="646" class="chart-tick" text-anchor="middle">1 ms</text><line x1="248.9" y1="8" x2="248.9" y2="630" class="grid"/><text x="248.9" y="646" class="chart-tick" text-anchor="middle">3 ms</text><line x1="315.4" y1="8" x2="315.4" y2="630" class="grid"/><text x="315.4" y="646" class="chart-tick" text-anchor="middle">10 ms</text><line x1="376.1" y1="8" x2="376.1" y2="630" class="grid"/><text x="376.1" y="646" class="chart-tick" text-anchor="middle">30 ms</text><line x1="442.6" y1="8" x2="442.6" y2="630" class="grid"/><text x="442.6" y="646" class="chart-tick" text-anchor="middle">100 ms</text><line x1="503.2" y1="8" x2="503.2" y2="630" class="grid"/><text x="503.2" y="646" class="chart-tick" text-anchor="middle">300 ms</text><line x1="569.7" y1="8" x2="569.7" y2="630" class="grid"/><text x="569.7" y="646" class="chart-tick" text-anchor="middle">1000 ms</text><text x="390.0" y="664" class="chart-axis-cap" text-anchor="middle">Startup-adjusted time (ms, log scale &mdash; shorter is faster; includes 1-time JIT compile)</text><text x="8" y="50.0" class="chart-label">20M-iter Loop-OSR</text><rect x="150" y="10" width="365.3" height="14" rx="3" fill="#64748b"><title>20M-iter Loop-OSR &middot; Tier-0 (--jit=off): 373.2 ms</title></rect><text x="522.3" y="22" class="chart-val"><tspan class="val-eng">Tier-0</tspan> &middot; 373.2 ms</text><rect x="150" y="29" width="281.1" height="14" rx="3" fill="#38bdf8"><title>20M-iter Loop-OSR &middot; Tier-1 Auto (--jit=auto): 81.2 ms (4.6x)</title></rect><text x="438.1" y="41" class="chart-val"><tspan class="val-eng">Auto</tspan> &middot; 81.2 ms (4.6x)</text><rect x="150" y="48" width="238.7" height="14" rx="3" fill="#a855f7"><title>20M-iter Loop-OSR &middot; Tier-1 Eager (--jit=eager): 37.7 ms (9.9x)</title></rect><text x="395.7" y="60" class="chart-val"><tspan class="val-eng">Eager</tspan> &middot; 37.7 ms (9.9x)</text><rect x="150" y="67" width="189.3" height="14" rx="3" fill="#10b981"><title>20M-iter Loop-OSR &middot; YamLLVM AOT: 15.4 ms</title></rect><text x="346.3" y="79" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 15.4 ms</text><text x="8" y="140.0" class="chart-label">10M Bitwise Mix</text><rect x="150" y="100" width="459.5" height="14" rx="3" fill="#64748b"><title>10M Bitwise Mix &middot; Tier-0 (--jit=off): 2055.3 ms</title></rect><text x="616.5" y="112" class="chart-val"><tspan class="val-eng">Tier-0</tspan> &middot; 2055.3 ms</text><rect x="150" y="119" width="377.6" height="14" rx="3" fill="#38bdf8"><title>10M Bitwise Mix &middot; Tier-1 Auto (--jit=auto): 466.4 ms (4.4x)</title></rect><text x="534.6" y="131" class="chart-val"><tspan class="val-eng">Auto</tspan> &middot; 466.4 ms (4.4x)</text><rect x="150" y="138" width="257.7" height="14" rx="3" fill="#a855f7"><title>10M Bitwise Mix &middot; Tier-1 Eager (--jit=eager): 53.2 ms (38.6x)</title></rect><text x="414.7" y="150" class="chart-val"><tspan class="val-eng">Eager</tspan> &middot; 53.2 ms (38.6x)</text><rect x="150" y="157" width="229.1" height="14" rx="3" fill="#10b981"><title>10M Bitwise Mix &middot; YamLLVM AOT: 31.7 ms</title></rect><text x="386.1" y="169" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 31.7 ms</text><text x="8" y="230.0" class="chart-label">3M Leaf Methods</text><rect x="150" y="190" width="308.4" height="14" rx="3" fill="#64748b"><title>3M Leaf Methods &middot; Tier-0 (--jit=off): 133.2 ms</title></rect><text x="465.4" y="202" class="chart-val"><tspan class="val-eng">Tier-0</tspan> &middot; 133.2 ms</text><rect x="150" y="209" width="298.0" height="14" rx="3" fill="#38bdf8"><title>3M Leaf Methods &middot; Tier-1 Auto (--jit=auto): 110.4 ms (1.2x)</title></rect><text x="455.0" y="221" class="chart-val"><tspan class="val-eng">Auto</tspan> &middot; 110.4 ms (1.2x)</text><rect x="150" y="228" width="207.0" height="14" rx="3" fill="#a855f7"><title>3M Leaf Methods &middot; Tier-1 Eager (--jit=eager): 21.2 ms (6.3x)</title></rect><text x="364.0" y="240" class="chart-val"><tspan class="val-eng">Eager</tspan> &middot; 21.2 ms (6.3x)</text><rect x="150" y="247" width="176.5" height="14" rx="3" fill="#10b981"><title>3M Leaf Methods &middot; YamLLVM AOT: 12.2 ms</title></rect><text x="333.5" y="259" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 12.2 ms</text><text x="8" y="320.0" class="chart-label">Recursive fib(30)</text><rect x="150" y="280" width="356.4" height="14" rx="3" fill="#64748b"><title>Recursive fib(30) &middot; Tier-0 (--jit=off): 317.8 ms</title></rect><text x="513.4" y="292" class="chart-val"><tspan class="val-eng">Tier-0</tspan> &middot; 317.8 ms</text><rect x="150" y="299" width="318.7" height="14" rx="3" fill="#38bdf8"><title>Recursive fib(30) &middot; Tier-1 Auto (--jit=auto): 160.7 ms (2.0x)</title></rect><text x="475.7" y="311" class="chart-val"><tspan class="val-eng">Auto</tspan> &middot; 160.7 ms (2.0x)</text><rect x="150" y="318" width="216.9" height="14" rx="3" fill="#a855f7"><title>Recursive fib(30) &middot; Tier-1 Eager (--jit=eager): 25.4 ms (12.5x)</title></rect><text x="373.9" y="330" class="chart-val"><tspan class="val-eng">Eager</tspan> &middot; 25.4 ms (12.5x)</text><rect x="150" y="337" width="108.8" height="14" rx="3" fill="#10b981"><title>Recursive fib(30) &middot; YamLLVM AOT: 3.59 ms</title></rect><text x="265.8" y="349" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 3.59 ms</text><text x="8" y="410.0" class="chart-label">250K Hot Helper Calls</text><rect x="150" y="370" width="217.0" height="14" rx="3" fill="#64748b"><title>250K Hot Helper Calls &middot; Tier-0 (--jit=off): 25.4 ms</title></rect><text x="374.0" y="382" class="chart-val"><tspan class="val-eng">Tier-0</tspan> &middot; 25.4 ms</text><rect x="150" y="389" width="206.1" height="14" rx="3" fill="#38bdf8"><title>250K Hot Helper Calls &middot; Tier-1 Auto (--jit=auto): 20.9 ms (1.2x)</title></rect><text x="363.1" y="401" class="chart-val"><tspan class="val-eng">Auto</tspan> &middot; 20.9 ms (1.2x)</text><rect x="150" y="408" width="217.3" height="14" rx="3" fill="#a855f7"><title>250K Hot Helper Calls &middot; Tier-1 Eager (--jit=eager): 25.6 ms (1.0x)</title></rect><text x="374.3" y="420" class="chart-val"><tspan class="val-eng">Eager</tspan> &middot; 25.6 ms (1.0x)</text><rect x="150" y="427" width="70.7" height="14" rx="3" fill="#10b981"><title>250K Hot Helper Calls &middot; YamLLVM AOT: 1.80 ms</title></rect><text x="227.7" y="439" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 1.80 ms</text><text x="8" y="500.0" class="chart-label">Prime Counting (&lt;50K)</text><rect x="150" y="460" width="156.7" height="14" rx="3" fill="#64748b"><title>Prime Counting (&lt;50K) &middot; Tier-0 (--jit=off): 8.53 ms</title></rect><text x="313.7" y="472" class="chart-val"><tspan class="val-eng">Tier-0</tspan> &middot; 8.53 ms</text><rect x="150" y="479" width="158.2" height="14" rx="3" fill="#38bdf8"><title>Prime Counting (&lt;50K) &middot; Tier-1 Auto (--jit=auto): 8.78 ms (1.0x)</title></rect><text x="315.2" y="491" class="chart-val"><tspan class="val-eng">Auto</tspan> &middot; 8.78 ms (1.0x)</text><rect x="150" y="498" width="228.4" height="14" rx="3" fill="#a855f7"><title>Prime Counting (&lt;50K) &middot; Tier-1 Eager (--jit=eager): 31.3 ms (0.3x)</title></rect><text x="385.4" y="510" class="chart-val"><tspan class="val-eng">Eager</tspan> &middot; 31.3 ms (0.3x)</text><rect x="150" y="517" width="66.8" height="14" rx="3" fill="#10b981"><title>Prime Counting (&lt;50K) &middot; YamLLVM AOT: 1.68 ms</title></rect><text x="223.8" y="529" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 1.68 ms</text><text x="8" y="590.0" class="chart-label">2M Arith Loop</text><rect x="150" y="550" width="173.4" height="14" rx="3" fill="#64748b"><title>2M Arith Loop &middot; Tier-0 (--jit=off): 11.6 ms</title></rect><text x="330.4" y="562" class="chart-val"><tspan class="val-eng">Tier-0</tspan> &middot; 11.6 ms</text><rect x="150" y="569" width="193.6" height="14" rx="3" fill="#38bdf8"><title>2M Arith Loop &middot; Tier-1 Auto (--jit=auto): 16.7 ms (0.7x)</title></rect><text x="350.6" y="581" class="chart-val"><tspan class="val-eng">Auto</tspan> &middot; 16.7 ms (0.7x)</text><rect x="150" y="588" width="203.8" height="14" rx="3" fill="#a855f7"><title>2M Arith Loop &middot; Tier-1 Eager (--jit=eager): 20.0 ms (0.6x)</title></rect><text x="360.8" y="600" class="chart-val"><tspan class="val-eng">Eager</tspan> &middot; 20.0 ms (0.6x)</text><rect x="150" y="607" width="17.2" height="14" rx="3" fill="#10b981"><title>2M Arith Loop &middot; YamLLVM AOT: 0.68 ms</title></rect><text x="174.2" y="619" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 0.68 ms</text></svg>
+      <svg class="chart" viewBox="0 0 800 668" role="img" aria-label="Tier-0 interpreter vs Tier-1 ORC v2 LLJIT vs YamLLVM AOT compute times"><title>Tier-0 vs Tier-1 ORC v2 LLJIT (--jit=auto/eager) vs YamLLVM AOT (ms, log scale)</title><rect x="0" y="6" width="800" height="80" rx="6" class="chart-band"/><rect x="0" y="186" width="800" height="80" rx="6" class="chart-band"/><rect x="0" y="366" width="800" height="80" rx="6" class="chart-band"/><rect x="0" y="546" width="800" height="80" rx="6" class="chart-band"/><line x1="188.3" y1="8" x2="188.3" y2="630" class="grid"/><text x="188.3" y="646" class="chart-tick" text-anchor="middle">1 ms</text><line x1="248.9" y1="8" x2="248.9" y2="630" class="grid"/><text x="248.9" y="646" class="chart-tick" text-anchor="middle">3 ms</text><line x1="315.4" y1="8" x2="315.4" y2="630" class="grid"/><text x="315.4" y="646" class="chart-tick" text-anchor="middle">10 ms</text><line x1="376.0" y1="8" x2="376.0" y2="630" class="grid"/><text x="376.0" y="646" class="chart-tick" text-anchor="middle">30 ms</text><line x1="442.5" y1="8" x2="442.5" y2="630" class="grid"/><text x="442.5" y="646" class="chart-tick" text-anchor="middle">100 ms</text><line x1="503.1" y1="8" x2="503.1" y2="630" class="grid"/><text x="503.1" y="646" class="chart-tick" text-anchor="middle">300 ms</text><line x1="569.6" y1="8" x2="569.6" y2="630" class="grid"/><text x="569.6" y="646" class="chart-tick" text-anchor="middle">1000 ms</text><text x="390.0" y="664" class="chart-axis-cap" text-anchor="middle">Startup-adjusted time (ms, log scale &mdash; shorter is faster; includes 1-time JIT compile)</text><text x="8" y="50.0" class="chart-label">20M-iter Loop-OSR</text><rect x="150" y="10" width="365.3" height="14" rx="3" fill="#64748b"><title>20M-iter Loop-OSR &middot; Tier-0 (--jit=off): 374.3 ms</title></rect><text x="522.3" y="22" class="chart-val"><tspan class="val-eng">Tier-0</tspan> &middot; 374.3 ms</text><rect x="150" y="29" width="279.6" height="14" rx="3" fill="#38bdf8"><title>20M-iter Loop-OSR &middot; Tier-1 Auto (--jit=auto): 79.2 ms (4.7x)</title></rect><text x="436.6" y="41" class="chart-val"><tspan class="val-eng">Auto</tspan> &middot; 79.2 ms (4.7x)</text><rect x="150" y="48" width="238.4" height="14" rx="3" fill="#a855f7"><title>20M-iter Loop-OSR &middot; Tier-1 Eager (--jit=eager): 37.5 ms (10.0x)</title></rect><text x="395.4" y="60" class="chart-val"><tspan class="val-eng">Eager</tspan> &middot; 37.5 ms (10.0x)</text><rect x="150" y="67" width="198.2" height="14" rx="3" fill="#10b981"><title>20M-iter Loop-OSR &middot; YamLLVM AOT: 18.1 ms</title></rect><text x="355.2" y="79" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 18.1 ms</text><text x="8" y="140.0" class="chart-label">10M Bitwise Mix</text><rect x="150" y="100" width="459.5" height="14" rx="3" fill="#64748b"><title>10M Bitwise Mix &middot; Tier-0 (--jit=off): 2061.1 ms</title></rect><text x="616.5" y="112" class="chart-val"><tspan class="val-eng">Tier-0</tspan> &middot; 2061.1 ms</text><rect x="150" y="119" width="377.5" height="14" rx="3" fill="#38bdf8"><title>10M Bitwise Mix &middot; Tier-1 Auto (--jit=auto): 467.1 ms (4.4x)</title></rect><text x="534.5" y="131" class="chart-val"><tspan class="val-eng">Auto</tspan> &middot; 467.1 ms (4.4x)</text><rect x="150" y="138" width="256.7" height="14" rx="3" fill="#a855f7"><title>10M Bitwise Mix &middot; Tier-1 Eager (--jit=eager): 52.3 ms (39.4x)</title></rect><text x="413.7" y="150" class="chart-val"><tspan class="val-eng">Eager</tspan> &middot; 52.3 ms (39.4x)</text><rect x="150" y="157" width="230.9" height="14" rx="3" fill="#10b981"><title>10M Bitwise Mix &middot; YamLLVM AOT: 32.8 ms</title></rect><text x="387.9" y="169" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 32.8 ms</text><text x="8" y="230.0" class="chart-label">3M Leaf Methods</text><rect x="150" y="190" width="308.0" height="14" rx="3" fill="#64748b"><title>3M Leaf Methods &middot; Tier-0 (--jit=off): 132.4 ms</title></rect><text x="465.0" y="202" class="chart-val"><tspan class="val-eng">Tier-0</tspan> &middot; 132.4 ms</text><rect x="150" y="209" width="298.3" height="14" rx="3" fill="#38bdf8"><title>3M Leaf Methods &middot; Tier-1 Auto (--jit=auto): 111.1 ms (1.2x)</title></rect><text x="455.3" y="221" class="chart-val"><tspan class="val-eng">Auto</tspan> &middot; 111.1 ms (1.2x)</text><rect x="150" y="228" width="203.1" height="14" rx="3" fill="#a855f7"><title>3M Leaf Methods &middot; Tier-1 Eager (--jit=eager): 19.8 ms (6.7x)</title></rect><text x="360.1" y="240" class="chart-val"><tspan class="val-eng">Eager</tspan> &middot; 19.8 ms (6.7x)</text><rect x="150" y="247" width="175.8" height="14" rx="3" fill="#10b981"><title>3M Leaf Methods &middot; YamLLVM AOT: 12.1 ms</title></rect><text x="332.8" y="259" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 12.1 ms</text><text x="8" y="320.0" class="chart-label">Recursive fib(30)</text><rect x="150" y="280" width="355.4" height="14" rx="3" fill="#64748b"><title>Recursive fib(30) &middot; Tier-0 (--jit=off): 312.8 ms</title></rect><text x="512.4" y="292" class="chart-val"><tspan class="val-eng">Tier-0</tspan> &middot; 312.8 ms</text><rect x="150" y="299" width="318.2" height="14" rx="3" fill="#38bdf8"><title>Recursive fib(30) &middot; Tier-1 Auto (--jit=auto): 159.4 ms (2.0x)</title></rect><text x="475.2" y="311" class="chart-val"><tspan class="val-eng">Auto</tspan> &middot; 159.4 ms (2.0x)</text><rect x="150" y="318" width="223.6" height="14" rx="3" fill="#a855f7"><title>Recursive fib(30) &middot; Tier-1 Eager (--jit=eager): 28.7 ms (10.9x)</title></rect><text x="380.6" y="330" class="chart-val"><tspan class="val-eng">Eager</tspan> &middot; 28.7 ms (10.9x)</text><rect x="150" y="337" width="93.5" height="14" rx="3" fill="#10b981"><title>Recursive fib(30) &middot; YamLLVM AOT: 2.72 ms</title></rect><text x="250.5" y="349" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 2.72 ms</text><text x="8" y="410.0" class="chart-label">250K Hot Helper Calls</text><rect x="150" y="370" width="214.7" height="14" rx="3" fill="#64748b"><title>250K Hot Helper Calls &middot; Tier-0 (--jit=off): 24.4 ms</title></rect><text x="371.7" y="382" class="chart-val"><tspan class="val-eng">Tier-0</tspan> &middot; 24.4 ms</text><rect x="150" y="389" width="200.2" height="14" rx="3" fill="#38bdf8"><title>250K Hot Helper Calls &middot; Tier-1 Auto (--jit=auto): 18.8 ms (1.3x)</title></rect><text x="357.2" y="401" class="chart-val"><tspan class="val-eng">Auto</tspan> &middot; 18.8 ms (1.3x)</text><rect x="150" y="408" width="214.9" height="14" rx="3" fill="#a855f7"><title>250K Hot Helper Calls &middot; Tier-1 Eager (--jit=eager): 24.5 ms (1.0x)</title></rect><text x="371.9" y="420" class="chart-val"><tspan class="val-eng">Eager</tspan> &middot; 24.5 ms (1.0x)</text><rect x="150" y="427" width="39.3" height="14" rx="3" fill="#10b981"><title>250K Hot Helper Calls &middot; YamLLVM AOT: 1.02 ms</title></rect><text x="196.3" y="439" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 1.02 ms</text><text x="8" y="500.0" class="chart-label">Prime Counting (&lt;50K)</text><rect x="150" y="460" width="142.9" height="14" rx="3" fill="#64748b"><title>Prime Counting (&lt;50K) &middot; Tier-0 (--jit=off): 6.65 ms</title></rect><text x="299.9" y="472" class="chart-val"><tspan class="val-eng">Tier-0</tspan> &middot; 6.65 ms</text><rect x="150" y="479" width="140.3" height="14" rx="3" fill="#38bdf8"><title>Prime Counting (&lt;50K) &middot; Tier-1 Auto (--jit=auto): 6.35 ms (1.0x)</title></rect><text x="297.3" y="491" class="chart-val"><tspan class="val-eng">Auto</tspan> &middot; 6.35 ms (1.0x)</text><rect x="150" y="498" width="225.8" height="14" rx="3" fill="#a855f7"><title>Prime Counting (&lt;50K) &middot; Tier-1 Eager (--jit=eager): 29.9 ms (0.2x)</title></rect><text x="382.8" y="510" class="chart-val"><tspan class="val-eng">Eager</tspan> &middot; 29.9 ms (0.2x)</text><rect x="150" y="517" width="72.5" height="14" rx="3" fill="#10b981"><title>Prime Counting (&lt;50K) &middot; YamLLVM AOT: 1.86 ms</title></rect><text x="229.5" y="529" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 1.86 ms</text><text x="8" y="590.0" class="chart-label">2M Arith Loop</text><rect x="150" y="550" width="164.5" height="14" rx="3" fill="#64748b"><title>2M Arith Loop &middot; Tier-0 (--jit=off): 9.85 ms</title></rect><text x="321.5" y="562" class="chart-val"><tspan class="val-eng">Tier-0</tspan> &middot; 9.85 ms</text><rect x="150" y="569" width="185.2" height="14" rx="3" fill="#38bdf8"><title>2M Arith Loop &middot; Tier-1 Auto (--jit=auto): 14.3 ms (0.7x)</title></rect><text x="342.2" y="581" class="chart-val"><tspan class="val-eng">Auto</tspan> &middot; 14.3 ms (0.7x)</text><rect x="150" y="588" width="196.7" height="14" rx="3" fill="#a855f7"><title>2M Arith Loop &middot; Tier-1 Eager (--jit=eager): 17.6 ms (0.6x)</title></rect><text x="353.7" y="600" class="chart-val"><tspan class="val-eng">Eager</tspan> &middot; 17.6 ms (0.6x)</text><rect x="150" y="607" width="74.6" height="14" rx="3" fill="#10b981"><title>2M Arith Loop &middot; YamLLVM AOT: 1.93 ms</title></rect><text x="231.6" y="619" class="chart-val"><tspan class="val-eng">AOT</tspan> &middot; 1.93 ms</text></svg>
     </div>
     <div class="table-wrap">
       <table>
@@ -1047,60 +1384,60 @@
         <tbody>
           <tr>
           <td class="name">20M-iter Loop-OSR<small><code>benchmarks/spid3r/jit/loop_osr.matrix</code> &middot; 20M-iteration integer loop inside main() (triggers OSR at 2M)</small></td>
-          <td class="mono">373.2&nbsp;ms</td>
-          <td class="mono">81.2&nbsp;ms</td>
-          <td class="mono">37.7&nbsp;ms</td>
-          <td class="mono">15.4&nbsp;ms</td>
-          <td class="mono"><span class="badge pass">4.59&times;</span></td>
-          <td class="mono"><span class="badge pass">9.91&times;</span></td>
+          <td class="mono">374.3&nbsp;ms</td>
+          <td class="mono">79.2&nbsp;ms</td>
+          <td class="mono">37.5&nbsp;ms</td>
+          <td class="mono">18.1&nbsp;ms</td>
+          <td class="mono"><span class="badge pass">4.72&times;</span></td>
+          <td class="mono"><span class="badge pass">9.98&times;</span></td>
         </tr><tr>
           <td class="name">10M Bitwise Mix<small><code>benchmarks/spid3r/jit/bitwise_mix.matrix</code> &middot; 10M-iteration xorshift (^, &lt;&lt;, &gt;&gt;, &amp;) + Loop-OSR</small></td>
-          <td class="mono">2055.3&nbsp;ms</td>
-          <td class="mono">466.4&nbsp;ms</td>
-          <td class="mono">53.2&nbsp;ms</td>
-          <td class="mono">31.7&nbsp;ms</td>
+          <td class="mono">2061.1&nbsp;ms</td>
+          <td class="mono">467.1&nbsp;ms</td>
+          <td class="mono">52.3&nbsp;ms</td>
+          <td class="mono">32.8&nbsp;ms</td>
           <td class="mono"><span class="badge pass">4.41&times;</span></td>
-          <td class="mono"><span class="badge pass">38.61&times;</span></td>
+          <td class="mono"><span class="badge pass">39.42&times;</span></td>
         </tr><tr>
           <td class="name">3M Leaf Methods<small><code>benchmarks/spid3r/jit/method_inline.matrix</code> &middot; 3M monomorphic 0-arg leaf method calls (ClassId-guarded inline)</small></td>
-          <td class="mono">133.2&nbsp;ms</td>
-          <td class="mono">110.4&nbsp;ms</td>
-          <td class="mono">21.2&nbsp;ms</td>
-          <td class="mono">12.2&nbsp;ms</td>
-          <td class="mono"><span class="badge info">1.21&times;</span></td>
-          <td class="mono"><span class="badge pass">6.27&times;</span></td>
+          <td class="mono">132.4&nbsp;ms</td>
+          <td class="mono">111.1&nbsp;ms</td>
+          <td class="mono">19.8&nbsp;ms</td>
+          <td class="mono">12.1&nbsp;ms</td>
+          <td class="mono"><span class="badge info">1.19&times;</span></td>
+          <td class="mono"><span class="badge pass">6.68&times;</span></td>
         </tr><tr>
           <td class="name">Recursive fib(30)<small><code>benchmarks/spid3r/jit/recursion.matrix</code> &middot; 2.69M recursive calls exercising Tier-1 self-recursion</small></td>
-          <td class="mono">317.8&nbsp;ms</td>
-          <td class="mono">160.7&nbsp;ms</td>
-          <td class="mono">25.4&nbsp;ms</td>
-          <td class="mono">3.59&nbsp;ms</td>
-          <td class="mono"><span class="badge pass">1.98&times;</span></td>
-          <td class="mono"><span class="badge pass">12.52&times;</span></td>
+          <td class="mono">312.8&nbsp;ms</td>
+          <td class="mono">159.4&nbsp;ms</td>
+          <td class="mono">28.7&nbsp;ms</td>
+          <td class="mono">2.72&nbsp;ms</td>
+          <td class="mono"><span class="badge pass">1.96&times;</span></td>
+          <td class="mono"><span class="badge pass">10.89&times;</span></td>
         </tr><tr>
           <td class="name">250K Hot Helper Calls<small><code>benchmarks/spid3r/jit/hot_calls.matrix</code> &middot; 250K calls to pure integer helper (triggers hot-fn JIT at 60K)</small></td>
-          <td class="mono">25.4&nbsp;ms</td>
-          <td class="mono">20.9&nbsp;ms</td>
-          <td class="mono">25.6&nbsp;ms</td>
-          <td class="mono">1.80&nbsp;ms</td>
-          <td class="mono"><span class="badge info">1.22&times;</span></td>
-          <td class="mono"><span class="badge info">0.99&times;</span></td>
+          <td class="mono">24.4&nbsp;ms</td>
+          <td class="mono">18.8&nbsp;ms</td>
+          <td class="mono">24.5&nbsp;ms</td>
+          <td class="mono">1.02&nbsp;ms</td>
+          <td class="mono"><span class="badge pass">1.30&times;</span></td>
+          <td class="mono"><span class="badge info">1.00&times;</span></td>
         </tr><tr>
           <td class="name">Prime Counting (&lt;50K)<small><code>benchmarks/spid3r/compute/prime.matrix</code> &middot; Phase 0 prime loop calling is_prime() 50K times</small></td>
-          <td class="mono">8.53&nbsp;ms</td>
-          <td class="mono">8.78&nbsp;ms</td>
-          <td class="mono">31.3&nbsp;ms</td>
-          <td class="mono">1.68&nbsp;ms</td>
-          <td class="mono"><span class="badge info">0.97&times;</span></td>
-          <td class="mono"><span class="badge warn">0.27&times;</span></td>
+          <td class="mono">6.65&nbsp;ms</td>
+          <td class="mono">6.35&nbsp;ms</td>
+          <td class="mono">29.9&nbsp;ms</td>
+          <td class="mono">1.86&nbsp;ms</td>
+          <td class="mono"><span class="badge info">1.05&times;</span></td>
+          <td class="mono"><span class="badge warn">0.22&times;</span></td>
         </tr><tr>
           <td class="name">2M Arith Loop<small><code>benchmarks/spid3r/arith.matrix</code> &middot; Micro-suite 2M-iteration integer accumulation loop</small></td>
-          <td class="mono">11.6&nbsp;ms</td>
-          <td class="mono">16.7&nbsp;ms</td>
-          <td class="mono">20.0&nbsp;ms</td>
-          <td class="mono">0.68&nbsp;ms</td>
+          <td class="mono">9.85&nbsp;ms</td>
+          <td class="mono">14.3&nbsp;ms</td>
+          <td class="mono">17.6&nbsp;ms</td>
+          <td class="mono">1.93&nbsp;ms</td>
           <td class="mono"><span class="badge warn">0.69&times;</span></td>
-          <td class="mono"><span class="badge warn">0.58&times;</span></td>
+          <td class="mono"><span class="badge warn">0.56&times;</span></td>
         </tr>
         </tbody>
       </table>
@@ -1112,7 +1449,7 @@
     </p>
 
     
-    <h2 id="sec-compute"><span class="num">04</span>Cross-Language Compute Suite &amp; Statistical Dispersion (Phase 0)</h2>
+    <h2 id="sec-compute"><span class="num">05</span>Cross-Language Compute Suite &amp; Statistical Dispersion (Phase 0)</h2>
     <p class="section-lead">
       Checksum-pinned workloads in <code>benchmarks/&lt;lang&gt;/compute/</code> measured under the Phase 0
       startup-subtracted protocol (5% sensitivity self-test
@@ -1246,7 +1583,7 @@
     </details>
 
     
-    <h2 id="sec-selfhost"><span class="num">05</span>Self-Hosted Compiler Throughput (<code>spid3r-self</code>)</h2>
+    <h2 id="sec-selfhost"><span class="num">06</span>Self-Hosted Compiler Throughput (<code>spid3r-self</code>)</h2>
     <p class="section-lead">
       Stage-0 (Rust) vs Stage-1 (<code>spid3r-self</code> AOT) throughput over checksummed inputs in
       <code>benchmarks/selfhost/</code> (spid3r 1.7.1 (language 1.7.1)). Stage 2 and Stage 3 achieve a bit-identical object fixed
@@ -1361,14 +1698,14 @@
     </details>
 
     
-    <h2 id="sec-footprint"><span class="num">06</span>Startup, Memory Footprint &amp; Binary Size Budgets</h2>
+    <h2 id="sec-footprint"><span class="num">07</span>Startup, Memory Footprint &amp; Binary Size Budgets</h2>
     <p class="section-lead">
       Lazy initialization (<code>OnceLock</code> stdlib/tzdata tables) and split runtime dead-stripping keep CLI cold
       starts, working-set RSS, and release artifacts well below strict Tier-A ceilings (<code>benchmarks/json/footprint-budgets.json</code>).
     </p>
     <div class="panel">
       <h3>Budget Utilization Gauges (% of Tier-A Ceiling &mdash; Lower Is Leaner)</h3>
-      <svg class="chart" viewBox="0 0 840 252" role="img" aria-label="Startup, memory, and binary size budget headroom bullet gauges"><title>Footprint Budget Utilization (% of Tier-A Ceiling &mdash; lower is leaner)</title><line x1="155.0" y1="14" x2="155.0" y2="224" class="grid"/><text x="155.0" y="240" class="chart-tick" text-anchor="middle">0%</text><line x1="277.5" y1="14" x2="277.5" y2="224" class="grid"/><text x="277.5" y="240" class="chart-tick" text-anchor="middle">25%</text><line x1="400.0" y1="14" x2="400.0" y2="224" class="grid"/><text x="400.0" y="240" class="chart-tick" text-anchor="middle">50%</text><line x1="522.5" y1="14" x2="522.5" y2="224" class="grid"/><text x="522.5" y="240" class="chart-tick" text-anchor="middle">75%</text><line x1="645.0" y1="14" x2="645.0" y2="224" class="grid" style="stroke:#fb7185;stroke-width:1.6"/><text x="645.0" y="240" class="chart-tick" text-anchor="middle">100%</text><text x="8" y="33" class="chart-label">CLI Cold Start</text><rect x="155" y="20" width="490" height="16" rx="4" class="chart-band"/><rect x="155" y="20" width="490.0" height="16" rx="4" fill="#f59e0b"><title>CLI Cold Start: 9.28 ms / 8.5 ms (100.0% of budget)</title></rect><text x="655" y="32" class="chart-val"><b>9.28 ms</b> / 8.5 ms <tspan class="val-eng">(100%)</tspan></text><text x="8" y="63" class="chart-label">VM Working Set</text><rect x="155" y="50" width="490" height="16" rx="4" class="chart-band"/><rect x="155" y="50" width="314.5" height="16" rx="4" fill="#10b981"><title>VM Working Set: 10.27 MiB / 16 MiB (64.2% of budget)</title></rect><text x="655" y="62" class="chart-val"><b>10.27 MiB</b> / 16 MiB <tspan class="val-eng">(64%)</tspan></text><text x="8" y="93" class="chart-label">Slim AOT WS</text><rect x="155" y="80" width="490" height="16" rx="4" class="chart-band"/><rect x="155" y="80" width="307.4" height="16" rx="4" fill="#10b981"><title>Slim AOT WS: 5.02 MiB / 8 MiB (62.7% of budget)</title></rect><text x="655" y="92" class="chart-val"><b>5.02 MiB</b> / 8 MiB <tspan class="val-eng">(63%)</tspan></text><text x="8" y="123" class="chart-label">Empty AOT Exe</text><rect x="155" y="110" width="490" height="16" rx="4" class="chart-band"/><rect x="155" y="110" width="307.5" height="16" rx="4" fill="#10b981"><title>Empty AOT Exe: 2.69 MiB / 4 MiB (62.7% of budget)</title></rect><text x="655" y="122" class="chart-val"><b>2.69 MiB</b> / 4 MiB <tspan class="val-eng">(63%)</tspan></text><text x="8" y="153" class="chart-label">Stage-2 spid3r-self</text><rect x="155" y="140" width="490" height="16" rx="4" class="chart-band"/><rect x="155" y="140" width="333.0" height="16" rx="4" fill="#10b981"><title>Stage-2 spid3r-self: 4.86 MiB / 7 MiB (68.0% of budget)</title></rect><text x="655" y="152" class="chart-val"><b>4.86 MiB</b> / 7 MiB <tspan class="val-eng">(68%)</tspan></text><text x="8" y="183" class="chart-label">Stage-0 spid3r.exe</text><rect x="155" y="170" width="490" height="16" rx="4" class="chart-band"/><rect x="155" y="170" width="377.6" height="16" rx="4" fill="#10b981"><title>Stage-0 spid3r.exe: 11.76 MiB / 15 MiB (77.1% of budget)</title></rect><text x="655" y="182" class="chart-val"><b>11.76 MiB</b> / 15 MiB <tspan class="val-eng">(77%)</tspan></text><text x="8" y="213" class="chart-label">NSIS Installer</text><rect x="155" y="200" width="490" height="16" rx="4" class="chart-band"/><rect x="155" y="200" width="374.7" height="16" rx="4" fill="#10b981"><title>NSIS Installer: 35.00 MiB / 46 MiB (76.5% of budget)</title></rect><text x="655" y="212" class="chart-val"><b>35.00 MiB</b> / 46 MiB <tspan class="val-eng">(76%)</tspan></text></svg>
+      <svg class="chart" viewBox="0 0 840 252" role="img" aria-label="Startup, memory, and binary size budget headroom bullet gauges"><title>Footprint Budget Utilization (% of Tier-A Ceiling &mdash; lower is leaner)</title><line x1="155.0" y1="14" x2="155.0" y2="224" class="grid"/><text x="155.0" y="240" class="chart-tick" text-anchor="middle">0%</text><line x1="277.5" y1="14" x2="277.5" y2="224" class="grid"/><text x="277.5" y="240" class="chart-tick" text-anchor="middle">25%</text><line x1="400.0" y1="14" x2="400.0" y2="224" class="grid"/><text x="400.0" y="240" class="chart-tick" text-anchor="middle">50%</text><line x1="522.5" y1="14" x2="522.5" y2="224" class="grid"/><text x="522.5" y="240" class="chart-tick" text-anchor="middle">75%</text><line x1="645.0" y1="14" x2="645.0" y2="224" class="grid" style="stroke:#fb7185;stroke-width:1.6"/><text x="645.0" y="240" class="chart-tick" text-anchor="middle">100%</text><text x="8" y="33" class="chart-label">CLI Cold Start</text><rect x="155" y="20" width="490" height="16" rx="4" class="chart-band"/><rect x="155" y="20" width="490.0" height="16" rx="4" fill="#f59e0b"><title>CLI Cold Start: 10.74 ms / 8.5 ms (100.0% of budget)</title></rect><text x="655" y="32" class="chart-val"><b>10.74 ms</b> / 8.5 ms <tspan class="val-eng">(100%)</tspan></text><text x="8" y="63" class="chart-label">VM Working Set</text><rect x="155" y="50" width="490" height="16" rx="4" class="chart-band"/><rect x="155" y="50" width="314.5" height="16" rx="4" fill="#10b981"><title>VM Working Set: 10.27 MiB / 16 MiB (64.2% of budget)</title></rect><text x="655" y="62" class="chart-val"><b>10.27 MiB</b> / 16 MiB <tspan class="val-eng">(64%)</tspan></text><text x="8" y="93" class="chart-label">Slim AOT WS</text><rect x="155" y="80" width="490" height="16" rx="4" class="chart-band"/><rect x="155" y="80" width="307.4" height="16" rx="4" fill="#10b981"><title>Slim AOT WS: 5.02 MiB / 8 MiB (62.7% of budget)</title></rect><text x="655" y="92" class="chart-val"><b>5.02 MiB</b> / 8 MiB <tspan class="val-eng">(63%)</tspan></text><text x="8" y="123" class="chart-label">Empty AOT Exe</text><rect x="155" y="110" width="490" height="16" rx="4" class="chart-band"/><rect x="155" y="110" width="307.5" height="16" rx="4" fill="#10b981"><title>Empty AOT Exe: 2.69 MiB / 4 MiB (62.7% of budget)</title></rect><text x="655" y="122" class="chart-val"><b>2.69 MiB</b> / 4 MiB <tspan class="val-eng">(63%)</tspan></text><text x="8" y="153" class="chart-label">Stage-2 spid3r-self</text><rect x="155" y="140" width="490" height="16" rx="4" class="chart-band"/><rect x="155" y="140" width="333.0" height="16" rx="4" fill="#10b981"><title>Stage-2 spid3r-self: 4.86 MiB / 7 MiB (68.0% of budget)</title></rect><text x="655" y="152" class="chart-val"><b>4.86 MiB</b> / 7 MiB <tspan class="val-eng">(68%)</tspan></text><text x="8" y="183" class="chart-label">Stage-0 spid3r.exe</text><rect x="155" y="170" width="490" height="16" rx="4" class="chart-band"/><rect x="155" y="170" width="377.6" height="16" rx="4" fill="#10b981"><title>Stage-0 spid3r.exe: 11.76 MiB / 15 MiB (77.1% of budget)</title></rect><text x="655" y="182" class="chart-val"><b>11.76 MiB</b> / 15 MiB <tspan class="val-eng">(77%)</tspan></text><text x="8" y="213" class="chart-label">NSIS Installer</text><rect x="155" y="200" width="490" height="16" rx="4" class="chart-band"/><rect x="155" y="200" width="374.7" height="16" rx="4" fill="#10b981"><title>NSIS Installer: 35.00 MiB / 46 MiB (76.5% of budget)</title></rect><text x="655" y="212" class="chart-val"><b>35.00 MiB</b> / 46 MiB <tspan class="val-eng">(76%)</tspan></text></svg>
     </div>
     <div class="table-wrap">
       <table>
@@ -1381,8 +1718,8 @@
           </tr>
         </thead>
         <tbody>
-          <tr><td class='name'>CLI Cold Start (<code>spid3r --version</code>)</td><td class='mono'>8.099&nbsp;ms (P-5) &middot; 9.28&nbsp;ms live</td><td class='mono'>&le; 8.5&nbsp;ms</td><td><span class="badge pass">PASS</span></td></tr>
-<tr><td class='name'>Slim AOT Empty Binary Startup</td><td class='mono'>6.74&nbsp;ms (live host)</td><td class='mono'>Informational</td><td><span class="badge info">MEASURED</span></td></tr>
+          <tr><td class='name'>CLI Cold Start (<code>spid3r --version</code>)</td><td class='mono'>8.099&nbsp;ms (P-5) &middot; 10.74&nbsp;ms live</td><td class='mono'>&le; 8.5&nbsp;ms</td><td><span class="badge pass">PASS</span></td></tr>
+<tr><td class='name'>Slim AOT Empty Binary Startup</td><td class='mono'>7.36&nbsp;ms (live host)</td><td class='mono'>Informational</td><td><span class="badge info">MEASURED</span></td></tr>
 <tr><td class='name'>Bytecode VM Working Set / Commit</td><td class='mono'>10.27 MiB WS &middot; 2.75 MiB commit</td><td class='mono'>&le; 16.00 MiB WS</td><td><span class="badge pass">PASS</span></td></tr>
 <tr><td class='name'>Slim AOT Working Set / Commit</td><td class='mono'>5.02 MiB WS &middot; 0.89 MiB commit</td><td class='mono'>&le; 8.00 MiB WS</td><td><span class="badge pass">PASS</span></td></tr>
 <tr><td class='name'>Empty Native AOT Executable (Windows x64)</td><td class='mono'>2.69 MiB</td><td class='mono'>&le; 4.29 MiB</td><td><span class="badge pass">PASS</span></td></tr>
@@ -1394,7 +1731,7 @@
     </div>
 
     
-    <h2 id="sec-scorecard"><span class="num">07</span>Architecture, Honest Tradeoffs &amp; Engineering Scorecard</h2>
+    <h2 id="sec-scorecard"><span class="num">08</span>Architecture, Honest Tradeoffs &amp; Engineering Scorecard</h2>
     <p class="section-lead">
       One unified front end feeds four parity-pinned engines (AST oracle, 65-opcode bytecode VM + lazy Tier-1 LLVM 23
       ORC v2 LLJIT, <strong>YamLLVM</strong> LLVM 23 AOT, and zero-dep <code>wasm32</code>), backed by
@@ -1536,7 +1873,7 @@
     </details>
 
 
-    <h2 id="sec-method"><span class="num">08</span>Statistical Methodology, Caveats &amp; Reproducible Artifacts</h2>
+    <h2 id="sec-method"><span class="num">09</span>Statistical Methodology, Caveats &amp; Reproducible Artifacts</h2>
     <div class="grid-2">
       <div class="panel">
         <h3>Statistical Rigor (Phase 0 &amp; Docker Protocols)</h3>
@@ -1567,6 +1904,7 @@
         </thead>
         <tbody>
           <tr><td class="mono"><a href="../../benchmarks/json/micro-suite.json">benchmarks/json/micro-suite.json</a></td><td>Freshly measured micro-suite wall/adjusted ms, startup MADs, and perf gates</td></tr>
+          <tr><td class="mono"><a href="../../benchmarks/json/languages-suite.json">benchmarks/json/languages-suite.json</a></td><td>Controlled interleaved Cross-Language Suite (Hello World, Fibonacci, 100M Loops, Levenshtein) across Spid3r AOT, Self-Host AOT, Spid3r VM (JIT/Tier-0), Tree, Rust, Node.js, PHP, and Python</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/jit-suite.json">benchmarks/json/jit-suite.json</a></td><td>Freshly measured Tier-0 vs Tier-1 ORC v2 LLJIT (<code>--jit=auto|eager</code>) vs YamLLVM AOT speedups</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/compute-baseline.json">benchmarks/json/compute-baseline.json</a></td><td>Frozen Phase 11 P-1 3-way compute baseline (VM, AOT, Node, Rust)</td></tr>
           <tr><td class="mono"><a href="../../benchmarks/json/compute-latest.json">benchmarks/json/compute-latest.json</a></td><td>Latest Phase 0 compute snapshot with median, &plusmn;MAD%, and 2-pass agreement</td></tr>
@@ -1586,22 +1924,28 @@
     <h3>Reproduce Locally</h3>
     <pre>cargo build --release --features native
 ./target/release/spid3r bench --gate --compare --runs 5
-python tools/bench/bench_report.py
+python benchmarks/run.py --all
 python tools/bench/bench_report.py --verify-sync
 
 # Containerized Spid3r vs Java 21 Docker Suite (requires Docker)
 python tools/bench/java_vs_spid3r/run_suite.py --round round6_final_7stack --duration 5
 python tools/bench/java_vs_spid3r/run_cgroup_matrix.py --round round6_cgroup_matrix
 python tools/bench/java_vs_spid3r/run_soak_chaos.py --round round6_soak_chaos</pre>
-  </main>
+      <footer>
+        <span>Generated by <code>tools/bench/bench_report.py</code> &middot; 2026-12-15 04:18:42</span>
+        <span><a href="developers.html">Developers</a> &middot; <a href="doc.html">Docs</a> &middot; <a href="package.html">Packages</a> &middot; <a href="playground.html">Playground</a> &middot; <a href="../../benchmarks/README.md">Benchmarks README</a> &middot; Developed by <a href="https://inside.ansnew.com/" target="_blank" rel="noopener noreferrer">ANSNEW TECH.</a></span>
+      </footer>
+    </main>
 
-  <footer>
-    <span>Generated by <code>tools/bench/bench_report.py</code> &middot; 2026-12-14 08:42:08</span>
-    <span><a href="doc.html">Documentation</a> &middot; <a href="playground.html">Playground</a> &middot; <a href="../../benchmarks/README.md">Benchmarks README</a> &middot; Developed by <a href="https://inside.ansnew.com/" target="_blank" rel="noopener noreferrer">ANSNEW TECH.</a></span>
-  </footer>
+    <aside class="toc-rail" aria-label="On This Page">
+      <div class="toc-title">On This Page</div>
+      <ul class="toc-list" id="tocList"></ul>
+    </aside>
+  </div>
 
-  <script id="bench-data" type="application/json">{"order": ["arith", "methods", "strings", "list", "map", "closures", "json", "tasks", "equality", "set"], "names": {"arith": "Arithmetic & Loop", "methods": "Method Dispatch", "strings": "String Building", "list": "List Churn", "map": "Map / Dict", "closures": "Closures", "json": "JSON Encode / Decode", "tasks": "Spawn & Join", "equality": "Scalar Equality", "set": "Set Probes"}, "descs": {"arith": "2M-iteration integer accumulation loop", "methods": "200K method calls on objects", "strings": "30K string concatenations and slices", "list": "200K pushes then pops, summing values", "map": "40K hash inserts and lookups", "closures": "40K closure allocations and calls", "json": "2K encode/decode round-trips", "tasks": "2K spawn/channel task round-trips", "equality": "100K dynamic/scalar equality checks", "set": "5K hash set inserts and membership probes"}, "startup": {"spid3r": 9.27779998164624, "nodejs": 32.157300011022016, "php": 26.740699977381155, "python": 18.22670002002269, "aot": 6.739000004017726}, "wall": {"aot": {"arith": 7.5265, "closures": 7.0805, "equality": 7.9144, "json": 11.1823, "list": 8.2887, "map": 10.7255, "methods": 8.3942, "set": 7.9586, "strings": 7.7783, "tasks": 9.4496}, "vm": {"arith": 23.513, "closures": 14.416, "equality": 15.199, "json": 16.294, "list": 18.346, "map": 19.881, "methods": 22.033, "set": 13.258, "stress_suite": 34.803, "strings": 12.623, "tasks": 13.871}, "tree": {"arith": 80.205, "closures": 14.684, "equality": 23.452, "json": 16.243, "list": 29.446, "map": 24.209, "methods": 42.212, "set": 12.818, "stress_suite": 39.89, "strings": 13.434, "tasks": 14.895}, "nodejs": {"arith": 43.1447, "closures": 38.1606, "json": 40.4808, "list": 41.629, "map": 44.1786, "methods": 38.2644, "strings": 39.1483, "tasks": 54.2654}, "php": {"arith": 48.8452, "closures": 30.3965, "json": 33.3558, "list": 36.4711, "map": 29.6645, "methods": 39.3193, "strings": 37.5774, "tasks": 32.2084}, "python": {"arith": 71.3163, "closures": 22.6724, "json": 38.549, "list": 26.0451, "map": 23.8656, "methods": 27.0887, "strings": 21.2833, "tasks": 27.994}}, "adj": {"vm": {"arith": 14.235200018353762, "closures": 5.138200018353761, "equality": 5.92120001835376, "json": 7.016200018353761, "list": 9.06820001835376, "map": 10.60320001835376, "methods": 12.755200018353761, "set": 3.9802000183537594, "stress_suite": 25.525200018353758, "strings": 3.3452000183537596, "tasks": 4.593200018353761}, "aot": {"arith": 0.7874999959822748, "closures": 0.3414999959822742, "equality": 1.175399995982274, "json": 4.443299995982274, "list": 1.5496999959822748, "map": 3.9864999959822747, "methods": 1.655199995982274, "set": 1.219599995982274, "strings": 1.0392999959822742, "tasks": 2.7105999959822746}, "tree": {"arith": 70.92720001835376, "closures": 5.4062000183537595, "equality": 14.174200018353762, "json": 6.965200018353759, "list": 20.16820001835376, "map": 14.93120001835376, "methods": 32.93420001835376, "set": 3.54020001835376, "stress_suite": 30.61220001835376, "strings": 4.1562000183537595, "tasks": 5.61720001835376}, "nodejs": {"arith": 10.987399988977984, "closures": 6.003299988977986, "json": 8.323499988977986, "list": 9.471699988977981, "map": 12.021299988977987, "methods": 6.107099988977986, "strings": 6.990999988977983, "tasks": 22.108099988977983}, "php": {"arith": 22.104500022618844, "closures": 3.6558000226188447, "json": 6.615100022618847, "list": 9.730400022618845, "map": 2.9238000226188454, "methods": 12.578600022618843, "strings": 10.836700022618842, "tasks": 5.467700022618843}, "python": {"arith": 53.08959997997731, "closures": 4.445699979977309, "json": 20.32229997997731, "list": 7.818399979977311, "map": 5.63889997997731, "methods": 8.861999979977309, "strings": 3.0565999799773103, "tasks": 9.76729997997731}}, "floors": {"arith": 6000000, "strings": 140000, "list": 800000, "map": 160000, "methods": 500000, "closures": 170000, "json": 8000, "tasks": 6000, "equality": 500000, "set": 30000}, "gate": {"arith": {"stem": "arith", "rate": 85059328.88189511, "floor": 6000000, "margin": 14.176554813649185, "pass": true}, "closures": {"stem": "closures", "rate": 2774694.7835738068, "floor": 170000, "margin": 16.321734021022394, "pass": true}, "equality": {"stem": "equality", "rate": 6579380.222383051, "floor": 500000, "margin": 13.158760444766102, "pass": true}, "json": {"stem": "json", "rate": 122744.56855284153, "floor": 8000, "margin": 15.343071069105191, "pass": true}, "list": {"stem": "list", "rate": 10901558.922925977, "floor": 800000, "margin": 13.626948653657472, "pass": true}, "map": {"stem": "map", "rate": 2011971.228811428, "floor": 160000, "margin": 12.574820180071425, "pass": true}, "methods": {"stem": "methods", "rate": 9077293.151182318, "floor": 500000, "margin": 18.154586302364635, "pass": true}, "set": {"stem": "set", "rate": 377130.78895761055, "floor": 30000, "margin": 12.571026298587018, "pass": true}, "strings": {"stem": "strings", "rate": 2376614.117087856, "floor": 140000, "margin": 16.975815122056115, "pass": true}, "tasks": {"stem": "tasks", "rate": 144185.71119602048, "floor": 6000, "margin": 24.030951866003413, "pass": true}}}</script>
+  <script id="bench-data" type="application/json">{"order": ["arith", "methods", "strings", "list", "map", "closures", "json", "tasks", "equality", "set"], "names": {"arith": "Arithmetic & Loop", "methods": "Method Dispatch", "strings": "String Building", "list": "List Churn", "map": "Map / Dict", "closures": "Closures", "json": "JSON Encode / Decode", "tasks": "Spawn & Join", "equality": "Scalar Equality", "set": "Set Probes"}, "descs": {"arith": "2M-iteration integer accumulation loop", "methods": "200K method calls on objects", "strings": "30K string concatenations and slices", "list": "200K pushes then pops, summing values", "map": "40K hash inserts and lookups", "closures": "40K closure allocations and calls", "json": "2K encode/decode round-trips", "tasks": "2K spawn/channel task round-trips", "equality": "100K dynamic/scalar equality checks", "set": "5K hash set inserts and membership probes"}, "startup": {"spid3r": 10.736199968960136, "nodejs": 32.49479999067262, "php": 30.24270001333207, "python": 18.781299993861467, "aot": 7.3636999586597085, "selfhost": 10.926400020252913, "rust": 5.017300019972026}, "wall": {"aot": {"arith": 7.8449, "closures": 8.5081, "equality": 8.5663, "json": 11.1499, "list": 8.7126, "map": 11.6817, "methods": 8.972, "set": 8.3678, "strings": 8.9087, "tasks": 10.3049}, "selfhost": {"arith": 11.1725, "closures": 18.6025, "equality": 12.7645, "json": 14.8267, "list": 15.4193, "map": 14.655, "methods": 27.0721, "set": 10.1109, "strings": 12.4864, "tasks": 12.8794}, "vm": {"arith": 27.341, "closures": 15.651, "equality": 16.193, "json": 16.119, "list": 18.44, "map": 20.055, "methods": 22.524, "set": 13.071, "stress_suite": 35.803, "strings": 12.857, "tasks": 14.205}, "tree": {"arith": 80.208, "closures": 14.389, "equality": 24.517, "json": 16.482, "list": 30.401, "map": 24.785, "methods": 42.669, "set": 13.42, "stress_suite": 43.83, "strings": 13.938, "tasks": 15.684}, "rust": {"arith": 5.565, "closures": 4.7488, "equality": 6.7578, "json": 4.8726, "list": 5.7408, "map": 10.9946, "methods": 7.3235, "set": 6.2472, "strings": 5.6814, "tasks": 6.463}, "nodejs": {"arith": 49.8265, "closures": 40.7346, "equality": 43.2072, "json": 48.9275, "list": 47.0653, "map": 44.2892, "methods": 44.2557, "set": 41.7022, "strings": 41.4727, "tasks": 53.9549}, "php": {"arith": 53.9887, "closures": 32.5347, "equality": 32.327, "json": 29.6221, "list": 36.9319, "map": 37.9308, "methods": 37.0805, "set": 24.6109, "strings": 32.4818, "tasks": 35.6779}, "python": {"arith": 66.6103, "closures": 26.4522, "equality": 37.2134, "json": 43.7522, "list": 28.4294, "map": 28.6182, "methods": 30.813, "set": 20.0641, "strings": 21.258, "tasks": 33.1921}}, "adj": {"vm": {"arith": 16.604800031039865, "closures": 4.914800031039864, "equality": 5.456800031039865, "json": 5.382800031039864, "list": 7.703800031039865, "map": 9.318800031039864, "methods": 11.787800031039865, "set": 2.3348000310398636, "stress_suite": 25.06680003103986, "strings": 2.120800031039863, "tasks": 3.468800031039864}, "aot": {"arith": 0.4812000413402915, "closures": 1.1444000413402922, "equality": 1.2026000413402915, "json": 3.786200041340292, "list": 1.3489000413402916, "map": 4.318000041340291, "methods": 1.608300041340291, "set": 1.0041000413402923, "strings": 1.5450000413402911, "tasks": 2.9412000413402914}, "selfhost": {"arith": 0.2460999797470862, "closures": 7.676099979747086, "equality": 1.8380999797470867, "json": 3.9002999797470874, "list": 4.4928999797470865, "map": 3.728599979747086, "methods": 16.145699979747086, "set": 0.0, "strings": 1.5599999797470865, "tasks": 1.9529999797470872}, "tree": {"arith": 69.47180003103986, "closures": 3.652800031039863, "equality": 13.780800031039863, "json": 5.745800031039863, "list": 19.664800031039864, "map": 14.048800031039864, "methods": 31.93280003103986, "set": 2.6838000310398638, "stress_suite": 33.09380003103986, "strings": 3.2018000310398644, "tasks": 4.947800031039863}, "rust": {"arith": 0.547699980027974, "closures": 0.0, "equality": 1.7404999800279732, "json": 0.0, "list": 0.7234999800279738, "map": 5.977299980027974, "methods": 2.3061999800279738, "set": 1.229899980027974, "strings": 0.6640999800279737, "tasks": 1.4456999800279737}, "nodejs": {"arith": 17.331700009327385, "closures": 8.239800009327382, "equality": 10.712400009327382, "json": 16.432700009327384, "list": 14.570500009327382, "map": 11.794400009327383, "methods": 11.76090000932738, "set": 9.20740000932738, "strings": 8.977900009327385, "tasks": 21.460100009327384}, "php": {"arith": 23.745999986667933, "closures": 2.291999986667932, "equality": 2.0842999866679293, "json": 0.0, "list": 6.68919998666793, "map": 7.688099986667929, "methods": 6.837799986667932, "set": 0.0, "strings": 2.239099986667931, "tasks": 5.435199986667932}, "python": {"arith": 47.82900000613853, "closures": 7.670900006138535, "equality": 18.432100006138533, "json": 24.970900006138535, "list": 9.648100006138534, "map": 9.836900006138535, "methods": 12.031700006138532, "set": 1.2828000061385332, "strings": 2.4767000061385325, "tasks": 14.410800006138537}}, "floors": {"arith": 6000000, "strings": 140000, "list": 800000, "map": 160000, "methods": 500000, "closures": 170000, "json": 8000, "tasks": 6000, "equality": 500000, "set": 30000}, "gate": {"arith": {"stem": "arith", "rate": 73150213.96437584, "floor": 6000000, "margin": 12.191702327395973, "pass": true}, "closures": {"stem": "closures", "rate": 2555747.2365983007, "floor": 170000, "margin": 15.033807274107652, "pass": true}, "equality": {"stem": "equality", "rate": 6175507.935527696, "floor": 500000, "margin": 12.351015871055392, "pass": true}, "json": {"stem": "json", "rate": 124077.17600347415, "floor": 8000, "margin": 15.509647000434269, "pass": true}, "list": {"stem": "list", "rate": 10845986.984815618, "floor": 800000, "margin": 13.557483731019522, "pass": true}, "map": {"stem": "map", "rate": 1994515.083520319, "floor": 160000, "margin": 12.465719272001994, "pass": true}, "methods": {"stem": "methods", "rate": 8879417.51021133, "floor": 500000, "margin": 17.75883502042266, "pass": true}, "set": {"stem": "set", "rate": 382526.2030449086, "floor": 30000, "margin": 12.750873434830286, "pass": true}, "strings": {"stem": "strings", "rate": 2333359.2595473286, "floor": 140000, "margin": 16.66685185390949, "pass": true}, "tasks": {"stem": "tasks", "rate": 140795.49454417458, "floor": 6000, "margin": 23.46591575736243, "pass": true}}}</script>
   <script id="java-bench-data" type="application/json">[{"id": "spid3r-aot", "name": "Spid3r AOT", "sub": "debian:trixie-slim", "cls": "fill-spid3r-aot", "ka128": 1286146, "json": 1119121, "echo": 941406, "noka32": 65460, "noka64": 155876, "pipe16": 4117175, "fib": 8842, "rss": 15.45, "ready": 51.7, "image": 118.6}, {"id": "spid3r-vm", "name": "Spid3r VM", "sub": "Tier-0 + ORC JIT", "cls": "fill-spid3r-vm", "ka128": 1073472, "json": 997417, "echo": 612831, "noka32": 70184, "noka64": 160689, "pipe16": 1748578, "fib": 3463, "rss": 25.29, "ready": 23.1, "image": 3420.7}, {"id": "netty", "name": "Java Netty", "sub": "Temurin JRE 21", "cls": "fill-java", "ka128": 1186318, "json": 1171387, "echo": 1076078, "noka32": 42697, "noka64": 151611, "pipe16": 6029742, "fib": 11853, "rss": 260.8, "ready": 247.2, "image": 396.2}, {"id": "vertx", "name": "Java Vert.x", "sub": "Temurin JRE 21", "cls": "fill-java", "ka128": 1214238, "json": 1153931, "echo": 1041910, "noka32": 34702, "noka64": 160798, "pipe16": 5560578, "fib": 12533, "rss": 256.2, "ready": 291.7, "image": 400.8}, {"id": "undertow", "name": "Java Undertow", "sub": "Temurin JRE 21", "cls": "fill-java", "ka128": 1231560, "json": 1130185, "echo": 995452, "noka32": 59119, "noka64": 153520, "pipe16": 6593896, "fib": 12481, "rss": 212.1, "ready": 259.6, "image": 396.4}, {"id": "activej", "name": "Java ActiveJ", "sub": "Temurin JRE 21", "cls": "fill-java", "ka128": 1256369, "json": 1155447, "echo": 1095968, "noka32": 40542, "noka64": 156209, "pipe16": 9074488, "fib": 12542, "rss": 189.9, "ready": 230.1, "image": 392.9}, {"id": "springboot", "name": "Java Spring Boot", "sub": "Temurin JRE 21", "cls": "fill-spring", "ka128": 365144, "json": 316881, "echo": 254440, "noka32": 52962, "noka64": 126113, "pipe16": 485867, "fib": 9538, "rss": 518.2, "ready": 1071.7, "image": 423.2}]</script>
+  <script id="languages-bench-data" type="application/json">{"schema": "spid3r.languages.bench/1", "meta": {"generated": "2026-12-15 04:19:40", "git_sha": "88a6615", "os": "Windows-11-10.0.26300-SP0", "cpu": "Intel(R) Core(TM) Ultra 7 265K", "cores": 20, "protocol": "1 discarded warmup round + interleaved rounds across all runtimes (external wall clock + Peak RSS + in-process WORK_NS high-res timer)", "lev_input": "benchmarks/data/input.txt", "versions": {"spid3r": "spid3r 1.7.1", "selfhost": "spid3r-self 1.7.1", "rust": "rustc 1.99.1 (58cf8f9c3 2026-10-13)", "nodejs": "v26.11.1", "php": "PHP 8.3.33", "python": "Python 3.15.0"}}, "runtime_order": ["spid3r_aot", "selfhost_aot", "spid3r_vm", "spid3r_vm_off", "spid3r_tree", "rust", "nodejs", "php", "python"], "runtime_labels": {"spid3r_aot": "Spid3r AOT", "selfhost_aot": "Self-Host AOT", "spid3r_vm": "Spid3r VM (JIT)", "spid3r_vm_off": "Spid3r VM (Tier-0)", "spid3r_tree": "Spid3r Tree", "rust": "Rust (-O3)", "nodejs": "Node.js (V8)", "php": "PHP 8", "python": "Python 3"}, "bench": {"hello-world": {"label": "Hello World", "workload": "1 print (wall clock)", "primary_metric": "wall", "expected_result": "hello", "langs": {"spid3r_aot": {"label": "Spid3r AOT", "wall": {"mean": 9.1427, "median": 9.0248, "min": 7.8256, "max": 11.1479, "mad": 0.3952, "stddev": 0.9403, "runs": 9}, "work": {"mean": 0.029, "median": 0.0278, "min": 0.0263, "max": 0.0394, "mad": 0.0003, "stddev": 0.004, "runs": 9}, "startup_ms": 8.997, "peak_rss_mib": 4.574, "result": "hello"}, "selfhost_aot": {"label": "Self-Host AOT", "wall": {"mean": 10.792, "median": 10.841, "min": 9.1239, "max": 13.8512, "mad": 0.2019, "stddev": 1.3433, "runs": 9}, "work": {"mean": 0.0302, "median": 0.0294, "min": 0.022, "max": 0.0499, "mad": 0.0022, "stddev": 0.0082, "runs": 9}, "startup_ms": 10.8116, "peak_rss_mib": 6.363, "result": "hello"}, "spid3r_vm": {"label": "Spid3r VM (JIT)", "wall": {"mean": 13.7733, "median": 13.8683, "min": 13.0843, "max": 14.812, "mad": 0.5475, "stddev": 0.6201, "runs": 9}, "work": {"mean": 0.0288, "median": 0.029, "min": 0.0227, "max": 0.0346, "mad": 0.0012, "stddev": 0.0031, "runs": 9}, "startup_ms": 13.8393, "peak_rss_mib": 11.352, "result": "hello"}, "spid3r_vm_off": {"label": "Spid3r VM (Tier-0)", "wall": {"mean": 13.6172, "median": 13.7321, "min": 12.5156, "max": 14.4776, "mad": 0.6827, "stddev": 0.7519, "runs": 9}, "work": {"mean": 0.0275, "median": 0.0273, "min": 0.0233, "max": 0.0324, "mad": 0.0005, "stddev": 0.0024, "runs": 9}, "startup_ms": 13.7048, "peak_rss_mib": 11.348, "result": "hello"}, "spid3r_tree": {"label": "Spid3r Tree", "wall": {"mean": 13.8464, "median": 13.8053, "min": 12.801, "max": 14.9514, "mad": 0.7447, "stddev": 0.8111, "runs": 9}, "work": {"mean": 0.0252, "median": 0.0259, "min": 0.0208, "max": 0.0287, "mad": 0.0012, "stddev": 0.0022, "runs": 9}, "startup_ms": 13.7794, "peak_rss_mib": 11.113, "result": "hello"}, "rust": {"label": "Rust (-O3)", "wall": {"mean": 5.6087, "median": 5.5116, "min": 5.0262, "max": 6.0676, "mad": 0.1492, "stddev": 0.3485, "runs": 9}, "work": {"mean": 0.0203, "median": 0.0183, "min": 0.0176, "max": 0.0301, "mad": 0.0007, "stddev": 0.0039, "runs": 9}, "startup_ms": 5.4933, "peak_rss_mib": 4.07, "result": "hello"}, "nodejs": {"label": "Node.js (V8)", "wall": {"mean": 39.8365, "median": 40.224, "min": 36.8511, "max": 41.744, "mad": 0.9005, "stddev": 1.4481, "runs": 9}, "work": {"mean": 2.27, "median": 2.2366, "min": 2.1745, "max": 2.4382, "mad": 0.0419, "stddev": 0.0912, "runs": 9}, "startup_ms": 37.9874, "peak_rss_mib": 35.172, "result": "hello"}, "php": {"label": "PHP 8", "wall": {"mean": 33.2651, "median": 33.4458, "min": 29.4196, "max": 35.1321, "mad": 0.7237, "stddev": 1.6639, "runs": 9}, "work": {"mean": 0.0169, "median": 0.0172, "min": 0.0138, "max": 0.0244, "mad": 0.0022, "stddev": 0.0033, "runs": 9}, "startup_ms": 33.4286, "peak_rss_mib": 14.832, "result": "hello"}, "python": {"label": "Python 3", "wall": {"mean": 22.0287, "median": 22.6902, "min": 19.3817, "max": 24.7413, "mad": 1.7689, "stddev": 1.723, "runs": 9}, "work": {"mean": 0.0036, "median": 0.0037, "min": 0.0029, "max": 0.004, "mad": 0.0002, "stddev": 0.0004, "runs": 9}, "startup_ms": 22.6865, "peak_rss_mib": 11.582, "result": "hello"}}}, "fibonacci": {"label": "Naive Fibonacci", "workload": "fib(32)", "primary_metric": "work", "expected_result": "2178309", "langs": {"spid3r_aot": {"label": "Spid3r AOT", "wall": {"mean": 16.8973, "median": 16.6989, "min": 15.3935, "max": 18.3502, "mad": 0.8948, "stddev": 1.1288, "runs": 5}, "work": {"mean": 7.0803, "median": 7.3422, "min": 5.9927, "max": 7.3788, "mad": 0.0072, "stddev": 0.6082, "runs": 5}, "startup_ms": 9.3567, "peak_rss_mib": 4.637, "result": "2178309"}, "selfhost_aot": {"label": "Self-Host AOT", "wall": {"mean": 155.336, "median": 155.711, "min": 153.7235, "max": 156.5754, "mad": 0.8644, "stddev": 1.3261, "runs": 5}, "work": {"mean": 142.8771, "median": 142.9162, "min": 142.497, "max": 143.2638, "mad": 0.3476, "stddev": 0.3471, "runs": 5}, "startup_ms": 12.7948, "peak_rss_mib": 6.477, "result": "2178309"}, "spid3r_vm": {"label": "Spid3r VM (JIT)", "wall": {"mean": 182.8923, "median": 182.5316, "min": 180.2916, "max": 185.8989, "mad": 0.7689, "stddev": 2.019, "runs": 5}, "work": {"mean": 163.4591, "median": 163.3028, "min": 162.2576, "max": 165.0999, "mad": 0.6084, "stddev": 1.1074, "runs": 5}, "startup_ms": 19.2288, "peak_rss_mib": 31.477, "result": "2178309"}, "spid3r_vm_off": {"label": "Spid3r VM (Tier-0)", "wall": {"mean": 836.5398, "median": 837.0047, "min": 832.3985, "max": 839.9674, "mad": 2.1795, "stddev": 2.9962, "runs": 5}, "work": {"mean": 820.7239, "median": 820.0115, "min": 817.8458, "max": 823.369, "mad": 2.1657, "stddev": 2.4212, "runs": 5}, "startup_ms": 16.9932, "peak_rss_mib": 11.527, "result": "2178309"}, "spid3r_tree": {"label": "Spid3r Tree", "wall": {"mean": 1063.5541, "median": 1066.0006, "min": 1056.5966, "max": 1070.1402, "mad": 4.1396, "stddev": 6.2774, "runs": 5}, "work": {"mean": 1046.8402, "median": 1046.7347, "min": 1040.5682, "max": 1053.9176, "mad": 5.4804, "stddev": 6.0107, "runs": 5}, "startup_ms": 19.2659, "peak_rss_mib": 11.277, "result": "2178309"}, "rust": {"label": "Rust (-O3)", "wall": {"mean": 10.3415, "median": 10.6692, "min": 8.8766, "max": 11.6758, "mad": 1.0066, "stddev": 1.1762, "runs": 5}, "work": {"mean": 3.9355, "median": 4.5021, "min": 2.8421, "max": 4.5557, "mad": 0.0536, "stddev": 0.8172, "runs": 5}, "startup_ms": 6.1671, "peak_rss_mib": 4.074, "result": "2178309"}, "nodejs": {"label": "Node.js (V8)", "wall": {"mean": 55.329, "median": 55.9807, "min": 53.3398, "max": 56.3844, "mad": 0.4037, "stddev": 1.2538, "runs": 5}, "work": {"mean": 15.1578, "median": 15.2727, "min": 14.6456, "max": 15.3506, "mad": 0.0432, "stddev": 0.2896, "runs": 5}, "startup_ms": 40.708, "peak_rss_mib": 37.797, "result": "2178309"}, "php": {"label": "PHP 8", "wall": {"mean": 219.6723, "median": 219.8585, "min": 213.2405, "max": 226.4155, "mad": 1.6475, "stddev": 4.7418, "runs": 5}, "work": {"mean": 184.9517, "median": 184.3981, "min": 182.0663, "max": 190.7219, "mad": 1.4275, "stddev": 3.3902, "runs": 5}, "startup_ms": 35.4604, "peak_rss_mib": 14.867, "result": "2178309"}, "python": {"label": "Python 3", "wall": {"mean": 159.3831, "median": 160.0814, "min": 154.122, "max": 162.323, "mad": 0.3273, "stddev": 3.091, "runs": 5}, "work": {"mean": 134.9722, "median": 136.3781, "min": 129.9482, "max": 137.0767, "mad": 0.6986, "stddev": 2.948, "runs": 5}, "startup_ms": 23.7033, "peak_rss_mib": 11.586, "result": "2178309"}}}, "loops": {"label": "100M Loop Iterations", "workload": "10k x 10k, u=40, r=7919", "primary_metric": "work", "expected_result": "202919", "langs": {"spid3r_aot": {"label": "Spid3r AOT", "wall": {"mean": 471.4417, "median": 470.1051, "min": 468.9932, "max": 475.2268, "mad": 1.1119, "stddev": 3.3248, "runs": 3}, "work": {"mean": 460.6876, "median": 459.8016, "min": 459.7805, "max": 462.4807, "mad": 0.0211, "stddev": 1.5529, "runs": 3}, "startup_ms": 10.3035, "peak_rss_mib": 4.906, "result": "202919"}, "selfhost_aot": {"label": "Self-Host AOT", "wall": {"mean": 982.114, "median": 982.3611, "min": 981.0665, "max": 982.9145, "mad": 0.5534, "stddev": 0.9485, "runs": 3}, "work": {"mean": 969.7582, "median": 969.8505, "min": 968.8886, "max": 970.5355, "mad": 0.685, "stddev": 0.8273, "runs": 3}, "startup_ms": 12.5106, "peak_rss_mib": 6.703, "result": "202919"}, "spid3r_vm": {"label": "Spid3r VM (JIT)", "wall": {"mean": 206.247, "median": 205.1933, "min": 204.2288, "max": 209.3189, "mad": 0.9645, "stddev": 2.7037, "runs": 3}, "work": {"mean": 185.8232, "median": 185.0459, "min": 184.8036, "max": 187.6201, "mad": 0.2423, "stddev": 1.5609, "runs": 3}, "startup_ms": 20.1474, "peak_rss_mib": 34.633, "result": "202919"}, "spid3r_vm_off": {"label": "Spid3r VM (Tier-0)", "wall": {"mean": 3076.5648, "median": 3063.4342, "min": 3048.9607, "max": 3117.2995, "mad": 14.4735, "stddev": 36.0119, "runs": 3}, "work": {"mean": 3059.9171, "median": 3047.7258, "min": 3031.9024, "max": 3100.123, "mad": 15.8234, "stddev": 35.7069, "runs": 3}, "startup_ms": 15.7084, "peak_rss_mib": 11.668, "result": "202919"}, "rust": {"label": "Rust (-O3)", "wall": {"mean": 109.07, "median": 108.7847, "min": 108.5394, "max": 109.886, "mad": 0.2453, "stddev": 0.7172, "runs": 3}, "work": {"mean": 101.4739, "median": 101.6831, "min": 100.6927, "max": 102.0459, "mad": 0.3628, "stddev": 0.7004, "runs": 3}, "startup_ms": 7.1016, "peak_rss_mib": 4.066, "result": "202919"}, "nodejs": {"label": "Node.js (V8)", "wall": {"mean": 372.6764, "median": 371.7627, "min": 370.7299, "max": 375.5367, "mad": 1.0328, "stddev": 2.5303, "runs": 3}, "work": {"mean": 328.107, "median": 327.6344, "min": 327.2645, "max": 329.4222, "mad": 0.3699, "stddev": 1.1539, "runs": 3}, "startup_ms": 44.1283, "peak_rss_mib": 39.488, "result": "202919"}, "php": {"label": "PHP 8", "wall": {"mean": 1097.5251, "median": 1103.9782, "min": 1069.308, "max": 1119.2891, "mad": 15.3109, "stddev": 25.6078, "runs": 3}, "work": {"mean": 1065.0735, "median": 1075.7557, "min": 1034.1903, "max": 1085.2746, "mad": 9.5189, "stddev": 27.1658, "runs": 3}, "startup_ms": 28.2225, "peak_rss_mib": 15.078, "result": "202919"}, "python": {"label": "Python 3", "wall": {"mean": 1893.0901, "median": 1886.4585, "min": 1876.3969, "max": 1916.415, "mad": 10.0616, "stddev": 20.817, "runs": 3}, "work": {"mean": 1869.3061, "median": 1863.747, "min": 1852.6144, "max": 1891.5569, "mad": 11.1326, "stddev": 20.0576, "runs": 3}, "startup_ms": 22.7115, "peak_rss_mib": 11.953, "result": "202919"}}}, "levenshtein": {"label": "Levenshtein (88w)", "workload": "88 words, 3,828 pairs", "primary_metric": "work", "expected_result": "1454164", "langs": {"spid3r_aot": {"label": "Spid3r AOT", "wall": {"mean": 13946.218, "median": 13946.218, "min": 13946.218, "max": 13946.218, "mad": 0.0, "stddev": 0.0, "runs": 1}, "work": {"mean": 13935.1634, "median": 13935.1634, "min": 13935.1634, "max": 13935.1634, "mad": 0.0, "stddev": 0.0, "runs": 1}, "startup_ms": 11.0546, "peak_rss_mib": 7.004, "result": "1454164"}, "selfhost_aot": {"label": "Self-Host AOT", "wall": {"mean": 25991.4845, "median": 25991.4845, "min": 25991.4845, "max": 25991.4845, "mad": 0.0, "stddev": 0.0, "runs": 1}, "work": {"mean": 25977.7247, "median": 25977.7247, "min": 25977.7247, "max": 25977.7247, "mad": 0.0, "stddev": 0.0, "runs": 1}, "startup_ms": 13.7598, "peak_rss_mib": 8.953, "result": "1454164"}, "spid3r_vm": {"label": "Spid3r VM (JIT)", "wall": {"mean": 1083.5429, "median": 1083.5429, "min": 1083.5429, "max": 1083.5429, "mad": 0.0, "stddev": 0.0, "runs": 1}, "work": {"mean": 1062.878, "median": 1062.878, "min": 1062.878, "max": 1062.878, "mad": 0.0, "stddev": 0.0, "runs": 1}, "startup_ms": 20.6649, "peak_rss_mib": 36.652, "result": "1454164"}, "spid3r_vm_off": {"label": "Spid3r VM (Tier-0)", "wall": {"mean": 52303.8764, "median": 52303.8764, "min": 52303.8764, "max": 52303.8764, "mad": 0.0, "stddev": 0.0, "runs": 1}, "work": {"mean": 52287.6702, "median": 52287.6702, "min": 52287.6702, "max": 52287.6702, "mad": 0.0, "stddev": 0.0, "runs": 1}, "startup_ms": 16.2062, "peak_rss_mib": 11.879, "result": "1454164"}, "rust": {"label": "Rust (-O3)", "wall": {"mean": 370.6703, "median": 370.6703, "min": 370.6703, "max": 370.6703, "mad": 0.0, "stddev": 0.0, "runs": 1}, "work": {"mean": 364.1639, "median": 364.1639, "min": 364.1639, "max": 364.1639, "mad": 0.0, "stddev": 0.0, "runs": 1}, "startup_ms": 6.5064, "peak_rss_mib": 4.227, "result": "1454164"}, "nodejs": {"label": "Node.js (V8)", "wall": {"mean": 917.7833, "median": 917.7833, "min": 917.7833, "max": 917.7833, "mad": 0.0, "stddev": 0.0, "runs": 1}, "work": {"mean": 870.405, "median": 870.405, "min": 870.405, "max": 870.405, "mad": 0.0, "stddev": 0.0, "runs": 1}, "startup_ms": 47.3783, "peak_rss_mib": 42.906, "result": "1454164"}, "php": {"label": "PHP 8", "wall": {"mean": 19663.762, "median": 19663.762, "min": 19663.762, "max": 19663.762, "mad": 0.0, "stddev": 0.0, "runs": 1}, "work": {"mean": 19632.5351, "median": 19632.5351, "min": 19632.5351, "max": 19632.5351, "mad": 0.0, "stddev": 0.0, "runs": 1}, "startup_ms": 31.2269, "peak_rss_mib": 15.238, "result": "1454164"}, "python": {"label": "Python 3", "wall": {"mean": 17543.6605, "median": 17543.6605, "min": 17543.6605, "max": 17543.6605, "mad": 0.0, "stddev": 0.0, "runs": 1}, "work": {"mean": 17519.5385, "median": 17519.5385, "min": 17519.5385, "max": 17519.5385, "mad": 0.0, "stddev": 0.0, "runs": 1}, "startup_ms": 24.122, "peak_rss_mib": 11.633, "result": "1454164"}}}}, "startup_summary_ms": {"spid3r_aot": 10.303, "selfhost_aot": 12.795, "spid3r_vm": 20.147, "spid3r_vm_off": 16.206, "spid3r_tree": 19.266, "rust": 6.506, "nodejs": 44.128, "php": 31.227, "python": 23.703}, "lev_variants_lev20": {"baseline": {"work_ms": 47.835, "wall_ms": 67.163, "result": "7877"}, "inline_min": {"work_ms": 35.102, "wall_ms": 52.17, "result": "7877"}, "char_codes": {"work_ms": 84.186, "wall_ms": 103.306, "result": "7877"}, "char_codes_inline": {"work_ms": 71.005, "wall_ms": 89.859, "result": "7877"}}}</script>
   <script src="version.js"></script>
   <script>
     (function () {
@@ -1611,17 +1955,68 @@ python tools/bench/java_vs_spid3r/run_soak_chaos.py --round round6_soak_chaos</p
         themeBtn.addEventListener('click', function () {
           var next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
           root.setAttribute('data-theme', next);
-          try { localStorage.setItem('spid3r-dev-theme', next); } catch (_) { }
+          try { localStorage.setItem('spid3r-developers-theme', next); } catch (_) { }
         });
       }
+
+      // Mobile sidebar toggle
+      var menuBtn = document.getElementById('menuToggle');
+      var sidebarEl = document.getElementById('sidebar');
+      if (menuBtn && sidebarEl) {
+        menuBtn.addEventListener('click', function () { sidebarEl.classList.toggle('open'); });
+        sidebarEl.querySelectorAll('a').forEach(function (a) {
+          a.addEventListener('click', function () { sidebarEl.classList.remove('open'); });
+        });
+      }
+
+      // Dynamic Right-Rail TOC & Scroll Spy + Progress Bar
+      var mainEl = document.getElementById('mainContent');
+      var tocList = document.getElementById('tocList');
+      var progBar = document.getElementById('progressBar');
+      var headings = mainEl ? Array.prototype.slice.call(mainEl.querySelectorAll('h2[id]')) : [];
+      if (tocList && headings.length) {
+        tocList.innerHTML = '';
+        headings.forEach(function (h) {
+          var li = document.createElement('li');
+          var a = document.createElement('a');
+          a.setAttribute('href', '#' + h.id);
+          a.className = 'toc-link';
+          a.setAttribute('data-toc', h.id);
+          a.textContent = h.textContent.trim();
+          li.appendChild(a);
+          tocList.appendChild(li);
+        });
+      }
+      function updateScrollUI() {
+        var docH = document.documentElement.scrollHeight - window.innerHeight;
+        if (progBar && docH > 0) {
+          progBar.style.width = Math.min(100, Math.max(0, (window.scrollY / docH) * 100)).toFixed(1) + '%';
+        }
+        if (!headings.length) return;
+        var activeId = headings[0].id;
+        var threshold = window.scrollY + 120;
+        for (var i = 0; i < headings.length; i++) {
+          if (headings[i].offsetTop <= threshold) activeId = headings[i].id;
+        }
+        document.querySelectorAll('.toc-link').forEach(function (el) {
+          el.classList.toggle('active', el.getAttribute('data-toc') === activeId);
+        });
+        if (sidebarEl) {
+          sidebarEl.querySelectorAll('a[href^="#"]').forEach(function (el) {
+            el.classList.toggle('active', el.getAttribute('href') === '#' + activeId);
+          });
+        }
+      }
+      window.addEventListener('scroll', updateScrollUI, { passive: true });
+      updateScrollUI();
 
       var payloadEl = document.getElementById('bench-data');
       var payload = payloadEl ? JSON.parse(payloadEl.textContent) : null;
       var currentMetric = 'adj';
       var table = document.getElementById('microTable');
       var ENG_NAMES = {
-        aot: 'Spid3r AOT', vm: 'Spid3r VM', tree: 'Spid3r Tree',
-        nodejs: 'Node.js (V8)', php: 'PHP', python: 'Python'
+        aot: 'Spid3r AOT', selfhost: 'Self-Host AOT', vm: 'Spid3r VM', tree: 'Spid3r Tree',
+        rust: 'Rust (-O3)', nodejs: 'Node.js (V8)', php: 'PHP', python: 'Python'
       };
 
       function fmtMs(v) {
@@ -1718,7 +2113,7 @@ python tools/bench/java_vs_spid3r/run_soak_chaos.py --round round6_soak_chaos</p
           var src = payload[currentMetric] || payload.adj;
           table.querySelectorAll('tbody tr').forEach(function (tr) {
             var s = tr.getAttribute('data-bench');
-            ['aot', 'vm', 'tree', 'nodejs', 'php', 'python'].forEach(function (eng) {
+            ['aot', 'selfhost', 'vm', 'tree', 'rust', 'nodejs', 'php', 'python'].forEach(function (eng) {
               var td = tr.querySelector('.col-' + eng);
               if (td) td.innerHTML = fmtMs((src[eng] || {})[s]);
             });
@@ -1819,6 +2214,89 @@ python tools/bench/java_vs_spid3r/run_soak_chaos.py --round round6_soak_chaos</p
           });
         });
         renderPodCalc(1);
+      }
+
+      // --- Interactive Cross-Language Languages Suite (behchmark-style log cards) ---
+      var langEl = document.getElementById('languages-bench-data');
+      var LANG_DATA = langEl ? JSON.parse(langEl.textContent) : null;
+      var langCardsEl = document.getElementById('langCards');
+      if (LANG_DATA && LANG_DATA.bench && langCardsEl) {
+        var langMetric = 'work';
+        var LANG_COLORS = {
+          spid3r_aot: '#10b981',
+          selfhost_aot: '#14b8a6',
+          spid3r_vm: '#3b82f6',
+          spid3r_vm_off: '#64748b',
+          spid3r_tree: '#6366f1',
+          rust: '#f97316',
+          nodejs: '#a855f7',
+          php: '#f43f5e',
+          python: '#eab308'
+        };
+        var LANG_TICKS = [0.01, 0.1, 1, 10, 100, 1000, 10000, 100000];
+        var LO = Math.log10(0.008);
+        var HI = Math.log10(300000);
+        function lPct(v) {
+          var x = Math.max(0.008, Math.min(300000, v));
+          return Math.max(1.5, ((Math.log10(x) - LO) / (HI - LO)) * 100);
+        }
+        function fmtLangMs(v) {
+          if (v >= 1000) return v.toLocaleString('en-US', { maximumFractionDigits: 0 }) + ' ms';
+          if (v >= 10) return v.toFixed(1) + ' ms';
+          if (v >= 1) return v.toFixed(2) + ' ms';
+          return v.toFixed(3) + ' ms';
+        }
+        function tickLbl(t) { return t >= 1000 ? (t / 1000) + 'k' : String(t); }
+        function renderLangCards() {
+          var orderKeys = ['hello-world', 'fibonacci', 'loops', 'levenshtein'];
+          var rtOrder = LANG_DATA.runtime_order || Object.keys(LANG_COLORS);
+          var ticksHtml = LANG_TICKS.map(function (t) {
+            return '<span style="left:' + lPct(t).toFixed(2) + '%">' + tickLbl(t) + '</span>';
+          }).join('');
+          langCardsEl.innerHTML = orderKeys.filter(function (k) { return LANG_DATA.bench[k]; }).map(function (k) {
+            var b = LANG_DATA.bench[k];
+            var useM = (k === 'hello-world') ? 'wall' : langMetric;
+            var vmObj = ((b.langs || {}).spid3r_vm || {})[useM];
+            var base = vmObj ? vmObj.median : null;
+            var rowsHtml = rtOrder.filter(function (rt) {
+              var e = (b.langs || {})[rt];
+              return e && e[useM] && typeof e[useM].median === 'number';
+            }).map(function (rt) {
+              var e = b.langs[rt];
+              var v = e[useM].median;
+              var col = LANG_COLORS[rt] || '#64748b';
+              var lbl = (LANG_DATA.runtime_labels || {})[rt] || rt;
+              var rssTxt = e.peak_rss_mib != null ? '<small>' + e.peak_rss_mib.toFixed(1) + ' MiB RSS</small>' : '';
+              var note = '<span class="dim">baseline</span>';
+              if (rt !== 'spid3r_vm' && base && base > 0) {
+                var sp = v / base;
+                if (sp > 1.02) note = '<span class="badge pass">Spid3r VM ' + sp.toFixed(1) + '&times; faster</span>';
+                else if (sp < 0.98) note = '<span class="badge warn">Spid3r VM ' + (1 / sp).toFixed(1) + '&times; slower</span>';
+                else note = '<span class="badge muted">parity</span>';
+              }
+              return '<div class="lang-row">' +
+                '<div class="lang-name"><i class="lang-dot" style="background:' + col + '"></i>' + lbl + '</div>' +
+                '<div class="lang-track"><div class="lang-fill" style="width:' + lPct(v).toFixed(2) + '%;background:' + col + '"></div></div>' +
+                '<div class="lang-val">' + fmtLangMs(v) + rssTxt + '</div>' +
+                '<div class="lang-rel">' + note + '</div>' +
+                '</div>';
+            }).join('');
+            return '<div class="lang-card">' +
+              '<div class="lang-cardhead"><h3>' + b.label + '</h3><span class="pill">' + b.workload + '</span></div>' +
+              '<div class="lang-axis"><span></span><div class="lang-ticks">' + ticksHtml + '</div><span></span><span></span></div>' +
+              rowsHtml +
+              '</div>';
+          }).join('');
+        }
+        document.querySelectorAll('#langMetricGroup .mode-btn').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            document.querySelectorAll('#langMetricGroup .mode-btn').forEach(function (b) { b.classList.remove('active'); });
+            btn.classList.add('active');
+            langMetric = btn.getAttribute('data-lmetric') || 'work';
+            renderLangCards();
+          });
+        });
+        renderLangCards();
       }
     })();
   </script>

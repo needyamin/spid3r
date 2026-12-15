@@ -1,0 +1,9 @@
+// Cross-Language Suite: Hello World (stdout write + in-process WORK_NS timer)
+fn main() {
+    let t0 = now_ns();
+    println("Hello, World!");
+    let t1 = now_ns();
+    println("RESULT=hello");
+    println("WORK_NS=" + string(t1 - t0));
+    return 0;
+}

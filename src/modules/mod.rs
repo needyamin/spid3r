@@ -243,8 +243,20 @@ pub fn check_import_path(path: &str) -> Result<(), Diagnostic> {
 /// list is the documented default plus whatever the host added through
 /// `add_module_dir`. Every other backend calls the shared resolver directly,
 /// so all four agree by construction.
-fn resolve_for(interp: &Interp, path: &str) -> Result<PathBuf, Diagnostic> {
-    resolve::resolve_module(interp.file.as_ref(), path, &interp.module_dirs).map(|r| r.path)
+fn resolve_for_import(
+    interp: &Interp,
+    path: &str,
+    alias: Option<&str>,
+    span: &Span,
+) -> Result<PathBuf, Diagnostic> {
+    resolve::resolve_import(
+        interp.file.as_ref(),
+        path,
+        alias,
+        span.file.as_ref(),
+        &interp.module_dirs,
+    )
+    .map(|r| r.path)
 }
 
 /// `fs::canonicalize`, with Windows' `\\?\C:\...` device prefix reduced back
@@ -370,7 +382,16 @@ pub fn load(
     path: &str,
     span: &Span,
 ) -> Result<Vec<(String, Value, bool)>, Diagnostic> {
-    let resolved = resolve_for(interp, path)?;
+    load_import(interp, path, None, span)
+}
+
+pub fn load_import(
+    interp: &Interp,
+    path: &str,
+    alias: Option<&str>,
+    span: &Span,
+) -> Result<Vec<(String, Value, bool)>, Diagnostic> {
+    let resolved = resolve_for_import(interp, path, alias, span)?;
     // Claim the path atomically with the cache check: two tasks importing the
     // same new module must load it exactly once (the second waits), and a
     // same-thread re-entry is the genuine circular-import error.
@@ -687,6 +708,24 @@ pub fn module_exports_of_in_cached(
     extra_dirs: &[std::path::PathBuf],
     parsed_cache: &mut ParsedModuleCache,
 ) -> Result<ModuleExports, Diagnostic> {
+    module_exports_of_in_cached_with_alias(
+        path,
+        None,
+        importer_file,
+        span,
+        extra_dirs,
+        parsed_cache,
+    )
+}
+
+pub fn module_exports_of_in_cached_with_alias(
+    path: &str,
+    alias: Option<&str>,
+    importer_file: &str,
+    span: &Span,
+    extra_dirs: &[std::path::PathBuf],
+    parsed_cache: &mut ParsedModuleCache,
+) -> Result<ModuleExports, Diagnostic> {
     let mut visited = crate::value::collections::FxHashMap::default();
     let mut visiting = Vec::new();
     if !importer_file.is_empty() {
@@ -694,6 +733,7 @@ pub fn module_exports_of_in_cached(
     }
     module_exports_inner(
         path,
+        alias,
         importer_file,
         span,
         extra_dirs,
@@ -707,6 +747,7 @@ pub fn module_exports_of_in_cached(
 #[allow(clippy::too_many_arguments)]
 fn module_exports_inner(
     path: &str,
+    alias: Option<&str>,
     importer_file: &str,
     span: &Span,
     extra_dirs: &[std::path::PathBuf],
@@ -715,12 +756,13 @@ fn module_exports_inner(
     direct: bool,
     parsed_cache: &mut ParsedModuleCache,
 ) -> Result<ModuleExports, Diagnostic> {
-    let resolved = resolve::resolve_module(importer_file, path, extra_dirs)
-        .map_err(|mut e| {
-            e.span = Some(span.clone());
-            e
-        })?
-        .path;
+    let resolved =
+        resolve::resolve_import(importer_file, path, alias, span.file.as_ref(), extra_dirs)
+            .map_err(|mut e| {
+                e.span = Some(span.clone());
+                e
+            })?
+            .path;
     let canon = canonical_key(&resolved);
     if let Some(pos) = visiting.iter().position(|p| p == &canon) {
         let mut chain: Vec<String> = visiting[pos..]
@@ -787,18 +829,36 @@ fn module_exports_inner(
             crate::ast::Stmt::Import {
                 path: sub_path,
                 alias: None,
-                ..
-            } => resolve::resolve_module(&resolved_str, sub_path, extra_dirs)
-                .ok()
-                .map(|r| r.path),
+                span: sub_span,
+            } => resolve::resolve_import(
+                &resolved_str,
+                sub_path,
+                None,
+                sub_span.file.as_ref(),
+                extra_dirs,
+            )
+            .ok()
+            .map(|r| r.path),
             crate::ast::Stmt::Import {
                 path: sub_path,
                 alias: Some(sub_alias),
-                ..
-            } if parse_import_selections(sub_alias).is_some() => {
-                resolve::resolve_module(&resolved_str, sub_path, extra_dirs)
-                    .ok()
-                    .map(|r| r.path)
+                span: sub_span,
+            } if parse_import_selections(sub_alias).is_some()
+                || resolve::is_synthetic_stdlib_import(
+                    sub_path,
+                    Some(sub_alias),
+                    sub_span.file.as_ref(),
+                ) =>
+            {
+                resolve::resolve_import(
+                    &resolved_str,
+                    sub_path,
+                    Some(sub_alias),
+                    sub_span.file.as_ref(),
+                    extra_dirs,
+                )
+                .ok()
+                .map(|r| r.path)
             }
             _ => None,
         })
@@ -813,6 +873,7 @@ fn module_exports_inner(
             } => {
                 let sub = match module_exports_inner(
                     sub_path,
+                    None,
                     &resolved_str,
                     sub_span,
                     extra_dirs,
@@ -840,6 +901,7 @@ fn module_exports_inner(
                 if let Some(sel) = parse_import_selections(sub_alias) {
                     let sub = match module_exports_inner(
                         sub_path,
+                        Some(sub_alias),
                         &resolved_str,
                         sub_span,
                         extra_dirs,
@@ -994,15 +1056,34 @@ pub fn module_info_with_funcs_in_cached(
     extra_dirs: &[std::path::PathBuf],
     parsed_cache: &mut ParsedModuleCache,
 ) -> Result<ModuleScanWithFuncs, Diagnostic> {
+    module_info_with_funcs_in_cached_with_alias(
+        path,
+        None,
+        importer_file,
+        span,
+        extra_dirs,
+        parsed_cache,
+    )
+}
+
+pub fn module_info_with_funcs_in_cached_with_alias(
+    path: &str,
+    alias: Option<&str>,
+    importer_file: &str,
+    span: &Span,
+    extra_dirs: &[std::path::PathBuf],
+    parsed_cache: &mut ParsedModuleCache,
+) -> Result<ModuleScanWithFuncs, Diagnostic> {
     // Same resolver as every backend, so the names the checker sees come from
     // the same file the engines will load. The diagnostic carries this
     // import's span instead of the module-internal one the resolver builds.
-    let resolved = resolve::resolve_module(importer_file, path, extra_dirs)
-        .map_err(|mut e| {
-            e.span = Some(span.clone());
-            e
-        })?
-        .path;
+    let resolved =
+        resolve::resolve_import(importer_file, path, alias, span.file.as_ref(), extra_dirs)
+            .map_err(|mut e| {
+                e.span = Some(span.clone());
+                e
+            })?
+            .path;
     let canon = canonical_key(&resolved);
     let program: Arc<Program> = if let Some(cached) = parsed_cache.get(&canon) {
         Arc::clone(cached)

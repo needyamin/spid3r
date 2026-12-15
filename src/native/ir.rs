@@ -13452,7 +13452,7 @@ impl<'ctx> Ir<'ctx> {
                 BinOp::Gt => FloatPredicate::OGT,
                 BinOp::Ge => FloatPredicate::OGE,
                 BinOp::Eq => FloatPredicate::OEQ,
-                BinOp::Ne => FloatPredicate::ONE,
+                BinOp::Ne => FloatPredicate::UNE,
                 _ => unreachable!(),
             };
             let lhs = self.compile_expr_f64(l)?;
@@ -14797,7 +14797,7 @@ impl<'ctx> Ir<'ctx> {
                         BinOp::Gt => FloatPredicate::OGT,
                         BinOp::Ge => FloatPredicate::OGE,
                         BinOp::Eq => FloatPredicate::OEQ,
-                        BinOp::Ne => FloatPredicate::ONE,
+                        BinOp::Ne => FloatPredicate::UNE,
                         _ => unreachable!(),
                     };
                     let lhs = self.compile_expr_f64(left)?;
@@ -18575,10 +18575,99 @@ impl<'ctx> Ir<'ctx> {
                 AssignOp::ModAssign => 15,
                 AssignOp::Assign => unreachable!(),
             };
-            let cur = self.compile_expr(target)?;
-            let rhs = self.compile_expr(value)?;
-            let result = self.call_binop(cur, rhs, op_code);
-            return self.store_assign(target, result);
+            match target {
+                Expr::Index { object, index, .. } => {
+                    let rhs = self.compile_expr(value)?;
+                    let obj = self.compile_expr(object)?;
+                    let idx = self.compile_expr(index)?;
+                    let cur = self.alloc_v2_slot();
+                    let get_f = self.tramp(
+                        "spid3r_index_get_chk",
+                        &[
+                            self.ptr_ty().into(),
+                            self.ptr_ty().into(),
+                            self.ptr_ty().into(),
+                        ],
+                        Some(self.i8_ty().into()),
+                    );
+                    let call_r = self
+                        .builder
+                        .build_call(get_f, &[cur.into(), obj.into(), idx.into()], "idx.threw")
+                        .unwrap();
+                    self.throw_guard_i8_call(call_r);
+                    let result = self.call_binop(cur, rhs, op_code);
+                    self.throw_guard();
+                    return self.store_index_on_obj(obj, idx, result);
+                }
+                Expr::Field { object, name, .. } => {
+                    let rhs = self.compile_expr(value)?;
+                    let obj = self.compile_expr(object)?;
+                    let cur = if let Some(cid_gv) = self.known_receiver_cid_gv(object) {
+                        let (np, _) = self.str_global(name);
+                        let ic_ptr = self.emit_field_slot_ic(cid_gv, np);
+                        let out = self.alloc_v2_slot();
+                        let get_f = self.tramp(
+                            "spid3r_field_ic_get",
+                            &[
+                                self.ptr_ty().into(),
+                                self.ptr_ty().into(),
+                                self.ptr_ty().into(),
+                            ],
+                            Some(self.i8_ty().into()),
+                        );
+                        let call_r = self
+                            .builder
+                            .build_call(
+                                get_f,
+                                &[out.into(), obj.into(), ic_ptr.into()],
+                                "fget.threw",
+                            )
+                            .unwrap();
+                        self.throw_guard_i8_call(call_r);
+                        out
+                    } else {
+                        let (kp, klen) = self.str_global(name);
+                        let hash = crate::value::collections::fx_hash_str(name);
+                        let out = self.alloc_v2_slot();
+                        let get_f = self.tramp(
+                            "spid3r_field_get_h",
+                            &[
+                                self.ptr_ty().into(),
+                                self.ptr_ty().into(),
+                                self.ptr_ty().into(),
+                                self.i64_ty().into(),
+                                self.i64_ty().into(),
+                            ],
+                            None,
+                        );
+                        self.builder
+                            .build_call(
+                                get_f,
+                                &[
+                                    out.into(),
+                                    obj.into(),
+                                    kp.into(),
+                                    self.i64c(klen as i64).into(),
+                                    self.i64c(hash as i64).into(),
+                                ],
+                                "",
+                            )
+                            .unwrap();
+                        self.throw_guard();
+                        out
+                    };
+                    let result = self.call_binop(cur, rhs, op_code);
+                    self.throw_guard();
+                    return self.store_field_on_obj(object, obj, name, result);
+                }
+                _ => {
+                    let rhs = self.compile_expr(value)?;
+                    let cur = self.compile_expr(target)?;
+                    let result = self.call_binop(cur, rhs, op_code);
+                    self.throw_guard();
+                    return self.store_assign(target, result);
+                }
+            }
         }
         let v = self.compile_expr(value)?;
         let r = self.store_assign(target, v)?;
@@ -18661,74 +18750,94 @@ impl<'ctx> Ir<'ctx> {
                 }
             },
             Expr::Field { object, name, .. } => {
-                let is_self_obj = matches!(object.as_ref(), Expr::Ident(id, _) if id == "self")
-                    && self.current_class_id_gv.is_some();
                 let obj = self.compile_expr(object)?;
-                let (np, _) = self.str_global(name);
-                if let Some(cid_gv) = self.known_receiver_cid_gv(object) {
-                    let ic_ptr = self.emit_field_slot_ic(cid_gv, np);
-                    let f = self.tramp(
-                        "spid3r_field_ic_set",
-                        &[
-                            self.ptr_ty().into(),
-                            self.ptr_ty().into(),
-                            self.ptr_ty().into(),
-                        ],
-                        Some(self.i8_ty().into()),
-                    );
-                    let call_r = self
-                        .builder
-                        .build_call(f, &[obj.into(), ic_ptr.into(), v.into()], "fset.threw")
-                        .unwrap();
-                    self.throw_guard_i8_call(call_r);
-                    if is_self_obj {
-                        if let Some(cur_bb) = self.cur_block() {
-                            let mut map = match self.self_field_cache.take() {
-                                Some((bb, m)) if bb == cur_bb => m,
-                                _ => HashMap::new(),
-                            };
-                            map.insert(name.clone(), v);
-                            self.self_field_cache = Some((cur_bb, map));
-                        }
-                    } else {
-                        self.self_field_cache = None;
-                    }
-                    return Ok(v);
-                }
-                self.self_field_cache = None;
-                let f = self.tramp(
-                    "spid3r_field_set",
-                    &[
-                        self.ptr_ty().into(),
-                        self.ptr_ty().into(),
-                        self.ptr_ty().into(),
-                    ],
-                    None,
-                );
-                self.builder
-                    .build_call(f, &[obj.into(), np.into(), v.into()], "")
-                    .unwrap();
-                Ok(v)
+                self.store_field_on_obj(object, obj, name, v)
             }
             Expr::Index { object, index, .. } => {
                 let obj = self.compile_expr(object)?;
                 let idx = self.compile_expr(index)?;
-                let f = self.tramp(
-                    "spid3r_index_set",
-                    &[
-                        self.ptr_ty().into(),
-                        self.ptr_ty().into(),
-                        self.ptr_ty().into(),
-                    ],
-                    None,
-                );
-                self.builder
-                    .build_call(f, &[obj.into(), idx.into(), v.into()], "")
-                    .unwrap();
-                Ok(v)
+                self.store_index_on_obj(obj, idx, v)
             }
             _ => Err(self.err("invalid assignment target")),
         }
+    }
+
+    fn store_field_on_obj(
+        &mut self,
+        object: &Expr,
+        obj: PointerValue<'ctx>,
+        name: &str,
+        v: PointerValue<'ctx>,
+    ) -> IrResult<PointerValue<'ctx>> {
+        let is_self_obj = matches!(object, Expr::Ident(id, _) if id == "self")
+            && self.current_class_id_gv.is_some();
+        let (np, _) = self.str_global(name);
+        if let Some(cid_gv) = self.known_receiver_cid_gv(object) {
+            let ic_ptr = self.emit_field_slot_ic(cid_gv, np);
+            let f = self.tramp(
+                "spid3r_field_ic_set",
+                &[
+                    self.ptr_ty().into(),
+                    self.ptr_ty().into(),
+                    self.ptr_ty().into(),
+                ],
+                Some(self.i8_ty().into()),
+            );
+            let call_r = self
+                .builder
+                .build_call(f, &[obj.into(), ic_ptr.into(), v.into()], "fset.threw")
+                .unwrap();
+            self.throw_guard_i8_call(call_r);
+            if is_self_obj {
+                if let Some(cur_bb) = self.cur_block() {
+                    let mut map = match self.self_field_cache.take() {
+                        Some((bb, m)) if bb == cur_bb => m,
+                        _ => HashMap::new(),
+                    };
+                    map.insert(name.to_string(), v);
+                    self.self_field_cache = Some((cur_bb, map));
+                }
+            } else {
+                self.self_field_cache = None;
+            }
+            return Ok(v);
+        }
+        self.self_field_cache = None;
+        let f = self.tramp(
+            "spid3r_field_set",
+            &[
+                self.ptr_ty().into(),
+                self.ptr_ty().into(),
+                self.ptr_ty().into(),
+            ],
+            None,
+        );
+        self.builder
+            .build_call(f, &[obj.into(), np.into(), v.into()], "")
+            .unwrap();
+        Ok(v)
+    }
+
+    fn store_index_on_obj(
+        &mut self,
+        obj: PointerValue<'ctx>,
+        idx: PointerValue<'ctx>,
+        v: PointerValue<'ctx>,
+    ) -> IrResult<PointerValue<'ctx>> {
+        self.self_field_cache = None;
+        let f = self.tramp(
+            "spid3r_index_set",
+            &[
+                self.ptr_ty().into(),
+                self.ptr_ty().into(),
+                self.ptr_ty().into(),
+            ],
+            None,
+        );
+        self.builder
+            .build_call(f, &[obj.into(), idx.into(), v.into()], "")
+            .unwrap();
+        Ok(v)
     }
 }
 
