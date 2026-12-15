@@ -13,7 +13,7 @@ This document is the Phase 10.2 (`SH-8`) architectural retirement review for Spi
 The **“no Rust for future compiler builds”** milestone (`SH-2`) is **met within the documented boundary**:
 
 - Given a compiled `spid3r-self` binary, the prebuilt SHA-256-pinned runtime staticlib (`spid3r_lang.lib` on Windows; `libspid3r_lang.a` on Linux/macOS), LLVM 23, and the platform linker (`link.exe` on Windows, `clang`/`cc` on Unix), modifying and rebuilding the Spid3r compiler (`selfhost/*.matrix`) and its CLI dev tools invokes **zero `cargo`/`rustc` processes**.
-- The Stage-1 → Stage-2 → Stage-3 bootstrap reaches a **bit-identical** target object fixed point (`spid3r_main.o`), and [`tools/release_selfhost.sh`](../../tools/release_selfhost.sh) produces versioned runtime archives, platform release bundles, `sha256sums.txt`, and the Windows NSIS installer (`Spid3r-Setup-<version>.exe`) using `spid3r-self` as the compiler builder.
+- The Stage-1 → Stage-2 → Stage-3 bootstrap reaches a **bit-identical** target object fixed point (`spid3r_main.o`), and the release workflow ([`.github/workflows/release.yml`](../../.github/workflows/release.yml)) together with [`tools/selfhost/selfhost_bootstrap_parity.sh`](../../tools/selfhost/selfhost_bootstrap_parity.sh) produces and verifies versioned runtime archives, platform release bundles, `sha256sums.txt`, and the Windows NSIS installer (`Spid3r-Setup-<version>.exe`) using `spid3r-self` as the compiler builder.
 
 At the same time, Stage 0 (`src/`, Rust) is **not deleted** (`SH-8`): it stays permanently in the repository as the clean-bootstrap seed, semantic/differential oracle ([ENGINE_CONTRACT.md](../ENGINE_CONTRACT.md)), runtime staticlib producer (`SH-6`), and host for the retained developer/runtime tools (`SH-2`).
 
@@ -32,7 +32,7 @@ All 17 modules under `selfhost/` compile cleanly via `spid3r-self` without invok
 | Driver, flattening & linking | `flatten.matrix`, `link.matrix`, `main.matrix` | `src/native/modules.rs`, `src/native/link.rs` |
 | Dev & package tooling | `test_runner.matrix`, `fmt.matrix`, `pkg.matrix` | `spid3r test`, `fmt`, `check` lints, `pack`, `unpack`, `verify`, `verify-runtime`, `dist` |
 
-Release compiler binaries (`spid3r-self` / `spid3r-self.exe`), `spid3r-self` smoke verification, and Windows NSIS installer compiler packaging (`packaging/nsis/spid3r.nsi` driven by `tools/release_selfhost.sh`) all run with `spid3r-self` and prebuilt pinned runtime artifacts.
+Release compiler binaries (`spid3r-self` / `spid3r-self.exe`), `spid3r-self` smoke verification, and Windows NSIS installer compiler packaging (`packaging/nsis/spid3r.nsi` driven by [`.github/workflows/release.yml`](../../.github/workflows/release.yml)) all run with `spid3r-self` and prebuilt pinned runtime artifacts.
 
 ---
 
@@ -86,7 +86,7 @@ All future compiler changes under `selfhost/` MUST obey the following rules befo
    - All frontend/backend parity harnesses must pass with zero regressions:
      `selfhost_lex_parity.sh`, `selfhost_parse_parity.sh`, `selfhost_semantic_parity.sh`, `selfhost_lower_parity.sh`, `selfhost_compile_parity.sh`, `selfhost_sandbox_parity.sh`, `selfhost_test_parity.sh`, `selfhost_fmt_check_parity.sh`, `selfhost_pkg_parity.sh`, `selfhost_runtime_parity.sh`, plus 3-way `selfhost_bootstrap_parity.sh` on native hosts.
 2. **Fixed-point & release integrity (`SH-1`, `SEC-B`):**
-   - Stage 1 → Stage 2 → Stage 3 `spid3r_main.o` SHA-256 must match bit-for-bit (`tools/release_selfhost.sh build`).
+   - Stage 1 → Stage 2 → Stage 3 `spid3r_main.o` SHA-256 must match bit-for-bit (`tools/selfhost/selfhost_bootstrap_parity.sh`).
    - Release builds require pinned runtime verification (`SPID3R_RUNTIME_REQUIRE_PIN=1` + `runtime-manifest.json` / `.sha256`).
 3. **Formatting & flat-namespace hygiene (`AGENTS.md` §6):**
    - Every edited `.matrix` file under `selfhost/` must pass `fmt --check`.

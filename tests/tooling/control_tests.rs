@@ -554,3 +554,408 @@ fn lang_read_and_write_resolve_relative_paths_against_cwd() {
     let stdout = String::from_utf8_lossy(&r_out.stdout);
     assert!(stdout.contains("fn main() { return 0; }"), "{stdout}");
 }
+
+#[test]
+fn cp01_save_preserves_comments_env_profiles_no_env_bake_and_alias_roundtrip() {
+    let sb = sandbox("cp01");
+    let ini = ini_in(&sb);
+    let initial = "# keep this user comment\n[debug]\nenabled = false\n\n[env.production]\nmax_workers = 128\n";
+    std::fs::write(&ini, initial).unwrap();
+
+    // Save debug.enabled with transient env overrides set — env vars must NOT bake into disk!
+    let out = sb
+        .command(&["control", "config", "set", "debug.enabled", "true"])
+        .env("SPID3R_NET_TIMEOUT_MS", "7777")
+        .env("SPID3R_PATH", "C:\\baked_from_env")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let after = std::fs::read_to_string(&ini).unwrap();
+    assert!(
+        after.contains("# keep this user comment"),
+        "comment wiped:\n{after}"
+    );
+    assert!(
+        after.contains("[env.production]"),
+        "[env.production] wiped:\n{after}"
+    );
+    assert!(
+        after.contains("max_workers = 128"),
+        "env profile key wiped:\n{after}"
+    );
+    assert!(
+        !after.contains("7777"),
+        "process env baked to disk:\n{after}"
+    );
+    assert!(
+        !after.contains("baked_from_env"),
+        "SPID3R_PATH baked to disk:\n{after}"
+    );
+    assert!(
+        !after.contains("[errors]"),
+        "errors.display alias materialized:\n{after}"
+    );
+
+    // Alias round-trip: toggle debug.log_stdout true -> save unrelated -> toggle false
+    assert!(sb
+        .command(&["control", "config", "set", "debug.log_stdout", "true"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(sb
+        .command(&["control", "config", "set", "debug.enabled", "false"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(sb
+        .command(&["control", "config", "set", "debug.log_stdout", "false"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let get_disp = sb
+        .command(&["control", "config", "get", "errors.display"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&get_disp.stdout).trim(),
+        "errors.display = false"
+    );
+}
+
+#[test]
+fn cp02_config_get_and_list_preserve_secrets_and_block_redacted_placeholder() {
+    let sb = sandbox("cp02");
+    let pk = "a".repeat(64);
+    assert!(sb
+        .command(&["control", "config", "set", "packages.trust_pk", &pk])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let g_pk = sb
+        .command(&["control", "config", "get", "packages.trust_pk"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&g_pk.stdout).contains(&pk),
+        "pk was redacted: {}",
+        String::from_utf8_lossy(&g_pk.stdout)
+    );
+
+    let url = "https://alice:s3cretPass@registry.example.com/pkgs";
+    assert!(sb
+        .command(&["control", "config", "set", "packages.registry", url])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let g_reg = sb
+        .command(&["control", "config", "get", "packages.registry"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&g_reg.stdout).contains(url),
+        "registry URL was redacted: {}",
+        String::from_utf8_lossy(&g_reg.stdout)
+    );
+
+    let l_out = sb
+        .command(&["control", "--op", "config_list", "--params", "{}"])
+        .output()
+        .unwrap();
+    let l_stdout = String::from_utf8_lossy(&l_out.stdout);
+    assert!(
+        l_stdout.contains(&pk) && l_stdout.contains(url),
+        "config_list redacted secrets: {l_stdout}"
+    );
+
+    // Placeholder write must be rejected
+    let bad = sb
+        .command(&[
+            "control",
+            "config",
+            "set",
+            "packages.registry",
+            "[redacted sha256:da59c74b2703]",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(1));
+    let g_after = sb
+        .command(&["control", "config", "get", "packages.registry"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&g_after.stdout).contains(url));
+}
+
+#[test]
+fn cp03_unknown_key_does_not_lock_out_config_set_or_safety_restrict_all() {
+    let sb = sandbox("cp03");
+    let ini = ini_in(&sb);
+    std::fs::write(
+        &ini,
+        "[custom]\nfoo = 1\n[security]\ndeny_filesystem = false\n",
+    )
+    .unwrap();
+
+    let out = sb
+        .command(&["control", "config", "set", "debug.enabled", "true"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "unknown key locked out config set: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let safe = sb
+        .command(&["control", "--op", "safety_restrict_all", "--params", "{}"])
+        .output()
+        .unwrap();
+    assert!(
+        safe.status.success(),
+        "unknown key locked out safety_restrict_all: {}",
+        String::from_utf8_lossy(&safe.stderr)
+    );
+
+    let disk = std::fs::read_to_string(&ini).unwrap();
+    assert!(
+        disk.contains("foo = 1")
+            && disk.contains("deny_filesystem = true")
+            && disk.contains("enabled = true"),
+        "{disk}"
+    );
+}
+
+#[test]
+fn cp04_ini_init_targets_config_dir_and_list_preserves_pipe_values() {
+    let sb = sandbox("cp04");
+    let exe_dir = sb.state_dir.join("isolated_bin");
+    std::fs::create_dir_all(&exe_dir).unwrap();
+    let exe_name = if cfg!(windows) {
+        "spid3r.exe"
+    } else {
+        "spid3r"
+    };
+    let isolated_exe = exe_dir.join(exe_name);
+    std::fs::copy(env!("CARGO_BIN_EXE_spid3r"), &isolated_exe).unwrap();
+
+    let init_out = Command::new(&isolated_exe)
+        .args(["control", "ini", "--init"])
+        .env_remove("SPID3R_INI")
+        .env("SPID3R_CONFIG_DIR", &sb.config_dir)
+        .env("SPID3R_STATE_DIR", &sb.state_dir)
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert!(
+        !exe_dir.join("spid3r.ini").exists(),
+        "ini --init must NOT write into exe dir"
+    );
+    assert!(
+        sb.config_dir.join("spid3r.ini").is_file(),
+        "ini --init must write into SPID3R_CONFIG_DIR"
+    );
+
+    assert!(sb
+        .command(&["control", "config", "set", "modules.path", "foo|bar"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let list_cli = sb.command(&["control", "config", "list"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&list_cli.stdout).contains("foo|bar"));
+    let list_op = sb
+        .command(&["control", "--op", "config_list", "--params", "{}"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&list_op.stdout).contains("\"items\":["));
+    assert!(String::from_utf8_lossy(&list_op.stdout).contains("\"value\":\"foo|bar\""));
+}
+
+#[test]
+fn cp05_logging_audit_writes_entries_on_safety_and_config_mutations() {
+    let sb = sandbox("cp05");
+    let log_file = sb.state_dir.join("audit.log");
+    assert!(sb
+        .command(&["control", "config", "set", "logging.audit", "true"])
+        .env("SPID3R_LOG_FILE", &log_file)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(sb
+        .command(&["control", "--op", "safety_restrict_all", "--params", "{}"])
+        .env("SPID3R_LOG_FILE", &log_file)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let log = std::fs::read_to_string(&log_file).unwrap();
+    assert!(
+        log.contains("audit: config_set: logging.audit = true"),
+        "log:\n{log}"
+    );
+    assert!(log.contains("audit: safety_restrict_all:"), "log:\n{log}");
+}
+
+#[test]
+fn cp06_control_logs_clear_and_errors_log_file_tail_and_clear() {
+    let sb = sandbox("cp06");
+    let main_log = sb.state_dir.join("main.log");
+    let err_log = sb.state_dir.join("errors.log");
+    std::fs::write(&main_log, "2026-01-01T00:00:00Z info: main_entry\n").unwrap();
+    std::fs::write(&err_log, "2026-01-01T00:00:00Z err: err_entry\n").unwrap();
+    assert!(sb
+        .command(&[
+            "control",
+            "config",
+            "set",
+            "errors.log_file",
+            err_log.to_str().unwrap()
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    let err_tail = sb
+        .command(&["control", "logs", "--errors", "10"])
+        .env("SPID3R_LOG_FILE", &main_log)
+        .output()
+        .unwrap();
+    assert!(err_tail.status.success());
+    assert!(String::from_utf8_lossy(&err_tail.stdout).contains("err_entry"));
+
+    let bad_arg = sb
+        .command(&["control", "logs", "bogus"])
+        .env("SPID3R_LOG_FILE", &main_log)
+        .output()
+        .unwrap();
+    assert_eq!(bad_arg.status.code(), Some(2));
+
+    let clr = sb
+        .command(&["control", "logs", "clear"])
+        .env("SPID3R_LOG_FILE", &main_log)
+        .output()
+        .unwrap();
+    assert!(
+        clr.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&clr.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&main_log).unwrap(), "");
+    assert_eq!(std::fs::read_to_string(&err_log).unwrap(), "");
+}
+
+#[test]
+fn cp07_lang_exec_leading_double_dash_and_lang_files_includes_spider_toml() {
+    let sb = sandbox("cp07");
+    assert!(sb
+        .command(&["control", "ini", "--init"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let proj = sb.state_dir.join("cp07_proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(
+        proj.join("spider.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("app.matrix"),
+        "fn main() { println(args().join(\",\")); }\n",
+    )
+    .unwrap();
+    let proj_str = proj.display().to_string().replace('\\', "\\\\");
+
+    let files_out = sb
+        .command(&[
+            "control",
+            "--op",
+            "lang_files",
+            "--params",
+            &format!(r#"{{"dir":"{}"}}"#, proj_str),
+        ])
+        .output()
+        .unwrap();
+    assert!(files_out.status.success());
+    let f_stdout = String::from_utf8_lossy(&files_out.stdout);
+    assert!(
+        f_stdout.contains("spider.toml") && f_stdout.contains("app.matrix"),
+        "{f_stdout}"
+    );
+
+    let exec_params = format!(
+        r#"{{"cmd":"run","file":"app.matrix","args":"-- hello world","cwd":"{}"}}"#,
+        proj_str
+    );
+    let exec_out = sb
+        .command(&["control", "--op", "lang_exec", "--params", &exec_params])
+        .output()
+        .unwrap();
+    assert!(
+        exec_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&exec_out.stderr)
+    );
+    let e_stdout = String::from_utf8_lossy(&exec_out.stdout);
+    assert!(
+        e_stdout.contains("\"code\":\"0\"") && e_stdout.contains("hello,world"),
+        "{e_stdout}"
+    );
+}
+
+#[test]
+fn cp08_panel_html_contracts_and_max_steps_scope() {
+    let panel = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/control/panel.rs"),
+    )
+    .unwrap();
+    assert!(
+        panel.contains("jit: 'JIT [jit]'"),
+        "missing [jit] section title"
+    );
+    assert!(
+        panel.contains("s.ini_errors"),
+        "panel must surface ini_errors"
+    );
+    assert!(
+        panel.contains("const pmReady = s.spkm_gui_found === 'true';"),
+        "pmReady must check spkm_gui_found"
+    );
+    assert!(
+        panel.contains("if (_activeTab === 'safety')"),
+        "reloadIni must refresh active tab"
+    );
+    assert!(
+        panel.contains("id=\"log-source\""),
+        "Logs tab must allow selecting errors.log"
+    );
+    assert!(
+        !panel.contains("'publish','unpack','test'"),
+        "unpack must not be in globalOnly"
+    );
+    assert!(
+        panel.contains("langParams(cmd, document.getElementById('lang-args').value.trim())"),
+        "langTerm must forward lang-args"
+    );
+    assert!(
+        panel.contains(".endsWith('.matrixc')"),
+        "picker must guard binary .matrixc files"
+    );
+}

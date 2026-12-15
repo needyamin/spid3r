@@ -439,13 +439,13 @@ algorithmic Hangul). Surrogates are not representable in Spid3r strings, so they
 
 # First-Party Standard Library Modules (`./stdlib/`)
 
-Spid3r includes 29 zero-dependency standard library modules located in `./stdlib/`. These modules are automatically searched by `modules::default_module_dirs()` and can be imported using flat (`import "name";`) or namespaced (`import "name" as alias;`) imports. Every module runs identically across both the tree-walk interpreter and the bytecode VM.
+Spid3r includes 31 zero-dependency standard library modules located in `./stdlib/`. These modules are automatically searched by `modules::default_module_dirs()` and can be imported using flat (`import "name";`) or namespaced (`import "name" as alias;`) imports. Every module runs identically across both the tree-walk interpreter and the bytecode VM.
 
 ```matrix
 import "web" as w;
-import "dataframe" as df;
 import "stats" as st;
-import "ml" as ml;
+import "toml" as toml;
+import "yaml" as yml;
 ```
 
 ---
@@ -977,3 +977,33 @@ Classes and maps can define a `__str__(self) -> string` operator hook to customi
 `string(x)`, `print(x)` / `println(x)` / `eprint(x)`, and `"{x}"` string
 interpolation across all engines (returning a non-`string` raises a catchable
 runtime error).
+
+---
+
+## 27. `db.matrix` — Unified Database DSN & Connection Pooling
+
+High-level PDO-style database helpers wrapping native SQLite, PostgreSQL, and MySQL/MariaDB drivers (`parse_dsn`, `db_connect`, `db_pool`, `DbConn`, `DbPool`). Supports idle-TTL connection health checks and automatic reconnects.
+
+---
+
+## 28. `errors.matrix` — Typed Exception Hierarchy
+
+Standard structured exception classes inheriting from `Spid3rError`: `RuntimeError`, `LogicError`, `InvalidArgumentError`, `IoError`, `NetError`, `DbError`, `TimeoutError`, `ParseError`, `AuthError`, and helper `is_error_kind(err_val, kind)`.
+
+---
+
+## 29. `fs.matrix` — Filesystem Directory Walkers & Streaming
+
+High-level filesystem helpers on top of core OS file natives: `FileInfo`, `FileLines`, `file_info(path)`, `walk_dir(root, opts)`, `glob(pattern, root)`, `temp_dir()`, `temp_file(prefix, suffix)`, `file_lines(path)`, and `file_read_chunks(path, chunk_bytes)`.
+
+---
+
+## 30. `iter.matrix` — Functional Iterators & Core Interfaces
+
+Lazy sequence pipelines and core interfaces (`Countable`, `Iterable`, `Closeable`, `Serializable`, `Iter`) providing `iter(src)`, `map`, `filter`, `flat_map`, `take`, `skip`, `chunk`, `zip`, `enumerate`, `fold`, `any`, `all`, and `collect`.
+
+---
+
+## 31. `yamos.matrix` — YamOS Target Platform Abstraction Bindings
+
+Bindings for compiling Spid3r programs targeting `x86_64-unknown-yamos`: process/scheduling info (`yamos_getpid`, `sched_detected_cpus`), `YamGraph` IPC channels (`yamgraph_channel_create`, `yamgraph_channel_send`, `yamgraph_channel_recv`), Ring-0 I/O/IRQ (`driver_ioport_read`, `driver_ioport_write`, `driver_map_mmio`, `driver_irq_subscribe`), `SEC-B` keyring check (`yamos_keyring_verify`), and JIT capability checks (`yamos_jit_cap`).

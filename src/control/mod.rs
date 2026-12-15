@@ -51,7 +51,17 @@ pub fn cmd_control(args: &[String]) -> i32 {
     let sub = args.first().map(String::as_str).unwrap_or("status");
     match sub {
         "status" | "dashboard" => print_status(),
-        "safety" => print_safety(),
+        "safety" => {
+            if args
+                .get(1)
+                .is_some_and(|a| a == "--help" || a == "-h" || a == "help")
+            {
+                println!("USAGE:\n    spid3r control safety    Show capability switches (deny_*)");
+                0
+            } else {
+                print_safety()
+            }
+        }
         "ini" => cmd_ini(&args[1.min(args.len())..]),
         "config" => cmd_config(&args[1.min(args.len())..]),
         "logs" => cmd_logs(&args[1.min(args.len())..]),
@@ -62,7 +72,7 @@ pub fn cmd_control(args: &[String]) -> i32 {
                  spid3r control safety          Capability switches (deny_*)\n    \
                  spid3r control config set KEY VALUE | get KEY | reset KEY | reset-all [SEC] | reload | validate | list\n    \
                  spid3r control ini [--init] [--force]\n    \
-                 spid3r control logs [N]        Tail the diagnostic log (default 50)\n"
+                 spid3r control logs [--errors] [N] | clear [--errors|--main|--all]\n"
             );
             0
         }
@@ -131,6 +141,15 @@ fn print_status() -> i32 {
 }
 
 fn cmd_ini(args: &[String]) -> i32 {
+    if args
+        .iter()
+        .any(|a| a == "--help" || a == "-h" || a == "help")
+    {
+        println!(
+            "USAGE:\n    spid3r control ini [--init] [--force]\n\nShow spid3r.ini search order or initialize the default config file."
+        );
+        return 0;
+    }
     let init = args.iter().any(|a| a == "--init");
     let force = args.iter().any(|a| a == "--force");
     if !init {
@@ -222,13 +241,18 @@ fn cmd_config(args: &[String]) -> i32 {
                 0
             }
             "list" => {
-                if let Some(keys) = ops::field(&json, "keys") {
-                    for row in keys.lines() {
-                        let parts: Vec<&str> = row.splitn(8, '|').collect();
-                        if parts.len() >= 6 {
-                            println!("{:<28} {:<6} {}", parts[0], parts[1], parts[2]);
-                        }
-                    }
+                let cfg = crate::config::snapshot();
+                for k in crate::config::schema::KEYS {
+                    let dotted = k.dotted();
+                    let val = cfg.get(&dotted).unwrap_or(k.default);
+                    let kind_name = match k.kind {
+                        crate::config::schema::ConfigValue::Bool => "Bool",
+                        crate::config::schema::ConfigValue::Int => "Int",
+                        crate::config::schema::ConfigValue::Str => "Str",
+                        crate::config::schema::ConfigValue::List => "List",
+                        crate::config::schema::ConfigValue::Enum(_) => "Enum",
+                    };
+                    println!("{:<28} {:<6} {}", dotted, kind_name, val);
                 }
                 0
             }
@@ -260,8 +284,65 @@ fn usage_err(msg: &str) -> i32 {
 }
 
 fn cmd_logs(args: &[String]) -> i32 {
-    let n: usize = args.first().and_then(|a| a.parse().ok()).unwrap_or(50);
-    let params = format!("{{\"n\":\"{}\"}}", n);
+    if args
+        .iter()
+        .any(|a| a == "--help" || a == "-h" || a == "help")
+    {
+        println!(
+            "USAGE:\n    spid3r control logs [--errors] [N]\n    spid3r control logs clear [--errors|--main|--all]"
+        );
+        return 0;
+    }
+    if args.first().map(String::as_str) == Some("clear") {
+        let mut source = "all";
+        for a in &args[1..] {
+            match a.as_str() {
+                "--errors" => source = "errors",
+                "--main" => source = "main",
+                "--all" => source = "all",
+                other => return usage_err(&format!("unknown logs clear option '{}'", other)),
+            }
+        }
+        let params = format!("{{\"source\":{}}}", ops::jstr(source));
+        return match ops::dispatch("logs_clear", &params) {
+            Ok(json) => {
+                let p = ops::field(&json, "path").unwrap_or_default();
+                if p.is_empty() {
+                    println!("cleared");
+                } else {
+                    println!("cleared {}", p);
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("error[control]: {}", e);
+                1
+            }
+        };
+    }
+
+    let mut source = "main";
+    let mut n: usize = 50;
+    let mut saw_n = false;
+    for a in args {
+        match a.as_str() {
+            "--errors" => source = "errors",
+            other => {
+                if !saw_n {
+                    if let Ok(parsed) = other.parse::<usize>() {
+                        n = parsed;
+                        saw_n = true;
+                        continue;
+                    }
+                }
+                return usage_err(&format!(
+                    "unknown logs argument '{}' (usage: spid3r control logs [--errors] [N] | clear [--errors|--main|--all])",
+                    other
+                ));
+            }
+        }
+    }
+    let params = format!("{{\"n\":\"{}\",\"source\":{}}}", n, ops::jstr(source));
     match ops::dispatch("logs_tail", &params) {
         Ok(json) => {
             if let Some(p) = ops::field(&json, "path") {

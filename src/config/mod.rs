@@ -13,9 +13,9 @@
 //! (`;` and `#`), `key = value`, `[section]`, quoted strings, and inline
 //! `key.subkey` dotted names inside a section. No third-party crates.
 //!
-//! Reload happens only when explicitly asked: `spid3r config reload`,
-//! `SIGHUP` on Unix, or the management agent's `config.reload`. Unknown keys
-//! are kept and reported by `validate`; they never abort a run.
+//! Reload happens only when explicitly asked: `spid3r config reload` or
+//! `SIGHUP` on Unix. Unknown keys are kept and reported by `validate`; they
+//! never abort a run.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -347,6 +347,8 @@ pub struct Config {
     pub mtime: Option<SystemTime>,
     /// Failure state for an explicit `SPID3R_INI` pin, never folded into notes.
     pub pin_status: PinStatus,
+    /// Dotted keys whose active value came from a `SPID3R_*` process env var.
+    pub env_overridden: std::collections::BTreeSet<String>,
 }
 
 impl Config {
@@ -517,9 +519,15 @@ fn build_from_doc(
         }
     }
 
+    let mut env_overridden = std::collections::BTreeSet::new();
     // Process environment: SPID3R_<SECTION>_<KEY> overrides (e.g. SPID3R_NET_TIMEOUT_MS).
     // Existing documented names (SPID3R_MAX_WORKERS, ...) also apply.
-    apply_process_env(&mut values, &mut notes, &mut display_explicit);
+    apply_process_env(
+        &mut values,
+        &mut notes,
+        &mut display_explicit,
+        &mut env_overridden,
+    );
 
     // List keys whose entries are checked against runtime state (currently
     // security.disable_natives): trim, de-duplicate, and note-and-ignore
@@ -546,12 +554,14 @@ fn build_from_doc(
         notes,
         mtime,
         pin_status: PinStatus::Unpinned,
+        env_overridden,
     }
 }
 fn apply_process_env(
     values: &mut BTreeMap<String, String>,
     notes: &mut Vec<String>,
     display_explicit: &mut bool,
+    env_overridden: &mut std::collections::BTreeSet<String>,
 ) {
     // Documented legacy names first.
     let legacy = [
@@ -592,6 +602,7 @@ fn apply_process_env(
                     }
                 }
                 values.insert(key.to_string(), v);
+                env_overridden.insert(key.to_string());
             }
         }
     }
@@ -615,7 +626,9 @@ fn apply_process_env(
                 if spec.dotted() == "errors.display" {
                     *display_explicit = true;
                 }
-                values.insert(spec.dotted().to_string(), v);
+                let dotted = spec.dotted();
+                values.insert(dotted.clone(), v);
+                env_overridden.insert(dotted);
             }
         }
     }
@@ -665,13 +678,161 @@ pub fn reload() -> Config {
     cfg
 }
 
+/// Determine the safe writable path for `spid3r.ini`:
+/// 1. Explicit `SPID3R_INI` pin if set.
+/// 2. Any existing `spid3r.ini` found in `candidate_paths()`.
+/// 3. The user config directory (`config_dir()/spid3r.ini`), never the exe dir on fresh install.
+pub fn writable_ini_path() -> Result<PathBuf, String> {
+    if let Some(pin) = pinned_path() {
+        return Ok(pin);
+    }
+    if let Some(existing) = candidate_paths().into_iter().find(|p| p.is_file()) {
+        return Ok(existing);
+    }
+    Ok(config_dir()
+        .ok_or_else(|| "no config directory available for spid3r.ini".to_string())?
+        .join("spid3r.ini"))
+}
+
+fn flush_section_updates(
+    cur_sec: &str,
+    pending: &mut [(String, String, String, bool)],
+    out_lines: &mut Vec<String>,
+) {
+    let mut to_insert = Vec::new();
+    for entry in pending.iter_mut() {
+        if !entry.3 && entry.0 == cur_sec {
+            to_insert.push(format!("{} = {}", entry.1, escape_ini(&entry.2)));
+            entry.3 = true;
+        }
+    }
+    if to_insert.is_empty() {
+        return;
+    }
+    let mut trailing_blanks = 0usize;
+    while out_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        out_lines.pop();
+        trailing_blanks += 1;
+    }
+    out_lines.extend(to_insert);
+    for _ in 0..trailing_blanks {
+        out_lines.push(String::new());
+    }
+}
+
+/// Surgically update keys inside existing INI text, preserving comments, blank lines,
+/// `[env.*]` profile sections, unknown/custom keys, and unrelated values.
+pub fn patch_ini_text(existing: &str, updates: &[(&str, &str)]) -> String {
+    // `(section, key, value, applied)` preserving insertion order (last write wins).
+    let mut pending: Vec<(String, String, String, bool)> = Vec::new();
+    for &(dotted, value) in updates {
+        let (sec, key) = split_dotted(dotted).unwrap_or(("", dotted));
+        if let Some(existing_entry) = pending.iter_mut().find(|e| e.0 == sec && e.1 == key) {
+            existing_entry.2 = value.to_string();
+        } else {
+            pending.push((sec.to_string(), key.to_string(), value.to_string(), false));
+        }
+    }
+
+    let text = existing.strip_prefix('\u{feff}').unwrap_or(existing);
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut cur_sec = String::new();
+
+    for raw in text.lines() {
+        let stripped = strip_comment(raw).trim();
+        if stripped.starts_with('[') {
+            if let Some(end) = stripped.find(']') {
+                let next_sec = stripped[1..end].trim();
+                if !next_sec.is_empty() {
+                    flush_section_updates(&cur_sec, &mut pending, &mut out_lines);
+                    cur_sec = next_sec.to_string();
+                    out_lines.push(raw.to_string());
+                    continue;
+                }
+            }
+        }
+        if !stripped.is_empty() {
+            if let Some(eq) = stripped.find('=') {
+                let key = stripped[..eq].trim();
+                if !key.is_empty() {
+                    if let Some(entry) = pending
+                        .iter_mut()
+                        .find(|e| !e.3 && e.0 == cur_sec && e.1 == key)
+                    {
+                        out_lines.push(format!("{} = {}", key, escape_ini(&entry.2)));
+                        entry.3 = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        out_lines.push(raw.to_string());
+    }
+
+    flush_section_updates(&cur_sec, &mut pending, &mut out_lines);
+
+    // Append any sections/keys that were not yet present in `existing`.
+    let mut remaining_secs: Vec<String> = Vec::new();
+    for entry in &pending {
+        if !entry.3 && !remaining_secs.contains(&entry.0) {
+            remaining_secs.push(entry.0.clone());
+        }
+    }
+    for sec in remaining_secs {
+        if !out_lines.is_empty() && !out_lines.last().unwrap().trim().is_empty() {
+            out_lines.push(String::new());
+        }
+        if !sec.is_empty() {
+            out_lines.push(format!("[{}]", sec));
+        }
+        for entry in pending.iter_mut() {
+            if !entry.3 && entry.0 == sec {
+                out_lines.push(format!("{} = {}", entry.1, escape_ini(&entry.2)));
+                entry.3 = true;
+            }
+        }
+    }
+
+    let mut out = out_lines.join("\n");
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// Atomically patch specific keys on disk in `spid3r.ini` (bootstrapping from
+/// `DEFAULT_INI_TEXT` when creating a new file) and reload the in-memory config.
+pub fn update_ini_keys(path: Option<&Path>, updates: &[(&str, &str)]) -> Result<PathBuf, String> {
+    let target = match path {
+        Some(p) => p.to_path_buf(),
+        None => writable_ini_path()?,
+    };
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
+    }
+    let existing = if target.is_file() {
+        std::fs::read_to_string(&target).map_err(|e| format!("read {}: {}", target.display(), e))?
+    } else {
+        schema::DEFAULT_INI_TEXT.to_string()
+    };
+    let updated = patch_ini_text(&existing, updates);
+    let tmp = target.with_extension("ini.tmp");
+    std::fs::write(&tmp, updated).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename {}: {}", target.display(), e));
+    }
+    reload();
+    Ok(target)
+}
+
 /// Write the current values (known keys only) back to the primary INI path.
 pub fn save(cfg: &Config) -> Result<PathBuf, String> {
-    let path = cfg.path.clone().or_else(active_path).unwrap_or_else(|| {
-        config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("spid3r.ini")
-    });
+    let path = match cfg.path.clone() {
+        Some(p) => p,
+        None => writable_ini_path()?,
+    };
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
@@ -929,6 +1090,7 @@ mod tests {
             notes: Vec::new(),
             mtime: None,
             pin_status: PinStatus::Unpinned,
+            env_overridden: std::collections::BTreeSet::new(),
         };
         cfg.values.insert("debug.enabled".into(), "true".into());
         cfg.values.insert("net.timeout_ms".into(), "9527".into());

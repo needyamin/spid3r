@@ -210,14 +210,17 @@ fn builtin_return_type(name) {
     or name == "tcp_read_bytes" or name == "tcp_shutdown" or name == "tcp_set_nodelay"
     or name == "udp_recv_bytes" or name == "udp_set_timeout" or name == "dns_lookup"
     or name == "tls_peer_cert" or name == "hkdf_sha256"
-    or name == "read_csv" or name == "parse_csv" or name == "deflate"
-    or name == "inflate" or name == "gzip_compress" or name == "gunzip"
-    or name == "zlib_compress" or name == "unzlib" or name == "zip_list"
+    or name == "read_csv" or name == "parse_csv"
+    or name == "inflate" or name == "gunzip"
+    or name == "unzlib" or name == "zip_list"
     or name == "zip_read" or name == "msgpack_decode" or name == "cbor_decode"
     or name == "pb_decode" or name == "png_decode" or name == "wav_decode"
     or name == "tz_info" or name == "jwt_verify"
     or name == "gui_blob_put" or name == "gui_blob_delete" {
         return ["Coll", "result", null];
+    }
+    if name == "deflate" or name == "gzip_compress" or name == "zlib_compress" {
+        return ["Coll", "bytes", null];
     }
     if name == "env" {
         return ["Coll", "option", null];
@@ -2034,7 +2037,7 @@ public fn check_program(st, prog) {
     }
     // main
     if st[10] and not funcs_of(st).has("main") {
-        throw ["a program run by `spid3r run` needs fn main()", -1, -1, -1];
+        throw ["a runnable program needs fn main()", -1, -1, -1];
     }
     // pass 2: walk bodies
     for s in stmts {

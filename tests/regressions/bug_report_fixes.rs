@@ -848,3 +848,62 @@ fn bug13_cross_language_quick_fixes_and_unreachable_match_arm_lint() {
         "expected duplicate arm + post-wildcard unreachable warnings:\n{outm}"
     );
 }
+
+// ---------------------------------------------------------------- HELP-01..03
+
+#[test]
+fn help01_02_03_cli_help_routing_subcommands_and_accuracy() {
+    // HELP-01: `spid3r help <cmd>` routes to subcommand help, rejects unknown commands with exit 2,
+    // and nested `control config --help` reaches subcommand usage text.
+    let (c_hr, out_hr, _) = run(Command::new(bin()).args(["help", "run"]));
+    assert_eq!(c_hr, 0);
+    assert!(out_hr.contains("spid3r run -"), "{out_hr}");
+
+    let (c_hb, _, err_hb) = run(Command::new(bin()).args(["help", "definitely_unknown_cmd"]));
+    assert_eq!(c_hb, 2, "unknown command in help must exit 2");
+    assert!(err_hb.contains("unknown command"), "{err_hb}");
+
+    let (c_cc, out_cc, _) = run(Command::new(bin()).args(["control", "config", "--help"]));
+    assert_eq!(c_cc, 0);
+    assert!(out_cc.contains("spid3r control config set"), "{out_cc}");
+
+    let (c_ch, out_ch, _) = run(Command::new(bin()).args(["control", "--help"]));
+    assert_eq!(c_ch, 0);
+    assert!(out_ch.contains("OPTIONS:\n    -h, --help"), "{out_ch}");
+
+    // HELP-02: tokens --help, parse --help, version --help all work and exit 0.
+    for sub in ["tokens", "parse", "version"] {
+        let (c, out, err) = run(Command::new(bin()).args([sub, "--help"]));
+        assert_eq!(c, 0, "{sub} --help failed: {err}");
+        assert!(out.contains("USAGE:"), "{sub}: {out}");
+    }
+
+    // HELP-03: updated paths, filenames, lints, typos, and flags.
+    let (c_top, out_top, _) = run(Command::new(bin()).args(["--help"]));
+    assert_eq!(c_top, 0);
+    assert!(out_top.contains("docs/selfhost/SELFHOST.md") && !out_top.contains("docs/SELFHOST.md"));
+    assert!(out_top.contains("--dump-lowered-json") && out_top.contains("--error-format=<fmt>"));
+
+    let (c_mod, out_mod, _) = run(Command::new(bin()).args(["modules", "--help"]));
+    assert_eq!(c_mod, 0);
+    assert!(out_mod.contains("spid3r modules") && !out_mod.contains("spidr modules"));
+
+    let (c_run, out_run, _) = run(Command::new(bin()).args(["run", "--help"]));
+    assert_eq!(c_run, 0);
+    assert!(out_run.contains("spid3r-profile.html") && !out_run.contains("spid3r-flamegraph.html"));
+
+    let (c_chk, out_chk, _) = run(Command::new(bin()).args(["check", "--help"]));
+    assert_eq!(c_chk, 0);
+    for lint in [
+        "bitwise-xor-literal",
+        "builtin-shadow",
+        "void-method-result",
+        "result-in-string",
+    ] {
+        assert!(out_chk.contains(lint), "check --help missing {lint}");
+    }
+
+    let (c_pk, out_pk, _) = run(Command::new(bin()).args(["pack", "--help"]));
+    assert_eq!(c_pk, 0);
+    assert!(out_pk.contains("--target"), "{out_pk}");
+}

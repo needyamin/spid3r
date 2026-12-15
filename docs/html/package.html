@@ -1358,7 +1358,8 @@ SPID3R_SIGN_KEY=&lt;64-hex-seed&gt; spkg publish --to-dir ./registry</pre>
                   <button class="copy-btn" type="button">Copy</button>
                 </div>
               </div>
-              <pre data-lang="spid3r">import "nettools/lib" as nt;
+              <pre data-lang="spid3r">// Illustrative external package (after `spkg add nettools`):
+import "nettools/lib" as nt;
 
 fn main() {
     let info = nt.subnet_calc("192.168.1.0/24");
@@ -1531,7 +1532,8 @@ spid3r test</pre>
                   <button class="copy-btn" type="button">Copy</button>
                 </div>
               </div>
-              <pre data-lang="spid3r">import "slugify/lib" as slug;
+              <pre data-lang="spid3r">// Illustrative local/vendored package (installed under vendor/slugify/):
+import "slugify/lib" as slug;
 
 fn main() {
     println(slug.slugify("Hello Spid3r Package"));

@@ -659,13 +659,7 @@ fn main() {
         // Phase 5.2: the LLVM-C codegen. Oracle pipeline: parse -> check ->
         // lower -> build_module -> LLVMTargetMachineEmitToFile -> link (the
         // Phase-6.1 link.matrix argument set).
-        let has_main_n = false;
-        for s in prog[0] {
-            if s[0] == "Fn" and s[1][4] == "main" {
-                has_main_n = true;
-            }
-        }
-        let cst3 = new_checker(has_main_n, path);
+        let cst3 = new_checker(true, path);
         try {
             check_program(cst3, prog);
         } catch (e5) {

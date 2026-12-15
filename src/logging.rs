@@ -185,10 +185,35 @@ fn display_enabled() -> bool {
 /// The dedicated error-log path (`errors.log_file`), when set. Empty (the
 /// default) keeps the current behavior: error-level entries land only in the
 /// shared diagnostic log.
-fn error_path() -> Option<PathBuf> {
+pub fn error_path() -> Option<PathBuf> {
     crate::config::get("errors.log_file")
         .filter(|p| !p.trim().is_empty())
         .map(PathBuf::from)
+}
+
+/// Whether structured audit entries (`logging.audit`) are enabled.
+pub fn audit_enabled() -> bool {
+    crate::config::bool_of("logging.audit")
+}
+
+/// Write an audit trail line when `logging.enabled` and `logging.audit` are true.
+pub fn record_audit(action: &str, detail: &str) {
+    if !enabled() || !audit_enabled() {
+        return;
+    }
+    let Some(file) = path() else { return };
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    rotate_if_needed(&file);
+    let mut line = format!("{} audit: {}: {}\n", timestamp(), action, detail);
+    if line.len() > MAX_LINE {
+        let mut cut = MAX_LINE;
+        while cut > 0 && !line.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        line.truncate(cut);
+        line.push_str("…\n");
+    }
+    append_to(&file, &line);
 }
 
 /// Append a line to `file`, creating parent directories. Best effort.

@@ -101,7 +101,7 @@ or redacted.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `SPID3R_REGISTRY` | — | Env alias of `packages.registry` (canonical INI key): root directory of a local package registry. Without either spelling, a `registry` dependency fails with a clear message. |
+| `SPID3R_REGISTRY` | `https://spid3r-spkg.github.io` | Env alias of `packages.registry` (canonical INI key): root URL or local directory of a package registry (`SPID3R_REGISTRY=none` disables default remote fallback). |
 | `SPID3R_ALLOW_INSECURE_GIT` | off | Env alias of `packages.allow_insecure_git`: permit `http://` / `git://` git dependencies. Off because they carry no transport integrity; `https://` needs no flag. |
 | `SPID3R_ALLOW_LOCAL_GIT_DEPS` | off | Env alias of `packages.allow_local_git`: permit bare paths and `file://` URLs as git dependencies. |
 
@@ -119,6 +119,6 @@ are set).
   `SPID3R_FETCH_WEBVIEW2`) are opt-in for a reason; see `docs/SECURITY.md`.
 - Nothing here is required for a normal `spid3r run` / `compile` / `build`.
 - The path keys (`paths.cache_dir`, `paths.state_dir`, `paths.sqlite_path`,
-  `cache.bytecode_dir`) are frozen: the management agent's remote `config.set`
-  cannot relocate the host's write targets — edit `spid3r.ini` on the host
-  instead.
+  `cache.bytecode_dir`) are frozen: scripts calling `config_set(...)`
+  cannot relocate the host's write targets at runtime — edit `spid3r.ini`
+  or use `spid3r control` on the host instead.

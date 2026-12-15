@@ -1004,7 +1004,8 @@ const CONTROL_PAGE: &str = r##"<!doctype html>
         <input type="text" id="cfg-filter" placeholder="Search settings…" style="width:240px">
         <button class="pill" id="cfg-mod-only" onclick="toggleModOnly()">Modified</button>
         <div class="grow"></div>
-        <button class="ghost" onclick="reloadIni().then(() => loadConfig(true))">Reload</button>
+        <button class="ghost" onclick="validateIni()">Validate</button>
+        <button class="ghost" onclick="reloadIni()">Reload</button>
         <button class="danger" onclick="resetAllConfig()">Reset All</button>
       </div>
       <div class="pills" id="cfg-pills"></div>
@@ -1015,6 +1016,10 @@ const CONTROL_PAGE: &str = r##"<!doctype html>
     <section id="tab-audit" class="page hidden">
       <div class="toolbar">
         <input type="text" id="log-filter" placeholder="Filter log…" style="width:240px">
+        <select id="log-source" style="width:150px">
+          <option value="main">spid3r.log</option>
+          <option value="errors">errors.log</option>
+        </select>
         <select id="log-lines-n" style="width:120px">
           <option value="50">50 lines</option>
           <option value="150" selected>150 lines</option>
@@ -1117,7 +1122,9 @@ const TAB_TITLES = {
   audit:    'Logs'
 };
 
+let _activeTab = 'overview';
 function switchTab(tab) {
+  _activeTab = tab;
   document.querySelectorAll('nav button[data-tab]').forEach(x => x.classList.toggle('on', x.dataset.tab === tab));
   document.querySelectorAll('main section').forEach(s => s.classList.add('hidden'));
   document.getElementById('tab-' + tab).classList.remove('hidden');
@@ -1145,10 +1152,14 @@ async function refreshOverview() {
     const iniVal = s.ini_exists === 'true' ? (s.ini_valid === 'true' ? 'Valid' : 'Invalid') : 'Default';
     const iniCls = iniOk ? 'ok' : (s.ini_exists === 'true' ? 'bad' : 'warn');
 
-    const pmReady = s.spkm_gui_found === 'true' || s.spkm_found === 'true';
+    const pmReady = s.spkm_gui_found === 'true';
+    const pmCliOnly = !pmReady && s.spkm_found === 'true';
     const pmPill = document.getElementById('pm-pill');
     pmPill.className = 'tag ' + (pmReady ? 'ok' : 'warn');
-    pmPill.textContent = pmReady ? 'Ready' : 'Missing';
+    pmPill.textContent = pmReady ? 'Ready' : (pmCliOnly ? 'CLI only' : 'Missing');
+
+    const pmKpiLabel = pmReady ? 'spkm Ready' : (pmCliOnly ? 'spkm CLI only' : 'Not Found');
+    const pmKpiSub = pmReady ? 'Click to open GUI' : (pmCliOnly ? 'GUI (spkm-gui) missing' : 'Install spkm-gui');
 
     document.getElementById('overview-kpis').innerHTML =
       '<div class="kpi">' +
@@ -1157,7 +1168,7 @@ async function refreshOverview() {
       '</div>' +
       '<div class="kpi clickable" onclick="launchPackageManager()">' +
         '<div class="kpi-ico ' + (pmReady ? 'ok' : 'warn') + '">' + ICO.pkg + '</div>' +
-        '<div class="kpi-body"><div class="kpi-label">Packages</div><div class="kpi-val ' + (pmReady ? 'ok' : 'warn') + '">' + (pmReady ? 'spkm Ready' : 'Not Found') + '</div><div class="kpi-sub">Click to open</div></div>' +
+        '<div class="kpi-body"><div class="kpi-label">Packages</div><div class="kpi-val ' + (pmReady ? 'ok' : 'warn') + '">' + pmKpiLabel + '</div><div class="kpi-sub">' + pmKpiSub + '</div></div>' +
       '</div>' +
       '<div class="kpi clickable" onclick="switchTab(\'config\')">' +
         '<div class="kpi-ico ' + iniCls + '">' + ICO.config + '</div>' +
@@ -1171,9 +1182,15 @@ async function refreshOverview() {
     const envActions = document.getElementById('env-actions');
     envActions.innerHTML =
       (s.ini_exists !== 'true' ? '<button class="act" onclick="initIni()">Create spid3r.ini</button>' : '') +
+      '<button class="ghost" onclick="validateIni()">Validate</button>' +
       '<button class="ghost" onclick="refreshOverview()">Refresh</button>';
 
+    const errBanner = (s.ini_exists === 'true' && s.ini_valid !== 'true' && s.ini_errors)
+      ? '<div class="env-row" style="grid-column:1/-1;border-color:var(--bad);color:var(--bad)"><div class="eb"><div class="ek">INI Validation Errors</div><div class="ev selectable">' + esc(s.ini_errors) + '</div></div></div>'
+      : '';
+
     document.getElementById('overview-cards').innerHTML =
+      errBanner +
       '<div class="env-row" title="' + esc(s.ini_path) + '">' + ICO.config + '<div class="eb"><div class="ek">Config</div><div class="ev selectable">' + esc(s.ini_path || 'default') + '</div></div></div>' +
       '<div class="env-row" title="' + esc(s.state_dir) + '">' + ICO.file + '<div class="eb"><div class="ek">State</div><div class="ev selectable">' + esc(s.state_dir) + '</div></div></div>' +
       '<div class="env-row" title="' + esc(s.spkm_path) + '">' + ICO.pkg + '<div class="eb"><div class="ek">spkm</div><div class="ev selectable">' + esc(s.spkm_path || 'not detected') + '</div></div></div>';
@@ -1181,8 +1198,22 @@ async function refreshOverview() {
 }
 
 async function reloadIni() {
-  try { const r = await call('config_reload'); _cfgCache = null; toast(r.message); await refreshOverview(); }
-  catch (e) { handleErr(e); }
+  try {
+    const r = await call('config_reload');
+    _cfgCache = null;
+    toast(r.message);
+    await refreshOverview();
+    if (_activeTab === 'safety') await loadSafety();
+    else if (_activeTab === 'config') await loadConfig(true);
+    else if (_activeTab === 'audit') await loadAudit();
+  } catch (e) { handleErr(e); }
+}
+async function validateIni() {
+  try {
+    const r = await call('config_validate');
+    if (r.valid === 'true') toast('Configuration valid');
+    else toast('INI errors: ' + (r.errors || 'invalid'), true);
+  } catch (e) { handleErr(e); }
 }
 async function resetAllConfig() {
   if (!confirm('Reset ALL spid3r.ini keys to defaults?')) return;
@@ -1296,7 +1327,8 @@ const SECTION_TITLES = {
   debug: 'Debug [debug]', errors: 'Errors [errors]',
   logging: 'Logging [logging]', modules: 'Modules [modules]',
   security: 'Security [security]', packages: 'Packages [packages]',
-  paths: 'Paths [paths]', cache: 'Cache [cache]'
+  paths: 'Paths [paths]', cache: 'Cache [cache]',
+  jit: 'JIT [jit]'
 };
 let _cfgSection = 'all';
 let _cfgModOnly = false;
@@ -1314,15 +1346,31 @@ async function loadConfig(force = false) {
     if (force || !_cfgCache) {
       const s = await call('config_list');
       const rows = [];
-      for (const row of s.keys.split('\n')) {
-        if (!row) continue;
-        const [key, kind, value, def, desc, options, reload, frozen] = row.split('|');
-        const sec = key.split('.')[0];
-        rows.push({
-          key, keyLow: key.toLowerCase(), sec, kind, value, def, desc,
-          descLow: (desc || '').toLowerCase(), options, reload, frozen,
-          modified: value !== def
-        });
+      if (Array.isArray(s.items)) {
+        for (const it of s.items) {
+          const sec = it.key.split('.')[0];
+          rows.push({
+            key: it.key, keyLow: it.key.toLowerCase(), sec, kind: it.kind,
+            value: it.value, def: it.default, desc: it.desc,
+            descLow: (it.desc || '').toLowerCase(), options: it.options || '',
+            reload: it.reload, frozen: it.frozen === true || it.frozen === 'true',
+            env_overridden: it.env_overridden === true || it.env_overridden === 'true',
+            scope: it.scope || 'all',
+            modified: it.value !== it.default
+          });
+        }
+      } else {
+        for (const row of s.keys.split('\n')) {
+          if (!row) continue;
+          const [key, kind, value, def, desc, options, reload, frozen] = row.split('|');
+          const sec = key.split('.')[0];
+          rows.push({
+            key, keyLow: key.toLowerCase(), sec, kind, value, def, desc,
+            descLow: (desc || '').toLowerCase(), options, reload,
+            frozen: frozen === 'true', env_overridden: false, scope: 'all',
+            modified: value !== def
+          });
+        }
       }
       _cfgCache = rows;
     }
@@ -1379,7 +1427,11 @@ function renderConfig() {
         '<div class="info"><b title="' + esc(k.desc) + '">' + esc(k.key.split('.')[1] || k.key) + '</b>' +
           '<div class="key">' +
             '<span>' + esc(k.desc) + '</span>' +
-            (k.modified ? '<span class="tag warn">modified <a class="mod-link" data-reset="' + esc(k.key) + '">reset</a></span>' : '') +
+            (k.reload === 'startup' ? '<span class="tag" title="Requires process restart to take effect">restart</span>' : '') +
+            (k.frozen ? '<span class="tag" title="Cannot be weakened by scripts at runtime">frozen</span>' : '') +
+            (k.scope === 'vm_tree' ? '<span class="tag" title="Enforced in VM &amp; Tree engines (not AOT binaries)">VM/Tree</span>' : '') +
+            (k.env_overridden ? '<span class="tag warn" title="Overridden by SPID3R_* process environment variable; resetting INI will not clear the env var">env override</span>' : '') +
+            (k.modified ? '<span class="tag warn">modified ' + (k.env_overridden ? '<a class="mod-link" data-reset="' + esc(k.key) + '">reset ini</a>' : '<a class="mod-link" data-reset="' + esc(k.key) + '">reset</a>') + '</span>' : '') +
           '</div></div>' +
         '<div class="ctl">' + editor + '</div>';
       card.appendChild(row);
@@ -1456,7 +1508,7 @@ function langRun() {
   const cmd = document.getElementById('lang-cmd').value;
   const globalOnly = [
     'version','help','info','init','install','tree','verify','pack','dist',
-    'add','remove','search','publish','unpack','test','audit','cache','freeze',
+    'add','remove','search','publish','test','audit','cache','freeze',
     'list','outdated','show','tool','verify-runtime','neofetch'
   ].includes(cmd);
   const optionalFile = ['bench','magic','fmt','doc'].includes(cmd) && !document.getElementById('lang-file').value.trim();
@@ -1469,7 +1521,7 @@ function langQuick(cmd, args, noFile) {
   return langExec(cmd, args, noFile);
 }
 async function langTerm(cmd, noFile) {
-  const p = langParams(cmd, '');
+  const p = langParams(cmd, document.getElementById('lang-args').value.trim());
   if (noFile) p.file = '';
   else if (!p.file) { toast('Pick a source file first.', true); return; }
   try { const r = await call('lang_terminal', p); toast(r.message); } catch (e) { handleErr(e); }
@@ -1490,7 +1542,14 @@ async function langSave() {
 }
 async function langSaveRun() { if (await langSave()) langExec('check', ''); }
 document.getElementById('lang-pick').addEventListener('change', (ev) => {
-  if (ev.target.value) { document.getElementById('lang-file').value = ev.target.value; langOpen(); }
+  if (ev.target.value) {
+    document.getElementById('lang-file').value = ev.target.value;
+    if (ev.target.value.toLowerCase().endsWith('.matrixc')) {
+      toast('Selected bytecode .matrixc (binary file — use exec/disasm)');
+    } else {
+      langOpen();
+    }
+  }
 });
 document.getElementById('lang-src').addEventListener('keydown', (ev) => {
   if (ev.key === 'Tab') { ev.preventDefault(); const t = ev.target, s = t.selectionStart;
@@ -1517,8 +1576,9 @@ function renderAudit() {
 async function loadAudit() {
   try {
     const n = parseInt(document.getElementById('log-lines-n').value, 10) || 150;
-    const s = await call('logs_tail', { n });
-    document.getElementById('audit-path').textContent = s.path || 'spid3r.log';
+    const source = document.getElementById('log-source').value || 'main';
+    const s = await call('logs_tail', { n, source });
+    document.getElementById('audit-path').textContent = s.path || (source === 'errors' ? '(errors.log_file not set)' : 'spid3r.log');
     _rawAudit = s.text || '';
     renderAudit();
   } catch (e) { handleErr(e); }
@@ -1531,7 +1591,8 @@ function copyAudit() {
 }
 async function clearAudit() {
   try {
-    await call('logs_clear', {});
+    const source = document.getElementById('log-source').value || 'main';
+    await call('logs_clear', { source });
     _rawAudit = '';
     renderAudit();
     toast('Log cleared');
@@ -1611,30 +1672,32 @@ async function browseTo(dir) {
 
     const qEl = document.getElementById('dir-quick');
     qEl.innerHTML = '';
-    for (const row of (r.quick || '').split('\n')) {
-      if (!row) continue;
-      const [label, path] = row.split('|');
+    const qItems = Array.isArray(r.quick_items)
+      ? r.quick_items
+      : (r.quick || '').split('\n').filter(Boolean).map(row => { const [label, path] = row.split('|'); return { label, path }; });
+    for (const q of qItems) {
       const b = document.createElement('button');
-      b.className = 'q-btn' + (path === _browseCur ? ' active' : '');
-      b.title = path;
-      b.innerHTML = ICO.file + '<span>' + esc(label) + '</span>';
-      b.onclick = () => browseTo(path);
+      b.className = 'q-btn' + (q.path === _browseCur ? ' active' : '');
+      b.title = q.path;
+      b.innerHTML = ICO.file + '<span>' + esc(q.label) + '</span>';
+      b.onclick = () => browseTo(q.path);
       qEl.appendChild(b);
     }
 
     const listEl = document.getElementById('dir-list');
     listEl.innerHTML = '';
-    const rows = (r.dirs || '').split('\n').filter(Boolean);
-    if (rows.length === 0) {
+    const dItems = Array.isArray(r.dir_items)
+      ? r.dir_items
+      : (r.dirs || '').split('\n').filter(Boolean).map(row => { const [name, path, isProj] = row.split('|'); return { name, path, proj: isProj === '1' }; });
+    if (dItems.length === 0) {
       listEl.innerHTML = '<div style="padding:24px;text-align:center;color:var(--muted);font-size:12.5px">No subfolders here. Click <b>Select Folder</b> to use this folder.</div>';
     } else {
-      for (const row of rows) {
-        const [name, path, isProj] = row.split('|');
+      for (const d of dItems) {
         const el = document.createElement('div');
         el.className = 'dir-row';
-        el.innerHTML = ICO.file + '<span class="dn">' + esc(name) + '</span>' +
-          (isProj === '1' ? '<span class="tag ok">spider.toml</span>' : '');
-        el.onclick = () => browseTo(path);
+        el.innerHTML = ICO.file + '<span class="dn">' + esc(d.name) + '</span>' +
+          (d.proj ? '<span class="tag ok">spider.toml</span>' : '');
+        el.onclick = () => browseTo(d.path);
         listEl.appendChild(el);
       }
     }
@@ -1646,6 +1709,7 @@ document.querySelectorAll('nav button[data-tab]').forEach(b => b.addEventListene
 document.getElementById('cfg-filter').addEventListener('input', renderConfig);
 document.getElementById('log-filter').addEventListener('input', renderAudit);
 document.getElementById('log-lines-n').addEventListener('change', loadAudit);
+document.getElementById('log-source').addEventListener('change', loadAudit);
 document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeDirBrowser(); });
 refreshOverview();
 </script>

@@ -37,7 +37,7 @@ pub fn dispatch(op: &str, params: &str) -> Result<String, String> {
         "config_reload" => op_config_reload(),
         "config_validate" => op_config_validate(),
         "logs_tail" => op_logs_tail(params),
-        "logs_clear" => op_logs_clear(),
+        "logs_clear" => op_logs_clear(params),
         "lang_info" => super::lang::op_lang_info(),
         "lang_exec" => super::lang::op_lang_exec(params),
         "lang_terminal" => super::lang::op_lang_terminal(params),
@@ -151,21 +151,17 @@ fn op_safety_overview() -> Result<String, String> {
 /// Restrict all safety switches in a single atomic load/save pass instead of
 /// N separate `config_set` round-trips.
 fn op_safety_restrict_all() -> Result<String, String> {
-    let _ = ensure_writable_ini()?;
+    let bootstrapped = ensure_writable_ini()?;
+    let mut updates: Vec<(&'static str, &'static str)> = Vec::with_capacity(SAFETY_KEYS.len());
     for k in SAFETY_KEYS {
         let val = if k.danger_when_open { "false" } else { "true" };
-        config::set_live(k.dotted, val)?;
+        updates.push((k.dotted, val));
     }
-    let errors = config::validate(&config::snapshot());
-    if !errors.is_empty() {
-        config::reload();
-        return Err(errors
-            .iter()
-            .map(|error| crate::runtime_info::redact_diagnostic(error))
-            .collect::<Vec<_>>()
-            .join("; "));
-    }
-    let path = config::save(&config::snapshot())?;
+    let path = config::update_ini_keys(Some(&bootstrapped), &updates)?;
+    crate::logging::record_audit(
+        "safety_restrict_all",
+        &format!("restricted {} capabilities", SAFETY_KEYS.len()),
+    );
     Ok(format!(
         "{{\"count\":\"{}\",\"path\":{},\"message\":{}}}",
         SAFETY_KEYS.len(),
@@ -439,7 +435,7 @@ fn op_ini_init(params: &str) -> Result<String, String> {
             config::pin_problems(&current).join("; ")
         );
     }
-    let target = config::active_path();
+    let target = Some(config::writable_ini_path()?);
     if let Some(existing) = target.as_ref().filter(|p| p.is_file()) {
         if !force {
             return Ok(format!(
@@ -454,6 +450,7 @@ fn op_ini_init(params: &str) -> Result<String, String> {
     }
     let path = config::write_default_ini(target.as_deref())?;
     config::reload();
+    crate::logging::record_audit("ini_init", &path.display().to_string());
     Ok(format!(
         "{{\"written\":\"true\",\"path\":{},\"message\":{}}}",
         jstr(&path.display().to_string()),
@@ -471,17 +468,23 @@ fn canonical_kind_name(kind: crate::config::schema::ConfigValue) -> &'static str
     }
 }
 
+fn config_scope_for_key(dotted: &str) -> &'static str {
+    match dotted {
+        "memory.max_steps" | "memory.max_call_depth" | "runtime.memory_limit_mb" => "vm_tree",
+        _ => "all",
+    }
+}
+
 fn op_config_list() -> Result<String, String> {
     let cfg = config::snapshot();
     let mut rows = Vec::new();
+    let mut items = Vec::new();
     for k in crate::config::schema::KEYS {
         let dotted = k.dotted();
         let value = cfg
             .get(&dotted)
             .map(str::to_string)
             .unwrap_or_else(|| k.default.to_string());
-        let redacted = crate::runtime_info::redact_value(&dotted, &value);
-        // Row: key|kind|value|default|description|enum-options|reload|frozen
         // Enum options drive the panel's dropdown; empty for other kinds.
         let options = match k.kind {
             crate::config::schema::ConfigValue::Enum(opts) => opts.join(","),
@@ -491,22 +494,39 @@ fn op_config_list() -> Result<String, String> {
             crate::config::schema::ReloadSafety::Live => "live",
             crate::config::schema::ReloadSafety::StartupOnly => "startup",
         };
+        let kind_name = canonical_kind_name(k.kind);
+        let env_ov = cfg.env_overridden.contains(&dotted);
+        let scope = config_scope_for_key(&dotted);
         rows.push(format!(
             "{}|{}|{}|{}|{}|{}|{}|{}",
             dotted,
-            canonical_kind_name(k.kind),
-            redacted.replace('|', "/").replace('\n', " "),
+            kind_name,
+            value.replace('|', "/").replace('\n', " "),
             k.default.replace('|', "/").replace('\n', " "),
             k.description.replace('|', "/").replace('\n', " "),
             options,
             reload,
             if k.frozen { "true" } else { "false" },
         ));
+        items.push(format!(
+            "{{\"key\":{},\"kind\":{},\"value\":{},\"default\":{},\"desc\":{},\"options\":{},\"reload\":{},\"frozen\":{},\"env_overridden\":{},\"scope\":{}}}",
+            jstr(&dotted),
+            jstr(kind_name),
+            jstr(&value),
+            jstr(k.default),
+            jstr(k.description),
+            jstr(&options),
+            jstr(reload),
+            if k.frozen { "true" } else { "false" },
+            if env_ov { "true" } else { "false" },
+            jstr(scope),
+        ));
     }
     Ok(format!(
-        "{{\"count\":\"{}\",\"keys\":{}}}",
+        "{{\"count\":\"{}\",\"keys\":{},\"items\":[{}]}}",
         rows.len(),
         jstr(&rows.join("\n")),
+        items.join(","),
     ))
 }
 
@@ -515,11 +535,7 @@ fn op_config_get(params: &str) -> Result<String, String> {
         return Err("config_get needs \"key\"".into());
     };
     match config::get(&key) {
-        Some(v) => Ok(format!(
-            "{{\"key\":{},\"value\":{}}}",
-            jstr(&key),
-            jstr(&crate::runtime_info::redact_value(&key, &v)),
-        )),
+        Some(v) => Ok(format!("{{\"key\":{},\"value\":{}}}", jstr(&key), jstr(&v))),
         None => Err(format!("unknown config key '{}'", key)),
     }
 }
@@ -567,6 +583,12 @@ fn op_config_set(params: &str) -> Result<String, String> {
     let Some(value) = field(params, "value") else {
         return Err("config_set needs \"value\"".into());
     };
+    if value.trim_start().starts_with("[redacted sha256:") {
+        return Err(format!(
+            "refusing to write a redaction placeholder to '{}'",
+            key
+        ));
+    }
     let spec = crate::config::schema::known_key(&key)
         .ok_or_else(|| format!("unknown config key '{}'", key))?;
     // Coerce and validate extra rules against the schema BEFORE touching disk
@@ -588,22 +610,19 @@ fn op_config_set(params: &str) -> Result<String, String> {
         _ => value,
     };
     // A machine with no spid3r.ini yet must not silently target the install
-    // directory (config::save's fallback): bootstrap the default ini into the
-    // per-user config dir first.
+    // directory: bootstrap the default ini into the per-user config dir first,
+    // then patch only `key` on disk (preserving comments, [env.*] sections, and
+    // unrelated keys without failing on unrelated unknown keys).
     let bootstrapped = ensure_writable_ini()?;
-    config::set_live(&key, &value)?;
-    let cfg = config::snapshot();
-    let errors = config::validate(&cfg);
-    if !errors.is_empty() {
-        // The live snapshot is now invalid: discard it by re-reading the file.
-        config::reload();
-        return Err(errors
-            .iter()
-            .map(|error| crate::runtime_info::redact_diagnostic(error))
-            .collect::<Vec<_>>()
-            .join("; "));
-    }
-    let path = config::save(&config::snapshot())?;
+    let path = config::update_ini_keys(Some(&bootstrapped), &[(&key, &value)])?;
+    crate::logging::record_audit(
+        "config_set",
+        &format!(
+            "{} = {}",
+            key,
+            crate::runtime_info::redact_value(&key, &value)
+        ),
+    );
     Ok(format!(
         "{{\"message\":{},\"path\":{},\"bootstrapped\":{}}}",
         jstr(&format!("{} set; saved to {}", key, path.display())),
@@ -619,24 +638,15 @@ fn op_config_reset(params: &str) -> Result<String, String> {
     let spec = crate::config::schema::known_key(&key)
         .ok_or_else(|| format!("unknown config key '{}'", key))?;
     let default = spec.default.to_string();
-    let _ = ensure_writable_ini()?;
-    config::set_live(&key, &default)?;
-    let errors = config::validate(&config::snapshot());
-    if !errors.is_empty() {
-        config::reload();
-        return Err(errors
-            .iter()
-            .map(|error| crate::runtime_info::redact_diagnostic(error))
-            .collect::<Vec<_>>()
-            .join("; "));
-    }
-    let path = config::save(&config::snapshot())?;
+    let bootstrapped = ensure_writable_ini()?;
+    let path = config::update_ini_keys(Some(&bootstrapped), &[(&key, &default)])?;
+    crate::logging::record_audit("config_reset", &key);
     Ok(format!(
         "{{\"message\":{}}}",
         jstr(&format!(
             "{} reset to default ({}) — saved to {}",
             key,
-            crate::runtime_info::redact_value(&key, &default),
+            default,
             path.display()
         )),
     ))
@@ -675,24 +685,26 @@ fn op_config_reload() -> Result<String, String> {
 fn op_config_reset_all(params: &str) -> Result<String, String> {
     let section = field(params, "section").unwrap_or_default();
     let section = section.trim().to_string();
-    let _ = ensure_writable_ini()?;
-    let mut count = 0usize;
+    let bootstrapped = ensure_writable_ini()?;
+    let mut updates: Vec<(String, &'static str)> = Vec::new();
     for k in crate::config::schema::KEYS {
         if !section.is_empty() && k.section != section {
             continue;
         }
-        config::set_live(&k.dotted(), k.default)?;
-        count += 1;
+        updates.push((k.dotted(), k.default));
     }
-    if count == 0 {
+    if updates.is_empty() {
         return Err(format!("unknown config section '{}'", section));
     }
-    let path = config::save(&config::snapshot())?;
+    let count = updates.len();
+    let update_refs: Vec<(&str, &str)> = updates.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let path = config::update_ini_keys(Some(&bootstrapped), &update_refs)?;
     let scope = if section.is_empty() {
         "all".to_string()
     } else {
         format!("[{}]", section)
     };
+    crate::logging::record_audit("config_reset_all", &scope);
     Ok(format!(
         "{{\"count\":\"{}\",\"path\":{},\"message\":{}}}",
         count,
@@ -711,9 +723,23 @@ fn op_logs_tail(params: &str) -> Result<String, String> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(50)
         .clamp(1, 1000);
-    let path = crate::logging::path();
+    let source = field(params, "source").unwrap_or_else(|| "main".to_string());
+    let err_path = crate::logging::error_path();
+    let err_path_str = err_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let path = if source == "errors" {
+        err_path
+    } else {
+        crate::logging::path()
+    };
     let Some(path) = path else {
-        return Ok("{\"path\":\"\",\"text\":\"\"}".to_string());
+        return Ok(format!(
+            "{{\"source\":{},\"path\":\"\",\"error_log_path\":{},\"text\":\"\"}}",
+            jstr(&source),
+            jstr(&err_path_str),
+        ));
     };
     let mut text = String::new();
     if let Ok(mut f) = std::fs::File::open(&path) {
@@ -722,23 +748,37 @@ fn op_logs_tail(params: &str) -> Result<String, String> {
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(n);
     Ok(format!(
-        "{{\"path\":{},\"text\":{}}}",
+        "{{\"source\":{},\"path\":{},\"error_log_path\":{},\"text\":{}}}",
+        jstr(&source),
         jstr(&path.display().to_string()),
+        jstr(&err_path_str),
         jstr(&lines[start..].join("\n")),
     ))
 }
 
-fn op_logs_clear() -> Result<String, String> {
-    let path = crate::logging::path();
-    let Some(path) = path else {
-        return Ok("{\"ok\":true,\"path\":\"\"}".to_string());
-    };
-    if path.exists() {
-        std::fs::write(&path, b"").map_err(|e| format!("failed to clear log: {}", e))?;
+fn op_logs_clear(params: &str) -> Result<String, String> {
+    let source = field(params, "source").unwrap_or_else(|| "all".to_string());
+    let mut cleared: Vec<String> = Vec::new();
+    if source == "main" || source == "all" {
+        if let Some(p) = crate::logging::path() {
+            if p.exists() {
+                std::fs::write(&p, b"").map_err(|e| format!("failed to clear log: {}", e))?;
+            }
+            cleared.push(p.display().to_string());
+        }
+    }
+    if source == "errors" || source == "all" {
+        if let Some(p) = crate::logging::error_path() {
+            if p.exists() {
+                std::fs::write(&p, b"").map_err(|e| format!("failed to clear error log: {}", e))?;
+            }
+            cleared.push(p.display().to_string());
+        }
     }
     Ok(format!(
-        "{{\"ok\":true,\"path\":{}}}",
-        jstr(&path.display().to_string()),
+        "{{\"ok\":true,\"source\":{},\"path\":{}}}",
+        jstr(&source),
+        jstr(&cleared.join(", ")),
     ))
 }
 

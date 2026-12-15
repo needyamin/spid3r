@@ -1183,7 +1183,7 @@ fn multipart_string_append_chain_parity_and_rollback() {
 
 /// Phase 3 VM decoded-loop parity: `for-in` (both plain and with per-iteration
 /// closure capture), `xs.push(expr)`, `matrix` indexing/mutation, and float/mixed
-/// arithmetic + NaN comparison error must match tree and `--no-opt`.
+/// arithmetic + IEEE-754 NaN comparison must match tree and `--no-opt`.
 #[test]
 fn vm_decoded_forin_push_matrix_and_float_parity() {
     let src = concat!(
@@ -1224,6 +1224,6 @@ fn vm_decoded_forin_push_matrix_and_float_parity() {
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
     assert_eq!(
         out.stdout.replace("\r\n", "\n"),
-        "36\n12\n16.5\nneg-oob\n3.0\nnan-cmp\n",
+        "36\n12\n16.5\nneg-oob\n3.0\nfalse\n",
     );
 }

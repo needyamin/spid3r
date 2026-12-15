@@ -79,7 +79,7 @@ issue IDs (documented in `docs/AUDIT_REPORT.md` and `docs/ROADMAP.md`).
    - ~~**Generators & yield**~~ (**done** — `stdlib/gen.matrix` and `yield` lowering).
    - ~~**Event Loop**~~ (**done** — `stdlib/event.matrix` over `tcp_poll`).
    - ~~**Timezone Database**~~ (**done** — embedded tzdata 2026e, 343 zones, `stdlib/tz.matrix`).
-   - ~~**Zero-Dependency Database Drivers**~~ (**done** — `mysql_*`, `pg_*`, `redis_*`).
+   - ~~**Zero-Dependency Database Drivers**~~ (**done** — `db_open` SQLite, `mysql_*`, `pg_*`).
    - ~~**Media Formats**~~ (**done** — `png_encode/decode`, `wav_encode/decode`, `pdf_write`).
 
 ## DESIGN — ongoing ecosystem work

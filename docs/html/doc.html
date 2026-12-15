@@ -1630,7 +1630,7 @@
           <a href="#stdlib-formats" class="sb-link"><span>JSON, CSV &amp; Formats</span></a>
           <a href="#stdlib-regex" class="sb-link"><span>Regular Expressions</span></a>
           <a href="#stdlib-time" class="sb-link"><span>DateTime &amp; Timezones</span></a>
-          <a href="#stdlib-modules" class="sb-link"><span>30 Stdlib Modules</span></a>
+          <a href="#stdlib-modules" class="sb-link"><span>31 Stdlib Modules</span></a>
         </div>
       </div>
 
@@ -1687,7 +1687,7 @@
         <h1 class="page-title">Spid3r Language &amp; Developer Reference</h1>
         <p class="page-subtitle">
           Concise, complete manual for <strong>Spid3r v<span data-spid3r-version="plain">1.7.1</span></strong> — zero-dependency core VM,
-          <strong>YamLLVM</strong> native AOT, <strong>YamGC</strong> memory management, 30 embedded stdlib modules,
+          <strong>YamLLVM</strong> native AOT, <strong>YamGC</strong> memory management, 31 embedded stdlib modules,
           310 native builtins, and interactive browser WASM examples.
         </p>
       </header>
@@ -1707,11 +1707,11 @@
           </div>
           <div class="feature-card">
             <h4>🪶 Zero-Dep Core</h4>
-            <p>Compiles with <code>--no-default-features</code> and zero external crates. Three opt-in Cargo features: <code>native</code>, <code>gui</code>, and <code>tls</code>.</p>
+            <p>Compiles with <code>--no-default-features</code> and zero external crates. Four opt-in Cargo features: <code>native</code>, <code>gui</code>, <code>tls</code>, and <code>jit-x86</code>.</p>
           </div>
           <div class="feature-card">
             <h4>🧰 Batteries Included</h4>
-            <p>30 embedded stdlib modules, 310 native builtins (SQLite, PostgreSQL 16, MySQL 8.4/MariaDB 11, HTTP/WS/TLS, JSON/CSV/MsgPack/CBOR/Protobuf), 22+ containers &amp; BLAS.</p>
+            <p>31 embedded stdlib modules, 310 native builtins (SQLite, PostgreSQL 16, MySQL 8.4/MariaDB 11, HTTP/WS/TLS, JSON/CSV/MsgPack/CBOR/Protobuf), 22+ containers &amp; BLAS.</p>
           </div>
           <div class="feature-card">
             <h4>🔁 Self-Hosted AOT</h4>
@@ -1762,7 +1762,7 @@
               <tr>
                 <td><strong>Runtime &amp; GC</strong></td>
                 <td><code>spid3r_lang</code> · <strong>YamGC 3.0</strong></td>
-                <td>137 C-ABI AOT exports (126 trampolines + 11 split-staticlib registrars), 310 natives, 16-byte RC values (7-byte SSO), YamGC 3.0 24-byte <code>GcWeak</code> generational 16-shard collector with survival-ratio pacing (<code>2.0×–4.0×</code>), idle-worker TLS trimming, 4 KiB <code>AOT_HEAP</code> arenas with 256-bit mark bitsets, and live <code>spid3rinfo()["Memory"]</code> telemetry.</td>
+                <td>147 C-ABI AOT exports (134 trampolines + 13 split-staticlib registrars), 310 natives, 16-byte RC values (7-byte SSO), YamGC 3.0 24-byte <code>GcWeak</code> generational 16-shard collector with survival-ratio pacing (<code>2.0×–4.0×</code>), idle-worker TLS trimming, 4 KiB <code>AOT_HEAP</code> arenas with 256-bit mark bitsets, and live <code>spid3rinfo()["Memory"]</code> telemetry.</td>
               </tr>
             </tbody>
           </table>
@@ -1770,7 +1770,7 @@
 
         <h3 class="section-h3" id="installation">📦 Installing Spid3r</h3>
         <p>
-          Spid3r ships as a self-contained binary with static C-runtime linkage and all 30 stdlib modules embedded (only <code>spid3r gui</code> uses the OS WebView). Install via the
+          Spid3r ships as a self-contained binary with static C-runtime linkage and all 31 stdlib modules embedded (only <code>spid3r gui</code> uses the OS WebView). Install via the
           <a href="https://apps.microsoft.com/detail/9NPH5XX0F6KF?hl=en&amp;gl=BD&amp;ocid=pdpshare" target="_blank" rel="noopener noreferrer">Microsoft Store ↗</a>,
           <a href="https://github.com/needyamin/spid3r/releases" target="_blank" rel="noopener noreferrer">GitHub Releases ↗</a>,
           grab the editor extension on
@@ -1950,7 +1950,7 @@ fn main() {
               <tr>
                 <td><code>spid3r check &lt;file&gt;</code></td>
                 <td><code>--json</code>, <code>--error-format=json|human</code>, <code>--watch</code>, <code>--deny-warnings</code>, <code>--allow LINT</code>, respects <code>NO_COLOR</code></td>
-                <td>Multi-error parse + full semantic check with secondary declaration spans, edit-distance &ldquo;did you mean?&rdquo; suggestions, performance advisory lints (<code>unhoisted-loop-work</code> / <code>E1402</code>), and structured <code>fix</code> hints (<code>--json</code> / <code>--error-format=json</code> emits JSON objects or <code>{"ok":true,"diagnostics":[]}</code> on clean files).</td>
+                <td>Multi-error parse + full semantic check with secondary declaration spans, edit-distance &ldquo;did you mean?&rdquo; suggestions, performance advisory lints (<code>unhoisted-loop-work</code> / <code>E1402</code>), and structured <code>fix</code> hints (<code>--json</code> / <code>--error-format=json</code> always emits a single <code>{"ok":bool,"diagnostics":[...]}</code> JSON envelope).</td>
               </tr>
               <tr>
                 <td><code>spid3r compile</code> · <code>yamcvm</code></td>
@@ -2037,7 +2037,7 @@ fn main() {
         <h3 class="section-h3" id="ecosystem">The Ecosystem: Packages &amp; Trust</h3>
         <figure class="diagram">
           <img src="../diagrams/ecosystem.svg"
-            alt="A Spid3r program receives code through four core routes: the 30 embedded standard library modules and 310 built-in natives, project source files, vendored packages, and native FFI (extern fn) in AOT builds.">
+            alt="A Spid3r program receives code through four core routes: the 31 embedded standard library modules and 310 built-in natives, project source files, vendored packages, and native FFI (extern fn) in AOT builds.">
           <figcaption>Four supported code routes by trust tier. Hosts embed via <code>spid3r_lang::embed::Engine</code>; external CLI tools run as <code>spidr-&lt;name&gt;</code> on <code>PATH</code>.</figcaption>
         </figure>
         <div class="table-wrap">
@@ -2053,7 +2053,7 @@ fn main() {
               <tr>
                 <td><strong>T0</strong></td>
                 <td>Embedded stdlib</td>
-                <td>30 compiled-in <code>.matrix</code> modules + 310 native builtins.</td>
+                <td>31 compiled-in <code>.matrix</code> modules + 310 native builtins.</td>
               </tr>
               <tr>
                 <td><strong>T1</strong></td>
@@ -3064,7 +3064,7 @@ fn main() {
       <section class="chapter" id="stdlib">
         <h2 class="chapter-title"><span class="ch-num">14.</span> Standard Library &amp; System API</h2>
         <p class="chapter-lead">
-          <strong>310</strong> compiled-in native builtins plus <strong>30</strong> embedded <code>.matrix</code> modules — available across CLI, VM, AOT, and WASM (OS/network builtins omit cleanly in browser sandboxes). Use <code>log_escape(s)</code> and <code>ansi_strip(s)</code> to neutralize newlines and ANSI escape sequences before logging untrusted strings with <code>println</code>/<code>eprintln</code>.
+          <strong>310</strong> compiled-in native builtins plus <strong>31</strong> embedded <code>.matrix</code> modules — available across CLI, VM, AOT, and WASM (OS/network builtins omit cleanly in browser sandboxes). Use <code>log_escape(s)</code> and <code>ansi_strip(s)</code> to neutralize newlines and ANSI escape sequences before logging untrusted strings with <code>println</code>/<code>eprintln</code>.
         </p>
 
         <h3 class="section-h3" id="stdlib-console">System, Filesystem, Networking &amp; Databases</h3>
@@ -3196,7 +3196,7 @@ fn main() {
           </div>
         </div>
 
-        <h3 class="section-h3" id="stdlib-modules">The 30 Embedded Standard Library Modules</h3>
+        <h3 class="section-h3" id="stdlib-modules">The 31 Embedded Standard Library Modules</h3>
         <p>
           Imported via <code>import "mod" as m;</code> or <code>import { sym } from "mod";</code> (no disk files required). Exported functions keep their module prefix (e.g. <code>uuid.uuid_v4()</code>, <code>toml.toml_parse(txt)</code>, <code>ev.start()</code> — never guess unprefixed names).
         </p>
@@ -3205,7 +3205,7 @@ fn main() {
             <thead>
               <tr>
                 <th>Category</th>
-                <th>Modules (30)</th>
+                <th>Modules (31)</th>
                 <th>Capabilities</th>
               </tr>
             </thead>
@@ -3234,6 +3234,11 @@ fn main() {
                 <td><strong>Testing &amp; Iter</strong></td>
                 <td><code>assert</code>, <code>mock</code>, <code>testkit</code>, <code>gen</code>, <code>iter</code></td>
                 <td>Assertions, test stubs/spies, suite runner, cooperative generator helpers, and SPL-inspired <code>Iterator</code>/<code>Countable</code>/<code>Serializable</code>/<code>JsonSerializable</code> interfaces + lazy iterator combinators (<code>range_iter</code>, <code>map_iter</code>, <code>filter_iter</code>, <code>take_iter</code>, <code>zip_iter</code>, <code>chunk_iter</code>).</td>
+              </tr>
+              <tr>
+                <td><strong>OS Target PAL</strong></td>
+                <td><code>yamos</code></td>
+                <td><code>x86_64-unknown-yamos</code> PAL bindings: process/scheduler queries, <code>YamGraph</code> IPC channels, Ring-0 MMIO/port/IRQ, <code>SEC-B</code> keyring check, and JIT capability hooks.</td>
               </tr>
             </tbody>
           </table>
@@ -3426,7 +3431,7 @@ code_cache_mb = 64</div>
 
         <h3 class="section-h3" id="selfhost-arch">Self-Hosted Compiler Architecture</h3>
         <p>
-          <code>selfhost/</code> hosts the self-hosted compiler and dev CLI (<code>spid3r-self</code>) built with zero Cargo/Rust calls after Stage 0 bootstrap, validated bit-identically (Stage 1 → 2 → 3) across the <strong>136-program</strong> frozen corpus and coupled cleanly to Rust's <strong>137 C-ABI exports</strong> (126 runtime trampolines + 11 split-staticlib registrars) and 310 natives.
+          <code>selfhost/</code> hosts the self-hosted compiler and dev CLI (<code>spid3r-self</code>) built with zero Cargo/Rust calls after Stage 0 bootstrap, validated bit-identically (Stage 1 → 2 → 3) across the <strong>136-program</strong> frozen corpus and coupled cleanly to Rust's <strong>147 C-ABI exports</strong> (134 runtime trampolines + 13 split-staticlib registrars) and 310 natives.
         </p>
 
         <figure class="diagram">

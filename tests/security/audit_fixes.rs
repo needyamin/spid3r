@@ -367,9 +367,10 @@ fn main() {
     assert(sh_err, "shift >= 64 must throw");
     assert_eq(nan() == nan(), false);
     assert_eq(nan() != nan(), true);
-    let nan_ord = false;
-    try { let _x = nan() < 1.0; } catch (e) { nan_ord = true; }
-    assert(nan_ord, "ordered comparison with NaN must throw");
+    assert_eq(nan() < 1.0, false);
+    assert_eq(nan() <= 1.0, false);
+    assert_eq(nan() > 1.0, false);
+    assert_eq(nan() >= 1.0, false);
 
     println("ok");
     return 0;

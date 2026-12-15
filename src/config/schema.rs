@@ -341,7 +341,7 @@ pub static KEYS: &[KeySpec] = &[
         "0",
         Some(0),
         Some(i64::MAX),
-        "Execution budget in engine steps; 0 disables the limit."
+        "VM/Tree execution budget in engine steps (0 disables; not enforced in AOT native binaries)."
     ),
     key_startup!(
         "memory",
@@ -877,7 +877,7 @@ pub fn normalize_lists(
 /// Commented default `spid3r.ini`.
 pub const DEFAULT_INI_TEXT: &str = r#"# spid3r.ini — Spid3r runtime configuration
 # Precedence: process env (SPID3R_<SECTION>_<KEY>) > [env.<name>] > this file > defaults.
-# Reload: `spid3r config reload`, SIGHUP, or POST /api/v1/config/reload.
+# Reload: `spid3r config reload` or `SIGHUP` on Unix.
 
 [spid3r]
 env = default
@@ -900,7 +900,7 @@ max_headers = 64           ; most request headers accepted (431 above it)
 keepalive_ms = 5000        ; idle window between keep-alive requests; 0 = close after each
 
 [memory]
-max_steps = 0              ; 0 = unlimited
+max_steps = 0              ; 0 = unlimited (VM/Tree only; not enforced in AOT binaries)
 max_call_depth = 1000
 gc_threshold = 0
 allocation_cap_mb = 0

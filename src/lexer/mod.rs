@@ -25,6 +25,9 @@ pub struct Lexer<'a> {
     /// When `false` (`tokenize()`), skip allocating comment strings and token
     /// byte-range arrays that the parser never consumes (`PARSE-1`).
     collect_comments: bool,
+    /// Optional line-1 `#!` shebang byte range skipped during construction,
+    /// preserved for `tokenize_with_comments()` (`spid3r fmt`).
+    shebang_range: Option<(usize, usize)>,
 }
 
 /// How deep interpolation-hole validation may nest before a capture is
@@ -64,10 +67,13 @@ impl<'a> Lexer<'a> {
             0
         };
         let mut init_line = 1u32;
+        let mut shebang_range = None;
         if interp_depth == 0 && bytes[start..].starts_with(b"#!") {
+            let sb_start = start;
             while start < bytes.len() && bytes[start] != b'\n' {
                 start += 1;
             }
+            shebang_range = Some((sb_start, start));
             if start < bytes.len() && bytes[start] == b'\n' {
                 start += 1;
                 init_line = 2;
@@ -84,6 +90,7 @@ impl<'a> Lexer<'a> {
             last_tok_start: start,
             interp_depth,
             collect_comments: false,
+            shebang_range,
         }
     }
 
@@ -201,6 +208,15 @@ impl<'a> Lexer<'a> {
     /// comments in source order and each token's byte range in the source.
     pub fn tokenize_with_comments(mut self) -> SpidResult<Lexed> {
         self.collect_comments = true;
+        if let Some((sb_start, sb_end)) = self.shebang_range.take() {
+            let raw = String::from_utf8_lossy(&self.src[sb_start..sb_end]);
+            let text = raw.trim_end_matches('\r').to_string();
+            self.comments.push(Comment {
+                line: 1,
+                col: 1,
+                text,
+            });
+        }
         let est = (self.src.len() / 5).max(16);
         let mut out = Vec::with_capacity(est);
         self.ranges.reserve(est);

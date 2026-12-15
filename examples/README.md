@@ -8,7 +8,7 @@ A curated collection of runnable sample programs, native GUI applications, and m
 
 | Directory | Description | Readme / Guide |
 | :--- | :--- | :--- |
-| [plugins/](plugins/) | **Plugin Samples**: host plugin (compiled in), WASM plugin (sandboxed), matrix plugin. | [plugins/hello-wasm/README.md](plugins/hello-wasm/README.md) |
+| [freestanding/](freestanding/) | **Freestanding AOT Sample**: Minimal `--freestanding` entry compiled for bare-metal / custom targets. | [freestanding/hello.matrix](freestanding/hello.matrix) |
 
 ---
 
@@ -31,7 +31,6 @@ Every `.matrix` file in this directory demonstrates a specific language capabili
 | `channel.matrix` | Channels | CSP-style channel communication between concurrent tasks. |
 | `modules.matrix` | Modularization | Code organization, file imports, and namespace aliasing. |
 | `math_util.matrix` | Modules | Shared utility functions module imported by other examples (library module; no `fn main()`). |
-| `data_science_pipeline.matrix` | Data Science | Statistical analysis, matrix math, and data pipelines. |
 | `server_report.matrix` | Scripting | Automation script generating server metric summaries. |
 | `web_service.matrix` | Services | Networking simulation and structured payload dispatch. |
 
@@ -52,14 +51,14 @@ Every `.matrix` file in this directory demonstrates a specific language capabili
 
 ## ⚡ Running Examples
 
-Run any flat example using the default interpreter:
+Run any runnable example using the default bytecode virtual machine (`--engine vm`):
 ```bash
 spid3r run examples/hello.matrix
 ```
 
-Run on the bytecode virtual machine:
+Run on the tree-walk semantic oracle interpreter:
 ```bash
-spid3r run --engine vm examples/hello.matrix
+spid3r run --engine tree examples/hello.matrix
 ```
 
 Run the entire example test suite:

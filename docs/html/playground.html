@@ -1057,7 +1057,7 @@
           <option value="typing">13. Gradual Typing</option>
           <option value="numeric">14. Math & Numeric Types</option>
           <option value="formats">15. Serialization Formats</option>
-          <option value="crypto">16. Crypto & Encoding</option>
+          <option value="crypto">16. Hashing &amp; Encoding</option>
           <option value="compression">17. Compression</option>
           <option value="text">18. Regex & Unicode</option>
           <option value="media">19. Images & Audio</option>
@@ -1244,7 +1244,7 @@ for let i = 0; i <= 12; i = i + 1 {
 }
 `,
         control: `// 3. Control Flow: if / elif / while / for
-fn sign(n) {
+fn num_sign(n) {
     if (n < 0) {
         return "negative";
     } elif (n == 0) {
@@ -1258,9 +1258,9 @@ fn grade(n) {
     return if (n >= 90) { "A" } else if (n >= 80) { "B" } else { "C" };
 }
 
-println("sign(-3) = " + sign(-3));
-println("sign(0)  = " + sign(0));
-println("sign(7)  = " + sign(7));
+println("sign(-3) = " + num_sign(-3));
+println("sign(0)  = " + num_sign(0));
+println("sign(7)  = " + num_sign(7));
 println("grade(95) = " + grade(95) + ", grade(85) = " + grade(85));
 
 // while with break and continue: the Collatz sequence
@@ -1566,8 +1566,8 @@ println(classify(0) + "/" + classify(1) + "/" + classify(42));
 fn size(s) {
     return match (s) {
         Circle(r) if (r > 10) => "big",
-        Circle(r) => "small",
-        Rect(w, h) => "rect",
+        Circle(_) => "small",
+        Rect(_, _) => "rect",
         Empty() => "empty",
     };
 }
@@ -1704,7 +1704,7 @@ println(string(floor(2.7)) + "/" + string(ceil(2.1)) + "/" + string(round(2.5)))
 println(string(sin(0)) + "/" + string(cos(0)));
 
 // Bitwise operators and functions
-println(string(12 & 10) + "/" + string(12 | 10) + "/" + string(12 ^ 10) + "/" + string(1 << 4) + "/" + string(256 >> 4));
+println(string(12 & 10) + "/" + string(12 | 10) + "/" + string(bit_xor(12, 10)) + "/" + string(1 << 4) + "/" + string(256 >> 4));
 println(string(bit_and(12, 10)) + "/" + string(shl(1, 4)));
 
 // Arbitrary precision and exact numeric types
@@ -1726,18 +1726,18 @@ let spec = fft([1.0, 2.0, 3.0, 4.0]);
 println("fft: n=" + string(spec["n"]) + ", bins=" + string(len(spec["re"])));
 `,
         formats: `// 15. Serialization Formats
-import "toml";
+import "toml" as toml;
 import "yaml" as yml;
-import "xml";
+import "xml" as xml;
 
 // JSON
 let v = json_parse("{\\"n\\":1,\\"a\\":[1,2]}");
 println("json: " + json_write(v));
 
 // TOML parses and writes
-let cfg = toml_parse("name = \\"spid3r\\"\\n[server]\\nport = 8080\\n");
-println("toml: " + string(cfg["name"]) + " / " + string(toml_get(cfg, "server.port")));
-println(toml_write(cfg));
+let cfg = toml.toml_parse("name = \\"spid3r\\"\\n[server]\\nport = 8080\\n");
+println("toml: " + string(cfg["name"]) + " / " + string(toml.toml_get(cfg, "server.port")));
+println(toml.toml_write(cfg));
 
 // YAML
 let doc = yml.yaml_parse("host: a.io\\nports:\\n  - 80\\n  - 443\\n");
@@ -1748,7 +1748,7 @@ let rows = parse_csv("a,b\\n1,2\\n3,4\\n").unwrap();
 println("csv: " + string(len(rows["rows"])) + " rows, first cell " + string(rows["rows"][0][1]));
 
 // XML
-let d = xml_parse("<a x=\\"1\\"><b>hi</b></a>");
+let d = xml.xml_parse("<a x=\\"1\\"><b>hi</b></a>");
 println("xml: " + d["name"] + " / " + d["children"][0]["text"]);
 
 // Binary formats: msgpack, cbor, protobuf
@@ -1764,7 +1764,7 @@ let z = zip_create([map("name", "f.txt", "data", bytes([104, 105]))]);
 let files = zip_read(z).unwrap();
 println("zip: " + files["f.txt"].to_string().unwrap());
 `,
-        crypto: `// 16. Crypto & Encoding
+        crypto: `// 16. Hashing & Encoding
 println("sha256(abc): " + sha256("abc"));
 println("hmac_sha256: " + hmac_sha256("key", "msg"));
 println("adler32(hello): " + string(adler32("hello")));
@@ -1820,7 +1820,6 @@ let snd = wav_decode(wav).unwrap();
 println("wav: " + string(snd["sample_rate"]) + " Hz, " + string(snd["channels"]) + " channel(s)");
 `,
         time: `// 20. Date & Time
-import "tz" as tz;
 
 // Fixed epochs only: the sandbox has no wall clock
 let p = datetime_parts(0);
@@ -1931,17 +1930,17 @@ for let i = 0; i < 100000; i = i + 1 {
 println("Benchmark completed! Total:", count);
 `,
         stdlib: `// 25. The standard library, inside WebAssembly
-import "toml";
+import "toml" as toml;
 import "yaml" as yml;
 import "semver" as sv;
 
 println("=== Standard library in the browser ===");
 
 // TOML parses AND writes; the module sources are compiled into the wasm.
-    let cfg = toml_parse("name = \\"spid3r\\"\\n[server]\\nport = 8080\\n");
+    let cfg = toml.toml_parse("name = \\"spid3r\\"\\n[server]\\nport = 8080\\n");
 println("name: " + string(cfg["name"]));
-println("server.port: " + string(toml_get(cfg, "server.port")));
-print(toml_write(cfg));
+println("server.port: " + string(toml.toml_get(cfg, "server.port")));
+print(toml.toml_write(cfg));
 
 // YAML
     let doc = yml.yaml_parse("host: a.io\\nports:\\n  - 80\\n  - 443\\n");

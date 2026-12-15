@@ -220,18 +220,22 @@ pub fn op_lang_exec(params: &str) -> Result<String, String> {
     let cwd = valid_dir(&field(params, "cwd").unwrap_or_default())?;
 
     let mut argv: Vec<String> = vec![cmd.clone()];
-    // Flags first, then the file: `run --sandbox app.matrix`. The CLI treats
-    // trailing args after the file as program args for `run`, so a user who
-    // wants those puts them after `--` in the args box (handled below).
-    let (flags, tail) = match extra.find(" -- ") {
-        Some(i) => (extra[..i].to_string(), extra[i + 4..].to_string()),
-        None => (extra.clone(), String::new()),
+    // Flags first, then the file: `run --sandbox app.matrix`. Trailing args
+    // after `--` (including a leading `-- foo`) go after the file so `run` and
+    // `exec` forward them to the program rather than treating `--` as a flag.
+    let tokens = split_args(&extra);
+    let (flags, tail) = match tokens.iter().position(|t| t == "--") {
+        Some(idx) => (&tokens[..idx], &tokens[idx + 1..]),
+        None => (&tokens[..], &tokens[0..0]),
     };
-    argv.extend(split_args(&flags));
+    argv.extend(flags.iter().cloned());
     if !file.trim().is_empty() {
         argv.push(file.trim().to_string());
     }
-    argv.extend(split_args(&tail));
+    if !tail.is_empty() {
+        argv.push("--".to_string());
+        argv.extend(tail.iter().cloned());
+    }
 
     let exe = toolchain_exe();
     let mut c = std::process::Command::new(&exe);
@@ -854,13 +858,6 @@ pub fn op_list_dirs(params: &str) -> Result<String, String> {
                 continue;
             }
             let full = p.display().to_string();
-            if name.contains('|')
-                || name.contains('\n')
-                || full.contains('|')
-                || full.contains('\n')
-            {
-                continue;
-            }
             let sub_proj = p.join("spider.toml").is_file();
             dirs.push((name, full, sub_proj));
         }
@@ -869,21 +866,48 @@ pub fn op_list_dirs(params: &str) -> Result<String, String> {
     dirs.truncate(300);
 
     let dir_rows: Vec<String> = dirs
-        .into_iter()
-        .map(|(n, p, proj)| format!("{}|{}|{}", n, p, if proj { "1" } else { "0" }))
+        .iter()
+        .filter(|(n, p, _)| {
+            !n.contains('|') && !n.contains('\n') && !p.contains('|') && !p.contains('\n')
+        })
+        .map(|(n, p, proj)| format!("{}|{}|{}", n, p, if *proj { "1" } else { "0" }))
         .collect();
-    let quick_rows: Vec<String> = quick_access_dirs()
-        .into_iter()
+    let dir_items: Vec<String> = dirs
+        .iter()
+        .map(|(n, p, proj)| {
+            format!(
+                "{{\"name\":{},\"path\":{},\"proj\":{}}}",
+                jstr(n),
+                jstr(p),
+                if *proj { "true" } else { "false" }
+            )
+        })
+        .collect();
+    let quick = quick_access_dirs();
+    let quick_rows: Vec<String> = quick
+        .iter()
         .map(|(label, p)| format!("{}|{}", label, p.display()))
+        .collect();
+    let quick_items: Vec<String> = quick
+        .iter()
+        .map(|(label, p)| {
+            format!(
+                "{{\"label\":{},\"path\":{}}}",
+                jstr(label),
+                jstr(&p.display().to_string())
+            )
+        })
         .collect();
 
     Ok(format!(
-        "{{\"dir\":{},\"parent\":{},\"is_proj\":\"{}\",\"dirs\":{},\"quick\":{}}}",
+        "{{\"dir\":{},\"parent\":{},\"is_proj\":\"{}\",\"dirs\":{},\"dir_items\":[{}],\"quick\":{},\"quick_items\":[{}]}}",
         jstr(&root.display().to_string()),
         jstr(&parent),
         is_proj,
         jstr(&dir_rows.join("\n")),
+        dir_items.join(","),
         jstr(&quick_rows.join("\n")),
+        quick_items.join(","),
     ))
 }
 
@@ -912,10 +936,12 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<String>) {
             if !SKIP_DIRS.contains(&name.as_str()) {
                 walk(&p, depth + 1, out);
             }
-        } else if matches!(
-            p.extension().and_then(|x| x.to_str()),
-            Some("matrix") | Some("mt") | Some("matrixc")
-        ) {
+        } else if name == "spider.toml"
+            || matches!(
+                p.extension().and_then(|x| x.to_str()),
+                Some("matrix") | Some("mt") | Some("matrixc")
+            )
+        {
             out.push(p.display().to_string());
         }
     }

@@ -664,4 +664,15 @@ mod tests {
         let formatted = format_source(input, &file).expect("format decorator");
         assert_eq!(formatted, input, "fmt must not insert space after '@'");
     }
+
+    #[test]
+    fn fmt_preserves_shebang_line_idempotently() {
+        let input = "#!/usr/bin/env spid3r\nfn main(){print(1);}\n";
+        let expected = "#!/usr/bin/env spid3r\nfn main() {\n    print(1);\n}\n";
+        let file: std::sync::Arc<str> = std::sync::Arc::from("shebang.matrix");
+        let once = format_source(input, &file).expect("format shebang");
+        assert_eq!(once, expected);
+        let twice = format_source(&once, &file).expect("reformat shebang");
+        assert_eq!(twice, expected);
+    }
 }

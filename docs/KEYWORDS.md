@@ -64,8 +64,8 @@ Rules that come with the registry:
 
 These are **not** keywords. They are ordinary identifiers bound to builtin
 constructors in the global scope, so `list`, `map`, and `heap` can be shadowed by
-user declarations (the semantic pass warns nothing; the builtin is then simply not
-reachable under that name).
+user declarations (with an `E1396` `builtin-shadow` compiler warning, silenceable
+via `--allow builtin-shadow`; the builtin is then not reachable under that name).
 
 | Kind | Names |
 |---|---|

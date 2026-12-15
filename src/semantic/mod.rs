@@ -1214,10 +1214,11 @@ fn builtin_return_type(name: &str) -> Option<Ty> {
         | "proc_try_wait" | "proc_wait" | "proc_kill" | "proc_pid" | "proc_close"
         | "proc_resize" | "tcp_read_bytes" | "tcp_shutdown" | "tcp_set_nodelay"
         | "udp_recv_bytes" | "udp_set_timeout" | "dns_lookup" | "tls_peer_cert" | "hkdf_sha256"
-        | "random_bytes" | "read_csv" | "parse_csv" | "deflate" | "inflate" | "gzip_compress"
-        | "gunzip" | "zlib_compress" | "unzlib" | "zip_list" | "zip_read" | "msgpack_decode"
-        | "cbor_decode" | "pb_decode" | "png_decode" | "wav_decode" | "tz_info" | "jwt_verify"
-        | "gui_blob_put" | "gui_blob_delete" => Ty::Coll("result".to_string(), None),
+        | "random_bytes" | "read_csv" | "parse_csv" | "inflate" | "gunzip" | "unzlib"
+        | "zip_list" | "zip_read" | "msgpack_decode" | "cbor_decode" | "pb_decode"
+        | "png_decode" | "wav_decode" | "tz_info" | "jwt_verify" | "gui_blob_put"
+        | "gui_blob_delete" => Ty::Coll("result".to_string(), None),
+        "deflate" | "gzip_compress" | "zlib_compress" => Ty::Coll("bytes".to_string(), None),
         // Lookup builtins with an absent outcome return Option.
         "env" => Ty::Coll("option".to_string(), None),
         _ => return None,
@@ -2314,7 +2315,7 @@ impl Checker {
         if self.is_main && !self.funcs.contains_key("main") {
             return Err(Diagnostic::new(
                 Phase::Semantic,
-                "a program run by `spid3r run` needs fn main()",
+                "a runnable program needs fn main()",
             ));
         }
 
@@ -3449,9 +3450,8 @@ impl Checker {
     }
 
     fn restore_uninit(&mut self, snap: &[bool]) {
-        let n = snap.len().min(self.ribs.len());
-        for i in 0..n {
-            self.ribs[i].1.uninit = snap[i];
+        for ((_, var), &val) in self.ribs.iter_mut().zip(snap.iter()) {
+            var.uninit = val;
         }
     }
 

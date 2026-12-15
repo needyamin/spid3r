@@ -435,11 +435,14 @@ COMMANDS:
                                            process and environment access
     magic [command] [args...]              Execute Spid3r project magic commands
     check <file.matrix> [--json]           Lex, parse, semantic-check; no run.
+      [--error-format=<fmt>] [--watch]
       [--deny-warnings] [--allow LINT]     Lints: unused-variable, unused-parameter,
                                            unused-import, unreachable-code,
                                            bitwise-xor-literal, builtin-shadow,
                                            void-method-result, result-in-string,
                                            shared-mutable-capture,
+                                           unsanitized-log-output,
+                                           mutex-with-type-mismatch,
                                            unhoisted-loop-work
     compile <file.matrix> [-o out] [--dump] [--no-opt]
                                            Write bytecode (.matrixc); --dump prints it;
@@ -469,9 +472,10 @@ COMMANDS:
                                            disassembly
     tokens <file.matrix> [--json]          Stage-0 oracle dump: the token stream
                                            as deterministic JSON (SH-5 bootstrap
-                                           tooling, docs/SELFHOST.md)
-    parse <file.matrix> [--dump-ast-json]  Stage-0 oracle dump: the parse tree
-                                           as deterministic JSON (same)
+                                           tooling, docs/selfhost/SELFHOST.md)
+    parse <file.matrix> [--dump-ast-json] [--dump-lowered-json]
+                                           Stage-0 oracle dump: the AST / lowered
+                                           tree as deterministic JSON (same)
     repl                                   Interactive read-eval-print loop
     debug <file.matrix> [--break L[,L…]] [--commands FILE]
                                            Line-based debugger on the VM:
@@ -596,6 +600,14 @@ pub fn run_tool(tool: CliTool, args: Vec<String>) -> i32 {
     };
     let rest: Vec<String> = it.collect();
     match first.as_str() {
+        "version" if rest.iter().any(|a| a == "--help" || a == "-h") => {
+            if let Some(help_text) = subcommand_help("version") {
+                print!("{}", help_text);
+                return EXIT_OK;
+            }
+            print!("{}", tool_help(tool));
+            return EXIT_OK;
+        }
         "version" | "-V" => {
             println!("{}", tool_version_text(tool));
             return EXIT_OK;
@@ -861,7 +873,10 @@ fn dispatch_external(name: &str, rest: &[String]) -> Option<i32> {
 
 fn dispatch(cmd: String, rest: Vec<String>, json: bool) -> Result<i32, Diagnostic> {
     let help_stop = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
+    let has_nested_sub =
+        cmd.as_str() == "control" && rest.first().is_some_and(|a| !a.starts_with('-'));
     if !matches!(cmd.as_str(), "run" | "exec")
+        && !has_nested_sub
         && rest[..help_stop].iter().any(|a| a == "--help" || a == "-h")
     {
         if let Some(help_text) = subcommand_help(&cmd) {
@@ -880,7 +895,25 @@ fn dispatch(cmd: String, rest: Vec<String>, json: bool) -> Result<i32, Diagnosti
             println!("{}", version_text());
             return Ok(EXIT_OK);
         }
-        "help" | "--help" | "-h" => {
+        "help" => {
+            if let Some(target) = rest.first() {
+                if matches!(target.as_str(), "help" | "--help" | "-h") {
+                    print!("{}", HELP);
+                    return Ok(EXIT_OK);
+                }
+                if let Some(help_text) = subcommand_help(target) {
+                    print!("{}", help_text);
+                    return Ok(EXIT_OK);
+                }
+                return Err(usage(&format!(
+                    "unknown command '{}' (run 'spid3r --help' for available commands)",
+                    target
+                )));
+            }
+            print!("{}", HELP);
+            return Ok(EXIT_OK);
+        }
+        "--help" | "-h" => {
             print!("{}", HELP);
             return Ok(EXIT_OK);
         }
@@ -1036,7 +1069,7 @@ OPTIONS:
     --prof[=MODE]          Profile execution: text (default), flamegraph (HTML/SVG),
                            json (Chrome/Perfetto Trace Event), or folded stacks
     --prof-out <file>      Write profiler output to <file> (default: stdout or
-                           spid3r-flamegraph.html for --prof=flamegraph)
+                           spid3r-profile.html for --prof=flamegraph)
     --watch, -w            Watch source files and re-run on change
     --no-opt               Disable bytecode optimizer + VM runtime peeks
                                (VM engine; inline caches stay on)
@@ -1069,7 +1102,7 @@ OPTIONS:
     --error-format=<fmt>   Diagnostic format: human (default) or json
     --watch, -w            Watch source files and re-check on change
     --deny-warnings        Treat warnings as errors
-    --allow <lint>         Silence a specific lint (unused-variable, unused-parameter, unused-import, unreachable-code, shared-mutable-capture, unhoisted-loop-work)
+    --allow <lint>         Silence a specific lint (unused-variable, unused-parameter, unused-import, unreachable-code, bitwise-xor-literal, builtin-shadow, void-method-result, result-in-string, shared-mutable-capture, unsanitized-log-output, mutex-with-type-mismatch, unhoisted-loop-work)
     -h, --help             Print help information
 "),
         "compile" => Some("\
@@ -1203,12 +1236,16 @@ USAGE:
                                          Show the spid3r.ini search order, or
                                          write the commented default file
     spid3r control config ...            Read, set, reset, reload, validate spid3r.ini
-    spid3r control logs [N]              Tail the diagnostic log (default 50 lines)
+    spid3r control logs [--errors] [N]   Tail main or error log (default 50 lines)
+    spid3r control logs clear [--errors|--main|--all]
+                                         Clear diagnostic/error log files
+
+OPTIONS:
+    -h, --help             Print help information
 
 NOTES:
     The desktop panel (spid3r-control.exe, Windows installer) drives the same
     operations.
-    -h, --help             Print help information
 "),
         "bundle" => Some("\
 spid3r bundle - Package into a distribution (add --self-contained to embed the runtime)
@@ -1367,7 +1404,7 @@ OPTIONS:
 spid3r modules - List the modules a program imports
 
 USAGE:
-    spidr modules <file.matrix> [--tree]
+    spid3r modules <file.matrix> [--tree]
 
 OPTIONS:
     --tree                 Print the dependency graph instead of a flat list
@@ -1501,10 +1538,11 @@ OPTIONS:
 spid3r pack - Archive project
 
 USAGE:
-    spid3r pack [-o out.tar]
+    spid3r pack [-o out.tar] [--target <triple>]
 
 OPTIONS:
     -o <path>              Output archive path
+    --target <triple>      Include native artifacts for <triple>
     -h, --help             Print help information
 "),
         "unpack" => Some("\
@@ -1549,6 +1587,36 @@ USAGE:
 
 OPTIONS:
     --no-color             Disable ANSI colors
+    -h, --help             Print help information
+"),
+        "tokens" => Some("\
+spid3r tokens - Stage-0 lexer oracle dump
+
+USAGE:
+    spid3r tokens <file.matrix> [--json]
+
+OPTIONS:
+    --json                 Emit deterministic token stream JSON
+    -h, --help             Print help information
+"),
+        "parse" => Some("\
+spid3r parse - Stage-0 parser / lowering oracle dump
+
+USAGE:
+    spid3r parse <file.matrix> [--dump-ast-json | --dump-lowered-json]
+
+OPTIONS:
+    --dump-ast-json        Emit AST as deterministic JSON
+    --dump-lowered-json    Emit lowered AST as deterministic JSON
+    -h, --help             Print help information
+"),
+        "version" => Some("\
+spid3r version - Print toolchain version and exit
+
+USAGE:
+    spid3r version
+
+OPTIONS:
     -h, --help             Print help information
 "),
         _ => None,
@@ -6560,9 +6628,12 @@ fn cmd_config(args: &[String]) -> Result<i32, Diagnostic> {
                     crate::config::pin_problems(&before).join("; ")
                 );
             }
-            crate::config::set_live(key, value).map_err(|e| usage(&e))?;
-            let cfg = crate::config::snapshot();
-            let path = crate::config::save(&cfg).map_err(|e| usage(&e))?;
+            let spec = crate::config::schema::known_key(key)
+                .ok_or_else(|| usage(&format!("unknown config key '{}'", key)))?;
+            spec.coerce(value).map_err(|e| usage(&e))?;
+            crate::config::schema::validate_extra(key, value).map_err(|e| usage(&e))?;
+            let path = crate::config::update_ini_keys(None, &[(key.as_str(), value.as_str())])
+                .map_err(|e| usage(&e))?;
             println!("{} = {} ({})", key, value, path.display());
             Ok(EXIT_OK)
         }
@@ -6654,7 +6725,10 @@ fn cmd_config(args: &[String]) -> Result<i32, Diagnostic> {
                     path = Some(PathBuf::from(arg));
                 }
             }
-            let target = path.or_else(crate::config::active_path);
+            let target = match path {
+                Some(p) => Some(p),
+                None => Some(crate::config::writable_ini_path().map_err(|e| usage(&e))?),
+            };
             if let Some(existing) = target.as_ref().filter(|p| p.exists()) {
                 if !force {
                     return Err(usage(&format!(
