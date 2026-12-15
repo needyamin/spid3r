@@ -7,8 +7,8 @@
   'use strict';
 
   var current = {
-    version: '1.7.1',
-    language_version: '1.7.1'
+    version: '1.7.2',
+    language_version: '1.7.2'
   };
   var authoritative = false;
 

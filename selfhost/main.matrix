@@ -171,11 +171,11 @@ fn main() {
     }
     let mode = a[0];
     if mode == "--version" or mode == "-V" or mode == "version" {
-        println("spid3r-self 1.7.1");
+        println("spid3r-self 1.7.2");
         return 0;
     }
     if mode == "--help" or mode == "-h" or mode == "help" {
-        println("spid3r-self 1.7.1 — Spid3r self-hosted compiler (YamLLVM AOT) & dev tools");
+        println("spid3r-self 1.7.2 — Spid3r self-hosted compiler (YamLLVM AOT) & dev tools");
         println("Commands:");
         println("  build <file.matrix> [-o <out>] [--release] [--target <triple>]");
         println("  compile <file.matrix> [-o <out> | out] (write .matrixc bytecode)");
@@ -916,7 +916,9 @@ fn main() {
         if chk_deny_warnings and reported > 0 {
             let msg = string(reported) + " warning(s) treated as errors because --deny-warnings was given";
             if chk_json {
-                json_diags.push(diag_to_json("error", "semantic", null, msg, "", null, null));
+                json_diags.push(
+                    diag_to_json("error", "semantic", null, msg, "", null, null)
+                );
                 println(format_json_envelope(false, json_diags));
             } else {
                 eprint("error[semantic]: " + msg + "\n");
@@ -1010,7 +1012,17 @@ fn sh_check_one_file(path, chk_json, chk_deny_warnings, chk_allow, json_items) {
         }
         if chk_json and json_items != null {
             json_items.push(
-                diag_to_json("error", "lexer", null, e[0], pth, [e[1], e[2], e[3]], null)
+                diag_to_json(
+                    "error",
+                    "lexer",
+                    null,
+                    e[0],
+                    pth,
+                    [e[1],
+                    e[2],
+                    e[3]],
+                    null
+                )
             );
         } else {
             eprint("error[lexer]: " + e[0] + "\n");
@@ -1023,7 +1035,9 @@ fn sh_check_one_file(path, chk_json, chk_deny_warnings, chk_allow, json_items) {
         prog = parse_program(st);
     } catch (e2) {
         if chk_json and json_items != null {
-            json_items.push(diag_to_json("error", "parser", null, string(e2), path, null, null));
+            json_items.push(
+                diag_to_json("error", "parser", null, string(e2), path, null, null)
+            );
         } else {
             eprint("error[parser]: " + string(e2) + "\n");
         }
@@ -1052,7 +1066,9 @@ fn sh_check_one_file(path, chk_json, chk_deny_warnings, chk_allow, json_items) {
             sp = [e3[1], e3[2], e3[3]];
         }
         if chk_json and json_items != null {
-            json_items.push(diag_to_json("error", phase, null, msg_of(e3), pth, sp, help_of(e3)));
+            json_items.push(
+                diag_to_json("error", phase, null, msg_of(e3), pth, sp, help_of(e3))
+            );
         } else {
             eprint("error[semantic]: " + msg_of(e3) + "\n");
         }
@@ -1076,7 +1092,9 @@ fn sh_check_one_file(path, chk_json, chk_deny_warnings, chk_allow, json_items) {
     if chk_json and json_items != null {
         sh_sort_warnings(filt_warns);
         for w in filt_warns {
-            json_items.push(diag_to_json("warning", "semantic", w[0], w[2], path, w[1], null));
+            json_items.push(
+                diag_to_json("warning", "semantic", w[0], w[2], path, w[1], null)
+            );
         }
     } else {
         for w in filt_warns {

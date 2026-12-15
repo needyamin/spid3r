@@ -101,7 +101,7 @@ fn main() {
     }
     let mode = a[0];
     if mode == "--version" or mode == "-V" or mode == "version" {
-        println("spid3r-self 1.7.1");
+        println("spid3r-self 1.7.2");
         return 0;
     }
     if mode == "compile" {

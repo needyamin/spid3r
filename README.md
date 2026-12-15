@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="https://github.com/needyamin/spid3r/actions/workflows/ci.yml"><img src="https://github.com/needyamin/spid3r/actions/workflows/ci.yml/badge.svg" alt="CI Status"></a>
-  <a href="https://github.com/needyamin/spid3r/releases"><img src="https://img.shields.io/badge/version-1.7.1-6f42c1" alt="Version"></a>
+  <a href="https://github.com/needyamin/spid3r/releases"><img src="https://img.shields.io/badge/version-1.7.2-6f42c1" alt="Version"></a>
   <a href="#architecture--backends"><img src="https://img.shields.io/badge/backends-4-3366cc" alt="Four Backends"></a>
   <a href="#installation--quick-start"><img src="https://img.shields.io/badge/core%20deps-0-brightgreen" alt="Zero Core Dependencies"></a>
   <a href="#about-spid3r"><img src="https://img.shields.io/badge/stdlib-31%20modules%20%C2%B7%20310%20natives-brightgreen" alt="Standard Library"></a>

@@ -2,6 +2,18 @@
 
 All notable user-visible and security-relevant changes to the Spid3r language toolchain are documented in this file.
 
+## v1.7.2 (2026-12-15)
+
+### YamGC 3.0, Tier-1 ORC JIT & Cross-Engine Optimizations, 29 Audit Fixes & Modernized Docs
+- **Runtime, YamGC 3.0 & Tier-1 ORC v2 LLJIT (`src/vm/`, `src/native/`, `src/value/`, `src/interpreter/`, `src/config/schema.rs`):**
+  - Landed Phases 0–6 performance and tiered JIT upgrades: `ThinArcStr` 8-byte SSO / 16-byte `Value` layout, YamGC 3.0 nursery/tenured tuning, Tier-1 LLVM 23 ORC v2 LLJIT with OSR loops, monomorphic leaf/field IC inlining, checked overflow intrinsics, and exact `JitDeoptPoint` side-table fallback (`--jit[=off|auto|eager]`, `[jit]` `spid3r.ini` keys).
+- **29 Audited Compiler, Control Panel, CLI Help & Docs Fixes (`src/`, `selfhost/`, `docs/`, `examples/`, `tests/`):**
+  - Fixed semantic/type-checker, selfhost oracle/lexer/parser, unified JSON diagnostic envelope (`{"ok":bool,"diagnostics":[...]}`), IEEE-754 NaN comparisons, parser diagnostics, `@decorator` formatting spacing, and `spid3r fmt` line-1 `#!` shebang preservation across Stage-0 and `selfhost/`.
+  - Fixed `spid3r control` / `spid3r-control` INI comment/profile preservation, secret round-trip handling, error log tail/clear, audit logging, and Language Workbench argument/file handling.
+  - Fixed `spid3r help <cmd>`, `tokens`/`parse`/`version --help`, CLI flag documentation drift, `examples/README.md` + selfhost mainless-library checks, playground lint noise, and synced documentation counts (`31` stdlib modules, `310` natives, `49` `spid3r.ini` keys across `13` sections).
+- **Developer Guide & Benchmark Report Refresh (`README.md`, `docs/html/doc.html`, `docs/html/old/doc.html`, `docs/html/benchmark.html`):**
+  - Replaced `docs/html/doc.html` with the modernized developer guide (moving the classic reference to `docs/html/old/doc.html`) and updated interactive benchmarks across Spid3r AOT/Selfhost/VM/Tree, Rust, Node.js, PHP, and Python.
+
 ## v1.7.1 (2026-12-09)
 
 ### Stdlib Expansion (`310` Natives), Native FFI / Self-Host Fixes, Interactive PTY, `fs_watch`, Binary Networking & Async GUI
