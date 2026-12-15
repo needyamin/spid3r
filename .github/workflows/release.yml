@@ -68,13 +68,35 @@ jobs:
         if: runner.os == 'macOS'
         timeout-minutes: 25
         run: |
-          brew install llvm || brew upgrade llvm
-          PREFIX="$(brew --prefix llvm)"
+          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+            # Homebrew dropped macOS x86_64 bottles in Sep 2026 (building LLVM+deps
+            # from source exceeds 25m). Use prebuilt conda-forge osx-64 binaries.
+            MAMBA_DIR="$RUNNER_TEMP/mamba"
+            PREFIX="$RUNNER_TEMP/llvm-23"
+            mkdir -p "$MAMBA_DIR"
+            curl -fsSL --retry 3 --retry-delay 5 "https://micro.mamba.pm/api/micromamba/osx-64/latest" \
+              | tar -xj -C "$MAMBA_DIR" bin/micromamba
+            "$MAMBA_DIR/bin/micromamba" create -y -p "$PREFIX" -c conda-forge --override-channels \
+              "llvmdev=23.1.*" "libllvm23=23.1.*"
+            if [ ! -e "$PREFIX/lib/libLLVM.dylib" ]; then
+              for cand in "$PREFIX/lib"/libLLVM-*.dylib "$PREFIX/lib"/libLLVM.*.dylib; do
+                if [ -e "$cand" ]; then
+                  ln -sf "$(basename "$cand")" "$PREFIX/lib/libLLVM.dylib"
+                  break
+                fi
+              done
+            fi
+          else
+            brew install llvm || brew upgrade llvm
+            PREFIX="$(brew --prefix llvm)"
+          fi
+          ls -la "$PREFIX/lib"/libLLVM*
           "$PREFIX/bin/llvm-config" --version
+          "$PREFIX/bin/llvm-config" --libdir
           echo "LLVM_SYS_231_PREFIX=$PREFIX" >> "$GITHUB_ENV"
           echo "SPID3R_LLVM_LIB_DIR=$PREFIX/lib" >> "$GITHUB_ENV"
           # Append (do not prepend via GITHUB_PATH) so Apple's /usr/bin/clang
-          # and /usr/bin/ar are never shadowed by Homebrew's LLVM binaries.
+          # and /usr/bin/ar are never shadowed by LLVM toolchain binaries.
           echo "PATH=$PATH:$PREFIX/bin" >> "$GITHUB_ENV"
 
       # Pinned to the same toolchain as rust-toolchain.toml and ci.yml (1.99.1).

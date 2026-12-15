@@ -649,6 +649,14 @@ fn emit_unix_llvm_link(libdir: &str) {
         // transitive DT_NEEDED dependencies of libLLVM also search lib/.
         println!("cargo:rustc-link-arg=-Wl,--disable-new-dtags");
         println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/../lib");
+    } else if target_os == "macos" {
+        // Embed both the build-time LLVM libdir (required for @rpath dylibs such
+        // as conda-forge osx-64 libLLVM) and relocatable @executable_path search
+        // paths for unpacked tarballs.
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{libdir}");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/lib");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../lib");
     }
     let dir = PathBuf::from(libdir);
     let has_unversioned = dir.join("libLLVM.so").is_file() || dir.join("libLLVM.dylib").is_file();
