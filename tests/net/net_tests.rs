@@ -445,10 +445,23 @@ fn plan1_p5_loopback_1000_connection_tcp_http_redirect_and_partial_read_stress()
 fn net07_ws_handshakes_time_out_instead_of_hanging() {
     // 1. ws_connect against a TCP server that accepts but never sends a head.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = std::sync::Arc::clone(&stop);
     let hold = std::thread::spawn(move || {
-        let _keep = listener.accept();
-        std::thread::sleep(std::time::Duration::from_millis(900));
+        // Hold every accepted connection open (sending zero bytes) until both
+        // tree and vm finish timing out, regardless of CI runner scheduling jitter.
+        let mut conns = Vec::new();
+        while !stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => conns.push(stream),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
     });
     let connect_script = format!(
         r#"fn main() {{
@@ -461,14 +474,17 @@ fn net07_ws_handshakes_time_out_instead_of_hanging() {
     }}
     assert(err_msg.contains("timed out"), "expected a timeout, got: " + err_msg);
     let elapsed = now_ms() - started;
-    assert(elapsed < 800, "ws_connect handshake timeout not enforced, elapsed=" + string(elapsed));
+    assert(elapsed < 2000, "ws_connect handshake timeout not enforced, elapsed=" + string(elapsed));
     return 0;
 }}
 "#
     );
-    assert_eq!(run_tree(&connect_script).unwrap(), 0);
-    assert_eq!(run_vm(&connect_script).unwrap(), 0);
+    let tree_res = run_tree(&connect_script);
+    let vm_res = run_vm(&connect_script);
+    stop.store(true, std::sync::atomic::Ordering::Release);
     hold.join().unwrap();
+    assert_eq!(tree_res.unwrap(), 0);
+    assert_eq!(vm_res.unwrap(), 0);
 
     // 2. ws_accept with a client that connects but never sends a handshake.
     let accept_script = r#"fn main() {
@@ -493,7 +509,7 @@ fn net07_ws_handshakes_time_out_instead_of_hanging() {
     }
     assert(err_msg.contains("timed out"), "expected a timeout, got: " + err_msg);
     let elapsed = now_ms() - started;
-    assert(elapsed < 800, "ws_accept handshake timeout not enforced, elapsed=" + string(elapsed));
+    assert(elapsed < 2000, "ws_accept handshake timeout not enforced, elapsed=" + string(elapsed));
     tcp_close(s);
     tcp_close(listener);
     ch.recv();

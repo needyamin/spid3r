@@ -2830,9 +2830,13 @@ mod tests {
     #[test]
     fn yamgc3_iobuf_and_arena_slice_zero_gc_cells() {
         let _serial = GC_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = collect_full();
-        let before = live_cells();
+        flush_local_registry();
+        let (local_entries_before, local_allocs_before) = LOCAL_REGISTRY.with(|local| {
+            let b = local.borrow();
+            (b.entries.len(), b.allocs)
+        });
         let mut bufs = Vec::new();
+        let mut ptr_ids = FxHashSet::default();
         for _ in 0..16 {
             let ib = std::sync::Arc::new(crate::value::IoBufData::with_capacity(8192).unwrap());
             let sl = std::sync::Arc::new(crate::value::ArenaSliceData {
@@ -2840,13 +2844,40 @@ mod tests {
                 offset: 0,
                 len: 4096,
             });
-            bufs.push((Value::IoBuf(ib), Value::ArenaSlice(sl)));
+            ptr_ids.insert(Arc::as_ptr(&ib) as *const () as usize);
+            ptr_ids.insert(Arc::as_ptr(&sl) as *const () as usize);
+            let v_ib = Value::IoBuf(ib);
+            let v_sl = Value::ArenaSlice(sl);
+            assert!(is_scalar_ref_free(&v_ib));
+            assert!(is_scalar_ref_free(&v_sl));
+            for_each_cell_id(&v_ib, &mut |_| panic!("IoBuf must trace 0 YamGC cells"));
+            for_each_cell_id(&v_sl, &mut |_| {
+                panic!("ArenaSlice must trace 0 YamGC cells")
+            });
+            bufs.push((v_ib, v_sl));
         }
+        // Assert on this thread's TLS registry (no cross-thread race) AND check
+        // that none of the off-heap pointers exist in any global shard.
+        let (local_entries_after, local_allocs_after) = LOCAL_REGISTRY.with(|local| {
+            let b = local.borrow();
+            (b.entries.len(), b.allocs)
+        });
         assert_eq!(
-            live_cells(),
-            before,
+            (local_entries_after, local_allocs_after),
+            (local_entries_before, local_allocs_before),
             "IoBuf/ArenaSlice must allocate 0 YamGC cells"
         );
+        for s in &SHARDS {
+            let shard = s.inner.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !shard
+                    .nursery
+                    .iter()
+                    .chain(shard.tenured.iter())
+                    .any(|e| ptr_ids.contains(&e.weak.id())),
+                "IoBuf/ArenaSlice pointer leaked into YamGC shard registry"
+            );
+        }
         drop(bufs);
     }
 
