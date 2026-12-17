@@ -218,7 +218,16 @@ def verify(binp: Path, verbose: bool = True) -> dict:
                     errors.append(f"{workload}/{engine}: {why}")
                     continue
                 normalized[engine] = rem
-                stderrs[engine] = p.stderr.splitlines()[0].strip() if p.stderr.splitlines() else ""
+                stderr_lines = p.stderr.splitlines()
+                if engine == "exec":
+                    stderr_lines = [
+                        ln for ln in stderr_lines
+                        if not (
+                            ln.startswith("note: ")
+                            and "is executable bytecode, not passive data; the SHA-256 checksum is integrity-only" in ln
+                        )
+                    ]
+                stderrs[engine] = stderr_lines[0].strip() if stderr_lines else ""
                 checks += 1
             if len(normalized) == 3:
                 if not (normalized["tree"] == normalized["vm"] == normalized["exec"]):

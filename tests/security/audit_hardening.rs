@@ -667,7 +667,7 @@ fn postgres_oversized_message_is_a_clean_error() {
     let port = spawn_fake_postgres_oversized();
     let src = format!(
         r#"fn main() {{
-    let db = pg_connect("127.0.0.1:{}", "u", "p", "d").unwrap();
+    let db = pg_connect("127.0.0.1:{}", "u", "p", "d", map("sslmode", "disable")).unwrap();
     let rows = pg_query(db, "SELECT 1").unwrap();
     println(len(rows));
     return 0;
