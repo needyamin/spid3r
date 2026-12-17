@@ -1199,10 +1199,9 @@ struct StaticSite {
 }
 
 impl StaticSite {
-    /// A site for `--html page.html`: the root is the *current working
-    /// directory* for pages under it (so sibling references like
-    /// `ui/style.css` and `../data.json` resolve exactly as they did under
-    /// `file://`), or the page's own directory for pages outside it.
+    /// A site for `--html page.html`: the root is the entry page's own
+    /// directory (GUI-03), so sibling assets resolve but nothing above the
+    /// page's folder is exposed.
     fn from_html_path(path: &str) -> Result<Self, String> {
         let cwd = std::env::current_dir()
             .map_err(|e| format!("--html '{}': cannot read the current directory: {e}", path))?;
@@ -1234,28 +1233,18 @@ impl StaticSite {
                 path
             )
         })?;
-        let (root, entry) = match canonical.strip_prefix(&cwd) {
-            // Under the working directory: keep the CWD root, so a reference
-            // that climbs out of the page's folder still resolves the way it
-            // did under `file://`. The entry is *derived* from the canonical
-            // path rather than copied from the user's string — copying it put
-            // `..` into the entry, which `serve_file` refuses as traversal, so
-            // `--html ../site/page.html` served 403 for the page itself.
-            Ok(rel) => (cwd, rel.to_string_lossy().replace('\\', "/")),
-            // Outside the CWD (typically an absolute path): the page's own
-            // directory is the root, so its assets stay reachable.
-            Err(_) => {
-                let root = canonical
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| PathBuf::from("/"));
-                let entry = canonical
-                    .file_name()
-                    .map(|n| n.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_default();
-                (root, entry)
-            }
-        };
+        // GUI-03: the served root is always the entry page's own directory,
+        // never the process CWD. Serving the CWD exposed every project file
+        // (`.env`, `spid3r.ini`, sources) to the same-origin page.
+        let _ = cwd;
+        let root = canonical
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let entry = canonical
+            .file_name()
+            .map(|n| n.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
         Ok(Self {
             root: Some(root),
             entry: Some(entry),
@@ -1355,14 +1344,9 @@ impl StaticSite {
             RangeResult::Satisfiable {
                 start,
                 end,
-                open_ended,
+                open_ended: _,
             } => {
-                let cap = if open_ended {
-                    MAX_OPEN_RANGE_CHUNK
-                } else {
-                    MAX_EXPLICIT_RANGE_CHUNK
-                };
-                let want_len = (end - start + 1).min(cap);
+                let want_len = end - start + 1;
                 let s = start as usize;
                 let e = (start + want_len) as usize;
                 let slice = &bytes[s..e];
@@ -1471,12 +1455,10 @@ impl StaticSite {
                 end,
                 open_ended,
             } => {
-                let cap = if open_ended {
-                    MAX_OPEN_RANGE_CHUNK
-                } else {
-                    MAX_EXPLICIT_RANGE_CHUNK
-                };
-                let want_len = (end - start + 1).min(cap);
+                let _ = open_ended;
+                // GUI-01: serve exactly the requested range (RFC 9110). A
+                // server must not silently return a shorter sub-range.
+                let want_len = end - start + 1;
                 if file.seek(SeekFrom::Start(start)).is_err() {
                     return Self::text_response(500, "internal read error");
                 }
@@ -1535,7 +1517,9 @@ impl StaticSite {
     }
 }
 
+#[allow(dead_code)]
 const MAX_OPEN_RANGE_CHUNK: u64 = 4 * 1024 * 1024;
+#[allow(dead_code)]
 const MAX_EXPLICIT_RANGE_CHUNK: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1786,28 +1770,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// A page under the CWD keeps the CWD root, so a reference that climbs out
-    /// of the page's folder (`../data.json`) still resolves the way it did
-    /// under `file://`. The root and the entry are both canonical, which is
-    /// what lets `serve_file`'s `starts_with(root)` check pass for assets.
+    /// GUI-03: a page under the CWD is rooted at its own directory, never the
+    /// process CWD, so files outside the page's folder (project config,
+    /// `.env`, sibling sources) are not reachable over the custom protocol.
     #[test]
-    fn page_under_the_cwd_keeps_the_cwd_root() {
+    fn page_under_the_cwd_is_rooted_at_its_own_directory() {
         let base = std::env::temp_dir().join("spid3r_gui_cwd_root_test");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("ui")).unwrap();
         std::fs::write(base.join("ui/index.html"), "<h1>ui</h1>").unwrap();
         std::fs::write(base.join("data.json"), "{\"ok\":true}").unwrap();
+        std::fs::write(base.join("ui/local.json"), "{\"local\":true}").unwrap();
 
         let site = StaticSite::from_html_path_in("ui/index.html", &base).unwrap();
-        assert_eq!(site.entry.as_deref(), Some("ui/index.html"));
+        assert_eq!(site.entry.as_deref(), Some("index.html"));
         assert_eq!(site.serve_request("/").status(), 200);
-        // `../data.json` from `/ui/index.html` resolves to `/data.json`.
-        let json = site.serve_request("/data.json");
-        assert_eq!(json.status(), 200);
-        assert_eq!(json.body().as_ref(), b"{\"ok\":true}");
+        // Sibling asset under the page's own directory resolves.
+        assert_eq!(site.serve_request("/local.json").status(), 200);
+        // A parent-directory asset (formerly reachable via the CWD root) is
+        // now outside the root and not served.
+        assert_eq!(site.serve_request("/data.json").status(), 404);
 
-        // A path that uses `..` to *stay* under the CWD is normalised, not
-        // refused.
         let nested = StaticSite::from_html_path_in("../ui/index.html", &base.join("ui")).unwrap();
         assert_eq!(nested.entry.as_deref(), Some("index.html"));
         assert_eq!(nested.serve_request("/").status(), 200);

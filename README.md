@@ -7,10 +7,10 @@
 
 <p align="center">
   <a href="https://github.com/needyamin/spid3r/actions/workflows/ci.yml"><img src="https://github.com/needyamin/spid3r/actions/workflows/ci.yml/badge.svg" alt="CI Status"></a>
-  <a href="https://github.com/needyamin/spid3r/releases"><img src="https://img.shields.io/badge/version-1.7.2-6f42c1" alt="Version"></a>
+  <a href="https://github.com/needyamin/spid3r/releases"><img src="https://img.shields.io/badge/version-1.7.3-6f42c1" alt="Version"></a>
   <a href="#architecture--backends"><img src="https://img.shields.io/badge/backends-4-3366cc" alt="Four Backends"></a>
   <a href="#installation--quick-start"><img src="https://img.shields.io/badge/core%20deps-0-brightgreen" alt="Zero Core Dependencies"></a>
-  <a href="#about-spid3r"><img src="https://img.shields.io/badge/stdlib-31%20modules%20%C2%B7%20310%20natives-brightgreen" alt="Standard Library"></a>
+  <a href="#about-spid3r"><img src="https://img.shields.io/badge/stdlib-31%20modules%20%C2%B7%20320%20natives-brightgreen" alt="Standard Library"></a>
   <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-GPL--3.0%20%2B%20runtime%20exception-blue" alt="License"></a>
 </p>
 
@@ -34,7 +34,7 @@ Spid3r (`.matrix` / `.mt`) is a general-purpose programming language with expres
 - **[One Checked Frontend](#architecture--backends):** A unified `lexer → parser → semantic → lower` pipeline ensures identical language semantics whether running dynamically, JIT-compiled, natively ahead-of-time, or in the browser.
 - **[Four Execution Backends](#architecture--backends):** Run instantly on the AST interpreter (`tree`), execute on the bytecode VM with lazy Tier-1 LLVM 23 ORC v2 LLJIT (`vm`), compile standalone executables with LLVM 23 AOT / YamGC 3.0 (`native` / `spid3r-self`), or deploy in browsers, Node.js, and Workers (`wasm32`).
 - **Safe by Default:** Bounds-checked containers, checked `int64` overflow, null-safety (`T?`, `?.`), exhaustive `match`, cycle-collected reference counting (**YamGC 3.0**), and safe concurrency (`spawn`, `channel()`, `mutex()`, `atomic_int()`, and `shared-mutable-capture` lint).
-- **Batteries-Included Standard Library:** `31` embedded stdlib modules, `310` native built-in functions, and `22+` built-in containers covering HTTP/WebSocket/TLS, PostgreSQL 16 / MySQL 8.4 / MariaDB 11 / SQLite (`DbPool`), SMTP STARTTLS/FTPS, JSON/TOML/YAML/XML/CSV/MsgPack/CBOR/Protobuf, linear-time regex, standard cryptography hashes/Ed25519, BLAS vectors/matrices, native `fs_watch`, and `proc_spawn` (including PTY + `proc_resize`).
+- **Batteries-Included Standard Library:** `31` embedded stdlib modules, `320` native built-in functions, and `22+` built-in containers covering HTTP/WebSocket/TLS, PostgreSQL 16 / MySQL 8.4 / MariaDB 11 / SQLite (`DbPool`), SMTP STARTTLS/FTPS, JSON/TOML/YAML/XML/CSV/MsgPack/CBOR/Protobuf, linear-time regex, standard cryptography hashes/Ed25519, BLAS vectors/matrices, native `fs_watch`, and `proc_spawn` (including PTY + `proc_resize`).
 - **Zero Core Dependencies:** The core interpreter, bytecode VM, compiler frontend, and Rust embedding crate (`spid3r_lang::embed`) build cleanly with `--no-default-features` and nothing else.
 
 ---
@@ -136,7 +136,7 @@ spid3r build hello.matrix # compile native AOT executable (requires LLVM 23)
 
 Scripts start immediately on the **Tier-0** decoded VM with zero LLVM startup delay. When hot functions or loops cross threshold under default `--jit=auto` (or immediately under `--jit=eager`) and pass zero-LLVM eligibility preflight, Spid3r compiles verified in-memory bytecode chunks asynchronously on a background thread via delay-loaded **LLVM 23 ORC v2 LLJIT** (`default<O1>`, `64 MiB` cache cap with LRU `LLVMOrcResourceTracker` eviction, checked integer overflow IR, guarded dense `VecStorage::Int/Float` & ASCII string Loop-OSR, and speculative monomorphic leaf inlining). Any overflow, division-by-zero, type-guard miss, or budget/timeout safepoint deoptimizes cleanly via `JitDeoptPoint` back to Tier-0 — automatically disabled under `--sandbox`, `--debug`, `--prof`, `--coverage`, `--no-opt`, or `wasm32`.
 
-> **Self-Hosting Compiler:** Stage 1→2→3 self-hosted compiler (`spid3r-self` in [selfhost/](selfhost/)) drives `build`, `check`, `compile`, and artifact verification against the SHA-256-pinned `spid3r_lang` runtime (`147` C-ABI exports + `310` natives — [docs/selfhost/README.md](docs/selfhost/README.md)).
+> **Self-Hosting Compiler:** Stage 1→2→3 self-hosted compiler (`spid3r-self` in [selfhost/](selfhost/)) drives `build`, `check`, `compile`, and artifact verification against the SHA-256-pinned `spid3r_lang` runtime (`147` C-ABI exports + `320` natives — [docs/selfhost/README.md](docs/selfhost/README.md)).
 
 ---
 

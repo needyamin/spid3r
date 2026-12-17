@@ -14,7 +14,14 @@
 //!
 //! Search order for the shared library: `SPID3R_SQLITE_PATH` (or the
 //! `paths.sqlite_path` ini key), then the
-//! running executable's directory, then the OS default search paths. A failed
+//! running executable's directory (walking up to the filesystem root), then
+//! `%LOCALAPPDATA%\Programs\Spid3r`, then absolute system library directories
+//! (never a bare name or CWD-relative lookup). The library path is **trusted
+//! input**: whoever can write to it runs code in this process. As defence in
+//! depth the loaded library must export the SQLite 3.x entry points
+//! (`sqlite3_libversion_number` must report 3.x), and setting the
+//! `SPID3R_SQLITE_SHA256` environment variable to a 64-character hex digest
+//! pins the exact library file (a mismatch skips the candidate). A failed
 //! load produces a catchable error that names every location tried.
 //!
 //! Thread safety: every access to the connection is serialized behind the
@@ -61,6 +68,8 @@ pub struct SqliteApi {
     pub errmsg: unsafe extern "C" fn(*mut c_void) -> *const u8,
     pub changes: unsafe extern "C" fn(*mut c_void) -> i32,
     pub last_insert_rowid: unsafe extern "C" fn(*mut c_void) -> i64,
+    pub libversion_number: unsafe extern "C" fn() -> i32,
+    pub libversion: unsafe extern "C" fn() -> *const std::ffi::c_char,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -216,10 +225,92 @@ fn candidate_paths() -> Vec<std::path::PathBuf> {
             }
         }
     }
-    for name in loader::library_names() {
-        out.push(std::path::PathBuf::from(name));
+    // DB-02: only absolute system directories are searched for the default
+    // library — a bare `sqlite3.dll`/`libsqlite3.so` name would let the OS
+    // loader consult the current working directory or a relative search path.
+    for dir in system_library_dirs() {
+        for name in loader::library_names() {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                out.push(cand);
+            }
+        }
     }
     out
+}
+
+/// Absolute directories where the OS ships SQLite (or where standard package
+/// managers install it). Never relative: see `candidate_paths`.
+#[cfg(not(target_arch = "wasm32"))]
+fn system_library_dirs() -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if cfg!(windows) {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        dirs.push(PathBuf::from(root).join("System32"));
+        if cfg!(target_pointer_width = "32") {
+            // 32-bit process on 64-bit Windows: Sysnative reaches the real
+            // 64-bit System32 without WOW64 redirection.
+            dirs.push(PathBuf::from("C:\\Windows\\Sysnative"));
+        }
+    } else if cfg!(target_os = "macos") {
+        for p in [
+            "/usr/lib",
+            "/usr/local/lib",
+            "/opt/homebrew/lib",
+            "/opt/local/lib",
+        ] {
+            dirs.push(PathBuf::from(p));
+        }
+    } else {
+        for p in [
+            "/usr/lib",
+            "/usr/lib64",
+            "/lib",
+            "/lib64",
+            "/usr/lib/x86_64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+            "/usr/local/lib",
+        ] {
+            dirs.push(PathBuf::from(p));
+        }
+    }
+    dirs
+}
+
+/// Optional SHA-256 pin (`SPID3R_SQLITE_SHA256`, 64 hex characters). When set,
+/// only a library whose file hash matches is loaded.
+#[cfg(not(target_arch = "wasm32"))]
+fn sqlite_sha256_pin() -> Option<String> {
+    std::env::var("SPID3R_SQLITE_SHA256")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn verify_sqlite_sha256(path: &std::path::Path, expected: &str) -> Result<(), String> {
+    let expected = expected.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("SPID3R_SQLITE_SHA256 must be a 64-character hex SHA-256 digest".to_string());
+    }
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("cannot read library for sha256 check: {}", e))?;
+    let got = crate::pkg::sha256_hex(&bytes).to_ascii_lowercase();
+    if got != expected {
+        return Err(format!(
+            "sha256 mismatch (expected {}, got {})",
+            expected, got
+        ));
+    }
+    Ok(())
+}
+
+/// SQLite 3.x reports `sqlite3_libversion_number()` as `major*1_000_000 +
+/// minor*1_000 + patch` (e.g. 3045001 for 3.45.1).
+#[cfg(not(target_arch = "wasm32"))]
+fn sqlite_version_supported(version: i32) -> bool {
+    (3_000_000..4_000_000).contains(&version)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -244,14 +335,31 @@ fn load_sqlite() -> Result<&'static SqliteApi, String> {
     let result = API.get_or_init(|| {
         let mut tried: Vec<String> = Vec::new();
         let mut handle: Option<loader::Handle> = None;
+        let mut loaded_path: Option<std::path::PathBuf> = None;
+        let pin = sqlite_sha256_pin();
         for path in candidate_paths() {
             let is_bare = path.parent().is_none_or(|p| p.as_os_str().is_empty());
             if !is_bare && !path.exists() {
                 tried.push(format!("{} (not found)", path.display()));
                 continue;
             }
+            if let Some(expected) = pin.as_deref() {
+                if path.is_file() {
+                    if let Err(e) = verify_sqlite_sha256(&path, expected) {
+                        tried.push(format!("{} ({})", path.display(), e));
+                        continue;
+                    }
+                } else {
+                    tried.push(format!(
+                        "{} (SPID3R_SQLITE_SHA256 pin requires a regular file path)",
+                        path.display()
+                    ));
+                    continue;
+                }
+            }
             match loader::open(&path) {
                 Ok(h) => {
+                    loaded_path = Some(path);
                     handle = Some(h);
                     break;
                 }
@@ -274,6 +382,10 @@ fn load_sqlite() -> Result<&'static SqliteApi, String> {
                 ))
             }
         };
+        let where_loaded = loaded_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<unknown>".to_string());
         /// Resolve one symbol and transmute it to the caller-inferred type.
         fn sym_as<T>(handle: loader::Handle, name: &str) -> Result<T, String>
         where
@@ -284,7 +396,7 @@ fn load_sqlite() -> Result<&'static SqliteApi, String> {
             // SAFETY: p is a non-null function pointer returned by dlsym/GetProcAddress matching the exact SQLite C ABI signature T.
             Ok(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&p) })
         }
-        Ok(SqliteApi {
+        let api = SqliteApi {
             initialize: sym_as(handle, "sqlite3_initialize")?,
             open_v2: sym_as(handle, "sqlite3_open_v2")?,
             close_v2: sym_as(handle, "sqlite3_close_v2")?,
@@ -307,7 +419,38 @@ fn load_sqlite() -> Result<&'static SqliteApi, String> {
             errmsg: sym_as(handle, "sqlite3_errmsg")?,
             changes: sym_as(handle, "sqlite3_changes")?,
             last_insert_rowid: sym_as(handle, "sqlite3_last_insert_rowid")?,
-        })
+            libversion_number: sym_as(handle, "sqlite3_libversion_number")?,
+            libversion: sym_as(handle, "sqlite3_libversion")?,
+        };
+        // DB-02: verify the loaded module identifies itself as SQLite 3.x
+        // before its entry points are trusted.
+        // SAFETY: libversion_number is a plain SQLite C entry point resolved from the loaded library.
+        let version = unsafe { (api.libversion_number)() };
+        if !sqlite_version_supported(version) {
+            return Err(format!(
+                "SQLite library at '{}' reports unsupported version number {} (expected SQLite 3.x)",
+                where_loaded, version
+            ));
+        }
+        // SAFETY: libversion is a plain SQLite C entry point returning a static NUL-terminated string.
+        let vptr = unsafe { (api.libversion)() };
+        if vptr.is_null() {
+            return Err(format!(
+                "SQLite library at '{}' returned a null version string",
+                where_loaded
+            ));
+        }
+        // SAFETY: vptr is non-null and NUL-terminated per the SQLite C API contract.
+        let vstr = unsafe { std::ffi::CStr::from_ptr(vptr) }
+            .to_string_lossy()
+            .into_owned();
+        if !vstr.starts_with("3.") {
+            return Err(format!(
+                "SQLite library at '{}' reports unexpected version '{}' (expected 3.x)",
+                where_loaded, vstr
+            ));
+        }
+        Ok(api)
     });
     let api = result.as_ref().map_err(|e| e.clone())?;
     // Explicit global initialization before the first open. sqlite3_open
@@ -512,108 +655,128 @@ fn resolve_sql_path_token(tok: &SqlTok, params: &[Value]) -> Result<String, Stri
 fn policy_check_sql_with_checker(
     sql_text: &str,
     params: &[Value],
-    checker: impl FnOnce(&str) -> Result<(), String>,
+    checker: impl Fn(&str) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut toks = tokenize_sql(sql_text)?;
-    while matches!(toks.last(), Some(SqlTok::Other(';'))) {
-        toks.pop();
-    }
-    let Some(SqlTok::Word(first)) = toks.first() else {
-        return Ok(());
-    };
-    let path = match first.as_str() {
-        // `ATTACH [DATABASE] <path> AS <schema>`: only a simple literal or `?`
-        // parameter is permitted under basedir so expressions (`||`, `char()`,
-        // subqueries, `[brackets]`) cannot smuggle an unchecked path past the
-        // allowlist.
-        "attach" => {
-            let idx = if matches!(toks.get(1), Some(SqlTok::Word(w)) if w == "database") {
-                2
-            } else {
-                1
-            };
-            let rest = &toks[idx..];
-            if rest.len() != 3
-                || !matches!(&rest[1], SqlTok::Word(w) if w == "as")
-                || !matches!(&rest[2], SqlTok::Word(_) | SqlTok::Str(_))
-            {
-                return Err(
+    // DB-01: structural scan instead of a first-token check. Every ATTACH /
+    // VACUUM ... INTO / file-redirecting PRAGMA is found wherever it appears
+    // in the statement stream (after WITH, EXPLAIN, inside multi-statement
+    // text), outside string literals and comments (the tokenizer strips both).
+    let toks = tokenize_sql(sql_text)?;
+    let mut paths: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < toks.len() {
+        let word = match &toks[i] {
+            SqlTok::Word(w) => Some(w.as_str()),
+            _ => None,
+        };
+        match word {
+            Some("attach") => {
+                let mut j = i + 1;
+                if matches!(toks.get(j), Some(SqlTok::Word(w)) if w == "database") {
+                    j += 1;
+                }
+                let path_tok = toks.get(j).ok_or_else(|| {
                     "ATTACH under security.basedir requires a simple string literal or positional ? parameter"
-                        .to_string(),
-                );
+                        .to_string()
+                })?;
+                let rest = &toks[j + 1..];
+                if rest.len() < 2
+                    || !matches!(&rest[0], SqlTok::Word(w) if w == "as")
+                    || !matches!(&rest[1], SqlTok::Word(_) | SqlTok::Str(_))
+                {
+                    return Err(
+                        "ATTACH under security.basedir requires a simple string literal or positional ? parameter"
+                            .to_string(),
+                    );
+                }
+                paths.push(resolve_sql_path_token(path_tok, params)?);
+                i = j + 2;
+                continue;
             }
-            Some(resolve_sql_path_token(&rest[0], params)?)
-        }
-        // `VACUUM [<schema>]` (in-place, no new file) vs `VACUUM [<schema>] INTO <path>`.
-        "vacuum" => {
-            if toks.len() == 1
-                || (toks.len() == 2 && matches!(&toks[1], SqlTok::Word(w) if w != "into")
-                    || (toks.len() == 2 && matches!(&toks[1], SqlTok::Str(_))))
-            {
-                None
-            } else if toks.len() == 3 && matches!(&toks[1], SqlTok::Word(w) if w == "into") {
-                Some(resolve_sql_path_token(&toks[2], params)?)
-            } else if toks.len() == 4
-                && matches!(&toks[1], SqlTok::Word(_) | SqlTok::Str(_))
-                && matches!(&toks[2], SqlTok::Word(w) if w == "into")
-            {
-                Some(resolve_sql_path_token(&toks[3], params)?)
-            } else {
-                return Err(
-                    "VACUUM INTO under security.basedir requires a simple string literal or positional ? parameter"
-                        .to_string(),
-                );
+            Some("vacuum") => {
+                // `VACUUM [<schema>] INTO <path>`: look ahead within the
+                // statement for INTO (stopping at ';').
+                let mut j = i + 1;
+                let mut into_at = None;
+                while j < toks.len() && j <= i + 3 {
+                    if matches!(&toks[j], SqlTok::Other(';')) {
+                        break;
+                    }
+                    if matches!(&toks[j], SqlTok::Word(w) if w == "into") {
+                        into_at = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(k) = into_at {
+                    let path_tok = toks.get(k + 1).ok_or_else(|| {
+                        "VACUUM INTO under security.basedir requires a simple string literal or positional ? parameter"
+                            .to_string()
+                    })?;
+                    paths.push(resolve_sql_path_token(path_tok, params)?);
+                    i = k + 1;
+                    continue;
+                }
             }
-        }
-        // `PRAGMA temp_store_directory` / `data_store_directory` redirect
-        // SQLite temp/data files outside basedir. Check both bare and quoted
-        // identifier tokens case-insensitively so `PRAGMA "temp_store_directory"`
-        // cannot bypass the filter.
-        "pragma" => {
-            let redirects_dir = toks[1..].iter().any(|t| {
-                matches!(
-                    t,
-                    SqlTok::Word(w) | SqlTok::Str(w)
+            Some("pragma") => {
+                let mut j = i + 1;
+                while j < toks.len() && !matches!(toks[j], SqlTok::Other(';')) {
+                    if let SqlTok::Word(w) | SqlTok::Str(w) = &toks[j] {
                         if w.eq_ignore_ascii_case("temp_store_directory")
                             || w.eq_ignore_ascii_case("data_store_directory")
-                )
-            });
-            if redirects_dir {
-                return Err(
-                    "PRAGMA temp_store_directory/data_store_directory is denied under security.basedir"
-                        .to_string(),
-                );
+                        {
+                            return Err(
+                                "PRAGMA temp_store_directory/data_store_directory is denied under security.basedir"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    j += 1;
+                }
             }
-            None
+            _ => {}
         }
-        _ => None,
-    };
-    let Some(path) = path else {
-        return Ok(());
-    };
-    if path == ":memory:" {
-        return Ok(());
+        i += 1;
     }
-    let trimmed = path.trim_start();
-    if trimmed
-        .as_bytes()
-        .get(..5)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:"))
-    {
-        return Err(
-            "SQLite URI filenames ('file:...') are denied under security.basedir".to_string(),
-        );
+    for path in paths {
+        if path == ":memory:" {
+            continue;
+        }
+        let trimmed = path.trim_start();
+        if trimmed
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:"))
+        {
+            return Err(
+                "SQLite URI filenames ('file:...') are denied under security.basedir".to_string(),
+            );
+        }
+        checker(&path)?;
     }
-    checker(&path)
+    Ok(())
 }
 
-/// SEC-F1: enforce `security.basedir` on SQL statements that open or create
-/// database files (`ATTACH`, `VACUUM INTO`, directory-redirecting `PRAGMA`).
-/// Inert when no basedir policy is armed.
+/// SEC-F1 / DB-01: enforce the path policy on SQL statements that open or
+/// create database files (`ATTACH`, `VACUUM INTO`, directory-redirecting
+/// `PRAGMA`). Enforced whenever `security.basedir` is active *or* filesystem
+/// access is denied (`--sandbox` / `security.deny_filesystem`).
 #[cfg(not(target_arch = "wasm32"))]
 fn policy_check_sql_file_paths(sql_text: &str, params: &[Value]) -> Result<(), String> {
-    if !crate::stdlib::fs_policy::basedir_active(crate::stdlib::fs_policy::policy()) {
+    let (basedir_on, denied) = {
+        let pol = crate::stdlib::fs_policy::policy();
+        (
+            crate::stdlib::fs_policy::basedir_active(&pol),
+            crate::stdlib::sandbox_armed() || pol.deny_filesystem,
+        )
+    };
+    if !basedir_on && !denied {
         return Ok(());
+    }
+    if denied {
+        return policy_check_sql_with_checker(sql_text, params, |p| {
+            Err(format!("path outside basedir: {}", p))
+        });
     }
     policy_check_sql_with_checker(sql_text, params, crate::stdlib::fs_policy::check_path)
 }
@@ -998,6 +1161,56 @@ pub fn native_defs() -> Vec<crate::stdlib::NativeDef> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_library_candidates_are_absolute_system_paths() {
+        let dirs = system_library_dirs();
+        assert!(!dirs.is_empty());
+        for dir in &dirs {
+            assert!(
+                dir.is_absolute(),
+                "system library dir must be absolute: {}",
+                dir.display()
+            );
+        }
+        let has_override = std::env::var("SPID3R_SQLITE_PATH")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+            || crate::config::get("paths.sqlite_path").is_some_and(|v| !v.trim().is_empty());
+        if !has_override {
+            for path in candidate_paths() {
+                assert!(
+                    path.is_absolute(),
+                    "candidate must be absolute (no bare/CWD lookup): {}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sha256_pin_accepts_matching_library_and_rejects_tampering() {
+        let path =
+            std::env::temp_dir().join(format!("spid3r_sqlite_pin_{}.bin", std::process::id()));
+        std::fs::write(&path, b"not really sqlite").unwrap();
+        let good = crate::pkg::sha256_hex(b"not really sqlite");
+        assert!(verify_sqlite_sha256(&path, &good).is_ok());
+        assert!(verify_sqlite_sha256(&path, &good.to_ascii_uppercase()).is_ok());
+        let err = verify_sqlite_sha256(&path, &"0".repeat(64)).unwrap_err();
+        assert!(err.contains("sha256 mismatch"), "unexpected: {}", err);
+        let err = verify_sqlite_sha256(&path, "abc").unwrap_err();
+        assert!(err.contains("64-character"), "unexpected: {}", err);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sqlite_version_gate_accepts_only_3x() {
+        assert!(sqlite_version_supported(3_045_001));
+        assert!(sqlite_version_supported(3_000_000));
+        assert!(!sqlite_version_supported(2_999_999));
+        assert!(!sqlite_version_supported(4_000_000));
+        assert!(!sqlite_version_supported(0));
+    }
 
     #[test]
     fn identical_legacy_and_configured_sqlite_paths_are_not_duplicated() {

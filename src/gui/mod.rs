@@ -1004,7 +1004,10 @@ const GUI_NATIVES: &[(&str, GuiNative)] = &[
 ];
 
 /// Privileged OS desktop controls that are hard-denied under `--sandbox`
-/// (and under `security.deny_filesystem` / `security.deny_process` as applicable).
+/// (and under `security.deny_filesystem` / `security.deny_process` as
+/// applicable). This list is a subset of `crate::embed::Capability::Gui`
+/// (audit GUI-02); `gui_icon` is the ninth `Capability::Gui` native and is
+/// guarded by `security.basedir` + the filesystem deny flag.
 const PRIVILEGED_GUI_OS_NATIVES: &[&str] = &[
     "gui_clipboard_read",
     "gui_clipboard_write",
@@ -1022,6 +1025,14 @@ const PRIVILEGED_GUI_OS_NATIVES: &[&str] = &[
 /// SEC-F3 (audit fix): all GUI natives flow through `apply_policy_to_defs`,
 /// honoring `security.disable_natives`, pin failures, `security.deny_filesystem`,
 /// `--sandbox`, and `security.basedir` on file/icon natives.
+///
+/// GUI-02: `apply_policy_to_defs` also applies `Capability::Gui` stubs for the
+/// sandbox / `security.deny_filesystem` / `security.deny_process` cases, and
+/// this function additionally honors `bridge::is_explicit_sandbox()` (the
+/// `spid3r gui --sandbox` / dry-run marker) for the 8 OS desktop controls.
+/// Window-control natives (`gui_title`, `gui_size`, …) and `gui_blob_*` act
+/// only on the app's own window and in-memory blob table, so they stay
+/// available under `--sandbox` to let a sandboxed GUI render.
 fn gui_policy_defs() -> Vec<crate::stdlib::NativeDef> {
     let mut defs: Vec<crate::stdlib::NativeDef> = GUI_NATIVES
         .iter()
@@ -2177,6 +2188,55 @@ mod tests {
             crate::stdlib::GUI_NATIVE_NAMES,
             "GUI_NATIVES and crate::stdlib::GUI_NATIVE_NAMES must stay in 1:1 sync"
         );
+    }
+
+    /// GUI-02: the capability/deny table (`Capability::Gui`) must cover every
+    /// privileged OS control plus the disk-reading `gui_icon`, and
+    /// `Engine::deny(Capability::Gui)` must block them.
+    #[test]
+    fn gui_capability_covers_privileged_os_controls_and_icon() {
+        use crate::embed::Capability;
+        let gui_caps = Capability::Gui.natives();
+        for name in PRIVILEGED_GUI_OS_NATIVES {
+            assert!(
+                gui_caps.contains(name),
+                "Capability::Gui must cover privileged GUI native '{}'",
+                name
+            );
+        }
+        assert!(
+            gui_caps.contains(&"gui_icon"),
+            "Capability::Gui must cover gui_icon (reads a disk path)"
+        );
+        // Every name in the capability table is a real GUI native.
+        for name in gui_caps {
+            assert!(
+                crate::stdlib::GUI_NATIVE_NAMES.contains(name),
+                "Capability::Gui lists '{}' which is not a GUI native",
+                name
+            );
+        }
+        // Engine::deny(Capability::Gui) turns each into a catchable denial.
+        let engine = crate::embed::Engine::new().deny(Capability::Gui);
+        let out = engine
+            .run(
+                "gui_cap_denied",
+                r#"fn main() {
+                    try { gui_open_url("https://example.com"); println("open_url allowed"); }
+                    catch e { println("denied"); }
+                    try { gui_clipboard_read(); println("clipboard allowed"); }
+                    catch e { println("denied"); }
+                    return 0;
+                }"#,
+            )
+            .expect("script runs");
+        assert_eq!(out.exit_code, 0);
+        assert!(
+            !out.output.contains("allowed"),
+            "Capability::Gui denial must block privileged GUI natives: {}",
+            out.output
+        );
+        assert_eq!(out.output.matches("denied").count(), 2, "{}", out.output);
     }
 
     #[test]

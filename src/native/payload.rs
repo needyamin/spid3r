@@ -29,6 +29,14 @@
 //! the binary, so anyone willing to dump process memory recovers the source.
 //! It only stops the source from showing up in `strings` output or a text
 //! editor, which is what "no readable source" realistically buys.
+//!
+//! A v2 signature is verified against the key embedded in the same trailer, so
+//! by itself it proves only integrity (the payload is internally consistent),
+//! never publisher identity. Authenticity requires a trust pin
+//! (`SPID3R_PAYLOAD_TRUST_PK`, or `trust_pks` passed to
+//! [`read_filtered_with_trust_pks`]); without one, signed v2 payloads are
+//! refused unless `SPID3R_PAYLOAD_ALLOW_UNPINNED=1` opts into integrity-only
+//! mode (PKG-01).
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -435,21 +443,56 @@ pub fn read(exe: &Path) -> Result<Option<Vec<Entry>>, String> {
 ///
 /// The body is parsed in full (so a malformed payload is still reported) but
 /// only the kept entries are copied.
+///
+/// A v2 payload carries its own public key, so an unpinned signature proves
+/// integrity only — never publisher identity (PKG-01). With no trust pin
+/// configured, a signed v2 payload is refused unless the operator explicitly
+/// opts in to integrity-only mode with `SPID3R_PAYLOAD_ALLOW_UNPINNED=1`
+/// (local development / self-signed bundles). Unsigned v1 payloads keep
+/// working when no pin is configured.
 pub fn read_filtered(
     exe: &Path,
     keep: impl Fn(&str) -> bool,
 ) -> Result<Option<Vec<Entry>>, String> {
     let trust_pks = parse_trust_pks_from_env()?;
-    read_filtered_with_trust_pks(exe, keep, &trust_pks)
+    let allow_unpinned_signed = std::env::var("SPID3R_PAYLOAD_ALLOW_UNPINNED")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    read_filtered_policy(exe, keep, &trust_pks, allow_unpinned_signed)
 }
 
 /// Read the payload with an explicit list of trusted Ed25519 public keys.
 /// When `trust_pks` is non-empty, unsigned v1 payloads and v2 payloads signed
 /// by any unlisted key are rejected fail-closed.
+///
+/// When `trust_pks` is empty this is equivalent to
+/// `read_filtered_policy(exe, keep, &[], false)`: unsigned v1 payloads are
+/// accepted, but an unpinned signed v2 payload is refused because its embedded
+/// key is not an authentication anchor (PKG-01). Use [`read_filtered_policy`]
+/// with `allow_unpinned_signed = true` to accept self-signed v2 payloads in
+/// integrity-only mode.
 pub fn read_filtered_with_trust_pks(
     exe: &Path,
     keep: impl Fn(&str) -> bool,
     trust_pks: &[[u8; 32]],
+) -> Result<Option<Vec<Entry>>, String> {
+    read_filtered_policy(exe, keep, trust_pks, false)
+}
+
+/// Core payload reader.
+///
+/// * `trust_pks` non-empty — payload must be a v2 signature by one of these
+///   keys; unsigned v1 and unlisted signers fail closed.
+/// * `trust_pks` empty + `allow_unpinned_signed == false` — unsigned v1 is
+///   accepted (dev mode), a signed v2 payload is refused (no trust anchor).
+/// * `trust_pks` empty + `allow_unpinned_signed == true` — unsigned v1 and
+///   self-signed v2 are accepted; the v2 signature is still verified so
+///   corrupted payloads are rejected, but it only proves integrity.
+pub fn read_filtered_policy(
+    exe: &Path,
+    keep: impl Fn(&str) -> bool,
+    trust_pks: &[[u8; 32]],
+    allow_unpinned_signed: bool,
 ) -> Result<Option<Vec<Entry>>, String> {
     let Some(range) = body_range(exe)? else {
         return Ok(None);
@@ -475,7 +518,17 @@ pub fn read_filtered_with_trust_pks(
 
     match range.auth {
         Some((pk, sig)) => {
-            if !trust_pks.is_empty() && !trust_pks.iter().any(|t| t == &pk) {
+            if trust_pks.is_empty() {
+                if !allow_unpinned_signed {
+                    return Err(format!(
+                        "payload of '{}' is signed by {} but no trust pin is configured; \
+                         set SPID3R_PAYLOAD_TRUST_PK to the expected Ed25519 public key \
+                         (or SPID3R_PAYLOAD_ALLOW_UNPINNED=1 for an integrity-only local run)",
+                        exe.display(),
+                        crate::pkg::sha256::hex_encode(&pk)
+                    ));
+                }
+            } else if !trust_pks.iter().any(|t| t == &pk) {
                 return Err(format!(
                     "payload of '{}' is signed by untrusted Ed25519 key {}",
                     exe.display(),
@@ -692,13 +745,20 @@ mod tests {
             .expect_err("unsigned v1 must be refused when trust_pks is non-empty");
         assert!(err_v1.contains("unsigned v1"), "{err_v1}");
 
-        // 2. Replace with signed v2; round-trips with empty trust_pks and matching trust_pk.
+        // 2. Replace with signed v2. PKG-01: an unpinned signed payload is
+        //    refused because its embedded key is not a trust anchor; it only
+        //    runs with a matching trust pin or an explicit integrity-only
+        //    opt-in.
         let pk = append_signed(&exe, &sample(), &seed).unwrap();
+        let err_unpinned = read_filtered_with_trust_pks(&exe, |_| true, &[])
+            .expect_err("unpinned signed v2 payload must be refused");
+        assert!(err_unpinned.contains("no trust pin"), "{err_unpinned}");
         assert_eq!(
-            read_filtered_with_trust_pks(&exe, |_| true, &[])
+            read_filtered_policy(&exe, |_| true, &[], true)
                 .unwrap()
                 .unwrap(),
-            sample()
+            sample(),
+            "explicit integrity-only opt-in still runs self-signed payloads"
         );
         assert_eq!(
             read_filtered_with_trust_pks(&exe, |_| true, &[pk])
@@ -716,7 +776,7 @@ mod tests {
         let mut raw = std::fs::read(&exe).unwrap();
         raw[5] ^= 0x01;
         std::fs::write(&exe, &raw).unwrap();
-        let err_tamper = read_filtered_with_trust_pks(&exe, |_| true, &[])
+        let err_tamper = read_filtered_with_trust_pks(&exe, |_| true, &[pk])
             .expect_err("tampered v2 payload must fail signature verification");
         assert!(
             err_tamper.contains("Ed25519 signature verification"),

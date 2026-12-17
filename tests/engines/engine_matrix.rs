@@ -1074,11 +1074,11 @@ fn main() {
 "#,
         // Covers the fused true/false branches, a non-Int constant (so
         // values_equal's cross-type rules still apply), a Float RHS in the
-        // Mul pattern, and i64::MIN % -1 where checked_rem returns None and
-        // the generic wrapping_rem result (0) must survive.
-        out: "DIV\nNOT\nNOSTR\n2\n0",
-        code: 0,
-        err: None,
+        // Mul pattern, and i64::MIN % -1 where checked_rem returns None so the
+        // fused path falls through to the generic overflow error (VM-07).
+        out: "DIV\nNOT\nNOSTR\n2",
+        code: 1,
+        err: Some("error[runtime]: integer overflow: -9223372036854775808 % -1"),
         aot: false,
     },
     Case {
@@ -1151,18 +1151,18 @@ fn main() {
         // Covers cached (0..=1023) and uncached small-int spellings, negative
         // remainders, an int outside the cache, a Float local (must fall
         // through to the generic `string` native), and i64::MIN % -1 where
-        // checked_rem is None so the generic wrapping_rem result survives.
+        // checked_rem is None so the fused path falls through to the generic
+        // overflow error (VM-07).
         out: concat!(
             "k0\nv0\n",
             "k63\nv63\n",
             "k0\nv64\n",
             "k-1\nv-1\n",
             "n1234567890123\n",
-            "f1.5\n",
-            "m0",
+            "f1.5",
         ),
-        code: 0,
-        err: None,
+        code: 1,
+        err: Some("error[runtime]: integer overflow: -9223372036854775808 % -1"),
         aot: false,
     },
     Case {

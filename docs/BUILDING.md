@@ -257,6 +257,14 @@ wins over the embedded table, which is what lets a project pin a patched
 `stdlib/semver.matrix`; the embedded table is the last resort that makes a
 single-file app work on a machine with no `stdlib/` at all.
 
+Because a disk copy of a shipped stdlib name wins, the resolver prints a
+one-line stderr warning the first time such an override is resolved:
+`warning: module '<name>' resolved to <path> (shadows the shipped stdlib)`.
+Imports that resolve to the shipped `stdlib/` itself or to the embedded table
+stay silent, so a project-local `stdlib/` or `SPID3R_PATH` entry cannot
+silently replace `http`/`web`/`json` without the operator seeing which path
+won.
+
 The resolved path is canonicalized, so two spellings of the same file
 (`import "lib/util"` and `import "./lib/util"`) are one module instance whose
 top-level body runs once — including in a diamond, where two importers both

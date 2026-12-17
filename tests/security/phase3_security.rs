@@ -500,7 +500,7 @@ fn disable_natives_ignores_unknown_names_with_a_note() {
         &["config", "validate"],
     );
     assert!(
-        v_err.contains("unknown native 'no_such_native'"),
+        v_err.contains("unknown native or pattern 'no_such_native'"),
         "validate must note the unknown name: {}",
         v_err
     );

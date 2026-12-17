@@ -862,11 +862,11 @@ pub fn normalize_lists(
         if name.is_empty() || !seen.insert(name.to_string()) {
             continue;
         }
-        if crate::stdlib::is_known_builtin_name(name) {
+        if crate::stdlib::fs_policy::valid_disable_pattern(name) {
             kept.push(name.to_string());
         } else {
             notes.push(format!(
-                "security.disable_natives: unknown native '{}' (ignored)",
+                "security.disable_natives: unknown native or pattern '{}' (ignored)",
                 name
             ));
         }

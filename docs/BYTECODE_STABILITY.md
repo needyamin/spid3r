@@ -95,6 +95,21 @@ supported version.
 2. Determinism: identical source + options ⇒ byte-identical artifact (span
    tables included). Reproducible builds depend on this; a test asserts it.
 
+## Security note: `.matrixc` is executable code (`VM-02`)
+
+A `.matrixc` artifact is **not** passive data. Loading one runs attacker-
+controlled bytecode with the same host capabilities as `spid3r run` on source
+(all builtin natives, filesystem, network, process access). The v3 container
+SHA-256 checksum is an integrity check against corruption and accidental
+tampering only: anyone can recompute it over modified bytes, so it is **not**
+a signature and does not identify the producer. Run artifacts from untrusted
+sources with `--untrusted` (sandbox + step budget + call-depth limit) or
+`--sandbox`, and remember those are capability filters, not OS-level
+confinement (`docs/SECURITY.md`, `FS-03`). `spid3r exec` / `spvm` emit a
+one-line stderr note when a bytecode file is started without either flag.
+Authenticity (a real signature over the payload) is a future direction, not a
+current property.
+
 ## Status today
 
 - Current format version: **2** (2026-10-22 — v2 added trailing constant

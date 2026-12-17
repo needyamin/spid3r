@@ -54,6 +54,15 @@ pub struct Image {
     pub data: Vec<u8>,
 }
 
+/// Bytes needed for `rows` scanlines of `cols` pixels, each `bpp` bytes plus
+/// one filter byte. Checked so a malformed header cannot wrap the size.
+fn png_scanline_bytes(rows: usize, cols: usize, bpp: usize) -> Result<usize, String> {
+    cols.checked_mul(bpp)
+        .and_then(|v| v.checked_add(1))
+        .and_then(|row| rows.checked_mul(row))
+        .ok_or_else(|| "png: scanline size overflow".to_string())
+}
+
 pub fn png_decode(bytes: &[u8]) -> Result<Image, String> {
     if bytes.len() < 8 || bytes[..8] != PNG_SIG {
         return Err("png: not a PNG file (bad signature)".to_string());
@@ -155,7 +164,7 @@ pub fn png_decode(bytes: &[u8]) -> Result<Image, String> {
     // twice the 8-bit size (this used to be sized for 8 bits and panicked).
     let mut pixels = vec![0u8; total];
     if interlace == 0 {
-        let need = height * (1 + width * bpp);
+        let need = png_scanline_bytes(height, width, bpp)?;
         if raw.len() < need {
             return Err("png: image data is shorter than the header says".to_string());
         }
@@ -197,8 +206,8 @@ pub fn png_decode(bytes: &[u8]) -> Result<Image, String> {
             if pw == 0 || ph == 0 {
                 continue;
             }
-            let need = ph * (1 + pw * bpp);
-            if off + need > raw.len() {
+            let need = png_scanline_bytes(ph, pw, bpp)?;
+            if off.checked_add(need).is_none_or(|end| end > raw.len()) {
                 return Err("png: interlaced data is truncated".to_string());
             }
             unfilter_pass(
@@ -228,7 +237,14 @@ pub fn png_decode(bytes: &[u8]) -> Result<Image, String> {
         }
         let has_alpha = !trns.is_empty();
         let out_channels = if has_alpha { 4 } else { 3 };
-        out.reserve(width * height * out_channels);
+        let out_len = width
+            .checked_mul(height)
+            .and_then(|v| v.checked_mul(out_channels))
+            .ok_or("png: image dimensions are implausible")?;
+        if out_len > MAX_PIXEL_BYTES {
+            return Err("png: image is too large to decode".to_string());
+        }
+        out.reserve(out_len);
         for &idx in pixels.iter() {
             let entry = palette
                 .get(idx as usize)
@@ -389,7 +405,7 @@ pub fn wav_decode(bytes: &[u8]) -> Result<Wav, String> {
     let mut pos = 12usize;
     let mut fmt: Option<(u16, u16, u32, u16)> = None; // channels, bits, rate, format
     let mut data: Option<Vec<u8>> = None;
-    while pos + 8 <= bytes.len() {
+    while pos.checked_add(8).is_some_and(|end| end <= bytes.len()) {
         let id = &bytes[pos..pos + 4];
         let size = u32::from_le_bytes([
             bytes[pos + 4],
@@ -397,8 +413,13 @@ pub fn wav_decode(bytes: &[u8]) -> Result<Wav, String> {
             bytes[pos + 6],
             bytes[pos + 7],
         ]) as usize;
-        let body = pos + 8;
-        if body + size > bytes.len() {
+        let body = pos
+            .checked_add(8)
+            .ok_or_else(|| "wav: chunk header overflow".to_string())?;
+        let chunk_end = body
+            .checked_add(size)
+            .ok_or_else(|| "wav: chunk size overflow".to_string())?;
+        if chunk_end > bytes.len() {
             return Err("wav: chunk runs past the end of the file".to_string());
         }
         if id == b"fmt " {
@@ -416,9 +437,12 @@ pub fn wav_decode(bytes: &[u8]) -> Result<Wav, String> {
             let bits = u16::from_le_bytes([bytes[body + 14], bytes[body + 15]]);
             fmt = Some((channels, bits, rate, format));
         } else if id == b"data" {
-            data = Some(bytes[body..body + size].to_vec());
+            data = Some(bytes[body..chunk_end].to_vec());
         }
-        pos = body + size + (size & 1); // chunks are word-aligned
+        // Chunks are word-aligned: an odd-sized chunk is followed by a pad byte.
+        pos = chunk_end
+            .checked_add(size & 1)
+            .ok_or_else(|| "wav: chunk size overflow".to_string())?;
     }
     let (channels, bits, sample_rate, format) =
         fmt.ok_or_else(|| "wav: missing fmt chunk".to_string())?;

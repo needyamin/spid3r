@@ -50,7 +50,12 @@ impl SymInterner {
 
     #[inline]
     fn resolve(&self, id: SymId) -> &str {
-        &self.strings[id.0 as usize]
+        // SEM-02: never index unchecked — a stale/cross-interner SymId should
+        // render as a placeholder rather than panic the compiler or LSP.
+        self.strings
+            .get(id.0 as usize)
+            .map(String::as_str)
+            .unwrap_or("<unknown>")
     }
 }
 
@@ -818,6 +823,18 @@ const BUILTIN_CONSTRUCTORS: &[&str] = &[
     "err",
 ];
 
+/// Hand-maintained list of builtin function names accepted by the semantic
+/// pass. SEM-04: this must stay in lock-step with `stdlib::builtin_defs()`;
+/// `audit_native_registry_tests` asserts both directions so a newly added
+/// native cannot be missing from the checker (or linger here after removal).
+///
+/// SEM-03: names with a `__` prefix are internal implementation fast paths
+/// used by the shipped `stdlib/*.matrix` modules (`__http_text`,
+/// `__http_json`, `__http_serve_reactor`, `__http_fetch`, `__multipart_parse`,
+/// `__multipart_build`). They are not public API and every I/O-bearing one is
+/// capability-gated (listed in `embed::Capability::natives()`), so
+/// `--sandbox`, `--untrusted`, `security.deny_network` and `Engine::deny`
+/// replace them with the same sandbox stub as their public counterparts.
 const BUILTIN_FUNCTIONS: &[&str] = &[
     "print",
     "println",
@@ -975,7 +992,12 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "is_failure",
     "gc_collect",
     "gc_live_cells",
+    "gc_stats",
+    "iobuf",
+    "arena_slice",
     // networking (src/stdlib/net.rs)
+    // Internal `__`-prefixed fast paths live here too; see the doc comment on
+    // BUILTIN_FUNCTIONS (SEM-03) — they are capability-gated, not public API.
     "tcp_listen",
     "tcp_listen_opts",
     "tcp_accept",
@@ -1014,6 +1036,13 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "event_loop_unwatch",
     "tcp_recv_to_file",
     "tcp_send_file",
+    "yamring_open",
+    "yamring_submit_poll",
+    "yamring_submit_send_iobuf",
+    "yamring_submit_recv_iobuf",
+    "yamring_enter",
+    "yamring_drain_cqe",
+    "yamring_close",
     "ws_connect",
     "ws_accept",
     "ws_send",
@@ -2252,8 +2281,15 @@ impl Checker {
                             )
                         }
                     };
+                    // SEM-01: never unwrap a class lookup by name. In recovery
+                    // mode a duplicate/invalid class declaration can be absent
+                    // from `self.classes`; skip conformance for it instead of
+                    // panicking the compiler (and taking down the LSP).
+                    let Some(cls_info) = self.classes.get(&c.name) else {
+                        continue;
+                    };
                     for (mname, (arity, iface_ret)) in methods {
-                        match self.classes.get(&c.name).unwrap().methods.get(mname) {
+                        match cls_info.methods.get(mname) {
                             Some(mi) => {
                                 if mi.vis != Vis::Public {
                                     return Err(self.err(
@@ -8210,5 +8246,117 @@ fn main() {
             check(&prog, true)
                 .unwrap_or_else(|e| panic!("{label} failed unexpectedly: {}", e.message));
         }
+    }
+}
+
+/// SEM-04 / SEM-03 cross-checks between the three hand-maintained native
+/// lists: the semantic allowlist, the runtime registry, and the capability
+/// groups.
+#[cfg(test)]
+mod audit_native_registry_tests {
+    use super::{BUILTIN_CONSTRUCTORS, BUILTIN_FUNCTIONS};
+    use std::collections::BTreeSet;
+
+    fn runtime_names() -> BTreeSet<&'static str> {
+        crate::stdlib::builtin_defs()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    #[test]
+    fn semantic_allowlist_matches_runtime_native_registry() {
+        let runtime = runtime_names();
+        let allow: BTreeSet<&'static str> = BUILTIN_CONSTRUCTORS
+            .iter()
+            .chain(BUILTIN_FUNCTIONS.iter())
+            .copied()
+            .collect();
+        let missing: Vec<_> = runtime.difference(&allow).copied().collect();
+        assert!(
+            missing.is_empty(),
+            "runtime natives missing from semantic allowlist: {:?}",
+            missing
+        );
+        // The allowlist is intentionally a superset: `BUILTIN_CONSTRUCTORS`
+        // are value/opcode constructors rather than registry natives, and the
+        // YamOS kernel intrinsics are lowered directly by the AOT backend
+        // (`native/ir.rs`) without a runtime `native_defs()` entry.
+        const AOT_ONLY: &[&str] = &[
+            "cpu_pause",
+            "memory_barrier",
+            "mmio_read8",
+            "mmio_read16",
+            "mmio_read32",
+            "mmio_read64",
+            "mmio_write8",
+            "mmio_write16",
+            "mmio_write32",
+            "mmio_write64",
+            "port_in8",
+            "port_in16",
+            "port_in32",
+            "port_out8",
+            "port_out16",
+            "port_out32",
+            "rdmsr",
+            "wrmsr",
+        ];
+        let stale: Vec<_> = allow
+            .difference(&runtime)
+            .copied()
+            .filter(|n| !BUILTIN_CONSTRUCTORS.contains(n) && !AOT_ONLY.contains(n))
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "semantic allowlist names with no runtime native: {:?}",
+            stale
+        );
+    }
+
+    #[test]
+    fn every_capability_entry_exists_and_internal_io_natives_are_gated() {
+        use crate::embed::Capability;
+        let runtime = runtime_names();
+        let mut gated: BTreeSet<&'static str> = BTreeSet::new();
+        for cap in [
+            Capability::FileSystem,
+            Capability::Process,
+            Capability::Network,
+            Capability::Environment,
+        ] {
+            for &name in cap.natives() {
+                assert!(
+                    runtime.contains(name),
+                    "capability {:?} lists '{}' which is not a runtime native",
+                    cap,
+                    name
+                );
+                gated.insert(name);
+            }
+        }
+        // GUI natives live in the optional GUI native table rather than the
+        // builtin registry, so `Capability::Gui` is validated against that
+        // canonical list (audit GUI-02).
+        for &name in Capability::Gui.natives() {
+            assert!(
+                crate::stdlib::GUI_NATIVE_NAMES.contains(&name),
+                "capability Gui lists '{}' which is not a GUI native",
+                name
+            );
+        }
+        // Pure parsing/formatting internals have no I/O capability to gate;
+        // every other `__`-prefixed native must be covered by a capability.
+        let pure_internal = ["__multipart_parse", "__multipart_build"];
+        let ungated: Vec<_> = runtime
+            .iter()
+            .filter(|n| n.starts_with("__") && !pure_internal.contains(n) && !gated.contains(*n))
+            .copied()
+            .collect();
+        assert!(
+            ungated.is_empty(),
+            "internal `__` natives not covered by any capability group: {:?}",
+            ungated
+        );
     }
 }

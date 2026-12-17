@@ -2,6 +2,14 @@
 
 All notable user-visible and security-relevant changes to the Spid3r language toolchain are documented in this file.
 
+## v1.7.3 (2026-12-17)
+
+### Version Bump, Release Pipeline Portability & Security / YamOS Hardening
+- **macOS Intel Release Portability (`.github/workflows/release.yml`, `build.rs`):**
+  - Switched `x86_64-apple-darwin` release builds to prebuilt `conda-forge` `osx-64` LLVM `23.1.*` binaries via `micromamba` and embedded macOS `-Wl,-rpath` linker search paths in `build.rs`.
+- **Security Audit & YamOS Phase 5/7/8 Enhancements (Working Tree Ready):**
+  - Incorporates security/audit hardening across VM, GC, networking, serialization, filesystem confinement, and YamOS Phase 5/7/8 stdlib/runtime bindings (`stdlib/yamos.matrix`, `src/value/gc.rs`, `src/stdlib/net.rs`, `docs/SECURITY.md`, `docs/AUDIT_REPORT.md`).
+
 ## v1.7.2 (2026-12-15)
 
 ### YamGC 3.0, Tier-1 ORC JIT & Cross-Engine Optimizations, 29 Audit Fixes & Modernized Docs

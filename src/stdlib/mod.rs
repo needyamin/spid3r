@@ -190,6 +190,9 @@ pub fn core_defs() -> Vec<NativeDef> {
         ("task_count", n_task_count),
         ("gc_collect", n_gc_collect),
         ("gc_live_cells", n_gc_live_cells),
+        ("gc_stats", n_gc_stats),
+        ("iobuf", n_iobuf),
+        ("arena_slice", n_arena_slice),
         ("bytes_concat", n_bytes_concat),
         ("unix_time", n_unix_time),
         ("now_ms", n_now_ms),
@@ -401,6 +404,13 @@ pub fn stdlib_group_for_name(name: &str) -> Option<&'static str> {
         | "tcp_write_bytes"
         | "tcp_recv_to_file"
         | "tcp_send_file"
+        | "yamring_open"
+        | "yamring_submit_poll"
+        | "yamring_submit_send_iobuf"
+        | "yamring_submit_recv_iobuf"
+        | "yamring_enter"
+        | "yamring_drain_cqe"
+        | "yamring_close"
         | "dns_lookup"
         | "ws_connect"
         | "ws_accept"
@@ -564,6 +574,9 @@ pub fn is_known_builtin_name(name: &str) -> bool {
             | "is_failure"
             | "gc_collect"
             | "gc_live_cells"
+            | "gc_stats"
+            | "iobuf"
+            | "arena_slice"
             | "bytes_concat"
             | "unix_time"
             | "now_ms"
@@ -662,7 +675,7 @@ pub(crate) fn apply_policy_to_defs(
         }
     }
     if let Some(lookup) = guard_lookup {
-        if fs_policy::basedir_active(pol) {
+        if fs_policy::basedir_active(&pol) {
             for (name, func) in defs.iter_mut() {
                 if let Some(guarded) = lookup(name) {
                     *func = guarded;
@@ -672,7 +685,8 @@ pub(crate) fn apply_policy_to_defs(
     }
     if !pol.disabled_natives.is_empty() {
         for (name, func) in defs.iter_mut() {
-            if pol.disabled_natives.iter().any(|d| d == name) {
+            // SEC-08: exact names and trailing-`*` prefix patterns (`http_*`).
+            if fs_policy::native_disabled(&pol, name) {
                 *func = fs_policy::disabled_stub_fn();
             }
         }
@@ -681,9 +695,16 @@ pub(crate) fn apply_policy_to_defs(
     let deny_net = sandboxed || pol.deny_network;
     let deny_proc = sandboxed || pol.deny_process;
     let deny_env = sandboxed || pol.deny_environment;
-    if deny_fs || deny_net || deny_proc || deny_env {
+    // GUI-02: host-level GUI actions (clipboard, URL handler, dialogs,
+    // notifications, icon-from-disk) follow the same sandbox/deny policy as
+    // the filesystem/process surface. `gui_policy_defs` additionally applies
+    // `bridge::is_explicit_sandbox()` and overrides the specific stubs.
+    let deny_gui = sandboxed || pol.deny_filesystem || pol.deny_process;
+    if deny_fs || deny_net || deny_proc || deny_env || deny_gui {
         for (name, func) in defs.iter_mut() {
-            if let Some(stub) = capability_stub(name, deny_fs, deny_net, deny_proc, deny_env) {
+            if let Some(stub) =
+                capability_stub(name, deny_fs, deny_net, deny_proc, deny_env, deny_gui)
+            {
                 *func = stub;
             }
         }
@@ -714,7 +735,46 @@ pub(crate) fn resolve_builtin_native(name: &str) -> Option<Arc<NativeFn>> {
     } else {
         NORMAL_NATIVE_MAP.get_or_init(|| build_native_map(false))
     };
-    table.get(name).cloned()
+    let entry = table.get(name)?.clone();
+    // SEC-04: once `config_reload` has tightened the live policy, re-apply it
+    // on every subsequent name lookup. Already-captured native references
+    // (`let f = read_file`) keep the authority they had when resolved; the
+    // reload only gates names looked up after it.
+    if fs_policy::policy_reloaded() {
+        if let Some(func) = live_policy_override(name) {
+            return Some(Arc::new(NativeFn {
+                name: entry.name,
+                func,
+            }));
+        }
+    }
+    Some(entry)
+}
+
+/// Live-policy view of a builtin native after a `config_reload` (SEC-04).
+/// Returns `None` when the live policy leaves the name untouched.
+fn live_policy_override(name: &str) -> Option<crate::vm::NativeImpl> {
+    let pol = fs_policy::policy();
+    if fs_policy::native_disabled(&pol, name) {
+        return Some(fs_policy::disabled_stub_fn());
+    }
+    let deny_fs = sandbox_armed() || pol.deny_filesystem;
+    let deny_net = sandbox_armed() || pol.deny_network;
+    let deny_proc = sandbox_armed() || pol.deny_process;
+    let deny_env = sandbox_armed() || pol.deny_environment;
+    let deny_gui = sandbox_armed() || pol.deny_filesystem || pol.deny_process;
+    if deny_fs || deny_net || deny_proc || deny_env || deny_gui {
+        if let Some(stub) = capability_stub(name, deny_fs, deny_net, deny_proc, deny_env, deny_gui)
+        {
+            return Some(stub);
+        }
+    }
+    if fs_policy::basedir_active(&pol) {
+        if let Some(guarded) = fs_policy::guarded(name) {
+            return Some(guarded);
+        }
+    }
+    None
 }
 
 /// Whether the lazy builtin-native lookup map has been initialized yet.
@@ -2977,11 +3037,15 @@ fn n_min(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     }
     let mut best = args[0].clone();
     for v in &args[1..] {
+        // VM-05/VM-06: exact shared mixed numeric comparison; NaN is unordered
+        // and never replaces the current best.
         let better = match (&best, v) {
-            (Value::Int(a), Value::Int(b)) => *b < *a,
-            (Value::Int(a), Value::Float(b)) => *b < *a as f64,
-            (Value::Float(a), Value::Int(b)) => (*b as f64) < *a,
-            (Value::Float(a), Value::Float(b)) => *b < *a,
+            (Value::Int(_), Value::Int(_))
+            | (Value::Int(_), Value::Float(_))
+            | (Value::Float(_), Value::Int(_))
+            | (Value::Float(_), Value::Float(_)) => {
+                crate::value::cmp_numeric(&best, v) == Some(std::cmp::Ordering::Greater)
+            }
             _ => return Err("min expects numbers".to_string()),
         };
         if better {
@@ -3017,10 +3081,12 @@ fn n_max(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     let mut best = args[0].clone();
     for v in &args[1..] {
         let better = match (&best, v) {
-            (Value::Int(a), Value::Int(b)) => *b > *a,
-            (Value::Int(a), Value::Float(b)) => *b > *a as f64,
-            (Value::Float(a), Value::Int(b)) => (*b as f64) > *a,
-            (Value::Float(a), Value::Float(b)) => *b > *a,
+            (Value::Int(_), Value::Int(_))
+            | (Value::Int(_), Value::Float(_))
+            | (Value::Float(_), Value::Int(_))
+            | (Value::Float(_), Value::Float(_)) => {
+                crate::value::cmp_numeric(&best, v) == Some(std::cmp::Ordering::Less)
+            }
             _ => return Err("max expects numbers".to_string()),
         };
         if better {
@@ -3143,9 +3209,16 @@ fn n_range(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     crate::budget::check_vec_grow::<Value>(0, count)?;
     let mut out = Vec::with_capacity(count);
     let mut cur = start;
-    for _ in 0..count {
+    for i in 0..count {
         out.push(Value::Int(cur));
-        cur = cur.wrapping_add(step);
+        if i + 1 < count {
+            // VM-08: no silent wrap near i64::MAX/i64::MIN — overflow is an
+            // error like `+` (only advance while another element remains, so
+            // a range ending exactly at the bound does not overflow).
+            cur = cur
+                .checked_add(step)
+                .ok_or_else(|| format!("range: integer overflow ({} + {})", cur, step))?;
+        }
     }
     Ok(Value::List(crate::value::new_ref(
         collections::VecData::from_items(out),
@@ -3811,11 +3884,14 @@ pub(crate) fn base64_decode_str(
     alphabet: &[u8; 64],
     who: &str,
 ) -> Result<Vec<u8>, String> {
-    // Padding ('=') is accepted only as a 0/1/2-character suffix; its count
-    // is implied by the data length, so it is stripped and not validated
-    // beyond position (the RFC's canonical encoders never emit it for the
-    // URL-safe alphabet anyway).
+    // LIB-01: canonical padding only. Trailing '=' count must match the data
+    // length (`AA==`, `AAA=`, never `AA===` or `AAAA====`), padding may only
+    // appear at the end, and the unused low bits of the final quantum must be
+    // zero (so `AB==` is rejected instead of decoding to the same byte as
+    // `AA==`). Unpadded input is still accepted when its length is canonical
+    // (mod 4 != 1).
     let core = text.trim_end_matches('=');
+    let pad_count = text.len() - core.len();
     if text[..core.len()].contains('=') {
         return Err(format!("{}: misplaced '=' padding", who));
     }
@@ -3825,6 +3901,15 @@ pub(crate) fn base64_decode_str(
             who,
             core.len()
         ));
+    }
+    if pad_count > 0 {
+        let expected = (4 - (core.len() % 4)) % 4;
+        if expected == 0 || pad_count != expected {
+            return Err(format!(
+                "{}: non-canonical '=' padding ({} trailing '=', expected {})",
+                who, pad_count, expected
+            ));
+        }
     }
     let mut out = Vec::with_capacity(core.len() * 3 / 4);
     let mut acc: u32 = 0;
@@ -3845,6 +3930,12 @@ pub(crate) fn base64_decode_str(
             bits -= 8;
             out.push((acc >> bits) as u8);
         }
+    }
+    if bits > 0 && (acc & ((1u32 << bits) - 1)) != 0 {
+        return Err(format!(
+            "{}: non-canonical trailing bits in the final quantum",
+            who
+        ));
     }
     Ok(out)
 }
@@ -4015,13 +4106,31 @@ fn n_base32_decode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
             raw.len()
         ));
     }
-    let mut out = Vec::with_capacity(raw.len() / 8 * 5);
+    // LIB-01: padding must be a contiguous trailing run whose count matches
+    // the data length, and the unused low bits of the final 5-bit group must
+    // be zero.
+    let core_len = raw.iter().position(|&b| b == b'=').unwrap_or(raw.len());
+    if raw[core_len..].iter().any(|&b| b != b'=') {
+        return Err("base32_decode: '=' padding may only appear at the end".to_string());
+    }
+    let pad_count = raw.len() - core_len;
+    let expected_pad = (8 - (core_len % 8)) % 8;
+    if pad_count != expected_pad {
+        return Err(format!(
+            "base32_decode: non-canonical padding ({} trailing '=', expected {})",
+            pad_count, expected_pad
+        ));
+    }
+    if matches!(core_len % 8, 1 | 3 | 6) {
+        return Err(format!(
+            "base32_decode: invalid data length {} for a base32 quantum",
+            core_len
+        ));
+    }
+    let mut out = Vec::with_capacity(core_len / 8 * 5 + 5);
     let mut bits: u64 = 0;
     let mut nbits = 0u32;
-    for &b in raw {
-        if b == b'=' {
-            break; // padding: stop consuming
-        }
+    for &b in &raw[..core_len] {
         let v = b32_val(b)
             .ok_or_else(|| format!("base32_decode: '{}' is not a base32 character", b as char))?;
         bits = (bits << 5) | v as u64;
@@ -4030,6 +4139,9 @@ fn n_base32_decode(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
             nbits -= 8;
             out.push((bits >> nbits) as u8);
         }
+    }
+    if nbits > 0 && (bits & ((1u64 << nbits) - 1)) != 0 {
+        return Err("base32_decode: non-canonical trailing bits in the final quantum".to_string());
     }
     Ok(Value::Bytes(crate::value::new_acyclic_ref(out)))
 }
@@ -4128,8 +4240,23 @@ pub(crate) fn int_to_string_value(i: i64) -> crate::value::ThinArcStr {
 
 fn n_string(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     let v = one("string", &args)?;
-    if let Value::Int(i) = &v {
-        return Ok(Value::Str(int_to_string_value(*i)));
+    match &v {
+        Value::Int(i) => return Ok(Value::Str(int_to_string_value(*i))),
+        // VAL-01: converting Bytes to a string must not yield the debug
+        // placeholder `<bytes len=N>`. Valid UTF-8 becomes the real text;
+        // binary data must be encoded explicitly (hex/base64) instead of being
+        // silently mangled into a length string.
+        Value::Bytes(b) => {
+            let bytes = b.lock().unwrap();
+            return match std::str::from_utf8(bytes.as_slice()) {
+                Ok(s) => Ok(Value::Str(s.to_string().into())),
+                Err(_) => Err(
+                    "string(bytes): value is not valid UTF-8; use hex_encode(...) or base64_encode(...) for binary data"
+                        .to_string(),
+                ),
+            };
+        }
+        _ => {}
     }
     Ok(Value::Str(crate::value::display_value(&v).into()))
 }
@@ -4417,6 +4544,117 @@ fn n_gc_live_cells(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
     Ok(Value::Int(crate::value::gc::live_cells() as i64))
 }
 
+/// `gc_stats()` — YamGC 3.0 generational, STW, card-table, and SATB counters.
+fn n_gc_stats(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    collections::want("gc_stats", &args, 0)?;
+    let st = crate::value::gc::stats();
+    let live = crate::value::gc::live_cells();
+    let entries = vec![
+        (
+            crate::value::MapKey::Str("minor_collections".into()),
+            Value::Int(st.minor_collections as i64),
+        ),
+        (
+            crate::value::MapKey::Str("full_collections".into()),
+            Value::Int(st.full_collections as i64),
+        ),
+        (
+            crate::value::MapKey::Str("last_minor_us".into()),
+            Value::Int(st.last_minor_us as i64),
+        ),
+        (
+            crate::value::MapKey::Str("max_minor_us".into()),
+            Value::Int(st.max_minor_us as i64),
+        ),
+        (
+            crate::value::MapKey::Str("last_full_us".into()),
+            Value::Int(st.last_full_us as i64),
+        ),
+        (
+            crate::value::MapKey::Str("max_full_us".into()),
+            Value::Int(st.max_full_us as i64),
+        ),
+        (
+            crate::value::MapKey::Str("last_stw_us".into()),
+            Value::Int(st.last_stw_us as i64),
+        ),
+        (
+            crate::value::MapKey::Str("max_stw_us".into()),
+            Value::Int(st.max_stw_us as i64),
+        ),
+        (
+            crate::value::MapKey::Str("nursery_cells".into()),
+            Value::Int(st.nursery_cells as i64),
+        ),
+        (
+            crate::value::MapKey::Str("tenured_cells".into()),
+            Value::Int(st.tenured_cells as i64),
+        ),
+        (
+            crate::value::MapKey::Str("live_cells".into()),
+            Value::Int(live as i64),
+        ),
+        (
+            crate::value::MapKey::Str("dirty_cards".into()),
+            Value::Int(st.dirty_cards as i64),
+        ),
+        (
+            crate::value::MapKey::Str("total_card_marks".into()),
+            Value::Int(st.total_card_marks as i64),
+        ),
+        (
+            crate::value::MapKey::Str("concurrent_marks".into()),
+            Value::Int(st.concurrent_marks as i64),
+        ),
+        (
+            crate::value::MapKey::Str("incremental_sweeps".into()),
+            Value::Int(st.incremental_sweeps as i64),
+        ),
+    ];
+    let m = crate::value::new_acyclic_ref(collections::MapData::from_entries(entries));
+    Ok(Value::Map(m))
+}
+
+/// `iobuf(cap)` — allocate an off-heap Zero-GC `IoBuf` outside YamGC (`P5-4`).
+fn n_iobuf(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    collections::want("iobuf", &args, 1)?;
+    let cap = match args[0] {
+        Value::Int(n) if (0..=256 * 1024 * 1024).contains(&n) => n as usize,
+        Value::Int(n) => return Err(format!("iobuf: invalid capacity {}", n)),
+        ref other => {
+            return Err(format!(
+                "iobuf expects int capacity, got {}",
+                crate::value::type_name(other)
+            ))
+        }
+    };
+    let buf = crate::value::IoBufData::with_capacity(cap)?;
+    Ok(Value::IoBuf(std::sync::Arc::new(buf)))
+}
+
+/// `arena_slice(cap)` — allocate a request-scoped Zero-GC off-heap `ArenaSlice` (`P5-4`).
+fn n_arena_slice(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    collections::want("arena_slice", &args, 1)?;
+    let cap = match args[0] {
+        Value::Int(n) if (0..=256 * 1024 * 1024).contains(&n) => n as usize,
+        Value::Int(n) => return Err(format!("arena_slice: invalid capacity {}", n)),
+        ref other => {
+            return Err(format!(
+                "arena_slice expects int capacity, got {}",
+                crate::value::type_name(other)
+            ))
+        }
+    };
+    let buf = std::sync::Arc::new(crate::value::IoBufData::with_capacity(cap)?);
+    Ok(Value::ArenaSlice(std::sync::Arc::new(
+        crate::value::ArenaSliceData {
+            buf,
+            offset: 0,
+            len: cap,
+        },
+    )))
+}
+
 // ------------------------------------------------------------------ random
 
 thread_local! {
@@ -4424,9 +4662,10 @@ thread_local! {
     /// clock, a stack address and the thread id. That mix is enough to make the
     /// stream differ across runs and threads, and it is **not** OS entropy - the
     /// output function is invertible, so a few observed values reveal the rest of
-    /// the stream. This generator is for sampling, shuffling and jitter only;
-    /// anything an attacker can guess at (tokens, session ids, UUIDs) must use
-    /// `random_bytes` (src/stdlib/entropy.rs), which reads the OS CSPRNG.
+    /// the stream. This generator backs the general-purpose sampling helpers
+    /// (`random_float`/`random_normal` and the stdlib shuffle helpers) only;
+    /// `random_int` and `random_bytes` both read the OS CSPRNG
+    /// (`src/stdlib/entropy.rs`).
     static RNG: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -4453,6 +4692,13 @@ pub(crate) fn next_random() -> u64 {
         r.set(x);
         x
     })
+}
+
+/// Draw a uniformly random `u64` from the OS CSPRNG (LIB-06).
+fn secure_random_u64() -> Result<u64, String> {
+    let mut buf = [0u8; 8];
+    entropy::fill_random(&mut buf).map_err(|e| format!("random_int: {}", e))?;
+    Ok(u64::from_le_bytes(buf))
 }
 
 fn n_random_int(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
@@ -4487,10 +4733,21 @@ fn n_random_int(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     // panicked on wide ranges (e.g. the full i64 span).
     let span: u128 = ((hi as i128) - (lo as i128) + 1) as u128;
     let r: u128 = if span <= u128::from(u64::MAX) {
-        u128::from(next_random()) % span
+        let s = span as u64;
+        // LIB-06: `random_int` is CSPRNG-backed (PHP's `random_int` contract).
+        // Rejection sampling removes modulo bias: accept only values below the
+        // largest multiple of `s` that fits in a u64, so every residue occurs
+        // the same number of times.
+        let zone = u64::MAX - (u64::MAX % s);
+        loop {
+            let x = secure_random_u64()?;
+            if x < zone {
+                break u128::from(x % s);
+            }
+        }
     } else {
-        // Full i64 range: the raw 64-bit value is uniform over it.
-        u128::from(next_random())
+        // Full i64 range (2^64 values): every u64 is uniform over it.
+        u128::from(secure_random_u64()?)
     };
     Ok(Value::Int(((lo as i128) + (r as i128)) as i64))
 }
@@ -4557,34 +4814,91 @@ fn n_json_parse(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     }
 }
 
+/// FMT-01: budget-checked JSON output buffer. The active step budget is
+/// charged in 64 KiB chunks *before* bytes are appended, so a budgeted run
+/// cannot allocate a huge JSON document and only be rejected after
+/// serialization completes. The caller's existing prefix bytes (for
+/// `json_append_bytes`) are not re-charged.
+const JSON_BUDGET_CHUNK: usize = 64 * 1024;
+
+struct JsonOut<'a> {
+    buf: &'a mut Vec<u8>,
+    start_len: usize,
+    charged: usize,
+}
+
+impl<'a> JsonOut<'a> {
+    fn new(buf: &'a mut Vec<u8>) -> Self {
+        let start_len = buf.len();
+        JsonOut {
+            buf,
+            start_len,
+            charged: 0,
+        }
+    }
+
+    #[inline]
+    fn written(&self) -> usize {
+        self.buf.len().saturating_sub(self.start_len)
+    }
+
+    #[inline]
+    fn charge_for(&mut self, add: usize) -> Result<(), String> {
+        let projected = self.written().saturating_add(add);
+        if projected >= self.charged.saturating_add(JSON_BUDGET_CHUNK) {
+            let delta = projected.saturating_sub(self.charged);
+            crate::budget::charge_active_budget_bytes(delta)?;
+            self.charged = projected;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn push(&mut self, b: u8) -> Result<(), String> {
+        self.charge_for(1)?;
+        self.buf.push(b);
+        Ok(())
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, s: &[u8]) -> Result<(), String> {
+        self.charge_for(s.len())?;
+        self.buf.extend_from_slice(s);
+        Ok(())
+    }
+
+    #[inline]
+    fn reserve(&mut self, n: usize) {
+        self.buf.reserve(n);
+    }
+
+    fn finish(self) -> Result<(), String> {
+        let rem = self.written().saturating_sub(self.charged);
+        if rem >= crate::budget::BUDGET_BYTES_PER_STEP {
+            crate::budget::charge_active_budget_bytes(rem)?;
+        }
+        Ok(())
+    }
+}
+
 /// Append serialized JSON for `v` directly onto the end of `out` without
 /// clearing existing prefix bytes (used by fused HTTP JSON response writers).
 pub fn json_append_bytes(v: &Value, out: &mut Vec<u8>) -> Result<(), String> {
     let est = json_write_capacity(v);
-    crate::budget::charge_active_budget_bytes(est)?;
-    let start = out.len();
     out.reserve(est);
-    write_json(v, out, 0)?;
-    let written = out.len().saturating_sub(start);
-    let extra = written.saturating_sub(est);
-    if extra >= crate::budget::BUDGET_BYTES_PER_STEP {
-        crate::budget::charge_active_budget_bytes(extra)?;
-    }
-    Ok(())
+    let mut jout = JsonOut::new(out);
+    write_json(v, &mut jout, 0)?;
+    jout.finish()
 }
 
 /// Serialize `v` directly into caller-owned reusable byte buffer `out`.
 pub fn json_write_into_bytes(v: &Value, out: &mut Vec<u8>) -> Result<(), String> {
     let est = json_write_capacity(v);
-    crate::budget::charge_active_budget_bytes(est)?;
     out.clear();
     out.reserve(est);
-    write_json(v, out, 0)?;
-    let extra = out.len().saturating_sub(est);
-    if extra >= crate::budget::BUDGET_BYTES_PER_STEP {
-        crate::budget::charge_active_budget_bytes(extra)?;
-    }
-    Ok(())
+    let mut jout = JsonOut::new(out);
+    write_json(v, &mut jout, 0)?;
+    jout.finish()
 }
 
 /// Serialize `v` directly into a reusable thread-local `Vec<u8>` buffer and
@@ -4601,7 +4915,9 @@ pub fn json_write_arc(v: &Value) -> Result<crate::value::ThinArcStr, String> {
             res
         } else {
             let mut out = Vec::with_capacity(json_write_capacity(v));
-            write_json(v, &mut out, 0)?;
+            let mut jout = JsonOut::new(&mut out);
+            write_json(v, &mut jout, 0)?;
+            jout.finish()?;
             let s = String::from_utf8(out)
                 .map_err(|_| "json_write: invalid UTF-8 output".to_string())?;
             Ok(crate::value::ThinArcStr::from(s))
@@ -4698,20 +5014,29 @@ fn n_json_write(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         return Ok(Value::Str(json_write_arc(&args[0])?));
     }
     let est = json_write_capacity(&args[0]).saturating_mul(2);
-    crate::budget::charge_active_budget_bytes(est)?;
     let mut out = Vec::with_capacity(est);
-    write_json_pretty(&args[0], &mut out, 0, indent, allow_nan)?;
-    let extra = out.len().saturating_sub(est);
-    if extra >= crate::budget::BUDGET_BYTES_PER_STEP {
-        crate::budget::charge_active_budget_bytes(extra)?;
+    {
+        let mut jout = JsonOut::new(&mut out);
+        write_json_pretty(&args[0], &mut jout, 0, indent, allow_nan)?;
+        jout.finish()?;
     }
     let s = String::from_utf8(out).map_err(|_| "json_write: invalid UTF-8 output".to_string())?;
     Ok(Value::Str(s.into()))
 }
 
+fn push_json_indent(out: &mut JsonOut<'_>, lvl: usize, indent: usize) -> Result<(), String> {
+    if indent > 0 {
+        out.push(b'\n')?;
+        for _ in 0..(lvl * indent) {
+            out.push(b' ')?;
+        }
+    }
+    Ok(())
+}
+
 fn write_json_pretty(
     v: &Value,
-    out: &mut Vec<u8>,
+    out: &mut JsonOut<'_>,
     depth: usize,
     indent: usize,
     allow_nan: bool,
@@ -4719,23 +5044,16 @@ fn write_json_pretty(
     if depth > JSON_MAX_DEPTH {
         return Err(json_cycle_err());
     }
-    let push_indent = |out: &mut Vec<u8>, lvl: usize| {
-        if indent > 0 {
-            out.push(b'\n');
-            for _ in 0..(lvl * indent) {
-                out.push(b' ');
-            }
-        }
-    };
     match v {
-        Value::Null => out.extend_from_slice(b"null"),
-        Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
-        Value::Int(i) => push_i64_decimal(*i, out),
+        Value::Null => out.extend_from_slice(b"null")?,
+        Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" })?,
+        Value::Int(i) => push_i64_decimal(*i, out)?,
         Value::Float(f) => {
             if f.is_finite() {
-                let _ = std::io::Write::write_fmt(out, format_args!("{:?}", f));
+                let s = format!("{:?}", f);
+                out.extend_from_slice(s.as_bytes())?;
             } else if allow_nan {
-                out.extend_from_slice(b"null");
+                out.extend_from_slice(b"null")?;
             } else {
                 return Err(format!(
                     "json_write: float {} cannot be written as JSON (non-finite)",
@@ -4743,50 +5061,50 @@ fn write_json_pretty(
                 ));
             }
         }
-        Value::Str(s) => write_json_str(s, out),
+        Value::Str(s) => write_json_str(s, out)?,
         Value::List(d) | Value::VecDyn(d) => {
             let items = d.lock().unwrap().clone_items();
             if items.is_empty() {
-                out.extend_from_slice(b"[]");
+                out.extend_from_slice(b"[]")?;
                 return Ok(());
             }
-            out.push(b'[');
+            out.push(b'[')?;
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push(b',');
+                    out.push(b',')?;
                 }
-                push_indent(out, depth + 1);
+                push_json_indent(out, depth + 1, indent)?;
                 write_json_pretty(item, out, depth + 1, indent, allow_nan)?;
             }
-            push_indent(out, depth);
-            out.push(b']');
+            push_json_indent(out, depth, indent)?;
+            out.push(b']')?;
         }
         Value::Map(d) => {
             let entries = d.lock().unwrap().clone_entries();
             if entries.is_empty() {
-                out.extend_from_slice(b"{}");
+                out.extend_from_slice(b"{}")?;
                 return Ok(());
             }
-            out.push(b'{');
+            out.push(b'{')?;
             for (i, (k, val)) in entries.iter().enumerate() {
                 if i > 0 {
-                    out.push(b',');
+                    out.push(b',')?;
                 }
-                push_indent(out, depth + 1);
-                write_json_key(k, out);
+                push_json_indent(out, depth + 1, indent)?;
+                write_json_key(k, out)?;
                 if indent > 0 {
-                    out.extend_from_slice(b": ");
+                    out.extend_from_slice(b": ")?;
                 } else {
-                    out.push(b':');
+                    out.push(b':')?;
                 }
                 write_json_pretty(val, out, depth + 1, indent, allow_nan)?;
             }
-            push_indent(out, depth);
-            out.push(b'}');
+            push_json_indent(out, depth, indent)?;
+            out.push(b'}')?;
         }
         Value::Option(o) => match o {
             Some(inner) => write_json_pretty(&inner.0, out, depth + 1, indent, allow_nan)?,
-            None => out.extend_from_slice(b"null"),
+            None => out.extend_from_slice(b"null")?,
         },
         other => {
             return Err(format!(
@@ -4804,16 +5122,23 @@ pub fn json_write_text(v: &Value) -> Result<String, String> {
         if let Ok(mut buf) = cell.try_borrow_mut() {
             buf.clear();
             buf.reserve(json_write_capacity(v));
-            let res = write_json(v, &mut buf, 0).and_then(|()| {
+            let res = (|| {
+                let mut jout = JsonOut::new(&mut buf);
+                write_json(v, &mut jout, 0)?;
+                jout.finish()?;
                 std::str::from_utf8(&buf)
                     .map(str::to_string)
                     .map_err(|_| "json_write: invalid UTF-8 output".to_string())
-            });
+            })();
             cap_json_scratch(&mut buf);
             res
         } else {
             let mut out = Vec::with_capacity(json_write_capacity(v));
-            write_json(v, &mut out, 0)?;
+            {
+                let mut jout = JsonOut::new(&mut out);
+                write_json(v, &mut jout, 0)?;
+                jout.finish()?;
+            }
             String::from_utf8(out).map_err(|_| "json_write: invalid UTF-8 output".to_string())
         }
     })
@@ -6051,12 +6376,21 @@ mod json_byte_parity_tests {
     fn depth_guard_parity() {
         // Both parsers must agree at and around JSON_MAX_DEPTH (512) — the
         // exact boundary is the depth guard's business, parity is ours.
-        for n in [1usize, 100, 511, 512, 513, 600] {
-            let arr = format!("{}1{}", "[".repeat(n), "]".repeat(n));
-            parity(&arr);
-            let obj = format!("{}1{}", "{\"k\":".repeat(n), "}".repeat(n));
-            parity(&obj);
-        }
+        // Run with an 8 MiB stack so unoptimized Windows debug test threads
+        // (1 MiB default) do not overflow before hitting JSON_MAX_DEPTH.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                for n in [1usize, 100, 511, 512, 513, 600] {
+                    let arr = format!("{}1{}", "[".repeat(n), "]".repeat(n));
+                    parity(&arr);
+                    let obj = format!("{}1{}", "{\"k\":".repeat(n), "}".repeat(n));
+                    parity(&obj);
+                }
+            })
+            .expect("spawn depth_guard_parity thread")
+            .join()
+            .expect("depth_guard_parity thread panicked");
     }
 
     #[test]
@@ -6218,7 +6552,7 @@ mod json_byte_parity_tests {
             }
         }
         let all = builtin_defs();
-        assert_eq!(all.len(), 310);
+        assert_eq!(all.len(), 320);
         assert_eq!(seen.len(), all.len());
         for &(name, _) in &all {
             assert!(
@@ -6249,22 +6583,22 @@ const JSON_DIGIT_PAIRS: &[u8; 200] = b"00010203040506070809\
 
 /// Fast zero-dependency decimal i64 formatter directly into `out: &mut Vec<u8>` (Track 3 RT-4).
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn push_i64_decimal(n: i64, out: &mut Vec<u8>) {
+fn push_i64_decimal(n: i64, out: &mut JsonOut<'_>) -> Result<(), String> {
     if (0..10).contains(&n) {
-        out.push(b'0' + n as u8);
-        return;
+        out.push(b'0' + n as u8)?;
+        return Ok(());
     }
     if (10..100).contains(&n) {
         let p = (n as usize) * 2;
-        out.extend_from_slice(&JSON_DIGIT_PAIRS[p..p + 2]);
-        return;
+        out.extend_from_slice(&JSON_DIGIT_PAIRS[p..p + 2])?;
+        return Ok(());
     }
     if (100..1000).contains(&n) {
         let u = n as usize;
         let q = u / 100;
         let p = (u - q * 100) * 2;
-        out.extend_from_slice(&[b'0' + q as u8, JSON_DIGIT_PAIRS[p], JSON_DIGIT_PAIRS[p + 1]]);
-        return;
+        out.extend_from_slice(&[b'0' + q as u8, JSON_DIGIT_PAIRS[p], JSON_DIGIT_PAIRS[p + 1]])?;
+        return Ok(());
     }
     let mut buf = [0u8; 24];
     let mut pos = buf.len();
@@ -6291,36 +6625,36 @@ fn push_i64_decimal(n: i64, out: &mut Vec<u8>) {
         pos -= 1;
         buf[pos] = b'-';
     }
-    out.extend_from_slice(&buf[pos..]);
+    out.extend_from_slice(&buf[pos..])
 }
 
 /// JSON string body escaper, shared by string values and map keys (keys were
 /// previously written raw, so a key containing `"` produced invalid JSON).
 /// Uses a byte-slice scan with bulk `extend_from_slice` copies into `Vec<u8>` (Track 3 RT-4).
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn write_json_str(s: &str, out: &mut Vec<u8>) {
+fn write_json_str(s: &str, out: &mut JsonOut<'_>) -> Result<(), String> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let bytes = s.as_bytes();
     let Some(first_esc) = swar::find_json_escape_needed(bytes) else {
-        out.push(b'"');
-        out.extend_from_slice(bytes);
-        out.push(b'"');
-        return;
+        out.push(b'"')?;
+        out.extend_from_slice(bytes)?;
+        out.push(b'"')?;
+        return Ok(());
     };
-    out.push(b'"');
+    out.push(b'"')?;
     let mut start = 0usize;
     let mut pos = first_esc;
     loop {
         if start < pos {
-            out.extend_from_slice(&bytes[start..pos]);
+            out.extend_from_slice(&bytes[start..pos])?;
         }
         let b = bytes[pos];
         match b {
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\t' => out.extend_from_slice(b"\\t"),
-            b'\r' => out.extend_from_slice(b"\\r"),
+            b'"' => out.extend_from_slice(b"\\\"")?,
+            b'\\' => out.extend_from_slice(b"\\\\")?,
+            b'\n' => out.extend_from_slice(b"\\n")?,
+            b'\t' => out.extend_from_slice(b"\\t")?,
+            b'\r' => out.extend_from_slice(b"\\r")?,
             _ => out.extend_from_slice(&[
                 b'\\',
                 b'u',
@@ -6328,7 +6662,7 @@ fn write_json_str(s: &str, out: &mut Vec<u8>) {
                 b'0',
                 HEX[(b >> 4) as usize],
                 HEX[(b & 0x0f) as usize],
-            ]),
+            ])?,
         }
         start = pos + 1;
         if let Some(rel) = swar::find_json_escape_needed(&bytes[start..]) {
@@ -6338,9 +6672,9 @@ fn write_json_str(s: &str, out: &mut Vec<u8>) {
         }
     }
     if start < bytes.len() {
-        out.extend_from_slice(&bytes[start..]);
+        out.extend_from_slice(&bytes[start..])?;
     }
-    out.push(b'"');
+    out.push(b'"')
 }
 
 /// Write a map key without allocating an intermediate `MapKey::display()`
@@ -6350,7 +6684,10 @@ fn write_json_str(s: &str, out: &mut Vec<u8>) {
 /// spellings below are byte-identical to the old path. String keys keep the
 /// exact same escaping routine.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn write_json_key_ref(k: crate::value::collections::seq::MapKeyRef<'_>, out: &mut Vec<u8>) {
+fn write_json_key_ref(
+    k: crate::value::collections::seq::MapKeyRef<'_>,
+    out: &mut JsonOut<'_>,
+) -> Result<(), String> {
     match k {
         crate::value::collections::seq::MapKeyRef::Str(s) => write_json_str(s.as_str(), out),
         crate::value::collections::seq::MapKeyRef::Null => out.extend_from_slice(b"\"null\""),
@@ -6358,22 +6695,22 @@ fn write_json_key_ref(k: crate::value::collections::seq::MapKeyRef<'_>, out: &mu
             out.extend_from_slice(if b { b"\"true\"" } else { b"\"false\"" })
         }
         crate::value::collections::seq::MapKeyRef::Int(i) => {
-            out.push(b'"');
-            push_i64_decimal(i, out);
-            out.push(b'"');
+            out.push(b'"')?;
+            push_i64_decimal(i, out)?;
+            out.push(b'"')
         }
     }
 }
 
-fn write_json_key(k: &MapKey, out: &mut Vec<u8>) {
+fn write_json_key(k: &MapKey, out: &mut JsonOut<'_>) -> Result<(), String> {
     match k {
         MapKey::Str(s) => write_json_str(s.as_str(), out),
         MapKey::Null => out.extend_from_slice(b"\"null\""),
         MapKey::Bool(b) => out.extend_from_slice(if *b { b"\"true\"" } else { b"\"false\"" }),
         MapKey::Int(i) => {
-            out.push(b'"');
-            push_i64_decimal(*i, out);
-            out.push(b'"');
+            out.push(b'"')?;
+            push_i64_decimal(*i, out)?;
+            out.push(b'"')
         }
     }
 }
@@ -6408,7 +6745,7 @@ fn json_cycle_err() -> String {
 }
 
 #[inline(never)]
-fn write_json_float(f: f64, out: &mut Vec<u8>) -> Result<(), String> {
+fn write_json_float(f: f64, out: &mut JsonOut<'_>) -> Result<(), String> {
     if !f.is_finite() {
         return Err(format!(
             "json_write: float {} cannot be written as JSON (non-finite)",
@@ -6416,10 +6753,11 @@ fn write_json_float(f: f64, out: &mut Vec<u8>) -> Result<(), String> {
         ));
     }
     if f.fract() == 0.0 && (-1.0e15..=1.0e15).contains(&f) && (f != 0.0 || f.is_sign_positive()) {
-        push_i64_decimal(f as i64, out);
-        out.extend_from_slice(b".0");
+        push_i64_decimal(f as i64, out)?;
+        out.extend_from_slice(b".0")?;
     } else {
-        let _ = std::io::Write::write_fmt(out, format_args!("{:?}", f));
+        let s = format!("{:?}", f);
+        out.extend_from_slice(s.as_bytes())?;
     }
     Ok(())
 }
@@ -6427,54 +6765,54 @@ fn write_json_float(f: f64, out: &mut Vec<u8>) -> Result<(), String> {
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn write_json_vec(
     d: &crate::value::collections::VecData,
-    out: &mut Vec<u8>,
+    out: &mut JsonOut<'_>,
     depth: usize,
 ) -> Result<(), String> {
     match d.storage() {
         crate::value::collections::VecStorage::Empty => {
-            out.extend_from_slice(b"[]");
+            out.extend_from_slice(b"[]")?;
             Ok(())
         }
         crate::value::collections::VecStorage::Int(ints) => {
             out.reserve(ints.len().saturating_mul(4).min(65536).saturating_add(2));
-            out.push(b'[');
+            out.push(b'[')?;
             for (i, &n) in ints.iter().enumerate() {
                 if i > 0 {
-                    out.push(b',');
+                    out.push(b',')?;
                 }
-                push_i64_decimal(n, out);
+                push_i64_decimal(n, out)?;
             }
-            out.push(b']');
+            out.push(b']')?;
             Ok(())
         }
         crate::value::collections::VecStorage::Float(floats) => {
             out.reserve(floats.len().saturating_mul(6).min(65536).saturating_add(2));
-            out.push(b'[');
+            out.push(b'[')?;
             for (i, &f) in floats.iter().enumerate() {
                 if i > 0 {
-                    out.push(b',');
+                    out.push(b',')?;
                 }
                 write_json_float(f, out)?;
             }
-            out.push(b']');
+            out.push(b']')?;
             Ok(())
         }
         crate::value::collections::VecStorage::Any(items) => write_json_slice(items, out, depth),
     }
 }
 
-fn write_json_slice(items: &[Value], out: &mut Vec<u8>, depth: usize) -> Result<(), String> {
+fn write_json_slice(items: &[Value], out: &mut JsonOut<'_>, depth: usize) -> Result<(), String> {
     out.reserve(items.len().saturating_mul(4).min(65536).saturating_add(2));
-    out.push(b'[');
+    out.push(b'[')?;
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
-            out.push(b',');
+            out.push(b',')?;
         }
         match item {
-            Value::Null => out.extend_from_slice(b"null"),
-            Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
-            Value::Int(n) => push_i64_decimal(*n, out),
-            Value::Str(s) => write_json_str(s, out),
+            Value::Null => out.extend_from_slice(b"null")?,
+            Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" })?,
+            Value::Int(n) => push_i64_decimal(*n, out)?,
+            Value::Str(s) => write_json_str(s, out)?,
             Value::Map(d) if depth < JSON_MAX_DEPTH => {
                 if let Some(guard) = d.try_borrow_single_thread() {
                     write_json_map(guard, out, depth + 1)?;
@@ -6485,31 +6823,31 @@ fn write_json_slice(items: &[Value], out: &mut Vec<u8>, depth: usize) -> Result<
             _ => write_json(item, out, depth + 1)?,
         }
     }
-    out.push(b']');
+    out.push(b']')?;
     Ok(())
 }
 
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn write_json_map(
     m: &crate::value::collections::seq::MapData,
-    out: &mut Vec<u8>,
+    out: &mut JsonOut<'_>,
     depth: usize,
 ) -> Result<(), String> {
     if !m.is_empty() && depth >= JSON_MAX_DEPTH {
         return Err(json_cycle_err());
     }
-    out.push(b'{');
+    out.push(b'{')?;
     for (i, (k, val)) in m.iter_entries().enumerate() {
         if i > 0 {
-            out.push(b',');
+            out.push(b',')?;
         }
-        write_json_key_ref(k, out);
-        out.push(b':');
+        write_json_key_ref(k, out)?;
+        out.push(b':')?;
         match val {
-            Value::Null => out.extend_from_slice(b"null"),
-            Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
-            Value::Int(n) => push_i64_decimal(*n, out),
-            Value::Str(s) => write_json_str(s, out),
+            Value::Null => out.extend_from_slice(b"null")?,
+            Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" })?,
+            Value::Int(n) => push_i64_decimal(*n, out)?,
+            Value::Str(s) => write_json_str(s, out)?,
             Value::List(d) | Value::VecDyn(d) if depth < JSON_MAX_DEPTH => {
                 if let Some(guard) = d.try_borrow_single_thread() {
                     write_json_vec(guard, out, depth + 1)?;
@@ -6527,31 +6865,31 @@ fn write_json_map(
             other => write_json(other, out, depth + 1)?,
         }
     }
-    out.push(b'}');
+    out.push(b'}')?;
     Ok(())
 }
 
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn write_json_entries(
     entries: &[(MapKey, Value)],
-    out: &mut Vec<u8>,
+    out: &mut JsonOut<'_>,
     depth: usize,
 ) -> Result<(), String> {
     if !entries.is_empty() && depth >= JSON_MAX_DEPTH {
         return Err(json_cycle_err());
     }
-    out.push(b'{');
+    out.push(b'{')?;
     for (i, (k, val)) in entries.iter().enumerate() {
         if i > 0 {
-            out.push(b',');
+            out.push(b',')?;
         }
-        write_json_key(k, out);
-        out.push(b':');
+        write_json_key(k, out)?;
+        out.push(b':')?;
         match val {
-            Value::Null => out.extend_from_slice(b"null"),
-            Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
-            Value::Int(n) => push_i64_decimal(*n, out),
-            Value::Str(s) => write_json_str(s, out),
+            Value::Null => out.extend_from_slice(b"null")?,
+            Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" })?,
+            Value::Int(n) => push_i64_decimal(*n, out)?,
+            Value::Str(s) => write_json_str(s, out)?,
             Value::List(d) | Value::VecDyn(d) if depth < JSON_MAX_DEPTH => {
                 if let Some(guard) = d.try_borrow_single_thread() {
                     write_json_vec(guard, out, depth + 1)?;
@@ -6569,22 +6907,22 @@ fn write_json_entries(
             other => write_json(other, out, depth + 1)?,
         }
     }
-    out.push(b'}');
+    out.push(b'}')?;
     Ok(())
 }
 
-fn write_json(v: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), String> {
+fn write_json(v: &Value, out: &mut JsonOut<'_>, depth: usize) -> Result<(), String> {
     if depth > JSON_MAX_DEPTH {
         return Err(json_cycle_err());
     }
     match v {
-        Value::Null => out.extend_from_slice(b"null"),
-        Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        Value::Null => out.extend_from_slice(b"null")?,
+        Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" })?,
         Value::Int(i) => {
-            push_i64_decimal(*i, out);
+            push_i64_decimal(*i, out)?;
         }
         Value::Float(f) => write_json_float(*f, out)?,
-        Value::Str(s) => write_json_str(s, out),
+        Value::Str(s) => write_json_str(s, out)?,
         Value::List(d) | Value::VecDyn(d) => {
             if let Some(guard) = d.try_borrow_single_thread() {
                 return write_json_vec(guard, out, depth);
@@ -6632,7 +6970,7 @@ fn write_json(v: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), String> 
         }
         Value::Option(o) => match o {
             Some(v) => write_json(&v.0, out, depth + 1)?,
-            None => out.extend_from_slice(b"null"),
+            None => out.extend_from_slice(b"null")?,
         },
         other => {
             return Err(format!(
@@ -7666,6 +8004,10 @@ fn n_config_reload(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
     if crate::config::pin_failed(&cfg) {
         return Err(crate::config::pin_problems(&cfg).join("; "));
     }
+    // SEC-04: refresh the path/capability policy from the reloaded snapshot.
+    // The reload may only tighten; a loosening attempt is an error and keeps
+    // the stricter policy active.
+    crate::stdlib::fs_policy::reload_policy()?;
     Ok(Value::Str(
         cfg.path
             .map(|p| p.display().to_string())
@@ -7684,13 +8026,24 @@ fn n_config_reload(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
 static SANDBOX_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Arm the sandbox for the rest of the process (`spid3r run --sandbox`).
+///
+/// SEC-03/SEC-06: one-way (`SeqCst`, never cleared) and loud on misuse —
+/// if any builtin native was already resolved into the non-sandbox table, the
+/// process may have run trusted code with the normal map, so arming now is a
+/// host bug rather than a silent policy switch. Embedders that need mixed
+/// trusted/untrusted engines must use separate processes or `Engine::deny*`.
 pub fn arm_sandbox() {
-    SANDBOX_ARMED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let was = SANDBOX_ARMED.swap(true, std::sync::atomic::Ordering::SeqCst);
+    if !was && NORMAL_NATIVE_MAP.get().is_some() {
+        panic!(
+            "arm_sandbox() called after builtin natives were already resolved in non-sandbox mode; arm the sandbox before running any script"
+        );
+    }
 }
 
 /// Whether the sandbox is armed.
 pub fn sandbox_armed() -> bool {
-    SANDBOX_ARMED.load(std::sync::atomic::Ordering::Relaxed)
+    SANDBOX_ARMED.load(std::sync::atomic::Ordering::Acquire)
 }
 
 fn sandbox_fs_stub(_ctx: &NativeCtx, _args: Vec<Value>) -> Result<Value, String> {
@@ -7709,6 +8062,10 @@ fn sandbox_env_stub(_ctx: &NativeCtx, _args: Vec<Value>) -> Result<Value, String
     Err("sandboxed: environment access denied".to_string())
 }
 
+fn sandbox_gui_stub(_ctx: &NativeCtx, _args: Vec<Value>) -> Result<Value, String> {
+    Err("sandboxed: desktop OS control denied under --sandbox / security policy".to_string())
+}
+
 /// The stub that answers for a sandboxed or `security.deny_*`-blocked native,
 /// or `None` when the name is permitted. The deny groups reuse the embedding
 /// API's capability lists so `--sandbox`, `security.deny_*`, and
@@ -7719,6 +8076,7 @@ fn capability_stub(
     deny_net: bool,
     deny_proc: bool,
     deny_env: bool,
+    deny_gui: bool,
 ) -> Option<crate::vm::NativeImpl> {
     use crate::embed::Capability;
     if deny_fs && Capability::FileSystem.natives().contains(&name) {
@@ -7732,6 +8090,9 @@ fn capability_stub(
     }
     if deny_env && Capability::Environment.natives().contains(&name) {
         return Some(sandbox_env_stub);
+    }
+    if deny_gui && Capability::Gui.natives().contains(&name) {
+        return Some(sandbox_gui_stub);
     }
     None
 }
@@ -7910,5 +8271,32 @@ mod arity_sweep_tests {
         assert!(!payload_is_console_bytecode(&gui_bin));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod sandbox_process_tests {
+    use super::*;
+
+    /// FS-03: `--sandbox` is a capability filter, and every native in the
+    /// `Capability::Process` list (spawn_process, exec_capture, exec_shell,
+    /// proc_spawn, run_payload, ...) must be replaced by the process-denial
+    /// stub when the sandbox is armed.
+    #[test]
+    fn sandbox_denies_every_process_capability_native() {
+        use crate::embed::Capability;
+        let mut defs = builtin_defs();
+        apply_policy_to_defs(&mut defs, true, Some(fs_policy::guarded));
+        for &name in Capability::Process.natives() {
+            let (_, func) = defs
+                .iter()
+                .find(|(n, _)| *n == name)
+                .unwrap_or_else(|| panic!("builtin native '{}' missing", name));
+            assert!(
+                std::ptr::fn_addr_eq(*func, sandbox_process_stub as crate::vm::NativeImpl),
+                "{} must be denied under --sandbox",
+                name
+            );
+        }
     }
 }

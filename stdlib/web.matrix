@@ -206,17 +206,39 @@ public fn cookie(name, value, opts) {
     if o == null or type_of(o) != "map" {
         o = map();
     }
-    let c = string(name) + "=" + string(value);
+    // MOD-01: validate every component before concatenating. A ';' or control
+    // character in the name/value/option would inject extra cookie attributes
+    // or a second Set-Cookie directive into the response header.
+    let cname = string(name);
+    let cvalue = string(value);
+    if cname == "" or cname.contains(";") or cname.contains("=") or cname.contains(",") or cname.contains("\r") or cname.contains("\n") {
+        throw "cookie: invalid cookie name";
+    }
+    if cvalue.contains(";") or cvalue.contains("\r") or cvalue.contains("\n") {
+        throw "cookie: invalid cookie value (contains ';' or a control character)";
+    }
+    let c = cname + "=" + cvalue;
     if o.has("path") {
-        c = c + "; Path=" + string(o["path"]);
+        let path = string(o["path"]);
+        if path.contains(";") or path.contains("\r") or path.contains("\n") {
+            throw "cookie: invalid path option";
+        }
+        c = c + "; Path=" + path;
     } else {
         c = c + "; Path=/";
     }
     if o.has("max_age") {
+        if type_of(o["max_age"]) != "int" {
+            throw "cookie: max_age must be an int";
+        }
         c = c + "; Max-Age=" + string(o["max_age"]);
     }
     if o.has("expires") {
-        c = c + "; Expires=" + string(o["expires"]);
+        let exp = string(o["expires"]);
+        if exp.contains(";") or exp.contains("\r") or exp.contains("\n") {
+            throw "cookie: invalid expires option";
+        }
+        c = c + "; Expires=" + exp;
     }
     if o.has("http_only") and o["http_only"] {
         c = c + "; HttpOnly";
@@ -226,6 +248,16 @@ public fn cookie(name, value, opts) {
         same_site = string(o["same_site"]);
     }
     if same_site != "" {
+        let sl = same_site.lower();
+        if sl == "lax" {
+            same_site = "Lax";
+        } else if sl == "strict" {
+            same_site = "Strict";
+        } else if sl == "none" {
+            same_site = "None";
+        } else {
+            throw "cookie: same_site must be Lax, Strict or None";
+        }
         c = c + "; SameSite=" + same_site;
     }
     let secure = false;
@@ -496,6 +528,11 @@ public fn set_cookie(res, name, value, opts) {
 
 // ------------------------------------------------------------ JWT (HS256)
 
+const B64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+// RFC 7518 §3.2: an HMAC key for HS256 must be at least as long as the hash
+// output (256 bits = 32 bytes).
+const JWT_MIN_SECRET_BYTES = 32;
+
 fn b64url_encode_str(s) {
     let b = bytes(s);
     return b.to_base64().replace("+", "-").replace("/", "_").replace("=", "");
@@ -506,14 +543,39 @@ fn b64url_encode_bytes(b) {
 }
 
 fn b64url_decode_str(s) {
+    // MOD-07: strict RFC 4648 §5 base64url for JWT segments: unpadded, only
+    // the URL-safe alphabet, no whitespace, and canonical trailing bits. That
+    // way a segment has exactly one valid spelling, so two different token
+    // strings cannot decode to the same claims.
+    let n = len(s);
+    if n == 0 {
+        throw "invalid base64url: empty segment";
+    }
+    let i = 0;
+    while i < n {
+        if B64URL_ALPHABET.index_of(s.slice(i, i + 1)) < 0 {
+            throw "invalid base64url character";
+        }
+        i = i + 1;
+    }
+    let rem = n % 4;
+    if rem == 1 {
+        throw "invalid base64url length";
+    }
+    if rem == 2 {
+        if B64URL_ALPHABET.index_of(s.slice(n - 1, n)) % 16 != 0 {
+            throw "non-canonical base64url trailing bits";
+        }
+    } elif rem == 3 {
+        if B64URL_ALPHABET.index_of(s.slice(n - 1, n)) % 4 != 0 {
+            throw "non-canonical base64url trailing bits";
+        }
+    }
     let res = s.replace("-", "+").replace("_", "/");
-    let rem = res.len() % 4;
     if rem == 2 {
         res = res + "==";
     } elif rem == 3 {
         res = res + "=";
-    } elif rem == 1 {
-        res = res + "===";
     }
     let b = bytes().from_base64(res);
     let r = b.to_string();
@@ -523,6 +585,9 @@ fn b64url_decode_str(s) {
 public fn jwt_sign(payload_map, secret) {
     if type_of(secret) != "string" or len(secret) == 0 {
         throw "jwt_sign: secret must be a non-empty string";
+    }
+    if len(secret) < JWT_MIN_SECRET_BYTES {
+        throw "jwt_sign: HS256 secret must be at least " + string(JWT_MIN_SECRET_BYTES) + " bytes (RFC 7518)";
     }
     let header = map("alg", "HS256", "typ", "JWT");
     let h_b64 = b64url_encode_str(json_write(header));
@@ -547,9 +612,17 @@ public fn jwt_sign(payload_map, secret) {
 /// is accepted: this verifies the signature and whatever claims are present, it
 /// does not invent a lifetime. The payload must be a JSON object, as RFC 7519
 /// requires; a signed array or scalar is rejected.
+///
+/// Segments must be strict, canonical base64url (no padding, no whitespace),
+/// and a `crit` header is rejected because no JWS extensions are supported
+/// (RFC 7515 §4.1.11). HS256 needs a secret of at least 32 bytes (RFC 7518
+/// §3.2); shorter secrets are rejected.
 public fn jwt_verify(token, secret, skew = 60) {
     if type_of(secret) != "string" or len(secret) == 0 {
         return err("invalid JWT: secret must be a non-empty string");
+    }
+    if len(secret) < JWT_MIN_SECRET_BYTES {
+        return err("invalid JWT: HS256 secret must be at least " + string(JWT_MIN_SECRET_BYTES) + " bytes (RFC 7518)");
     }
     let parts = token.split(".");
     if parts.len() != 3 {
@@ -563,6 +636,12 @@ public fn jwt_verify(token, secret, skew = 60) {
     }
     if type_of(header) != "map" or not header.has("alg") or header["alg"] != "HS256" {
         return err("invalid JWT: unsupported algorithm (expected HS256)");
+    }
+    // RFC 7515 §4.1.11: a JWS whose `crit` lists extensions the verifier does
+    // not understand must be rejected. This implementation supports none, so
+    // any `crit` header is refused.
+    if header.has("crit") {
+        return err("invalid JWT: unsupported critical header parameter (crit)");
     }
     let signing_input = parts[0] + "." + parts[1];
     let hex_sig = hmac_sha256(secret, signing_input);
@@ -928,6 +1007,9 @@ public class SessionStore {
     public let secure;
 
     public fn new (secret, cookie_name, opts = null) {
+        if type_of(secret) != "string" or len(secret) < JWT_MIN_SECRET_BYTES {
+            throw "SessionStore: secret must be a string of at least " + string(JWT_MIN_SECRET_BYTES) + " bytes (HS256)";
+        }
         self.secret = secret;
         self.cookie_name = "spid3r_session";
         if cookie_name != null {

@@ -279,12 +279,26 @@ public fn db_connect(dsn, opts = null) {
     }
 
     if driver == "postgres" {
-        let sslmode = opt(opts, "sslmode", opt(q, "sslmode", "prefer"));
+        let sslmode = opt(opts, "sslmode", opt(q, "sslmode", null));
+        if sslmode == null {
+            if p["password"] != "" {
+                sslmode = "require";
+            } else {
+                sslmode = "prefer";
+            }
+        }
         let addr = p["host"] + ":" + string(p["port"]);
         let pg_opts = map(
             "sslmode", sslmode,
             "timeout_ms", timeout_ms
         );
+        if opts != null and type_of(opts) == "map" {
+            for k in list("ca_cert", "ca_pem", "client_pkcs12", "client_passphrase", "min_protocol", "insecure_skip_verify", "tls_host") {
+                if opts.has(k) {
+                    pg_opts[k] = opts[k];
+                }
+            }
+        }
         try {
             let h = pg_connect(addr, p["user"], p["password"], p["database"], pg_opts);
             return ok(new DbConn("postgres", h));
@@ -294,7 +308,7 @@ public fn db_connect(dsn, opts = null) {
     }
 
     if driver == "mysql" {
-        let ssl_opt = opt(opts, "ssl", null);
+        let ssl_opt = opt(opts, "ssl", opt(opts, "sslmode", null));
         if ssl_opt == null and q.has("ssl") {
             let sv = string(q["ssl"]).lower();
             if sv == "true" or sv == "1" or sv == "require" {
@@ -309,10 +323,24 @@ public fn db_connect(dsn, opts = null) {
         } elif ssl_opt == false {
             ssl_opt = "disable";
         }
+        if ssl_opt == null {
+            if p["password"] != "" {
+                ssl_opt = "require";
+            } else {
+                ssl_opt = "prefer";
+            }
+        }
         let addr = p["host"] + ":" + string(p["port"]);
         let my_opts = map("timeout_ms", timeout_ms);
         if ssl_opt != null {
             my_opts["ssl"] = ssl_opt;
+        }
+        if opts != null and type_of(opts) == "map" {
+            for k in list("ca_cert", "ca_pem", "client_pkcs12", "client_passphrase", "min_protocol", "insecure_skip_verify", "tls_host") {
+                if opts.has(k) {
+                    my_opts[k] = opts[k];
+                }
+            }
         }
         try {
             let h = mysql_connect(addr, p["user"], p["password"], p["database"], my_opts);

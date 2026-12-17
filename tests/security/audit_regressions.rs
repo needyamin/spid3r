@@ -3081,3 +3081,410 @@ fn main() {
         "helper caught: inner_err\ninline caught: inner_inline\ncaught outer: outer_err\n",
     );
 }
+
+/// INT-02: mixed `int`/`float` arithmetic is unchecked IEEE-754 (Inf/NaN
+/// propagate without a diagnostic and ordered NaN comparisons are false),
+/// while integer arithmetic stays checked and `json_write` refuses
+/// non-finite floats unless `allow_nan` is requested.
+#[test]
+fn int02_mixed_float_arithmetic_is_ieee754_and_json_rejects_non_finite() {
+    assert_both_engines(
+        "int02_ieee754_mixed",
+        r#"fn main() {
+    assert(is_inf(1 / 0.0) and (1 / 0.0) > 0.0, "int / 0.0 must be +inf");
+    assert(is_inf(1.0 / 0) and (1.0 / 0) > 0.0, "1.0 / int 0 must be +inf");
+    assert(is_inf(-1.0 / 0.0) and (-1.0 / 0.0) < 0.0, "-1.0 / 0.0 must be -inf");
+    assert(is_nan(0.0 / 0.0), "0.0 / 0.0 must be NaN");
+    assert(is_nan(0 / 0.0), "int 0 / 0.0 must be NaN");
+    assert(is_nan(0.0 % 0.0), "0.0 % 0.0 must be NaN");
+    assert(is_nan(1 % 0.0), "int % 0.0 must be NaN");
+    assert(is_nan(inf() - inf()), "inf - inf must be NaN");
+    assert(is_nan(0.0 * inf()), "0.0 * inf must be NaN");
+    assert(is_nan(1.0 + nan()), "1.0 + nan must be NaN");
+    assert_eq(nan() == nan(), false);
+    assert_eq(nan() != nan(), true);
+    assert_eq(nan() < 1.0, false);
+    assert_eq(1.0 < nan(), false);
+    assert_eq(nan() >= 1.0, false);
+    let int_div = false;
+    try { let _x = 1 / 0; } catch (e) { int_div = true; }
+    assert(int_div, "integer division by zero must still throw");
+    let json_err = "";
+    try { json_write(map("v", nan())); } catch (e) { json_err = string(e); }
+    assert(json_err.contains("non-finite"), "json err: " + json_err);
+    assert_eq(json_write(map("v", inf()), map("allow_nan", true)), "{\"v\":null}");
+    println("ok");
+    return 0;
+}
+"#,
+        "ok\n",
+    );
+}
+
+/// LIB-06: `random_int` is backed by the OS CSPRNG and keeps its range
+/// contract (single-value range, full i64 range, hi < lo throws, and repeated
+/// draws do not repeat the same value).
+#[test]
+fn lib06_random_int_is_csprng_backed_and_keeps_range_contract() {
+    assert_both_engines(
+        "lib06_random_int",
+        r#"fn main() {
+    assert_eq(random_int(7, 7), 7);
+    assert_eq(random_int(-3, -3), -3);
+    let wide = random_int(-9223372036854775807, 9223372036854775807);
+    assert(wide >= -9223372036854775807 and wide <= 9223372036854775807, "wide range");
+    let first = random_int(0, 1000000000);
+    let different = false;
+    for i in 0..16 {
+        if random_int(0, 1000000000) != first {
+            different = true;
+        }
+    }
+    assert(different, "random_int repeated one value 17 times");
+    let caught = false;
+    try { random_int(5, 1); } catch (e) { caught = true; }
+    assert(caught, "hi < lo must throw");
+    println("ok");
+    return 0;
+}
+"#,
+        "ok\n",
+    );
+}
+
+/// LIB-07: reversed character-class ranges are compile errors and
+/// `regex_captures` selects the same leftmost-longest match as `regex_find`.
+#[test]
+fn lib07_regex_rejects_reversed_ranges_and_captures_matches_find() {
+    assert_both_engines(
+        "lib07_regex",
+        r#"fn main() {
+    let caught = false;
+    try { regex_match("[z-a]", "m"); } catch (e) {
+        caught = string(e).contains("out of order");
+    }
+    assert(caught, "reversed range must throw");
+    assert_eq(regex_find("a|ab", "ab").unwrap(), "ab");
+    assert_eq(regex_captures("a|ab", "ab").unwrap()[0], "ab");
+    let g = regex_captures("(a|ab)", "ab").unwrap();
+    assert_eq(g[0], "ab");
+    assert_eq(g[1], "ab");
+    let end = regex_captures("$", "ab").unwrap();
+    assert_eq(end[0], "");
+    assert(regex_captures("^$", "x").is_none(), "no end anchor match mid-string");
+    println("ok");
+    return 0;
+}
+"#,
+        "ok\n",
+    );
+}
+
+/// FMT-05: multipart rejects CR/LF in header parameters, CSV rejects mid-field
+/// quotes and preserves surrounding whitespace, `write_csv` rejects rows whose
+/// width differs from the header, and malformed media headers fail cleanly.
+#[test]
+fn fmt05_multipart_csv_and_media_validate_edges() {
+    assert_both_engines(
+        "fmt05_edges",
+        r#"import "multipart" as mp;
+
+fn main() {
+    // --- multipart: CR/LF in content_type / boundary / name is rejected
+    let inj = list(map("name", "f", "content_type", "text/plain\r\nX-Injected: 1", "data", "x"));
+    let ctype_rejected = false;
+    try { mp.multipart_build("bnd", inj); } catch (e) {
+        ctype_rejected = string(e).contains("content_type");
+    }
+    assert(ctype_rejected, "content_type CRLF must throw");
+
+    let plain = list(map("name", "f", "data", "x"));
+    let boundary_rejected = false;
+    try { mp.multipart_build("bad\r\nbnd", plain); } catch (e) {
+        boundary_rejected = string(e).contains("boundary");
+    }
+    assert(boundary_rejected, "boundary CRLF must throw");
+
+    let name_inj = list(map("name", "a\r\nX: y", "data", "x"));
+    let name_rejected = false;
+    try { mp.multipart_build("bnd", name_inj); } catch (e) {
+        name_rejected = string(e).contains("name");
+    }
+    assert(name_rejected, "name CRLF must throw");
+
+    // Parser rejects a CR/LF boundary parameter too (symmetric with builder).
+    let parsed = mp.multipart_parse("x", "multipart/form-data; boundary=a\r\nb");
+    assert(parsed.is_err(), "parser must reject CR/LF boundary");
+
+    // A normal build still round-trips.
+    let good = mp.multipart_build("bnd", plain).unwrap();
+    let back = mp.multipart_parse(good, "multipart/form-data; boundary=bnd").unwrap();
+    assert_eq(back["parts"][0]["text"], "x");
+
+    // --- CSV: mid-field quote is rejected; whitespace is preserved as a string
+    let malformed = parse_csv("a,b\nx\"y,2\n", null);
+    assert(malformed.is_err(), "mid-field quote must be rejected");
+    let rows = parse_csv("a,b,c\n 42 ,7,true\n", null).unwrap()["rows"];
+    assert_eq(type_of(rows[0][0]), "string");
+    assert_eq(rows[0][0], " 42 ");
+    assert_eq(rows[0][1], 7);
+    assert_eq(rows[0][2], true);
+
+    // --- write_csv rejects a row whose width differs from the header
+    let width_rejected = false;
+    try {
+        write_csv("target/fmt05_width_mismatch.csv", ["a", "b"], [[1, 2, 3]]);
+    } catch (e) {
+        width_rejected = string(e).contains("header");
+    }
+    assert(width_rejected, "row width mismatch must throw");
+
+    // --- media: malformed size fields fail cleanly (checked arithmetic)
+    assert(is_failure(png_decode("not a png")), "bad png must fail");
+    let hdr = bytes("").from_hex("524946460000000057415645");  // RIFF....WAVE
+    let big = bytes("").from_hex("64617461ffffffff");           // "data" + size 0xffffffff
+    assert(is_failure(wav_decode(bytes_concat([hdr, big]))), "overflowing wav chunk must fail");
+    println("ok");
+    return 0;
+}
+"#,
+        "ok\n",
+    );
+}
+
+/// MOD-03: `mw_recover` and `mw_access_log` escape every untrusted field
+/// (method, path, remote, exception text) with `log_escape`, so a crafted
+/// path cannot inject a raw newline or ANSI escape into the log stream.
+#[test]
+fn mod03_middleware_logs_escape_untrusted_fields() {
+    let src = r#"import "middleware" as mw;
+
+fn main() {
+    let inner = fn(req) { return map("status", 200, "headers", map(), "body", "ok"); };
+    let access = mw.mw_access_log(map());
+    let req = map(
+        "method", "GET",
+        "path", "/x\nFORGED line",
+        "remote", "1.2.3.4\u{1b}[31m",
+        "headers", map()
+    );
+    let res = access(req, inner);
+    assert_eq(res["status"], 200);
+
+    let recover = mw.mw_recover(map());
+    let boom = fn(req) { throw "boom\nFORGED err"; };
+    let r2 = recover(map("method", "POST", "path", "/a\r\nFAKE", "headers", map()), boom);
+    assert_eq(r2["status"], 500);
+    println("ok");
+    return 0;
+}
+"#;
+    let path = std::env::temp_dir().join("spid3r_audit_mod03.matrix");
+    std::fs::write(&path, src).unwrap();
+    for engine in ["tree", "vm"] {
+        let o = Command::new(bin())
+            .args(["run", "--engine", engine, path.to_str().unwrap()])
+            .output()
+            .expect("spawn spid3r");
+        assert!(
+            o.status.success(),
+            "[{engine}] failed: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "ok\n");
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            stderr.contains(r"[web] GET /x\nFORGED line -> 200"),
+            "[{engine}] access log not escaped: {stderr}"
+        );
+        assert!(
+            stderr.contains(r"1.2.3.4\x1b[31m"),
+            "[{engine}] remote not escaped: {stderr}"
+        );
+        assert!(
+            stderr.contains(r"[web] 500 POST /a\r\nFAKE: boom\nFORGED err"),
+            "[{engine}] recover log not escaped: {stderr}"
+        );
+        // One physical line per log entry: the injected newlines must not
+        // have produced extra `[web]` lines or raw control bytes.
+        let web_lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with("[web]")).collect();
+        assert_eq!(
+            web_lines.len(),
+            2,
+            "[{engine}] expected 2 log lines, got: {stderr}"
+        );
+        assert!(
+            !stderr.contains('\x1b'),
+            "[{engine}] raw ESC byte reached stderr: {stderr:?}"
+        );
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// MOD-05 / MOD-06: `mw_etag` hashes raw bytes for binary bodies (two
+/// same-size payloads get different tags), and `mw_body_limit` checks the
+/// buffered body as well as `content-length` (chunked requests carry none).
+#[test]
+fn mod05_mod06_middleware_etag_bytes_and_body_limit_buffered() {
+    let src = r#"import "middleware" as mw;
+
+fn main() {
+    let etag_mw = mw.mw_etag(map());
+    let mk = fn(body) {
+        return fn(req) {
+            return map("status", 200, "headers", map(), "body", body);
+        };
+    };
+    let get = map("method", "GET", "path", "/x", "headers", map());
+    let ra = etag_mw(get, mk(bytes("AAAA")));
+    let rb = etag_mw(get, mk(bytes("BBBB")));
+    let ta = string(ra["headers"]["etag"]);
+    let tb = string(rb["headers"]["etag"]);
+    assert(len(ta) > 4, "etag header present");
+    assert(ta != tb, "different bytes bodies of equal length must get different etags");
+
+    // Conditional request with the matching tag still yields 304.
+    let cond = etag_mw(
+        map("method", "GET", "path", "/x", "headers", map("if-none-match", ta)),
+        mk(bytes("AAAA"))
+    );
+    assert_eq(cond["status"], 304);
+
+    // MOD-06: no content-length header (chunked), body buffered on request.
+    let lim = mw.mw_body_limit(8);
+    let inner = fn(req) {
+        return map("status", 200, "headers", map(), "body", "ok");
+    };
+    let r1 = lim(map("method", "POST", "path", "/", "headers", map(), "body", "0123456789"), inner);
+    assert_eq(r1["status"], 413);
+    let r2 = lim(map("method", "POST", "path", "/", "headers", map(), "body_bytes", bytes("0123456789")), inner);
+    assert_eq(r2["status"], 413);
+    let r3 = lim(map("method", "POST", "path", "/", "headers", map("content-length", "100")), inner);
+    assert_eq(r3["status"], 413);
+    let r4 = lim(map("method", "POST", "path", "/", "headers", map(), "body", "12345"), inner);
+    assert_eq(r4["status"], 200);
+    let r5 = lim(map("method", "GET", "path", "/", "headers", map()), inner);
+    assert_eq(r5["status"], 200);
+    println("ok");
+    return 0;
+}
+"#;
+    assert_both_engines("mod05_mod06_mw", src, "ok\n");
+}
+
+/// MOD-07: JWT segments use strict base64url, `crit` is rejected, and HS256
+/// secrets shorter than 32 bytes are refused by sign and verify.
+#[test]
+fn mod07_jwt_strict_base64url_crit_and_min_secret() {
+    let src = r#"import "web";
+
+fn b64url(s) {
+    let b = bytes(s);
+    return b.to_base64().replace("+", "-").replace("/", "_").replace("=", "");
+}
+
+fn sign_raw(header, payload, secret) {
+    let h = b64url(header);
+    let p = b64url(payload);
+    let input = h + "." + p;
+    let sig = bytes().from_hex(hmac_sha256(secret, input)).to_base64().replace("+", "-").replace("/", "_").replace("=", "");
+    return input + "." + sig;
+}
+
+fn main() {
+    let secret = "jwt-test-secret-key-0123456789abcdef";
+
+    // Minimum secret length (RFC 7518: HS256 key >= 32 bytes).
+    let short_threw = false;
+    try {
+        jwt_sign(map("sub", "u1"), "short-secret");
+    } catch (e) {
+        short_threw = string(e).contains("32");
+    }
+    assert(short_threw, "jwt_sign must reject a short secret");
+    let good = jwt_sign(map("sub", "u1"), secret);
+    assert(jwt_verify(good, secret).is_ok(), "valid token verifies");
+    let short_v = jwt_verify(good, "short-secret");
+    assert(short_v.is_err(), "jwt_verify must reject a short secret");
+    assert(string(short_v.unwrap_err()).contains("32"), "short secret error names minimum");
+
+    // crit header rejected even with a valid signature.
+    let crit_tok = sign_raw("{\"alg\":\"HS256\",\"typ\":\"JWT\",\"crit\":[\"exp\"]}", "{\"sub\":\"u1\"}", secret);
+    let crit_res = jwt_verify(crit_tok, secret);
+    assert(crit_res.is_err(), "crit header must be rejected");
+    assert(string(crit_res.unwrap_err()).contains("crit"), "crit error names crit");
+
+    // Strict base64url: padding and non-URL-safe characters are rejected.
+    let parts = good.split(".");
+    let p_ok = parts[1];
+    let s_ok = parts[2];
+    let h_ok = b64url("{\"alg\":\"HS256\",\"typ\":\"JWT\"}");
+    assert(jwt_verify(h_ok + "=." + p_ok + "." + s_ok, secret).is_err(), "padded header must be rejected");
+    assert(jwt_verify("ab+c." + p_ok + "." + s_ok, secret).is_err(), "'+' must be rejected");
+    assert(jwt_verify(h_ok + "." + p_ok + "." + s_ok + "==", secret).is_err(), "padded signature must be rejected");
+
+    // Non-canonical trailing bits: the same bytes under a lenient decoder but
+    // a second spelling; the strict decoder must refuse it even with a valid MAC.
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let p_canon = b64url("{\"a\":1}");
+    let rem = len(p_canon) % 4;
+    assert(rem == 2 or rem == 3, "test payload has trailing bits");
+    let last = p_canon.slice(len(p_canon) - 1, len(p_canon));
+    let idx = alphabet.index_of(last);
+    let p_nc = p_canon.slice(0, len(p_canon) - 1) + alphabet.slice(idx + 1, idx + 2);
+    let input = h_ok + "." + p_nc;
+    let sig_nc = bytes().from_hex(hmac_sha256(secret, input)).to_base64().replace("+", "-").replace("/", "_").replace("=", "");
+    let nc_res = jwt_verify(input + "." + sig_nc, secret);
+    assert(nc_res.is_err(), "non-canonical payload must be rejected");
+    assert(string(nc_res.unwrap_err()).contains("base64url"), "error names base64url");
+
+    // The canonical spelling still verifies.
+    assert(jwt_verify(sign_raw("{\"alg\":\"HS256\",\"typ\":\"JWT\"}", "{\"a\":1}", secret), secret).is_ok(), "canonical token verifies");
+    println("ok");
+    return 0;
+}
+"#;
+    assert_both_engines("mod07_jwt", src, "ok\n");
+}
+
+/// MOD-08: numeric character references use checked arithmetic (an overflowing
+/// digit run fails instead of wrapping), and DOCTYPE rejection is explicit.
+#[test]
+fn mod08_xml_numeric_entity_overflow_fails() {
+    let src = r#"import "xml";
+
+fn main() {
+    // Normal numeric references still decode.
+    let d = xml_parse("<a t=\"&#65;&#x42;\">caf&#233;</a>");
+    assert_eq(d["attrs"]["t"], "AB");
+    assert_eq(d["text"], "caf" + chr(233));
+
+    // A digit run that would overflow 64-bit int must fail, not wrap into a
+    // small valid code point.
+    let long_dec = "&#" + "9".repeat(40) + ";";
+    let bad_dec = false;
+    try { xml_parse("<a>" + long_dec + "</a>"); } catch (e) { bad_dec = true; }
+    assert(bad_dec, "overflowing decimal reference must fail");
+
+    let long_hex = "&#x" + "F".repeat(40) + ";";
+    let bad_hex = false;
+    try { xml_parse("<a>" + long_hex + "</a>"); } catch (e) { bad_hex = true; }
+    assert(bad_hex, "overflowing hex reference must fail");
+
+    // Out of range but no overflow (U+110000) still fails.
+    let oob = false;
+    try { xml_parse("<a>&#x110000;</a>"); } catch (e) { oob = true; }
+    assert(oob, "out-of-range reference must fail");
+
+    // DOCTYPE rejection is intentional and documented.
+    let doctype = false;
+    try { xml_parse("<!DOCTYPE a><a/>"); } catch (e) {
+        doctype = string(e).contains("DTD");
+    }
+    assert(doctype, "DOCTYPE must be rejected with a clear message");
+    println("ok");
+    return 0;
+}
+"#;
+    assert_both_engines("mod08_xml", src, "ok\n");
+}

@@ -54,6 +54,12 @@ pub fn parse_csv_text_opts(
                 let ch = bytes[pos];
                 pos += 1;
                 if ch == b'"' {
+                    // RFC 4180: a quote may only open a field at the start of
+                    // the field. A quote in the middle of an unquoted field is
+                    // malformed input, not a silent mode switch.
+                    if !cur_field.is_empty() || cur_quoted {
+                        return Err("unexpected quote inside an unquoted CSV field".to_string());
+                    }
                     in_quotes = true;
                     cur_quoted = true;
                 } else if ch == delim {
@@ -102,6 +108,9 @@ pub fn parse_csv_text_opts(
                     cur_field.push(ch);
                 }
             } else if ch == '"' {
+                if !cur_field.is_empty() || cur_quoted {
+                    return Err("unexpected quote inside an unquoted CSV field".to_string());
+                }
                 in_quotes = true;
                 cur_quoted = true;
             } else if ch == delimiter {
@@ -232,8 +241,18 @@ fn is_lossless_float_token(s: &str) -> bool {
 }
 
 pub fn infer_csv_value(field: &str) -> Value {
+    // An empty field is null; surrounding whitespace on a non-empty field is
+    // data, not a type marker. Trimming before inference turned " 42 " into the
+    // int 42 and silently dropped the spaces on a round-trip, so a field with
+    // any leading/trailing whitespace stays a string verbatim.
+    if field.is_empty() {
+        return Value::Null;
+    }
     let trimmed = field.trim();
-    if trimmed.is_empty() || trimmed == "NA" || trimmed == "null" || trimmed == "NULL" {
+    if trimmed.is_empty() || trimmed != field {
+        return Value::Str(field.to_string().into());
+    }
+    if trimmed == "NA" || trimmed == "null" || trimmed == "NULL" {
         Value::Null
     } else if is_lossless_int_token(trimmed) {
         if let Ok(i) = trimmed.parse::<i64>() {
@@ -318,6 +337,14 @@ pub fn write_csv_field_into(out: &mut String, val: &Value, delimiter: char, sani
     match val {
         Value::Null => {}
         Value::Str(s) => push_csv_raw(out, s.as_ref(), delimiter, sanitize),
+        // VAL-01: export the actual UTF-8 text of a bytes cell instead of the
+        // `<bytes len=N>` display placeholder; invalid UTF-8 is replaced
+        // lossily so the CSV still contains readable content.
+        Value::Bytes(b) => {
+            let bytes = b.lock().unwrap();
+            let s = String::from_utf8_lossy(bytes.as_slice());
+            push_csv_raw(out, &s, delimiter, sanitize);
+        }
         other => {
             let s = crate::value::display_value(other);
             push_csv_raw(out, &s, delimiter, false);
@@ -359,7 +386,7 @@ fn format_csv_document_into(
     }
     out.push('\n');
 
-    for row_val in rows {
+    for (row_index, row_val) in rows.iter().enumerate() {
         let row_items = match row_val {
             Value::List(l) | Value::VecDyn(l) => l.lock().unwrap().clone_items(),
             Value::Tuple(t) => t.lock().unwrap().0.clone(),
@@ -370,6 +397,14 @@ fn format_csv_document_into(
                 ));
             }
         };
+        if row_items.len() != headers.len() {
+            return Err(format!(
+                "write_csv: row {} has {} field(s) but the header has {}",
+                row_index + 1,
+                row_items.len(),
+                headers.len()
+            ));
+        }
         for (idx, cell) in row_items.iter().enumerate() {
             if idx > 0 {
                 out.push(delimiter);
@@ -377,6 +412,35 @@ fn format_csv_document_into(
             write_csv_field_into(out, cell, delimiter, sanitize);
         }
         out.push('\n');
+    }
+    Ok(())
+}
+
+/// Write `bytes` to `path` atomically: write a sibling temp file, then rename
+/// it over the destination, so a crash or concurrent reader never observes a
+/// half-written CSV.
+fn write_atomic(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let target = std::path::Path::new(path);
+    let dir = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "out.csv".to_string());
+    let tmp = dir.join(format!(
+        ".{}.tmp.{}.{}",
+        name,
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, bytes)?;
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     Ok(())
 }
@@ -398,7 +462,7 @@ pub fn write_csv_file_opts(
                 cap_csv_scratch(&mut buf);
                 return Err(e);
             }
-            let write_res = std::fs::write(path, buf.as_bytes());
+            let write_res = write_atomic(path, buf.as_bytes());
             cap_csv_scratch(&mut buf);
             match write_res {
                 Ok(()) => Ok(Value::ok(Value::Null)),
@@ -409,7 +473,7 @@ pub fn write_csv_file_opts(
         } else {
             let mut out = String::new();
             format_csv_document_into(&mut out, headers, rows, delimiter, sanitize)?;
-            match std::fs::write(path, out.as_bytes()) {
+            match write_atomic(path, out.as_bytes()) {
                 Ok(()) => Ok(Value::ok(Value::Null)),
                 Err(e) => Ok(Value::err(Value::Str(
                     format!("cannot write csv to '{}': {}", path, e).into(),

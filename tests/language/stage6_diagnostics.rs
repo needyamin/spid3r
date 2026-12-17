@@ -99,6 +99,49 @@ fn the_caret_aligns_on_a_line_with_non_ascii_text() {
     );
 }
 
+/// TOOL-03: the caret row is aligned by terminal display width — East Asian
+/// wide / emoji glyphs count as two cells (and tabs as four) — while the
+/// printed column stays a character index. The error span starts at `ghost`
+/// after two wide glyphs, so the caret must start two cells further right
+/// than the character count on that line.
+#[test]
+fn the_caret_aligns_by_display_width_after_wide_characters() {
+    let path = write(
+        "wide",
+        "fn main() {\n    let s = \"\u{4e2d}\u{4e2d}\"; ghost();\n    return 0;\n}\n",
+    );
+    let (code, _, err) = check(&path, &[]);
+    assert_ne!(code, 0);
+    // Column is still counted in characters: `    let s = "` is 13 chars,
+    // two wide glyphs + closing quote + `; ` = 5, so `ghost` starts at
+    // column 19.
+    assert!(
+        err.contains(":2:19"),
+        "expected a character-based column of 19:\n{}",
+        err
+    );
+    let code_line = err
+        .lines()
+        .find(|l| l.starts_with("2 |") && l.contains("ghost"))
+        .expect("code line");
+    let caret_line = err.lines().find(|l| l.contains('^')).expect("caret");
+    // The snippet line starts with the gutter "2 | " (4 cells); the two wide
+    // glyphs before `ghost` each occupy two terminal cells, so the caret is
+    // one cell further right than the character index within the code line.
+    let gutter_len = "2 | ".len();
+    let code_part = &code_line[gutter_len..];
+    let before_ghost = code_part.split("ghost").next().unwrap_or("");
+    let char_cols = before_ghost.chars().count();
+    let wide_cols = before_ghost.chars().filter(|c| *c == '\u{4e2d}').count();
+    let expected = gutter_len + char_cols + wide_cols;
+    assert_eq!(
+        caret_line.find('^').unwrap(),
+        expected,
+        "caret should account for the two-cell width of the wide glyphs:\n{}",
+        err
+    );
+}
+
 /// A type mismatch explains what to do about it.
 #[test]
 fn a_type_mismatch_carries_a_help_line() {

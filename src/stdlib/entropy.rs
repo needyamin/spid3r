@@ -1,14 +1,17 @@
-//! Operating-system entropy: `random_bytes(n)`.
+//! Operating-system entropy: `random_bytes(n)` and `random_int(lo, hi)`.
 //!
-//! This exists because `random_int` is **not** a CSPRNG. It is xorshift128
-//! seeded from the clock, a stack address and the thread id - perfectly good
-//! for sampling, shuffling and jitter, and completely unsuitable for a session
-//! token or a password reset link: the state is 128 bits, the output function
-//! is invertible, and observing a few outputs reveals the rest of the stream.
+//! Both draw from the OS CSPRNG (see `fill` below), so they are suitable for
+//! tokens, session ids, salts and nonces. The general-purpose `random_float` /
+//! `random_normal` generators are still backed by the fast xorshift128 PRNG in
+//! `super::next_random`, seeded from the clock, a stack address and the thread
+//! id - perfectly good for sampling, shuffling and jitter, and completely
+//! unsuitable for a session token or a password reset link: the state is 128
+//! bits, the output function is invertible, and observing a few outputs reveals
+//! the rest of the stream.
 //!
-//! A session store that used it would be shipping guessable session IDs, which
-//! is a vulnerability rather than a limitation. So the one primitive that needs
-//! real entropy gets a real source:
+//! A session store that used the PRNG would be shipping guessable session IDs,
+//! which is a vulnerability rather than a limitation. So the primitives that
+//! need real entropy get a real source:
 //!
 //!   * Unix: `/dev/urandom` (the kernel CSPRNG).
 //!   * Windows: `RtlGenRandom` (`SystemFunction036` in advapi32), the same

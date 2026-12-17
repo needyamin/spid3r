@@ -83,13 +83,6 @@ fn body_len(v) {
     return len(string(v));
 }
 
-fn body_text(v) {
-    if is_bytes(v) {
-        return string(v);
-    }
-    return string(v);
-}
-
 // ------------------------------------------------------------ chain
 
 /// Run `middlewares[i..]` around `final`, threading `next` through each.
@@ -125,13 +118,16 @@ public fn mw_recover(opts) {
             return next(req);
         } catch (e) {
             if log {
+                // MOD-03: method, path and the exception text are attacker-
+                // influenced; escape them so CR/LF or ANSI sequences cannot
+                // forge log lines or corrupt the terminal.
                 eprint(
                     "[web] 500 "
-                    + string(opt(req, "method", "?"))
+                    + log_escape(string(opt(req, "method", "?")))
                     + " "
-                    + string(opt(req, "path", "?"))
+                    + log_escape(string(opt(req, "path", "?")))
                     + ": "
-                    + string(e)
+                    + log_escape(string(e))
                     + "\n"
                 );
             }
@@ -177,11 +173,13 @@ public fn mw_access_log(opts) {
         let start = now_ms();
         let res = next(req);
         if enabled {
+            // MOD-03: every untrusted field is escaped before it reaches the
+            // log stream (a crafted path must not be able to inject newlines).
             eprint(
                 "[web] "
-                + string(opt(req, "method", "?"))
+                + log_escape(string(opt(req, "method", "?")))
                 + " "
-                + path
+                + log_escape(path)
                 + " -> "
                 + string(status_of(res))
                 + " ("
@@ -189,7 +187,7 @@ public fn mw_access_log(opts) {
                 + " ms, "
                 + string(body_len(body_of(res)))
                 + " B, "
-                + string(opt(req, "remote", "-"))
+                + log_escape(string(opt(req, "remote", "-")))
                 + ")\n"
             );
         }
@@ -329,8 +327,36 @@ public fn mw_gzip(opts) {
     };
 }
 
+// MOD-05: bytes bodies must be hashed as their raw bytes. `string(bytes)`
+// renders the `<bytes len=N>` placeholder (see VAL-01), so hashing the text
+// form would give every binary response of the same length one ETag.
 fn short_hash(body) {
-    return sha256(body_text(body)).slice(0, 16);
+    if is_bytes(body) {
+        return sha256(body).slice(0, 16);
+    }
+    return sha256(string(body)).slice(0, 16);
+}
+
+/// Length of the body actually buffered on the request map, whichever form
+/// the server filled in (`body_bytes` or `body`).
+fn req_body_len(req) {
+    let n = 0;
+    if req.has("body_bytes") {
+        let bb = req["body_bytes"];
+        if bb != null {
+            n = body_len(bb);
+        }
+    }
+    if req.has("body") {
+        let b = req["body"];
+        if b != null {
+            let bl = body_len(b);
+            if bl > n {
+                n = bl;
+            }
+        }
+    }
+    return n;
 }
 
 /// Add a weak ETag and answer `If-None-Match` with 304.
@@ -377,7 +403,11 @@ public fn mw_etag(opts) {
     };
 }
 
-/// Reject a request whose declared body is larger than `max_bytes`.
+/// Reject a request whose body is larger than `max_bytes`.
+///
+/// The declared `content-length` and the body actually buffered on the
+/// request are both checked: a chunked request carries no `content-length`,
+/// so checking only the header would let it bypass the limit (MOD-06).
 public fn mw_body_limit(max_bytes) {
     let limit = int(max_bytes);
     return fn(req, next) {
@@ -390,6 +420,12 @@ public fn mw_body_limit(max_bytes) {
                     map("error", "payload too large", "limit", limit)
                 );
             }
+        }
+        if req_body_len(req) > limit {
+            return json_response(
+                413,
+                map("error", "payload too large", "limit", limit)
+            );
         }
         return next(req);
     };
@@ -504,6 +540,11 @@ public fn mw_rate_limit(opts) {
     let limit = int(opt(opts, "limit", 60));
     let window = int(opt(opts, "window", 60));
     let key_fn = opt(opts, "key", null);
+    // MOD-04: bound the bucket map so rotating client keys cannot exhaust
+    // memory. Expired buckets are pruned periodically and the map is capped at
+    // `max_keys` (oldest-reset buckets are evicted first).
+    let max_keys = int(opt(opts, "max_keys", 10000));
+    let state = map("reqs", 0);
     // Shared across requests: collections are reference types, so the closure
     // mutates this one map.
     let buckets = map();
@@ -513,6 +554,33 @@ public fn mw_rate_limit(opts) {
             key = string(key_fn(req));
         }
         let now = unix_time();
+        state["reqs"] = state["reqs"] + 1;
+        if max_keys > 0 and (state["reqs"] % 256 == 0 or buckets.keys().len() > max_keys) {
+            let dead = list();
+            for k in buckets.keys() {
+                if buckets[k]["reset"] <= now {
+                    dead.push(k);
+                }
+            }
+            for k in dead {
+                buckets.delete(k);
+            }
+            while max_keys > 0 and buckets.keys().len() > max_keys {
+                let victim = null;
+                let victim_reset = 0;
+                for k in buckets.keys() {
+                    let r = buckets[k]["reset"];
+                    if victim == null or r < victim_reset {
+                        victim = k;
+                        victim_reset = r;
+                    }
+                }
+                if victim == null {
+                    break;
+                }
+                buckets.delete(victim);
+            }
+        }
         let b = null;
         if buckets.has(key) {
             b = buckets[key];

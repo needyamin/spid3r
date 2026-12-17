@@ -497,6 +497,7 @@ impl VecData {
 
     #[inline]
     pub fn push_item(&mut self, v: Value) {
+        let self_addr = self as *const _ as usize;
         match (&mut self.storage, &v) {
             (VecStorage::Empty, &Value::Int(n)) => {
                 self.storage = VecStorage::Int(vec![n]);
@@ -535,10 +536,12 @@ impl VecData {
                 self.bump_shape();
             }
             (VecStorage::Any(vec), _) => {
+                crate::value::gc::insert_child_barrier(self_addr, &v);
                 vec.push(v);
                 self.bump_shape();
             }
             _ => {
+                crate::value::gc::insert_child_barrier(self_addr, &v);
                 self.promote_to_any().push(v);
             }
         }
@@ -551,12 +554,19 @@ impl VecData {
             VecStorage::Empty => None,
             VecStorage::Int(v) => v.pop().map(Value::Int),
             VecStorage::Float(v) => v.pop().map(Value::Float),
-            VecStorage::Any(v) => v.pop(),
+            VecStorage::Any(v) => {
+                let popped = v.pop();
+                if let Some(ref old) = popped {
+                    crate::value::gc::drop_child_barrier(old);
+                }
+                popped
+            }
         }
     }
 
     #[inline]
     pub fn set_item(&mut self, idx: usize, v: Value) {
+        let self_addr = self as *const _ as usize;
         match (&mut self.storage, &v) {
             (VecStorage::Int(vec), &Value::Int(n)) => {
                 vec[idx] = n;
@@ -567,10 +577,14 @@ impl VecData {
                 self.bump_data();
             }
             (VecStorage::Any(vec), _) => {
+                crate::value::gc::store_child_barrier(self_addr, &vec[idx], &v);
                 vec[idx] = v;
                 self.bump_data();
             }
             _ => {
+                // Int/Float storage only holds scalars, so the displaced slot
+                // needs no SATB record; the promoted slot still gets a card mark.
+                crate::value::gc::insert_child_barrier(self_addr, &v);
                 self.promote_to_any()[idx] = v;
             }
         }
@@ -675,6 +689,8 @@ impl VecData {
 
     #[inline]
     pub fn insert_item(&mut self, idx: usize, v: Value) {
+        let self_addr = self as *const _ as usize;
+        crate::value::gc::insert_child_barrier(self_addr, &v);
         match (&mut self.storage, &v) {
             (VecStorage::Empty, &Value::Int(n)) => {
                 let mut vec = vec![];
@@ -719,7 +735,11 @@ impl VecData {
             VecStorage::Empty => panic!("remove_item on empty VecData"),
             VecStorage::Int(v) => Value::Int(v.remove(idx)),
             VecStorage::Float(v) => Value::Float(v.remove(idx)),
-            VecStorage::Any(v) => v.remove(idx),
+            VecStorage::Any(v) => {
+                let out = v.remove(idx);
+                crate::value::gc::drop_child_barrier(&out);
+                out
+            }
         }
     }
 
@@ -730,7 +750,12 @@ impl VecData {
             VecStorage::Empty => {}
             VecStorage::Int(v) => v.clear(),
             VecStorage::Float(v) => v.clear(),
-            VecStorage::Any(v) => v.clear(),
+            VecStorage::Any(v) => {
+                for old in v.iter() {
+                    crate::value::gc::drop_child_barrier(old);
+                }
+                v.clear();
+            }
         }
     }
 
@@ -769,6 +794,7 @@ impl VecData {
     /// buffer is about to grow.
     #[inline]
     pub fn try_push_item(&mut self, v: Value) -> Result<(), String> {
+        let self_addr = self as *const _ as usize;
         match (&mut self.storage, &v) {
             (VecStorage::Empty, &Value::Int(n)) => {
                 crate::budget::check_vec_grow::<i64>(0, 1)?;
@@ -793,6 +819,7 @@ impl VecData {
                 let mut vec = Vec::new();
                 vec.try_reserve(1)
                     .map_err(|_| "out of memory: list allocation failed".to_string())?;
+                crate::value::gc::insert_child_barrier(self_addr, &v);
                 vec.push(v);
                 self.storage = VecStorage::Any(vec);
                 self.bump_shape();
@@ -821,6 +848,7 @@ impl VecData {
                     vec.try_reserve(1)
                         .map_err(|_| "out of memory: list allocation failed".to_string())?;
                 }
+                crate::value::gc::insert_child_barrier(self_addr, &v);
                 vec.push(v);
                 self.bump_shape();
             }
@@ -833,6 +861,7 @@ impl VecData {
                 return self.try_push_item(v);
             }
             _ => {
+                crate::value::gc::insert_child_barrier(self_addr, &v);
                 self.try_promote_to_any(1)?.push(v);
             }
         }
@@ -1995,6 +2024,7 @@ impl Drop for StackData {
 
 impl StackData {
     pub fn method(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
+        let self_addr = self as *const _ as usize;
         match name {
             "len" => {
                 want(name, args, 0)?;
@@ -2006,6 +2036,9 @@ impl StackData {
             }
             "clear" => {
                 want(name, args, 0)?;
+                for old in self.items.iter() {
+                    crate::value::gc::drop_child_barrier(old);
+                }
                 self.items.clear();
                 Ok(Value::Null)
             }
@@ -2017,13 +2050,17 @@ impl StackData {
                         .try_reserve(1)
                         .map_err(|_| "out of memory: stack allocation failed".to_string())?;
                 }
+                crate::value::gc::insert_child_barrier(self_addr, &args[0]);
                 self.items.push(args[0].clone());
                 Ok(Value::Null)
             }
             "pop" => {
                 want(name, args, 0)?;
                 match self.items.pop() {
-                    Some(v) => Ok(v),
+                    Some(v) => {
+                        crate::value::gc::drop_child_barrier(&v);
+                        Ok(v)
+                    }
                     None => Err("pop on an empty stack".to_string()),
                 }
             }
@@ -2084,6 +2121,7 @@ impl Drop for DequeData {
 
 impl QueueData {
     pub fn method(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
+        let self_addr = self as *const _ as usize;
         match name {
             "len" => {
                 want(name, args, 0)?;
@@ -2095,6 +2133,9 @@ impl QueueData {
             }
             "clear" => {
                 want(name, args, 0)?;
+                for old in self.items.iter() {
+                    crate::value::gc::drop_child_barrier(old);
+                }
                 self.items.clear();
                 Ok(Value::Null)
             }
@@ -2106,13 +2147,17 @@ impl QueueData {
                         .try_reserve(1)
                         .map_err(|_| "out of memory: queue allocation failed".to_string())?;
                 }
+                crate::value::gc::insert_child_barrier(self_addr, &args[0]);
                 self.items.push_back(args[0].clone());
                 Ok(Value::Null)
             }
             "pop" => {
                 want(name, args, 0)?;
                 match self.items.pop_front() {
-                    Some(v) => Ok(v),
+                    Some(v) => {
+                        crate::value::gc::drop_child_barrier(&v);
+                        Ok(v)
+                    }
                     None => Err("pop on an empty queue".to_string()),
                 }
             }
@@ -2148,6 +2193,7 @@ impl QueueData {
 
 impl DequeData {
     pub fn method(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
+        let self_addr = self as *const _ as usize;
         match name {
             "len" => {
                 want(name, args, 0)?;
@@ -2159,6 +2205,9 @@ impl DequeData {
             }
             "clear" => {
                 want(name, args, 0)?;
+                for old in self.items.iter() {
+                    crate::value::gc::drop_child_barrier(old);
+                }
                 self.items.clear();
                 Ok(Value::Null)
             }
@@ -2170,6 +2219,7 @@ impl DequeData {
                         .try_reserve(1)
                         .map_err(|_| "out of memory: deque allocation failed".to_string())?;
                 }
+                crate::value::gc::insert_child_barrier(self_addr, &args[0]);
                 self.items.push_back(args[0].clone());
                 Ok(Value::Null)
             }
@@ -2181,20 +2231,27 @@ impl DequeData {
                         .try_reserve(1)
                         .map_err(|_| "out of memory: deque allocation failed".to_string())?;
                 }
+                crate::value::gc::insert_child_barrier(self_addr, &args[0]);
                 self.items.push_front(args[0].clone());
                 Ok(Value::Null)
             }
             "pop_back" | "pop" => {
                 want(name, args, 0)?;
                 match self.items.pop_back() {
-                    Some(v) => Ok(v),
+                    Some(v) => {
+                        crate::value::gc::drop_child_barrier(&v);
+                        Ok(v)
+                    }
                     None => Err("pop on an empty deque".to_string()),
                 }
             }
             "pop_front" => {
                 want(name, args, 0)?;
                 match self.items.pop_front() {
-                    Some(v) => Ok(v),
+                    Some(v) => {
+                        crate::value::gc::drop_child_barrier(&v);
+                        Ok(v)
+                    }
                     None => Err("pop_back/front on an empty deque".to_string()),
                 }
             }
@@ -2837,12 +2894,15 @@ impl GeneralMapStorage {
 
     fn try_set_str_fast(&mut self, s: &str, h: u64, val: Value) -> Result<(), String> {
         let raw = s.as_bytes();
+        let self_addr = self as *const _ as usize;
+        crate::value::gc::insert_child_barrier(self_addr, &val);
         if self.slots.is_empty() {
             let tag = map_tag(h);
             for i in (0..self.entries.len()).rev() {
                 if self.small_tags[i] == tag {
                     if let super::MapKey::Str(existing) = &self.entries[i].0 {
                         if existing.as_bytes() == raw {
+                            crate::value::gc::drop_child_barrier(&self.entries[i].1);
                             self.entries[i].1 = val;
                             return Ok(());
                         }
@@ -2888,6 +2948,7 @@ impl GeneralMapStorage {
             if sh == h32 {
                 if let super::MapKey::Str(existing) = &self.entries[(idx1 - 1) as usize].0 {
                     if existing.as_bytes() == raw {
+                        crate::value::gc::drop_child_barrier(&self.entries[(idx1 - 1) as usize].1);
                         self.entries[(idx1 - 1) as usize].1 = val;
                         return Ok(());
                     }
@@ -2899,10 +2960,13 @@ impl GeneralMapStorage {
 
     fn try_set_key(&mut self, k: super::MapKey, val: Value) -> Result<(), String> {
         let h = super::fx_hash_map_key(&k);
+        let self_addr = self as *const _ as usize;
+        crate::value::gc::insert_child_barrier(self_addr, &val);
         if self.slots.is_empty() {
             let tag = map_tag(h);
             for i in (0..self.entries.len()).rev() {
                 if self.small_tags[i] == tag && self.entries[i].0 == k {
+                    crate::value::gc::drop_child_barrier(&self.entries[i].1);
                     self.entries[i].1 = val;
                     return Ok(());
                 }
@@ -2942,6 +3006,7 @@ impl GeneralMapStorage {
                 return Ok(());
             }
             if sh == h32 && self.entries[(idx1 - 1) as usize].0 == k {
+                crate::value::gc::drop_child_barrier(&self.entries[(idx1 - 1) as usize].1);
                 self.entries[(idx1 - 1) as usize].1 = val;
                 return Ok(());
             }
@@ -2951,10 +3016,13 @@ impl GeneralMapStorage {
 
     fn set_key(&mut self, k: super::MapKey, val: Value) {
         let h = super::fx_hash_map_key(&k);
+        let self_addr = self as *const _ as usize;
+        crate::value::gc::insert_child_barrier(self_addr, &val);
         if self.slots.is_empty() {
             let tag = map_tag(h);
             for i in (0..self.entries.len()).rev() {
                 if self.small_tags[i] == tag && self.entries[i].0 == k {
+                    crate::value::gc::drop_child_barrier(&self.entries[i].1);
                     self.entries[i].1 = val;
                     return;
                 }
@@ -2984,6 +3052,7 @@ impl GeneralMapStorage {
                 return;
             }
             if sh == h32 && self.entries[(idx1 - 1) as usize].0 == k {
+                crate::value::gc::drop_child_barrier(&self.entries[(idx1 - 1) as usize].1);
                 self.entries[(idx1 - 1) as usize].1 = val;
                 return;
             }
@@ -2993,6 +3062,7 @@ impl GeneralMapStorage {
 
     fn remove_at(&mut self, i: usize) -> Value {
         let v = self.entries.remove(i).1;
+        crate::value::gc::drop_child_barrier(&v);
         if self.slots.is_empty() {
             for j in i..self.entries.len() {
                 self.small_tags[j] = self.small_tags[j + 1];
@@ -3975,9 +4045,12 @@ impl MapData {
     pub fn try_set_str_fast(&mut self, s: &str, val: Value) -> Result<(), String> {
         let h = super::fxhash::fx_hash_str(s);
         let raw = s.as_bytes();
+        let self_addr = self as *const _ as usize;
+        crate::value::gc::insert_child_barrier(self_addr, &val);
         match &mut self.storage {
             MapStorage::Shaped { shape, values } => {
                 if let Some(i) = shape.find_str_bytes_with_hash(raw, h) {
+                    crate::value::gc::drop_child_barrier(&values[i]);
                     self.generation = self.generation.wrapping_add(1);
                     if let Some(ref mut cold) = self.cold {
                         cold.dense_sso_i64 = None;
@@ -4011,12 +4084,15 @@ impl MapData {
     /// Insert or update `(k, val)` while enforcing memory/allocation caps on growth.
     #[inline]
     pub fn try_set_key(&mut self, k: super::MapKey, val: Value) -> Result<(), String> {
+        let self_addr = self as *const _ as usize;
+        crate::value::gc::insert_child_barrier(self_addr, &val);
         match k {
             super::MapKey::Str(ks) => {
                 let h = super::fxhash::fx_hash_bytes(ks.as_bytes());
                 match &mut self.storage {
                     MapStorage::Shaped { shape, values } => {
                         if let Some(i) = shape.find_str_bytes_with_hash(ks.as_bytes(), h) {
+                            crate::value::gc::drop_child_barrier(&values[i]);
                             self.generation = self.generation.wrapping_add(1);
                             if let Some(ref mut cold) = self.cold {
                                 cold.dense_sso_i64 = None;
@@ -4057,12 +4133,15 @@ impl MapData {
     #[inline]
     pub fn set_key(&mut self, k: super::MapKey, val: Value) {
         self.bump_generation();
+        let self_addr = self as *const _ as usize;
+        crate::value::gc::insert_child_barrier(self_addr, &val);
         match k {
             super::MapKey::Str(ks) => {
                 let h = super::fxhash::fx_hash_bytes(ks.as_bytes());
                 match &mut self.storage {
                     MapStorage::Shaped { shape, values } => {
                         if let Some(i) = shape.find_str_bytes_with_hash(ks.as_bytes(), h) {
+                            crate::value::gc::drop_child_barrier(&values[i]);
                             values[i] = val;
                             return;
                         }
@@ -4093,6 +4172,7 @@ impl MapData {
     pub fn remove_at(&mut self, _k: &super::MapKey, i: usize) -> Value {
         let g = self.demote_to_general();
         let v = g.remove_at(i);
+        crate::value::gc::drop_child_barrier(&v);
         self.bump_generation();
         v
     }
@@ -4932,6 +5012,7 @@ impl SetData {
 
     pub(crate) fn remove_at(&mut self, i: usize) {
         let removed = self.items.remove(i);
+        crate::value::gc::drop_child_barrier(&removed);
         self.hashes.remove(i);
         if matches!(removed, Value::Float(_)) {
             self.has_float = self.items.iter().any(|x| matches!(x, Value::Float(_)));
@@ -5002,6 +5083,7 @@ impl SetData {
     }
 
     pub fn method(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
+        let self_addr = self as *const _ as usize;
         match name {
             "len" => {
                 want(name, args, 0)?;
@@ -5013,6 +5095,9 @@ impl SetData {
             }
             "clear" => {
                 want(name, args, 0)?;
+                for old in self.items.iter() {
+                    crate::value::gc::drop_child_barrier(old);
+                }
                 self.items.clear();
                 self.table.clear();
                 self.hashes.clear();
@@ -5035,6 +5120,7 @@ impl SetData {
                             .try_reserve(1)
                             .map_err(|_| "out of memory: set allocation failed".to_string())?;
                     }
+                    crate::value::gc::insert_child_barrier(self_addr, &args[0]);
                     self.push_unchecked(args[0].clone());
                 }
                 Ok(Value::Null)
@@ -5252,12 +5338,13 @@ pub fn want_str(v: &Value, who: &str) -> Result<String, String> {
 
 /// Total order for numbers and strings. Booleans and nulls are not ordered
 /// against other types; sorting or tree insertion of mixed values errors.
+/// Mixed Int/Float comparisons use the shared exact helper (VM-05/VM-06).
 pub fn value_cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     match (a, b) {
         (Value::Int(x), Value::Int(y)) => Some(x.cmp(y)),
-        (Value::Int(x), Value::Float(y)) => (*x as f64).partial_cmp(y),
-        (Value::Float(x), Value::Int(y)) => x.partial_cmp(&(*y as f64)),
-        (Value::Float(x), Value::Float(y)) => x.partial_cmp(y),
+        (Value::Int(_), Value::Float(_))
+        | (Value::Float(_), Value::Int(_))
+        | (Value::Float(_), Value::Float(_)) => crate::value::cmp_numeric(a, b),
         (Value::Str(x), Value::Str(y)) => Some(x.cmp(y)),
         _ => None,
     }
@@ -5290,29 +5377,12 @@ pub fn natural_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
 
 /// Exact total ordering between an integer and a float: NaN sorts last,
 /// infinities compare by sign, integral floats compare in i128 (never
-/// rounding the integer through f64), and non-integral floats — which always
-/// have |y| < 2^52 — compare sign-exactly via `x as f64`.
+/// rounding the integer through f64), and non-integral floats compare
+/// sign-exactly via `x as f64`. Delegates the exact math to the shared
+/// `value::cmp_int_float` helper (VM-05/VM-06); only the NaN placement
+/// differs from relational comparison.
 fn int_vs_float_total(x: i64, y: f64) -> std::cmp::Ordering {
-    use std::cmp::Ordering::*;
-    if y.is_nan() {
-        return Less; // NaN sorts after every number
-    }
-    if !y.is_finite() {
-        return if y > 0.0 { Less } else { Greater };
-    }
-    if y >= 9_223_372_036_854_775_808.0 {
-        return Less; // y ≥ 2^63 > every i64
-    }
-    if y < -9_223_372_036_854_775_808.0 {
-        return Greater; // y < -2^63 ≤ every i64
-    }
-    let yi = y.trunc();
-    if yi != y {
-        // Non-integral y: an integer-valued float never equals a fractional
-        // one, so the comparison is Some and sign-exact.
-        return (x as f64).partial_cmp(&y).unwrap_or(Equal);
-    }
-    (x as i128).cmp(&(yi as i128))
+    crate::value::cmp_int_float(x, y).unwrap_or(std::cmp::Ordering::Less)
 }
 
 pub fn heap_less(a: &Value, b: &Value) -> Result<bool, String> {

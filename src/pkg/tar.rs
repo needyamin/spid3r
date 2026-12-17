@@ -269,6 +269,14 @@ pub fn read_tar(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
 /// Windows reserved stems, bounds, and case-insensitive duplicates (audit S3).
 pub fn extract_tar_checked(data: &[u8], dest: &Path) -> Result<Vec<String>, String> {
     let entries = read_tar(data)?;
+    // PKG-03: resolve the extraction root once and refuse to traverse any
+    // pre-existing symlink inside it (including in intermediate directories),
+    // so a link planted in the destination cannot redirect a write outside it.
+    std::fs::create_dir_all(dest)
+        .map_err(|e| format!("cannot create {}: {}", dest.display(), e))?;
+    let dest_canon = dest
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve {}: {}", dest.display(), e))?;
     let mut seen_lower: HashSet<String> = HashSet::with_capacity(entries.len());
     let mut extracted = Vec::with_capacity(entries.len());
     for (name, bytes) in entries {
@@ -284,13 +292,48 @@ pub fn extract_tar_checked(data: &[u8], dest: &Path) -> Result<Vec<String>, Stri
                 name
             ));
         }
-        let target = dest.join(&rel);
-        if !target.starts_with(dest) {
-            return Err(format!("tar: refusing unsafe path '{}'", name));
+        // Walk every component under the canonical root; any existing symlink
+        // (or non-directory where a directory is needed) aborts the extraction.
+        let mut target = dest_canon.clone();
+        let comps: Vec<_> = rel.components().collect();
+        for (i, comp) in comps.iter().enumerate() {
+            target.push(comp.as_os_str());
+            match std::fs::symlink_metadata(&target) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(format!(
+                        "tar: refusing to extract through symlink '{}'",
+                        target.display()
+                    ));
+                }
+                Ok(meta) if i + 1 < comps.len() && !meta.is_dir() => {
+                    return Err(format!(
+                        "tar: '{}' exists and is not a directory",
+                        target.display()
+                    ));
+                }
+                Ok(meta)
+                    if i + 1 == comps.len() && (meta.is_dir() || meta.file_type().is_symlink()) =>
+                {
+                    return Err(format!(
+                        "tar: refusing to overwrite non-regular '{}'",
+                        target.display()
+                    ));
+                }
+                _ => {}
+            }
         }
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
+            let parent_canon = parent
+                .canonicalize()
+                .map_err(|e| format!("cannot resolve {}: {}", parent.display(), e))?;
+            if !parent_canon.starts_with(&dest_canon) {
+                return Err(format!("tar: refusing unsafe path '{}'", name));
+            }
+        }
+        if !target.starts_with(&dest_canon) {
+            return Err(format!("tar: refusing unsafe path '{}'", name));
         }
         std::fs::write(&target, &bytes)
             .map_err(|e| format!("cannot write {}: {}", target.display(), e))?;

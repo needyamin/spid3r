@@ -107,6 +107,11 @@ pub enum Capability {
     Network,
     /// Reading and writing process environment variables.
     Environment,
+    /// Host-level desktop GUI actions: OS clipboard, external URL handler,
+    /// native file/message dialogs, desktop notifications, and loading the
+    /// window icon from disk (audit GUI-02). In-process window controls and
+    /// `gui_blob_*` are not host authority and are not listed here.
+    Gui,
 }
 
 impl Capability {
@@ -201,6 +206,13 @@ impl Capability {
                 "tcp_write_bytes",
                 "tcp_recv_to_file",
                 "tcp_send_file",
+                "yamring_open",
+                "yamring_submit_poll",
+                "yamring_submit_send_iobuf",
+                "yamring_submit_recv_iobuf",
+                "yamring_enter",
+                "yamring_drain_cqe",
+                "yamring_close",
                 "dns_lookup",
                 "ws_connect",
                 "ws_accept",
@@ -224,6 +236,11 @@ impl Capability {
                 "http_write_response_chunk",
                 "http_fetch",
                 "__http_fetch",
+                "tcp_listen_opts",
+                "http_respond_json",
+                "__http_serve_reactor",
+                "__http_text",
+                "__http_json",
                 "pg_connect",
                 "pg_query",
                 "pg_exec",
@@ -239,6 +256,17 @@ impl Capability {
                 "spid3rinfo",
                 "config_set",
                 "config_reload",
+            ],
+            Capability::Gui => &[
+                "gui_icon",
+                "gui_clipboard_read",
+                "gui_clipboard_write",
+                "gui_open_url",
+                "gui_file_dialog",
+                "gui_save_dialog",
+                "gui_folder_dialog",
+                "gui_message_dialog",
+                "gui_notify",
             ],
         }
     }
@@ -346,12 +374,14 @@ impl Engine {
         self
     }
 
-    /// Deny filesystem, process, network and environment access.
+    /// Deny filesystem, process, network, environment and host-level GUI
+    /// access.
     pub fn deny_all(self) -> Self {
         self.deny(Capability::FileSystem)
             .deny(Capability::Process)
             .deny(Capability::Network)
             .deny(Capability::Environment)
+            .deny(Capability::Gui)
     }
 
     /// Cap the work one [`Engine::run`] may do: after roughly `steps` units
@@ -675,6 +705,11 @@ mod tests {
     try { write_file("/tmp/x", "y"); println("write: BAD"); } catch e { println("write: denied"); }
     try { spawn_process("echo hi"); println("proc: BAD"); } catch e { println("proc: denied"); }
     try { tcp_connect("127.0.0.1:1"); println("net: BAD"); } catch e { println("net: denied"); }
+    try { tcp_listen_opts("127.0.0.1:0"); println("listen_opts: BAD"); } catch e { println("listen_opts: denied"); }
+    try { http_respond_json(0, 200, map()); println("respond_json: BAD"); } catch e { println("respond_json: denied"); }
+    try { __http_serve_reactor(0, null); println("reactor: BAD"); } catch e { println("reactor: denied"); }
+    try { __http_text(200, "x"); println("http_text: BAD"); } catch e { println("http_text: denied"); }
+    try { __http_json(200, map()); println("http_json: BAD"); } catch e { println("http_json: denied"); }
     try { env("PATH"); println("env: BAD"); } catch e { println("env: denied"); }
     // Non-denied natives keep working.
     println(sha256("abc").slice(0, 8));
@@ -684,7 +719,7 @@ mod tests {
         assert_eq!(out.exit_code, 0);
         assert_eq!(
             out.output,
-            "fs: denied\nwrite: denied\nproc: denied\nnet: denied\nenv: denied\nba7816bf\n"
+            "fs: denied\nwrite: denied\nproc: denied\nnet: denied\nlisten_opts: denied\nrespond_json: denied\nreactor: denied\nhttp_text: denied\nhttp_json: denied\nenv: denied\nba7816bf\n"
         );
 
         // The same script with no filter reaches the filesystem.

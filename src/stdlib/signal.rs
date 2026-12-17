@@ -8,20 +8,48 @@
 
 use crate::value::{new_ref, NativeCtx, Value};
 
-fn next_pow2(n: usize) -> usize {
+/// Hard upper bound on the transform length (samples) accepted by
+/// `fft`/`ifft`. A radix-2 transform keeps two `n`-element `f64` vectors
+/// (16 bytes per sample), so 2^24 caps the working set at 256 MiB and keeps
+/// the power-of-two rounding far away from `usize` overflow (LIB-04).
+const MAX_FFT_LEN: usize = 1 << 24;
+
+/// Smallest power of two `>= n`, or `None` when that would overflow `usize`.
+/// The old doubling loop used `p <<= 1`, which wrapped to 0 and spun forever
+/// for lengths above the highest representable power of two.
+fn next_pow2(n: usize) -> Option<usize> {
     let mut p = 1usize;
     while p < n {
-        p <<= 1;
+        p = p.checked_mul(2)?;
     }
-    p
+    Some(p)
+}
+
+/// Round `input_len` up to the power-of-two transform length, rejecting
+/// anything above [`MAX_FFT_LEN`] (or whose rounding would overflow).
+fn transform_len(input_len: usize, who: &str) -> Result<usize, String> {
+    let n = next_pow2(input_len).ok_or_else(|| {
+        format!(
+            "{}: input length {} exceeds the maximum supported transform length ({} samples)",
+            who, input_len, MAX_FFT_LEN
+        )
+    })?;
+    if n > MAX_FFT_LEN {
+        return Err(format!(
+            "{}: input length {} exceeds the maximum supported transform length ({} samples)",
+            who, input_len, MAX_FFT_LEN
+        ));
+    }
+    Ok(n)
 }
 
 /// In-place iterative radix-2 FFT. `inverse` selects the sign of the exponent
-/// and applies the 1/n scaling.
-fn transform(re: &mut [f64], im: &mut [f64], inverse: bool) {
+/// and applies the 1/n scaling. Polls the active wall-clock deadline
+/// periodically so a large transform can be interrupted (LIB-04).
+fn transform(re: &mut [f64], im: &mut [f64], inverse: bool) -> Result<(), String> {
     let n = re.len();
     if n <= 1 {
-        return;
+        return Ok(());
     }
     // Bit-reversal permutation.
     let mut j = 0usize;
@@ -39,6 +67,7 @@ fn transform(re: &mut [f64], im: &mut [f64], inverse: bool) {
     }
     let sign = if inverse { 1.0 } else { -1.0 };
     let mut len = 2usize;
+    let mut work = 0usize;
     while len <= n {
         let ang = sign * 2.0 * std::f64::consts::PI / len as f64;
         let (wr, wi) = (ang.cos(), ang.sin());
@@ -46,6 +75,13 @@ fn transform(re: &mut [f64], im: &mut [f64], inverse: bool) {
         while start < n {
             let (mut cr, mut ci) = (1.0f64, 0.0f64);
             for k in 0..len / 2 {
+                work = work.saturating_add(1);
+                if work >= 65_536 {
+                    work = 0;
+                    if let Some(msg) = crate::budget::active_wall_message() {
+                        return Err(msg);
+                    }
+                }
                 let a = start + k;
                 let b = a + len / 2;
                 let br = re[b] * cr - im[b] * ci;
@@ -71,6 +107,7 @@ fn transform(re: &mut [f64], im: &mut [f64], inverse: bool) {
             im[k] /= scale;
         }
     }
+    Ok(())
 }
 
 fn numbers(v: &Value, who: &str) -> Result<Vec<f64>, String> {
@@ -126,10 +163,15 @@ fn n_fft(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         return Err(format!("fft expects 1 argument, got {}", args.len()));
     }
     let mut re = numbers(&args[0], "fft")?;
-    let n = next_pow2(re.len().max(1));
+    let n = transform_len(re.len().max(1), "fft")?;
+    // Charge the two n-element f64 working vectors before allocating them.
+    let working_bytes = n
+        .checked_mul(2 * std::mem::size_of::<f64>())
+        .ok_or_else(|| "fft: transform length overflows usize".to_string())?;
+    crate::budget::charge_active_budget_bytes(working_bytes)?;
     re.resize(n, 0.0);
     let mut im = vec![0.0f64; n];
-    transform(&mut re, &mut im, false);
+    transform(&mut re, &mut im, false)?;
     Ok(result_map(re, im))
 }
 
@@ -174,10 +216,15 @@ fn n_ifft(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             im.len()
         ));
     }
-    let n = next_pow2(re.len().max(1));
+    let n = transform_len(re.len().max(1), "ifft")?;
+    // Charge the two n-element f64 working vectors before resizing them.
+    let working_bytes = n
+        .checked_mul(2 * std::mem::size_of::<f64>())
+        .ok_or_else(|| "ifft: transform length overflows usize".to_string())?;
+    crate::budget::charge_active_budget_bytes(working_bytes)?;
     re.resize(n, 0.0);
     im.resize(n, 0.0);
-    transform(&mut re, &mut im, true);
+    transform(&mut re, &mut im, true)?;
     Ok(result_map(re, im))
 }
 
@@ -197,7 +244,7 @@ mod tests {
     fn impulse_has_a_flat_spectrum() {
         let mut re = vec![1.0, 0.0, 0.0, 0.0];
         let mut im = vec![0.0; 4];
-        transform(&mut re, &mut im, false);
+        transform(&mut re, &mut im, false).unwrap();
         assert!(close(&re, &[1.0, 1.0, 1.0, 1.0], 1e-12));
         assert!(close(&im, &[0.0; 4], 1e-12));
     }
@@ -210,7 +257,7 @@ mod tests {
             .map(|k| (2.0 * std::f64::consts::PI * k as f64 / n as f64).cos())
             .collect();
         let mut im = vec![0.0; n];
-        transform(&mut re, &mut im, false);
+        transform(&mut re, &mut im, false).unwrap();
         assert!((re[1] - 4.0).abs() < 1e-9, "bin 1 = {}", re[1]);
         assert!((re[7] - 4.0).abs() < 1e-9, "bin 7 = {}", re[7]);
         for (k, &v) in re.iter().enumerate().take(7).skip(2) {
@@ -223,16 +270,29 @@ mod tests {
         let orig = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
         let mut re = orig.clone();
         let mut im = vec![0.0; orig.len()];
-        transform(&mut re, &mut im, false);
-        transform(&mut re, &mut im, true);
+        transform(&mut re, &mut im, false).unwrap();
+        transform(&mut re, &mut im, true).unwrap();
         assert!(close(&re, &orig, 1e-12));
         assert!(close(&im, &vec![0.0; orig.len()], 1e-12));
     }
 
     #[test]
     fn non_power_of_two_is_padded() {
-        assert_eq!(next_pow2(0), 1);
-        assert_eq!(next_pow2(5), 8);
-        assert_eq!(next_pow2(8), 8);
+        assert_eq!(next_pow2(0), Some(1));
+        assert_eq!(next_pow2(5), Some(8));
+        assert_eq!(next_pow2(8), Some(8));
+    }
+
+    #[test]
+    fn transform_length_is_bounded_and_overflow_safe() {
+        // LIB-04: rounding above the highest power of two must report None
+        // instead of wrapping to 0 and looping forever.
+        assert_eq!(next_pow2(usize::MAX), None);
+        assert_eq!(next_pow2((usize::MAX / 2) + 2), None);
+        assert_eq!(transform_len(MAX_FFT_LEN, "fft").unwrap(), MAX_FFT_LEN);
+        let e = transform_len(MAX_FFT_LEN + 1, "fft").unwrap_err();
+        assert!(e.contains("maximum supported transform length"), "{e}");
+        let e = transform_len(usize::MAX, "ifft").unwrap_err();
+        assert!(e.contains("maximum supported transform length"), "{e}");
     }
 }

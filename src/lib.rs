@@ -55,7 +55,7 @@ pub mod native;
 pub mod gui;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const LANGUAGE_VERSION: &str = "1.7.2";
+pub const LANGUAGE_VERSION: &str = "1.7.3";
 
 // Embedding ergonomics: hosts work with `spid3r_lang::Value` (see spid3r_lang::embed).
 pub use value::Value;
@@ -67,20 +67,94 @@ pub const YAMOS_RUNTIME_TRUST_PK_HEX: &str =
 #[cfg(not(target_arch = "wasm32"))]
 static KEYRING_VERIFY_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// SEC-05: the exact C ABI of an OS keyring verification hook.
+///
+/// `flags` is currently always `0`; a hook returns `0` when the signature is
+/// valid and any non-zero value to reject. The function must be safe to call
+/// from any thread for the lifetime of the process.
+#[cfg(not(target_arch = "wasm32"))]
+pub type KeyringVerifyHook =
+    unsafe extern "C" fn(*const u8, usize, *const u8, *const u8, u32) -> i32;
+
+/// ABI version of the typed hook registration (SEC-05).
+pub const KEYRING_VERIFY_HOOK_ABI_V1: u32 = 1;
+
+/// Versioned hook descriptor (SEC-05). Pass a pointer to a `'static` instance
+/// to [`spid3r_register_keyring_verify_hook_v1`]; the descriptor itself is
+/// never mutated after registration.
+#[cfg(not(target_arch = "wasm32"))]
+#[repr(C)]
+pub struct KeyringVerifyHookV1 {
+    /// Must be [`KEYRING_VERIFY_HOOK_ABI_V1`].
+    pub abi_version: u32,
+    /// The typed verification function.
+    pub verify: KeyringVerifyHook,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static KEYRING_HOOK_V1: std::sync::atomic::AtomicPtr<KeyringVerifyHookV1> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Register a versioned keyring verification hook (SEC-05).
+///
+/// Returns `0` on success, or a negative value when `hook` is null or its
+/// `abi_version` is not [`KEYRING_VERIFY_HOOK_ABI_V1`]. The descriptor must
+/// live for the rest of the process (a `static` in the PAL entry).
+///
+/// # Safety
+/// `hook` must be null or point to a valid, immutable `KeyringVerifyHookV1`
+/// whose `verify` field is a valid `KeyringVerifyHook` for the process lifetime.
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
-pub extern "C" fn spid3r_set_keyring_verify_hook(hook: usize) {
-    KEYRING_VERIFY_HOOK.store(hook, std::sync::atomic::Ordering::Release);
+pub unsafe extern "C" fn spid3r_register_keyring_verify_hook_v1(
+    hook: *const KeyringVerifyHookV1,
+) -> i32 {
+    if hook.is_null() {
+        return -1;
+    }
+    // SAFETY: the caller guarantees `hook` points to a readable V1 descriptor.
+    if unsafe { (*hook).abi_version } != KEYRING_VERIFY_HOOK_ABI_V1 {
+        return -2;
+    }
+    KEYRING_HOOK_V1.store(
+        hook as *mut KeyringVerifyHookV1,
+        std::sync::atomic::Ordering::Release,
+    );
+    0
+}
+
+/// Legacy registration entry point kept for the YamOS PAL entry
+/// (`spid3r_cli_entry.c`). SEC-05: the parameter is a typed function pointer,
+/// not a bare integer — the C caller's `uintptr_t` cast is ABI-compatible on
+/// the supported targets, and the contract is documented on
+/// [`KeyringVerifyHook`]. New callers should prefer
+/// [`spid3r_register_keyring_verify_hook_v1`].
+///
+/// # Safety
+/// `hook` must be null or a valid `KeyringVerifyHook` for the process lifetime.
+#[cfg(not(target_arch = "wasm32"))]
+#[no_mangle]
+pub unsafe extern "C" fn spid3r_set_keyring_verify_hook(hook: Option<KeyringVerifyHook>) {
+    let raw = hook.map_or(0, |f| f as usize);
+    KEYRING_VERIFY_HOOK.store(raw, std::sync::atomic::Ordering::Release);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn verify_ed25519_with_os_hook(pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
+    let v1 = KEYRING_HOOK_V1.load(std::sync::atomic::Ordering::Acquire);
+    if !v1.is_null() {
+        // SAFETY: only a validated, `'static` `KeyringVerifyHookV1` pointer is
+        // stored in `KEYRING_HOOK_V1` (see `spid3r_register_keyring_verify_hook_v1`).
+        let hook = unsafe { &*v1 };
+        // SAFETY: `msg`, `sig` (64B), and `pk` (32B) remain valid for the synchronous FFI call.
+        let rc = unsafe { (hook.verify)(msg.as_ptr(), msg.len(), sig.as_ptr(), pk.as_ptr(), 0) };
+        return rc == 0;
+    }
     let ptr = KEYRING_VERIFY_HOOK.load(std::sync::atomic::Ordering::Acquire);
     if ptr != 0 {
-        type KeyringVerifyHook =
-            unsafe extern "C" fn(*const u8, usize, *const u8, *const u8, u32) -> i32;
-        // SAFETY: Registered once at process startup by YamOS PAL entry to delegate
-        // Ed25519 verification into `SYS_KEYRING_VERIFY` for `[SEC-AUDIT]` logging.
+        // SAFETY: the only writer is `spid3r_set_keyring_verify_hook`, whose
+        // typed `Option<KeyringVerifyHook>` parameter guarantees that `ptr` is
+        // a valid `KeyringVerifyHook` for the process lifetime.
         let hook_fn: KeyringVerifyHook = unsafe { std::mem::transmute(ptr) };
         // SAFETY: `msg`, `sig` (64B), and `pk` (32B) remain valid for the synchronous FFI call.
         let rc = unsafe { hook_fn(msg.as_ptr(), msg.len(), sig.as_ptr(), pk.as_ptr(), 0) };
@@ -123,4 +197,34 @@ pub unsafe extern "C" fn spid3r_cli_main(
     let _ = std::io::Write::flush(&mut std::io::stdout());
     let _ = std::io::Write::flush(&mut std::io::stderr());
     code
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod keyring_hook_tests {
+    use super::*;
+
+    /// SEC-05: the versioned registration validates null pointers and the ABI
+    /// version before any hook can be called.
+    #[test]
+    fn sec05_versioned_hook_registration_rejects_bad_descriptors() {
+        // SAFETY: null pointer triggers immediate `-1` rejection in test without dereferencing.
+        let rc = unsafe { spid3r_register_keyring_verify_hook_v1(std::ptr::null()) };
+        assert_eq!(rc, -1);
+        unsafe extern "C" fn dummy_verify(
+            _: *const u8,
+            _: usize,
+            _: *const u8,
+            _: *const u8,
+            _: u32,
+        ) -> i32 {
+            0
+        }
+        let bad = KeyringVerifyHookV1 {
+            abi_version: KEYRING_VERIFY_HOOK_ABI_V1 + 1,
+            verify: dummy_verify,
+        };
+        // SAFETY: `bad` is a valid stack-allocated `KeyringVerifyHookV1` descriptor.
+        let rc = unsafe { spid3r_register_keyring_verify_hook_v1(&bad) };
+        assert_eq!(rc, -2);
+    }
 }

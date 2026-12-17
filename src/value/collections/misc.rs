@@ -91,6 +91,7 @@ impl HeapData {
                 .try_reserve(1)
                 .map_err(|_| "out of memory: heap allocation failed".to_string())?;
         }
+        crate::value::gc::insert_child_barrier(self as *const _ as usize, &v);
         self.items.push(v);
         let n = self.items.len();
         self.sift_up(n - 1)?;
@@ -104,6 +105,7 @@ impl HeapData {
         let n = self.items.len();
         self.items.swap(0, n - 1);
         let out = self.items.pop().unwrap();
+        crate::value::gc::drop_child_barrier(&out);
         self.sift_down(0)?;
         Ok(out)
     }
@@ -132,7 +134,8 @@ impl HeapData {
             .iter()
             .position(|x| values_equal(x, old_val))
             .ok_or_else(|| "value not found in heap".to_string())?;
-        self.items[idx] = new_val;
+        let old = std::mem::replace(&mut self.items[idx], new_val);
+        crate::value::gc::store_child_barrier(self as *const _ as usize, &old, &self.items[idx]);
         self.rebuild()?;
         Ok(Value::Null)
     }
@@ -149,6 +152,7 @@ impl HeapData {
             _ => return Err("expected a heap to merge".to_string()),
         };
         for it in other_items {
+            crate::value::gc::insert_child_barrier(self as *const _ as usize, &it);
             self.items.push(it);
         }
         self.rebuild()?;
@@ -167,6 +171,9 @@ impl HeapData {
             }
             "clear" => {
                 want(name, args, 0)?;
+                for old in self.items.iter() {
+                    crate::value::gc::drop_child_barrier(old);
+                }
                 self.items.clear();
                 Ok(Value::Null)
             }
@@ -291,6 +298,7 @@ impl PrioQueueData {
                 .try_reserve(1)
                 .map_err(|_| "out of memory: priority_queue allocation failed".to_string())?;
         }
+        crate::value::gc::insert_child_barrier(self as *const _ as usize, &value);
         let item = PqItem {
             value,
             prio,
@@ -310,6 +318,7 @@ impl PrioQueueData {
         let n = self.items.len();
         self.items.swap(0, n - 1);
         let out = self.items.pop().unwrap();
+        crate::value::gc::drop_child_barrier(&out.value);
         self.sift_down(0);
         Ok(out.value)
     }
@@ -326,6 +335,9 @@ impl PrioQueueData {
             }
             "clear" => {
                 want(name, args, 0)?;
+                for it in self.items.iter() {
+                    crate::value::gc::drop_child_barrier(&it.value);
+                }
                 self.items.clear();
                 Ok(Value::Null)
             }
@@ -403,6 +415,7 @@ impl GraphData {
         if self.index_of(&v).is_some() {
             return Err(format!("node already exists: {}", short(&v)));
         }
+        crate::value::gc::insert_child_barrier(self as *const _ as usize, &v);
         self.nodes.push(v);
         self.adj.push(Vec::new());
         Ok(Value::Null)
@@ -522,7 +535,8 @@ impl GraphData {
     }
 
     pub fn remove_node_by_index(&mut self, i: usize) {
-        self.nodes.remove(i);
+        let removed = self.nodes.remove(i);
+        crate::value::gc::drop_child_barrier(&removed);
         self.adj.remove(i);
         for edges in &mut self.adj {
             edges.retain(|e| e.to != i);
@@ -648,7 +662,8 @@ impl GraphData {
         if self.index_of(new_node).is_some() && !values_equal(old_node, new_node) {
             return Err(format!("node already exists: {}", short(new_node)));
         }
-        self.nodes[ia] = new_node.clone();
+        let old = std::mem::replace(&mut self.nodes[ia], new_node.clone());
+        crate::value::gc::store_child_barrier(self as *const _ as usize, &old, &self.nodes[ia]);
         Ok(Value::Null)
     }
 
@@ -956,8 +971,10 @@ impl HashTableData {
     }
 
     pub fn set(&mut self, key: MapKey, value: Value) -> Result<Value, String> {
+        let self_addr = self as *const _ as usize;
         if let Some((b, i)) = self.find(&key) {
-            self.buckets[b][i].1 = value;
+            let old = std::mem::replace(&mut self.buckets[b][i].1, value);
+            crate::value::gc::store_child_barrier(self_addr, &old, &self.buckets[b][i].1);
         } else {
             if (self.size & 255) == 0 {
                 crate::budget::check_vec_grow::<(MapKey, Value)>(self.size, 1)?;
@@ -966,6 +983,7 @@ impl HashTableData {
                 self.try_rehash()?;
             }
             let b = Self::bucket_of(&key, self.buckets.len());
+            crate::value::gc::insert_child_barrier(self_addr, &value);
             self.buckets[b].push((key, value));
             self.size += 1;
         }
@@ -983,7 +1001,9 @@ impl HashTableData {
         match self.find(key) {
             Some((b, i)) => {
                 self.size -= 1;
-                Ok(self.buckets[b].remove(i).1)
+                let old = self.buckets[b].remove(i).1;
+                crate::value::gc::drop_child_barrier(&old);
+                Ok(old)
             }
             None => Err(format!("missing key {}", key.display())),
         }
@@ -2468,14 +2488,20 @@ impl RingData {
             }
             "clear" => {
                 want(name, args, 0)?;
+                for old in self.items.iter() {
+                    crate::value::gc::drop_child_barrier(old);
+                }
                 self.items.clear();
                 Ok(Value::Null)
             }
             "push" => {
                 want(name, args, 1)?;
                 if self.items.len() == self.cap {
-                    self.items.pop_front();
+                    if let Some(evicted) = self.items.pop_front() {
+                        crate::value::gc::drop_child_barrier(&evicted);
+                    }
                 }
+                crate::value::gc::insert_child_barrier(self as *const _ as usize, &args[0]);
                 self.items.push_back(args[0].clone());
                 Ok(Value::Null)
             }
@@ -2489,7 +2515,10 @@ impl RingData {
             "pop" => {
                 want(name, args, 0)?;
                 match self.items.pop_front() {
-                    Some(v) => Ok(v),
+                    Some(v) => {
+                        crate::value::gc::drop_child_barrier(&v);
+                        Ok(v)
+                    }
                     None => Err("pop on an empty ring_buffer".to_string()),
                 }
             }
@@ -2545,6 +2574,9 @@ impl BagData {
             }
             "clear" => {
                 want(name, args, 0)?;
+                for (old, _) in self.counts.iter() {
+                    crate::value::gc::drop_child_barrier(old);
+                }
                 self.counts.clear();
                 Ok(Value::Null)
             }
@@ -2563,6 +2595,7 @@ impl BagData {
                                 .try_reserve(1)
                                 .map_err(|_| "out of memory: bag allocation failed".to_string())?;
                         }
+                        crate::value::gc::insert_child_barrier(self as *const _ as usize, &args[0]);
                         self.counts.push((args[0].clone(), 1));
                     }
                 }
@@ -2570,20 +2603,20 @@ impl BagData {
             }
             "remove" => {
                 want(name, args, 1)?;
-                match self
+                let idx = self
                     .counts
-                    .iter_mut()
-                    .find(|(v, _)| values_equal(v, &args[0]))
-                {
-                    Some((_, n)) if *n > 0 => {
-                        *n -= 1;
-                        if *n == 0 {
-                            self.counts
-                                .retain(|(v, n)| *n > 0 || !values_equal(v, &args[0]));
+                    .iter()
+                    .position(|(v, n)| *n > 0 && values_equal(v, &args[0]));
+                match idx {
+                    Some(i) => {
+                        self.counts[i].1 -= 1;
+                        if self.counts[i].1 == 0 {
+                            let (old, _) = self.counts.remove(i);
+                            crate::value::gc::drop_child_barrier(&old);
                         }
                         Ok(Value::Null)
                     }
-                    _ => Err("item not in bag".to_string()),
+                    None => Err("item not in bag".to_string()),
                 }
             }
             "count_of" => {
@@ -2650,7 +2683,8 @@ impl RefBoxData {
             }
             "set" => {
                 want(name, args, 1)?;
-                self.value = args[0].clone();
+                let old = std::mem::replace(&mut self.value, args[0].clone());
+                crate::value::gc::store_child_barrier(self as *const _ as usize, &old, &self.value);
                 Ok(Value::Null)
             }
             _ => Err(unknown(name, "ref")),
@@ -2722,12 +2756,15 @@ impl WeakMapData {
     pub fn set_entry(&mut self, key: &Value, val: Value) -> Result<(), String> {
         let (id, weak) = crate::value::weak_key_of(key)?;
         self.prune();
+        let self_addr = self as *const _ as usize;
         for (eid, ew, ev) in &mut self.entries {
             if *eid == id && ew.strong_count() > 0 {
-                *ev = val;
+                let old = std::mem::replace(ev, val);
+                crate::value::gc::store_child_barrier(self_addr, &old, ev);
                 return Ok(());
             }
         }
+        crate::value::gc::insert_child_barrier(self_addr, &val);
         self.entries.push((id, weak, val));
         Ok(())
     }
@@ -2761,6 +2798,7 @@ impl WeakMapData {
             .position(|(eid, ew, _)| *eid == id && ew.strong_count() > 0)
         {
             let (_, _, v) = self.entries.swap_remove(pos);
+            crate::value::gc::drop_child_barrier(&v);
             super::drop_iteratively(vec![v]);
             Ok(true)
         } else {
@@ -2863,19 +2901,23 @@ impl FixedArrayData {
                 want(name, args, 2)?;
                 let i = want_index(&args[0], "fixed_array.set")?;
                 let len = self.items.len();
+                let self_addr = self as *const _ as usize;
                 let slot = self.items.get_mut(i).ok_or_else(|| {
                     format!(
                         "index {} out of bounds for fixed_array of length {}",
                         i, len
                     )
                 })?;
-                *slot = args[1].clone();
+                let old = std::mem::replace(slot, args[1].clone());
+                crate::value::gc::store_child_barrier(self_addr, &old, slot);
                 Ok(Value::Null)
             }
             "fill" => {
                 want(name, args, 1)?;
+                let self_addr = self as *const _ as usize;
                 for slot in &mut self.items {
-                    *slot = args[0].clone();
+                    let old = std::mem::replace(slot, args[0].clone());
+                    crate::value::gc::store_child_barrier(self_addr, &old, slot);
                 }
                 Ok(Value::Null)
             }
@@ -2906,6 +2948,9 @@ impl FixedArrayData {
                         .map_err(|_| "out of memory: fixed_array allocation failed".to_string())?;
                     self.items.resize(new_len, fill);
                 } else {
+                    for old in self.items.iter().skip(new_len) {
+                        crate::value::gc::drop_child_barrier(old);
+                    }
                     self.items.truncate(new_len);
                 }
                 Ok(Value::Null)
@@ -3681,6 +3726,10 @@ pub fn bag_detached(
                             .try_reserve(1)
                             .map_err(|_| "out of memory: bag allocation failed".to_string())?;
                     }
+                    crate::value::gc::insert_child_barrier(
+                        &g.counts as *const _ as usize,
+                        &args[0],
+                    );
                     g.counts.push((args[0].clone(), 1));
                     Ok(Value::Null)
                 }
@@ -3700,7 +3749,8 @@ pub fn bag_detached(
                         Some((cur, n)) if *n > 0 && crate::value::same_slot(cur, &counts[i].0) => {
                             g.counts[i].1 -= 1;
                             if g.counts[i].1 == 0 {
-                                g.counts.remove(i);
+                                let (old, _) = g.counts.remove(i);
+                                crate::value::gc::drop_child_barrier(&old);
                             }
                             Ok(Value::Null)
                         }
@@ -3753,6 +3803,7 @@ pub fn graph_detached(
                 return Err(format!("node already exists: {}", short(&args[0])));
             }
             let mut g = d.lock().unwrap();
+            crate::value::gc::insert_child_barrier(&g.nodes as *const _ as usize, &args[0]);
             g.nodes.push(args[0].clone());
             g.adj.push(Vec::new());
             Ok(Value::Null)
@@ -3826,7 +3877,12 @@ pub fn graph_detached(
             }
             let mut g = d.lock().unwrap();
             if ia < g.nodes.len() {
-                g.nodes[ia] = args[1].clone();
+                let old = std::mem::replace(&mut g.nodes[ia], args[1].clone());
+                crate::value::gc::store_child_barrier(
+                    &g.nodes as *const _ as usize,
+                    &old,
+                    &g.nodes[ia],
+                );
             }
             Ok(Value::Null)
         }

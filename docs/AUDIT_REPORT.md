@@ -732,3 +732,34 @@ clean in all three configurations, rustfmt clean, wasm builds, single-file app
 imports only system DLLs, three concurrent launches succeed, and a source
 payload with `import "semver"` runs from a directory containing only
 `spid3r.exe`.
+
+---
+
+## Audit scope — areas not reviewed in depth (`DOC-02`)
+
+The 2026-12 audit (88 findings tracked in `bugs_01.html`) reviewed the core
+compiler front end (lexer, parser, semantic checker), the tree-walk
+interpreter, bytecode VM/JIT, value model, GC, sandbox/security policy,
+filesystem/network/database/web stdlib, the package manager, the GUI surface,
+and the CLI/LSP tooling. It did **not** review the following areas in depth,
+and the absence of findings there is **not** evidence of absence:
+
+| Area | Notes / suggested follow-up |
+|---|---|
+| `selfhost/*.matrix` | Self-hosted compiler (`spid3r-self`) with its own parser, semantic pass and linker. Large surface that should be audited separately and cross-checked against the Rust Stage-0 for semantic parity (`docs/selfhost/SELFHOST.md`). |
+| `src/control/*` | Local `spid3r control` panel: HTTP/UI handlers, authentication, request parsing. |
+| `src/bundle.rs` | Launcher generation for `spid3r bundle` / single-file apps (the single-file `.exe` pipeline was reviewed separately in the 2026-10-30 pre-launch review above, but not re-audited here). |
+| `src/fmt.rs`, `src/doc.rs` | Formatter and doc generator: output correctness, pathological-input handling, file writes. |
+| `src/repl/*` | REPL state handling, history file, line editing. |
+| `src/wasm.rs` | `wasm32` target code generation and host imports (no OS entropy on wasm32 is documented). |
+| `src/sched/*` | Worker-pool internals: scheduling fairness, shutdown, panic propagation. |
+| `src/config/schema.rs` | Key-by-key review of the 49 schema keys / 13 sections (only the security-relevant keys were exercised by this audit). |
+| `src/stdlib/{yaml,toml,smtp,fastcgi,unicode,tz,eventloop,swar,deflate}.rs` | Parsers/encoders and event-loop internals not covered by the security review; apply the same hostile-input review given to JSON/XML/CSV/tar. |
+| `tests/` suite coverage | No systematic mutation/coverage-gap analysis was performed; the existing suites and the 3 fuzz suites were used as evidence for fixes, not audited for blind spots. |
+
+The self-hosted compiler deserves particular attention: it is a large codebase
+with its own parser/semantic/linker, so it should be audited as a separate
+target and differentially tested against Stage-0 (same program, same
+diagnostics/exit codes/observable behaviour) before it is treated as a trusted
+build path. Until then, treat findings in the audited areas as complete for
+that scope only, and keep `bugs_01.html` as the tracker for new findings.

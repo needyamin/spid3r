@@ -1488,7 +1488,7 @@ pub mod orc {
             unsafe { IrVal(LLVMBuildSDiv(self.builder, a.0, b.0, c"".as_ptr())) }
         }
         pub fn srem(&self, a: IrVal, b: IrVal) -> IrVal {
-            // SAFETY: Caller emits zero (and `i64::MIN % -1` -> 0) guards prior to `srem`.
+            // SAFETY: Caller emits zero and `i64::MIN % -1` guards prior to `srem`.
             unsafe { IrVal(LLVMBuildSRem(self.builder, a.0, b.0, c"".as_ptr())) }
         }
         pub fn bit_and(&self, a: IrVal, b: IrVal) -> IrVal {

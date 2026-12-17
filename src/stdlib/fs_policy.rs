@@ -1,14 +1,19 @@
 //! The phase-3 security policy: `security.basedir`, `security.disable_natives`
 //! and `modules.disable`, enforced at the [`crate::stdlib::native_defs`] funnel.
 //!
-//! All three lists are read **once**, the first time the policy is needed
-//! (engine install, module resolution, native dispatch), from the process's
-//! resolved configuration. Baking them into a process-global prevents a
-//! script from widening its own permissions mid-run: `config_set` can still
-//! mutate the live config snapshot, but the baked policy — the thing the
-//! guards below actually compare against — never re-reads it. This mirrors
-//! the sandbox arming model (`arm_sandbox`), and it is why all three keys
-//! are classified `StartupOnly` and `frozen`.
+//! The lists are baked into a process-global the first time the policy is
+//! needed (engine install, module resolution, native dispatch) from the
+//! process's resolved configuration, so a script cannot widen its own
+//! permissions mid-run with `config_set` (which rejects the frozen keys).
+//! `config_reload` may refresh the live policy, but **only tighten**: adding
+//! `deny_*` flags, adding `disable_natives` patterns, adding
+//! `modules.disable` entries, or narrowing `security.basedir` is accepted;
+//! removing or widening any active restriction is refused and the stricter
+//! policy stays in force until the process restarts. Native lookups after a
+//! successful reload re-check the live policy (`policy_reloaded` +
+//! `resolve_builtin_native`), while a native reference the script already
+//! captured in a variable keeps the authority it had when it was resolved.
+//! This mirrors the sandbox arming model (`arm_sandbox`).
 //!
 //! # basedir (`security.basedir`)
 //!
@@ -37,6 +42,7 @@
 //! silently re-scoping the allowlist.
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use crate::value::{NativeCtx, Value};
@@ -63,11 +69,188 @@ pub struct Policy {
     pub(crate) deny_environment: bool,
 }
 
-static POLICY: OnceLock<Policy> = OnceLock::new();
+static POLICY: OnceLock<std::sync::RwLock<Policy>> = OnceLock::new();
+/// Set once `config_reload` has successfully refreshed the live policy. Native
+/// resolution checks this with a single relaxed load; when true it re-applies
+/// the live policy to every subsequent name lookup (SEC-04).
+static POLICY_RELOADED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the live policy was refreshed by `config_reload` at least once.
+pub fn policy_reloaded() -> bool {
+    POLICY_RELOADED.load(Ordering::Relaxed)
+}
+
+fn policy_cell() -> &'static std::sync::RwLock<Policy> {
+    POLICY.get_or_init(|| std::sync::RwLock::new(Policy::from_config()))
+}
 
 /// The baked policy, initialized on first use from the resolved config.
-pub fn policy() -> &'static Policy {
-    POLICY.get_or_init(Policy::from_config)
+///
+/// SEC-04: stored behind an `RwLock` so `config_reload` can tighten it at
+/// runtime (see [`reload_policy`]). Loosening an already-active restriction
+/// is refused — the process has to restart for that.
+pub fn policy() -> std::sync::RwLockReadGuard<'static, Policy> {
+    policy_cell().read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Rebuild the policy from the current config snapshot after `config_reload`.
+///
+/// SEC-04: the reload may only *tighten* the live policy:
+/// - `deny_*` flags may flip `false -> true`, never back;
+/// - `security.basedir` may become active, and once active new entries must
+///   stay inside the old allowlist (adding an entry outside widens it);
+/// - `security.disable_natives` / `modules.disable` may grow, never shrink.
+///
+/// A reload that would loosen any of these returns an error and leaves the
+/// previous (stricter) policy in force.
+pub fn reload_policy() -> Result<(), String> {
+    let new = Policy::from_config();
+    let cell = policy_cell();
+    let mut guard = cell.write().unwrap_or_else(|e| e.into_inner());
+    let old = guard.clone();
+
+    for (name, was, now) in [
+        (
+            "security.deny_filesystem",
+            old.deny_filesystem,
+            new.deny_filesystem,
+        ),
+        ("security.deny_process", old.deny_process, new.deny_process),
+        ("security.deny_network", old.deny_network, new.deny_network),
+        (
+            "security.deny_environment",
+            old.deny_environment,
+            new.deny_environment,
+        ),
+    ] {
+        if was && !now {
+            return Err(format!(
+                "config_reload: cannot disable {} after it was active; restart Spid3r to loosen the policy",
+                name
+            ));
+        }
+    }
+    if basedir_active(&old) {
+        if !basedir_active(&new) {
+            return Err(
+                "config_reload: cannot clear security.basedir after it was active; restart Spid3r to loosen the policy"
+                    .to_string(),
+            );
+        }
+        for entry in new.basedir.iter().flatten() {
+            let covered = old
+                .basedir
+                .iter()
+                .flatten()
+                .any(|old_entry| inside(old_entry, entry));
+            if !covered {
+                return Err(format!(
+                    "config_reload: security.basedir entry '{}' widens the active allowlist; restart Spid3r to loosen the policy",
+                    entry.display()
+                ));
+            }
+        }
+    }
+    for old_pat in &old.disabled_natives {
+        if !new
+            .disabled_natives
+            .iter()
+            .any(|p| pattern_covers(p, old_pat))
+        {
+            return Err(format!(
+                "config_reload: cannot re-enable native '{}' via security.disable_natives; restart Spid3r to loosen the policy",
+                old_pat
+            ));
+        }
+    }
+    for old_mod in &old.disabled_modules {
+        if !new
+            .disabled_modules
+            .iter()
+            .any(|m| name_matches(m, old_mod) || name_matches(m, strip_matrix_suffix(old_mod)))
+        {
+            return Err(format!(
+                "config_reload: cannot re-enable module '{}' via modules.disable; restart Spid3r to loosen the policy",
+                old_mod
+            ));
+        }
+    }
+    // A broken pin seen at startup stays sticky until restart.
+    let mut merged = new;
+    merged.pin_failed_at_initialization |= old.pin_failed_at_initialization;
+    *guard = merged;
+    POLICY_RELOADED.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Does deny-list pattern `pattern` match native `name`?
+/// Exact names match themselves; a trailing `*` matches a prefix (`http_*`,
+/// `__http_*`, or `*` for everything). SEC-08.
+pub fn pattern_matches(pattern: &str, name: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    match pattern.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => pattern == name,
+    }
+}
+
+/// Does `new_pattern` still deny everything `old_pattern` denied?
+fn pattern_covers(new_pattern: &str, old_pattern: &str) -> bool {
+    if new_pattern == old_pattern {
+        return true;
+    }
+    if new_pattern == "*" {
+        return true;
+    }
+    match (new_pattern.strip_suffix('*'), old_pattern.strip_suffix('*')) {
+        (Some(new_prefix), Some(old_prefix)) => old_prefix.starts_with(new_prefix),
+        (Some(new_prefix), None) => old_pattern.starts_with(new_prefix),
+        _ => false,
+    }
+}
+
+/// Validate one `security.disable_natives` entry: an exact builtin name or a
+/// trailing-`*` prefix pattern matching at least one builtin. SEC-08.
+pub fn valid_disable_pattern(pattern: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        !prefix.contains('*')
+            && crate::stdlib::builtin_defs()
+                .iter()
+                .any(|(n, _)| n.starts_with(prefix))
+    } else {
+        crate::stdlib::is_known_builtin_name(pattern)
+    }
+}
+
+/// Whether `name` is disabled by the baked `security.disable_natives` list.
+pub fn native_disabled(pol: &Policy, name: &str) -> bool {
+    pol.disabled_natives
+        .iter()
+        .any(|pattern| pattern_matches(pattern, name))
+}
+
+/// SEC-02: check a script-supplied executable path against `security.basedir`.
+/// Bare command names (no separator, not rooted) are resolved through `PATH`
+/// and cannot be path-checked; anything that looks like a path is checked
+/// exactly like a filesystem argument.
+pub fn check_program_path(cmd: &str) -> Result<(), String> {
+    let pol = policy();
+    if !basedir_active(&pol) {
+        return Ok(());
+    }
+    let p = Path::new(cmd);
+    let looks_like_path =
+        p.is_absolute() || cmd.contains('/') || cmd.contains('\\') || p.components().count() > 1;
+    if looks_like_path {
+        check_path(cmd)
+    } else {
+        Ok(())
+    }
 }
 
 /// Refuse program execution while an explicit config pin is broken. If the
@@ -78,10 +261,11 @@ pub fn execution_refusal() -> Option<String> {
     if crate::config::pin_failed(&cfg) {
         return Some(crate::config::pin_problems(&cfg).join("; "));
     }
-    if POLICY
-        .get()
-        .is_some_and(|policy| policy.pin_failed_at_initialization)
-    {
+    if POLICY.get().is_some_and(|cell| {
+        cell.read()
+            .unwrap_or_else(|e| e.into_inner())
+            .pin_failed_at_initialization
+    }) {
         return Some(
             "runtime policy was initialized while SPID3R_INI was broken; restart Spid3r after repairing the pin".into(),
         );
@@ -256,7 +440,7 @@ pub fn basedir_active(pol: &Policy) -> bool {
 /// mirrors the sandbox denial wording and is catchable by the script.
 pub fn check_path(path: &str) -> Result<(), String> {
     let pol = policy();
-    if !basedir_active(pol) {
+    if !basedir_active(&pol) {
         return Ok(());
     }
     match resolve_for_compare(path) {
@@ -447,8 +631,12 @@ fn g_http_fetch(ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     super::net::n_http_fetch(ctx, args)
 }
 
-/// Guard `proc_spawn` `opts["cwd"]` against `security.basedir` via the fs_policy funnel.
+/// Guard `proc_spawn`: validate both the executable path (SEC-02) and
+/// `opts["cwd"]` against `security.basedir` via the fs_policy funnel.
 fn g_proc_spawn(ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if let Some(cmd) = path_arg(&args, 0) {
+        check_program_path(&cmd)?;
+    }
     if let Some(Value::Map(opts)) = args.get(2) {
         let cwd_val = {
             let m = opts.lock().unwrap();
@@ -459,6 +647,58 @@ fn g_proc_spawn(ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         }
     }
     super::proc::n_proc_spawn(ctx, args)
+}
+
+/// Guard `spawn_process` (program path + cwd option, SEC-02).
+fn g_spawn_process(ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if let Some(cmd) = path_arg(&args, 0) {
+        check_program_path(&cmd)?;
+    }
+    if let Some(Value::Map(opts)) = args.get(2) {
+        let cwd_val = {
+            let m = opts.lock().unwrap();
+            m.get_str("cwd").cloned()
+        };
+        if let Some(Value::Str(s)) = cwd_val {
+            check_path(s.as_ref())?;
+        }
+    }
+    super::n_spawn_process(ctx, args)
+}
+
+/// Guard `exec_capture` (program path, SEC-02).
+fn g_exec_capture(ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if let Some(cmd) = path_arg(&args, 0) {
+        check_program_path(&cmd)?;
+    }
+    super::n_exec_capture(ctx, args)
+}
+
+/// Guard `exec_shell` (SEC-02): an arbitrary shell command line cannot be
+/// path-checked, so when `security.basedir` is active it is refused instead
+/// of running unconfined. The denial uses the same catchable error shape as
+/// every other basedir rejection.
+fn g_exec_shell(ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    let pol = policy();
+    if basedir_active(&pol) {
+        return Err(
+            "path outside basedir: exec_shell cannot be confined by security.basedir".to_string(),
+        );
+    }
+    drop(pol);
+    super::n_exec_shell(ctx, args)
+}
+
+/// `run_payload` / `run_payload_strict` take no script path (they execute the
+/// embedded runtime); identity guards keep every process-spawning native in
+/// the guarded table so the exhaustiveness test below covers the whole
+/// `Capability::Process` surface (SEC-02).
+fn g_run_payload(ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    super::n_run_payload(ctx, args)
+}
+
+fn g_run_payload_strict(ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    super::n_run_payload_strict(ctx, args)
 }
 
 /// Path-guarded native wrappers for the `fs` group.
@@ -485,6 +725,11 @@ pub fn guarded_fs(name: &str) -> Option<crate::vm::NativeImpl> {
         "file_open" => Some(g_file_open),
         "fs_watch" => Some(g_fs_watch),
         "proc_spawn" => Some(g_proc_spawn),
+        "spawn_process" => Some(g_spawn_process),
+        "exec_capture" => Some(g_exec_capture),
+        "exec_shell" => Some(g_exec_shell),
+        "run_payload" => Some(g_run_payload),
+        "run_payload_strict" => Some(g_run_payload_strict),
         _ => None,
     }
 }
@@ -688,6 +933,44 @@ mod tests {
         assert!(!basedir_active(&pol));
     }
 
+    /// SEC-08: `security.disable_natives` accepts exact names and trailing-`*`
+    /// prefix patterns; unknown names/patterns are rejected by validation.
+    #[test]
+    fn sec08_disable_patterns_support_exact_names_and_prefix_wildcards() {
+        assert!(pattern_matches("tcp_write", "tcp_write"));
+        assert!(!pattern_matches("tcp_write", "tcp_write_bytes"));
+        assert!(pattern_matches("http_*", "http_fetch"));
+        assert!(pattern_matches("__http_*", "__http_text"));
+        assert!(!pattern_matches("http_*", "ws_send"));
+        assert!(pattern_matches("*", "anything"));
+        assert!(valid_disable_pattern("tcp_write"));
+        assert!(valid_disable_pattern("http_*"));
+        assert!(valid_disable_pattern("__http_*"));
+        assert!(valid_disable_pattern("*"));
+        assert!(!valid_disable_pattern("http_*_x"));
+        assert!(!valid_disable_pattern("no_such_native"));
+        // Tightening coverage: a wildcard in the new list covers old exact names.
+        assert!(pattern_covers("http_*", "http_fetch"));
+        assert!(pattern_covers("*", "http_fetch"));
+        assert!(!pattern_covers("http_*", "ws_send"));
+        assert!(!pattern_covers("tcp_write", "tcp_write_bytes"));
+    }
+
+    /// SEC-04: the reload direction check — only tightening is accepted.
+    #[test]
+    fn sec04_reload_loosening_is_refused_by_policy_rules() {
+        // Pure check of the same predicates `reload_policy` uses: an active
+        // basedir cannot be cleared, and a new entry outside every old entry
+        // would widen the allowlist.
+        let old = Policy {
+            basedir: vec![Some(PathBuf::from("/srv/data"))],
+            ..Policy::default()
+        };
+        assert!(basedir_active(&old));
+        assert!(!inside(Path::new("/srv/data"), Path::new("/etc")));
+        assert!(inside(Path::new("/srv/data"), Path::new("/srv/data/sub")));
+    }
+
     /// Both sides of the guard contract, pinned:
     /// (1) every `Capability::FileSystem` native that takes a path argument
     ///     is guarded (exe_path takes none — it *returns* a path);
@@ -726,9 +1009,42 @@ mod tests {
             }
             assert!(guarded(name).is_some(), "{} must be guarded", name);
         }
+        // SEC-02: every process-spawning native goes through the guard funnel
+        // (program path / cwd checked; exec_shell denied while basedir active).
+        // The remaining proc_* natives only operate on an already-spawned
+        // integer handle and take no script path.
+        const HANDLE_ONLY_PROCESS_NATIVES: &[&str] = &[
+            "proc_write",
+            "proc_close_stdin",
+            "proc_read",
+            "proc_read_err",
+            "proc_read_line",
+            "proc_try_wait",
+            "proc_wait",
+            "proc_kill",
+            "proc_pid",
+            "proc_close",
+            "proc_resize",
+        ];
+        for name in crate::embed::Capability::Process.natives() {
+            if HANDLE_ONLY_PROCESS_NATIVES.contains(name) {
+                assert!(
+                    guarded(name).is_none(),
+                    "{} takes an integer handle, not a path",
+                    name
+                );
+                continue;
+            }
+            assert!(guarded(name).is_some(), "{} must be guarded", name);
+        }
         for name in [
             "db_open",
             "proc_spawn",
+            "spawn_process",
+            "exec_capture",
+            "exec_shell",
+            "run_payload",
+            "run_payload_strict",
             "tcp_recv_to_file",
             "tcp_send_file",
             "tls_listen",
@@ -770,6 +1086,11 @@ mod tests {
             "file_open",
             "fs_watch",
             "proc_spawn",
+            "spawn_process",
+            "exec_capture",
+            "exec_shell",
+            "run_payload",
+            "run_payload_strict",
             "db_open",
             "tcp_recv_to_file",
             "tcp_send_file",

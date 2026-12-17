@@ -11,7 +11,7 @@ Standard library natives signal failure in one of three documented ways:
 |---|---|---|
 | **`result`** (`ok(v)` / `err(msg)`) | Expected operational, filesystem, process, network, database, or binary-decoding failure that callers handle explicitly (`.is_ok()`, `.unwrap()`, `.unwrap_or(...)`). | **Files & env:** `read_file`, `write_file`, `write_file_atomic`, `read_bytes`, `write_bytes`, `rename`, `copy_file`, `file_size`, `file_mtime`, `fs_stat`, `list_dir`, `file_delete`, `remove_file`, `dir_create`, `dir_remove`, `cwd`, `exe_path`, `chdir`, `env_set`, `file_open`..`file_close`, `fs_watch`..`fs_watch_close` · **Process & entropy:** `spawn_process`, `exec_capture`, `exec_shell`, `proc_spawn`..`proc_close`, `proc_resize`, `random_bytes` · **Codecs & compression:** `read_csv`, `parse_csv`, `deflate`, `inflate`, `gzip_compress`, `gunzip`, `zlib_compress`, `unzlib`, `zip_list`, `zip_read`, `msgpack_decode`, `cbor_decode`, `pb_decode`, `png_decode`, `wav_decode`, `tz_info`, `jwt_verify`, `bytes.to_string` · **Network & DB:** `tcp_*`, `udp_*`, `http_*`, `ws_*`, `db_*`, `smtp_*`, `ftp_*` |
 | **`option`** (`some(v)` / `none`) | Lookup or non-blocking probe with a normal "absent" outcome (`.is_some()`, `.unwrap()`, `.unwrap_or(...)`). | `env`, `regex_find`, `channel.try_recv` |
-| **`throws`** (catchable via `try`/`catch`) | Programmer error, invalid text/syntax/pattern/encoding, missing map key, arity/type mismatch, or security policy denial. | `json_parse`, `json_write`, `toml_parse`, `int`, `float`, `base64_decode`, `base64_url_decode`, `hex_decode`, `base32_decode`, `regex_match`, `regex_find` (bad pattern), `regex_replace` (bad pattern), `clamp`, `jwt_sign` (empty secret), `assert`, `assert_eq`, `map.get` / `m["k"]` (missing key), wrong argument count/type |
+| **`throws`** (catchable via `try`/`catch`) | Programmer error, invalid text/syntax/pattern/encoding, missing map key, arity/type mismatch, or security policy denial. | `json_parse`, `json_write`, `toml_parse`, `int`, `float`, `base64_decode`, `base64_url_decode`, `hex_decode`, `base32_decode`, `regex_match`, `regex_find` (bad pattern), `regex_replace` (bad pattern), `clamp`, `jwt_sign` (empty or shorter-than-32-byte secret), `assert`, `assert_eq`, `map.get` / `m["k"]` (missing key), wrong argument count/type |
 | **`infallible`** | Always returns a plain value for valid argument types. | `bytes.to_hex`, `is_dir`, `is_file`, `file_exists`, `sha256`, `sha384`, `sha512`, `hmac_sha256`, `hmac_sha512`, `now`, `now_ms`, `now_us`, `now_ns`, `unix_time`, `unix_ms`, `path_join`, `basename`, `dirname`, `path_ext` |
 
 `spid3r check` warns (`result-in-string`) when a `Result` or `Option` is concatenated directly with a `string` via `+` (e.g. `cwd() + "/foo"`, which would otherwise format `"ok(...)/foo"`) or passed directly to `len(...)`. `spid3r doc --json` also emits a `"failure_mode"` field on extracted `.matrix` functions and methods (`"result"`, `"option"`, `"throws"`, `"result|throws"`, `"option|throws"`, or `"infallible"`).
@@ -165,6 +165,15 @@ Every math builtin accepts an `int` or a `float` and answers with a `float`
 produce the usual float result (`nan()`, `inf()`, or a negative argument to
 `sqrt`/`ln`), never an error.
 
+Float arithmetic itself (`+`, `-`, `*`, `/`, `%` with at least one `float`
+operand) is unchecked IEEE-754: division or modulo by zero yields `inf()` /
+`-inf()` / `nan()` instead of throwing, non-finite values propagate through
+mixed `int`/`float` expressions, and `NaN` ordered comparisons return `false`
+(`nan() != nan()` is `true`). Only integer arithmetic is checked (overflow and
+division/modulo by zero throw). Use `is_nan(x)` / `is_inf(x)` to test results;
+`json_write` refuses non-finite floats unless `opts["allow_nan"] = true` (see
+`docs/GRAMMAR.md` → "Numeric edge cases").
+
 | Function | Description |
 |---|---|
 | `abs(x)` | Absolute value. |
@@ -186,12 +195,12 @@ produce the usual float result (`nan()`, `inf()`, or a negative argument to
 | `view_of(list_or_view[, offset[, len[, stride]]])` | Zero-copy strided `list_view` sharing the parent list's backing storage (`a.view(...)` is equivalent; mutating `v[i]` mutates the parent in place). |
 | `join(list[, sep])` | Join list elements into a string with separator `sep` (default `""`). |
 | `format(fmt, ...)` / `to_fixed(x[, decimals])` / `to_sci(x[, decimals])` | Formatted text (`{}`, `{:.2}`, `{:.2f}`, `{:.2e}`, `{:.4g}`), fixed-point decimals, and scientific notation. |
-| `random_int(lo, hi)` | Random integer in `[lo, hi]` from a per-thread xorshift PRNG seeded off the clock, a stack address and the thread id. **Not cryptographic**: the stream is invertible, so never use it for tokens, session ids or anything an attacker can guess at — use `random_bytes` instead. |
-| `random_float()` | Uniform float in `[0.0, 1.0)`. |
-| `random_normal()` | One sample from the standard normal distribution (Box–Muller). |
+| `random_int(lo, hi)` | Random integer in `[lo, hi]` drawn from the OS CSPRNG (`/dev/urandom`, `RtlGenRandom`) with unbiased rejection sampling; throws if the platform has no entropy source. Safe for tokens, session ids and nonces (same contract as PHP's `random_int`). |
+| `random_float()` | Uniform float in `[0.0, 1.0)`. **Not cryptographic** — backed by the per-thread xorshift PRNG; use `random_bytes` / `random_int` for security-sensitive values. |
+| `random_normal()` | One sample from the standard normal distribution (Box–Muller). **Not cryptographic** — same xorshift PRNG as `random_float`. |
 | `bit_and(a, b)` / `bit_or(a, b)` / `bit_xor(a, b)` | Integer bitwise and/or/xor as a function (the `&`, `\|`, `^` operators are the same operation). |
 | `shl(a, n)` / `shr(a, n)` | Left/right shift as a function (`<<`, `>>`). |
-| `fft(reals)` / `ifft(spec)` | Forward/inverse discrete Fourier transform over a real list; returns a map whose `re` and `im` keys hold `vector`s of the same length. |
+| `fft(reals)` / `ifft(spec)` | Forward/inverse discrete Fourier transform over a real list; returns a map whose `re` and `im` keys hold `vector`s of the same length. Inputs are zero-padded to the next power of two; the transform length is capped at 2^24 samples (16 MiB of input), larger inputs throw, and the two working `f64` vectors are charged against the active memory budget. |
 
 Float literals may use scientific notation: `1.5e3`, `1e-5`, `2E+4` are all
 single float tokens. A literal too large for `f64` is a clean lexer error
@@ -221,7 +230,7 @@ public keys (order 1/2/4/8), which is stricter than RFC 8032.
 | `bcrypt_hash(password, cost=10)` | OpenBSD bcrypt password hash string (`$2b$...`). Cost must be 4..=18. |
 | `bcrypt_verify(password, hash)` | Constant-time verification of password against bcrypt hash (`bool`). |
 | `argon2(password, salt, time_cost, mem_cost_kib, parallelism, variant, key_len)` | Argon2 password hashing (RFC 9106); `variant` is `"i"`, `"d"`, or `"id"` (the aliases `"argon2i"`/`"argon2d"`/`"argon2id"` are accepted too). Returns lowercase hex string. |
-| `scrypt(password, salt, n, r, p, key_len)` | scrypt key derivation (RFC 7914). Returns lowercase hex string. |
+| `scrypt(password, salt, n, r, p, key_len)` | scrypt key derivation (RFC 7914). Returns lowercase hex string. `key_len` must be 1..=1,048,576 bytes (the same cap the library-level PBKDF2 helper enforces before allocating). |
 | `secure_compare(a, b)` | Constant-time string / byte equality check to mitigate timing side-channels (`bool`). |
 
 ## Encodings & Codecs
@@ -250,9 +259,9 @@ public keys (order 1/2/4/8), which is stricter than RFC 8032.
 |---|---|
 | `json_parse(text)` | Parse strict RFC 8259 JSON into Spid3r values (including `\uXXXX` escapes and UTF-16 surrogate pairs; raw unescaped control characters U+0000–U+001F are rejected); nesting is capped at 512 levels. |
 | `json_write(value[, opts])` / `json_stringify(value[, opts])` | Serialize a value to a JSON string (preserving map insertion order; nesting capped at 512). Optional 2nd arg: indent `int` (`0..=16`), `bool` (`true` = 2-space pretty), or opts map (`{"indent": 2, "allow_nan": true}` where `allow_nan` emits `null` for NaN/±inf instead of throwing). |
-| `msgpack_encode(val)` / `msgpack_decode(bytes)` | MessagePack binary serialization. `encode` returns `bytes`; `decode` returns `ok(val)` or `err(msg)`. |
-| `cbor_encode(val)` / `cbor_decode(bytes)` | RFC 8949 Concise Binary Object Representation. `encode` returns `bytes`; `decode` returns `ok(val)`. |
-| `pb_encode(map)` / `pb_decode(bytes)` | Protocol Buffers wire-format encoding and decoding. `map` maps field numbers to values or lists. |
+| `msgpack_encode(val)` / `msgpack_decode(bytes)` | MessagePack binary serialization. `encode` returns `bytes`; `decode` returns `ok(val)` or `err(msg)`. Map keys must be `null`, `bool`, `int`, or `string` — other key types (float, bytes, list, map) are an explicit decode error rather than being collapsed to `null`. `uint64` values above `i64::MAX` are rejected; `int64` (`0xd3`) keeps signed two's-complement semantics. |
+| `cbor_encode(val)` / `cbor_decode(bytes)` | RFC 8949 Concise Binary Object Representation. `encode` returns `bytes`; `decode` returns `ok(val)` or `err(msg)`. Rejects `undefined` (`0xf7`), tagged values (major type 6), indefinite lengths, and map keys other than `null`/`bool`/`int`/`string`. |
+| `pb_encode(map)` / `pb_decode(bytes)` | Protocol Buffers wire-format encoding and decoding. `map` maps field numbers to values or lists. Decode rejects varints longer than 64 bits (including a 10th byte with payload bits above bit 0) and length prefixes that overflow `usize`; wire-type-0 values are interpreted as two's-complement `int64`, matching the encoder. |
 
 ## Compression & Archives
 
@@ -291,7 +300,7 @@ public keys (order 1/2/4/8), which is stricter than RFC 8032.
 
 | Function | Description |
 |---|---|
-| `random_bytes(n)` | `ok(bytes)` from the OS CSPRNG (`/dev/urandom`, `RtlGenRandom`). **Use this for tokens.** `random_int` is xorshift seeded from the clock — fine for sampling, unsuitable for anything an attacker can guess at. |
+| `random_bytes(n)` | `ok(bytes)` from the OS CSPRNG (`/dev/urandom`, `RtlGenRandom`). **Use this for tokens.** `random_int` is backed by the same OS CSPRNG; `random_float`/`random_normal` remain xorshift seeded from the clock — fine for sampling, unsuitable for anything an attacker can guess at. |
 | `shutdown_requested()` | True once SIGINT (or SIGTERM on Unix) has been seen, or `request_shutdown()` was called. Installs the handler on first call; a second signal aborts the process. |
 | `request_shutdown()` | Set the flag (an admin endpoint, a supervisor, a test). |
 | `reset_shutdown()` | Clear the flag. |
@@ -340,15 +349,16 @@ Built directly on `std::net` with zero third-party dependencies. Sockets are rep
 | `udp_join_multicast(handle, group, iface)` / `udp_leave_multicast(...)` | Join/leave an IPv4 multicast group (`iface` `"0.0.0.0"` = default route). |
 | `udp_set_multicast_ttl(handle, ttl)` | Outgoing multicast hop count (0..=255). |
 | `udp_set_broadcast(handle, on)` | Enable/disable broadcast sends. |
-| `ws_connect(url)` | WebSocket client (RFC 6455): `ws://` handshake with accept-key verification; returns `ok(handle)`. (`wss://` needs the `tls` feature build — not available in the zero-dependency default.) |
-| `ws_accept(conn_id)` | Server side: upgrade an accepted TCP connection; returns `ok(handle)`. |
+| `ws_connect(url[, opts])` | WebSocket client (RFC 6455): `ws://` handshake with accept-key verification; returns `ok(handle)`. Optional `opts` map takes the TLS client options (`ca_cert`, `ca_pem`, …) plus `"timeout_ms"` (positive int) bounding the TCP connect and the handshake read (default 10 s). (`wss://` needs the `tls` feature build — not available in the zero-dependency default.) |
+| `ws_accept(conn_id[, timeout_ms])` | Server side: upgrade an accepted TCP connection; returns `ok(handle)`. The handshake read has a deadline: `timeout_ms` when given (`0` disables; negative throws), otherwise the connection's `tcp_set_timeout` value, otherwise `net.timeout_ms` (default 30 s). |
 | `ws_send(handle, text)` | Send one text frame; `ok(bytes_written)`. Client→server frames are masked, server→client frames are unmasked (RFC 6455 §5.1). |
 | `ws_send_bytes(handle, data)` | Send one BINARY frame (opcode 0x2); `data` is a bytes value or a string. Same masking rules as `ws_send`. |
 | `ws_recv(handle)` | `ok(text)` (binary frames arrive as bytes), `ok(null)` at close; pings are auto-answered, fragments reassembled. |
 | `ws_close(handle)` | Send a close frame and shut the socket. |
 | `udp_close(handle)` | Close the socket; `true` if it was open. |
 | `http_read_request(conn_id)` | Read and parse an HTTP 1.1 request (`ok(req)` map with method, path, query, headers, body). |
-| `http_write_response(conn_id, status, headers, body)` | Send an HTTP 1.1 response (`ok(bytes_sent)`). |
+| `http_write_response(conn_id, status, headers, body[, keep_alive])` | Send an HTTP 1.1 response (`ok(bytes_sent)`). Starting a new response resets the connection's chunked-response state. |
+| `http_write_response_chunk(conn_id, bytes, final)` | Emit one HTTP/1.1 chunked-transfer frame (`ok(bytes_written)` / `err(msg)`); `final = true` appends the terminating `0\r\n\r\n`. A chunk payload is capped at `net.max_body` (default 8 MiB), and any write after the terminating chunk on the same connection returns `err` until a new response is started with `http_write_response` / `http_respond_json`. |
 | `http_fetch(method, url, headers?, body?, opts?)` | High-level HTTP client (`method` first, e.g. `"GET"`, then `url`). Returns `ok(res)` map with `status` (int), `headers` (map with lowercase keys), `body` (string), and `body_bytes` (bytes). Follows 301/302/303/307/308 redirects by default (up to 10 hops, stripping `Authorization`/`Cookie` cross-origin). Optional `opts` map accepts `"follow_redirects"` (bool), `"max_redirects"` (0..=20), `"ca_cert"`, `"ca_pem"`, `"client_pkcs12"`, `"client_passphrase"`, `"min_protocol"` (`"tls1.2"`/`"tls1.3"`), `"insecure_skip_verify"` (bool, default `false`), `"timeout_ms"` (int > 0 per-request deadline), `"unix_socket"` (HTTP over `UnixStream` on Unix), and `"out_file"` (stream response straight to disk via `fs_policy` + Windows reserved-device check, returning `bytes_written` and `out_file`). `https://` requires `--features tls`. |
 | `tls_peer_cert(conn_id)` | Returns `ok(der_bytes | null)` (leaf peer certificate in DER format for SHA-256 fingerprint auditing) or `err(msg)` on TLS connections (`--features tls`). |
 | `url_decode(s)` | Decode percent-encoded string (with form `+` as space). |
@@ -382,7 +392,7 @@ Built directly on `std::net` with zero third-party dependencies. Sockets are rep
 
 Zero-dependency linear-time regex matching. Supports `.`, `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`, `^`, `$`, character classes `[...]`/`[^...]`, `\d`, `\w`, `\s`, `\D`, `\W`, `\S`, alternation `|`, and grouping `()`.
 
-**Matching semantics (POSIX leftmost-longest):** Because the engine is a linear-time Thompson NFA rather than a backtracking PCRE engine, alternation chooses the **leftmost-longest** match rather than PCRE's leftmost-first branch. For example, `regex_find("a|ab", "ab")` returns `some("ab")` (whereas PCRE, JavaScript, Python, and Go return `"a"`). Zero-width matches at end-of-input are replaced by `regex_replace` (e.g., `regex_replace("$", "ab", "X")` yields `"abX"`).
+**Matching semantics (POSIX leftmost-longest):** Because the engine is a linear-time Thompson NFA rather than a backtracking PCRE engine, alternation chooses the **leftmost-longest** match rather than PCRE's leftmost-first branch. For example, `regex_find("a|ab", "ab")` returns `some("ab")` (whereas PCRE, JavaScript, Python, and Go return `"a"`). `regex_match`, `regex_find`, `regex_find_all`, `regex_replace`, `regex_split` and `regex_captures` all use this same selection, so `regex_captures(...)[0]` always equals `regex_find(...)` for the same pattern and input. Zero-width matches at end-of-input are replaced by `regex_replace` (e.g., `regex_replace("$", "ab", "X")` yields `"abX"`). A reversed character-class range such as `[z-a]` is a compile error, not a silently swapped range.
 
 Compile-time limits: a single quantifier may not exceed `{1000}`, and the parsed pattern may not exceed 500 000 nodes. Both abort the call with a catchable error (`try { … } catch e { … }`), never a silent blowup. Bounded repeats are unrolled at parse time, so nesting multiplies them — `((a{1000}){1000}){1000}` is 23 characters but would expand to ~1e9 nodes, and is rejected before it allocates. Treat a pattern as untrusted input.
 
@@ -481,8 +491,8 @@ Built on core networking and crypto primitives (`tcp_listen`, `tcp_accept`, `htt
 | `render_template(tpl, ctx)` | `(string, map) -> string` | Render a mustache-style `{{ key }}` HTML template with automatic HTML escaping. Each value is substituted exactly once and is never re-scanned, so template syntax inside a value stays literal text; `{{{ key }}}` interpolates without escaping. |
 | `parse_cookies(req_or_hdr)` | `(map or string) -> map` | Parse HTTP `Cookie` header into key-value pairs. |
 | `set_cookie(res, name, val, opts)` | `(map, string, val, map?) -> map` | Append `Set-Cookie` header with options (`path`, `max_age`, `same_site`, `http_only`, `secure`). |
-| `jwt_sign(payload, secret)` | `(map, string) -> string` | Sign a JWT using HMAC-SHA256 and base64url encoding. |
-| `jwt_verify(token, secret)` | `(string, string) -> result` | Cryptographically verify a JWT and return `ok(payload_map)` or `err(msg)`. |
+| `jwt_sign(payload, secret)` | `(map, string) -> string` | Sign a JWT using HMAC-SHA256 and strict unpadded base64url. `secret` must be a string of at least 32 bytes (RFC 7518 §3.2 for HS256); shorter secrets throw. |
+| `jwt_verify(token, secret)` | `(string, string) -> result` | Verify an HS256 JWT and return `ok(payload_map)` or `err(msg)`. Segments must be canonical unpadded base64url (padding, whitespace, non-URL-safe characters, and non-canonical trailing bits are rejected); a `crit` header is rejected (no extensions are supported, RFC 7515 §4.1.11); `secret` must be ≥ 32 bytes; `exp`/`nbf` use a 60 s skew allowance. |
 
 ---
 
@@ -624,8 +634,8 @@ access-log last.
 | `mw_security_headers(opts?)` | nosniff, frame-options, referrer-policy, COOP, optional CSP/HSTS. |
 | `mw_cors(opts?)` | Origin/methods/headers/credentials, and a real preflight answer (204). |
 | `mw_gzip(opts?)` | gzip text-ish responses above `min_bytes` when the client accepts it; adds `Vary`. |
-| `mw_etag(opts?)` | Weak ETag from the body hash; `If-None-Match` becomes a 304. |
-| `mw_body_limit(max_bytes)` | 413 before the handler runs. |
+| `mw_etag(opts?)` | Weak ETag from the body hash (raw bytes for a `bytes` body, text for a string); `If-None-Match` becomes a 304. |
+| `mw_body_limit(max_bytes)` | 413 before the handler runs; checks both `content-length` and the body actually buffered on the request (so chunked requests are limited too). |
 | `mw_basic_auth(user, password)` | `secure_compare`, 401 with `WWW-Authenticate`. |
 | `mw_rate_limit(opts?)` | Fixed-window per remote address; 429 with `Retry-After`. |
 | `mw_chain([...])` | Compose several into one. |
@@ -762,7 +772,7 @@ Generators created via `gen()`, `range_gen()`, `file_read_chunks()`, or function
 
 | Function | Description |
 |---|---|
-| `xml_parse(text)` | Parse XML document into node tree `{name, attrs, children, text}`. |
+| `xml_parse(text)` | Parse XML document into node tree `{name, attrs, children, text}`. Numeric character references use checked arithmetic (overflowing/out-of-range references fail). DTDs and internal entities are rejected intentionally (no entity expansion, so XXE/entity-expansion payloads cannot work). |
 | `xml_attr(node, name)` | Get attribute value from node. |
 | `xml_text(node)` | Extract trimmed decoded character text. |
 | `xml_find(node, tag_name)` | Find direct child elements matching `tag_name`. |
@@ -810,7 +820,7 @@ server with keep-alive, body limits and graceful shutdown, built on the
 | `http_json(status, value)` | `application/json` response. |
 | `http_redirect(location)` | `302` redirect. |
 | `http_fetch(method, url, headers?, body?, opts?)` | HTTP client request; `ok(res)` with `status`, `headers`, `body`, `body_bytes` (and `opts`: `follow_redirects`, `max_redirects`, `ca_cert`, `ca_pem`, `timeout_ms`, `unix_socket`, `out_file`). |
-| `http_serve_static(root_dir, req_path, req_headers?)` | Static file server with traversal protection, `Accept-Ranges: bytes`, RFC 9110 `Range: bytes=start-end` (`206 Partial Content` / `416 Range Not Satisfiable` via `file_seek`), SHA-256 `ETag` (`304 Not Modified`), and `Cache-Control`. |
+| `http_serve_static(root_dir, req_path, req_headers?)` | Static file server with traversal protection, `Accept-Ranges: bytes`, RFC 9110 `Range: bytes=start-end` (`206 Partial Content` / `416 Range Not Satisfiable` via `file_seek`), `ETag` (`304 Not Modified`), and `Cache-Control`. Files above 1 MiB (and ranges above 1 MiB) are streamed from the file handle in bounded chunks with a weak size+mtime ETag; smaller responses carry a strong SHA-256 ETag and an inline body. |
 | `http_body_json(req)` | Parse a request body as JSON. |
 | `serve_listener(listener, dispatch, opts, max_connections)` | Accept loop with keep-alive, per-request body limit (`413` above `max_body_bytes`), error isolation (`500` instead of a dropped connection) and graceful drain. Returns the number of accepted connections. |
 
@@ -848,13 +858,13 @@ keep-alive requests, `0` closes after each response with
 In addition to SQLite (`db_open`), Spid3r includes native TCP/TLS database wire-protocol drivers and the unified PDO-style `stdlib/db.matrix` module (`db_connect(dsn, opts?)` + thread-safe `db_pool(dsn, opts?)` / `DbPool` with idle-TTL health verification and dead-connection auto-replacement):
 
 ### MySQL / MariaDB Protocol Client (`mysql_*`)
-- `mysql_connect(addr, user, password, db[, opts]) -> ok(handle)` — supports `mysql_native_password`, MySQL 8.4 `caching_sha2_password` over OS `native-tls` (`ssl: "require"|"prefer"|"disable"`), MariaDB 11, and `timeout_ms`.
+- `mysql_connect(addr, user, password, db[, opts]) -> ok(handle)` — supports `mysql_native_password`, MySQL 8.4 `caching_sha2_password` over OS `native-tls` (`ssl`/`sslmode: "require"|"prefer"|"disable"`; default `"require"` when a password is supplied, otherwise `"prefer"`), MariaDB 11, and `timeout_ms`. `opts` also accepts the shared TLS options `ca_cert`, `ca_pem`, `client_pkcs12`, `client_passphrase`, `min_protocol`, `insecure_skip_verify` and `tls_host` (SNI/hostname verification override).
 - `mysql_query(handle, sql[, params]) -> ok([row_map, ...])` — when `params` is passed, uses MySQL binary prepared statements (`COM_STMT_PREPARE`/`COM_STMT_EXECUTE`/`COM_STMT_CLOSE`) with `?` placeholders.
 - `mysql_exec(handle, sql[, params]) -> ok(affected_rows)` — parameterized DML/DDL execution.
 - `mysql_close(handle) -> bool`
 
 ### PostgreSQL Protocol Client (`pg_*`)
-- `pg_connect(addr, user, password, db[, opts]) -> ok(handle)` — supports `SCRAM-SHA-256`, `md5`, cleartext, `SSLRequest` TLS upgrade (`sslmode: "require"|"prefer"|"disable"`), and `timeout_ms`.
+- `pg_connect(addr, user, password, db[, opts]) -> ok(handle)` — supports `SCRAM-SHA-256`, `md5`, cleartext, `SSLRequest` TLS upgrade (`sslmode: "require"|"prefer"|"disable"`; default `"require"` when a password is supplied, otherwise `"prefer"`), and `timeout_ms`. `opts` also accepts the shared TLS options `ca_cert`, `ca_pem`, `client_pkcs12`, `client_passphrase`, `min_protocol`, `insecure_skip_verify` and `tls_host` (SNI/hostname verification override).
 - `pg_query(handle, sql[, params]) -> ok([row_map, ...])` — supports Extended Query Protocol (`$1`, `$2`, …) with exact `NUMERIC` text preservation and `BYTEA` (`\x...`) binary decoding.
 - `pg_exec(handle, sql[, params]) -> ok(affected_rows)`
 - `pg_prepare(handle, name, sql) -> ok(null)`, `pg_exec_stmt(handle, name[, params]) -> ok([row_map, ...])`, `pg_close_stmt(handle, name) -> ok(null)` — reusable named server-side prepared statements.
@@ -889,10 +899,21 @@ stream to hook, and the flag says so instead of reporting a number for a differe
 SQLite C library at runtime — **zero crate dependencies**. The loader looks
 for `sqlite3.dll` / `libsqlite3.so` / `libsqlite3.dylib` in this order: the
 `paths.sqlite_path` ini key (or its `SPID3R_SQLITE_PATH` env alias, which
-beats the INI), the running executable's directory, then the OS default
-search paths. A failed load is a catchable error that names every location
-tried. The library is loaded once per process, so a config reload cannot
-move it.
+beats the INI), the running executable's directory (walking up to the
+filesystem root), `%LOCALAPPDATA%\Programs\Spid3r` on Windows, then absolute
+system library directories (`%SystemRoot%\System32`, `/usr/lib`, `/usr/lib64`,
+`/lib`, `/usr/lib/<triple>`, `/usr/local/lib`, `/opt/homebrew/lib`, …). Bare
+library names are never used, so the current working directory is not searched.
+A failed load is a catchable error that names every location tried. The library
+is loaded once per process, so a config reload cannot move it.
+
+The library path is **trusted input** — whoever can write to the override file
+or an earlier directory runs code in the process. As defence in depth the
+loaded module must report SQLite 3.x via `sqlite3_libversion_number()`, and
+setting the `SPID3R_SQLITE_SHA256` environment variable to the 64-character hex
+SHA-256 of the library file pins the exact library (a candidate whose hash
+differs is skipped; a malformed digest is reported in the load error). See
+`docs/SECURITY.md` § "SQLite library loading".
 
 Connections default to WAL journaling and `foreign_keys=ON`. All statements
 are parameterized (`?` placeholders — injection-safe). Column types map
@@ -922,7 +943,8 @@ Built on `stdlib/web.matrix` (the `web_app()` router):
   `expires`, `http_only`, `secure`). Each entry becomes its own `Set-Cookie`
   header. `http_write_response` accepts a `bytes` body for binary responses.
 - **Sessions** — `new SessionStore(secret, cookie_name?)`: stateless
-  signed-cookie sessions. `store.start(data_map)` returns the Set-Cookie
+  signed-cookie sessions. `secret` must be at least 32 bytes (HS256, RFC 7518).
+  `store.start(data_map)` returns the Set-Cookie
   value (JWT, one day); `store.read(req)` returns the verified data map or
   `null` (absent/tampered/expired); `store.clear()` returns the logout
   cookie. The data is authenticated but not encrypted — the client can read

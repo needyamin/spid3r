@@ -15,6 +15,9 @@ use crate::value::{NativeCtx, Value};
 /// Refuse parameter sets that would need more than this (RFC 9106 allows up
 /// to 2^32 KiB; that is a denial-of-service waiting to happen).
 const MAX_MEMORY_KIB: u64 = 1024 * 1024; // 1 GiB
+/// LIB-02: upper bound on passes (the wall clock/budget is also polled on
+/// every pass, so a budgeted run stops early regardless).
+const MAX_PASSES: u32 = 10_000;
 
 // -------------------------------------------------------------------- blake2b
 
@@ -257,6 +260,12 @@ pub fn argon2(
     if passes == 0 {
         return Err("argon2: passes must be at least 1".to_string());
     }
+    if passes > MAX_PASSES {
+        return Err(format!(
+            "argon2: passes {} exceeds the {} limit",
+            passes, MAX_PASSES
+        ));
+    }
     let min_mem = 8 * lanes as u64;
     if (memory_kib as u64) < min_mem {
         return Err(format!(
@@ -302,7 +311,10 @@ pub fn argon2(
     let lane_len = m_prime / lanes as usize;
     let segment_len = lane_len / 4;
 
-    // First two blocks of each lane.
+    // First two blocks of each lane. LIB-02: charge the memory budget before
+    // allocating the block array so a budgeted run cannot allocate 1 GiB
+    // untracked.
+    crate::budget::charge_active_budget_bytes(m_prime.saturating_mul(1024))?;
     let mut blocks: Vec<Block> = vec![[0u64; 128]; m_prime];
     for lane in 0..lanes as usize {
         for idx in 0..2usize {
@@ -317,7 +329,14 @@ pub fn argon2(
 
     let zero_block: Block = [0u64; 128];
     for pass in 0..passes {
+        // LIB-02: poll the wall-clock/budget limit on every pass (and slice).
+        if let Some(msg) = crate::budget::active_wall_message() {
+            return Err(msg);
+        }
         for slice in 0..4usize {
+            if let Some(msg) = crate::budget::active_wall_message() {
+                return Err(msg);
+            }
             for lane in 0..lanes as usize {
                 let data_independent = match variant {
                     Variant::I => true,
@@ -488,6 +507,32 @@ fn n_argon2(ctx_args: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             ))
         }
     };
+    // LIB-02: the documented 8th argument (`mode`) selects the variant too;
+    // previously it was accepted and silently ignored.
+    let variant = if args.len() >= 8 {
+        let mode_name = match &args[7] {
+            Value::Str(s) => s.to_string(),
+            other => {
+                return Err(format!(
+                    "argon2: mode must be a string (\"d\"/\"i\"/\"id\"), found {}",
+                    crate::value::type_name(other)
+                ))
+            }
+        };
+        match mode_name.as_str() {
+            "d" | "argon2d" => Variant::D,
+            "i" | "argon2i" => Variant::I,
+            "id" | "argon2id" => Variant::Id,
+            other => {
+                return Err(format!(
+                    "argon2: mode must be \"d\", \"i\" or \"id\", got {:?}",
+                    other
+                ))
+            }
+        }
+    } else {
+        variant
+    };
     let out_len = if args.len() >= 7 {
         let v = int_arg(6, "out_len")?;
         if v <= 0 || v > 1024 {
@@ -534,6 +579,10 @@ mod tests {
 
     #[test]
     fn argon2id_matches_openssl() {
+        let _serial = crate::budget::tests::LIMIT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = crate::budget::ActiveLimitGuard::clear_for_test();
         // openssl kdf -keylen 32 -kdfopt pass:password -kdfopt salt:somesalt12345678
         //   -kdfopt iter:3 -kdfopt memcost:32 -kdfopt lanes:4 ARGON2ID
         let tag = argon2(
@@ -556,6 +605,10 @@ mod tests {
 
     #[test]
     fn argon2i_matches_openssl() {
+        let _serial = crate::budget::tests::LIMIT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = crate::budget::ActiveLimitGuard::clear_for_test();
         let tag = argon2(
             b"password",
             b"somesalt12345678",
@@ -576,6 +629,10 @@ mod tests {
 
     #[test]
     fn argon2d_matches_openssl() {
+        let _serial = crate::budget::tests::LIMIT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = crate::budget::ActiveLimitGuard::clear_for_test();
         let tag = argon2(
             b"password",
             b"somesalt12345678",
@@ -596,6 +653,10 @@ mod tests {
 
     #[test]
     fn argon2id_single_lane_matches_openssl() {
+        let _serial = crate::budget::tests::LIMIT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = crate::budget::ActiveLimitGuard::clear_for_test();
         let tag = argon2(
             b"hunter2",
             b"abcdefgh12345678",

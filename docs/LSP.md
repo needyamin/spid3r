@@ -65,11 +65,24 @@ own.
 
 ## Positions
 
-Spid3r diagnostics use **character** columns, and so does this server: an LSP
-`Position` is interpreted as `(line, character)` where `character` is a Unicode
-scalar index within the line, 0-based. Clients that send UTF-16 code units
-(notably older VS Code on files containing astral characters) can disagree by
-one position on lines containing such characters. Everything else matches.
+Spid3r's internal `Span`/`Pos` model (and terminal diagnostics) counts
+**Unicode scalar values** (characters), not bytes. The LSP wire protocol,
+however, specifies `character` as a **UTF-16 code unit** offset, so the server
+converts at the boundary: every `Span` sent to a client (`span_range`,
+`full_range`, diagnostics, hover/definition/rename/completion ranges) goes
+through `char_to_utf16_col`, and every `Position` received from a client is
+converted back with `utf16_to_char_col` before lookup. An astral character
+(emoji, rare CJK extension) is one Spid3r column but two UTF-16 code units, so
+without the conversion VS Code would place edits one or two units early and
+corrupt the line; `tests/tooling/lsp_tests.rs::positions_are_utf16_code_units_not_unicode_scalars`
+pins the round-trip (audit TOOL-03).
+
+Terminal diagnostics print the character column in `file:line:col`, and the
+caret row is aligned by *terminal display width* (tabs = 4 cells, East Asian
+wide/emoji = 2 cells, combining marks = 0) so the caret sits under the glyph on
+a monospace terminal (`snippet_for_line` in `src/diagnostics/mod.rs`). A column
+copied from terminal output is therefore a character index, not a UTF-16 unit
+or a byte offset; editors should use the LSP positions, which are converted.
 
 ## Hover, definition, and completion
 

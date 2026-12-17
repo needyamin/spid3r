@@ -8,13 +8,12 @@
 // variant bits (10xx) set.
 //
 // Entropy comes from `random_bytes` - the OS CSPRNG (/dev/urandom on Unix,
-// RtlGenRandom on Windows) - never from `random_int`. `random_int` is xorshift
-// seeded from the clock, a stack address and the thread id: the output function
-// is invertible, so a handful of observed values reveals the rest of the stream.
-// A UUID is routinely used as a capability (session id, password-reset token,
+// RtlGenRandom on Windows) - directly rather than from a PRNG helper. A UUID
+// is routinely used as a capability (session id, password-reset token,
 // object id), which makes a guessable one an account takeover rather than a
-// code smell. See docs/STANDARD_LIBRARY.md for the non-cryptographic warning on
-// `random_int` and the CSPRNG guidance on `random_bytes`.
+// code smell. See docs/STANDARD_LIBRARY.md for the CSPRNG guidance on
+// `random_bytes` / `random_int` and the non-cryptographic warning on
+// `random_float` / `random_normal`.
 //
 // If the platform has no OS entropy source the call throws. Degrading to a
 // predictable generator is the exact failure this module must not have.

@@ -22,12 +22,14 @@ The comparison to make is not "like a config file" but "like `sh`".
 
 `spid3r_lang::embed` is the supported way to host Spid3r inside a Rust
 application. Since 2026-10-28 it can remove the built-in natives a script needs
-for the four broad capabilities:
+for five broad capabilities (`FileSystem`, `Process`, `Network`, `Environment`,
+and `Gui` for host-level desktop actions — clipboard, URL handler, native
+dialogs, notifications, and `gui_icon`; audit GUI-02):
 
 ```rust
 use spid3r_lang::embed::{Capability, Engine};
 
-// Everything: filesystem, processes, network, environment.
+// Everything: filesystem, processes, network, environment, host GUI actions.
 let engine = Engine::new().deny_all();
 
 // Or pick:
@@ -52,13 +54,25 @@ It is a policy filter over the built-in natives, **not a sandbox**:
   see "Denial of service" below.
 - Module *loading* is not restricted: a script can `import "http"` even when
   `Network` is denied — every call in that module fails at the native boundary.
+- Capability lists are exhaustive: every builtin native belongs to at most one
+  of the capability lists, pinned by tests against the builtin registry
+  (`src/embed.rs`, `Capability::natives()`). The five network natives the
+  2026-11 audit found missing (`tcp_listen_opts`, `http_respond_json`,
+  `__http_serve_reactor`, `__http_text`, `__http_json`) are now listed and
+  denied with the rest of `Network`. `Capability::Gui` covers the 8 privileged
+  OS desktop controls plus `gui_icon` and is validated against
+  `GUI_NATIVE_NAMES` in `src/semantic/mod.rs`; under `--sandbox` /
+  `security.deny_filesystem` / `security.deny_process` the same list is stubbed
+  by `capability_stub` in `src/stdlib/mod.rs` and `gui_policy_defs` in
+  `src/gui/mod.rs`. Window-control and `gui_blob_*` natives are in-process only
+  and stay available under `--sandbox` so a sandboxed GUI can render.
 
 If you need a real sandbox, run the script in a separate process with OS-level
 isolation (containers, seccomp, job objects) and keep the host interface narrow.
 
 ## Configuration policy: `security.basedir`, `security.disable_natives`, `modules.disable`
 
-`spid3r.ini` can narrow a run without the embed API. All `[security]` keys (`deny_filesystem`, `deny_process`, `deny_network`, `deny_environment`, `basedir`, `disable_natives`) and `modules.disable` are read **once per process** (a script cannot widen them with `config_set` mid-run), and `config_set` from scripts also rejects frozen keys and resource-limit keys (`memory.allocation_cap_mb`, `memory.max_steps`, `memory.max_call_depth`, `runtime.wall_clock_limit_ms`, `runtime.memory_limit_mb`). Under `--sandbox`, `security.deny_environment`, or `Engine::deny(Capability::Environment)`, introspection and runtime config mutation (`spid3rinfo`, `config_set`, `config_reload`) are denied so environment variables and host layout cannot be leaked or mutated. `spid3r.ini` is never auto-loaded from the current working directory (use `SPID3R_INI=./spid3r.ini` or `SPID3R_CONFIG_DIR=.` to opt into a project-local file).
+`spid3r.ini` can narrow a run without the embed API. The `[security]` keys (`deny_filesystem`, `deny_process`, `deny_network`, `deny_environment`, `basedir`, `disable_natives`) and `modules.disable` are applied from the resolved config on first use; `config_set` from scripts rejects them as frozen, and also rejects resource-limit keys (`memory.allocation_cap_mb`, `memory.max_steps`, `memory.max_call_depth`, `runtime.wall_clock_limit_ms`, `runtime.memory_limit_mb`). `config_reload` re-reads the file and refreshes the live policy **tighten-only** (`reload_policy` in `src/stdlib/fs_policy.rs`): adding a `deny_*` flag, narrowing `security.basedir`, adding a `disable_natives` pattern or a `modules.disable` entry is accepted, while removing or widening any active restriction returns an error and leaves the stricter policy in force until the process restarts. After a successful reload, subsequent builtin-native name lookups re-check the live policy (`resolve_builtin_native` → `live_policy_override` in `src/stdlib/mod.rs`); a native function value the script already captured in a variable (`let f = read_file;`) keeps the authority it had when resolved, so a restart is required to revoke captured references. Under `--sandbox`, `security.deny_environment`, or `Engine::deny(Capability::Environment)`, introspection and runtime config mutation (`spid3rinfo`, `config_set`, `config_reload`) are denied so environment variables and host layout cannot be leaked or mutated. `--sandbox` also supplies a 30-second default wall-clock deadline when `runtime.wall_clock_limit_ms` is unset (`SANDBOX_DEFAULT_WALL_CLOCK_MS` in `src/cli.rs`). `spid3r.ini` is never auto-loaded from the current working directory (use `SPID3R_INI=./spid3r.ini` or `SPID3R_CONFIG_DIR=.` to opt into a project-local file).
 
 ### `security.basedir` — per-path filesystem scope
 
@@ -72,9 +86,17 @@ Covered natives: `read_file`, `write_file`, `write_file_atomic`,
 `load_npy`, `read_csv`, `write_csv`, `file_open`, `db_open`,
 `tcp_recv_to_file`, `tcp_send_file`, `tls_listen`, `uds_listen`,
 `uds_connect` — the full set is pinned by an exhaustiveness test against
-the `Capability::FileSystem` list (`src/stdlib/fs_policy.rs`). Denials are
-**catchable**: `path outside basedir: <path>`, raised before the file system
-is touched.
+the `Capability::FileSystem` list (`src/stdlib/fs_policy.rs`). Process
+natives are guarded too: `spawn_process`, `exec_capture` and `proc_spawn`
+check their program path with the same allowlist (a bare command name
+resolved through `PATH` is not path-checked), and `exec_shell` is refused
+while basedir is active because an arbitrary shell command line cannot be
+confined (`path outside basedir: exec_shell cannot be confined by
+security.basedir`). The guard table is pinned by `the_guard_map_is_exhaustive`
+in `src/stdlib/fs_policy.rs`, which covers the `Capability::FileSystem` and
+`Capability::Process` surfaces (handle-only process natives excepted).
+Denials are **catchable**: `path outside basedir: <path>`, raised before the
+file system is touched.
 
 How a path is judged (the guard in `src/stdlib/fs_policy.rs`):
 
@@ -99,30 +121,35 @@ How a path is judged (the guard in `src/stdlib/fs_policy.rs`):
 
 **basedir alone is NOT a jail.** It confines only the guarded path-taking
 natives listed above. A default run still has **Process capability**, and
-`spawn_process` / `exec_capture` hand an arbitrary command to the OS — the
-child inherits the process's full file access and can read or write
-anything the OS user can, regardless of `basedir` (empirically reproduced
-in the 2026-11 audit: `exec_capture` shelling out to `powershell` reads a
-file outside the basedir). For a meaningful confinement, deny the process
-natives alongside `basedir`:
+once a permitted program starts it runs with the OS user's full file access
+regardless of `basedir`. The program *path* of `spawn_process` /
+`exec_capture` / `proc_spawn` is now checked against the basedir and
+`exec_shell` is denied while basedir is active (the 2026-11 audit reproduced
+`exec_capture` shelling out to `powershell` to read a file outside the
+basedir; that specific path is now rejected, but any allowed
+interpreter/binary is still a way out). For a meaningful confinement, deny
+the process natives alongside `basedir`:
 
 ```ini
 [security]
 basedir = C:\data\spid3r
-disable_natives = spawn_process, exec_capture, run_payload, run_payload_strict
+disable_natives = spawn_process, exec_capture, exec_shell, run_payload, run_payload_strict, proc_spawn
 ```
 
 or run under `spid3r run --sandbox`, which denies filesystem, process,
-network and environment natives outright. Guarding the *program path* of
-`spawn_process`/`exec_capture` the same way as the other path-taking
-natives is on the backlog; until then, treat basedir-only runs as
-filesystem-scoped, not confined.
+network and environment natives outright and applies a 30-second default
+wall-clock deadline. Treat basedir-only runs as filesystem-scoped, not
+confined.
 
 **Honest limits.** This is approximate path resolution, not a kernel
 enforcement point:
 
-- **TOCTOU is inherent.** The check runs before the native opens the path;
-  a file swapped in (or a link/junction replaced) between the check and the
+- **TOCTOU is inherent (`FS-02`).** The check runs before the native opens
+  the path; `check_path` canonicalizes and compares the path, then the
+  native opens the *original* path by name — there is no
+  `openat2(RESOLVE_BENEATH)` / handle `fstat` re-verification, and
+  `file_open`/`fs_watch` follow the same check-then-open flow. A file
+  swapped in (or a link/junction replaced) between the check and the
   open — by another process **or by one of the script's own spawned tasks**
   (`spawn` runs on OS threads, so the racer needs no second process) — is not
   covered. Under a tight Windows junction-swap race, escapes are empirically
@@ -146,12 +173,55 @@ enforcement point:
 - It is not a privilege boundary: the process can still touch anything the
   OS user can, through its own host code.
 
+### `--sandbox` is a capability filter, not OS confinement (`FS-03`)
+
+`--sandbox` installs denial stubs over the built-in native entry points
+(including **every** `Capability::Process` native — `spawn_process`,
+`exec_capture`, `exec_shell`, `proc_spawn`, `run_payload`,
+`run_payload_strict` — pinned by
+`sandbox_denies_every_process_capability_native` in `src/stdlib/mod.rs`).
+It does **not** install an OS sandbox: there is no seccomp, AppContainer,
+seccomp-bpf or macOS seatbelt profile, and no namespace/cgroup isolation.
+Consequences:
+
+- Any code that reaches the OS outside those stubs keeps the host process's
+  full filesystem/network rights: `extern fn` / FFI libraries, SQLite's
+  `dlopen` inside `db_open` (which is itself denied as `FileSystem` under
+  `--sandbox`, but not under a basedir-only policy), host functions
+  registered via `Engine::register`, and any child process that a
+  non-sandboxed run is allowed to start.
+- `security.basedir` confines only the guarded native arguments; it cannot
+  restrict what an allowed child process, an FFI call or a loaded native
+  library does internally.
+- For untrusted code, run a separate process with OS-level isolation
+  (container, AppContainer, seccomp, job object) and a narrow host
+  interface; treat `--sandbox`/`basedir` as defense-in-depth filters.
+
+### `.matrixc` bytecode is executable code, not passive data (`VM-02`)
+
+Running a `.matrixc` artifact (`spid3r exec`, `spvm`, `spid3r run file.matrixc`)
+executes attacker-authorable bytecode with the same capabilities as running
+source: every builtin native, filesystem, network and process access, under
+the invoking user's OS rights. The v3 container's SHA-256 checksum detects
+corruption/tampering but anyone can recompute it, so it proves **integrity,
+not authenticity** — it is not a signature and does not identify the builder.
+`spid3r exec` / `spvm` therefore print a one-line stderr note whenever a
+bytecode file is started without `--sandbox` or `--untrusted`. Run untrusted
+artifacts with `--untrusted` (sandbox + step budget + call-depth limit) or
+`--sandbox` (which also applies the 30-second default wall clock), and
+remember that both are capability filters, not OS confinement (`FS-03`):
+use an OS-level sandbox for hostile code. The same caveat applies to embedded
+payloads launched by a packaged app (`spid3r build --bytecode`).
+
 ### `security.disable_natives` — per-native denial
 
 Each named native is replaced by the same stub machinery the sandbox uses
-and raises the catchable `disabled by configuration` error. The key can only
-**narrow** capability: there is no enable counterpart, unknown names are
-noted and ignored, and it composes with `--sandbox` — when both deny a
+and raises the catchable `disabled by configuration` error. Entries are
+exact builtin names or trailing-`*` prefix patterns (`http_*`, `__http_*`,
+or `*` for every builtin); an entry that matches no builtin is noted and
+ignored by `config validate`. The key can only **narrow** capability: there
+is no enable counterpart, `config_reload` can add patterns but cannot remove
+one without a restart, and it composes with `--sandbox` — when both deny a
 native, the call is denied either way, and a native disabled by
 configuration stays disabled.
 
@@ -211,6 +281,8 @@ The stdlib is written assuming its input is hostile:
 | `render_template` | Substituted values are never re-scanned, so user data cannot become template syntax; `{{ key }}` escapes HTML. `{{{ key }}}` does **not** — do not use the raw form with user data |
 | `json_parse` | Depth-capped, iterative |
 | `parse_query` / `parse_form` | No size limit of their own — cap the request body at the server |
+| `http_serve_static` | Canonicalizes the root and the resolved target (`fs_stat(...)["canonical_path"]`) and rejects any target outside the root, so symlinks/junctions placed inside the web root cannot escape it (`FS-01`, `stdlib/http.matrix`) |
+| `argon2` | Passes capped at 10,000, memory charged against the active allocation budget, wall clock polled during hashing (`LIB-02`, `src/stdlib/argon2.rs`) |
 
 ### Denial of service
 
@@ -224,25 +296,32 @@ The stdlib is written assuming its input is hostile:
   initialization draws from it too. The native AOT backend does not enforce a
   budget (a counter in generated machine code is not free): run untrusted
   code on the tree or VM engine.
-- **Soft heap and allocation caps (OS cap still advised).** `runtime.memory_limit_mb` sets a catchable script-value heap ceiling, `memory.allocation_cap_mb` (baked once at startup) caps a single allocation, and `runtime.wall_clock_limit_ms` sets a fatal wall-clock deadline. For a hard process-wide memory ceiling across third-party/FFI allocations, also cap the OS process (`cgroup`, job object, `ulimit`) or limit request sizes at the server.
+- **Soft heap and allocation caps (OS cap still advised).** `runtime.memory_limit_mb` sets a catchable script-value heap ceiling, `memory.allocation_cap_mb` (baked once at startup) caps a single allocation, and `runtime.wall_clock_limit_ms` sets a fatal wall-clock deadline. For a hard process-wide memory ceiling across third-party/FFI allocations, also cap the OS process (`cgroup`, job object, `ulimit`) or limit request sizes at the server. Under `--sandbox`, a 30-second default wall-clock deadline applies when `runtime.wall_clock_limit_ms` is unset (`SANDBOX_DEFAULT_WALL_CLOCK_MS` in `src/cli.rs`).
+- **YamGC card table is telemetry, not a safety barrier (`GC-01`).** `gc_stats()["dirty_cards"]` reports write-barrier activity for diagnostics only; `collect_minor()` never scans dirty cards. Minor-collection correctness rests on the `Arc` strong-count root arithmetic (`src/value/gc.rs`), so do not remove that calculation on the assumption that card scanning covers it.
 
 For a server, use the HTTP layer's own limits (`max_body_bytes`,
 `max_connections`, idle timeouts) and rate-limit at the edge.
 
 ## Cryptography
 
-- `random_bytes(n)` reads the OS CSPRNG (`/dev/urandom`, `RtlGenRandom`) and is
-  the only source for tokens. On a platform with no entropy source it returns an
-  error rather than falling back.
-- `random_int` / `random_float` / `random_normal` are **not** cryptographic: a
-  thread-local xorshift seeded from the clock. Fine for sampling and jitter,
-  never for a token.
+- `random_bytes(n)` reads the OS CSPRNG (`/dev/urandom`, `RtlGenRandom`), and
+  `random_int(lo, hi)` draws from the same OS CSPRNG with unbiased rejection
+  sampling; both return an error on a platform with no entropy source rather
+  than falling back. Either is suitable for tokens, session ids, salts and
+  nonces.
+- `random_float` / `random_normal` are **not** cryptographic: a thread-local
+  xorshift seeded from the clock. Fine for sampling and jitter, never for a
+  token.
 - `uuid_v4()` uses `random_bytes` and throws if entropy is unavailable (fixed
   2026-10-28). On `wasm32` there is no OS entropy yet, so `uuid_v4` throws there.
-- `jwt_verify` compares signatures in constant time and enforces `exp`/`nbf`
-  with a 60-second skew allowance (fixed 2026-10-28). It verifies `HS256` only;
-  it does not check `alg` against a policy, so do not feed it tokens from an
-  issuer you do not control.
+- `jwt_verify` compares signatures in constant time, enforces `exp`/`nbf`
+  with a 60-second skew allowance, decodes segments with strict canonical
+  base64url (padding, whitespace, non-URL-safe characters and non-canonical
+  trailing bits are rejected), and rejects any `crit` header because no JWS
+  extensions are supported (`MOD-07`). It verifies `HS256` only and requires a
+  secret of at least 32 bytes (RFC 7518 §3.2); shorter secrets are refused by
+  both `jwt_sign` and `jwt_verify`. It does not check `alg` against a policy,
+  so do not feed it tokens from an issuer you do not control.
 - Cookies default to `SameSite=Lax`; `Secure` is opt-in because a `Secure`
   cookie set over plain http is dropped by the browser (fixed 2026-10-28).
 
@@ -318,9 +397,63 @@ executable's directory** → the executable's directory last) and loads that exa
 path with `LoadLibraryExW(..., LOAD_WITH_ALTERED_SEARCH_PATH)`. The delay-load
 helper's later `LoadLibrary("LLVM-C.dll")` then returns the already-loaded
 module, so the planted copy is never reached. `SetDefaultDllDirectories` is
-deliberately *not* used: `db_open` loads `sqlite3.dll` by name and users keep it
-on `PATH`, so a process-wide restriction would break database support to fix one
-DLL.
+deliberately *not* used: `db_open` also accepts an explicit library override
+(`paths.sqlite_path` / `SPID3R_SQLITE_PATH`), which a process-wide default
+directory restriction would not cover and would break database support when the
+library lives outside the standard directories.
+
+### Git dependency fetching (`PKG-05` / `PKG-06`)
+
+`spid3r install` vendors git dependencies by spawning the system `git`
+executable (`src/pkg/git.rs`). The fetcher treats git as a **trusted host
+tool** and hardens how it is located and invoked:
+
+- **No `PATH` lookup (`PKG-05`).** `resolve_git` resolves git to an absolute
+  system path (`%ProgramFiles%\Git\{cmd,bin}\git.exe` /
+  `%ProgramFiles(x86)%\...` / `%SystemRoot%\System32\git.exe` on Windows;
+  `/usr/bin/git`, `/usr/local/bin/git`, `/opt/homebrew/bin/git`,
+  `/opt/local/bin/git`, `/bin/git` on Unix), accepts it only if it is a regular
+  file and (on Unix) not world-writable, and never searches `PATH`. A
+  project-local or PATH-injected `git` shim therefore cannot run during package
+  installation. The documented override `SPID3R_GIT` must be an absolute path
+  and is **trusted input** — anyone who can set it (or write the chosen system
+  binary) already controls the process.
+- **Hardened invocation (`PKG-06`).** Every git command runs with
+  `-c core.symlinks=false -c core.fsmonitor=false -c core.hooksPath=<null
+  device> -c core.attributesFile=<null device>` and
+  `GIT_LFS_SKIP_SMUDGE=1`, plus `--no-recurse-submodules` on clone and a
+  detached `reset --hard` + `clean -fdxq` before the commit is compared with
+  `spider.lock`. Ambient/system attributes and hooks are ignored, and
+  clean/smudge/LFS filters do not run during checkout.
+- **Metadata rejection (`PKG-06`).** After checkout (and in
+  `verify_offline_checkout`) a `.gitmodules` that declares a submodule (any
+  non-blank, non-comment line) is rejected because submodules are never
+  fetched, and a `.gitattributes` rule requesting a content filter (`filter=`)
+  or `working-tree-encoding=` is rejected because such rules can invoke
+  external git filters. Benign attributes (`binary`, `text`, `eol=`) and
+  comment-only `.gitmodules` are accepted.
+
+### SQLite library loading (`DB-02`)
+
+`db_open` loads SQLite with the OS loader from a list of **absolute** paths:
+the explicit override (`SPID3R_SQLITE_PATH` / `paths.sqlite_path`), the
+running executable's directory (walking up to the filesystem root),
+`%LOCALAPPDATA%\Programs\Spid3r` on Windows, then absolute system library
+directories (`%SystemRoot%\System32`, `/usr/lib`, `/usr/lib64`, `/lib`,
+`/usr/lib/<triple>`, `/usr/local/lib`, `/opt/homebrew/lib`, …). Bare library
+names are never passed to the loader, so the current working directory and
+relative `PATH`/`LD_LIBRARY_PATH` entries cannot supply the library.
+
+The configured path is still **trusted input**: anyone who can write to the
+override file or to a directory earlier in the search order can run code in the
+process. As defence in depth, `load_sqlite` resolves
+`sqlite3_libversion_number`/`sqlite3_libversion` and refuses a module that does
+not report SQLite 3.x, and setting `SPID3R_SQLITE_SHA256` to the 64-character
+hex SHA-256 of the library file pins the exact bytes: a candidate whose hash
+does not match is skipped (and the mismatch is included in the error if nothing
+loads). The hash is checked on the file before `dlopen`/`LoadLibraryW`, so it is
+not a defence against a same-user attacker swapping the file between the check
+and the load; the OS-level trust boundary is the file's directory permissions.
 
 Residual, and a deployment decision rather than a code defect: running the
 toolchain **elevated**, or building **untrusted pull requests in CI**, widens
@@ -341,8 +474,14 @@ These are known and not yet fixed. They are listed so nobody assumes otherwise:
   exposes; it has only been smoke-tested.
 - **No CSRF middleware.** The web stack has no `mw_csrf`; add one, or use
   `SameSite` cookies plus an origin check.
-- **Sessions are client-side.** `web.SessionStore` signs the data; the client can
-  read it. Do not put secrets in a session payload.
+- **`web.SessionStore` is client-side.** It signs the data; the client can
+  read it. Do not put secrets in a session payload. The separate `session`
+  module (`stdlib/session.matrix`) keeps data server-side behind an opaque
+  HMAC'd ID, but its file-backed store assumes a single writer process (no
+  cross-process lock).
+- **In-tree crypto is hand-written and not externally audited (`PKG-07`,
+  `R12.1`).** See "Hand-rolled cryptography" below for the exact primitives
+  and the trust statement.
 - **A hand-written launcher can still opt into the lenient fallback.** Stripping
   a whole payload trailer is indistinguishable from never having one, so
   `run_payload()` treats "no payload here" as the loose/dev case and falls back
@@ -358,18 +497,27 @@ These are known and not yet fixed. They are listed so nobody assumes otherwise:
 Spid3r implements its core cryptographic primitives in-tree with zero external
 crypto crates:
 
-- `src/pkg/ed25519.rs` — Ed25519 signature verification (`cswap` Montgomery-style
-  ladder in `scalarmult`, canonical `S < L` malleability rejection, and
-  small-order public-key rejection).
+- `src/pkg/ed25519.rs` — Ed25519 signing and verification (`cswap`
+  Montgomery-style ladder in `scalarmult`, canonical `S < L` malleability
+  rejection, small-order public-key rejection, non-cofactored verification
+  equation). Test coverage (`PKG-07`): RFC 8032 §7.1 TEST 1/2/3 vectors,
+  an independent-reference cross-check for a non-vector message, rejection of
+  malleable `S` values and small-order/identity public keys, Wycheproof-style
+  edge cases (`S == L`, `S == 0`, non-canonical `R`/`A` encodings, sign-bit
+  flip, all-zero/all-0xFF signatures), corrupted-public-half signing, and
+  message-length boundary round-trips (0/1/32/64/1024 bytes).
 - `src/stdlib/argon2.rs` — Argon2id password hashing.
 - `src/stdlib/bcrypt.rs` — bcrypt password hashing.
 
 **Honest trust statement:** these primitives are verified by internal RFC test
-vectors and negative/malleability tests, but **have not yet undergone an
-external third-party cryptographic audit and are not formally proven
-side-channel hardened** (`R12.1` remains open pending an external review
-report). Do not treat them as side-channel-hardened for hostile local-timing
-adversaries until an external audit closes `R12.1`.
+vectors, Wycheproof-style edge cases and negative/malleability tests, but
+**have not yet undergone an external third-party cryptographic audit and are
+not formally proven side-channel hardened** (`R12.1` remains open pending an
+external review report). `AGENTS.md` §0.2 rule 5 records the in-tree
+Ed25519/Argon2id/bcrypt implementation as a documented exception to the
+no-hand-rolled-crypto rule and forbids adding new primitives. Do not treat
+them as side-channel-hardened for hostile local-timing adversaries until an
+external audit closes `R12.1`.
 
 ## Reporting
 

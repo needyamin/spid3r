@@ -1372,7 +1372,7 @@ impl Interp {
                     BinOp::Sub => a.checked_sub(b),
                     BinOp::Mul => a.checked_mul(b),
                     BinOp::Div if b != 0 => a.checked_div(b),
-                    BinOp::Mod if b != 0 => Some(a.wrapping_rem(b)),
+                    BinOp::Mod if b != 0 => a.checked_rem(b),
                     _ => None,
                 }
             }
@@ -2019,7 +2019,7 @@ impl Interp {
                                                         a.checked_div(b)
                                                     }
                                                     AssignOp::ModAssign if b != 0 => {
-                                                        Some(a.wrapping_rem(b))
+                                                        a.checked_rem(b)
                                                     }
                                                     _ => None,
                                                 })
@@ -2413,7 +2413,9 @@ impl Interp {
                             };
                         }
                         BinOp::Mod if *b != 0 => {
-                            return Ok(Value::Int(a.wrapping_rem(*b)));
+                            if let Some(v) = a.checked_rem(*b) {
+                                return Ok(Value::Int(v));
+                            }
                         }
                         BinOp::Lt => return Ok(Value::Bool(*a < *b)),
                         BinOp::Le => return Ok(Value::Bool(*a <= *b)),

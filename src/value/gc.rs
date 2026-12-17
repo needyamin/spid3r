@@ -316,7 +316,7 @@ impl Drop for LocalRegBuf {
         // statics (`SHARDS`, `ALLOCS`), never another `thread_local!`.
         let (drained, allocs, shard_idx) = self.drain_live();
         if allocs > 0 {
-            ALLOCS.fetch_add(allocs, Ordering::Relaxed);
+            ALLOCS.fetch_add(allocs, Ordering::AcqRel);
         }
         if !drained.is_empty() {
             let mut shard = SHARDS[shard_idx]
@@ -350,7 +350,7 @@ pub fn flush_local_registry() {
         return;
     };
     if allocs > 0 {
-        ALLOCS.fetch_add(allocs, Ordering::Relaxed);
+        ALLOCS.fetch_add(allocs, Ordering::AcqRel);
     }
     if drained.is_empty() {
         return;
@@ -438,9 +438,9 @@ pub fn maybe_collect_mt_highwater() {
     }
     flush_local_registry();
     if let Some((live_nursery, live_tenured)) = maybe_prune_dead_entries_gen() {
-        let minor_due = live_nursery >= MT_MINOR_NEXT.load(Ordering::Relaxed);
-        let full_due = live_tenured >= TENURED_NEXT_GC.load(Ordering::Relaxed)
-            && PROMOTED_SINCE_FULL.load(Ordering::Relaxed) >= 4096;
+        let minor_due = live_nursery >= MT_MINOR_NEXT.load(Ordering::Acquire);
+        let full_due = live_tenured >= TENURED_NEXT_GC.load(Ordering::Acquire)
+            && PROMOTED_SINCE_FULL.load(Ordering::Acquire) >= 4096;
         if minor_due {
             if crate::sched::gc_quiescent() {
                 collect_minor_or_escalate();
@@ -451,7 +451,15 @@ pub fn maybe_collect_mt_highwater() {
             if crate::sched::gc_quiescent() {
                 collect_full();
             } else {
-                let _ = crate::sched::try_stw_collect(collect_full);
+                // P5-3: Run ONLY micro-STW snapshot handshake inside STW barrier (< 1 ms),
+                // then execute concurrent SATB/CSR marking + incremental sweeping while
+                // mutator worker threads continue running freely.
+                if crate::sched::try_stw_collect(|| {
+                    prepare_concurrent_full_snapshot();
+                    0
+                }) {
+                    finish_concurrent_full_collection();
+                }
             }
         }
     }
@@ -502,7 +510,7 @@ fn register_entry(entry: Entry) {
     match flushed {
         Ok(Some((batch, flush_allocs, shard_idx))) => {
             if flush_allocs > 0 {
-                ALLOCS.fetch_add(flush_allocs, Ordering::Relaxed);
+                ALLOCS.fetch_add(flush_allocs, Ordering::AcqRel);
             }
             if let Some(batch) = batch {
                 let mut shard = SHARDS[shard_idx]
@@ -525,7 +533,7 @@ fn register_entry(entry: Entry) {
                 shard.nursery.push(e);
                 prune_shard_locked(&mut shard);
             }
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            ALLOCS.fetch_add(1, Ordering::AcqRel);
         }
     }
 }
@@ -1009,7 +1017,7 @@ pub fn track<T: GcTrace + Send + 'static>(
                 shard.nursery.push(entry);
                 prune_shard_locked(&mut shard);
             }
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            ALLOCS.fetch_add(1, Ordering::AcqRel);
             PENDING_ALLOC_BYTES.fetch_add(extra, Ordering::Relaxed);
             release_large_reserve(extra);
             return cell;
@@ -1106,6 +1114,183 @@ pub fn live_cells() -> usize {
     total
 }
 
+/// 512-byte Card-Table granularity (`CARD_SHIFT = 9`, `P5-2`) + SATB pre-write
+/// barrier (`P5-3`) for YamGC 3.0. Completely lock-free on repeat stores to an
+/// already-dirty 512-byte card and zero-cost when `SATB_ARMED == false`.
+///
+/// **Telemetry, not a safety barrier (`GC-01`).** The card table records which
+/// 512-byte regions were mutated so `gc_stats()` and tests can report card
+/// activity. `collect_minor()` does **not** scan dirty cards: it relies on the
+/// `Arc` strong-count root arithmetic (`external(cell) = strong_count -
+/// internal_edges`), so correctness does not depend on this table. Do not
+/// remove the strong-count root calculation and assume card scanning covers it.
+pub const CARD_SHIFT: usize = 9;
+const CARD_TABLE_SLOTS: usize = 16_384;
+const CARD_TABLE_MASK: usize = CARD_TABLE_SLOTS - 1;
+
+static CARD_TABLE: [std::sync::atomic::AtomicU8; CARD_TABLE_SLOTS] =
+    [const { std::sync::atomic::AtomicU8::new(0) }; CARD_TABLE_SLOTS];
+static DIRTY_CARD_QUEUE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static DIRTY_CARD_COUNT: AtomicUsize = AtomicUsize::new(0);
+static LAST_DIRTY_CARDS: AtomicUsize = AtomicUsize::new(0);
+static TOTAL_CARD_MARKS: AtomicU64 = AtomicU64::new(0);
+
+static SATB_ARMED: AtomicBool = AtomicBool::new(false);
+static SATB_BUFFER: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Test-only: arm SATB with an empty buffer (`GC-02` / `GC-03` tests).
+#[cfg(test)]
+pub(crate) fn test_arm_satb() {
+    let mut sb = SATB_BUFFER.lock().unwrap_or_else(|e| e.into_inner());
+    sb.clear();
+    SATB_ARMED.store(true, Ordering::Release);
+}
+
+/// Test-only: disarm SATB and return every recorded child cell id.
+#[cfg(test)]
+pub(crate) fn test_drain_satb() -> Vec<usize> {
+    SATB_ARMED.store(false, Ordering::Release);
+    let mut sb = SATB_BUFFER.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *sb)
+}
+
+/// Fast check returning `true` for scalars and Zero-GC off-heap handles (`IoBuf`,
+/// `ArenaSlice`) that cannot form reference cycles inside YamGC (`P5-2`, `P5-4`).
+#[inline(always)]
+pub fn is_scalar_ref_free(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Ptr(_)
+            | Value::Str(_)
+            | Value::IoBuf(_)
+            | Value::ArenaSlice(_)
+    )
+}
+
+/// 512-byte Card-Table write barrier (`P5-2`): call when writing `child` into
+/// a container or instance at `container_addr`. Fast-exits in 1 comparison for
+/// scalars/off-heap handles and performs zero atomic RMW on already-dirty cards.
+///
+/// This is a **diagnostic telemetry** hook (`GC-01`), not a correctness
+/// barrier: minor collection never scans dirty cards (see `collect_minor`).
+/// `DIRTY_CARD_QUEUE` is updated opportunistically under `try_lock()`, so a
+/// contended store may be counted without being queued.
+#[inline]
+pub fn card_write_barrier(container_addr: usize, child: &Value) {
+    if is_scalar_ref_free(child) {
+        return;
+    }
+    let slot = (container_addr >> CARD_SHIFT) & CARD_TABLE_MASK;
+    if CARD_TABLE[slot].load(Ordering::Relaxed) == 0
+        && CARD_TABLE[slot].swap(1, Ordering::AcqRel) == 0
+    {
+        TOTAL_CARD_MARKS.fetch_add(1, Ordering::Relaxed);
+        DIRTY_CARD_COUNT.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut q) = DIRTY_CARD_QUEUE.try_lock() {
+            q.push(slot);
+        }
+    }
+}
+
+/// Snapshot-At-The-Beginning (SATB) pre-write barrier (`P5-3`): preserves
+/// overwritten child cell references while concurrent CSR graph marking runs.
+///
+/// `GC-02`: records **every** child cell id of `old` — the fast inline array
+/// covers the common 1–8 child case without allocating, and a `Vec` spill
+/// holds any additional ids so large composites are never truncated.
+#[inline]
+pub fn satb_pre_write_barrier(old: &Value) {
+    if !SATB_ARMED.load(Ordering::Acquire) || is_scalar_ref_free(old) {
+        return;
+    }
+    let mut inline = [0usize; 8];
+    let mut n = 0usize;
+    let mut visited = 0usize;
+    let mut overflow: Vec<usize> = Vec::new();
+    for_each_cell_id(old, &mut |cid| {
+        visited += 1;
+        if n < inline.len() {
+            inline[n] = cid;
+            n += 1;
+        } else {
+            overflow.push(cid);
+        }
+    });
+    debug_assert_eq!(
+        visited,
+        n + overflow.len(),
+        "GC-02: SATB barrier dropped a child cell id"
+    );
+    if n > 0 || !overflow.is_empty() {
+        let mut g = SATB_BUFFER.lock().unwrap_or_else(|e| e.into_inner());
+        g.extend_from_slice(&inline[..n]);
+        g.extend_from_slice(&overflow);
+    }
+}
+
+/// Central child-slot **insert** barrier (`GC-03`): storing `new` into a fresh
+/// or appended slot (no previous child is displaced). All container setters
+/// must go through one of the three `*_child_barrier` helpers so a mutation
+/// path cannot silently omit the card/SATB barriers.
+#[inline]
+pub fn insert_child_barrier(container_addr: usize, new: &Value) {
+    debug_assert!(
+        container_addr != 0 || is_scalar_ref_free(new),
+        "GC-03: insert_child_barrier needs the container address for non-scalar children"
+    );
+    card_write_barrier(container_addr, new);
+}
+
+/// Central child-slot **replace** barrier (`GC-03`): `old` is overwritten by
+/// `new`. Runs the SATB pre-write barrier on the displaced child and the card
+/// table barrier for the stored child.
+#[inline]
+pub fn store_child_barrier(container_addr: usize, old: &Value, new: &Value) {
+    debug_assert!(
+        container_addr != 0 || is_scalar_ref_free(new),
+        "GC-03: store_child_barrier needs the container address for non-scalar children"
+    );
+    satb_pre_write_barrier(old);
+    card_write_barrier(container_addr, new);
+}
+
+/// Central child-slot **removal** barrier (`GC-03`): `old` is removed without a
+/// replacement (pop / remove / truncate / clear of a single slot).
+#[inline]
+pub fn drop_child_barrier(old: &Value) {
+    satb_pre_write_barrier(old);
+}
+
+/// Drain and reset all dirty 512-byte card-table entries (`O(dirty_cards)`) and
+/// record the count in `LAST_DIRTY_CARDS` for `gc_stats()`.
+///
+/// Telemetry only (`GC-01`): the returned count is not used by `collect_minor`,
+/// and when the queue lock is busy the whole table is cleared instead (which
+/// only loses telemetry precision, never GC correctness).
+pub fn drain_dirty_cards() -> usize {
+    let mut n = DIRTY_CARD_COUNT.swap(0, Ordering::AcqRel);
+    if let Ok(mut q) = DIRTY_CARD_QUEUE.try_lock() {
+        for slot in q.drain(..) {
+            CARD_TABLE[slot].store(0, Ordering::Release);
+        }
+    } else {
+        for card in &CARD_TABLE {
+            if card.load(Ordering::Relaxed) != 0 {
+                card.store(0, Ordering::Release);
+            }
+        }
+    }
+    if n > CARD_TABLE_SLOTS {
+        n = CARD_TABLE_SLOTS;
+    }
+    LAST_DIRTY_CARDS.store(n, Ordering::Relaxed);
+    n
+}
+
 /// Snapshot of generational YamGC telemetry (for tests and diagnostics).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GcStats {
@@ -1115,10 +1300,16 @@ pub struct GcStats {
     pub max_minor_us: u64,
     pub last_full_us: u64,
     pub max_full_us: u64,
+    pub last_stw_us: u64,
+    pub max_stw_us: u64,
     pub nursery_cells: usize,
     pub tenured_cells: usize,
     pub tenured_next_gc: usize,
     pub tenured_pacing_x10: usize,
+    pub dirty_cards: usize,
+    pub total_card_marks: u64,
+    pub concurrent_marks: usize,
+    pub incremental_sweeps: usize,
 }
 
 static MINOR_COLLECTIONS: AtomicUsize = AtomicUsize::new(0);
@@ -1127,6 +1318,10 @@ static LAST_MINOR_US: AtomicU64 = AtomicU64::new(0);
 static MAX_MINOR_US: AtomicU64 = AtomicU64::new(0);
 static LAST_FULL_US: AtomicU64 = AtomicU64::new(0);
 static MAX_FULL_US: AtomicU64 = AtomicU64::new(0);
+static LAST_STW_US: AtomicU64 = AtomicU64::new(0);
+static MAX_STW_US: AtomicU64 = AtomicU64::new(0);
+static CONCURRENT_MARKS: AtomicUsize = AtomicUsize::new(0);
+static INCREMENTAL_SWEEPS: AtomicUsize = AtomicUsize::new(0);
 
 /// Read generational GC counters and pause timings (microseconds).
 pub fn stats() -> GcStats {
@@ -1144,10 +1339,18 @@ pub fn stats() -> GcStats {
         max_minor_us: MAX_MINOR_US.load(Ordering::Relaxed),
         last_full_us: LAST_FULL_US.load(Ordering::Relaxed),
         max_full_us: MAX_FULL_US.load(Ordering::Relaxed),
+        last_stw_us: LAST_STW_US.load(Ordering::Relaxed),
+        max_stw_us: MAX_STW_US.load(Ordering::Relaxed),
         nursery_cells,
         tenured_cells,
-        tenured_next_gc: TENURED_NEXT_GC.load(Ordering::Relaxed),
+        tenured_next_gc: TENURED_NEXT_GC.load(Ordering::Acquire),
         tenured_pacing_x10: TENURED_PACING_X10.load(Ordering::Relaxed),
+        dirty_cards: LAST_DIRTY_CARDS
+            .load(Ordering::Relaxed)
+            .max(DIRTY_CARD_COUNT.load(Ordering::Relaxed)),
+        total_card_marks: TOTAL_CARD_MARKS.load(Ordering::Relaxed),
+        concurrent_marks: CONCURRENT_MARKS.load(Ordering::Relaxed),
+        incremental_sweeps: INCREMENTAL_SWEEPS.load(Ordering::Relaxed),
     }
 }
 
@@ -1159,6 +1362,12 @@ pub fn reset_pause_stats() {
     MAX_MINOR_US.store(0, Ordering::Relaxed);
     LAST_FULL_US.store(0, Ordering::Relaxed);
     MAX_FULL_US.store(0, Ordering::Relaxed);
+    LAST_STW_US.store(0, Ordering::Relaxed);
+    MAX_STW_US.store(0, Ordering::Relaxed);
+    CONCURRENT_MARKS.store(0, Ordering::Relaxed);
+    INCREMENTAL_SWEEPS.store(0, Ordering::Relaxed);
+    LAST_DIRTY_CARDS.store(0, Ordering::Relaxed);
+    TOTAL_CARD_MARKS.store(0, Ordering::Relaxed);
 }
 
 type SnapEntry = GcWeak;
@@ -1348,13 +1557,18 @@ static COLLECT_LOCK: Mutex<()> = Mutex::new(());
 /// caches completely untouched while safely treating all Tenured→Nursery
 /// references as conservative external roots. Surviving nursery cells age and
 /// promote to `tenured` once `age >= PROMOTE_AGE`.
+///
+/// Correctness rests on the `Arc` strong-count root arithmetic, **not** on the
+/// 512-byte card table: `drain_dirty_cards()` here only refreshes telemetry
+/// (`GC-01`). A tenured container holding a nursery child keeps that child
+/// alive through its strong count, so no card rescan is required.
 pub fn collect_minor() -> usize {
     let _collect_guard = COLLECT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = std::time::Instant::now();
 
     flush_local_registry();
-    ALLOCS.store(0, Ordering::Relaxed);
+    ALLOCS.store(0, Ordering::Release);
 
     let mut snapshot: Vec<SnapEntry> = Vec::with_capacity(8192);
     let mut seen = FxHashSet::with_capacity_and_hasher(8192, Default::default());
@@ -1370,11 +1584,13 @@ pub fn collect_minor() -> usize {
     }
 
     if snapshot.is_empty() {
-        MINOR_NEXT_GC.store(1024, Ordering::Relaxed);
-        MT_MINOR_NEXT.store(8_192, Ordering::Relaxed);
+        let _ = drain_dirty_cards();
+        MINOR_NEXT_GC.store(1024, Ordering::Release);
+        MT_MINOR_NEXT.store(8_192, Ordering::Release);
         return 0;
     }
 
+    let _dirty_cards = drain_dirty_cards();
     let freed = collect_snapshot(snapshot);
 
     // Prune dead nursery cells and promote aged survivors (`age >= PROMOTE_AGE`)
@@ -1405,14 +1621,14 @@ pub fn collect_minor() -> usize {
         shard.tenured_prune_at = shard.tenured.len().saturating_mul(2).max(4096);
     }
 
-    PROMOTED_SINCE_FULL.fetch_add(promoted, Ordering::Relaxed);
+    PROMOTED_SINCE_FULL.fetch_add(promoted, Ordering::AcqRel);
     MINOR_NEXT_GC.store(
         nursery_surviving.saturating_mul(2).clamp(1024, 16_384),
-        Ordering::Relaxed,
+        Ordering::Release,
     );
     MT_MINOR_NEXT.store(
         nursery_surviving.saturating_mul(2).clamp(4_096, 8_192),
-        Ordering::Relaxed,
+        Ordering::Release,
     );
 
     MINOR_COLLECTIONS.fetch_add(1, Ordering::Relaxed);
@@ -1435,14 +1651,14 @@ pub fn collect_minor() -> usize {
 /// promoted tenured cells have crossed the adaptive 2× tenured watermark.
 fn collect_minor_or_escalate() -> usize {
     let freed = collect_minor();
-    let promoted = PROMOTED_SINCE_FULL.load(Ordering::Relaxed);
+    let promoted = PROMOTED_SINCE_FULL.load(Ordering::Acquire);
     if promoted >= 4096 {
         let mut tenured_total = 0usize;
         for s in &SHARDS {
             let shard = s.inner.lock().unwrap_or_else(|e| e.into_inner());
             tenured_total = tenured_total.saturating_add(shard.tenured.len());
         }
-        if tenured_total >= TENURED_NEXT_GC.load(Ordering::Relaxed) {
+        if tenured_total >= TENURED_NEXT_GC.load(Ordering::Acquire) {
             return freed.saturating_add(collect_full());
         }
     }
@@ -1471,16 +1687,36 @@ const fn next_tenured_pacing_x10(
     }
 }
 
-/// Run a **full (Gen-0 nursery + Gen-1 tenured)** cycle collection (`GC-02`),
-/// reclaiming both intra-generation and cross-generation closed cycles.
-pub fn collect_full() -> usize {
-    let _collect_guard = COLLECT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+struct FullSnapshotHandshake {
+    snapshot: Vec<SnapEntry>,
+    strong: Vec<usize>,
+    index: FxHashMap<usize, usize>,
+    tenured_before: usize,
     #[cfg(not(target_arch = "wasm32"))]
-    let t0 = std::time::Instant::now();
+    started_at: std::time::Instant,
+}
+
+static PENDING_CONCURRENT_SNAPSHOT: Mutex<Option<FullSnapshotHandshake>> = Mutex::new(None);
+const INC_SWEEP_BATCH: usize = 256;
+
+/// **Phase 1 of YamGC 3.0 Full Collection (`P5-3`)**: micro-STW snapshot handshake.
+/// Flushes thread-local registries, arms the SATB pre-write barrier, snapshots
+/// `strong_count` + weak handles, and records `LAST_STW_US` / `MAX_STW_US`.
+fn capture_full_snapshot_handshake() -> Option<FullSnapshotHandshake> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let started_at = std::time::Instant::now();
+    #[cfg(not(target_arch = "wasm32"))]
+    let stw_t0 = started_at;
 
     flush_local_registry();
-    ALLOCS.store(0, Ordering::Relaxed);
-    PROMOTED_SINCE_FULL.store(0, Ordering::Relaxed);
+    ALLOCS.store(0, Ordering::Release);
+    PROMOTED_SINCE_FULL.store(0, Ordering::Release);
+
+    {
+        let mut sb = SATB_BUFFER.lock().unwrap_or_else(|e| e.into_inner());
+        sb.clear();
+    }
+    SATB_ARMED.store(true, Ordering::Release);
 
     let mut snapshot: Vec<SnapEntry> = Vec::new();
     let mut seen = FxHashSet::default();
@@ -1499,16 +1735,126 @@ pub fn collect_full() -> usize {
             snapshot.push(e.weak.clone());
         }
     }
+
     let n = snapshot.len();
     if n == 0 {
-        MINOR_NEXT_GC.store(1024, Ordering::Relaxed);
-        MT_MINOR_NEXT.store(16_384, Ordering::Relaxed);
-        TENURED_PACING_X10.store(20, Ordering::Relaxed);
-        TENURED_NEXT_GC.store(32_768, Ordering::Relaxed);
-        return 0;
+        SATB_ARMED.store(false, Ordering::Release);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let stw_us = stw_t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            LAST_STW_US.store(stw_us, Ordering::Relaxed);
+            MAX_STW_US.fetch_max(stw_us, Ordering::Relaxed);
+        }
+        return None;
     }
 
-    let freed = collect_snapshot(snapshot);
+    let strong: Vec<usize> = snapshot.iter().map(GcWeak::strong_count).collect();
+    let mut index: FxHashMap<usize, usize> =
+        FxHashMap::with_capacity_and_hasher(n, Default::default());
+    for (i, w) in snapshot.iter().enumerate() {
+        index.insert(w.id(), i);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let stw_us = stw_t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        LAST_STW_US.store(stw_us, Ordering::Relaxed);
+        MAX_STW_US.fetch_max(stw_us, Ordering::Relaxed);
+    }
+
+    Some(FullSnapshotHandshake {
+        snapshot,
+        strong,
+        index,
+        tenured_before,
+        #[cfg(not(target_arch = "wasm32"))]
+        started_at,
+    })
+}
+
+fn prepare_concurrent_full_snapshot() {
+    let snap = capture_full_snapshot_handshake();
+    let mut guard = PENDING_CONCURRENT_SNAPSHOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = snap;
+}
+
+/// **Phase 2 + Phase 3 of YamGC 3.0 Full Collection (`P5-3`)**:
+/// - Phase 2 runs concurrent multi-core CSR edge extraction + SATB pin merge + DFS marking.
+/// - Phase 3 runs incremental paced sweeping in `INC_SWEEP_BATCH = 256`-cell batches.
+fn run_concurrent_mark_and_incremental_sweep(hs: FullSnapshotHandshake) -> usize {
+    let n = hs.snapshot.len();
+    let mut internal = vec![0usize; n];
+    let (edge_offsets, edge_targets) = build_csr_edges(&hs.snapshot, &hs.index, &mut internal);
+
+    let mut marked = vec![false; n];
+    let mut stack: Vec<usize> = Vec::with_capacity(n.min(4096));
+    for i in 0..n {
+        if hs.strong[i] > internal[i] {
+            marked[i] = true;
+            stack.push(i);
+        }
+    }
+
+    // Drain SATB pre-write buffer captured while mutator threads ran concurrently
+    // and mark those cells conservative roots before disarming SATB.
+    {
+        let mut sb = SATB_BUFFER.lock().unwrap_or_else(|e| e.into_inner());
+        for cid in sb.drain(..) {
+            if let Some(&idx) = hs.index.get(&cid) {
+                if !marked[idx] {
+                    marked[idx] = true;
+                    stack.push(idx);
+                }
+            }
+        }
+    }
+    SATB_ARMED.store(false, Ordering::Release);
+
+    while let Some(i) = stack.pop() {
+        let start = edge_offsets[i];
+        let end = edge_offsets[i + 1];
+        for &j in &edge_targets[start..end] {
+            if !marked[j] {
+                marked[j] = true;
+                stack.push(j);
+            }
+        }
+    }
+    CONCURRENT_MARKS.fetch_add(1, Ordering::Relaxed);
+
+    // Phase 3: incremental paced sweeping in bounded `INC_SWEEP_BATCH` chunks.
+    let mut freed = 0usize;
+    let mut idx = 0usize;
+    while idx < n {
+        let chunk_end = (idx + INC_SWEEP_BATCH).min(n);
+        let mut cleared_in_batch = false;
+        for (i, &is_marked) in marked.iter().enumerate().take(chunk_end).skip(idx) {
+            if !is_marked {
+                // Re-check strong_count so a concurrent mutator retaining a handle cannot race;
+                // `cur_strong == 0` means clearing an earlier node in the same cycle already freed it.
+                let cur_strong = hs.snapshot[i].strong_count();
+                if cur_strong == 0 {
+                    freed += 1;
+                    cleared_in_batch = true;
+                } else if cur_strong <= hs.strong[i] {
+                    hs.snapshot[i].clear();
+                    freed += 1;
+                    cleared_in_batch = true;
+                }
+            }
+        }
+        if cleared_in_batch {
+            INCREMENTAL_SWEEPS.fetch_add(1, Ordering::Relaxed);
+        }
+        idx = chunk_end;
+        #[cfg(not(target_arch = "wasm32"))]
+        if idx < n && crate::value::is_multithreaded() {
+            std::thread::yield_now();
+        }
+    }
+    drop(hs.snapshot);
 
     // Prune dead cells across both generations and promote aged nursery survivors.
     let mut nursery_surviving = 0usize;
@@ -1544,13 +1890,11 @@ pub fn collect_full() -> usize {
         shard.prune_at = shard.nursery.len().saturating_mul(2).max(512);
         shard.tenured_prune_at = shard.tenured.len().saturating_mul(2).max(4096);
     }
+    let _ = drain_dirty_cards();
 
-    // Survival-ratio adaptive tenured pacing (`P5-3`): step backoff from 2.0x up
-    // to 4.0x when >= 95% of tenured cells survived with 0 freed cycles; snap back
-    // immediately to 2.0x as soon as tenured cycles are reclaimed or survival drops.
     let pacing_x10 = next_tenured_pacing_x10(
         TENURED_PACING_X10.load(Ordering::Relaxed),
-        tenured_before,
+        hs.tenured_before,
         tenured_surviving,
         freed,
     );
@@ -1558,21 +1902,21 @@ pub fn collect_full() -> usize {
 
     MINOR_NEXT_GC.store(
         nursery_surviving.saturating_mul(2).clamp(1024, 16_384),
-        Ordering::Relaxed,
+        Ordering::Release,
     );
     MT_MINOR_NEXT.store(
         nursery_surviving.saturating_mul(2).clamp(4_096, 8_192),
-        Ordering::Relaxed,
+        Ordering::Release,
     );
     TENURED_NEXT_GC.store(
         (tenured_surviving.saturating_mul(pacing_x10) / 10).max(32_768),
-        Ordering::Relaxed,
+        Ordering::Release,
     );
 
     FULL_COLLECTIONS.fetch_add(1, Ordering::Relaxed);
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let us = hs.started_at.elapsed().as_micros().min(u64::MAX as u128) as u64;
         LAST_FULL_US.store(us, Ordering::Relaxed);
         MAX_FULL_US.fetch_max(us, Ordering::Relaxed);
     }
@@ -1583,6 +1927,39 @@ pub fn collect_full() -> usize {
         LAST_MEM_SCAN_MS.store(i64::MIN, Ordering::Relaxed);
     }
     freed
+}
+
+fn finish_concurrent_full_collection() -> usize {
+    let hs_opt = {
+        let mut guard = PENDING_CONCURRENT_SNAPSHOT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    let Some(hs) = hs_opt else {
+        MINOR_NEXT_GC.store(1024, Ordering::Release);
+        MT_MINOR_NEXT.store(16_384, Ordering::Release);
+        TENURED_PACING_X10.store(20, Ordering::Relaxed);
+        TENURED_NEXT_GC.store(32_768, Ordering::Release);
+        return 0;
+    };
+    let _collect_guard = COLLECT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    run_concurrent_mark_and_incremental_sweep(hs)
+}
+
+/// Run a **full (Gen-0 nursery + Gen-1 tenured)** cycle collection (`P5-3`),
+/// using Phase 1 micro-STW snapshot handshake -> Phase 2 SATB/CSR marking ->
+/// Phase 3 incremental paced sweeping.
+pub fn collect_full() -> usize {
+    let _collect_guard = COLLECT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(hs) = capture_full_snapshot_handshake() else {
+        MINOR_NEXT_GC.store(1024, Ordering::Release);
+        MT_MINOR_NEXT.store(16_384, Ordering::Release);
+        TENURED_PACING_X10.store(20, Ordering::Relaxed);
+        TENURED_NEXT_GC.store(32_768, Ordering::Release);
+        return 0;
+    };
+    run_concurrent_mark_and_incremental_sweep(hs)
 }
 
 /// Run one full collection pass; returns the number of cells swept. Safe to
@@ -1868,6 +2245,20 @@ static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 /// `ALLOCS` level at which the next automatic minor collection fires (`GC-02`).
 /// Scaled to surviving nursery size (clamped to `1024..=16_384`), keeping young
 /// cycle pauses `< 1–2 ms` even when `200K+` objects live in Gen-1 `tenured`.
+///
+/// **Ordering (`GC-04`).** The trigger counters (`ALLOCS`, `MINOR_NEXT_GC`,
+/// `MT_MINOR_NEXT`, `TENURED_NEXT_GC`, `PROMOTED_SINCE_FULL`) are updated with
+/// `AcqRel`/`Release` and read with `Acquire`, so a worker that observes a
+/// threshold also observes the allocation/registry work published before it.
+/// The trigger *decision* itself is single-owner: `maybe_collect` runs on the
+/// mutator thread and either takes `COLLECT_LOCK` (quiescent path) or hands
+/// off to `sched::try_stw_collect` (one winner per STW barrier), and all
+/// threshold stores happen under `COLLECT_LOCK`. Concurrent increments are
+/// never lost by a reset because the MT path subtracts only the count it
+/// observed (`fetch_update`). A racing worker can at worst observe a stale
+/// threshold and trigger a redundant collection or skip one cycle — pacing is
+/// approximate by design and correctness rests on the `Arc` strong-count root
+/// arithmetic, never on collection timing.
 static MINOR_NEXT_GC: AtomicUsize = AtomicUsize::new(1024);
 
 /// High-water nursery live-cell watermark for triggering a bounded cooperative
@@ -1917,12 +2308,12 @@ pub(crate) fn gc_threshold() -> usize {
 #[inline]
 pub fn maybe_collect() {
     crate::sched::gc_safepoint_poll();
-    let allocs = ALLOCS.load(Ordering::Relaxed);
+    let allocs = ALLOCS.load(Ordering::Acquire);
     let thresh = gc_threshold();
     let due = if thresh > 0 {
-        allocs >= thresh || allocs >= MINOR_NEXT_GC.load(Ordering::Relaxed)
+        allocs >= thresh || allocs >= MINOR_NEXT_GC.load(Ordering::Acquire)
     } else {
-        allocs >= MINOR_NEXT_GC.load(Ordering::Relaxed)
+        allocs >= MINOR_NEXT_GC.load(Ordering::Acquire)
     };
     if due && auto_enabled() {
         if crate::sched::gc_quiescent() {
@@ -1933,13 +2324,19 @@ pub fn maybe_collect() {
             // `ALLOCS` so acyclic MT traffic never re-enters on every statement.
             // Only if live (potentially cyclic) nursery or tenured cells cross
             // their watermarks do we trigger a cooperative STW generational sweep.
+            // `GC-04`: subtract only the count this worker observed so concurrent
+            // `fetch_add`s from other workers are preserved for the next window.
             flush_local_registry();
-            ALLOCS.store(0, Ordering::Relaxed);
+            if allocs > 0 {
+                let _ = ALLOCS.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(allocs))
+                });
+            }
             if let Some((live_nursery, live_tenured)) = maybe_prune_dead_entries_gen() {
-                if live_nursery >= MT_MINOR_NEXT.load(Ordering::Relaxed) {
+                if live_nursery >= MT_MINOR_NEXT.load(Ordering::Acquire) {
                     let _ = crate::sched::try_stw_collect(collect_minor_or_escalate);
-                } else if live_tenured >= TENURED_NEXT_GC.load(Ordering::Relaxed)
-                    && PROMOTED_SINCE_FULL.load(Ordering::Relaxed) >= 4096
+                } else if live_tenured >= TENURED_NEXT_GC.load(Ordering::Acquire)
+                    && PROMOTED_SINCE_FULL.load(Ordering::Acquire) >= 4096
                 {
                     let _ = crate::sched::try_stw_collect(collect_full);
                 }
@@ -2342,9 +2739,9 @@ mod tests {
         }
         let _ = collect_minor();
         let _ = collect_minor();
-        // Run high-survival full GCs until pacing climbs to 40 (4.0x); tolerate at most one
-        // extra pass if sibling tests left an unrelated closed cycle before the first pass.
-        for _ in 0..4 {
+        // Run high-survival full GCs until pacing climbs to 40 (4.0x); allow several
+        // passes in case sibling unit-test threads free unrelated cells concurrently.
+        for _ in 0..16 {
             let _ = collect_full();
             if stats().tenured_pacing_x10 == 40 {
                 break;
@@ -2369,6 +2766,290 @@ mod tests {
         assert!(freed >= 2 && wa.strong_count() == 0 && wb.strong_count() == 0);
         assert_eq!(stats().tenured_pacing_x10, 20);
         drop(kept);
+        let _ = collect_full();
+    }
+
+    #[test]
+    fn yamgc3_card_write_barrier_tracks_512b_cards_and_clears_on_minor() {
+        let _serial = GC_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset_pause_stats();
+        let parent = crate::value::new_ref(VecData::from_items(Vec::new()));
+        let child = crate::value::new_ref(VecData::from_items(Vec::new()));
+        let child_val = Value::List(child);
+        // Scalar mutations must not dirty cards.
+        crate::value::lock_ref(&parent).push_item(Value::Int(42));
+        let base_marks = stats().total_card_marks;
+        // Container mutation dirties its 512-byte card.
+        crate::value::lock_ref(&parent).push_item(child_val.clone());
+        crate::value::lock_ref(&parent).set_item(1, child_val);
+        let after = stats();
+        assert!(
+            after.total_card_marks > base_marks,
+            "expected card mark increment"
+        );
+        let _ = collect_minor();
+        assert_eq!(DIRTY_CARD_COUNT.load(Ordering::Relaxed), 0);
+        drop(parent);
+        let _ = collect_full();
+    }
+
+    #[test]
+    fn yamgc3_split_full_collection_micro_stw_satb_and_incremental_sweep() {
+        let _serial = GC_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset_pause_stats();
+        let mut nodes = Vec::new();
+        for _ in 0..300 {
+            let a = crate::value::new_ref(VecData::from_items(Vec::new()));
+            let b = crate::value::new_ref(VecData::from_items(Vec::new()));
+            crate::value::lock_ref(&a).push_item(Value::List(b.clone()));
+            crate::value::lock_ref(&b).push_item(Value::List(a.clone()));
+            nodes.push((a, b));
+        }
+        nodes.clear();
+        let freed = collect_full();
+        let st = stats();
+        assert!(
+            freed >= 600,
+            "expected >= 600 cyclic cells swept, got {freed}"
+        );
+        assert!(
+            st.concurrent_marks >= 1,
+            "expected concurrent mark counter >= 1"
+        );
+        assert!(
+            st.incremental_sweeps >= 2,
+            "expected incremental paced sweep batches >= 2"
+        );
+        assert!(
+            st.last_stw_us < 50_000,
+            "unexpected micro-STW latency: {}us",
+            st.last_stw_us
+        );
+    }
+
+    #[test]
+    fn yamgc3_iobuf_and_arena_slice_zero_gc_cells() {
+        let _serial = GC_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = collect_full();
+        let before = live_cells();
+        let mut bufs = Vec::new();
+        for _ in 0..16 {
+            let ib = std::sync::Arc::new(crate::value::IoBufData::with_capacity(8192).unwrap());
+            let sl = std::sync::Arc::new(crate::value::ArenaSliceData {
+                buf: ib.clone(),
+                offset: 0,
+                len: 4096,
+            });
+            bufs.push((Value::IoBuf(ib), Value::ArenaSlice(sl)));
+        }
+        assert_eq!(
+            live_cells(),
+            before,
+            "IoBuf/ArenaSlice must allocate 0 YamGC cells"
+        );
+        drop(bufs);
+    }
+
+    fn gc_child(n: i64) -> Value {
+        Value::List(crate::value::new_ref(VecData::from_items(vec![
+            Value::Int(n),
+        ])))
+    }
+
+    fn gc_list_id(v: &Value) -> usize {
+        match v {
+            Value::List(a) => Arc::as_ptr(a) as *const () as usize,
+            other => panic!("expected a list child cell, got {:?}", other),
+        }
+    }
+
+    /// GC-02: overwriting every slot of a large list must record every
+    /// displaced child cell id — the SATB barrier never truncates its buffer.
+    #[test]
+    fn gc02_satb_barrier_records_all_overwritten_child_cells() {
+        let _serial = GC_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let children: Vec<Value> = (0..32).map(gc_child).collect();
+        let expected: Vec<usize> = children.iter().map(gc_list_id).collect();
+        let parent = crate::value::new_ref(VecData::from_items(children.clone()));
+        test_arm_satb();
+        {
+            let mut guard = crate::value::lock_ref(&parent);
+            for i in 0..32 {
+                guard.set_item(i, Value::Int(0));
+            }
+        }
+        let recorded = test_drain_satb();
+        for id in &expected {
+            assert!(
+                recorded.contains(id),
+                "GC-02: displaced child cell id {id:#x} was truncated from the SATB buffer"
+            );
+        }
+        let recorded_matches = recorded.iter().filter(|id| expected.contains(id)).count();
+        assert_eq!(
+            recorded_matches,
+            expected.len(),
+            "GC-02: every one of the 32 overwritten children must be recorded exactly once"
+        );
+        let _ = collect_minor();
+        drop(parent);
+        drop(children);
+        let _ = collect_full();
+    }
+
+    /// GC-03: every container kind routes child-slot mutations through the
+    /// central `*_child_barrier` helpers, records displaced tracked children
+    /// while SATB is armed, and stays sound across a forced minor collection.
+    #[test]
+    fn gc03_mutating_every_container_kind_under_forced_minor_gc() {
+        use crate::value::collections::{call_method, construct};
+
+        let _serial = GC_TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = collect_minor();
+
+        let c0 = gc_child(0);
+        let c1 = gc_child(1);
+        let c2 = gc_child(2);
+        let id0 = gc_list_id(&c0);
+        let id1 = gc_list_id(&c1);
+
+        let check_barrier =
+            |kind: &str, container: &Value, op: &str, args: Vec<Value>, displaced_id: usize| {
+                test_arm_satb();
+                let res = call_method(container, op, args);
+                let recorded = test_drain_satb();
+                assert!(res.is_ok(), "GC-03: {kind}.{op} failed: {:?}", res.err());
+                assert!(
+                    recorded.contains(&displaced_id),
+                    "GC-03: {kind}.{op} did not record the displaced child cell id"
+                );
+            };
+
+        // Containers whose child slots are replaced/removed through the central helpers.
+        let list = construct("list", vec![c0.clone(), c1.clone()]).unwrap();
+        check_barrier("list", &list, "set", vec![Value::Int(0), c2.clone()], id0);
+
+        let vec_dyn = construct("vec", vec![c0.clone(), c1.clone()]).unwrap();
+        check_barrier("vec", &vec_dyn, "pop", vec![], id1);
+
+        let map = construct("map", vec![]).unwrap();
+        call_method(&map, "set", vec![Value::Str("k".into()), c0.clone()]).unwrap();
+        check_barrier(
+            "map",
+            &map,
+            "set",
+            vec![Value::Str("k".into()), c2.clone()],
+            id0,
+        );
+        call_method(&map, "set", vec![Value::Str("k".into()), c1.clone()]).unwrap();
+        check_barrier("map", &map, "remove", vec![Value::Str("k".into())], id1);
+
+        let set = construct("set", vec![c0.clone(), c1.clone()]).unwrap();
+        check_barrier("set", &set, "remove", vec![c0.clone()], id0);
+
+        let stack = construct("stack", vec![c0.clone(), c1.clone()]).unwrap();
+        check_barrier("stack", &stack, "pop", vec![], id1);
+
+        let queue = construct("queue", vec![c0.clone(), c1.clone()]).unwrap();
+        check_barrier("queue", &queue, "pop", vec![], id0);
+
+        let deque = construct("deque", vec![c0.clone(), c1.clone()]).unwrap();
+        check_barrier("deque", &deque, "pop_front", vec![], id0);
+
+        for kind in ["linked_list", "singly_linked_list", "doubly_linked_list"] {
+            let l = construct(kind, vec![c0.clone(), c1.clone()]).unwrap();
+            check_barrier(kind, &l, "pop_front", vec![], id0);
+        }
+
+        // Heap/priority_queue order values by number/string, so they cannot
+        // hold tracked container children; mutate them with scalars.
+        let heap = construct("heap", vec![Value::Str("min".into())]).unwrap();
+        call_method(&heap, "push", vec![Value::Int(5)]).unwrap();
+        call_method(&heap, "push", vec![Value::Int(2)]).unwrap();
+        assert!(matches!(
+            call_method(&heap, "pop", vec![]).unwrap(),
+            Value::Int(2)
+        ));
+
+        let pq = construct("priority_queue", vec![Value::Str("min".into())]).unwrap();
+        call_method(&pq, "push", vec![Value::Int(5), Value::Float(1.0)]).unwrap();
+        call_method(&pq, "push", vec![Value::Int(2), Value::Float(2.0)]).unwrap();
+        assert!(matches!(
+            call_method(&pq, "pop", vec![]).unwrap(),
+            Value::Int(5)
+        ));
+
+        let graph = construct("graph", vec![Value::Str("directed".into())]).unwrap();
+        call_method(&graph, "add_node", vec![c0.clone()]).unwrap();
+        check_barrier("graph", &graph, "remove_node", vec![c0.clone()], id0);
+
+        let ht = construct("hash_table", vec![]).unwrap();
+        call_method(&ht, "set", vec![Value::Str("k".into()), c0.clone()]).unwrap();
+        check_barrier(
+            "hash_table",
+            &ht,
+            "remove",
+            vec![Value::Str("k".into())],
+            id0,
+        );
+
+        let ring = construct("ring_buffer", vec![Value::Int(1)]).unwrap();
+        call_method(&ring, "push", vec![c0.clone()]).unwrap();
+        check_barrier("ring_buffer", &ring, "push", vec![c2.clone()], id0);
+
+        let bag = construct("bag", vec![]).unwrap();
+        call_method(&bag, "add", vec![c0.clone()]).unwrap();
+        check_barrier("bag", &bag, "remove", vec![c0.clone()], id0);
+
+        let r = construct("ref", vec![c0.clone()]).unwrap();
+        check_barrier("ref", &r, "set", vec![c2.clone()], id0);
+
+        let wm = construct("weak_map", vec![]).unwrap();
+        call_method(&wm, "set", vec![c0.clone(), c1.clone()]).unwrap();
+        check_barrier("weak_map", &wm, "set", vec![c0.clone(), c2.clone()], id1);
+
+        let fa = construct("fixed_array", vec![Value::Int(2), c0.clone()]).unwrap();
+        check_barrier(
+            "fixed_array",
+            &fa,
+            "set",
+            vec![Value::Int(0), c2.clone()],
+            id0,
+        );
+
+        // Remaining container kinds with no replaceable tracked child slot
+        // (trees compare scalars; tuple/trie/matrix/vector/bytes are immutable
+        // or leaf): mutate them under the same forced minor collection.
+        let bst = construct("bst", vec![]).unwrap();
+        call_method(&bst, "insert", vec![Value::Int(2)]).unwrap();
+        call_method(&bst, "insert", vec![Value::Int(1)]).unwrap();
+        call_method(&bst, "remove", vec![Value::Int(1)]).unwrap();
+        let tree = construct("binary_tree", vec![]).unwrap();
+        call_method(&tree, "insert", vec![Value::Int(1)]).unwrap();
+        call_method(&tree, "insert", vec![Value::Int(2)]).unwrap();
+        let tuple = construct("tuple", vec![c0.clone(), c1.clone()]).unwrap();
+        assert!(matches!(
+            call_method(&tuple, "len", vec![]).unwrap(),
+            Value::Int(2)
+        ));
+
+        // Forced minor GC + full GC must leave every container readable.
+        let _ = collect_minor();
+        assert!(matches!(
+            call_method(&list, "len", vec![]).unwrap(),
+            Value::Int(2)
+        ));
+        assert!(matches!(
+            call_method(&set, "len", vec![]).unwrap(),
+            Value::Int(1)
+        ));
+        let fa0 = call_method(&fa, "get", vec![Value::Int(0)]).unwrap();
+        assert!(crate::value::values_equal(&fa0, &c2));
+        let _ = collect_full();
+        drop((
+            list, vec_dyn, map, set, stack, queue, deque, heap, pq, graph, ht, ring, bag, r, wm,
+            fa, bst, tree, tuple, c0, c1, c2,
+        ));
         let _ = collect_full();
     }
 }

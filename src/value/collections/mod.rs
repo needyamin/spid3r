@@ -1372,6 +1372,224 @@ pub fn call_method_host(
             Some(f) => f(d, name, &args),
             None => Err("database support not registered".to_string()),
         },
+        Value::IoBuf(d) => {
+            let mut g = d.inner.lock().unwrap();
+            match name {
+                "len" => {
+                    want(name, &args, 0)?;
+                    Ok(Value::Int(g.len as i64))
+                }
+                "cap" | "capacity" => {
+                    want(name, &args, 0)?;
+                    Ok(Value::Int(g.slab.capacity() as i64))
+                }
+                "cursor" => {
+                    want(name, &args, 0)?;
+                    Ok(Value::Int(g.cursor as i64))
+                }
+                "get" => {
+                    want(name, &args, 1)?;
+                    let idx = want_index(&args[0], "iobuf.get index")?;
+                    if idx >= g.len {
+                        return Err(format!("iobuf index {} out of bounds (len={})", idx, g.len));
+                    }
+                    Ok(Value::Int(g.slab.as_slice()[idx] as i64))
+                }
+                "set" => {
+                    want(name, &args, 2)?;
+                    let idx = want_index(&args[0], "iobuf.set index")?;
+                    let b = want_int(&args[1], "iobuf.set byte")?;
+                    if !(0..=255).contains(&b) {
+                        return Err(format!("byte value must be 0..=255, got {}", b));
+                    }
+                    let cap = g.slab.capacity();
+                    if idx >= cap {
+                        return Err(format!("iobuf index {} out of capacity {}", idx, cap));
+                    }
+                    g.slab.as_mut_slice()[idx] = b as u8;
+                    if idx + 1 > g.len {
+                        g.len = idx + 1;
+                    }
+                    Ok(Value::Null)
+                }
+                "write_str" | "append_str" => {
+                    want(name, &args, 1)?;
+                    let s = match &args[0] {
+                        Value::Str(s) => s,
+                        other => {
+                            return Err(format!(
+                                "iobuf.{}: expected string, got {}",
+                                name,
+                                type_name(other)
+                            ))
+                        }
+                    };
+                    let bytes = s.as_bytes();
+                    let cap = g.slab.capacity();
+                    let pos = if name == "write_str" { 0 } else { g.len };
+                    if pos + bytes.len() > cap {
+                        return Err(format!(
+                            "iobuf overflow: {} + {} > cap {}",
+                            pos,
+                            bytes.len(),
+                            cap
+                        ));
+                    }
+                    g.slab.as_mut_slice()[pos..pos + bytes.len()].copy_from_slice(bytes);
+                    g.len = pos + bytes.len();
+                    Ok(Value::Int(bytes.len() as i64))
+                }
+                "read_str" | "to_str" => {
+                    want(name, &args, 0)?;
+                    let len = g.len;
+                    let s = String::from_utf8_lossy(&g.slab.as_slice()[..len]).into_owned();
+                    Ok(Value::Str(s.into()))
+                }
+                "to_bytes" => {
+                    want(name, &args, 0)?;
+                    let len = g.len;
+                    Ok(Value::Bytes(super::new_acyclic_ref(
+                        g.slab.as_slice()[..len].to_vec(),
+                    )))
+                }
+                "slice" => {
+                    if args.is_empty() || args.len() > 2 {
+                        return Err(
+                            "iobuf.slice(start[, len]) expects 1 or 2 arguments".to_string()
+                        );
+                    }
+                    let start = want_index(&args[0], "iobuf.slice start")?;
+                    let slice_len = if args.len() == 2 {
+                        want_index(&args[1], "iobuf.slice len")?
+                    } else {
+                        g.len.saturating_sub(start)
+                    };
+                    let cap = g.slab.capacity();
+                    if start.saturating_add(slice_len) > cap {
+                        return Err("iobuf.slice out of bounds".to_string());
+                    }
+                    Ok(Value::ArenaSlice(Arc::new(super::ArenaSliceData {
+                        buf: d.clone(),
+                        offset: start,
+                        len: slice_len,
+                    })))
+                }
+                "alloc" => {
+                    want(name, &args, 1)?;
+                    let n = want_index(&args[0], "iobuf.alloc size")?;
+                    let cap = g.slab.capacity();
+                    if g.cursor.saturating_add(n) > cap {
+                        return Err(format!(
+                            "iobuf arena exhausted: need {}, rem {}",
+                            n,
+                            cap.saturating_sub(g.cursor)
+                        ));
+                    }
+                    let off = g.cursor;
+                    g.cursor += n;
+                    if g.cursor > g.len {
+                        g.len = g.cursor;
+                    }
+                    Ok(Value::ArenaSlice(Arc::new(super::ArenaSliceData {
+                        buf: d.clone(),
+                        offset: off,
+                        len: n,
+                    })))
+                }
+                "reset" => {
+                    want(name, &args, 0)?;
+                    g.len = 0;
+                    g.cursor = 0;
+                    g.slab.madvise_free(false);
+                    Ok(Value::Null)
+                }
+                "release" => {
+                    want(name, &args, 0)?;
+                    g.len = 0;
+                    g.cursor = 0;
+                    g.slab.madvise_free(true);
+                    Ok(Value::Null)
+                }
+                _ => Err(format!("iobuf has no method '{}'", name)),
+            }
+        }
+        Value::ArenaSlice(d) => match name {
+            "len" => {
+                want(name, &args, 0)?;
+                Ok(Value::Int(d.len as i64))
+            }
+            "offset" => {
+                want(name, &args, 0)?;
+                Ok(Value::Int(d.offset as i64))
+            }
+            "get" => {
+                want(name, &args, 1)?;
+                let idx = want_index(&args[0], "arena_slice.get index")?;
+                if idx >= d.len {
+                    return Err(format!(
+                        "arena_slice index {} out of bounds (len={})",
+                        idx, d.len
+                    ));
+                }
+                let g = d.buf.inner.lock().unwrap();
+                Ok(Value::Int(g.slab.as_slice()[d.offset + idx] as i64))
+            }
+            "set" => {
+                want(name, &args, 2)?;
+                let idx = want_index(&args[0], "arena_slice.set index")?;
+                let b = want_int(&args[1], "arena_slice.set byte")?;
+                if !(0..=255).contains(&b) {
+                    return Err(format!("byte value must be 0..=255, got {}", b));
+                }
+                if idx >= d.len {
+                    return Err(format!(
+                        "arena_slice index {} out of bounds (len={})",
+                        idx, d.len
+                    ));
+                }
+                let mut g = d.buf.inner.lock().unwrap();
+                g.slab.as_mut_slice()[d.offset + idx] = b as u8;
+                Ok(Value::Null)
+            }
+            "write_str" => {
+                want(name, &args, 1)?;
+                let s = match &args[0] {
+                    Value::Str(s) => s,
+                    other => {
+                        return Err(format!(
+                            "arena_slice.write_str: expected string, got {}",
+                            type_name(other)
+                        ))
+                    }
+                };
+                let bytes = s.as_bytes();
+                if bytes.len() > d.len {
+                    return Err(format!(
+                        "arena_slice overflow: {} > len {}",
+                        bytes.len(),
+                        d.len
+                    ));
+                }
+                let mut g = d.buf.inner.lock().unwrap();
+                g.slab.as_mut_slice()[d.offset..d.offset + bytes.len()].copy_from_slice(bytes);
+                Ok(Value::Int(bytes.len() as i64))
+            }
+            "read_str" | "to_str" => {
+                want(name, &args, 0)?;
+                let g = d.buf.inner.lock().unwrap();
+                let s = String::from_utf8_lossy(&g.slab.as_slice()[d.offset..d.offset + d.len])
+                    .into_owned();
+                Ok(Value::Str(s.into()))
+            }
+            "to_bytes" => {
+                want(name, &args, 0)?;
+                let g = d.buf.inner.lock().unwrap();
+                Ok(Value::Bytes(super::new_acyclic_ref(
+                    g.slab.as_slice()[d.offset..d.offset + d.len].to_vec(),
+                )))
+            }
+            _ => Err(format!("arena_slice has no method '{}'", name)),
+        },
         other => Err(format!(
             "{} values have no methods",
             crate::value::type_name(other)
@@ -1634,6 +1852,9 @@ pub fn string_method(s: &str, name: &str, args: &[Value]) -> Result<Value, Strin
     string_method_inner(s, None, name, args)
 }
 
+/// String methods. VAL-02: `len`, `slice`, and `index_of` use **Unicode
+/// scalar (char) indices**, not UTF-8 byte offsets; use `byte_len` /
+/// `utf8_bytes` when byte units are required.
 fn string_method_inner(
     s: &str,
     ascii_hint: Option<bool>,
@@ -1683,6 +1904,8 @@ fn string_method_inner(
             let mut byte_a = if a == 0 { Some(0) } else { None };
             let mut byte_b = if b_opt == Some(0) { Some(0) } else { None };
             let mut char_len = 0usize;
+            let need_a = a > 0;
+            let need_b = b_opt.is_some_and(|b| b > 0);
             for (ci, (idx, ch)) in s.char_indices().enumerate() {
                 let next_byte = idx + ch.len_utf8();
                 let next_ci = ci + 1;
@@ -1693,6 +1916,11 @@ fn string_method_inner(
                     byte_b = Some(next_byte);
                 }
                 char_len = next_ci;
+                // Both slice boundaries resolved: stop instead of walking the
+                // rest of the string (the bounds check below needs no more).
+                if (!need_a || byte_a.is_some()) && (!need_b || byte_b.is_some()) {
+                    break;
+                }
             }
             let b = b_opt.unwrap_or(char_len);
             if a > b || b > char_len {
@@ -1761,10 +1989,15 @@ fn string_method_inner(
         "index_of" => {
             want(name, args, 1)?;
             let sub = want_str(&args[0], "string.index_of")?;
-            let pos = s
-                .find(&sub)
-                .map(|b| s[..b].chars().count() as i64)
-                .unwrap_or(-1);
+            let is_ascii = ascii_hint.unwrap_or_else(|| s.is_ascii());
+            // ASCII: byte offset == char index, no prefix scan needed.
+            let pos = if is_ascii {
+                s.find(&sub).map(|b| b as i64).unwrap_or(-1)
+            } else {
+                s.find(&sub)
+                    .map(|b| s[..b].chars().count() as i64)
+                    .unwrap_or(-1)
+            };
             Ok(Value::Int(pos))
         }
         "replace" => {
@@ -2449,6 +2682,16 @@ pub fn index_get(obj: &Value, idx: &Value) -> Result<Value, String> {
             let i = misc::resolve_bytes_index(idx, b.len(), "bytes index")?;
             Ok(Value::Int(b[i] as i64))
         }
+        Value::IoBuf(b) => {
+            let g = b.inner.lock().unwrap();
+            let i = misc::resolve_bytes_index(idx, g.len, "iobuf index")?;
+            Ok(Value::Int(g.slab.as_slice()[i] as i64))
+        }
+        Value::ArenaSlice(s) => {
+            let i = misc::resolve_bytes_index(idx, s.len, "arena_slice index")?;
+            let g = s.buf.inner.lock().unwrap();
+            Ok(Value::Int(g.slab.as_slice()[s.offset + i] as i64))
+        }
         Value::ListView(v) => {
             let i = want_int(idx, "list_view index")?;
             let g = v.data.lock().unwrap();
@@ -2571,6 +2814,33 @@ pub fn index_set(obj: &Value, idx: &Value, v: Value) -> Result<(), String> {
                 return Err(format!("byte value must be between 0 and 255, got {}", val));
             }
             b[i] = val as u8;
+            Ok(())
+        }
+        Value::IoBuf(b) => {
+            let mut g = b.inner.lock().unwrap();
+            let i = want_index(idx, "iobuf index")?;
+            let cap = g.slab.capacity();
+            if i >= cap {
+                return Err(format!("iobuf index {} out of capacity {}", i, cap));
+            }
+            let val = want_int(&v, "iobuf index assignment")?;
+            if !(0..=255).contains(&val) {
+                return Err(format!("byte value must be between 0 and 255, got {}", val));
+            }
+            g.slab.as_mut_slice()[i] = val as u8;
+            if i + 1 > g.len {
+                g.len = i + 1;
+            }
+            Ok(())
+        }
+        Value::ArenaSlice(s) => {
+            let i = misc::resolve_bytes_index(idx, s.len, "arena_slice index")?;
+            let val = want_int(&v, "arena_slice index assignment")?;
+            if !(0..=255).contains(&val) {
+                return Err(format!("byte value must be between 0 and 255, got {}", val));
+            }
+            let mut g = s.buf.inner.lock().unwrap();
+            g.slab.as_mut_slice()[s.offset + i] = val as u8;
             Ok(())
         }
         Value::ListView(lv) => {
@@ -3099,6 +3369,8 @@ pub fn len_of(v: &Value) -> Result<usize, String> {
         }
         Value::Vector(d) => Ok(d.lock().unwrap().data.len()),
         Value::Bytes(d) => Ok(d.lock().unwrap().len()),
+        Value::IoBuf(d) => Ok(d.inner.lock().unwrap().len),
+        Value::ArenaSlice(d) => Ok(d.len),
         Value::ListView(v) => Ok(v.len),
         Value::Channel(c) => Ok(c.len()),
         Value::Bag(d) => Ok(d.lock().unwrap().counts.iter().map(|(_, n)| *n).sum()),

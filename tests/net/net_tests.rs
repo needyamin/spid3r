@@ -437,3 +437,113 @@ fn plan1_p5_loopback_1000_connection_tcp_http_redirect_and_partial_read_stress()
     assert_eq!(run_vm(&http_script).unwrap(), 0);
     http_srv.join().unwrap();
 }
+
+/// NET-07: both WebSocket handshake directions are bounded by a deadline —
+/// `ws_connect` takes `opts["timeout_ms"]` for connect + handshake read, and
+/// `ws_accept` takes an optional `timeout_ms` for the handshake read.
+#[test]
+fn net07_ws_handshakes_time_out_instead_of_hanging() {
+    // 1. ws_connect against a TCP server that accepts but never sends a head.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hold = std::thread::spawn(move || {
+        let _keep = listener.accept();
+        std::thread::sleep(std::time::Duration::from_millis(900));
+    });
+    let connect_script = format!(
+        r#"fn main() {{
+    let started = now_ms();
+    let err_msg = "";
+    try {{
+        ws_connect("ws://{addr}", map("timeout_ms", 150));
+    }} catch (e) {{
+        err_msg = string(e);
+    }}
+    assert(err_msg.contains("timed out"), "expected a timeout, got: " + err_msg);
+    let elapsed = now_ms() - started;
+    assert(elapsed < 800, "ws_connect handshake timeout not enforced, elapsed=" + string(elapsed));
+    return 0;
+}}
+"#
+    );
+    assert_eq!(run_tree(&connect_script).unwrap(), 0);
+    assert_eq!(run_vm(&connect_script).unwrap(), 0);
+    hold.join().unwrap();
+
+    // 2. ws_accept with a client that connects but never sends a handshake.
+    let accept_script = r#"fn main() {
+    let listener = tcp_listen("127.0.0.1:0").unwrap();
+    let addr = tcp_local_addr(listener).unwrap();
+    let ch = channel();
+    spawn fn() {
+        let c = tcp_connect(addr).unwrap();
+        ch.send("connected");
+        let _ = tcp_read(c, 16);
+        ch.send("client_done");
+        return 0;
+    };
+    let s = tcp_accept(listener).unwrap();
+    ch.recv();
+    let started = now_ms();
+    let err_msg = "";
+    try {
+        ws_accept(s, 150);
+    } catch (e) {
+        err_msg = string(e);
+    }
+    assert(err_msg.contains("timed out"), "expected a timeout, got: " + err_msg);
+    let elapsed = now_ms() - started;
+    assert(elapsed < 800, "ws_accept handshake timeout not enforced, elapsed=" + string(elapsed));
+    tcp_close(s);
+    tcp_close(listener);
+    ch.recv();
+    return 0;
+}
+"#;
+    assert_eq!(run_tree(accept_script).unwrap(), 0);
+    assert_eq!(run_vm(accept_script).unwrap(), 0);
+}
+
+/// NET-08: a chunked response is a state machine per connection — writing
+/// after the terminating chunk returns `err` and puts no bytes on the wire,
+/// and starting a new response resets the state.
+#[test]
+fn net08_chunked_writes_after_final_chunk_are_rejected() {
+    let code = r#"
+    fn main() {
+        let listener = tcp_listen("127.0.0.1:0").unwrap();
+        let addr = tcp_local_addr(listener).unwrap();
+        spawn fn() {
+            let s = tcp_accept(listener).unwrap();
+            assert(http_write_response(s, 200, map("transfer-encoding", "chunked"), null, true).is_ok());
+            assert(http_write_response_chunk(s, "hi", false).is_ok());
+            assert(http_write_response_chunk(s, "", true).is_ok());
+            let late = http_write_response_chunk(s, "LATE", false);
+            assert(late.is_err(), "write after the final chunk must be rejected");
+            let late2 = http_write_response_chunk(s, "LATE2", true);
+            assert(late2.is_err(), "another final chunk must be rejected");
+            // A fresh response on the same connection resets the chunk state.
+            assert(http_write_response(s, 200, map("transfer-encoding", "chunked"), null, false).is_ok());
+            assert(http_write_response_chunk(s, "again", true).is_ok());
+            tcp_close(s);
+            return 0;
+        };
+        let c = tcp_connect(addr).unwrap();
+        let resp = "";
+        let part = tcp_read(c, 8192).unwrap();
+        while part != "" {
+            resp = resp + part;
+            part = tcp_read(c, 8192).unwrap();
+        }
+        assert(resp.contains("2\r\nhi\r\n"), "missing first chunk: " + resp);
+        assert(resp.contains("0\r\n\r\n"), "missing terminator: " + resp);
+        assert(not resp.contains("LATE"), "late chunk leaked onto the wire: " + resp);
+        assert(resp.contains("5\r\nagain\r\n"), "second response chunk missing: " + resp);
+        tcp_close(c);
+        tcp_close(listener);
+        return 0;
+    }
+    "#;
+    assert_eq!(run_tree(code).unwrap(), 0);
+    assert_eq!(run_vm(code).unwrap(), 0);
+}

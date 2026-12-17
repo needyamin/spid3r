@@ -15,7 +15,7 @@ empty value counts as on for the build flags, off for `SPID3R_GC`).
 | `SPID3R_DEADLOCK_ABORT` | on | When no task can ever wake a wait, abort with a diagnostic (Go's "all goroutines are asleep"). `0` downgrades it to a warning for hosts that supervise their own waits. |
 | `SPID3R_TASK_DRAIN_MS` | `2000` | How long program exit waits for still-running tasks before warning and exiting anyway. `0` disables the wait. |
 | `SPID3R_GC` | on | Env alias of `spid3r.gc` (canonical INI key): automatic cycle collection at statement boundaries. `0` disables it; `gc_collect()` still works. |
-| `SPID3R_NET_TIMEOUT_MS` | `30000` | Env alias of `net.timeout_ms` (canonical INI key): deadline for HTTP framing (slowloris guard); `0` disables it. Raw `tcp_*` connections keep whatever timeout the program sets. |
+| `SPID3R_NET_TIMEOUT_MS` | `30000` | Env alias of `net.timeout_ms` (canonical INI key): deadline for HTTP framing and WebSocket handshakes (slowloris guard); `0` disables it. Raw `tcp_*` connections keep whatever timeout the program sets. |
 | `SPID3R_SQLITE_PATH` | — | Env alias of `paths.sqlite_path` (canonical INI key): full path of the SQLite shared library tried before the default lookup. The library is loaded once per process, so a config reload cannot move it. |
 | `SPID3R_CACHE_DIR` | `%LOCALAPPDATA%\Spid3r` (Windows), `$XDG_CACHE_HOME/spid3r` (else) | Env alias of `paths.cache_dir` (canonical INI key): root for the extracted-runtime cache (`runtime/`). The log has its own path (`SPID3R_LOG_FILE`). |
 | `SPID3R_EXE` | — | Runtime a packaged app launches **when it carries no embedded copy** (checked before the per-user install and `PATH`). An embedded runtime always wins. |
@@ -104,6 +104,7 @@ or redacted.
 | `SPID3R_REGISTRY` | `https://spid3r-spkg.github.io` | Env alias of `packages.registry` (canonical INI key): root URL or local directory of a package registry (`SPID3R_REGISTRY=none` disables default remote fallback). |
 | `SPID3R_ALLOW_INSECURE_GIT` | off | Env alias of `packages.allow_insecure_git`: permit `http://` / `git://` git dependencies. Off because they carry no transport integrity; `https://` needs no flag. |
 | `SPID3R_ALLOW_LOCAL_GIT_DEPS` | off | Env alias of `packages.allow_local_git`: permit bare paths and `file://` URLs as git dependencies. |
+| `SPID3R_GIT` | system path | Absolute path to the `git` executable used for git dependencies (audit PKG-05). By default the package manager only looks in standard system locations and never searches `PATH`; set this to override (trusted input). |
 
 The INI keys are canonical: the package manager reads them from the resolved
 `spid3r.ini`, and these variables override them per layer exactly like every

@@ -289,13 +289,210 @@ pub fn aot_heap_stats() -> AotHeapStats {
         })
 }
 
-/// Number of `Value` slots per thread-local 4 KiB slab (`256 * 16B = 4096B`, `GC-03`).
+/// Number of `Value` slots per 4 KiB sub-slab (`256 * 16B = 4096B`, `GC-03` / `P5-2`).
 const HEAP_SLAB_SLOTS: usize = 256;
+const SUB_SLAB_BYTES: usize = HEAP_SLAB_SLOTS * std::mem::size_of::<Value>();
+/// 2 MiB regional super-slab (`512` x 4 KiB sub-slabs = `2 MiB`, `P5-2`).
+const SUB_SLABS_PER_SUPER: usize = 512;
+const SUPER_SLAB_BYTES: usize = SUB_SLAB_BYTES * SUB_SLABS_PER_SUPER;
+
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+mod rt_os_vm {
+    use std::ffi::c_void;
+    extern "C" {
+        pub fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        pub fn munmap(addr: *mut c_void, len: usize) -> i32;
+        pub fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+    }
+    pub const PROT_RW: i32 = 0x1 | 0x2;
+    pub const MAP_PRIVATE_ANON: i32 = 0x02 | 0x20;
+    pub const MADV_DONTNEED: i32 = 4;
+    #[cfg(target_os = "linux")]
+    pub const MADV_FREE: i32 = 8;
+    #[cfg(not(target_os = "linux"))]
+    pub const MADV_FREE: i32 = 4;
+    pub const MAP_FAILED: usize = usize::MAX;
+}
+
+enum SuperBacking {
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    Mmap(*mut u8),
+    Boxed(Box<[std::mem::MaybeUninit<Value>]>),
+}
+
+struct SuperSlab {
+    id: usize,
+    base: *mut u8,
+    backing: SuperBacking,
+    /// 512-bit sub-slab allocation bitmap (`1` = 4 KiB sub-slab active).
+    used: [u64; 8],
+    used_count: u16,
+}
+
+impl SuperSlab {
+    fn new(id: usize) -> Self {
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        {
+            // SAFETY: anonymous private `mmap` of exact 2 MiB regional SuperSlab size.
+            let raw = unsafe {
+                rt_os_vm::mmap(
+                    std::ptr::null_mut(),
+                    SUPER_SLAB_BYTES,
+                    rt_os_vm::PROT_RW,
+                    rt_os_vm::MAP_PRIVATE_ANON,
+                    -1,
+                    0,
+                )
+            };
+            let addr = raw as usize;
+            if addr != 0 && addr != rt_os_vm::MAP_FAILED {
+                let base = raw as *mut u8;
+                return Self {
+                    id,
+                    base,
+                    backing: SuperBacking::Mmap(base),
+                    used: [0; 8],
+                    used_count: 0,
+                };
+            }
+        }
+        let len = HEAP_SLAB_SLOTS * SUB_SLABS_PER_SUPER;
+        let mut v = Vec::with_capacity(len);
+        v.resize_with(len, std::mem::MaybeUninit::uninit);
+        let mut backing = v.into_boxed_slice();
+        let base = backing.as_mut_ptr() as *mut u8;
+        Self {
+            id,
+            base,
+            backing: SuperBacking::Boxed(backing),
+            used: [0; 8],
+            used_count: 0,
+        }
+    }
+
+    #[inline]
+    fn alloc_sub_slab(&mut self) -> Option<(u16, *mut std::mem::MaybeUninit<Value>)> {
+        if (self.used_count as usize) >= SUB_SLABS_PER_SUPER {
+            return None;
+        }
+        for w in 0..8 {
+            let word = self.used[w];
+            if word != u64::MAX {
+                let b = (!word).trailing_zeros() as usize;
+                let idx = (w << 6) | b;
+                self.used[w] = word | (1u64 << b);
+                self.used_count += 1;
+                // SAFETY: `idx < 512` keeps `idx * SUB_SLAB_BYTES` strictly within this
+                // 2 MiB `SuperSlab` allocation.
+                let sub_ptr = unsafe {
+                    self.base.add(idx * SUB_SLAB_BYTES) as *mut std::mem::MaybeUninit<Value>
+                };
+                return Some((idx as u16, sub_ptr));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn free_sub_slab(&mut self, sub_idx: u16, dontneed: bool) {
+        let idx = sub_idx as usize;
+        if idx >= SUB_SLABS_PER_SUPER {
+            return;
+        }
+        let w = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+        if (self.used[w] & bit) != 0 {
+            self.used[w] &= !bit;
+            self.used_count = self.used_count.saturating_sub(1);
+            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            if let SuperBacking::Mmap(_) = self.backing {
+                // SAFETY: `idx * SUB_SLAB_BYTES` points to a 4 KiB page inside this
+                // 2 MiB anonymous `mmap` region with zero remaining live values.
+                unsafe {
+                    let page_ptr = self.base.add(idx * SUB_SLAB_BYTES) as *mut std::ffi::c_void;
+                    let adv = if dontneed {
+                        rt_os_vm::MADV_DONTNEED
+                    } else {
+                        rt_os_vm::MADV_FREE
+                    };
+                    let _ = rt_os_vm::madvise(page_ptr, SUB_SLAB_BYTES, adv);
+                }
+            }
+            #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+            let _ = dontneed;
+        }
+    }
+}
+
+impl Drop for SuperSlab {
+    fn drop(&mut self) {
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        if let SuperBacking::Mmap(ptr) = self.backing {
+            // SAFETY: `ptr` was allocated by `mmap` with exact size `SUPER_SLAB_BYTES`.
+            unsafe {
+                let _ = rt_os_vm::munmap(ptr as *mut std::ffi::c_void, SUPER_SLAB_BYTES);
+            }
+        }
+    }
+}
+
+struct SuperSlabPool {
+    supers: Vec<SuperSlab>,
+    next_id: usize,
+}
+
+impl SuperSlabPool {
+    const fn new() -> Self {
+        Self {
+            supers: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    fn alloc_sub_slab(&mut self) -> (usize, u16, *mut std::mem::MaybeUninit<Value>) {
+        for sup in &mut self.supers {
+            if let Some((sub_idx, ptr)) = sup.alloc_sub_slab() {
+                return (sup.id, sub_idx, ptr);
+            }
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let mut sup = SuperSlab::new(id);
+        let (sub_idx, ptr) = sup
+            .alloc_sub_slab()
+            .expect("fresh SuperSlab has free sub-slabs");
+        self.supers.push(sup);
+        (id, sub_idx, ptr)
+    }
+
+    fn release_sub_slab(
+        &mut self,
+        super_id: usize,
+        sub_idx: u16,
+        dontneed: bool,
+        trim_empty: bool,
+    ) {
+        if let Some(pos) = self.supers.iter().position(|s| s.id == super_id) {
+            self.supers[pos].free_sub_slab(sub_idx, dontneed);
+            if trim_empty && self.supers[pos].used_count == 0 && self.supers.len() > 1 {
+                self.supers.swap_remove(pos);
+            }
+        }
+    }
+}
 
 struct HeapSlab {
-    /// Contiguous 4 KiB block of `Value` slots; `Box` keeps raw slot pointers
-    /// stable even when `AotHeapState::slabs` reallocates or reorders.
-    slots: Box<[std::mem::MaybeUninit<Value>; HEAP_SLAB_SLOTS]>,
+    /// Contiguous 4 KiB block of 256 `Value` slots carved out of a 2 MiB `SuperSlab`.
+    slots: *mut std::mem::MaybeUninit<Value>,
+    super_id: usize,
+    sub_idx: u16,
     /// Inclusive start virtual address of `slots`.
     start: usize,
     /// Exclusive end virtual address of `slots`.
@@ -310,12 +507,14 @@ struct HeapSlab {
 
 impl HeapSlab {
     #[inline]
-    fn new() -> Self {
-        let slots = Box::new([const { std::mem::MaybeUninit::uninit() }; HEAP_SLAB_SLOTS]);
-        let start = slots.as_ptr() as usize;
-        let end = start + HEAP_SLAB_SLOTS * std::mem::size_of::<Value>();
+    fn new_from_pool(pool: &mut SuperSlabPool) -> Self {
+        let (super_id, sub_idx, slots) = pool.alloc_sub_slab();
+        let start = slots as usize;
+        let end = start + SUB_SLAB_BYTES;
         Self {
             slots,
+            super_id,
+            sub_idx,
             start,
             end,
             occ: [0; 4],
@@ -323,11 +522,20 @@ impl HeapSlab {
             live_count: 0,
         }
     }
+
+    #[inline]
+    fn slot_ptr(&mut self, idx: usize) -> *mut Value {
+        debug_assert!(idx < HEAP_SLAB_SLOTS);
+        // SAFETY: `idx < HEAP_SLAB_SLOTS`, keeping pointer inside this 4 KiB sub-slab.
+        unsafe { self.slots.add(idx) as *mut Value }
+    }
 }
 
 struct AotHeapState {
-    /// Address-sorted thread-local 4 KiB contiguous `Value` slabs (`GC-03`, `P5-2`).
+    /// Address-sorted thread-local 4 KiB contiguous `Value` sub-slabs (`GC-03`, `P5-2`).
     slabs: Vec<HeapSlab>,
+    /// Owning 2 MiB regional SuperSlabs backing `slabs`.
+    super_pool: SuperSlabPool,
     /// Total currently live slab-backed slots across `slabs`.
     live_total: usize,
     /// Allocation scan cursor into `slabs` for O(1) free-bit probing.
@@ -341,6 +549,7 @@ impl AotHeapState {
     const fn new() -> Self {
         Self {
             slabs: Vec::new(),
+            super_pool: SuperSlabPool::new(),
             live_total: 0,
             alloc_hint: 0,
             retired_boxes: Vec::new(),
@@ -365,8 +574,8 @@ impl AotHeapState {
                             slab.live_count += 1;
                             self.live_total += 1;
                             self.alloc_hint = i;
-                            let ptr = slab.slots[idx].as_mut_ptr();
-                            // SAFETY: bit `(w, b)` was clear in `slab.occ`, so `slab.slots[idx]`
+                            let ptr = slab.slot_ptr(idx);
+                            // SAFETY: bit `(w, b)` was clear in `slab.occ`, so slot `idx`
                             // is uninitialized, uniquely owned, and properly aligned for `Value`.
                             unsafe { std::ptr::write(ptr, v) };
                             return ptr;
@@ -375,10 +584,10 @@ impl AotHeapState {
                 }
             }
         }
-        let mut slab = HeapSlab::new();
+        let mut slab = HeapSlab::new_from_pool(&mut self.super_pool);
         slab.occ[0] = 1;
         slab.live_count = 1;
-        let ptr = slab.slots[0].as_mut_ptr();
+        let ptr = slab.slot_ptr(0);
         // SAFETY: slot `0` in this freshly allocated `HeapSlab` is uninitialized
         // and `ptr` is uniquely owned and properly aligned for `Value`.
         unsafe { std::ptr::write(ptr, v) };
@@ -428,10 +637,11 @@ impl AotHeapState {
                     let b = dead.trailing_zeros() as usize;
                     dead &= dead - 1;
                     let idx = (w << 6) | b;
+                    let ptr = slab.slot_ptr(idx);
                     // SAFETY: bit `idx` was set in `slab.occ[w]` and unmarked in
-                    // `slab.mark[w]`, so `slab.slots[idx]` holds an initialized `Value`
+                    // `slab.mark[w]`, so `ptr` holds an initialized `Value`
                     // with zero active roots; moving it out clears `occ` for reuse.
-                    let old = unsafe { slab.slots[idx].assume_init_read() };
+                    let old = unsafe { std::ptr::read(ptr) };
                     collections::recycle_or_drop(old);
                     slab.live_count -= 1;
                     self.live_total -= 1;
@@ -453,9 +663,10 @@ impl AotHeapState {
                     let b = occ.trailing_zeros() as usize;
                     occ &= occ - 1;
                     let idx = (w << 6) | b;
+                    let ptr = slab.slot_ptr(idx);
                     // SAFETY: bit `idx` was set in `slab.occ[w]`, and caller guarantees
                     // zero active frame or static roots hold references into this slab.
-                    unsafe { std::ptr::drop_in_place(slab.slots[idx].as_mut_ptr()) };
+                    unsafe { std::ptr::drop_in_place(ptr) };
                 }
             }
             slab.live_count = 0;
@@ -464,9 +675,11 @@ impl AotHeapState {
         self.alloc_hint = 0;
     }
 
-    /// Reclaim empty excess slabs so worker RSS stays bounded after allocation bursts.
-    fn trim_empty_slabs(&mut self, keep_empty: usize) {
+    /// Reclaim empty excess sub-slabs back to their 2 MiB `SuperSlab` (issuing
+    /// `MADV_FREE` lazily, or `MADV_DONTNEED` + 2 MiB `munmap` under pressure).
+    fn trim_empty_slabs_with_mode(&mut self, keep_empty: usize, dontneed: bool) {
         let mut empty_kept = 0usize;
+        let mut released: Vec<(usize, u16)> = Vec::new();
         self.slabs.retain(|s| {
             if s.live_count > 0 {
                 true
@@ -474,14 +687,26 @@ impl AotHeapState {
                 empty_kept += 1;
                 true
             } else {
+                released.push((s.super_id, s.sub_idx));
                 false
             }
         });
+        for (super_id, sub_idx) in released {
+            self.super_pool
+                .release_sub_slab(super_id, sub_idx, dontneed, keep_empty == 0);
+        }
+        if keep_empty == 0 && self.slabs.is_empty() {
+            self.super_pool.supers.clear();
+        }
         if self.slabs.is_empty() {
             self.alloc_hint = 0;
         } else if self.alloc_hint >= self.slabs.len() {
             self.alloc_hint = self.slabs.len() - 1;
         }
+    }
+
+    fn trim_empty_slabs(&mut self, keep_empty: usize) {
+        self.trim_empty_slabs_with_mode(keep_empty, false);
     }
 }
 
@@ -496,6 +721,7 @@ impl Drop for AotHeapState {
             }
         }
         self.slabs.clear();
+        self.super_pool.supers.clear();
     }
 }
 
@@ -1161,10 +1387,69 @@ pub(crate) fn trim_worker_aot_tls() {
 ///
 /// Honors `spid3r.gc = false` (from `spid3r.ini` or `SPID3R_GC=0`/`false`) and
 /// `memory.gc_threshold` so AOT builds match the interpreter/VM GC switches.
+static OS_PRESSURE_LEVEL_FN: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static OS_PRESSURE_SEQ_FN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LAST_OS_PRESSURE_SEQ: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Register OS memory-pressure polling callbacks (used by YamOS PAL `P5-5`).
+#[no_mangle]
+pub extern "C" fn spid3r_set_os_pressure_hook(
+    level_fn: Option<extern "C" fn() -> i64>,
+    seq_fn: Option<extern "C" fn() -> i64>,
+) {
+    OS_PRESSURE_LEVEL_FN.store(
+        level_fn.map_or(0, |f| f as usize),
+        std::sync::atomic::Ordering::Release,
+    );
+    OS_PRESSURE_SEQ_FN.store(
+        seq_fn.map_or(0, |f| f as usize),
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
+/// Cooperative OS memory pressure handler (`P5-5`): triggered by `YAM_NODE_MEMORY`
+/// pressure signaling (`level >= 1`). Sweeps AOT heap, returns empty 4 KiB
+/// sub-slabs via `MADV_DONTNEED`, unmaps empty 2 MiB SuperSlabs, and runs full YamGC.
+#[no_mangle]
+pub extern "C" fn spid3r_on_memory_pressure(level: i64) -> i64 {
+    sweep_aot_heap_now();
+    let keep = if level >= 2 { 0 } else { 1 };
+    let dontneed = level >= 1;
+    let _ = AOT_HEAP.try_with(|h| {
+        if let Ok(mut st) = h.try_borrow_mut() {
+            st.trim_empty_slabs_with_mode(keep, dontneed);
+        }
+    });
+    let freed = crate::value::gc::collect_full();
+    freed as i64
+}
+
 #[no_mangle]
 pub extern "C" fn spid3r_gc_safepoint() {
     if !crate::value::gc::auto_enabled() {
         return;
+    }
+    let level_fn_addr = OS_PRESSURE_LEVEL_FN.load(std::sync::atomic::Ordering::Acquire);
+    let seq_fn_addr = OS_PRESSURE_SEQ_FN.load(std::sync::atomic::Ordering::Acquire);
+    if level_fn_addr != 0 && seq_fn_addr != 0 {
+        // SAFETY: addresses stored by `spid3r_set_os_pressure_hook` are valid `extern "C" fn() -> i64`.
+        let seq: i64 = unsafe {
+            let f: extern "C" fn() -> i64 = std::mem::transmute(seq_fn_addr);
+            f()
+        };
+        let prev = LAST_OS_PRESSURE_SEQ.load(std::sync::atomic::Ordering::Relaxed);
+        if seq > prev {
+            LAST_OS_PRESSURE_SEQ.store(seq, std::sync::atomic::Ordering::Relaxed);
+            // SAFETY: `level_fn_addr` is a valid `extern "C" fn() -> i64` registered alongside `seq_fn_addr`.
+            let lvl: i64 = unsafe {
+                let f: extern "C" fn() -> i64 = std::mem::transmute(level_fn_addr);
+                f()
+            };
+            if lvl > 0 {
+                let _ = spid3r_on_memory_pressure(lvl);
+            }
+        }
     }
     if ROOT_FRAMES.with(|rf| rf.borrow().is_empty()) {
         return;
@@ -1796,7 +2081,13 @@ pub extern "C" fn spid3r_i64_mod(a: i64, b: i64) -> i64 {
         rt_throw_v2("modulo by zero");
         return 0;
     }
-    a.wrapping_rem(b)
+    match a.checked_rem(b) {
+        Some(v) => v,
+        None => {
+            rt_throw_v2(&format!("integer overflow: {} % {}", a, b));
+            0
+        }
+    }
 }
 
 #[no_mangle]
@@ -2494,7 +2785,10 @@ pub extern "C" fn spid3r_binop(out: *mut ValueV2, l: *const ValueV2, r: *const V
                 if b == 0 {
                     rt_throw_v2("modulo by zero")
                 } else {
-                    ValueV2::from_int(a.wrapping_rem(b))
+                    match a.checked_rem(b) {
+                        Some(v) => ValueV2::from_int(v),
+                        None => rt_throw_v2(&format!("integer overflow: {} % {}", a, b)),
+                    }
                 }
             }
             BinOp::Eq => ValueV2::from_bool(a == b),

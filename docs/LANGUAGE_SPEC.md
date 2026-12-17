@@ -1,6 +1,6 @@
 # Spid3r Formal Language Specification
 
-> **Status:** Production specification for Spid3r v1.7 (stage-0 Rust compiler v1.7.2 / LLVM 23.1.0 AOT backend + self-hosted `spid3r-self`).
+> **Status:** Production specification for Spid3r v1.7 (stage-0 Rust compiler v1.7.3 / LLVM 23.1.0 AOT backend + self-hosted `spid3r-self`).
 > **Companion Specifications:** [GRAMMAR.md](GRAMMAR.md), [GENERICS_DESIGN.md](GENERICS_DESIGN.md), [GC.md](GC.md), [CONCURRENCY.md](CONCURRENCY.md), [ENGINE_CONTRACT.md](ENGINE_CONTRACT.md), [NATIVE.md](NATIVE.md), [BYTECODE.md](BYTECODE.md), [FFI.md](FFI.md), [SECURITY.md](SECURITY.md), [STANDARD_LIBRARY.md](STANDARD_LIBRARY.md).
 
 ---
@@ -11,7 +11,7 @@ Spid3r is a general-purpose, gradually and statically checkable programming lang
 
 Core surface inventory (verified against the repository):
 - **30** embedded `.matrix` standard library modules (`stdlib/`)
-- **310** built-in native standard library functions (`src/stdlib/`) split into core primitives (`core_defs`), freestanding subset (`freestanding_defs`), and **10** opt-in subsystem groups (`json`, `fs`, `net`, `db`, `media`, `tz`, `unicode`, `crypto`, `data`, `info`)
+- **320** built-in native standard library functions (`src/stdlib/`) split into core primitives (`core_defs`), freestanding subset (`freestanding_defs`), and **10** opt-in subsystem groups (`json`, `fs`, `net`, `db`, `media`, `tz`, `unicode`, `crypto`, `data`, `info`)
 - **49** `spid3r.ini` configuration keys across **13** sections (`src/config/schema.rs`)
 - **3** optional Cargo features (`gui`, `native`, `tls`); core builds cleanly with zero external crate dependencies (`--no-default-features`)
 - **136** frozen parity corpus programs (`selfhost/corpus/`, pinned by `MANIFEST.sha256`)
@@ -45,6 +45,7 @@ Generics follow the specification in [GENERICS_DESIGN.md](GENERICS_DESIGN.md):
 - In LLVM AOT (`src/native/ir.rs`), scalar/known instantiations monomorphize up to bounded depth and fall back seamlessly to the generic `Value` entry whenever `any` or heterogeneous types appear.
 
 ### 2.4 Core Language Contracts (Truthiness, Inheritance, Named Args, Iteration & Concurrency)
+- **Numeric Semantics (checked integers, unchecked IEEE-754 floats):** Signed 64-bit `int` arithmetic is checked: overflow, `i64::MIN / -1`, `i64::MIN % -1`, and integer division/modulo by zero throw catchable runtime errors. Any operation with a `float` operand widens the `int` to `f64` and follows IEEE-754 unchecked: `1.0 / 0.0` is `inf()`, `0.0 / 0.0` and `1.0 % 0.0` are `nan()`, non-finite values propagate through later arithmetic, ordered comparisons with `NaN` return `false`, `NaN != NaN` is `true`, and `json_write` rejects non-finite floats unless `opts["allow_nan"] = true` (see [GRAMMAR.md](GRAMMAR.md) "Numeric edge cases").
 - **Truthiness Table (`src/value/mod.rs::truthy`):** In boolean control-flow positions (`if`, `while`, `not`, `and`, `or`), the following values are **falsy**: `false`, `null`, `0` (`int`), `0.0` (`float`), `""` (empty `string`), and `none()` (`Option::None`). Every other value is **truthy** — including `true`, non-zero numbers (and `nan()`), non-empty strings, `some(v)` (even `some(0)` or `some(false)`), `ok(v)`/`err(e)`, and **all containers even when empty** (`[]`, `map()`, `set()`, `bytes()`, `tuple()`). By contrast, explicit string-to-boolean conversion `bool(s)` / `s as bool` (`V1`) is strict: it accepts only trimmed case-insensitive `"true"` or `"false"` and throws on any other string.
 - **Visibility & Inheritance Rules:** Class members support `public` and `private` visibility (default is `private`, including methods overriding a parent method); there is intentionally no `protected` keyword. Subclasses access inherited `public` members and invoke parent constructors/methods via `super(args)` / `super.name(args)`.
 - **Named Arguments:** User-defined functions support trailing defaults and named arguments at call sites (`f(b: 10, a: 1)`), lowered to positional order before execution; method calls are positional-only (passing named arguments on a method call is a semantic error).

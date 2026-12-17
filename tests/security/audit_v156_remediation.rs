@@ -276,11 +276,32 @@ fn phase1_r1_post_file_toolchain_flags_and_double_dash() {
         "echo_args.matrix",
         "fn main() { println(args().join(\",\")); return 0; }\n",
     );
-    // Known toolchain flag after <file> without `--` must exit 2.
-    let bad = run_spid3r(&["run", prog.to_str().unwrap(), "--sandbox"], None, &[]);
-    assert_eq!(bad.status.code(), Some(2), "expected usage error exit 2");
-    let bad2 = run_spid3r(&["run", prog.to_str().unwrap(), "--budget=100"], None, &[]);
-    assert_eq!(bad2.status.code(), Some(2), "expected usage error exit 2");
+    // TOOL-01: `--watch` after <file> must still exit 2, while known run options
+    // like `--sandbox` / `--budget=100` placed after <file> warn on stderr,
+    // are applied (not forwarded to args()), and `-- --sandbox` forwards.
+    let bad_watch = run_spid3r(&["run", prog.to_str().unwrap(), "--watch"], None, &[]);
+    assert_eq!(
+        bad_watch.status.code(),
+        Some(2),
+        "expected usage error exit 2 for post-file --watch"
+    );
+    let warn_sb = run_spid3r(&["run", prog.to_str().unwrap(), "--sandbox"], None, &[]);
+    assert!(warn_sb.status.success());
+    assert!(
+        String::from_utf8_lossy(&warn_sb.stderr).contains("warning: option '--sandbox'"),
+        "expected post-file warning: {}",
+        String::from_utf8_lossy(&warn_sb.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&warn_sb.stdout).trim(), "");
+
+    let warn_b = run_spid3r(&["run", prog.to_str().unwrap(), "--budget=100"], None, &[]);
+    assert!(warn_b.status.success());
+    assert!(
+        String::from_utf8_lossy(&warn_b.stderr).contains("warning: option '--budget=100'"),
+        "expected post-file warning: {}",
+        String::from_utf8_lossy(&warn_b.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&warn_b.stdout).trim(), "");
 
     // Passing `--` forwards `--sandbox` as a real script argument.
     let ok_dd = run_spid3r(

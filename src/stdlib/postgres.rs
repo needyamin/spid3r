@@ -5,6 +5,14 @@
 //! cleartext, MD5, SCRAM-SHA-256), Simple Query Protocol, and Extended Query
 //! Protocol (`Parse`/`Bind`/`Describe`/`Execute`/`Sync` parameterized queries).
 //!
+//! NET-09/DB-03: `opts` also accepts the same TLS client options as the HTTP
+//! and WebSocket natives (`ca_cert`, `ca_pem`, `client_pkcs12`,
+//! `client_passphrase`, `min_protocol`, `insecure_skip_verify`) plus
+//! `tls_host` for SNI/hostname verification. When `sslmode` is omitted and a
+//! password is supplied the default is `"require"` (an active downgrade to
+//! cleartext is refused); explicitly choosing `"prefer"` or `"disable"` with
+//! a password emits a warning.
+//!
 //! Values come back typed where the column's type OID says so: int2/int4/int8
 //! -> int, float4/float8 -> float, numeric -> exact string (no f64 precision
 //! loss), bytea -> bytes, bool -> bool, NULL -> null, everything else -> string.
@@ -296,6 +304,17 @@ fn scram_client_final(
     if !server_nonce.starts_with(client_nonce) {
         return Err("postgres: SCRAM nonce does not extend the client nonce".to_string());
     }
+    // RFC 5802 §5.1: the server nonce is the client nonce followed by a
+    // server-generated nonce. Echoing the client nonce back with an empty (or
+    // trivial) extension passes `starts_with` but adds no server freshness.
+    const MIN_SERVER_NONCE_EXT: usize = 8;
+    let extension_len = server_nonce.len() - client_nonce.len();
+    if extension_len < MIN_SERVER_NONCE_EXT {
+        return Err(format!(
+            "postgres: SCRAM server nonce extension is {} character(s); at least {} required",
+            extension_len, MIN_SERVER_NONCE_EXT
+        ));
+    }
     let salt = b64_decode(salt_b64.as_deref().unwrap_or(""))?;
     if salt.is_empty() {
         return Err("postgres: SCRAM reply has an empty salt".to_string());
@@ -303,7 +322,7 @@ fn scram_client_final(
 
     // SaltedPassword = Hi(password, salt, i). RFC 5802 §3 only escapes ',' and '='
     // in usernames (`n=`), never in passwords.
-    let salted = crate::stdlib::kdf::pbkdf2(password.as_bytes(), &salt, iterations, 32);
+    let salted = crate::stdlib::kdf::pbkdf2(password.as_bytes(), &salt, iterations, 32)?;
     let client_key = hmac_sha256(&salted, b"Client Key");
     let stored_key = crate::pkg::sha256_bytes(&client_key);
     let client_final_no_proof = format!("c=biws,r={}", server_nonce);
@@ -627,51 +646,96 @@ fn extended_query(stream: &mut PgStream, sql: &str, params: &[Value]) -> Result<
     }
 }
 
-fn parse_pg_connect_opts(opts: Option<&Value>, who: &str) -> Result<(String, Duration), String> {
-    let mut sslmode = "prefer".to_string();
+#[cfg_attr(not(feature = "tls"), allow(dead_code))]
+struct PgConnectOpts {
+    sslmode: String,
+    timeout: Duration,
+    tls: super::net::TlsClientOpts,
+    tls_host: Option<String>,
+}
+
+fn parse_pg_connect_opts(
+    opts: Option<&Value>,
+    who: &str,
+    password: &str,
+) -> Result<PgConnectOpts, String> {
+    let mut explicit_ssl: Option<String> = None;
     let mut timeout = READ_TIMEOUT;
-    let Some(v) = opts else {
-        return Ok((sslmode, timeout));
-    };
-    let Value::Map(m) = v else {
-        return Err(format!(
-            "{}: opts must be a map, found {}",
-            who,
-            crate::value::type_name(v)
-        ));
-    };
-    let guard = m.lock().unwrap();
-    for (k, val) in guard.iter_entries() {
-        let crate::value::collections::seq::MapKeyRef::Str(ks) = k else {
-            continue;
+    let mut tls = super::net::TlsClientOpts::default();
+    let mut tls_host: Option<String> = None;
+    if let Some(v) = opts {
+        let Value::Map(m) = v else {
+            return Err(format!(
+                "{}: opts must be a map, found {}",
+                who,
+                crate::value::type_name(v)
+            ));
         };
-        match ks.as_str() {
-            "sslmode" => {
-                let Value::Str(s) = val else {
-                    return Err(format!("{}: opts.sslmode must be a string", who));
-                };
-                let mode = s.as_str().to_ascii_lowercase();
-                if !matches!(mode.as_str(), "prefer" | "require" | "disable") {
-                    return Err(format!(
-                        "{}: opts.sslmode must be 'prefer', 'require', or 'disable'",
-                        who
-                    ));
+        let guard = m.lock().unwrap();
+        for (k, val) in guard.iter_entries() {
+            let crate::value::collections::seq::MapKeyRef::Str(ks) = k else {
+                continue;
+            };
+            match ks.as_str() {
+                "sslmode" => {
+                    let Value::Str(s) = val else {
+                        return Err(format!("{}: opts.sslmode must be a string", who));
+                    };
+                    let mode = s.as_str().to_ascii_lowercase();
+                    if !matches!(mode.as_str(), "prefer" | "require" | "disable") {
+                        return Err(format!(
+                            "{}: opts.sslmode must be 'prefer', 'require', or 'disable'",
+                            who
+                        ));
+                    }
+                    explicit_ssl = Some(mode);
                 }
-                sslmode = mode;
-            }
-            "timeout_ms" => {
-                let Value::Int(ms) = val else {
-                    return Err(format!("{}: opts.timeout_ms must be an int", who));
-                };
-                if *ms <= 0 {
-                    return Err(format!("{}: opts.timeout_ms must be > 0", who));
+                "timeout_ms" => {
+                    let Value::Int(ms) = val else {
+                        return Err(format!("{}: opts.timeout_ms must be an int", who));
+                    };
+                    if *ms <= 0 {
+                        return Err(format!("{}: opts.timeout_ms must be > 0", who));
+                    }
+                    timeout = Duration::from_millis(*ms as u64);
                 }
-                timeout = Duration::from_millis(*ms as u64);
+                "tls_host" => {
+                    let Value::Str(s) = val else {
+                        return Err(format!("{}: opts.tls_host must be a string", who));
+                    };
+                    if s.trim().is_empty() {
+                        return Err(format!("{}: opts.tls_host cannot be empty", who));
+                    }
+                    tls_host = Some(s.to_string());
+                }
+                _ => {
+                    // NET-09/DB-03: accept the shared TLS client options.
+                    if super::net::apply_tls_opt(ks.as_str(), val, &mut tls, who)? {
+                        continue;
+                    }
+                }
             }
-            _ => {}
         }
     }
-    Ok((sslmode, timeout))
+    let sslmode = match explicit_ssl {
+        Some(mode) => {
+            if !password.is_empty() && (mode == "prefer" || mode == "disable") {
+                eprintln!(
+                    "warning: {}: sslmode='{}' with a password sends credentials in cleartext; use sslmode=require or provide ca_cert",
+                    who, mode
+                );
+            }
+            mode
+        }
+        None if !password.is_empty() => "require".to_string(),
+        None => "prefer".to_string(),
+    };
+    Ok(PgConnectOpts {
+        sslmode,
+        timeout,
+        tls,
+        tls_host,
+    })
 }
 
 fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> std::io::Result<TcpStream> {
@@ -690,8 +754,11 @@ fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> std::io::Result<Tc
 /// `pg_connect("127.0.0.1:5432", user, password, database, opts?)` -> `handle` or `err(msg)`.
 ///
 /// Auth methods supported: trust/ok, cleartext, md5, SCRAM-SHA-256.
-/// Optional `opts` map supports `"sslmode"` (`"prefer"` | `"require"` | `"disable"`)
-/// and `"timeout_ms"` (default 30000).
+/// Optional `opts` map supports `"sslmode"` (`"prefer"` | `"require"` |
+/// `"disable"`; default `"require"` when `password` is non-empty, else
+/// `"prefer"`), `"timeout_ms"` (default 30000), `"tls_host"` and the shared
+/// TLS client options (`ca_cert`, `ca_pem`, `client_pkcs12`,
+/// `client_passphrase`, `min_protocol`, `insecure_skip_verify`).
 fn n_pg_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     const WHO: &str = "pg_connect";
     if args.len() < 4 || args.len() > 5 {
@@ -705,7 +772,9 @@ fn n_pg_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     let user = str_arg(&args[1], WHO, "user")?;
     let password = str_arg(&args[2], WHO, "password")?;
     let database = str_arg(&args[3], WHO, "database")?;
-    let (sslmode, timeout) = parse_pg_connect_opts(args.get(4), WHO)?;
+    let opts = parse_pg_connect_opts(args.get(4), WHO, &password)?;
+    let sslmode = opts.sslmode.clone();
+    let timeout = opts.timeout;
 
     let tcp = connect_tcp_with_timeout(&addr, timeout)
         .map_err(|e| format!("{} '{}': {}", WHO, addr, e))?;
@@ -733,14 +802,15 @@ fn n_pg_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
                         PgStream::Plain(t) => t,
                         PgStream::Tls(_) => unreachable!(),
                     };
-                    let tls_host = addr
-                        .rsplit_once(':')
-                        .map(|(h, _)| h)
-                        .unwrap_or(addr.as_str())
-                        .trim_matches(|c| c == '[' || c == ']');
-                    let connector = native_tls::TlsConnector::new()
-                        .map_err(|e| format!("{}: TLS init failed: {}", WHO, e))?;
-                    let tls = connector.connect(tls_host, plain).map_err(|e| {
+                    let tls_host = opts.tls_host.clone().unwrap_or_else(|| {
+                        addr.rsplit_once(':')
+                            .map(|(h, _)| h)
+                            .unwrap_or(addr.as_str())
+                            .trim_matches(|c| c == '[' || c == ']')
+                            .to_string()
+                    });
+                    let connector = super::net::build_tls_connector(Some(&opts.tls), WHO)?;
+                    let tls = connector.connect(&tls_host, plain).map_err(|e| {
                         format!("{}: TLS handshake with '{}' failed: {}", WHO, tls_host, e)
                     })?;
                     stream = PgStream::Tls(Box::new(tls));
@@ -1129,6 +1199,23 @@ mod tests {
         // A server nonce that does not extend ours must be rejected.
         assert!(
             scram_client_final("pw", "r=zzzz,s=abcd,i=4096", "n=,r=abcdef", client_nonce).is_err()
+        );
+        // Echoing the client nonce with no extension (or a trivial one) must
+        // be rejected: RFC 5802 requires a server-generated nonce suffix.
+        let unextended =
+            scram_client_final("pw", "r=abcdef,s=abcd,i=4096", "n=,r=abcdef", client_nonce)
+                .err()
+                .expect("unextended server nonce must be rejected");
+        assert!(
+            unextended.contains("extension"),
+            "unexpected error: {}",
+            unextended
+        );
+        let trivial =
+            scram_client_final("pw", "r=abcdefx,s=abcd,i=4096", "n=,r=abcdef", client_nonce);
+        assert!(
+            trivial.is_err(),
+            "1-char server nonce extension must be rejected"
         );
         // RFC 7677 test vector inputs: user "user", password "pencil".
         let fin_msg = scram_client_final(

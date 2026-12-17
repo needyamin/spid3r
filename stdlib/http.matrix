@@ -116,10 +116,93 @@ fn http_parse_nonneg_int(s) {
     return val;
 }
 
+/// True when canonical `child` is `root` itself or lives underneath it.
+/// Both arguments must be canonical paths (`fs_stat(...)["canonical_path"]`).
+fn static_path_inside(child, root) {
+    if child == root {
+        return true;
+    }
+    let sep = "/";
+    if root.contains("\\") {
+        sep = "\\";
+    }
+    let prefix = root;
+    if not prefix.ends_with("/") and not prefix.ends_with("\\") {
+        prefix = prefix + sep;
+    }
+    return child.starts_with(prefix);
+}
+
+// MOD-09: static files at or below this size are returned inline on the
+// response map; larger files are streamed from the file handle in bounded
+// chunks so peak memory stays constant.
+const STATIC_INLINE_MAX = 1048576;
+const STATIC_STREAM_CHUNK = 65536;
+
+/// Lazy chunk source for `http_stream`: opens `path` on the first call (so a
+/// HEAD request that never reads the body neither opens nor leaks a handle),
+/// seeks to `start`, reads exactly `count` bytes in `STATIC_STREAM_CHUNK`
+/// pieces, and closes the handle when the slice is done.
+fn static_stream_source(path, start, count) {
+    let st = map("fh", -1, "rem", count);
+    return fn() {
+        if st["rem"] <= 0 {
+            if st["fh"] >= 0 {
+                file_close(st["fh"]);
+                st["fh"] = -1;
+            }
+            return null;
+        }
+        if st["fh"] < 0 {
+            let o = file_open(path, "rb");
+            if o.is_err() {
+                return null;
+            }
+            let fh = o.unwrap();
+            if start > 0 {
+                let sk = file_seek(fh, start, "start");
+                if sk.is_err() {
+                    file_close(fh);
+                    return null;
+                }
+            }
+            st["fh"] = fh;
+        }
+        let step = STATIC_STREAM_CHUNK;
+        if st["rem"] < step {
+            step = st["rem"];
+        }
+        let rd = file_read(st["fh"], step);
+        if rd.is_err() {
+            file_close(st["fh"]);
+            st["fh"] = -1;
+            return null;
+        }
+        let chunk = rd.unwrap();
+        if chunk == null or len(chunk) == 0 {
+            file_close(st["fh"]);
+            st["fh"] = -1;
+            return null;
+        }
+        st["rem"] = st["rem"] - len(chunk);
+        if st["rem"] <= 0 {
+            file_close(st["fh"]);
+            st["fh"] = -1;
+        }
+        return chunk;
+    };
+}
+
 /// Serve a static file under `root_dir` for `req_path` with strict traversal
 /// protection, RFC 9110 single `Range: bytes=start-end` (`206 Partial Content` /
 /// `416 Range Not Satisfiable`), `Accept-Ranges: bytes`, strong SHA-256 `ETag`,
 /// `If-None-Match` -> `304 Not Modified`, and `Cache-Control: public, max-age=3600`.
+///
+/// Files up to `STATIC_INLINE_MAX` bytes are returned with the body inline on
+/// the response map. Larger files (and large ranges) are streamed from the
+/// file handle in bounded chunks via `http_stream`, so peak memory does not
+/// grow with file size; their validator is a weak `size-mtime` ETag because a
+/// strong SHA-256 would require reading the whole file back into memory.
 public fn http_serve_static(root_dir, req_path, req_headers = null) {
     let raw = string(req_path);
     let q_idx = raw.index_of("?");
@@ -159,9 +242,34 @@ public fn http_serve_static(root_dir, req_path, req_headers = null) {
         base = base.slice(0, len(base) - 1);
     }
     let full = base + "/" + clean.join("/");
-    if not is_file(full) {
+    // FS-01: resolve symlinks and verify containment in the canonical root
+    // before touching the file. `is_file`/`file_open` follow symlinks, so a
+    // link inside the static root pointing outside would otherwise be served.
+    let root_stat_res = fs_stat(base);
+    if root_stat_res.is_err() {
         return http_json_error(404, "not found");
     }
+    let root_stat = root_stat_res.unwrap();
+    if not root_stat["is_dir"] {
+        return http_json_error(404, "not found");
+    }
+    let root_canon = root_stat["canonical_path"];
+    if root_canon == null {
+        return http_json_error(403, "forbidden path");
+    }
+    let file_stat_res = fs_stat(full);
+    if file_stat_res.is_err() {
+        return http_json_error(404, "not found");
+    }
+    let file_stat = file_stat_res.unwrap();
+    if not file_stat["is_file"] {
+        return http_json_error(404, "not found");
+    }
+    let full_canon = file_stat["canonical_path"];
+    if full_canon == null or not static_path_inside(full_canon, root_canon) {
+        return http_json_error(403, "forbidden path");
+    }
+    full = full_canon;
     let range_hdr = null;
     if type_of(req_headers) == "map" {
         if req_headers.has("range") {
@@ -224,6 +332,18 @@ public fn http_serve_static(root_dir, req_path, req_headers = null) {
                 "accept-ranges", "bytes"
             ), "");
         }
+        let want = end - start + 1;
+        let range_hdrs = map(
+            "content-type", http_mime_type(full),
+            "accept-ranges", "bytes",
+            "content-range", "bytes " + string(start) + "-" + string(end) + "/" + string(total),
+            "cache-control", "public, max-age=3600"
+        );
+        if want > STATIC_INLINE_MAX {
+            // MOD-09: a large range is streamed from the handle in bounded
+            // chunks instead of being read into one in-memory slice.
+            return http_stream(206, range_hdrs, static_stream_source(full, start, want));
+        }
         let fh_res = file_open(full, "rb");
         if fh_res.is_err() {
             return http_json_error(404, "not found");
@@ -235,7 +355,6 @@ public fn http_serve_static(root_dir, req_path, req_headers = null) {
             if seek_res.is_err() {
                 resp = http_json_error(500, "range seek failed");
             } else {
-                let want = end - start + 1;
                 let slice_bytes = null;
                 let chunks = null;
                 let rem = want;
@@ -273,19 +392,39 @@ public fn http_serve_static(root_dir, req_path, req_headers = null) {
                     } elif slice_bytes == null {
                         slice_bytes = bytes();
                     }
-                    let hdrs = map(
-                        "content-type", http_mime_type(full),
-                        "accept-ranges", "bytes",
-                        "content-range", "bytes " + string(start) + "-" + string(end) + "/" + string(total),
-                        "cache-control", "public, max-age=3600"
-                    );
-                    resp = http_response(206, hdrs, slice_bytes);
+                    resp = http_response(206, range_hdrs, slice_bytes);
                 }
             }
         } finally {
             file_close(fh);
         }
         return resp;
+    }
+    let total_size = int(file_stat["size"]);
+    if total_size > STATIC_INLINE_MAX {
+        // MOD-09: stream a large file from the handle instead of reading it
+        // all into memory. A strong SHA-256 validator would require reading
+        // the whole file back, so this path uses a weak size+mtime validator.
+        let etag_core = "\"" + string(total_size) + "-" + string(file_stat["mtime"]) + "\"";
+        let etag = "W/" + etag_core;
+        let hdrs = map(
+            "content-type", http_mime_type(full),
+            "accept-ranges", "bytes",
+            "etag", etag,
+            "cache-control", "public, max-age=3600"
+        );
+        if type_of(req_headers) == "map" {
+            let inm = null;
+            if req_headers.has("if-none-match") {
+                inm = string(req_headers["if-none-match"]).trim();
+            } elif req_headers.has("If-None-Match") {
+                inm = string(req_headers["If-None-Match"]).trim();
+            }
+            if inm != null and (inm == etag or inm == etag_core or inm == "*") {
+                return http_response(304, hdrs, "");
+            }
+        }
+        return http_stream(200, hdrs, static_stream_source(full, 0, total_size));
     }
     let data_res = read_bytes(full);
     if data_res.is_err() {

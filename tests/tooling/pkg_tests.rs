@@ -3053,6 +3053,74 @@ fn git_fetch_fallback_resets_dirty_tracked_and_untracked_files() {
     );
 }
 
+/// Audit PKG-06: a git dependency carrying a non-empty `.gitmodules` or
+/// `.gitattributes` content filters is refused after checkout instead of being
+/// silently vendored.
+#[test]
+fn git_install_rejects_submodules_and_attribute_filters() {
+    for (tag, filename, contents, needle) in [
+        (
+            "git_submodules",
+            ".gitmodules",
+            "[submodule \"evil\"]\n\tpath = evil\n\turl = https://example.com/evil.git\n",
+            "submodules are not supported",
+        ),
+        (
+            "git_attr_filter",
+            ".gitattributes",
+            "*.dat filter=lfs diff=lfs merge=lfs -text\n",
+            "content filter",
+        ),
+    ] {
+        let p = Project::new(tag);
+        let repo = p.base.join("upstream_git");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join("spider.toml"),
+            "[package]\nname = \"gdep\"\nversion = \"0.1.0\"\nentry = \"src/lib.matrix\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/lib.matrix"),
+            "public fn greeting() { return \"x\"; }\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join(filename), contents).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-C", dir.to_str().unwrap()])
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "test@spid3r.local"]);
+        git(&repo, &["config", "user.name", "Spid3r Test"]);
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+        let repo_url = repo.to_str().unwrap().replace('\\', "/");
+        p.write(
+            "spider.toml",
+            &format!(
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ngdep = {{ git = \"{}\" }}\n",
+                repo_url
+            ),
+        );
+        let (code, _out, err) = p.run(&["install"]);
+        assert_ne!(code, 0, "{tag}: install must fail: {err}");
+        assert!(
+            err.contains(needle),
+            "{tag}: expected '{needle}' in error, got: {err}"
+        );
+    }
+}
+
 /// Audit §9.9: `spkg audit` must flag configured plaintext `http://` registry
 /// endpoints as high-severity failures.
 #[test]

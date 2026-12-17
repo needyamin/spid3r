@@ -36,6 +36,13 @@ const MAX_HEAD_BYTES: usize = 64 * 1024;
 const DEFAULT_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// Absolute body ceiling: the schema max of `net.max_body`.
 const MAX_BODY_CEILING: usize = 67_108_864;
+/// Default ceiling for `http_fetch` bodies streamed to `opts['out_file']`.
+/// Streaming downloads may exceed the in-memory `net.max_body` limit, but must
+/// still be bounded so a hostile server cannot fill the host disk (NET-01).
+/// Override per call with `opts['max_download_bytes']`.
+const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+/// Absolute ceiling for the per-call `max_download_bytes` option.
+const MAX_DOWNLOAD_BYTES_CEILING: u64 = 64 * 1024 * 1024 * 1024;
 /// Largest single `tcp_read`.
 const MAX_READ_BYTES: i64 = 16 * 1024 * 1024;
 /// Connect timeout for `tcp_connect` / `http_fetch`.
@@ -297,6 +304,13 @@ pub fn native_defs() -> Vec<NativeDef> {
         ("tcp_write_bytes", n_tcp_write_bytes),
         ("tcp_recv_to_file", n_tcp_recv_to_file),
         ("tcp_send_file", n_tcp_send_file),
+        ("yamring_open", n_yamring_open),
+        ("yamring_submit_poll", n_yamring_submit_poll),
+        ("yamring_submit_send_iobuf", n_yamring_submit_send_iobuf),
+        ("yamring_submit_recv_iobuf", n_yamring_submit_recv_iobuf),
+        ("yamring_enter", n_yamring_enter),
+        ("yamring_drain_cqe", n_yamring_drain_cqe),
+        ("yamring_close", n_yamring_close),
         ("dns_lookup", n_dns_lookup),
         ("ws_connect", n_ws_connect),
         ("ws_accept", n_ws_accept),
@@ -551,6 +565,11 @@ struct Conn {
     /// servers MUST NOT — and a compliant client closes the connection if
     /// it sees a masked server frame.
     ws_server_side: AtomicBool,
+    /// NET-08: set once `http_write_response_chunk(..., final=true)` has
+    /// emitted the terminating `0\r\n\r\n` chunk on this connection. Further
+    /// chunk writes are rejected until `http_write_response` /
+    /// `http_respond_json` starts a fresh response.
+    chunked_terminated: AtomicBool,
 }
 
 impl Conn {
@@ -564,6 +583,7 @@ impl Conn {
             peer_addr_cached: OnceLock::new(),
             timeout_ms: AtomicI64::new(-1),
             ws_server_side: AtomicBool::new(false),
+            chunked_terminated: AtomicBool::new(false),
         }
     }
 
@@ -578,6 +598,7 @@ impl Conn {
             peer_addr_cached: OnceLock::new(),
             timeout_ms: AtomicI64::new(-1),
             ws_server_side: AtomicBool::new(false),
+            chunked_terminated: AtomicBool::new(false),
         }
     }
 
@@ -592,6 +613,7 @@ impl Conn {
             peer_addr_cached: OnceLock::new(),
             timeout_ms: AtomicI64::new(-1),
             ws_server_side: AtomicBool::new(false),
+            chunked_terminated: AtomicBool::new(false),
         }
     }
 
@@ -1009,6 +1031,57 @@ fn ensure_io_timeout_cached(
     }
 }
 
+/// NET-06: whole-request deadline for the framing readers. The per-read socket
+/// timeout only bounds one `read`; a slow-drip peer can stay just inside it
+/// forever. The cached timeout (program-set or default; 0 = disabled) becomes
+/// one absolute deadline covering head + body.
+fn request_deadline(timeout_cached: Option<&AtomicI64>) -> Option<std::time::Instant> {
+    let ms = timeout_cached
+        .map(|c| c.load(Ordering::Relaxed))
+        .unwrap_or(-1);
+    let d = if ms > 0 {
+        Some(Duration::from_millis(ms as u64))
+    } else if ms == 0 {
+        None
+    } else {
+        default_io_timeout()
+    };
+    d.map(|d| std::time::Instant::now() + d)
+}
+
+fn deadline_exceeded(who: &str, deadline: Option<std::time::Instant>) -> Result<(), String> {
+    if let Some(dl) = deadline {
+        if std::time::Instant::now() >= dl {
+            return Err(format!("{}: request timed out (deadline exceeded)", who));
+        }
+    }
+    Ok(())
+}
+
+/// NET-11: per-connection ceiling for an HTTP reactor read buffer — the
+/// configured body limit plus one maximum-size head and a small framing slack.
+/// Computed in one place so every reactor read path shares the same bound.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn reactor_rbuf_cap(max_body_bytes: usize) -> usize {
+    max_body_bytes
+        .saturating_add(MAX_HEAD_BYTES)
+        .saturating_add(1024)
+}
+
+/// NET-11: the single capped append used by every reactor read site. Returns
+/// `false` and leaves `rbuf` unchanged when the append would push it past
+/// `cap`, so no read path can grow a per-connection buffer past the limit.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn rbuf_append_capped(rbuf: &mut Vec<u8>, data: &[u8], cap: usize) -> bool {
+    match rbuf.len().checked_add(data.len()) {
+        Some(n) if n <= cap => {
+            rbuf.extend_from_slice(data);
+            true
+        }
+        _ => false,
+    }
+}
+
 #[allow(dead_code)]
 fn ensure_io_timeout(stream: &ConnStream) -> Result<(), String> {
     ensure_io_timeout_cached(stream, None)
@@ -1068,6 +1141,12 @@ fn n_tcp_listen(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
 /// `tcp_listen_opts(addr, opts)` -> `ok(listener)` / `err(msg)` (`NET-01`).
 /// Supports `opts["reuse_port"]` (`SO_REUSEPORT` on Unix) and `opts["backlog"]`
 /// (default `4096`). Falls back cleanly to `TcpListener::bind` on Windows/wasm.
+///
+/// NET-10: `reuse_port` is **opt-in** (default off) and only applied for a
+/// non-zero port. Security trade-off: on Linux/macOS `SO_REUSEPORT` lets
+/// another process with the same effective UID bind the same port and receive
+/// a share of connections (on some BSDs other users too), so enable it only
+/// for intentional multi-worker/reload setups, never as a default.
 fn n_tcp_listen_opts(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     const WHO: &str = "tcp_listen_opts";
     if !(1..=2).contains(&args.len()) {
@@ -1554,26 +1633,15 @@ fn n_tls_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         ));
     }
     let addr = want_str(&args[0], WHO)?;
+    let default_host = || {
+        split_authority(&addr)
+            .map(|(h, _)| h)
+            .unwrap_or_else(|_| addr.trim_matches(|c| c == '[' || c == ']').to_string())
+    };
     let (host, opts_arg) = match args.get(1) {
-        None | Some(Value::Null) => {
-            let h = addr
-                .rsplit_once(':')
-                .map(|(h, _)| h)
-                .unwrap_or(addr.as_str())
-                .trim_matches(|c| c == '[' || c == ']')
-                .to_string();
-            (h, args.get(2))
-        }
+        None | Some(Value::Null) => (default_host(), args.get(2)),
         Some(Value::Str(s)) => (s.as_str().to_string(), args.get(2)),
-        Some(Value::Map(_)) if args.len() == 2 => {
-            let h = addr
-                .rsplit_once(':')
-                .map(|(h, _)| h)
-                .unwrap_or(addr.as_str())
-                .trim_matches(|c| c == '[' || c == ']')
-                .to_string();
-            (h, args.get(1))
-        }
+        Some(Value::Map(_)) if args.len() == 2 => (default_host(), args.get(1)),
         Some(other) => {
             return Err(format!(
                 "{}: host must be a string (or opts map), got {}",
@@ -1634,40 +1702,32 @@ fn n_tls_upgrade(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     let host = want_str(&args[1], WHO)?;
     let tls_opts = parse_http_fetch_opts(args.get(2), WHO)?.tls;
 
-    let removed = {
-        let mut t = table().lock().unwrap();
-        t.remove(&id)
+    // NET-02: build the connector and clone the stream while the handle is
+    // still in the table. The plain handle is only replaced once the TLS
+    // handshake has succeeded; any earlier error (bad opts, connector setup,
+    // handshake failure) leaves the original TCP handle intact and usable.
+    let connector = match build_tls_connector(tls_opts.as_ref(), WHO) {
+        Ok(c) => c,
+        Err(e) => return err(e),
     };
-    let conn = match removed {
+    let conn = match lookup(id) {
         Some(Sock::Stream(c)) => c,
-        Some(other) => {
-            table().lock().unwrap().insert(id, other);
-            return Err(format!("{}: handle {} is not a TCP stream", WHO, id));
-        }
+        Some(_) => return Err(format!("{}: handle {} is not a TCP stream", WHO, id)),
         None => return Err(format!("{}: handle {} is not open", WHO, id)),
     };
-
     let saved_timeout = conn.timeout_ms.load(Ordering::Relaxed);
     let tcp = {
         let guard = conn.stream.lock().unwrap();
         match &*guard {
             ConnStream::Plain(s) => match s.try_clone() {
                 Ok(cloned) => cloned,
-                Err(e) => {
-                    drop(guard);
-                    table().lock().unwrap().insert(id, Sock::Stream(conn));
-                    return err(format!("{}: failed to clone TCP stream: {}", WHO, e));
-                }
+                Err(e) => return err(format!("{}: failed to clone TCP stream: {}", WHO, e)),
             },
             ConnStream::Tls(_) => {
-                drop(guard);
-                table().lock().unwrap().insert(id, Sock::Stream(conn));
                 return err(format!("{}: handle {} is already TLS", WHO, id));
             }
             #[cfg(unix)]
             ConnStream::Uds(_) => {
-                drop(guard);
-                table().lock().unwrap().insert(id, Sock::Stream(conn));
                 return err(format!(
                     "{}: cannot upgrade Unix domain socket handle {}",
                     WHO, id
@@ -1675,15 +1735,12 @@ fn n_tls_upgrade(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             }
         }
     };
-    // Drop the old Conn so only our cloned TcpStream owns the fd during handshake.
-    drop(conn);
-
-    let connector = match build_tls_connector(tls_opts.as_ref(), WHO) {
-        Ok(c) => c,
-        Err(e) => return err(e),
-    };
     match connector.connect(&host, tcp) {
         Ok(tls) => {
+            // Handshake succeeded: retire the plain handle and install the TLS
+            // one under the same id. Dropping `conn` closes the original fd.
+            table().lock().unwrap().remove(&id);
+            drop(conn);
             let upgraded = Conn::new_tls(tls);
             upgraded.timeout_ms.store(saved_timeout, Ordering::Relaxed);
             table()
@@ -2069,12 +2126,34 @@ fn n_tcp_write_bytes(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String
     const WHO: &str = "tcp_write_bytes";
     arity(WHO, &args, 2)?;
     let id = want_int(&args[0], WHO)?;
+    let conn = get_stream(id, WHO)?;
+    match &args[1] {
+        Value::IoBuf(b) => {
+            let g = b.inner.lock().unwrap();
+            let slice = &g.slab.as_slice()[..g.len];
+            let mut stream = conn.stream.lock().unwrap();
+            return match stream.write_all(slice).and_then(|_| stream.flush()) {
+                Ok(()) => ok(Value::Int(slice.len() as i64)),
+                Err(e) => err(io_msg(WHO, &e)),
+            };
+        }
+        Value::ArenaSlice(s) => {
+            let g = s.buf.inner.lock().unwrap();
+            let end = s.offset.saturating_add(s.len).min(g.slab.capacity());
+            let slice = &g.slab.as_slice()[s.offset..end];
+            let mut stream = conn.stream.lock().unwrap();
+            return match stream.write_all(slice).and_then(|_| stream.flush()) {
+                Ok(()) => ok(Value::Int(slice.len() as i64)),
+                Err(e) => err(io_msg(WHO, &e)),
+            };
+        }
+        _ => {}
+    }
     let data = match &args[1] {
         Value::Bytes(b) => b.lock().unwrap().clone(),
         Value::Str(s) => s.as_bytes().to_vec(),
         other => return Err(format!("{} expects bytes, found {}", WHO, type_name(other))),
     };
-    let conn = get_stream(id, WHO)?;
     let mut stream = conn.stream.lock().unwrap();
     match stream.write_all(&data).and_then(|_| stream.flush()) {
         Ok(()) => ok(Value::Int(data.len() as i64)),
@@ -2153,6 +2232,19 @@ pub(crate) fn n_tcp_send_file(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Valu
         Err(e) => return err(format!("tcp_send_file '{}': {}", path, e)),
     };
     let mut stream = conn.stream.lock().unwrap();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if yamring_rt::is_yamos_kernel() {
+        use std::os::unix::io::AsRawFd;
+        if let ConnStream::Plain(ref tcp) = *stream {
+            if let Ok(meta) = file.metadata() {
+                let len = meta.len() as usize;
+                let rc = yamring_rt::yamos_sendfile(tcp.as_raw_fd(), file.as_raw_fd(), len);
+                if rc >= 0 {
+                    return ok(Value::Int(rc as i64));
+                }
+            }
+        }
+    }
     let mut buf = vec![0u8; 64 * 1024];
     let mut total: u64 = 0;
     loop {
@@ -2707,38 +2799,95 @@ fn read_exact_conn(conn: &Conn, n: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Timeout selection for a WebSocket opening-handshake read (`NET-07`).
+enum HandshakeTimeout {
+    /// Use the connection's configured timeout (`tcp_set_timeout`), else
+    /// `net.timeout_ms` (`default_io_timeout`).
+    Default,
+    /// Explicitly disabled (`0`): no deadline.
+    Disabled,
+    /// Explicit timeout in milliseconds.
+    Millis(u64),
+}
+
 /// Read the HTTP head (up to and including the blank line) from a connection.
-fn read_head_conn(conn: &Conn) -> Result<String, String> {
-    let mut head: Vec<u8> = Vec::new();
-    loop {
-        let mut byte = [0u8; 1];
-        {
-            let mut pending = conn.pending.lock().unwrap();
-            if !pending.is_empty() {
-                byte[0] = pending[0];
-                pending.drain(..1);
-                head.push(byte[0]);
-                if head.ends_with(b"\r\n\r\n") {
-                    return Ok(String::from_utf8_lossy(&head).into_owned());
-                }
-                continue;
+///
+/// NET-07: the handshake read is bounded by a whole-read deadline (the same
+/// timeout source as the TCP/HTTP paths) and a per-read socket timeout for the
+/// duration of the handshake, so a peer that sends one byte per minute cannot
+/// hold a worker forever. The previous socket read timeout is restored when
+/// the handshake ends, whether it succeeds or fails.
+fn read_head_conn(conn: &Conn, who: &str, timeout: HandshakeTimeout) -> Result<String, String> {
+    let timeout = match timeout {
+        HandshakeTimeout::Millis(ms) => Some(Duration::from_millis(ms)),
+        HandshakeTimeout::Disabled => None,
+        HandshakeTimeout::Default => {
+            let cached = conn.timeout_ms.load(Ordering::Relaxed);
+            if cached > 0 {
+                Some(Duration::from_millis(cached as u64))
+            } else if cached == 0 {
+                None
+            } else {
+                default_io_timeout()
             }
         }
-        let mut stream = conn.stream.lock().unwrap();
-        match stream.read(&mut byte) {
-            Ok(0) => return Err("websocket: connection closed during the handshake".into()),
-            Ok(_) => {}
-            Err(e) => return Err(io_msg("websocket", &e)),
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let deadline = timeout.map(|d| Instant::now() + d);
+    // Temporarily bound the blocking handshake reads; the connection's own
+    // timeout (if any) is restored below.
+    let prev_read_timeout = {
+        let stream = conn.stream.lock().unwrap();
+        let prev = stream.read_timeout().ok().flatten();
+        if let Some(t) = timeout {
+            stream
+                .set_read_timeout(Some(t))
+                .map_err(|e| io_msg(who, &e))?;
         }
-        drop(stream);
-        head.push(byte[0]);
-        if head.len() > MAX_HEAD_BYTES {
-            return Err("websocket: handshake head exceeds 64 KiB".into());
+        prev
+    };
+    let res = (|| -> Result<String, String> {
+        let mut head: Vec<u8> = Vec::new();
+        loop {
+            #[cfg(not(target_arch = "wasm32"))]
+            deadline_exceeded(who, deadline)?;
+            let mut byte = [0u8; 1];
+            {
+                let mut pending = conn.pending.lock().unwrap();
+                if !pending.is_empty() {
+                    byte[0] = pending[0];
+                    pending.drain(..1);
+                    head.push(byte[0]);
+                    if head.len() > MAX_HEAD_BYTES {
+                        return Err("websocket: handshake head exceeds 64 KiB".into());
+                    }
+                    if head.ends_with(b"\r\n\r\n") {
+                        return Ok(String::from_utf8_lossy(&head).into_owned());
+                    }
+                    continue;
+                }
+            }
+            let mut stream = conn.stream.lock().unwrap();
+            match stream.read(&mut byte) {
+                Ok(0) => return Err("websocket: connection closed during the handshake".into()),
+                Ok(_) => {}
+                Err(e) => return Err(io_msg(who, &e)),
+            }
+            drop(stream);
+            head.push(byte[0]);
+            if head.len() > MAX_HEAD_BYTES {
+                return Err("websocket: handshake head exceeds 64 KiB".into());
+            }
+            if head.ends_with(b"\r\n\r\n") {
+                return Ok(String::from_utf8_lossy(&head).into_owned());
+            }
         }
-        if head.ends_with(b"\r\n\r\n") {
-            return Ok(String::from_utf8_lossy(&head).into_owned());
-        }
+    })();
+    {
+        let stream = conn.stream.lock().unwrap();
+        let _ = stream.set_read_timeout(prev_read_timeout);
     }
+    res
 }
 
 fn ws_conn(id: i64, who: &str) -> Result<Arc<Conn>, String> {
@@ -2754,6 +2903,53 @@ fn ws_conn(id: i64, who: &str) -> Result<Arc<Conn>, String> {
 }
 
 /// Parse `ws://host[:port]/path` or `wss://host[:port]/path`.
+/// NET-05: split a URL/`host:port` authority into `(bare_host, port?)` with
+/// proper IPv6 bracket awareness. `[::1]:8080` -> `("::1", Some(8080))`,
+/// `[::1]` -> `("::1", None)`, `example.com:443` -> `("example.com", Some(443))`,
+/// an unbracketed IPv6 literal `::1` -> `("::1", None)`.
+fn split_authority(authority: &str) -> Result<(String, Option<u16>), String> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return Err(format!("invalid bracketed IPv6 authority '{}'", authority));
+        };
+        let host = rest[..end].to_string();
+        let after = &rest[end + 1..];
+        if after.is_empty() {
+            return Ok((host, None));
+        }
+        let Some(port_str) = after.strip_prefix(':') else {
+            return Err(format!(
+                "invalid authority '{}': unexpected characters after ']'",
+                authority
+            ));
+        };
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| format!("invalid port '{}' in authority '{}'", port_str, authority))?;
+        return Ok((host, Some(port)));
+    }
+    match authority.rsplit_once(':') {
+        // Exactly one colon => host:port. Multiple colons without brackets is
+        // a bare IPv6 literal, not host:port.
+        Some((h, p)) if !h.contains(':') => {
+            let port = p
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port '{}' in authority '{}'", p, authority))?;
+            Ok((h.to_string(), Some(port)))
+        }
+        _ => Ok((authority.to_string(), None)),
+    }
+}
+
+/// Re-bracket an IPv6 literal host for use in a `host:port` connect address.
+fn host_for_addr(host: &str) -> String {
+    if host.contains(':') {
+        format!("[{}]", host)
+    } else {
+        host.to_string()
+    }
+}
+
 fn parse_ws_url(url: &str) -> Result<(bool, String, String, String), String> {
     // SEC-F6: reject ASCII control characters (CR/LF/NUL/etc.) up front so
     // handshake headers cannot be injected via the URL.
@@ -2777,15 +2973,8 @@ fn parse_ws_url(url: &str) -> Result<(bool, String, String, String), String> {
         return Err("ws_connect: the URL has no host".to_string());
     }
     let default_port = if secure { 443 } else { 80 };
-    let host_port = if authority.contains(':') {
-        authority.to_string()
-    } else {
-        format!("{}:{}", authority, default_port)
-    };
-    let host = match authority.rsplit_once(':') {
-        Some((h, _)) if !h.contains(']') => h.to_string(),
-        _ => authority.to_string(),
-    };
+    let (host, port) = split_authority(authority).map_err(|e| format!("ws_connect: {}", e))?;
+    let host_port = format!("{}:{}", host_for_addr(&host), port.unwrap_or(default_port));
     Ok((secure, host, host_port, path.to_string()))
 }
 
@@ -2812,7 +3001,7 @@ impl TlsClientOpts {
 }
 
 /// Apply one TLS client option key/value into `tls`. Returns `Ok(true)` if handled.
-fn apply_tls_opt(
+pub(crate) fn apply_tls_opt(
     key: &str,
     val: &Value,
     tls: &mut TlsClientOpts,
@@ -2903,22 +3092,49 @@ fn apply_tls_opt(
     Ok(true)
 }
 
-fn parse_tls_client_opts(opts: Option<&Value>, who: &str) -> Result<Option<TlsClientOpts>, String> {
+/// Parse `ws_connect`'s optional opts map: the TLS client options plus an
+/// optional `timeout_ms` (positive integer) bounding both the TCP connect and
+/// the opening-handshake read (`NET-07`).
+fn parse_ws_client_opts(
+    opts: Option<&Value>,
+    who: &str,
+) -> Result<(Option<TlsClientOpts>, Option<Duration>), String> {
     let Some(v) = opts else {
-        return Ok(None);
+        return Ok((None, None));
     };
     match v {
-        Value::Null => Ok(None),
+        Value::Null => Ok((None, None)),
         Value::Map(m) => {
             let guard = m.lock().unwrap();
             let mut tls = TlsClientOpts::default();
+            let mut timeout = None;
             for (k, val) in guard.iter_entries() {
                 let key = k.display();
+                if key.as_str() == "timeout_ms" {
+                    let ms = match val {
+                        Value::Int(n) => *n,
+                        other => {
+                            return Err(format!(
+                                "{}: opts['timeout_ms'] must be an int, found {}",
+                                who,
+                                type_name(other)
+                            ))
+                        }
+                    };
+                    if ms <= 0 {
+                        return Err(format!(
+                            "{}: opts['timeout_ms'] must be > 0, got {}",
+                            who, ms
+                        ));
+                    }
+                    timeout = Some(Duration::from_millis(ms as u64));
+                    continue;
+                }
                 if !apply_tls_opt(key.as_str(), val, &mut tls, who)? {
-                    return Err(format!("{}: unknown TLS option '{}'", who, key));
+                    return Err(format!("{}: unknown option '{}'", who, key));
                 }
             }
-            Ok(if tls.is_default() { None } else { Some(tls) })
+            Ok((if tls.is_default() { None } else { Some(tls) }, timeout))
         }
         other => Err(format!(
             "{} expects an opts map or null, found {}",
@@ -2929,7 +3145,7 @@ fn parse_tls_client_opts(opts: Option<&Value>, who: &str) -> Result<Option<TlsCl
 }
 
 #[cfg(feature = "tls")]
-fn build_tls_connector(
+pub(crate) fn build_tls_connector(
     opts: Option<&TlsClientOpts>,
     who: &str,
 ) -> Result<native_tls::TlsConnector, String> {
@@ -3009,9 +3225,11 @@ fn build_tls_connector(
 /// `ws_connect(url, opts?)` -> `ok(handle)`. Performs the RFC 6455 client
 /// handshake and verifies the server's accept key.
 ///
-/// Optional `opts` map supports `"ca_cert"` (path to PEM/DER root cert) and
-/// `"ca_pem"` (PEM string) while keeping OS root verification + hostname
-/// verification active by default.
+/// Optional `opts` map supports `"ca_cert"` (path to PEM/DER root cert),
+/// `"ca_pem"` (PEM string), the other TLS client options, and `"timeout_ms"`
+/// (positive int) bounding the TCP connect and the handshake read (`NET-07`;
+/// default 10 s). OS root verification + hostname verification stay active by
+/// default.
 fn n_ws_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     const WHO: &str = "ws_connect";
     if !(1..=2).contains(&args.len()) {
@@ -3022,7 +3240,8 @@ fn n_ws_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         ));
     }
     let url = want_str(&args[0], WHO)?;
-    let tls_opts = parse_tls_client_opts(args.get(1), WHO)?;
+    let (tls_opts, timeout_opt) = parse_ws_client_opts(args.get(1), WHO)?;
+    let handshake_timeout = timeout_opt.unwrap_or(CONNECT_TIMEOUT);
     let (secure, host, host_port, path) = parse_ws_url(&url)?;
     let key = ws_client_key()?;
     let conn = if secure {
@@ -3030,7 +3249,7 @@ fn n_ws_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         {
             let connector = build_tls_connector(tls_opts.as_ref(), WHO)
                 .map_err(|e| format!("ws_connect '{}': {}", url, e))?;
-            let stream = TcpStream::connect(&host_port)
+            let stream = connect_with_custom_timeout(&host_port, handshake_timeout)
                 .map_err(|e| format!("ws_connect '{}': {}", url, e))?;
             let _ = stream.set_nodelay(true);
             let tls = connector
@@ -3040,7 +3259,7 @@ fn n_ws_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         }
         #[cfg(not(feature = "tls"))]
         {
-            let _ = (host, host_port, tls_opts);
+            let _ = (host, host_port, tls_opts, handshake_timeout);
             return Err(
                 "ws_connect: wss:// needs the `tls` feature (rebuild with --features tls)"
                     .to_string(),
@@ -3048,8 +3267,8 @@ fn n_ws_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         }
     } else {
         let _ = tls_opts;
-        let stream =
-            TcpStream::connect(&host_port).map_err(|e| format!("ws_connect '{}': {}", url, e))?;
+        let stream = connect_with_custom_timeout(&host_port, handshake_timeout)
+            .map_err(|e| format!("ws_connect '{}': {}", url, e))?;
         let _ = stream.set_nodelay(true);
         Arc::new(Conn::new(stream))
     };
@@ -3063,7 +3282,11 @@ fn n_ws_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             .and_then(|_| s.flush())
             .map_err(|e| format!("ws_connect '{}': {}", url, e))?;
     }
-    let head = read_head_conn(&conn)?;
+    let head = read_head_conn(
+        &conn,
+        WHO,
+        HandshakeTimeout::Millis(handshake_timeout.as_millis() as u64),
+    )?;
     let status_line = head.lines().next().unwrap_or("");
     if !status_line.contains(" 101 ") {
         return Err(format!(
@@ -3086,31 +3309,89 @@ fn n_ws_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     ok(Value::Int(register(Sock::Ws(conn))))
 }
 
-/// `ws_accept(conn_id)` -> `ok(handle)`. Server side of the handshake on an
-/// accepted TCP connection.
+/// `ws_accept(conn_id, timeout_ms?)` -> `ok(handle)`. Server side of the
+/// handshake on an accepted TCP connection.
+///
+/// NET-07: the handshake read is bounded by a deadline — optional
+/// `timeout_ms` when given (`0` disables; negative throws), otherwise the
+/// connection's `tcp_set_timeout` value, otherwise `net.timeout_ms`
+/// (default 30 s). The connection's own read timeout is restored afterwards.
 fn n_ws_accept(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     const WHO: &str = "ws_accept";
-    arity(WHO, &args, 1)?;
+    if args.is_empty() || args.len() > 2 {
+        return Err(format!(
+            "{} expects 1 or 2 arguments (conn_id, timeout_ms?), got {}",
+            WHO,
+            args.len()
+        ));
+    }
     let id = want_int(&args[0], WHO)?;
+    let timeout = match args.get(1) {
+        None | Some(Value::Null) => HandshakeTimeout::Default,
+        Some(v) => {
+            let ms = want_int(v, WHO)?;
+            if ms < 0 {
+                return Err(format!(
+                    "{}: timeout_ms must be >= 0 (or null for the connection/default timeout), got {}",
+                    WHO, ms
+                ));
+            }
+            if ms == 0 {
+                HandshakeTimeout::Disabled
+            } else {
+                HandshakeTimeout::Millis(ms as u64)
+            }
+        }
+    };
     let conn = match lookup(id) {
         Some(Sock::Stream(c)) => c,
         Some(Sock::Ws(_)) => return Err(format!("{}: handle {} is already a WebSocket", WHO, id)),
         Some(_) => return Err(format!("{}: handle {} is not a TCP connection", WHO, id)),
         None => return Err(format!("{}: handle {} is not open", WHO, id)),
     };
-    let head = read_head_conn(&conn)?;
+    let head = read_head_conn(&conn, WHO, timeout)?;
     let mut key: Option<String> = None;
     let mut upgrade = false;
+    let mut connection_upgrade = false;
+    let mut version_ok = false;
+    let mut method_ok = false;
+    if let Some(req_line) = head.lines().next() {
+        let mut parts = req_line.split_whitespace();
+        method_ok = parts.next() == Some("GET");
+    }
     for line in head.lines().skip(1) {
         if let Some((name, value)) = line.split_once(':') {
             let n = name.trim().to_ascii_lowercase();
+            let v = value.trim();
             if n == "sec-websocket-key" {
-                key = Some(value.trim().to_string());
+                key = Some(v.to_string());
             }
-            if n == "upgrade" && value.trim().eq_ignore_ascii_case("websocket") {
+            if n == "upgrade" && v.eq_ignore_ascii_case("websocket") {
                 upgrade = true;
             }
+            if n == "connection"
+                && v.split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+            {
+                connection_upgrade = true;
+            }
+            if n == "sec-websocket-version" && v == "13" {
+                version_ok = true;
+            }
         }
+    }
+    // NET-03: RFC 6455 §4.2.1 opening-handshake validation.
+    if !method_ok {
+        return Err("ws_accept: the WebSocket opening handshake must use GET".to_string());
+    }
+    if !upgrade || !connection_upgrade {
+        return Err(
+            "ws_accept: the request must carry Upgrade: websocket and Connection: Upgrade"
+                .to_string(),
+        );
+    }
+    if !version_ok {
+        return Err("ws_accept: the request must carry Sec-WebSocket-Version: 13".to_string());
     }
     let key = key.ok_or_else(|| "ws_accept: the request has no Sec-WebSocket-Key".to_string())?;
     if !upgrade {
@@ -3134,26 +3415,68 @@ fn n_ws_accept(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
 }
 
 /// One decoded frame: (fin, opcode, payload).
+///
+/// NET-03: enforces RFC 6455 framing rules — RSV1–3 must be zero, control
+/// frames must be FIN and ≤125 bytes, length encodings must be minimal, and
+/// masking is role-aware: frames from a client to a server-accepted
+/// connection MUST be masked, frames from a server to a client MUST NOT be.
 fn read_ws_frame(conn: &Conn) -> Result<(bool, u8, Vec<u8>), String> {
     let header = read_exact_conn(conn, 2)?;
     if header.len() < 2 {
         return Err("websocket: connection closed mid-frame".to_string());
     }
     let fin = header[0] & 0x80 != 0;
+    let rsv = header[0] & 0x70;
     let opcode = header[0] & 0x0f;
     let masked = header[1] & 0x80 != 0;
     let len7 = (header[1] & 0x7f) as u64;
+    if rsv != 0 {
+        return Err(format!(
+            "websocket: non-zero RSV bits (0x{:02x}) without a negotiated extension",
+            rsv
+        ));
+    }
+    if !matches!(opcode, 0 | 1 | 2 | 8 | 9 | 10) {
+        return Err(format!("websocket: reserved opcode {}", opcode));
+    }
+    let server_side = conn.ws_server_side.load(Ordering::Relaxed);
+    if server_side && !masked {
+        return Err("websocket: client-to-server frame must be masked (RFC 6455 §5.1)".to_string());
+    }
+    if !server_side && masked {
+        return Err(
+            "websocket: server-to-client frame must not be masked (RFC 6455 §5.1)".to_string(),
+        );
+    }
+    let is_control = opcode >= 8;
+    if is_control && !fin {
+        return Err("websocket: control frames must not be fragmented (FIN=0)".to_string());
+    }
     let len = match len7 {
         126 => {
             let ext = read_exact_conn(conn, 2)?;
-            u64::from(u16::from_be_bytes([ext[0], ext[1]]))
+            let n = u64::from(u16::from_be_bytes([ext[0], ext[1]]));
+            if n < 126 {
+                return Err("websocket: non-minimal 16-bit length encoding".to_string());
+            }
+            n
         }
         127 => {
             let ext = read_exact_conn(conn, 8)?;
-            u64::from_be_bytes(ext.try_into().unwrap())
+            let n = u64::from_be_bytes(ext.try_into().unwrap());
+            if n <= 0xFFFF {
+                return Err("websocket: non-minimal 64-bit length encoding".to_string());
+            }
+            n
         }
         n => n,
     };
+    if is_control && len > 125 {
+        return Err(format!(
+            "websocket: control frame payload {} exceeds 125 bytes",
+            len
+        ));
+    }
     // WebSocket frames keep the fixed compile-time ceiling: `net.max_body` is
     // documented as the HTTP *request* body limit, and a WS peer should not
     // grow it by editing the server's INI.
@@ -3250,8 +3573,13 @@ fn n_ws_send_bytes(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
     }
 }
 
-/// `ws_recv(handle)` -> `ok(text)` / `ok(null)` at close / `err(msg)`.
+/// `ws_recv(handle)` -> `ok(text)` / `ok(bytes)` / `ok(null)` at close / `err(msg)`.
 /// Pings are answered automatically; fragments are reassembled.
+///
+/// NET-04: the reassembly state machine enforces a total-message cap (8 MiB,
+/// same as the frame cap), rejects a new data frame while a fragmented
+/// message is in progress, fails with close code 1007 on invalid UTF-8 in a
+/// text message, and echoes the peer's close status code.
 fn n_ws_recv(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     const WHO: &str = "ws_recv";
     arity(WHO, &args, 1)?;
@@ -3259,6 +3587,14 @@ fn n_ws_recv(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     let conn = ws_conn(id, WHO)?;
     let mut message: Option<Vec<u8>> = None;
     let mut opcode = 1u8;
+    let send_close = |code: u16| {
+        let mut payload = code.to_be_bytes().to_vec();
+        if let Ok(frame) = build_ws_frame(8, &payload, ws_masks_frames(&conn)) {
+            let mut s = write_half(&conn);
+            let _ = s.write_all(&frame).and_then(|_| s.flush());
+        }
+        payload.clear();
+    };
     loop {
         let (fin, op, payload) = match read_ws_frame(&conn) {
             Ok(f) => f,
@@ -3266,14 +3602,35 @@ fn n_ws_recv(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         };
         match op {
             1 | 2 => {
+                if message.is_some() {
+                    send_close(1002);
+                    return err(
+                        "websocket: new data frame while a fragmented message is in progress"
+                            .to_string(),
+                    );
+                }
+                if payload.len() > DEFAULT_BODY_BYTES {
+                    send_close(1009);
+                    return err("websocket: message exceeds the 8 MiB limit".to_string());
+                }
                 message = Some(payload);
                 opcode = op;
             }
             0 => {
                 // continuation of a fragmented message
                 match message.as_mut() {
-                    Some(m) => m.extend_from_slice(&payload),
-                    None => return err("websocket: continuation without a start frame".to_string()),
+                    Some(m) => {
+                        if m.len().saturating_add(payload.len()) > DEFAULT_BODY_BYTES {
+                            send_close(1009);
+                            return err("websocket: reassembled message exceeds the 8 MiB limit"
+                                .to_string());
+                        }
+                        m.extend_from_slice(&payload);
+                    }
+                    None => {
+                        send_close(1002);
+                        return err("websocket: continuation without a start frame".to_string());
+                    }
                 }
             }
             9 => {
@@ -3285,8 +3642,13 @@ fn n_ws_recv(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             }
             10 => continue,
             8 => {
-                // close: acknowledge and report end-of-stream
-                let ack = build_ws_frame(8, &[], ws_masks_frames(&conn))?;
+                // close: echo the peer's status code (if any) and report EOS
+                let echo: &[u8] = if payload.len() >= 2 {
+                    &payload[..2]
+                } else {
+                    &[]
+                };
+                let ack = build_ws_frame(8, echo, ws_masks_frames(&conn))?;
                 let mut s = write_half(&conn);
                 let _ = s.write_all(&ack).and_then(|_| s.flush());
                 return ok(Value::Null);
@@ -3296,7 +3658,13 @@ fn n_ws_recv(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         if fin {
             let data = message.take().unwrap_or_default();
             if opcode == 1 {
-                return ok(str_val(String::from_utf8_lossy(&data).into_owned()));
+                return match String::from_utf8(data) {
+                    Ok(text) => ok(str_val(text)),
+                    Err(_) => {
+                        send_close(1007);
+                        err("websocket: invalid UTF-8 in text message (close 1007)".to_string())
+                    }
+                };
             }
             return ok(Value::Bytes(new_acyclic_ref(data)));
         }
@@ -3796,17 +4164,22 @@ fn read_to_eof_with_deadline<S: Read>(
     who: &str,
 ) -> Result<Vec<u8>, String> {
     let cap = max_body_bytes();
+    if body.len() > cap {
+        return Err(format!("{}: body exceeds the {} byte limit", who, cap));
+    }
     let mut chunk = [0u8; 8192];
     loop {
         deadline.check(who)?;
-        if body.len() > cap {
-            return Err(format!("{}: body exceeds the {} byte limit", who, cap));
-        }
         let n = stream.read(&mut chunk).map_err(|e| io_msg(who, &e))?;
         if n == 0 {
             return Ok(body);
         }
-        body.extend_from_slice(&chunk[..n]);
+        // NET-01: check the size *after* reading and before appending, so the
+        // in-memory body never overshoots the cap by one read chunk.
+        match body.len().checked_add(n) {
+            Some(total) if total <= cap => body.extend_from_slice(&chunk[..n]),
+            _ => return Err(format!("{}: body exceeds the {} byte limit", who, cap)),
+        }
     }
 }
 
@@ -3887,7 +4260,14 @@ fn stream_exact_to_writer<S: Read, W: Write>(
     writer: &mut W,
     deadline: FetchDeadline,
     who: &str,
+    cap: u64,
 ) -> Result<u64, String> {
+    if len > cap {
+        return Err(format!(
+            "{}: body of {} bytes exceeds the {} byte download limit; raise opts['max_download_bytes'] to allow it",
+            who, len, cap
+        ));
+    }
     let mut written: u64 = 0;
     if !leftover.is_empty() {
         let take = (leftover.len() as u64).min(len) as usize;
@@ -3907,6 +4287,12 @@ fn stream_exact_to_writer<S: Read, W: Write>(
                 who, written, len
             ));
         }
+        if written.checked_add(n as u64).is_none_or(|t| t > cap) {
+            return Err(format!(
+                "{}: body exceeds the {} byte download limit; raise opts['max_download_bytes'] to allow it",
+                who, cap
+            ));
+        }
         writer
             .write_all(&buf[..n])
             .map_err(|e| format!("{}: write failed: {}", who, e))?;
@@ -3921,9 +4307,16 @@ fn stream_to_eof_writer<S: Read, W: Write>(
     writer: &mut W,
     deadline: FetchDeadline,
     who: &str,
+    cap: u64,
 ) -> Result<u64, String> {
     let mut written: u64 = 0;
     if !leftover.is_empty() {
+        if leftover.len() as u64 > cap {
+            return Err(format!(
+                "{}: body exceeds the {} byte download limit; raise opts['max_download_bytes'] to allow it",
+                who, cap
+            ));
+        }
         writer
             .write_all(leftover)
             .map_err(|e| format!("{}: write failed: {}", who, e))?;
@@ -3935,6 +4328,12 @@ fn stream_to_eof_writer<S: Read, W: Write>(
         let n = stream.read(&mut buf).map_err(|e| io_msg(who, &e))?;
         if n == 0 {
             return Ok(written);
+        }
+        if written.checked_add(n as u64).is_none_or(|t| t > cap) {
+            return Err(format!(
+                "{}: body exceeds the {} byte download limit; raise opts['max_download_bytes'] to allow it",
+                who, cap
+            ));
         }
         writer
             .write_all(&buf[..n])
@@ -3949,6 +4348,7 @@ fn stream_chunked_to_writer<S: Read, W: Write>(
     writer: &mut W,
     deadline: FetchDeadline,
     who: &str,
+    cap: u64,
 ) -> Result<u64, String> {
     let mut reader = ChunkReader {
         stream,
@@ -3970,6 +4370,13 @@ fn stream_chunked_to_writer<S: Read, W: Write>(
             while !reader.line()?.is_empty() {}
             return Ok(total);
         }
+        // Reject an over-limit chunk before writing any of its bytes.
+        if total.checked_add(rem as u64).is_none_or(|t| t > cap) {
+            return Err(format!(
+                "{}: body exceeds the {} byte download limit; raise opts['max_download_bytes'] to allow it",
+                who, cap
+            ));
+        }
         while rem > 0 {
             if reader.pos >= reader.buf.len() {
                 reader.buf.clear();
@@ -3978,6 +4385,12 @@ fn stream_chunked_to_writer<S: Read, W: Write>(
             }
             let avail = reader.buf.len() - reader.pos;
             let take = avail.min(rem);
+            if total.checked_add(take as u64).is_none_or(|t| t > cap) {
+                return Err(format!(
+                    "{}: body exceeds the {} byte download limit; raise opts['max_download_bytes'] to allow it",
+                    who, cap
+                ));
+            }
             writer
                 .write_all(&reader.buf[reader.pos..reader.pos + take])
                 .map_err(|e| format!("{}: write failed: {}", who, e))?;
@@ -4272,6 +4685,8 @@ fn read_request_with_buf(
     const WHO: &str = "http_read_request";
     // A-16: bound the header phase unless the program set its own timeout.
     ensure_io_timeout_cached(&*stream, timeout_cached)?;
+    // NET-06: one absolute deadline covers head + body (slowloris guard).
+    let request_dl = request_deadline(timeout_cached);
     if buf.capacity() < CONN_BUF_INIT_CAP {
         buf.reserve(CONN_BUF_INIT_CAP - buf.capacity());
     }
@@ -4287,6 +4702,7 @@ fn read_request_with_buf(
                 WHO, MAX_HEAD_BYTES
             ));
         }
+        deadline_exceeded(WHO, request_dl)?;
         scan_from = buf.len().saturating_sub(3);
         let room = (MAX_HEAD_BYTES + 1 - buf.len()).min(chunk.len());
         let n = {
@@ -4304,6 +4720,7 @@ fn read_request_with_buf(
                 io_msg(WHO, &e)
             }
         })?;
+        deadline_exceeded(WHO, request_dl)?;
         if n == 0 {
             return Err(if buf.is_empty() {
                 format!("{}: connection closed before any data", WHO)
@@ -4340,6 +4757,7 @@ fn read_request_with_buf(
     let mut hdr_entries: Vec<(MapKey, Value)> = Vec::with_capacity(12);
     let mut cursor = 0usize;
     let mut is_chunked = false;
+    let mut te_seen = false;
     let mut content_len_seen = false;
     let mut content_len_parsed: Option<usize> = None;
     let mut content_len_bad: Option<String> = None;
@@ -4360,7 +4778,19 @@ fn read_request_with_buf(
             let val_trimmed = raw_value.trim();
             let key_str = header_lower_interned(trimmed_name);
             let kname = key_str.as_str();
-            if kname == "transfer-encoding" && contains_ascii_ignore_case(val_trimmed, "chunked") {
+            // NET-06: duplicate Transfer-Encoding is a request-smuggling
+            // primitive; reject it and any coding other than `chunked`.
+            if kname == "transfer-encoding" {
+                if te_seen {
+                    return Err(format!("{}: duplicate transfer-encoding header", WHO));
+                }
+                te_seen = true;
+                if !val_trimmed.eq_ignore_ascii_case("chunked") {
+                    return Err(format!(
+                        "{}: unsupported transfer-encoding '{}' (only chunked is accepted)",
+                        WHO, val_trimmed
+                    ));
+                }
                 is_chunked = true;
             }
             if let Some((_, existing)) = hdr_entries
@@ -4440,6 +4870,7 @@ fn read_request_with_buf(
             let copy_now = leftover.len().min(len);
             body.extend_from_slice(&leftover[..copy_now]);
             while body.len() < len {
+                deadline_exceeded(WHO, request_dl)?;
                 let n = stream.read(&mut chunk).map_err(|e| io_msg(WHO, &e))?;
                 if n == 0 {
                     return Err(format!(
@@ -4449,6 +4880,7 @@ fn read_request_with_buf(
                         len
                     ));
                 }
+                deadline_exceeded(WHO, request_dl)?;
                 let need = len - body.len();
                 body.extend_from_slice(&chunk[..n.min(need)]);
             }
@@ -4569,6 +5001,8 @@ fn n_http_write_response(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, St
         return Err(format!("{}: status {} is out of range", WHO, status));
     }
     let stream = get_stream(id, WHO)?;
+    // NET-08: a new response on this connection starts a fresh chunk stream.
+    stream.chunked_terminated.store(false, Ordering::Release);
 
     let mut buf_guard = BufGuard::take(&stream.write_buf);
     let out = &mut buf_guard.buf;
@@ -4734,6 +5168,28 @@ fn n_http_write_response(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, St
     }
 }
 
+/// NET-08: encode one HTTP/1.1 chunked-transfer frame. Rejects a payload above
+/// `max_chunk` bytes and emits the terminating `0\r\n\r\n` when `is_final`.
+fn encode_chunk_frame(payload: &[u8], is_final: bool, max_chunk: usize) -> Result<Vec<u8>, String> {
+    if payload.len() > max_chunk {
+        return Err(format!(
+            "http_write_response_chunk: chunk payload of {} bytes exceeds the {} byte limit",
+            payload.len(),
+            max_chunk
+        ));
+    }
+    let mut out = Vec::with_capacity(payload.len() + 24);
+    if !payload.is_empty() {
+        out.extend_from_slice(format!("{:x}\r\n", payload.len()).as_bytes());
+        out.extend_from_slice(payload);
+        out.extend_from_slice(b"\r\n");
+    }
+    if is_final {
+        out.extend_from_slice(b"0\r\n\r\n");
+    }
+    Ok(out)
+}
+
 /// `http_write_response_chunk(conn, bytes, final: bool)` -> `ok(bytes_written)`.
 ///
 /// Emits HTTP/1.1 chunked transfer framing (`<hex-len>\r\n<payload>\r\n`, and
@@ -4741,6 +5197,10 @@ fn n_http_write_response(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, St
 /// status, map("transfer-encoding", "chunked"), null, keep_alive)` or the
 /// `http_stream` / `stream_response` helpers in `stdlib/http.matrix` and
 /// `stdlib/web.matrix`.
+///
+/// NET-08: per-connection state rejects any write after the terminating chunk
+/// (so trailing bytes cannot corrupt a keep-alive connection or split a
+/// response), and a single chunk payload is capped at `max_body_bytes()`.
 fn n_http_write_response_chunk(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     const WHO: &str = "http_write_response_chunk";
     arity(WHO, &args, 3)?;
@@ -4768,21 +5228,27 @@ fn n_http_write_response_chunk(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Val
         }
     };
     let stream = get_stream(id, WHO)?;
-    let mut out = Vec::with_capacity(payload.len() + 24);
-    if !payload.is_empty() {
-        out.extend_from_slice(format!("{:x}\r\n", payload.len()).as_bytes());
-        out.extend_from_slice(&payload);
-        out.extend_from_slice(b"\r\n");
+    if stream.chunked_terminated.load(Ordering::Acquire) {
+        return err(format!(
+            "{}: cannot write after the terminating chunk; the chunked response is already complete",
+            WHO
+        ));
     }
-    if is_final {
-        out.extend_from_slice(b"0\r\n\r\n");
-    }
+    let out = match encode_chunk_frame(&payload, is_final, max_body_bytes()) {
+        Ok(out) => out,
+        Err(msg) => return err(msg),
+    };
     if out.is_empty() {
         return ok(Value::Int(0));
     }
     let mut s = stream.stream.lock().unwrap();
     match s.write_all(&out).and_then(|_| s.flush()) {
-        Ok(()) => ok(Value::Int(out.len() as i64)),
+        Ok(()) => {
+            if is_final {
+                stream.chunked_terminated.store(true, Ordering::Release);
+            }
+            ok(Value::Int(out.len() as i64))
+        }
         Err(e) => err(io_msg(WHO, &e)),
     }
 }
@@ -4797,8 +5263,11 @@ fn n_http_write_response_chunk(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Val
 /// Optional `opts` map supports `"follow_redirects"` (bool, default `true`),
 /// `"max_redirects"` (int, 0..=20, default 10), `"ca_cert"` (path to PEM/DER
 /// root cert), `"ca_pem"` (PEM string), `"timeout_ms"` (int > 0),
-/// `"unix_socket"` (path to Unix domain socket for `http://` URLs), and
-/// `"out_file"` (file path to stream response body to disk).
+/// `"unix_socket"` (path to Unix domain socket for `http://` URLs),
+/// `"out_file"` (file path to stream response body to disk), and
+/// `"max_download_bytes"` (int > 0, upper bound for an `out_file` download,
+/// default 1 GiB; the in-memory `net.max_body` limit still applies when
+/// `out_file` is not used).
 pub(crate) fn n_http_fetch(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     const WHO: &str = "http_fetch";
     if !(2..=5).contains(&args.len()) {
@@ -4881,6 +5350,7 @@ struct HttpFetchOpts {
     timeout_ms: Option<u64>,
     unix_socket: Option<String>,
     out_file: Option<String>,
+    max_download_bytes: u64,
 }
 
 fn parse_http_fetch_opts(opts: Option<&Value>, who: &str) -> Result<HttpFetchOpts, String> {
@@ -4891,6 +5361,7 @@ fn parse_http_fetch_opts(opts: Option<&Value>, who: &str) -> Result<HttpFetchOpt
             timeout_ms: None,
             unix_socket: None,
             out_file: None,
+            max_download_bytes: DEFAULT_MAX_DOWNLOAD_BYTES,
         });
     };
     match v {
@@ -4900,6 +5371,7 @@ fn parse_http_fetch_opts(opts: Option<&Value>, who: &str) -> Result<HttpFetchOpt
             timeout_ms: None,
             unix_socket: None,
             out_file: None,
+            max_download_bytes: DEFAULT_MAX_DOWNLOAD_BYTES,
         }),
         Value::Map(m) => {
             let guard = m.lock().unwrap();
@@ -4909,6 +5381,7 @@ fn parse_http_fetch_opts(opts: Option<&Value>, who: &str) -> Result<HttpFetchOpt
             let mut timeout_ms: Option<u64> = None;
             let mut unix_socket: Option<String> = None;
             let mut out_file: Option<String> = None;
+            let mut max_download_bytes: u64 = DEFAULT_MAX_DOWNLOAD_BYTES;
             for (k, val) in guard.iter_entries() {
                 let key = k.display();
                 if apply_tls_opt(key.as_str(), val, &mut tls_opts, who)? {
@@ -4993,6 +5466,25 @@ fn parse_http_fetch_opts(opts: Option<&Value>, who: &str) -> Result<HttpFetchOpt
                             ))
                         }
                     },
+                    "max_download_bytes" => match val {
+                        Value::Null => {}
+                        Value::Int(n) if *n > 0 && (*n as u64) <= MAX_DOWNLOAD_BYTES_CEILING => {
+                            max_download_bytes = *n as u64;
+                        }
+                        Value::Int(n) => {
+                            return Err(format!(
+                                "{}: opts['max_download_bytes'] must be between 1 and {}, got {}",
+                                who, MAX_DOWNLOAD_BYTES_CEILING, n
+                            ))
+                        }
+                        other => {
+                            return Err(format!(
+                                "{}: opts['max_download_bytes'] must be an int, found {}",
+                                who,
+                                type_name(other)
+                            ))
+                        }
+                    },
                     other => {
                         return Err(format!("{}: unknown option '{}'", who, other));
                     }
@@ -5014,6 +5506,7 @@ fn parse_http_fetch_opts(opts: Option<&Value>, who: &str) -> Result<HttpFetchOpt
                 timeout_ms,
                 unix_socket,
                 out_file,
+                max_download_bytes,
             })
         }
         other => Err(format!(
@@ -5114,6 +5607,7 @@ fn fetch_with_opts_redirects(
             opts.unix_socket.as_deref(),
             opts.out_file.as_deref(),
             suppress_out_file_on_redirect,
+            opts.max_download_bytes,
             deadline,
         )?;
         let is_redirect = matches!(fetched.status, 301 | 302 | 303 | 307 | 308);
@@ -5168,6 +5662,7 @@ pub(crate) fn fetch_bytes_redirects(
         timeout_ms: None,
         unix_socket: None,
         out_file: None,
+        max_download_bytes: DEFAULT_MAX_DOWNLOAD_BYTES,
     };
     let fetched = fetch_with_opts_redirects(method, url, headers, body, &opts)?;
     Ok((fetched.status, fetched.headers, fetched.body_bytes))
@@ -5190,6 +5685,7 @@ pub(crate) fn fetch_bytes_once(
         None,
         None,
         false,
+        DEFAULT_MAX_DOWNLOAD_BYTES,
         FetchDeadline::none(),
     )?;
     Ok((fetched.status, fetched.headers, fetched.body_bytes))
@@ -5205,6 +5701,7 @@ fn fetch_once_ext(
     unix_socket: Option<&str>,
     out_file: Option<&str>,
     skip_out_file_on_redirect: bool,
+    max_download_bytes: u64,
     deadline: FetchDeadline,
 ) -> Result<FetchOutput, String> {
     const WHO: &str = "http_fetch";
@@ -5241,18 +5738,16 @@ fn fetch_once_ext(
         ));
     }
     let default_port = if secure { 443 } else { 80 };
-    let addr = if authority.contains(':') && !authority.ends_with(']') {
-        authority.to_string()
-    } else {
-        format!("{}:{}", authority, default_port)
-    };
+    let (bare_host, port) = split_authority(authority).map_err(|e| format!("{}: {}", WHO, e))?;
+    let addr = format!(
+        "{}:{}",
+        host_for_addr(&bare_host),
+        port.unwrap_or(default_port)
+    );
 
     // The TLS handshake needs the bare host name (SNI), not host:port.
     #[allow(unused_variables)]
-    let host = match authority.rsplit_once(':') {
-        Some((h, _)) if !h.contains(']') => h,
-        _ => authority,
-    };
+    let host = bare_host.as_str();
 
     // Transports are boxed behind one Read+Write surface so the request
     // framing below is written once. I/O timeouts are set on the underlying
@@ -5371,22 +5866,81 @@ fn fetch_once_ext(
     if let Some(path) = out_file {
         let no_body =
             method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status);
+        // NET-01: streaming downloads bypass `max_body_bytes()` (they are meant
+        // for large files), so enforce an explicit byte cap here — both on the
+        // declared Content-Length (before creating/truncating the file) and on
+        // every byte actually streamed. On failure the partial file is removed.
+        if !no_body {
+            if let Some(len) = head.header("content-length") {
+                if let Ok(declared) = len.parse::<u64>() {
+                    if declared > max_download_bytes {
+                        return Err(format!(
+                            "{}: download of {} bytes exceeds the {} byte limit; raise opts['max_download_bytes'] to allow it",
+                            WHO, declared, max_download_bytes
+                        ));
+                    }
+                }
+            }
+        }
         let mut file = std::fs::File::create(path)
             .map_err(|e| format!("{}: cannot create '{}': {}", WHO, path, e))?;
-        let written = if no_body {
-            0
-        } else if head
+        let is_chunked = head
             .header("transfer-encoding")
-            .is_some_and(|te| te.to_ascii_lowercase().contains("chunked"))
-        {
-            stream_chunked_to_writer(&mut *stream, head.leftover, &mut file, deadline, WHO)?
-        } else if let Some(len) = head.header("content-length") {
-            let len = len
-                .parse::<u64>()
-                .map_err(|_| format!("{}: bad content-length '{}'", WHO, len))?;
-            stream_exact_to_writer(&mut *stream, &head.leftover, len, &mut file, deadline, WHO)?
+            .is_some_and(|te| te.to_ascii_lowercase().contains("chunked"));
+        let declared_len = if no_body || is_chunked {
+            None
         } else {
-            stream_to_eof_writer(&mut *stream, &head.leftover, &mut file, deadline, WHO)?
+            match head.header("content-length") {
+                Some(len) => Some(
+                    len.parse::<u64>()
+                        .map_err(|_| format!("{}: bad content-length '{}'", WHO, len))?,
+                ),
+                None => None,
+            }
+        };
+        let leftover = head.leftover;
+        let written_res: Result<u64, String> = if no_body {
+            Ok(0)
+        } else if is_chunked {
+            stream_chunked_to_writer(
+                &mut *stream,
+                leftover,
+                &mut file,
+                deadline,
+                WHO,
+                max_download_bytes,
+            )
+        } else if let Some(len) = declared_len {
+            stream_exact_to_writer(
+                &mut *stream,
+                &leftover,
+                len,
+                &mut file,
+                deadline,
+                WHO,
+                max_download_bytes,
+            )
+        } else {
+            stream_to_eof_writer(
+                &mut *stream,
+                &leftover,
+                &mut file,
+                deadline,
+                WHO,
+                max_download_bytes,
+            )
+        };
+        let written = match written_res {
+            Ok(w) => w,
+            Err(e) => {
+                // Close the handle first so the partial file can be removed on
+                // every platform, then remove it: a failed or over-limit
+                // download must not leave a truncated file behind.
+                #[allow(clippy::drop_non_drop)]
+                drop(file);
+                let _ = std::fs::remove_file(path);
+                return Err(e);
+            }
         };
         file.flush()
             .map_err(|e| format!("{}: flush '{}' failed: {}", WHO, path, e))?;
@@ -5904,6 +6458,8 @@ fn n_http_respond_json(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, Stri
         return Err(format!("{}: status {} is out of range", WHO, status));
     }
     let stream = get_stream(id, WHO)?;
+    // NET-08: a new response on this connection starts a fresh chunk stream.
+    stream.chunked_terminated.store(false, Ordering::Release);
 
     thread_local! {
         static TL_JSON_BODY: std::cell::RefCell<Vec<u8>> =
@@ -7047,6 +7603,7 @@ mod http_reactor {
 
         hdr_scratch.clear();
         let mut is_chunked = false;
+        let mut te_seen = false;
         let mut content_len_seen = false;
         let mut content_len: usize = 0;
         let mut req_keep_alive = !ver_is_10;
@@ -7090,9 +7647,15 @@ mod http_reactor {
                     Err(_) => return ParseOutcome::Err400("bad content-length"),
                 }
             } else if ks == "transfer-encoding" {
-                if contains_ascii_ignore_case(val_t, "chunked") {
-                    is_chunked = true;
+                // NET-06: reject duplicate Transfer-Encoding and non-chunked codings.
+                if te_seen {
+                    return ParseOutcome::Err400("duplicate transfer-encoding");
                 }
+                te_seen = true;
+                if !val_t.eq_ignore_ascii_case("chunked") {
+                    return ParseOutcome::Err400("unsupported transfer-encoding");
+                }
+                is_chunked = true;
             } else if ks == "connection" {
                 if contains_ascii_ignore_case(val_t, "close") {
                     req_keep_alive = false;
@@ -8544,8 +9107,15 @@ mod http_reactor {
                         let mut served_init = 0usize;
                         let mut rpos_init = 0usize;
                         let mut closing_init = false;
+                        let rbuf_cap = reactor_rbuf_cap(opts.max_body_bytes);
+                        if pre_read_len > 0
+                            && !rbuf_append_capped(&mut rb, &tmp_read[..pre_read_len], rbuf_cap)
+                        {
+                            // Unreachable with the 16 KiB stack buffer and the
+                            // >= 65 KiB cap, but never exceed the cap.
+                            pre_read_len = 0;
+                        }
                         if pre_read_len > 0 {
-                            rb.extend_from_slice(&tmp_read[..pre_read_len]);
                             // Drain any already-complete requests immediately!
                             let max_batch = if opts.pipelining {
                                 opts.max_pipeline
@@ -8761,16 +9331,20 @@ mod http_reactor {
                             };
                             if rn > 0 {
                                 let rn_u = rn as usize;
-                                if conn.rbuf.is_empty() {
-                                    conn.req_start_ms = now;
-                                }
-                                conn.rbuf.extend_from_slice(&tmp_read[..rn_u]);
-                                conn.last_active_ms = now;
-                                if conn.rbuf.len() > opts.max_body_bytes + MAX_HEAD_BYTES + 1024 {
+                                let was_empty = conn.rbuf.is_empty();
+                                if !rbuf_append_capped(
+                                    &mut conn.rbuf,
+                                    &tmp_read[..rn_u],
+                                    reactor_rbuf_cap(opts.max_body_bytes),
+                                ) {
                                     write_error_413(&mut conn.wbuf, opts.max_body_bytes);
                                     conn.closing = true;
                                     break;
                                 }
+                                if was_empty {
+                                    conn.req_start_ms = now;
+                                }
+                                conn.last_active_ms = now;
                                 // Level-triggered epoll: a short read (< 16 KiB) means
                                 // the kernel recv queue is already drained — avoid a
                                 // redundant `recv` -> `EAGAIN` syscall on every request.
@@ -9195,16 +9769,20 @@ mod http_reactor {
                                     break;
                                 }
                                 Ok(n) => {
-                                    if c.rbuf.is_empty() {
-                                        c.req_start_ms = now;
-                                    }
-                                    c.rbuf.extend_from_slice(&tmp_read[..n]);
-                                    c.last_active_ms = now;
-                                    if c.rbuf.len() > opts.max_body_bytes + MAX_HEAD_BYTES + 1024 {
+                                    let was_empty = c.rbuf.is_empty();
+                                    if !rbuf_append_capped(
+                                        &mut c.rbuf,
+                                        &tmp_read[..n],
+                                        reactor_rbuf_cap(opts.max_body_bytes),
+                                    ) {
                                         write_error_413(&mut c.wbuf, opts.max_body_bytes);
                                         c.closing = true;
                                         break;
                                     }
+                                    if was_empty {
+                                        c.req_start_ms = now;
+                                    }
+                                    c.last_active_ms = now;
                                 }
                                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                                 Err(_) => {
@@ -9465,6 +10043,749 @@ mod http_reactor {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod yamring_rt {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use crate::value::IoBufData;
+
+    #[allow(dead_code)]
+    pub const SYS_CLOSE: usize = 7;
+    #[allow(dead_code)]
+    pub const SYS_YAMRING_SETUP: usize = 132;
+    #[allow(dead_code)]
+    pub const SYS_YAMRING_ENTER: usize = 133;
+    #[allow(dead_code)]
+    pub const SYS_YAMRING_CTL: usize = 134;
+    #[allow(dead_code)]
+    pub const SYS_SENDFILE: usize = 135;
+
+    pub const OP_NOP: u8 = 0;
+    pub const OP_RECV: u8 = 2;
+    pub const OP_SEND: u8 = 3;
+    pub const OP_POLL_ADD: u8 = 7;
+
+    #[allow(dead_code)]
+    pub const ENTER_GETEVENTS: u32 = 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct YamRingSqe {
+        pub opcode: u8,
+        pub flags: u8,
+        pub buf_index: u16,
+        pub fd: i32,
+        pub addr: u64,
+        pub addr2: u64,
+        pub len: u32,
+        pub rw_flags: u32,
+        pub user_data: u64,
+        pub pad: [u8; 16],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct YamRingCqe {
+        pub user_data: u64,
+        pub res: i32,
+        pub flags: u32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    pub struct YamRingSharedHdr {
+        pub sq_head: AtomicU32,
+        pub sq_tail: AtomicU32,
+        pub sq_mask: u32,
+        pub sq_entries: u32,
+        pub cq_head: AtomicU32,
+        pub cq_tail: AtomicU32,
+        pub cq_mask: u32,
+        pub cq_entries: u32,
+        pub dropped: u32,
+        pub flags: u32,
+        pub total_submitted: u64,
+        pub total_completed: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    #[allow(dead_code)]
+    pub struct YamRingParams {
+        pub sq_entries: u32,
+        pub cq_entries: u32,
+        pub flags: u32,
+        pub ring_pages: u32,
+        pub ring_user_addr: u64,
+        pub sqes_offset: u64,
+        pub cqes_offset: u64,
+        pub sq_size: u64,
+        pub cq_size: u64,
+    }
+
+    struct PendingIoBuf {
+        user_data: u64,
+        #[allow(dead_code)]
+        is_recv: bool,
+        buf: Arc<IoBufData>,
+    }
+
+    struct HostSqOp {
+        sqe: YamRingSqe,
+        sock_id: Option<i64>,
+    }
+
+    struct RingInstance {
+        kernel_fd: i32,
+        #[allow(dead_code)]
+        params: YamRingParams,
+        pending_bufs: Vec<PendingIoBuf>,
+        staged_sqes: Vec<YamRingSqe>,
+        host_sq: Vec<HostSqOp>,
+        host_cq: VecDeque<YamRingCqe>,
+    }
+
+    fn rings() -> &'static Mutex<HashMap<i64, Arc<Mutex<RingInstance>>>> {
+        static RINGS: OnceLock<Mutex<HashMap<i64, Arc<Mutex<RingInstance>>>>> = OnceLock::new();
+        RINGS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    static NEXT_RING_ID: AtomicI64 = AtomicI64::new(1);
+
+    #[allow(dead_code)]
+    pub(crate) fn is_yamos_kernel() -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            static IS_YAMOS: OnceLock<bool> = OnceLock::new();
+            *IS_YAMOS.get_or_init(|| {
+                std::fs::read_to_string("/proc/version")
+                    .map(|s| s.contains("YamKernel") || s.contains("YamOS"))
+                    .unwrap_or(false)
+            })
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            false
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[inline]
+    fn raw_syscall4(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
+        let mut ret: isize;
+        // SAFETY: Caller verified `is_yamos_kernel()` and passed valid YamOS syscall arguments.
+        unsafe {
+            core::arch::asm!(
+                "syscall",
+                inlateout("rax") nr as isize => ret,
+                in("rdi") a1,
+                in("rsi") a2,
+                in("rdx") a3,
+                in("r10") a4,
+                lateout("rcx") _,
+                lateout("r11") _,
+                options(nostack),
+            );
+        }
+        ret
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[inline]
+    fn raw_syscall1(nr: usize, a1: usize) -> isize {
+        raw_syscall4(nr, a1, 0, 0, 0)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn yamos_sendfile(out_fd: i32, in_fd: i32, len: usize) -> isize {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            if is_yamos_kernel() && out_fd >= 0 && in_fd >= 0 {
+                return raw_syscall4(SYS_SENDFILE, out_fd as usize, in_fd as usize, 0, len);
+            }
+        }
+        let _ = (out_fd, in_fd, len);
+        -1
+    }
+
+    fn resolve_fd_or_sock(handle_or_fd: i64) -> (i32, Option<i64>) {
+        #[cfg(unix)]
+        if let Some(fd) = super::raw_fd_of(handle_or_fd) {
+            return (fd, Some(handle_or_fd));
+        }
+        #[cfg(windows)]
+        if let Some(fd) = super::raw_fd_of(handle_or_fd) {
+            return (fd as i32, Some(handle_or_fd));
+        }
+        (handle_or_fd as i32, None)
+    }
+
+    pub fn open_ring(entries: u32) -> Result<i64, String> {
+        let cap = entries.clamp(8, 4096).next_power_of_two();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if is_yamos_kernel() {
+            let mut params = YamRingParams {
+                sq_entries: cap,
+                cq_entries: cap.saturating_mul(2),
+                ..Default::default()
+            };
+            let fd = raw_syscall4(
+                SYS_YAMRING_SETUP,
+                cap as usize,
+                (&mut params as *mut YamRingParams) as usize,
+                0,
+                0,
+            );
+            if fd < 0 {
+                return Err(format!("yamring_open failed with errno {}", -fd));
+            }
+            let id = NEXT_RING_ID.fetch_add(1, Ordering::Relaxed);
+            let inst = Arc::new(Mutex::new(RingInstance {
+                kernel_fd: fd as i32,
+                params,
+                pending_bufs: Vec::new(),
+                staged_sqes: Vec::with_capacity(cap as usize),
+                host_sq: Vec::new(),
+                host_cq: VecDeque::new(),
+            }));
+            rings().lock().unwrap().insert(id, inst);
+            return Ok(id);
+        }
+
+        let id = NEXT_RING_ID.fetch_add(1, Ordering::Relaxed);
+        let inst = Arc::new(Mutex::new(RingInstance {
+            kernel_fd: -1,
+            params: YamRingParams {
+                sq_entries: cap,
+                cq_entries: cap.saturating_mul(2),
+                ..Default::default()
+            },
+            pending_bufs: Vec::new(),
+            staged_sqes: Vec::with_capacity(cap as usize),
+            host_sq: Vec::with_capacity(cap as usize),
+            host_cq: VecDeque::with_capacity(cap as usize * 2),
+        }));
+        rings().lock().unwrap().insert(id, inst);
+        Ok(id)
+    }
+
+    fn get_ring(id: i64, who: &str) -> Result<Arc<Mutex<RingInstance>>, String> {
+        rings()
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| format!("{}: ring {} is not open", who, id))
+    }
+
+    pub fn submit_poll(
+        ring_id: i64,
+        handle_or_fd: i64,
+        events: u32,
+        user_data: u64,
+    ) -> Result<(), String> {
+        let ring = get_ring(ring_id, "yamring_submit_poll")?;
+        let (fd, sock_id) = resolve_fd_or_sock(handle_or_fd);
+        if fd < 0 {
+            return Err("yamring_submit_poll: invalid descriptor".into());
+        }
+        let sqe = YamRingSqe {
+            opcode: OP_POLL_ADD,
+            fd,
+            rw_flags: if events == 0 { 1 } else { events },
+            user_data,
+            ..Default::default()
+        };
+        let mut g = ring.lock().unwrap();
+        if g.kernel_fd >= 0 {
+            g.staged_sqes.push(sqe);
+        } else {
+            g.host_sq.push(HostSqOp { sqe, sock_id });
+        }
+        Ok(())
+    }
+
+    pub fn submit_send_iobuf(
+        ring_id: i64,
+        handle_or_fd: i64,
+        buf: Arc<IoBufData>,
+        user_data: u64,
+    ) -> Result<(), String> {
+        let ring = get_ring(ring_id, "yamring_submit_send_iobuf")?;
+        let (fd, sock_id) = resolve_fd_or_sock(handle_or_fd);
+        if fd < 0 {
+            return Err("yamring_submit_send_iobuf: invalid descriptor".into());
+        }
+        let (addr, len) = {
+            let guard = buf.inner.lock().unwrap();
+            let ptr = guard.slab.as_slice().as_ptr() as u64;
+            (ptr, guard.len.min(u32::MAX as usize) as u32)
+        };
+        let sqe = YamRingSqe {
+            opcode: OP_SEND,
+            fd,
+            addr,
+            len,
+            user_data,
+            ..Default::default()
+        };
+        let mut g = ring.lock().unwrap();
+        g.pending_bufs.push(PendingIoBuf {
+            user_data,
+            is_recv: false,
+            buf,
+        });
+        if g.kernel_fd >= 0 {
+            g.staged_sqes.push(sqe);
+        } else {
+            g.host_sq.push(HostSqOp { sqe, sock_id });
+        }
+        Ok(())
+    }
+
+    pub fn submit_recv_iobuf(
+        ring_id: i64,
+        handle_or_fd: i64,
+        buf: Arc<IoBufData>,
+        max_len: usize,
+        user_data: u64,
+    ) -> Result<(), String> {
+        let ring = get_ring(ring_id, "yamring_submit_recv_iobuf")?;
+        let (fd, sock_id) = resolve_fd_or_sock(handle_or_fd);
+        if fd < 0 {
+            return Err("yamring_submit_recv_iobuf: invalid descriptor".into());
+        }
+        let (addr, cap) = {
+            let mut guard = buf.inner.lock().unwrap();
+            let cap = guard.slab.capacity().min(max_len).min(u32::MAX as usize);
+            let ptr = guard.slab.as_mut_slice().as_mut_ptr() as u64;
+            (ptr, cap as u32)
+        };
+        let sqe = YamRingSqe {
+            opcode: OP_RECV,
+            fd,
+            addr,
+            len: cap,
+            user_data,
+            ..Default::default()
+        };
+        let mut g = ring.lock().unwrap();
+        g.pending_bufs.push(PendingIoBuf {
+            user_data,
+            is_recv: true,
+            buf,
+        });
+        if g.kernel_fd >= 0 {
+            g.staged_sqes.push(sqe);
+        } else {
+            g.host_sq.push(HostSqOp { sqe, sock_id });
+        }
+        Ok(())
+    }
+
+    pub fn enter_ring(ring_id: i64, to_submit: u32, _min_complete: u32) -> Result<i64, String> {
+        let ring = get_ring(ring_id, "yamring_enter")?;
+        let mut g = ring.lock().unwrap();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if g.kernel_fd >= 0 && g.params.ring_user_addr != 0 {
+            let hdr_ptr = g.params.ring_user_addr as *mut YamRingSharedHdr;
+            let sqes_ptr = (g.params.ring_user_addr + g.params.sqes_offset) as *mut YamRingSqe;
+            let mut pushed = 0u32;
+            let staged = std::mem::take(&mut g.staged_sqes);
+            let max_push = if to_submit == 0 {
+                staged.len()
+            } else {
+                staged.len().min(to_submit as usize)
+            };
+            // SAFETY: `ring_user_addr` points to the active kernel-mapped shared YamRing region.
+            let (sq_mask, sq_entries) = unsafe { ((*hdr_ptr).sq_mask, (*hdr_ptr).sq_entries) };
+            for (idx, sqe) in staged.into_iter().enumerate() {
+                if idx >= max_push {
+                    g.staged_sqes.push(sqe);
+                    continue;
+                }
+                // SAFETY: `hdr_ptr` and `sqes_ptr` are within the mapped ring sized by `sq_entries`.
+                let pushed_ok = unsafe {
+                    let head = (*hdr_ptr).sq_head.load(Ordering::Acquire);
+                    let tail = (*hdr_ptr).sq_tail.load(Ordering::Relaxed);
+                    if tail.wrapping_sub(head) < sq_entries {
+                        let slot = (tail & sq_mask) as usize;
+                        sqes_ptr.add(slot).write(sqe);
+                        (*hdr_ptr)
+                            .sq_tail
+                            .store(tail.wrapping_add(1), Ordering::Release);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if pushed_ok {
+                    pushed += 1;
+                } else {
+                    g.staged_sqes.push(sqe);
+                }
+            }
+            let flags = if _min_complete > 0 {
+                ENTER_GETEVENTS
+            } else {
+                0
+            };
+            let rc = raw_syscall4(
+                SYS_YAMRING_ENTER,
+                g.kernel_fd as usize,
+                pushed as usize,
+                _min_complete as usize,
+                flags as usize,
+            );
+            if rc < 0 {
+                return Err(format!("yamring_enter failed with errno {}", -rc));
+            }
+            return Ok(rc as i64);
+        }
+
+        // Portable host fallback: run staged operations directly on host sockets
+        let take_n = if to_submit == 0 {
+            g.host_sq.len()
+        } else {
+            g.host_sq.len().min(to_submit as usize)
+        };
+        let ops: Vec<HostSqOp> = g.host_sq.drain(..take_n).collect();
+        let mut completed = 0i64;
+        for op in ops {
+            let sqe = op.sqe;
+            let res: i32 = match sqe.opcode {
+                OP_NOP => 0,
+                OP_POLL_ADD => {
+                    if let Some(sid) = op.sock_id {
+                        match super::probe_readable(sid, "yamring_enter") {
+                            Ok(true) => 1,
+                            Ok(false) => 4, // POLLOUT fallback
+                            Err(_) => -9,
+                        }
+                    } else {
+                        1
+                    }
+                }
+                OP_SEND => {
+                    if let Some(sid) = op.sock_id {
+                        if let Ok(conn) = super::get_stream(sid, "yamring_enter") {
+                            if let Some(pbuf) = g
+                                .pending_bufs
+                                .iter()
+                                .find(|p| p.user_data == sqe.user_data && !p.is_recv)
+                            {
+                                let guard = pbuf.buf.inner.lock().unwrap();
+                                let n = (sqe.len as usize).min(guard.len);
+                                let mut st = conn.stream.lock().unwrap();
+                                match std::io::Write::write(&mut *st, &guard.slab.as_slice()[..n]) {
+                                    Ok(w) => w as i32,
+                                    Err(_) => -11,
+                                }
+                            } else {
+                                -22
+                            }
+                        } else {
+                            -9
+                        }
+                    } else {
+                        -9
+                    }
+                }
+                OP_RECV => {
+                    if let Some(sid) = op.sock_id {
+                        if let Ok(conn) = super::get_stream(sid, "yamring_enter") {
+                            if let Some(pbuf) = g
+                                .pending_bufs
+                                .iter()
+                                .find(|p| p.user_data == sqe.user_data && p.is_recv)
+                            {
+                                let mut guard = pbuf.buf.inner.lock().unwrap();
+                                let cap = (sqe.len as usize).min(guard.slab.capacity());
+                                let mut st = conn.stream.lock().unwrap();
+                                match std::io::Read::read(
+                                    &mut *st,
+                                    &mut guard.slab.as_mut_slice()[..cap],
+                                ) {
+                                    Ok(r) => {
+                                        guard.len = r;
+                                        r as i32
+                                    }
+                                    Err(_) => -11,
+                                }
+                            } else {
+                                -22
+                            }
+                        } else {
+                            -9
+                        }
+                    } else {
+                        -9
+                    }
+                }
+                _ => -22,
+            };
+            g.host_cq.push_back(YamRingCqe {
+                user_data: sqe.user_data,
+                res,
+                flags: 0,
+            });
+            completed += 1;
+        }
+        Ok(completed)
+    }
+
+    pub fn drain_cqes(ring_id: i64, max_cqes: usize) -> Result<Vec<YamRingCqe>, String> {
+        let ring = get_ring(ring_id, "yamring_drain_cqe")?;
+        let mut g = ring.lock().unwrap();
+        let mut out = Vec::new();
+        let limit = max_cqes.clamp(1, 4096);
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if g.kernel_fd >= 0 && g.params.ring_user_addr != 0 {
+            let hdr_ptr = g.params.ring_user_addr as *mut YamRingSharedHdr;
+            let cqes_ptr = (g.params.ring_user_addr + g.params.cqes_offset) as *const YamRingCqe;
+            // SAFETY: `hdr_ptr` and `cqes_ptr` belong to the mapped shared YamRing buffer.
+            unsafe {
+                let cq_mask = (*hdr_ptr).cq_mask;
+                let mut head = (*hdr_ptr).cq_head.load(Ordering::Relaxed);
+                let tail = (*hdr_ptr).cq_tail.load(Ordering::Acquire);
+                while head != tail && out.len() < limit {
+                    let cqe = cqes_ptr.add((head & cq_mask) as usize).read();
+                    out.push(cqe);
+                    head = head.wrapping_add(1);
+                }
+                (*hdr_ptr).cq_head.store(head, Ordering::Release);
+            }
+            for cqe in &out {
+                if let Some(pos) = g
+                    .pending_bufs
+                    .iter()
+                    .position(|p| p.user_data == cqe.user_data)
+                {
+                    let p = g.pending_bufs.swap_remove(pos);
+                    if p.is_recv && cqe.res > 0 {
+                        let mut guard = p.buf.inner.lock().unwrap();
+                        guard.len = (cqe.res as usize).min(guard.slab.capacity());
+                        guard.cursor = 0;
+                    }
+                }
+            }
+            return Ok(out);
+        }
+
+        while out.len() < limit {
+            if let Some(cqe) = g.host_cq.pop_front() {
+                if let Some(pos) = g
+                    .pending_bufs
+                    .iter()
+                    .position(|p| p.user_data == cqe.user_data)
+                {
+                    let _ = g.pending_bufs.swap_remove(pos);
+                }
+                out.push(cqe);
+            } else {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn close_ring(ring_id: i64) -> Result<(), String> {
+        let inst = rings()
+            .lock()
+            .unwrap()
+            .remove(&ring_id)
+            .ok_or_else(|| format!("yamring_close: ring {} is not open", ring_id))?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if is_yamos_kernel() {
+            let g = inst.lock().unwrap();
+            if g.kernel_fd >= 0 {
+                let _ = raw_syscall1(SYS_CLOSE, g.kernel_fd as usize);
+            }
+        }
+        let _ = inst;
+        Ok(())
+    }
+}
+
+/// `yamring_open(entries)` -> `ok(ring_id)` / `err(msg)`.
+fn n_yamring_open(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "yamring_open";
+    arity(WHO, &args, 1)?;
+    let entries = want_int(&args[0], WHO)?;
+    if entries <= 0 {
+        return Err(format!("{}: entries must be positive", WHO));
+    }
+    #[cfg(target_arch = "wasm32")]
+    return err("yamring_open is unsupported on wasm32");
+    #[cfg(not(target_arch = "wasm32"))]
+    match yamring_rt::open_ring(entries.min(4096) as u32) {
+        Ok(id) => ok(Value::Int(id)),
+        Err(e) => err(e),
+    }
+}
+
+/// `yamring_submit_poll(ring_id, conn_or_fd, events, user_data)` -> `ok(0)`.
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+fn n_yamring_submit_poll(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "yamring_submit_poll";
+    arity(WHO, &args, 4)?;
+    let ring_id = want_int(&args[0], WHO)?;
+    let conn_or_fd = want_int(&args[1], WHO)?;
+    let events = want_int(&args[2], WHO)?;
+    let user_data = want_int(&args[3], WHO)?;
+    #[cfg(target_arch = "wasm32")]
+    return err("yamring_submit_poll is unsupported on wasm32");
+    #[cfg(not(target_arch = "wasm32"))]
+    match yamring_rt::submit_poll(ring_id, conn_or_fd, events.max(0) as u32, user_data as u64) {
+        Ok(()) => ok(Value::Int(0)),
+        Err(e) => err(e),
+    }
+}
+
+/// `yamring_submit_send_iobuf(ring_id, conn_or_fd, iobuf, user_data)` -> `ok(0)`.
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+fn n_yamring_submit_send_iobuf(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "yamring_submit_send_iobuf";
+    arity(WHO, &args, 4)?;
+    let ring_id = want_int(&args[0], WHO)?;
+    let conn_or_fd = want_int(&args[1], WHO)?;
+    let buf = match &args[2] {
+        Value::IoBuf(b) => Arc::clone(b),
+        other => {
+            return Err(format!(
+                "{} expects an IoBuf, found {}",
+                WHO,
+                type_name(other)
+            ))
+        }
+    };
+    let user_data = want_int(&args[3], WHO)?;
+    #[cfg(target_arch = "wasm32")]
+    return err("yamring_submit_send_iobuf is unsupported on wasm32");
+    #[cfg(not(target_arch = "wasm32"))]
+    match yamring_rt::submit_send_iobuf(ring_id, conn_or_fd, buf, user_data as u64) {
+        Ok(()) => ok(Value::Int(0)),
+        Err(e) => err(e),
+    }
+}
+
+/// `yamring_submit_recv_iobuf(ring_id, conn_or_fd, iobuf, max_len, user_data)` -> `ok(0)`.
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+fn n_yamring_submit_recv_iobuf(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "yamring_submit_recv_iobuf";
+    arity(WHO, &args, 5)?;
+    let ring_id = want_int(&args[0], WHO)?;
+    let conn_or_fd = want_int(&args[1], WHO)?;
+    let buf = match &args[2] {
+        Value::IoBuf(b) => Arc::clone(b),
+        other => {
+            return Err(format!(
+                "{} expects an IoBuf, found {}",
+                WHO,
+                type_name(other)
+            ))
+        }
+    };
+    let max_len = want_int(&args[3], WHO)?;
+    if max_len <= 0 {
+        return Err(format!("{}: max_len must be positive", WHO));
+    }
+    let user_data = want_int(&args[4], WHO)?;
+    #[cfg(target_arch = "wasm32")]
+    return err("yamring_submit_recv_iobuf is unsupported on wasm32");
+    #[cfg(not(target_arch = "wasm32"))]
+    match yamring_rt::submit_recv_iobuf(
+        ring_id,
+        conn_or_fd,
+        buf,
+        max_len as usize,
+        user_data as u64,
+    ) {
+        Ok(()) => ok(Value::Int(0)),
+        Err(e) => err(e),
+    }
+}
+
+/// `yamring_enter(ring_id, to_submit, min_complete)` -> `ok(count)`.
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+fn n_yamring_enter(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "yamring_enter";
+    arity(WHO, &args, 3)?;
+    let ring_id = want_int(&args[0], WHO)?;
+    let to_submit = want_int(&args[1], WHO)?;
+    let min_complete = want_int(&args[2], WHO)?;
+    #[cfg(target_arch = "wasm32")]
+    return err("yamring_enter is unsupported on wasm32");
+    #[cfg(not(target_arch = "wasm32"))]
+    match yamring_rt::enter_ring(ring_id, to_submit.max(0) as u32, min_complete.max(0) as u32) {
+        Ok(n) => ok(Value::Int(n)),
+        Err(e) => err(e),
+    }
+}
+
+/// `yamring_drain_cqe(ring_id, max_cqes = 64)` -> `ok([{user_data, res, flags}, ...])`.
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+fn n_yamring_drain_cqe(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "yamring_drain_cqe";
+    if args.len() != 1 && args.len() != 2 {
+        return Err(format!(
+            "{} expects 1 or 2 arguments, found {}",
+            WHO,
+            args.len()
+        ));
+    }
+    let ring_id = want_int(&args[0], WHO)?;
+    let max_cqes = if args.len() == 2 {
+        want_int(&args[1], WHO)?.max(1) as usize
+    } else {
+        64
+    };
+    #[cfg(target_arch = "wasm32")]
+    return err("yamring_drain_cqe is unsupported on wasm32");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let cqes = match yamring_rt::drain_cqes(ring_id, max_cqes) {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
+        let mut items = Vec::with_capacity(cqes.len());
+        for c in cqes {
+            let m = collections::construct(
+                "map",
+                vec![
+                    Value::Str("user_data".into()),
+                    Value::Int(c.user_data as i64),
+                    Value::Str("res".into()),
+                    Value::Int(c.res as i64),
+                    Value::Str("flags".into()),
+                    Value::Int(c.flags as i64),
+                ],
+            )?;
+            items.push(m);
+        }
+        let list = collections::construct("list", items)?;
+        ok(list)
+    }
+}
+
+/// `yamring_close(ring_id)` -> `ok(0)`.
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+fn n_yamring_close(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "yamring_close";
+    arity(WHO, &args, 1)?;
+    let ring_id = want_int(&args[0], WHO)?;
+    #[cfg(target_arch = "wasm32")]
+    return err("yamring_close is unsupported on wasm32");
+    #[cfg(not(target_arch = "wasm32"))]
+    match yamring_rt::close_ring(ring_id) {
+        Ok(()) => ok(Value::Int(0)),
+        Err(e) => err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9507,6 +10828,80 @@ mod tests {
             "expected the body cap to reject the hostile size, got: {}",
             err
         );
+    }
+
+    /// NET-01: the `out_file` streaming writers must enforce an explicit byte
+    /// cap instead of writing unbounded data to disk.
+    #[test]
+    fn stream_writers_enforce_download_cap() {
+        // Exact-length writer: a declared length above the cap is rejected
+        // before any byte is written.
+        let mut sink: Vec<u8> = Vec::new();
+        let err = stream_exact_to_writer(
+            std::io::Cursor::new(vec![b'x'; 16]),
+            &[],
+            16,
+            &mut sink,
+            FetchDeadline::none(),
+            "test",
+            8,
+        )
+        .unwrap_err();
+        assert!(err.contains("download limit"), "unexpected: {}", err);
+        assert!(sink.is_empty(), "no bytes may be written past the cap");
+
+        // Chunked writer: a chunk that would push the total past the cap is
+        // rejected before its bytes reach the writer.
+        let mut sink: Vec<u8> = Vec::new();
+        let err = stream_chunked_to_writer(
+            std::io::Cursor::new(b"a\r\n0123456789\r\n0\r\n\r\n".to_vec()),
+            Vec::new(),
+            &mut sink,
+            FetchDeadline::none(),
+            "test",
+            8,
+        )
+        .unwrap_err();
+        assert!(err.contains("download limit"), "unexpected: {}", err);
+        assert!(
+            sink.len() <= 8,
+            "streamed {} bytes past the cap",
+            sink.len()
+        );
+
+        // EOF writer: stops as soon as the cap is exceeded.
+        let mut sink: Vec<u8> = Vec::new();
+        let err = stream_to_eof_writer(
+            std::io::Cursor::new(vec![b'y'; 32]),
+            &[],
+            &mut sink,
+            FetchDeadline::none(),
+            "test",
+            10,
+        )
+        .unwrap_err();
+        assert!(err.contains("download limit"), "unexpected: {}", err);
+        assert!(
+            sink.len() <= 10,
+            "streamed {} bytes past the cap",
+            sink.len()
+        );
+
+        // The cap is a limit, not an unconditional rejection: a body that fits
+        // streams through unchanged.
+        let mut sink: Vec<u8> = Vec::new();
+        let n = stream_exact_to_writer(
+            std::io::Cursor::new(vec![b'z'; 8]),
+            &[],
+            8,
+            &mut sink,
+            FetchDeadline::none(),
+            "test",
+            8,
+        )
+        .unwrap();
+        assert_eq!(n, 8);
+        assert_eq!(sink, vec![b'z'; 8]);
     }
 
     #[test]
@@ -9579,6 +10974,44 @@ mod tests {
             "expected mid-chunk EOF error on truncated trailer, got: {}",
             err_trailer
         );
+    }
+
+    /// NET-08: chunk framing encodes payloads and the terminator, and rejects a
+    /// single chunk larger than the configured cap before any bytes are built.
+    #[test]
+    fn net08_encode_chunk_frame_caps_payload_and_terminates() {
+        assert_eq!(encode_chunk_frame(b"hi", false, 8).unwrap(), b"2\r\nhi\r\n");
+        assert_eq!(
+            encode_chunk_frame(b"hi", true, 8).unwrap(),
+            b"2\r\nhi\r\n0\r\n\r\n"
+        );
+        assert_eq!(encode_chunk_frame(b"", true, 8).unwrap(), b"0\r\n\r\n");
+        assert!(encode_chunk_frame(b"", false, 8).unwrap().is_empty());
+        let err = encode_chunk_frame(b"123456789", false, 8).unwrap_err();
+        assert!(
+            err.contains("exceeds the 8 byte limit"),
+            "unexpected: {err}"
+        );
+    }
+
+    /// NET-11: the shared reactor read-buffer append refuses any append that
+    /// would push the buffer past the cap and leaves the buffer untouched.
+    #[test]
+    fn net11_rbuf_append_capped_enforces_limit() {
+        let cap = reactor_rbuf_cap(8 * 1024 * 1024);
+        assert_eq!(cap, 8 * 1024 * 1024 + MAX_HEAD_BYTES + 1024);
+        let mut buf = Vec::new();
+        assert!(rbuf_append_capped(&mut buf, b"hello", 8));
+        assert!(rbuf_append_capped(&mut buf, b"123", 8));
+        assert_eq!(buf, b"hello123");
+        assert!(!rbuf_append_capped(&mut buf, b"x", 8));
+        assert_eq!(
+            buf, b"hello123",
+            "rejected append must not mutate the buffer"
+        );
+        // usize overflow on a bogus length must fail closed, not wrap.
+        assert!(!rbuf_append_capped(&mut buf, &[0u8; 4], 2));
+        assert_eq!(buf, b"hello123");
     }
 
     #[test]
@@ -9674,5 +11107,39 @@ mod tests {
             "{wire}"
         );
         assert!(wire.ends_with("\r\n\r\n{\"ok\":true,\"n\":42}"), "{wire}");
+    }
+
+    #[test]
+    fn yamring_host_roundtrip_works() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            let _ = s.write_all(b"ping-yamring");
+            let mut echo = [0u8; 4];
+            let _ = s.read(&mut echo);
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let cid = register(Sock::Stream(Arc::new(Conn::new(stream))));
+        let ring = yamring_rt::open_ring(32).unwrap();
+        let ib = Arc::new(crate::value::IoBufData::with_capacity(64).unwrap());
+        {
+            let mut g = ib.inner.lock().unwrap();
+            g.slab.as_mut_slice()[..4].copy_from_slice(b"pong");
+            g.len = 4;
+        }
+        yamring_rt::submit_poll(ring, cid, 1, 101).unwrap();
+        yamring_rt::submit_send_iobuf(ring, cid, Arc::clone(&ib), 102).unwrap();
+        let entered = yamring_rt::enter_ring(ring, 2, 2).unwrap();
+        assert_eq!(entered, 2);
+        let cqes = yamring_rt::drain_cqes(ring, 16).unwrap();
+        assert_eq!(cqes.len(), 2);
+        assert_eq!(cqes[0].user_data, 101);
+        assert_eq!(cqes[1].user_data, 102);
+        assert_eq!(cqes[1].res, 4);
+        yamring_rt::close_ring(ring).unwrap();
+        let _ = table().lock().unwrap().remove(&cid);
+        client.join().unwrap();
     }
 }

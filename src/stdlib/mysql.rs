@@ -4,6 +4,13 @@
 //! Supports `SSLRequest` TLS upgrade via OS `native-tls` (`--features tls`),
 //! `mysql_native_password`, `caching_sha2_password` fast path and TLS full
 //! authentication, and `COM_QUERY` with typed text resultsets.
+//!
+//! NET-09/DB-03: `opts` accepts the shared TLS client options (`ca_cert`,
+//! `ca_pem`, `client_pkcs12`, `client_passphrase`, `min_protocol`,
+//! `insecure_skip_verify`) plus `tls_host` for SNI/hostname verification.
+//! When `ssl`/`sslmode` is omitted and a password is supplied the default is
+//! `"require"` (downgrade to cleartext refused); explicitly choosing
+//! `"prefer"` or `"disable"` with a password emits a warning.
 
 use crate::stdlib::digest::sha1_bytes;
 use crate::value::collections::seq::make_list;
@@ -387,51 +394,96 @@ fn str_arg(v: &Value, who: &str, what: &str) -> Result<String, String> {
     }
 }
 
-fn parse_mysql_connect_opts(opts: Option<&Value>, who: &str) -> Result<(String, Duration), String> {
-    let mut ssl = "prefer".to_string();
+#[cfg_attr(not(feature = "tls"), allow(dead_code))]
+struct MysqlConnectOpts {
+    ssl: String,
+    timeout: Duration,
+    tls: super::net::TlsClientOpts,
+    tls_host: Option<String>,
+}
+
+fn parse_mysql_connect_opts(
+    opts: Option<&Value>,
+    who: &str,
+    password: &str,
+) -> Result<MysqlConnectOpts, String> {
+    let mut explicit_ssl: Option<String> = None;
     let mut timeout = READ_TIMEOUT;
-    let Some(v) = opts else {
-        return Ok((ssl, timeout));
-    };
-    let Value::Map(m) = v else {
-        return Err(format!(
-            "{}: opts must be a map, found {}",
-            who,
-            crate::value::type_name(v)
-        ));
-    };
-    let guard = m.lock().unwrap();
-    for (k, val) in guard.iter_entries() {
-        let crate::value::collections::seq::MapKeyRef::Str(ks) = k else {
-            continue;
+    let mut tls = super::net::TlsClientOpts::default();
+    let mut tls_host: Option<String> = None;
+    if let Some(v) = opts {
+        let Value::Map(m) = v else {
+            return Err(format!(
+                "{}: opts must be a map, found {}",
+                who,
+                crate::value::type_name(v)
+            ));
         };
-        match ks.as_str() {
-            "ssl" | "sslmode" => {
-                let Value::Str(s) = val else {
-                    return Err(format!("{}: opts.ssl must be a string", who));
-                };
-                let mode = s.as_str().to_ascii_lowercase();
-                if !matches!(mode.as_str(), "prefer" | "require" | "disable") {
-                    return Err(format!(
-                        "{}: opts.ssl must be 'prefer', 'require', or 'disable'",
-                        who
-                    ));
+        let guard = m.lock().unwrap();
+        for (k, val) in guard.iter_entries() {
+            let crate::value::collections::seq::MapKeyRef::Str(ks) = k else {
+                continue;
+            };
+            match ks.as_str() {
+                "ssl" | "sslmode" => {
+                    let Value::Str(s) = val else {
+                        return Err(format!("{}: opts.ssl must be a string", who));
+                    };
+                    let mode = s.as_str().to_ascii_lowercase();
+                    if !matches!(mode.as_str(), "prefer" | "require" | "disable") {
+                        return Err(format!(
+                            "{}: opts.ssl must be 'prefer', 'require', or 'disable'",
+                            who
+                        ));
+                    }
+                    explicit_ssl = Some(mode);
                 }
-                ssl = mode;
-            }
-            "timeout_ms" => {
-                let Value::Int(ms) = val else {
-                    return Err(format!("{}: opts.timeout_ms must be an int", who));
-                };
-                if *ms <= 0 {
-                    return Err(format!("{}: opts.timeout_ms must be > 0", who));
+                "timeout_ms" => {
+                    let Value::Int(ms) = val else {
+                        return Err(format!("{}: opts.timeout_ms must be an int", who));
+                    };
+                    if *ms <= 0 {
+                        return Err(format!("{}: opts.timeout_ms must be > 0", who));
+                    }
+                    timeout = Duration::from_millis(*ms as u64);
                 }
-                timeout = Duration::from_millis(*ms as u64);
+                "tls_host" => {
+                    let Value::Str(s) = val else {
+                        return Err(format!("{}: opts.tls_host must be a string", who));
+                    };
+                    if s.trim().is_empty() {
+                        return Err(format!("{}: opts.tls_host cannot be empty", who));
+                    }
+                    tls_host = Some(s.to_string());
+                }
+                _ => {
+                    // NET-09/DB-03: accept the shared TLS client options.
+                    if super::net::apply_tls_opt(ks.as_str(), val, &mut tls, who)? {
+                        continue;
+                    }
+                }
             }
-            _ => {}
         }
     }
-    Ok((ssl, timeout))
+    let ssl = match explicit_ssl {
+        Some(mode) => {
+            if !password.is_empty() && (mode == "prefer" || mode == "disable") {
+                eprintln!(
+                    "warning: {}: ssl='{}' with a password sends credentials in cleartext; use ssl=require or provide ca_cert",
+                    who, mode
+                );
+            }
+            mode
+        }
+        None if !password.is_empty() => "require".to_string(),
+        None => "prefer".to_string(),
+    };
+    Ok(MysqlConnectOpts {
+        ssl,
+        timeout,
+        tls,
+        tls_host,
+    })
 }
 
 fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> std::io::Result<TcpStream> {
@@ -450,8 +502,11 @@ fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> std::io::Result<Tc
 /// `mysql_connect("127.0.0.1:3306", user, password, database, opts?)` -> `handle`.
 ///
 /// Auth: `mysql_native_password`, `caching_sha2_password` fast path & TLS full auth.
-/// Optional `opts` map supports `"ssl"` (`"prefer"` | `"require"` | `"disable"`)
-/// and `"timeout_ms"` (default 30000).
+/// Optional `opts` map supports `"ssl"`/`"sslmode"` (`"prefer"` |
+/// `"require"` | `"disable"`; default `"require"` when `password` is
+/// non-empty, else `"prefer"`), `"timeout_ms"` (default 30000), `"tls_host"`
+/// and the shared TLS client options (`ca_cert`, `ca_pem`, `client_pkcs12`,
+/// `client_passphrase`, `min_protocol`, `insecure_skip_verify`).
 fn n_mysql_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     const WHO: &str = "mysql_connect";
     if args.len() < 4 || args.len() > 5 {
@@ -465,7 +520,9 @@ fn n_mysql_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
     let user = str_arg(&args[1], WHO, "user")?;
     let password = str_arg(&args[2], WHO, "password")?;
     let database = str_arg(&args[3], WHO, "database")?;
-    let (ssl_mode, timeout) = parse_mysql_connect_opts(args.get(4), WHO)?;
+    let opts = parse_mysql_connect_opts(args.get(4), WHO, &password)?;
+    let ssl_mode = opts.ssl.clone();
+    let timeout = opts.timeout;
 
     let tcp = connect_tcp_with_timeout(&addr, timeout)
         .map_err(|e| format!("{} '{}': {}", WHO, addr, e))?;
@@ -564,15 +621,16 @@ fn n_mysql_connect(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
                 MysqlStream::Plain(t) => t,
                 MysqlStream::Tls(_) => unreachable!(),
             };
-            let tls_host = addr
-                .rsplit_once(':')
-                .map(|(h, _)| h)
-                .unwrap_or(addr.as_str())
-                .trim_matches(|c| c == '[' || c == ']');
-            let connector = native_tls::TlsConnector::new()
-                .map_err(|e| format!("{}: TLS init failed: {}", WHO, e))?;
+            let tls_host = opts.tls_host.clone().unwrap_or_else(|| {
+                addr.rsplit_once(':')
+                    .map(|(h, _)| h)
+                    .unwrap_or(addr.as_str())
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .to_string()
+            });
+            let connector = super::net::build_tls_connector(Some(&opts.tls), WHO)?;
             let tls_stream = connector
-                .connect(tls_host, tcp)
+                .connect(&tls_host, tcp)
                 .map_err(|e| format!("{}: TLS handshake with '{}' failed: {}", WHO, tls_host, e))?;
             stream = MysqlStream::Tls(Box::new(tls_stream));
             is_tls = true;

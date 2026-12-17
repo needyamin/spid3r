@@ -24,9 +24,11 @@ for f in examples/*.matrix; do
     # module resolution during `exec` finds sibling modules like `math_util`.
     mcpath="examples/${base}.matrixc"
     timeout $TMO "$BIN" compile "$f" -o "$mcpath" </dev/null >/dev/null 2>&1
-    timeout $TMO "$BIN" exec "$mcpath" </dev/null > "$OUT/${base}.exec" 2>&1
+    timeout $TMO "$BIN" exec "$mcpath" </dev/null > "$OUT/${base}.exec.raw" 2>&1
     ecode=$?
-    rm -f "$mcpath"
+    # VM-02 emits a one-line stderr advisory when running unsigned .matrixc without --untrusted/--sandbox.
+    sed '/^note: .* is executable bytecode, not passive data; the SHA-256 checksum is integrity-only/d' "$OUT/${base}.exec.raw" > "$OUT/${base}.exec"
+    rm -f "$mcpath" "$OUT/${base}.exec.raw"
     [ "$tcode" = 124 ] && { echo "TIMEOUT tree $base"; fail=1; }
     [ "$vcode" = 124 ] && { echo "TIMEOUT vm   $base"; fail=1; }
     [ "$ecode" = 124 ] && { echo "TIMEOUT exec $base"; fail=1; }
@@ -54,9 +56,11 @@ for f in benchmarks/spid3r/kernels/*.matrix; do
   vautocode=$?
   mcpath="$OUT/k_${base}.matrixc"
   timeout $TMO "$BIN" compile "$f" -o "$mcpath" </dev/null >/dev/null 2>&1
-  timeout $TMO "$BIN" exec "$mcpath" </dev/null > "$OUT/k_${base}.exec" 2>&1
+  timeout $TMO "$BIN" exec "$mcpath" </dev/null > "$OUT/k_${base}.exec.raw" 2>&1
   ecode=$?
-  rm -f "$mcpath"
+  # VM-02 emits a one-line stderr advisory when running unsigned .matrixc without --untrusted/--sandbox.
+  sed '/^note: .* is executable bytecode, not passive data; the SHA-256 checksum is integrity-only/d' "$OUT/k_${base}.exec.raw" > "$OUT/k_${base}.exec"
+  rm -f "$mcpath" "$OUT/k_${base}.exec.raw"
   [ "$tcode" = 124 ] && { echo "TIMEOUT tree kernel/$base"; fail=1; }
   [ "$voffcode" = 124 ] && { echo "TIMEOUT vm-off kernel/$base"; fail=1; }
   [ "$vautocode" = 124 ] && { echo "TIMEOUT vm-auto kernel/$base"; fail=1; }

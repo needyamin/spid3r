@@ -1309,7 +1309,6 @@ fn emit_ir_body(
     }
 
     // Pre-allocate scratch slots for helper IR & inlined leaf methods ONCE in `entry_bb`.
-    let scratch_mod = b.alloca_i64("sc_mod");
     let scratch_tr = b.alloca_i64("sc_tr");
     let scratch_lf = b.alloca_i64("sc_lf");
     let scratch_rf = b.alloca_i64("sc_rf");
@@ -1557,27 +1556,19 @@ fn emit_ir_body(
                     b.sdiv(a, rhs)
                 }
                 BinKind::Mod => {
+                    // VM-07: `b == 0` is "modulo by zero" and
+                    // `i64::MIN % -1` overflows exactly like `/`; both deopt to
+                    // the interpreter/VM slow path which raises the error, so
+                    // the hardware `srem` is never executed on those inputs.
                     let is_zero = b.icmp(ICmp::Eq, rhs, b.const_i64(0));
-                    let non_zero = b.append_block(func, "mod_nz");
-                    b.cond_br(is_zero, deopt_bb, non_zero);
-                    b.position_at_end(non_zero);
-                    // Handle `i64::MIN % -1 == 0` without hardware SIGFPE!
                     let is_min = b.icmp(ICmp::Eq, a, b.const_i64(i64::MIN));
                     let is_neg1 = b.icmp(ICmp::Eq, rhs, b.const_i64(-1));
-                    let is_special = b.bit_and(is_min, is_neg1);
-                    let res_slot = scratch_mod;
-                    let special_bb = b.append_block(func, "mod_min");
-                    let normal_bb = b.append_block(func, "mod_norm");
-                    let merge_bb = b.append_block(func, "mod_end");
-                    b.cond_br(is_special, special_bb, normal_bb);
-                    b.position_at_end(special_bb);
-                    b.store(b.const_i64(0), res_slot);
-                    b.br(merge_bb);
-                    b.position_at_end(normal_bb);
-                    b.store(b.srem(a, rhs), res_slot);
-                    b.br(merge_bb);
-                    b.position_at_end(merge_bb);
-                    b.load_i64(res_slot)
+                    let is_ovf = b.bit_and(is_min, is_neg1);
+                    let bad = b.bit_or(is_zero, is_ovf);
+                    let cont = b.append_block(func, "mod_ok");
+                    b.cond_br(bad, deopt_bb, cont);
+                    b.position_at_end(cont);
+                    b.srem(a, rhs)
                 }
             }
         };
@@ -3701,9 +3692,13 @@ where
                         }
                     }
                     // COMP-02: speculative monomorphic 1..=4 arg global leaf function inlining.
+                    // JIT-01: allow functions with parameter defaults to inline
+                    // when this call site supplies every argument (argc ==
+                    // arity); calls that omit arguments still fall back to the
+                    // interpreter so defaults are filled there.
                     let callee = lookup_global(gidx)?;
                     if callee.arity != argc
-                        || callee.min_arity != argc
+                        || callee.min_arity > argc
                         || callee.own_upvalues != 0
                         || callee.has_upvalues
                     {
@@ -3959,7 +3954,7 @@ where
                 if !inl_globals.iter().any(|g| g.pc == pc) {
                     let callee = lookup_global(ins.a)?;
                     if callee.arity != 1
-                        || callee.min_arity != 1
+                        || callee.min_arity > 1
                         || callee.own_upvalues != 0
                         || callee.has_upvalues
                     {
@@ -4014,7 +4009,7 @@ where
                     let expected_arity = (argc as usize) + 1;
                     let (class_id, method, slot_index) = lookup_invoke0(obj_slot, ins.a)?;
                     if method.arity != expected_arity
-                        || method.min_arity != expected_arity
+                        || method.min_arity > expected_arity
                         || method.own_upvalues != 0
                         || method.has_upvalues
                     {
@@ -4065,7 +4060,7 @@ where
                 if !pending_methods.iter().any(|m| m.pc == pc) {
                     let (class_id, method, slot_index) = lookup_invoke0(ins.a, ins.b)?;
                     if method.arity != expected_arity
-                        || method.min_arity != expected_arity
+                        || method.min_arity > expected_arity
                         || method.own_upvalues != 0
                         || method.has_upvalues
                     {
@@ -5039,7 +5034,13 @@ fn main() {
     } catch (e) {
         errs += 1;
     }
-    let m0 = mod_vals(-9223372036854775807 - 1, -1);
+    let m0 = 0;
+    try {
+        m0 = mod_vals(-9223372036854775807 - 1, -1);
+        println(m0);
+    } catch (e) {
+        errs += 1;
+    }
     try {
         let r = deep_rec(200);
         println(r);
@@ -5066,7 +5067,9 @@ fn main() {
             code_cache_mb: 64,
         });
         let jit_res = vm.run_compiled(Arc::new(f_eager)).unwrap();
-        assert_eq!(tree_res, 40);
+        // VM-07: `i64::MIN % -1` now raises the same overflow error as
+        // `i64::MIN / -1`, so all five guarded calls throw (errs == 5).
+        assert_eq!(tree_res, 50);
         assert_eq!(jit_res, tree_res);
 
         // Verify `--budget` aborts a tight JITted loop cleanly via back-edge safepoint deopt.
@@ -6080,5 +6083,56 @@ fn main() -> int {
             );
             assert_eq!(run_aug_eager(), atree);
         }
+    }
+
+    /// JIT-02: cross-tier differential test over arithmetic edge cases. The
+    /// interpreter, VM (JIT off), VM (auto JIT) and Tier-1 eager JIT must agree
+    /// on overflow, division/modulo by zero, `i64::MIN / -1`, `i64::MIN % -1`,
+    /// negation overflow, and mixed int/float comparisons.
+    #[test]
+    fn jit02_arithmetic_edge_case_corpus_matches_all_tiers() {
+        let src = r#"
+fn add_i(a: int, b: int) -> int { return a + b; }
+fn sub_i(a: int, b: int) -> int { return a - b; }
+fn mul_i(a: int, b: int) -> int { return a * b; }
+fn div_i(a: int, b: int) -> int { return a / b; }
+fn mod_i(a: int, b: int) -> int { return a % b; }
+fn neg_i(a: int) -> int { return -a; }
+
+fn main() {
+    let acc = 0;
+    let min = -9223372036854775807 - 1;
+    let max = 9223372036854775807;
+    try { acc = acc + add_i(max, 1); } catch (e) { acc = acc + 1; }
+    try { acc = acc + sub_i(min, 1); } catch (e) { acc = acc + 2; }
+    try { acc = acc + mul_i(min, -1); } catch (e) { acc = acc + 4; }
+    try { acc = acc + div_i(min, -1); } catch (e) { acc = acc + 8; }
+    try { acc = acc + mod_i(min, -1); } catch (e) { acc = acc + 16; }
+    try { acc = acc + div_i(7, 0); } catch (e) { acc = acc + 32; }
+    try { acc = acc + mod_i(7, 0); } catch (e) { acc = acc + 64; }
+    try { acc = acc + neg_i(min); } catch (e) { acc = acc + 128; }
+    acc = acc + add_i(1, 2) + div_i(-7, 2) + mod_i(-7, 2) + div_i(7, -2) + mod_i(7, -2);
+    let f = 3.5;
+    let i = 3;
+    if i < f { acc += 1000; }
+    if f > i { acc += 2000; }
+    if i == f { acc += 4000; }
+    if float(i) == 3.0 { acc += 8000; }
+    if i <= 3.0 { acc += 16000; }
+    if 4 >= f { acc += 32000; }
+    let n = nan();
+    if n == n { acc += 1; } else { acc += 2; }
+    if n < 1.0 { acc += 4; } else { acc += 8; }
+    println(acc);
+    return acc;
+}
+"#;
+        let (tree_r, off_r, auto_r, eager_r, _) = run_all_modes(src, "jit02_arith_edges.matrix");
+        assert_eq!(off_r, tree_r, "VM (JIT off) diverged from tree oracle");
+        assert_eq!(auto_r, tree_r, "VM (auto JIT) diverged from tree oracle");
+        assert_eq!(
+            eager_r, tree_r,
+            "Tier-1 eager JIT diverged from tree oracle"
+        );
     }
 }

@@ -62,8 +62,8 @@ fn main() {
     println("parsed_auth:" + cookies["auth"]);
     println("parsed_theme:" + cookies["theme"]);
 
-    // 4. JWT Sign & Verify
-    let secret = "test-secret-key-42";
+    // 4. JWT Sign & Verify (HS256 secrets are >= 32 bytes, RFC 7518)
+    let secret = "test-secret-key-42-0123456789abcdef";
     let token = w.jwt_sign(map("sub", "usr_100", "admin", true), secret);
     let v_ok = w.jwt_verify(token, secret);
     println("jwt_valid:" + string(v_ok.is_ok()));
@@ -71,7 +71,7 @@ fn main() {
     println("jwt_sub:" + claims["sub"]);
     println("jwt_admin:" + string(claims["admin"]));
 
-    let v_bad = w.jwt_verify(token, "wrong-key");
+    let v_bad = w.jwt_verify(token, "wrong-secret-key-00-0000000000000000");
     println("jwt_bad_fails:" + string(v_bad.is_err()));
 
     // 5. Router & Dispatch
@@ -268,7 +268,7 @@ const JWT_CLAIMS: &str = r#"
 import "web";
 
 fn main() {
-    let s = "k";
+    let s = "jwt-test-secret-key-0123456789abcdef";
     let now = unix_time();
     println(jwt_verify(jwt_sign(map("exp", now + 3600), s), s).is_ok());
     println(jwt_verify(jwt_sign(map("exp", now - 3600), s), s).unwrap_err());
@@ -276,7 +276,7 @@ fn main() {
     println(jwt_verify(jwt_sign(map("exp", now - 30), s), s).is_ok());
     println(jwt_verify(jwt_sign(map("exp", now - 30), s), s, 0).unwrap_err());
     println(jwt_verify(jwt_sign(map("nbf", now + 3600), s), s).unwrap_err());
-    println(jwt_verify(jwt_sign(map("exp", now + 3600), s), "other").unwrap_err());
+    println(jwt_verify(jwt_sign(map("exp", now + 3600), s), "another-secret-key-0123456789abcdef").unwrap_err());
     // A signed payload that is not a JSON object is refused.
     println(jwt_verify(jwt_sign(list(1, 2), s), s).unwrap_err());
     return 0;

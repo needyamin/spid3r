@@ -253,11 +253,18 @@ impl ThinArcStr {
             let len = s.chars().count();
             return Err(format!("index {} out of bounds for length {}", raw, len));
         }
+        // Negative index: `raw == -1` is the last char. Walk from the end
+        // (single reverse scan) instead of counting the length then walking
+        // forward again; only the error path counts the total length.
+        let back = raw.unsigned_abs();
+        let nth_from_end = usize::try_from(back.saturating_sub(1)).ok();
+        if let Some(k) = nth_from_end {
+            if let Some(ch) = s.chars().rev().nth(k) {
+                return Ok(ch);
+            }
+        }
         let len = s.chars().count();
-        let u = resolve_char_index(raw, len)?;
-        s.chars()
-            .nth(u)
-            .ok_or_else(|| format!("index {} out of bounds for length {}", raw, len))
+        Err(format!("index {} out of bounds for length {}", raw, len))
     }
 
     #[inline]
@@ -2129,6 +2136,201 @@ impl ListViewData {
     }
 }
 
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+mod offheap_sys {
+    use std::ffi::c_void;
+    extern "C" {
+        pub fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        pub fn munmap(addr: *mut c_void, len: usize) -> i32;
+        pub fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+    }
+    pub const PROT_RW: i32 = 0x1 | 0x2;
+    pub const MAP_PRIVATE_ANON: i32 = 0x02 | 0x20;
+    pub const MADV_DONTNEED: i32 = 4;
+    #[cfg(target_os = "linux")]
+    pub const MADV_FREE: i32 = 8;
+    #[cfg(not(target_os = "linux"))]
+    pub const MADV_FREE: i32 = 4;
+    pub const MAP_FAILED: usize = usize::MAX;
+}
+
+/// Page-aligned off-heap buffer storage outside YamGC's cycle registry (`P5-4`).
+/// Large buffers (`>= 4 KiB` on Unix/YamOS) live directly in `mmap` slabs and
+/// release physical pages via `madvise(MADV_FREE / MADV_DONTNEED)` on reset/drop
+/// with `0` GC cell registrations.
+pub struct OffHeapSlab {
+    mmap_ptr: Option<std::ptr::NonNull<u8>>,
+    mapped_len: usize,
+    fallback: Vec<u8>,
+}
+
+// SAFETY: `OffHeapSlab` uniquely owns its `mmap` region and is synchronized via
+// the enclosing `Mutex` inside `IoBufData`.
+unsafe impl Send for OffHeapSlab {}
+// SAFETY: Shared access happens only through synchronized `&mut OffHeapSlab` or read guards.
+unsafe impl Sync for OffHeapSlab {}
+
+impl std::fmt::Debug for OffHeapSlab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "OffHeapSlab(cap={}, mmap={})",
+            self.capacity(),
+            self.mmap_ptr.is_some()
+        )
+    }
+}
+
+impl OffHeapSlab {
+    pub fn with_capacity(cap: usize) -> Result<Self, String> {
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        {
+            if cap >= 4096 {
+                let mapped_len = cap
+                    .checked_add(4095)
+                    .map(|v| v & !4095)
+                    .ok_or_else(|| "iobuf: capacity overflow".to_string())?;
+                // SAFETY: anonymous private `mmap` of nonzero page-aligned size.
+                let raw = unsafe {
+                    offheap_sys::mmap(
+                        std::ptr::null_mut(),
+                        mapped_len,
+                        offheap_sys::PROT_RW,
+                        offheap_sys::MAP_PRIVATE_ANON,
+                        -1,
+                        0,
+                    )
+                };
+                let addr = raw as usize;
+                if addr != 0 && addr != offheap_sys::MAP_FAILED {
+                    if let Some(nn) = std::ptr::NonNull::new(raw as *mut u8) {
+                        return Ok(Self {
+                            mmap_ptr: Some(nn),
+                            mapped_len,
+                            fallback: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+        let mut fallback = Vec::new();
+        fallback
+            .try_reserve(cap)
+            .map_err(|_| format!("iobuf: failed to allocate {} bytes", cap))?;
+        fallback.resize(cap, 0);
+        Ok(Self {
+            mmap_ptr: None,
+            mapped_len: cap,
+            fallback,
+        })
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        if self.mmap_ptr.is_some() {
+            self.mapped_len
+        } else {
+            self.fallback.len()
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        if let Some(nn) = self.mmap_ptr {
+            // SAFETY: `nn` is valid for `self.mapped_len` bytes for `&self` lifetime.
+            unsafe { std::slice::from_raw_parts(nn.as_ptr(), self.mapped_len) }
+        } else {
+            &self.fallback
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        if let Some(nn) = self.mmap_ptr {
+            // SAFETY: `&mut self` grants exclusive access to `[nn, nn + mapped_len)`.
+            unsafe { std::slice::from_raw_parts_mut(nn.as_ptr(), self.mapped_len) }
+        } else {
+            &mut self.fallback
+        }
+    }
+
+    pub fn madvise_free(&mut self, dontneed: bool) {
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        if let Some(nn) = self.mmap_ptr {
+            let adv = if dontneed {
+                offheap_sys::MADV_DONTNEED
+            } else {
+                offheap_sys::MADV_FREE
+            };
+            // SAFETY: `[nn, nn + mapped_len)` is a live page-aligned anonymous mapping.
+            unsafe {
+                let _ = offheap_sys::madvise(
+                    nn.as_ptr() as *mut std::ffi::c_void,
+                    self.mapped_len,
+                    adv,
+                );
+            }
+            return;
+        }
+        if dontneed {
+            self.fallback.fill(0);
+        }
+    }
+}
+
+impl Drop for OffHeapSlab {
+    fn drop(&mut self) {
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        if let Some(nn) = self.mmap_ptr.take() {
+            // SAFETY: `nn` was created by `mmap` with exact length `self.mapped_len`.
+            unsafe {
+                let _ = offheap_sys::munmap(nn.as_ptr() as *mut std::ffi::c_void, self.mapped_len);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct IoBufInner {
+    pub slab: OffHeapSlab,
+    pub len: usize,
+    pub cursor: usize,
+}
+
+/// Off-heap Zero-GC byte buffer (`Value::IoBuf`, `P5-4`). Never registered with YamGC.
+#[derive(Debug)]
+pub struct IoBufData {
+    pub inner: Mutex<IoBufInner>,
+}
+
+impl IoBufData {
+    pub fn with_capacity(cap: usize) -> Result<Self, String> {
+        let slab = OffHeapSlab::with_capacity(cap)?;
+        Ok(Self {
+            inner: Mutex::new(IoBufInner {
+                slab,
+                len: 0,
+                cursor: 0,
+            }),
+        })
+    }
+}
+
+/// Request-scoped zero-GC slice / bump view backed by an off-heap `IoBufData` slab (`P5-4`).
+#[derive(Debug)]
+pub struct ArenaSliceData {
+    pub buf: Arc<IoBufData>,
+    pub offset: usize,
+    pub len: usize,
+}
+
 #[derive(Clone)]
 pub enum Value {
     Int(i64),
@@ -2206,6 +2408,10 @@ pub enum Value {
     CClass(Arc<CompiledClass>),
     /// An instance of a natively compiled class.
     CInstance(Ref<CompiledInstanceData>),
+    /// Off-heap Zero-GC I/O buffer (`mmap` + `MADV_FREE`), untracked by YamGC (`P5-4`).
+    IoBuf(Arc<IoBufData>),
+    /// Off-heap Zero-GC request-scoped arena slice, untracked by YamGC (`P5-4`).
+    ArenaSlice(Arc<ArenaSliceData>),
 }
 
 // Compile-time layout invariants (`SH-1` / Spike S2): `ThinArcStr` stays 8 bytes
@@ -2624,6 +2830,8 @@ fn ref_id(v: &Value) -> Option<u64> {
         Value::Cfn(f) => ref_id_of!(f),
         Value::CClass(c) => ref_id_of!(c),
         Value::Weak(c) => ref_id_of!(c),
+        Value::IoBuf(r) => ref_id_of!(r),
+        Value::ArenaSlice(r) => ref_id_of!(r),
         _ => None,
     }
 }
@@ -3081,6 +3289,8 @@ pub fn type_name(v: &Value) -> &'static str {
         Value::CClass(_) => "class",
         Value::CInstance(_) => "instance",
         Value::Weak(_) => "weak",
+        Value::IoBuf(_) => "iobuf",
+        Value::ArenaSlice(_) => "arena_slice",
     }
 }
 
@@ -3116,6 +3326,8 @@ fn has_len(v: &Value) -> bool {
             | Value::Bag(_)
             | Value::WeakMap(_)
             | Value::FixedArray(_)
+            | Value::IoBuf(_)
+            | Value::ArenaSlice(_)
     )
 }
 
@@ -3157,6 +3369,66 @@ pub fn checked_int(op: &'static str, a: i64, b: i64) -> Result<i64, String> {
 pub fn checked_neg(a: i64) -> Result<i64, String> {
     a.checked_neg()
         .ok_or_else(|| format!("integer overflow: -{}", a))
+}
+
+/// Checked integer division shared by every engine (VM-06): `b == 0` is
+/// "division by zero"; `i64::MIN / -1` is "integer overflow".
+pub fn checked_int_div(a: i64, b: i64) -> Result<i64, String> {
+    if b == 0 {
+        return Err("division by zero".into());
+    }
+    a.checked_div(b)
+        .ok_or_else(|| format!("integer overflow: {} / {}", a, b))
+}
+
+/// Checked integer remainder shared by every engine (VM-06/VM-07):
+/// `b == 0` is "modulo by zero"; `i64::MIN % -1` is the one overflowing
+/// remainder and now raises "integer overflow" like `/` does, instead of
+/// silently wrapping to 0.
+pub fn checked_int_mod(a: i64, b: i64) -> Result<i64, String> {
+    if b == 0 {
+        return Err("modulo by zero".into());
+    }
+    a.checked_rem(b)
+        .ok_or_else(|| format!("integer overflow: {} % {}", a, b))
+}
+
+/// Exact ordering between an `i64` and an `f64` for relational operators
+/// (VM-05/VM-06). Returns `None` when `y` is NaN (unordered, so every `<`,
+/// `<=`, `>`, `>=` is false). Integral floats compare in i128 so values above
+/// 2^53 never round onto the same f64; a fractional f64 has |y| < 2^52 and
+/// compares sign-exactly via `x as f64`.
+pub fn cmp_int_float(x: i64, y: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering::*;
+    if y.is_nan() {
+        return None;
+    }
+    if !y.is_finite() {
+        return Some(if y > 0.0 { Less } else { Greater });
+    }
+    if y >= 9_223_372_036_854_775_808.0 {
+        return Some(Less); // y >= 2^63 > every i64
+    }
+    if y < -9_223_372_036_854_775_808.0 {
+        return Some(Greater); // y < -2^63 <= every i64
+    }
+    let yi = y.trunc();
+    if yi != y {
+        return (x as f64).partial_cmp(&y);
+    }
+    Some((x as i128).cmp(&(yi as i128)))
+}
+
+/// Exact relational ordering for two numeric values (Int/Float in any mix).
+/// Returns `None` for NaN or non-numeric operands.
+pub fn cmp_numeric(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => Some(x.cmp(y)),
+        (Value::Int(x), Value::Float(y)) => cmp_int_float(*x, *y),
+        (Value::Float(x), Value::Int(y)) => cmp_int_float(*y, *x).map(|o| o.reverse()),
+        (Value::Float(x), Value::Float(y)) => x.partial_cmp(y),
+        _ => None,
+    }
 }
 
 /// Debug display used by `print`, error messages, and `string()`.
@@ -3644,6 +3916,13 @@ fn display_value_inner(
             let len = d.lock().unwrap().len();
             format!("<bytes len={}>", len)
         }
+        Value::IoBuf(d) => {
+            let g = d.inner.lock().unwrap();
+            format!("<iobuf len={} cap={}>", g.len, g.slab.capacity())
+        }
+        Value::ArenaSlice(d) => {
+            format!("<arena_slice offset={} len={}>", d.offset, d.len)
+        }
         Value::ListView(v) => match v.snapshot() {
             Ok(items) => {
                 let (shown, omitted) = match elem_cap {
@@ -4114,6 +4393,30 @@ fn deep_clone_inner(v: &Value, memo: &mut collections::FxHashMap<u64, Value>) ->
             let data = d.lock().unwrap().clone();
             Value::Bytes(new_acyclic_ref(data))
         }
+        Value::IoBuf(d) => {
+            let g = d.inner.lock().unwrap();
+            let cap = g.slab.capacity();
+            let nb = IoBufData::with_capacity(cap).unwrap_or_else(|_| IoBufData {
+                inner: Mutex::new(IoBufInner {
+                    slab: OffHeapSlab {
+                        mmap_ptr: None,
+                        mapped_len: 0,
+                        fallback: Vec::new(),
+                    },
+                    len: 0,
+                    cursor: 0,
+                }),
+            });
+            {
+                let mut ng = nb.inner.lock().unwrap();
+                let copy_len = g.len.min(ng.slab.capacity());
+                ng.slab.as_mut_slice()[..copy_len].copy_from_slice(&g.slab.as_slice()[..copy_len]);
+                ng.len = copy_len;
+                ng.cursor = g.cursor.min(copy_len);
+            }
+            Value::IoBuf(Arc::new(nb))
+        }
+        Value::ArenaSlice(d) => Value::ArenaSlice(d.clone()),
         Value::ListView(v) => {
             let items = v.snapshot().unwrap_or_default();
             let cloned: Vec<Value> = items.iter().map(|it| deep_clone_inner(it, memo)).collect();

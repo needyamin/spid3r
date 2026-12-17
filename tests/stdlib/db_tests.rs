@@ -245,3 +245,58 @@ fn missing_library_is_a_catchable_error() {
         }
     }
 }
+
+/// DB-02: `SPID3R_SQLITE_SHA256` pins the library file — a wrong or malformed
+/// digest makes `db_open` fail with a catchable error, the matching digest
+/// loads normally.
+#[test]
+fn sqlite_sha256_pin_gates_the_library_file() {
+    let Some(sqlite) = find_sqlite() else {
+        eprintln!("skipping: no SQLite library found on this machine");
+        return;
+    };
+    let src = r#"fn main() {
+    try {
+        db_open(":memory:");
+        println("opened");
+    } catch (e) {
+        let m = string(e);
+        if m.contains("sha256 mismatch") { println("pin-rejected"); }
+        else if m.contains("64-character") { println("pin-malformed"); }
+        else { println("other: " + m); }
+    }
+    return 0;
+}
+"#;
+    let path = std::env::temp_dir().join("spid3r_db_pin.matrix");
+    std::fs::write(&path, src).unwrap();
+    let run = |engine: &str, pin: &str| -> String {
+        let o = Command::new(bin())
+            .args(["run", "--engine", engine, path.to_str().unwrap()])
+            .env("SPID3R_SQLITE_PATH", &sqlite)
+            .env("SPID3R_SQLITE_SHA256", pin)
+            .output()
+            .expect("spawn spid3r");
+        assert!(
+            o.status.success(),
+            "[{engine}] run failed: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).to_string()
+    };
+    let good = spid3r_lang::pkg::sha256_hex(&std::fs::read(&sqlite).expect("read sqlite lib"));
+    for engine in ["tree", "vm"] {
+        assert_eq!(
+            run(engine, &"0".repeat(64)),
+            "pin-rejected\n",
+            "[{engine}] wrong pin"
+        );
+        assert_eq!(
+            run(engine, "not-a-digest"),
+            "pin-malformed\n",
+            "[{engine}] malformed pin"
+        );
+        assert_eq!(run(engine, &good), "opened\n", "[{engine}] matching pin");
+    }
+    let _ = std::fs::remove_file(&path);
+}

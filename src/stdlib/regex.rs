@@ -446,7 +446,15 @@ impl<'a> Parser<'a> {
                     Some(c) => c,
                     None => return Err("unclosed character class".to_string()),
                 };
-                ranges.push((first.min(second), first.max(second)));
+                // LIB-07: a reversed range like `[z-a]` is a typo, not a
+                // valid class - report it instead of silently swapping ends.
+                if second < first {
+                    return Err(format!(
+                        "regex: character class range '{}-{}' is out of order",
+                        first, second
+                    ));
+                }
+                ranges.push((first, second));
             } else {
                 ranges.push((first, first));
             }
@@ -913,9 +921,17 @@ impl Nfa {
         let mut visited_next = vec![false; num_states];
         let mut best: Option<(usize, usize, Vec<Option<usize>>)> = None;
         let mut step_work = 0usize;
+        let mut wall_work = 0usize;
 
         let mut i = start_pos;
         loop {
+            wall_work = wall_work.saturating_add(active.len().saturating_add(1));
+            if wall_work >= 65_536 {
+                wall_work = 0;
+                if let Some(msg) = crate::budget::active_wall_message() {
+                    return Err(msg);
+                }
+            }
             if best.is_none() {
                 let slots = vec![None; num_slots];
                 self.add_cap_thread(
@@ -929,7 +945,10 @@ impl Nfa {
                     &mut best,
                 );
             }
-            if active.is_empty() || i == n {
+            // LIB-07: mirror `search` - an empty thread set only ends the
+            // search once a match is in hand; a later start can still match
+            // (e.g. `$` at end of input).
+            if (active.is_empty() && best.is_some()) || i == n {
                 break;
             }
             let ch = chars[i];
@@ -1360,5 +1379,52 @@ mod tests {
         assert!(regex_match(r"^[a-z]{1000}$", &"a".repeat(1000)).unwrap());
         assert!(regex_match(r"^(ab|cd){500}$", &"abcd".repeat(250)).unwrap());
         assert!(regex_match(r"^a{1000}$", &"a".repeat(1000)).unwrap());
+    }
+
+    // -----------------------------------------------------------------
+    // LIB-07: reversed ranges are rejected; captures uses the same
+    // leftmost-longest selection as find/match.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn reversed_class_range_is_an_error() {
+        let e = regex_match("[z-a]", "m").unwrap_err();
+        assert!(e.contains("out of order"), "got: {e}");
+        assert!(regex_match("[9-0]", "5").is_err());
+        // Valid ranges (and a literal '-' at the edges) still work.
+        assert!(regex_match("^[a-z]$", "m").unwrap());
+        assert!(regex_match("^[-a]$", "-").unwrap());
+        assert!(regex_match("^[a-]$", "-").unwrap());
+    }
+
+    #[test]
+    fn captures_agrees_with_find_on_leftmost_longest() {
+        let cases = [
+            ("a|ab", "ab"),
+            ("(a|ab)", "ab"),
+            ("(ab|a)", "ab"),
+            ("(a|ab)(c|bcd)", "abcd"),
+            ("x|xy|xyz", "xyz"),
+            ("(a*)(a*)", "aaa"),
+        ];
+        for (pat, text) in cases {
+            let found = regex_find(pat, text).unwrap().unwrap();
+            let caps = regex_captures(pat, text).unwrap().unwrap();
+            assert_eq!(caps[0].as_deref(), Some(found.as_str()), "{pat} on {text}");
+        }
+        let caps = regex_captures("a|ab", "ab").unwrap().unwrap();
+        assert_eq!(caps[0].as_deref(), Some("ab"));
+        let caps = regex_captures("(a|ab)", "ab").unwrap().unwrap();
+        assert_eq!(caps[0].as_deref(), Some("ab"));
+        assert_eq!(caps[1].as_deref(), Some("ab"));
+    }
+
+    #[test]
+    fn captures_finds_end_anchor_like_find() {
+        assert_eq!(regex_find("$", "ab").unwrap(), Some(String::new()));
+        let caps = regex_captures("$", "ab").unwrap().unwrap();
+        assert_eq!(caps[0].as_deref(), Some(""));
+        assert!(regex_captures("^$", "").unwrap().is_some());
+        assert!(regex_captures("^$", "x").unwrap().is_none());
     }
 }

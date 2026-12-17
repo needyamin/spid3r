@@ -132,8 +132,21 @@ impl PartialEq<String> for FileRef {
 }
 
 /// A location in a source file. `col` and `len` are measured in **characters**
-/// (not bytes), so a caret lands on the right glyph on a line containing
-/// non-ASCII text.
+/// (Unicode scalar values, not bytes and not UTF-16 code units), so a caret
+/// lands on the right glyph on a line containing non-ASCII text.
+///
+/// Position units by surface (audit TOOL-03):
+/// - **Internal `Span` / `Pos`**: 1-based line + 1-based character column
+///   (`col`, `len` in Unicode scalars). All compiler passes work in these
+///   units; byte offsets are only computed transiently by `byte_offset` in
+///   `src/lsp/mod.rs` for token lookup.
+/// - **Terminal diagnostics** (`snippet_for_line` below): print the character
+///   column and align the caret row by *terminal display width* — tabs expand
+///   to 4 columns, East Asian wide / emoji glyphs count as 2 cells, combining
+///   marks as 0 — so the caret stays under the glyph on a monospace terminal.
+/// - **LSP** (`src/lsp/mod.rs`): the protocol specifies UTF-16 code units, so
+///   every position crossing the wire is converted at the boundary by
+///   `char_to_utf16_col` / `utf16_to_char_col`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Span {
     pub file: FileRef,
@@ -813,6 +826,104 @@ fn snippet_for(text: &str, span: &Span) -> Option<String> {
     snippet_for_line(line, span)
 }
 
+/// Approximate terminal display width of one character in columns (audit
+/// TOOL-03). Tabs are expanded to 4 columns by `snippet_for_line` before this
+/// is consulted; combining marks / zero-width format characters are 0; East
+/// Asian wide characters and emoji are 2; everything else is 1.
+fn char_display_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if ch == '\t' {
+        return 4;
+    }
+    // Control characters and DEL/C1 controls occupy no printable cell.
+    if cp < 0x20 || (0x7f..0xa0).contains(&cp) {
+        return 0;
+    }
+    // Combining marks and zero-width joiners / direction marks.
+    if (0x0300..=0x036f).contains(&cp)
+        || (0x0483..=0x0489).contains(&cp)
+        || (0x0591..=0x05bd).contains(&cp)
+        || (0x0610..=0x061a).contains(&cp)
+        || (0x064b..=0x065f).contains(&cp)
+        || (0x1ab0..=0x1aff).contains(&cp)
+        || (0x1dc0..=0x1dff).contains(&cp)
+        || (0x200b..=0x200f).contains(&cp)
+        || (0x202a..=0x202e).contains(&cp)
+        || (0x2060..=0x2064).contains(&cp)
+        || (0x20d0..=0x20ff).contains(&cp)
+        || (0xfe00..=0xfe0f).contains(&cp)
+        || (0xfe20..=0xfe2f).contains(&cp)
+        || cp == 0xfeff
+    {
+        return 0;
+    }
+    // East Asian wide / fullwidth and emoji (wcwidth-style ranges).
+    if (0x1100..=0x115f).contains(&cp)
+        || (0x231a..=0x231b).contains(&cp)
+        || (0x2329..=0x232a).contains(&cp)
+        || (0x23e9..=0x23ec).contains(&cp)
+        || (0x23f0..=0x23f0).contains(&cp)
+        || (0x23f3..=0x23f3).contains(&cp)
+        || (0x25fd..=0x25fe).contains(&cp)
+        || (0x2614..=0x2615).contains(&cp)
+        || (0x2648..=0x2653).contains(&cp)
+        || (0x267f..=0x267f).contains(&cp)
+        || (0x2693..=0x2693).contains(&cp)
+        || (0x26a1..=0x26a1).contains(&cp)
+        || (0x26aa..=0x26ab).contains(&cp)
+        || (0x26bd..=0x26be).contains(&cp)
+        || (0x26c4..=0x26c5).contains(&cp)
+        || (0x26ce..=0x26ce).contains(&cp)
+        || (0x26d4..=0x26d4).contains(&cp)
+        || (0x26ea..=0x26ea).contains(&cp)
+        || (0x26f2..=0x26f3).contains(&cp)
+        || (0x26f5..=0x26f5).contains(&cp)
+        || (0x26fa..=0x26fa).contains(&cp)
+        || (0x26fd..=0x26fd).contains(&cp)
+        || (0x2705..=0x2705).contains(&cp)
+        || (0x270a..=0x270b).contains(&cp)
+        || (0x2728..=0x2728).contains(&cp)
+        || (0x274c..=0x274c).contains(&cp)
+        || (0x274e..=0x274e).contains(&cp)
+        || (0x2753..=0x2755).contains(&cp)
+        || (0x2757..=0x2757).contains(&cp)
+        || (0x2795..=0x2797).contains(&cp)
+        || (0x27b0..=0x27b0).contains(&cp)
+        || (0x27bf..=0x27bf).contains(&cp)
+        || (0x2b1b..=0x2b1c).contains(&cp)
+        || (0x2b50..=0x2b50).contains(&cp)
+        || (0x2b55..=0x2b55).contains(&cp)
+        || (0x2e80..=0x303e).contains(&cp)
+        || (0x3041..=0x33ff).contains(&cp)
+        || (0x3400..=0x4dbf).contains(&cp)
+        || (0x4e00..=0x9fff).contains(&cp)
+        || (0xa000..=0xa4cf).contains(&cp)
+        || (0xa960..=0xa97f).contains(&cp)
+        || (0xac00..=0xd7a3).contains(&cp)
+        || (0xf900..=0xfaff).contains(&cp)
+        || (0xfe10..=0xfe19).contains(&cp)
+        || (0xfe30..=0xfe4f).contains(&cp)
+        || (0xff00..=0xff60).contains(&cp)
+        || (0xffe0..=0xffe6).contains(&cp)
+        || (0x16fe0..=0x16fe4).contains(&cp)
+        || (0x17000..=0x18aff).contains(&cp)
+        || (0x1b000..=0x1b2ff).contains(&cp)
+        || (0x1f004..=0x1f004).contains(&cp)
+        || (0x1f0cf..=0x1f0cf).contains(&cp)
+        || (0x1f18e..=0x1f18e).contains(&cp)
+        || (0x1f191..=0x1f19a).contains(&cp)
+        || (0x1f200..=0x1f251).contains(&cp)
+        || (0x1f300..=0x1f64f).contains(&cp)
+        || (0x1f680..=0x1f6ff).contains(&cp)
+        || (0x1f900..=0x1f9ff).contains(&cp)
+        || (0x1fa70..=0x1faff).contains(&cp)
+        || (0x20000..=0x3fffd).contains(&cp)
+    {
+        return 2;
+    }
+    1
+}
+
 fn snippet_for_line(line: &str, span: &Span) -> Option<String> {
     let line_no = span.line as usize;
     if line_no == 0 {
@@ -821,16 +932,29 @@ fn snippet_for_line(line: &str, span: &Span) -> Option<String> {
     // Tabs are expanded so the caret lines up with what a terminal shows.
     let shown: String = line.replace('\t', "    ");
     let col = span.col.max(1) as usize;
-    // Display width of the first `col - 1` characters.
-    let mut offset = 0usize;
-    for (i, ch) in line.chars().enumerate() {
-        if i + 1 >= col {
-            break;
-        }
-        offset += if ch == '\t' { 4 } else { 1 };
-    }
-    let remaining = shown.chars().count().saturating_sub(offset);
-    let caret = (span.len.max(1) as usize).min(remaining.max(1));
+    let chars: Vec<char> = line.chars().collect();
+    // Display width of the first `col - 1` characters (TOOL-03: wide glyphs
+    // count as 2 cells, tabs as 4, combining marks as 0).
+    let offset: usize = chars
+        .iter()
+        .take(col.saturating_sub(1))
+        .map(|&ch| char_display_width(ch))
+        .sum();
+    let total_width: usize = chars.iter().map(|&ch| char_display_width(ch)).sum();
+    let remaining = total_width.saturating_sub(offset);
+    // The caret spans the display width of the span's characters, at least
+    // one cell, clamped to what is left on the line.
+    let span_width: usize = chars
+        .iter()
+        .skip(col.saturating_sub(1))
+        .take(span.len.max(1) as usize)
+        .map(|&ch| char_display_width(ch))
+        .sum();
+    let caret = if remaining == 0 {
+        1
+    } else {
+        span_width.max(1).min(remaining)
+    };
     let gutter = format!("{}", line_no);
     let pad = " ".repeat(gutter.len());
     Some(format!(

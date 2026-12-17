@@ -439,32 +439,148 @@ const CONTROL_PAGE: &str = r##"<!doctype html>
   .switch input:checked + span::before { left: 23px; }
   .switch.dangerous input:checked + span { background: var(--bad); }
 
-  /* Language Workbench (fluid 2-column split on wide screens) */
-  .lang-bar {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-    gap: 10px;
+  /* Shared page hero (Language / Configuration) */
+  .hero-card {
+    display: flex;
     align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding: 16px 20px;
+    background: linear-gradient(135deg, #ffffff 0%, #f4fbf7 100%);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    box-shadow: var(--shadow);
   }
-  .field { display: flex; align-items: center; gap: 6px; min-width: 0; }
-  .field input, .field select { flex: 1; min-width: 0; }
+  .hero-card.cfg-hero { background: linear-gradient(135deg, #ffffff 0%, #f3f8ff 100%); }
+  .hero-ico {
+    width: 48px;
+    height: 48px;
+    border-radius: 13px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .hero-ico svg { width: 24px; height: 24px; }
+  .hero-ico.green {
+    background: linear-gradient(135deg, #dafbe1, #bfeecb);
+    border: 1px solid var(--accent-line);
+    color: var(--accent);
+  }
+  .hero-ico.blue {
+    background: linear-gradient(135deg, #ddf4ff, #c2e5ff);
+    border: 1px solid var(--blue-line);
+    color: var(--blue);
+  }
+  .hero-main { flex: 1 1 260px; min-width: 0; }
+  .hero-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font: 700 16px/1.2 var(--sans);
+    color: var(--ink);
+  }
+  .hero-sub {
+    font: 12px/1.45 var(--mono);
+    color: var(--muted);
+    margin-top: 4px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 100%;
+  }
+  .hero-stats { display: flex; align-items: stretch; gap: 8px; margin-left: auto; flex-wrap: wrap; }
+  .hero-stat {
+    min-width: 82px;
+    padding: 8px 12px;
+    border-radius: 9px;
+    background: rgba(255, 255, 255, .78);
+    border: 1px solid var(--line-soft);
+    text-align: center;
+    box-shadow: 0 1px 1px rgba(31, 35, 40, .03);
+  }
+  .hero-stat b {
+    display: block;
+    font: 700 14px/1.25 var(--mono);
+    color: var(--ink);
+    white-space: nowrap;
+  }
+  .hero-stat span {
+    display: block;
+    margin-top: 2px;
+    font: 700 9.5px/1.2 var(--mono);
+    text-transform: uppercase;
+    letter-spacing: .07em;
+    color: var(--dim);
+  }
+
+  /* Language Workbench */
+  .lang-panel { padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
+  .lang-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+    gap: 12px;
+    align-items: start;
+  }
+  .lang-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+  .lang-field-wide { grid-column: 1 / -1; }
+  .field-label {
+    font: 700 10.5px/1 var(--mono);
+    text-transform: uppercase;
+    letter-spacing: .07em;
+    color: var(--dim);
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .field-row { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: nowrap; }
+  .field-row input, .field-row select { flex: 1 1 120px; min-width: 0; height: 34px; }
+  .field-row select { flex: 0 1 190px; }
+  .field-row button { height: 34px; }
+  .lang-field-wide .field-row select { flex: 0 1 160px; }
+  .lang-field-wide .field-row input { flex: 1 1 160px; }
+  .cmd-hint {
+    min-height: 16px;
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .cmd-hint svg { width: 13px; height: 13px; color: var(--accent); flex-shrink: 0; }
+
   .quick-bar {
     display: flex;
-    gap: 6px;
+    gap: 10px 18px;
     flex-wrap: wrap;
-    margin-top: 10px;
-    padding-top: 10px;
+    padding-top: 12px;
     border-top: 1px solid var(--line-soft);
     align-items: center;
+  }
+  .quick-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .quick-label {
+    font: 700 10px/1 var(--mono);
+    text-transform: uppercase;
+    letter-spacing: .08em;
+    color: var(--dim);
+    margin-right: 1px;
+  }
+  .quick-bar button.ghost { background: var(--surface); padding: 6px 10px; }
+  .quick-bar button.ghost:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent-line);
+    color: var(--accent);
   }
   .quick-div { width: 1px; height: 22px; background: var(--line); margin: 0 4px; }
 
   .workbench-split {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(400px, 100%), 1fr));
     gap: 14px;
     flex: 1;
-    min-height: 300px;
+    min-height: 380px;
   }
   .pane-card {
     background: var(--surface);
@@ -474,27 +590,87 @@ const CONTROL_PAGE: &str = r##"<!doctype html>
     box-shadow: var(--shadow);
     display: flex;
     flex-direction: column;
-    min-height: 280px;
+    min-height: 340px;
     min-width: 0;
+  }
+  .pane-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .file-chip {
+    font: 600 11px/1.2 var(--mono);
+    color: var(--muted);
+    background: var(--surface-2);
+    border: 1px solid var(--line-soft);
+    padding: 3px 7px;
+    border-radius: 6px;
+    max-width: 240px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .pane-foot {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--line-soft);
+    font: 11px/1.3 var(--mono);
+    color: var(--muted);
+  }
+  .kbd-hint { display: inline-flex; align-items: center; gap: 3px; color: var(--dim); white-space: nowrap; }
+  kbd {
+    font: 600 10px/1 var(--mono);
+    padding: 2px 4px;
+    border-radius: 4px;
+    border: 1px solid var(--line);
+    background: var(--surface-2);
+    color: var(--muted);
   }
   pre.console {
     flex: 1;
     margin: 0;
-    background: #f6f8fa;
+    background: #f8fafb;
     border: 1px solid var(--line);
     border-radius: 7px;
-    padding: 12px;
-    font: 12px/1.5 var(--mono);
+    padding: 12px 13px;
+    font: 12px/1.55 var(--mono);
     color: var(--ink);
     overflow: auto;
-    min-height: 180px;
+    min-height: 280px;
     white-space: pre-wrap;
     word-break: break-word;
   }
+  .out-cmd {
+    color: var(--muted);
+    font-weight: 600;
+    padding-bottom: 7px;
+    margin-bottom: 9px;
+    border-bottom: 1px dashed var(--line);
+  }
+  .out-stdout { white-space: pre-wrap; }
+  .out-stderr {
+    white-space: pre-wrap;
+    color: var(--bad);
+    background: var(--bad-soft);
+    border: 1px solid var(--bad-line);
+    border-radius: 6px;
+    padding: 8px 10px;
+    margin-top: 8px;
+  }
+  .out-stderr-tag {
+    display: inline-block;
+    font: 700 10px/1 var(--mono);
+    text-transform: uppercase;
+    letter-spacing: .06em;
+    margin-right: 6px;
+    color: var(--bad);
+  }
+  .out-empty { color: var(--dim); font-style: italic; }
+  .out-running { color: var(--blue); font-weight: 600; }
   textarea.editor {
     flex: 1;
     width: 100%;
-    min-height: 180px;
+    min-height: 280px;
     border: 1px solid var(--line);
     border-radius: 7px;
     background: #fcfdfd;
@@ -556,31 +732,204 @@ const CONTROL_PAGE: &str = r##"<!doctype html>
   .safety-info .s-key { font: 11px/1.3 var(--mono); color: var(--dim); margin-top: 4px; }
   .safety-ctl { display: flex; flex-direction: column; align-items: flex-end; gap: 7px; flex-shrink: 0; }
 
-  /* Configuration (auto-flowing 2-column grid on wide screens) */
+  /* Configuration */
   .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .pills { display: flex; gap: 6px; flex-wrap: wrap; }
-  .cfg-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(440px, 1fr));
-    gap: 14px;
-    align-items: start;
-  }
-  .item {
+  .cfg-toolbar { padding: 10px 12px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  #cfg-mod-only.on { background: var(--blue-soft); color: var(--blue); border-color: var(--blue-line); }
+  .cfg-search {
+    position: relative;
     display: flex;
     align-items: center;
+    flex: 1 1 240px;
+    max-width: 420px;
+    min-width: 180px;
+  }
+  .cfg-search > svg {
+    position: absolute;
+    left: 10px;
+    width: 14px;
+    height: 14px;
+    color: var(--dim);
+    pointer-events: none;
+  }
+  .cfg-search input { width: 100%; height: 34px; padding-left: 31px; padding-right: 30px; }
+  .cfg-clear {
+    position: absolute;
+    right: 4px;
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font: 700 15px/1 var(--sans);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+  }
+  .cfg-clear:hover { background: var(--surface-2); color: var(--ink); }
+  .cfg-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+  button.cfg-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 11px;
+    border-radius: 99px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--muted);
+    font: 600 11.5px/1.2 var(--mono);
+    cursor: pointer;
+    transition: background .12s, border-color .12s, color .12s;
+  }
+  button.cfg-pill:hover { color: var(--ink); border-color: #b6c2ce; }
+  button.cfg-pill.on { background: var(--blue-soft); border-color: var(--blue-line); color: var(--blue); }
+  button.cfg-pill .n {
+    font-size: 10px;
+    line-height: 1;
+    padding: 2px 5px;
+    border-radius: 99px;
+    background: var(--surface-2);
+    color: var(--muted);
+  }
+  button.cfg-pill.on .n { background: rgba(9, 105, 218, .14); color: var(--blue); }
+  .cfg-results {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 0 2px;
+    font: 11.5px/1.35 var(--mono);
+    color: var(--muted);
+  }
+  .cfg-hint { color: var(--dim); font-size: 11px; }
+  .cfg-hint code {
+    font: 600 10.5px/1 var(--mono);
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--surface-2);
+    border: 1px solid var(--line-soft);
+  }
+  .cfg-grid {
+    display: flex;
+    align-items: flex-start;
+    gap: 14px;
+  }
+  .cfg-col {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .cfg-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+  .cfg-card-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 11px 16px;
+    background: linear-gradient(180deg, #fbfcfd, #f5f8fa);
+    border-bottom: 1px solid var(--line-soft);
+  }
+  .cfg-sec-ico {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .cfg-sec-ico svg { width: 15px; height: 15px; }
+  .cfg-sec-ico.green { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-line); }
+  .cfg-sec-ico.blue { background: var(--blue-soft); color: var(--blue); border: 1px solid var(--blue-line); }
+  .cfg-sec-ico.purple { background: var(--purple-soft); color: var(--purple); border: 1px solid var(--purple-line); }
+  .cfg-sec-ico.warn { background: var(--warn-soft); color: var(--warn); border: 1px solid var(--warn-line); }
+  .cfg-sec-ico.bad { background: var(--bad-soft); color: var(--bad); border: 1px solid var(--bad-line); }
+  .cfg-sec-ico.muted { background: var(--surface-2); color: var(--muted); border: 1px solid var(--line); }
+  .cfg-sec-title { flex: 1; min-width: 0; }
+  .cfg-sec-title h2 { margin: 0; font: 700 13.5px/1.25 var(--sans); }
+  .cfg-sec-title small {
+    display: block;
+    color: var(--muted);
+    font-size: 11px;
+    margin-top: 1px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cfg-sec-meta { display: flex; align-items: center; gap: 5px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; }
+  .cfg-card-body { padding: 2px 16px 6px; }
+  .item {
+    display: flex;
+    align-items: flex-start;
     justify-content: space-between;
-    gap: 12px;
-    padding: 10px 0;
+    gap: 14px;
+    padding: 12px 0;
     border-bottom: 1px solid var(--line-soft);
     flex-wrap: wrap;
   }
   .item:last-child { border-bottom: 0; }
-  .item .info { flex: 1 1 200px; min-width: 0; }
-  .item .info b { font: 600 13px/1.3 var(--sans); color: var(--ink); display: block; }
-  .item .info .key { font: 11px/1.35 var(--mono); color: var(--dim); margin-top: 3px; display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
-  .item .ctl { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
-  .item .ctl input[type=text], .item .ctl input[type=number] { width: 150px; }
+  .item .info { flex: 1 1 170px; min-width: 0; }
+  .item .name-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .item .name { font: 600 13px/1.3 var(--sans); color: var(--ink); }
+  .item.modified .name-row::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--warn);
+    flex-shrink: 0;
+  }
+  .item .keycode {
+    font: 11px/1.2 var(--mono);
+    color: var(--muted);
+    background: var(--surface-2);
+    border: 1px solid var(--line-soft);
+    padding: 2px 6px;
+    border-radius: 5px;
+  }
+  .item .desc { font-size: 12px; color: var(--muted); margin-top: 4px; line-height: 1.45; }
+  .item .key {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    margin-top: 6px;
+    font: 11px/1.35 var(--mono);
+    color: var(--dim);
+  }
+  .item .ctl { display: flex; align-items: center; gap: 6px; flex-shrink: 0; padding-top: 1px; }
+  .item .ctl input[type=text], .item .ctl input[type=number] { width: 156px; height: 32px; }
+  .item .ctl select { height: 32px; min-width: 132px; }
+  .item .ctl button.ghost { height: 32px; padding: 5px 10px; }
   .mod-link { color: var(--warn); text-decoration: underline; cursor: pointer; font-weight: 700; }
+  .empty-state {
+    flex: 1 1 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 44px 20px;
+    text-align: center;
+    color: var(--muted);
+    background: var(--surface);
+    border: 1px dashed var(--line);
+    border-radius: var(--radius);
+  }
+  .empty-state svg { width: 28px; height: 28px; color: var(--dim); }
+  .empty-state b { font: 700 14px/1.2 var(--sans); color: var(--ink); }
+  .empty-state p { margin: 0; font-size: 12px; max-width: 360px; }
 
   /* Full-Height Logs Viewer */
   .log-box {
@@ -772,12 +1121,17 @@ const CONTROL_PAGE: &str = r##"<!doctype html>
     white-space: nowrap;
   }
 
+  @media (max-width: 1080px) {
+    .lang-grid { grid-template-columns: 1fr; }
+  }
   @media (max-width: 820px) {
     nav { width: 68px; min-width: 68px; padding: 10px 6px; }
     .brand { justify-content: center; padding: 4px 0 12px; }
     .brand-text, .nav-sep, .nav-badge { display: none; }
     nav button[data-tab], .nav-tool-btn { justify-content: center; padding: 10px 6px; font-size: 0; gap: 0; }
-    .workbench-split, .cfg-grid { grid-template-columns: 1fr; }
+    .workbench-split, .lang-grid { grid-template-columns: 1fr; }
+    .hero-stats { margin-left: 0; width: 100%; }
+    .hero-stat { flex: 1; }
   }
 </style>
 </head>
@@ -913,78 +1267,133 @@ const CONTROL_PAGE: &str = r##"<!doctype html>
 
     <!-- =========================================================== LANGUAGE -->
     <section id="tab-language" class="page hidden">
-      <div class="card" style="padding:14px 16px">
-        <div class="lang-bar">
-          <div class="field">
-            <input type="text" id="lang-cwd" placeholder="Project folder…">
-            <button class="ghost" title="Browse folders" onclick="openDirBrowser()">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-              Browse
-            </button>
-            <button class="ghost" title="Scan .matrix / .mt files" onclick="langScan()">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-              Scan
-            </button>
+      <div class="hero-card lang-hero">
+        <div class="hero-ico green" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+        </div>
+        <div class="hero-main">
+          <div class="hero-title">Language Workbench <span class="tag" id="lang-info">…</span></div>
+          <div class="hero-sub selectable" id="lang-exe" title="Toolchain executable">Detecting toolchain…</div>
+        </div>
+        <div class="hero-stats">
+          <div class="hero-stat" title="Source files found by Scan"><b id="lang-stat-files">—</b><span>files</span></div>
+          <div class="hero-stat" title="Lines in the editor"><b id="lang-stat-lines">0</b><span>lines</span></div>
+          <div class="hero-stat" title="Cursor position in the editor"><b id="lang-stat-cursor">Ln 1, Col 1</b><span>cursor</span></div>
+        </div>
+      </div>
+
+      <div class="card lang-panel">
+        <div class="lang-grid">
+          <div class="lang-field">
+            <label class="field-label" for="lang-cwd">Project folder</label>
+            <div class="field-row">
+              <input type="text" id="lang-cwd" placeholder="Project folder…" spellcheck="false">
+              <button class="ghost" title="Browse folders" onclick="openDirBrowser()">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                Browse
+              </button>
+              <button class="ghost" title="Scan .matrix / .mt files" onclick="langScan()">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                Scan
+              </button>
+            </div>
           </div>
-          <div class="field">
-            <select id="lang-pick" style="max-width:170px"><option value="">Files…</option></select>
-            <input type="text" id="lang-file" placeholder="src\main.matrix">
+          <div class="lang-field">
+            <label class="field-label" for="lang-file">Source file</label>
+            <div class="field-row">
+              <select id="lang-pick" title="Files found in the project folder"><option value="">Files…</option></select>
+              <input type="text" id="lang-file" placeholder="src/main.matrix" spellcheck="false">
+            </div>
           </div>
-          <div class="field">
-            <select id="lang-cmd" style="max-width:125px"></select>
-            <input type="text" id="lang-args" placeholder="Flags…">
-            <button class="act" onclick="langRun()">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-              Run
-            </button>
+          <div class="lang-field lang-field-wide">
+            <label class="field-label" for="lang-cmd">Command</label>
+            <div class="field-row">
+              <select id="lang-cmd" title="Toolchain command"></select>
+              <input type="text" id="lang-args" placeholder="Flags (e.g. --sandbox --release)" spellcheck="false">
+              <button class="act" id="lang-run-btn" onclick="langRun()">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+                Run
+              </button>
+            </div>
+            <div class="cmd-hint" id="lang-cmd-hint">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+              <span id="lang-cmd-hint-text">Choose a command and press Run (Ctrl+Enter in the editor).</span>
+            </div>
           </div>
         </div>
 
         <div class="quick-bar">
-          <button class="ghost" onclick="langQuick('run','--sandbox')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>Sandbox</button>
-          <button class="ghost" onclick="langQuick('run','')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>Run</button>
-          <button class="ghost" onclick="langQuick('check','')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>Check</button>
-          <button class="ghost" onclick="langQuick('fmt','')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="21" y1="10" x2="7" y2="10"/><line x1="21" y1="6" x2="3" y2="6"/><line x1="21" y1="14" x2="3" y2="14"/><line x1="21" y1="18" x2="7" y2="18"/></svg>Format</button>
-          <button class="ghost" onclick="langQuick('compile','')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/></svg>Compile</button>
-          <button class="ghost" onclick="langQuick('build','--release')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>Build</button>
-          <button class="ghost" onclick="langQuick('test','',true)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 3h6"/><path d="M10 3v6l-5 9a2 2 0 0 0 1.7 3h10.6a2 2 0 0 0 1.7-3l-5-9V3"/></svg>Test</button>
-          <button class="ghost" onclick="langQuick('info','',true)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>Info</button>
-          <span class="quick-div"></span>
-          <button class="ghost" onclick="langTerm('repl',true)">REPL</button>
-          <button class="ghost" onclick="langTerm('debug')">Debug</button>
-          <button class="ghost" onclick="langTerm('gui')">GUI</button>
-          <button class="ghost" onclick="launchPackageManager(true)">Package Manager</button>
-          <button class="ghost" onclick="launchShell(true)">Shell</button>
-          <div class="grow"></div>
-          <span class="tag" id="lang-info">…</span>
+          <div class="quick-group">
+            <span class="quick-label">Run</span>
+            <button class="ghost" title="Run with filesystem, process, network and environment access denied" onclick="langQuick('run','--sandbox')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>Sandbox</button>
+            <button class="ghost" title="Run the selected file on the VM" onclick="langQuick('run','')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>Run</button>
+            <button class="ghost" title="Type-check and lint the selected file" onclick="langQuick('check','')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>Check</button>
+          </div>
+          <div class="quick-group">
+            <span class="quick-label">Build</span>
+            <button class="ghost" title="Format the selected file in place" onclick="langQuick('fmt','')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="21" y1="10" x2="7" y2="10"/><line x1="21" y1="6" x2="3" y2="6"/><line x1="21" y1="14" x2="3" y2="14"/><line x1="21" y1="18" x2="7" y2="18"/></svg>Format</button>
+            <button class="ghost" title="Compile to a .matrixc bytecode artifact" onclick="langQuick('compile','')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/></svg>Compile</button>
+            <button class="ghost" title="Build a release artifact" onclick="langQuick('build','--release')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>Build</button>
+            <button class="ghost" title="Run the project test suite" onclick="langQuick('test','',true)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 3h6"/><path d="M10 3v6l-5 9a2 2 0 0 0 1.7 3h10.6a2 2 0 0 0 1.7-3l-5-9V3"/></svg>Test</button>
+          </div>
+          <div class="quick-group">
+            <span class="quick-label">Tools</span>
+            <button class="ghost" title="Toolchain and environment information" onclick="langQuick('info','',true)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>Info</button>
+            <button class="ghost" title="Open an interactive REPL in a terminal" onclick="langTerm('repl',true)">REPL</button>
+            <button class="ghost" title="Open the debugger in a terminal" onclick="langTerm('debug')">Debug</button>
+            <button class="ghost" title="Launch the GUI window for the selected file" onclick="langTerm('gui')">GUI</button>
+            <button class="ghost" title="Open the Package Manager in this project folder" onclick="launchPackageManager(true)">Package Manager</button>
+            <button class="ghost" title="Open a Spid3r shell in this project folder" onclick="launchShell(true)">Shell</button>
+          </div>
         </div>
       </div>
 
       <div class="workbench-split">
-        <div class="pane-card">
+        <div class="pane-card editor-pane">
           <div class="card-head">
             <div class="card-head-l">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
               <h2>Editor</h2>
+              <span class="file-chip" id="lang-open-file" title="Opened file">untitled</span>
+              <span class="tag warn hidden" id="lang-dirty">unsaved</span>
             </div>
-            <div style="display:flex;gap:6px">
-              <button class="ghost" onclick="langOpen()">Open</button>
-              <button class="act" onclick="langSave()">Save</button>
-              <button class="ghost" onclick="langSaveRun()">Save &amp; Check</button>
+            <div class="pane-actions">
+              <button class="ghost" title="Open the file path above" onclick="langOpen()">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                Open
+              </button>
+              <button class="act" title="Save the editor contents (Ctrl+S)" onclick="langSave()">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+                Save
+              </button>
+              <button class="ghost" title="Save the file, then run spid3r check" onclick="langSaveRun()">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>
+                Save &amp; Check
+              </button>
             </div>
           </div>
-          <textarea class="editor" id="lang-src" spellcheck="false" placeholder="Select a file above and click Open (Ctrl+S to save)…"></textarea>
+          <textarea class="editor" id="lang-src" spellcheck="false" placeholder="Select a file above and click Open (Ctrl+S to save, Ctrl+Enter to run)…"></textarea>
+          <div class="pane-foot">
+            <span id="lang-editor-status">Ln 1, Col 1 · 0 lines</span>
+            <span class="grow"></span>
+            <span class="kbd-hint"><kbd>Ctrl</kbd>+<kbd>S</kbd> save</span>
+            <span class="kbd-hint"><kbd>Ctrl</kbd>+<kbd>Enter</kbd> run</span>
+          </div>
         </div>
 
-        <div class="pane-card">
+        <div class="pane-card output-pane">
           <div class="card-head">
             <div class="card-head-l">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
               <h2>Output</h2>
             </div>
-            <div style="display:flex;align-items:center;gap:6px">
+            <div class="pane-actions">
               <span id="lang-status" class="tag hidden"></span>
-              <button class="ghost" onclick="document.getElementById('lang-out').textContent='(cleared)'">Clear</button>
+              <button class="ghost" title="Copy the last output" onclick="copyLangOutput()">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                Copy
+              </button>
+              <button class="ghost" title="Clear the output" onclick="clearLangOutput()">Clear</button>
             </div>
           </div>
           <pre class="console" id="lang-out">(ready)</pre>
@@ -1000,15 +1409,49 @@ const CONTROL_PAGE: &str = r##"<!doctype html>
 
     <!-- ============================================================= CONFIG -->
     <section id="tab-config" class="page hidden">
-      <div class="toolbar">
-        <input type="text" id="cfg-filter" placeholder="Search settings…" style="width:240px">
-        <button class="pill" id="cfg-mod-only" onclick="toggleModOnly()">Modified</button>
-        <div class="grow"></div>
-        <button class="ghost" onclick="validateIni()">Validate</button>
-        <button class="ghost" onclick="reloadIni()">Reload</button>
-        <button class="danger" onclick="resetAllConfig()">Reset All</button>
+      <div class="hero-card cfg-hero">
+        <div class="hero-ico blue" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </div>
+        <div class="hero-main">
+          <div class="hero-title">Configuration <span class="tag" id="cfg-validity">…</span></div>
+          <div class="hero-sub selectable" id="cfg-ini-path" title="spid3r.ini path">Loading spid3r.ini…</div>
+        </div>
+        <div class="hero-stats">
+          <div class="hero-stat" title="Total settings in the schema"><b id="cfg-stat-total">—</b><span>settings</span></div>
+          <div class="hero-stat" title="Settings that differ from their defaults"><b id="cfg-stat-mod">0</b><span>modified</span></div>
+          <div class="hero-stat" title="Configuration sections"><b id="cfg-stat-sections">—</b><span>sections</span></div>
+        </div>
       </div>
-      <div class="pills" id="cfg-pills"></div>
+
+      <div class="card cfg-toolbar">
+        <div class="cfg-search">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input type="text" id="cfg-filter" placeholder="Search settings…" spellcheck="false" autocomplete="off">
+          <button class="cfg-clear hidden" id="cfg-clear" title="Clear search" onclick="clearCfgFilter()">×</button>
+        </div>
+        <button class="pill" id="cfg-mod-only" onclick="toggleModOnly()">Modified (0)</button>
+        <button class="act hidden" id="cfg-init-btn" onclick="initIni()">Create spid3r.ini</button>
+        <div class="grow"></div>
+        <button class="ghost" onclick="validateIni()">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>
+          Validate
+        </button>
+        <button class="ghost" onclick="reloadIni()">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          Reload
+        </button>
+        <button class="danger" onclick="resetAllConfig()">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+          Reset All
+        </button>
+      </div>
+      <div class="cfg-pills" id="cfg-pills"></div>
+      <div class="cfg-results">
+        <span id="cfg-result-count">Loading settings…</span>
+        <span class="grow"></span>
+        <span class="cfg-hint">Changes apply immediately · <code>restart</code> keys need a process restart</span>
+      </div>
       <div class="cfg-grid" id="config-groups"></div>
     </section>
 
@@ -1111,7 +1554,15 @@ const ICO = {
   proc:     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
   net:      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>',
   env:      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>',
-  cpu:      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>'
+  cpu:      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>',
+  search:   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>',
+  shield:   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
+  globe:    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>',
+  clock:    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>',
+  layers:   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>',
+  bolt:     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
+  bug:      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="8" y="6" width="8" height="14" rx="4"/><path d="M19 10h-3M8 10H5M19 15h-3M8 15H5M12 20v-3M9 6L7 4M15 6l2-2"/></svg>',
+  db:       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>'
 };
 
 const TAB_TITLES = {
@@ -1221,8 +1672,12 @@ async function resetAllConfig() {
   catch (e) { handleErr(e); }
 }
 async function initIni() {
-  try { const r = await call('ini_init', { force: false }); toast(r.message); await refreshOverview(); }
-  catch (e) { handleErr(e); }
+  try {
+    const r = await call('ini_init', { force: false });
+    toast(r.message);
+    await refreshOverview();
+    if (_activeTab === 'config') await loadConfig(true);
+  } catch (e) { handleErr(e); }
 }
 async function launchPackageManager(useProjectCwd) {
   const cwd = useProjectCwd ? (document.getElementById('lang-cwd')?.value.trim() || '') : '';
@@ -1330,9 +1785,25 @@ const SECTION_TITLES = {
   paths: 'Paths [paths]', cache: 'Cache [cache]',
   jit: 'JIT [jit]'
 };
+const SEC_STYLE = {
+  spid3r:   { icon: ICO.cpu,    cls: 'green',  sub: 'Core engine, environment and language defaults' },
+  runtime:  { icon: ICO.clock,  cls: 'blue',   sub: 'Execution limits, timeouts and runtime defaults' },
+  net:      { icon: ICO.globe,  cls: 'blue',   sub: 'Networking, HTTP server and client limits' },
+  memory:   { icon: ICO.layers, cls: 'purple', sub: 'Heap, allocation caps and garbage collection' },
+  debug:    { icon: ICO.bug,    cls: 'warn',   sub: 'Diagnostics, tracing and debug output' },
+  errors:   { icon: ICO.bolt,   cls: 'bad',    sub: 'Error reporting, traces and recovery' },
+  logging:  { icon: ICO.audit,  cls: 'muted',  sub: 'Log files, verbosity and rotation' },
+  modules:  { icon: ICO.file,   cls: 'green',  sub: 'Import roots and module loading' },
+  security: { icon: ICO.shield, cls: 'bad',    sub: 'Sandbox, basedir and denied capabilities' },
+  packages: { icon: ICO.pkg,    cls: 'green',  sub: 'Package manager, registries and installs' },
+  paths:    { icon: ICO.file,   cls: 'blue',   sub: 'Config, cache and state locations' },
+  cache:    { icon: ICO.db,     cls: 'warn',   sub: 'Bytecode and build cache behaviour' },
+  jit:      { icon: ICO.cpu,    cls: 'purple', sub: 'JIT compilation mode and thresholds' }
+};
 let _cfgSection = 'all';
 let _cfgModOnly = false;
 let _cfgCache = null;
+let _cfgStatus = null;
 
 function toggleModOnly() {
   _cfgModOnly = !_cfgModOnly;
@@ -1340,11 +1811,32 @@ function toggleModOnly() {
   renderConfig();
 }
 function pickCfgSection(sec) { _cfgSection = sec; renderConfig(); }
+function clearCfgFilter() {
+  const el = document.getElementById('cfg-filter');
+  el.value = '';
+  document.getElementById('cfg-clear').classList.add('hidden');
+  renderConfig();
+  el.focus();
+}
+function onCfgFilterInput() {
+  const el = document.getElementById('cfg-filter');
+  document.getElementById('cfg-clear').classList.toggle('hidden', !el.value);
+  renderConfig();
+}
+function resetCfgFilters() {
+  _cfgModOnly = false;
+  _cfgSection = 'all';
+  document.getElementById('cfg-mod-only').classList.remove('on');
+  document.getElementById('cfg-filter').value = '';
+  document.getElementById('cfg-clear').classList.add('hidden');
+  renderConfig();
+}
 
 async function loadConfig(force = false) {
   try {
     if (force || !_cfgCache) {
-      const s = await call('config_list');
+      const [s, st] = await Promise.all([call('config_list'), call('status')]);
+      _cfgStatus = st;
       const rows = [];
       if (Array.isArray(s.items)) {
         for (const it of s.items) {
@@ -1373,11 +1865,108 @@ async function loadConfig(force = false) {
         }
       }
       _cfgCache = rows;
+    } else if (!_cfgStatus) {
+      _cfgStatus = await call('status');
     }
     renderConfig();
   } catch (e) { handleErr(e); }
 }
 
+function renderCfgHeader(modCount, sectionCount) {
+  const total = _cfgCache ? _cfgCache.length : 0;
+  document.getElementById('cfg-stat-total').textContent = total;
+  document.getElementById('cfg-stat-mod').textContent = modCount;
+  document.getElementById('cfg-stat-sections').textContent = sectionCount;
+  const st = _cfgStatus;
+  if (!st) return;
+  const pathEl = document.getElementById('cfg-ini-path');
+  const valEl = document.getElementById('cfg-validity');
+  const initBtn = document.getElementById('cfg-init-btn');
+  const exists = st.ini_exists === 'true';
+  const valid = st.ini_valid === 'true';
+  pathEl.textContent = st.ini_path || 'defaults (no spid3r.ini yet)';
+  pathEl.title = st.ini_path || '';
+  if (!exists) {
+    valEl.className = 'tag warn';
+    valEl.innerHTML = '<span class="dot"></span>Defaults';
+    valEl.title = 'No spid3r.ini yet — built-in defaults apply';
+  } else if (valid) {
+    valEl.className = 'tag ok';
+    valEl.innerHTML = '<span class="dot"></span>Valid';
+    valEl.title = 'spid3r.ini is valid';
+  } else {
+    valEl.className = 'tag bad';
+    valEl.innerHTML = '<span class="dot"></span>Invalid';
+    valEl.title = st.ini_errors || 'spid3r.ini has errors';
+  }
+  if (initBtn) initBtn.classList.toggle('hidden', exists);
+}
+
+let _cfgCardEls = [];
+let _cfgCols = 0;
+let _cfgRO = null;
+let _cfgRelayoutPending = false;
+let _cfgResizeT = 0;
+function cfgColCount(width, n) {
+  const minCard = 420, gap = 14;
+  const fit = Math.max(1, Math.floor((width + gap) / (minCard + gap)));
+  return Math.max(1, Math.min(fit, 3, Math.max(1, n)));
+}
+function layoutCfgCards() {
+  const root = document.getElementById('config-groups');
+  const cards = _cfgCardEls;
+  if (!root || !cards.length) return;
+  const n = cfgColCount(root.clientWidth, cards.length);
+  _cfgCols = n;
+  root.innerHTML = '';
+  const cols = [], heights = [];
+  for (let i = 0; i < n; i++) {
+    const c = document.createElement('div');
+    c.className = 'cfg-col';
+    root.appendChild(c);
+    cols.push(c);
+    heights.push(0);
+  }
+  for (const card of cards) {
+    let idx = 0;
+    for (let i = 1; i < n; i++) if (heights[i] < heights[idx]) idx = i;
+    cols[idx].appendChild(card);
+    heights[idx] += card.offsetHeight + 14;
+  }
+}
+function cfgColsFor(root) {
+  return cfgColCount(root.clientWidth, _cfgCardEls.length);
+}
+function watchCfgGrid() {
+  const root = document.getElementById('config-groups');
+  if (!root || _cfgRO) return;
+  if (typeof ResizeObserver !== 'undefined') {
+    _cfgRO = new ResizeObserver(() => {
+      if (!_cfgCardEls.length || _cfgRelayoutPending) return;
+      const r = document.getElementById('config-groups');
+      if (!r || cfgColsFor(r) === _cfgCols) return;
+      _cfgRelayoutPending = true;
+      const run = () => {
+        _cfgRelayoutPending = false;
+        const rr = document.getElementById('config-groups');
+        if (rr && cfgColsFor(rr) !== _cfgCols) layoutCfgCards();
+      };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+      else setTimeout(run, 0);
+    });
+    _cfgRO.observe(root);
+  } else {
+    window.addEventListener('resize', () => {
+      if (_activeTab !== 'config' || !_cfgCardEls.length) return;
+      clearTimeout(_cfgResizeT);
+      _cfgResizeT = setTimeout(() => {
+        const r = document.getElementById('config-groups');
+        if (r && cfgColsFor(r) !== _cfgCols) layoutCfgCards();
+      }, 120);
+    });
+  }
+}
+watchCfgGrid();
 function renderConfig() {
   if (!_cfgCache) return;
   const filter = document.getElementById('cfg-filter').value.toLowerCase();
@@ -1392,26 +1981,56 @@ function renderConfig() {
     if (filter && !k.keyLow.includes(filter) && !k.descLow.includes(filter)) continue;
     (groups[k.sec] = groups[k.sec] || []).push(k);
   }
+  if (_cfgSection !== 'all' && !allSecs.includes(_cfgSection)) _cfgSection = 'all';
+  renderCfgHeader(modCount, allSecs.length);
 
   document.getElementById('cfg-mod-only').textContent = 'Modified (' + modCount + ')';
   document.getElementById('cfg-pills').innerHTML =
-    '<button class="pill' + (_cfgSection === 'all' ? ' on' : '') + '" onclick="pickCfgSection(\'all\')">all</button>' +
-    allSecs.map(sec => '<button class="pill' + (_cfgSection === sec ? ' on' : '') + '" onclick="pickCfgSection(\'' + esc(sec) + '\')">' + esc(sec) + '</button>').join('');
+    '<button class="cfg-pill' + (_cfgSection === 'all' ? ' on' : '') + '" onclick="pickCfgSection(\'all\')">All<span class="n">' + _cfgCache.length + '</span></button>' +
+    allSecs.map(sec => {
+      const n = _cfgCache.filter(k => k.sec === sec).length;
+      return '<button class="cfg-pill' + (_cfgSection === sec ? ' on' : '') + '" onclick="pickCfgSection(\'' + esc(sec) + '\')">' + esc(sec) + '<span class="n">' + n + '</span></button>';
+    }).join('');
 
+  const entries = Object.entries(groups);
+  const shown = entries.reduce((n, [, keys]) => n + keys.length, 0);
+  document.getElementById('cfg-result-count').textContent =
+    'Showing ' + shown + ' of ' + _cfgCache.length + ' settings' +
+    (modCount ? ' · ' + modCount + ' modified' : '') +
+    (filter ? ' · filter “' + filter + '”' : '');
   const root = document.getElementById('config-groups');
   root.innerHTML = '';
-  const entries = Object.entries(groups);
+  _cfgCardEls = [];
   if (entries.length === 0) {
-    root.innerHTML = '<div class="card" style="text-align:center;color:var(--muted);padding:26px">No matching settings.</div>';
+    root.innerHTML =
+      '<div class="empty-state">' + ICO.search +
+      '<b>No matching settings</b>' +
+      '<p>No setting matches the current search and filters. Try a different term or reset the filters.</p>' +
+      '<button class="ghost" onclick="resetCfgFilters()">Clear filters</button>' +
+      '</div>';
     return;
   }
   for (const [sec, keys] of entries) {
+    const style = SEC_STYLE[sec] || { icon: ICO.config, cls: 'muted', sub: '' };
+    const secMod = keys.filter(k => k.modified).length;
     const card = document.createElement('div');
-    card.className = 'card';
-    card.innerHTML = '<div class="card-head"><div class="card-head-l">' + ICO.config + '<h2>' + esc(SECTION_TITLES[sec] || sec) + '</h2></div><span class="tag">' + keys.length + '</span></div>';
+    card.className = 'cfg-card';
+    card.innerHTML =
+      '<div class="cfg-card-head">' +
+        '<div class="cfg-sec-ico ' + style.cls + '">' + style.icon + '</div>' +
+        '<div class="cfg-sec-title"><h2>' + esc(SECTION_TITLES[sec] || sec) + '</h2>' +
+          (style.sub ? '<small>' + esc(style.sub) + '</small>' : '') +
+        '</div>' +
+        '<div class="cfg-sec-meta">' +
+          (secMod ? '<span class="tag warn">' + secMod + ' modified</span>' : '') +
+          '<span class="tag">' + keys.length + '</span>' +
+        '</div>' +
+      '</div>' +
+      '<div class="cfg-card-body"></div>';
+    const body = card.querySelector('.cfg-card-body');
     for (const k of keys) {
       const row = document.createElement('div');
-      row.className = 'item';
+      row.className = 'item' + (k.modified ? ' modified' : '');
       let editor;
       if (k.kind === 'Bool') {
         editor = '<label class="switch"><input type="checkbox" data-bool="' + esc(k.key) + '"' + (k.value === 'true' ? ' checked' : '') + '><span></span></label>';
@@ -1421,23 +2040,27 @@ function renderConfig() {
       } else if (k.kind === 'Int') {
         editor = '<input type="number" data-num="' + esc(k.key) + '" value="' + esc(k.value) + '"><button class="ghost" data-set="' + esc(k.key) + '">Set</button>';
       } else {
-        editor = '<input type="text" data-text="' + esc(k.key) + '" value="' + esc(k.value) + '"><button class="ghost" data-set="' + esc(k.key) + '">Set</button>';
+        editor = '<input type="text" data-text="' + esc(k.key) + '" value="' + esc(k.value) + '" spellcheck="false"><button class="ghost" data-set="' + esc(k.key) + '">Set</button>';
       }
+      const short = k.key.split('.').slice(1).join('.') || k.key;
       row.innerHTML =
-        '<div class="info"><b title="' + esc(k.desc) + '">' + esc(k.key.split('.')[1] || k.key) + '</b>' +
+        '<div class="info">' +
+          '<div class="name-row"><span class="name">' + esc(short) + '</span><span class="keycode">' + esc(k.key) + '</span></div>' +
+          '<div class="desc">' + esc(k.desc) + '</div>' +
           '<div class="key">' +
-            '<span>' + esc(k.desc) + '</span>' +
             (k.reload === 'startup' ? '<span class="tag" title="Requires process restart to take effect">restart</span>' : '') +
             (k.frozen ? '<span class="tag" title="Cannot be weakened by scripts at runtime">frozen</span>' : '') +
-            (k.scope === 'vm_tree' ? '<span class="tag" title="Enforced in VM &amp; Tree engines (not AOT binaries)">VM/Tree</span>' : '') +
+            (k.scope === 'vm_tree' ? '<span class="tag blue" title="Enforced in VM &amp; Tree engines (not AOT binaries)">VM/Tree</span>' : '') +
             (k.env_overridden ? '<span class="tag warn" title="Overridden by SPID3R_* process environment variable; resetting INI will not clear the env var">env override</span>' : '') +
             (k.modified ? '<span class="tag warn">modified ' + (k.env_overridden ? '<a class="mod-link" data-reset="' + esc(k.key) + '">reset ini</a>' : '<a class="mod-link" data-reset="' + esc(k.key) + '">reset</a>') + '</span>' : '') +
-          '</div></div>' +
-        '<div class="ctl">' + editor + '</div>';
-      card.appendChild(row);
+          '</div>' +
+        '</div>' +
+        '<div class="ctl" title="Default: ' + esc(k.def) + '">' + editor + '</div>';
+      body.appendChild(row);
     }
-    root.appendChild(card);
+    _cfgCardEls.push(card);
   }
+  layoutCfgCards();
   root.querySelectorAll('input[data-bool]').forEach(cb =>
     cb.addEventListener('change', () => setKey(cb.dataset.bool, cb.checked ? 'true' : 'false')));
   root.querySelectorAll('select[data-enum]').forEach(sel =>
@@ -1447,6 +2070,13 @@ function renderConfig() {
       const key = btn.dataset.set;
       const el = root.querySelector('[data-num="' + CSS.escape(key) + '"], [data-text="' + CSS.escape(key) + '"]');
       if (el) setKey(key, el.value);
+    }));
+  root.querySelectorAll('[data-num], [data-text]').forEach(el =>
+    el.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        setKey(el.dataset.num || el.dataset.text, el.value);
+      }
     }));
   root.querySelectorAll('[data-reset]').forEach(a =>
     a.addEventListener('click', (ev) => { ev.preventDefault(); resetKey(a.dataset.reset); }));
@@ -1461,23 +2091,103 @@ async function resetKey(key) {
 }
 
 // ------------------------------------------------------------- language --
+const LANG_CMD_HINTS = {
+  run: 'Execute a program on the VM — add --sandbox to deny filesystem, process, network and environment access.',
+  check: 'Type-check and lint a source file without running it.',
+  compile: 'Compile source to a .matrixc bytecode artifact.',
+  build: 'Build a native or single-file app (use --release for an optimized build).',
+  test: 'Run the project test suite (file argument optional).',
+  fmt: 'Format source files in place (file argument optional).',
+  doc: 'Generate documentation for a module or file (file argument optional).',
+  disasm: 'Disassemble a .matrixc bytecode file.',
+  exec: 'Execute a .matrixc bytecode file.',
+  modules: 'List resolved modules and import roots.',
+  init: 'Create a new project in the project folder.',
+  install: 'Install dependencies from spider.toml into vendor/.',
+  pack: 'Package the project into a .spkg archive.',
+  unpack: 'Extract a .spkg archive.',
+  dist: 'Build distribution artifacts.',
+  bench: 'Run benchmarks (file argument optional).',
+  info: 'Show toolchain and environment information.',
+  version: 'Print the toolchain version.',
+  neofetch: 'Show a compact toolchain summary.',
+  magic: 'Run the magic compatibility helper.',
+  bundle: 'Bundle a project for distribution.',
+  tokens: 'Dump the token stream for a source file.',
+  parse: 'Dump the parsed AST for a source file.',
+  add: 'Add a package dependency.',
+  remove: 'Remove a package dependency.',
+  list: 'List installed packages.',
+  search: 'Search the package registry.',
+  show: 'Show details for a package.',
+  outdated: 'List packages with newer versions.',
+  publish: 'Publish the package to the registry.',
+  audit: 'Audit dependencies for known issues.',
+  cache: 'Manage the build and bytecode cache.',
+  freeze: 'Freeze resolved dependency versions.',
+  tree: 'Show the dependency tree.',
+  verify: 'Verify vendored package checksums.',
+  'verify-runtime': 'Verify the installed runtime payload.',
+  tool: 'Run a toolchain helper.'
+};
 let _langReady = false;
+let _langDirty = false;
+let _langRawOutput = '(ready)';
+function langBaseName(p) {
+  const s = String(p || '');
+  const i = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+  return i >= 0 ? (s.slice(i + 1) || s) : (s || 'untitled');
+}
+
 function langParams(cmd, args) {
   return { cmd, args, file: document.getElementById('lang-file').value.trim(),
            cwd: document.getElementById('lang-cwd').value.trim() };
 }
+function updateLangCmdHint() {
+  const cmd = document.getElementById('lang-cmd').value;
+  const hint = LANG_CMD_HINTS[cmd] || 'Run the selected toolchain command with the given flags and file.';
+  const el = document.getElementById('lang-cmd-hint-text');
+  if (el) el.textContent = hint;
+}
+function setLangDirty(v) {
+  _langDirty = !!v;
+  const tag = document.getElementById('lang-dirty');
+  if (tag) tag.classList.toggle('hidden', !_langDirty);
+}
+function updateEditorStatus() {
+  const ta = document.getElementById('lang-src');
+  if (!ta) return;
+  const val = ta.value;
+  const pos = ta.selectionStart || 0;
+  const before = val.slice(0, pos);
+  const line = before.split('\n').length;
+  const col = pos - before.lastIndexOf('\n');
+  const lines = val ? val.split('\n').length : 0;
+  const status = document.getElementById('lang-editor-status');
+  if (status) status.textContent = 'Ln ' + line + ', Col ' + col + ' · ' + lines + ' line' + (lines === 1 ? '' : 's') + ' · ' + val.length + ' chars';
+  const sLines = document.getElementById('lang-stat-lines');
+  if (sLines) sLines.textContent = lines;
+  const sCursor = document.getElementById('lang-stat-cursor');
+  if (sCursor) sCursor.textContent = 'Ln ' + line + ', Col ' + col;
+}
 async function loadLanguage() {
   try {
     const s = await call('lang_info');
+    const found = s.found === 'true';
     const info = document.getElementById('lang-info');
-    info.className = 'tag ' + (s.found === 'true' ? 'ok' : 'bad');
-    info.textContent = s.found === 'true' ? s.version.split('\n')[0] : 'spid3r not found';
+    info.className = 'tag ' + (found ? 'ok' : 'bad');
+    info.innerHTML = '<span class="dot"></span>' + esc(found ? s.version.split('\n')[0] : 'spid3r not found');
     info.title = s.exe;
+    const exeEl = document.getElementById('lang-exe');
+    exeEl.textContent = found ? s.exe : 'Toolchain not found — install spid3r or add it to PATH';
+    exeEl.title = s.exe || '';
     if (!_langReady) {
       document.getElementById('lang-cmd').innerHTML = s.commands.split(',').map(c => '<option>' + esc(c) + '</option>').join('');
       if (!document.getElementById('lang-cwd').value) document.getElementById('lang-cwd').value = s.cwd;
       _langReady = true;
     }
+    updateLangCmdHint();
+    updateEditorStatus();
   } catch (e) { handleErr(e); }
 }
 async function langScan() {
@@ -1486,26 +2196,57 @@ async function langScan() {
     const items = r.files ? r.files.split('\n').filter(Boolean) : [];
     document.getElementById('lang-pick').innerHTML = '<option value="">' + items.length + ' files…</option>' +
       items.map(f => '<option value="' + esc(f) + '">' + esc(f) + '</option>').join('');
+    document.getElementById('lang-stat-files').textContent = items.length;
     toast('Found ' + items.length + ' file(s)');
   } catch (e) { handleErr(e); }
+}
+function copyLangOutput() {
+  if (!_langRawOutput) { toast('Nothing to copy.', true); return; }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(_langRawOutput).then(() => toast('Output copied')).catch(() => toast('Copy unavailable', true));
+  } else { toast('Press Ctrl+C to copy'); }
+}
+function clearLangOutput() {
+  _langRawOutput = '';
+  document.getElementById('lang-out').textContent = '(cleared)';
+  document.getElementById('lang-status').classList.add('hidden');
 }
 async function langExec(cmd, args, noFile) {
   const out = document.getElementById('lang-out');
   const st = document.getElementById('lang-status');
   const p = langParams(cmd, args);
   if (noFile) p.file = '';
-  out.textContent = '$ spid3r ' + cmd + (args ? ' ' + args : '') + ' …';
+  const cmdline = 'spid3r ' + cmd + (args ? ' ' + args : '') + (p.file ? ' ' + p.file : '');
+  _langRawOutput = '$ ' + cmdline + ' …';
+  out.innerHTML = '<div class="out-cmd">$ ' + esc(cmdline) + ' <span class="out-running">running…</span></div>';
   st.classList.add('hidden');
+  const runBtn = document.getElementById('lang-run-btn');
+  if (runBtn) runBtn.disabled = true;
   try {
     const r = await call('lang_exec', p);
-    out.textContent = '$ ' + r.command + '\n\n' + r.stdout + (r.stderr ? '\n[stderr]\n' + r.stderr : '');
-    st.className = 'tag ' + (r.code === '0' ? 'ok' : 'bad');
+    _langRawOutput = '$ ' + (r.command || cmdline) + '\n\n' + (r.stdout || '') + (r.stderr ? '\n[stderr]\n' + r.stderr : '');
+    let html = '<div class="out-cmd">$ ' + esc(r.command || cmdline) + '</div>';
+    if (r.stdout) html += '<div class="out-stdout">' + esc(r.stdout) + '</div>';
+    if (r.stderr) html += '<div class="out-stderr"><span class="out-stderr-tag">stderr</span>' + esc(r.stderr) + '</div>';
+    if (!r.stdout && !r.stderr) html += '<div class="out-empty">(no output)</div>';
+    out.innerHTML = html;
+    out.scrollTop = 0;
+    const ok = String(r.code) === '0';
+    st.className = 'tag ' + (ok ? 'ok' : 'bad');
     st.textContent = 'exit ' + r.code + ' · ' + r.ms + ' ms';
+    st.classList.remove('hidden');
     return r;
-  } catch (e) { out.textContent = String(e); handleErr(e); }
+  } catch (e) {
+    _langRawOutput = String(e);
+    out.innerHTML = '<div class="out-cmd">$ ' + esc(cmdline) + '</div><div class="out-stderr"><span class="out-stderr-tag">error</span>' + esc(String(e)) + '</div>';
+    handleErr(e);
+  } finally {
+    if (runBtn) runBtn.disabled = false;
+  }
 }
 function langRun() {
   const cmd = document.getElementById('lang-cmd').value;
+  if (!cmd) { toast('Pick a command first.', true); return; }
   const globalOnly = [
     'version','help','info','init','install','tree','verify','pack','dist',
     'add','remove','search','publish','test','audit','cache','freeze',
@@ -1530,15 +2271,31 @@ async function langOpen() {
   const f = document.getElementById('lang-file').value.trim();
   if (!f) { toast('Enter a file path first.', true); return; }
   const cwd = document.getElementById('lang-cwd').value.trim();
-  try { const r = await call('lang_read', { path: f, cwd }); document.getElementById('lang-src').value = r.text; toast('Opened'); }
-  catch (e) { handleErr(e); }
+  try {
+    const r = await call('lang_read', { path: f, cwd });
+    document.getElementById('lang-src').value = r.text;
+    const chip = document.getElementById('lang-open-file');
+    chip.textContent = langBaseName(r.path || f);
+    chip.title = r.path || f;
+    setLangDirty(false);
+    updateEditorStatus();
+    toast('Opened ' + f);
+  } catch (e) { handleErr(e); }
 }
 async function langSave() {
   const f = document.getElementById('lang-file').value.trim();
   if (!f) { toast('Enter a file path first.', true); return false; }
   const cwd = document.getElementById('lang-cwd').value.trim();
-  try { const r = await call('lang_write', { path: f, cwd, text: document.getElementById('lang-src').value }); toast(r.message); return true; }
-  catch (e) { handleErr(e); return false; }
+  try {
+    const r = await call('lang_write', { path: f, cwd, text: document.getElementById('lang-src').value });
+    const chip = document.getElementById('lang-open-file');
+    chip.textContent = langBaseName(f);
+    chip.title = f;
+    setLangDirty(false);
+    updateEditorStatus();
+    toast(r.message);
+    return true;
+  } catch (e) { handleErr(e); return false; }
 }
 async function langSaveRun() { if (await langSave()) langExec('check', ''); }
 document.getElementById('lang-pick').addEventListener('change', (ev) => {
@@ -1551,10 +2308,16 @@ document.getElementById('lang-pick').addEventListener('change', (ev) => {
     }
   }
 });
+document.getElementById('lang-cmd').addEventListener('change', updateLangCmdHint);
+document.getElementById('lang-src').addEventListener('input', () => { setLangDirty(true); updateEditorStatus(); });
+document.getElementById('lang-src').addEventListener('keyup', updateEditorStatus);
+document.getElementById('lang-src').addEventListener('click', updateEditorStatus);
 document.getElementById('lang-src').addEventListener('keydown', (ev) => {
   if (ev.key === 'Tab') { ev.preventDefault(); const t = ev.target, s = t.selectionStart;
-    t.value = t.value.slice(0, s) + '    ' + t.value.slice(t.selectionEnd); t.selectionStart = t.selectionEnd = s + 4; }
-  if ((ev.ctrlKey || ev.metaKey) && ev.key === 's') { ev.preventDefault(); langSave(); }
+    t.value = t.value.slice(0, s) + '    ' + t.value.slice(t.selectionEnd); t.selectionStart = t.selectionEnd = s + 4;
+    setLangDirty(true); updateEditorStatus(); }
+  if ((ev.ctrlKey || ev.metaKey) && ev.key === 's') { ev.preventDefault(); ev.stopPropagation(); langSave(); }
+  if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') { ev.preventDefault(); langRun(); }
 });
 
 // ----------------------------------------------------------------- logs --
@@ -1706,11 +2469,18 @@ async function browseTo(dir) {
 
 document.getElementById('top-icon').innerHTML = ICO.overview;
 document.querySelectorAll('nav button[data-tab]').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
-document.getElementById('cfg-filter').addEventListener('input', renderConfig);
+document.getElementById('cfg-filter').addEventListener('input', onCfgFilterInput);
 document.getElementById('log-filter').addEventListener('input', renderAudit);
 document.getElementById('log-lines-n').addEventListener('change', loadAudit);
 document.getElementById('log-source').addEventListener('change', loadAudit);
-document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeDirBrowser(); });
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') closeDirBrowser();
+  if ((ev.ctrlKey || ev.metaKey) && ev.key === 'f' && _activeTab === 'config') {
+    ev.preventDefault();
+    document.getElementById('cfg-filter').focus();
+    document.getElementById('cfg-filter').select();
+  }
+});
 refreshOverview();
 </script>
 </body>

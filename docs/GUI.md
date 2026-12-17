@@ -149,7 +149,7 @@ The built-in page contains `<div id="spid3r-root">`, the element
 | `gui_message_dialog(title, message[, level])` | Native OS alert/message dialog (policy-gated). |
 | `gui_notify(title, body)` | Native desktop notification (policy-gated). |
 
-The 8 OS desktop controls (`gui_clipboard_*`, `gui_open_url`, `gui_*_dialog`, `gui_notify`) are hard-denied under `--sandbox`, `security.deny_filesystem`, or `security.deny_process`.
+The 8 OS desktop controls (`gui_clipboard_*`, `gui_open_url`, `gui_*_dialog`, `gui_notify`) are hard-denied under `--sandbox`, `security.deny_filesystem`, or `security.deny_process`, and are also covered by `Engine::deny(Capability::Gui)` for embedders. `gui_icon` (which reads a disk path) is guarded by `security.basedir` and denied under `--sandbox` / `security.deny_filesystem`. Window-control natives (`gui_title`, `gui_size`, `gui_position`, `gui_*`, …) and `gui_blob_put`/`gui_blob_delete` act only on the app's own window and in-memory blob table, so they stay available under `--sandbox` so a sandboxed GUI can still render; under `--sandbox` the GUI process is still blocked from OS clipboard, URL-launching, native dialogs, notifications, and disk icon reads (audit GUI-02).
 
 CLI window options on `spid3r gui` (or `sp gui`): `--icon <path>`, `--width <px>`,
 `--height <px>`, `--min-size <WxH>`, `--maximized`, `--fullscreen`,

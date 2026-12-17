@@ -2444,11 +2444,12 @@ impl Vm {
                                                 // GetLocal+Constant write-back
                                                 // arm below, and as the generic
                                                 // OpCode::Sub/Mul/Div/Mod arms:
-                                                // checked_* for + - * /,
-                                                // wrapping_rem for % when
-                                                // b != 0. Anything else falls
-                                                // through so the generic path
-                                                // raises the identical error.
+                                                // checked_* for + - * / %, so
+                                                // i64::MIN % -1 overflows like
+                                                // i64::MIN / -1. Anything else
+                                                // falls through so the generic
+                                                // path raises the identical
+                                                // error.
                                                 let computed: Option<i64> =
                                                     if op2 == OpCode::Add as u8 {
                                                         a.checked_add(b)
@@ -2463,7 +2464,7 @@ impl Vm {
                                                             None
                                                         }
                                                     } else if b != 0 {
-                                                        Some(a.wrapping_rem(b))
+                                                        a.checked_rem(b)
                                                     } else {
                                                         None
                                                     };
@@ -2889,14 +2890,12 @@ impl Vm {
                                             // Each op reproduces its generic
                                             // handler exactly (OpCode::Sub /
                                             // Mul / Div / Mod below):
-                                            // checked_* for + - * /, and
-                                            // wrapping_rem for % when b != 0
-                                            // (so i64::MIN % -1 yields the
-                                            // same 0 the generic path yields).
-                                            // None, or a zero divisor, falls
-                                            // through to generic dispatch so
-                                            // overflow / division by zero raise
-                                            // the identical error.
+                                            // checked_* for + - * / % (so
+                                            // i64::MIN % -1 overflows like
+                                            // i64::MIN / -1). None, or a zero
+                                            // divisor, falls through to generic
+                                            // dispatch so overflow / division
+                                            // by zero raise the identical error.
                                             let computed: Option<i64> = if op2 == OpCode::Add as u8
                                             {
                                                 a.checked_add(b)
@@ -2911,7 +2910,7 @@ impl Vm {
                                                     None
                                                 }
                                             } else if b != 0 {
-                                                Some(a.wrapping_rem(b))
+                                                a.checked_rem(b)
                                             } else {
                                                 None
                                             };
@@ -3165,11 +3164,13 @@ impl Vm {
                                                     self.frames[nf].func.chunk.constants.get(c2)
                                                 {
                                                     if m != 0 {
-                                                        self.frames[nf].ip = ip + 10;
-                                                        self.frames[nf]
-                                                            .slots
-                                                            .push(Value::Int(v.wrapping_rem(m)));
-                                                        continue;
+                                                        if let Some(r) = v.checked_rem(m) {
+                                                            self.frames[nf].ip = ip + 10;
+                                                            self.frames[nf]
+                                                                .slots
+                                                                .push(Value::Int(r));
+                                                            continue;
+                                                        }
                                                     }
                                                 }
                                             }
@@ -3184,9 +3185,11 @@ impl Vm {
                                             continue;
                                         }
                                     } else if op2 == OpCode::Mod as u8 && b != 0 {
-                                        self.frames[nf].ip = ip + 6;
-                                        self.frames[nf].slots.push(Value::Int(a.wrapping_rem(b)));
-                                        continue;
+                                        if let Some(r) = a.checked_rem(b) {
+                                            self.frames[nf].ip = ip + 6;
+                                            self.frames[nf].slots.push(Value::Int(r));
+                                            continue;
+                                        }
                                     } else if op2 == OpCode::Sub as u8 {
                                         if let Some(v) = a.checked_sub(b) {
                                             self.frames[nf].ip = ip + 6;
@@ -3304,13 +3307,23 @@ impl Vm {
                         self.flush_pending_str();
                     }
                     self.frames[nf].ip = ip + 2;
+                    // VM-04: an out-of-range local slot is a malformed-chunk
+                    // error, not a silent `null` (which masked verifier bugs).
                     let v = {
                         let f = &self.frames[nf];
                         if let Some(Some(c)) = f.captured.get(slot) {
-                            crate::value::lock_ref(c).clone()
+                            Some(crate::value::lock_ref(c).clone())
                         } else {
-                            f.slots.get(slot).cloned().unwrap_or(Value::Null)
+                            f.slots.get(slot).cloned()
                         }
+                    };
+                    let Some(v) = v else {
+                        let len = self.frames[nf].slots.len();
+                        self.fail(format!(
+                            "GetLocal: local slot {} out of range (frame has {} slots)",
+                            slot, len
+                        ));
+                        continue;
                     };
                     self.frames[nf].slots.push(v);
                 }
@@ -3328,17 +3341,25 @@ impl Vm {
                     // stack model an assignment leaves its value on top so the
                     // enclosing expression/statement balances it with `OpPop`.
                     let v = self.frames[nf].slots.last().cloned().unwrap_or(Value::Null);
-                    {
-                        let f = &mut self.frames[nf];
-                        if let Some(Some(c)) = f.captured.get(slot) {
-                            *crate::value::lock_ref(c) = v.clone();
-                        }
-                        if slot < f.slots.len() {
-                            f.slots[slot] = v;
-                        } else {
-                            f.slots.resize(slot + 1, Value::Null);
-                            f.slots[slot] = v;
-                        }
+                    // VM-04: reject out-of-range slots instead of growing the
+                    // frame's slot vector without bound. Valid bytecode always
+                    // declares the local (initializer on top) before SetLocal.
+                    let captured_cell = match self.frames[nf].captured.get(slot) {
+                        Some(Some(c)) => Some(c.clone()),
+                        _ => None,
+                    };
+                    if let Some(c) = captured_cell {
+                        *crate::value::lock_ref(&c) = v.clone();
+                    }
+                    if slot < self.frames[nf].slots.len() {
+                        self.frames[nf].slots[slot] = v;
+                    } else {
+                        let len = self.frames[nf].slots.len();
+                        self.fail(format!(
+                            "SetLocal: local slot {} out of range (frame has {} slots)",
+                            slot, len
+                        ));
+                        continue;
                     }
                 }
                 OpCode::GetGlobal => {
@@ -3876,8 +3897,10 @@ impl Vm {
                         (self.frames[nf].slots.last_mut(), &r)
                     {
                         if *b != 0 {
-                            *a = a.wrapping_rem(*b);
-                            continue;
+                            if let Some(res) = a.checked_rem(*b) {
+                                *a = res;
+                                continue;
+                            }
                         }
                     }
                     let l = self.pop_top();
@@ -5177,9 +5200,25 @@ impl Vm {
                     let catch_off = self.code_i16(nf, ip + 3);
                     let finally_off = self.code_i16(nf, ip + 5);
                     let operand_end = ip + 7;
+                    // VM-03: defence-in-depth bounds check on the computed catch
+                    // and finally targets. The validator checks these too, but a
+                    // future verifier regression must not turn into an
+                    // out-of-range instruction pointer.
+                    let code_len = self.frames[nf].func.chunk.code.len();
+                    let catch_target: Option<usize> =
+                        usize::try_from(operand_end as i64 + catch_off as i64)
+                            .ok()
+                            .filter(|&t| t < code_len);
+                    let finally_target: Option<usize> =
+                        usize::try_from(operand_end as i64 + finally_off as i64)
+                            .ok()
+                            .filter(|&t| t < code_len);
+                    let (Some(catch_target), Some(finally_target)) = (catch_target, finally_target)
+                    else {
+                        self.fail("try handler target out of range");
+                        continue;
+                    };
                     self.frames[nf].ip = operand_end;
-                    let catch_target = (operand_end as i64 + catch_off as i64) as usize;
-                    let finally_target = (operand_end as i64 + finally_off as i64) as usize;
                     self.handlers.push(Handler {
                         has_catch,
                         catch_slot,
@@ -6037,9 +6076,22 @@ impl Vm {
         // Fill omitted trailing parameters from the baked constant defaults.
         // Every caller routes through here, so short calls never reach the
         // frame with uninitialized slots.
-        let missing = fd.arity - args.len();
+        let missing = fd.arity.saturating_sub(args.len());
         if missing > 0 {
-            let start = fd.defaults.len() - missing;
+            let Some(start) = fd.defaults.len().checked_sub(missing) else {
+                return Err(VmError {
+                    fatal: true,
+                    thrown: None,
+                    message: format!(
+                        "{}: invalid bytecode prototype ({} default(s) cannot cover {} missing argument(s))",
+                        fd.name.as_deref().unwrap_or("fn"),
+                        fd.defaults.len(),
+                        missing
+                    ),
+                    span: self.cur_span(),
+                    trace: Vec::new(),
+                });
+            };
             for v in &fd.defaults[start..] {
                 args.push(v.clone());
             }
@@ -12104,11 +12156,17 @@ impl Vm {
                         }
                         (Value::Int(a), Value::Float(b)) => {
                             cur_dec.feedback.record_type(inst.c, decode::FB_TYPE_FLOAT);
-                            let af = *a as f64;
+                            // VM-05: exact mixed comparison (never round the
+                            // integer through f64) and exact equality, matching
+                            // values_equal and the generic path.
                             let cond = match cmp {
-                                CmpKind::Eq => af == *b,
-                                CmpKind::Ne => af != *b,
-                                _ => match af.partial_cmp(b) {
+                                CmpKind::Eq => {
+                                    crate::value::values_equal(&Value::Int(*a), &Value::Float(*b))
+                                }
+                                CmpKind::Ne => {
+                                    !crate::value::values_equal(&Value::Int(*a), &Value::Float(*b))
+                                }
+                                _ => match crate::value::cmp_int_float(*a, *b) {
                                     Some(o) => match cmp {
                                         CmpKind::Lt => o.is_lt(),
                                         CmpKind::Le => o.is_le(),
@@ -12124,11 +12182,15 @@ impl Vm {
                         }
                         (Value::Float(a), Value::Int(b)) => {
                             cur_dec.feedback.record_type(inst.c, decode::FB_TYPE_FLOAT);
-                            let bf = *b as f64;
                             let cond = match cmp {
-                                CmpKind::Eq => *a == bf,
-                                CmpKind::Ne => *a != bf,
-                                _ => match a.partial_cmp(&bf) {
+                                CmpKind::Eq => {
+                                    crate::value::values_equal(&Value::Float(*a), &Value::Int(*b))
+                                }
+                                CmpKind::Ne => {
+                                    !crate::value::values_equal(&Value::Float(*a), &Value::Int(*b))
+                                }
+                                _ => match crate::value::cmp_int_float(*b, *a).map(|o| o.reverse())
+                                {
                                     Some(o) => match cmp {
                                         CmpKind::Lt => o.is_lt(),
                                         CmpKind::Le => o.is_le(),
@@ -12569,7 +12631,7 @@ impl Vm {
                                     if rhs == 0 {
                                         None
                                     } else {
-                                        Some(lhs.wrapping_rem(rhs))
+                                        lhs.checked_rem(rhs)
                                     }
                                 }
                             };
@@ -14169,7 +14231,7 @@ impl Vm {
                             BinKind::Sub => lhs.checked_sub(rhs),
                             BinKind::Mul => lhs.checked_mul(rhs),
                             BinKind::Div => (rhs != 0).then(|| lhs.checked_div(rhs)).flatten(),
-                            BinKind::Mod => (rhs != 0).then(|| lhs.wrapping_rem(rhs)),
+                            BinKind::Mod => (rhs != 0).then(|| lhs.checked_rem(rhs)).flatten(),
                         };
                         if let Some(v) = res {
                             ib.slots[field_slot] = Value::Int(v);
@@ -14443,11 +14505,7 @@ pub(crate) fn vm_eval_binary(op: BinOp, l: Value, r: Value) -> Result<Value, Str
             )),
         },
         BinOp::Div => match (&l, &r) {
-            (Int(_), Int(b)) if *b == 0 => Err("division by zero".into()),
-            (Int(a), Int(b)) => match a.checked_div(*b) {
-                Some(v) => Ok(Int(v)),
-                None => Err(format!("integer overflow: {} / {}", a, b)),
-            },
+            (Int(a), Int(b)) => Ok(Int(crate::value::checked_int_div(*a, *b)?)),
             (Int(a), Float(b)) => Ok(Float(*a as f64 / b)),
             (Float(a), Int(b)) => Ok(Float(a / *b as f64)),
             (Float(a), Float(b)) => Ok(Float(a / b)),
@@ -14458,8 +14516,7 @@ pub(crate) fn vm_eval_binary(op: BinOp, l: Value, r: Value) -> Result<Value, Str
             )),
         },
         BinOp::Mod => match (&l, &r) {
-            (Int(_), Int(b)) if *b == 0 => Err("modulo by zero".into()),
-            (Int(a), Int(b)) => Ok(Int(a.wrapping_rem(*b))),
+            (Int(a), Int(b)) => Ok(Int(crate::value::checked_int_mod(*a, *b)?)),
             (Int(a), Float(b)) => Ok(Float(*a as f64 % b)),
             (Float(a), Int(b)) => Ok(Float(a % *b as f64)),
             (Float(a), Float(b)) => Ok(Float(a % b)),
@@ -14477,10 +14534,10 @@ pub(crate) fn vm_eval_binary(op: BinOp, l: Value, r: Value) -> Result<Value, Str
                 (Float(_), Float(_)) | (Int(_), Float(_)) | (Float(_), Int(_))
             );
             let ord = match (&l, &r) {
-                (Int(a), Int(b)) => Some(a.cmp(b)),
-                (Int(a), Float(b)) => (*a as f64).partial_cmp(b),
-                (Float(a), Int(b)) => a.partial_cmp(&(*b as f64)),
-                (Float(a), Float(b)) => a.partial_cmp(b),
+                (Int(_), Int(_))
+                | (Int(_), Float(_))
+                | (Float(_), Int(_))
+                | (Float(_), Float(_)) => crate::value::cmp_numeric(&l, &r),
                 (Str(a), Str(b)) => Some(a.cmp(b)),
                 _ => None,
             };

@@ -1829,11 +1829,9 @@ impl Interp {
                 },
             },
             BinOp::Div => match (&l, &r) {
-                (Int(_), Int(b)) if *b == 0 => Err(self.rt(span, "division by zero")),
-                (Int(a), Int(b)) => match a.checked_div(*b) {
-                    Some(v) => Ok(Int(v)),
-                    None => Err(self.rt(span, format!("integer overflow: {} / {}", a, b))),
-                },
+                (Int(a), Int(b)) => Ok(Int(
+                    crate::value::checked_int_div(*a, *b).map_err(|e| self.rt(span, e))?
+                )),
                 (Int(a), Float(b)) => Ok(Float(*a as f64 / b)),
                 (Float(a), Int(b)) => Ok(Float(a / *b as f64)),
                 (Float(a), Float(b)) => Ok(Float(a / b)),
@@ -1853,8 +1851,9 @@ impl Interp {
                 },
             },
             BinOp::Mod => match (&l, &r) {
-                (Int(_), Int(b)) if *b == 0 => Err(self.rt(span, "modulo by zero")),
-                (Int(a), Int(b)) => Ok(Int(a.wrapping_rem(*b))),
+                (Int(a), Int(b)) => Ok(Int(
+                    crate::value::checked_int_mod(*a, *b).map_err(|e| self.rt(span, e))?
+                )),
                 (Int(a), Float(b)) => Ok(Float(*a as f64 % b)),
                 (Float(a), Int(b)) => Ok(Float(a % *b as f64)),
                 (Float(a), Float(b)) => Ok(Float(a % b)),
@@ -1903,10 +1902,10 @@ impl Interp {
                     (Float(_), Float(_)) | (Int(_), Float(_)) | (Float(_), Int(_))
                 );
                 let ord = match (&l, &r) {
-                    (Int(a), Int(b)) => Some(a.cmp(b)),
-                    (Int(a), Float(b)) => (*a as f64).partial_cmp(b),
-                    (Float(a), Int(b)) => a.partial_cmp(&(*b as f64)),
-                    (Float(a), Float(b)) => a.partial_cmp(b),
+                    (Int(_), Int(_))
+                    | (Int(_), Float(_))
+                    | (Float(_), Int(_))
+                    | (Float(_), Float(_)) => crate::value::cmp_numeric(&l, &r),
                     (Str(a), Str(b)) => Some(a.cmp(b)),
                     _ => None,
                 };

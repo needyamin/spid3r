@@ -9,17 +9,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Days since 1970-01-01 -> (year, month 1..12, day 1..31)
 /// Howard Hinnant's algorithm.
 pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719468;
+    // LIB-03: do the day-offset arithmetic in i128 so `datetime_parts(i64::MAX)`
+    // (days ≈ 1.07e14) cannot overflow `z + 719468` and panic.
+    let z = z as i128 + 719468;
     let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
     let doe = (z - era * 146097) as u64; // [0, 146096]
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // [0, 399]
-    let y = (yoe as i64) + era * 400;
+    let y = (yoe as i128) + era * 400;
     let doy = (doe - (365 * yoe + yoe / 4 - yoe / 100)) as u32; // [0, 365]
     let mp = (5 * doy + 2) / 153; // [0, 11]
     let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
     let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
     let y = y + if m <= 2 { 1 } else { 0 };
-    (y, m, d)
+    (y as i64, m, d)
 }
 
 /// (year, month 1..12, day 1..31) -> days since 1970-01-01
@@ -100,8 +102,21 @@ pub fn datetime_from_parts(
     if !(1..=12).contains(&month) {
         return Err(format!("month must be between 1 and 12, got {}", month));
     }
-    if !(1..=31).contains(&day) {
-        return Err(format!("day must be between 1 and 31, got {}", day));
+    // LIB-03: reject impossible calendar dates (e.g. 2024-02-31) instead of
+    // silently normalising them to another day; leap seconds are rejected too.
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => unreachable!(),
+    };
+    if !(1..=max_day).contains(&day) {
+        return Err(format!(
+            "day must be between 1 and {} for {:04}-{:02}, got {}",
+            max_day, year, month, day
+        ));
     }
     if !(0..=23).contains(&hour) {
         return Err(format!("hour must be between 0 and 23, got {}", hour));
@@ -109,8 +124,8 @@ pub fn datetime_from_parts(
     if !(0..=59).contains(&minute) {
         return Err(format!("minute must be between 0 and 59, got {}", minute));
     }
-    if !(0..=60).contains(&second) {
-        return Err(format!("second must be between 0 and 60, got {}", second));
+    if !(0..=59).contains(&second) {
+        return Err(format!("second must be between 0 and 59, got {}", second));
     }
     let days = days_from_civil(year, month as u32, day as u32);
     let sec = days

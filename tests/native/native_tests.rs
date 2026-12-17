@@ -2134,3 +2134,69 @@ fn main() {{
     assert!(tree.contains("HELLOWORLD!"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// JIT-02: the AOT (LLVM) backend is part of the arithmetic differential
+/// matrix too. The same edge-case corpus as the in-process Tier-1 test must
+/// produce identical stdout under the tree oracle and the native backend.
+#[test]
+fn native_arithmetic_edge_case_corpus_matches_tree() {
+    if !native_available() {
+        eprintln!("skip: LLVM-C.dll not found");
+        return;
+    }
+    let src = r#"
+fn add_i(a: int, b: int) -> int { return a + b; }
+fn sub_i(a: int, b: int) -> int { return a - b; }
+fn mul_i(a: int, b: int) -> int { return a * b; }
+fn div_i(a: int, b: int) -> int { return a / b; }
+fn mod_i(a: int, b: int) -> int { return a % b; }
+fn neg_i(a: int) -> int { return -a; }
+
+fn main() {
+    let acc = 0;
+    let min = -9223372036854775807 - 1;
+    let max = 9223372036854775807;
+    try { acc = acc + add_i(max, 1); } catch (e) { acc = acc + 1; }
+    try { acc = acc + sub_i(min, 1); } catch (e) { acc = acc + 2; }
+    try { acc = acc + mul_i(min, -1); } catch (e) { acc = acc + 4; }
+    try { acc = acc + div_i(min, -1); } catch (e) { acc = acc + 8; }
+    try { acc = acc + mod_i(min, -1); } catch (e) { acc = acc + 16; }
+    try { acc = acc + div_i(7, 0); } catch (e) { acc = acc + 32; }
+    try { acc = acc + mod_i(7, 0); } catch (e) { acc = acc + 64; }
+    try { acc = acc + neg_i(min); } catch (e) { acc = acc + 128; }
+    acc = acc + add_i(1, 2) + div_i(-7, 2) + mod_i(-7, 2) + div_i(7, -2) + mod_i(7, -2);
+    let f = 3.5;
+    let i = 3;
+    if i < f { acc += 1000; }
+    if f > i { acc += 2000; }
+    if i == f { acc += 4000; }
+    if float(i) == 3.0 { acc += 8000; }
+    if i <= 3.0 { acc += 16000; }
+    if 4 >= f { acc += 32000; }
+    let n = nan();
+    if n == n { acc += 1; } else { acc += 2; }
+    if n < 1.0 { acc += 4; } else { acc += 8; }
+    println(acc);
+    return 0;
+}
+"#;
+    let dir = std::env::temp_dir();
+    let src_path = dir.join("spid3r_nat_arith_edges.matrix");
+    std::fs::write(&src_path, src).expect("write scratch");
+    let src_s = src_path.to_str().unwrap().to_string();
+    let tree = out(&["run", "--engine", "tree", &src_s])
+        .unwrap_or_else(|e| panic!("tree run failed:/n{}", e));
+    let exe_path = dir.join(if cfg!(windows) {
+        "spid3r_nat_arith_edges.exe"
+    } else {
+        "spid3r_nat_arith_edges"
+    });
+    let exe_s = exe_path.to_str().unwrap().to_string();
+    out(&["build", &src_s, "-o", &exe_s]).unwrap_or_else(|e| panic!("native build failed:/n{}", e));
+    let native = run_exe(&exe_s).unwrap_or_else(|e| panic!("native run failed:/n{}", e));
+    assert_eq!(
+        tree, native,
+        "tree vs native stdout differ for the arithmetic edge-case corpus"
+    );
+    let _ = std::fs::remove_file(&exe_s);
+}

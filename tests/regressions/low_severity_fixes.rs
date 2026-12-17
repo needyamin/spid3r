@@ -63,6 +63,47 @@ fn diagnostic_columns_count_characters_not_bytes() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// TOOL-01: known run options placed after the script path are applied with a
+/// warning instead of being rejected or forwarded to the script; `--` still
+/// marks the start of script arguments.
+#[test]
+fn run_options_after_the_script_path_are_applied() {
+    let src = "fn main() {\n    println(\"ok\");\n    return 0;\n}\n";
+    let path = write_temp("spid3r_opt_after.matrix", src);
+    let (code, out) = run(&["run", path.to_str().unwrap(), "--budget", "1000000"]);
+    assert_eq!(code, 0, "run should succeed: {out}");
+    assert!(out.contains("ok"), "script output missing: {out}");
+    assert!(
+        out.contains("warning: option '--budget'"),
+        "expected misplaced-option warning: {out}"
+    );
+
+    // A sandbox flag after the path is actually applied, not ignored.
+    let src_sb = "fn main() {\n    try { read_file(\"Cargo.toml\"); println(\"read\"); } catch e { println(\"denied\"); }\n    return 0;\n}\n";
+    let sb_path = write_temp("spid3r_opt_after_sb.matrix", src_sb);
+    let (code2, out2) = run(&["run", sb_path.to_str().unwrap(), "--sandbox"]);
+    assert_eq!(code2, 0, "sandboxed run should succeed: {out2}");
+    assert!(
+        out2.contains("warning: option '--sandbox'"),
+        "expected misplaced-option warning: {out2}"
+    );
+    assert!(
+        out2.contains("denied") && !out2.contains("read\n"),
+        "--sandbox after the script path must still sandbox the run: {out2}"
+    );
+
+    // After `--`, flags are script arguments and produce no warning.
+    let (code3, out3) = run(&["run", path.to_str().unwrap(), "--", "--sandbox"]);
+    assert_eq!(code3, 0, "run with `--` should succeed: {out3}");
+    assert!(
+        !out3.contains("warning:"),
+        "flags after '--' are script arguments, not options: {out3}"
+    );
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&sb_path);
+}
+
 /// Excel writes a BOM by default; leaving it in the first header makes every
 /// lookup by column name miss.
 #[test]

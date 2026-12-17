@@ -15,10 +15,17 @@
 // Supported: the XML declaration and processing instructions (skipped),
 // comments, CDATA sections, self-closing tags, single- and double-quoted
 // attributes, and the entities `&lt; &gt; &amp; &quot; &apos;` plus numeric
-// `&#NN;` / `&#xHH;`. Not supported: DTDs and internal entities (they are
-// rejected, not silently ignored), namespaces as a resolution layer (a
-// prefixed name like `ns:tag` is kept as the literal string), and schema
-// validation. This is a parser, not a validating processor.
+// `&#NN;` / `&#xHH;`. Numeric character references are parsed with checked
+// arithmetic: a digit run that would exceed U+10FFFF saturates to an invalid
+// sentinel and fails instead of wrapping around.
+//
+// DTDs and internal entities are rejected intentionally, not silently
+// ignored: expanding entities declared in a `<!DOCTYPE ... [...]>` block is
+// how XXE and "billion laughs" attacks work, and this parser does not expand
+// them. A document carrying a `<!DOCTYPE` fails with a clear error.
+// Namespaces are not resolved (a prefixed name like `ns:tag` is kept as the
+// literal string), and there is no schema validation. This is a parser, not a
+// validating processor.
 //
 // Reentrancy: the scanner cursor lives in an `XmlParser` instance created per
 // call, never in module-level state, so concurrent `xml_parse` calls on
@@ -125,6 +132,12 @@ class XmlParser {
         if digits == "" {
             self.fail("empty numeric character reference");
         }
+        // MOD-08: check the range before every multiply-add so a long digit
+        // run cannot wrap around into a small positive value that passes the
+        // final range check. Anything past U+10FFFF saturates to the invalid
+        // sentinel `MAX_CP + 1`, which fails below.
+        let max_cp = 1114111;
+        let sentinel = max_cp + 1;
         let value = 0;
         let i = 0;
         while i < len(digits) {
@@ -133,10 +146,15 @@ class XmlParser {
             if d < 0 {
                 self.fail("bad digit '" + c + "' in character reference");
             }
-            value = value * base + d;
+            if value <= max_cp {
+                value = value * base + d;
+                if value > max_cp {
+                    value = sentinel;
+                }
+            }
             i = i + 1;
         }
-        if value <= 0 or value > 1114111 {
+        if value <= 0 or value > max_cp {
             self.fail("character reference out of range: " + string(value));
         }
         return value;
@@ -220,8 +238,10 @@ class XmlParser {
     }
 
     fn skip_doctype(self) {
-        // Reject rather than mis-parse: an internal DTD would define entities we
-        // do not expand, so silently skipping it would change the document.
+        // Intentional (MOD-08): reject rather than mis-parse. An internal DTD
+        // would define entities this parser does not expand, and expanding
+        // them is what enables XXE and entity-expansion attacks. Documented in
+        // the module header and docs/STANDARD_LIBRARY.md.
         self.fail("DTDs are not supported (this parser does not expand entities)");
     }
 

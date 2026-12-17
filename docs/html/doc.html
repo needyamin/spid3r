@@ -4,9 +4,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Spid3r Developer Documentation — Language, Toolchain &amp; Ecosystem (v1.7.2)</title>
+  <title>Spid3r Developer Documentation — Language, Toolchain &amp; Ecosystem (v1.7.3)</title>
   <meta name="description"
-    content="Complete developer documentation for the Spid3r programming language (v1.7.2): language tour, four execution backends, YamGC 3.0, Tier-1 ORC JIT, 31 stdlib modules, Ecosystem (ANSNEW IDE, Spid3rWeb, Spid3r Studio, YamOS), and interactive browser WASM examples.">
+    content="Complete developer documentation for the Spid3r programming language (v1.7.3): language tour, four execution backends, YamGC 3.0, Tier-1 ORC JIT, 31 stdlib modules, Ecosystem (ANSNEW IDE, Spid3rWeb, Spid3r Studio, YamOS), and interactive browser WASM examples.">
 
   <link rel="icon" type="image/png" href="../../src/assets/spid3r.png">
 
@@ -1164,7 +1164,7 @@
         <span>Spid3r</span>
         <span class="brand-sub">Developers</span>
       </a>
-      <span class="pill pill-brand" data-spid3r-version="v">v1.7.2</span>
+      <span class="pill pill-brand" data-spid3r-version="v">v1.7.3</span>
       <span class="pill" id="wasmStatusPill" title="In-Browser WebAssembly Runtime Status">
         <span class="wasm-dot"></span>
         <span id="wasmStatusText">WASM Loading...</span>
@@ -1294,7 +1294,7 @@
         </div>
         <div class="sb-links">
           <a href="#superglobals" class="sb-link"><span>Superglobals &amp; Env</span></a>
-          <a href="#stdlib" class="sb-link"><span>Overview (310 Natives)</span></a>
+          <a href="#stdlib" class="sb-link"><span>Overview (320 Natives)</span></a>
           <a href="#stdlib-console" class="sb-link"><span>System, FS, Net &amp; SQL</span></a>
           <a href="#stdlib-crypto" class="sb-link"><span>Crypto, Codecs &amp; Regex</span></a>
           <a href="#stdlib-modules" class="sb-link"><span>31 Embedded Modules</span></a>
@@ -1327,7 +1327,7 @@
       <div class="breadcrumb">
         <a href="doc.html">Spid3r Developers</a>
         <span>/</span>
-        <span>v<span data-spid3r-version="plain">1.7.2</span></span>
+        <span>v<span data-spid3r-version="plain">1.7.3</span></span>
         <span>/</span>
         <span>Developer Documentation</span>
       </div>
@@ -1336,9 +1336,9 @@
         <span class="eyebrow">Spid3r Developer Manual</span>
         <h1 class="page-title">Spid3r Language &amp; Developer Guide</h1>
         <p class="page-subtitle">
-          Clean, expressive documentation for <strong>Spid3r v<span data-spid3r-version="plain">1.7.2</span></strong> —
+          Clean, expressive documentation for <strong>Spid3r v<span data-spid3r-version="plain">1.7.3</span></strong> —
           covering the unified frontend, <strong>Tier-0/Tier-1 ORC v2 LLJIT</strong> VM, <strong>YamLLVM</strong> native AOT,
-          <strong>YamGC 3.0</strong>, <code>31</code> embedded stdlib modules, <code>310</code> native builtins, the official Spid3r ecosystem,
+          <strong>YamGC 3.0</strong>, <code>31</code> embedded stdlib modules, <code>320</code> native builtins, the official Spid3r ecosystem,
           and interactive in-browser WebAssembly code runners.
         </p>
       </header>
@@ -1363,7 +1363,7 @@
           </div>
           <div class="pillar-card">
             <h4>Batteries Included</h4>
-            <p><code>31</code> embedded stdlib modules, <code>310</code> native builtins (SQLite, PostgreSQL 16, MySQL 8.4/MariaDB 11, HTTP/WS/TLS, JSON/CSV/MsgPack/CBOR/Protobuf), and <code>22+</code> containers.</p>
+            <p><code>31</code> embedded stdlib modules, <code>320</code> native builtins (SQLite, PostgreSQL 16, MySQL 8.4/MariaDB 11, HTTP/WS/TLS, JSON/CSV/MsgPack/CBOR/Protobuf), and <code>22+</code> containers.</p>
           </div>
           <div class="pillar-card">
             <h4>Self-Hosted Compiler</h4>
@@ -1461,7 +1461,7 @@ cargo install --path . --no-default-features --features native,tls</div>
     println("Hello, World!");
 
     let language = "Spid3r";
-    let version = "1.7.2";
+    let version = "1.7.3";
     println("Welcome to " + language + " v" + version + "!");
     return 0;
 }</div>
@@ -1607,8 +1607,8 @@ cargo install --path . --no-default-features --features native,tls</div>
         <h3 class="section-h3" id="ecosystem"><a class="hash-anchor" href="#ecosystem">#</a>Packages, Trust Tiers &amp; SPKM</h3>
         <figure class="diagram">
           <img src="../diagrams/ecosystem.svg"
-            alt="A Spid3r program receives code through four core routes: the embedded standard library modules and 310 built-in natives, project source files, vendored packages, and native FFI (extern fn) in AOT builds.">
-          <figcaption>Code routes by trust tier: T0 immutable stdlib (31 modules / 310 natives), T1 project code, T2 SHA-256 vendored packages, T5 AOT FFI.</figcaption>
+            alt="A Spid3r program receives code through four core routes: the embedded standard library modules and 320 built-in natives, project source files, vendored packages, and native FFI (extern fn) in AOT builds.">
+          <figcaption>Code routes by trust tier: T0 immutable stdlib (31 modules / 320 natives), T1 project code, T2 SHA-256 vendored packages, T5 AOT FFI.</figcaption>
         </figure>
         <p id="spkm">
           <strong><code>spkm</code></strong> (self-hosted CLI + <code>spkm-gui</code>) and <strong><code>spkg</code></strong> manage <code>spider.toml</code> dependencies in <code>vendor/</code> with SHA-256 <code>spider.lock</code> digests, Ed25519 registry verification, offline <code>ETag</code>/<code>304</code> mirror failover, zero-setup <code>~/.spkm/global</code> workspace support, automatic rollback, and <strong>zero install-time scripts</strong>.
@@ -2458,7 +2458,7 @@ fn main() {
       <section class="chapter" id="stdlib">
         <h2 class="chapter-title"><a class="hash-anchor" href="#stdlib">#</a>Standard Library &amp; Builtin API</h2>
         <p class="chapter-lead">
-          <strong>310 compiled-in native builtins</strong> and <strong>31 embedded <code>.matrix</code> modules</strong> available across every target (sandboxed hosts/WASM omit raw OS &amp; network sockets safely). Use <code>log_escape(s)</code> and <code>ansi_strip(s)</code> when logging untrusted text.
+          <strong>320 compiled-in native builtins</strong> and <strong>31 embedded <code>.matrix</code> modules</strong> available across every target (sandboxed hosts/WASM omit raw OS &amp; network sockets safely). Use <code>log_escape(s)</code> and <code>ansi_strip(s)</code> when logging untrusted text.
         </p>
 
         <h3 class="section-h3" id="stdlib-console"><a class="hash-anchor" href="#stdlib-console">#</a>System, Filesystem, Networking &amp; SQL Databases</h3>
@@ -2592,7 +2592,7 @@ import "yaml" as ym;
 fn main() {
     let total = dec.add(dec.from_string("19.99"), dec.from_string("0.01"));
     println("Decimal exact: " + dec.to_string(total));
-    println("Semver cmp: " + string(sv.compare("1.7.2", "1.6.0")));
+    println("Semver cmp: " + string(sv.compare("1.7.3", "1.6.0")));
     let cfg = tm.toml_parse("name = \"Spid3r\"\nver = 171\n");
     let y = ym.yaml_parse("env: prod\nworkers: 4\n");
     println("TOML=" + cfg["name"] + " YAML=" + y["env"]);
@@ -2702,7 +2702,7 @@ code_cache_mb = 64</div>
         </figure>
         <figure class="diagram">
           <img src="../selfhost/diagrams/rust-vs-selfhost-boundary.svg"
-            alt="Ownership boundary between pure self-hosted compiler/CLI builds (zero cargo/rustc), the SHA-256-pinned spid3r_lang runtime staticlib ABI (147 C-ABI exports and 310 stdlib natives in src/native/rt.rs), and permanently retained Rust Stage 0 oracle, runtime, Tier-0/Tier-1 ORC JIT VM, and non-AOT tooling.">
+            alt="Ownership boundary between pure self-hosted compiler/CLI builds (zero cargo/rustc), the SHA-256-pinned spid3r_lang runtime staticlib ABI (147 C-ABI exports and 320 stdlib natives in src/native/rt.rs), and permanently retained Rust Stage 0 oracle, runtime, Tier-0/Tier-1 ORC JIT VM, and non-AOT tooling.">
           <figcaption>Stage 0 Rust vs self-hosted Spid3r boundary over the SHA-256-verified <code>spid3r_lang</code> runtime staticlib.</figcaption>
         </figure>
 

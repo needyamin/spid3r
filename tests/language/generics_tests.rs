@@ -266,7 +266,12 @@ fn accum_i64() -> int {
         sum += v;
     }
     let min_i = -9223372036854775807 - 1;
-    let min_rem = min_i % -1;
+    let min_rem = 0;
+    try {
+        min_rem = min_i % -1;
+    } catch (_) {
+        min_rem = 0;
+    }
     return sum + min_rem;
 }
 
@@ -301,6 +306,11 @@ fn aot_div_mod_edge_traps_match_runtime_errors() {
             "min_div_m1",
             "fn main() { let a = -9223372036854775807 - 1; let b = -1; println(a / b); return 0; }\n",
             "integer overflow: -9223372036854775808 / -1",
+        ),
+        (
+            "min_mod_m1",
+            "fn main() { let a = -9223372036854775807 - 1; let b = -1; println(a % b); return 0; }\n",
+            "integer overflow: -9223372036854775808 % -1",
         ),
     ];
 

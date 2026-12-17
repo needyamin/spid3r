@@ -31,6 +31,58 @@ extern fn yam_pal_irq_subscribe(irq: int) -> int;
 extern fn yam_pal_rlimit_nofile() -> int;
 extern fn yam_pal_keyring_verify(msg: string, sig_hex: string) -> int;
 extern fn yam_pal_jit_cap(op: int) -> int;
+extern fn yam_pal_madvise(addr: int, len: int, advice: int) -> int;
+extern fn yam_pal_cgroup_create(name: string, parent_id: int) -> int;
+extern fn yam_pal_cgroup_attach(cg_id: int, pid: int) -> int;
+extern fn yam_pal_cgroup_set_limits(cg_id: int, mem_high: int, mem_limit: int, cpu_quota_us: int, cpu_period_us: int, pid_max: int, io_max_bps: int) -> int;
+extern fn yam_pal_cgroup_self() -> int;
+extern fn yam_pal_cgroup_mem_usage(cg_id: int) -> int;
+extern fn yam_pal_cgroup_oom_kills(cg_id: int) -> int;
+extern fn yam_pal_mem_pressure_subscribe() -> int;
+extern fn yam_pal_mem_pressure_level() -> int;
+extern fn yam_pal_mem_pressure_seq() -> int;
+extern fn yam_pal_mem_pressure_inject(level: int) -> int;
+extern fn yam_pal_psi_cpu_some_us() -> int;
+extern fn yam_pal_psi_mem_some_us() -> int;
+extern fn yam_pal_psi_io_some_us() -> int;
+extern fn spid3r_on_memory_pressure(level: int) -> int;
+extern fn yam_pal_yamring_setup(entries: int) -> int;
+extern fn yam_pal_yamring_submit_nop(ring_fd: int, user_data: int) -> int;
+extern fn yam_pal_yamring_submit_poll(ring_fd: int, fd: int, events: int, user_data: int) -> int;
+extern fn yam_pal_yamring_submit_sendfile(ring_fd: int, out_fd: int, in_fd: int, len: int, user_data: int) -> int;
+extern fn yam_pal_yamring_enter(ring_fd: int, to_submit: int, min_complete: int) -> int;
+extern fn yam_pal_yamring_cq_ready(ring_fd: int) -> int;
+extern fn yam_pal_yamring_pop_cqe_res(ring_fd: int) -> int;
+extern fn yam_pal_yamring_last_cqe_data() -> int;
+extern fn yam_pal_yamring_close(ring_fd: int) -> int;
+extern fn yam_pal_sendfile(out_fd: int, in_fd: int, count: int) -> int;
+extern fn yam_pal_yfw_add_rule(action: int, dir: int, proto: int, src_ip: int, src_mask: int, dst_port: int, rate_pps: int, burst: int) -> int;
+extern fn yam_pal_yfw_flush() -> int;
+extern fn yam_pal_yfw_stat(which: int) -> int;
+extern fn yam_pal_net_tcp_stat(which: int) -> int;
+extern fn yam_pal_cap_query(slot: int) -> int;
+extern fn yam_pal_cap_drop(slot: int, drop_mask: int) -> int;
+extern fn yam_pal_cap_delegate(dst_pid: int, slot: int, perm_mask: int) -> int;
+extern fn yam_pal_cap_revoke(edge_id: int) -> int;
+extern fn yam_pal_cap_get_edge(slot: int) -> int;
+extern fn yam_pal_getuid() -> int;
+extern fn yam_pal_setuid(uid: int, gid: int) -> int;
+extern fn yam_pal_audit_log(cat: string, msg: string) -> int;
+extern fn yam_pal_audit_flush() -> int;
+extern fn yam_pal_audit_count() -> int;
+extern fn yam_pal_audit_verify(path: string) -> int;
+extern fn yam_pal_unix_time() -> int;
+extern fn yam_pal_exec_as(cmd: string, uid: int, gid: int, sandbox_caps: int) -> string;
+extern fn yam_pal_crypto_random_hex(nbytes: int) -> string;
+extern fn yam_pal_crypto_x25519_keypair(priv_hex_or_empty: string) -> string;
+extern fn yam_pal_crypto_x25519_shared(priv_hex: string, peer_pub_hex: string) -> string;
+extern fn yam_pal_crypto_chacha20_xor(key_hex: string, nonce12_hex: string, counter: int, data_hex: string) -> string;
+extern fn yam_pal_crypto_poly1305_mac(key_hex: string, data_hex: string) -> string;
+extern fn yam_pal_crypto_chachapoly_enc(key_hex: string, nonce12_hex: string, aad_hex: string, pt_hex: string) -> string;
+extern fn yam_pal_crypto_chachapoly_dec(key_hex: string, nonce12_hex: string, aad_hex: string, ct_hex: string, tag_hex: string) -> string;
+extern fn yam_pal_crypto_aes256_gcm_enc(key_hex: string, iv12_hex: string, aad_hex: string, pt_hex: string) -> string;
+extern fn yam_pal_crypto_aes256_gcm_dec(key_hex: string, iv12_hex: string, aad_hex: string, ct_hex: string, tag_hex: string) -> string;
+extern fn yam_pal_crypto_hmac_sha1(key_hex: string, msg_hex: string) -> string;
 
 public fn yamos_getpid() -> int { return yam_pal_getpid(); }
 public fn yamos_getppid() -> int { return yam_pal_getppid(); }
@@ -78,3 +130,84 @@ public fn yamos_keyring_verify(msg: string, sig_hex: string) -> int {
     return yam_pal_keyring_verify(msg, sig_hex);
 }
 public fn yamos_jit_cap(op: int) -> int { return yam_pal_jit_cap(op); }
+
+public fn yamos_madvise(addr: int, len: int, advice: int) -> int {
+    return yam_pal_madvise(addr, len, advice);
+}
+public fn yamos_cgroup_create(name: string, parent_id: int = 0) -> int {
+    return yam_pal_cgroup_create(name, parent_id);
+}
+public fn yamos_cgroup_attach(cg_id: int, pid: int = 0) -> int {
+    return yam_pal_cgroup_attach(cg_id, pid);
+}
+public fn yamos_cgroup_set_limits(cg_id: int, mem_high: int = 0, mem_limit: int = 0, cpu_quota_us: int = 0, cpu_period_us: int = 100000, pid_max: int = 0, io_max_bps: int = 0) -> int {
+    return yam_pal_cgroup_set_limits(cg_id, mem_high, mem_limit, cpu_quota_us, cpu_period_us, pid_max, io_max_bps);
+}
+public fn yamos_cgroup_self() -> int { return yam_pal_cgroup_self(); }
+public fn yamos_cgroup_mem_usage(cg_id: int = -1) -> int { return yam_pal_cgroup_mem_usage(cg_id); }
+public fn yamos_cgroup_oom_kills(cg_id: int = -1) -> int { return yam_pal_cgroup_oom_kills(cg_id); }
+public fn yamos_mem_pressure_subscribe() -> int { return yam_pal_mem_pressure_subscribe(); }
+public fn yamos_mem_pressure_level() -> int { return yam_pal_mem_pressure_level(); }
+public fn yamos_mem_pressure_seq() -> int { return yam_pal_mem_pressure_seq(); }
+public fn yamos_mem_pressure_inject(level: int) -> int { return yam_pal_mem_pressure_inject(level); }
+public fn yamos_psi_cpu_some_us() -> int { return yam_pal_psi_cpu_some_us(); }
+public fn yamos_psi_mem_some_us() -> int { return yam_pal_psi_mem_some_us(); }
+public fn yamos_psi_io_some_us() -> int { return yam_pal_psi_io_some_us(); }
+public fn yamos_gc_handle_pressure(level: int) -> int { return spid3r_on_memory_pressure(level); }
+public fn yamos_yamring_setup(entries: int = 256) -> int { return yam_pal_yamring_setup(entries); }
+public fn yamos_yamring_submit_nop(ring_fd: int, user_data: int) -> int { return yam_pal_yamring_submit_nop(ring_fd, user_data); }
+public fn yamos_yamring_submit_poll(ring_fd: int, fd: int, events: int, user_data: int) -> int { return yam_pal_yamring_submit_poll(ring_fd, fd, events, user_data); }
+public fn yamos_yamring_submit_sendfile(ring_fd: int, out_fd: int, in_fd: int, len: int, user_data: int) -> int { return yam_pal_yamring_submit_sendfile(ring_fd, out_fd, in_fd, len, user_data); }
+public fn yamos_yamring_enter(ring_fd: int, to_submit: int = -1, min_complete: int = 1) -> int { return yam_pal_yamring_enter(ring_fd, to_submit, min_complete); }
+public fn yamos_yamring_cq_ready(ring_fd: int) -> int { return yam_pal_yamring_cq_ready(ring_fd); }
+public fn yamos_yamring_pop_cqe_res(ring_fd: int) -> int { return yam_pal_yamring_pop_cqe_res(ring_fd); }
+public fn yamos_yamring_last_cqe_data() -> int { return yam_pal_yamring_last_cqe_data(); }
+public fn yamos_yamring_close(ring_fd: int) -> int { return yam_pal_yamring_close(ring_fd); }
+public fn yamos_sendfile(out_fd: int, in_fd: int, count: int) -> int { return yam_pal_sendfile(out_fd, in_fd, count); }
+public fn yamos_yfw_add_rule(action: int, dir: int, proto: int, src_ip: int, src_mask: int, dst_port: int, rate_pps: int, burst: int) -> int {
+    return yam_pal_yfw_add_rule(action, dir, proto, src_ip, src_mask, dst_port, rate_pps, burst);
+}
+public fn yamos_yfw_flush() -> int { return yam_pal_yfw_flush(); }
+public fn yamos_yfw_stat(which: int) -> int { return yam_pal_yfw_stat(which); }
+public fn yamos_net_tcp_stat(which: int) -> int { return yam_pal_net_tcp_stat(which); }
+
+// Phase 8: YamGraph Capabilities, UID/GID Drop, Audit Log, Exec-As & PAL Crypto
+public fn yamos_cap_query(slot: int) -> int { return yam_pal_cap_query(slot); }
+public fn yamos_cap_drop(slot: int, drop_mask: int) -> int { return yam_pal_cap_drop(slot, drop_mask); }
+public fn yamos_cap_delegate(dst_pid: int, slot: int, perm_mask: int) -> int { return yam_pal_cap_delegate(dst_pid, slot, perm_mask); }
+public fn yamos_cap_revoke(edge_id: int) -> int { return yam_pal_cap_revoke(edge_id); }
+public fn yamos_cap_get_edge(slot: int) -> int { return yam_pal_cap_get_edge(slot); }
+public fn yamos_getuid() -> int { return yam_pal_getuid(); }
+public fn yamos_setuid(uid: int, gid: int) -> int { return yam_pal_setuid(uid, gid); }
+public fn yamos_audit_log(cat: string, msg: string) -> int { return yam_pal_audit_log(cat, msg); }
+public fn yamos_audit_flush() -> int { return yam_pal_audit_flush(); }
+public fn yamos_audit_count() -> int { return yam_pal_audit_count(); }
+public fn yamos_audit_verify(path: string = "") -> int { return yam_pal_audit_verify(path); }
+public fn yamos_unix_time() -> int { return yam_pal_unix_time(); }
+public fn yamos_exec_as(cmd: string, uid: int = 1000, gid: int = 1000, sandbox_caps: int = 1) -> string {
+    return yam_pal_exec_as(cmd, uid, gid, sandbox_caps);
+}
+public fn yamos_crypto_random_hex(nbytes: int) -> string { return yam_pal_crypto_random_hex(nbytes); }
+public fn yamos_x25519_keypair(priv_hex: string = "") -> string { return yam_pal_crypto_x25519_keypair(priv_hex); }
+public fn yamos_x25519_shared(priv_hex: string, peer_pub_hex: string) -> string { return yam_pal_crypto_x25519_shared(priv_hex, peer_pub_hex); }
+public fn yamos_chacha20_xor(key_hex: string, nonce12_hex: string, counter: int, data_hex: string) -> string {
+    return yam_pal_crypto_chacha20_xor(key_hex, nonce12_hex, counter, data_hex);
+}
+public fn yamos_poly1305_mac(key_hex: string, data_hex: string) -> string {
+    return yam_pal_crypto_poly1305_mac(key_hex, data_hex);
+}
+public fn yamos_chachapoly_enc(key_hex: string, nonce12_hex: string, aad_hex: string, pt_hex: string) -> string {
+    return yam_pal_crypto_chachapoly_enc(key_hex, nonce12_hex, aad_hex, pt_hex);
+}
+public fn yamos_chachapoly_dec(key_hex: string, nonce12_hex: string, aad_hex: string, ct_hex: string, tag_hex: string) -> string {
+    return yam_pal_crypto_chachapoly_dec(key_hex, nonce12_hex, aad_hex, ct_hex, tag_hex);
+}
+public fn yamos_aes256_gcm_enc(key_hex: string, iv12_hex: string, aad_hex: string, pt_hex: string) -> string {
+    return yam_pal_crypto_aes256_gcm_enc(key_hex, iv12_hex, aad_hex, pt_hex);
+}
+public fn yamos_aes256_gcm_dec(key_hex: string, iv12_hex: string, aad_hex: string, ct_hex: string, tag_hex: string) -> string {
+    return yam_pal_crypto_aes256_gcm_dec(key_hex, iv12_hex, aad_hex, ct_hex, tag_hex);
+}
+public fn yamos_hmac_sha1(key_hex: string, msg_hex: string) -> string {
+    return yam_pal_crypto_hmac_sha1(key_hex, msg_hex);
+}

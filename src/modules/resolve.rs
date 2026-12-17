@@ -74,6 +74,52 @@ impl ResolvedModule {
     }
 }
 
+/// FS-04: the shipped stdlib directory discovered the same way
+/// [`search_roots`] finds its T0 root (walking up from the executable).
+fn shipped_stdlib_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let mut cur = exe.parent();
+    while let Some(dir) = cur {
+        let shipped = dir.join("stdlib");
+        if shipped.is_dir() {
+            return Some(shipped);
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// FS-04: true when `candidate` is a file inside the shipped stdlib tree, so
+/// resolving it is not shadowing.
+fn is_shipped_stdlib_file(candidate: &std::path::Path) -> bool {
+    let Some(shipped) = shipped_stdlib_dir() else {
+        return false;
+    };
+    let (Ok(cand), Ok(root)) = (candidate.canonicalize(), shipped.canonicalize()) else {
+        return false;
+    };
+    cand.starts_with(root)
+}
+
+/// FS-04: a disk module may still override a shipped stdlib name (projects can
+/// pin a patched copy), but a project-local `stdlib/` or `SPID3R_PATH` entry
+/// must not silently replace `http`/`json`/…: print the resolved path once per
+/// path so the shadowing is visible on stderr.
+fn warn_stdlib_shadow(spec: &str, resolved: &std::path::Path) {
+    static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let key = format!("{}|{}", spec, resolved.display());
+    let seen = WARNED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.insert(key) {
+        eprintln!(
+            "warning: module '{}' resolved to {} (shadows the shipped stdlib)",
+            spec,
+            resolved.display()
+        );
+    }
+}
+
 /// The default search roots, each tagged with the trust tier it implies.
 ///
 /// `SPID3R_PATH` entries are split on `;` (and each part is additionally split
@@ -271,7 +317,7 @@ pub fn resolve_module(
         ));
     }
     let restricted_fs = crate::stdlib::sandbox_armed() || pol.deny_filesystem;
-    let basedir_on = crate::stdlib::fs_policy::basedir_active(pol);
+    let basedir_on = crate::stdlib::fs_policy::basedir_active(&pol);
 
     let mut roots: Vec<(PathBuf, ModuleOrigin)> = Vec::with_capacity(extra_dirs.len() + 8);
     let base = PathBuf::from(importer);
@@ -344,12 +390,19 @@ pub fn resolve_module(
                 {
                     continue;
                 }
+                // Canonicalize so the module cache, cycle detection and the
+                // VM's embedded table key on the real file rather than the
+                // import spelling: `import "lib/util"` and
+                // `import "./lib/util"` must be ONE module instance.
+                let canonical = canonical_key(&candidate);
+                // FS-04: a stdlib-named import that lands on a disk file
+                // outside the shipped stdlib tree is an override (allowed,
+                // pinned precedence) but must not be silent.
+                if embedded_path(spec).is_some() && !is_shipped_stdlib_file(&candidate) {
+                    warn_stdlib_shadow(spec, &canonical);
+                }
                 return Ok(ResolvedModule {
-                    // Canonicalize so the module cache, cycle detection and the
-                    // VM's embedded table key on the real file rather than the
-                    // import spelling: `import "lib/util"` and
-                    // `import "./lib/util"` must be ONE module instance.
-                    path: canonical_key(&candidate),
+                    path: canonical,
                     origin: *origin,
                 });
             }

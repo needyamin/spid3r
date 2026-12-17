@@ -310,8 +310,8 @@ fn modulo_by_zero_falls_through_to_the_generic_error() {
     );
 }
 
-/// `i64::MIN / -1` overflows; `i64::MIN % -1` is defined and is 0. The two must
-/// not be treated the same: `%` uses `wrapping_rem`, `/` uses `checked_div`.
+/// `i64::MIN / -1` and `i64::MIN % -1` both overflow: `/` uses `checked_div`,
+/// `%` uses `checked_rem` (VM-07 — one overflow policy for both operators).
 #[test]
 fn i64_min_div_neg_one_overflows_like_the_generic_path() {
     assert_runtime_error(
@@ -331,8 +331,8 @@ fn i64_min_div_neg_one_overflows_like_the_generic_path() {
 }
 
 #[test]
-fn i64_min_mod_neg_one_wraps_like_the_generic_path() {
-    let out = assert_parity(
+fn i64_min_mod_neg_one_overflows_like_the_generic_path() {
+    assert_runtime_error(
         "min_mod_neg_one",
         concat!(
             "fn main() {\n",
@@ -344,9 +344,8 @@ fn i64_min_mod_neg_one_wraps_like_the_generic_path() {
             "    return 0;\n",
             "}\n",
         ),
+        "integer overflow",
     );
-    assert_eq!(out.code, 0);
-    assert_eq!(out.stdout.replace("\r\n", "\n"), "0\n");
 }
 
 /// One invoke site, two classes: the inline cache is monomorphic, so the

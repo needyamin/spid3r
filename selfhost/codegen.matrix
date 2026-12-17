@@ -173,15 +173,15 @@ fn cg_add_fn_attr(st, fn_val, name) {
 
 fn cg_is_cold_tramp(name) {
     return name == "spid3r_i64_add"
-        or name == "spid3r_i64_sub"
-        or name == "spid3r_i64_mul"
-        or name == "spid3r_i64_div"
-        or name == "spid3r_i64_mod"
-        or name == "spid3r_i64_neg"
-        or name == "spid3r_cancel_check"
-        or name == "spid3r_budget_exhausted"
-        or name == "spid3r_uncaught"
-        or name == "spid3r_abort";
+    or name == "spid3r_i64_sub"
+    or name == "spid3r_i64_mul"
+    or name == "spid3r_i64_div"
+    or name == "spid3r_i64_mod"
+    or name == "spid3r_i64_neg"
+    or name == "spid3r_cancel_check"
+    or name == "spid3r_budget_exhausted"
+    or name == "spid3r_uncaught"
+    or name == "spid3r_abort";
 }
 
 fn cg_expect_i1(st, cond, expected) {
@@ -225,7 +225,14 @@ fn tramp(st, name, param_tys, ret_ty) {
 }
 
 fn emit_call(st, fpair, args, name) {
-    return LLVMBuildCall2(st["builder"], fpair[1], fpair[0], carr(args), args.len(), name);
+    return LLVMBuildCall2(
+        st["builder"],
+        fpair[1],
+        fpair[0],
+        carr(args),
+        args.len(),
+        name
+    );
 }
 
 fn cg_begin_v2_frame(st) {
@@ -326,15 +333,36 @@ fn cg_alloc_v2_slot(st) {
     if base != null {
         let idx = st["v2_frame_cnt"];
         st["v2_frame_cnt"] = idx + 1;
-        return LLVMBuildInBoundsGEP2(st["builder"], st["v2"], base, carr([i64c(st, idx)]), 1, "v2slot");
+        return LLVMBuildInBoundsGEP2(
+            st["builder"],
+            st["v2"],
+            base,
+            carr([i64c(st, idx)]),
+            1,
+            "v2slot"
+        );
     }
     return alloca_entry_ty(st, st["v2"], "v2tmp");
 }
 
 fn cg_store_v2_inline(st, slot, tag, payload) {
-    let tp = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], slot, st["gep_0_0"], 2, "v2.t");
+    let tp = LLVMBuildInBoundsGEP2(
+        st["builder"],
+        st["v2"],
+        slot,
+        st["gep_0_0"],
+        2,
+        "v2.t"
+    );
     LLVMBuildStore(st["builder"], i64c(st, tag), tp);
-    let pp = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], slot, st["gep_0_1"], 2, "v2.p");
+    let pp = LLVMBuildInBoundsGEP2(
+        st["builder"],
+        st["v2"],
+        slot,
+        st["gep_0_1"],
+        2,
+        "v2.p"
+    );
     LLVMBuildStore(st["builder"], payload, pp);
     return;
 }
@@ -395,7 +423,15 @@ fn call3p(st, name, a, b, c) {
 
 fn call_binop(st, a, b, opcode) {
     let out = cg_alloc_v2_slot(st);
-    let f = tramp(st, "spid3r_binop", [st["ptr"], st["ptr"], st["ptr"], st["i64"]], null);
+    let f = tramp(
+        st,
+        "spid3r_binop",
+        [st["ptr"],
+        st["ptr"],
+        st["ptr"],
+        st["i64"]],
+        null
+    );
     emit_call(st, f, [out, a, b, i64c(st, opcode)], "");
     return out;
 }
@@ -476,7 +512,12 @@ fn overflow_intrinsic(st, name) {
     if st["tramps"].has(name) {
         return st["tramps"][name];
     }
-    let pair_ty = LLVMStructTypeInContext(st["ctx"], carr([st["i64"], st["i1"]]), 2, 0);
+    let pair_ty = LLVMStructTypeInContext(
+        st["ctx"],
+        carr([st["i64"], st["i1"]]),
+        2,
+        0
+    );
     let ft = LLVMFunctionType(pair_ty, carr([st["i64"], st["i64"]]), 2, 0);
     let f = LLVMAddFunction(st["module"], name, ft);
     let pair = [f, ft];
@@ -520,8 +561,7 @@ fn emit_i64_binop_slow(st, lhs, rhs, tramp_name) {
 
 // Inline i64 arithmetic with the exact trampoline semantics on every edge
 // that can raise: Add/Sub/Mul via the overflow intrinsics, Div guarded for
-// zero and MIN/-1, Mod guarded for zero with the -1 short-circuit to 0
-// (wrapping_rem parity — load-bearing three-engine semantics).
+// zero and MIN/-1, Mod guarded for zero and MIN/-1 (VM-07).
 fn emit_i64_binop(st, lhs, rhs, op) {
     if op == "Add" or op == "Sub" or op == "Mul" {
         let intrinsic = "llvm.sadd.with.overflow.i64";
@@ -558,7 +598,13 @@ fn emit_i64_binop(st, lhs, rhs, op) {
         // plain sdiv in its own block so the undefined machine op is never
         // reached on the slow edge.
         let is_zero = LLVMBuildICmp(st["builder"], ICMP_EQ, rhs, i64c(st, 0), "divz");
-        let lhs_is_min = LLVMBuildICmp(st["builder"], ICMP_EQ, lhs, i64c(st, I64_MIN), "divmin");
+        let lhs_is_min = LLVMBuildICmp(
+            st["builder"],
+            ICMP_EQ,
+            lhs,
+            i64c(st, I64_MIN),
+            "divmin"
+        );
         let rhs_is_m1 = LLVMBuildICmp(st["builder"], ICMP_EQ, rhs, i64c(st, -1), "divm1");
         let both = LLVMBuildAnd(st["builder"], lhs_is_min, rhs_is_m1, "divovf");
         let bad_raw = LLVMBuildOr(st["builder"], is_zero, both, "divslow");
@@ -580,34 +626,36 @@ fn emit_i64_binop(st, lhs, rhs, op) {
         return merged;
     }
     if op == "Mod" {
-        // b == 0 raises `modulo by zero`; divisor -1 is short-circuited to 0
-        // (Rust wrapping_rem's value, where LLVM srem would be undefined).
-        // Every edge lands in a FRESH merge block so the slow edge never
-        // re-enters the checks.
-        let is_zero_raw = LLVMBuildICmp(st["builder"], ICMP_EQ, rhs, i64c(st, 0), "modz");
-        let is_zero = cg_expect_i1(st, is_zero_raw, false);
+        // VM-07: b == 0 raises `modulo by zero` and I64_MIN % -1 overflows
+        // like I64_MIN / -1; both route through the trampoline. The fast edge
+        // is a plain srem in its own block so the undefined machine op is never
+        // reached on the slow edge.
+        let is_zero = LLVMBuildICmp(st["builder"], ICMP_EQ, rhs, i64c(st, 0), "modz");
+        let lhs_is_min = LLVMBuildICmp(
+            st["builder"],
+            ICMP_EQ,
+            lhs,
+            i64c(st, I64_MIN),
+            "modmin"
+        );
+        let rhs_is_m1 = LLVMBuildICmp(st["builder"], ICMP_EQ, rhs, i64c(st, -1), "modm1");
+        let both_min_m1 = LLVMBuildAnd(st["builder"], lhs_is_min, rhs_is_m1, "modovf");
+        let bad_raw = LLVMBuildOr(st["builder"], is_zero, both_min_m1, "modslow");
+        let bad = cg_expect_i1(st, bad_raw, false);
+        let fast_bb = new_block(st, "mod.fast");
         let slow_bb = new_block(st, "mod.slow");
-        let check_bb = new_block(st, "mod.chk");
-        let zero_bb = new_block(st, "mod.zero");
-        let srem_bb = new_block(st, "mod.srem");
-        let merge_bb = new_block(st, "mod.merge");
-        LLVMBuildCondBr(st["builder"], is_zero, slow_bb, check_bb);
+        let cont_bb = new_block(st, "mod.cont");
+        LLVMBuildCondBr(st["builder"], bad, slow_bb, fast_bb);
+        LLVMPositionBuilderAtEnd(st["builder"], fast_bb);
+        let fast = LLVMBuildSRem(st["builder"], lhs, rhs, "mod.res");
+        br_to(st, cont_bb);
         LLVMPositionBuilderAtEnd(st["builder"], slow_bb);
         let slow = emit_i64_binop_slow(st, lhs, rhs, "spid3r_i64_mod");
         let slow_def_bb = cur_block(st);
-        br_to(st, merge_bb);
-        LLVMPositionBuilderAtEnd(st["builder"], check_bb);
-        let is_m1 = LLVMBuildICmp(st["builder"], ICMP_EQ, rhs, i64c(st, -1), "modm1");
-        LLVMBuildCondBr(st["builder"], is_m1, zero_bb, srem_bb);
-        LLVMPositionBuilderAtEnd(st["builder"], zero_bb);
-        let zero = i64c(st, 0);
-        br_to(st, merge_bb);
-        LLVMPositionBuilderAtEnd(st["builder"], srem_bb);
-        let rem = LLVMBuildSRem(st["builder"], lhs, rhs, "mod.res");
-        br_to(st, merge_bb);
-        LLVMPositionBuilderAtEnd(st["builder"], merge_bb);
+        br_to(st, cont_bb);
+        LLVMPositionBuilderAtEnd(st["builder"], cont_bb);
         let merged = LLVMBuildPhi(st["builder"], st["i64"], "mod.phi");
-        add_incoming(st, merged, [slow, zero, rem], [slow_def_bb, zero_bb, srem_bb]);
+        add_incoming(st, merged, [fast, slow], [fast_bb, slow_def_bb]);
         return merged;
     }
     return null;
@@ -751,8 +799,22 @@ fn cg_emit_v2_bitop(st, name, lhs_e, rhs_e) {
     let a = cg_compile_expr(st, lhs_e);
     let b = cg_compile_expr(st, rhs_e);
     let out = cg_alloc_v2_slot(st);
-    let lt_p = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], a, st["gep_0_0"], 2, "v2bit.ltp");
-    let rt_p = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], b, st["gep_0_0"], 2, "v2bit.rtp");
+    let lt_p = LLVMBuildInBoundsGEP2(
+        st["builder"],
+        st["v2"],
+        a,
+        st["gep_0_0"],
+        2,
+        "v2bit.ltp"
+    );
+    let rt_p = LLVMBuildInBoundsGEP2(
+        st["builder"],
+        st["v2"],
+        b,
+        st["gep_0_0"],
+        2,
+        "v2bit.rtp"
+    );
     let lt = LLVMBuildLoad2(st["builder"], st["i64"], lt_p, "v2bit.lt");
     let rt = LLVMBuildLoad2(st["builder"], st["i64"], rt_p, "v2bit.rt");
     let li = LLVMBuildICmp(st["builder"], ICMP_EQ, lt, i64c(st, 2), "v2bit.li");
@@ -764,8 +826,22 @@ fn cg_emit_v2_bitop(st, name, lhs_e, rhs_e) {
     LLVMBuildCondBr(st["builder"], both, fast_bb, slow_bb);
 
     LLVMPositionBuilderAtEnd(st["builder"], fast_bb);
-    let lp_p = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], a, st["gep_0_1"], 2, "v2bit.lpp");
-    let rp_p = LLVMBuildInBoundsGEP2(st["builder"], st["v2"], b, st["gep_0_1"], 2, "v2bit.rpp");
+    let lp_p = LLVMBuildInBoundsGEP2(
+        st["builder"],
+        st["v2"],
+        a,
+        st["gep_0_1"],
+        2,
+        "v2bit.lpp"
+    );
+    let rp_p = LLVMBuildInBoundsGEP2(
+        st["builder"],
+        st["v2"],
+        b,
+        st["gep_0_1"],
+        2,
+        "v2bit.rpp"
+    );
     let lhs = LLVMBuildLoad2(st["builder"], st["i64"], lp_p, "v2bit.lp");
     let rhs = LLVMBuildLoad2(st["builder"], st["i64"], rp_p, "v2bit.rp");
     if name == "bit_and" or name == "bit_or" or name == "bit_xor" {
@@ -797,7 +873,15 @@ fn cg_emit_v2_bitop(st, name, lhs_e, rhs_e) {
     LLVMPositionBuilderAtEnd(st["builder"], slow_bb);
     let callee = compile_ident(st, name);
     let arr = argv_array(st, [a, b]);
-    let f_call = tramp(st, "spid3r_call", [st["ptr"], st["ptr"], st["i64"], st["ptr"]], null);
+    let f_call = tramp(
+        st,
+        "spid3r_call",
+        [st["ptr"],
+        st["ptr"],
+        st["i64"],
+        st["ptr"]],
+        null
+    );
     emit_call(st, f_call, [out, callee, i64c(st, 2), arr], "");
     throw_guard(st);
     br_to(st, cont_bb);
@@ -871,11 +955,21 @@ fn is_int_compare_now(st, e) {
 // --------------------------------------------------- unboxed f64 fast path
 
 fn cg_fcmp_pred_for(op) {
-    if op == "Lt" { return FCMP_OLT; }
-    if op == "Le" { return FCMP_OLE; }
-    if op == "Gt" { return FCMP_OGT; }
-    if op == "Ge" { return FCMP_OGE; }
-    if op == "Eq" { return FCMP_OEQ; }
+    if op == "Lt" {
+        return FCMP_OLT;
+    }
+    if op == "Le" {
+        return FCMP_OLE;
+    }
+    if op == "Gt" {
+        return FCMP_OGT;
+    }
+    if op == "Ge" {
+        return FCMP_OGE;
+    }
+    if op == "Eq" {
+        return FCMP_OEQ;
+    }
     return FCMP_UNE;
 }
 
@@ -1054,13 +1148,27 @@ fn cg_ulist_header_ty(st) {
 
 fn cg_emit_ulist_len(st, ul_ptr) {
     let hty = cg_ulist_header_ty(st);
-    let len_ptr = LLVMBuildInBoundsGEP2(st["builder"], hty, ul_ptr, carr([i32c(st, 0), i32c(st, 1)]), 2, "ul.lenp");
+    let len_ptr = LLVMBuildInBoundsGEP2(
+        st["builder"],
+        hty,
+        ul_ptr,
+        carr([i32c(st, 0), i32c(st, 1)]),
+        2,
+        "ul.lenp"
+    );
     return LLVMBuildLoad2(st["builder"], st["i64"], len_ptr, "ul.len");
 }
 
 fn cg_emit_ulist_i64_get_inline(st, ul_ptr, idx) {
     let hty = cg_ulist_header_ty(st);
-    let len_ptr = LLVMBuildInBoundsGEP2(st["builder"], hty, ul_ptr, carr([i32c(st, 0), i32c(st, 1)]), 2, "ul.lenp");
+    let len_ptr = LLVMBuildInBoundsGEP2(
+        st["builder"],
+        hty,
+        ul_ptr,
+        carr([i32c(st, 0), i32c(st, 1)]),
+        2,
+        "ul.lenp"
+    );
     let len = LLVMBuildLoad2(st["builder"], st["i64"], len_ptr, "ul.len");
     let in_bounds_raw = LLVMBuildICmp(st["builder"], ICMP_ULT, idx, len, "ul.ib");
     let in_bounds = cg_expect_i1(st, in_bounds_raw, true);
@@ -1070,9 +1178,23 @@ fn cg_emit_ulist_i64_get_inline(st, ul_ptr, idx) {
     LLVMBuildCondBr(st["builder"], in_bounds, fast_bb, slow_bb);
 
     LLVMPositionBuilderAtEnd(st["builder"], fast_bb);
-    let data_ptr_ptr = LLVMBuildInBoundsGEP2(st["builder"], hty, ul_ptr, carr([i32c(st, 0), i32c(st, 0)]), 2, "ul.dp");
+    let data_ptr_ptr = LLVMBuildInBoundsGEP2(
+        st["builder"],
+        hty,
+        ul_ptr,
+        carr([i32c(st, 0), i32c(st, 0)]),
+        2,
+        "ul.dp"
+    );
     let data_ptr = LLVMBuildLoad2(st["builder"], st["ptr"], data_ptr_ptr, "ul.data");
-    let elem_ptr = LLVMBuildInBoundsGEP2(st["builder"], st["i64"], data_ptr, carr([idx]), 1, "ul.ep");
+    let elem_ptr = LLVMBuildInBoundsGEP2(
+        st["builder"],
+        st["i64"],
+        data_ptr,
+        carr([idx]),
+        1,
+        "ul.ep"
+    );
     let fast_v = LLVMBuildLoad2(st["builder"], st["i64"], elem_ptr, "ul.v");
     br_to(st, cont_bb);
 
@@ -1091,7 +1213,14 @@ fn cg_emit_ulist_i64_get_inline(st, ul_ptr, idx) {
 
 fn cg_emit_ulist_i64_set_inline(st, ul_ptr, idx, val) {
     let hty = cg_ulist_header_ty(st);
-    let len_ptr = LLVMBuildInBoundsGEP2(st["builder"], hty, ul_ptr, carr([i32c(st, 0), i32c(st, 1)]), 2, "ul.lenp");
+    let len_ptr = LLVMBuildInBoundsGEP2(
+        st["builder"],
+        hty,
+        ul_ptr,
+        carr([i32c(st, 0), i32c(st, 1)]),
+        2,
+        "ul.lenp"
+    );
     let len = LLVMBuildLoad2(st["builder"], st["i64"], len_ptr, "ul.len");
     let in_bounds_raw = LLVMBuildICmp(st["builder"], ICMP_ULT, idx, len, "ul.ib");
     let in_bounds = cg_expect_i1(st, in_bounds_raw, true);
@@ -1101,14 +1230,35 @@ fn cg_emit_ulist_i64_set_inline(st, ul_ptr, idx, val) {
     LLVMBuildCondBr(st["builder"], in_bounds, fast_bb, slow_bb);
 
     LLVMPositionBuilderAtEnd(st["builder"], fast_bb);
-    let data_ptr_ptr = LLVMBuildInBoundsGEP2(st["builder"], hty, ul_ptr, carr([i32c(st, 0), i32c(st, 0)]), 2, "ul.dp");
+    let data_ptr_ptr = LLVMBuildInBoundsGEP2(
+        st["builder"],
+        hty,
+        ul_ptr,
+        carr([i32c(st, 0), i32c(st, 0)]),
+        2,
+        "ul.dp"
+    );
     let data_ptr = LLVMBuildLoad2(st["builder"], st["ptr"], data_ptr_ptr, "ul.data");
-    let elem_ptr = LLVMBuildInBoundsGEP2(st["builder"], st["i64"], data_ptr, carr([idx]), 1, "ul.ep");
+    let elem_ptr = LLVMBuildInBoundsGEP2(
+        st["builder"],
+        st["i64"],
+        data_ptr,
+        carr([idx]),
+        1,
+        "ul.ep"
+    );
     LLVMBuildStore(st["builder"], val, elem_ptr);
     br_to(st, cont_bb);
 
     LLVMPositionBuilderAtEnd(st["builder"], slow_bb);
-    let f = tramp(st, "spid3r_ulist_i64_set", [st["ptr"], st["i64"], st["i64"]], null);
+    let f = tramp(
+        st,
+        "spid3r_ulist_i64_set",
+        [st["ptr"],
+        st["i64"],
+        st["i64"]],
+        null
+    );
     emit_call(st, f, [ul_ptr, idx, val], "");
     throw_guard(st);
     br_to(st, cont_bb);
@@ -1119,7 +1269,14 @@ fn cg_emit_ulist_i64_set_inline(st, ul_ptr, idx, val) {
 
 fn cg_emit_ulist_f64_get_inline(st, ul_ptr, idx) {
     let hty = cg_ulist_header_ty(st);
-    let len_ptr = LLVMBuildInBoundsGEP2(st["builder"], hty, ul_ptr, carr([i32c(st, 0), i32c(st, 1)]), 2, "ul.lenp");
+    let len_ptr = LLVMBuildInBoundsGEP2(
+        st["builder"],
+        hty,
+        ul_ptr,
+        carr([i32c(st, 0), i32c(st, 1)]),
+        2,
+        "ul.lenp"
+    );
     let len = LLVMBuildLoad2(st["builder"], st["i64"], len_ptr, "ul.len");
     let in_bounds_raw = LLVMBuildICmp(st["builder"], ICMP_ULT, idx, len, "ul.ib");
     let in_bounds = cg_expect_i1(st, in_bounds_raw, true);
@@ -1129,9 +1286,23 @@ fn cg_emit_ulist_f64_get_inline(st, ul_ptr, idx) {
     LLVMBuildCondBr(st["builder"], in_bounds, fast_bb, slow_bb);
 
     LLVMPositionBuilderAtEnd(st["builder"], fast_bb);
-    let data_ptr_ptr = LLVMBuildInBoundsGEP2(st["builder"], hty, ul_ptr, carr([i32c(st, 0), i32c(st, 0)]), 2, "ul.dp");
+    let data_ptr_ptr = LLVMBuildInBoundsGEP2(
+        st["builder"],
+        hty,
+        ul_ptr,
+        carr([i32c(st, 0), i32c(st, 0)]),
+        2,
+        "ul.dp"
+    );
     let data_ptr = LLVMBuildLoad2(st["builder"], st["ptr"], data_ptr_ptr, "ul.data");
-    let elem_ptr = LLVMBuildInBoundsGEP2(st["builder"], st["f64"], data_ptr, carr([idx]), 1, "ul.ep");
+    let elem_ptr = LLVMBuildInBoundsGEP2(
+        st["builder"],
+        st["f64"],
+        data_ptr,
+        carr([idx]),
+        1,
+        "ul.ep"
+    );
     let fast_v = LLVMBuildLoad2(st["builder"], st["f64"], elem_ptr, "ul.v");
     br_to(st, cont_bb);
 
@@ -1150,7 +1321,14 @@ fn cg_emit_ulist_f64_get_inline(st, ul_ptr, idx) {
 
 fn cg_emit_ulist_f64_set_inline(st, ul_ptr, idx, val) {
     let hty = cg_ulist_header_ty(st);
-    let len_ptr = LLVMBuildInBoundsGEP2(st["builder"], hty, ul_ptr, carr([i32c(st, 0), i32c(st, 1)]), 2, "ul.lenp");
+    let len_ptr = LLVMBuildInBoundsGEP2(
+        st["builder"],
+        hty,
+        ul_ptr,
+        carr([i32c(st, 0), i32c(st, 1)]),
+        2,
+        "ul.lenp"
+    );
     let len = LLVMBuildLoad2(st["builder"], st["i64"], len_ptr, "ul.len");
     let in_bounds_raw = LLVMBuildICmp(st["builder"], ICMP_ULT, idx, len, "ul.ib");
     let in_bounds = cg_expect_i1(st, in_bounds_raw, true);
@@ -1160,14 +1338,35 @@ fn cg_emit_ulist_f64_set_inline(st, ul_ptr, idx, val) {
     LLVMBuildCondBr(st["builder"], in_bounds, fast_bb, slow_bb);
 
     LLVMPositionBuilderAtEnd(st["builder"], fast_bb);
-    let data_ptr_ptr = LLVMBuildInBoundsGEP2(st["builder"], hty, ul_ptr, carr([i32c(st, 0), i32c(st, 0)]), 2, "ul.dp");
+    let data_ptr_ptr = LLVMBuildInBoundsGEP2(
+        st["builder"],
+        hty,
+        ul_ptr,
+        carr([i32c(st, 0), i32c(st, 0)]),
+        2,
+        "ul.dp"
+    );
     let data_ptr = LLVMBuildLoad2(st["builder"], st["ptr"], data_ptr_ptr, "ul.data");
-    let elem_ptr = LLVMBuildInBoundsGEP2(st["builder"], st["f64"], data_ptr, carr([idx]), 1, "ul.ep");
+    let elem_ptr = LLVMBuildInBoundsGEP2(
+        st["builder"],
+        st["f64"],
+        data_ptr,
+        carr([idx]),
+        1,
+        "ul.ep"
+    );
     LLVMBuildStore(st["builder"], val, elem_ptr);
     br_to(st, cont_bb);
 
     LLVMPositionBuilderAtEnd(st["builder"], slow_bb);
-    let f = tramp(st, "spid3r_ulist_f64_set", [st["ptr"], st["i64"], st["f64"]], null);
+    let f = tramp(
+        st,
+        "spid3r_ulist_f64_set",
+        [st["ptr"],
+        st["i64"],
+        st["f64"]],
+        null
+    );
     emit_call(st, f, [ul_ptr, idx, val], "");
     throw_guard(st);
     br_to(st, cont_bb);
@@ -1406,11 +1605,21 @@ fn emit_hybrid_int_compare_value(st, op, l, r, whole) {
 }
 
 fn icmp_pred_for(op) {
-    if op == "Lt" { return ICMP_SLT; }
-    if op == "Le" { return ICMP_SLE; }
-    if op == "Gt" { return ICMP_SGT; }
-    if op == "Ge" { return ICMP_SGE; }
-    if op == "Eq" { return ICMP_EQ; }
+    if op == "Lt" {
+        return ICMP_SLT;
+    }
+    if op == "Le" {
+        return ICMP_SLE;
+    }
+    if op == "Gt" {
+        return ICMP_SGT;
+    }
+    if op == "Ge" {
+        return ICMP_SGE;
+    }
+    if op == "Eq" {
+        return ICMP_EQ;
+    }
     return ICMP_NE;
 }
 
@@ -1446,11 +1655,15 @@ fn str_global(st, s) {
     }
     let n = bytes(s).len();
     let c = LLVMConstStringInContext(st["ctx"], s, n, 0);
-    let g = LLVMAddGlobal(st["module"], LLVMTypeOf(c), ".str." + string(st["str_counter"]));
+    let g = LLVMAddGlobal(
+        st["module"],
+        LLVMTypeOf(c),
+        ".str." + string(st["str_counter"])
+    );
     st["str_counter"] = st["str_counter"] + 1;
     LLVMSetInitializer(g, c);
     LLVMSetGlobalConstant(g, 1);
-    LLVMSetLinkage(g, 8); // LLVMPrivateLinkage
+    LLVMSetLinkage(g, 8);  // LLVMPrivateLinkage
     LLVMSetUnnamedAddress(g, 1);
     st["strings"][s] = g;
     return g;
@@ -1584,7 +1797,6 @@ fn ensure_open(st) {
     }
     return;
 }
-
 
 // A boxed value handle to an i1 condition.
 fn cond_i1(st, v) {
@@ -2186,7 +2398,12 @@ fn compile_ident(st, name) {
             return tmp;
         }
         if loc[0] == "C" {
-            let cell = LLVMBuildLoad2(st["builder"], st["ptr"], loc[1], tmp_name(st, "c"));
+            let cell = LLVMBuildLoad2(
+                st["builder"],
+                st["ptr"],
+                loc[1],
+                tmp_name(st, "c")
+            );
             return call1p(st, "spid3r_cell_get", cell);
         }
         if loc[0] == "U" {
@@ -2209,7 +2426,12 @@ fn cg_global_cache_slot(st, name) {
     if caches.has(name) {
         return caches[name];
     }
-    let slot_ty = LLVMStructTypeInContext(st["ctx"], carr([st["i64"], st["ptr"]]), 2, 0);
+    let slot_ty = LLVMStructTypeInContext(
+        st["ctx"],
+        carr([st["i64"], st["ptr"]]),
+        2,
+        0
+    );
     let gv = LLVMAddGlobal(st["module"], slot_ty, tmp_name(st, "gcache"));
     LLVMSetInitializer(gv, LLVMConstNull(slot_ty));
     LLVMSetLinkage(gv, LINKAGE_INTERNAL);
@@ -2232,7 +2454,15 @@ fn cg_global_set(st, name, v) {
 
 fn build_call_value(st, callee, argc, argv) {
     let out = cg_alloc_v2_slot(st);
-    let f = tramp(st, "spid3r_call", [st["ptr"], st["ptr"], st["i64"], st["ptr"]], null);
+    let f = tramp(
+        st,
+        "spid3r_call",
+        [st["ptr"],
+        st["ptr"],
+        st["i64"],
+        st["ptr"]],
+        null
+    );
     emit_call(st, f, [out, callee, i64c(st, argc), argv], "");
     return out;
 }
@@ -2248,11 +2478,25 @@ fn argv_array(st, argv) {
     let slot = alloca_entry_ty(st, arr_ty, "argv");
     let i = 0;
     while i < n {
-        let gep = LLVMBuildInBoundsGEP2(st["builder"], arr_ty, slot, carr([i64c(st, 0), i64c(st, i)]), 2, "argv.elem");
+        let gep = LLVMBuildInBoundsGEP2(
+            st["builder"],
+            arr_ty,
+            slot,
+            carr([i64c(st, 0), i64c(st, i)]),
+            2,
+            "argv.elem"
+        );
         LLVMBuildStore(st["builder"], argv[i], gep);
         i += 1;
     }
-    return LLVMBuildInBoundsGEP2(st["builder"], arr_ty, slot, carr([i64c(st, 0), i64c(st, 0)]), 2, "argv.p");
+    return LLVMBuildInBoundsGEP2(
+        st["builder"],
+        arr_ty,
+        slot,
+        carr([i64c(st, 0), i64c(st, 0)]),
+        2,
+        "argv.p"
+    );
 }
 
 fn temp_slot(st, v) {
@@ -2262,35 +2506,77 @@ fn temp_slot(st, v) {
 }
 
 fn binop_code(op) {
-    if op == "Add" { return 0; }
-    if op == "Sub" { return 1; }
-    if op == "Mul" { return 2; }
-    if op == "Div" { return 3; }
-    if op == "Mod" { return 4; }
-    if op == "Eq" { return 5; }
-    if op == "Ne" { return 6; }
-    if op == "Lt" { return 7; }
-    if op == "Le" { return 8; }
-    if op == "Gt" { return 9; }
-    if op == "Ge" { return 10; }
+    if op == "Add" {
+        return 0;
+    }
+    if op == "Sub" {
+        return 1;
+    }
+    if op == "Mul" {
+        return 2;
+    }
+    if op == "Div" {
+        return 3;
+    }
+    if op == "Mod" {
+        return 4;
+    }
+    if op == "Eq" {
+        return 5;
+    }
+    if op == "Ne" {
+        return 6;
+    }
+    if op == "Lt" {
+        return 7;
+    }
+    if op == "Le" {
+        return 8;
+    }
+    if op == "Gt" {
+        return 9;
+    }
+    if op == "Ge" {
+        return 10;
+    }
     return 0;
 }
 
 fn assign_binop_op(op) {
-    if op == "AddAssign" { return "Add"; }
-    if op == "SubAssign" { return "Sub"; }
-    if op == "MulAssign" { return "Mul"; }
-    if op == "DivAssign" { return "Div"; }
-    if op == "ModAssign" { return "Mod"; }
+    if op == "AddAssign" {
+        return "Add";
+    }
+    if op == "SubAssign" {
+        return "Sub";
+    }
+    if op == "MulAssign" {
+        return "Mul";
+    }
+    if op == "DivAssign" {
+        return "Div";
+    }
+    if op == "ModAssign" {
+        return "Mod";
+    }
     return "Add";
 }
 
 fn assign_binop_code(op) {
-    if op == "AddAssign" { return 11; }
-    if op == "SubAssign" { return 12; }
-    if op == "MulAssign" { return 13; }
-    if op == "DivAssign" { return 14; }
-    if op == "ModAssign" { return 15; }
+    if op == "AddAssign" {
+        return 11;
+    }
+    if op == "SubAssign" {
+        return 12;
+    }
+    if op == "MulAssign" {
+        return 13;
+    }
+    if op == "DivAssign" {
+        return 14;
+    }
+    if op == "ModAssign" {
+        return 15;
+    }
     return 11;
 }
 
@@ -2347,7 +2633,15 @@ fn compile_expr_inner(st, e) {
         }
         let arr = argv_array(st, vals);
         let out = cg_alloc_v2_slot(st);
-        let f = tramp(st, "spid3r_construct", [st["ptr"], st["ptr"], st["i64"], st["ptr"]], null);
+        let f = tramp(
+            st,
+            "spid3r_construct",
+            [st["ptr"],
+            st["ptr"],
+            st["i64"],
+            st["ptr"]],
+            null
+        );
         let np = str_global(st, "list");
         emit_call(st, f, [out, np, i64c(st, vals.len()), arr], "");
         return out;
@@ -2399,7 +2693,13 @@ fn compile_expr_inner(st, e) {
             if fc != null {
                 let a = cg_compile_expr_f64(st, fc[1]);
                 let b = cg_compile_expr_f64(st, fc[2]);
-                let c = LLVMBuildFCmp(st["builder"], cg_fcmp_pred_for(fc[0]), a, b, "fcmp");
+                let c = LLVMBuildFCmp(
+                    st["builder"],
+                    cg_fcmp_pred_for(fc[0]),
+                    a,
+                    b,
+                    "fcmp"
+                );
                 return v_bool_from_i1(st, c);
             }
             let hc = is_hybrid_int_compare_now(st, e);
@@ -2431,7 +2731,17 @@ fn compile_expr_inner(st, e) {
             mp = str_global(st, e[2]);
         }
         let out = cg_alloc_v2_slot(st);
-        let f = tramp(st, "spid3r_super_call", [st["ptr"], st["ptr"], st["ptr"], st["ptr"], st["i64"], st["ptr"]], null);
+        let f = tramp(
+            st,
+            "spid3r_super_call",
+            [st["ptr"],
+            st["ptr"],
+            st["ptr"],
+            st["ptr"],
+            st["i64"],
+            st["ptr"]],
+            null
+        );
         emit_call(st, f, [out, recv, pp, mp, i64c(st, vals.len()), arr], "");
         return out;
     }
@@ -2455,7 +2765,13 @@ fn compile_expr_inner(st, e) {
                         let tf = tramp(st, "spid3r_to_i64", [st["ptr"]], st["i64"]);
                         iv = emit_call(st, tf, [bv], "i64");
                     }
-                    let pf = tramp(st, "spid3r_ulist_i64_push", [st["ptr"], st["i64"]], null);
+                    let pf = tramp(
+                        st,
+                        "spid3r_ulist_i64_push",
+                        [st["ptr"],
+                        st["i64"]],
+                        null
+                    );
                     emit_call(st, pf, [ul_ptr, iv], "");
                     return v_null(st);
                 }
@@ -2480,7 +2796,13 @@ fn compile_expr_inner(st, e) {
                         let tf = tramp(st, "spid3r_to_f64", [st["ptr"]], st["f64"]);
                         fv = emit_call(st, tf, [bv], "f64");
                     }
-                    let pf = tramp(st, "spid3r_ulist_f64_push", [st["ptr"], st["f64"]], null);
+                    let pf = tramp(
+                        st,
+                        "spid3r_ulist_f64_push",
+                        [st["ptr"],
+                        st["f64"]],
+                        null
+                    );
                     emit_call(st, pf, [ul_ptr, fv], "");
                     return v_null(st);
                 }
@@ -2518,7 +2840,16 @@ fn compile_expr_inner(st, e) {
         let np = str_global(st, e[1]);
         let arr = argv_array(st, vals);
         let out = cg_alloc_v2_slot(st);
-        let f = tramp(st, "spid3r_method", [st["ptr"], st["ptr"], st["ptr"], st["i64"], st["ptr"]], null);
+        let f = tramp(
+            st,
+            "spid3r_method",
+            [st["ptr"],
+            st["ptr"],
+            st["ptr"],
+            st["i64"],
+            st["ptr"]],
+            null
+        );
         emit_call(st, f, [out, obj, np, i64c(st, vals.len()), arr], "");
         return out;
     }
@@ -2552,14 +2883,30 @@ fn compile_expr_inner(st, e) {
                 return v_float_from_f64(st, fv);
             }
         }
-        if e[1][0] == "Index" and is_int_expr_now(st, e[1][2]) and (e[2][0] == "Ident" or e[2][0] == "Int") and is_int_expr_now(st, e[2]) {
+        if e[1][0] == "Index" and is_int_expr_now(st, e[1][2]) and (
+            e[2][0] == "Ident" or e[2][0] == "Int"
+        ) and is_int_expr_now(st, e[2]) {
             let outer = cg_compile_expr(st, e[1][1]);
             let i1 = cg_compile_expr_i64(st, e[1][2]);
             let i2 = cg_compile_expr_i64(st, e[2]);
             let out = cg_alloc_v2_slot(st);
-            let f = tramp(st, "spid3r_index2_get_i64_chk", [st["ptr"], st["ptr"], st["i64"], st["i64"]], st["i8"]);
+            let f = tramp(
+                st,
+                "spid3r_index2_get_i64_chk",
+                [st["ptr"],
+                st["ptr"],
+                st["i64"],
+                st["i64"]],
+                st["i8"]
+            );
             let r = emit_call(st, f, [out, outer, i1, i2], "idx2.threw");
-            let threw_i1 = LLVMBuildICmp(st["builder"], ICMP_NE, r, i8c(st, 0), "idx2.exc");
+            let threw_i1 = LLVMBuildICmp(
+                st["builder"],
+                ICMP_NE,
+                r,
+                i8c(st, 0),
+                "idx2.exc"
+            );
             cg_throw_guard_i1(st, threw_i1);
             return out;
         }
@@ -2568,7 +2915,15 @@ fn compile_expr_inner(st, e) {
             let out = cg_alloc_v2_slot(st);
             let kp = str_global(st, e[2][1]);
             let klen = bytes(e[2][1]).len();
-            let f = tramp(st, "spid3r_map_get_str", [st["ptr"], st["ptr"], st["ptr"], st["i64"]], null);
+            let f = tramp(
+                st,
+                "spid3r_map_get_str",
+                [st["ptr"],
+                st["ptr"],
+                st["ptr"],
+                st["i64"]],
+                null
+            );
             emit_call(st, f, [out, obj, kp, i64c(st, klen)], "");
             return out;
         }
@@ -2806,7 +3161,15 @@ fn compile_call(st, e) {
             let arr = argv_array(st, vals);
             let np = str_global(st, n);
             let out = cg_alloc_v2_slot(st);
-            let f = tramp(st, "spid3r_construct", [st["ptr"], st["ptr"], st["i64"], st["ptr"]], null);
+            let f = tramp(
+                st,
+                "spid3r_construct",
+                [st["ptr"],
+                st["ptr"],
+                st["i64"],
+                st["ptr"]],
+                null
+            );
             emit_call(st, f, [out, np, i64c(st, vals.len()), arr], "");
             return out;
         }
@@ -2838,12 +3201,24 @@ fn compile_call(st, e) {
 
 // The FFI type table (SH-7): the six shapes allowed across the boundary.
 fn c_type_handle(st, tname, who) {
-    if tname == "int" { return st["i64"]; }
-    if tname == "float" { return st["f64"]; }
-    if tname == "bool" { return st["i8"]; }
-    if tname == "string" { return st["ptr"]; }
-    if tname == "ptr" { return st["ptr"]; }
-    if tname == "usize" { return st["i64"]; }
+    if tname == "int" {
+        return st["i64"];
+    }
+    if tname == "float" {
+        return st["f64"];
+    }
+    if tname == "bool" {
+        return st["i8"];
+    }
+    if tname == "string" {
+        return st["ptr"];
+    }
+    if tname == "ptr" {
+        return st["ptr"];
+    }
+    if tname == "usize" {
+        return st["i64"];
+    }
     throw ["extern fn '" + who + "': cannot pass '" + tname + "' to C (supported: int, float, bool, string, ptr, usize)", 0, 0, 0, "native"];
 }
 
@@ -2928,7 +3303,14 @@ fn compile_extern_call(st, name, args) {
     if sig[4] == st["void"] {
         call_name = "";
     }
-    let call = LLVMBuildCall2(st["builder"], sig[1], sig[0], carr(raw), raw.len(), call_name);
+    let call = LLVMBuildCall2(
+        st["builder"],
+        sig[1],
+        sig[0],
+        carr(raw),
+        raw.len(),
+        call_name
+    );
     for p in free_after {
         let f = tramp(st, "spid3r_cstr_free", [st["ptr"]], null);
         emit_call(st, f, [p], "");
@@ -2962,15 +3344,29 @@ fn compile_extern_call(st, name, args) {
 // The constant handle for a checker-validated default expression.
 fn const_expr_value(st, e) {
     let t = e[0];
-    if t == "Int" { return v_int(st, e[1]); }
-    if t == "Float" { return v_float(st, e[1]); }
-    if t == "Str" { return v_str(st, e[1]); }
-    if t == "Bool" { return v_bool(st, e[1]); }
-    if t == "Null" { return v_null(st); }
+    if t == "Int" {
+        return v_int(st, e[1]);
+    }
+    if t == "Float" {
+        return v_float(st, e[1]);
+    }
+    if t == "Str" {
+        return v_str(st, e[1]);
+    }
+    if t == "Bool" {
+        return v_bool(st, e[1]);
+    }
+    if t == "Null" {
+        return v_null(st);
+    }
     if t == "Unary" and e[1] == "Neg" {
         let inner = e[2];
-        if inner[0] == "Int" { return v_int(st, -inner[1]); }
-        if inner[0] == "Float" { return v_float(st, -inner[1]); }
+        if inner[0] == "Int" {
+            return v_int(st, -inner[1]);
+        }
+        if inner[0] == "Float" {
+            return v_float(st, -inner[1]);
+        }
     }
     throw ["non-constant parameter default is not supported by the native backend", 0, 0, 0, "native"];
 }
@@ -3039,7 +3435,13 @@ fn cg_compile_stmt(st, s) {
             let ul_ptr = emit_call(st, nf, [], "ul.new");
             if s[4] != null and s[4][0] == "List" {
                 if elem == "I64" {
-                    let pf = tramp(st, "spid3r_ulist_i64_push", [st["ptr"], st["i64"]], null);
+                    let pf = tramp(
+                        st,
+                        "spid3r_ulist_i64_push",
+                        [st["ptr"],
+                        st["i64"]],
+                        null
+                    );
                     for it in s[4][1] {
                         let iv = null;
                         if is_int_expr_now(st, it) {
@@ -3052,7 +3454,13 @@ fn cg_compile_stmt(st, s) {
                         emit_call(st, pf, [ul_ptr, iv], "");
                     }
                 } else {
-                    let pf = tramp(st, "spid3r_ulist_f64_push", [st["ptr"], st["f64"]], null);
+                    let pf = tramp(
+                        st,
+                        "spid3r_ulist_f64_push",
+                        [st["ptr"],
+                        st["f64"]],
+                        null
+                    );
                     for it in s[4][1] {
                         let fv = null;
                         if is_float_expr_now(st, it) or is_int_expr_now(st, it) {
@@ -3344,7 +3752,13 @@ fn cg_compile_cond_i1(st, cond) {
     }
     if cond[0] == "Unary" and cond[1] == "Not" {
         let inner = cg_compile_cond_i1(st, cond[2]);
-        return LLVMBuildICmp(st["builder"], ICMP_EQ, inner, LLVMConstInt(st["i1"], 0, 0), "not");
+        return LLVMBuildICmp(
+            st["builder"],
+            ICMP_EQ,
+            inner,
+            LLVMConstInt(st["i1"], 0, 0),
+            "not"
+        );
     }
     if cond[0] == "Call" and cond[1][0] == "Ident" {
         if cg_can_direct_raw_call(st, cond[1][1], cond[2]) == "bool" {
@@ -3382,7 +3796,13 @@ fn emit_cond_branch(st, cond, then_bb, else_bb) {
         if cg_can_direct_raw_call(st, cond[1][1], cond[2]) == "bool" {
             let rv = cg_try_compile_raw_call(st, cond[1][1], cond[2]);
             if rv != null {
-                let c = LLVMBuildICmp(st["builder"], ICMP_NE, rv[0], i8c(st, 0), "rawb");
+                let c = LLVMBuildICmp(
+                    st["builder"],
+                    ICMP_NE,
+                    rv[0],
+                    i8c(st, 0),
+                    "rawb"
+                );
                 LLVMBuildCondBr(st["builder"], c, then_bb, else_bb);
                 return;
             }
@@ -3392,7 +3812,15 @@ fn emit_cond_branch(st, cond, then_bb, else_bb) {
     // fast arm, the generic recompile on the slow arm.
     let hc = is_hybrid_int_compare_now(st, cond);
     if hc != null {
-        return emit_hybrid_int_compare_cond(st, hc[0], hc[1], hc[2], cond, then_bb, else_bb);
+        return emit_hybrid_int_compare_cond(
+            st,
+            hc[0],
+            hc[1],
+            hc[2],
+            cond,
+            then_bb,
+            else_bb
+        );
     }
     let v = cg_compile_expr(st, cond);
     let c = cond_i1(st, v);
@@ -3426,7 +3854,13 @@ fn emit_cancel_poll(st, counter) {
     let cur = LLVMBuildLoad2(st["builder"], st["i64"], counter, "cancel.n");
     let next = LLVMBuildAdd(st["builder"], cur, i64c(st, 1), "cancel.n1");
     LLVMBuildStore(st["builder"], next, counter);
-    let hit_raw = LLVMBuildICmp(st["builder"], ICMP_UGE, next, i64c(st, CANCEL_POLL_INTERVAL), "cancel.hit");
+    let hit_raw = LLVMBuildICmp(
+        st["builder"],
+        ICMP_UGE,
+        next,
+        i64c(st, CANCEL_POLL_INTERVAL),
+        "cancel.hit"
+    );
     let hit = cg_expect_i1(st, hit_raw, false);
     let cont = new_block(st, "cancel.cont");
     let check = new_block(st, "cancel.check");
@@ -3449,7 +3883,9 @@ fn compile_forin(st, s) {
     if var2 == null and iter[0] == "Ident" {
         let ul_name = iter[1];
         let ul_loc = cg_lookup(st, ul_name);
-        if ul_loc != null and (ul_loc[0] == "UI" or ul_loc[0] == "UF") and (not cg_ulist_mutated_in_stmts(body_stmts, ul_name)) {
+        if ul_loc != null and (ul_loc[0] == "UI" or ul_loc[0] == "UF") and (
+            not cg_ulist_mutated_in_stmts(body_stmts, ul_name)
+        ) {
             let ul_ptr = LLVMBuildLoad2(st["builder"], st["ptr"], ul_loc[1], "fi.ul");
             let len = cg_emit_ulist_len(st, ul_ptr);
             let idx_slot = alloca_entry_ty(st, st["i64"], "fi.idx");
@@ -3672,7 +4108,13 @@ fn cg_compile_try(st, body, cx, fin) {
     br_to(st, body_bb);
     LLVMPositionBuilderAtEnd(st["builder"], body_bb);
     if has_finally {
-        st["fstack"].push([finally_entry, pend_exit, pend_ret, pend_thrown, st["loops"].len()]);
+        st["fstack"].push(
+            [finally_entry,
+            pend_exit,
+            pend_ret,
+            pend_thrown,
+            st["loops"].len()]
+        );
     }
     st["exc"].push(handler_bb);
     let forin_mark = st["forin_slots"].len();
@@ -3702,7 +4144,13 @@ fn cg_compile_try(st, body, cx, fin) {
         let thrown = take_thrown(st);
         if has_finally {
             let catch_fh = new_block(st, "try.catchfh");
-            st["fstack"].push([finally_entry, pend_exit, pend_ret, pend_thrown, st["loops"].len()]);
+            st["fstack"].push(
+                [finally_entry,
+                pend_exit,
+                pend_ret,
+                pend_thrown,
+                st["loops"].len()]
+            );
             st["exc"].push(catch_fh);
             cg_push_scope(st);
             let slot = cg_alloc_v2_slot(st);
@@ -3794,7 +4242,11 @@ fn cg_compile_function(st, proto, caps, name_hint, self_offset) {
     if hint == null {
         hint = "anon";
     }
-    let f = LLVMAddFunction(st["module"], "spid3r_fn." + string(st["fn_counter"]) + "." + hint, fn_ty);
+    let f = LLVMAddFunction(
+        st["module"],
+        "spid3r_fn." + string(st["fn_counter"]) + "." + hint,
+        fn_ty
+    );
     cg_add_fn_attr(st, f, "nounwind");
     cg_add_fn_attr(st, f, "willreturn");
     let saved_bb = cur_block(st);
@@ -3835,10 +4287,10 @@ fn cg_compile_function(st, proto, caps, name_hint, self_offset) {
     let ulists = cg_analyze_unboxed_lists(proto, boxed, int_locals);
     // Save the enclosing frame.
     let saved = [st["env"], st["ret_slot"], st["ret_bb"], st["caps"], st["boxed"],
-                 st["scopes"], st["loops"], st["exc"], st["fstack"], st["is_entry"],
-                 st["int_locals"], st["float_locals"], st["raw_ret_int"],
-                 st["raw_ret_float"], st["raw_ret_bool"], st["raw_ret_threw"],
-                 st["unboxed_lists"], st["raw_depth_param"]];
+    st["scopes"], st["loops"], st["exc"], st["fstack"], st["is_entry"],
+    st["int_locals"], st["float_locals"], st["raw_ret_int"],
+    st["raw_ret_float"], st["raw_ret_bool"], st["raw_ret_threw"],
+    st["unboxed_lists"], st["raw_depth_param"]];
     st["env"] = env;
     st["ret_slot"] = ret_slot;
     st["ret_bb"] = ret_bb;
@@ -3865,7 +4317,14 @@ fn cg_compile_function(st, proto, caps, name_hint, self_offset) {
     }
     // constructors receive the receiver implicitly at argv[0]
     if self_offset == 1 {
-        let gep = LLVMBuildInBoundsGEP2(st["builder"], st["ptr"], argv, carr([i64c(st, 0)]), 1, "self");
+        let gep = LLVMBuildInBoundsGEP2(
+            st["builder"],
+            st["ptr"],
+            argv,
+            carr([i64c(st, 0)]),
+            1,
+            "self"
+        );
         let recv = LLVMBuildLoad2(st["builder"], st["ptr"], gep, "selfv");
         let slot = cg_alloc_v2_slot(st);
         cg_copy_v2(st, slot, recv);
@@ -3880,13 +4339,26 @@ fn cg_compile_function(st, proto, caps, name_hint, self_offset) {
         let p = ps[i];
         let a = null;
         if p[3] != null {
-            let has = LLVMBuildICmp(st["builder"], ICMP_SGT, argc_v, i64c(st, self_offset + i), "has_arg");
+            let has = LLVMBuildICmp(
+                st["builder"],
+                ICMP_SGT,
+                argc_v,
+                i64c(st, self_offset + i),
+                "has_arg"
+            );
             let then_bb = LLVMAppendBasicBlockInContext(st["ctx"], f, "arg_then");
             let else_bb = LLVMAppendBasicBlockInContext(st["ctx"], f, "arg_else");
             let merge_bb = LLVMAppendBasicBlockInContext(st["ctx"], f, "arg_merge");
             LLVMBuildCondBr(st["builder"], has, then_bb, else_bb);
             LLVMPositionBuilderAtEnd(st["builder"], then_bb);
-            let gep = LLVMBuildInBoundsGEP2(st["builder"], st["ptr"], argv, carr([i64c(st, self_offset + i)]), 1, "arg");
+            let gep = LLVMBuildInBoundsGEP2(
+                st["builder"],
+                st["ptr"],
+                argv,
+                carr([i64c(st, self_offset + i)]),
+                1,
+                "arg"
+            );
             let from_argv = LLVMBuildLoad2(st["builder"], st["ptr"], gep, "argv");
             LLVMBuildBr(st["builder"], merge_bb);
             LLVMPositionBuilderAtEnd(st["builder"], else_bb);
@@ -3897,7 +4369,14 @@ fn cg_compile_function(st, proto, caps, name_hint, self_offset) {
             add_incoming(st, phi, [from_argv, from_default], [then_bb, else_bb]);
             a = phi;
         } else {
-            let gep = LLVMBuildInBoundsGEP2(st["builder"], st["ptr"], argv, carr([i64c(st, self_offset + i)]), 1, "arg");
+            let gep = LLVMBuildInBoundsGEP2(
+                st["builder"],
+                st["ptr"],
+                argv,
+                carr([i64c(st, self_offset + i)]),
+                1,
+                "arg"
+            );
             a = LLVMBuildLoad2(st["builder"], st["ptr"], gep, "argv");
         }
         if boxed.has(p[1]) {
@@ -3992,7 +4471,17 @@ fn compile_closure(st, proto) {
         }
     }
     let out = cg_alloc_v2_slot(st);
-    let f5 = tramp(st, "spid3r_make_fn", [st["ptr"], st["ptr"], st["i64"], st["i64"], st["ptr"], st["ptr"]], null);
+    let f5 = tramp(
+        st,
+        "spid3r_make_fn",
+        [st["ptr"],
+        st["ptr"],
+        st["i64"],
+        st["i64"],
+        st["ptr"],
+        st["ptr"]],
+        null
+    );
     emit_call(st, f5, [out, name_ptr, i64c(st, arity), i64c(st, ma), f, env], "");
     return out;
 }
@@ -4032,7 +4521,14 @@ fn register_class(st, c) {
         if field[1] == "public" {
             vis = 1;
         }
-        let f = tramp(st, "spid3r_class_add_field", [st["ptr"], st["ptr"], st["i8"]], null);
+        let f = tramp(
+            st,
+            "spid3r_class_add_field",
+            [st["ptr"],
+            st["ptr"],
+            st["i8"]],
+            null
+        );
         emit_call(st, f, [cls, fp, i8c(st, vis)], "");
     }
     for m in c[9] {
@@ -4041,7 +4537,7 @@ fn register_class(st, c) {
         let ma = min_arity_of(m);
         let self_offset = 0;
         if is_ctor {
-            arity += 1; // synthetic self at argv[0]
+            arity += 1;  // synthetic self at argv[0]
             ma += 1;
             self_offset = 1;
         }
@@ -4051,11 +4547,28 @@ fn register_class(st, c) {
         }
         let code_ptr = cg_compile_function(st, m, [], name + "." + mh, self_offset);
         if is_ctor {
-            let f = tramp(st, "spid3r_class_set_ctor", [st["ptr"], st["i64"], st["i64"], st["ptr"]], null);
+            let f = tramp(
+                st,
+                "spid3r_class_set_ctor",
+                [st["ptr"],
+                st["i64"],
+                st["i64"],
+                st["ptr"]],
+                null
+            );
             emit_call(st, f, [cls, i64c(st, arity), i64c(st, ma), code_ptr], "");
         } else {
             let mp = str_global(st, mh);
-            let f = tramp(st, "spid3r_class_add_method", [st["ptr"], st["ptr"], st["i64"], st["i64"], st["ptr"]], null);
+            let f = tramp(
+                st,
+                "spid3r_class_add_method",
+                [st["ptr"],
+                st["ptr"],
+                st["i64"],
+                st["i64"],
+                st["ptr"]],
+                null
+            );
             emit_call(st, f, [cls, mp, i64c(st, arity), i64c(st, ma), code_ptr], "");
         }
     }
@@ -4390,9 +4903,15 @@ public fn cg_dispose(st) {
 
 fn ia_pure_int_expr_raw(e, int_vars, raw_fns, shadowed) {
     let t = e[0];
-    if t == "Int" { return true; }
-    if t == "Ident" { return int_vars.has(e[1]); }
-    if t == "Unary" and e[1] == "Neg" { return ia_pure_int_expr_raw(e[2], int_vars, raw_fns, shadowed); }
+    if t == "Int" {
+        return true;
+    }
+    if t == "Ident" {
+        return int_vars.has(e[1]);
+    }
+    if t == "Unary" and e[1] == "Neg" {
+        return ia_pure_int_expr_raw(e[2], int_vars, raw_fns, shadowed);
+    }
     if t == "Binary" {
         let op = e[1];
         if op == "Add" or op == "Sub" or op == "Mul" or op == "Div" or op == "Mod" {
@@ -4459,10 +4978,26 @@ fn ia_stmt(s, boxed, decl_counts, candidates, invalid, inits, assignments) {
         ia_stmts(s[2][1], boxed, decl_counts, candidates, invalid, inits, assignments);
         for e in s[3] {
             ia_expr(e[1], assignments, invalid);
-            ia_stmts(e[2][1], boxed, decl_counts, candidates, invalid, inits, assignments);
+            ia_stmts(
+                e[2][1],
+                boxed,
+                decl_counts,
+                candidates,
+                invalid,
+                inits,
+                assignments
+            );
         }
         if s[4] != null {
-            ia_stmts(s[4][1], boxed, decl_counts, candidates, invalid, inits, assignments);
+            ia_stmts(
+                s[4][1],
+                boxed,
+                decl_counts,
+                candidates,
+                invalid,
+                inits,
+                assignments
+            );
         }
         return;
     }
@@ -4509,10 +5044,26 @@ fn ia_stmt(s, boxed, decl_counts, candidates, invalid, inits, assignments) {
         ia_stmts(s[1][1], boxed, decl_counts, candidates, invalid, inits, assignments);
         if s[2] != null {
             invalid[s[2][1]] = 1;
-            ia_stmts(s[2][2][1], boxed, decl_counts, candidates, invalid, inits, assignments);
+            ia_stmts(
+                s[2][2][1],
+                boxed,
+                decl_counts,
+                candidates,
+                invalid,
+                inits,
+                assignments
+            );
         }
         if s[3] != null {
-            ia_stmts(s[3][1], boxed, decl_counts, candidates, invalid, inits, assignments);
+            ia_stmts(
+                s[3][1],
+                boxed,
+                decl_counts,
+                candidates,
+                invalid,
+                inits,
+                assignments
+            );
         }
         return;
     }
@@ -4685,9 +5236,15 @@ fn analyze_int_locals_raw(proto, boxed, int_params, raw_fns, shadowed) {
 
 fn cg_pure_float_expr(e, float_vars, int_vars) {
     let t = e[0];
-    if t == "Float" { return true; }
-    if t == "Ident" { return float_vars.has(e[1]); }
-    if t == "Unary" and e[1] == "Neg" { return cg_pure_float_expr(e[2], float_vars, int_vars); }
+    if t == "Float" {
+        return true;
+    }
+    if t == "Ident" {
+        return float_vars.has(e[1]);
+    }
+    if t == "Unary" and e[1] == "Neg" {
+        return cg_pure_float_expr(e[2], float_vars, int_vars);
+    }
     if t == "Binary" {
         let op = e[1];
         if op == "Add" or op == "Sub" or op == "Mul" or op == "Div" {
@@ -4788,9 +5345,15 @@ fn cg_scalar_type_name(te) {
         return null;
     }
     let n = te[1];
-    if n == "int" or n == "usize" { return "int"; }
-    if n == "float" { return "float"; }
-    if n == "bool" { return "bool"; }
+    if n == "int" or n == "usize" {
+        return "int";
+    }
+    if n == "float" {
+        return "float";
+    }
+    if n == "bool" {
+        return "bool";
+    }
     return null;
 }
 
@@ -4802,43 +5365,61 @@ fn cg_expr_mentions_assign(e, target_name) {
         }
         return cg_expr_mentions_assign(e[2], target_name) or cg_expr_mentions_assign(e[3], target_name);
     }
-    if t == "Unary" { return cg_expr_mentions_assign(e[2], target_name); }
+    if t == "Unary" {
+        return cg_expr_mentions_assign(e[2], target_name);
+    }
     if t == "Binary" or t == "Logical" or t == "Coalesce" {
         return cg_expr_mentions_assign(e[2], target_name) or cg_expr_mentions_assign(e[3], target_name);
     }
     if t == "Call" {
-        if cg_expr_mentions_assign(e[1], target_name) { return true; }
+        if cg_expr_mentions_assign(e[1], target_name) {
+            return true;
+        }
         for a in e[2] {
-            if cg_expr_mentions_assign(a, target_name) { return true; }
+            if cg_expr_mentions_assign(a, target_name) {
+                return true;
+            }
         }
         return false;
     }
     if t == "Method" {
-        if cg_expr_mentions_assign(e[2], target_name) { return true; }
+        if cg_expr_mentions_assign(e[2], target_name) {
+            return true;
+        }
         for a in e[3] {
-            if cg_expr_mentions_assign(a, target_name) { return true; }
+            if cg_expr_mentions_assign(a, target_name) {
+                return true;
+            }
         }
         return false;
     }
     if t == "Index" {
         return cg_expr_mentions_assign(e[1], target_name) or cg_expr_mentions_assign(e[2], target_name);
     }
-    if t == "FieldE" or t == "OptField" { return cg_expr_mentions_assign(e[2], target_name); }
+    if t == "FieldE" or t == "OptField" {
+        return cg_expr_mentions_assign(e[2], target_name);
+    }
     if t == "List" {
         for it in e[1] {
-            if cg_expr_mentions_assign(it, target_name) { return true; }
+            if cg_expr_mentions_assign(it, target_name) {
+                return true;
+            }
         }
         return false;
     }
     if t == "New" {
         for a in e[2] {
-            if cg_expr_mentions_assign(a, target_name) { return true; }
+            if cg_expr_mentions_assign(a, target_name) {
+                return true;
+            }
         }
         return false;
     }
     if t == "SuperCall" {
         for a in e[3] {
-            if cg_expr_mentions_assign(a, target_name) { return true; }
+            if cg_expr_mentions_assign(a, target_name) {
+                return true;
+            }
         }
         return false;
     }
@@ -4876,7 +5457,9 @@ fn cg_stmt_mentions_assign(s, target_name) {
     }
     if t == "Class" {
         for m in s[9] {
-            if cg_stmts_mention_assign(m[8][1], target_name) { return true; }
+            if cg_stmts_mention_assign(m[8][1], target_name) {
+                return true;
+            }
         }
         return false;
     }
@@ -4899,17 +5482,23 @@ fn cg_stmt_mentions_assign(s, target_name) {
     }
     if t == "ForC" {
         return cg_stmt_mentions_assign(s[1], target_name)
-            or cg_expr_mentions_assign(s[2], target_name)
-            or cg_expr_mentions_assign(s[3], target_name)
-            or cg_stmts_mention_assign(s[4][1], target_name);
+        or cg_expr_mentions_assign(s[2], target_name)
+        or cg_expr_mentions_assign(s[3], target_name)
+        or cg_stmts_mention_assign(s[4][1], target_name);
     }
     if t == "BlockStmt" {
         return cg_stmts_mention_assign(s[1][1], target_name);
     }
     if t == "Try" {
-        if cg_stmts_mention_assign(s[1][1], target_name) { return true; }
-        if s[2] != null and cg_stmts_mention_assign(s[2][2][1], target_name) { return true; }
-        if s[3] != null and cg_stmts_mention_assign(s[3][1], target_name) { return true; }
+        if cg_stmts_mention_assign(s[1][1], target_name) {
+            return true;
+        }
+        if s[2] != null and cg_stmts_mention_assign(s[2][2][1], target_name) {
+            return true;
+        }
+        if s[3] != null and cg_stmts_mention_assign(s[3][1], target_name) {
+            return true;
+        }
         return false;
     }
     return false;
@@ -4917,12 +5506,18 @@ fn cg_stmt_mentions_assign(s, target_name) {
 
 fn cg_expr_has_float(e) {
     let t = e[0];
-    if t == "Float" { return true; }
-    if t == "Unary" { return cg_expr_has_float(e[2]); }
+    if t == "Float" {
+        return true;
+    }
+    if t == "Unary" {
+        return cg_expr_has_float(e[2]);
+    }
     if t == "Binary" or t == "Logical" or t == "Coalesce" {
         return cg_expr_has_float(e[2]) or cg_expr_has_float(e[3]);
     }
-    if t == "Assign" { return cg_expr_has_float(e[3]); }
+    if t == "Assign" {
+        return cg_expr_has_float(e[3]);
+    }
     return false;
 }
 
@@ -4930,25 +5525,47 @@ fn cg_stmts_have_float(stmts) {
     for s in stmts {
         let t = s[0];
         if t == "Let" or t == "Const" {
-            if s[4] != null and cg_expr_has_float(s[4]) { return true; }
-        } else if t == "ExprStmt" {
-            if cg_expr_has_float(s[1]) { return true; }
-        } else if t == "If" {
-            if cg_stmts_have_float(s[2][1]) { return true; }
-            for el in s[3] {
-                if cg_stmts_have_float(el[2][1]) { return true; }
+            if s[4] != null and cg_expr_has_float(s[4]) {
+                return true;
             }
-            if s[4] != null and cg_stmts_have_float(s[4][1]) { return true; }
+        } else if t == "ExprStmt" {
+            if cg_expr_has_float(s[1]) {
+                return true;
+            }
+        } else if t == "If" {
+            if cg_stmts_have_float(s[2][1]) {
+                return true;
+            }
+            for el in s[3] {
+                if cg_stmts_have_float(el[2][1]) {
+                    return true;
+                }
+            }
+            if s[4] != null and cg_stmts_have_float(s[4][1]) {
+                return true;
+            }
         } else if t == "While" {
-            if cg_stmts_have_float(s[2][1]) { return true; }
+            if cg_stmts_have_float(s[2][1]) {
+                return true;
+            }
         } else if t == "ForIn" or t == "ForC" {
-            if cg_stmts_have_float(s[4][1]) { return true; }
+            if cg_stmts_have_float(s[4][1]) {
+                return true;
+            }
         } else if t == "BlockStmt" {
-            if cg_stmts_have_float(s[1][1]) { return true; }
+            if cg_stmts_have_float(s[1][1]) {
+                return true;
+            }
         } else if t == "Try" {
-            if cg_stmts_have_float(s[1][1]) { return true; }
-            if s[2] != null and cg_stmts_have_float(s[2][2][1]) { return true; }
-            if s[3] != null and cg_stmts_have_float(s[3][1]) { return true; }
+            if cg_stmts_have_float(s[1][1]) {
+                return true;
+            }
+            if s[2] != null and cg_stmts_have_float(s[2][2][1]) {
+                return true;
+            }
+            if s[3] != null and cg_stmts_have_float(s[3][1]) {
+                return true;
+            }
         }
     }
     return false;
@@ -4964,7 +5581,10 @@ fn cg_collect_assigned_expr(e, out) {
         cg_collect_assigned_expr(e[3], out);
         return;
     }
-    if t == "Unary" { cg_collect_assigned_expr(e[2], out); return; }
+    if t == "Unary" {
+        cg_collect_assigned_expr(e[2], out);
+        return;
+    }
     if t == "Binary" or t == "Logical" or t == "Coalesce" {
         cg_collect_assigned_expr(e[2], out);
         cg_collect_assigned_expr(e[3], out);
@@ -4972,12 +5592,16 @@ fn cg_collect_assigned_expr(e, out) {
     }
     if t == "Call" {
         cg_collect_assigned_expr(e[1], out);
-        for a in e[2] { cg_collect_assigned_expr(a, out); }
+        for a in e[2] {
+            cg_collect_assigned_expr(a, out);
+        }
         return;
     }
     if t == "Method" {
         cg_collect_assigned_expr(e[2], out);
-        for a in e[3] { cg_collect_assigned_expr(a, out); }
+        for a in e[3] {
+            cg_collect_assigned_expr(a, out);
+        }
         return;
     }
     if t == "Index" {
@@ -4985,20 +5609,32 @@ fn cg_collect_assigned_expr(e, out) {
         cg_collect_assigned_expr(e[2], out);
         return;
     }
-    if t == "FieldE" or t == "OptField" { cg_collect_assigned_expr(e[2], out); return; }
+    if t == "FieldE" or t == "OptField" {
+        cg_collect_assigned_expr(e[2], out);
+        return;
+    }
     if t == "List" {
-        for it in e[1] { cg_collect_assigned_expr(it, out); }
+        for it in e[1] {
+            cg_collect_assigned_expr(it, out);
+        }
         return;
     }
     if t == "New" {
-        for a in e[2] { cg_collect_assigned_expr(a, out); }
+        for a in e[2] {
+            cg_collect_assigned_expr(a, out);
+        }
         return;
     }
     if t == "SuperCall" {
-        for a in e[3] { cg_collect_assigned_expr(a, out); }
+        for a in e[3] {
+            cg_collect_assigned_expr(a, out);
+        }
         return;
     }
-    if t == "Fn" { cg_collect_assigned_stmts(e[1][8][1], out); return; }
+    if t == "Fn" {
+        cg_collect_assigned_stmts(e[1][8][1], out);
+        return;
+    }
     if t == "Await" or t == "Spawn" or t == "Propagate" or t == "NamedArg" {
         cg_collect_assigned_expr(e[1], out);
         return;
@@ -5012,13 +5648,19 @@ fn cg_collect_assigned_stmts(stmts, out) {
         if t == "ExprStmt" or t == "Throw" or t == "Spawn" {
             cg_collect_assigned_expr(s[1], out);
         } else if t == "Return" {
-            if s[1] != null { cg_collect_assigned_expr(s[1], out); }
+            if s[1] != null {
+                cg_collect_assigned_expr(s[1], out);
+            }
         } else if t == "Let" or t == "Const" {
-            if s[4] != null { cg_collect_assigned_expr(s[4], out); }
+            if s[4] != null {
+                cg_collect_assigned_expr(s[4], out);
+            }
         } else if t == "Fn" {
             cg_collect_assigned_stmts(s[1][8][1], out);
         } else if t == "Class" {
-            for m in s[9] { cg_collect_assigned_stmts(m[8][1], out); }
+            for m in s[9] {
+                cg_collect_assigned_stmts(m[8][1], out);
+            }
         } else if t == "If" {
             cg_collect_assigned_expr(s[1], out);
             cg_collect_assigned_stmts(s[2][1], out);
@@ -5026,7 +5668,9 @@ fn cg_collect_assigned_stmts(stmts, out) {
                 cg_collect_assigned_expr(el[1], out);
                 cg_collect_assigned_stmts(el[2][1], out);
             }
-            if s[4] != null { cg_collect_assigned_stmts(s[4][1], out); }
+            if s[4] != null {
+                cg_collect_assigned_stmts(s[4][1], out);
+            }
         } else if t == "While" {
             cg_collect_assigned_expr(s[1], out);
             cg_collect_assigned_stmts(s[2][1], out);
@@ -5042,8 +5686,12 @@ fn cg_collect_assigned_stmts(stmts, out) {
             cg_collect_assigned_stmts(s[1][1], out);
         } else if t == "Try" {
             cg_collect_assigned_stmts(s[1][1], out);
-            if s[2] != null { cg_collect_assigned_stmts(s[2][2][1], out); }
-            if s[3] != null { cg_collect_assigned_stmts(s[3][1], out); }
+            if s[2] != null {
+                cg_collect_assigned_stmts(s[2][2][1], out);
+            }
+            if s[3] != null {
+                cg_collect_assigned_stmts(s[3][1], out);
+            }
         }
     }
     return;
@@ -5080,7 +5728,9 @@ fn cg_collect_declared_stmts(stmts, out) {
             cg_collect_declared_stmts(s[2][1], out);
         } else if t == "ForIn" {
             out[s[1]] = 1;
-            if s[2] != null { out[s[2]] = 1; }
+            if s[2] != null {
+                out[s[2]] = 1;
+            }
             cg_collect_declared_stmts(s[4][1], out);
         } else if t == "ForC" {
             cg_collect_declared_stmts([s[1]], out);
@@ -5147,19 +5797,31 @@ fn cg_collect_return_exprs(stmts, out) {
         } else if t == "Try" {
             return false;
         } else if t == "BlockStmt" {
-            if not cg_collect_return_exprs(s[1][1], out) { return false; }
+            if not cg_collect_return_exprs(s[1][1], out) {
+                return false;
+            }
         } else if t == "If" {
-            if not cg_collect_return_exprs(s[2][1], out) { return false; }
+            if not cg_collect_return_exprs(s[2][1], out) {
+                return false;
+            }
             for el in s[3] {
-                if not cg_collect_return_exprs(el[2][1], out) { return false; }
+                if not cg_collect_return_exprs(el[2][1], out) {
+                    return false;
+                }
             }
             if s[4] != null {
-                if not cg_collect_return_exprs(s[4][1], out) { return false; }
+                if not cg_collect_return_exprs(s[4][1], out) {
+                    return false;
+                }
             }
         } else if t == "While" {
-            if not cg_collect_return_exprs(s[2][1], out) { return false; }
+            if not cg_collect_return_exprs(s[2][1], out) {
+                return false;
+            }
         } else if t == "ForIn" or t == "ForC" {
-            if not cg_collect_return_exprs(s[4][1], out) { return false; }
+            if not cg_collect_return_exprs(s[4][1], out) {
+                return false;
+            }
         }
     }
     return true;
@@ -5184,20 +5846,32 @@ fn cg_expr_has_calls(e) {
     }
     if t == "List" {
         for it in e[1] {
-            if cg_expr_has_calls(it) { return true; }
+            if cg_expr_has_calls(it) {
+                return true;
+            }
         }
         return false;
     }
     if t == "IfE" {
-        if cg_expr_has_calls(e[1]) or cg_block_has_calls(e[2][1]) { return true; }
-        if e[3] != null and cg_block_has_calls(e[3][1]) { return true; }
+        if cg_expr_has_calls(e[1]) or cg_block_has_calls(e[2][1]) {
+            return true;
+        }
+        if e[3] != null and cg_block_has_calls(e[3][1]) {
+            return true;
+        }
         return false;
     }
     if t == "Match" {
-        if cg_expr_has_calls(e[1]) { return true; }
+        if cg_expr_has_calls(e[1]) {
+            return true;
+        }
         for arm in e[2] {
-            if arm[2] != null and cg_expr_has_calls(arm[2]) { return true; }
-            if cg_block_has_calls(arm[3][1]) { return true; }
+            if arm[2] != null and cg_expr_has_calls(arm[2]) {
+                return true;
+            }
+            if cg_block_has_calls(arm[3][1]) {
+                return true;
+            }
         }
         return false;
     }
@@ -5208,37 +5882,65 @@ fn cg_block_has_calls(stmts) {
     for s in stmts {
         let t = s[0];
         if t == "Let" {
-            if s[4] != null and cg_expr_has_calls(s[4]) { return true; }
+            if s[4] != null and cg_expr_has_calls(s[4]) {
+                return true;
+            }
         } else if t == "Const" {
-            if cg_expr_has_calls(s[4]) { return true; }
+            if cg_expr_has_calls(s[4]) {
+                return true;
+            }
         } else if t == "LetTuple" {
-            if cg_expr_has_calls(s[2]) { return true; }
+            if cg_expr_has_calls(s[2]) {
+                return true;
+            }
         } else if t == "ExprStmt" or t == "Throw" {
-            if cg_expr_has_calls(s[1]) { return true; }
+            if cg_expr_has_calls(s[1]) {
+                return true;
+            }
         } else if t == "Return" {
-            if s[1] != null and cg_expr_has_calls(s[1]) { return true; }
+            if s[1] != null and cg_expr_has_calls(s[1]) {
+                return true;
+            }
         } else if t == "Spawn" {
             return true;
         } else if t == "BlockStmt" {
-            if cg_block_has_calls(s[1][1]) { return true; }
-        } else if t == "If" {
-            if cg_expr_has_calls(s[1]) or cg_block_has_calls(s[2][1]) { return true; }
-            for el in s[3] {
-                if cg_expr_has_calls(el[1]) or cg_block_has_calls(el[2][1]) { return true; }
+            if cg_block_has_calls(s[1][1]) {
+                return true;
             }
-            if s[4] != null and cg_block_has_calls(s[4][1]) { return true; }
+        } else if t == "If" {
+            if cg_expr_has_calls(s[1]) or cg_block_has_calls(s[2][1]) {
+                return true;
+            }
+            for el in s[3] {
+                if cg_expr_has_calls(el[1]) or cg_block_has_calls(el[2][1]) {
+                    return true;
+                }
+            }
+            if s[4] != null and cg_block_has_calls(s[4][1]) {
+                return true;
+            }
         } else if t == "While" {
-            if cg_expr_has_calls(s[1]) or cg_block_has_calls(s[2][1]) { return true; }
+            if cg_expr_has_calls(s[1]) or cg_block_has_calls(s[2][1]) {
+                return true;
+            }
         } else if t == "ForIn" {
-            if cg_expr_has_calls(s[3]) or cg_block_has_calls(s[4][1]) { return true; }
+            if cg_expr_has_calls(s[3]) or cg_block_has_calls(s[4][1]) {
+                return true;
+            }
         } else if t == "ForC" {
             if cg_block_has_calls([s[1]]) or cg_expr_has_calls(s[2]) or cg_expr_has_calls(s[3]) or cg_block_has_calls(s[4][1]) {
                 return true;
             }
         } else if t == "Try" {
-            if cg_block_has_calls(s[1][1]) { return true; }
-            if s[2] != null and cg_block_has_calls(s[2][2][1]) { return true; }
-            if s[3] != null and cg_block_has_calls(s[3][1]) { return true; }
+            if cg_block_has_calls(s[1][1]) {
+                return true;
+            }
+            if s[2] != null and cg_block_has_calls(s[2][2][1]) {
+                return true;
+            }
+            if s[3] != null and cg_block_has_calls(s[3][1]) {
+                return true;
+            }
         }
     }
     return false;
@@ -5251,17 +5953,31 @@ fn cg_block_has_loops(stmts) {
             return true;
         }
         if t == "BlockStmt" {
-            if cg_block_has_loops(s[1][1]) { return true; }
-        } else if t == "If" {
-            if cg_block_has_loops(s[2][1]) { return true; }
-            for el in s[3] {
-                if cg_block_has_loops(el[2][1]) { return true; }
+            if cg_block_has_loops(s[1][1]) {
+                return true;
             }
-            if s[4] != null and cg_block_has_loops(s[4][1]) { return true; }
+        } else if t == "If" {
+            if cg_block_has_loops(s[2][1]) {
+                return true;
+            }
+            for el in s[3] {
+                if cg_block_has_loops(el[2][1]) {
+                    return true;
+                }
+            }
+            if s[4] != null and cg_block_has_loops(s[4][1]) {
+                return true;
+            }
         } else if t == "Try" {
-            if cg_block_has_loops(s[1][1]) { return true; }
-            if s[2] != null and cg_block_has_loops(s[2][2][1]) { return true; }
-            if s[3] != null and cg_block_has_loops(s[3][1]) { return true; }
+            if cg_block_has_loops(s[1][1]) {
+                return true;
+            }
+            if s[2] != null and cg_block_has_loops(s[2][2][1]) {
+                return true;
+            }
+            if s[3] != null and cg_block_has_loops(s[3][1]) {
+                return true;
+            }
         }
     }
     return false;
@@ -5269,19 +5985,35 @@ fn cg_block_has_loops(stmts) {
 
 fn cg_is_pure_bool_for_raw(e, int_vars, raw_fns, shadowed, self_name, self_arity) {
     let t = e[0];
-    if t == "Bool" { return true; }
+    if t == "Bool" {
+        return true;
+    }
     if t == "Unary" and e[1] == "Not" {
-        return cg_is_pure_bool_for_raw(e[2], int_vars, raw_fns, shadowed, self_name, self_arity);
+        return cg_is_pure_bool_for_raw(
+            e[2],
+            int_vars,
+            raw_fns,
+            shadowed,
+            self_name,
+            self_arity
+        );
     }
     if t == "Logical" {
-        return cg_is_pure_bool_for_raw(e[2], int_vars, raw_fns, shadowed, self_name, self_arity)
-            and cg_is_pure_bool_for_raw(e[3], int_vars, raw_fns, shadowed, self_name, self_arity);
+        return cg_is_pure_bool_for_raw(
+            e[2],
+            int_vars,
+            raw_fns,
+            shadowed,
+            self_name,
+            self_arity
+        )
+        and cg_is_pure_bool_for_raw(e[3], int_vars, raw_fns, shadowed, self_name, self_arity);
     }
     if t == "Binary" {
         let op = e[1];
         if op == "Lt" or op == "Le" or op == "Gt" or op == "Ge" or op == "Eq" or op == "Ne" {
             return ia_pure_int_expr_raw(e[2], int_vars, raw_fns, shadowed)
-                and ia_pure_int_expr_raw(e[3], int_vars, raw_fns, shadowed);
+            and ia_pure_int_expr_raw(e[3], int_vars, raw_fns, shadowed);
         }
     }
     if t == "Call" and e[1][0] == "Ident" {
@@ -5291,7 +6023,9 @@ fn cg_is_pure_bool_for_raw(e, int_vars, raw_fns, shadowed, self_name, self_arity
         }
         if self_name != null and fn_name == self_name and e[2].len() == self_arity {
             for a in e[2] {
-                if not ia_pure_int_expr_raw(a, int_vars, raw_fns, shadowed) { return false; }
+                if not ia_pure_int_expr_raw(a, int_vars, raw_fns, shadowed) {
+                    return false;
+                }
             }
             return true;
         }
@@ -5302,7 +6036,9 @@ fn cg_is_pure_bool_for_raw(e, int_vars, raw_fns, shadowed, self_name, self_arity
                 while pi < e[2].len() {
                     let psc = cg_scalar_type_name(rproto[5][pi][2]);
                     if psc == "int" {
-                        if not ia_pure_int_expr_raw(e[2][pi], int_vars, raw_fns, shadowed) { return false; }
+                        if not ia_pure_int_expr_raw(e[2][pi], int_vars, raw_fns, shadowed) {
+                            return false;
+                        }
                     } else if psc != null {
                         return false;
                     }
@@ -5318,7 +6054,13 @@ fn cg_is_pure_bool_for_raw(e, int_vars, raw_fns, shadowed, self_name, self_arity
 fn cg_synth_int_proto(p, ret_name) {
     let new_params = [];
     for pp in p[5] {
-        new_params.push(["Param", pp[1], cg_make_scalar_type("int", pp[4]), pp[3], pp[4]]);
+        new_params.push(
+            ["Param",
+            pp[1],
+            cg_make_scalar_type("int", pp[4]),
+            pp[3],
+            pp[4]]
+        );
     }
     return ["FnProto", p[1], p[2], p[3], p[4], new_params, cg_make_scalar_type(ret_name, p[9]), p[7], p[8], p[9]];
 }
@@ -5392,7 +6134,14 @@ fn cg_infer_unannotated_int_sig(p, name, known_raw) {
     if params_ok_b {
         let all_bool = true;
         for re in rets {
-            if not cg_is_pure_bool_for_raw(re, int_vars_b, known_raw, shadowed, name, p[5].len()) {
+            if not cg_is_pure_bool_for_raw(
+                re,
+                int_vars_b,
+                known_raw,
+                shadowed,
+                name,
+                p[5].len()
+            ) {
                 all_bool = false;
                 break;
             }
@@ -5539,7 +6288,12 @@ fn cg_try_compile_raw_call(st, name, args) {
         } else if ret_sc == "bool" {
             base_ret_ty = st["i8"];
         }
-        let ret_struct_ty = LLVMStructTypeInContext(st["ctx"], carr([base_ret_ty, st["i1"]]), 2, 0);
+        let ret_struct_ty = LLVMStructTypeInContext(
+            st["ctx"],
+            carr([base_ret_ty, st["i1"]]),
+            2,
+            0
+        );
         let needs_depth = cg_block_has_calls(proto[8][1]);
         let has_loops = cg_block_has_loops(proto[8][1]);
         if needs_depth {
@@ -5606,7 +6360,13 @@ fn cg_try_compile_raw_call(st, name, args) {
         let depth_val = null;
         if needs_depth {
             let dv = LLVMGetParam(fv, proto[5].len());
-            let over = LLVMBuildICmp(st["builder"], ICMP_SGT, dv, i64c(st, 1000), "rdepth.ov");
+            let over = LLVMBuildICmp(
+                st["builder"],
+                ICMP_SGT,
+                dv,
+                i64c(st, 1000),
+                "rdepth.ov"
+            );
             let ov_bb = LLVMAppendBasicBlockInContext(st["ctx"], fv, "rdepth.throw");
             let ok_bb = LLVMAppendBasicBlockInContext(st["ctx"], fv, "rdepth.ok");
             LLVMBuildCondBr(st["builder"], over, ov_bb, ok_bb);
@@ -5614,8 +6374,22 @@ fn cg_try_compile_raw_call(st, name, args) {
             let msg_slot = LLVMBuildAlloca(st["builder"], st["v2"], "rdepth.msg");
             let msg_txt = "stack overflow: call depth limit reached";
             let gptr = str_global(st, msg_txt);
-            let f_str = tramp(st, "spid3r_value_str", [st["ptr"], st["ptr"], st["i64"]], null);
-            emit_call(st, f_str, [msg_slot, gptr, i64c(st, bytes(msg_txt).len())], "");
+            let f_str = tramp(
+                st,
+                "spid3r_value_str",
+                [st["ptr"],
+                st["ptr"],
+                st["i64"]],
+                null
+            );
+            emit_call(
+                st,
+                f_str,
+                [msg_slot,
+                gptr,
+                i64c(st, bytes(msg_txt).len())],
+                ""
+            );
             throw_value(st, msg_slot);
             LLVMBuildBr(st["builder"], propagate_bb);
             LLVMPositionBuilderAtEnd(st["builder"], ok_bb);
@@ -5635,15 +6409,21 @@ fn cg_try_compile_raw_call(st, name, args) {
             pi += 1;
         }
         let shadowed_raw = cg_collect_fn_shadowed(proto);
-        let int_locals = analyze_int_locals_raw(proto, boxed, int_params, st["raw_fns"], shadowed_raw);
+        let int_locals = analyze_int_locals_raw(
+            proto,
+            boxed,
+            int_params,
+            st["raw_fns"],
+            shadowed_raw
+        );
         let float_locals = cg_analyze_float_locals(proto, boxed, int_locals, float_params);
         let ulists = cg_analyze_unboxed_lists(proto, boxed, int_locals);
 
         let saved = [st["env"], st["ret_slot"], st["ret_bb"], st["caps"], st["boxed"],
-                     st["scopes"], st["loops"], st["exc"], st["fstack"], st["is_entry"],
-                     st["int_locals"], st["float_locals"], st["raw_ret_int"],
-                     st["raw_ret_float"], st["raw_ret_bool"], st["raw_ret_threw"],
-                     st["unboxed_lists"], st["raw_depth_param"]];
+        st["scopes"], st["loops"], st["exc"], st["fstack"], st["is_entry"],
+        st["int_locals"], st["float_locals"], st["raw_ret_int"],
+        st["raw_ret_float"], st["raw_ret_bool"], st["raw_ret_threw"],
+        st["unboxed_lists"], st["raw_depth_param"]];
         st["env"] = null;
         st["ret_slot"] = ret_val_slot;
         st["ret_bb"] = ret_bb;
@@ -5686,7 +6466,13 @@ fn cg_try_compile_raw_call(st, name, args) {
                 } else if psc == "float" {
                     bv = v_float_from_f64(st, raw_p);
                 } else if psc == "bool" {
-                    let b1 = LLVMBuildICmp(st["builder"], ICMP_NE, raw_p, i8c(st, 0), "pb");
+                    let b1 = LLVMBuildICmp(
+                        st["builder"],
+                        ICMP_NE,
+                        raw_p,
+                        i8c(st, 0),
+                        "pb"
+                    );
                     bv = v_bool_from_i1(st, b1);
                 }
                 if boxed.has(pname) {
@@ -5801,13 +6587,25 @@ fn cg_try_compile_raw_call(st, name, args) {
     if callee_has_depth {
         let next_d = null;
         if st["raw_depth_param"] != null {
-            next_d = LLVMBuildAdd(st["builder"], st["raw_depth_param"], i64c(st, 1), "rdepth.next");
+            next_d = LLVMBuildAdd(
+                st["builder"],
+                st["raw_depth_param"],
+                i64c(st, 1),
+                "rdepth.next"
+            );
         } else {
             next_d = i64c(st, 1);
         }
         call_args.push(next_d);
     }
-    let res_agg = LLVMBuildCall2(st["builder"], fty, fv, carr(call_args), call_args.len(), "rawc");
+    let res_agg = LLVMBuildCall2(
+        st["builder"],
+        fty,
+        fv,
+        carr(call_args),
+        call_args.len(),
+        "rawc"
+    );
     let val = LLVMBuildExtractValue(st["builder"], res_agg, 0, "rawv");
     let threw_i1 = LLVMBuildExtractValue(st["builder"], res_agg, 1, "rawex");
     cg_throw_guard_i1(st, threw_i1);
@@ -5827,9 +6625,13 @@ fn cg_ulist_mutated_expr(e, name) {
         if e[2][0] == "Ident" and e[2][1] == name and (e[1] == "push" or e[1] == "pop") {
             return true;
         }
-        if cg_ulist_mutated_expr(e[2], name) { return true; }
+        if cg_ulist_mutated_expr(e[2], name) {
+            return true;
+        }
         for a in e[3] {
-            if cg_ulist_mutated_expr(a, name) { return true; }
+            if cg_ulist_mutated_expr(a, name) {
+                return true;
+            }
         }
         return false;
     }
@@ -5839,14 +6641,20 @@ fn cg_ulist_mutated_expr(e, name) {
         }
         return cg_ulist_mutated_expr(e[2], name) or cg_ulist_mutated_expr(e[3], name);
     }
-    if t == "Unary" { return cg_ulist_mutated_expr(e[2], name); }
+    if t == "Unary" {
+        return cg_ulist_mutated_expr(e[2], name);
+    }
     if t == "Binary" or t == "Logical" {
         return cg_ulist_mutated_expr(e[2], name) or cg_ulist_mutated_expr(e[3], name);
     }
     if t == "Call" {
-        if cg_ulist_mutated_expr(e[1], name) { return true; }
+        if cg_ulist_mutated_expr(e[1], name) {
+            return true;
+        }
         for a in e[2] {
-            if cg_ulist_mutated_expr(a, name) { return true; }
+            if cg_ulist_mutated_expr(a, name) {
+                return true;
+            }
         }
         return false;
     }
@@ -5855,11 +6663,15 @@ fn cg_ulist_mutated_expr(e, name) {
     }
     if t == "List" {
         for it in e[1] {
-            if cg_ulist_mutated_expr(it, name) { return true; }
+            if cg_ulist_mutated_expr(it, name) {
+                return true;
+            }
         }
         return false;
     }
-    if t == "Await" { return cg_ulist_mutated_expr(e[1], name); }
+    if t == "Await" {
+        return cg_ulist_mutated_expr(e[1], name);
+    }
     return false;
 }
 
@@ -5867,11 +6679,17 @@ fn cg_ulist_mutated_in_stmts(stmts, name) {
     for s in stmts {
         let t = s[0];
         if t == "ExprStmt" or t == "Throw" {
-            if cg_ulist_mutated_expr(s[1], name) { return true; }
+            if cg_ulist_mutated_expr(s[1], name) {
+                return true;
+            }
         } else if t == "Return" {
-            if s[1] != null and cg_ulist_mutated_expr(s[1], name) { return true; }
+            if s[1] != null and cg_ulist_mutated_expr(s[1], name) {
+                return true;
+            }
         } else if t == "Let" or t == "Const" {
-            if s[4] != null and cg_ulist_mutated_expr(s[4], name) { return true; }
+            if s[4] != null and cg_ulist_mutated_expr(s[4], name) {
+                return true;
+            }
         } else if t == "If" {
             if cg_ulist_mutated_expr(s[1], name) or cg_ulist_mutated_in_stmts(s[2][1], name) {
                 return true;
@@ -5881,7 +6699,9 @@ fn cg_ulist_mutated_in_stmts(stmts, name) {
                     return true;
                 }
             }
-            if s[4] != null and cg_ulist_mutated_in_stmts(s[4][1], name) { return true; }
+            if s[4] != null and cg_ulist_mutated_in_stmts(s[4][1], name) {
+                return true;
+            }
         } else if t == "While" {
             if cg_ulist_mutated_expr(s[1], name) or cg_ulist_mutated_in_stmts(s[2][1], name) {
                 return true;
@@ -5892,17 +6712,25 @@ fn cg_ulist_mutated_in_stmts(stmts, name) {
             }
         } else if t == "ForC" {
             if cg_ulist_mutated_in_stmts([s[1]], name)
-                or cg_ulist_mutated_expr(s[2], name)
-                or cg_ulist_mutated_expr(s[3], name)
-                or cg_ulist_mutated_in_stmts(s[4][1], name) {
+            or cg_ulist_mutated_expr(s[2], name)
+            or cg_ulist_mutated_expr(s[3], name)
+            or cg_ulist_mutated_in_stmts(s[4][1], name) {
                 return true;
             }
         } else if t == "BlockStmt" {
-            if cg_ulist_mutated_in_stmts(s[1][1], name) { return true; }
+            if cg_ulist_mutated_in_stmts(s[1][1], name) {
+                return true;
+            }
         } else if t == "Try" {
-            if cg_ulist_mutated_in_stmts(s[1][1], name) { return true; }
-            if s[2] != null and cg_ulist_mutated_in_stmts(s[2][2][1], name) { return true; }
-            if s[3] != null and cg_ulist_mutated_in_stmts(s[3][1], name) { return true; }
+            if cg_ulist_mutated_in_stmts(s[1][1], name) {
+                return true;
+            }
+            if s[2] != null and cg_ulist_mutated_in_stmts(s[2][2][1], name) {
+                return true;
+            }
+            if s[3] != null and cg_ulist_mutated_in_stmts(s[3][1], name) {
+                return true;
+            }
         }
     }
     return false;
@@ -5931,8 +6759,10 @@ fn cg_ul_record_cands(stmts, boxed, int_locals, cands, shadowed, inferred_ints) 
                             elem = "F64";
                         }
                         let init_ok = val == null
-                            or val[0] == "List"
-                            or (val[0] == "Call" and val[1][0] == "Ident" and val[1][1] == "list" and val[2].len() == 0);
+                        or val[0] == "List"
+                        or (
+                            val[0] == "Call" and val[1][0] == "Ident" and val[1][1] == "list" and val[2].len() == 0
+                        );
                         if elem != null and init_ok {
                             cands[name] = elem;
                         }
@@ -5957,10 +6787,24 @@ fn cg_ul_record_cands(stmts, boxed, int_locals, cands, shadowed, inferred_ints) 
         } else if t == "If" {
             cg_ul_record_cands(s[2][1], boxed, int_locals, cands, shadowed, inferred_ints);
             for el in s[3] {
-                cg_ul_record_cands(el[2][1], boxed, int_locals, cands, shadowed, inferred_ints);
+                cg_ul_record_cands(
+                    el[2][1],
+                    boxed,
+                    int_locals,
+                    cands,
+                    shadowed,
+                    inferred_ints
+                );
             }
             if s[4] != null {
-                cg_ul_record_cands(s[4][1], boxed, int_locals, cands, shadowed, inferred_ints);
+                cg_ul_record_cands(
+                    s[4][1],
+                    boxed,
+                    int_locals,
+                    cands,
+                    shadowed,
+                    inferred_ints
+                );
             }
         } else if t == "While" {
             cg_ul_record_cands(s[2][1], boxed, int_locals, cands, shadowed, inferred_ints);
@@ -5980,10 +6824,24 @@ fn cg_ul_record_cands(stmts, boxed, int_locals, cands, shadowed, inferred_ints) 
                 if cands.has(s[2][1]) {
                     shadowed[s[2][1]] = 1;
                 }
-                cg_ul_record_cands(s[2][2][1], boxed, int_locals, cands, shadowed, inferred_ints);
+                cg_ul_record_cands(
+                    s[2][2][1],
+                    boxed,
+                    int_locals,
+                    cands,
+                    shadowed,
+                    inferred_ints
+                );
             }
             if s[3] != null {
-                cg_ul_record_cands(s[3][1], boxed, int_locals, cands, shadowed, inferred_ints);
+                cg_ul_record_cands(
+                    s[3][1],
+                    boxed,
+                    int_locals,
+                    cands,
+                    shadowed,
+                    inferred_ints
+                );
             }
         }
     }
@@ -6024,7 +6882,9 @@ fn cg_ul_scan_expr(e, cands, inferred_ints, int_locals, escaped) {
             let vname = e[2][1];
             let mname = e[1];
             let margs = e[3];
-            if mname == "push" and margs.len() == 1 and ((not inferred_ints.has(vname)) or ia_pure_int_expr(margs[0], int_locals)) {
+            if mname == "push" and margs.len() == 1 and (
+                (not inferred_ints.has(vname)) or ia_pure_int_expr(margs[0], int_locals)
+            ) {
                 allowed = true;
             } else if (mname == "len" or mname == "pop") and margs.len() == 0 {
                 allowed = true;
@@ -6121,7 +6981,9 @@ fn cg_ul_scan_stmts(stmts, cands, inferred_ints, int_locals, escaped) {
             cg_ul_scan_expr(s[3], cands, inferred_ints, int_locals, escaped);
             cg_ul_scan_stmts(s[4][1], cands, inferred_ints, int_locals, escaped);
         } else if t == "ForIn" {
-            let allowed_iter = s[2] == null and s[3][0] == "Ident" and cands.has(s[3][1]) and (not cg_ulist_mutated_in_stmts(s[4][1], s[3][1]));
+            let allowed_iter = s[2] == null and s[3][0] == "Ident" and cands.has(s[3][1]) and (
+                not cg_ulist_mutated_in_stmts(s[4][1], s[3][1])
+            );
             if not allowed_iter {
                 cg_ul_scan_expr(s[3], cands, inferred_ints, int_locals, escaped);
             }

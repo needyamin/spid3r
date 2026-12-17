@@ -53,6 +53,12 @@ pub struct Parser {
     /// True during speculative lookahead (`try_parse_call_type_args`) where
     /// `self.pos` may roll back, so tokens must be cloned rather than moved.
     speculative: bool,
+    /// PAR-03: when `expect_type_gt` consumes a `Shr` (`>>`) token as one
+    /// closing `>`, the second `>` is remembered here instead of mutating the
+    /// token stream. The next `expect_type_gt` consumes the pending `>` without
+    /// advancing. Keeping `self.toks` immutable preserves lexer token indices
+    /// and spans, and makes PAR-01 rollback a pure `(pos, pending_gt)` restore.
+    pending_gt: bool,
 }
 
 pub fn parse(toks: Vec<Token>) -> SpidResult<Program> {
@@ -77,12 +83,14 @@ pub fn parse(toks: Vec<Token>) -> SpidResult<Program> {
         recovering: false,
         diags: Vec::new(),
         speculative: false,
+        pending_gt: false,
     };
     p.parse_program()
 }
 
 /// Statement-recovering parse used by `spid3r check` and `spid3r lsp` (R6.1).
-/// Returns the partial AST alongside up to `MAX_PARSE_DIAGS` diagnostics.
+/// Returns the partial AST alongside up to `MAX_PARSE_DIAGS` diagnostics, plus
+/// a trailing suppression notice when the cap was reached (PAR-02).
 pub fn parse_recovering(toks: Vec<Token>) -> (Program, Vec<crate::diagnostics::Diagnostic>) {
     if toks.is_empty() {
         return (
@@ -105,6 +113,7 @@ pub fn parse_recovering(toks: Vec<Token>) -> (Program, Vec<crate::diagnostics::D
         recovering: true,
         diags: Vec::new(),
         speculative: false,
+        pending_gt: false,
     };
     match p.parse_program() {
         Ok(prog) => (prog, p.diags),
@@ -143,6 +152,7 @@ pub(crate) fn hole_is_expression(raw: &str, depth: u32) -> bool {
         recovering: false,
         diags: Vec::new(),
         speculative: false,
+        pending_gt: false,
     };
     match sub.parse_expr() {
         Ok(expr) => {
@@ -184,6 +194,7 @@ pub fn parse_expression(src: &str, file: std::sync::Arc<str>) -> SpidResult<Expr
         recovering: false,
         diags: Vec::new(),
         speculative: false,
+        pending_gt: false,
     };
     let e = p.parse_expr()?;
     if !p.at(&TokenKind::Eof) {
@@ -419,6 +430,18 @@ impl Parser {
     fn record_recovery_err(&mut self, d: crate::diagnostics::Diagnostic, start_pos: usize) -> bool {
         self.diags.push(d);
         if self.diags.len() >= MAX_PARSE_DIAGS {
+            // PAR-02: make the truncation explicit instead of silently dropping
+            // every later syntax error. The notice is the final entry and pushes
+            // the vector to MAX_PARSE_DIAGS + 1; callers that gate on
+            // `diags.len() < MAX_PARSE_DIAGS` stop adding real errors here.
+            self.diags.push(crate::diagnostics::Diagnostic::new(
+                Phase::Parser,
+                format!(
+                    "too many syntax errors ({} shown); further parser diagnostics suppressed",
+                    MAX_PARSE_DIAGS
+                ),
+            ));
+            self.pending_gt = false;
             self.pos = self.toks.len().saturating_sub(1);
             return false;
         }
@@ -856,14 +879,18 @@ impl Parser {
     }
 
     fn expect_type_gt(&mut self) -> SpidResult<()> {
+        // PAR-03: the second half of a previously split `>>` is virtual; do
+        // not touch `self.toks` at all.
+        if self.pending_gt {
+            self.pending_gt = false;
+            return Ok(());
+        }
         if self.eat(&TokenKind::Gt) {
             return Ok(());
         }
         if self.at(&TokenKind::Shr) {
-            self.toks[self.pos].kind = TokenKind::Gt;
-            let tok = self.toks[self.pos].clone();
-            self.toks.insert(self.pos + 1, tok);
             self.pos += 1;
+            self.pending_gt = true;
             return Ok(());
         }
         self.expect(&TokenKind::Gt, "'>'")
@@ -874,7 +901,7 @@ impl Parser {
         if !self.at(&TokenKind::Gt) && !self.at(&TokenKind::Shr) {
             loop {
                 args.push(self.parse_type()?);
-                if !self.eat(&TokenKind::Comma) {
+                if self.pending_gt || !self.eat(&TokenKind::Comma) {
                     break;
                 }
             }
@@ -897,7 +924,7 @@ impl Parser {
         } else {
             Vec::new()
         };
-        let nullable = self.eat(&TokenKind::Question);
+        let nullable = !self.pending_gt && self.eat(&TokenKind::Question);
         Ok(TypeExpr {
             name,
             args,
@@ -918,7 +945,7 @@ impl Parser {
         self.depth += 1;
         let res = (|| {
             let mut first = self.parse_single_type()?;
-            while self.eat(&TokenKind::Pipe) {
+            while !self.pending_gt && self.eat(&TokenKind::Pipe) {
                 let next = self.parse_single_type()?;
                 first.union.push(next);
             }
@@ -2380,32 +2407,30 @@ impl Parser {
     /// Speculatively parse `<T1, T2, ...>` right before `(` on a call site
     /// (`identity<int>(7)`). Restores parser position untouched if it does not
     /// form a valid `<type, ...>(` sequence (so `a < b` stays a comparison).
+    ///
+    /// PAR-01: rollback restores the exact saved `(pos, pending_gt)` pair. The
+    /// token vector is never mutated, so a failed speculative parse (including
+    /// one that consumed a `Shr` token as part of a nested generic) cannot
+    /// leave split/removed tokens behind.
     fn try_parse_call_type_args(&mut self) -> Option<Vec<TypeExpr>> {
         if !self.at(&TokenKind::Lt) {
             return None;
         }
         let saved_pos = self.pos;
-        let saved_toks_len = self.toks.len();
         let saved_spec = self.speculative;
+        let saved_pending_gt = self.pending_gt;
         self.speculative = true;
         self.pos += 1;
         if let Ok(targs) = self.parse_type_arg_list() {
-            if !targs.is_empty() && self.at(&TokenKind::LParen) {
+            // A still-pending `>` means the closing `>>` supplied more than
+            // this type-argument list needs (e.g. `f<int>>(1)`): not a call.
+            if !targs.is_empty() && !self.pending_gt && self.at(&TokenKind::LParen) {
                 self.speculative = saved_spec;
                 return Some(targs);
             }
         }
         self.speculative = saved_spec;
-        if self.toks.len() > saved_toks_len {
-            // Undo any `>>` split performed inside `expect_type_gt`.
-            let split_at = self.pos.saturating_sub(1);
-            if split_at < self.toks.len() && matches!(self.toks[split_at].kind, TokenKind::Gt) {
-                self.toks[split_at].kind = TokenKind::Shr;
-                if split_at + 1 < self.toks.len() {
-                    self.toks.remove(split_at + 1);
-                }
-            }
-        }
+        self.pending_gt = saved_pending_gt;
         self.pos = saved_pos;
         None
     }
@@ -3224,6 +3249,7 @@ impl Parser {
                                 recovering: false,
                                 diags: Vec::new(),
                                 speculative: false,
+                                pending_gt: false,
                             };
                             match sub.parse_expr() {
                                 Ok(e) if sub.at(&TokenKind::Eof) => {
@@ -3352,6 +3378,7 @@ pub fn parse_file(src: &str, file: Arc<str>) -> SpidResult<Program> {
             recovering: false,
             diags: Vec::new(),
             speculative: false,
+            pending_gt: false,
         };
         p.parse_program_into(&mut stmts, &mut seen_non_import)?;
         saw_yield |= p.saw_yield;
@@ -3403,6 +3430,7 @@ pub fn parse_file_recovering(
             recovering: true,
             diags: std::mem::take(&mut diags),
             speculative: false,
+            pending_gt: false,
         };
         match p.parse_program_into(&mut stmts, &mut seen_non_import) {
             Ok(()) => {
@@ -3643,6 +3671,61 @@ mod audit_fix_tests {
             .expect("spawn 2 MB test thread")
             .join()
             .expect("paren depth test must not overflow 2 MB stack");
+    }
+
+    #[test]
+    fn par01_par03_speculative_generic_rollback_and_split_shr_keep_tokens_intact() {
+        let file: std::sync::Arc<str> = std::sync::Arc::from("par01.matrix");
+        // `>>` must stay a shift when `<` turns out to be a comparison. The old
+        // rollback mutated the Shr token and inserted a synthetic Gt.
+        let e =
+            parse_expression("a < b >> c", file.clone()).expect("comparison + shift must parse");
+        match e {
+            Expr::Binary {
+                op: BinOp::Lt, r, ..
+            } => match *r {
+                Expr::Call { callee, .. } => match *callee {
+                    Expr::Ident(name, _) if name == "shr" => {}
+                    other => panic!("expected `shr` call on the right, got {:?}", other),
+                },
+                other => panic!("expected `shr` call on the right, got {:?}", other),
+            },
+            other => panic!("expected `<` at the top, got {:?}", other),
+        }
+        // Generic call type args followed by shift still parse.
+        parse_expression("f<int>(1) >> 2", file.clone()).expect("call + shift must parse");
+        // Nested generics closing with `>>` parse and leave a following shift.
+        parse_expression("g<A<B>>(1) >> 2", file.clone())
+            .expect("nested generic call + shift must parse");
+        let prog = parse_file(
+            "fn main() { let x: Map<int, List<int>> = null; return x; }",
+            file,
+        )
+        .expect("nested generic type annotation must parse");
+        assert_eq!(prog.stmts.len(), 1);
+    }
+
+    #[test]
+    fn par02_parser_emits_suppression_notice_at_diag_cap() {
+        let mut src = String::new();
+        for _ in 0..(MAX_PARSE_DIAGS + 15) {
+            src.push_str("let = ;\n");
+        }
+        let toks = crate::lexer::Lexer::new(&src, std::sync::Arc::from("par02.matrix"))
+            .tokenize()
+            .expect("lex");
+        let (_prog, diags) = parse_recovering(toks);
+        assert_eq!(
+            diags.len(),
+            MAX_PARSE_DIAGS + 1,
+            "expected {MAX_PARSE_DIAGS} errors plus one suppression notice, got {}",
+            diags.len()
+        );
+        let last = &diags[diags.len() - 1].message;
+        assert!(
+            last.contains("further parser diagnostics suppressed"),
+            "missing suppression notice: {last}"
+        );
     }
 
     #[test]

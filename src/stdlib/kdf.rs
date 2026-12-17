@@ -21,7 +21,24 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
 
 /// PBKDF2-HMAC-SHA256 with an arbitrary output length (the existing native
 /// only produces one 32-byte block).
-pub(crate) fn pbkdf2(pw: &[u8], salt: &[u8], iters: u32, dklen: usize) -> Vec<u8> {
+///
+/// LIB-05: `dklen` is capped at [`MAX_DKLEN`] before `Vec::with_capacity`,
+/// matching `scrypt_hex`, so a hostile length cannot trigger an uncatchable
+/// allocation abort.
+pub(crate) fn pbkdf2(pw: &[u8], salt: &[u8], iters: u32, dklen: usize) -> Result<Vec<u8>, String> {
+    if dklen > MAX_DKLEN {
+        return Err(format!(
+            "pbkdf2: dklen {} exceeds the {} byte limit",
+            dklen, MAX_DKLEN
+        ));
+    }
+    Ok(pbkdf2_uncapped(pw, salt, iters, dklen))
+}
+
+/// Unchecked PBKDF2 core. Only call with a `dklen` the caller has already
+/// bounded (scrypt derives `p * 128 * r` bytes from parameters validated
+/// against [`MAX_MEMORY`], which can exceed [`MAX_DKLEN`]).
+fn pbkdf2_uncapped(pw: &[u8], salt: &[u8], iters: u32, dklen: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(dklen);
     let mut block: u32 = 1;
     while out.len() < dklen {
@@ -194,14 +211,14 @@ pub fn scrypt_hex(
     let n = n as usize;
     let r = r as usize;
     let p = p as usize;
-    let mut b = pbkdf2(password, salt, 1, p * 128 * r);
+    let mut b = pbkdf2_uncapped(password, salt, 1, p * 128 * r);
     for lane in 0..p {
         let start = lane * 128 * r;
         let mut block = b[start..start + 128 * r].to_vec();
         romix(&mut block, n, r);
         b[start..start + 128 * r].copy_from_slice(&block);
     }
-    let dk = pbkdf2(password, &b, 1, dklen);
+    let dk = pbkdf2(password, &b, 1, dklen)?;
     Ok(crate::pkg::hex_encode(&dk))
 }
 
@@ -421,6 +438,19 @@ mod tests {
     fn hostile_dklen_is_a_clean_error() {
         let err = scrypt_hex(b"a", b"b", 16, 1, 1, 4_000_000_000).unwrap_err();
         assert!(err.contains("dklen"), "unexpected error: {}", err);
+    }
+
+    /// LIB-05: the library-level `pbkdf2` enforces the same dklen cap as
+    /// `scrypt_hex` before it touches `Vec::with_capacity`.
+    #[test]
+    fn pbkdf2_caps_dklen() {
+        let err = pbkdf2(b"p", b"s", 1, usize::MAX).unwrap_err();
+        assert!(err.contains("dklen") && err.contains("limit"), "got: {err}");
+        let err = pbkdf2(b"p", b"s", 1, MAX_DKLEN + 1).unwrap_err();
+        assert!(err.contains("dklen"), "got: {err}");
+        // At the cap it still derives the requested length.
+        let out = pbkdf2(b"p", b"s", 1, 64).unwrap();
+        assert_eq!(out.len(), 64);
     }
 
     #[test]

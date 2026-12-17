@@ -111,5 +111,7 @@ Every backend resolves `import "name"` through one implementation,
 `src/modules/resolve.rs`, in this fixed order: the importing file's directory,
 `SPID3R_PATH`, `./stdlib`, the shipped `stdlib/`, `vendor/`, then the embedded
 stdlib table. Disk always beats the embedded copy, which is what lets a project
-pin a patched stdlib module. Details and the spec-validation rules are in
-`docs/BUILDING.md` → "Module resolution".
+pin a patched stdlib module; a disk override of a shipped stdlib name prints a
+one-line `warning: module '<name>' resolved to <path> (shadows the shipped
+stdlib)` on stderr so the override is visible. Details and the spec-validation
+rules are in `docs/BUILDING.md` → "Module resolution".

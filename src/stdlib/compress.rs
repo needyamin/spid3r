@@ -200,14 +200,20 @@ fn put_u32(out: &mut Vec<u8>, v: u32) {
 }
 
 fn rd_u16(data: &[u8], at: usize) -> Result<u16, String> {
-    if at + 2 > data.len() {
+    let end = at
+        .checked_add(2)
+        .ok_or_else(|| "zip: offset overflow".to_string())?;
+    if end > data.len() {
         return Err("zip: truncated archive".to_string());
     }
     Ok(u16::from_le_bytes([data[at], data[at + 1]]))
 }
 
 fn rd_u32(data: &[u8], at: usize) -> Result<u32, String> {
-    if at + 4 > data.len() {
+    let end = at
+        .checked_add(4)
+        .ok_or_else(|| "zip: offset overflow".to_string())?;
+    if end > data.len() {
         return Err("zip: truncated archive".to_string());
     }
     Ok(u32::from_le_bytes([
@@ -218,7 +224,29 @@ fn rd_u32(data: &[u8], at: usize) -> Result<u32, String> {
     ]))
 }
 
+/// Classic (non-ZIP64) archives store the entry count in 16 bits. `zip_create`
+/// rejects larger inputs instead of silently truncating the count.
+const ZIP_MAX_ENTRIES: usize = 0xFFFF;
+
+/// Convert a length/offset to the 32-bit field classic ZIP uses, rejecting
+/// values that would wrap (ZIP64 is not implemented).
+fn zip_u32(v: usize, what: &str) -> Result<u32, String> {
+    u32::try_from(v).map_err(|_| {
+        format!(
+            "zip: {} exceeds the 4 GiB classic ZIP limit (ZIP64 is not supported)",
+            what
+        )
+    })
+}
+
 pub fn zip_create(entries: &[ZipEntry]) -> Result<Vec<u8>, String> {
+    if entries.len() > ZIP_MAX_ENTRIES {
+        return Err(format!(
+            "zip: {} entries exceed the {}-entry limit (ZIP64 is not supported)",
+            entries.len(),
+            ZIP_MAX_ENTRIES
+        ));
+    }
     let mut out: Vec<u8> = Vec::new();
     let mut central: Vec<u8> = Vec::new();
     for e in entries {
@@ -236,7 +264,9 @@ pub fn zip_create(entries: &[ZipEntry]) -> Result<Vec<u8>, String> {
         } else {
             (0, e.data.clone())
         };
-        let offset = out.len() as u32;
+        let offset = zip_u32(out.len(), "entry offset")?;
+        let packed_len = zip_u32(body.len(), "entry size")?;
+        let data_len = zip_u32(e.data.len(), "entry size")?;
         put_u32(&mut out, 0x0403_4b50);
         put_u16(&mut out, 20); // version needed
         put_u16(&mut out, 0); // flags
@@ -244,8 +274,8 @@ pub fn zip_create(entries: &[ZipEntry]) -> Result<Vec<u8>, String> {
         put_u16(&mut out, 0); // mod time
         put_u16(&mut out, 0x21); // mod date: 1980-01-01
         put_u32(&mut out, crc);
-        put_u32(&mut out, body.len() as u32);
-        put_u32(&mut out, e.data.len() as u32);
+        put_u32(&mut out, packed_len);
+        put_u32(&mut out, data_len);
         put_u16(&mut out, e.name.len() as u16);
         put_u16(&mut out, 0); // extra length
         out.extend_from_slice(e.name.as_bytes());
@@ -259,8 +289,8 @@ pub fn zip_create(entries: &[ZipEntry]) -> Result<Vec<u8>, String> {
         put_u16(&mut central, 0);
         put_u16(&mut central, 0x21);
         put_u32(&mut central, crc);
-        put_u32(&mut central, body.len() as u32);
-        put_u32(&mut central, e.data.len() as u32);
+        put_u32(&mut central, packed_len);
+        put_u32(&mut central, data_len);
         put_u16(&mut central, e.name.len() as u16);
         put_u16(&mut central, 0); // extra
         put_u16(&mut central, 0); // comment
@@ -270,9 +300,9 @@ pub fn zip_create(entries: &[ZipEntry]) -> Result<Vec<u8>, String> {
         put_u32(&mut central, offset);
         central.extend_from_slice(e.name.as_bytes());
     }
-    let cd_offset = out.len() as u32;
-    let cd_size = central.len() as u32;
-    let count = entries.len() as u16;
+    let cd_offset = zip_u32(out.len(), "central directory offset")?;
+    let cd_size = zip_u32(central.len(), "central directory size")?;
+    let count = entries.len() as u16; // bounded by ZIP_MAX_ENTRIES above
     out.extend_from_slice(&central);
     put_u32(&mut out, 0x0605_4b50);
     put_u16(&mut out, 0);
@@ -339,19 +369,39 @@ fn zip_read_with_limit(data: &[u8], total_limit: usize) -> Result<Vec<ZipEntry>,
         i -= 1;
     }
     let eocd = eocd.ok_or_else(|| "zip: no end-of-central-directory record".to_string())?;
+    // EOCD is 22 bytes fixed plus a trailing comment; the declared comment
+    // length must fit inside the buffer.
+    let comment_len = rd_u16(data, eocd + 20)? as usize;
+    let eocd_end = eocd
+        .checked_add(22)
+        .and_then(|v| v.checked_add(comment_len))
+        .ok_or_else(|| "zip: end-of-central-directory offset overflow".to_string())?;
+    if eocd_end > data.len() {
+        return Err(
+            "zip: end-of-central-directory comment runs past the end of the file".to_string(),
+        );
+    }
     let count = rd_u16(data, eocd + 10)? as usize;
     let cd_size = rd_u32(data, eocd + 12)? as usize;
     let cd_off = rd_u32(data, eocd + 16)? as usize;
-    if cd_off
+    let cd_end = cd_off
         .checked_add(cd_size)
-        .is_none_or(|end| end > data.len())
-    {
+        .ok_or_else(|| "zip: central directory offset overflow".to_string())?;
+    if cd_end > data.len() {
         return Err("zip: central directory runs past the end of the file".to_string());
     }
     let mut pos = cd_off;
     let mut out = Vec::with_capacity(count.min(cd_size / 46));
     let mut total_inflated: usize = 0;
     for _ in 0..count {
+        // Every central-directory record (46-byte header + name + extra +
+        // comment) must stay inside the declared central-directory region.
+        let record_end = pos
+            .checked_add(46)
+            .ok_or_else(|| "zip: central directory offset overflow".to_string())?;
+        if record_end > cd_end {
+            return Err("zip: central directory entry runs past the central directory".to_string());
+        }
         if rd_u32(data, pos)? != 0x0201_4b50 {
             return Err("zip: bad central-directory signature".to_string());
         }
@@ -363,16 +413,21 @@ fn zip_read_with_limit(data: &[u8], total_limit: usize) -> Result<Vec<ZipEntry>,
         let elen = rd_u16(data, pos + 30)? as usize;
         let clen = rd_u16(data, pos + 32)? as usize;
         let loff = rd_u32(data, pos + 42)? as usize;
-        let name_start = pos
-            .checked_add(46)
-            .ok_or_else(|| "zip: entry offset overflow".to_string())?;
-        if name_start
+        let name_start = record_end;
+        let name_end = name_start
             .checked_add(nlen)
-            .is_none_or(|end| end > data.len())
-        {
-            return Err("zip: truncated entry name".to_string());
+            .ok_or_else(|| "zip: entry offset overflow".to_string())?;
+        if name_end > cd_end {
+            return Err("zip: entry name runs past the central directory".to_string());
         }
-        let name = String::from_utf8_lossy(&data[name_start..name_start + nlen]).to_string();
+        let next_pos = name_end
+            .checked_add(elen)
+            .and_then(|v| v.checked_add(clen))
+            .ok_or_else(|| "zip: central directory offset overflow".to_string())?;
+        if next_pos > cd_end {
+            return Err("zip: entry metadata runs past the central directory".to_string());
+        }
+        let name = String::from_utf8_lossy(&data[name_start..name_end]).to_string();
 
         // Pre-check declared uncompressed size against cumulative archive cap
         // and compression-ratio bomb cap before allocating or inflating.
@@ -391,12 +446,27 @@ fn zip_read_with_limit(data: &[u8], total_limit: usize) -> Result<Vec<ZipEntry>,
         }
 
         // The local header repeats the name and may add an extra field; the
-        // payload starts after both.
-        let l_nlen = rd_u16(data, loff.saturating_add(26))? as usize;
-        let l_elen = rd_u16(data, loff.saturating_add(28))? as usize;
-        let start = loff
+        // payload starts after both. Bounds-check the local header before
+        // reading its fixed fields (no saturating offsets).
+        let lh_end = loff
             .checked_add(30)
-            .and_then(|v| v.checked_add(l_nlen))
+            .ok_or_else(|| format!("zip: entry '{}' header offset overflow", name))?;
+        if lh_end > data.len() {
+            return Err(format!(
+                "zip: entry '{}' local header runs past the end of the file",
+                name
+            ));
+        }
+        if rd_u32(data, loff)? != 0x0403_4b50 {
+            return Err(format!(
+                "zip: entry '{}' has a bad local header signature",
+                name
+            ));
+        }
+        let l_nlen = rd_u16(data, loff + 26)? as usize;
+        let l_elen = rd_u16(data, loff + 28)? as usize;
+        let start = lh_end
+            .checked_add(l_nlen)
             .and_then(|v| v.checked_add(l_elen))
             .ok_or_else(|| format!("zip: entry '{}' header offset overflow", name))?;
         if start.checked_add(csize).is_none_or(|end| end > data.len()) {
@@ -464,11 +534,7 @@ fn zip_read_with_limit(data: &[u8], total_limit: usize) -> Result<Vec<ZipEntry>,
             name,
             data: content,
         });
-        pos = name_start
-            .checked_add(nlen)
-            .and_then(|v| v.checked_add(elen))
-            .and_then(|v| v.checked_add(clen))
-            .ok_or_else(|| "zip: central directory offset overflow".to_string())?;
+        pos = next_pos;
     }
     Ok(out)
 }
@@ -902,5 +968,92 @@ mod tests {
         // Single-stream gzip zero bomb: 4 MiB zeros compresses to ~4 KiB (~1000:1).
         let gz_bomb = gzip_compress_bytes(&vec![0u8; 4 * 1024 * 1024]);
         assert!(gunzip_bytes(&gz_bomb).is_err(), "gzip zero bomb must fail");
+    }
+
+    #[test]
+    fn zip_create_rejects_more_than_16_bit_entry_count() {
+        let entries: Vec<ZipEntry> = (0..=ZIP_MAX_ENTRIES)
+            .map(|_| ZipEntry {
+                name: "a".to_string(),
+                data: Vec::new(),
+            })
+            .collect();
+        let err = zip_create(&entries).expect_err("65536 entries must be rejected, not truncated");
+        assert!(
+            err.contains("entry limit") && err.contains("ZIP64"),
+            "unexpected error: {}",
+            err
+        );
+        if let Some(too_big) = (u32::MAX as usize).checked_add(1) {
+            let err = zip_u32(too_big, "entry offset").unwrap_err();
+            assert!(err.contains("4 GiB"), "unexpected error: {}", err);
+        }
+    }
+
+    #[test]
+    fn zip_read_bounds_checks_eocd_comment_central_directory_and_local_header() {
+        let archive = zip_create(&[ZipEntry {
+            name: "a.txt".to_string(),
+            data: b"hello".to_vec(),
+        }])
+        .unwrap();
+        // Sanity: the untouched archive still reads back.
+        assert_eq!(zip_read(&archive).unwrap()[0].data, b"hello");
+
+        let eocd = archive
+            .windows(4)
+            .rposition(|w| w == [0x50, 0x4b, 0x05, 0x06])
+            .expect("EOCD present");
+        let cd = archive
+            .windows(4)
+            .position(|w| w == [0x50, 0x4b, 0x01, 0x02])
+            .expect("central directory record present");
+
+        let err_of = |r: Result<Vec<ZipEntry>, String>| match r {
+            Err(e) => e,
+            Ok(_) => panic!("malformed archive must fail"),
+        };
+
+        // EOCD comment length pointing past the end of the buffer.
+        let mut bad_comment = archive.clone();
+        bad_comment[eocd + 20..eocd + 22].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        let err = err_of(zip_read(&bad_comment));
+        assert!(
+            err.contains("comment runs past"),
+            "unexpected error: {}",
+            err
+        );
+
+        // Central-directory size too small for its first record.
+        let mut short_cd = archive.clone();
+        short_cd[eocd + 12..eocd + 16].copy_from_slice(&10u32.to_le_bytes());
+        let err = err_of(zip_read(&short_cd));
+        assert!(
+            err.contains("runs past the central directory"),
+            "unexpected error: {}",
+            err
+        );
+
+        // Local-header offset past the end of the buffer (previously only
+        // caught by a truncating read after saturating_add).
+        let mut bad_offset = archive.clone();
+        let past_end = archive.len() as u32 + 100;
+        bad_offset[cd + 42..cd + 46].copy_from_slice(&past_end.to_le_bytes());
+        let err = err_of(zip_read(&bad_offset));
+        assert!(
+            err.contains("local header runs past the end of the file"),
+            "unexpected error: {}",
+            err
+        );
+
+        // Local header signature that is not PK\x03\x04.
+        let mut bad_sig = archive.clone();
+        bad_sig[0..4].copy_from_slice(&[0, 0, 0, 0]);
+        let err = err_of(zip_read(&bad_sig));
+        assert!(
+            err.contains("bad local header signature"),
+            "unexpected error: {}",
+            err
+        );
     }
 }

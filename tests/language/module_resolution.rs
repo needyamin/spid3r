@@ -214,6 +214,72 @@ fn a_project_local_stdlib_beats_the_shipped_copy() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// FS-04: the project-local override above must never be silent. Resolving a
+/// shipped stdlib name to a disk file outside the shipped stdlib tree prints a
+/// one-line warning naming the resolved path; a normal stdlib import that
+/// lands on the shipped copy does not warn.
+#[test]
+fn shadowing_a_shipped_stdlib_module_prints_a_warning_with_the_resolved_path() {
+    let dir = scratch("stdlib_shadow_warn");
+    write(
+        &dir,
+        "stdlib/semver.matrix",
+        "public fn marker() {\n    return \"LOCAL\";\n}\n",
+    );
+    write(
+        &dir,
+        "main.matrix",
+        "import \"semver\";\nfn main() {\n    println(marker());\n    return 0;\n}\n",
+    );
+    let main = dir.join("main.matrix");
+    for engine in ["tree", "vm"] {
+        let o = Command::new(bin())
+            .args(["run", "--engine", engine, main.to_str().unwrap()])
+            .current_dir(&dir)
+            .output()
+            .expect("spawn spidr");
+        let stderr = String::from_utf8_lossy(&o.stderr).to_string();
+        assert_eq!(o.status.code(), Some(0), "[{engine}] stderr: {stderr}");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout).trim(),
+            "LOCAL",
+            "[{engine}] the local override must still win"
+        );
+        assert!(
+            stderr.contains("warning: module 'semver' resolved to")
+                && stderr.contains("semver.matrix")
+                && stderr.contains("shadows the shipped stdlib"),
+            "[{engine}] expected a shadowing warning with the resolved path, got: {stderr}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A stdlib import that resolves to the shipped copy must stay silent.
+    let clean = scratch("stdlib_shadow_clean");
+    write(
+        &clean,
+        "main.matrix",
+        "import \"semver\";\nfn main() {\n    println(1);\n    return 0;\n}\n",
+    );
+    let o = Command::new(bin())
+        .args([
+            "run",
+            "--engine",
+            "tree",
+            clean.join("main.matrix").to_str().unwrap(),
+        ])
+        .current_dir(&clean)
+        .output()
+        .expect("spawn spidr");
+    let stderr = String::from_utf8_lossy(&o.stderr).to_string();
+    assert_eq!(o.status.code(), Some(0), "clean stderr: {stderr}");
+    assert!(
+        !stderr.contains("shadows the shipped stdlib"),
+        "a non-shadowing stdlib import must not warn, got: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&clean);
+}
+
 /// A module reached by two different importers is ONE module instance: its
 /// top-level body runs once, not once per importer. This is what
 /// canonicalization buys (a diamond, not two spellings — the semantic pass

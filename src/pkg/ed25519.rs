@@ -928,4 +928,116 @@ mod tests {
         let sig = sign(&sk, msg).expect("sign");
         assert!(verify(&pk, msg, &sig));
     }
+
+    /// RFC 8032 section 7.1 TEST 3 (2-byte message 0xaf82).
+    const TEST3_SEED: &str = "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7";
+    const TEST3_PK: &str = "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025";
+    const TEST3_SIG: &str = "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a";
+
+    #[test]
+    fn rfc8032_test3_sign_verify() {
+        let seed = h(TEST3_SEED);
+        let mut seed_arr = [0u8; 32];
+        seed_arr.copy_from_slice(&seed);
+        let (pk, sk) = keypair_from_seed(&seed_arr);
+        assert_eq!(crate::pkg::hex_encode(&pk), TEST3_PK);
+        let msg = h("af82");
+        let sig = sign(&sk, &msg).expect("sign");
+        assert_eq!(crate::pkg::hex_encode(&sig), TEST3_SIG);
+        assert!(verify(&pk, &msg, &sig));
+    }
+
+    /// PKG-07: Wycheproof-style edge cases — scalar boundaries (S == L,
+    /// S == 0), non-canonical R encodings, torsion/identity R, non-canonical
+    /// public keys, and all-zero/all-0xFF signatures must all be rejected
+    /// without panicking.
+    #[test]
+    fn wycheproof_style_edge_case_signatures_are_rejected() {
+        let seed = h(TEST1_SEED);
+        let mut seed_arr = [0u8; 32];
+        seed_arr.copy_from_slice(&seed);
+        let (pk, sk) = keypair_from_seed(&seed_arr);
+        let msg = b"wycheproof-edge";
+        let sig = sign(&sk, msg).expect("sign");
+        assert!(verify(&pk, msg, &sig));
+
+        // S == L (exact group order): [L]B is the identity, but S must be
+        // strictly reduced, so the canonical-S check rejects it.
+        let mut s_eq_l = sig;
+        s_eq_l[32..].copy_from_slice(&L_LE);
+        assert!(!verify(&pk, msg, &s_eq_l));
+
+        // S == 0 with the real R: [0]B - [k]A != R.
+        let mut s_zero = sig;
+        s_zero[32..].fill(0);
+        assert!(!verify(&pk, msg, &s_zero));
+
+        // Non-canonical R encoding (y = p, top byte 0x7f after masking).
+        let mut r_noncanon = sig;
+        r_noncanon[..32].fill(0xff);
+        r_noncanon[0] = 0xed;
+        r_noncanon[31] &= 0x7f;
+        assert!(!verify(&pk, msg, &r_noncanon));
+
+        // Flipping only R's sign bit (same y, other x) must not verify.
+        let mut r_sign = sig;
+        r_sign[31] ^= 0x80;
+        assert!(!verify(&pk, msg, &r_sign));
+
+        // Identity R with S = 0 (would require k*A == identity).
+        let mut identity_r = [0u8; 64];
+        identity_r[0] = 1;
+        assert!(!verify(&pk, msg, &identity_r));
+
+        // Degenerate signatures.
+        assert!(!verify(&pk, msg, &[0u8; 64]));
+        assert!(!verify(&pk, msg, &[0xffu8; 64]));
+
+        // Non-canonical public key y = p.
+        let mut pk_y_p = [0xffu8; 32];
+        pk_y_p[0] = 0xed;
+        pk_y_p[31] &= 0x7f;
+        assert!(!verify(&pk_y_p, msg, &sig));
+
+        // Public key encoding with x = 0 and the sign bit set.
+        let mut pk_neg_zero = [0u8; 32];
+        pk_neg_zero[31] = 0x80;
+        assert!(!verify(&pk_neg_zero, msg, &sig));
+    }
+
+    /// PKG-07: `sign` re-derives the public key from the seed, so a corrupted
+    /// public half of the 64-byte secret key cannot change the signature.
+    #[test]
+    fn sign_ignores_corrupted_public_half_of_secret() {
+        let seed = h(TEST1_SEED);
+        let mut seed_arr = [0u8; 32];
+        seed_arr.copy_from_slice(&seed);
+        let (pk, sk) = keypair_from_seed(&seed_arr);
+        let mut corrupted = sk;
+        for b in &mut corrupted[32..] {
+            *b ^= 0xa5;
+        }
+        let a = sign(&sk, b"pk-half").expect("sign");
+        let b = sign(&corrupted, b"pk-half").expect("sign");
+        assert_eq!(a, b);
+        assert!(verify(&pk, b"pk-half", &b));
+    }
+
+    /// PKG-07: message-length boundaries round-trip and a flipped bit in R is
+    /// always rejected.
+    #[test]
+    fn message_length_boundaries_roundtrip() {
+        let seed = h(TEST2_SEED);
+        let mut seed_arr = [0u8; 32];
+        seed_arr.copy_from_slice(&seed);
+        let (pk, sk) = keypair_from_seed(&seed_arr);
+        for len in [0usize, 1, 32, 64, 1024] {
+            let msg: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+            let sig = sign(&sk, &msg).expect("sign");
+            assert!(verify(&pk, &msg, &sig), "len {}", len);
+            let mut bad = sig;
+            bad[0] ^= 1;
+            assert!(!verify(&pk, &msg, &bad), "tampered R len {}", len);
+        }
+    }
 }

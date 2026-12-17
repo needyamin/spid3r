@@ -11707,10 +11707,8 @@ impl<'ctx> Ir<'ctx> {
     ///   crossing, no heap box, no pending-throw check.
     /// - Div guards division by zero and `i64::MIN / -1` (both raise through
     ///   the trampoline) and lowers everything else to `sdiv`.
-    /// - Mod guards division by zero (trampoline, exact
-    ///   `modulo by zero` message) and divisor `-1` (Rust's `wrapping_rem`
-    ///   yields 0, where LLVM `srem` would be undefined) and lowers the rest
-    ///   to `srem`.
+    /// - Mod guards division by zero and `i64::MIN % -1` (both raise through
+    ///   the trampoline, matching `/`), lowering everything else to `srem`.
     ///
     /// Phase 1 diagnosed the trampoline-per-binop shape as the main reason
     /// `native --release` was *slower* than the VM; this is the P3 repair.
@@ -11814,59 +11812,53 @@ impl<'ctx> Ir<'ctx> {
                 Ok(merged.as_basic_value().into_int_value())
             }
             BinOp::Mod => {
-                // `b == 0` raises `modulo by zero`. Rust's `wrapping_rem`
-                // yields 0 for `MIN % -1` where LLVM `srem` would be
-                // undefined, so divisor `-1` is short-circuited to 0 — the
-                // same value the runtime trampoline returns (load-bearing
-                // three-engine parity, see plan.html §9).
-                //
-                // Every edge lands in a FRESH merge block: the slow edge must
-                // never fall into `mod.chk` again (that would both re-run the
-                // `-1` check and, when no handler is armed to route the
-                // pending throw, reach `srem` with a zero divisor — UB).
+                // VM-07: `b == 0` raises `modulo by zero` and `i64::MIN % -1`
+                // overflows like `i64::MIN / -1`; both go through the runtime
+                // trampoline for the exact message. The fast edge is a plain
+                // `srem` in its own block, so the undefined `MIN % -1` and
+                // zero-divisor machine ops are never reached on the slow edge.
                 let is_zero_raw = self
                     .builder
                     .build_int_compare(IntPredicate::EQ, rhs, self.i64c(0), "modz")
                     .unwrap();
                 let is_zero = self.expect_i1(is_zero_raw, false);
-                let slow_bb = self.new_block("mod.slow");
-                let check_bb = self.new_block("mod.chk");
-                let zero_bb = self.new_block("mod.zero");
-                let srem_bb = self.new_block("mod.srem");
-                let merge_bb = self.new_block("mod.merge");
-                self.builder
-                    .build_conditional_branch(is_zero, slow_bb, check_bb)
+                let lhs_is_min = self
+                    .builder
+                    .build_int_compare(IntPredicate::EQ, lhs, self.i64c(i64::MIN), "modmin")
                     .unwrap();
-                self.builder.position_at_end(slow_bb);
-                let slow = self.emit_i64_binop_slow(lhs, rhs, "spid3r_i64_mod")?;
-                let slow_def_bb = self.cur_block();
-                self.br_to(merge_bb);
-                self.builder.position_at_end(check_bb);
-                let is_m1_raw = self
+                let rhs_is_m1 = self
                     .builder
                     .build_int_compare(IntPredicate::EQ, rhs, self.i64c(-1), "modm1")
                     .unwrap();
-                let is_m1 = self.expect_i1(is_m1_raw, false);
-                self.builder
-                    .build_conditional_branch(is_m1, zero_bb, srem_bb)
+                let both_min_m1 = self
+                    .builder
+                    .build_and(lhs_is_min, rhs_is_m1, "modovf")
                     .unwrap();
-                self.builder.position_at_end(zero_bb);
-                let zero = self.i64c(0);
-                self.br_to(merge_bb);
-                self.builder.position_at_end(srem_bb);
+                let bad_raw = self
+                    .builder
+                    .build_or(is_zero, both_min_m1, "modslow")
+                    .unwrap();
+                let bad = self.expect_i1(bad_raw, false);
+                let fast_bb = self.new_block("mod.fast");
+                let slow_bb = self.new_block("mod.slow");
+                let cont_bb = self.new_block("mod.cont");
+                self.builder
+                    .build_conditional_branch(bad, slow_bb, fast_bb)
+                    .unwrap();
+                self.builder.position_at_end(fast_bb);
                 let rem_name = self.tmp_name("mod");
-                let rem = self
+                let fast = self
                     .builder
                     .build_int_signed_rem(lhs, rhs, &rem_name)
                     .unwrap();
-                self.br_to(merge_bb);
-                self.builder.position_at_end(merge_bb);
+                self.br_to(cont_bb);
+                self.builder.position_at_end(slow_bb);
+                let slow = self.emit_i64_binop_slow(lhs, rhs, "spid3r_i64_mod")?;
+                let slow_def_bb = self.cur_block();
+                self.br_to(cont_bb);
+                self.builder.position_at_end(cont_bb);
                 let merged = self.builder.build_phi(self.i64_ty(), "mod.phi").unwrap();
-                merged.add_incoming(&[
-                    (&slow, slow_def_bb.unwrap()),
-                    (&zero, zero_bb),
-                    (&rem, srem_bb),
-                ]);
+                merged.add_incoming(&[(&fast, fast_bb), (&slow, slow_def_bb.unwrap())]);
                 Ok(merged.as_basic_value().into_int_value())
             }
             _ => {

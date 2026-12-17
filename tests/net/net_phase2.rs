@@ -728,3 +728,122 @@ fn main() {{
     let _ = srv.join();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// MOD-09: `http_serve_static` streams files above `STATIC_INLINE_MAX` from the
+/// file handle (both the buffered and the reactor server paths) while small
+/// files and small ranges stay inline.
+#[test]
+fn mod09_http_serve_static_streams_large_files() {
+    let dir = scratch_dir("http_stream_static");
+    let root = dir.join("www");
+    std::fs::create_dir_all(&root).expect("mkdir www");
+
+    let size: usize = 1_572_864; // 1.5 MiB > STATIC_INLINE_MAX (1 MiB)
+    let mut large = Vec::with_capacity(size);
+    for i in 0..size {
+        large.push(((i * 13 + 7) & 0xff) as u8);
+    }
+    std::fs::write(root.join("large.bin"), &large).expect("write large.bin");
+
+    let mut small = Vec::with_capacity(16);
+    for i in 0..16 {
+        small.push(((i * 13 + 7) & 0xff) as u8);
+    }
+    std::fs::write(root.join("small.bin"), &small).expect("write small.bin");
+
+    let root_lit = root.to_str().unwrap().replace('\\', "\\\\");
+    let range_end: usize = 1_300_000;
+    let range_len: usize = range_end - 10 + 1;
+    let last: usize = size - 1;
+    let src = format!(
+        r#"import "http";
+
+fn expect_byte(i) {{
+    return (i * 13 + 7) % 256;
+}}
+
+fn main() {{
+    // Direct call: a file above STATIC_INLINE_MAX returns a streaming response.
+    let big = http_serve_static("{root}", "/large.bin", null);
+    assert_eq(big["status"], 200);
+    assert_eq(big["headers"]["accept-ranges"], "bytes");
+    assert(big["body"] == null, "large file must stream, not inline");
+    assert(big.has("stream"), "large file response carries a stream source");
+    assert(string(big["headers"]["etag"]).starts_with("W/"), "large file etag is weak");
+
+    let cond = http_serve_static("{root}", "/large.bin", map("if-none-match", big["headers"]["etag"]));
+    assert_eq(cond["status"], 304);
+    assert_eq(len(cond["body"]), 0);
+
+    // Large range streams too; a small range on the same file stays inline.
+    let rng = http_serve_static("{root}", "/large.bin", map("range", "bytes=10-{range_end}"));
+    assert_eq(rng["status"], 206);
+    assert_eq(rng["headers"]["content-range"], "bytes 10-{range_end}/{size}");
+    assert(rng["body"] == null, "large range must stream");
+    assert(rng.has("stream"), "large range response carries a stream source");
+    let small_rng = http_serve_static("{root}", "/large.bin", map("range", "bytes=10-25"));
+    assert_eq(small_rng["status"], 206);
+    assert_eq(len(small_rng["body"]), 16);
+    assert_eq(small_rng["body"][0], expect_byte(10));
+
+    // Files at or below the threshold still come back inline.
+    let small = http_serve_static("{root}", "/small.bin", null);
+    assert_eq(small["status"], 200);
+    assert_eq(len(small["body"]), 16);
+    assert(small["body"][0] == expect_byte(0));
+
+    // Live server, buffered path (reactor off).
+    let srv = new HttpServer();
+    srv.logging = false;
+    srv.opts["reactor"] = false;
+    srv.get("/files/*", fn(req) {{
+        return http_serve_static("{root}", "/" + req["params"]["*"], req["headers"]);
+    }});
+    let addr = srv.bind("127.0.0.1:0");
+    let t = spawn(fn() {{
+        return srv.serve(2);
+    }});
+    let h1 = http_fetch("GET", "http://" + addr + "/files/large.bin").unwrap();
+    assert_eq(h1["status"], 200);
+    assert_eq(len(h1["body_bytes"]), {size});
+    assert_eq(h1["body_bytes"][0], expect_byte(0));
+    assert_eq(h1["body_bytes"][{last}], expect_byte({last}));
+    let h2 = http_fetch("GET", "http://" + addr + "/files/large.bin", map("Range", "bytes=10-{range_end}")).unwrap();
+    assert_eq(h2["status"], 206);
+    assert_eq(len(h2["body_bytes"]), {range_len});
+    assert_eq(h2["body_bytes"][0], expect_byte(10));
+    assert_eq(h2["body_bytes"][{range_len_minus_1}], expect_byte({range_end}));
+    t.join();
+    srv.shutdown();
+
+    // Live server, default reactor path.
+    let srv2 = new HttpServer();
+    srv2.logging = false;
+    srv2.get("/files/*", fn(req) {{
+        return http_serve_static("{root}", "/" + req["params"]["*"], req["headers"]);
+    }});
+    let addr2 = srv2.bind("127.0.0.1:0");
+    let t2 = spawn(fn() {{
+        return srv2.serve(1);
+    }});
+    let h3 = http_fetch("GET", "http://" + addr2 + "/files/large.bin").unwrap();
+    assert_eq(h3["status"], 200);
+    assert_eq(len(h3["body_bytes"]), {size});
+    assert_eq(h3["body_bytes"][{last}], expect_byte({last}));
+    t2.join();
+    srv2.shutdown();
+
+    println("STATIC_STREAM_OK");
+    return 0;
+}}
+"#,
+        root = root_lit,
+        size = size,
+        last = last,
+        range_end = range_end,
+        range_len = range_len,
+        range_len_minus_1 = range_len - 1
+    );
+    run_three_engines(&dir, "static_stream", &src, "STATIC_STREAM_OK");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -103,6 +103,9 @@ fn boundary_of(content_type: &str) -> Result<String, String> {
             if value.is_empty() || value.len() > 70 {
                 return Err("multipart boundary is empty or too long".to_string());
             }
+            if value.contains(['\r', '\n']) {
+                return Err("multipart boundary must not contain CR or LF".to_string());
+            }
             return Ok(value);
         }
     }
@@ -373,6 +376,10 @@ fn n_build(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         }
     };
 
+    if boundary.contains(['\r', '\n']) {
+        return Err(format!("{}: boundary must not contain CR or LF", WHO));
+    }
+
     let mut out: Vec<u8> = Vec::new();
     for part in items {
         // `index_get` is the same lookup `part["name"]` performs, so the
@@ -382,14 +389,34 @@ fn n_build(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             Some(Value::Str(s)) => s.to_string(),
             _ => return Err(format!("{}: every part needs a 'name'", WHO)),
         };
+        if name.contains(['\r', '\n']) {
+            return Err(format!("{}: part 'name' must not contain CR or LF", WHO));
+        }
         let filename = match field("filename") {
             Some(Value::Str(s)) => Some(s.to_string()),
             _ => None,
         };
+        if filename
+            .as_deref()
+            .is_some_and(|f| f.contains(['\r', '\n']))
+        {
+            return Err(format!(
+                "{}: part 'filename' must not contain CR or LF",
+                WHO
+            ));
+        }
         let ctype = match field("content_type") {
             Some(Value::Str(s)) => Some(s.to_string()),
             _ => None,
         };
+        // A CR/LF in content_type would end the header line and let the caller
+        // inject arbitrary part headers (or a forged boundary line).
+        if ctype.as_deref().is_some_and(|c| c.contains(['\r', '\n'])) {
+            return Err(format!(
+                "{}: part 'content_type' must not contain CR or LF",
+                WHO
+            ));
+        }
         let data = match field("data") {
             Some(Value::Bytes(b)) => b.lock().unwrap().clone(),
             Some(Value::Str(s)) => s.as_bytes().to_vec(),

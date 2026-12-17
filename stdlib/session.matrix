@@ -35,7 +35,8 @@
 // This store keeps the data on the server and puts only an opaque ID in the
 // cookie:
 //
-//   * IDs come from `random_bytes` (the OS CSPRNG), never from `random_int`.
+//   * IDs come from `random_bytes` (the OS CSPRNG) directly, so the ID source
+//     is explicit and never depends on a general-purpose generator.
 //     A predictable session ID is an account takeover, not a code smell.
 //   * The cookie is `<id>.<hmac>` and verified with `secure_compare`, so a
 //     tampered or truncated ID is rejected in constant time.
@@ -107,8 +108,8 @@ fn cookie_value(req, name) {
 fn new_session_id() {
     let r = random_bytes(24);
     if r.is_err() {
-        // No entropy means no safe session. Fail loudly rather than fall back
-        // to the PRNG behind `random_int`.
+        // No entropy means no safe session. Fail loudly rather than falling
+        // back to any weaker source.
         throw "session: " + r.unwrap_err();
     }
     return hex_encode(r.unwrap());
@@ -138,6 +139,7 @@ public class SessionManager {
     private let secure;
     private let same_site;
     private let rows;
+    private let max_sessions;
 
     fn new (secret, opts) {
         if secret == null or len(string(secret)) < 16 {
@@ -147,6 +149,7 @@ public class SessionManager {
         self.name = opt(opts, "cookie_name", "sid");
         self.ttl = int(opt(opts, "ttl", 86400));
         self.idle = int(opt(opts, "idle", 1800));
+        self.max_sessions = int(opt(opts, "max_sessions", 10000));
         self.dir = opt(opts, "dir", null);
         self.secure = opt(opts, "secure", false);
         self.same_site = opt(opts, "same_site", "Lax");
@@ -187,8 +190,20 @@ public class SessionManager {
                 row["touched"]
             )
         );
-        let w = write_file(self.file_of(id), body);
-        return w.is_ok();
+        // MOD-02: atomic replace (write temp + rename) so concurrent requests
+        // for the same session can never observe a truncated JSON file.
+        let path = self.file_of(id);
+        let tmp = path + ".tmp." + string(unix_ms()) + "." + string(random_int(0, 1000000));
+        let w = write_file(tmp, body);
+        if w.is_err() {
+            return false;
+        }
+        let mv = rename(tmp, path);
+        if mv.is_err() {
+            file_delete(tmp);
+            return false;
+        }
+        return true;
     }
 
     fn restore(self, id) {
@@ -345,8 +360,29 @@ public class SessionManager {
             "touched",
             t
         );
+        // MOD-02: bound the in-memory store. Prune expired rows first; if the
+        // cap is still reached, evict the least-recently-touched session.
+        if self.max_sessions > 0 and len(self.rows) >= self.max_sessions {
+            self.prune();
+            while len(self.rows) >= self.max_sessions {
+                let oldest = null;
+                let oldest_t = 0;
+                for k in self.rows.keys() {
+                    let tt = self.rows[k]["touched"];
+                    if oldest == null or tt < oldest_t {
+                        oldest = k;
+                        oldest_t = tt;
+                    }
+                }
+                if oldest == null {
+                    break;
+                }
+                self.drop_row(oldest);
+            }
+        }
         self.rows[id] = row;
-        self.persist(id, row);
+        // MOD-02: the row is persisted lazily by save() (or the middleware's
+        // dirty check), so an untouched fresh session leaves no file behind.
         return session_of(id, row, true);
     }
 
@@ -442,6 +478,10 @@ public class SessionManager {
 
     /// `fn(req, next)` middleware: loads or creates `req["session"]`, then
     /// persists whatever the handler did and sets the cookie for a new one.
+    ///
+    /// MOD-02: a fresh session is only persisted and sent as a Set-Cookie when
+    /// the handler actually writes to `session["data"]`; a cookie-less bot or
+    /// anonymous GET no longer creates a row/file.
     public fn middleware(self) {
         let store = self;
         return fn(req, next) {
@@ -453,6 +493,10 @@ public class SessionManager {
             }
             req.set("session", s);
             let res = next(req);
+            if fresh and s["data"].keys().len() == 0 {
+                store.destroy_id(s["id"]);
+                return res;
+            }
             if type_of(res) != "map" {
                 store.save(s);
                 return res;

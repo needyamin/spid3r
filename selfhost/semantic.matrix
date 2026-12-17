@@ -61,13 +61,14 @@ const BUILTIN_FUNCTIONS_1 = [
 "hex_encode", "hex_decode", "base32_encode", "base32_decode", "int", "float",
 "string", "bool", "bit_and", "bit_or", "bit_xor", "shl", "shr", "random_int",
 "json_parse", "json_write", "spid3rinfo", "config_get", "config_set",
-"config_reload", "type_of", "is_failure", "gc_collect", "gc_live_cells",
+"config_reload", "type_of", "is_failure", "gc_collect", "gc_live_cells", "gc_stats", "iobuf", "arena_slice",
 ];
 
 const BUILTIN_FUNCTIONS_2 = [
 "tcp_listen", "tcp_listen_opts", "tcp_accept", "tcp_accept_timeout", "tls_listen", "tls_accept", "tls_connect", "tls_upgrade", "tls_peer_cert", "uds_listen", "uds_connect", "tcp_connect", "tcp_read", "tcp_read_bytes",
 "tcp_read_exact", "tcp_write_bytes", "tcp_write", "tcp_close", "tcp_shutdown", "tcp_set_nodelay", "tcp_local_addr",
 "tcp_peer_addr", "tcp_set_timeout", "tcp_poll", "dns_lookup", "after_ms", "every_ms", "timer_cancel", "timer_pending", "timer_check", "event_loop_run", "event_loop_stop", "on_readable", "on_writable", "on_timer", "event_loop_unwatch", "tcp_recv_to_file", "tcp_send_file",
+"yamring_open", "yamring_submit_poll", "yamring_submit_send_iobuf", "yamring_submit_recv_iobuf", "yamring_enter", "yamring_drain_cqe", "yamring_close",
 "ws_connect", "ws_accept", "ws_send", "ws_send_bytes", "ws_recv", "ws_close",
 "udp_bind", "udp_local_addr", "udp_send_to", "udp_recv_from", "udp_recv_bytes", "udp_join_multicast",
 "udp_leave_multicast", "udp_set_multicast_ttl", "udp_set_broadcast", "udp_set_timeout", "udp_close",

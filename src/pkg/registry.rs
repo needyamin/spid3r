@@ -1188,14 +1188,13 @@ pub fn fetch_remote_version(
     std::fs::create_dir_all(&pkg_cache_dir)
         .map_err(|e| format!("cannot create {}: {}", pkg_cache_dir.display(), e))?;
 
-    let pub_cache_path = cache_root.join("registry.pub");
-    if update || !pub_cache_path.is_file() {
-        let pub_url = format!("{}/registry.pub", base);
-        if let Ok((200, _, pub_bytes)) = fetch_registry_metadata_bytes(&pub_url) {
-            let _ = std::fs::write(&pub_cache_path, &pub_bytes);
-        }
-    }
-
+    // PKG-02: never write a trust anchor (`registry.pub`) learned from the
+    // network. A key fetched over the same channel it is meant to authenticate
+    // is a trust-on-first-use hole: a MITM at first contact would become a
+    // permanent trusted key. Trusted keys come only from local config
+    // (`packages.trust_pk`) or the shipped defaults; `update` no longer
+    // touches a cached pubkey file.
+    let _ = cache_root.join("registry.pub");
     let ver_dir = pkg_cache_dir.join(ver);
     let require_sigs = !configured_trust_pks_for_endpoint(Some(&base))?.is_empty();
     if !update && cached_version_usable(&ver_dir, require_sigs) {

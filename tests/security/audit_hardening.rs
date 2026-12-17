@@ -587,7 +587,7 @@ fn mysql_empty_packet_is_a_clean_error() {
     let port = spawn_fake_mysql("empty");
     let src = format!(
         r#"fn main() {{
-    let db = mysql_connect("127.0.0.1:{}", "u", "p", "d");
+    let db = mysql_connect("127.0.0.1:{}", "u", "p", "d", map("ssl", "prefer"));
     let rows = mysql_query(db, "SELECT 1").unwrap();
     println(len(rows));
     return 0;
@@ -613,7 +613,7 @@ fn mysql_truncated_column_definition_is_a_clean_error() {
     let port = spawn_fake_mysql("shortdef");
     let src = format!(
         r#"fn main() {{
-    let db = mysql_connect("127.0.0.1:{}", "u", "p", "d");
+    let db = mysql_connect("127.0.0.1:{}", "u", "p", "d", map("ssl", "prefer"));
     let rows = mysql_query(db, "SELECT 1").unwrap();
     println(len(rows));
     return 0;

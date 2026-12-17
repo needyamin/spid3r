@@ -90,7 +90,7 @@ impl BinKind {
             }
             BinKind::Mod => {
                 if b != 0 {
-                    Some(a.wrapping_rem(b))
+                    a.checked_rem(b)
                 } else {
                     None
                 }

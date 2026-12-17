@@ -112,7 +112,7 @@ fn main() {
     // PostgreSQL auth paths are exercised here.
     let users = list("ada", "ada_clear", "ada_md5", "ada_scram");
     for u in users {
-        let db = pg_connect("127.0.0.1:PORT", u, "pencil", "shop");
+        let db = pg_connect("127.0.0.1:PORT", u, "pencil", "shop", map("sslmode", "prefer"));
         let rows = pg_query(db, "SELECT id, name, price FROM items").unwrap();
         assert_eq(len(rows), 2);
         assert_eq(rows[0]["id"], 1);
@@ -124,7 +124,7 @@ fn main() {
         pg_close(db);
     }
     // A wrong password is a catchable err, not a panic.
-    let bad = pg_connect("127.0.0.1:PORT", "ada_clear", "wrong", "shop");
+    let bad = pg_connect("127.0.0.1:PORT", "ada_clear", "wrong", "shop", map("sslmode", "prefer"));
     assert_eq(is_failure(bad), true);
     return 0;
 }
@@ -132,7 +132,7 @@ fn main() {
 
 const MYSQL: &str = r#"
 fn main() {
-    let db = mysql_connect("127.0.0.1:PORT", "ada", "secret123", "shop");
+    let db = mysql_connect("127.0.0.1:PORT", "ada", "secret123", "shop", map("ssl", "prefer"));
     let rows = mysql_query(db, "SELECT id, name, price FROM items").unwrap();
     assert_eq(len(rows), 2);
     // Column types drive the conversion: int, string, float, NULL.

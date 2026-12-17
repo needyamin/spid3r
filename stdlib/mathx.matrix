@@ -9,7 +9,8 @@
 //   let s = sparse_from_dense(matrix_of_zeros_and_values);
 //
 // Everything here is deterministic except the random_* functions, which draw
-// from the language's `random_float` / `random_int` generator.
+// from the language's `random_float` (xorshift PRNG, sampling only) and
+// `random_int` (OS CSPRNG) generators.
 
 import "stats" as st;
 

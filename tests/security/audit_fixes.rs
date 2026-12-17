@@ -207,7 +207,7 @@ fn main() {
     }
     assert(threw, "jwt_sign with empty secret must throw");
 
-    let tok = jwt_sign(map("sub", "u1"), "real-secret");
+    let tok = jwt_sign(map("sub", "u1"), "real-secret-0123456789abcdef-0000");
     assert(jwt_verify(tok, "").is_err(), "jwt_verify with empty secret must return err");
 
     // Alg-confusion forgeries: alg=none, alg=RS256, unsigned, tampered sig.
@@ -218,14 +218,14 @@ fn main() {
     let f1 = h_none + "." + p_adm + ".";
     let f2 = h_none + "." + p_adm + ".aaaa";
     // Even if signed with the HMAC secret, non-HS256 header must be rejected.
-    let sig_rs = bytes().from_hex(hmac_sha256("real-secret", h_rs256 + "." + p_adm)).to_base64().replace("+", "-").replace("/", "_").replace("=", "");
+    let sig_rs = bytes().from_hex(hmac_sha256("real-secret-0123456789abcdef-0000", h_rs256 + "." + p_adm)).to_base64().replace("+", "-").replace("/", "_").replace("=", "");
     let f3 = h_rs256 + "." + p_adm + "." + sig_rs;
     let f4 = tok + "x";
 
-    assert(jwt_verify(f1, "real-secret").is_err(), "f1 alg=none empty sig");
-    assert(jwt_verify(f2, "real-secret").is_err(), "f2 alg=none fake sig");
-    assert(jwt_verify(f3, "real-secret").is_err(), "f3 alg=RS256 hmac-signed");
-    assert(jwt_verify(f4, "real-secret").is_err(), "f4 tampered sig");
+    assert(jwt_verify(f1, "real-secret-0123456789abcdef-0000").is_err(), "f1 alg=none empty sig");
+    assert(jwt_verify(f2, "real-secret-0123456789abcdef-0000").is_err(), "f2 alg=none fake sig");
+    assert(jwt_verify(f3, "real-secret-0123456789abcdef-0000").is_err(), "f3 alg=RS256 hmac-signed");
+    assert(jwt_verify(f4, "real-secret-0123456789abcdef-0000").is_err(), "f4 tampered sig");
     println("ok");
     return 0;
 }
@@ -670,7 +670,7 @@ fn aud_t_07_all_254_builtins_panic_free_under_sandbox_and_bad_args() {
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     let defs = builtin_defs();
-    assert_eq!(defs.len(), 310, "expected 310 builtin natives");
+    assert_eq!(defs.len(), 320, "expected 320 builtin natives");
     let ctx = NativeCtx {
         sched: Scheduler::shared(),
     };

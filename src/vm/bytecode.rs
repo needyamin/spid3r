@@ -1557,6 +1557,39 @@ pub fn validate_chunk(chunk: &Chunk) -> SpidResult<()> {
     validate_chunk_inner(chunk, 0, "<script>")
 }
 
+/// A function prototype's `defaults` list must hold exactly one baked constant
+/// for every parameter between `min_arity` and `arity` (VM-01). Without this
+/// check a crafted v2/v3 artifact can claim `min_arity < arity` with too few
+/// defaults; `call_vfunc_frame` then underflows `defaults.len() - missing` and
+/// panics the host.
+fn validate_proto_arity(
+    arity: usize,
+    min_arity: usize,
+    defaults_len: usize,
+    where_: &str,
+) -> SpidResult<()> {
+    if min_arity > arity {
+        return Err(err(
+            Phase::Vm,
+            format!(
+                "function prototype has min_arity {} greater than arity {} in {}",
+                min_arity, arity, where_
+            ),
+        ));
+    }
+    let expected_defaults = arity - min_arity;
+    if defaults_len != expected_defaults {
+        return Err(err(
+            Phase::Vm,
+            format!(
+                "function prototype declares {} default(s) but arity {} - min_arity {} requires {} in {}",
+                defaults_len, arity, min_arity, expected_defaults, where_
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// `upvalues` is the number of upvalue cells the owning prototype declares:
 /// `GetUpvalue`/`SetUpvalue` operands are indices into that list, so a
 /// crafted artifact could otherwise read a cell that does not exist (the VM
@@ -1826,6 +1859,7 @@ fn validate_chunk_inner(chunk: &Chunk, upvalues: usize, where_: &str) -> SpidRes
     }
 
     for f in &chunk.functions {
+        validate_proto_arity(f.arity, f.min_arity, f.defaults.len(), "<fn>")?;
         validate_chunk_inner(&f.chunk, f.upvalues.len(), "<fn>")?;
     }
     for c in &chunk.classes {
@@ -1841,10 +1875,22 @@ fn validate_chunk_inner(chunk: &Chunk, upvalues: usize, where_: &str) -> SpidRes
                 ));
             }
             let proto = &chunk.functions[idx];
+            validate_proto_arity(
+                proto.arity,
+                proto.min_arity,
+                proto.defaults.len(),
+                "<method>",
+            )?;
             validate_chunk_inner(&proto.chunk, proto.upvalues.len(), "<method>")?;
         }
     }
     for m in &chunk.modules {
+        validate_proto_arity(
+            m.func.arity,
+            m.func.min_arity,
+            m.func.defaults.len(),
+            &m.key,
+        )?;
         validate_chunk_inner(&m.func.chunk, m.func.upvalues.len(), &m.key)?;
     }
     Ok(())
@@ -1933,6 +1979,60 @@ mod tests {
         let mut c = Chunk::new();
         c.emit(OpCode::Null);
         c.emit(OpCode::Return);
+        assert!(validate_chunk(&c).is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_inconsistent_proto_arity_and_defaults() {
+        // VM-01: a crafted v2/v3 artifact claiming arity 2, min_arity 0 with
+        // no defaults used to underflow `defaults.len() - missing` at call
+        // time (host panic). The loader must reject it up front.
+        let make_proto = |arity: usize, min_arity: usize, defaults: Vec<Value>| {
+            std::sync::Arc::new(VmFuncProto {
+                name: Some("f".to_string()),
+                arity,
+                min_arity,
+                defaults,
+                is_async: false,
+                upvalues: Vec::new(),
+                own_upvalues: 0,
+                chunk: std::sync::Arc::new({
+                    let mut fc = Chunk::new();
+                    fc.emit(OpCode::Null);
+                    fc.emit(OpCode::Return);
+                    fc
+                }),
+                debug_locals: Vec::new(),
+            })
+        };
+
+        let mut c = Chunk::new();
+        c.emit(OpCode::Null);
+        c.emit(OpCode::Return);
+        c.functions.push(make_proto(2, 0, Vec::new()));
+        let e = validate_chunk(&c).expect_err("arity/min_arity/defaults mismatch must be rejected");
+        assert!(
+            e.message.contains("default(s)"),
+            "unexpected diagnostic: {}",
+            e.message
+        );
+
+        let mut c = Chunk::new();
+        c.emit(OpCode::Null);
+        c.emit(OpCode::Return);
+        c.functions.push(make_proto(1, 2, Vec::new()));
+        let e = validate_chunk(&c).expect_err("min_arity > arity must be rejected");
+        assert!(
+            e.message.contains("min_arity"),
+            "unexpected diagnostic: {}",
+            e.message
+        );
+
+        // A consistent prototype is still accepted.
+        let mut c = Chunk::new();
+        c.emit(OpCode::Null);
+        c.emit(OpCode::Return);
+        c.functions.push(make_proto(2, 1, vec![Value::Int(0)]));
         assert!(validate_chunk(&c).is_ok());
     }
 

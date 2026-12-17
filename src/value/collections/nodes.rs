@@ -74,6 +74,7 @@ impl ListData {
     }
 
     pub fn push_back(&mut self, v: Value) {
+        crate::value::gc::insert_child_barrier(self as *const _ as usize, &v);
         let node: NodeRef = Arc::new(Mutex::new(LLNode {
             value: v,
             next: None,
@@ -114,6 +115,7 @@ impl ListData {
     }
 
     fn push_front(&mut self, v: Value) {
+        crate::value::gc::insert_child_barrier(self as *const _ as usize, &v);
         let node: NodeRef = Arc::new(Mutex::new(LLNode {
             value: v,
             next: None,
@@ -159,6 +161,7 @@ impl ListData {
         self.head = next;
         self.len -= 1;
         let v = std::mem::replace(&mut h.lock().unwrap().value, Value::Null);
+        crate::value::gc::drop_child_barrier(&v);
         Ok(v)
     }
 
@@ -182,6 +185,7 @@ impl ListData {
             }
             self.len -= 1;
             let v = std::mem::replace(&mut t.lock().unwrap().value, Value::Null);
+            crate::value::gc::drop_child_barrier(&v);
             return Ok(v);
         }
         // No prev links: walk to the second-to-last node. O(n).
@@ -199,6 +203,7 @@ impl ListData {
                         self.tail = if self.keep_tail { Some(cur) } else { None };
                         self.len -= 1;
                         let v = std::mem::replace(&mut n.lock().unwrap().value, Value::Null);
+                        crate::value::gc::drop_child_barrier(&v);
                         return Ok(v);
                     }
                 }
@@ -210,6 +215,7 @@ impl ListData {
                     }
                     self.len -= 1;
                     let v = std::mem::replace(&mut cur.lock().unwrap().value, Value::Null);
+                    crate::value::gc::drop_child_barrier(&v);
                     return Ok(v);
                 }
             }
@@ -286,6 +292,7 @@ impl ListData {
                 }
                 self.len -= 1;
                 let out = std::mem::replace(&mut node.lock().unwrap().value, Value::Null);
+                crate::value::gc::drop_child_barrier(&out);
                 return Ok(out);
             }
             prev = Some(node.clone());
@@ -414,6 +421,9 @@ impl ListData {
         let mut vals = Vec::new();
         self.drain_values(&mut vals);
         if !vals.is_empty() {
+            for old in &vals {
+                crate::value::gc::drop_child_barrier(old);
+            }
             super::drop_iteratively(vals);
         }
     }
@@ -513,6 +523,7 @@ impl BstData {
         if (self.len & 255) == 0 {
             crate::budget::check_vec_grow::<Mutex<BstNode>>(self.len, 1)?;
         }
+        crate::value::gc::insert_child_barrier(self as *const _ as usize, &v);
         let node: BstRef = Arc::new(Mutex::new(BstNode {
             value: v,
             left: None,
@@ -578,6 +589,8 @@ impl BstData {
             };
             match order {
                 std::cmp::Ordering::Equal => {
+                    let removed_val = node.lock().unwrap().value.clone();
+                    crate::value::gc::drop_child_barrier(&removed_val);
                     let replacement = match (left, right) {
                         (None, None) => None,
                         (Some(l), None) => Some(l),
@@ -838,6 +851,7 @@ impl BinTreeData {
         if (self.len & 255) == 0 {
             crate::budget::check_vec_grow::<Mutex<BtNode>>(self.len, 1)?;
         }
+        crate::value::gc::insert_child_barrier(self as *const _ as usize, &v);
         let node: BtRef = Arc::new(Mutex::new(BtNode {
             value: v,
             left: None,

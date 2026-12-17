@@ -1040,3 +1040,53 @@ fn msix_manifest_and_packaging_are_valid() {
         );
     }
 }
+
+/// VM-02: `.matrixc` is executable code, not passive data. Starting bytecode
+/// without `--sandbox` / `--untrusted` prints a one-line stderr note saying the
+/// checksum is integrity-only and the run has full host capabilities; the
+/// flags suppress the note (the caller already opted into a restricted policy).
+#[test]
+fn vm02_bytecode_without_untrusted_warns_that_it_is_executable_code() {
+    let dir = std::env::temp_dir().join(format!("spid3r_vm02_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let src = dir.join("hello.matrix");
+    std::fs::write(
+        &src,
+        "fn main() {\n    println(\"hi\");\n    return 0;\n}\n",
+    )
+    .expect("write");
+    let bc = dir.join("hello.matrixc");
+    let (code, out, err) = run(&["compile", src.to_str().unwrap(), "-o", bc.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "compile failed: {}{}", out, err);
+
+    for verb in ["exec", "run"] {
+        let (code, out, err) = run(&[verb, bc.to_str().unwrap()]);
+        assert_eq!(code, Some(0), "{verb} failed: {}{}", out, err);
+        assert_eq!(out.trim(), "hi", "{verb} stdout");
+        assert!(
+            err.contains("executable bytecode") && err.contains("integrity-only"),
+            "{verb}: expected the VM-02 bytecode note, got stderr: {err}"
+        );
+    }
+
+    for flag in ["--untrusted", "--sandbox"] {
+        let (code, out, err) = run(&["exec", flag, bc.to_str().unwrap()]);
+        assert_eq!(code, Some(0), "exec {flag} failed: {}{}", out, err);
+        assert_eq!(out.trim(), "hi");
+        assert!(
+            !err.contains("executable bytecode"),
+            "exec {flag} must not print the untrusted-bytecode note: {err}"
+        );
+    }
+
+    // A corrupt file still fails with exit 4 before the note is emitted.
+    let mut tampered = std::fs::read(&bc).expect("read");
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xFF;
+    let bad = dir.join("tampered.matrixc");
+    std::fs::write(&bad, tampered).expect("write");
+    let (code, _out, err) = run(&["exec", bad.to_str().unwrap()]);
+    assert_eq!(code, Some(4));
+    assert!(err.contains("integrity check failed"), "stderr: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -48,6 +48,29 @@ fn is_bytecode_path(p: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("matrixc"))
 }
 
+/// VM-02: a `.matrixc` file is **executable code**, not passive data. The v3
+/// container's SHA-256 checksum detects corruption/tampering but anyone can
+/// recompute it, so it proves nothing about who built the file. Running a
+/// bytecode artifact without `--sandbox` / `--untrusted` grants it the same
+/// host capabilities as `spid3r run` (all natives, filesystem, network).
+///
+/// Warn once per process on stderr unless the caller already opted into a
+/// restricted capability set (`--sandbox` / `--untrusted`). Existing stdout
+/// and exit-code contracts are unaffected.
+fn warn_untrusted_bytecode(file: &str, sandbox: bool, untrusted: bool) {
+    if sandbox || untrusted {
+        return;
+    }
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WARNED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    eprintln!(
+        "note: '{}' is executable bytecode, not passive data; the SHA-256 checksum is integrity-only (not a signature), so it runs with full host capabilities. Pass --untrusted or --sandbox for files you did not build.",
+        file
+    );
+}
+
 /// Which additive CLI front-end persona invoked the Spid3r toolchain.
 ///
 /// All personas execute in-process through the same `run_tool` dispatch with
@@ -159,6 +182,8 @@ USAGE:
 
 COMMANDS:
     exec <file.matrixc> [--sandbox]        Run verified .matrixc bytecode (default for .matrixc)
+                                           (.matrixc is executable code: the checksum is
+                                           integrity-only; use --untrusted for unknown files)
     run [--engine vm|tree|native] [--sandbox] [--prof] [--budget N] <file> [args...]
                                            Compile and run source (default for .matrix/.mt)
     disasm <file.matrixc>                  Disassemble a .matrixc bytecode file
@@ -467,7 +492,11 @@ COMMANDS:
     exec <file.matrixc> [options]          Run bytecode on the virtual machine
                                            (--sandbox, --untrusted, --budget N,
                                            --max-steps N, --max-call-depth N,
-                                           --no-opt, --jit[=MODE])
+                                           --no-opt, --jit[=MODE]). NOTE: .matrixc
+                                           is executable code; its SHA-256
+                                           checksum proves integrity only, not
+                                           publisher authenticity — run
+                                           untrusted bytecode with --untrusted
     disasm <file.matrixc>                  Print the human-readable bytecode
                                            disassembly
     tokens <file.matrix> [--json]          Stage-0 oracle dump: the token stream
@@ -1294,6 +1323,11 @@ OPTIONS:
     --no-opt               Disable VM runtime peeks and Tier-1 JIT
     --jit[=off|auto|eager] Configure Tier-1 JIT mode (auto-disabled under --sandbox)
     -h, --help             Print help information
+
+NOTE: a .matrixc file is executable code, not passive data. The v3 container
+SHA-256 checksum detects corruption/tampering but anyone can recompute it, so
+it does NOT prove who built the file. Run bytecode from untrusted sources with
+--untrusted (sandbox + step/call-depth limits).
 "),
         "disasm" => Some("\
 spid3r disasm - Print the human-readable bytecode disassembly
@@ -1971,6 +2005,10 @@ pub(crate) fn check_vendor_integrity_for(target_file: Option<&str>) -> Result<()
 const UNTRUSTED_DEFAULT_BUDGET: u64 = 10_000_000;
 const UNTRUSTED_DEFAULT_MAX_CALL_DEPTH: usize = 256;
 const SANDBOX_DEFAULT_MEMORY_LIMIT_MB: u64 = 512;
+/// TOOL-02: `--sandbox` also gets a default wall-clock deadline so an
+/// untrusted script cannot loop forever; an explicit runtime.wall_clock_limit_ms
+/// (or --untrusted budget) still takes precedence.
+const SANDBOX_DEFAULT_WALL_CLOCK_MS: u64 = 30_000;
 
 /// Returns true if `a` looks like a Spid3r `run` toolchain flag rather than a
 /// user script's own CLI argument. Passing these after `<file>` without `--`
@@ -2181,18 +2219,32 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
                     i += 1;
                     continue;
                 }
-                if is_known_run_option(a) {
-                    return Err(usage(&format!(
-                        "option '{}' must appear before the script file (or pass '--' before script arguments)",
-                        a
-                    )));
+                if matches!(a, "--watch" | "-w") {
+                    return Err(usage("option '--watch' must appear before the script file"));
                 }
+                if is_known_run_option(a) {
+                    // TOOL-01: accept a known run option placed after the
+                    // script path (e.g. `spid3r run app.matrix --sandbox`)
+                    // instead of rejecting the run or forwarding it to the
+                    // script's `args()`. Emit a warning and apply the option.
+                    eprintln!(
+                        "warning: option '{}' appears after the script file; applying it as a spid3r run option (put it before the script path to silence this warning, or pass '--' before script arguments)",
+                        a
+                    );
+                    // Fall through to the option parser below.
+                } else {
+                    // Positionals and user flags after the script path are the
+                    // program's own arguments (installed for `args()` below).
+                    script_args.push(args[i].clone());
+                    i += 1;
+                    continue;
+                }
+            } else {
+                // Everything after `--` belongs to the script.
+                script_args.push(args[i].clone());
+                i += 1;
+                continue;
             }
-            // Positionals and user flags after the script path are the program's
-            // own arguments (installed for `args()` below).
-            script_args.push(args[i].clone());
-            i += 1;
-            continue;
         }
         match args[i].as_str() {
             "--native" => {
@@ -2426,6 +2478,9 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
             SANDBOX_DEFAULT_MEMORY_LIMIT_MB,
         ));
     }
+    if sandbox && run_limits.0.is_none() {
+        run_limits.0 = Some(crate::budget::WallClock::new(SANDBOX_DEFAULT_WALL_CLOCK_MS));
+    }
     if untrusted && engine == "native" {
         return Err(usage(
             "--untrusted cannot be combined with --native / --engine native (AOT executables run with full host privileges)",
@@ -2473,6 +2528,7 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
                 return Ok(EXIT_BYTECODE);
             }
         };
+        warn_untrusted_bytecode(&file, sandbox, untrusted);
         let file_name: Arc<str> = Arc::from(file.as_str());
         let dirs = modules::default_module_dirs();
         let mut vm = Vm::new(file_name, dirs);
@@ -4197,6 +4253,7 @@ fn cmd_exec(args: &[String]) -> Result<i32, Diagnostic> {
         return Err(usage("specify only one of --budget and --max-steps"));
     }
     let mut budget = budget.or(max_steps);
+    let is_embedded_payload = payload_exe.is_some();
     let (file, bytes) = match (payload_exe, file) {
         (Some(exe), None) => {
             let entries = match crate::native::payload::read_filtered(Path::new(&exe), |name| {
@@ -4256,6 +4313,9 @@ fn cmd_exec(args: &[String]) -> Result<i32, Diagnostic> {
             return Ok(EXIT_BYTECODE);
         }
     };
+    if !is_embedded_payload {
+        warn_untrusted_bytecode(&file, sandbox, untrusted);
+    }
     crate::stdlib::set_script_args(script_args);
     if sandbox {
         crate::stdlib::arm_sandbox();
@@ -4268,6 +4328,9 @@ fn cmd_exec(args: &[String]) -> Result<i32, Diagnostic> {
         run_limits.1 = Some(crate::budget::MemLimit::new(
             SANDBOX_DEFAULT_MEMORY_LIMIT_MB,
         ));
+    }
+    if sandbox && run_limits.0.is_none() {
+        run_limits.0 = Some(crate::budget::WallClock::new(SANDBOX_DEFAULT_WALL_CLOCK_MS));
     }
     if budget.is_none() {
         budget = crate::budget::configured_max_steps(&cfg);
@@ -8253,6 +8316,38 @@ mod tests {
         .unwrap();
         let http_rc = super::cmd_run(&[http_script.to_string_lossy().into_owned()]).unwrap();
         assert_eq!(http_rc, super::EXIT_OK);
+
+        // FS-01: a symlink inside the static root that points outside it must
+        // be rejected (canonical containment check), not served.
+        let secret = base.join("secret.txt");
+        std::fs::write(&secret, "top-secret").unwrap();
+        let link = static_dir.join("leak.txt");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&secret, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&secret, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if linked {
+            let escape_script = base.join("http_escape.matrix");
+            std::fs::write(
+                &escape_script,
+                format!(
+                    concat!(
+                        "import \"http\";\n",
+                        "fn main() -> int {{\n",
+                        "    let r = http_serve_static(\"{root}\", \"/leak.txt\");\n",
+                        "    assert_eq(r[\"status\"], 403);\n",
+                        "    return 0;\n",
+                        "}}\n"
+                    ),
+                    root = root_escaped
+                ),
+            )
+            .unwrap();
+            let rc = super::cmd_run(&[escape_script.to_string_lossy().into_owned()]).unwrap();
+            assert_eq!(rc, super::EXIT_OK);
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

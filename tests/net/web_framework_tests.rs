@@ -36,7 +36,7 @@ fn cookies_sessions_and_static_files() {
 
 fn main() {
     let app = web_app();
-    let store = new SessionStore("s3cret", null);
+    let store = new SessionStore("s3cret-session-signing-key-0123456789", null);
 
     app.get("/", fn(req) { return "hello"; });
     app.get("/login", fn(req) {

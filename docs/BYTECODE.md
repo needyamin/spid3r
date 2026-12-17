@@ -41,6 +41,18 @@ the payload — the in-tree Ed25519 implementation (`src/pkg/ed25519.rs`,
 zero dependencies) is the candidate. Not implemented; noted as a future
 direction.
 
+**`.matrixc` is executable code, not passive data (`VM-02`).** Running a
+bytecode file grants it the same capabilities as `spid3r run` on the same
+source: every builtin native, filesystem, network and process access, with the
+user's OS rights. The checksum cannot vouch for the author, so a `.matrixc`
+received from elsewhere must be treated like any other executable. `spid3r
+exec` / `spvm` print a one-line stderr note when a bytecode file is started
+without `--sandbox` or `--untrusted`, and those flags install the capability
+filter and resource limits described in `docs/SECURITY.md` (`--untrusted`
+adds the sandbox, a step budget and a call-depth cap; `--sandbox` also applies
+the 30-second default wall clock). Neither flag is OS-level confinement — for
+truly untrusted artifacts run the process inside an OS sandbox.
+
 The magic + version are checked first; a file missing them (or with an
 unsupported version, or truncated) is rejected with a clean `Diagnostic` rather
 than parsed as if it were valid bytecode.

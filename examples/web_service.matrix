@@ -40,7 +40,10 @@ fn main() {
 
     // 3. POST endpoint with JSON body and cookie setting
     app.post("/api/login", fn(_req) {
-        let token = w.jwt_sign(map("sub", "alice123", "role", "admin"), "app-secret");
+        let token = w.jwt_sign(
+            map("sub", "alice123", "role", "admin"),
+            "spid3r-example-jwt-secret-32-bytes!"
+        );
         let resp = w.json_response(200, map("token", token, "status", "authenticated"));
         return w.set_cookie(resp, "auth_token", token, map("path", "/", "http_only", true));
     });
