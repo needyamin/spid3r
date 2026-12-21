@@ -1446,7 +1446,7 @@ cargo install --path . --no-default-features --features native,tls</div>
         <div class="callout">
           <span class="callout-label">Note · Entry Point</span>
           <p>
-            CLI execution (<code>spid3r run</code> / <code>spid3r build</code>) enters at <code>fn main() { ... return 0; }</code> while keeping top-level functions, classes, and enums declarative. The interactive browser runner also accepts top-level statements for quick experiments.
+            Scripts run top-level statements directly and exit <code>0</code> — <code>fn main()</code> is optional (main-less scripts work identically across <code>tree</code>, <code>vm</code>, <code>exec</code>, native AOT, selfhost, and WASM). Define <code>fn main() -&gt; int { ... }</code> whenever you want an explicit entry point or custom exit code; <code>spid3r gui</code> still requires <code>fn main()</code>.
           </p>
         </div>
 
@@ -1549,12 +1549,12 @@ cargo install --path . --no-default-features --features native,tls</div>
               <tr>
                 <td><code>spid3r run &lt;file&gt;</code> · <code>sp run</code></td>
                 <td><code>--engine vm|tree</code>, <code>--jit[=off|auto|eager]</code>, <code>--prof</code>, <code>--watch</code>, <code>--budget N</code>, <code>--max-call-depth N</code>, <code>--coverage</code>, <code>--no-opt</code>, <code>--sandbox</code>, <code>--untrusted</code></td>
-                <td>Run <code>.matrix</code>/<code>.mt</code> or v3 <code>.matrixc</code> (defaults to VM + lazy <code>--jit=auto</code>; exits <code>4</code> on tamper). Profiler emits flamegraphs &amp; Perfetto JSON.</td>
+                <td>Run <code>.matrix</code>/<code>.mt</code> or v3 <code>.matrixc</code> (defaults to VM + lazy <code>--jit=auto</code>; exits <code>4</code> on tamper). Profiler emits flamegraphs, Perfetto JSON, and YamGC time/share telemetry.</td>
               </tr>
               <tr>
                 <td><code>spid3r check &lt;file&gt;</code></td>
                 <td><code>--json</code>, <code>--error-format=json|human</code>, <code>--watch</code>, <code>--deny-warnings</code>, <code>--allow LINT</code></td>
-                <td>Multi-error check with FixIt hints, <code>shared-mutable-capture</code> (<code>E1399</code>), and <code>unhoisted-loop-work</code> (<code>E1402</code>) lints.</td>
+                <td>Multi-error check with content-addressed disk cache (<code>SPID3R_NO_CHECK_CACHE</code> / <code>SPID3R_CHECK_CACHE_DIR</code>), FixIt hints, <code>shared-mutable-capture</code> (<code>E1399</code>), and <code>unhoisted-loop-work</code> (<code>E1402</code>) lints.</td>
               </tr>
               <tr>
                 <td><code>spid3r compile</code> · <code>exec</code> · <code>disasm</code></td>
@@ -1573,8 +1573,8 @@ cargo install --path . --no-default-features --features native,tls</div>
               </tr>
               <tr>
                 <td><code>spid3r fmt</code> · <code>lsp</code> · <code>test</code> · <code>bench</code> · <code>debug</code></td>
-                <td><code>fmt --check</code>, <code>test --jobs N --format json|junit --watch</code>, <code>debug --dap</code></td>
-                <td>Canonical formatter, stdio LSP (incremental <code>WorkspaceIndex</code>), parallel 3-engine differential tests, benchmarks, and DAP debugger.</td>
+                <td><code>fmt --check</code>, <code>test --jobs N --format json|junit --watch</code>, <code>bench --quick</code>, <code>debug --dap</code></td>
+                <td>Canonical formatter, stdio LSP (incremental <code>WorkspaceIndex</code>), parallel 3-engine differential tests, benchmarks (<code>--quick</code> 3-workload <code>p50</code>/<code>p95</code> summary), and DAP debugger.</td>
               </tr>
               <tr id="cli-info">
                 <td><code>spid3r info</code> · <code>neofetch</code> · <code>config</code> · <code>control</code></td>
@@ -1923,9 +1923,9 @@ fn main() {
           </div>
         </div>
 
-        <h3 class="section-h3" id="strings"><a class="hash-anchor" href="#strings">#</a>Strings, Slicing &amp; Interpolation</h3>
+        <h3 class="section-h3" id="strings"><a class="hash-anchor" href="#strings">#</a>Strings, Multiline Dedent &amp; <code>html"..."</code> Templates</h3>
         <p>
-          Strings are immutable UTF-8 values supporting negative indexing (<code>"Spid3r"[-1]</code>), <code>.slice(a, b)</code>, <code>"{expr}"</code> interpolation, and Python-style <code>.format()</code> with tie-to-even rounding. For heavy concatenation inside loops, push fragments into a list and join with <code>.join("")</code>.
+          Strings are immutable UTF-8 values supporting negative indexing (<code>"Spid3r"[-1]</code>), <code>.slice(a, b)</code>, <code>"{expr}"</code> interpolation, and Python-style <code>.format()</code> with tie-to-even rounding. Triple-quoted <code>"""..."""</code> strings support interpolation, normalize CRLF to LF, and automatically strip common leading indentation; <code>r"""..."""</code> keeps backslashes and <code>{...}</code> raw while dedenting. For safe markup generation, <code>html"..."</code> and <code>html"""..."""</code> HTML-escape <code>{expr}</code> values by default (<code>&amp;</code>, <code>&lt;</code>, <code>&gt;</code>, <code>"</code>, <code>'</code>), allow trusted raw insertion with <code>{!expr}</code>, and support inline <code>{if}</code>/<code>{elif}</code>/<code>{else}</code>/<code>{/if}</code> and <code>{for x in xs}</code>/<code>{/for}</code> blocks. For heavy concatenation inside loops, push fragments into a list and join with <code>.join("")</code>.
         </p>
 
         <div class="w3-card-example" id="ex-strings">
@@ -1954,6 +1954,40 @@ fn main() {
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-strings')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-strings')">Run in Console Drawer</button>
+          </div>
+        </div>
+
+        <div class="w3-card-example" id="ex-templates">
+          <div class="w3-card-header">
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Main-less Script, Multiline Dedent &amp; html"..." Templates</span>
+            <div class="w3-card-actions">
+              <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
+            </div>
+          </div>
+          <div class="w3-code-body" data-lang="spid3r">let note = """
+    line one
+      indented line
+""";
+let raw_path = r"""
+    C:\spid3r\{note}
+""";
+println(note);
+println(raw_path);
+
+let title = "A&amp;B &lt;script&gt;";
+let badge = html"&lt;b&gt;Verified&lt;/b&gt;";
+let items = ["&lt;one&gt;", "two&amp;three"];
+let page = html"""
+    &lt;section&gt;
+        &lt;h1&gt;{title}&lt;/h1&gt;
+        {if true}{!badge}{else}&lt;span&gt;none&lt;/span&gt;{/if}
+        &lt;ul&gt;{for it in items}&lt;li&gt;{it}&lt;/li&gt;{/for}&lt;/ul&gt;
+    &lt;/section&gt;
+""";
+println(page);</div>
+          <div class="w3-card-footer">
+            <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-templates')">Open in Playground</button>
+            <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-templates')">Run in Console Drawer</button>
           </div>
         </div>
       </section>
@@ -1990,18 +2024,33 @@ fn main() {
           </div>
         </div>
 
-        <h3 class="section-h3" id="loops"><a class="hash-anchor" href="#loops">#</a>Loops (<code>while</code> &amp; <code>for</code>)</h3>
+        <h3 class="section-h3" id="loops"><a class="hash-anchor" href="#loops">#</a>Loops (<code>while</code> &amp; <code>for</code>), Labels, Ranges &amp; <code>Iterator</code></h3>
         <p>
-          Spid3r supports <code>while (cond)</code>, C-style <code>for let i = 0; i &lt; n; i += 1</code>, collection <code>for x in list</code>, indexed <code>for (idx, val) in list</code>, range <code>for i in a..b</code>, and map <code>for (k, v) in map</code>, plus <code>break</code> and <code>continue</code>.
+          Spid3r supports <code>while (cond)</code>, C-style <code>for let i = 0; i &lt; n; i += 1</code>, collection <code>for x in list</code>, indexed <code>for (idx, val) in list</code>, reusable first-class ranges (<code>let r = 1..5; for n in r</code>), map <code>for (k, v) in map</code>, and lazy user-defined iterators implementing the built-in <code>Iterator</code> interface (<code>fn next(self) -&gt; option</code>), plus labeled loops (<code>'outer:</code> or <code>outer:</code>) with <code>break label;</code> and <code>continue label;</code>.
         </p>
         <div class="w3-card-example" id="ex-loops">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> For, Range, Indexed, While &amp; Map Loops</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> For, Reusable Range, Map &amp; Custom Iterator Loops</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
-          <div class="w3-code-body" data-lang="spid3r">fn main() {
+          <div class="w3-code-body" data-lang="spid3r">class Counter implements Iterator {
+    public let cur: int;
+    public let limit: int;
+    public fn new(limit: int) {
+        self.cur = 0;
+        self.limit = limit;
+    }
+    public fn next(self) -&gt; option {
+        if (self.cur &gt;= self.limit) { return none; }
+        let v = self.cur;
+        self.cur += 1;
+        return some(v);
+    }
+}
+
+fn main() {
     let sum_evens = 0;
     for let i = 0; i &lt;= 10; i += 1 {
         if (i % 2 != 0) { continue; }
@@ -2010,9 +2059,22 @@ fn main() {
     }
     println("Sum evens &lt;= 8: " + string(sum_evens));
 
+    let r = 1..5;
     let squares = [];
-    for n in 1..5 { squares.push(n * n); }
+    for n in r { squares.push(n * n); }
     println("Range squares: " + string(squares));
+
+    let counted = [];
+    for c in new Counter(3) { counted.push(c); }
+    println("Counter: " + string(counted));
+
+    let hit = 0;
+    'outer: for let i = 0; i &lt; 4; i += 1 {
+        for let j = 0; j &lt; 4; j += 1 {
+            if (i == 2 and j == 1) { hit = i * 10 + j; break 'outer; }
+        }
+    }
+    println("Labeled break: " + string(hit));
 
     let roles = map("Alice", "Admin", "Bob", "Dev");
     for (name, role) in roles {
@@ -2070,9 +2132,12 @@ fn main() {
         </div>
 
         <h3 class="section-h3" id="enums"><a class="hash-anchor" href="#enums">#</a>Enums, Pattern Matching &amp; Destructuring</h3>
+        <p>
+          Spid3r supports list/map destructuring bindings (<code>let [head, ...tail] = xs;</code>, <code>let {name, age} = m;</code>) and complete <code>match</code> patterns including structural list/map patterns, or-patterns (<code>p1 | p2</code>, equal binding sets enforced), numeric range patterns (<code>lo..hi</code>, including negative bounds), and <code>@</code>-bindings (<code>k @ 1..10</code>) with exhaustiveness checking. Nullary enum constructors are called with parentheses (<code>Stop()</code>), while patterns match bare PascalCase names (<code>Stop</code>).
+        </p>
         <div class="w3-card-example" id="ex-enums">
           <div class="w3-card-header">
-            <span class="lang-tag">spid3r</span> Algebraic Enums, Guards &amp; Tuple Unpacking</span>
+            <span class="lang-tag">spid3r</span> Algebraic Enums, Or/Range/@ Patterns &amp; Destructuring</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
@@ -2087,8 +2152,8 @@ fn describe_command(cmd) {
     return match (cmd) {
         Move(x, y) if x == 0 and y == 0 =&gt; "Hold position",
         Move(x, y) =&gt; "Move to ({x}, {y})",
-        Rotate(deg) =&gt; "Rotate {deg} deg",
-        Stop =&gt; "Emergency Stop!",
+        Rotate(d @ 1..360) =&gt; "Rotate {d} deg",
+        Rotate(0) | Stop =&gt; "Idle",
         _ =&gt; "Unknown"
     };
 }
@@ -2096,11 +2161,15 @@ fn describe_command(cmd) {
 fn main() {
     println(describe_command(Move(10, 20)));
     println(describe_command(Move(0, 0)));
+    println(describe_command(Rotate(90)));
     println(describe_command(Stop()));
 
+    let [head, ...tail] = [10, 20, 30];
+    let {"host": h, "port": p} = {"host": "10.0.0.1", "port": 443};
+    println("head={head} tail=" + string(tail) + " endpoint={h}:{p}");
+
     let (x, y) = [100, 200];
-    let (ip, port, proto) = tuple("10.0.0.1", 443, "https");
-    println("Point=({x}, {y}) Endpoint={proto}://{ip}:{port}");
+    println("Point=({x}, {y})");
     return 0;
 }</div>
           <div class="w3-card-footer">
@@ -2109,15 +2178,20 @@ fn main() {
           </div>
         </div>
 
-        <h3 class="section-h3" id="errors"><a class="hash-anchor" href="#errors">#</a>Errors, <code>try</code>/<code>catch</code> &amp; <code>Option</code> / <code>Result</code></h3>
+        <h3 class="section-h3" id="errors"><a class="hash-anchor" href="#errors">#</a>Errors, <code>try</code>/<code>catch</code>, <code>defer</code> &amp; <code>Option</code> / <code>Result</code></h3>
+        <p>
+          Deterministic <code>defer &lt;stmt&gt;;</code> registers scope-exit cleanup lowered to LIFO nested <code>try</code>/<code>finally</code> blocks, running on normal exit, <code>return</code>, <code>break</code>, <code>continue</code>, and <code>throw</code>. <code>defer</code> is contextual and remains valid as a variable, field, or function name; direct <code>return</code>/<code>break</code>/<code>continue</code>/<code>yield</code> inside a deferred body is rejected at check time. For inline fallbacks, use expression-form <code>try &lt;expr&gt; catch &lt;fallback&gt;</code> or <code>try &lt;expr&gt; catch (e) &lt;fallback&gt;</code>.
+        </p>
         <div class="w3-card-example" id="ex-errors">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Structured Exceptions &amp; Result Values</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Structured Exceptions, LIFO <code>defer</code> &amp; Result Values</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">fn parse_positive_int(s: string) {
+    defer println("cleanup 1: " + s);
+    defer println("cleanup 2: " + s);
     try {
         let val = int(s);
         if (val &lt;= 0) { throw "must be positive, got " + string(val); }
@@ -2134,6 +2208,9 @@ fn main() {
     let r2 = parse_positive_int("-5");
     println("r1 ok=" + string(is_ok(r1)) + " val=" + string(r1.unwrap()));
     println("r2 err=" + string(is_err(r2)));
+    let safe_val = try int("oops") catch -1;
+    let safe_msg = try int("bad") catch (e) "fallback:" + string(e);
+    println("try expr=" + string(safe_val) + " " + safe_msg);
     return 0;
 }</div>
           <div class="w3-card-footer">
@@ -2275,6 +2352,63 @@ fn main() {
           </div>
         </div>
 
+        <h3 class="section-h3" id="oop-ergonomics"><a class="hash-anchor" href="#oop-ergonomics">#</a>Symbolic Operators, <code>type</code> Aliases &amp; <code>@derive</code></h3>
+        <p>
+          Classes and interfaces accept symbolic operator method syntax (<code>fn +</code>, <code>fn -</code> binary or unary, <code>fn *</code>, <code>fn /</code>, <code>fn %</code>, <code>fn ==</code>, <code>fn !=</code>, <code>fn &lt;</code>, <code>fn &lt;=</code>, <code>fn &gt;</code>, <code>fn &gt;=</code>, <code>fn []</code>, and <code>fn []=</code>), desugaring directly onto existing dunder methods (<code>__add__</code>..<code>__setitem__</code>); short-circuit operators (<code>and</code>, <code>or</code>, <code>&amp;&amp;</code>, <code>||</code>, <code>??</code>, <code>?.</code>) cannot be overloaded. Contextual <code>type Alias&lt;T&gt; = Target;</code> declarations alias types at check time (and appear in LSP hover). Compile-time <code>@derive(Eq, Display, Json)</code> synthesizes structural equality, string formatting, and JSON serialization on classes (including inherited fields, with manual overrides winning) and enums with zero reflection overhead.
+        </p>
+        <div class="w3-card-example" id="ex-oop-ergonomics">
+          <div class="w3-card-header">
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Symbolic Operators, Type Aliases &amp; <code>@derive</code></span>
+            <div class="w3-card-actions">
+              <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
+            </div>
+          </div>
+          <div class="w3-code-body" data-lang="spid3r">type Coord = int;
+
+@derive(Eq, Display, Json)
+class Point {
+    public let x: Coord;
+    public let y: Coord;
+    public fn new(x: Coord, y: Coord) {
+        self.x = x;
+        self.y = y;
+    }
+    public fn +(self, other: Point) -&gt; Point {
+        return new Point(self.x + other.x, self.y + other.y);
+    }
+    public fn -(self) -&gt; Point {
+        return new Point(-self.x, -self.y);
+    }
+    public fn [](self, i: int) -&gt; Coord {
+        if (i == 0) { return self.x; }
+        return self.y;
+    }
+    public fn []=(self, i: int, v: Coord) {
+        if (i == 0) { self.x = v; } else { self.y = v; }
+    }
+}
+
+@derive(Eq, Display, Json)
+enum Msg {
+    Ping(seq),
+    Quit
+}
+
+fn main() {
+    let p = new Point(2, 3) + new Point(5, 7);
+    p[0] = 9;
+    println(string(p) + " neg=" + string((-p)[0]) + " json=" + p.to_json());
+    println("eq=" + string(new Point(1, 2) == new Point(1, 2)));
+    let m = Ping(4);
+    println(string(m) + " " + m.to_json() + " " + string(m == Ping(4)));
+    return 0;
+}</div>
+          <div class="w3-card-footer">
+            <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-oop-ergonomics')">Open in Playground</button>
+            <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-oop-ergonomics')">Run in Console Drawer</button>
+          </div>
+        </div>
+
         <figure class="diagram">
           <img src="../diagrams/generics-unboxing.svg"
             alt="Generics, constraint bounds, 16-byte Value with 7-byte SSO and guarded dense i64/f64 VecData slices plus Tier-1 ORC JIT scalar lowering on VM, and AOT monomorphization with unboxed list&lt;int&gt;/list&lt;float&gt;, slot-indexed instances, static devirtualization, hoisted 2D row handles, and dense SSO map views.">
@@ -2344,9 +2478,12 @@ fn main() {
           </table>
         </div>
 
+        <p>
+          Slice subscripts <code>xs[a..b]</code>, <code>xs[..b]</code>, <code>xs[a..]</code>, and <code>xs[..]</code> work on <code>list</code>, <code>string</code> (UTF-8 char boundaries), <code>bytes</code>, <code>tuple</code>, and <code>vector</code>, supporting negative bounds, out-of-bounds clamping, and empty reversed slices (while explicit <code>.slice(a, b)</code> stays strict).
+        </p>
         <div class="w3-card-example" id="ex-collections">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Lists, Maps, Sets, Heaps &amp; Tries</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Lists, Slices, Maps, Sets, Heaps &amp; Tries</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
@@ -2354,6 +2491,7 @@ fn main() {
           <div class="w3-code-body" data-lang="spid3r">fn main() {
     let items = [40, 10, 50, 20, 30];
     items.sort();
+    println("Slice 1..4: " + string(items[1..4]) + " tail: " + string(items[-2..]));
     println("Sorted: " + string(items) + ", removed=" + string(items.remove(30)));
 
     let student = map("name", "David", "grade", 95);
@@ -2575,6 +2713,9 @@ fn main() {
             </tbody>
           </table>
         </div>
+        <p>
+          <strong>Precompiled bytecode embedding:</strong> <code>30</code> of the <code>31</code> embedded modules also ship SHA-256-verified precompiled VM bytecode (<code>stdlib/precompiled_stdlib.bin</code>, <code>SP3B</code> format) stored with per-module lazy DEFLATE inflation so the VM loads only imported modules directly without re-compiling bytecode or inflating unused modules; <code>yamos.matrix</code> contains AOT-only <code>extern fn</code> declarations and remains source-only. A project-local <code>stdlib/</code> directory still takes precedence over embedded modules.
+        </p>
 
         <div class="w3-card-example" id="ex-modules">
           <div class="w3-card-header">
@@ -2643,8 +2784,8 @@ disable_natives =
 
 [jit]
 enabled = auto
-threshold_calls = 60000
-threshold_osr = 250000
+threshold_calls = 16000
+threshold_osr = 16000
 code_cache_mb = 64</div>
         </div>
 

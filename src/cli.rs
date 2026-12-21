@@ -1375,6 +1375,7 @@ OPTIONS:
     --compare              Compare tree vs vm (timing + deterministic output)
     --ignore-stdout        Skip stdout comparison between runs/engines
     --no-opt               Disable bytecode optimizer and Tier-1 JIT
+    --quick                Fast 3-workload summary (arith, strings, map) with p50/p95
     --gate                 Fail if performance gates regress
     -h, --help             Print help information
 "),
@@ -2719,12 +2720,13 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
                                 eprintln!("cannot write flamegraph to '{}': {}", out_path, e);
                             } else {
                                 eprintln!(
-                                    "flamegraph written to {} ({} insts, {:.3} ms, {} minor / {} full GC)",
+                                    "flamegraph written to {} ({} insts, {:.3} ms, {} minor / {} full GC, {:.1}% GC)",
                                     out_path,
                                     snap.total_insts,
                                     (snap.wall_us as f64) / 1000.0,
                                     snap.gc_minor_delta,
-                                    snap.gc_full_delta
+                                    snap.gc_full_delta,
+                                    snap.gc_share_pct
                                 );
                             }
                         }
@@ -3412,6 +3414,53 @@ fn sort_diagnostics_for_json(diags: &mut [Diagnostic]) {
     });
 }
 
+fn check_cache_dir() -> Option<PathBuf> {
+    if std::env::var("SPID3R_NO_CHECK_CACHE")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return None;
+    }
+    if let Ok(dir) = std::env::var("SPID3R_CHECK_CACHE_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    Some(std::env::temp_dir().join("spid3r-check-cache-v1"))
+}
+
+fn check_cache_key(file: &str, src: &str, deny_warnings: bool, allow: &[String]) -> Option<String> {
+    let dirs = modules::default_module_dirs();
+    let deps = collect_transitive_import_digests(file, src, &dirs)?;
+    let path = PathBuf::from(file);
+    let canon = std::fs::canonicalize(&path).unwrap_or(path);
+    let mut payload: Vec<u8> = Vec::with_capacity(src.len() + 256);
+    payload.extend_from_slice(b"spid3r-check-v1\0");
+    payload.extend_from_slice(crate::VERSION.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(canon.to_string_lossy().as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(&(src.len() as u64).to_le_bytes());
+    payload.extend_from_slice(src.as_bytes());
+    payload.push(if deny_warnings { 1 } else { 0 });
+    let mut sorted_allow: Vec<&str> = allow.iter().map(String::as_str).collect();
+    sorted_allow.sort_unstable();
+    payload.extend_from_slice(&(sorted_allow.len() as u32).to_le_bytes());
+    for a in sorted_allow {
+        payload.extend_from_slice(a.as_bytes());
+        payload.push(0);
+    }
+    payload.extend_from_slice(&(deps.len() as u32).to_le_bytes());
+    for (p, d) in deps {
+        payload.extend_from_slice(p.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(d.as_bytes());
+        payload.push(0);
+    }
+    Some(crate::pkg::sha256_hex(&payload))
+}
+
 fn check_single_file_collect(
     file: &str,
     json: bool,
@@ -3422,6 +3471,19 @@ fn check_single_file_collect(
     diags_out: &mut Vec<Diagnostic>,
 ) -> Result<i32, Diagnostic> {
     let (src, file_name) = read_source(file)?;
+    let cache_entry: Option<PathBuf> = if !dump && !dump_registry {
+        check_cache_dir().and_then(|dir| {
+            check_cache_key(file, &src, deny_warnings, allow)
+                .map(|key| dir.join(format!("{}.ok", key)))
+        })
+    } else {
+        None
+    };
+    if let Some(ref entry) = cache_entry {
+        if entry.is_file() {
+            return Ok(EXIT_OK);
+        }
+    }
     let file_name_str = file_name.clone();
     let program = if dump_registry {
         parser::parse_file(&src, file_name)?
@@ -3525,6 +3587,14 @@ fn check_single_file_collect(
             return Ok(EXIT_USER_ERROR);
         }
         return Err(Diagnostic::new(Phase::Semantic, msg));
+    }
+    if reported == 0 {
+        if let Some(ref entry) = cache_entry {
+            if let Some(parent) = entry.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(entry, b"ok");
+        }
     }
     Ok(EXIT_OK)
 }
@@ -7582,13 +7652,27 @@ impl Drop for BenchTempDir {
 /// runs), checks the printed checksum is stable across runs, and with
 /// `--compare` also verifies tree and vm produce identical output - a
 /// performance harness that doubles as a differential test.
+fn duration_percentile(samples: &[std::time::Duration], pct: usize) -> std::time::Duration {
+    if samples.is_empty() {
+        return std::time::Duration::ZERO;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let idx = ((sorted.len() * pct).saturating_add(99) / 100)
+        .saturating_sub(1)
+        .min(sorted.len() - 1);
+    sorted[idx]
+}
+
 fn cmd_bench(args: &[String]) -> Result<i32, Diagnostic> {
     let mut engine = "vm";
     let mut engine_set = false;
     let mut runs: usize = 3;
+    let mut runs_set = false;
     let mut compare = false;
     let mut ignore_stdout = false;
     let mut no_opt = false;
+    let mut quick = false;
     let mut gate = false;
     let mut files: Vec<String> = Vec::new();
     let mut i = 0;
@@ -7632,6 +7716,7 @@ fn cmd_bench(args: &[String]) -> Result<i32, Diagnostic> {
                     return Err(usage("--runs must be at least 1"));
                 }
                 runs = n;
+                runs_set = true;
             }
             a if a.starts_with("--runs=") => {
                 let v = a.strip_prefix("--runs=").unwrap();
@@ -7642,15 +7727,20 @@ fn cmd_bench(args: &[String]) -> Result<i32, Diagnostic> {
                     return Err(usage("--runs must be at least 1"));
                 }
                 runs = n;
+                runs_set = true;
             }
             "--compare" => compare = true,
             "--ignore-stdout" => ignore_stdout = true,
             "--no-opt" => no_opt = true,
+            "--quick" => quick = true,
             "--gate" => gate = true,
             a if a.starts_with("--") => return Err(usage(&format!("unknown option '{}'", a))),
             a => files.push(a.to_string()),
         }
         i += 1;
+    }
+    if quick && !runs_set {
+        runs = 5;
     }
     let cfg = crate::config::snapshot();
     if !engine_set {
@@ -7718,6 +7808,95 @@ fn cmd_bench(args: &[String]) -> Result<i32, Diagnostic> {
     }
     if files.is_empty() {
         return Err(usage("no benchmark files found"));
+    }
+    if quick {
+        const QUICK_STEMS: &[&str] = &["arith", "strings", "map"];
+        let selected: Vec<String> = files
+            .iter()
+            .filter(|f| {
+                Path::new(f)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|st| QUICK_STEMS.contains(&st))
+            })
+            .cloned()
+            .collect();
+        if !selected.is_empty() {
+            files = selected;
+        } else if files.len() > 3 {
+            files.truncate(3);
+        }
+        let suite_t0 = std::time::Instant::now();
+        println!(
+            "spid3r bench --quick - engine {}, {} run{} per workload",
+            engine,
+            runs,
+            if runs == 1 { "" } else { "s" }
+        );
+        println!(
+            "{:<12} {:>6} {:>12} {:>12} {:>12}",
+            "benchmark", "runs", "p50", "p95", "best"
+        );
+        let mut failures = 0;
+        for f in &files {
+            let stem = Path::new(f)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| f.clone());
+            let mut durs: Vec<std::time::Duration> = Vec::with_capacity(runs);
+            let mut last_out: Option<String> = None;
+            let mut failed: Option<String> = None;
+            for _ in 0..runs {
+                let t0 = std::time::Instant::now();
+                let mut cmd_args = vec!["run", "--engine", engine];
+                if no_opt {
+                    cmd_args.push("--no-opt");
+                }
+                cmd_args.push(f);
+                match run_capture(&bin, &cmd_args) {
+                    Ok(out) => {
+                        durs.push(t0.elapsed());
+                        if !ignore_stdout {
+                            let norm = normalize_bench_output(&out);
+                            match &last_out {
+                                None => last_out = Some(norm),
+                                Some(prev) if prev == &norm => {}
+                                Some(_) => {
+                                    failed = Some("output differs between runs".to_string());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = failed {
+                println!("{:<12} FAILED: {}", stem, err.trim());
+                failures += 1;
+                continue;
+            }
+            let p50 = duration_percentile(&durs, 50);
+            let p95 = duration_percentile(&durs, 95);
+            let best = durs.iter().copied().min().unwrap_or_default();
+            println!(
+                "{:<12} {:>6} {:>12} {:>12} {:>12}",
+                stem,
+                runs,
+                format!("{:.3?}", p50),
+                format!("{:.3?}", p95),
+                format!("{:.3?}", best)
+            );
+        }
+        println!("total elapsed: {:.3?}", suite_t0.elapsed());
+        return Ok(if failures > 0 {
+            EXIT_USER_ERROR
+        } else {
+            EXIT_OK
+        });
     }
 
     println!(
@@ -8383,6 +8562,90 @@ mod tests {
         assert!(!old.exists(), "oldest cache entry must be evicted first");
         assert!(mid.exists(), "newer entry within cap must remain");
         assert!(newest.exists(), "kept entry must never be evicted");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p4_5_check_cache_hit_invalidation_and_no_error_cache() {
+        let base = std::env::temp_dir().join(format!("spid3r_p4_5_chk_{}", std::process::id()));
+        let cache_dir = base.join("cache");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let lib = base.join("helper_mod.matrix");
+        let main = base.join("entry.matrix");
+        let bad = base.join("bad.matrix");
+        std::fs::write(&lib, "public fn v() -> int { return 1; }\n").unwrap();
+        std::fs::write(
+            &main,
+            "import \"helper_mod\" as h;\nfn main() -> int { return h.v(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &bad,
+            "fn main() -> int { let x: int = \"oops\"; return x; }\n",
+        )
+        .unwrap();
+
+        let prev_dir = std::env::var_os("SPID3R_CHECK_CACHE_DIR");
+        let prev_off = std::env::var_os("SPID3R_NO_CHECK_CACHE");
+        std::env::set_var("SPID3R_CHECK_CACHE_DIR", &cache_dir);
+        std::env::remove_var("SPID3R_NO_CHECK_CACHE");
+
+        let main_s = main.to_string_lossy().to_string();
+        let bad_s = bad.to_string_lossy().to_string();
+        let main_src = std::fs::read_to_string(&main).unwrap();
+        let key1 = super::check_cache_key(&main_s, &main_src, false, &[]).unwrap();
+        assert!(!cache_dir.join(format!("{}.ok", key1)).exists());
+
+        let mut diags = Vec::new();
+        let rc =
+            super::check_single_file_collect(&main_s, false, false, false, false, &[], &mut diags)
+                .unwrap();
+        assert_eq!(rc, super::EXIT_OK);
+        assert!(cache_dir.join(format!("{}.ok", key1)).is_file());
+
+        // Cache hit returns EXIT_OK immediately.
+        let rc_hit =
+            super::check_single_file_collect(&main_s, false, false, false, false, &[], &mut diags)
+                .unwrap();
+        assert_eq!(rc_hit, super::EXIT_OK);
+
+        // Transitive import edit changes cache key.
+        std::fs::write(&lib, "public fn v() -> int { return 2; }\n").unwrap();
+        let key2 = super::check_cache_key(&main_s, &main_src, false, &[]).unwrap();
+        assert_ne!(key1, key2);
+
+        // Error files are never cached.
+        let bad_src = std::fs::read_to_string(&bad).unwrap();
+        let bad_key = super::check_cache_key(&bad_s, &bad_src, false, &[]).unwrap();
+        let bad_rc =
+            super::check_single_file_collect(&bad_s, true, false, false, false, &[], &mut diags)
+                .unwrap();
+        assert_ne!(bad_rc, super::EXIT_OK);
+        assert!(!cache_dir.join(format!("{}.ok", bad_key)).exists());
+
+        // Percentile helper check.
+        let durs: Vec<std::time::Duration> = [10, 20, 30, 40, 100]
+            .into_iter()
+            .map(std::time::Duration::from_millis)
+            .collect();
+        assert_eq!(
+            super::duration_percentile(&durs, 50),
+            std::time::Duration::from_millis(30)
+        );
+        assert_eq!(
+            super::duration_percentile(&durs, 95),
+            std::time::Duration::from_millis(100)
+        );
+
+        match prev_dir {
+            Some(v) => std::env::set_var("SPID3R_CHECK_CACHE_DIR", v),
+            None => std::env::remove_var("SPID3R_CHECK_CACHE_DIR"),
+        }
+        match prev_off {
+            Some(v) => std::env::set_var("SPID3R_NO_CHECK_CACHE", v),
+            None => std::env::remove_var("SPID3R_NO_CHECK_CACHE"),
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

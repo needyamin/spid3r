@@ -82,6 +82,7 @@ pub fn lower(program: &Program) -> Cow<'_, Program> {
     let mut l = Lower {
         next_temp: 0,
         current_parent: None,
+        label_stack: Vec::new(),
         variants: std::collections::HashMap::new(),
         fns: std::collections::HashMap::new(),
         classes: std::collections::HashMap::new(),
@@ -130,12 +131,17 @@ fn stmt_needs_lowering(s: &Stmt) -> bool {
         Stmt::Yield { .. } => true,
         Stmt::Import { .. } => true,
         Stmt::Interface(i) => !i.default_methods.is_empty(),
-        Stmt::Break { .. } | Stmt::Continue { .. } => false,
+        Stmt::TypeAlias(_) => true,
+        Stmt::Break { label, .. } | Stmt::Continue { label, .. } => label.is_some(),
         // An enum always needs lowering: its declaration becomes constructor
         // functions, and a match always needs lowering into an arm chain.
         Stmt::Enum(_) => true,
         Stmt::Fn(f) => fn_needs_lowering(f),
-        Stmt::Class(c) => !c.interfaces.is_empty() || c.methods.iter().any(fn_needs_lowering),
+        Stmt::Class(c) => {
+            !c.interfaces.is_empty()
+                || !c.derives.is_empty()
+                || c.methods.iter().any(fn_needs_lowering)
+        }
         Stmt::Let { name, value, .. } => {
             name == "_"
                 || matches!(value, Some(Expr::Fn(f)) if fn_mentions_free_ident(f, name))
@@ -143,7 +149,7 @@ fn stmt_needs_lowering(s: &Stmt) -> bool {
         }
         Stmt::Const { name, value, .. } => name == "_" || expr_needs_lowering(value),
         // Both always need lowering: they expand into ordinary statements.
-        Stmt::LetTuple { .. } => true,
+        Stmt::LetTuple { .. } | Stmt::LetPat { .. } | Stmt::Defer { .. } => true,
         Stmt::If {
             cond,
             then,
@@ -158,27 +164,36 @@ fn stmt_needs_lowering(s: &Stmt) -> bool {
                     .any(|(c, b)| expr_needs_lowering(c) || block_needs_lowering(b))
                 || els.as_deref().map(block_needs_lowering).unwrap_or(false)
         }
-        Stmt::While { cond, body, .. } => expr_needs_lowering(cond) || block_needs_lowering(body),
+        Stmt::While {
+            label, cond, body, ..
+        } => label.is_some() || expr_needs_lowering(cond) || block_needs_lowering(body),
         // `for (k, v)` must be rewritten even when nothing else needs lowering:
         // the engines only know the one-variable form, and the value binding is
         // synthesized here.
         Stmt::ForIn {
+            label,
             var,
             var2,
             iter,
             body,
             ..
         } => {
-            var == "_" || var2.is_some() || expr_needs_lowering(iter) || block_needs_lowering(body)
+            label.is_some()
+                || var == "_"
+                || var2.is_some()
+                || expr_needs_lowering(iter)
+                || block_needs_lowering(body)
         }
         Stmt::ForC {
+            label,
             init,
             cond,
             post,
             body,
             ..
         } => {
-            stmt_needs_lowering(init)
+            label.is_some()
+                || stmt_needs_lowering(init)
                 || expr_needs_lowering(cond)
                 || expr_needs_lowering(post)
                 || block_needs_lowering(body)
@@ -251,6 +266,7 @@ fn expr_needs_lowering(e: &Expr) -> bool {
         Expr::New { args, .. } => args.iter().any(expr_needs_lowering),
         Expr::Await(inner, _) => expr_needs_lowering(inner),
         Expr::Spawn { callable, .. } => expr_needs_lowering(callable),
+        Expr::Try { .. } => true,
     }
 }
 
@@ -262,6 +278,7 @@ fn expr_needs_lowering(e: &Expr) -> bool {
 #[derive(Default)]
 struct ClassParams {
     parent: Option<String>,
+    fields: Vec<String>,
     ctor: Option<Vec<crate::ast::Param>>,
     methods: std::collections::HashMap<String, Vec<crate::ast::Param>>,
 }
@@ -278,6 +295,8 @@ struct Lower {
     /// resolves against it: `super.m(...)` calls the parent's implementation
     /// of `m`, `super(...)` calls the parent's constructor.
     current_parent: Option<String>,
+    /// Active loop label stack (each entry is `Some((label, flag_var))` or `None`).
+    label_stack: Vec<Option<(String, String)>>,
     /// Variant name -> payload field names, collected from the program's own
     /// `enum` declarations. A match needs the field names to bind them.
     variants: std::collections::HashMap<String, Vec<String>>,
@@ -360,6 +379,7 @@ impl Lower {
                             for c in exports.classes {
                                 let mut cp = ClassParams {
                                     parent: c.parent.clone(),
+                                    fields: c.fields.iter().map(|f| f.name.clone()).collect(),
                                     ctor: None,
                                     methods: std::collections::HashMap::new(),
                                 };
@@ -383,6 +403,7 @@ impl Lower {
                                             self.classes.entry(loc.clone()).or_insert_with(|| {
                                                 ClassParams {
                                                     parent: cp.parent.clone(),
+                                                    fields: cp.fields.clone(),
                                                     ctor: cp.ctor.clone(),
                                                     methods: cp.methods.clone(),
                                                 }
@@ -433,6 +454,7 @@ impl Lower {
                 Stmt::Class(c) => {
                     let mut cp = ClassParams {
                         parent: c.parent.clone(),
+                        fields: c.fields.iter().map(|f| f.name.clone()).collect(),
                         ctor: None,
                         methods: std::collections::HashMap::new(),
                     };
@@ -454,10 +476,7 @@ impl Lower {
                 _ => {}
             }
         }
-        let mut stmts = Vec::new();
-        for s in &p.stmts {
-            stmts.extend(self.stmt(s));
-        }
+        let stmts = self.lower_stmt_slice(&p.stmts);
         Program { stmts }
     }
 
@@ -551,12 +570,76 @@ impl Lower {
             }
             Stmt::Class(c) => vec![Stmt::Class(Box::new(self.class_decl(c)))],
             Stmt::Enum(e) => self.enum_decl(e),
-            Stmt::Interface(_)
-            | Stmt::Import { .. }
-            | Stmt::Break { .. }
-            | Stmt::Continue { .. } => {
-                vec![s.clone()]
-            }
+            Stmt::TypeAlias(_) => Vec::new(),
+            Stmt::Interface(_) | Stmt::Import { .. } => vec![s.clone()],
+            Stmt::Break { label, span } => match label {
+                None => vec![Stmt::Break {
+                    label: None,
+                    span: span.clone(),
+                }],
+                Some(lbl) => {
+                    if let Some(pos) = self
+                        .label_stack
+                        .iter()
+                        .rposition(|e| matches!(e, Some((l, _)) if l == lbl))
+                    {
+                        if pos == self.label_stack.len() - 1 {
+                            vec![Stmt::Break {
+                                label: None,
+                                span: span.clone(),
+                            }]
+                        } else {
+                            let flag = self.label_stack[pos].as_ref().unwrap().1.clone();
+                            vec![
+                                set_local(&flag, Expr::Int(1, span.clone()), span),
+                                Stmt::Break {
+                                    label: None,
+                                    span: span.clone(),
+                                },
+                            ]
+                        }
+                    } else {
+                        vec![Stmt::Break {
+                            label: None,
+                            span: span.clone(),
+                        }]
+                    }
+                }
+            },
+            Stmt::Continue { label, span } => match label {
+                None => vec![Stmt::Continue {
+                    label: None,
+                    span: span.clone(),
+                }],
+                Some(lbl) => {
+                    if let Some(pos) = self
+                        .label_stack
+                        .iter()
+                        .rposition(|e| matches!(e, Some((l, _)) if l == lbl))
+                    {
+                        if pos == self.label_stack.len() - 1 {
+                            vec![Stmt::Continue {
+                                label: None,
+                                span: span.clone(),
+                            }]
+                        } else {
+                            let flag = self.label_stack[pos].as_ref().unwrap().1.clone();
+                            vec![
+                                set_local(&flag, Expr::Int(2, span.clone()), span),
+                                Stmt::Break {
+                                    label: None,
+                                    span: span.clone(),
+                                },
+                            ]
+                        }
+                    } else {
+                        vec![Stmt::Continue {
+                            label: None,
+                            span: span.clone(),
+                        }]
+                    }
+                }
+            },
             Stmt::Let {
                 vis,
                 name,
@@ -609,6 +692,67 @@ impl Lower {
                     }
                     None => vec![s.clone()],
                 }
+            }
+            // `let [a, ...rest] = e;` / `let {name, age} = e;`
+            Stmt::LetPat {
+                vis,
+                pattern,
+                value,
+                span,
+            } => {
+                let (value, mut pre) = self.expr(value);
+                let d = self.fresh();
+                pre.push(let_stmt(&d, value, span.clone()));
+                let base = Expr::Ident(d, span.clone());
+                let (cond, mut binds) = self.pattern_test(pattern, &base, span);
+                pre.push(Stmt::If {
+                    cond: Box::new(Expr::Unary {
+                        op: UnOp::Not,
+                        expr: Box::new(cond),
+                        span: span.clone(),
+                    }),
+                    then: Box::new(Block {
+                        stmts: vec![Stmt::Throw {
+                            value: Expr::Str(
+                                "destructuring pattern did not match value".to_string(),
+                                span.clone(),
+                            ),
+                            span: span.clone(),
+                        }],
+                        span: span.clone(),
+                    }),
+                    elifs: Vec::new(),
+                    els: None,
+                    span: span.clone(),
+                });
+                let mut user_names = Vec::new();
+                collect_pat_user_names(pattern, &mut user_names);
+                if *vis == Vis::Public {
+                    for s in &mut binds {
+                        if let Stmt::Let { vis: sv, name, .. } = s {
+                            if user_names.iter().any(|u| u == name) {
+                                *sv = Vis::Public;
+                            }
+                        }
+                    }
+                }
+                pre.extend(binds);
+                pre
+            }
+            Stmt::Defer { body, span } => {
+                let fin = self.stmt(body);
+                vec![Stmt::Try {
+                    body: Box::new(Block {
+                        stmts: Vec::new(),
+                        span: span.clone(),
+                    }),
+                    catch: None,
+                    finally: Some(Box::new(Block {
+                        stmts: fin,
+                        span: span.clone(),
+                    })),
+                    span: span.clone(),
+                }]
             }
             // `let (a, b) = e;` -> `let __d = e; let a = __d[0]; let b = __d[1];`
             Stmt::LetTuple {
@@ -668,8 +812,14 @@ impl Lower {
                 els,
                 span,
             } => self.if_stmt(cond, then, elifs, els.as_deref(), span),
-            Stmt::While { cond, body, span } => self.while_stmt(cond, body, span),
+            Stmt::While {
+                label,
+                cond,
+                body,
+                span,
+            } => self.while_stmt(label.as_deref(), cond, body, span),
             Stmt::ForIn {
+                label,
                 var,
                 var2,
                 iter,
@@ -677,7 +827,18 @@ impl Lower {
                 span,
             } => {
                 let (iter, mut pre) = self.expr(iter);
+                let flag_opt = label.as_ref().map(|_| self.fresh());
+                if let Some(ref fl) = flag_opt {
+                    pre.push(let_stmt(fl, Expr::Int(0, span.clone()), span.clone()));
+                }
+                let propagations = self.collect_ancestor_label_propagations(&body.stmts);
+                let entry = label
+                    .as_ref()
+                    .zip(flag_opt.as_ref())
+                    .map(|(l, f)| (l.clone(), f.clone()));
+                self.label_stack.push(entry);
                 let body = self.block(body);
+                self.label_stack.pop();
                 let var = if var == "_" {
                     self.fresh()
                 } else {
@@ -711,6 +872,7 @@ impl Lower {
                         },
                     );
                     let for_map = Stmt::ForIn {
+                        label: None,
                         var: var.clone(),
                         var2: None,
                         iter: Box::new(Expr::Ident(src.clone(), span.clone())),
@@ -741,6 +903,7 @@ impl Lower {
                         let_stmt(&var, Expr::Ident(idx.clone(), span.clone()), span.clone()),
                     );
                     let for_seq = Stmt::ForIn {
+                        label: None,
                         var: item,
                         var2: None,
                         iter: Box::new(Expr::Ident(src.clone(), span.clone())),
@@ -805,24 +968,28 @@ impl Lower {
                         })),
                         span: span.clone(),
                     });
+                    self.emit_label_propagations(&mut pre, &propagations, span);
                     return pre;
                 }
                 pre.push(Stmt::ForIn {
+                    label: None,
                     var: var.clone(),
                     var2: None,
                     iter: Box::new(iter),
                     body: Box::new(body),
                     span: span.clone(),
                 });
+                self.emit_label_propagations(&mut pre, &propagations, span);
                 pre
             }
             Stmt::ForC {
+                label,
                 init,
                 cond,
                 post,
                 body,
                 span,
-            } => self.for_c_stmt(init, cond, post, body, span),
+            } => self.for_c_stmt(label.as_deref(), init, cond, post, body, span),
             Stmt::Return { value, span } => match value {
                 Some(v) => {
                     let (value, mut pre) = self.expr(v);
@@ -876,11 +1043,33 @@ impl Lower {
         }
     }
 
-    fn block(&mut self, b: &Block) -> Block {
-        let mut stmts = Vec::new();
-        for s in &b.stmts {
-            stmts.extend(self.stmt(s));
+    fn lower_stmt_slice(&mut self, stmts_in: &[Stmt]) -> Vec<Stmt> {
+        let mut out = Vec::new();
+        for (i, s) in stmts_in.iter().enumerate() {
+            if let Stmt::Defer { body, span } = s {
+                let fin = self.stmt(body);
+                let rest = self.lower_stmt_slice(&stmts_in[i + 1..]);
+                out.push(Stmt::Try {
+                    body: Box::new(Block {
+                        stmts: rest,
+                        span: span.clone(),
+                    }),
+                    catch: None,
+                    finally: Some(Box::new(Block {
+                        stmts: fin,
+                        span: span.clone(),
+                    })),
+                    span: span.clone(),
+                });
+                break;
+            }
+            out.extend(self.stmt(s));
         }
+        out
+    }
+
+    fn block(&mut self, b: &Block) -> Block {
+        let stmts = self.lower_stmt_slice(&b.stmts);
         Block {
             stmts,
             span: b.span.clone(),
@@ -888,6 +1077,13 @@ impl Lower {
     }
 
     fn fn_proto(&mut self, f: &FnProto) -> FnProto {
+        let outer_labels = std::mem::take(&mut self.label_stack);
+        let res = self.fn_proto_inner(f);
+        self.label_stack = outer_labels;
+        res
+    }
+
+    fn fn_proto_inner(&mut self, f: &FnProto) -> FnProto {
         // A function containing `yield` becomes a generator: its body moves
         // into an `emit` closure handed to stdlib/gen.matrix, and the function
         // returns the generator object. The backends never see `yield`.
@@ -992,6 +1188,7 @@ impl Lower {
         // parent. The parent name is known here (the `extends` clause), so the
         // lowering can resolve `super` without the checker rewriting the AST.
         let outer_parent = self.current_parent.clone();
+        let outer_labels = std::mem::take(&mut self.label_stack);
         self.current_parent = c.parent.clone();
         let mut raw_methods = c.methods.clone();
         for iface in &c.interfaces {
@@ -1007,12 +1204,323 @@ impl Lower {
                 }
             }
         }
+        if !c.derives.is_empty() {
+            let all_fields = self.collect_class_fields(&c.name);
+            let derived = Self::synthesize_class_derives(&c.name, &all_fields, &c.derives, &c.span);
+            for dm in derived {
+                let dm_name = dm.name.clone().unwrap_or_default();
+                if !raw_methods
+                    .iter()
+                    .any(|m| m.name.as_deref() == Some(dm_name.as_str()))
+                {
+                    raw_methods.push(dm);
+                }
+            }
+        }
         let methods = raw_methods.iter().map(|m| self.fn_proto(m)).collect();
         self.current_parent = outer_parent;
+        self.label_stack = outer_labels;
         ClassDecl {
             methods,
+            derives: Vec::new(),
             ..c.clone()
         }
+    }
+
+    fn collect_class_fields(&self, class: &str) -> Vec<String> {
+        let mut chain = Vec::new();
+        let mut cur = Some(class);
+        let mut seen = std::collections::HashSet::new();
+        while let Some(cname) = cur {
+            if !seen.insert(cname) {
+                break;
+            }
+            if let Some(cp) = self.classes.get(cname) {
+                chain.push(cp);
+                cur = cp.parent.as_deref();
+            } else {
+                break;
+            }
+        }
+        let mut fields = Vec::new();
+        for cp in chain.into_iter().rev() {
+            for f in &cp.fields {
+                if !fields.iter().any(|x| x == f) {
+                    fields.push(f.clone());
+                }
+            }
+        }
+        fields
+    }
+
+    fn synthesize_class_derives(
+        cname: &str,
+        fields: &[String],
+        derives: &[String],
+        span: &Span,
+    ) -> Vec<FnProto> {
+        let mut out = Vec::new();
+        let self_param = |sp: &Span| crate::ast::Param {
+            name: "self".to_string(),
+            ty: None,
+            default: None,
+            span: sp.clone(),
+        };
+        let mk_ret = |name: &str, sp: &Span| {
+            Some(Box::new(crate::ast::TypeExpr {
+                name: name.to_string(),
+                args: Vec::new(),
+                nullable: false,
+                union: Vec::new(),
+                span: sp.clone(),
+            }))
+        };
+        for d in derives {
+            match d.as_str() {
+                "Eq" => {
+                    let mut cond = Expr::Binary {
+                        op: BinOp::Eq,
+                        l: Box::new(Expr::Call {
+                            callee: Box::new(Expr::Ident("type_of".to_string(), span.clone())),
+                            type_args: Vec::new(),
+                            args: vec![Expr::Ident("other".to_string(), span.clone())],
+                            span: span.clone(),
+                        }),
+                        r: Box::new(Expr::Str(cname.to_string(), span.clone())),
+                        span: span.clone(),
+                    };
+                    for f in fields {
+                        let cmp = Expr::Binary {
+                            op: BinOp::Eq,
+                            l: Box::new(Expr::Field {
+                                object: Box::new(Expr::Ident("self".to_string(), span.clone())),
+                                name: f.clone(),
+                                span: span.clone(),
+                            }),
+                            r: Box::new(Expr::Field {
+                                object: Box::new(Expr::Ident("other".to_string(), span.clone())),
+                                name: f.clone(),
+                                span: span.clone(),
+                            }),
+                            span: span.clone(),
+                        };
+                        cond = Expr::Logical {
+                            op: crate::ast::LogOp::And,
+                            l: Box::new(cond),
+                            r: Box::new(cmp),
+                            span: span.clone(),
+                        };
+                    }
+                    out.push(FnProto {
+                        vis: Vis::Public,
+                        is_async: false,
+                        is_extern: false,
+                        is_variadic: false,
+                        name: Some("__eq__".to_string()),
+                        params: vec![
+                            self_param(span),
+                            crate::ast::Param {
+                                name: "other".to_string(),
+                                ty: None,
+                                default: None,
+                                span: span.clone(),
+                            },
+                        ],
+                        ret: mk_ret("bool", span),
+                        type_params: Vec::new(),
+                        type_bounds: Vec::new(),
+                        body: Block {
+                            stmts: vec![Stmt::Return {
+                                value: Some(cond),
+                                span: span.clone(),
+                            }],
+                            span: span.clone(),
+                        },
+                        span: span.clone(),
+                    });
+                    out.push(FnProto {
+                        vis: Vis::Public,
+                        is_async: false,
+                        is_extern: false,
+                        is_variadic: false,
+                        name: Some("__ne__".to_string()),
+                        params: vec![
+                            self_param(span),
+                            crate::ast::Param {
+                                name: "other".to_string(),
+                                ty: None,
+                                default: None,
+                                span: span.clone(),
+                            },
+                        ],
+                        ret: mk_ret("bool", span),
+                        type_params: Vec::new(),
+                        type_bounds: Vec::new(),
+                        body: Block {
+                            stmts: vec![Stmt::Return {
+                                value: Some(Expr::Unary {
+                                    op: UnOp::Not,
+                                    expr: Box::new(Expr::Method {
+                                        object: Box::new(Expr::Ident(
+                                            "self".to_string(),
+                                            span.clone(),
+                                        )),
+                                        name: "__eq__".to_string(),
+                                        args: vec![Expr::Ident("other".to_string(), span.clone())],
+                                        span: span.clone(),
+                                    }),
+                                    span: span.clone(),
+                                }),
+                                span: span.clone(),
+                            }],
+                            span: span.clone(),
+                        },
+                        span: span.clone(),
+                    });
+                }
+                "Display" => {
+                    let mut expr = if fields.is_empty() {
+                        Expr::Str(format!("{}()", cname), span.clone())
+                    } else {
+                        Expr::Str(format!("{}(", cname), span.clone())
+                    };
+                    if !fields.is_empty() {
+                        for (i, f) in fields.iter().enumerate() {
+                            let prefix = if i == 0 {
+                                format!("{}=", f)
+                            } else {
+                                format!(", {}=", f)
+                            };
+                            expr = Expr::Binary {
+                                op: BinOp::Add,
+                                l: Box::new(expr),
+                                r: Box::new(Expr::Str(prefix, span.clone())),
+                                span: span.clone(),
+                            };
+                            let val_s = Expr::Call {
+                                callee: Box::new(Expr::Ident("string".to_string(), span.clone())),
+                                type_args: Vec::new(),
+                                args: vec![Expr::Field {
+                                    object: Box::new(Expr::Ident("self".to_string(), span.clone())),
+                                    name: f.clone(),
+                                    span: span.clone(),
+                                }],
+                                span: span.clone(),
+                            };
+                            expr = Expr::Binary {
+                                op: BinOp::Add,
+                                l: Box::new(expr),
+                                r: Box::new(val_s),
+                                span: span.clone(),
+                            };
+                        }
+                        expr = Expr::Binary {
+                            op: BinOp::Add,
+                            l: Box::new(expr),
+                            r: Box::new(Expr::Str(")".to_string(), span.clone())),
+                            span: span.clone(),
+                        };
+                    }
+                    out.push(FnProto {
+                        vis: Vis::Public,
+                        is_async: false,
+                        is_extern: false,
+                        is_variadic: false,
+                        name: Some("__str__".to_string()),
+                        params: vec![self_param(span)],
+                        ret: mk_ret("string", span),
+                        type_params: Vec::new(),
+                        type_bounds: Vec::new(),
+                        body: Block {
+                            stmts: vec![Stmt::Return {
+                                value: Some(expr),
+                                span: span.clone(),
+                            }],
+                            span: span.clone(),
+                        },
+                        span: span.clone(),
+                    });
+                    out.push(FnProto {
+                        vis: Vis::Public,
+                        is_async: false,
+                        is_extern: false,
+                        is_variadic: false,
+                        name: Some("to_string".to_string()),
+                        params: vec![self_param(span)],
+                        ret: mk_ret("string", span),
+                        type_params: Vec::new(),
+                        type_bounds: Vec::new(),
+                        body: Block {
+                            stmts: vec![Stmt::Return {
+                                value: Some(Expr::Method {
+                                    object: Box::new(Expr::Ident("self".to_string(), span.clone())),
+                                    name: "__str__".to_string(),
+                                    args: Vec::new(),
+                                    span: span.clone(),
+                                }),
+                                span: span.clone(),
+                            }],
+                            span: span.clone(),
+                        },
+                        span: span.clone(),
+                    });
+                }
+                "Json" => {
+                    let mut stmts = vec![let_stmt(
+                        "__j",
+                        Expr::Call {
+                            callee: Box::new(Expr::Ident("map".to_string(), span.clone())),
+                            type_args: Vec::new(),
+                            args: Vec::new(),
+                            span: span.clone(),
+                        },
+                        span.clone(),
+                    )];
+                    for f in fields {
+                        stmts.push(set_index(
+                            "__j",
+                            f,
+                            Expr::Field {
+                                object: Box::new(Expr::Ident("self".to_string(), span.clone())),
+                                name: f.clone(),
+                                span: span.clone(),
+                            },
+                            span,
+                        ));
+                    }
+                    stmts.push(Stmt::Return {
+                        value: Some(Expr::Call {
+                            callee: Box::new(Expr::Ident(
+                                "json_stringify".to_string(),
+                                span.clone(),
+                            )),
+                            type_args: Vec::new(),
+                            args: vec![Expr::Ident("__j".to_string(), span.clone())],
+                            span: span.clone(),
+                        }),
+                        span: span.clone(),
+                    });
+                    out.push(FnProto {
+                        vis: Vis::Public,
+                        is_async: false,
+                        is_extern: false,
+                        is_variadic: false,
+                        name: Some("to_json".to_string()),
+                        params: vec![self_param(span)],
+                        ret: mk_ret("string", span),
+                        type_params: Vec::new(),
+                        type_bounds: Vec::new(),
+                        body: Block {
+                            stmts,
+                            span: span.clone(),
+                        },
+                        span: span.clone(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// `if` as a statement. Elif arms whose condition needs a prelude are
@@ -1063,17 +1571,185 @@ impl Lower {
         pre
     }
 
+    fn collect_ancestor_label_propagations(&self, stmts: &[Stmt]) -> Vec<(bool, String)> {
+        if self.label_stack.is_empty() {
+            return Vec::new();
+        }
+        let mut hits: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        self.scan_label_targets(stmts, &mut hits);
+        let top = self.label_stack.len() - 1;
+        let mut indices: Vec<usize> = hits.into_iter().collect();
+        indices.sort_unstable_by(|a, b| b.cmp(a));
+        indices
+            .into_iter()
+            .filter_map(|idx| {
+                self.label_stack[idx]
+                    .as_ref()
+                    .map(|(_, flag)| (idx == top, flag.clone()))
+            })
+            .collect()
+    }
+
+    fn scan_label_targets(&self, stmts: &[Stmt], out: &mut std::collections::HashSet<usize>) {
+        for s in stmts {
+            match s {
+                Stmt::Break {
+                    label: Some(lbl), ..
+                }
+                | Stmt::Continue {
+                    label: Some(lbl), ..
+                } => {
+                    if let Some(pos) = self
+                        .label_stack
+                        .iter()
+                        .rposition(|e| matches!(e, Some((l, _)) if l == lbl))
+                    {
+                        out.insert(pos);
+                    }
+                }
+                Stmt::If {
+                    then, elifs, els, ..
+                } => {
+                    self.scan_label_targets(&then.stmts, out);
+                    for (_, eb) in elifs {
+                        self.scan_label_targets(&eb.stmts, out);
+                    }
+                    if let Some(el) = els {
+                        self.scan_label_targets(&el.stmts, out);
+                    }
+                }
+                Stmt::While { body, .. } | Stmt::ForIn { body, .. } | Stmt::ForC { body, .. } => {
+                    self.scan_label_targets(&body.stmts, out)
+                }
+                Stmt::Block(body) => self.scan_label_targets(&body.stmts, out),
+                Stmt::Try {
+                    body,
+                    catch,
+                    finally,
+                    ..
+                } => {
+                    self.scan_label_targets(&body.stmts, out);
+                    if let Some(c) = catch {
+                        self.scan_label_targets(&c.body.stmts, out);
+                    }
+                    if let Some(f) = finally {
+                        self.scan_label_targets(&f.stmts, out);
+                    }
+                }
+                Stmt::Defer { body, .. } => {
+                    self.scan_label_targets(std::slice::from_ref(body), out);
+                }
+                Stmt::Expr(Expr::Match { arms, .. }) => {
+                    for a in arms {
+                        self.scan_label_targets(&a.body.stmts, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn emit_label_propagations(
+        &self,
+        out: &mut Vec<Stmt>,
+        propagations: &[(bool, String)],
+        span: &Span,
+    ) {
+        for (is_parent, flag) in propagations {
+            if *is_parent {
+                out.push(Stmt::If {
+                    cond: Box::new(Expr::Binary {
+                        op: BinOp::Eq,
+                        l: Box::new(Expr::Ident(flag.clone(), span.clone())),
+                        r: Box::new(Expr::Int(1, span.clone())),
+                        span: span.clone(),
+                    }),
+                    then: Box::new(Block {
+                        stmts: vec![
+                            set_local(flag, Expr::Int(0, span.clone()), span),
+                            Stmt::Break {
+                                label: None,
+                                span: span.clone(),
+                            },
+                        ],
+                        span: span.clone(),
+                    }),
+                    elifs: vec![(
+                        Expr::Binary {
+                            op: BinOp::Eq,
+                            l: Box::new(Expr::Ident(flag.clone(), span.clone())),
+                            r: Box::new(Expr::Int(2, span.clone())),
+                            span: span.clone(),
+                        },
+                        Block {
+                            stmts: vec![
+                                set_local(flag, Expr::Int(0, span.clone()), span),
+                                Stmt::Continue {
+                                    label: None,
+                                    span: span.clone(),
+                                },
+                            ],
+                            span: span.clone(),
+                        },
+                    )],
+                    els: None,
+                    span: span.clone(),
+                });
+            } else {
+                out.push(Stmt::If {
+                    cond: Box::new(Expr::Binary {
+                        op: BinOp::Ne,
+                        l: Box::new(Expr::Ident(flag.clone(), span.clone())),
+                        r: Box::new(Expr::Int(0, span.clone())),
+                        span: span.clone(),
+                    }),
+                    then: Box::new(Block {
+                        stmts: vec![Stmt::Break {
+                            label: None,
+                            span: span.clone(),
+                        }],
+                        span: span.clone(),
+                    }),
+                    elifs: Vec::new(),
+                    els: None,
+                    span: span.clone(),
+                });
+            }
+        }
+    }
+
     /// A `while` whose condition needs a prelude becomes
     /// `while (true) { <prelude>; if (not cond) { break } <body> }`, so the
     /// condition still runs once per iteration.
-    fn while_stmt(&mut self, cond: &Expr, body: &Block, span: &Span) -> Vec<Stmt> {
+    fn while_stmt(
+        &mut self,
+        label: Option<&str>,
+        cond: &Expr,
+        body: &Block,
+        span: &Span,
+    ) -> Vec<Stmt> {
+        let mut out = Vec::new();
+        let flag_opt = label.map(|_| self.fresh());
+        if let Some(ref fl) = flag_opt {
+            out.push(let_stmt(fl, Expr::Int(0, span.clone()), span.clone()));
+        }
+        let propagations = self.collect_ancestor_label_propagations(&body.stmts);
         let (cond, pre) = self.expr(cond);
+        let entry = label
+            .zip(flag_opt.as_deref())
+            .map(|(l, f)| (l.to_string(), f.to_string()));
+        self.label_stack.push(entry);
+        let lowered_body = self.block(body);
+        self.label_stack.pop();
         if pre.is_empty() {
-            return vec![Stmt::While {
+            out.push(Stmt::While {
+                label: None,
                 cond: Box::new(cond),
-                body: Box::new(self.block(body)),
+                body: Box::new(lowered_body),
                 span: span.clone(),
-            }];
+            });
+            self.emit_label_propagations(&mut out, &propagations, span);
+            return out;
         }
         let mut stmts = pre;
         stmts.push(Stmt::If {
@@ -1083,22 +1759,28 @@ impl Lower {
                 span: span.clone(),
             }),
             then: Box::new(Block {
-                stmts: vec![Stmt::Break { span: span.clone() }],
+                stmts: vec![Stmt::Break {
+                    label: None,
+                    span: span.clone(),
+                }],
                 span: span.clone(),
             }),
             elifs: Vec::new(),
             els: None,
             span: span.clone(),
         });
-        stmts.extend(self.block(body).stmts);
-        vec![Stmt::While {
+        stmts.extend(lowered_body.stmts);
+        out.push(Stmt::While {
+            label: None,
             cond: Box::new(Expr::Bool(true, span.clone())),
             body: Box::new(Block {
                 stmts,
                 span: body.span.clone(),
             }),
             span: span.clone(),
-        }]
+        });
+        self.emit_label_propagations(&mut out, &propagations, span);
+        out
     }
 
     /// `for let i = …; cond; post { body }`. With preludes in the condition or
@@ -1106,20 +1788,31 @@ impl Lower {
     /// each part still runs at the right moment.
     fn for_c_stmt(
         &mut self,
+        label: Option<&str>,
         init: &Stmt,
         cond: &Expr,
         post: &Expr,
         body: &Block,
         span: &Span,
     ) -> Vec<Stmt> {
-        let init_stmts = self.stmt(init);
+        let mut out = self.stmt(init);
+        let flag_opt = label.map(|_| self.fresh());
+        if let Some(ref fl) = flag_opt {
+            out.push(let_stmt(fl, Expr::Int(0, span.clone()), span.clone()));
+        }
+        let propagations = self.collect_ancestor_label_propagations(&body.stmts);
         let (cond, cond_pre) = self.expr(cond);
         let (post, post_pre) = self.expr(post);
+        let entry = label
+            .zip(flag_opt.as_deref())
+            .map(|(l, f)| (l.to_string(), f.to_string()));
+        self.label_stack.push(entry);
         let lowered_body = self.block(body);
+        self.label_stack.pop();
 
         if cond_pre.is_empty() && post_pre.is_empty() {
-            let mut out = init_stmts;
             out.push(Stmt::ForC {
+                label: None,
                 init: Box::new(Stmt::Block(Block {
                     stmts: Vec::new(),
                     span: span.clone(),
@@ -1129,6 +1822,7 @@ impl Lower {
                 body: Box::new(lowered_body),
                 span: span.clone(),
             });
+            self.emit_label_propagations(&mut out, &propagations, span);
             return out;
         }
 
@@ -1140,7 +1834,10 @@ impl Lower {
                 span: span.clone(),
             }),
             then: Box::new(Block {
-                stmts: vec![Stmt::Break { span: span.clone() }],
+                stmts: vec![Stmt::Break {
+                    label: None,
+                    span: span.clone(),
+                }],
                 span: span.clone(),
             }),
             elifs: Vec::new(),
@@ -1151,8 +1848,8 @@ impl Lower {
         loop_body.extend(post_pre);
         loop_body.push(Stmt::Expr(post));
 
-        let mut out = init_stmts;
         out.push(Stmt::While {
+            label: None,
             cond: Box::new(Expr::Bool(true, span.clone())),
             body: Box::new(Block {
                 stmts: loop_body,
@@ -1160,6 +1857,7 @@ impl Lower {
             }),
             span: span.clone(),
         });
+        self.emit_label_propagations(&mut out, &propagations, span);
         out
     }
 
@@ -1218,6 +1916,326 @@ impl Lower {
                     Expr::Ident(f.clone(), span.clone()),
                     &span,
                 ));
+            }
+            if !e.derives.is_empty() {
+                // Attach structural `__eq__` / `__ne__` whenever any derive
+                // adds closure entries so map equality stays structural.
+                let is_map = Expr::Binary {
+                    op: BinOp::Eq,
+                    l: Box::new(Expr::Call {
+                        callee: Box::new(Expr::Ident("type_of".to_string(), span.clone())),
+                        type_args: Vec::new(),
+                        args: vec![Expr::Ident("__b".to_string(), span.clone())],
+                        span: span.clone(),
+                    }),
+                    r: Box::new(Expr::Str("map".to_string(), span.clone())),
+                    span: span.clone(),
+                };
+                let is_tag = Expr::Method {
+                    object: Box::new(Expr::Ident("__b".to_string(), span.clone())),
+                    name: "__spid3r_is_enum".to_string(),
+                    args: vec![Expr::Str(v.name.clone(), span.clone())],
+                    span: span.clone(),
+                };
+                let mut eq_cond = Expr::Logical {
+                    op: crate::ast::LogOp::And,
+                    l: Box::new(is_map),
+                    r: Box::new(is_tag),
+                    span: span.clone(),
+                };
+                for f in &v.fields {
+                    let cmp = Expr::Binary {
+                        op: BinOp::Eq,
+                        l: Box::new(Expr::Index {
+                            object: Box::new(Expr::Ident("__a".to_string(), span.clone())),
+                            index: Box::new(Expr::Str(f.clone(), span.clone())),
+                            span: span.clone(),
+                        }),
+                        r: Box::new(Expr::Index {
+                            object: Box::new(Expr::Ident("__b".to_string(), span.clone())),
+                            index: Box::new(Expr::Str(f.clone(), span.clone())),
+                            span: span.clone(),
+                        }),
+                        span: span.clone(),
+                    };
+                    eq_cond = Expr::Logical {
+                        op: crate::ast::LogOp::And,
+                        l: Box::new(eq_cond),
+                        r: Box::new(cmp),
+                        span: span.clone(),
+                    };
+                }
+                let mk_param = |n: &str| crate::ast::Param {
+                    name: n.to_string(),
+                    ty: None,
+                    default: None,
+                    span: span.clone(),
+                };
+                body.push(set_index(
+                    "__m",
+                    "__eq__",
+                    Expr::Fn(Box::new(FnProto {
+                        vis: Vis::Private,
+                        is_async: false,
+                        is_extern: false,
+                        is_variadic: false,
+                        name: None,
+                        params: vec![mk_param("__a"), mk_param("__b")],
+                        ret: None,
+                        type_params: Vec::new(),
+                        type_bounds: Vec::new(),
+                        body: Block {
+                            stmts: vec![Stmt::Return {
+                                value: Some(eq_cond),
+                                span: span.clone(),
+                            }],
+                            span: span.clone(),
+                        },
+                        span: span.clone(),
+                    })),
+                    &span,
+                ));
+                body.push(set_index(
+                    "__m",
+                    "__ne__",
+                    Expr::Fn(Box::new(FnProto {
+                        vis: Vis::Private,
+                        is_async: false,
+                        is_extern: false,
+                        is_variadic: false,
+                        name: None,
+                        params: vec![mk_param("__a"), mk_param("__b")],
+                        ret: None,
+                        type_params: Vec::new(),
+                        type_bounds: Vec::new(),
+                        body: Block {
+                            stmts: vec![Stmt::Return {
+                                value: Some(Expr::Unary {
+                                    op: UnOp::Not,
+                                    expr: Box::new(Expr::Call {
+                                        callee: Box::new(Expr::Index {
+                                            object: Box::new(Expr::Ident(
+                                                "__a".to_string(),
+                                                span.clone(),
+                                            )),
+                                            index: Box::new(Expr::Str(
+                                                "__eq__".to_string(),
+                                                span.clone(),
+                                            )),
+                                            span: span.clone(),
+                                        }),
+                                        type_args: Vec::new(),
+                                        args: vec![
+                                            Expr::Ident("__a".to_string(), span.clone()),
+                                            Expr::Ident("__b".to_string(), span.clone()),
+                                        ],
+                                        span: span.clone(),
+                                    }),
+                                    span: span.clone(),
+                                }),
+                                span: span.clone(),
+                            }],
+                            span: span.clone(),
+                        },
+                        span: span.clone(),
+                    })),
+                    &span,
+                ));
+                if e.derives.iter().any(|d| d == "Display") {
+                    let mut disp_s = Expr::Str(v.name.clone(), span.clone());
+                    if !v.fields.is_empty() {
+                        disp_s = Expr::Binary {
+                            op: BinOp::Add,
+                            l: Box::new(disp_s),
+                            r: Box::new(Expr::Str("(".to_string(), span.clone())),
+                            span: span.clone(),
+                        };
+                        for (fi, f) in v.fields.iter().enumerate() {
+                            if fi > 0 {
+                                disp_s = Expr::Binary {
+                                    op: BinOp::Add,
+                                    l: Box::new(disp_s),
+                                    r: Box::new(Expr::Str(", ".to_string(), span.clone())),
+                                    span: span.clone(),
+                                };
+                            }
+                            disp_s = Expr::Binary {
+                                op: BinOp::Add,
+                                l: Box::new(disp_s),
+                                r: Box::new(Expr::Call {
+                                    callee: Box::new(Expr::Ident(
+                                        "string".to_string(),
+                                        span.clone(),
+                                    )),
+                                    type_args: Vec::new(),
+                                    args: vec![Expr::Index {
+                                        object: Box::new(Expr::Ident(
+                                            "__s".to_string(),
+                                            span.clone(),
+                                        )),
+                                        index: Box::new(Expr::Str(f.clone(), span.clone())),
+                                        span: span.clone(),
+                                    }],
+                                    span: span.clone(),
+                                }),
+                                span: span.clone(),
+                            };
+                        }
+                        disp_s = Expr::Binary {
+                            op: BinOp::Add,
+                            l: Box::new(disp_s),
+                            r: Box::new(Expr::Str(")".to_string(), span.clone())),
+                            span: span.clone(),
+                        };
+                    }
+                    // Capture payload locals directly for zero-cycle `to_string()`.
+                    let mut disp_cap = Expr::Str(v.name.clone(), span.clone());
+                    if !v.fields.is_empty() {
+                        disp_cap = Expr::Binary {
+                            op: BinOp::Add,
+                            l: Box::new(disp_cap),
+                            r: Box::new(Expr::Str("(".to_string(), span.clone())),
+                            span: span.clone(),
+                        };
+                        for (fi, f) in v.fields.iter().enumerate() {
+                            if fi > 0 {
+                                disp_cap = Expr::Binary {
+                                    op: BinOp::Add,
+                                    l: Box::new(disp_cap),
+                                    r: Box::new(Expr::Str(", ".to_string(), span.clone())),
+                                    span: span.clone(),
+                                };
+                            }
+                            disp_cap = Expr::Binary {
+                                op: BinOp::Add,
+                                l: Box::new(disp_cap),
+                                r: Box::new(Expr::Call {
+                                    callee: Box::new(Expr::Ident(
+                                        "string".to_string(),
+                                        span.clone(),
+                                    )),
+                                    type_args: Vec::new(),
+                                    args: vec![Expr::Ident(f.clone(), span.clone())],
+                                    span: span.clone(),
+                                }),
+                                span: span.clone(),
+                            };
+                        }
+                        disp_cap = Expr::Binary {
+                            op: BinOp::Add,
+                            l: Box::new(disp_cap),
+                            r: Box::new(Expr::Str(")".to_string(), span.clone())),
+                            span: span.clone(),
+                        };
+                    }
+                    body.push(set_index(
+                        "__m",
+                        "__str__",
+                        Expr::Fn(Box::new(FnProto {
+                            vis: Vis::Private,
+                            is_async: false,
+                            is_extern: false,
+                            is_variadic: false,
+                            name: None,
+                            params: vec![mk_param("__s")],
+                            ret: None,
+                            type_params: Vec::new(),
+                            type_bounds: Vec::new(),
+                            body: Block {
+                                stmts: vec![Stmt::Return {
+                                    value: Some(disp_s),
+                                    span: span.clone(),
+                                }],
+                                span: span.clone(),
+                            },
+                            span: span.clone(),
+                        })),
+                        &span,
+                    ));
+                    body.push(set_index(
+                        "__m",
+                        "to_string",
+                        Expr::Fn(Box::new(FnProto {
+                            vis: Vis::Private,
+                            is_async: false,
+                            is_extern: false,
+                            is_variadic: false,
+                            name: None,
+                            params: Vec::new(),
+                            ret: None,
+                            type_params: Vec::new(),
+                            type_bounds: Vec::new(),
+                            body: Block {
+                                stmts: vec![Stmt::Return {
+                                    value: Some(disp_cap),
+                                    span: span.clone(),
+                                }],
+                                span: span.clone(),
+                            },
+                            span: span.clone(),
+                        })),
+                        &span,
+                    ));
+                }
+                if e.derives.iter().any(|d| d == "Json") {
+                    let mut jstmts = vec![let_stmt(
+                        "__j",
+                        Expr::Call {
+                            callee: Box::new(Expr::Ident("map".to_string(), span.clone())),
+                            type_args: Vec::new(),
+                            args: Vec::new(),
+                            span: span.clone(),
+                        },
+                        span.clone(),
+                    )];
+                    jstmts.push(set_index(
+                        "__j",
+                        "tag",
+                        Expr::Str(v.name.clone(), span.clone()),
+                        &span,
+                    ));
+                    for f in &v.fields {
+                        jstmts.push(set_index(
+                            "__j",
+                            f,
+                            Expr::Ident(f.clone(), span.clone()),
+                            &span,
+                        ));
+                    }
+                    jstmts.push(Stmt::Return {
+                        value: Some(Expr::Call {
+                            callee: Box::new(Expr::Ident(
+                                "json_stringify".to_string(),
+                                span.clone(),
+                            )),
+                            type_args: Vec::new(),
+                            args: vec![Expr::Ident("__j".to_string(), span.clone())],
+                            span: span.clone(),
+                        }),
+                        span: span.clone(),
+                    });
+                    body.push(set_index(
+                        "__m",
+                        "to_json",
+                        Expr::Fn(Box::new(FnProto {
+                            vis: Vis::Private,
+                            is_async: false,
+                            is_extern: false,
+                            is_variadic: false,
+                            name: None,
+                            params: Vec::new(),
+                            ret: None,
+                            type_params: Vec::new(),
+                            type_bounds: Vec::new(),
+                            body: Block {
+                                stmts: jstmts,
+                                span: span.clone(),
+                            },
+                            span: span.clone(),
+                        })),
+                        &span,
+                    ));
+                }
             }
             // Seal this map as a genuine enum variant (`S1`): plain maps and
             // `json_parse(...)` results never carry the sealed flag and cannot
@@ -1549,6 +2567,251 @@ impl Lower {
                 }
                 (cond, binds)
             }
+            Pattern::List {
+                elems,
+                rest,
+                span: pspan,
+            } => {
+                let mut binds = Vec::new();
+                let ty_call = Expr::Call {
+                    callee: Box::new(Expr::Ident("type_of".to_string(), pspan.clone())),
+                    type_args: Vec::new(),
+                    args: vec![base.clone()],
+                    span: pspan.clone(),
+                };
+                let is_list = Expr::Binary {
+                    op: BinOp::Eq,
+                    l: Box::new(ty_call.clone()),
+                    r: Box::new(Expr::Str("list".to_string(), pspan.clone())),
+                    span: pspan.clone(),
+                };
+                let is_tuple = Expr::Binary {
+                    op: BinOp::Eq,
+                    l: Box::new(ty_call),
+                    r: Box::new(Expr::Str("tuple".to_string(), pspan.clone())),
+                    span: pspan.clone(),
+                };
+                let is_seq = Expr::Logical {
+                    op: crate::ast::LogOp::Or,
+                    l: Box::new(is_list),
+                    r: Box::new(is_tuple),
+                    span: pspan.clone(),
+                };
+                let len_call = Expr::Call {
+                    callee: Box::new(Expr::Ident("len".to_string(), pspan.clone())),
+                    type_args: Vec::new(),
+                    args: vec![base.clone()],
+                    span: pspan.clone(),
+                };
+                let len_ok = Expr::Binary {
+                    op: if rest.is_some() { BinOp::Ge } else { BinOp::Eq },
+                    l: Box::new(len_call),
+                    r: Box::new(Expr::Int(elems.len() as i64, pspan.clone())),
+                    span: pspan.clone(),
+                };
+                let mut cond = Expr::Logical {
+                    op: crate::ast::LogOp::And,
+                    l: Box::new(is_seq),
+                    r: Box::new(len_ok),
+                    span: pspan.clone(),
+                };
+                for (i, ep) in elems.iter().enumerate() {
+                    let sub = Expr::Index {
+                        object: Box::new(base.clone()),
+                        index: Box::new(Expr::Int(i as i64, pspan.clone())),
+                        span: pspan.clone(),
+                    };
+                    let (sub_c, mut sub_b) = self.pattern_test(ep, &sub, span);
+                    cond = Expr::Logical {
+                        op: crate::ast::LogOp::And,
+                        l: Box::new(cond),
+                        r: Box::new(sub_c),
+                        span: pspan.clone(),
+                    };
+                    binds.append(&mut sub_b);
+                }
+                if let Some(rname) = rest {
+                    if rname != "_" {
+                        let tail = Expr::Method {
+                            object: Box::new(base.clone()),
+                            name: "__slice".to_string(),
+                            args: vec![
+                                Expr::Int(elems.len() as i64, pspan.clone()),
+                                Expr::Null(pspan.clone()),
+                            ],
+                            span: pspan.clone(),
+                        };
+                        binds.push(let_stmt(rname, tail, pspan.clone()));
+                    }
+                }
+                (cond, binds)
+            }
+            Pattern::Map {
+                entries,
+                span: pspan,
+            } => {
+                let mut binds = Vec::new();
+                let mut cond = Expr::Binary {
+                    op: BinOp::Eq,
+                    l: Box::new(Expr::Call {
+                        callee: Box::new(Expr::Ident("type_of".to_string(), pspan.clone())),
+                        type_args: Vec::new(),
+                        args: vec![base.clone()],
+                        span: pspan.clone(),
+                    }),
+                    r: Box::new(Expr::Str("map".to_string(), pspan.clone())),
+                    span: pspan.clone(),
+                };
+                for (k, vp) in entries {
+                    let has_k = Expr::Method {
+                        object: Box::new(base.clone()),
+                        name: "has".to_string(),
+                        args: vec![Expr::Str(k.clone(), pspan.clone())],
+                        span: pspan.clone(),
+                    };
+                    let sub = Expr::Index {
+                        object: Box::new(base.clone()),
+                        index: Box::new(Expr::Str(k.clone(), pspan.clone())),
+                        span: pspan.clone(),
+                    };
+                    let (sub_c, mut sub_b) = self.pattern_test(vp, &sub, span);
+                    cond = Expr::Logical {
+                        op: crate::ast::LogOp::And,
+                        l: Box::new(cond),
+                        r: Box::new(Expr::Logical {
+                            op: crate::ast::LogOp::And,
+                            l: Box::new(has_k),
+                            r: Box::new(sub_c),
+                            span: pspan.clone(),
+                        }),
+                        span: pspan.clone(),
+                    };
+                    binds.append(&mut sub_b);
+                }
+                (cond, binds)
+            }
+            Pattern::Range {
+                lo,
+                hi,
+                span: pspan,
+            } => {
+                let ty_call = Expr::Call {
+                    callee: Box::new(Expr::Ident("type_of".to_string(), pspan.clone())),
+                    type_args: Vec::new(),
+                    args: vec![base.clone()],
+                    span: pspan.clone(),
+                };
+                let is_num = Expr::Logical {
+                    op: crate::ast::LogOp::Or,
+                    l: Box::new(Expr::Binary {
+                        op: BinOp::Eq,
+                        l: Box::new(ty_call.clone()),
+                        r: Box::new(Expr::Str("int".to_string(), pspan.clone())),
+                        span: pspan.clone(),
+                    }),
+                    r: Box::new(Expr::Binary {
+                        op: BinOp::Eq,
+                        l: Box::new(ty_call),
+                        r: Box::new(Expr::Str("float".to_string(), pspan.clone())),
+                        span: pspan.clone(),
+                    }),
+                    span: pspan.clone(),
+                };
+                let ge_lo = Expr::Binary {
+                    op: BinOp::Ge,
+                    l: Box::new(base.clone()),
+                    r: lo.clone(),
+                    span: pspan.clone(),
+                };
+                let lt_hi = Expr::Binary {
+                    op: BinOp::Lt,
+                    l: Box::new(base.clone()),
+                    r: hi.clone(),
+                    span: pspan.clone(),
+                };
+                let in_range = Expr::Logical {
+                    op: crate::ast::LogOp::And,
+                    l: Box::new(ge_lo),
+                    r: Box::new(lt_hi),
+                    span: pspan.clone(),
+                };
+                (
+                    Expr::Logical {
+                        op: crate::ast::LogOp::And,
+                        l: Box::new(is_num),
+                        r: Box::new(in_range),
+                        span: pspan.clone(),
+                    },
+                    Vec::new(),
+                )
+            }
+            Pattern::At {
+                name,
+                pat,
+                span: pspan,
+            } => {
+                let (c, mut b) = self.pattern_test(pat, base, span);
+                if name != "_" {
+                    b.insert(0, let_stmt(name, base.clone(), pspan.clone()));
+                }
+                (c, b)
+            }
+            Pattern::Or { alts, span: pspan } => {
+                let mut user_names = Vec::new();
+                if let Some(first) = alts.first() {
+                    collect_pat_user_names(first, &mut user_names);
+                }
+                let mut cond_opt: Option<Expr> = None;
+                let mut branches: Vec<(Expr, Vec<Stmt>)> = Vec::with_capacity(alts.len());
+                for alt in alts {
+                    let (c, mut b) = self.pattern_test(alt, base, span);
+                    if !user_names.is_empty() {
+                        rewrite_pat_lets_to_assign(&mut b, &user_names, pspan);
+                    }
+                    cond_opt = Some(match cond_opt {
+                        None => c.clone(),
+                        Some(prev) => Expr::Logical {
+                            op: crate::ast::LogOp::Or,
+                            l: Box::new(prev),
+                            r: Box::new(c.clone()),
+                            span: pspan.clone(),
+                        },
+                    });
+                    branches.push((c, b));
+                }
+                let full_cond = cond_opt.unwrap_or_else(|| Expr::Bool(false, pspan.clone()));
+                if user_names.is_empty() {
+                    return (full_cond, Vec::new());
+                }
+                let mut binds = Vec::new();
+                for n in &user_names {
+                    binds.push(let_stmt(n, Expr::Null(pspan.clone()), pspan.clone()));
+                }
+                let mut iter = branches.into_iter();
+                let (first_c, first_b) = iter.next().unwrap();
+                let elifs: Vec<(Expr, Block)> = iter
+                    .map(|(ec, eb)| {
+                        (
+                            ec,
+                            Block {
+                                stmts: eb,
+                                span: pspan.clone(),
+                            },
+                        )
+                    })
+                    .collect();
+                binds.push(Stmt::If {
+                    cond: Box::new(first_c),
+                    then: Box::new(Block {
+                        stmts: first_b,
+                        span: pspan.clone(),
+                    }),
+                    elifs,
+                    els: None,
+                    span: pspan.clone(),
+                });
+                (full_cond, binds)
+            }
         }
     }
 
@@ -1585,6 +2848,37 @@ impl Lower {
                 arms,
                 span,
             } => self.match_expr(scrutinee, arms, span),
+            Expr::Try {
+                expr,
+                catch_var,
+                fallback,
+                span,
+            } => {
+                let res = self.fresh();
+                let mut pre = vec![let_stmt(&res, Expr::Null(span.clone()), span.clone())];
+                let (ev, mut epre) = self.expr(expr);
+                epre.push(set_local(&res, ev, span));
+                let (fv, mut fpre) = self.expr(fallback);
+                fpre.push(set_local(&res, fv, span));
+                let cname = catch_var.clone().unwrap_or_else(|| self.fresh());
+                pre.push(Stmt::Try {
+                    body: Box::new(Block {
+                        stmts: epre,
+                        span: span.clone(),
+                    }),
+                    catch: Some(Box::new(crate::ast::CatchClause {
+                        name: cname,
+                        body: Block {
+                            stmts: fpre,
+                            span: span.clone(),
+                        },
+                        span: span.clone(),
+                    })),
+                    finally: None,
+                    span: span.clone(),
+                });
+                (Expr::Ident(res, span.clone()), pre)
+            }
             Expr::Propagate(inner, span) => self.propagate(inner, span),
             // A bare `super` is not a value; the checker rejects it. It is
             // passed through so the backend can report it if the checker was
@@ -1897,6 +3191,24 @@ impl Lower {
         let mut stmts = Vec::new();
         let last = b.stmts.len().saturating_sub(1);
         for (i, s) in b.stmts.iter().enumerate() {
+            if let Stmt::Defer { body, span } = s {
+                let fin = self.stmt(body);
+                let tail = Block {
+                    stmts: b.stmts[i + 1..].to_vec(),
+                    span: b.span.clone(),
+                };
+                let rest = self.value_block(&tail, temp);
+                stmts.push(Stmt::Try {
+                    body: Box::new(rest),
+                    catch: None,
+                    finally: Some(Box::new(Block {
+                        stmts: fin,
+                        span: span.clone(),
+                    })),
+                    span: span.clone(),
+                });
+                break;
+            }
             if i == last {
                 match s {
                     Stmt::Expr(e) => {
@@ -2231,7 +3543,13 @@ fn replace_yields(stmts: Vec<Stmt>) -> Vec<Stmt> {
                 }),
                 span,
             },
-            Stmt::While { cond, body, span } => Stmt::While {
+            Stmt::While {
+                label,
+                cond,
+                body,
+                span,
+            } => Stmt::While {
+                label,
                 cond,
                 body: Box::new(crate::ast::Block {
                     stmts: replace_yields(body.stmts),
@@ -2240,12 +3558,14 @@ fn replace_yields(stmts: Vec<Stmt>) -> Vec<Stmt> {
                 span,
             },
             Stmt::ForIn {
+                label,
                 var,
                 var2,
                 iter,
                 body,
                 span,
             } => Stmt::ForIn {
+                label,
                 var,
                 var2,
                 iter,
@@ -2256,12 +3576,14 @@ fn replace_yields(stmts: Vec<Stmt>) -> Vec<Stmt> {
                 span,
             },
             Stmt::ForC {
+                label,
                 init,
                 cond,
                 post,
                 body,
                 span,
             } => Stmt::ForC {
+                label,
                 init,
                 cond,
                 post,
@@ -2317,6 +3639,21 @@ fn stmts_mention_ident(stmts: &[Stmt], target: &str) -> bool {
                 }
                 if names.iter().any(|n| n == target) {
                     return false;
+                }
+            }
+            Stmt::LetPat { pattern, value, .. } => {
+                if expr_mentions_ident(value, target) {
+                    return true;
+                }
+                let mut bs = Vec::new();
+                collect_pat_user_names(pattern, &mut bs);
+                if bs.iter().any(|n| n == target) {
+                    return false;
+                }
+            }
+            Stmt::Defer { body, .. } => {
+                if stmts_mention_ident(std::slice::from_ref(body), target) {
+                    return true;
                 }
             }
             Stmt::Expr(e) | Stmt::Throw { value: e, .. } => {
@@ -2489,5 +3826,83 @@ fn expr_mentions_ident(e: &Expr, target: &str) -> bool {
         | Expr::Bool(_, _)
         | Expr::Null(_)
         | Expr::Super { .. } => false,
+        Expr::Try { expr, fallback, .. } => {
+            expr_mentions_ident(expr, target) || expr_mentions_ident(fallback, target)
+        }
+    }
+}
+
+fn collect_pat_user_names(p: &crate::ast::Pattern, out: &mut Vec<String>) {
+    use crate::ast::Pattern;
+    match p {
+        Pattern::Wild | Pattern::Literal(_) | Pattern::Range { .. } => {}
+        Pattern::Bind(name) => {
+            if name != "_" && !out.iter().any(|x| x == name) {
+                out.push(name.clone());
+            }
+        }
+        Pattern::Variant { args, .. } => {
+            for a in args {
+                collect_pat_user_names(a, out);
+            }
+        }
+        Pattern::List { elems, rest, .. } => {
+            for e in elems {
+                collect_pat_user_names(e, out);
+            }
+            if let Some(r) = rest {
+                if r != "_" && !out.iter().any(|x| x == r) {
+                    out.push(r.clone());
+                }
+            }
+        }
+        Pattern::Map { entries, .. } => {
+            for (_, ep) in entries {
+                collect_pat_user_names(ep, out);
+            }
+        }
+        Pattern::At { name, pat, .. } => {
+            if name != "_" && !out.iter().any(|x| x == name) {
+                out.push(name.clone());
+            }
+            collect_pat_user_names(pat, out);
+        }
+        Pattern::Or { alts, .. } => {
+            if let Some(first) = alts.first() {
+                collect_pat_user_names(first, out);
+            }
+        }
+    }
+}
+
+fn rewrite_pat_lets_to_assign(stmts: &mut [Stmt], user_names: &[String], span: &Span) {
+    for s in stmts.iter_mut() {
+        let replace = match s {
+            Stmt::Let {
+                name,
+                value: Some(v),
+                ..
+            } if user_names.iter().any(|u| u == name) => Some((name.clone(), v.clone())),
+            _ => None,
+        };
+        if let Some((name, v)) = replace {
+            *s = set_local(&name, v, span);
+            continue;
+        }
+        match s {
+            Stmt::If {
+                then, elifs, els, ..
+            } => {
+                rewrite_pat_lets_to_assign(&mut then.stmts, user_names, span);
+                for (_, eb) in elifs {
+                    rewrite_pat_lets_to_assign(&mut eb.stmts, user_names, span);
+                }
+                if let Some(el) = els {
+                    rewrite_pat_lets_to_assign(&mut el.stmts, user_names, span);
+                }
+            }
+            Stmt::Block(b) => rewrite_pat_lets_to_assign(&mut b.stmts, user_names, span),
+            _ => {}
+        }
     }
 }

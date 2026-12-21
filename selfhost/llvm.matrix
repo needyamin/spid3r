@@ -148,6 +148,7 @@ public extern fn LLVMGetParam(fn_val: ptr, index: int) -> ptr;
 public extern fn LLVMGetBasicBlockParent(bb: ptr) -> ptr;
 public extern fn LLVMGetFirstInstruction(bb: ptr) -> ptr;
 public extern fn LLVMGetLastInstruction(bb: ptr) -> ptr;
+public extern fn LLVMGetNextInstruction(inst: ptr) -> ptr;
 public extern fn LLVMPositionBuilderBefore(b: ptr, instr: ptr);
 public extern fn LLVMGetBasicBlockTerminator(bb: ptr) -> ptr;
 public extern fn LLVMReplaceAllUsesWith(old_val: ptr, new_val: ptr);

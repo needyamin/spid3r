@@ -204,6 +204,9 @@ Generated LLVM IR modules (`src/native/ir.rs` and `selfhost/codegen.matrix`) cal
 | `spid3r_list2_row_view_f64` | `(obj: *const ValueV2, row_idx: i64, out: *mut ListView) -> i8` | Borrow contiguous `f64` row slice `obj[row_idx]` for 2-D hoisted AOT loops (Phase 4) |
 | `spid3r_list2_col_gather_i64` | `(obj: *const ValueV2, col_idx: i64, start_row: i64, count: i64, dst: *mut i64) -> i8` | Gather contiguous `i64` column slice `obj[start_row..][col_idx]` into stack buffer `dst` (Phase 4) |
 | `spid3r_list2_col_gather_f64` | `(obj: *const ValueV2, col_idx: i64, start_row: i64, count: i64, dst: *mut f64) -> i8` | Gather contiguous `f64` column slice `obj[start_row..][col_idx]` into stack buffer `dst` (Phase 4) |
+| `spid3r_str_ascii_view` | `(obj: *const ValueV2, out: *mut StrView) -> i8` | Borrow contiguous ASCII byte slice view for O(1) hoisted string indexing (`{ null, 0 }` on miss) |
+| `spid3r_ulist_i64_free` | `(p: *mut c_void)` | Free non-escaping `RawUList<i64>` frame handle (null-safe no-op) |
+| `spid3r_ulist_f64_free` | `(p: *mut c_void)` | Free non-escaping `RawUList<f64>` frame handle (null-safe no-op) |
 | `spid3r_frame_enter` | `(slots: *const ValueV2, len: usize)` | Register compiled frame's `[len x ValueV2]` root array for GC (DP-1 / RT-2) |
 | `spid3r_frame_exit` | `()` | Pop compiled frame's root array on return/unwind (DP-1 / RT-2) |
 | `spid3r_gc_safepoint` | `()` | Sweep unreachable thread-local `AOT_HEAP` `TAG_HEAP` boxes (DP-1 / RT-2) |

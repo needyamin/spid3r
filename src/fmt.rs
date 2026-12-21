@@ -365,7 +365,10 @@ pub fn format_source(src: &str, file: &Arc<str>) -> Result<String, Diagnostic> {
                 // end on `tline + newline_count`, not `tline`. Tracking the end line
                 // keeps a trailing `;` attached to `"#` instead of breaking onto a
                 // standalone line.
-                let end_line = if matches!(tok.kind, TokenKind::Str(_) | TokenKind::InterpStr(_)) {
+                let end_line = if matches!(
+                    tok.kind,
+                    TokenKind::Str(_) | TokenKind::InterpStr(_) | TokenKind::HtmlTemplate(_)
+                ) {
                     let (a, b) = f.ranges[*ti];
                     let nl = f.src.as_bytes()[a..b]
                         .iter()
@@ -571,6 +574,9 @@ fn ends_value(prev: &TokenKind) -> bool {
         TokenKind::Int(_)
             | TokenKind::Float(_)
             | TokenKind::Str(_)
+            | TokenKind::InterpStr(_)
+            | TokenKind::HtmlTemplate(_)
+            | TokenKind::Label(_)
             | TokenKind::Ident(_)
             | TokenKind::RParen
             | TokenKind::RBracket
@@ -581,9 +587,13 @@ fn ends_value(prev: &TokenKind) -> bool {
 /// Rendered length of one token, for width measurement.
 fn token_text_len(t: &Token, range: (usize, usize)) -> usize {
     match &t.kind {
-        TokenKind::Int(_) | TokenKind::Float(_) | TokenKind::Str(_) | TokenKind::Ident(_) => {
-            range.1 - range.0
-        }
+        TokenKind::Int(_)
+        | TokenKind::Float(_)
+        | TokenKind::Str(_)
+        | TokenKind::InterpStr(_)
+        | TokenKind::HtmlTemplate(_)
+        | TokenKind::Label(_)
+        | TokenKind::Ident(_) => range.1 - range.0,
         TokenKind::Kw(kw) => kw.as_str().len(),
         TokenKind::EqEq
         | TokenKind::BangEq

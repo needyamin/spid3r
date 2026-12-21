@@ -294,6 +294,19 @@ pub fn intern_key(s: &str) -> KeyStr {
     intern_key_with_hash(s, super::fx_hash_str(s))
 }
 
+/// Canonicalize a `ThinArcStr` key using its pre-computed hash: `<= 15` bytes
+/// pack inline with zero allocation; `16..=64` bytes intern to `&'static str`.
+#[inline]
+pub fn intern_key_from_thin(t: &ThinArcStr, h: u64) -> KeyStr {
+    if t.len() <= INLINE_KEY_MAX {
+        return KeyStr::try_inline(t.as_str()).unwrap();
+    }
+    if t.len() <= INTERN_MAX_LEN {
+        return intern_key_with_hash(t.as_str(), h);
+    }
+    KeyStr::Thin(t.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

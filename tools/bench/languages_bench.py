@@ -76,7 +76,13 @@ def find_spid3r_bin() -> Path:
 def ensure_selfhost_bin(spid3r_bin: Path, rebuild: bool = False) -> Path | None:
     exe_name = "spid3r-self.exe" if os.name == "nt" else "spid3r-self"
     out = ROOT / "target" / "release" / exe_name
-    if out.is_file() and not rebuild:
+    stale = False
+    if out.is_file() and spid3r_bin.is_file():
+        try:
+            stale = out.stat().st_mtime < spid3r_bin.stat().st_mtime
+        except OSError:
+            stale = False
+    if out.is_file() and not rebuild and not stale:
         return out
     sh_src = ROOT / "selfhost" / "main.matrix"
     if not sh_src.is_file():
@@ -184,12 +190,96 @@ def _tool_version(cmd: list[str]) -> str | None:
         return None
 
 
-def measure_languages(quick: bool = False, full_lev: bool = True, verbose: bool = True) -> dict:
+def evaluate_gates(
+    data: dict,
+    baseline: dict | None = None,
+    max_aot_vs_vm: float = 1.10,
+    max_regression_pct: float = 5.0,
+) -> dict:
+    """Evaluate AOT-vs-VM anomaly gate and optional regression gate vs baseline."""
+    bench = data.get("bench") or {}
+    aot_vs_vm: dict[str, dict] = {}
+    regressions: dict[str, dict] = {}
+    failures: list[str] = []
+
+    for key, entry in bench.items():
+        if key == "hello-world":
+            continue
+        langs = entry.get("langs") or {}
+        metric = entry.get("primary_metric") or "work"
+        aot_med = ((langs.get("spid3r_aot") or {}).get(metric) or {}).get("median")
+        vm_med = ((langs.get("spid3r_vm") or {}).get(metric) or {}).get("median")
+        if aot_med is not None and vm_med is not None and vm_med > 0:
+            ratio = aot_med / vm_med
+            ok = ratio <= max_aot_vs_vm
+            aot_vs_vm[key] = {
+                "aot_ms": round(aot_med, 4),
+                "vm_ms": round(vm_med, 4),
+                "ratio": round(ratio, 4),
+                "pass": ok,
+            }
+            if not ok:
+                failures.append(
+                    f"AOT anomaly on {key}: AOT {aot_med:.2f}ms vs VM {vm_med:.2f}ms "
+                    f"({ratio:.2f}x > {max_aot_vs_vm:.2f}x limit)"
+                )
+
+    if baseline:
+        base_bench = baseline.get("bench") or {}
+        for key, entry in bench.items():
+            if key not in base_bench:
+                continue
+            metric = entry.get("primary_metric") or "work"
+            cur_langs = entry.get("langs") or {}
+            base_langs = base_bench[key].get("langs") or {}
+            for rt in ("spid3r_aot", "spid3r_vm", "selfhost_aot"):
+                cur_m = ((cur_langs.get(rt) or {}).get(metric) or {}).get("median")
+                base_m = ((base_langs.get(rt) or {}).get(metric) or {}).get("median")
+                if cur_m is None or base_m is None or base_m <= 0:
+                    continue
+                delta_pct = ((cur_m - base_m) / base_m) * 100.0
+                ok = delta_pct <= max_regression_pct
+                regressions[f"{key}:{rt}"] = {
+                    "current_ms": round(cur_m, 4),
+                    "baseline_ms": round(base_m, 4),
+                    "delta_pct": round(delta_pct, 2),
+                    "pass": ok,
+                }
+                if not ok:
+                    failures.append(
+                        f"regression on {key}/{rt}: {cur_m:.2f}ms vs baseline {base_m:.2f}ms "
+                        f"({delta_pct:+.2f}% > +{max_regression_pct:.1f}% limit)"
+                    )
+
+    return {
+        "aot_vs_vm_limit": max_aot_vs_vm,
+        "aot_vs_vm": aot_vs_vm,
+        "regression_limit_pct": max_regression_pct,
+        "regressions": regressions,
+        "baseline_git_sha": (baseline.get("meta") or {}).get("git_sha") if baseline else None,
+        "status": "PASS" if not failures else "FAIL",
+        "failures": failures,
+    }
+
+
+def measure_languages(
+    quick: bool = False,
+    full_lev: bool = True,
+    verbose: bool = True,
+    pin_core: int | None = None,
+    enable_php_jit: bool = True,
+    rebuild_selfhost: bool = False,
+    baseline: dict | None = None,
+    max_aot_vs_vm: float = 1.10,
+    max_regression_pct: float = 5.0,
+) -> dict:
+    affinity = rss_measure.pin_process_affinity(pin_core)
     spid3r_bin = find_spid3r_bin()
-    selfhost_bin = ensure_selfhost_bin(spid3r_bin)
+    selfhost_bin = ensure_selfhost_bin(spid3r_bin, rebuild=rebuild_selfhost)
     rust_bin = ensure_rust_bench_bin()
     has_node = bool(shutil.which("node"))
-    has_php = bool(shutil.which("php"))
+    php_prefix, php_info = rss_measure.resolve_php_cli(enable_jit=enable_php_jit)
+    has_php = bool(php_prefix)
     has_python = bool(shutil.which("python") or sys.executable)
 
     lev_file = DATA_DIR / ("lev20.txt" if quick or not full_lev else "input.txt")
@@ -223,6 +313,7 @@ def measure_languages(quick: bool = False, full_lev: bool = True, verbose: bool 
         "os": platform.platform(),
         "cpu": _cpu_name(),
         "cores": os.cpu_count(),
+        "affinity": affinity,
         "protocol": (
             "1 discarded warmup round + interleaved rounds across all runtimes "
             "(external wall clock + Peak RSS + in-process WORK_NS high-res timer)"
@@ -233,8 +324,19 @@ def measure_languages(quick: bool = False, full_lev: bool = True, verbose: bool 
             "selfhost": f"spid3r-self {sp_ver}" if selfhost_bin else None,
             "rust": _tool_version(["rustc", "--version"]),
             "nodejs": _tool_version(["node", "-v"]),
-            "php": _tool_version(["php", "-r", "echo 'PHP ' . PHP_VERSION;"]),
+            "php": f"PHP {php_info['version']}" if php_info.get("version") else _tool_version(["php", "-r", "echo 'PHP ' . PHP_VERSION;"]),
             "python": f"Python {platform.python_version()}",
+        },
+        "runtime_flags": {
+            "spid3r_aot": "build --release",
+            "selfhost_aot": "spid3r-self build --release",
+            "spid3r_vm": "run --engine vm --jit=auto",
+            "spid3r_vm_off": "run --engine vm --jit=off",
+            "spid3r_tree": "run --engine tree",
+            "rust": "cargo build --release (-O3)",
+            "nodejs": "node (default V8)",
+            "php": php_info if has_php else {"available": False},
+            "python": f"{Path(sys.executable).name} (default)",
         },
     }
 
@@ -279,7 +381,7 @@ def measure_languages(quick: bool = False, full_lev: bool = True, verbose: bool 
             if has_node:
                 cmds["nodejs"] = ["node", str(BENCH / "nodejs" / "languages.js"), key] + args
             if has_php:
-                cmds["php"] = ["php", str(BENCH / "php" / "languages.php"), key] + args
+                cmds["php"] = php_prefix + [str(BENCH / "php" / "languages.php"), key] + args
             if has_python:
                 cmds["python"] = [sys.executable, str(BENCH / "python" / "languages.py"), key] + args
 
@@ -375,7 +477,7 @@ def measure_languages(quick: bool = False, full_lev: bool = True, verbose: bool 
                 except Exception:
                     pass
 
-    return {
+    out = {
         "schema": "spid3r.languages.bench/1",
         "meta": meta,
         "runtime_order": RUNTIME_ORDER,
@@ -384,24 +486,76 @@ def measure_languages(quick: bool = False, full_lev: bool = True, verbose: bool 
         "startup_summary_ms": startup_summary,
         "lev_variants_lev20": lev_diag,
     }
+    out["gates"] = evaluate_gates(
+        out,
+        baseline=baseline,
+        max_aot_vs_vm=max_aot_vs_vm,
+        max_regression_pct=max_regression_pct,
+    )
+    return out
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--quick", action="store_true", help="Run fast CI/smoke parameters (lev20, reduced rounds)")
     ap.add_argument("--lev20", action="store_true", help="Use lev20.txt instead of 88-word input.txt for levenshtein")
+    ap.add_argument("--pin-core", type=int, default=None, help="Pin CPU core affinity for reproducible runs")
+    ap.add_argument("--no-php-jit", action="store_true", help="Disable PHP OPcache+JIT (not recommended for fair comparison)")
+    ap.add_argument("--rebuild-selfhost", action="store_true", help="Force rebuild of target/release/spid3r-self")
+    ap.add_argument("--baseline", default=None, help="Prior languages-suite.json to check regressions against")
+    ap.add_argument("--max-regression-pct", type=float, default=5.0, help="Fail gate if median regresses more than N%%")
+    ap.add_argument("--max-aot-vs-vm", type=float, default=1.10, help="Fail gate if AOT median exceeds N * VM median")
+    ap.add_argument("--check-gates", action="store_true", help="Exit 1 if AOT-vs-VM or regression gates fail")
+    ap.add_argument("--in", dest="in_json", default=None, help="Evaluate gates on an existing JSON file without re-measuring")
     ap.add_argument("--out", default=str(OUT_JSON), help="Output JSON path")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args(argv)
 
-    data = measure_languages(quick=args.quick, full_lev=not args.lev20, verbose=not args.quiet)
-    out_p = Path(args.out)
-    if not out_p.is_absolute():
-        out_p = ROOT / out_p
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    out_p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
+    baseline = None
+    if args.baseline:
+        bp = Path(args.baseline)
+        if not bp.is_absolute():
+            bp = ROOT / bp
+        baseline = json.loads(bp.read_text(encoding="utf-8"))
+
+    if args.in_json:
+        in_p = Path(args.in_json)
+        if not in_p.is_absolute():
+            in_p = ROOT / in_p
+        data = json.loads(in_p.read_text(encoding="utf-8"))
+        data["gates"] = evaluate_gates(
+            data,
+            baseline=baseline,
+            max_aot_vs_vm=args.max_aot_vs_vm,
+            max_regression_pct=args.max_regression_pct,
+        )
+    else:
+        data = measure_languages(
+            quick=args.quick,
+            full_lev=not args.lev20,
+            verbose=not args.quiet,
+            pin_core=args.pin_core,
+            enable_php_jit=not args.no_php_jit,
+            rebuild_selfhost=args.rebuild_selfhost,
+            baseline=baseline,
+            max_aot_vs_vm=args.max_aot_vs_vm,
+            max_regression_pct=args.max_regression_pct,
+        )
+        out_p = Path(args.out)
+        if not out_p.is_absolute():
+            out_p = ROOT / out_p
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
+        if not args.quiet:
+            print(f"wrote {out_p.relative_to(ROOT) if out_p.is_relative_to(ROOT) else out_p}")
+
+    gates = data.get("gates") or {}
     if not args.quiet:
-        print(f"wrote {out_p.relative_to(ROOT) if out_p.is_relative_to(ROOT) else out_p}")
+        print(f"LANGUAGES GATES: {gates.get('status', 'UNKNOWN')} (AOT<= {gates.get('aot_vs_vm_limit')}x VM, reg<= {gates.get('regression_limit_pct')}%)")
+        for msg in gates.get("failures") or []:
+            print(f"  FAIL: {msg}")
+    if args.check_gates and gates.get("status") != "PASS":
+        return 1
     return 0
 
 

@@ -78,7 +78,16 @@ done
 # R9-8: Large-file streaming parity check (exercises multi-chunk 64 KiB
 # streaming flushes in `selfhost/lexer_json.matrix::emit_tokens_json`).
 LARGE_SRC="$OUT/large_stream_parity.matrix"
-python3 - "$LARGE_SRC" <<'PY' 2>/dev/null || python - "$LARGE_SRC" <<'PY'
+PY_CMD=""
+if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+  PY_CMD="python3"
+elif command -v python >/dev/null 2>&1 && python --version >/dev/null 2>&1; then
+  PY_CMD="python"
+else
+  echo "PARITY FAIL (R9-8 large-file streaming): neither python3 nor python found"
+  exit 1
+fi
+"$PY_CMD" - "$LARGE_SRC" <<'PY'
 import sys
 with open(sys.argv[1], "w", encoding="utf-8", newline="\n") as fh:
     fh.write("fn main() {\n")

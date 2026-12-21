@@ -447,16 +447,36 @@ fn chk_declared_or_narrowed_ty(st, name) {
 }
 
 fn chk_type_of_tag_ty(tag) {
-    if tag == "int" { return ["Int"]; }
-    if tag == "float" { return ["Float"]; }
-    if tag == "bool" { return ["Bool"]; }
-    if tag == "string" { return ["Str"]; }
-    if tag == "null" { return ["Null"]; }
-    if tag == "list" { return ["Coll", "list", null]; }
-    if tag == "map" { return ["Coll", "map", null]; }
-    if tag == "set" { return ["Coll", "set", null]; }
-    if tag == "bytes" { return ["Coll", "bytes", null]; }
-    if tag == "tuple" { return ["Coll", "tuple", null]; }
+    if tag == "int" {
+        return ["Int"];
+    }
+    if tag == "float" {
+        return ["Float"];
+    }
+    if tag == "bool" {
+        return ["Bool"];
+    }
+    if tag == "string" {
+        return ["Str"];
+    }
+    if tag == "null" {
+        return ["Null"];
+    }
+    if tag == "list" {
+        return ["Coll", "list", null];
+    }
+    if tag == "map" {
+        return ["Coll", "map", null];
+    }
+    if tag == "set" {
+        return ["Coll", "set", null];
+    }
+    if tag == "bytes" {
+        return ["Coll", "bytes", null];
+    }
+    if tag == "tuple" {
+        return ["Coll", "tuple", null];
+    }
     return null;
 }
 
@@ -470,7 +490,11 @@ fn chk_type_of_arg_ident(e) {
 }
 
 fn chk_index_key_ty(ot, it, sp) {
-    let needs_int = ot[0] == "Str" or (ot[0] == "Coll" and (ot[1] == "list" or ot[1] == "tuple" or ot[1] == "bytes" or ot[1] == "ring_buffer" or ot[1] == "fixed_array"));
+    let needs_int = ot[0] == "Str" or (
+        ot[0] == "Coll" and (
+            ot[1] == "list" or ot[1] == "tuple" or ot[1] == "bytes" or ot[1] == "ring_buffer" or ot[1] == "fixed_array"
+        )
+    );
     if needs_int {
         let can_be_int = false;
         if it[0] == "Any" or it[0] == "Int" {
@@ -483,7 +507,10 @@ fn chk_index_key_ty(ot, it, sp) {
             }
         }
         if not can_be_int {
-            mismatch(sp, "subscript of " + ty_name(ot) + " must be an int, got " + ty_name(it));
+            mismatch(
+                sp,
+                "subscript of " + ty_name(ot) + " must be an int, got " + ty_name(it)
+            );
         }
     }
     return;
@@ -1068,7 +1095,24 @@ fn implements_iface(st, cls, iface) {
 
 // -------------------------------------------------------------- Ty resolve
 
-fn resolve_single_type(st, t) {
+let CHK_LOOP_LABELS = [];
+let CHK_TYPE_ALIASES = map();
+
+fn resolve_single_type_depth(st, t, depth) {
+    if depth <= 16 and t[4].len() == 0 and CHK_TYPE_ALIASES.has(t[1]) {
+        let entry = CHK_TYPE_ALIASES[t[1]];
+        let params = entry[0];
+        let target = entry[1];
+        let expanded = target;
+        if params.len() > 0 and t[2] != null {
+            expanded = chk_subst_type_expr(target, params, [t[2]]);
+        }
+        let res = resolve_type_depth(st, expanded, depth + 1);
+        if t[3] and res[0] != "Nullable" {
+            return ["Nullable", res];
+        }
+        return res;
+    }
     let lower = lower_name(t[1]);
     let base = null;
     if lower == "any" {
@@ -1090,7 +1134,7 @@ fn resolve_single_type(st, t) {
     } else if in_list(COLL_TYPES, lower) {
         let elem = null;
         if t[2] != null {
-            elem = resolve_type(st, t[2]);
+            elem = resolve_type_depth(st, t[2], depth + 1);
         }
         base = ["Coll", lower, elem];
     } else if classes_of(st).has(t[1]) {
@@ -1106,16 +1150,83 @@ fn resolve_single_type(st, t) {
     return base;
 }
 
-fn resolve_type(st, t) {
-    let first = resolve_single_type(st, t);
+fn resolve_type_depth(st, t, depth) {
+    let first = resolve_single_type_depth(st, t, depth);
     if t[4].len() == 0 {
         return first;
     }
     let members = [first];
     for u in t[4] {
-        members.push(resolve_single_type(st, u));
+        members.push(resolve_single_type_depth(st, u, depth));
     }
     return ["Union", members];
+}
+
+fn resolve_type(st, t) {
+    return resolve_type_depth(st, t, 0);
+}
+
+fn chk_subst_type_expr(te, params, args) {
+    if te[2] == null and te[4].len() == 0 {
+        let i = 0;
+        while i < params.len() {
+            if params[i] == te[1] and i < args.len() {
+                let a = args[i];
+                let nu = te[3] or a[3];
+                return n_type(a[1], a[2], nu, a[4], a[5]);
+            }
+            i += 1;
+        }
+    }
+    let new_arg = null;
+    if te[2] != null {
+        new_arg = chk_subst_type_expr(te[2], params, args);
+    }
+    let new_union = [];
+    for u in te[4] {
+        new_union.push(chk_subst_type_expr(u, params, args));
+    }
+    return n_type(te[1], new_arg, te[3], new_union, te[5]);
+}
+
+fn chk_type_alias_cycles(st, t, visiting, sp) {
+    if in_list(visiting, t[1]) {
+        chk_err(st, sp, "cyclic type alias '" + t[1] + "'");
+    }
+    if CHK_TYPE_ALIASES.has(t[1]) {
+        let target = CHK_TYPE_ALIASES[t[1]][1];
+        visiting.push(t[1]);
+        chk_type_alias_cycles(st, target, visiting, sp);
+        visiting.pop();
+    }
+    if t[2] != null {
+        chk_type_alias_cycles(st, t[2], visiting, sp);
+    }
+    for u in t[4] {
+        chk_type_alias_cycles(st, u, visiting, sp);
+    }
+}
+
+fn chk_register_derive_methods(methods, derives, sp) {
+    for d in derives {
+        if d == "Eq" {
+            for mn in ["__eq__", "__ne__"] {
+                if not methods.has(mn) {
+                    methods[mn] = ["MI", "public", [null, null], ["self", "other"], n_type("bool", null, false, [], sp), 2];
+                }
+            }
+        } else if d == "Display" {
+            for mn in ["__str__", "to_string"] {
+                if not methods.has(mn) {
+                    methods[mn] = ["MI", "public", [null], ["self"], n_type("string", null, false, [], sp), 1];
+                }
+            }
+        } else if d == "Json" {
+            if not methods.has("to_json") {
+                methods["to_json"] = ["MI", "public", [null], ["self"], n_type("string", null, false, [], sp), 1];
+            }
+        }
+    }
 }
 
 fn lower_name(s) {
@@ -1212,6 +1323,12 @@ public fn sem_load_module_info(resolved) {
                 names.push([s[2], false]);
             } else {
                 unexported.push([s[2], mod_display, "interface"]);
+            }
+        } else if tag == "TypeAlias" {
+            if s[1] == "public" {
+                names.push([s[2], false]);
+            } else {
+                unexported.push([s[2], mod_display, "type"]);
             }
         } else if tag == "Enum" {
             let self_named = false;
@@ -1481,6 +1598,9 @@ fn chk_build_class_info(s) {
         }
         methods[mname] = ["MI", m[1], raw_params, pnames, m[6], m[5].len() - count_defaults(m[5])];
     }
+    if s.len() > 11 {
+        chk_register_derive_methods(methods, s[11], s[10]);
+    }
     return ["CI", s[5], s[6], fields, methods, s[3], s[4]];
 }
 
@@ -1566,6 +1686,18 @@ fn import_module_decls(st, path, alias, source_file, selections, seen, sp, impor
                     }
                 }
             }
+        } else if tag == "TypeAlias" and import_types {
+            let name = s[2];
+            if not seen.has(name) and not CHK_TYPE_ALIASES.has(name) {
+                CHK_TYPE_ALIASES[name] = [s[3], s[4]];
+            }
+            if selections != null {
+                for pair in selections {
+                    if pair[0] == name and pair[1] != name and not seen.has(pair[1]) and not CHK_TYPE_ALIASES.has(pair[1]) {
+                        CHK_TYPE_ALIASES[pair[1]] = [s[3], s[4]];
+                    }
+                }
+            }
         } else if tag == "Enum" {
             let name = s[2];
             if seen.has(name) or st[14].has(name) {
@@ -1619,6 +1751,8 @@ fn count_defaults(params) {
 // ---------------------------------------------------------------- the check
 
 public fn check_program(st, prog) {
+    CHK_LOOP_LABELS = [];
+    CHK_TYPE_ALIASES = map();
     let stmts = prog[0];
     // pass 1: collect top-level names
     let seen = map();
@@ -1653,7 +1787,13 @@ public fn check_program(st, prog) {
                     st,
                     s[2],
                     s[4],
-                    [true, null, null, false, "local", false, null]
+                    [true,
+                    null,
+                    null,
+                    false,
+                    "local",
+                    false,
+                    null]
                 );
                 st[12][s[2]] = 1;
             }
@@ -1725,6 +1865,12 @@ public fn check_program(st, prog) {
                 chk_err(st, s[5], "interface '" + s[2] + "' is declared twice");
             }
             seen[s[2]] = 1;
+        } else if tag == "TypeAlias" {
+            if seen.has(s[2]) {
+                chk_err(st, s[5], "'" + s[2] + "' is declared twice");
+            }
+            seen[s[2]] = 1;
+            CHK_TYPE_ALIASES[s[2]] = [s[3], s[4]];
         } else if tag == "Let" or tag == "Const" {
             if s[2] != "_" {
                 if not seen.has(s[2]) {
@@ -1745,9 +1891,22 @@ public fn check_program(st, prog) {
                 selections = parse_import_selections(alias);
             }
             let import_types = alias == null or selections != null;
-            import_module_decls(st, s[1], s[2], st[11], selections, seen, s[3], import_types);
+            import_module_decls(
+                st,
+                s[1],
+                s[2],
+                st[11],
+                selections,
+                seen,
+                s[3],
+                import_types
+            );
         }
     }
+    // Built-in `Iterator` protocol interface (`fn next(self) -> option`).
+    let builtin_it = map();
+    builtin_it["next"] = [1, n_type("option", null, false, [], [0, 0, 0])];
+    interfaces_of(st)["Iterator"] = builtin_it;
     // interface registry + the self-rule
     for s in stmts {
         if s[0] == "Interface" {
@@ -1824,6 +1983,9 @@ public fn check_program(st, prog) {
                         }
                     }
                 }
+            }
+            if s.len() > 11 {
+                chk_register_derive_methods(methods, s[11], s[10]);
             }
             if s[5] != null {
                 let parent = s[5];
@@ -2036,13 +2198,10 @@ public fn check_program(st, prog) {
             }
         }
     }
-    // main
-    if st[10] and not funcs_of(st).has("main") {
-        throw ["a runnable program needs fn main()", -1, -1, -1];
-    }
     // pass 2: walk bodies
+    let has_main = funcs_of(st).has("main");
     for s in stmts {
-        if st[10] {
+        if st[10] and has_main {
             if s[0] == "ExprStmt" and s[1][0] == "Call" and s[1][1][0] == "Ident" and s[1][1][1] == "main" {
                 chk_warn(
                     st,
@@ -2097,18 +2256,134 @@ fn parse_import_selections(alias) {
     return out;
 }
 
-fn declare_pattern(st, p) {
+let DEFER_DEPTH = 0;
+
+fn collect_pattern_bindings(p, out) {
     let tag = p[0];
-    if tag == "Wild" or tag == "PatLit" {
+    if tag == "Wild" or tag == "PatLit" or tag == "PatRange" {
         return;
     }
     if tag == "Bind" {
+        if p[1] != "_" {
+            out.push([p[1], [0, 0, 0]]);
+        }
+        return;
+    }
+    if tag == "PatVariant" {
+        for a in p[2] {
+            collect_pattern_bindings(a, out);
+        }
+        return;
+    }
+    if tag == "PatList" {
+        for e in p[1] {
+            collect_pattern_bindings(e, out);
+        }
+        if p[2] != null and p[2] != "_" {
+            out.push([p[2], p[3]]);
+        }
+        return;
+    }
+    if tag == "PatMap" {
+        for ent in p[1] {
+            collect_pattern_bindings(ent[1], out);
+        }
+        return;
+    }
+    if tag == "PatAt" {
+        if p[1] != "_" {
+            out.push([p[1], p[3]]);
+        }
+        collect_pattern_bindings(p[2], out);
+        return;
+    }
+    if tag == "PatOr" {
+        if p[1].len() > 0 {
+            collect_pattern_bindings(p[1][0], out);
+        }
+        return;
+    }
+}
+
+fn sorted_unique_bind_names(p) {
+    let bs = [];
+    collect_pattern_bindings(p, bs);
+    let m = map();
+    let names = [];
+    for pair in bs {
+        if not m.has(pair[0]) {
+            m[pair[0]] = true;
+            names.push(pair[0]);
+        }
+    }
+    names.sort();
+    return names;
+}
+
+fn validate_pattern_only(st, p) {
+    let tag = p[0];
+    if tag == "Wild" or tag == "Bind" or tag == "PatLit" {
+        return;
+    }
+    if tag == "PatRange" {
+        check_expr(st, p[1]);
+        check_expr(st, p[2]);
+        return;
+    }
+    if tag == "PatVariant" {
+        if not st[15].has(p[1]) and not known(st, p[1]) {
+            chk_err(st, p[3], "unknown enum variant '" + p[1] + "' in a match pattern");
+        }
+        for a in p[2] {
+            validate_pattern_only(st, a);
+        }
+        return;
+    }
+    if tag == "PatList" {
+        for e in p[1] {
+            validate_pattern_only(st, e);
+        }
+        return;
+    }
+    if tag == "PatMap" {
+        for ent in p[1] {
+            validate_pattern_only(st, ent[1]);
+        }
+        return;
+    }
+    if tag == "PatAt" {
+        validate_pattern_only(st, p[2]);
+        return;
+    }
+    if tag == "PatOr" {
+        let alts = p[1];
+        for a in alts {
+            validate_pattern_only(st, a);
+        }
+        if alts.len() > 1 {
+            let first_names = sorted_unique_bind_names(alts[0]).join(",");
+            let ai = 1;
+            while ai < alts.len() {
+                let anames = sorted_unique_bind_names(alts[ai]).join(",");
+                if anames != first_names {
+                    chk_err(st, p[2], "or-pattern alternatives must bind the same names");
+                }
+                ai += 1;
+            }
+        }
+        return;
+    }
+}
+
+fn declare_pattern(st, p) {
+    validate_pattern_only(st, p);
+    let bs = [];
+    collect_pattern_bindings(p, bs);
+    for pair in bs {
         declare(
             st,
-            p[1],
-            [0,
-            0,
-            0],
+            pair[0],
+            pair[1],
             [false,
             null,
             null,
@@ -2117,15 +2392,60 @@ fn declare_pattern(st, p) {
             false,
             null]
         );
-        return;
     }
-    // PatVariant
-    if not st[15].has(p[1]) and not known(st, p[1]) {
-        chk_err(st, p[3], "unknown enum variant '" + p[1] + "' in a match pattern");
+}
+
+fn pat_is_catchall(p) {
+    let tag = p[0];
+    if tag == "Wild" or tag == "Bind" {
+        return true;
     }
-    for a in p[2] {
-        declare_pattern(st, a);
+    if tag == "PatAt" {
+        return pat_is_catchall(p[2]);
     }
+    if tag == "PatOr" {
+        for a in p[1] {
+            if pat_is_catchall(a) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn collect_covered_variants(st, p, box_owner, covered) {
+    let tag = p[0];
+    if tag == "Wild" or tag == "Bind" {
+        return true;
+    }
+    if tag == "PatAt" {
+        return collect_covered_variants(st, p[2], box_owner, covered);
+    }
+    if tag == "PatOr" {
+        for a in p[1] {
+            if not collect_covered_variants(st, a, box_owner, covered) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if tag == "PatVariant" {
+        let name = p[1];
+        if not st[15].has(name) {
+            return false;
+        }
+        let e = st[15][name];
+        if box_owner[0] == null {
+            box_owner[0] = e;
+        } else if box_owner[0] != e {
+            return false;
+        }
+        if not in_list(covered, name) {
+            covered.push(name);
+        }
+        return true;
+    }
+    return false;
 }
 
 fn chk_pattern_key(p) {
@@ -2164,6 +2484,47 @@ fn chk_pattern_key(p) {
         }
         return "V:" + p[1] + "(" + parts.join(",") + ")";
     }
+    if tag == "PatList" {
+        let parts = [];
+        for e in p[1] {
+            let k = chk_pattern_key(e);
+            if k == null {
+                return null;
+            }
+            parts.push(k);
+        }
+        let r = "";
+        if p[2] != null {
+            r = ",...";
+        }
+        return "L:[" + parts.join(",") + r + "]";
+    }
+    if tag == "PatMap" {
+        let parts = [];
+        for ent in p[1] {
+            let k = chk_pattern_key(ent[1]);
+            if k == null {
+                return null;
+            }
+            parts.push(ent[0] + ":" + k);
+        }
+        parts.sort();
+        return "M:{" + parts.join(",") + "}";
+    }
+    if tag == "PatAt" {
+        return chk_pattern_key(p[2]);
+    }
+    if tag == "PatOr" {
+        let parts = [];
+        for a in p[1] {
+            let k = chk_pattern_key(a);
+            if k == null {
+                return null;
+            }
+            parts.push(k);
+        }
+        return "O:(" + parts.join("|") + ")";
+    }
     return null;
 }
 
@@ -2181,8 +2542,7 @@ fn chk_unreachable_match_arms(st, arms) {
             continue;
         }
         if arm[2] == null {
-            let ptag = arm[1][0];
-            if ptag == "Wild" or ptag == "Bind" {
+            if pat_is_catchall(arm[1]) {
                 seen_catchall = true;
             } else {
                 let key = chk_pattern_key(arm[1]);
@@ -2204,25 +2564,19 @@ fn chk_unreachable_match_arms(st, arms) {
 }
 
 fn check_exhaustive(st, arms, span) {
-    let owner = null;
+    for arm in arms {
+        if pat_is_catchall(arm[1]) {
+            return;
+        }
+    }
+    let box_owner = [null];
     let covered = [];
     for arm in arms {
-        let tag = arm[1][0];
-        if tag == "Wild" or tag == "Bind" or tag == "PatLit" {
+        if not collect_covered_variants(st, arm[1], box_owner, covered) {
             return;
         }
-        let name = arm[1][1];
-        if not st[15].has(name) {
-            return;
-        }
-        let e = st[15][name];
-        if owner == null {
-            owner = e;
-        } else if owner != e {
-            return;
-        }
-        covered.push(name);
     }
+    let owner = box_owner[0];
     if owner == null {
         return;
     }
@@ -2345,10 +2699,27 @@ fn check_stmts(st, stmts) {
 fn check_stmt(st, s) {
     let tag = s[0];
     if tag == "Yield" {
+        if DEFER_DEPTH > 0 {
+            chk_err(st, s[2], "cannot use 'yield' inside a defer statement");
+        }
         if st[7] {
             chk_err(st, s[2], "fn main cannot be a generator");
         }
         check_expr(st, s[1]);
+        return;
+    }
+    if tag == "Defer" {
+        DEFER_DEPTH += 1;
+        let d_err = null;
+        try {
+            check_stmt(st, s[1]);
+        } catch (de) {
+            d_err = de;
+        }
+        DEFER_DEPTH -= 1;
+        if d_err != null {
+            throw d_err;
+        }
         return;
     }
     if tag == "Enum" {
@@ -2359,6 +2730,11 @@ fn check_stmt(st, s) {
         for n in s[2] {
             declare(st, n, s[4], [false, null, null, false, "local", false, null]);
         }
+        return;
+    }
+    if tag == "LetPat" {
+        check_expr(st, s[3]);
+        declare_pattern(st, s[2]);
         return;
     }
     if tag == "Import" {
@@ -2470,11 +2846,35 @@ fn check_stmt(st, s) {
         }
         return;
     }
+    if tag == "TypeAlias" {
+        let visiting = [s[2]];
+        chk_type_alias_cycles(st, s[4], visiting, s[5]);
+        st[16].push(s[3]);
+        let ta_err = null;
+        try {
+            check_type_expr(st, s[4]);
+        } catch (te) {
+            ta_err = te;
+        }
+        let _ta_pop = st[16].pop();
+        if ta_err != null {
+            throw ta_err;
+        }
+        return;
+    }
     if tag == "While" {
         check_expr(st, s[1]);
+        let lbl = null;
+        if s.len() > 4 {
+            lbl = s[4];
+            if in_list(CHK_LOOP_LABELS, lbl) {
+                chk_err(st, s[3], "duplicate loop label '" + lbl + "'");
+            }
+        }
         let before_uninit = chk_snapshot_uninit(st);
         let guards = chk_extract_null_guards(st, s[1]);
         st[4] += 1;
+        CHK_LOOP_LABELS.push(lbl);
         st[21].push(guards[0]);
         let had = false;
         try {
@@ -2482,11 +2882,13 @@ fn check_stmt(st, s) {
         } catch (e) {
             had = true;
             st[21].pop();
+            CHK_LOOP_LABELS.pop();
             st[4] -= 1;
             throw e;
         }
         if not had {
             st[21].pop();
+            CHK_LOOP_LABELS.pop();
             st[4] -= 1;
         }
         chk_restore_uninit(st, before_uninit);
@@ -2494,6 +2896,13 @@ fn check_stmt(st, s) {
     }
     if tag == "ForIn" {
         check_expr(st, s[3]);
+        let lbl = null;
+        if s.len() > 6 {
+            lbl = s[6];
+            if in_list(CHK_LOOP_LABELS, lbl) {
+                chk_err(st, s[5], "duplicate loop label '" + lbl + "'");
+            }
+        }
         let it = chk_type_of(st, s[3]);
         let it_tag = it[0];
         if it_tag == "Int" or it_tag == "Float" or it_tag == "Bool" or it_tag == "Null" or it_tag == "Fn" {
@@ -2533,16 +2942,19 @@ fn check_stmt(st, s) {
         }
         let before_uninit = chk_snapshot_uninit(st);
         st[4] += 1;
+        CHK_LOOP_LABELS.push(lbl);
         let had = false;
         try {
             check_stmts(st, s[4][1]);
         } catch (e) {
             had = true;
+            CHK_LOOP_LABELS.pop();
             st[4] -= 1;
             pop_scope(st);
             throw e;
         }
         if not had {
+            CHK_LOOP_LABELS.pop();
             st[4] -= 1;
             pop_scope(st);
         }
@@ -2550,6 +2962,13 @@ fn check_stmt(st, s) {
         return;
     }
     if tag == "ForC" {
+        let lbl = null;
+        if s.len() > 6 {
+            lbl = s[6];
+            if in_list(CHK_LOOP_LABELS, lbl) {
+                chk_err(st, s[5], "duplicate loop label '" + lbl + "'");
+            }
+        }
         push_scope(st);
         let init = s[1];
         if init[0] == "Let" {
@@ -2590,16 +3009,19 @@ fn check_stmt(st, s) {
         check_expr(st, s[3]);
         let before_uninit = chk_snapshot_uninit(st);
         st[4] += 1;
+        CHK_LOOP_LABELS.push(lbl);
         let had = false;
         try {
             check_stmts(st, s[4][1]);
         } catch (e) {
             had = true;
+            CHK_LOOP_LABELS.pop();
             st[4] -= 1;
             pop_scope(st);
             throw e;
         }
         if not had {
+            CHK_LOOP_LABELS.pop();
             st[4] -= 1;
             pop_scope(st);
         }
@@ -2607,6 +3029,9 @@ fn check_stmt(st, s) {
         return;
     }
     if tag == "Return" {
+        if DEFER_DEPTH > 0 {
+            chk_err(st, s[2], "cannot use 'return' inside a defer statement");
+        }
         if st[5] == 0 {
             chk_err(st, s[2], "return outside a function");
         }
@@ -2633,14 +3058,26 @@ fn check_stmt(st, s) {
         return;
     }
     if tag == "Break" {
+        if DEFER_DEPTH > 0 {
+            chk_err(st, s[1], "cannot use 'break' inside a defer statement");
+        }
         if st[4] == 0 {
             chk_err(st, s[1], "break outside a loop");
+        }
+        if s.len() > 2 and not in_list(CHK_LOOP_LABELS, s[2]) {
+            chk_err(st, s[1], "unknown loop label '" + s[2] + "'");
         }
         return;
     }
     if tag == "Continue" {
+        if DEFER_DEPTH > 0 {
+            chk_err(st, s[1], "cannot use 'continue' inside a defer statement");
+        }
         if st[4] == 0 {
             chk_err(st, s[1], "continue outside a loop");
+        }
+        if s.len() > 2 and not in_list(CHK_LOOP_LABELS, s[2]) {
+            chk_err(st, s[1], "unknown loop label '" + s[2] + "'");
         }
         return;
     }
@@ -2700,6 +3137,22 @@ fn check_stmt(st, s) {
 }
 
 fn stmt_span(s) {
+    let tag = s[0];
+    if tag == "Class" and s.len() > 11 {
+        return s[10];
+    }
+    if tag == "Enum" and s.len() > 5 {
+        return s[4];
+    }
+    if tag == "While" and s.len() > 4 {
+        return s[3];
+    }
+    if (tag == "ForIn" or tag == "ForC") and s.len() > 6 {
+        return s[5];
+    }
+    if (tag == "Break" or tag == "Continue") and s.len() > 2 {
+        return s[1];
+    }
     return s[s.len() - 1];
 }
 
@@ -2868,6 +3321,9 @@ fn chk_expr_contains_yield(e) {
             }
         }
         return false;
+    }
+    if tag == "TryExpr" {
+        return chk_expr_contains_yield(e[1]) or chk_expr_contains_yield(e[3]);
     }
     return false;
 }
@@ -3147,7 +3603,11 @@ fn check_fn_stmt(st, s) {
     let was_async = st[6];
     st[6] = f[2];
     let was_loop_depth = st[4];
+    let was_defer_depth = DEFER_DEPTH;
+    let was_loop_labels = CHK_LOOP_LABELS;
     st[4] = 0;
+    DEFER_DEPTH = 0;
+    CHK_LOOP_LABELS = [];
     st[24].push(st[3].len());
     push_scope(st);
     let names = map();
@@ -3200,6 +3660,8 @@ fn check_fn_stmt(st, s) {
         let _fb = st[24].pop();
         st[6] = was_async;
         st[4] = was_loop_depth;
+        DEFER_DEPTH = was_defer_depth;
+        CHK_LOOP_LABELS = was_loop_labels;
         st[5] -= 1;
         let _popped = st[16].pop();
         throw e;
@@ -3210,6 +3672,8 @@ fn check_fn_stmt(st, s) {
     let _fb2 = st[24].pop();
     st[6] = was_async;
     st[4] = was_loop_depth;
+    DEFER_DEPTH = was_defer_depth;
+    CHK_LOOP_LABELS = was_loop_labels;
     st[5] -= 1;
     let _popped = st[16].pop();
     if not f[3] {
@@ -3266,7 +3730,11 @@ fn check_class_stmt(st, s) {
         let was_async = st[6];
         st[6] = m[2];
         let was_loop_depth = st[4];
+        let was_defer_depth = DEFER_DEPTH;
+        let was_loop_labels = CHK_LOOP_LABELS;
         st[4] = 0;
+        DEFER_DEPTH = 0;
+        CHK_LOOP_LABELS = [];
         st[24].push(st[3].len());
         push_scope(st);
         let is_ctor = m[4] == "new";
@@ -3363,6 +3831,8 @@ fn check_class_stmt(st, s) {
             let _p = st[16].pop();
             st[6] = was_async;
             st[4] = was_loop_depth;
+            DEFER_DEPTH = was_defer_depth;
+            CHK_LOOP_LABELS = was_loop_labels;
             st[5] -= 1;
             throw e;
         }
@@ -3372,6 +3842,8 @@ fn check_class_stmt(st, s) {
         let _p = st[16].pop();
         st[6] = was_async;
         st[4] = was_loop_depth;
+        DEFER_DEPTH = was_defer_depth;
+        CHK_LOOP_LABELS = was_loop_labels;
         st[5] -= 1;
         if not is_ctor {
             let mname = "<method>";
@@ -3402,33 +3874,59 @@ fn chk_mark_initialized(st, name) {
 }
 
 fn chk_snapshot_uninit(st) {
-    let out = [];
-    for sc in st[3] {
-        let m = map();
+    let scopes = st[3];
+    let n = scopes.len();
+    let out = null;
+    let i = 0;
+    while i < n {
+        let sc = scopes[i];
+        let m = null;
         for k in sc {
             let v = sc[k];
             if v.len() > 8 and v[8] {
+                if m == null {
+                    m = map();
+                }
                 m[k] = true;
             }
         }
-        out.push(m);
+        if m != null {
+            if out == null {
+                out = [];
+                let j = 0;
+                while j < i {
+                    out.push(null);
+                    j += 1;
+                }
+            }
+            out.push(m);
+        } else if out != null {
+            out.push(null);
+        }
+        i += 1;
     }
     return out;
 }
 
 fn chk_restore_uninit(st, snap) {
+    if snap == null {
+        return;
+    }
+    let scopes = st[3];
     let n = snap.len();
-    if st[3].len() < n {
-        n = st[3].len();
+    if scopes.len() < n {
+        n = scopes.len();
     }
     let i = 0;
     while i < n {
-        let sc = st[3][i];
         let sm = snap[i];
-        for k in sc {
-            let v = sc[k];
-            if v.len() > 8 {
-                v[8] = sm.has(k);
+        if sm != null {
+            let sc = scopes[i];
+            for k in sc {
+                let v = sc[k];
+                if v.len() > 8 {
+                    v[8] = sm.has(k);
+                }
             }
         }
         i += 1;
@@ -3440,28 +3938,34 @@ fn chk_merge_uninit_branches(st, before, branches) {
         chk_restore_uninit(st, before);
         return;
     }
+    if before == null {
+        return;
+    }
+    let scopes = st[3];
     let n = before.len();
-    if st[3].len() < n {
-        n = st[3].len();
+    if scopes.len() < n {
+        n = scopes.len();
     }
     let i = 0;
     while i < n {
-        let sc = st[3][i];
         let bm = before[i];
-        for k in sc {
-            let v = sc[k];
-            if v.len() > 8 {
-                if not bm.has(k) {
-                    v[8] = false;
-                } else {
-                    let any_uninit = false;
-                    for br in branches {
-                        if i < br.len() and br[i].has(k) {
-                            any_uninit = true;
-                            break;
+        if bm != null {
+            let sc = scopes[i];
+            for k in sc {
+                let v = sc[k];
+                if v.len() > 8 {
+                    if not bm.has(k) {
+                        v[8] = false;
+                    } else {
+                        let any_uninit = false;
+                        for br in branches {
+                            if br != null and i < br.len() and br[i] != null and br[i].has(k) {
+                                any_uninit = true;
+                                break;
+                            }
                         }
+                        v[8] = any_uninit;
                     }
-                    v[8] = any_uninit;
                 }
             }
         }
@@ -3544,7 +4048,20 @@ fn check_let(st, s, is_const) {
     }
     if not pre_rec {
         let uninit = (not is_const) and s[4] == null and s[3] != null and (not chk_ret_allows_implicit_null(s[3]));
-        declare(st, s[2], s[5], [is_const, cls, tyo, false, "local", false, null, s[5], uninit]);
+        declare(
+            st,
+            s[2],
+            s[5],
+            [is_const,
+            cls,
+            tyo,
+            false,
+            "local",
+            false,
+            null,
+            s[5],
+            uninit]
+        );
     }
     if s[4] != null {
         let vt = chk_type_of(st, s[4]);
@@ -3662,6 +4179,9 @@ fn check_type_name(st, name, sp) {
         return;
     }
     if st[14].has(name) {
+        return;
+    }
+    if CHK_TYPE_ALIASES.has(name) {
         return;
     }
     for level in st[16] {
@@ -4004,6 +4524,35 @@ fn check_expr(st, e) {
         check_expr(st, e[2]);
         return;
     }
+    if tag == "TryExpr" {
+        check_expr(st, e[1]);
+        push_scope(st);
+        if e[2] != null {
+            declare(
+                st,
+                e[2],
+                e[4],
+                [false,
+                null,
+                null,
+                false,
+                "local",
+                false,
+                null]
+            );
+        }
+        let te_err = null;
+        try {
+            check_expr(st, e[3]);
+        } catch (ex) {
+            te_err = ex;
+        }
+        pop_scope(st);
+        if te_err != null {
+            throw te_err;
+        }
+        return;
+    }
     if tag == "Int" or tag == "Float" or tag == "Str" or tag == "Bool" or tag == "Null" {
         return;
     }
@@ -4022,7 +4571,11 @@ fn check_expr(st, e) {
                 if lv[2] != null {
                     tn = ty_name(lv[2]);
                 }
-                chk_err(st, e[2], "variable '" + name + "' (declared as " + tn + ") is used before being initialized");
+                chk_err(
+                    st,
+                    e[2],
+                    "variable '" + name + "' (declared as " + tn + ") is used before being initialized"
+                );
             }
             mark_used(st, name);
             return;
@@ -4041,7 +4594,11 @@ fn check_expr(st, e) {
         let was_async = st[6];
         st[6] = f[2];
         let was_loop_depth = st[4];
+        let was_defer_depth = DEFER_DEPTH;
+        let was_loop_labels = CHK_LOOP_LABELS;
         st[4] = 0;
+        DEFER_DEPTH = 0;
+        CHK_LOOP_LABELS = [];
         st[24].push(st[3].len());
         push_scope(st);
         st[16].push(f[7]);
@@ -4088,6 +4645,8 @@ fn check_expr(st, e) {
             let _ftp = st[16].pop();
             st[6] = was_async;
             st[4] = was_loop_depth;
+            DEFER_DEPTH = was_defer_depth;
+            CHK_LOOP_LABELS = was_loop_labels;
             st[5] -= 1;
             throw ex;
         }
@@ -4097,6 +4656,8 @@ fn check_expr(st, e) {
         let _ftp2 = st[16].pop();
         st[6] = was_async;
         st[4] = was_loop_depth;
+        DEFER_DEPTH = was_defer_depth;
+        CHK_LOOP_LABELS = was_loop_labels;
         st[5] -= 1;
         let cname = "<closure>";
         if f[4] != null {
@@ -4217,7 +4778,11 @@ fn check_assign(st, e) {
                 if v[2] != null {
                     tn = ty_name(v[2]);
                 }
-                chk_err(st, sp, "variable '" + name + "' (declared as " + tn + ") is used before being initialized");
+                chk_err(
+                    st,
+                    sp,
+                    "variable '" + name + "' (declared as " + tn + ") is used before being initialized"
+                );
             }
             check_expr(st, value);
             let got = chk_type_of(st, value);
@@ -4715,6 +5280,9 @@ fn chk_type_of(st, e) {
             chk_type_of(st, e[2])
         );
     }
+    if tag == "TryExpr" {
+        return common_type(chk_type_of(st, e[1]), chk_type_of(st, e[3]));
+    }
     if tag == "Ident" {
         let name = e[1];
         if name == "self" {
@@ -4886,7 +5454,9 @@ fn chk_type_of(st, e) {
                 } else {
                     cur_ty = ["Any"];
                 }
-            } else if cur_ty[0] == "Coll" and (cur_ty[1] == "list" or cur_ty[1] == "vector") and (mname == "sort" or mname == "sort_by" or mname == "reverse") {
+            } else if cur_ty[0] == "Coll" and (cur_ty[1] == "list" or cur_ty[1] == "vector") and (
+                mname == "sort" or mname == "sort_by" or mname == "reverse"
+            ) {
                 cur_ty = ["Null"];
             } else if mname == "len" or mname == "byte_len" {
                 cur_ty = ["Int"];

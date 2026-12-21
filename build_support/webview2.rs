@@ -15,8 +15,9 @@
 //! `tests/artifact_hardening.rs`, so the decision logic under test is exactly
 //! the logic the build runs.
 
+#[allow(dead_code)]
 #[path = "../src/pkg/sha256.rs"]
-mod sha256;
+pub mod sha256;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

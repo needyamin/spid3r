@@ -627,6 +627,52 @@ fn hover_on_a_keyword_yields_nothing() {
 }
 
 #[test]
+fn hover_shows_type_alias_definition_and_usage() {
+    let mut s = Session::start();
+    let src = "/// A generic pair list.\ntype Alias<T> = list<T>;\nfn use_it(xs: Alias<int>) -> int {\n  return xs.len();\n}\n";
+    s.open(URI, src);
+    // Declaration: `Alias` at line 1, char 5.
+    let r1 = s.request(
+        "textDocument/hover",
+        &format!(
+            "{{\"textDocument\":{{\"uri\":\"{}\"}},\"position\":{{\"line\":1,\"character\":5}}}}",
+            URI
+        ),
+    );
+    let v1 = r1
+        .get("contents")
+        .and_then(|c| c.get("value"))
+        .and_then(|v| v.as_str())
+        .expect("markdown hover on type alias decl");
+    assert!(
+        v1.contains("type Alias<T> = list<T>"),
+        "unexpected decl hover: {v1}"
+    );
+    assert!(
+        v1.contains("A generic pair list"),
+        "missing doc comment: {v1}"
+    );
+    // Usage: `Alias` at line 2, char 14.
+    let r2 = s.request(
+        "textDocument/hover",
+        &format!(
+            "{{\"textDocument\":{{\"uri\":\"{}\"}},\"position\":{{\"line\":2,\"character\":14}}}}",
+            URI
+        ),
+    );
+    let v2 = r2
+        .get("contents")
+        .and_then(|c| c.get("value"))
+        .and_then(|v| v.as_str())
+        .expect("markdown hover on type alias usage");
+    assert!(
+        v2.contains("type Alias<T> = list<T>"),
+        "unexpected usage hover: {v2}"
+    );
+    s.finish();
+}
+
+#[test]
 fn definition_jumps_to_the_declaration() {
     let mut s = Session::start();
     s.open(URI, TWO_FUNCS);

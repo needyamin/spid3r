@@ -148,7 +148,10 @@ fn every_statement_form_parses() {
             Stmt::Try { .. } => "try",
             Stmt::Throw { .. } => "throw",
             Stmt::Enum(_) => "enum",
+            Stmt::TypeAlias(_) => "type-alias",
             Stmt::LetTuple { .. } => "let-tuple",
+            Stmt::LetPat { .. } => "let-pat",
+            Stmt::Defer { .. } => "defer",
         })
         .collect();
     for f in [

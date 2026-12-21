@@ -363,6 +363,14 @@ impl<'a> Lexer<'a> {
         {
             return self.lex_raw_string(line, col, start_pos);
         }
+        if c == b'h'
+            && self.peek_at(1) == Some(b't')
+            && self.peek_at(2) == Some(b'm')
+            && self.peek_at(3) == Some(b'l')
+            && self.peek_at(4) == Some(b'"')
+        {
+            return self.lex_html_template(line, col, start_pos);
+        }
         if c.is_ascii_alphabetic() || c == b'_' {
             let s = self.lex_ident();
             let kind = match Keyword::from_ident(&s) {
@@ -375,7 +383,23 @@ impl<'a> Lexer<'a> {
                 span: mk_span(len),
             });
         }
+        if c == b'\'' {
+            if let Some(n) = self.peek_at(1) {
+                if n.is_ascii_alphabetic() || n == b'_' {
+                    self.bump(); // consume '\''
+                    let name = self.lex_ident();
+                    let len = (self.pos - start_pos) as u32;
+                    return Ok(Token {
+                        kind: TokenKind::Label(name),
+                        span: mk_span(len),
+                    });
+                }
+            }
+        }
         if c == b'"' {
+            if self.peek_at(1) == Some(b'"') && self.peek_at(2) == Some(b'"') {
+                return self.lex_multiline_string(line, col, start_pos);
+            }
             return self.lex_string(line, col, start_pos);
         }
 
@@ -1059,8 +1083,8 @@ impl<'a> Lexer<'a> {
         Ok(v)
     }
 
-    /// Raw string literal (`r"..."` or `r#"..."#`) with no escape or `{...}`
-    /// interpolation processing.
+    /// Raw string literal (`r"..."`, `r#"..."#`, or dedented `r"""..."""`)
+    /// with no escape or `{...}` interpolation processing.
     fn lex_raw_string(&mut self, line: u32, col: u32, start_pos: usize) -> SpidResult<Token> {
         self.bump(); // 'r'
         let has_hash = if self.peek() == Some(b'#') {
@@ -1069,6 +1093,13 @@ impl<'a> Lexer<'a> {
         } else {
             false
         };
+        if !has_hash
+            && self.peek() == Some(b'"')
+            && self.peek_at(1) == Some(b'"')
+            && self.peek_at(2) == Some(b'"')
+        {
+            return self.lex_raw_multiline_string(line, col, start_pos);
+        }
         self.bump(); // opening '"'
         let content_start = self.pos;
         loop {
@@ -1119,6 +1150,696 @@ impl<'a> Lexer<'a> {
             }
         }
     }
+
+    fn lex_raw_multiline_string(
+        &mut self,
+        line: u32,
+        col: u32,
+        start_pos: usize,
+    ) -> SpidResult<Token> {
+        self.bump();
+        self.bump();
+        self.bump(); // opening """
+        let mut s = String::new();
+        loop {
+            let Some(c) = self.peek() else {
+                return Err(err_at(
+                    crate::diagnostics::Phase::Lexer,
+                    Span::new(self.file, line, col, 1),
+                    "unterminated raw multiline string literal",
+                ));
+            };
+            if c == b'"' && self.peek_at(1) == Some(b'"') && self.peek_at(2) == Some(b'"') {
+                // Allow up to 2 extra quotes right before closing """ (e.g. r"""say "hi"""").
+                let mut quotes = 0usize;
+                while self.peek_at(quotes) == Some(b'"') {
+                    quotes += 1;
+                }
+                if quotes > 3 {
+                    let keep = quotes - 3;
+                    for _ in 0..keep {
+                        self.bump();
+                        s.push('"');
+                    }
+                }
+                self.bump();
+                self.bump();
+                self.bump();
+                let dedented = dedent_single_string(&s);
+                let len = (self.pos - start_pos) as u32;
+                return Ok(Token {
+                    kind: TokenKind::Str(dedented),
+                    span: Span::new(self.file, line, col, len.max(1)),
+                });
+            }
+            if c == b'\r' && self.peek_at(1) == Some(b'\n') {
+                self.bump();
+                self.bump();
+                s.push('\n');
+                continue;
+            }
+            self.bump();
+            if c < 0x80 {
+                s.push(c as char);
+            } else {
+                let mut bytes = vec![c];
+                while matches!(self.peek(), Some(b) if b >= 0x80 && (b & 0xC0) == 0x80) {
+                    bytes.push(self.bump().unwrap());
+                }
+                match std::str::from_utf8(&bytes) {
+                    Ok(t) => s.push_str(t),
+                    Err(_) => {
+                        return Err(err_at(
+                            crate::diagnostics::Phase::Lexer,
+                            Span::new(self.file, line, col, 1),
+                            "invalid UTF-8 in raw multiline string literal",
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    fn lex_multiline_string(&mut self, line: u32, col: u32, start_pos: usize) -> SpidResult<Token> {
+        self.bump();
+        self.bump();
+        self.bump(); // opening """
+        let mut s = String::new();
+        let mut pieces: Vec<tok_mod::InterpPiece> = Vec::new();
+        loop {
+            let Some(c) = self.peek() else {
+                return Err(err_at(
+                    crate::diagnostics::Phase::Lexer,
+                    Span::new(self.file, line, col, 1),
+                    "unterminated multiline string literal",
+                ));
+            };
+            if c == b'"' && self.peek_at(1) == Some(b'"') && self.peek_at(2) == Some(b'"') {
+                let mut quotes = 0usize;
+                while self.peek_at(quotes) == Some(b'"') {
+                    quotes += 1;
+                }
+                if quotes > 3 {
+                    let keep = quotes - 3;
+                    for _ in 0..keep {
+                        self.bump();
+                        s.push('"');
+                    }
+                }
+                self.bump();
+                self.bump();
+                self.bump();
+                let len = (self.pos - start_pos) as u32;
+                let kind = if pieces.is_empty() {
+                    TokenKind::Str(dedent_single_string(&s))
+                } else {
+                    if !s.is_empty() {
+                        pieces.push(tok_mod::InterpPiece::Lit(s));
+                    }
+                    let dedented = dedent_interp_pieces(pieces);
+                    if dedented.len() == 1 {
+                        if let tok_mod::InterpPiece::Lit(only) = &dedented[0] {
+                            TokenKind::Str(only.clone())
+                        } else {
+                            TokenKind::InterpStr(dedented)
+                        }
+                    } else if dedented.is_empty() {
+                        TokenKind::Str(String::new())
+                    } else {
+                        TokenKind::InterpStr(dedented)
+                    }
+                };
+                return Ok(Token {
+                    kind,
+                    span: Span::new(self.file, line, col, len.max(1)),
+                });
+            }
+            if c == b'\r' && self.peek_at(1) == Some(b'\n') {
+                self.bump();
+                self.bump();
+                s.push('\n');
+                continue;
+            }
+            let (bs_line, bs_col) = (self.line, self.col);
+            self.bump();
+            match c {
+                b'{' => {
+                    if let Some(path) = self.try_interp_path() {
+                        if !s.is_empty() {
+                            pieces.push(tok_mod::InterpPiece::Lit(std::mem::take(&mut s)));
+                        }
+                        pieces.push(tok_mod::InterpPiece::Path(path));
+                    } else if matches!(self.peek(), Some(c)
+                        if c.is_ascii_alphabetic()
+                            || c == b'_'
+                            || c.is_ascii_digit()
+                            || c == b'('
+                            || c == b'['
+                            || c == b'-'
+                            || c == b'"')
+                    {
+                        match self.try_interp_expr() {
+                            Some(raw) => {
+                                if !s.is_empty() {
+                                    pieces.push(tok_mod::InterpPiece::Lit(std::mem::take(&mut s)));
+                                }
+                                pieces.push(tok_mod::InterpPiece::Hole(raw));
+                            }
+                            None => s.push('{'),
+                        }
+                    } else {
+                        s.push('{');
+                    }
+                }
+                b'\\' => {
+                    let e = match self.peek() {
+                        Some(e) => e,
+                        None => {
+                            return Err(err_at(
+                                crate::diagnostics::Phase::Lexer,
+                                Span::new(self.file, line, col, 1),
+                                "unterminated multiline string literal",
+                            ))
+                        }
+                    };
+                    self.bump();
+                    match e {
+                        b'n' => s.push('\n'),
+                        b'r' => s.push('\r'),
+                        b't' => s.push('\t'),
+                        b'\\' => s.push('\\'),
+                        b'"' => s.push('"'),
+                        b'\'' => s.push('\''),
+                        b'{' => s.push('{'),
+                        b'}' => s.push('}'),
+                        b'u' => self.unicode_escape(bs_line, bs_col, &mut s)?,
+                        _ => {
+                            return Err(err_at(
+                                crate::diagnostics::Phase::Lexer,
+                                Span::new(self.file, bs_line, bs_col, 2),
+                                format!("unknown escape '\\{}'", e as char),
+                            ))
+                        }
+                    }
+                }
+                _ => {
+                    if c < 0x80 {
+                        s.push(c as char);
+                    } else {
+                        let mut bytes = vec![c];
+                        while matches!(self.peek(), Some(b) if b >= 0x80 && (b & 0xC0) == 0x80) {
+                            bytes.push(self.bump().unwrap());
+                        }
+                        match std::str::from_utf8(&bytes) {
+                            Ok(t) => s.push_str(t),
+                            Err(_) => {
+                                return Err(err_at(
+                                    crate::diagnostics::Phase::Lexer,
+                                    Span::new(self.file, line, col, 1),
+                                    "invalid UTF-8 in multiline string literal",
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Scan balanced `{...}` inside `html"..."` / `html"""..."""`.
+    /// Returns `None` (rewinding) if the next byte is `{`, whitespace, or EOF,
+    /// or if braces do not close before the end of the template literal.
+    fn try_scan_html_brace(&mut self, is_triple: bool) -> Option<String> {
+        if self.interp_depth >= MAX_INTERP_DEPTH {
+            return None;
+        }
+        let first = self.peek()?;
+        if first == b'{' || first == b' ' || first == b'\t' || first == b'\n' || first == b'\r' {
+            return None;
+        }
+        let (pos, line, col) = (self.pos, self.line, self.col);
+        let start = self.pos;
+        let mut depth = 0usize;
+        let mut quote: Option<u8> = None;
+        let mut in_triple_q = false;
+        while let Some(c) = self.peek() {
+            match quote {
+                Some(q) => {
+                    if in_triple_q {
+                        if c == q && self.peek_at(1) == Some(q) && self.peek_at(2) == Some(q) {
+                            self.bump();
+                            self.bump();
+                            self.bump();
+                            quote = None;
+                            in_triple_q = false;
+                            continue;
+                        }
+                        if c == b'\\' {
+                            self.bump();
+                        }
+                    } else if c == b'\\' {
+                        self.bump();
+                    } else if c == q {
+                        quote = None;
+                    } else if c == b'\n' && !is_triple {
+                        break;
+                    }
+                }
+                None => match c {
+                    b'"' => {
+                        if self.peek_at(1) == Some(b'"') && self.peek_at(2) == Some(b'"') {
+                            self.bump();
+                            self.bump();
+                            self.bump();
+                            quote = Some(b'"');
+                            in_triple_q = true;
+                            continue;
+                        }
+                        quote = Some(b'"');
+                    }
+                    b'\'' => quote = Some(b'\''),
+                    b'{' => {
+                        depth += 1;
+                        if self.interp_depth as usize + depth > MAX_INTERP_DEPTH as usize {
+                            break;
+                        }
+                    }
+                    b'}' => {
+                        if depth == 0 {
+                            let raw =
+                                String::from_utf8_lossy(&self.src[start..self.pos]).into_owned();
+                            self.bump(); // closing '}'
+                            return Some(raw);
+                        }
+                        depth -= 1;
+                    }
+                    b'\n' if !is_triple => break,
+                    _ => {}
+                },
+            }
+            self.bump();
+        }
+        self.pos = pos;
+        self.line = line;
+        self.col = col;
+        None
+    }
+
+    fn lex_html_template(&mut self, line: u32, col: u32, start_pos: usize) -> SpidResult<Token> {
+        // Consume "html"
+        self.bump();
+        self.bump();
+        self.bump();
+        self.bump();
+        let is_triple = self.peek() == Some(b'"')
+            && self.peek_at(1) == Some(b'"')
+            && self.peek_at(2) == Some(b'"');
+        if is_triple {
+            self.bump();
+            self.bump();
+            self.bump();
+        } else {
+            self.bump(); // opening '"'
+        }
+        let mut s = String::new();
+        let mut pieces: Vec<tok_mod::HtmlPiece> = Vec::new();
+        let mk_err = |f: crate::diagnostics::FileRef, l: u32, c: u32, w: u32, msg: String| {
+            err_at(crate::diagnostics::Phase::Lexer, Span::new(f, l, c, w), msg)
+        };
+        loop {
+            let Some(c) = self.peek() else {
+                return Err(mk_err(
+                    self.file,
+                    line,
+                    col,
+                    1,
+                    "unterminated html template literal".to_string(),
+                ));
+            };
+            if is_triple {
+                if c == b'"' && self.peek_at(1) == Some(b'"') && self.peek_at(2) == Some(b'"') {
+                    let mut quotes = 0usize;
+                    while self.peek_at(quotes) == Some(b'"') {
+                        quotes += 1;
+                    }
+                    if quotes > 3 {
+                        let keep = quotes - 3;
+                        for _ in 0..keep {
+                            self.bump();
+                            s.push('"');
+                        }
+                    }
+                    self.bump();
+                    self.bump();
+                    self.bump();
+                    break;
+                }
+                if c == b'\r' && self.peek_at(1) == Some(b'\n') {
+                    self.bump();
+                    self.bump();
+                    s.push('\n');
+                    continue;
+                }
+            } else if c == b'"' {
+                self.bump();
+                break;
+            }
+            let (bs_line, bs_col) = (self.line, self.col);
+            self.bump();
+            match c {
+                b'{' => {
+                    let saved = (self.pos, self.line, self.col);
+                    if let Some(raw) = self.try_scan_html_brace(is_triple) {
+                        if let Some(piece) = classify_html_tag(&raw, self.interp_depth + 1) {
+                            match piece {
+                                Ok(hp) => {
+                                    if !s.is_empty() {
+                                        pieces
+                                            .push(tok_mod::HtmlPiece::Lit(std::mem::take(&mut s)));
+                                    }
+                                    pieces.push(hp);
+                                }
+                                Err(msg) => {
+                                    return Err(mk_err(self.file, bs_line, bs_col, 1, msg));
+                                }
+                            }
+                        } else {
+                            // Not a valid tag or expression: treat `{` as literal text.
+                            self.pos = saved.0;
+                            self.line = saved.1;
+                            self.col = saved.2;
+                            s.push('{');
+                        }
+                    } else {
+                        s.push('{');
+                    }
+                }
+                b'\\' => {
+                    let e = match self.peek() {
+                        Some(e) => e,
+                        None => {
+                            return Err(mk_err(
+                                self.file,
+                                line,
+                                col,
+                                1,
+                                "unterminated html template literal".to_string(),
+                            ))
+                        }
+                    };
+                    self.bump();
+                    match e {
+                        b'n' => s.push('\n'),
+                        b'r' => s.push('\r'),
+                        b't' => s.push('\t'),
+                        b'\\' => s.push('\\'),
+                        b'"' => s.push('"'),
+                        b'\'' => s.push('\''),
+                        b'{' => s.push('{'),
+                        b'}' => s.push('}'),
+                        b'u' => self.unicode_escape(bs_line, bs_col, &mut s)?,
+                        _ => {
+                            return Err(mk_err(
+                                self.file,
+                                bs_line,
+                                bs_col,
+                                2,
+                                format!("unknown escape '\\{}'", e as char),
+                            ))
+                        }
+                    }
+                }
+                _ => {
+                    if c < 0x80 {
+                        s.push(c as char);
+                    } else {
+                        let mut bytes = vec![c];
+                        while matches!(self.peek(), Some(b) if b >= 0x80 && (b & 0xC0) == 0x80) {
+                            bytes.push(self.bump().unwrap());
+                        }
+                        match std::str::from_utf8(&bytes) {
+                            Ok(t) => s.push_str(t),
+                            Err(_) => {
+                                return Err(mk_err(
+                                    self.file,
+                                    line,
+                                    col,
+                                    1,
+                                    "invalid UTF-8 in html template literal".to_string(),
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !s.is_empty() {
+            pieces.push(tok_mod::HtmlPiece::Lit(s));
+        }
+        if is_triple {
+            pieces = dedent_html_pieces(pieces);
+        }
+        let len = (self.pos - start_pos) as u32;
+        Ok(Token {
+            kind: TokenKind::HtmlTemplate(pieces),
+            span: Span::new(self.file, line, col, len.max(1)),
+        })
+    }
+}
+
+fn is_valid_ascii_ident(s: &str) -> bool {
+    let bs = s.as_bytes();
+    if bs.is_empty() {
+        return false;
+    }
+    if !(bs[0].is_ascii_alphabetic() || bs[0] == b'_') {
+        return false;
+    }
+    bs[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn classify_html_tag(raw: &str, depth: u32) -> Option<Result<tok_mod::HtmlPiece, String>> {
+    use tok_mod::HtmlPiece;
+    if raw == "/if" {
+        return Some(Ok(HtmlPiece::EndIf));
+    }
+    if raw == "/for" {
+        return Some(Ok(HtmlPiece::EndFor));
+    }
+    if raw == "else" {
+        return Some(Ok(HtmlPiece::Else));
+    }
+    if let Some(rest) = raw.strip_prefix("if") {
+        if rest.starts_with(' ') || rest.starts_with('\t') || rest.starts_with('(') {
+            let cond = rest.trim();
+            if cond.is_empty() {
+                return Some(Err("empty {if} condition in html template".to_string()));
+            }
+            return Some(Ok(HtmlPiece::If(cond.to_string())));
+        }
+    }
+    if let Some(rest) = raw.strip_prefix("elif") {
+        if rest.starts_with(' ') || rest.starts_with('\t') || rest.starts_with('(') {
+            let cond = rest.trim();
+            if cond.is_empty() {
+                return Some(Err("empty {elif} condition in html template".to_string()));
+            }
+            return Some(Ok(HtmlPiece::Elif(cond.to_string())));
+        }
+    }
+    if let Some(rest) = raw.strip_prefix("for") {
+        if rest.starts_with(' ') || rest.starts_with('\t') {
+            let body = rest.trim();
+            let split = body.find([' ', '\t']);
+            let Some(sp) = split else {
+                return Some(Err(
+                    "expected {for name in iterable} in html template".to_string()
+                ));
+            };
+            let var = &body[..sp];
+            let after_var = body[sp..].trim_start();
+            let Some(after_in) = after_var.strip_prefix("in") else {
+                return Some(Err(
+                    "expected {for name in iterable} in html template".to_string()
+                ));
+            };
+            if !(after_in.starts_with(' ') || after_in.starts_with('\t')) {
+                return Some(Err(
+                    "expected {for name in iterable} in html template".to_string()
+                ));
+            }
+            let iter = after_in.trim();
+            if !is_valid_ascii_ident(var) || iter.is_empty() {
+                return Some(Err(
+                    "expected {for name in iterable} in html template".to_string()
+                ));
+            }
+            return Some(Ok(HtmlPiece::For {
+                var: var.to_string(),
+                iter: iter.to_string(),
+            }));
+        }
+    }
+    if let Some(rest) = raw.strip_prefix('!') {
+        let expr = rest.trim();
+        if expr.is_empty() {
+            return Some(Err("empty {!expr} hole in html template".to_string()));
+        }
+        return Some(Ok(HtmlPiece::RawExpr(expr.to_string())));
+    }
+    let first = raw.as_bytes().first().copied()?;
+    let ok_start = first.is_ascii_alphabetic()
+        || first == b'_'
+        || first.is_ascii_digit()
+        || first == b'('
+        || first == b'['
+        || first == b'-'
+        || first == b'"';
+    if !ok_start {
+        return None;
+    }
+    if raw.trim().bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if !crate::parser::hole_is_expression(raw, depth) {
+        return None;
+    }
+    Some(Ok(HtmlPiece::EscExpr(raw.to_string())))
+}
+
+/// Shared common-indent dedent algorithm for `"""..."""`, `r"""..."""`, and `html"""..."""`.
+/// Each slot is `Some(lit)` for literal text or `None` for a non-literal hole/tag.
+fn dedent_slots(mut slots: Vec<Option<String>>) -> Vec<Option<String>> {
+    // 1. Strip a single leading '\n' right after opening """
+    if let Some(Some(first)) = slots.first_mut() {
+        if let Some(rest) = first.strip_prefix('\n') {
+            *first = rest.to_string();
+        }
+    }
+    // 2. Strip trailing '\n' + spaces/tabs-only closing-indent line
+    if let Some(Some(last)) = slots.last_mut() {
+        if let Some(nl) = last.rfind('\n') {
+            let tail = &last[nl + 1..];
+            if tail.bytes().all(|b| b == b' ' || b == b'\t') {
+                last.truncate(nl);
+            }
+        }
+    }
+    // 3. Compute minimum common leading space/tab indent across non-blank lines
+    let mut at_line_start = true;
+    let mut cur_indent = 0usize;
+    let mut line_has_content = false;
+    let mut min_indent: Option<usize> = None;
+    for slot in &slots {
+        match slot {
+            Some(lit) => {
+                for ch in lit.chars() {
+                    if ch == '\n' {
+                        if line_has_content {
+                            min_indent = Some(min_indent.map_or(cur_indent, |m| m.min(cur_indent)));
+                        }
+                        at_line_start = true;
+                        cur_indent = 0;
+                        line_has_content = false;
+                    } else if at_line_start && (ch == ' ' || ch == '\t') {
+                        cur_indent += 1;
+                    } else {
+                        at_line_start = false;
+                        line_has_content = true;
+                    }
+                }
+            }
+            None => {
+                at_line_start = false;
+                line_has_content = true;
+            }
+        }
+    }
+    if line_has_content {
+        min_indent = Some(min_indent.map_or(cur_indent, |m| m.min(cur_indent)));
+    }
+    let strip = min_indent.unwrap_or(0);
+    if strip == 0 {
+        return slots;
+    }
+    // 4. Strip `strip` leading spaces/tabs from every line
+    let mut rem = strip;
+    for slot in &mut slots {
+        match slot {
+            Some(lit) => {
+                let mut out = String::with_capacity(lit.len());
+                for ch in lit.chars() {
+                    if ch == '\n' {
+                        out.push('\n');
+                        rem = strip;
+                    } else if rem > 0 && (ch == ' ' || ch == '\t') {
+                        rem -= 1;
+                    } else {
+                        rem = 0;
+                        out.push(ch);
+                    }
+                }
+                *lit = out;
+            }
+            None => {
+                rem = 0;
+            }
+        }
+    }
+    slots
+}
+
+fn dedent_single_string(s: &str) -> String {
+    let mut slots = dedent_slots(vec![Some(s.to_string())]);
+    slots.pop().flatten().unwrap_or_default()
+}
+
+fn dedent_interp_pieces(pieces: Vec<tok_mod::InterpPiece>) -> Vec<tok_mod::InterpPiece> {
+    let slots: Vec<Option<String>> = pieces
+        .iter()
+        .map(|p| match p {
+            tok_mod::InterpPiece::Lit(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    let dedented = dedent_slots(slots);
+    let mut out = Vec::with_capacity(pieces.len());
+    for (p, slot) in pieces.into_iter().zip(dedented) {
+        match (p, slot) {
+            (tok_mod::InterpPiece::Lit(_), Some(s)) => {
+                if !s.is_empty() {
+                    out.push(tok_mod::InterpPiece::Lit(s));
+                }
+            }
+            (other, _) => out.push(other),
+        }
+    }
+    out
+}
+
+fn dedent_html_pieces(pieces: Vec<tok_mod::HtmlPiece>) -> Vec<tok_mod::HtmlPiece> {
+    let slots: Vec<Option<String>> = pieces
+        .iter()
+        .map(|p| match p {
+            tok_mod::HtmlPiece::Lit(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    let dedented = dedent_slots(slots);
+    let mut out = Vec::with_capacity(pieces.len());
+    for (p, slot) in pieces.into_iter().zip(dedented) {
+        match (p, slot) {
+            (tok_mod::HtmlPiece::Lit(_), Some(s)) => {
+                if !s.is_empty() {
+                    out.push(tok_mod::HtmlPiece::Lit(s));
+                }
+            }
+            (other, _) => out.push(other),
+        }
+    }
+    out
 }
 
 /// Why a numeric literal's `_` separators are malformed, if they are: every

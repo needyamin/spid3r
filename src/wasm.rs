@@ -87,7 +87,7 @@ pub fn spid3r_eval_json(src: &str, engine: &str) -> String {
     stdlib::start_capture();
     let file_id: Arc<str> = Arc::from("<browser>");
 
-    let mut program = match parser::parse_file(src, file_id.clone()) {
+    let program = match parser::parse_file(src, file_id.clone()) {
         Ok(p) => p,
         Err(d) => {
             let stdout = stdlib::take_capture();
@@ -103,32 +103,6 @@ pub fn spid3r_eval_json(src: &str, engine: &str) -> String {
             );
         }
     };
-
-    let has_main = program.stmts.iter().any(|s| match s {
-        crate::ast::Stmt::Fn(f) => f.name.as_deref() == Some("main"),
-        _ => false,
-    });
-    if !has_main {
-        let sp = crate::diagnostics::Span::new(file_id.clone(), 0, 0, 0);
-        program
-            .stmts
-            .push(crate::ast::Stmt::Fn(Box::new(crate::ast::FnProto {
-                vis: crate::ast::Vis::Private,
-                is_async: false,
-                is_extern: false,
-                is_variadic: false,
-                name: Some("main".to_string()),
-                params: Vec::new(),
-                ret: None,
-                type_params: Vec::new(),
-                type_bounds: Vec::new(),
-                body: crate::ast::Block {
-                    stmts: Vec::new(),
-                    span: sp.clone(),
-                },
-                span: sp,
-            })));
-    }
 
     if let Err(d) = semantic::check_file(&program, true, "<browser>") {
         let stdout = stdlib::take_capture();

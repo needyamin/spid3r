@@ -154,6 +154,15 @@ path = "tests/language/language_surface.rs"
 name = "syntax_gaps"
 path = "tests/language/syntax_gaps.rs"
 [[test]]
+name = "phase5_ergonomics"
+path = "tests/language/phase5_ergonomics.rs"
+[[test]]
+name = "phase6_ergonomics"
+path = "tests/language/phase6_ergonomics.rs"
+[[test]]
+name = "phase7_ergonomics"
+path = "tests/language/phase7_ergonomics.rs"
+[[test]]
 name = "error_tests"
 path = "tests/language/error_tests.rs"
 [[test]]

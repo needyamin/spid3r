@@ -35,6 +35,10 @@ pub struct ProfSnapshot {
     pub trace_events: Vec<ProfTraceEvent>,
     pub gc_minor_delta: usize,
     pub gc_full_delta: usize,
+    pub gc_minor_us: u64,
+    pub gc_full_us: u64,
+    pub gc_total_us: u64,
+    pub gc_share_pct: f64,
     pub gc_max_minor_us: u64,
     pub gc_max_full_us: u64,
     pub gc_live_cells: usize,
@@ -108,10 +112,14 @@ pub fn render_chrome_trace_json(snap: &ProfSnapshot) -> String {
     // YamGC pause telemetry event
     if snap.gc_minor_delta > 0 || snap.gc_full_delta > 0 {
         events.push(format!(
-            "{{\"name\":\"YamGC summary\",\"cat\":\"gc\",\"ph\":\"i\",\"s\":\"g\",\"ts\":{},\"pid\":1,\"tid\":1,\"args\":{{\"minor_collections\":{},\"full_collections\":{},\"max_minor_us\":{},\"max_full_us\":{},\"live_cells\":{}}}}}",
+            "{{\"name\":\"YamGC summary\",\"cat\":\"gc\",\"ph\":\"i\",\"s\":\"g\",\"ts\":{},\"pid\":1,\"tid\":1,\"args\":{{\"minor_collections\":{},\"full_collections\":{},\"minor_us\":{},\"full_us\":{},\"total_us\":{},\"share_pct\":{:.2},\"max_minor_us\":{},\"max_full_us\":{},\"live_cells\":{}}}}}",
             snap.wall_us,
             snap.gc_minor_delta,
             snap.gc_full_delta,
+            snap.gc_minor_us,
+            snap.gc_full_us,
+            snap.gc_total_us,
+            snap.gc_share_pct,
             snap.gc_max_minor_us,
             snap.gc_max_full_us,
             snap.gc_live_cells
@@ -139,7 +147,7 @@ pub fn render_chrome_trace_json(snap: &ProfSnapshot) -> String {
         })
         .collect();
     format!(
-        "{{\"displayTimeUnit\":\"ms\",\"traceEvents\":[{}],\"spid3r\":{{\"engine\":{},\"script\":{},\"total_insts\":{},\"wall_us\":{},\"gc\":{{\"minor\":{},\"full\":{},\"max_minor_us\":{},\"max_full_us\":{},\"live_cells\":{}}},\"folded\":[{}]}}}}",
+        "{{\"displayTimeUnit\":\"ms\",\"traceEvents\":[{}],\"spid3r\":{{\"engine\":{},\"script\":{},\"total_insts\":{},\"wall_us\":{},\"gc\":{{\"minor\":{},\"full\":{},\"minor_us\":{},\"full_us\":{},\"total_us\":{},\"share_pct\":{:.2},\"max_minor_us\":{},\"max_full_us\":{},\"live_cells\":{}}},\"folded\":[{}]}}}}",
         events.join(","),
         json_esc(&snap.engine),
         json_esc(&snap.script),
@@ -147,6 +155,10 @@ pub fn render_chrome_trace_json(snap: &ProfSnapshot) -> String {
         snap.wall_us,
         snap.gc_minor_delta,
         snap.gc_full_delta,
+        snap.gc_minor_us,
+        snap.gc_full_us,
+        snap.gc_total_us,
+        snap.gc_share_pct,
         snap.gc_max_minor_us,
         snap.gc_max_full_us,
         snap.gc_live_cells,
@@ -353,7 +365,7 @@ pub fn render_flamegraph_html(snap: &ProfSnapshot) -> String {
   <div class="pill"><b>Engine:</b> {engine}</div>
   <div class="pill"><b>Wall:</b> {wall_ms:.3} ms</div>
   <div class="pill"><b>Instructions:</b> {insts}</div>
-  <div class="pill"><b>YamGC:</b> {gc_min} minor (max {gc_min_us} us) · {gc_full} full (max {gc_full_us} us) · {gc_live} live cells</div>
+  <div class="pill"><b>YamGC:</b> {gc_min} minor ({gc_min_tot} us, max {gc_min_us} us) · {gc_full} full ({gc_full_tot} us, max {gc_full_us} us) · {gc_tot} us ({gc_pct:.1}% of wall) · {gc_live} live cells</div>
 </div>
 <div class="controls">
   <input id="q" type="search" placeholder="Filter function name...">
@@ -403,9 +415,13 @@ pub fn render_flamegraph_html(snap: &ProfSnapshot) -> String {
         wall_ms = (snap.wall_us as f64) / 1000.0,
         insts = snap.total_insts,
         gc_min = snap.gc_minor_delta,
+        gc_min_tot = snap.gc_minor_us,
         gc_min_us = snap.gc_max_minor_us,
         gc_full = snap.gc_full_delta,
+        gc_full_tot = snap.gc_full_us,
         gc_full_us = snap.gc_max_full_us,
+        gc_tot = snap.gc_total_us,
+        gc_pct = snap.gc_share_pct,
         gc_live = snap.gc_live_cells,
         svg_w = svg_w as usize,
         svg_h = svg_h,
@@ -444,6 +460,10 @@ mod tests {
             }],
             gc_minor_delta: 2,
             gc_full_delta: 1,
+            gc_minor_us: 200,
+            gc_full_us: 450,
+            gc_total_us: 650,
+            gc_share_pct: 26.0,
             gc_max_minor_us: 120,
             gc_max_full_us: 450,
             gc_live_cells: 15,

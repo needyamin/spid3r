@@ -34,6 +34,8 @@ mod webview2;
 #[path = "src/stdlib/deflate.rs"]
 mod deflate;
 
+use webview2::sha256;
+
 fn main() {
     // Files this script `#[path]`-includes are build inputs too: without these
     // directives a change to the hash implementation or the WebView2 policy
@@ -102,29 +104,159 @@ fn embedded_stdlib() {
         }
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut raw = Vec::new();
+    let mut compressed = Vec::new();
     let mut index = Vec::with_capacity(entries.len());
+    let mut src_hashes: std::collections::HashMap<String, [u8; 32]> =
+        std::collections::HashMap::with_capacity(entries.len());
     for (name, path) in entries {
         println!("cargo:rerun-if-changed={}", path.display());
         let content = fs::read_to_string(&path).unwrap_or_else(|e| {
             panic!("failed to read stdlib module {}: {}", path.display(), e);
         });
-        let start = raw.len();
-        raw.extend_from_slice(content.as_bytes());
-        let end = raw.len();
+        src_hashes.insert(name.clone(), sha256::sha256_bytes(content.as_bytes()));
+        let comp = deflate::deflate_raw(content.as_bytes());
+        let start = compressed.len();
+        compressed.extend_from_slice(&comp);
+        let end = compressed.len();
         index.push((name, start, end));
     }
-    let compressed = deflate::deflate_raw(&raw);
     let bin_dest = out_dir.join("embedded_stdlib.deflate");
     if fs::write(&bin_dest, &compressed).is_err() {
         println!("cargo:warning=could not write embedded_stdlib.deflate");
     }
+
+    // Optional verified precompiled stdlib bytecode bundle (`SP3B`).
+    // Only entries whose SHA-256 matches the live `stdlib/<name>.matrix` source
+    // and whose bytecode format version matches `FORMAT_VERSION_CHECKSUM` (3)
+    // are embedded.
+    let bundle_path = PathBuf::from("stdlib/precompiled_stdlib.bin");
+    println!("cargo:rerun-if-changed={}", bundle_path.display());
+    let mut bc_compressed = Vec::new();
+    let mut bc_index: Vec<(String, usize, usize)> = Vec::new();
+    const EXPECTED_BC_FORMAT_VERSION: u32 = 3;
+    if let Ok(bundle) = fs::read(&bundle_path) {
+        if bundle.len() >= 12 && &bundle[0..4] == b"SP3B" {
+            let fmt_ver = u32::from_le_bytes([bundle[4], bundle[5], bundle[6], bundle[7]]);
+            let count = u32::from_le_bytes([bundle[8], bundle[9], bundle[10], bundle[11]]) as usize;
+            if fmt_ver == EXPECTED_BC_FORMAT_VERSION {
+                let mut pos = 12usize;
+                let mut ok = true;
+                let mut parsed: Vec<(String, [u8; 32], usize, usize)> = Vec::with_capacity(count);
+                for _ in 0..count {
+                    if pos + 2 > bundle.len() {
+                        ok = false;
+                        break;
+                    }
+                    let name_len = u16::from_le_bytes([bundle[pos], bundle[pos + 1]]) as usize;
+                    pos += 2;
+                    if pos + name_len + 32 + 4 > bundle.len() {
+                        ok = false;
+                        break;
+                    }
+                    let Ok(name) = std::str::from_utf8(&bundle[pos..pos + name_len]) else {
+                        ok = false;
+                        break;
+                    };
+                    pos += name_len;
+                    let mut hash = [0u8; 32];
+                    hash.copy_from_slice(&bundle[pos..pos + 32]);
+                    pos += 32;
+                    let payload_start = pos;
+                    let pub_count = u32::from_le_bytes([
+                        bundle[pos],
+                        bundle[pos + 1],
+                        bundle[pos + 2],
+                        bundle[pos + 3],
+                    ]) as usize;
+                    pos += 4;
+                    for _ in 0..pub_count {
+                        if pos + 2 > bundle.len() {
+                            ok = false;
+                            break;
+                        }
+                        let plen = u16::from_le_bytes([bundle[pos], bundle[pos + 1]]) as usize;
+                        pos += 2;
+                        if pos + plen > bundle.len() {
+                            ok = false;
+                            break;
+                        }
+                        pos += plen;
+                    }
+                    if !ok || pos + 4 > bundle.len() {
+                        ok = false;
+                        break;
+                    }
+                    let dep_count = u32::from_le_bytes([
+                        bundle[pos],
+                        bundle[pos + 1],
+                        bundle[pos + 2],
+                        bundle[pos + 3],
+                    ]) as usize;
+                    pos += 4;
+                    for _ in 0..dep_count {
+                        if pos + 2 > bundle.len() {
+                            ok = false;
+                            break;
+                        }
+                        let dlen = u16::from_le_bytes([bundle[pos], bundle[pos + 1]]) as usize;
+                        pos += 2;
+                        if pos + dlen > bundle.len() {
+                            ok = false;
+                            break;
+                        }
+                        pos += dlen;
+                    }
+                    if !ok || pos + 4 > bundle.len() {
+                        ok = false;
+                        break;
+                    }
+                    let bc_len = u32::from_le_bytes([
+                        bundle[pos],
+                        bundle[pos + 1],
+                        bundle[pos + 2],
+                        bundle[pos + 3],
+                    ]) as usize;
+                    pos += 4;
+                    if pos + bc_len > bundle.len() {
+                        ok = false;
+                        break;
+                    }
+                    pos += bc_len;
+                    parsed.push((name.to_string(), hash, payload_start, pos));
+                }
+                if ok && pos == bundle.len() {
+                    for (name, hash, pstart, pend) in parsed {
+                        if src_hashes.get(&name) == Some(&hash) {
+                            let comp = deflate::deflate_raw(&bundle[pstart..pend]);
+                            let start = bc_compressed.len();
+                            bc_compressed.extend_from_slice(&comp);
+                            let end = bc_compressed.len();
+                            bc_index.push((name, start, end));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let bc_dest = out_dir.join("embedded_stdlib_bc.deflate");
+    if fs::write(&bc_dest, &bc_compressed).is_err() {
+        println!("cargo:warning=could not write embedded_stdlib_bc.deflate");
+    }
+
     let mut src = String::from(
-        "// Generated by build.rs: DEFLATE-compressed stdlib sources, for targets without a filesystem.\n\
+        "// Generated by build.rs: DEFLATE-compressed stdlib sources & verified precompiled bytecode.\n\
          pub static EMBEDDED_STDLIB_DEFLATE: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/embedded_stdlib.deflate\"));\n\
          pub static EMBEDDED_STDLIB_INDEX: &[(&str, usize, usize)] = &[\n",
     );
     for (name, start, end) in index {
+        src.push_str(&format!("    ({:?}, {}, {}),\n", name, start, end));
+    }
+    src.push_str(
+        "];\n\
+         pub static EMBEDDED_STDLIB_BC_DEFLATE: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/embedded_stdlib_bc.deflate\"));\n\
+         pub static EMBEDDED_STDLIB_BC_INDEX: &[(&str, usize, usize)] = &[\n",
+    );
+    for (name, start, end) in bc_index {
         src.push_str(&format!("    ({:?}, {}, {}),\n", name, start, end));
     }
     src.push_str("];\n");

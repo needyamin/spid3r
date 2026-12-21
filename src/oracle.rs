@@ -153,6 +153,62 @@ fn write_token_json<W: std::io::Write>(t: &Token, w: &mut W) -> std::io::Result<
             }
             w.write_all(b"]")?;
         }
+        TokenKind::HtmlTemplate(pieces) => {
+            w.write_all(b"\"HtmlTemplate\",\"pieces\":[")?;
+            for (i, p) in pieces.iter().enumerate() {
+                if i > 0 {
+                    w.write_all(b",")?;
+                }
+                match p {
+                    crate::lexer::token::HtmlPiece::Lit(text) => {
+                        w.write_all(b"{\"lit\":")?;
+                        write_jstr(text, w)?;
+                        w.write_all(b"}")?;
+                    }
+                    crate::lexer::token::HtmlPiece::EscExpr(expr) => {
+                        w.write_all(b"{\"esc\":")?;
+                        write_jstr(expr, w)?;
+                        w.write_all(b"}")?;
+                    }
+                    crate::lexer::token::HtmlPiece::RawExpr(expr) => {
+                        w.write_all(b"{\"raw\":")?;
+                        write_jstr(expr, w)?;
+                        w.write_all(b"}")?;
+                    }
+                    crate::lexer::token::HtmlPiece::If(cond) => {
+                        w.write_all(b"{\"if\":")?;
+                        write_jstr(cond, w)?;
+                        w.write_all(b"}")?;
+                    }
+                    crate::lexer::token::HtmlPiece::Elif(cond) => {
+                        w.write_all(b"{\"elif\":")?;
+                        write_jstr(cond, w)?;
+                        w.write_all(b"}")?;
+                    }
+                    crate::lexer::token::HtmlPiece::Else => {
+                        w.write_all(b"{\"else\":true}")?;
+                    }
+                    crate::lexer::token::HtmlPiece::EndIf => {
+                        w.write_all(b"{\"endif\":true}")?;
+                    }
+                    crate::lexer::token::HtmlPiece::For { var, iter } => {
+                        w.write_all(b"{\"for\":[")?;
+                        write_jstr(var, w)?;
+                        w.write_all(b",")?;
+                        write_jstr(iter, w)?;
+                        w.write_all(b"]}")?;
+                    }
+                    crate::lexer::token::HtmlPiece::EndFor => {
+                        w.write_all(b"{\"endfor\":true}")?;
+                    }
+                }
+            }
+            w.write_all(b"]")?;
+        }
+        TokenKind::Label(name) => {
+            w.write_all(b"\"Label\",\"value\":")?;
+            write_jstr(name, w)?;
+        }
         TokenKind::Ident(name) => {
             w.write_all(b"\"Ident\",\"value\":")?;
             write_jstr(name, w)?;
@@ -296,6 +352,17 @@ fn stmt_json(s: &Stmt, out: &mut String) {
             out.push(']');
             span_out(&i.span, out);
         }
+        Stmt::TypeAlias(ta) => {
+            out.push_str(&format!(
+                "\"TypeAlias\",\"vis\":\"{}\",\"name\":{},\"type_params\":[",
+                vis_str(ta.vis),
+                jstr(&ta.name)
+            ));
+            str_list(&ta.type_params, out);
+            out.push_str("],\"target\":");
+            type_json(&ta.target, out);
+            span_out(&ta.span, out);
+        }
         Stmt::Enum(e) => {
             out.push_str(&format!(
                 "\"Enum\",\"vis\":\"{}\",\"name\":{},\"variants\":[",
@@ -309,6 +376,11 @@ fn stmt_json(s: &Stmt, out: &mut String) {
                 variant_json(v, out);
             }
             out.push(']');
+            if !e.derives.is_empty() {
+                out.push_str(",\"derives\":[");
+                str_list(&e.derives, out);
+                out.push(']');
+            }
             span_out(&e.span, out);
         }
         Stmt::Let {
@@ -365,6 +437,26 @@ fn stmt_json(s: &Stmt, out: &mut String) {
             expr_json(value, out);
             span_out(span, out);
         }
+        Stmt::LetPat {
+            vis,
+            pattern,
+            value,
+            span,
+        } => {
+            out.push_str(&format!(
+                "\"LetPat\",\"vis\":\"{}\",\"pattern\":",
+                vis_str(*vis)
+            ));
+            pattern_json(pattern, out);
+            out.push_str(",\"value\":");
+            expr_json(value, out);
+            span_out(span, out);
+        }
+        Stmt::Defer { body, span } => {
+            out.push_str("\"Defer\",\"body\":");
+            stmt_json(body, out);
+            span_out(span, out);
+        }
         Stmt::If {
             cond,
             then,
@@ -391,22 +483,36 @@ fn stmt_json(s: &Stmt, out: &mut String) {
             opt_block_json(els.as_deref(), out);
             span_out(span, out);
         }
-        Stmt::While { cond, body, span } => {
-            out.push_str("\"While\",\"cond\":");
+        Stmt::While {
+            label,
+            cond,
+            body,
+            span,
+        } => {
+            out.push_str("\"While\"");
+            if let Some(lbl) = label {
+                out.push_str(&format!(",\"label\":{}", jstr(lbl)));
+            }
+            out.push_str(",\"cond\":");
             expr_json(cond, out);
             out.push_str(",\"body\":");
             block_json(body, out);
             span_out(span, out);
         }
         Stmt::ForIn {
+            label,
             var,
             var2,
             iter,
             body,
             span,
         } => {
+            out.push_str("\"ForIn\"");
+            if let Some(lbl) = label {
+                out.push_str(&format!(",\"label\":{}", jstr(lbl)));
+            }
             out.push_str(&format!(
-                "\"ForIn\",\"var\":{},\"var2\":{},\"iter\":",
+                ",\"var\":{},\"var2\":{},\"iter\":",
                 jstr(var),
                 opt_str_json(var2.as_deref())
             ));
@@ -416,13 +522,18 @@ fn stmt_json(s: &Stmt, out: &mut String) {
             span_out(span, out);
         }
         Stmt::ForC {
+            label,
             init,
             cond,
             post,
             body,
             span,
         } => {
-            out.push_str("\"ForC\",\"init\":");
+            out.push_str("\"ForC\"");
+            if let Some(lbl) = label {
+                out.push_str(&format!(",\"label\":{}", jstr(lbl)));
+            }
+            out.push_str(",\"init\":");
             stmt_json(init, out);
             out.push_str(",\"cond\":");
             expr_json(cond, out);
@@ -437,12 +548,18 @@ fn stmt_json(s: &Stmt, out: &mut String) {
             opt_expr_json(value.as_ref(), out);
             span_out(span, out);
         }
-        Stmt::Break { span } => {
+        Stmt::Break { label, span } => {
             out.push_str("\"Break\"");
+            if let Some(lbl) = label {
+                out.push_str(&format!(",\"label\":{}", jstr(lbl)));
+            }
             span_out(span, out);
         }
-        Stmt::Continue { span } => {
+        Stmt::Continue { label, span } => {
             out.push_str("\"Continue\"");
+            if let Some(lbl) = label {
+                out.push_str(&format!(",\"label\":{}", jstr(lbl)));
+            }
             span_out(span, out);
         }
         Stmt::Block(b) => {
@@ -543,6 +660,11 @@ fn class_json(c: &ClassDecl, out: &mut String) {
         fn_proto_json(m, out);
     }
     out.push(']');
+    if !c.derives.is_empty() {
+        out.push_str(",\"derives\":[");
+        str_list(&c.derives, out);
+        out.push(']');
+    }
 }
 
 fn field_json(f: &FieldDecl, out: &mut String) {
@@ -639,6 +761,57 @@ fn pattern_json(p: &Pattern, out: &mut String) {
                 pattern_json(a, out);
             }
             out.push(']');
+            span_out(span, out);
+        }
+        Pattern::List { elems, rest, span } => {
+            out.push_str("\"ListPat\",\"elems\":[");
+            for (n, e) in elems.iter().enumerate() {
+                if n > 0 {
+                    out.push(',');
+                }
+                pattern_json(e, out);
+            }
+            out.push_str("],\"rest\":");
+            match rest {
+                Some(r) => out.push_str(&jstr(r)),
+                None => out.push_str("null"),
+            }
+            span_out(span, out);
+        }
+        Pattern::Map { entries, span } => {
+            out.push_str("\"MapPat\",\"entries\":[");
+            for (n, (k, p)) in entries.iter().enumerate() {
+                if n > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!("{{\"key\":{},\"pattern\":", jstr(k)));
+                pattern_json(p, out);
+                out.push('}');
+            }
+            out.push(']');
+            span_out(span, out);
+        }
+        Pattern::Or { alts, span } => {
+            out.push_str("\"OrPat\",\"alts\":[");
+            for (n, a) in alts.iter().enumerate() {
+                if n > 0 {
+                    out.push(',');
+                }
+                pattern_json(a, out);
+            }
+            out.push(']');
+            span_out(span, out);
+        }
+        Pattern::Range { lo, hi, span } => {
+            out.push_str("\"RangePat\",\"lo\":");
+            expr_json(lo, out);
+            out.push_str(",\"hi\":");
+            expr_json(hi, out);
+            span_out(span, out);
+        }
+        Pattern::At { name, pat, span } => {
+            out.push_str(&format!("\"AtPat\",\"name\":{},\"pattern\":", jstr(name)));
+            pattern_json(pat, out);
             span_out(span, out);
         }
     }
@@ -875,6 +1048,20 @@ fn expr_json(e: &Expr, out: &mut String) {
                 match_arm_json(a, out);
             }
             out.push(']');
+            span_out(span, out);
+        }
+        Expr::Try {
+            expr,
+            catch_var,
+            fallback,
+            span,
+        } => {
+            out.push_str("\"TryExpr\",\"expr\":");
+            expr_json(expr, out);
+            out.push_str(",\"catch_var\":");
+            out.push_str(&opt_str_json(catch_var.as_deref()));
+            out.push_str(",\"fallback\":");
+            expr_json(fallback, out);
             span_out(span, out);
         }
     }

@@ -72,7 +72,7 @@ fn fmt_is_join_kw(tok) {
 
 fn fmt_ends_value(tok) {
     let k = tok[0];
-    if k == K_INT or k == K_FLOAT or k == K_STR or k == K_IDENT or k == K_RPAREN or k == K_RBRACKET {
+    if k == K_INT or k == K_FLOAT or k == K_STR or k == K_INTERP or k == K_HTML or k == K_LABEL or k == K_IDENT or k == K_RPAREN or k == K_RBRACKET {
         return true;
     }
     if k == K_KW {
@@ -84,7 +84,7 @@ fn fmt_ends_value(tok) {
 
 fn fmt_tok_text_len(tok, range) {
     let k = tok[0];
-    if k == K_INT or k == K_FLOAT or k == K_STR or k == K_IDENT {
+    if k == K_INT or k == K_FLOAT or k == K_STR or k == K_INTERP or k == K_HTML or k == K_LABEL or k == K_IDENT {
         return range[1] - range[0];
     }
     if k == K_KW {
@@ -441,12 +441,12 @@ public fn fmt_format_source(src, path) {
 
             let prev_is_lbrace = prev_tok != null and prev_tok[0] == K_LBRACE;
             let blank = must_break
-                and st["paren"] == 0
-                and not st["first"]
-                and tline > st["last_src_line"] + 1
-                and tkind != K_RBRACE
-                and not prev_is_lbrace
-                and not fmt_is_join_kw(tok);
+            and st["paren"] == 0
+            and not st["first"]
+            and tline > st["last_src_line"] + 1
+            and tkind != K_RBRACE
+            and not prev_is_lbrace
+            and not fmt_is_join_kw(tok);
 
             if must_break {
                 if blank {
@@ -493,7 +493,14 @@ public fn fmt_format_source(src, path) {
                 let gm = fmt_group_mode(st, tok_i);
                 fmt_put_ascii(st, "(");
                 st["paren"] += 1;
-                st["wrap_stack"].push([gm[0], gm[1], gm[2], st["brace"], st["depth"], st["paren"]]);
+                st["wrap_stack"].push(
+                    [gm[0],
+                    gm[1],
+                    gm[2],
+                    st["brace"],
+                    st["depth"],
+                    st["paren"]]
+                );
                 if gm[0] {
                     st["depth"] += 1;
                     if gm[1] {
@@ -567,7 +574,7 @@ public fn fmt_format_source(src, path) {
             }
 
             let end_line = tline;
-            if tkind == K_STR or tkind == K_INTERP {
+            if tkind == K_STR or tkind == K_INTERP or tkind == K_HTML {
                 let rbs = bytes(raws[tok_i]);
                 let ri = 0;
                 let rn = rbs.len();
@@ -838,13 +845,18 @@ public fn fmt_run_cli(argv) {
     }
 
     if files.len() == 0 {
-        let bench_dir = if is_dir("benchmarks/spid3r") { "benchmarks/spid3r" } else { "benchmarks" };
+        let bench_dir = if is_dir("benchmarks/spid3r") {
+            "benchmarks/spid3r" } else {
+            "benchmarks"
+        };
         for dir in ["examples", bench_dir] {
             if is_dir(dir) {
                 let gi_rules = fmt_load_gitignore(dir);
                 let r = list_dir(dir);
                 if not r.is_ok() {
-                    eprint("error[usage]: cannot read " + dir + "/: " + string(r.unwrap_err()) + "\n");
+                    eprint(
+                        "error[usage]: cannot read " + dir + "/: " + string(r.unwrap_err()) + "\n"
+                    );
                     return 2;
                 }
                 let found = [];
@@ -953,7 +965,9 @@ public fn fmt_run_cli(argv) {
         } else {
             let wr = write_file(f, formatted);
             if not wr.is_ok() {
-                eprint("error[usage]: cannot write '" + f + "': " + string(wr.unwrap_err()) + "\n");
+                eprint(
+                    "error[usage]: cannot write '" + f + "': " + string(wr.unwrap_err()) + "\n"
+                );
                 return 2;
             }
             print("formatted " + f + "\n");

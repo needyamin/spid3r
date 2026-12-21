@@ -24,7 +24,7 @@ const I64_MIN = -9223372036854775808;
 // ------------------------------------------------------------------ state
 
 public fn new_state(toks) {
-    return [toks, 0, false, false, 0, 0, false, 0];
+    return [toks, 0, false, false, 0, 0, false, 0, toks.len(), 0, true];
 }
 
 fn p_check_expr_depth(st, d: int) {
@@ -58,7 +58,7 @@ fn tsp(st) {
 }
 
 fn tok_at(st, i: int) {
-    let n = st[0].len();
+    let n = st[8];
     if i < 0 {
         i = 0;
     }
@@ -82,24 +82,26 @@ fn p_adv(st) {
 }
 
 fn at_kw(st, name) -> bool {
-    return kd(st) == K_KW and kv(st) == name;
+    let t = st[0][st[1]];
+    return t[0] == K_KW and t[1] == name;
 }
 
 fn eat_kw(st, name) -> bool {
-    if at_kw(st, name) {
-        p_adv(st);
+    let t = st[0][st[1]];
+    if t[0] == K_KW and t[1] == name {
+        st[1] += 1;
         return true;
     }
     return false;
 }
 
 fn at_c(st, code: int) -> bool {
-    return kd(st) == code;
+    return st[0][st[1]][0] == code;
 }
 
 fn eat_c(st, code: int) -> bool {
-    if kd(st) == code {
-        p_adv(st);
+    if st[0][st[1]][0] == code {
+        st[1] += 1;
         return true;
     }
     return false;
@@ -132,10 +134,10 @@ fn expect_stmt_semi(st, stmt_kw) {
     let cur = tsp(st);
     if kd(st) != K_EOF and cur[0] > prev[0] {
         throw [
-            "expected ';' to end this " + stmt_kw + " (before " + describe(st) + " on line " + string(cur[0]) + ")",
-            prev[0],
-            prev[1],
-            prev[2],
+        "expected ';' to end this " + stmt_kw + " (before " + describe(st) + " on line " + string(cur[0]) + ")",
+        prev[0],
+        prev[1],
+        prev[2],
         ];
     }
     let sp = cur;
@@ -230,6 +232,12 @@ fn describe(st) {
     if k == K_INTERP {
         return "InterpStr([" + pieces_debug(kv(st)) + "])";
     }
+    if k == K_HTML {
+        return "html template";
+    }
+    if k == K_LABEL {
+        return "label '" + kv(st);
+    }
     return kind_name(k);
 }
 
@@ -270,7 +278,53 @@ public fn parse_program(st) {
         if at_c(st, K_AT) {
             seen_non_import = true;
             let decs = parse_decorators(st);
+            let derives = [];
+            let rt_decs = [];
+            for dec in decs {
+                if dec[0] == "Call" and dec[1][0] == "Ident" and dec[1][1] == "derive" {
+                    let dargs = dec[2];
+                    if dargs.len() == 0 {
+                        perr(st, "@derive(...) requires at least one trait (Eq, Display, or Json)");
+                    }
+                    for da in dargs {
+                        if da[0] != "Ident" {
+                            perr(st, "@derive(...) expects trait names (Eq, Display, or Json)");
+                        }
+                        let tn = da[1];
+                        if tn != "Eq" and tn != "Display" and tn != "Json" {
+                            perr(
+                                st,
+                                "unknown derive trait '" + tn + "'; expected Eq, Display, or Json"
+                            );
+                        }
+                        let dup = false;
+                        for ex in derives {
+                            if ex == tn {
+                                dup = true;
+                            }
+                        }
+                        if not dup {
+                            derives.push(tn);
+                        }
+                    }
+                } else {
+                    rt_decs.push(dec);
+                }
+            }
             let decl = parse_declaration(st);
+            if derives.len() > 0 {
+                if decl[0] == "Class" {
+                    decl = n_class_with_derives(decl, derives);
+                } else if decl[0] == "Enum" {
+                    decl = n_enum_with_derives(decl, derives);
+                } else {
+                    perr(st, "@derive(...) must precede a class or enum declaration");
+                }
+            }
+            if rt_decs.len() == 0 {
+                stmts.push(decl);
+                continue;
+            }
             let name = null;
             if decl[0] == "Fn" {
                 name = decl[1][4];
@@ -282,11 +336,11 @@ public fn parse_program(st) {
             }
             stmts.push(decl);
             // Bottom-up, like Python: the last decorator is applied first.
-            let n = decs.len();
+            let n = rt_decs.len();
             let i = n - 1;
             while i >= 0 {
                 let sp = prev_span(st);
-                let call = n_call(decs[i], [n_ident(name, sp)], sp);
+                let call = n_call(rt_decs[i], [n_ident(name, sp)], sp);
                 let assign = n_assign("Assign", n_ident(name, sp), call, sp);
                 stmts.push(n_expr_stmt(assign));
                 i -= 1;
@@ -411,6 +465,46 @@ fn parse_declaration(st) {
         }
         st[1] = save;
     }
+    // Contextual `type Alias[<T, ...>] = <TypeExpr>;`.
+    if kd(st) == K_IDENT and kv(st) == "type" and pkd(st, 1) == K_IDENT {
+        let save = st[1];
+        let tstart = tsp(st);
+        p_adv(st);
+        let tname = expect_ident(st)[0];
+        let is_alias = false;
+        if at_c(st, K_ASSIGN) {
+            is_alias = true;
+        } else if at_c(st, K_LT) {
+            let ti = st[1];
+            let tdepth = 0;
+            while ti < st[0].len() {
+                let tk = st[0][ti][0];
+                if tk == K_LT {
+                    tdepth += 1;
+                } else if tk == K_GT {
+                    tdepth -= 1;
+                    if tdepth == 0 {
+                        if ti + 1 < st[0].len() and st[0][ti + 1][0] == K_ASSIGN {
+                            is_alias = true;
+                        }
+                        break;
+                    }
+                } else if tk == K_SEMI or tk == K_LBRACE or tk == K_EOF {
+                    break;
+                }
+                ti += 1;
+            }
+        }
+        if is_alias {
+            let tparams = parse_type_params(st);
+            expect_c(st, K_ASSIGN, "'=' after type alias name");
+            let target = parse_type(st);
+            let tend = tsp(st);
+            expect_c(st, K_SEMI, "';' after type alias");
+            return n_type_alias(vis, tname, tparams, target, join(tstart, tend));
+        }
+        st[1] = save;
+    }
     let k = kd(st);
     if k == K_KW and (kv(st) == "fn" or kv(st) == "async") {
         let pre = null;
@@ -442,6 +536,12 @@ fn parse_declaration(st) {
         }
         if s[0] == "Const" {
             return n_const(vis, s[2], s[3], s[4], s[5]);
+        }
+        if s[0] == "LetTuple" {
+            return n_let_tuple(vis, s[2], s[3], s[4]);
+        }
+        if s[0] == "LetPat" {
+            return n_let_pat(vis, s[2], s[3], s[4]);
         }
         if had_vis {
             perr(st, "public/private must precede a fn, class, interface, const, or let");
@@ -522,7 +622,10 @@ fn parse_params(st) {
                 seen_default = true;
                 default = parse_expr(st);
             } else if seen_default {
-                perr(st, "parameter '" + name + "' needs a default value: once one parameter has a default, every parameter after it must have one");
+                perr(
+                    st,
+                    "parameter '" + name + "' needs a default value: once one parameter has a default, every parameter after it must have one"
+                );
             }
             if name == "self" and default != null {
                 perr(st, "the receiver 'self' cannot have a default value");
@@ -666,17 +769,25 @@ fn parse_class(st, vis, is_abstract) {
             let _f = eat_kw(st, "fn");
             let mname = null;
             let mspan = null;
+            let is_op = false;
             if at_kw(st, "new") {
                 mspan = tsp(st);
                 p_adv(st);
                 mname = "new";
             } else {
-                let r = expect_ident(st);
-                mname = r[0];
-                mspan = r[1];
+                let opr = p_try_op_method_name(st);
+                if opr != null {
+                    mname = opr[0];
+                    mspan = opr[1];
+                    is_op = true;
+                } else {
+                    let r = expect_ident(st);
+                    mname = r[0];
+                    mspan = r[1];
+                }
             }
             let params = parse_params(st);
-            if is_static_method and mname != "new" {
+            if (is_static_method or is_op) and mname != "new" {
                 let first_self = false;
                 if params.len() > 0 {
                     if params[0][1] == "self" {
@@ -687,6 +798,13 @@ fn parse_class(st, vis, is_abstract) {
                     params.insert(0, n_param("self", null, null, mspan));
                 }
             }
+            if is_op and mname == "__sub_or_neg__" {
+                if params.len() == 1 {
+                    mname = "__neg__";
+                } else {
+                    mname = "__sub__";
+                }
+            }
             let ret = null;
             if eat_c(st, K_ARROW) or eat_c(st, K_COLON) {
                 ret = parse_type(st);
@@ -695,23 +813,70 @@ fn parse_class(st, vis, is_abstract) {
                 expect_c(st, K_SEMI, "';' after an abstract method");
                 let semi = prev_span(st);
                 abstracts.push(mname);
-                methods.push(n_fnproto(mvis, is_async, false, mname, params, ret, [], n_block([], semi), join(mspan, semi)));
+                methods.push(
+                    n_fnproto(
+                        mvis,
+                        is_async,
+                        false,
+                        mname,
+                        params,
+                        ret,
+                        [],
+                        n_block([], semi),
+                        join(mspan, semi)
+                    )
+                );
             } else {
                 let body = parse_block(st);
-                methods.push(n_fnproto(mvis, is_async, false, mname, params, ret, [], body, join(mspan, nsp(body))));
+                methods.push(
+                    n_fnproto(
+                        mvis,
+                        is_async,
+                        false,
+                        mname,
+                        params,
+                        ret,
+                        [],
+                        body,
+                        join(mspan, nsp(body))
+                    )
+                );
             }
         } else if at_kw(st, "new") {
             // constructor shorthand: `new(params) { ... }`
             let sp = expect_kw_n(st, "new");
             let params = parse_params(st);
             let body = parse_block(st);
-            methods.push(n_fnproto(mvis, false, false, "new", params, null, [], body, join(sp, nsp(body))));
+            methods.push(
+                n_fnproto(
+                    mvis,
+                    false,
+                    false,
+                    "new",
+                    params,
+                    null,
+                    [],
+                    body,
+                    join(sp, nsp(body))
+                )
+            );
         } else {
             perr(st, "expected a field or method in class body, found " + describe(st));
         }
     }
     let end = expect_kw_rbrace(st);
-    return n_class(vis, name, is_abstract, abstracts, parent, interfaces, type_params, fields, methods, join(start, end));
+    return n_class(
+        vis,
+        name,
+        is_abstract,
+        abstracts,
+        parent,
+        interfaces,
+        type_params,
+        fields,
+        methods,
+        join(start, end)
+    );
 }
 
 fn expect_kw_rbrace(st) {
@@ -756,6 +921,82 @@ fn parse_enum(st, vis) {
     return n_enum(vis, name, variants, join(start, end));
 }
 
+fn p_try_op_method_name(st) {
+    let k = kd(st);
+    let sp = tsp(st);
+    if k == K_KW and kv(st) == "and" {
+        perr(st, "short-circuit operator 'and' cannot be overloaded");
+    }
+    if k == K_KW and kv(st) == "or" {
+        perr(st, "short-circuit operator 'or' cannot be overloaded");
+    }
+    if k == K_AMPAMP {
+        perr(st, "short-circuit operator '&&' cannot be overloaded");
+    }
+    if k == K_PIPEPIPE {
+        perr(st, "short-circuit operator '||' cannot be overloaded");
+    }
+    if k == K_QUESTIONQUESTION {
+        perr(st, "short-circuit operator '??' cannot be overloaded");
+    }
+    if k == K_QUESTIONDOT {
+        perr(st, "short-circuit operator '?.' cannot be overloaded");
+    }
+    if k == K_PLUS {
+        p_adv(st);
+        return ["__add__", sp];
+    }
+    if k == K_MINUS {
+        p_adv(st);
+        return ["__sub_or_neg__", sp];
+    }
+    if k == K_STAR {
+        p_adv(st);
+        return ["__mul__", sp];
+    }
+    if k == K_SLASH {
+        p_adv(st);
+        return ["__div__", sp];
+    }
+    if k == K_PERCENT {
+        p_adv(st);
+        return ["__mod__", sp];
+    }
+    if k == K_EQEQ {
+        p_adv(st);
+        return ["__eq__", sp];
+    }
+    if k == K_BANGEQ {
+        p_adv(st);
+        return ["__ne__", sp];
+    }
+    if k == K_LT {
+        p_adv(st);
+        return ["__lt__", sp];
+    }
+    if k == K_LE {
+        p_adv(st);
+        return ["__le__", sp];
+    }
+    if k == K_GT {
+        p_adv(st);
+        return ["__gt__", sp];
+    }
+    if k == K_GE {
+        p_adv(st);
+        return ["__ge__", sp];
+    }
+    if k == K_LBRACKET and pkd(st, 1) == K_RBRACKET {
+        p_adv(st);
+        p_adv(st);
+        if eat_c(st, K_ASSIGN) {
+            return ["__setitem__", join(sp, prev_span(st))];
+        }
+        return ["__getitem__", join(sp, prev_span(st))];
+    }
+    return null;
+}
+
 fn parse_interface(st, vis) {
     let start = expect_kw_n(st, "interface");
     let name = expect_ident(st)[0];
@@ -768,17 +1009,57 @@ fn parse_interface(st, vis) {
         }
         let _p = eat_kw(st, "public");
         expect_kw_n(st, "fn");
-        let r = expect_ident(st);
-        let mname = r[0];
-        let mspan = r[1];
+        let mname = null;
+        let mspan = null;
+        let is_op = false;
+        let opr = p_try_op_method_name(st);
+        if opr != null {
+            mname = opr[0];
+            mspan = opr[1];
+            is_op = true;
+        } else {
+            let r = expect_ident(st);
+            mname = r[0];
+            mspan = r[1];
+        }
         let params = parse_params(st);
+        if is_op {
+            let first_self = false;
+            if params.len() > 0 {
+                if params[0][1] == "self" {
+                    first_self = true;
+                }
+            }
+            if not first_self {
+                params.insert(0, n_param("self", null, null, mspan));
+            }
+            if mname == "__sub_or_neg__" {
+                if params.len() == 1 {
+                    mname = "__neg__";
+                } else {
+                    mname = "__sub__";
+                }
+            }
+        }
         let ret = null;
         if eat_c(st, K_ARROW) or eat_c(st, K_COLON) {
             ret = parse_type(st);
         }
         if at_c(st, K_LBRACE) {
             let body = parse_block(st);
-            default_methods.push(n_fnproto("public", false, false, mname, params, ret, [], body, join(mspan, nsp(body))));
+            default_methods.push(
+                n_fnproto(
+                    "public",
+                    false,
+                    false,
+                    mname,
+                    params,
+                    ret,
+                    [],
+                    body,
+                    join(mspan, nsp(body))
+                )
+            );
         } else {
             expect_c(st, K_SEMI, "';' after interface method");
             methods.push(n_imethod(mname, params, ret, mspan));
@@ -846,8 +1127,17 @@ fn parse_statement(st) {
     if k == K_KW and kv(st) == "let" and pkd(st, 1) == K_LPAREN {
         return parse_let_tuple(st, "private");
     }
+    if k == K_KW and kv(st) == "let" and (pkd(st, 1) == K_LBRACKET or pkd(st, 1) == K_LBRACE) {
+        return parse_let_pat(st, "private");
+    }
     if k == K_KW and kv(st) == "let" {
         return parse_let(st, true);
+    }
+    if k == K_IDENT and kv(st) == "defer" and is_defer_stmt(st) {
+        let dsp = tsp(st);
+        p_adv(st);
+        let dbody = parse_statement(st);
+        return n_defer(dbody, join(dsp, nsp(dbody)));
     }
     if k == K_KW and kv(st) == "const" {
         return parse_const(st);
@@ -857,6 +1147,29 @@ fn parse_statement(st) {
     }
     if k == K_KW and kv(st) == "async" and pkd(st, 1) == K_KW and pkv(st, 1) == "fn" and pkd(st, 2) == K_IDENT {
         return n_fn_stmt(parse_fn(st, false, "private", false));
+    }
+    if k == K_LABEL and pkd(st, 1) == K_COLON {
+        let lbl = kv(st);
+        p_adv(st);
+        p_adv(st);
+        if kd(st) == K_KW and kv(st) == "while" {
+            return n_label_stmt(parse_while(st), lbl);
+        }
+        if kd(st) == K_KW and kv(st) == "for" {
+            return n_label_stmt(parse_for(st), lbl);
+        }
+        perr(st, "loop label must precede 'while' or 'for'");
+    }
+    if k == K_IDENT and pkd(st, 1) == K_COLON and pkd(st, 2) == K_KW and (
+        pkv(st, 2) == "while" or pkv(st, 2) == "for"
+    ) {
+        let lbl = kv(st);
+        p_adv(st);
+        p_adv(st);
+        if kd(st) == K_KW and kv(st) == "while" {
+            return n_label_stmt(parse_while(st), lbl);
+        }
+        return n_label_stmt(parse_for(st), lbl);
     }
     if k == K_KW and kv(st) == "if" {
         return parse_if(st);
@@ -880,16 +1193,26 @@ fn parse_statement(st) {
     if k == K_KW and kv(st) == "break" {
         let sp = tsp(st);
         p_adv(st);
+        let blbl = null;
+        if kd(st) == K_LABEL or kd(st) == K_IDENT {
+            blbl = kv(st);
+            p_adv(st);
+        }
         expect_c(st, K_SEMI, "';' after break");
-        return n_break(sp);
+        return n_label_stmt(n_break(sp), blbl);
     }
     if k == K_KW and kv(st) == "continue" {
         let sp = tsp(st);
         p_adv(st);
+        let clbl = null;
+        if kd(st) == K_LABEL or kd(st) == K_IDENT {
+            clbl = kv(st);
+            p_adv(st);
+        }
         expect_c(st, K_SEMI, "';' after continue");
-        return n_continue(sp);
+        return n_label_stmt(n_continue(sp), clbl);
     }
-    if k == K_KW and kv(st) == "try" {
+    if k == K_KW and kv(st) == "try" and pkd(st, 1) == K_LBRACE {
         return parse_try(st);
     }
     if k == K_KW and kv(st) == "throw" {
@@ -946,6 +1269,42 @@ fn parse_let_tuple(st, vis) {
     return n_let_tuple(vis, names, value, sp);
 }
 
+fn is_defer_stmt(st) {
+    let nk = pkd(st, 1);
+    if nk == K_ASSIGN or nk == K_PLUSEQ or nk == K_MINUSEQ or nk == K_STAREQ
+    or nk == K_SLASHEQ or nk == K_PERCENTEQ or nk == K_LPAREN or nk == K_DOT
+    or nk == K_LBRACKET or nk == K_SEMI or nk == K_COMMA or nk == K_RPAREN
+    or nk == K_RBRACKET or nk == K_RBRACE or nk == K_PLUS or nk == K_MINUS
+    or nk == K_STAR or nk == K_SLASH or nk == K_PERCENT or nk == K_EQEQ
+    or nk == K_BANGEQ or nk == K_LT or nk == K_LE or nk == K_GT or nk == K_GE
+    or nk == K_QUESTIONDOT or nk == K_QUESTIONQUESTION or nk == K_QUESTION
+    or nk == K_AMP or nk == K_AMPAMP or nk == K_PIPE or nk == K_PIPEPIPE
+    or nk == K_CARET or nk == K_SHL or nk == K_SHR or nk == K_DOTDOT
+    or nk == K_COLON or nk == K_FATARROW or nk == K_EOF {
+        return false;
+    }
+    if nk == K_KW {
+        let nv = pkv(st, 1);
+        if nv == "and" or nv == "or" or nv == "as" or nv == "in" {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn parse_let_pat(st, vis) {
+    let start = expect_kw_n(st, "let");
+    let pat = parse_pattern_atom(st);
+    if pat[0] != "PatList" and pat[0] != "PatMap" {
+        perr(st, "expected '[' or '{' destructuring pattern after 'let'");
+    }
+    expect_c(st, K_ASSIGN, "'=' before the value");
+    let value = parse_expr(st);
+    let sp = join(start, nsp(value));
+    expect_stmt_semi(st, "let");
+    return n_let_pat(vis, pat, value, sp);
+}
+
 fn parse_let(st, with_semi) {
     return parse_let_inner(st, with_semi, true);
 }
@@ -997,12 +1356,14 @@ fn is_map_literal_at_lbrace(st) {
     if k1 == K_RBRACE or k1 == K_SEMI {
         return false;
     }
-    if k1 == K_KW and (v1 == "let" or v1 == "const" or v1 == "fn" or v1 == "return"
+    if k1 == K_KW and (
+        v1 == "let" or v1 == "const" or v1 == "fn" or v1 == "return"
         or v1 == "while" or v1 == "for" or v1 == "try" or v1 == "throw"
         or v1 == "break" or v1 == "continue" or v1 == "spawn" or v1 == "class"
         or v1 == "interface" or v1 == "enum" or v1 == "import" or v1 == "if"
         or v1 == "yield" or v1 == "async" or v1 == "public" or v1 == "private"
-        or v1 == "abstract") {
+        or v1 == "abstract"
+    ) {
         return false;
     }
     let idx = st[1] + 1;
@@ -1120,16 +1481,140 @@ fn parse_match_expr(st) {
     return n_match(scrutinee, arms, join(start, end));
 }
 
+fn pat_span(p) {
+    let t = p[0];
+    if t == "Wild" or t == "Bind" {
+        return [0, 0, 0];
+    }
+    if t == "PatLit" or t == "PatMap" or t == "PatOr" {
+        return p[2];
+    }
+    return p[3];
+}
+
 fn parse_pattern(st) {
+    let first = parse_pattern_atom(st);
+    if not eat_c(st, K_PIPE) {
+        return first;
+    }
+    let start = pat_span(first);
+    let alts = [first];
+    while true {
+        alts.push(parse_pattern_atom(st));
+        if not eat_c(st, K_PIPE) {
+            break;
+        }
+    }
+    let end = pat_span(alts[alts.len() - 1]);
+    return n_pat_or(alts, join(start, end));
+}
+
+fn parse_pat_num_bound(st) {
+    let neg_sp = null;
+    if at_c(st, K_MINUS) {
+        neg_sp = tsp(st);
+        p_adv(st);
+    }
+    let k = kd(st);
+    let e = null;
+    if k == K_INT {
+        e = n_int(kv(st), tsp(st));
+        p_adv(st);
+    } else if k == K_FLOAT {
+        e = n_float(kv(st), tsp(st));
+        p_adv(st);
+    } else {
+        perr(st, "expected numeric literal in range pattern");
+    }
+    if neg_sp != null {
+        return n_unary("Neg", e, join(neg_sp, nsp(e)));
+    }
+    return e;
+}
+
+fn parse_pattern_atom(st) {
     if st[4] >= MAX_PARSE_DEPTH {
         perr(st, "nesting deeper than " + string(MAX_PARSE_DEPTH) + " levels");
     }
     st[4] += 1;
     let res = null;
     let k = kd(st);
+    if k == K_LBRACKET {
+        let start = tsp(st);
+        p_adv(st);
+        let elems = [];
+        let rest = null;
+        if not at_c(st, K_RBRACKET) {
+            while true {
+                if at_c(st, K_DOTDOT) and pkd(st, 1) == K_DOT {
+                    p_adv(st);
+                    p_adv(st);
+                    rest = expect_ident(st)[0];
+                    eat_c(st, K_COMMA);
+                    break;
+                }
+                elems.push(parse_pattern(st));
+                if not eat_c(st, K_COMMA) {
+                    break;
+                }
+                if at_c(st, K_RBRACKET) {
+                    break;
+                }
+            }
+        }
+        expect_c(st, K_RBRACKET, "']' after list pattern");
+        st[4] -= 1;
+        return n_pat_list(elems, rest, join(start, prev_span(st)));
+    }
+    if k == K_LBRACE {
+        let start = tsp(st);
+        p_adv(st);
+        let entries = [];
+        if not at_c(st, K_RBRACE) {
+            while true {
+                let ek = kd(st);
+                let key = null;
+                let pat = null;
+                if ek == K_IDENT {
+                    key = kv(st);
+                    p_adv(st);
+                    if eat_c(st, K_COLON) {
+                        pat = parse_pattern(st);
+                    } else {
+                        pat = n_bind(key);
+                    }
+                } else if ek == K_STR {
+                    key = kv(st);
+                    p_adv(st);
+                    expect_c(st, K_COLON, "':' after map pattern key");
+                    pat = parse_pattern(st);
+                } else {
+                    st[4] -= 1;
+                    perr(st, "expected identifier or string key in map pattern");
+                }
+                entries.push([key, pat]);
+                if not eat_c(st, K_COMMA) {
+                    break;
+                }
+                if at_c(st, K_RBRACE) {
+                    break;
+                }
+            }
+        }
+        expect_c(st, K_RBRACE, "'}' after map pattern");
+        st[4] -= 1;
+        return n_pat_map(entries, join(start, prev_span(st)));
+    }
     if k == K_IDENT {
         let sp = tsp(st);
         let name = kv(st);
+        if pkd(st, 1) == K_AT {
+            p_adv(st);
+            p_adv(st);
+            let sub_pat = parse_pattern_atom(st);
+            st[4] -= 1;
+            return n_pat_at(name, sub_pat, join(sp, pat_span(sub_pat)));
+        }
         p_adv(st);
         let qualified = false;
         while eat_c(st, K_DOT) {
@@ -1156,18 +1641,28 @@ fn parse_pattern(st) {
         if name == "_" {
             res = n_wild();
         } else if is_pascal_case(name) {
-            // A bare PascalCase identifier is a payload-less enum variant.
             res = n_pat_variant(name, [], sp);
         } else {
             res = n_bind(name);
         }
-    } else if k == K_INT or k == K_FLOAT or k == K_STR or k == K_INTERP
-        or (k == K_KW and (kv(st) == "true" or kv(st) == "false" or kv(st) == "null")) {
+    } else if k == K_INT or k == K_FLOAT or k == K_MINUS {
+        let lo = parse_pat_num_bound(st);
+        if eat_c(st, K_DOTDOT) {
+            let hi = parse_pat_num_bound(st);
+            st[4] -= 1;
+            return n_pat_range(lo, hi, join(nsp(lo), nsp(hi)));
+        }
+        res = n_pat_lit(lo);
+    } else if k == K_STR or k == K_INTERP or k == K_HTML
+    or (k == K_KW and (kv(st) == "true" or kv(st) == "false" or kv(st) == "null")) {
         let e = parse_primary(st);
         res = n_pat_lit(e);
     } else {
         st[4] -= 1;
-        perr(st, "expected a pattern: `_`, a name to bind, a literal, or `Variant(...)`");
+        perr(
+            st,
+            "expected a pattern: `_`, a name to bind, a literal, a range, `[...]`, `{...}`, or `Variant(...)`"
+        );
     }
     st[4] -= 1;
     return res;
@@ -1291,6 +1786,33 @@ fn parse_try(st) {
         end_span = nsp(fin);
     }
     return n_try(body, cx, fin, join(sp, end_span));
+}
+
+fn p_is_expr_start(k, v) {
+    if k == K_INT or k == K_BIGINT or k == K_FLOAT or k == K_STR or k == K_INTERP or k == K_HTML or k == K_IDENT {
+        return true;
+    }
+    if k == K_LPAREN or k == K_LBRACKET or k == K_LBRACE or k == K_MINUS or k == K_TILDE {
+        return true;
+    }
+    if k == K_KW {
+        return v == "true" or v == "false" or v == "null" or v == "self" or v == "super" or v == "not" or v == "new" or v == "fn" or v == "async" or v == "await" or v == "spawn" or v == "if" or v == "match" or v == "try";
+    }
+    return false;
+}
+
+fn parse_try_expr(st, sp) {
+    expect_kw_n(st, "try");
+    let ex = parse_expr(st);
+    expect_kw_n(st, "catch");
+    let cv = null;
+    if at_c(st, K_LPAREN) and pkd(st, 1) == K_IDENT and pkd(st, 2) == K_RPAREN and p_is_expr_start(pkd(st, 3), pkv(st, 3)) {
+        p_adv(st);
+        cv = expect_ident(st)[0];
+        expect_c(st, K_RPAREN, "')'");
+    }
+    let fb = parse_expr(st);
+    return n_try_expr(ex, cv, fb, join(sp, nsp(fb)));
 }
 
 // ------------------------------------------------------------- expressions
@@ -1455,7 +1977,7 @@ fn parse_shift(st) {
 fn parse_range(st) {
     let left = parse_shift(st);
     let depth = st[7];
-    if eat_c(st, K_DOTDOT) {
+    if st[10] and eat_c(st, K_DOTDOT) {
         let right = parse_shift(st);
         depth = p_max_i(depth, st[7]) + 1;
         p_check_expr_depth(st, depth);
@@ -1551,10 +2073,15 @@ fn parse_as(st) {
     while at_kw(st, "as") {
         p_adv(st);
         let ty = null;
-        if kd(st) == K_IDENT and (kv(st) == "int" or kv(st) == "float" or kv(st) == "string" or kv(st) == "bool") {
+        if kd(st) == K_IDENT and (
+            kv(st) == "int" or kv(st) == "float" or kv(st) == "string" or kv(st) == "bool"
+        ) {
             ty = kv(st);
         } else {
-            perr(st, "unknown type in 'as' cast: expected int, float, string, or bool, found " + describe(st));
+            perr(
+                st,
+                "unknown type in 'as' cast: expected int, float, string, or bool, found " + describe(st)
+            );
         }
         p_adv(st);
         depth += 1;
@@ -1567,7 +2094,9 @@ fn parse_as(st) {
 }
 
 fn parse_unary(st) {
-    if not (at_kw(st, "await") or at_kw(st, "spawn") or at_kw(st, "not") or at_c(st, K_TILDE) or at_c(st, K_MINUS)) {
+    if not (
+        at_kw(st, "await") or at_kw(st, "spawn") or at_kw(st, "not") or at_c(st, K_TILDE) or at_c(st, K_MINUS)
+    ) {
         return parse_postfix(st);
     }
     if st[4] >= MAX_PARSE_DEPTH {
@@ -1643,13 +2172,53 @@ fn parse_postfix(st) {
             e = n_call(e, args, join(nsp(e), prev_span(st)));
         } else if k == K_LBRACKET {
             p_adv(st);
-            let idx = parse_expr(st);
-            let idx_d = st[7];
-            expect_c(st, K_RBRACKET, "']'");
-            let end = prev_span(st);
-            depth = p_max_i(depth, idx_d) + 1;
-            p_check_expr_depth(st, depth);
-            e = n_index(e, idx, join(nsp(e), end));
+            let prev_allow = st[10];
+            if eat_c(st, K_DOTDOT) {
+                st[10] = true;
+                let start_e = n_null(nsp(e));
+                let end_e = null;
+                let end_d = 1;
+                if at_c(st, K_RBRACKET) {
+                    end_e = n_null(tsp(st));
+                } else {
+                    end_e = parse_expr(st);
+                    end_d = st[7];
+                }
+                st[10] = prev_allow;
+                expect_c(st, K_RBRACKET, "']'");
+                let end = prev_span(st);
+                depth = p_max_i(depth, end_d) + 1;
+                p_check_expr_depth(st, depth);
+                e = n_method("__slice", e, [start_e, end_e], join(nsp(e), end));
+            } else {
+                st[10] = false;
+                let first = parse_expr(st);
+                let first_d = st[7];
+                st[10] = prev_allow;
+                if eat_c(st, K_DOTDOT) {
+                    st[10] = true;
+                    let end_e = null;
+                    let end_d = 1;
+                    if at_c(st, K_RBRACKET) {
+                        end_e = n_null(tsp(st));
+                    } else {
+                        end_e = parse_expr(st);
+                        end_d = st[7];
+                    }
+                    st[10] = prev_allow;
+                    expect_c(st, K_RBRACKET, "']'");
+                    let end = prev_span(st);
+                    depth = p_max_i(depth, p_max_i(first_d, end_d)) + 1;
+                    p_check_expr_depth(st, depth);
+                    e = n_method("__slice", e, [first, end_e], join(nsp(e), end));
+                } else {
+                    expect_c(st, K_RBRACKET, "']'");
+                    let end = prev_span(st);
+                    depth = p_max_i(depth, first_d) + 1;
+                    p_check_expr_depth(st, depth);
+                    e = n_index(e, first, join(nsp(e), end));
+                }
+            }
         } else if k == K_DOT {
             p_adv(st);
             let r = expect_ident(st);
@@ -1672,7 +2241,10 @@ fn parse_postfix(st) {
             let name = r[0];
             let nspan = r[1];
             if at_c(st, K_LPAREN) {
-                perr(st, "`?.` takes a field, not a call; write `(obj?.f)(...)` or check for null first");
+                perr(
+                    st,
+                    "`?.` takes a field, not a call; write `(obj?.f)(...)` or check for null first"
+                );
             }
             depth += 1;
             p_check_expr_depth(st, depth);
@@ -1700,10 +2272,14 @@ fn is_ternary_lookahead(st) {
     let k1 = pkd(st, 1);
     let v1 = pkv(st, 1);
     let expr_start = k1 == K_IDENT or k1 == K_INT or k1 == K_FLOAT or k1 == K_STR
-        or k1 == K_INTERP or k1 == K_BIGINT or k1 == K_LPAREN or k1 == K_LBRACKET
-        or k1 == K_LBRACE or k1 == K_MINUS
-        or (k1 == K_KW and (v1 == "fn" or v1 == "true" or v1 == "false" or v1 == "null"
-            or v1 == "super" or v1 == "new" or v1 == "not" or v1 == "spawn"));
+    or k1 == K_INTERP or k1 == K_HTML or k1 == K_BIGINT or k1 == K_LPAREN or k1 == K_LBRACKET
+    or k1 == K_LBRACE or k1 == K_MINUS
+    or (
+        k1 == K_KW and (
+            v1 == "fn" or v1 == "true" or v1 == "false" or v1 == "null"
+            or v1 == "super" or v1 == "new" or v1 == "not" or v1 == "spawn"
+        )
+    );
     if not expr_start {
         return false;
     }
@@ -1735,6 +2311,8 @@ fn is_ternary_lookahead(st) {
 
 fn parse_args(st) {
     expect_c(st, K_LPAREN, "'('");
+    let prev_allow = st[10];
+    st[10] = true;
     let args = [];
     let max_depth = 0;
     if not at_c(st, K_RPAREN) {
@@ -1766,6 +2344,7 @@ fn parse_args(st) {
             }
         }
     }
+    st[10] = prev_allow;
     expect_c(st, K_RPAREN, "')'");
     st[7] = max_depth;
     return args;
@@ -1801,11 +2380,19 @@ fn parse_primary(st) {
         p_adv(st);
         return interp_to_expr(st, pieces, sp);
     }
+    if k == K_HTML {
+        let pieces = kv(st);
+        p_adv(st);
+        return html_template_to_expr(st, pieces, sp);
+    }
     if k == K_KW and kv(st) == "if" {
         return parse_if_expr(st);
     }
     if k == K_KW and kv(st) == "match" {
         return parse_match_expr(st);
+    }
+    if k == K_KW and kv(st) == "try" {
+        return parse_try_expr(st, sp);
     }
     if k == K_KW and kv(st) == "true" {
         p_adv(st);
@@ -1889,9 +2476,16 @@ fn parse_primary(st) {
         p_adv(st);
         if at_c(st, K_RPAREN) {
             p_adv(st);
-            return n_call(n_ident("tuple", join(sp, prev_span(st))), [], join(sp, prev_span(st)));
+            return n_call(
+                n_ident("tuple", join(sp, prev_span(st))),
+                [],
+                join(sp, prev_span(st))
+            );
         }
+        let prev_allow = st[10];
+        st[10] = true;
         let first = parse_expr(st);
+        st[10] = prev_allow;
         if eat_c(st, K_COMMA) {
             return parse_tuple_rest(st, first, sp);
         }
@@ -1908,7 +2502,10 @@ fn parse_primary(st) {
         perr(st, "`yield` in expression position must be `yield()`");
     }
     if k == K_INTMIN {
-        perr_lexer_phase(st, "integer '9223372036854775808' is out of i64 range (add an `n` suffix for a big integer)");
+        perr_lexer_phase(
+            st,
+            "integer '9223372036854775808' is out of i64 range (add an `n` suffix for a big integer)"
+        );
     }
     perr(st, "unexpected " + describe(st));
 }
@@ -1918,7 +2515,19 @@ fn parse_ident_arrow(st, name, sp) {
     let depth = st[7] + 1;
     p_check_expr_depth(st, depth);
     st[7] = depth;
-    return n_fn_expr(n_fnproto("private", false, false, null, [n_param(name, null, null, sp)], null, [], body, join(sp, nsp(body))));
+    return n_fn_expr(
+        n_fnproto(
+            "private",
+            false,
+            false,
+            null,
+            [n_param(name, null, null, sp)],
+            null,
+            [],
+            body,
+            join(sp, nsp(body))
+        )
+    );
 }
 
 fn parse_paren_arrow(st, sp) {
@@ -1932,7 +2541,19 @@ fn parse_paren_arrow(st, sp) {
     let depth = st[7] + 1;
     p_check_expr_depth(st, depth);
     st[7] = depth;
-    return n_fn_expr(n_fnproto("private", false, false, null, params, ret, [], body, join(sp, nsp(body))));
+    return n_fn_expr(
+        n_fnproto(
+            "private",
+            false,
+            false,
+            null,
+            params,
+            ret,
+            [],
+            body,
+            join(sp, nsp(body))
+        )
+    );
 }
 
 fn parse_map_literal(st, sp) {
@@ -1967,6 +2588,8 @@ fn parse_map_literal(st, sp) {
 
 fn parse_list_literal(st, sp) {
     p_adv(st);
+    let prev_allow = st[10];
+    st[10] = true;
     let items = [];
     let max_depth = 0;
     if not at_c(st, K_RBRACKET) {
@@ -1981,6 +2604,7 @@ fn parse_list_literal(st, sp) {
             }
         }
     }
+    st[10] = prev_allow;
     expect_c(st, K_RBRACKET, "']'");
     let depth = max_depth + 1;
     p_check_expr_depth(st, depth);
@@ -2080,10 +2704,14 @@ fn parse_arrow_body(st) {
         let k1 = pkd(st, 1);
         let v1 = pkv(st, 1);
         let stmt_start = k1 == K_RBRACE
-            or (k1 == K_KW and (v1 == "let" or v1 == "const" or v1 == "return" or v1 == "if"
+        or (
+            k1 == K_KW and (
+                v1 == "let" or v1 == "const" or v1 == "return" or v1 == "if"
                 or v1 == "while" or v1 == "for" or v1 == "try" or v1 == "throw"
                 or v1 == "break" or v1 == "continue" or v1 == "yield" or v1 == "fn"
-                or v1 == "class"));
+                or v1 == "class"
+            )
+        );
         if not stmt_start and pkd(st, 2) == K_COLON {
             is_map_lit = true;
         }
@@ -2182,11 +2810,13 @@ fn compile_hole(st, raw) {
         let sub = new_state(toks);
         sub[4] = st[4];
         sub[5] = st[5];
+        sub[9] = st[9];
         expr = parse_expr(sub);
         if at_eof(sub) {
             ok = true;
             used_bigint = sub[2];
             hole_depth = sub[7];
+            st[9] = sub[9];
         }
     } catch (ignored) {
         ok = false;
@@ -2200,6 +2830,263 @@ fn compile_hole(st, raw) {
     // the compiler's set_span passes it through to serialization.
     mark_interp_spans(expr);
     return [expr, used_bigint, hole_depth];
+}
+
+// --------------------------------------------------- html template desugar
+
+fn parse_html_sub_expr(st, raw, sp) {
+    let toks = null;
+    try {
+        toks = lex_all(raw);
+    } catch (le) {
+        let lmsg = string(le);
+        try {
+            lmsg = string(le[0]);
+        } catch (ignored) {
+            lmsg = string(le);
+        }
+        throw ["invalid expression in html template '" + raw + "': " + lmsg, sp[0], sp[1], sp[2]];
+    }
+    let sub = new_state(toks);
+    sub[4] = st[4];
+    sub[5] = st[5];
+    sub[9] = st[9];
+    let expr = null;
+    try {
+        expr = parse_expr(sub);
+    } catch (pe) {
+        let pmsg = string(pe);
+        try {
+            pmsg = string(pe[0]);
+        } catch (ignored) {
+            pmsg = string(pe);
+        }
+        throw ["invalid expression in html template '" + raw + "': " + pmsg, sp[0], sp[1], sp[2]];
+    }
+    if not at_eof(sub) {
+        throw ["invalid expression in html template '" + raw + "': trailing input", sp[0], sp[1], sp[2]];
+    }
+    if sub[2] {
+        st[2] = true;
+    }
+    st[9] = sub[9];
+    mark_interp_spans(expr);
+    return [expr, sub[7]];
+}
+
+fn html_escape_call(expr, sp) {
+    let out = n_call(n_ident("string", sp), [expr], sp);
+    out = n_method("replace", out, [n_str("&", sp), n_str("&amp;", sp)], sp);
+    out = n_method("replace", out, [n_str("<", sp), n_str("&lt;", sp)], sp);
+    out = n_method("replace", out, [n_str(">", sp), n_str("&gt;", sp)], sp);
+    out = n_method("replace", out, [n_str("\"", sp), n_str("&quot;", sp)], sp);
+    out = n_method("replace", out, [n_str("'", sp), n_str("&#39;", sp)], sp);
+    return out;
+}
+
+fn html_string_call(expr, sp) {
+    return n_call(n_ident("string", sp), [expr], sp);
+}
+
+// stop_mode: 0 = top-level, 1 = inside if/elif, 2 = inside else, 3 = inside for
+fn parse_html_stmts(st, pieces, idx_box, buf, stop_mode, sp) {
+    let stmts = [];
+    let pn = pieces.len();
+    while idx_box[0] < pn {
+        let p = pieces[idx_box[0]];
+        let tag = p[0];
+        if tag == "lit" {
+            idx_box[0] += 1;
+            if p[1] != "" {
+                stmts.push(
+                    n_expr_stmt(
+                        n_method("push", n_ident(buf, sp), [n_str(p[1], sp)], sp)
+                    )
+                );
+            }
+        } else if tag == "esc" {
+            idx_box[0] += 1;
+            let sub = parse_html_sub_expr(st, p[1], sp);
+            p_check_expr_depth(st, sub[1] + 6);
+            stmts.push(
+                n_expr_stmt(
+                    n_method(
+                        "push",
+                        n_ident(buf, sp),
+                        [html_escape_call(sub[0], sp)],
+                        sp
+                    )
+                )
+            );
+        } else if tag == "raw" {
+            idx_box[0] += 1;
+            let sub = parse_html_sub_expr(st, p[1], sp);
+            p_check_expr_depth(st, sub[1] + 1);
+            stmts.push(
+                n_expr_stmt(
+                    n_method(
+                        "push",
+                        n_ident(buf, sp),
+                        [html_string_call(sub[0], sp)],
+                        sp
+                    )
+                )
+            );
+        } else if tag == "if" {
+            idx_box[0] += 1;
+            let csub = parse_html_sub_expr(st, p[1], sp);
+            p_check_expr_depth(st, csub[1]);
+            let then_stmts = parse_html_stmts(st, pieces, idx_box, buf, 1, sp);
+            let elifs = [];
+            let els = null;
+            let closed = false;
+            while idx_box[0] < pn {
+                let np = pieces[idx_box[0]];
+                let ntag = np[0];
+                if ntag == "elif" {
+                    if els != null {
+                        throw ["unexpected {elif} after {else} in html template", sp[0], sp[1], sp[2]];
+                    }
+                    idx_box[0] += 1;
+                    let esub = parse_html_sub_expr(st, np[1], sp);
+                    p_check_expr_depth(st, esub[1]);
+                    let e_stmts = parse_html_stmts(st, pieces, idx_box, buf, 1, sp);
+                    elifs.push(["Elif", esub[0], n_block(e_stmts, sp)]);
+                } else if ntag == "else" {
+                    if els != null {
+                        throw ["duplicate {else} in html template", sp[0], sp[1], sp[2]];
+                    }
+                    idx_box[0] += 1;
+                    let el_stmts = parse_html_stmts(st, pieces, idx_box, buf, 2, sp);
+                    els = n_block(el_stmts, sp);
+                } else if ntag == "endif" {
+                    idx_box[0] += 1;
+                    closed = true;
+                    break;
+                } else if ntag == "endfor" {
+                    throw ["mismatched {/for} inside {if} in html template", sp[0], sp[1], sp[2]];
+                } else {
+                    break;
+                }
+            }
+            if not closed {
+                throw ["unclosed {if} in html template", sp[0], sp[1], sp[2]];
+            }
+            stmts.push(n_if(csub[0], n_block(then_stmts, sp), elifs, els, sp));
+        } else if tag == "for" {
+            idx_box[0] += 1;
+            let isub = parse_html_sub_expr(st, p[2], sp);
+            p_check_expr_depth(st, isub[1]);
+            let body_stmts = parse_html_stmts(st, pieces, idx_box, buf, 3, sp);
+            if idx_box[0] >= pn or pieces[idx_box[0]][0] != "endfor" {
+                throw ["unclosed {for} in html template", sp[0], sp[1], sp[2]];
+            }
+            idx_box[0] += 1;
+            stmts.push(n_for_in(p[1], null, isub[0], n_block(body_stmts, sp), sp));
+        } else if tag == "elif" {
+            if stop_mode == 1 {
+                return stmts;
+            }
+            throw ["unexpected {elif} in html template", sp[0], sp[1], sp[2]];
+        } else if tag == "else" {
+            if stop_mode == 1 {
+                return stmts;
+            }
+            throw ["unexpected {else} in html template", sp[0], sp[1], sp[2]];
+        } else if tag == "endif" {
+            if stop_mode == 1 or stop_mode == 2 {
+                return stmts;
+            }
+            throw ["unexpected {/if} in html template", sp[0], sp[1], sp[2]];
+        } else if tag == "endfor" {
+            if stop_mode == 3 {
+                return stmts;
+            }
+            throw ["unexpected {/for} in html template", sp[0], sp[1], sp[2]];
+        } else {
+            idx_box[0] += 1;
+        }
+    }
+    return stmts;
+}
+
+fn html_template_to_expr(st, pieces, sp) {
+    let pn = pieces.len();
+    let has_ctrl = false;
+    let i = 0;
+    while i < pn {
+        let tag = pieces[i][0];
+        if tag == "if" or tag == "elif" or tag == "else" or tag == "endif" or tag == "for" or tag == "endfor" {
+            has_ctrl = true;
+            break;
+        }
+        i += 1;
+    }
+    if not has_ctrl {
+        let parts = [];
+        let part_depths = [];
+        i = 0;
+        while i < pn {
+            let p = pieces[i];
+            if p[0] == "lit" {
+                if p[1] != "" {
+                    parts.push(n_str(p[1], sp));
+                    part_depths.push(1);
+                }
+            } else if p[0] == "esc" {
+                let sub = parse_html_sub_expr(st, p[1], sp);
+                let d = sub[1] + 6;
+                p_check_expr_depth(st, d);
+                parts.push(html_escape_call(sub[0], sp));
+                part_depths.push(d);
+            } else {
+                let sub = parse_html_sub_expr(st, p[1], sp);
+                let d = sub[1] + 1;
+                p_check_expr_depth(st, d);
+                parts.push(html_string_call(sub[0], sp));
+                part_depths.push(d);
+            }
+            i += 1;
+        }
+        if parts.len() == 0 {
+            st[7] = 1;
+            return n_str("", sp);
+        }
+        let out = parts[0];
+        let depth = part_depths[0];
+        let m = parts.len();
+        let j = 1;
+        while j < m {
+            depth = p_max_i(depth, part_depths[j]) + 1;
+            p_check_expr_depth(st, depth);
+            out = n_binary("Add", out, parts[j], sp);
+            j += 1;
+        }
+        st[7] = depth;
+        return out;
+    }
+
+    let buf = "__html_" + string(st[9]);
+    st[9] += 1;
+    let body_stmts = [n_let("private", buf, null, n_list([], sp), sp)];
+    let idx_box = [0];
+    let inner = parse_html_stmts(st, pieces, idx_box, buf, 0, sp);
+    let in_len = inner.len();
+    let k = 0;
+    while k < in_len {
+        body_stmts.push(inner[k]);
+        k += 1;
+    }
+    body_stmts.push(
+        n_expr_stmt(n_method("join", n_ident(buf, sp), [n_str("", sp)], sp))
+    );
+    st[7] = 3;
+    return n_if_expr(
+        n_bool(true, sp),
+        n_block(body_stmts, sp),
+        n_block([n_expr_stmt(n_str("", sp))], sp),
+        sp
+    );
 }
 
 // Rewrite every span in the hole's AST from 3-element [line, col, len] to

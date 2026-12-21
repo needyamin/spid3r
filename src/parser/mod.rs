@@ -59,6 +59,12 @@ pub struct Parser {
     /// advancing. Keeping `self.toks` immutable preserves lexer token indices
     /// and spans, and makes PAR-01 rollback a pure `(pos, pending_gt)` restore.
     pending_gt: bool,
+    /// Monotonic counter for unique `__html_<id>` buffer bindings generated
+    /// when desugaring `html"..."` / `html"""..."""` control blocks.
+    html_tmp_id: usize,
+    /// False while parsing the start expression of a subscript `xs[start..end]`
+    /// so `..` terminates the start expression instead of forming a range.
+    allow_range: bool,
 }
 
 pub fn parse(toks: Vec<Token>) -> SpidResult<Program> {
@@ -84,6 +90,8 @@ pub fn parse(toks: Vec<Token>) -> SpidResult<Program> {
         diags: Vec::new(),
         speculative: false,
         pending_gt: false,
+        html_tmp_id: 0,
+        allow_range: true,
     };
     p.parse_program()
 }
@@ -114,6 +122,8 @@ pub fn parse_recovering(toks: Vec<Token>) -> (Program, Vec<crate::diagnostics::D
         diags: Vec::new(),
         speculative: false,
         pending_gt: false,
+        html_tmp_id: 0,
+        allow_range: true,
     };
     match p.parse_program() {
         Ok(prog) => (prog, p.diags),
@@ -153,6 +163,8 @@ pub(crate) fn hole_is_expression(raw: &str, depth: u32) -> bool {
         diags: Vec::new(),
         speculative: false,
         pending_gt: false,
+        html_tmp_id: 0,
+        allow_range: true,
     };
     match sub.parse_expr() {
         Ok(expr) => {
@@ -195,6 +207,8 @@ pub fn parse_expression(src: &str, file: std::sync::Arc<str>) -> SpidResult<Expr
         diags: Vec::new(),
         speculative: false,
         pending_gt: false,
+        html_tmp_id: 0,
+        allow_range: true,
     };
     let e = p.parse_expr()?;
     if !p.at(&TokenKind::Eof) {
@@ -472,7 +486,72 @@ impl Parser {
                 if self.at(&TokenKind::At) {
                     *seen_non_import = true;
                     let decs = self.parse_decorators()?;
-                    let decl = self.parse_declaration()?;
+                    let mut derives = Vec::new();
+                    let mut rt_decs = Vec::new();
+                    for dec in decs {
+                        if let Expr::Call {
+                            ref callee,
+                            ref args,
+                            ref span,
+                            ..
+                        } = dec
+                        {
+                            if matches!(callee.as_ref(), Expr::Ident(n, _) if n == "derive") {
+                                if args.is_empty() {
+                                    return Err(err_at(
+                                        Phase::Parser,
+                                        span.clone(),
+                                        "@derive(...) requires at least one trait (Eq, Display, or Json)",
+                                    ));
+                                }
+                                for a in args {
+                                    match a {
+                                        Expr::Ident(tname, tspan) => {
+                                            if !matches!(tname.as_str(), "Eq" | "Display" | "Json")
+                                            {
+                                                return Err(err_at(
+                                                    Phase::Parser,
+                                                    tspan.clone(),
+                                                    format!(
+                                                        "unknown derive trait '{}'; expected Eq, Display, or Json",
+                                                        tname
+                                                    ),
+                                                ));
+                                            }
+                                            if !derives.iter().any(|d| d == tname) {
+                                                derives.push(tname.clone());
+                                            }
+                                        }
+                                        _ => {
+                                            return Err(err_at(
+                                                Phase::Parser,
+                                                a.span().clone(),
+                                                "@derive(...) expects trait names (Eq, Display, or Json)",
+                                            ));
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        rt_decs.push(dec);
+                    }
+                    let mut decl = self.parse_declaration()?;
+                    if !derives.is_empty() {
+                        match &mut decl {
+                            Stmt::Class(c) => c.derives.extend(derives),
+                            Stmt::Enum(e) => e.derives.extend(derives),
+                            _ => {
+                                return Err(self.err_here(
+                                    "@derive(...) must precede a class or enum declaration",
+                                ));
+                            }
+                        }
+                    }
+                    if rt_decs.is_empty() {
+                        stmts.push(decl);
+                        return Ok(());
+                    }
                     let name = match &decl {
                         Stmt::Fn(f) => f.name.clone(),
                         Stmt::Class(c) => Some(c.name.clone()),
@@ -485,7 +564,7 @@ impl Parser {
                     };
                     stmts.push(decl);
                     // Bottom-up, like Python: the last decorator is applied first.
-                    for dec in decs.into_iter().rev() {
+                    for dec in rt_decs.into_iter().rev() {
                         let sp = self.prev_span();
                         let call = Expr::Call {
                             callee: Box::new(dec),
@@ -649,6 +728,59 @@ impl Parser {
             }
             self.pos = save;
         }
+        // Contextual `type Alias[<T, ...>] = <TypeExpr>;`.
+        if matches!(self.kind(), TokenKind::Ident(w) if w == "type")
+            && matches!(self.peek_kind(1), TokenKind::Ident(_))
+        {
+            let save = self.pos;
+            let start = self.span();
+            self.pos += 1;
+            let (name, _) = self.expect_ident()?;
+            let is_alias = if self.at(&TokenKind::Assign) {
+                true
+            } else if self.at(&TokenKind::Lt) {
+                // Scan balanced `<...>` and check for `=`.
+                let mut i = self.pos;
+                let mut depth = 0i32;
+                let mut found = false;
+                while i < self.toks.len() {
+                    match self.toks[i].kind {
+                        TokenKind::Lt => depth += 1,
+                        TokenKind::Gt => {
+                            depth -= 1;
+                            if depth == 0 {
+                                found = matches!(
+                                    self.toks.get(i + 1).map(|t| &t.kind),
+                                    Some(TokenKind::Assign)
+                                );
+                                break;
+                            }
+                        }
+                        TokenKind::Semi | TokenKind::LBrace | TokenKind::Eof => break,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                found
+            } else {
+                false
+            };
+            if is_alias {
+                let (type_params, _) = self.parse_type_params()?;
+                self.expect(&TokenKind::Assign, "'=' after type alias name")?;
+                let target = self.parse_type()?;
+                let end = self.span();
+                self.expect(&TokenKind::Semi, "';' after type alias")?;
+                return Ok(Stmt::TypeAlias(Box::new(crate::ast::TypeAliasDecl {
+                    vis,
+                    name,
+                    type_params,
+                    target,
+                    span: join(start, end),
+                })));
+            }
+            self.pos = save;
+        }
         match self.kind() {
             TokenKind::Kw(Keyword::Fn) | TokenKind::Kw(Keyword::Async) => Ok(Stmt::Fn(Box::new(
                 self.parse_fn(false, if had_vis { Some(vis) } else { None }, false)?,
@@ -694,6 +826,25 @@ impl Parser {
                         vis,
                         name,
                         ty,
+                        value,
+                        span,
+                    },
+                    Stmt::LetTuple {
+                        names, value, span, ..
+                    } => Stmt::LetTuple {
+                        vis,
+                        names,
+                        value,
+                        span,
+                    },
+                    Stmt::LetPat {
+                        pattern,
+                        value,
+                        span,
+                        ..
+                    } => Stmt::LetPat {
+                        vis,
+                        pattern,
                         value,
                         span,
                     },
@@ -1044,15 +1195,18 @@ impl Parser {
             {
                 let is_async = self.eat_kw(Keyword::Async);
                 let _ = self.eat_kw(Keyword::Fn);
-                let (mname, mspan) = if self.at_kw(Keyword::New) {
+                let (mut mname, mspan, is_op) = if self.at_kw(Keyword::New) {
                     let sp = self.span();
                     self.pos += 1;
-                    ("new".to_string(), sp)
+                    ("new".to_string(), sp, false)
+                } else if let Some(res) = self.try_parse_op_method_name()? {
+                    res
                 } else {
-                    self.expect_ident()?
+                    let (n, sp) = self.expect_ident()?;
+                    (n, sp, false)
                 };
                 let mut params = self.parse_params()?;
-                if is_static_method
+                if (is_static_method || is_op)
                     && mname != "new"
                     && params.first().map(|p| p.name.as_str()) != Some("self")
                 {
@@ -1065,6 +1219,13 @@ impl Parser {
                             span: mspan.clone(),
                         },
                     );
+                }
+                if is_op && mname == "__sub_or_neg__" {
+                    mname = if params.len() == 1 {
+                        "__neg__".to_string()
+                    } else {
+                        "__sub__".to_string()
+                    };
                 }
                 let ret = if self.eat(&TokenKind::Arrow) || self.eat(&TokenKind::Colon) {
                     Some(self.parse_type()?)
@@ -1144,10 +1305,110 @@ impl Parser {
             interfaces,
             type_params,
             type_bounds,
+            derives: Vec::new(),
             fields,
             methods,
             span: join(start, end),
         })
+    }
+
+    /// Parse symbolic operator name in `fn +(o)` / `fn -()` / `fn [](i)` / `fn []=(i, v)`.
+    /// Returns `Ok(Some((dunder_name, span, true)))` when matched, `Ok(None)` for regular names.
+    fn try_parse_op_method_name(&mut self) -> SpidResult<Option<(String, Span, bool)>> {
+        let sp = self.span();
+        match self.kind() {
+            TokenKind::Kw(Keyword::And) => Err(err_at(
+                Phase::Parser,
+                sp,
+                "short-circuit operator 'and' cannot be overloaded",
+            )),
+            TokenKind::Kw(Keyword::Or) => Err(err_at(
+                Phase::Parser,
+                sp,
+                "short-circuit operator 'or' cannot be overloaded",
+            )),
+            TokenKind::AmpAmp => Err(err_at(
+                Phase::Parser,
+                sp,
+                "short-circuit operator '&&' cannot be overloaded",
+            )),
+            TokenKind::PipePipe => Err(err_at(
+                Phase::Parser,
+                sp,
+                "short-circuit operator '||' cannot be overloaded",
+            )),
+            TokenKind::QuestionQuestion => Err(err_at(
+                Phase::Parser,
+                sp,
+                "short-circuit operator '??' cannot be overloaded",
+            )),
+            TokenKind::QuestionDot => Err(err_at(
+                Phase::Parser,
+                sp,
+                "short-circuit operator '?.' cannot be overloaded",
+            )),
+            TokenKind::Plus => {
+                self.pos += 1;
+                Ok(Some(("__add__".to_string(), sp, true)))
+            }
+            TokenKind::Minus => {
+                self.pos += 1;
+                Ok(Some(("__sub_or_neg__".to_string(), sp, true)))
+            }
+            TokenKind::Star => {
+                self.pos += 1;
+                Ok(Some(("__mul__".to_string(), sp, true)))
+            }
+            TokenKind::Slash => {
+                self.pos += 1;
+                Ok(Some(("__div__".to_string(), sp, true)))
+            }
+            TokenKind::Percent => {
+                self.pos += 1;
+                Ok(Some(("__mod__".to_string(), sp, true)))
+            }
+            TokenKind::EqEq => {
+                self.pos += 1;
+                Ok(Some(("__eq__".to_string(), sp, true)))
+            }
+            TokenKind::BangEq => {
+                self.pos += 1;
+                Ok(Some(("__ne__".to_string(), sp, true)))
+            }
+            TokenKind::Lt => {
+                self.pos += 1;
+                Ok(Some(("__lt__".to_string(), sp, true)))
+            }
+            TokenKind::Le => {
+                self.pos += 1;
+                Ok(Some(("__le__".to_string(), sp, true)))
+            }
+            TokenKind::Gt => {
+                self.pos += 1;
+                Ok(Some(("__gt__".to_string(), sp, true)))
+            }
+            TokenKind::Ge => {
+                self.pos += 1;
+                Ok(Some(("__ge__".to_string(), sp, true)))
+            }
+            TokenKind::LBracket if matches!(self.peek_kind(1), TokenKind::RBracket) => {
+                self.pos += 2;
+                if self.eat(&TokenKind::Assign) {
+                    Ok(Some((
+                        "__setitem__".to_string(),
+                        join(sp, self.prev_span()),
+                        true,
+                    )))
+                } else {
+                    Ok(Some((
+                        "__getitem__".to_string(),
+                        join(sp, self.prev_span()),
+                        true,
+                    )))
+                }
+            }
+            _ => Ok(None),
+        }
     }
 
     fn expect_kw_rbrace(&mut self) -> SpidResult<Span> {
@@ -1196,6 +1457,7 @@ impl Parser {
         Ok(EnumDecl {
             vis,
             name,
+            derives: Vec::new(),
             variants,
             span: join(start, end),
         })
@@ -1213,8 +1475,31 @@ impl Parser {
             }
             let _ = self.eat_kw(Keyword::Public);
             self.expect_kw(Keyword::Fn)?;
-            let (mname, mspan) = self.expect_ident()?;
-            let params = self.parse_params()?;
+            let (mut mname, mspan, is_op) = if let Some(res) = self.try_parse_op_method_name()? {
+                res
+            } else {
+                let (n, sp) = self.expect_ident()?;
+                (n, sp, false)
+            };
+            let mut params = self.parse_params()?;
+            if is_op && params.first().map(|p| p.name.as_str()) != Some("self") {
+                params.insert(
+                    0,
+                    Param {
+                        name: "self".to_string(),
+                        ty: None,
+                        default: None,
+                        span: mspan.clone(),
+                    },
+                );
+            }
+            if is_op && mname == "__sub_or_neg__" {
+                mname = if params.len() == 1 {
+                    "__neg__".to_string()
+                } else {
+                    "__sub__".to_string()
+                };
+            }
             let ret = if self.eat(&TokenKind::Arrow) || self.eat(&TokenKind::Colon) {
                 Some(self.parse_type()?)
             } else {
@@ -1343,7 +1628,22 @@ impl Parser {
             TokenKind::Kw(Keyword::Let) if matches!(self.peek_kind(1), TokenKind::LParen) => {
                 self.parse_let_tuple(Vis::Private)
             }
+            TokenKind::Kw(Keyword::Let)
+                if matches!(self.peek_kind(1), TokenKind::LBracket | TokenKind::LBrace) =>
+            {
+                self.parse_let_pat(Vis::Private)
+            }
             TokenKind::Kw(Keyword::Let) => self.parse_let(true),
+            TokenKind::Ident(s) if s == "defer" && self.is_defer_stmt() => {
+                let sp = self.span();
+                self.pos += 1;
+                let body = self.parse_statement()?;
+                let span = join(sp, body.span().clone());
+                Ok(Stmt::Defer {
+                    body: Box::new(body),
+                    span,
+                })
+            }
             TokenKind::Kw(Keyword::Const) => self.parse_const(),
             TokenKind::Kw(Keyword::Fn) if matches!(self.peek_kind(1), TokenKind::Ident(_)) => Ok(
                 Stmt::Fn(Box::new(self.parse_fn(false, Some(Vis::Private), false)?)),
@@ -1358,9 +1658,38 @@ impl Parser {
                     false,
                 )?)))
             }
+            TokenKind::Label(lbl) if matches!(self.peek_kind(1), TokenKind::Colon) => {
+                let lbl = lbl.clone();
+                let lsp = self.span();
+                self.pos += 2;
+                match self.kind() {
+                    TokenKind::Kw(Keyword::While) => self.parse_while(Some(lbl)),
+                    TokenKind::Kw(Keyword::For) => self.parse_for(Some(lbl)),
+                    _ => Err(err_at(
+                        Phase::Parser,
+                        lsp,
+                        "loop label must precede 'while' or 'for'",
+                    )),
+                }
+            }
+            TokenKind::Ident(lbl)
+                if matches!(self.peek_kind(1), TokenKind::Colon)
+                    && matches!(
+                        self.peek_kind(2),
+                        TokenKind::Kw(Keyword::While | Keyword::For)
+                    ) =>
+            {
+                let lbl = lbl.clone();
+                self.pos += 2;
+                match self.kind() {
+                    TokenKind::Kw(Keyword::While) => self.parse_while(Some(lbl)),
+                    TokenKind::Kw(Keyword::For) => self.parse_for(Some(lbl)),
+                    _ => unreachable!(),
+                }
+            }
             TokenKind::Kw(Keyword::If) => self.parse_if(),
-            TokenKind::Kw(Keyword::While) => self.parse_while(),
-            TokenKind::Kw(Keyword::For) => self.parse_for(),
+            TokenKind::Kw(Keyword::While) => self.parse_while(None),
+            TokenKind::Kw(Keyword::For) => self.parse_for(None),
             TokenKind::Kw(Keyword::Return) => {
                 let sp = self.span();
                 self.pos += 1;
@@ -1375,16 +1704,32 @@ impl Parser {
             TokenKind::Kw(Keyword::Break) => {
                 let sp = self.span();
                 self.pos += 1;
+                let label = match self.kind().clone() {
+                    TokenKind::Label(l) | TokenKind::Ident(l) => {
+                        self.pos += 1;
+                        Some(l)
+                    }
+                    _ => None,
+                };
                 self.expect(&TokenKind::Semi, "';' after break")?;
-                Ok(Stmt::Break { span: sp })
+                Ok(Stmt::Break { label, span: sp })
             }
             TokenKind::Kw(Keyword::Continue) => {
                 let sp = self.span();
                 self.pos += 1;
+                let label = match self.kind().clone() {
+                    TokenKind::Label(l) | TokenKind::Ident(l) => {
+                        self.pos += 1;
+                        Some(l)
+                    }
+                    _ => None,
+                };
                 self.expect(&TokenKind::Semi, "';' after continue")?;
-                Ok(Stmt::Continue { span: sp })
+                Ok(Stmt::Continue { label, span: sp })
             }
-            TokenKind::Kw(Keyword::Try) => self.parse_try(),
+            TokenKind::Kw(Keyword::Try) if matches!(self.peek_kind(1), TokenKind::LBrace) => {
+                self.parse_try()
+            }
             TokenKind::Kw(Keyword::Throw) => {
                 let sp = self.span();
                 self.pos += 1;
@@ -1495,6 +1840,71 @@ impl Parser {
         Ok(Stmt::LetTuple {
             vis,
             names,
+            value,
+            span,
+        })
+    }
+
+    fn is_defer_stmt(&self) -> bool {
+        !matches!(
+            self.peek_kind(1),
+            TokenKind::Assign
+                | TokenKind::PlusEq
+                | TokenKind::MinusEq
+                | TokenKind::StarEq
+                | TokenKind::SlashEq
+                | TokenKind::PercentEq
+                | TokenKind::LParen
+                | TokenKind::Dot
+                | TokenKind::LBracket
+                | TokenKind::Semi
+                | TokenKind::Comma
+                | TokenKind::RParen
+                | TokenKind::RBracket
+                | TokenKind::RBrace
+                | TokenKind::Plus
+                | TokenKind::Minus
+                | TokenKind::Star
+                | TokenKind::Slash
+                | TokenKind::Percent
+                | TokenKind::EqEq
+                | TokenKind::BangEq
+                | TokenKind::Lt
+                | TokenKind::Le
+                | TokenKind::Gt
+                | TokenKind::Ge
+                | TokenKind::QuestionDot
+                | TokenKind::QuestionQuestion
+                | TokenKind::Question
+                | TokenKind::Amp
+                | TokenKind::AmpAmp
+                | TokenKind::Pipe
+                | TokenKind::PipePipe
+                | TokenKind::Caret
+                | TokenKind::Shl
+                | TokenKind::Shr
+                | TokenKind::DotDot
+                | TokenKind::Colon
+                | TokenKind::FatArrow
+                | TokenKind::Eof
+                | TokenKind::Kw(Keyword::And | Keyword::Or | Keyword::As | Keyword::In)
+        )
+    }
+
+    /// `let [head, ...tail] = expr;` / `let {name, age} = expr;`.
+    fn parse_let_pat(&mut self, vis: Vis) -> SpidResult<Stmt> {
+        let start = self.expect_kw(Keyword::Let)?;
+        let pattern = self.parse_pattern_atom()?;
+        if !matches!(pattern, Pattern::List { .. } | Pattern::Map { .. }) {
+            return Err(self.err_here("expected '[' or '{' destructuring pattern after 'let'"));
+        }
+        self.expect(&TokenKind::Assign, "'=' before the value")?;
+        let value = self.parse_expr()?;
+        let span = join(start.clone(), value.span().clone());
+        self.expect_stmt_semi("let", &start)?;
+        Ok(Stmt::LetPat {
+            vis,
+            pattern,
             value,
             span,
         })
@@ -1784,8 +2194,61 @@ impl Parser {
     }
 
     fn parse_pattern(&mut self) -> SpidResult<Pattern> {
-        // `Name(...)` recurses on its arguments with no other depth-guarded
-        // call in between, so the budget is enforced here.
+        let first = self.parse_pattern_atom()?;
+        if !self.eat(&TokenKind::Pipe) {
+            return Ok(first);
+        }
+        let start = first.span();
+        let mut alts = vec![first];
+        loop {
+            alts.push(self.parse_pattern_atom()?);
+            if !self.eat(&TokenKind::Pipe) {
+                break;
+            }
+        }
+        let end = alts.last().unwrap().span();
+        Ok(Pattern::Or {
+            alts,
+            span: join(start, end),
+        })
+    }
+
+    fn parse_pat_num_bound(&mut self) -> SpidResult<Expr> {
+        let neg = if self.at(&TokenKind::Minus) {
+            let sp = self.span();
+            self.pos += 1;
+            Some(sp)
+        } else {
+            None
+        };
+        let e = match self.kind().clone() {
+            TokenKind::Int(v) => {
+                let sp = self.span();
+                self.pos += 1;
+                Expr::Int(v, sp)
+            }
+            TokenKind::Float(v) => {
+                let sp = self.span();
+                self.pos += 1;
+                Expr::Float(v, sp)
+            }
+            _ => return Err(self.err_here("expected numeric literal in range pattern")),
+        };
+        Ok(match neg {
+            Some(sp) => {
+                let span = join(sp, e.span().clone());
+                Expr::Unary {
+                    op: UnOp::Neg,
+                    expr: Box::new(e),
+                    span,
+                }
+            }
+            None => e,
+        })
+    }
+
+    fn parse_pattern_atom(&mut self) -> SpidResult<Pattern> {
+        // Nested patterns recurse without another depth-guarded call in between.
         if self.depth >= MAX_PARSE_DEPTH {
             return Err(err_at(
                 Phase::Parser,
@@ -1796,8 +2259,97 @@ impl Parser {
         self.depth += 1;
         let res = (|| {
             match self.kind().clone() {
+                TokenKind::LBracket => {
+                    let start = self.span();
+                    self.pos += 1;
+                    let mut elems = Vec::new();
+                    let mut rest = None;
+                    if !self.at(&TokenKind::RBracket) {
+                        loop {
+                            if self.at(&TokenKind::DotDot)
+                                && matches!(self.peek_kind(1), TokenKind::Dot)
+                            {
+                                self.pos += 2;
+                                let (rname, _) = self.expect_ident()?;
+                                rest = Some(rname);
+                                let _ = self.eat(&TokenKind::Comma);
+                                break;
+                            }
+                            elems.push(self.parse_pattern()?);
+                            if !self.eat(&TokenKind::Comma) {
+                                break;
+                            }
+                            if self.at(&TokenKind::RBracket) {
+                                break;
+                            }
+                        }
+                    }
+                    let end = self
+                        .expect(&TokenKind::RBracket, "']' after list pattern")
+                        .map(|()| self.prev_span())?;
+                    Ok(Pattern::List {
+                        elems,
+                        rest,
+                        span: join(start, end),
+                    })
+                }
+                TokenKind::LBrace => {
+                    let start = self.span();
+                    self.pos += 1;
+                    let mut entries = Vec::new();
+                    if !self.at(&TokenKind::RBrace) {
+                        loop {
+                            let (key, pat) = match self.kind().clone() {
+                                TokenKind::Ident(k) => {
+                                    self.pos += 1;
+                                    if self.eat(&TokenKind::Colon) {
+                                        let p = self.parse_pattern()?;
+                                        (k, p)
+                                    } else {
+                                        (k.clone(), Pattern::Bind(k))
+                                    }
+                                }
+                                TokenKind::Str(k) => {
+                                    self.pos += 1;
+                                    self.expect(&TokenKind::Colon, "':' after map pattern key")?;
+                                    let p = self.parse_pattern()?;
+                                    (k, p)
+                                }
+                                _ => {
+                                    return Err(
+                                        self.err_here("expected identifier or string key in map pattern")
+                                    );
+                                }
+                            };
+                            entries.push((key, pat));
+                            if !self.eat(&TokenKind::Comma) {
+                                break;
+                            }
+                            if self.at(&TokenKind::RBrace) {
+                                break;
+                            }
+                        }
+                    }
+                    let end = self
+                        .expect(&TokenKind::RBrace, "'}' after map pattern")
+                        .map(|()| self.prev_span())?;
+                    Ok(Pattern::Map {
+                        entries,
+                        span: join(start, end),
+                    })
+                }
                 TokenKind::Ident(name) => {
                     let sp = self.span();
+                    if matches!(self.peek_kind(1), TokenKind::At) {
+                        self.pos += 2;
+                        let pat = self.parse_pattern_atom()?;
+                        let span = join(sp, pat.span());
+                        return Ok(Pattern::At {
+                            name,
+                            pat: Box::new(pat),
+                            span,
+                        });
+                    }
                     self.pos += 1;
                     // Qualified enum variant pattern: `Enum.Variant`, `Mod.Enum.Variant(...)`.
                     let mut qualified = false;
@@ -1834,13 +2386,6 @@ impl Parser {
                     if name == "_" {
                         Ok(Pattern::Wild)
                     } else if name.chars().next().is_some_and(|c| c.is_uppercase()) {
-                        // A bare PascalCase identifier is a *payload-less enum
-                        // variant* pattern (e.g. `Point` for
-                        // `enum Shape { ..., Point }`), not a catch-all bind.
-                        // Classifying it as `Bind` silently matched every
-                        // value and returned the first arm's body regardless of
-                        // the actual variant (see tests/language_surface.rs
-                        // `Point => 0` and the stage3_match regression test).
                         Ok(Pattern::Variant {
                             name,
                             args: Vec::new(),
@@ -1850,10 +2395,23 @@ impl Parser {
                         Ok(Pattern::Bind(name))
                     }
                 }
-                TokenKind::Int(_)
-                | TokenKind::Float(_)
-                | TokenKind::Str(_)
+                TokenKind::Int(_) | TokenKind::Float(_) | TokenKind::Minus => {
+                    let lo = self.parse_pat_num_bound()?;
+                    if self.eat(&TokenKind::DotDot) {
+                        let hi = self.parse_pat_num_bound()?;
+                        let span = join(lo.span().clone(), hi.span().clone());
+                        Ok(Pattern::Range {
+                            lo: Box::new(lo),
+                            hi: Box::new(hi),
+                            span,
+                        })
+                    } else {
+                        Ok(Pattern::Literal(lo))
+                    }
+                }
+                TokenKind::Str(_)
                 | TokenKind::InterpStr(_)
+                | TokenKind::HtmlTemplate(_)
                 | TokenKind::Kw(Keyword::True)
                 | TokenKind::Kw(Keyword::False)
                 | TokenKind::Kw(Keyword::Null) => {
@@ -1861,7 +2419,7 @@ impl Parser {
                     Ok(Pattern::Literal(e))
                 }
                 _ => Err(self.err_here(
-                    "expected a pattern: `_`, a name to bind, a literal, or `Variant(...)`",
+                    "expected a pattern: `_`, a name to bind, a literal, a range, `[...]`, `{...}`, or `Variant(...)`",
                 )),
             }
         })();
@@ -1912,19 +2470,20 @@ impl Parser {
         })
     }
 
-    fn parse_while(&mut self) -> SpidResult<Stmt> {
+    fn parse_while(&mut self, label: Option<String>) -> SpidResult<Stmt> {
         let sp = self.expect_kw(Keyword::While)?;
         let cond = self.parse_expr()?;
         let body = self.parse_block()?;
         let span = join(sp, body.span.clone());
         Ok(Stmt::While {
+            label,
             cond: Box::new(cond),
             body: Box::new(body),
             span,
         })
     }
 
-    fn parse_for(&mut self) -> SpidResult<Stmt> {
+    fn parse_for(&mut self, label: Option<String>) -> SpidResult<Stmt> {
         let sp = self.expect_kw(Keyword::For)?;
         // `for x in …`, `for (k, v) in map`, or the C-style `for let i = …`.
         if self.at(&TokenKind::LParen) && matches!(self.peek_kind(1), TokenKind::Kw(Keyword::Let)) {
@@ -1963,6 +2522,7 @@ impl Parser {
             let body = self.parse_block()?;
             let span = join(sp, body.span.clone());
             return Ok(Stmt::ForIn {
+                label,
                 var,
                 var2,
                 iter: Box::new(iter),
@@ -1979,6 +2539,7 @@ impl Parser {
         let body = self.parse_block()?;
         let span = join(sp, body.span.clone());
         Ok(Stmt::ForC {
+            label,
             init: Box::new(init),
             cond: Box::new(cond),
             post: Box::new(post),
@@ -2038,6 +2599,67 @@ impl Parser {
             body: Box::new(body),
             catch: catch.map(Box::new),
             finally: finally.map(Box::new),
+            span,
+        })
+    }
+
+    fn is_expr_start(k: &TokenKind) -> bool {
+        matches!(
+            k,
+            TokenKind::Int(_)
+                | TokenKind::BigIntLit(_)
+                | TokenKind::Float(_)
+                | TokenKind::Str(_)
+                | TokenKind::InterpStr(_)
+                | TokenKind::HtmlTemplate(_)
+                | TokenKind::Ident(_)
+                | TokenKind::LParen
+                | TokenKind::LBracket
+                | TokenKind::LBrace
+                | TokenKind::Minus
+                | TokenKind::Tilde
+                | TokenKind::Kw(
+                    Keyword::True
+                        | Keyword::False
+                        | Keyword::Null
+                        | Keyword::SelfKw
+                        | Keyword::Super
+                        | Keyword::Not
+                        | Keyword::New
+                        | Keyword::Fn
+                        | Keyword::Async
+                        | Keyword::Await
+                        | Keyword::Spawn
+                        | Keyword::If
+                        | Keyword::Match
+                        | Keyword::Try
+                )
+        )
+    }
+
+    /// `try <expr> catch <fallback>` / `try <expr> catch (e) <fallback>`.
+    fn parse_try_expr(&mut self, sp: Span) -> SpidResult<Expr> {
+        self.expect_kw(Keyword::Try)?;
+        let expr = self.parse_expr()?;
+        self.expect_kw(Keyword::Catch)?;
+        let catch_var = if self.at(&TokenKind::LParen)
+            && matches!(self.peek_kind(1), TokenKind::Ident(_))
+            && matches!(self.peek_kind(2), TokenKind::RParen)
+            && Self::is_expr_start(self.peek_kind(3))
+        {
+            self.pos += 1;
+            let (name, _) = self.expect_ident()?;
+            self.expect(&TokenKind::RParen, "')'")?;
+            Some(name)
+        } else {
+            None
+        };
+        let fallback = self.parse_expr()?;
+        let span = join(sp, fallback.span().clone());
+        Ok(Expr::Try {
+            expr: Box::new(expr),
+            catch_var,
+            fallback: Box::new(fallback),
             span,
         })
     }
@@ -2166,7 +2788,7 @@ impl Parser {
                 TokenKind::Le => (7, InfixOp::Bin(BinOp::Le)),
                 TokenKind::Gt => (7, InfixOp::Bin(BinOp::Gt)),
                 TokenKind::Ge => (7, InfixOp::Bin(BinOp::Ge)),
-                TokenKind::DotDot if !saw_dotdot => (8, InfixOp::Range),
+                TokenKind::DotDot if !saw_dotdot && self.allow_range => (8, InfixOp::Range),
                 TokenKind::Shl => (9, InfixOp::Bit("shl")),
                 TokenKind::Shr => (9, InfixOp::Bit("shr")),
                 TokenKind::Plus => (10, InfixOp::Bin(BinOp::Add)),
@@ -2475,21 +3097,81 @@ impl Parser {
                 }
                 TokenKind::LBracket => {
                     self.pos += 1;
-                    let idx = self.parse_expr()?;
-                    let idx_depth = self.expr_depth;
-                    let end = self
-                        .expect(&TokenKind::RBracket, "']'")
-                        .map(|()| self.prev_span())?;
-                    let span = join(e.span().clone(), end);
-                    depth = depth.max(idx_depth) + 1;
-                    if depth > MAX_EXPR_CHAIN {
-                        return Err(self.chain_depth_err());
+                    let prev_allow = self.allow_range;
+                    if self.eat(&TokenKind::DotDot) {
+                        self.allow_range = true;
+                        let (start_e, end_e, end_d) = if self.at(&TokenKind::RBracket) {
+                            (
+                                Expr::Null(e.span().clone()),
+                                Expr::Null(self.span()),
+                                1usize,
+                            )
+                        } else {
+                            let end_expr = self.parse_expr()?;
+                            let d = self.expr_depth;
+                            (Expr::Null(e.span().clone()), end_expr, d)
+                        };
+                        self.allow_range = prev_allow;
+                        let end = self
+                            .expect(&TokenKind::RBracket, "']'")
+                            .map(|()| self.prev_span())?;
+                        let span = join(e.span().clone(), end);
+                        depth = depth.max(end_d) + 1;
+                        if depth > MAX_EXPR_CHAIN {
+                            return Err(self.chain_depth_err());
+                        }
+                        e = Expr::Method {
+                            object: Box::new(e),
+                            name: "__slice".to_string(),
+                            args: vec![start_e, end_e],
+                            span,
+                        };
+                    } else {
+                        self.allow_range = false;
+                        let first_res = self.parse_expr();
+                        self.allow_range = prev_allow;
+                        let first = first_res?;
+                        let first_depth = self.expr_depth;
+                        if self.eat(&TokenKind::DotDot) {
+                            self.allow_range = true;
+                            let (end_e, end_d) = if self.at(&TokenKind::RBracket) {
+                                (Expr::Null(self.span()), 1usize)
+                            } else {
+                                let end_expr = self.parse_expr()?;
+                                let d = self.expr_depth;
+                                (end_expr, d)
+                            };
+                            self.allow_range = prev_allow;
+                            let end = self
+                                .expect(&TokenKind::RBracket, "']'")
+                                .map(|()| self.prev_span())?;
+                            let span = join(e.span().clone(), end);
+                            depth = depth.max(first_depth.max(end_d)) + 1;
+                            if depth > MAX_EXPR_CHAIN {
+                                return Err(self.chain_depth_err());
+                            }
+                            e = Expr::Method {
+                                object: Box::new(e),
+                                name: "__slice".to_string(),
+                                args: vec![first, end_e],
+                                span,
+                            };
+                        } else {
+                            let end = self
+                                .expect(&TokenKind::RBracket, "']'")
+                                .map(|()| self.prev_span())?;
+                            let span = join(e.span().clone(), end);
+                            depth = depth.max(first_depth) + 1;
+                            if depth > MAX_EXPR_CHAIN {
+                                return Err(self.chain_depth_err());
+                            }
+                            e = Expr::Index {
+                                object: Box::new(e),
+                                index: Box::new(first),
+                                span,
+                            };
+                        }
                     }
-                    e = Expr::Index {
-                        object: Box::new(e),
-                        index: Box::new(idx),
-                        span,
-                    };
                 }
                 TokenKind::Dot => {
                     self.pos += 1;
@@ -2581,6 +3263,7 @@ impl Parser {
             | TokenKind::Float(_)
             | TokenKind::Str(_)
             | TokenKind::InterpStr(_)
+            | TokenKind::HtmlTemplate(_)
             | TokenKind::BigIntLit(_)
             | TokenKind::LParen
             | TokenKind::LBracket
@@ -2619,6 +3302,8 @@ impl Parser {
 
     fn parse_args(&mut self) -> SpidResult<Vec<Expr>> {
         self.expect(&TokenKind::LParen, "'('")?;
+        let prev_allow = self.allow_range;
+        self.allow_range = true;
         let mut args = Vec::new();
         let mut max_depth = 0usize;
         if !self.at(&TokenKind::RParen) {
@@ -2629,7 +3314,13 @@ impl Parser {
                     if matches!(self.peek_kind(1), TokenKind::Colon) {
                         let sp = self.span();
                         self.pos += 2; // ident + ':'
-                        let value = self.parse_expr()?;
+                        let value = match self.parse_expr() {
+                            Ok(v) => v,
+                            Err(e) => {
+                                self.allow_range = prev_allow;
+                                return Err(e);
+                            }
+                        };
                         max_depth = max_depth.max(self.expr_depth + 1);
                         args.push(Expr::NamedArg {
                             name,
@@ -2647,8 +3338,15 @@ impl Parser {
                         continue;
                     }
                 }
-                args.push(self.parse_expr()?);
+                let value = match self.parse_expr() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.allow_range = prev_allow;
+                        return Err(e);
+                    }
+                };
                 max_depth = max_depth.max(self.expr_depth);
+                args.push(value);
                 if !self.eat(&TokenKind::Comma) {
                     break;
                 }
@@ -2658,6 +3356,7 @@ impl Parser {
                 }
             }
         }
+        self.allow_range = prev_allow;
         self.expect(&TokenKind::RParen, "')'")?;
         self.expr_depth = max_depth;
         Ok(args)
@@ -2673,7 +3372,10 @@ impl Parser {
             TokenKind::Ident(_)
             | TokenKind::Str(_)
             | TokenKind::BigIntLit(_)
-            | TokenKind::InterpStr(_) => std::mem::replace(&mut self.toks[p].kind, TokenKind::Eof),
+            | TokenKind::InterpStr(_)
+            | TokenKind::HtmlTemplate(_) => {
+                std::mem::replace(&mut self.toks[p].kind, TokenKind::Eof)
+            }
             other => other.clone(),
         };
         match kind {
@@ -2703,10 +3405,15 @@ impl Parser {
                 self.pos += 1;
                 self.interp_to_expr(&pieces, sp)
             }
+            TokenKind::HtmlTemplate(pieces) => {
+                self.pos += 1;
+                self.html_template_to_expr(&pieces, sp)
+            }
             // `if` as an expression: only reachable in value position, because
             // `parse_statement` consumes a leading `if` as a statement.
             TokenKind::Kw(Keyword::If) => self.parse_if_expr(),
             TokenKind::Kw(Keyword::Match) => self.parse_match_expr(),
+            TokenKind::Kw(Keyword::Try) => self.parse_try_expr(sp),
             TokenKind::Kw(Keyword::True) => {
                 self.pos += 1;
                 Ok(Expr::Bool(true, sp))
@@ -2761,7 +3468,11 @@ impl Parser {
                         span,
                     });
                 }
-                let first = self.parse_expr()?;
+                let prev_allow = self.allow_range;
+                self.allow_range = true;
+                let first_res = self.parse_expr();
+                self.allow_range = prev_allow;
+                let first = first_res?;
                 if self.eat(&TokenKind::Comma) {
                     return self.parse_tuple_rest(first, sp);
                 }
@@ -2957,11 +3668,20 @@ impl Parser {
     #[inline(never)]
     fn parse_list_literal(&mut self, sp: Span) -> SpidResult<Expr> {
         self.pos += 1;
+        let prev_allow = self.allow_range;
+        self.allow_range = true;
         let mut items = Vec::new();
         let mut max_depth = 0usize;
         if !self.at(&TokenKind::RBracket) {
             loop {
-                items.push(self.parse_expr()?);
+                let it = match self.parse_expr() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.allow_range = prev_allow;
+                        return Err(e);
+                    }
+                };
+                items.push(it);
                 max_depth = max_depth.max(self.expr_depth);
                 if !self.eat(&TokenKind::Comma) {
                     break;
@@ -2971,6 +3691,7 @@ impl Parser {
                 }
             }
         }
+        self.allow_range = prev_allow;
         let end = self
             .expect(&TokenKind::RBracket, "']'")
             .map(|()| self.prev_span())?;
@@ -3113,6 +3834,8 @@ fn describe(k: &TokenKind) -> String {
         TokenKind::Float(v) => format!("number {}", v),
         TokenKind::Str(s) => format!("string \"{}\"", s),
         TokenKind::InterpStr(_) => "interpolated string".to_string(),
+        TokenKind::HtmlTemplate(_) => "html template".to_string(),
+        TokenKind::Label(s) => format!("label '{}", s),
         TokenKind::Plus => "'+'".to_string(),
         TokenKind::Minus => "'-'".to_string(),
         TokenKind::Star => "'*'".to_string(),
@@ -3250,9 +3973,12 @@ impl Parser {
                                 diags: Vec::new(),
                                 speculative: false,
                                 pending_gt: false,
+                                html_tmp_id: self.html_tmp_id,
+                                allow_range: true,
                             };
                             match sub.parse_expr() {
                                 Ok(e) if sub.at(&TokenKind::Eof) => {
+                                    self.html_tmp_id = sub.html_tmp_id;
                                     Some((e, sub.saw_bigint_lit, sub.expr_depth))
                                 }
                                 _ => None,
@@ -3303,6 +4029,393 @@ impl Parser {
         }
         self.expr_depth = depth;
         Ok(out)
+    }
+
+    fn parse_html_sub_expr(&mut self, raw: &str, sp: &Span) -> SpidResult<(Expr, usize)> {
+        let toks = crate::lexer::Lexer::new(raw, Arc::from("<interp>"))
+            .tokenize()
+            .map_err(|mut d| {
+                d.phase = Phase::Parser;
+                d.span = Some(sp.clone());
+                d.message = format!(
+                    "invalid expression in html template '{}': {}",
+                    raw, d.message
+                );
+                d
+            })?;
+        let mut sub = Parser {
+            toks,
+            pos: 0,
+            depth: self.depth,
+            expr_depth: 0,
+            saw_bigint_lit: false,
+            saw_yield: false,
+            value_block_depth: self.value_block_depth,
+            in_match_guard: false,
+            recovering: false,
+            diags: Vec::new(),
+            speculative: false,
+            pending_gt: false,
+            html_tmp_id: self.html_tmp_id,
+            allow_range: true,
+        };
+        let expr = sub.parse_expr().map_err(|d| {
+            err_at(
+                Phase::Parser,
+                sp.clone(),
+                format!(
+                    "invalid expression in html template '{}': {}",
+                    raw, d.message
+                ),
+            )
+        })?;
+        if !sub.at(&TokenKind::Eof) {
+            return Err(err_at(
+                Phase::Parser,
+                sp.clone(),
+                format!(
+                    "invalid expression in html template '{}': trailing input",
+                    raw
+                ),
+            ));
+        }
+        if sub.saw_bigint_lit {
+            self.saw_bigint_lit = true;
+        }
+        self.html_tmp_id = sub.html_tmp_id;
+        Ok((expr, sub.expr_depth))
+    }
+
+    fn html_escape_call(&self, expr: Expr, sp: &Span) -> Expr {
+        let mut out = Expr::Call {
+            callee: Box::new(Expr::Ident("string".to_string(), sp.clone())),
+            type_args: Vec::new(),
+            args: vec![expr],
+            span: sp.clone(),
+        };
+        for (from, to) in [
+            ("&", "&amp;"),
+            ("<", "&lt;"),
+            (">", "&gt;"),
+            ("\"", "&quot;"),
+            ("'", "&#39;"),
+        ] {
+            out = Expr::Method {
+                object: Box::new(out),
+                name: "replace".to_string(),
+                args: vec![
+                    Expr::Str(from.to_string(), sp.clone()),
+                    Expr::Str(to.to_string(), sp.clone()),
+                ],
+                span: sp.clone(),
+            };
+        }
+        out
+    }
+
+    fn html_string_call(&self, expr: Expr, sp: &Span) -> Expr {
+        Expr::Call {
+            callee: Box::new(Expr::Ident("string".to_string(), sp.clone())),
+            type_args: Vec::new(),
+            args: vec![expr],
+            span: sp.clone(),
+        }
+    }
+
+    fn parse_html_stmts(
+        &mut self,
+        pieces: &[crate::lexer::token::HtmlPiece],
+        idx: &mut usize,
+        buf: &str,
+        stop_mode: u8, // 0 = top-level, 1 = inside if/elif, 2 = inside else, 3 = inside for
+        sp: &Span,
+    ) -> SpidResult<Vec<Stmt>> {
+        use crate::lexer::token::HtmlPiece;
+        let mut stmts = Vec::new();
+        while *idx < pieces.len() {
+            match &pieces[*idx] {
+                HtmlPiece::Lit(text) => {
+                    *idx += 1;
+                    if !text.is_empty() {
+                        stmts.push(Stmt::Expr(Expr::Method {
+                            object: Box::new(Expr::Ident(buf.to_string(), sp.clone())),
+                            name: "push".to_string(),
+                            args: vec![Expr::Str(text.clone(), sp.clone())],
+                            span: sp.clone(),
+                        }));
+                    }
+                }
+                HtmlPiece::EscExpr(raw) => {
+                    *idx += 1;
+                    let (expr, ed) = self.parse_html_sub_expr(raw, sp)?;
+                    self.check_expr_depth(ed + 6)?;
+                    let escaped = self.html_escape_call(expr, sp);
+                    stmts.push(Stmt::Expr(Expr::Method {
+                        object: Box::new(Expr::Ident(buf.to_string(), sp.clone())),
+                        name: "push".to_string(),
+                        args: vec![escaped],
+                        span: sp.clone(),
+                    }));
+                }
+                HtmlPiece::RawExpr(raw) => {
+                    *idx += 1;
+                    let (expr, ed) = self.parse_html_sub_expr(raw, sp)?;
+                    self.check_expr_depth(ed + 1)?;
+                    let s_expr = self.html_string_call(expr, sp);
+                    stmts.push(Stmt::Expr(Expr::Method {
+                        object: Box::new(Expr::Ident(buf.to_string(), sp.clone())),
+                        name: "push".to_string(),
+                        args: vec![s_expr],
+                        span: sp.clone(),
+                    }));
+                }
+                HtmlPiece::If(cond_raw) => {
+                    *idx += 1;
+                    let (cond, cd) = self.parse_html_sub_expr(cond_raw, sp)?;
+                    self.check_expr_depth(cd)?;
+                    let then_stmts = self.parse_html_stmts(pieces, idx, buf, 1, sp)?;
+                    let mut elifs = Vec::new();
+                    let mut els = None;
+                    let mut closed = false;
+                    while *idx < pieces.len() {
+                        match &pieces[*idx] {
+                            HtmlPiece::Elif(ec_raw) => {
+                                if els.is_some() {
+                                    return Err(err_at(
+                                        Phase::Parser,
+                                        sp.clone(),
+                                        "unexpected {elif} after {else} in html template",
+                                    ));
+                                }
+                                *idx += 1;
+                                let (ec, ecd) = self.parse_html_sub_expr(ec_raw, sp)?;
+                                self.check_expr_depth(ecd)?;
+                                let e_stmts = self.parse_html_stmts(pieces, idx, buf, 1, sp)?;
+                                elifs.push((
+                                    ec,
+                                    Block {
+                                        stmts: e_stmts,
+                                        span: sp.clone(),
+                                    },
+                                ));
+                            }
+                            HtmlPiece::Else => {
+                                if els.is_some() {
+                                    return Err(err_at(
+                                        Phase::Parser,
+                                        sp.clone(),
+                                        "duplicate {else} in html template",
+                                    ));
+                                }
+                                *idx += 1;
+                                let el_stmts = self.parse_html_stmts(pieces, idx, buf, 2, sp)?;
+                                els = Some(Box::new(Block {
+                                    stmts: el_stmts,
+                                    span: sp.clone(),
+                                }));
+                            }
+                            HtmlPiece::EndIf => {
+                                *idx += 1;
+                                closed = true;
+                                break;
+                            }
+                            HtmlPiece::EndFor => {
+                                return Err(err_at(
+                                    Phase::Parser,
+                                    sp.clone(),
+                                    "mismatched {/for} inside {if} in html template",
+                                ));
+                            }
+                            _ => break,
+                        }
+                    }
+                    if !closed {
+                        return Err(err_at(
+                            Phase::Parser,
+                            sp.clone(),
+                            "unclosed {if} in html template",
+                        ));
+                    }
+                    stmts.push(Stmt::If {
+                        cond: Box::new(cond),
+                        then: Box::new(Block {
+                            stmts: then_stmts,
+                            span: sp.clone(),
+                        }),
+                        elifs,
+                        els,
+                        span: sp.clone(),
+                    });
+                }
+                HtmlPiece::For { var, iter } => {
+                    *idx += 1;
+                    let (iter_expr, id) = self.parse_html_sub_expr(iter, sp)?;
+                    self.check_expr_depth(id)?;
+                    let body_stmts = self.parse_html_stmts(pieces, idx, buf, 3, sp)?;
+                    match pieces.get(*idx) {
+                        Some(HtmlPiece::EndFor) => {
+                            *idx += 1;
+                        }
+                        _ => {
+                            return Err(err_at(
+                                Phase::Parser,
+                                sp.clone(),
+                                "unclosed {for} in html template",
+                            ));
+                        }
+                    }
+                    stmts.push(Stmt::ForIn {
+                        label: None,
+                        var: var.clone(),
+                        var2: None,
+                        iter: Box::new(iter_expr),
+                        body: Box::new(Block {
+                            stmts: body_stmts,
+                            span: sp.clone(),
+                        }),
+                        span: sp.clone(),
+                    });
+                }
+                HtmlPiece::Elif(_) => {
+                    if stop_mode == 1 {
+                        return Ok(stmts);
+                    }
+                    return Err(err_at(
+                        Phase::Parser,
+                        sp.clone(),
+                        "unexpected {elif} in html template",
+                    ));
+                }
+                HtmlPiece::Else => {
+                    if stop_mode == 1 {
+                        return Ok(stmts);
+                    }
+                    return Err(err_at(
+                        Phase::Parser,
+                        sp.clone(),
+                        "unexpected {else} in html template",
+                    ));
+                }
+                HtmlPiece::EndIf => {
+                    if stop_mode == 1 || stop_mode == 2 {
+                        return Ok(stmts);
+                    }
+                    return Err(err_at(
+                        Phase::Parser,
+                        sp.clone(),
+                        "unexpected {/if} in html template",
+                    ));
+                }
+                HtmlPiece::EndFor => {
+                    if stop_mode == 3 {
+                        return Ok(stmts);
+                    }
+                    return Err(err_at(
+                        Phase::Parser,
+                        sp.clone(),
+                        "unexpected {/for} in html template",
+                    ));
+                }
+            }
+        }
+        Ok(stmts)
+    }
+
+    fn html_template_to_expr(
+        &mut self,
+        pieces: &[crate::lexer::token::HtmlPiece],
+        sp: Span,
+    ) -> SpidResult<Expr> {
+        use crate::lexer::token::HtmlPiece;
+        let has_ctrl = pieces.iter().any(|p| {
+            matches!(
+                p,
+                HtmlPiece::If(_)
+                    | HtmlPiece::Elif(_)
+                    | HtmlPiece::Else
+                    | HtmlPiece::EndIf
+                    | HtmlPiece::For { .. }
+                    | HtmlPiece::EndFor
+            )
+        });
+        if !has_ctrl {
+            let mut parts: Vec<(Expr, usize)> = Vec::new();
+            for piece in pieces {
+                match piece {
+                    HtmlPiece::Lit(text) => {
+                        if !text.is_empty() {
+                            parts.push((Expr::Str(text.clone(), sp.clone()), 1));
+                        }
+                    }
+                    HtmlPiece::EscExpr(raw) => {
+                        let (expr, ed) = self.parse_html_sub_expr(raw, &sp)?;
+                        let d = ed + 6;
+                        self.check_expr_depth(d)?;
+                        parts.push((self.html_escape_call(expr, &sp), d));
+                    }
+                    HtmlPiece::RawExpr(raw) => {
+                        let (expr, ed) = self.parse_html_sub_expr(raw, &sp)?;
+                        let d = ed + 1;
+                        self.check_expr_depth(d)?;
+                        parts.push((self.html_string_call(expr, &sp), d));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            if parts.is_empty() {
+                self.expr_depth = 1;
+                return Ok(Expr::Str(String::new(), sp));
+            }
+            let mut iter = parts.into_iter();
+            let (mut out, mut depth) = iter.next().expect("non-empty");
+            for (p, pdepth) in iter {
+                depth = depth.max(pdepth) + 1;
+                if depth > MAX_EXPR_CHAIN {
+                    return Err(self.chain_depth_err());
+                }
+                out = Expr::Binary {
+                    op: crate::ast::BinOp::Add,
+                    l: Box::new(out),
+                    r: Box::new(p),
+                    span: sp.clone(),
+                };
+            }
+            self.expr_depth = depth;
+            return Ok(out);
+        }
+
+        let buf = format!("__html_{}", self.html_tmp_id);
+        self.html_tmp_id += 1;
+        let mut idx = 0usize;
+        let mut body_stmts = Vec::new();
+        body_stmts.push(Stmt::Let {
+            vis: Vis::Private,
+            name: buf.clone(),
+            ty: None,
+            value: Some(Expr::List(Vec::new(), sp.clone())),
+            span: sp.clone(),
+        });
+        let inner = self.parse_html_stmts(pieces, &mut idx, &buf, 0, &sp)?;
+        body_stmts.extend(inner);
+        body_stmts.push(Stmt::Expr(Expr::Method {
+            object: Box::new(Expr::Ident(buf, sp.clone())),
+            name: "join".to_string(),
+            args: vec![Expr::Str(String::new(), sp.clone())],
+            span: sp.clone(),
+        }));
+        self.expr_depth = 3;
+        Ok(Expr::If {
+            cond: Box::new(Expr::Bool(true, sp.clone())),
+            then: Box::new(Block {
+                stmts: body_stmts,
+                span: sp.clone(),
+            }),
+            els: Some(Box::new(Block {
+                stmts: vec![Stmt::Expr(Expr::Str(String::new(), sp.clone()))],
+                span: sp.clone(),
+            })),
+            span: sp,
+        })
     }
 }
 
@@ -3363,6 +4476,7 @@ pub fn parse_file(src: &str, file: Arc<str>) -> SpidResult<Program> {
     let mut seen_non_import = false;
     let mut saw_yield = false;
     let mut saw_bigint_lit = false;
+    let mut html_tmp_id = 0usize;
     loop {
         let (toks, done) =
             lexer.tokenize_top_level_chunk(CHUNKED_PARSE_TARGET_TOKENS, &mut carry)?;
@@ -3379,10 +4493,13 @@ pub fn parse_file(src: &str, file: Arc<str>) -> SpidResult<Program> {
             diags: Vec::new(),
             speculative: false,
             pending_gt: false,
+            html_tmp_id,
+            allow_range: true,
         };
         p.parse_program_into(&mut stmts, &mut seen_non_import)?;
         saw_yield |= p.saw_yield;
         saw_bigint_lit |= p.saw_bigint_lit;
+        html_tmp_id = p.html_tmp_id;
         if done {
             break;
         }
@@ -3406,6 +4523,7 @@ pub fn parse_file_recovering(
     let mut seen_non_import = false;
     let mut saw_yield = false;
     let mut saw_bigint_lit = false;
+    let mut html_tmp_id = 0usize;
     let mut diags: Vec<crate::diagnostics::Diagnostic> = Vec::new();
     loop {
         let (toks, done) =
@@ -3431,12 +4549,15 @@ pub fn parse_file_recovering(
             diags: std::mem::take(&mut diags),
             speculative: false,
             pending_gt: false,
+            html_tmp_id,
+            allow_range: true,
         };
         match p.parse_program_into(&mut stmts, &mut seen_non_import) {
             Ok(()) => {
                 diags = p.diags;
                 saw_yield |= p.saw_yield;
                 saw_bigint_lit |= p.saw_bigint_lit;
+                html_tmp_id = p.html_tmp_id;
             }
             Err(d) => {
                 diags = p.diags;

@@ -12,7 +12,7 @@ pub use fxhash::{
     fx_hash_bytes, fx_hash_i64, fx_hash_map_key, fx_hash_sso_tag_le, fx_hash_str, FxHashMap,
     FxHashSet, FxHasher,
 };
-pub use intern::{bytes_eq_short, intern_key, intern_key_with_hash, KeyStr};
+pub use intern::{bytes_eq_short, intern_key, intern_key_from_thin, intern_key_with_hash, KeyStr};
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -20,7 +20,10 @@ use std::sync::Arc;
 use crate::sched::{ChannelData, MutexData};
 use crate::value::{deep_clone, new_ref, values_equal, Value};
 
-pub use seq::{make_list, unknown, value_cmp, want, want_index, want_int, want_num, want_str};
+pub use seq::{
+    make_list, resolve_opt_slice_bound, unknown, value_cmp, want, want_index, want_int, want_num,
+    want_str,
+};
 
 // Re-exported so the structure modules can say `super::x`.
 pub use crate::value::{as_map_key, display_value, key_to_value, type_name, MapKey};
@@ -1933,6 +1936,38 @@ fn string_method_inner(
             let sb = byte_b.unwrap_or(s.len());
             Ok(Value::Str((&s[sa..sb]).into()))
         }
+        "__slice" => {
+            want(name, args, 2)?;
+            let is_ascii = ascii_hint.unwrap_or_else(|| s.is_ascii());
+            if is_ascii {
+                let len = s.len();
+                let a = resolve_opt_slice_bound(&args[0], len, 0, "slice")?;
+                let b = resolve_opt_slice_bound(&args[1], len, len, "slice")?;
+                if a >= b {
+                    return Ok(Value::Str("".into()));
+                }
+                return Ok(Value::Str((&s[a..b]).into()));
+            }
+            let char_len = s.chars().count();
+            let a = resolve_opt_slice_bound(&args[0], char_len, 0, "slice")?;
+            let b = resolve_opt_slice_bound(&args[1], char_len, char_len, "slice")?;
+            if a >= b {
+                return Ok(Value::Str("".into()));
+            }
+            let mut byte_a = if a == 0 { 0 } else { s.len() };
+            let mut byte_b = s.len();
+            for (ci, (idx, ch)) in s.char_indices().enumerate() {
+                let next_ci = ci + 1;
+                if next_ci == a {
+                    byte_a = idx + ch.len_utf8();
+                }
+                if next_ci == b {
+                    byte_b = idx + ch.len_utf8();
+                    break;
+                }
+            }
+            Ok(Value::Str((&s[byte_a..byte_b]).into()))
+        }
         "upper" | "lower" => {
             want(name, args, 0)?;
             Ok(Value::Str(
@@ -1967,14 +2002,25 @@ fn string_method_inner(
                 out.push(Value::Str(s[pos..].into()));
                 out
             } else {
-                s.split(&sep).map(|p| Value::Str(p.into())).collect()
+                let bytes = s.as_bytes();
+                let sep_bytes = sep.as_bytes();
+                let mut out = Vec::new();
+                let mut pos = 0usize;
+                while let Some(rel) = crate::stdlib::swar::find_subslice(&bytes[pos..], sep_bytes) {
+                    out.push(Value::Str(s[pos..pos + rel].into()));
+                    pos += rel + sep_bytes.len();
+                }
+                out.push(Value::Str(s[pos..].into()));
+                out
             };
             Ok(make_list(items))
         }
         "contains" => {
             want(name, args, 1)?;
             let sub = want_str(&args[0], "string.contains")?;
-            Ok(Value::Bool(s.contains(&sub)))
+            Ok(Value::Bool(
+                crate::stdlib::swar::find_subslice(s.as_bytes(), sub.as_bytes()).is_some(),
+            ))
         }
         "starts_with" => {
             want(name, args, 1)?;
@@ -1990,13 +2036,12 @@ fn string_method_inner(
             want(name, args, 1)?;
             let sub = want_str(&args[0], "string.index_of")?;
             let is_ascii = ascii_hint.unwrap_or_else(|| s.is_ascii());
+            let found = crate::stdlib::swar::find_subslice(s.as_bytes(), sub.as_bytes());
             // ASCII: byte offset == char index, no prefix scan needed.
             let pos = if is_ascii {
-                s.find(&sub).map(|b| b as i64).unwrap_or(-1)
+                found.map(|b| b as i64).unwrap_or(-1)
             } else {
-                s.find(&sub)
-                    .map(|b| s[..b].chars().count() as i64)
-                    .unwrap_or(-1)
+                found.map(|b| s[..b].chars().count() as i64).unwrap_or(-1)
             };
             Ok(Value::Int(pos))
         }
@@ -2005,9 +2050,31 @@ fn string_method_inner(
             let from = want_str(&args[0], "string.replace")?;
             let to = want_str(&args[1], "string.replace")?;
             crate::budget::charge_active_budget_bytes(s.len())?;
+            if from.is_empty() {
+                if !to.is_empty() {
+                    let count = s.chars().count() + 1;
+                    let out_bytes = count
+                        .checked_mul(to.len())
+                        .and_then(|d| s.len().checked_add(d))
+                        .ok_or_else(|| "out of memory: replace result size overflow".to_string())?;
+                    crate::budget::check_alloc_fast(out_bytes)?;
+                    crate::budget::charge_active_budget_bytes(out_bytes.saturating_sub(s.len()))?;
+                }
+                return Ok(Value::Str(s.replace(&from, &to).into()));
+            }
+            let h = s.as_bytes();
+            let f = from.as_bytes();
+            let Some(first) = crate::stdlib::swar::find_subslice(h, f) else {
+                return Ok(Value::Str(s.into()));
+            };
             if to.len() > from.len() {
                 let delta = to.len() - from.len();
-                let count = s.matches(&from).count();
+                let mut count = 1usize;
+                let mut scan = first + f.len();
+                while let Some(rel) = crate::stdlib::swar::find_subslice(&h[scan..], f) {
+                    count += 1;
+                    scan += rel + f.len();
+                }
                 let out_bytes = count
                     .checked_mul(delta)
                     .and_then(|d| s.len().checked_add(d))
@@ -2015,7 +2082,17 @@ fn string_method_inner(
                 crate::budget::check_alloc_fast(out_bytes)?;
                 crate::budget::charge_active_budget_bytes(out_bytes.saturating_sub(s.len()))?;
             }
-            Ok(Value::Str(s.replace(&from, &to).into()))
+            let mut out = String::with_capacity(s.len());
+            out.push_str(&s[..first]);
+            out.push_str(&to);
+            let mut pos = first + f.len();
+            while let Some(rel) = crate::stdlib::swar::find_subslice(&h[pos..], f) {
+                out.push_str(&s[pos..pos + rel]);
+                out.push_str(&to);
+                pos += rel + f.len();
+            }
+            out.push_str(&s[pos..]);
+            Ok(Value::Str(out.into()))
         }
         "repeat" => {
             want(name, args, 1)?;
@@ -3107,10 +3184,18 @@ pub fn iter_values(v: &Value) -> Result<Vec<Value>, String> {
             }
             Ok(out)
         }
-        Value::Str(s) => Ok(s
-            .chars()
-            .map(|c| Value::Str(c.to_string().into()))
-            .collect()),
+        Value::Str(s) => {
+            if s.is_ascii_fast() {
+                Ok(s.as_bytes()
+                    .iter()
+                    .map(|&b| Value::Str(crate::value::ThinArcStr::from_ascii_byte(b)))
+                    .collect())
+            } else {
+                Ok(s.chars()
+                    .map(|c| Value::Str(crate::value::ThinArcStr::from_char(c)))
+                    .collect())
+            }
+        }
         Value::LinkedList(d) | Value::SinglyList(d) | Value::DoublyList(d) => {
             // to_vec() walks the nodes under the list lock and returns shallow
             // (Arc-cheap) value clones; the guard drops with the statement, so

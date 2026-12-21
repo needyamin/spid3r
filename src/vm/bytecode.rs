@@ -110,6 +110,9 @@ pub struct EmbeddedModule {
     pub key: String,
     pub public: Vec<String>,
     pub func: Arc<VmFunc>,
+    /// Runtime-only flag (never serialized): `true` for precompiled `SP3B`
+    /// stdlib modules so `vm::opt::optimize_script` skips re-optimizing them.
+    pub preoptimized: bool,
 }
 
 impl std::fmt::Debug for EmbeddedModule {
@@ -1400,6 +1403,7 @@ fn get_embedded(r: &mut Reader) -> SpidResult<EmbeddedModule> {
         key,
         public,
         func: Arc::new(func),
+        preoptimized: false,
     })
 }
 

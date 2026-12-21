@@ -291,6 +291,18 @@ pub fn resolve_module(
         return Err(Diagnostic::new(Phase::Semantic, reason));
     }
 
+    // Embedded stdlib modules (`<stdlib>/name.matrix`) must resolve sibling
+    // stdlib imports directly against the embedded table so `SP3B` bundles and
+    // wasm32/bundled runtimes never record or follow host-specific disk paths.
+    if importer.starts_with(super::EMBEDDED_PREFIX) {
+        if let Some(path) = embedded_path(spec) {
+            return Ok(ResolvedModule {
+                path,
+                origin: ModuleOrigin::Embedded,
+            });
+        }
+    }
+
     let pol = crate::stdlib::fs_policy::policy();
     // N-6: under `security.deny_filesystem`, refuse disk module resolution
     // before reading or parsing any file; embedded/virtual stdlib modules

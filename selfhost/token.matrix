@@ -63,31 +63,106 @@ public const K_INTMIN = 47;
 public const K_TILDE = 48;
 public const K_DOTDOT = 49;
 public const K_EOF = 50;
+public const K_HTML = 51;
+public const K_LABEL = 52;
 
 // Indexed by kind code; MUST stay in the same order as the constants above.
 // These are the oracle's serialization names (src/oracle.rs token_json).
 public const KIND_NAMES = [
-    "Int", "BigIntLit", "Float", "Str", "InterpStr", "Ident", "Kw",
-    "Plus", "Minus", "Star", "Slash", "Percent",
-    "EqEq", "BangEq", "Lt", "Le", "Gt", "Ge",
-    "Assign", "At", "PlusEq", "MinusEq", "StarEq", "SlashEq", "PercentEq",
-    "LParen", "RParen", "LBrace", "RBrace", "LBracket", "RBracket",
-    "Comma", "Colon", "Semi", "Dot", "Arrow",
-    "Amp", "AmpAmp", "Pipe", "PipePipe", "Caret",
-    "Shl", "Shr", "Question", "QuestionDot", "QuestionQuestion",
-    "FatArrow", "IntMinMagnitude", "Tilde", "DotDot", "Eof",
+"Int", "BigIntLit", "Float", "Str", "InterpStr", "Ident", "Kw",
+"Plus", "Minus", "Star", "Slash", "Percent",
+"EqEq", "BangEq", "Lt", "Le", "Gt", "Ge",
+"Assign", "At", "PlusEq", "MinusEq", "StarEq", "SlashEq", "PercentEq",
+"LParen", "RParen", "LBrace", "RBrace", "LBracket", "RBracket",
+"Comma", "Colon", "Semi", "Dot", "Arrow",
+"Amp", "AmpAmp", "Pipe", "PipePipe", "Caret",
+"Shl", "Shr", "Question", "QuestionDot", "QuestionQuestion",
+"FatArrow", "IntMinMagnitude", "Tilde", "DotDot", "Eof", "HtmlTemplate", "Label",
 ];
 
 // The 39 keywords (src/lexer/token.rs Keyword::from_ident). The token VALUE
 // for a keyword is the spelling itself, so no separate keyword codes exist.
 public const KEYWORDS = map(
-    "fn", 1, "let", 1, "const", 1, "if", 1, "elif", 1, "else", 1,
-    "while", 1, "for", 1, "in", 1, "break", 1, "continue", 1, "return", 1,
-    "true", 1, "false", 1, "null", 1, "and", 1, "or", 1, "not", 1,
-    "import", 1, "as", 1, "try", 1, "catch", 1, "finally", 1, "throw", 1,
-    "class", 1, "abstract", 1, "yield", 1, "interface", 1, "new", 1,
-    "self", 1, "public", 1, "private", 1, "spawn", 1, "async", 1, "await", 1,
-    "extends", 1, "implements", 1, "match", 1, "enum", 1, "super", 1,
+    "fn",
+    1,
+    "let",
+    1,
+    "const",
+    1,
+    "if",
+    1,
+    "elif",
+    1,
+    "else",
+    1,
+    "while",
+    1,
+    "for",
+    1,
+    "in",
+    1,
+    "break",
+    1,
+    "continue",
+    1,
+    "return",
+    1,
+    "true",
+    1,
+    "false",
+    1,
+    "null",
+    1,
+    "and",
+    1,
+    "or",
+    1,
+    "not",
+    1,
+    "import",
+    1,
+    "as",
+    1,
+    "try",
+    1,
+    "catch",
+    1,
+    "finally",
+    1,
+    "throw",
+    1,
+    "class",
+    1,
+    "abstract",
+    1,
+    "yield",
+    1,
+    "interface",
+    1,
+    "new",
+    1,
+    "self",
+    1,
+    "public",
+    1,
+    "private",
+    1,
+    "spawn",
+    1,
+    "async",
+    1,
+    "await",
+    1,
+    "extends",
+    1,
+    "implements",
+    1,
+    "match",
+    1,
+    "enum",
+    1,
+    "super",
+    1,
 );
 
 public fn is_keyword(s) {
@@ -101,9 +176,15 @@ public fn kind_name(k) {
 // UTF-8 byte width of one character codepoint — lets the char-level scanner
 // reproduce the oracle's byte-based lengths (string/raw-string token spans).
 public fn utf8_width(cp: int) -> int {
-    if cp < 0x80 { return 1; }
-    if cp < 0x800 { return 2; }
-    if cp < 0x10000 { return 3; }
+    if cp < 0x80 {
+        return 1;
+    }
+    if cp < 0x800 {
+        return 2;
+    }
+    if cp < 0x10000 {
+        return 3;
+    }
     return 4;
 }
 

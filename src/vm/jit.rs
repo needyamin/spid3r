@@ -38,11 +38,13 @@ pub fn jit_cache_stats() -> (usize, u64) {
 use crate::value::Value;
 
 use super::bytecode::Chunk;
+#[cfg(feature = "native")]
+use super::decode::BinKind;
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
+use super::decode::CmpKind;
 use super::decode::DecodedChunk;
 #[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
 use super::decode::DecodedOp;
-#[cfg(feature = "native")]
-use super::decode::{BinKind, CmpKind};
 
 /// Execution status returned by a Tier-1 JIT-compiled function.
 pub const JIT_STATUS_RETURN: u64 = 0;
@@ -53,6 +55,10 @@ pub const JIT_TAG_NULL: i64 = 0;
 pub const JIT_TAG_BOOL: i64 = 1;
 pub const JIT_TAG_INT: i64 = 2;
 pub const JIT_TAG_FLOAT: i64 = 3;
+/// Inline `<= 7`-byte ASCII SSO string (ORC Tier-1 only):
+/// `bits` stores little-endian `[len, b0, b1, ..., b6]`, matching
+/// `ValueV2::TAG_SSO_BASE` when adding `16` (`payload = 0`).
+pub const JIT_TAG_SSO_STR: i64 = 4;
 
 /// Fixed-layout result written by every Tier-1 JIT entry function.
 #[repr(C)]
@@ -89,6 +95,17 @@ impl JitMode {
     }
 }
 
+/// Default hot-function call threshold before Tier-1 JIT compiles in `JitMode::Auto`.
+pub const DEFAULT_THRESHOLD_CALLS: u32 = 16_000;
+/// Default hot-loop back-edge threshold before Tier-1 Loop-OSR compiles in `JitMode::Auto`.
+pub const DEFAULT_THRESHOLD_OSR: u32 = 16_000;
+/// Warm (LLVM already loaded) hot-function threshold in `JitMode::Auto`.
+pub const WARM_THRESHOLD_CALLS: u32 = 2_048;
+/// Warm (LLVM already loaded) hot-loop OSR threshold in `JitMode::Auto`.
+pub const WARM_THRESHOLD_OSR: u32 = 8_192;
+/// Warm threshold for tiny loop-free pure leaves once LLVM is already loaded.
+pub const WARM_TINY_LEAF_CALLS: u32 = 4_096;
+
 /// Runtime Tier-1 JIT settings resolved from `spid3r.ini` and CLI flags.
 #[derive(Clone, Copy, Debug)]
 pub struct JitConfig {
@@ -102,8 +119,8 @@ impl Default for JitConfig {
     fn default() -> Self {
         Self {
             mode: JitMode::Auto,
-            threshold_calls: 60_000,
-            threshold_osr: 250_000,
+            threshold_calls: DEFAULT_THRESHOLD_CALLS,
+            threshold_osr: DEFAULT_THRESHOLD_OSR,
             code_cache_mb: 64,
         }
     }
@@ -119,12 +136,12 @@ impl JitConfig {
             .get("jit.threshold_calls")
             .and_then(|s| s.trim().parse::<u32>().ok())
             .map(|n| n.max(1))
-            .unwrap_or(60_000);
+            .unwrap_or(DEFAULT_THRESHOLD_CALLS);
         let threshold_osr = cfg
             .get("jit.threshold_osr")
             .and_then(|s| s.trim().parse::<u32>().ok())
             .map(|n| n.max(1))
-            .unwrap_or(250_000);
+            .unwrap_or(DEFAULT_THRESHOLD_OSR);
         let code_cache_mb = cfg
             .get("jit.code_cache_mb")
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -166,6 +183,8 @@ pub enum JitEntryGuard {
     SelfGlobal { gidx: u16 },
     /// Constant `gidx` must still resolve to canonical builtin `string`.
     CanonicalStringGlobal { gidx: u16 },
+    /// Constant `gidx` must still resolve to canonical builtin `len`.
+    CanonicalLenGlobal { gidx: u16 },
     /// Constant `gidx` must still resolve to one of the 5 bitwise builtins (`0..=4`).
     BitwiseGlobal { gidx: u16, kind: u8 },
     /// Constant `gidx` must still resolve to this exact `VmFunc` pointer (inlined global call).
@@ -201,6 +220,38 @@ pub struct OsrHoistedVec {
 pub struct OsrHoistedStr {
     pub local_slot: u16,
     pub jit_slot: u16,
+}
+
+/// Hoisted constant string-keyed `map["k"]` lookup guarded by `MapData.generation`.
+#[derive(Debug)]
+pub struct OsrHoistedMapKey {
+    pub local_slot: u16,
+    pub str_key_idx: u16,
+    pub jit_slot: u16,
+    pub cached_map_ptr: AtomicUsize,
+    pub cached_gen: AtomicU64,
+    pub cached_idx: std::sync::atomic::AtomicU32,
+}
+
+/// Hoisted loop-invariant container/string `len()` slot for Tier-1 Loop-OSR.
+#[derive(Clone, Copy, Debug)]
+pub struct OsrHoistedLen {
+    pub local_slot: u16,
+    pub jit_slot: u16,
+}
+
+/// Tier-up cost-model decision for one Loop-OSR candidate under `JitMode::Auto`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OsrTierDecision {
+    /// Known remaining work is below compile amortization cost; stay in Tier-0.
+    Skip,
+    /// Trip count could not be estimated statically; defer to time/work-units fallback.
+    Unknown,
+    /// Worth compiling asynchronously on the background JIT worker.
+    CompileBg,
+    /// Remaining work is huge (>= 3x compile cost); compile synchronously now to avoid
+    /// burning Tier-0 cycles or fighting for CPU on single-core affinity.
+    CompileSync,
 }
 
 /// Type-erased native JIT handle (`SRV-LINK1`): breaks the static `Drop` edge
@@ -264,6 +315,8 @@ pub struct CompiledOsrLoop {
     pub hoisted_instance: Option<OsrHoistedInstance>,
     pub hoisted_vecs: Vec<OsrHoistedVec>,
     pub hoisted_strs: Vec<OsrHoistedStr>,
+    pub hoisted_map_keys: Vec<OsrHoistedMapKey>,
+    pub hoisted_lens: Vec<OsrHoistedLen>,
     pub deopt_points: Vec<JitDeoptPoint>,
     pub guards: Vec<JitEntryGuard>,
 }
@@ -279,6 +332,8 @@ pub struct CompiledOsrLoop {
     pub hoisted_instance: Option<OsrHoistedInstance>,
     pub hoisted_vecs: Vec<OsrHoistedVec>,
     pub hoisted_strs: Vec<OsrHoistedStr>,
+    pub hoisted_map_keys: Vec<OsrHoistedMapKey>,
+    pub hoisted_lens: Vec<OsrHoistedLen>,
     pub deopt_points: Vec<JitDeoptPoint>,
     pub guards: Vec<JitEntryGuard>,
 }
@@ -357,6 +412,32 @@ pub fn encode_scalar(v: &Value) -> Option<(i64, i64)> {
     }
 }
 
+/// Pack a `<= 7`-byte ASCII string into the inline `JIT_TAG_SSO_STR` bit layout.
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
+#[inline]
+pub fn encode_sso_str_bits(s: &str) -> Option<i64> {
+    let bytes = s.as_bytes();
+    if bytes.len() > 7 || !bytes.is_ascii() {
+        return None;
+    }
+    let mut buf = [0u8; 8];
+    buf[0] = bytes.len() as u8;
+    buf[1..1 + bytes.len()].copy_from_slice(bytes);
+    Some(i64::from_le_bytes(buf))
+}
+
+/// Encode a scalar or `<= 7`-byte ASCII SSO string for ORC Tier-1 OSR entry.
+#[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
+#[inline]
+pub fn encode_scalar_or_sso(v: &Value) -> Option<(i64, i64)> {
+    match v {
+        Value::Str(s) if s.is_ascii_fast() && s.len() <= 7 => {
+            encode_sso_str_bits(s.as_str()).map(|bits| (JIT_TAG_SSO_STR, bits))
+        }
+        _ => encode_scalar(v),
+    }
+}
+
 /// Decode a `(tag, bits)` pair produced by Tier-1 JIT back into a `Value`.
 #[cfg(any(feature = "native", all(feature = "jit-x86", target_arch = "x86_64")))]
 #[inline]
@@ -365,6 +446,19 @@ pub fn decode_scalar(tag: i64, bits: i64) -> Value {
         JIT_TAG_BOOL => Value::Bool(bits != 0),
         JIT_TAG_INT => Value::Int(bits),
         JIT_TAG_FLOAT => Value::Float(f64::from_bits(bits as u64)),
+        JIT_TAG_SSO_STR => {
+            let buf = bits.to_le_bytes();
+            let len = (buf[0] as usize).min(7);
+            if len == 0 {
+                Value::Str(crate::value::ThinArcStr::empty())
+            } else if len == 1 {
+                Value::Str(crate::value::ThinArcStr::from_char(buf[1] as char))
+            } else if let Ok(s) = std::str::from_utf8(&buf[1..1 + len]) {
+                Value::Str(crate::value::ThinArcStr::from(s))
+            } else {
+                Value::Null
+            }
+        }
         _ => Value::Null,
     }
 }
@@ -414,7 +508,7 @@ pub fn is_chunk_eligible(
         all(feature = "jit-x86", target_arch = "x86_64")
     ))]
     {
-        if _mode == JitMode::Auto && is_tiny_loop_free_leaf(_dec) {
+        if _mode == JitMode::Auto && is_tiny_loop_free_leaf(_dec) && !is_llvm_loaded() {
             return false;
         }
         analyze_chunk(_chunk, _dec, _fn_name, _arity).is_some()
@@ -425,6 +519,215 @@ pub fn is_chunk_eligible(
     )))]
     {
         false
+    }
+}
+
+/// Evaluate whether a hot Loop-OSR candidate is worth compiling under `JitMode::Auto`
+/// by estimating remaining iterations from live frame slots and comparing against
+/// cold/warm LLVM compile cost.
+#[cfg(any(
+    all(feature = "native", not(target_arch = "wasm32")),
+    all(feature = "jit-x86", target_arch = "x86_64")
+))]
+pub fn evaluate_osr_cost_model(
+    _chunk: &Chunk,
+    dec: &DecodedChunk,
+    header_pc: usize,
+    slots: &[Value],
+    llvm_loaded: bool,
+) -> OsrTierDecision {
+    if header_pc >= dec.insts.len() {
+        return OsrTierDecision::Skip;
+    }
+    let mut loop_end_pc = None;
+    for (pc, ins) in dec.insts.iter().enumerate().skip(header_pc) {
+        let is_cmp_jump_str = ins.op == DecodedOp::CmpEqStrIndexLocal && (ins.aux & 2) != 0;
+        if (is_cmp_jump_str
+            || matches!(
+                ins.op,
+                DecodedOp::Jump
+                    | DecodedOp::JumpIfFalse
+                    | DecodedOp::JumpIfTrue
+                    | DecodedOp::Loop
+                    | DecodedOp::IncCmpJumpLocal
+                    | DecodedOp::AddLocalIncCmpJump
+                    | DecodedOp::IncMulCmpJumpLocal
+                    | DecodedOp::CmpJumpLocal2
+                    | DecodedOp::CmpJumpLocalConst
+                    | DecodedOp::MulCmpJumpLocal3
+                    | DecodedOp::ModEqZeroJump
+                    | DecodedOp::CallGlobal1CmpConstJump
+            ))
+            && ins.d as usize == header_pc
+        {
+            loop_end_pc = Some(pc);
+        }
+    }
+    let Some(end_pc) = loop_end_pc else {
+        return OsrTierDecision::Skip;
+    };
+    let body_len = end_pc + 1 - header_pc;
+    let mut iter_cost_ns: u64 = 0;
+    for ins in &dec.insts[header_pc..=end_pc] {
+        iter_cost_ns = iter_cost_ns.saturating_add(match ins.op {
+            DecodedOp::AddLocalIncCmpJump => 5,
+            DecodedOp::InvokeLocal0
+            | DecodedOp::InvokeLocal1
+            | DecodedOp::Invoke
+            | DecodedOp::Call
+            | DecodedOp::CallGlobal1
+            | DecodedOp::CallGlobal1CmpConstJump => 42,
+            DecodedOp::IndexGet
+            | DecodedOp::IndexGetLocal2
+            | DecodedOp::IndexGetLocalConst
+            | DecodedOp::IndexSetLocal3
+            | DecodedOp::IndexSetLocalPop
+            | DecodedOp::IndexSetLocalConst
+            | DecodedOp::IndexAugLocal
+            | DecodedOp::AddLocalIndexGet2
+            | DecodedOp::AddLocalMulIndex2
+            | DecodedOp::FieldGetLocal
+            | DecodedOp::FieldSetLocalPop
+            | DecodedOp::FieldAugLocalPop
+            | DecodedOp::CmpEqStrIndexLocal
+            | DecodedOp::Len
+            | DecodedOp::InvokeLenLocal
+            | DecodedOp::AddLocalLen => 18,
+            DecodedOp::GetGlobal => 12,
+            _ => 5,
+        });
+    }
+    iter_cost_ns = iter_cost_ns.max(5);
+
+    let int_at = |s: usize| -> Option<i64> {
+        match slots.get(s) {
+            Some(Value::Int(i)) => Some(*i),
+            _ => None,
+        }
+    };
+    let end_ins = dec.insts[end_pc];
+    let remaining_iters: Option<u64> = match end_ins.op {
+        DecodedOp::AddLocalIncCmpJump => {
+            let lim_is_const = (end_ins.aux & 1) != 0;
+            let cmp = CmpKind::from_u8(end_ins.aux >> 2);
+            let cur_i = int_at(end_ins.b as usize);
+            let lim = if lim_is_const {
+                dec.int_consts.get(end_ins.c as usize).copied()
+            } else {
+                int_at(end_ins.c as usize)
+            };
+            match (cur_i, lim, cmp) {
+                (Some(ci), Some(l), CmpKind::Lt | CmpKind::Le) => {
+                    Some((l.saturating_sub(ci)).max(0) as u64)
+                }
+                _ => None,
+            }
+        }
+        DecodedOp::IncCmpJumpLocal => {
+            let lim_is_const = (end_ins.aux & 1) != 0;
+            let cmp = CmpKind::from_u8(end_ins.aux >> 2);
+            let step = dec.int_consts.get(end_ins.b as usize).copied().unwrap_or(0);
+            let cur_i = int_at(end_ins.a as usize);
+            let lim = if lim_is_const {
+                dec.int_consts.get(end_ins.c as usize).copied()
+            } else {
+                int_at(end_ins.c as usize)
+            };
+            match (cur_i, lim) {
+                (Some(ci), Some(l)) if step > 0 && matches!(cmp, CmpKind::Lt | CmpKind::Le) => {
+                    Some(((l.saturating_sub(ci)).max(0) as u64) / (step as u64))
+                }
+                (Some(ci), Some(l)) if step < 0 && matches!(cmp, CmpKind::Gt | CmpKind::Ge) => {
+                    Some(((ci.saturating_sub(l)).max(0) as u64) / step.unsigned_abs())
+                }
+                _ => None,
+            }
+        }
+        DecodedOp::IncMulCmpJumpLocal => {
+            match (int_at(end_ins.a as usize), int_at(end_ins.c as usize)) {
+                (Some(cur_d), Some(lim)) if lim >= 0 => {
+                    let isqrt = (lim as f64).sqrt() as i64;
+                    Some((isqrt.saturating_sub(cur_d)).max(0) as u64)
+                }
+                _ => None,
+            }
+        }
+        DecodedOp::CmpJumpLocal2 => {
+            let cmp = CmpKind::from_u8(end_ins.aux >> 1);
+            match (int_at(end_ins.a as usize), int_at(end_ins.b as usize), cmp) {
+                (Some(a), Some(b), CmpKind::Lt | CmpKind::Le | CmpKind::Gt | CmpKind::Ge) => {
+                    Some(b.abs_diff(a))
+                }
+                _ => None,
+            }
+        }
+        DecodedOp::CmpJumpLocalConst => {
+            let cmp = CmpKind::from_u8(end_ins.aux >> 1);
+            match (
+                int_at(end_ins.a as usize),
+                dec.int_consts.get(end_ins.b as usize).copied(),
+                cmp,
+            ) {
+                (Some(a), Some(b), CmpKind::Lt | CmpKind::Le | CmpKind::Gt | CmpKind::Ge) => {
+                    Some(b.abs_diff(a))
+                }
+                _ => None,
+            }
+        }
+        _ => {
+            // Check loop header comparison when the back-edge is unconditional Jump/Loop.
+            let hdr_ins = dec.insts[header_pc];
+            match hdr_ins.op {
+                DecodedOp::CmpJumpLocal2 => {
+                    let cmp = CmpKind::from_u8(hdr_ins.aux >> 1);
+                    match (int_at(hdr_ins.a as usize), int_at(hdr_ins.b as usize), cmp) {
+                        (
+                            Some(a),
+                            Some(b),
+                            CmpKind::Lt | CmpKind::Le | CmpKind::Gt | CmpKind::Ge,
+                        ) => Some(b.abs_diff(a)),
+                        _ => None,
+                    }
+                }
+                DecodedOp::CmpJumpLocalConst => {
+                    let cmp = CmpKind::from_u8(hdr_ins.aux >> 1);
+                    match (
+                        int_at(hdr_ins.a as usize),
+                        dec.int_consts.get(hdr_ins.b as usize).copied(),
+                        cmp,
+                    ) {
+                        (
+                            Some(a),
+                            Some(b),
+                            CmpKind::Lt | CmpKind::Le | CmpKind::Gt | CmpKind::Ge,
+                        ) => Some(b.abs_diff(a)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+    };
+
+    let compile_cost_ns: u64 = if llvm_loaded {
+        2_000_000u64.saturating_add((body_len as u64).saturating_mul(80_000))
+    } else {
+        30_000_000u64.saturating_add((body_len as u64).saturating_mul(150_000))
+    };
+
+    if let Some(rem) = remaining_iters {
+        let est_rem_ns = rem.saturating_mul(iter_cost_ns);
+        if est_rem_ns < compile_cost_ns {
+            OsrTierDecision::Skip
+        } else if est_rem_ns >= compile_cost_ns.saturating_mul(3) {
+            OsrTierDecision::CompileSync
+        } else {
+            OsrTierDecision::CompileBg
+        }
+    } else if llvm_loaded {
+        OsrTierDecision::CompileBg
+    } else {
+        OsrTierDecision::Unknown
     }
 }
 
@@ -495,15 +798,27 @@ pub fn is_osr_eligible(
                         | DecodedOp::InvokeLocal1
                         | DecodedOp::IndexGet
                         | DecodedOp::IndexGetLocal2
+                        | DecodedOp::IndexGetLocalConst
                         | DecodedOp::IndexSetLocal3
                         | DecodedOp::IndexSetLocalPop
                         | DecodedOp::IndexAugLocal
+                        | DecodedOp::AddLocalIndexGet2
+                        | DecodedOp::AddLocalMulIndex2
+                        | DecodedOp::InvokeLenLocal
+                        | DecodedOp::AddLocalLen
+                        | DecodedOp::Len
                         | DecodedOp::CmpEqStrIndexLocal
                 )
-                || (matches!(
-                    ins.op,
-                    DecodedOp::IndexGetLocalConst | DecodedOp::IndexSetLocalConst
-                ) && ins.aux == 2);
+                || (ins.op == DecodedOp::IndexSetLocalConst && ins.aux == 2)
+                || (matches!(ins.op, DecodedOp::Const | DecodedOp::ConstSetLocal)
+                    && matches!(
+                        _chunk.constants.get(if ins.op == DecodedOp::Const {
+                            ins.a as usize
+                        } else {
+                            ins.b as usize
+                        }),
+                        Some(Value::Str(s)) if s.is_ascii_fast() && s.len() <= 7
+                    ));
             if !supported {
                 return false;
             }
@@ -1012,8 +1327,13 @@ pub(super) fn stack_effect(inst: super::decode::DecodedInst) -> (usize, usize) {
         | DecodedOp::CallGlobalIndexGetLocal2
         | DecodedOp::IndexGetLocal2
         | DecodedOp::IndexGetLocalConst
+        | DecodedOp::InvokeLenLocal
         | DecodedOp::Index2GetLocal3 => (0, 1),
         DecodedOp::IndexGet => (2, 1),
+        DecodedOp::Len => (1, 1),
+        DecodedOp::AddLocalIndexGet2 | DecodedOp::AddLocalMulIndex2 | DecodedOp::AddLocalLen => {
+            (0, 0)
+        }
         DecodedOp::CmpEqStrIndexLocal => {
             if (inst.aux & 2) != 0 {
                 (0, 0)
@@ -1101,6 +1421,7 @@ pub fn compile_chunk(
 }
 
 #[cfg(feature = "native")]
+#[allow(clippy::large_enum_variant)]
 enum IrInitMode<'a> {
     FuncEntry {
         arity: usize,
@@ -1131,6 +1452,18 @@ enum IrInitMode<'a> {
         hoisted_strs: &'a [OsrHoistedStr],
         /// `CmpEqStrIndexLocal` sites mapped to `(pc, s1_jit_slot, s2_jit_slot)` (`P3-4`).
         str_cmp_slots: &'a [(usize, u16, u16)],
+        /// Hoisted constant string-keyed `map["k"]` slots (`Phase 2`).
+        hoisted_map_keys: &'a [OsrHoistedMapKey],
+        /// `IndexGetLocalConst(aux == 1)` mapped to `(pc, map_key_jit_slot)` (`Phase 2`).
+        map_key_op_slots: &'a [(usize, u16)],
+        /// Hoisted loop-invariant container/string `len()` slots (`Phase 2`).
+        hoisted_lens: &'a [OsrHoistedLen],
+        /// `InvokeLenLocal`/`AddLocalLen`/`Len`/canonical `len` `CallGlobal1` mapped to `(pc, len_jit_slot)`.
+        len_op_slots: &'a [(usize, u16)],
+        /// `AddLocalIndexGet2` mapped to `(pc, cont_jit_slot)`.
+        add_idx_op_slots: &'a [(usize, u16)],
+        /// `AddLocalMulIndex2` mapped to `(pc, la_jit_slot, lb_jit_slot)`.
+        add_mul_idx_op_slots: &'a [(usize, u16, u16)],
         /// Active skipped-`GetGlobal` callee restore map `(pc, callee_pos, gidx)`
         /// so any deopt while evaluating arguments restores the callee slot.
         callee_restores: &'a [(usize, u16, u16)],
@@ -1287,12 +1620,16 @@ fn emit_ir_body(
                 hoisted_fields,
                 hoisted_vecs,
                 hoisted_strs,
+                hoisted_map_keys,
+                hoisted_lens,
                 ..
             } => {
                 (s < header_depth && ((active_mask & (1u64 << s)) != 0))
                     || hoisted_fields.iter().any(|f| f.jit_slot as usize == s)
                     || hoisted_vecs.iter().any(|v| v.jit_slot as usize == s)
                     || hoisted_strs.iter().any(|st| st.jit_slot as usize == s)
+                    || hoisted_map_keys.iter().any(|mk| mk.jit_slot as usize == s)
+                    || hoisted_lens.iter().any(|hl| hl.jit_slot as usize == s)
             }
         };
         if load_from_in {
@@ -1353,11 +1690,25 @@ fn emit_ir_body(
         rewind_deopts,
         vec_op_slots,
         str_cmp_slots,
+        map_key_op_slots,
+        len_op_slots,
+        add_idx_op_slots,
+        add_mul_idx_op_slots,
         callee_restores,
     ) = match init_mode {
-        IrInitMode::FuncEntry { .. } => {
-            (0u64, &[][..], &[][..], &[][..], &[][..], &[][..], &[][..])
-        }
+        IrInitMode::FuncEntry { .. } => (
+            0u64,
+            &[][..],
+            &[][..],
+            &[][..],
+            &[][..],
+            &[][..],
+            &[][..],
+            &[][..],
+            &[][..],
+            &[][..],
+            &[][..],
+        ),
         IrInitMode::OsrLoop {
             hoisted_int_mask,
             direct_field_slots,
@@ -1365,6 +1716,10 @@ fn emit_ir_body(
             rewind_deopts,
             vec_op_slots,
             str_cmp_slots,
+            map_key_op_slots,
+            len_op_slots,
+            add_idx_op_slots,
+            add_mul_idx_op_slots,
             callee_restores,
             ..
         } => (
@@ -1374,6 +1729,10 @@ fn emit_ir_body(
             rewind_deopts,
             vec_op_slots,
             str_cmp_slots,
+            map_key_op_slots,
+            len_op_slots,
+            add_idx_op_slots,
+            add_mul_idx_op_slots,
             callee_restores,
         ),
     };
@@ -1496,14 +1855,67 @@ fn emit_ir_body(
             b.position_at_end(ok_bb);
             resolved
         };
-    // Helper: decode hoisted `Vec` metadata `(ptr, len, is_f64)` from entry slot.
+    // Helper: decode hoisted indexable container metadata `(ptr, len_or_mask, kind)` from entry slot.
+    // `kind`: 0 = `VecInt`, 1 = `VecFloat`, 2 = `AsciiStr`, 3 = `MapData DenseSsoI64Slot`.
     let load_hoisted_vec_meta = |b: &OrcIrBuilder, vec_js: usize| -> (IrVal, IrVal, IrVal) {
         let meta = b.load_i64(slot_tags[vec_js]);
         let ptr_i = b.load_i64(slot_vals[vec_js]);
         let base_ptr = b.inttoptr(ptr_i);
-        let len = b.lshr(meta, b.const_i64(1));
-        let is_f64 = b.icmp(ICmp::Ne, b.bit_and(meta, b.const_i64(1)), b.const_i64(0));
-        (base_ptr, len, is_f64)
+        let len_or_mask = b.lshr(meta, b.const_i64(2));
+        let kind = b.bit_and(meta, b.const_i64(3));
+        (base_ptr, len_or_mask, kind)
+    };
+    // Helper: bounded linear probe in `DenseSsoI64Slot` table for a `JIT_TAG_SSO_STR` key.
+    let emit_map_dense_get_i64 = |b: &OrcIrBuilder,
+                                  base_ptr: IrVal,
+                                  mask: IrVal,
+                                  key_tag: IrVal,
+                                  key_val: IrVal,
+                                  deopt_bb: IrBlock|
+     -> IrVal {
+        let is_sso = b.icmp(ICmp::Eq, key_tag, b.const_i64(JIT_TAG_SSO_STR));
+        let start_bb = b.append_block(func, "mget_s");
+        b.cond_br(is_sso, start_bb, deopt_bb);
+        b.position_at_end(start_bb);
+        let v2_tag = b.add(key_val, b.const_i64(16));
+        let h = b.mul(v2_tag, b.const_i64(0x517c_c1b7_2722_0a95u64 as i64));
+        let init_pos = b.bit_and(b.bit_xor(b.lshr(h, b.const_i64(32)), h), mask);
+        let pos_a = scratch_lf;
+        let cnt_a = scratch_rf;
+        b.store(init_pos, pos_a);
+        b.store(b.const_i64(0), cnt_a);
+        let loop_bb = b.append_block(func, "mget_lp");
+        let chk_hit_bb = b.append_block(func, "mget_ch");
+        let next_bb = b.append_block(func, "mget_nx");
+        let hit_bb = b.append_block(func, "mget_ok");
+        b.br(loop_bb);
+
+        b.position_at_end(loop_bb);
+        let pos = b.load_i64(pos_a);
+        let slot_off = b.mul(pos, b.const_i64(3));
+        let sptr = b.gep_i64_dyn(base_ptr, slot_off);
+        let stag = b.load_i64(sptr);
+        let empty = b.icmp(ICmp::Eq, stag, b.const_i64(0));
+        b.cond_br(empty, deopt_bb, chk_hit_bb);
+
+        b.position_at_end(chk_hit_bb);
+        let spay = b.load_i64(b.gep_i64(sptr, 1));
+        let is_match = b.bit_and(
+            b.icmp(ICmp::Eq, stag, v2_tag),
+            b.icmp(ICmp::Eq, spay, b.const_i64(0)),
+        );
+        b.cond_br(is_match, hit_bb, next_bb);
+
+        b.position_at_end(next_bb);
+        let cnt = b.add(b.load_i64(cnt_a), b.const_i64(1));
+        b.store(cnt, cnt_a);
+        let too_many = b.icmp(ICmp::Uge, cnt, b.const_i64(16));
+        let npos = b.bit_and(b.add(pos, b.const_i64(1)), mask);
+        b.store(npos, pos_a);
+        b.cond_br(too_many, deopt_bb, loop_bb);
+
+        b.position_at_end(hit_bb);
+        b.load_i64(b.gep_i64(sptr, 2))
     };
     let emit_f64_binop = |b: &OrcIrBuilder, bk: BinKind, a: IrVal, rhs: IrVal| -> IrVal {
         match bk {
@@ -1588,19 +2000,28 @@ fn emit_ir_body(
     let emit_truthy = |b: &OrcIrBuilder, tag: IrVal, val: IrVal| -> IrVal {
         let is_null = b.icmp(ICmp::Eq, tag, b.const_i64(JIT_TAG_NULL));
         let is_float = b.icmp(ICmp::Eq, tag, b.const_i64(JIT_TAG_FLOAT));
+        let is_sso = b.icmp(ICmp::Eq, tag, b.const_i64(JIT_TAG_SSO_STR));
         let res_a = scratch_tr;
         let bb_nonnull = b.append_block(func, "tr_nn");
         let bb_float = b.append_block(func, "tr_f");
+        let bb_nonflt = b.append_block(func, "tr_nf");
+        let bb_sso = b.append_block(func, "tr_s");
         let bb_int = b.append_block(func, "tr_i");
         let bb_done = b.append_block(func, "tr_done");
         b.store(b.const_i64(0), res_a);
         b.cond_br(is_null, bb_done, bb_nonnull);
         b.position_at_end(bb_nonnull);
-        b.cond_br(is_float, bb_float, bb_int);
+        b.cond_br(is_float, bb_float, bb_nonflt);
         b.position_at_end(bb_float);
         let fv = b.bitcast_i64_to_f64(val);
         let f_nz = b.fcmp(FCmp::One, fv, b.const_f64(0.0));
         b.store(b.zext_i1_to_i64(f_nz), res_a);
+        b.br(bb_done);
+        b.position_at_end(bb_nonflt);
+        b.cond_br(is_sso, bb_sso, bb_int);
+        b.position_at_end(bb_sso);
+        let s_nz = b.icmp(ICmp::Ne, b.bit_and(val, b.const_i64(0xff)), b.const_i64(0));
+        b.store(b.zext_i1_to_i64(s_nz), res_a);
         b.br(bb_done);
         b.position_at_end(bb_int);
         let i_nz = b.icmp(ICmp::Ne, val, b.const_i64(0));
@@ -1689,7 +2110,7 @@ fn emit_ir_body(
             }
             DecodedOp::Const => {
                 let (tag, bits) = match chunk.constants.get(inst.a as usize) {
-                    Some(v) => encode_scalar(v).unwrap_or((JIT_TAG_NULL, 0)),
+                    Some(v) => encode_scalar_or_sso(v).unwrap_or((JIT_TAG_NULL, 0)),
                     None => {
                         build_ok = false;
                         break;
@@ -1743,7 +2164,7 @@ fn emit_ir_body(
                     (JIT_TAG_INT, dec.int_consts[inst.ext as usize])
                 } else {
                     match chunk.constants.get(inst.b as usize) {
-                        Some(v) => encode_scalar(v).unwrap_or((JIT_TAG_NULL, 0)),
+                        Some(v) => encode_scalar_or_sso(v).unwrap_or((JIT_TAG_NULL, 0)),
                         None => {
                             build_ok = false;
                             break;
@@ -1997,11 +2418,24 @@ fn emit_ir_body(
                         b.icmp(ICmp::Eq, rt, b.const_i64(JIT_TAG_BOOL)),
                     );
                     let bool_bb = b.append_block(func, "cmp_b");
-                    b.cond_br(both_bool, bool_bb, deopt_bb);
+                    let sso_chk = b.append_block(func, "cmp_sc");
+                    b.cond_br(both_bool, bool_bb, sso_chk);
                     b.position_at_end(bool_bb);
                     let bc = emit_i64_cmp(b, cmp, lv, rv);
                     b.store(b.const_i64(JIT_TAG_BOOL), slot_tags[depth - 2]);
                     b.store(b.zext_i1_to_i64(bc), slot_vals[depth - 2]);
+                    b.br(merge_bb);
+
+                    b.position_at_end(sso_chk);
+                    let l_sso = b.icmp(ICmp::Eq, lt, b.const_i64(JIT_TAG_SSO_STR));
+                    let r_sso = b.icmp(ICmp::Eq, rt, b.const_i64(JIT_TAG_SSO_STR));
+                    let both_sso = b.bit_and(l_sso, r_sso);
+                    let sso_bb = b.append_block(func, "cmp_ss");
+                    b.cond_br(both_sso, sso_bb, deopt_bb);
+                    b.position_at_end(sso_bb);
+                    let sc = emit_i64_cmp(b, cmp, lv, rv);
+                    b.store(b.const_i64(JIT_TAG_BOOL), slot_tags[depth - 2]);
+                    b.store(b.zext_i1_to_i64(sc), slot_vals[depth - 2]);
                     b.br(merge_bb);
                 } else {
                     b.br(deopt_bb);
@@ -2302,57 +2736,63 @@ fn emit_ir_body(
                 emit_jump(b, pc, inst.d as usize, depth, &mut make_deopt_bb);
             }
             DecodedOp::CallGlobal1 => {
-                // Inlined monomorphic global 1-arg call (e.g. `is_prime(i)`) or self-recursion (`fib(n)`).
-                let arg_slot = inst.b as usize;
-                let deopt_bb = make_deopt_bb(b, orig_ip, depth, pc_restore(pc));
-                b.position_at_end(bb);
-                let target_callee = inlined_globals
-                    .iter()
-                    .find(|g| g.pc == pc)
-                    .map(|g| (g.fty, g.callee_fn))
-                    .or(self_helper_fn);
-                let Some((h_ty, h_fn)) = target_callee else {
-                    b.br(deopt_bb);
-                    continue;
-                };
-                let next_depth = b.add(depth_arg, b.const_i64(1));
-                let depth_ovf = b.icmp(ICmp::Uge, next_depth, max_depth_arg);
-                let p = b.load_i64(poll_ptr);
-                let p1 = b.add(p, b.const_i64(1));
-                b.store(p1, poll_ptr);
-                let poll_hit = b.icmp(ICmp::Uge, p1, poll_limit);
-                let bail = b.bit_or(depth_ovf, poll_hit);
-                let call_bb = b.append_block(func, "cg1_go");
-                b.cond_br(bail, deopt_bb, call_bb);
-                b.position_at_end(call_bb);
-                let at = scratch_call_t;
-                let av = scratch_call_v;
-                b.store(b.load_i64(slot_tags[arg_slot]), at);
-                b.store(b.load_i64(slot_vals[arg_slot]), av);
-                let _ = b.call(
-                    h_ty,
-                    h_fn,
-                    &[
-                        at,
-                        av,
-                        out_tags,
-                        out_vals,
-                        poll_ptr,
-                        poll_limit,
-                        next_depth,
-                        max_depth_arg,
-                        out_res,
-                    ],
-                );
-                let st = b.load_i64(b.gep_i64(out_res, 0));
-                let ok = b.icmp(ICmp::Eq, st, b.const_i64(JIT_STATUS_RETURN as i64));
-                let ret_ok = b.append_block(func, "cg1_ok");
-                b.cond_br(ok, ret_ok, deopt_bb);
-                b.position_at_end(ret_ok);
-                let rt = b.load_i64(b.gep_i64(out_res, 1));
-                let rv = b.load_i64(b.gep_i64(out_res, 2));
-                b.store(rt, slot_tags[depth]);
-                b.store(rv, slot_vals[depth]);
+                if let Some(&(_, len_js)) = len_op_slots.iter().find(|&&(p, _)| p == pc) {
+                    let len_v = b.load_i64(slot_vals[len_js as usize]);
+                    b.store(b.const_i64(JIT_TAG_INT), slot_tags[depth]);
+                    b.store(len_v, slot_vals[depth]);
+                } else {
+                    // Inlined monomorphic global 1-arg call (e.g. `is_prime(i)`) or self-recursion (`fib(n)`).
+                    let arg_slot = inst.b as usize;
+                    let deopt_bb = make_deopt_bb(b, orig_ip, depth, pc_restore(pc));
+                    b.position_at_end(bb);
+                    let target_callee = inlined_globals
+                        .iter()
+                        .find(|g| g.pc == pc)
+                        .map(|g| (g.fty, g.callee_fn))
+                        .or(self_helper_fn);
+                    let Some((h_ty, h_fn)) = target_callee else {
+                        b.br(deopt_bb);
+                        continue;
+                    };
+                    let next_depth = b.add(depth_arg, b.const_i64(1));
+                    let depth_ovf = b.icmp(ICmp::Uge, next_depth, max_depth_arg);
+                    let p = b.load_i64(poll_ptr);
+                    let p1 = b.add(p, b.const_i64(1));
+                    b.store(p1, poll_ptr);
+                    let poll_hit = b.icmp(ICmp::Uge, p1, poll_limit);
+                    let bail = b.bit_or(depth_ovf, poll_hit);
+                    let call_bb = b.append_block(func, "cg1_go");
+                    b.cond_br(bail, deopt_bb, call_bb);
+                    b.position_at_end(call_bb);
+                    let at = scratch_call_t;
+                    let av = scratch_call_v;
+                    b.store(b.load_i64(slot_tags[arg_slot]), at);
+                    b.store(b.load_i64(slot_vals[arg_slot]), av);
+                    let _ = b.call(
+                        h_ty,
+                        h_fn,
+                        &[
+                            at,
+                            av,
+                            out_tags,
+                            out_vals,
+                            poll_ptr,
+                            poll_limit,
+                            next_depth,
+                            max_depth_arg,
+                            out_res,
+                        ],
+                    );
+                    let st = b.load_i64(b.gep_i64(out_res, 0));
+                    let ok = b.icmp(ICmp::Eq, st, b.const_i64(JIT_STATUS_RETURN as i64));
+                    let ret_ok = b.append_block(func, "cg1_ok");
+                    b.cond_br(ok, ret_ok, deopt_bb);
+                    b.position_at_end(ret_ok);
+                    let rt = b.load_i64(b.gep_i64(out_res, 1));
+                    let rv = b.load_i64(b.gep_i64(out_res, 2));
+                    b.store(rt, slot_tags[depth]);
+                    b.store(rv, slot_vals[depth]);
+                }
             }
             DecodedOp::Call => {
                 let argc = inst.aux as usize;
@@ -2877,31 +3317,99 @@ fn emit_ir_body(
                     continue;
                 };
                 let idx_slot = inst.b as usize;
+                let (base_ptr, len_or_mask, kind) = load_hoisted_vec_meta(b, vec_js as usize);
+                let is_map = b.icmp(ICmp::Eq, kind, b.const_i64(3));
+                let map_bb = b.append_block(func, "ig2_map");
+                let seq_bb = b.append_block(func, "ig2_seq");
+                let done_bb = b.append_block(func, "ig2_done");
+                b.cond_br(is_map, map_bb, seq_bb);
+
+                b.position_at_end(map_bb);
+                let kt = b.load_i64(slot_tags[idx_slot]);
+                let kv = b.load_i64(slot_vals[idx_slot]);
+                let mv = emit_map_dense_get_i64(b, base_ptr, len_or_mask, kt, kv, deopt_bb);
+                b.store(b.const_i64(JIT_TAG_INT), slot_tags[depth]);
+                b.store(mv, slot_vals[depth]);
+                b.br(done_bb);
+
+                b.position_at_end(seq_bb);
                 guard_local_int(b, idx_slot, deopt_bb);
-                let (base_ptr, len, is_f64) = load_hoisted_vec_meta(b, vec_js as usize);
-                let u = emit_resolve_bounds(b, b.load_i64(slot_vals[idx_slot]), len, deopt_bb);
+                let u =
+                    emit_resolve_bounds(b, b.load_i64(slot_vals[idx_slot]), len_or_mask, deopt_bb);
+                let is_str = b.icmp(ICmp::Eq, kind, b.const_i64(2));
+                let str_bb = b.append_block(func, "ig2_str");
+                let vec_bb = b.append_block(func, "ig2_vec");
+                b.cond_br(is_str, str_bb, vec_bb);
+
+                b.position_at_end(str_bb);
+                let ch = b.load_i8_zext_i64(b.gep_i8_dyn(base_ptr, u));
+                let sso = b.bit_or(b.const_i64(1), b.shl(ch, b.const_i64(8)));
+                b.store(b.const_i64(JIT_TAG_SSO_STR), slot_tags[depth]);
+                b.store(sso, slot_vals[depth]);
+                b.br(done_bb);
+
+                b.position_at_end(vec_bb);
+                let is_f64 = b.icmp(ICmp::Eq, kind, b.const_i64(1));
                 let bits = b.load_i64(b.gep_i64_dyn(base_ptr, u));
                 let tag = b.select(is_f64, b.const_i64(JIT_TAG_FLOAT), b.const_i64(JIT_TAG_INT));
                 b.store(tag, slot_tags[depth]);
                 b.store(bits, slot_vals[depth]);
+                b.br(done_bb);
+
+                b.position_at_end(done_bb);
             }
             DecodedOp::IndexGetLocalConst => {
                 let deopt_bb = make_pc_deopt(b, pc_restore(pc));
                 b.position_at_end(bb);
-                let Some(&(_, vec_js, _)) = vec_op_slots.iter().find(|&&(p, _, _)| p == pc) else {
-                    b.br(deopt_bb);
-                    continue;
-                };
-                let Some(Value::Int(raw_i)) = chunk.constants.get(inst.b as usize) else {
-                    b.br(deopt_bb);
-                    continue;
-                };
-                let (base_ptr, len, is_f64) = load_hoisted_vec_meta(b, vec_js as usize);
-                let u = emit_resolve_bounds(b, b.const_i64(*raw_i), len, deopt_bb);
-                let bits = b.load_i64(b.gep_i64_dyn(base_ptr, u));
-                let tag = b.select(is_f64, b.const_i64(JIT_TAG_FLOAT), b.const_i64(JIT_TAG_INT));
-                b.store(tag, slot_tags[depth]);
-                b.store(bits, slot_vals[depth]);
+                if inst.aux == 1 {
+                    let Some(&(_, mk_js)) = map_key_op_slots.iter().find(|&&(p, _)| p == pc) else {
+                        b.br(deopt_bb);
+                        continue;
+                    };
+                    let mt = b.load_i64(slot_tags[mk_js as usize]);
+                    let mv = b.load_i64(slot_vals[mk_js as usize]);
+                    b.store(mt, slot_tags[depth]);
+                    b.store(mv, slot_vals[depth]);
+                } else {
+                    let Some(&(_, vec_js, _)) = vec_op_slots.iter().find(|&&(p, _, _)| p == pc)
+                    else {
+                        b.br(deopt_bb);
+                        continue;
+                    };
+                    let Some(Value::Int(raw_i)) = chunk.constants.get(inst.b as usize) else {
+                        b.br(deopt_bb);
+                        continue;
+                    };
+                    let (base_ptr, len, kind) = load_hoisted_vec_meta(b, vec_js as usize);
+                    let is_map = b.icmp(ICmp::Eq, kind, b.const_i64(3));
+                    let seq_bb = b.append_block(func, "igc_seq");
+                    b.cond_br(is_map, deopt_bb, seq_bb);
+                    b.position_at_end(seq_bb);
+                    let u = emit_resolve_bounds(b, b.const_i64(*raw_i), len, deopt_bb);
+                    let is_str = b.icmp(ICmp::Eq, kind, b.const_i64(2));
+                    let str_bb = b.append_block(func, "igc_str");
+                    let vec_bb = b.append_block(func, "igc_vec");
+                    let done_bb = b.append_block(func, "igc_done");
+                    b.cond_br(is_str, str_bb, vec_bb);
+
+                    b.position_at_end(str_bb);
+                    let ch = b.load_i8_zext_i64(b.gep_i8_dyn(base_ptr, u));
+                    let sso = b.bit_or(b.const_i64(1), b.shl(ch, b.const_i64(8)));
+                    b.store(b.const_i64(JIT_TAG_SSO_STR), slot_tags[depth]);
+                    b.store(sso, slot_vals[depth]);
+                    b.br(done_bb);
+
+                    b.position_at_end(vec_bb);
+                    let is_f64 = b.icmp(ICmp::Eq, kind, b.const_i64(1));
+                    let bits = b.load_i64(b.gep_i64_dyn(base_ptr, u));
+                    let tag =
+                        b.select(is_f64, b.const_i64(JIT_TAG_FLOAT), b.const_i64(JIT_TAG_INT));
+                    b.store(tag, slot_tags[depth]);
+                    b.store(bits, slot_vals[depth]);
+                    b.br(done_bb);
+
+                    b.position_at_end(done_bb);
+                }
             }
             DecodedOp::IndexGet => {
                 let deopt_bb = make_pc_deopt(b, pc_restore(pc));
@@ -2910,13 +3418,214 @@ fn emit_ir_body(
                     b.br(deopt_bb);
                     continue;
                 };
+                let (base_ptr, len_or_mask, kind) = load_hoisted_vec_meta(b, vec_js as usize);
+                let is_map = b.icmp(ICmp::Eq, kind, b.const_i64(3));
+                let map_bb = b.append_block(func, "ig_map");
+                let seq_bb = b.append_block(func, "ig_seq");
+                let done_bb = b.append_block(func, "ig_done");
+                b.cond_br(is_map, map_bb, seq_bb);
+
+                b.position_at_end(map_bb);
+                let kt = b.load_i64(slot_tags[depth - 1]);
+                let kv = b.load_i64(slot_vals[depth - 1]);
+                let mv = emit_map_dense_get_i64(b, base_ptr, len_or_mask, kt, kv, deopt_bb);
+                b.store(b.const_i64(JIT_TAG_INT), slot_tags[depth - 2]);
+                b.store(mv, slot_vals[depth - 2]);
+                b.br(done_bb);
+
+                b.position_at_end(seq_bb);
                 guard_int(b, b.load_i64(slot_tags[depth - 1]), deopt_bb);
-                let (base_ptr, len, is_f64) = load_hoisted_vec_meta(b, vec_js as usize);
-                let u = emit_resolve_bounds(b, b.load_i64(slot_vals[depth - 1]), len, deopt_bb);
+                let u =
+                    emit_resolve_bounds(b, b.load_i64(slot_vals[depth - 1]), len_or_mask, deopt_bb);
+                let is_str = b.icmp(ICmp::Eq, kind, b.const_i64(2));
+                let str_bb = b.append_block(func, "ig_str");
+                let vec_bb = b.append_block(func, "ig_vec");
+                b.cond_br(is_str, str_bb, vec_bb);
+
+                b.position_at_end(str_bb);
+                let ch = b.load_i8_zext_i64(b.gep_i8_dyn(base_ptr, u));
+                let sso = b.bit_or(b.const_i64(1), b.shl(ch, b.const_i64(8)));
+                b.store(b.const_i64(JIT_TAG_SSO_STR), slot_tags[depth - 2]);
+                b.store(sso, slot_vals[depth - 2]);
+                b.br(done_bb);
+
+                b.position_at_end(vec_bb);
+                let is_f64 = b.icmp(ICmp::Eq, kind, b.const_i64(1));
                 let bits = b.load_i64(b.gep_i64_dyn(base_ptr, u));
                 let tag = b.select(is_f64, b.const_i64(JIT_TAG_FLOAT), b.const_i64(JIT_TAG_INT));
                 b.store(tag, slot_tags[depth - 2]);
                 b.store(bits, slot_vals[depth - 2]);
+                b.br(done_bb);
+
+                b.position_at_end(done_bb);
+            }
+            DecodedOp::AddLocalIndexGet2 => {
+                let deopt_bb = make_pc_deopt(b, pc_restore(pc));
+                b.position_at_end(bb);
+                let Some(&(_, cont_js)) = add_idx_op_slots.iter().find(|&&(p, _)| p == pc) else {
+                    b.br(deopt_bb);
+                    continue;
+                };
+                let dst_slot = inst.a as usize;
+                let key_slot = inst.c as usize;
+                let (base_ptr, len_or_mask, kind) = load_hoisted_vec_meta(b, cont_js as usize);
+                let is_map = b.icmp(ICmp::Eq, kind, b.const_i64(3));
+                let is_str = b.icmp(ICmp::Eq, kind, b.const_i64(2));
+                let map_bb = b.append_block(func, "aig_map");
+                let chk_seq_bb = b.append_block(func, "aig_cs");
+                let vec_bb = b.append_block(func, "aig_vec");
+                let int_bb = b.append_block(func, "aig_i");
+                let flt_bb = b.append_block(func, "aig_f");
+                let done_bb = b.append_block(func, "aig_done");
+                b.cond_br(is_map, map_bb, chk_seq_bb);
+
+                b.position_at_end(map_bb);
+                guard_local_int(b, dst_slot, deopt_bb);
+                let kt = b.load_i64(slot_tags[key_slot]);
+                let kv = b.load_i64(slot_vals[key_slot]);
+                let mv = emit_map_dense_get_i64(b, base_ptr, len_or_mask, kt, kv, deopt_bb);
+                let cur_d = b.load_i64(slot_vals[dst_slot]);
+                let next_d = emit_i64_binop(b, BinKind::Add, cur_d, mv, deopt_bb);
+                b.store(next_d, slot_vals[dst_slot]);
+                b.br(done_bb);
+
+                b.position_at_end(chk_seq_bb);
+                b.cond_br(is_str, deopt_bb, vec_bb);
+
+                b.position_at_end(vec_bb);
+                guard_local_int(b, key_slot, deopt_bb);
+                let u =
+                    emit_resolve_bounds(b, b.load_i64(slot_vals[key_slot]), len_or_mask, deopt_bb);
+                let is_f64 = b.icmp(ICmp::Eq, kind, b.const_i64(1));
+                let eptr = b.gep_i64_dyn(base_ptr, u);
+                b.cond_br(is_f64, flt_bb, int_bb);
+
+                b.position_at_end(int_bb);
+                guard_local_int(b, dst_slot, deopt_bb);
+                let cur_i = b.load_i64(slot_vals[dst_slot]);
+                let elem_i = b.load_i64(eptr);
+                let next_i = emit_i64_binop(b, BinKind::Add, cur_i, elem_i, deopt_bb);
+                b.store(next_i, slot_vals[dst_slot]);
+                b.br(done_bb);
+
+                b.position_at_end(flt_bb);
+                let dst_is_f = b.icmp(
+                    ICmp::Eq,
+                    b.load_i64(slot_tags[dst_slot]),
+                    b.const_i64(JIT_TAG_FLOAT),
+                );
+                let fok = b.append_block(func, "aig_fok");
+                b.cond_br(dst_is_f, fok, deopt_bb);
+                b.position_at_end(fok);
+                let cur_f = b.bitcast_i64_to_f64(b.load_i64(slot_vals[dst_slot]));
+                let elem_f = b.bitcast_i64_to_f64(b.load_i64(eptr));
+                b.store(
+                    b.bitcast_f64_to_i64(b.fadd(cur_f, elem_f)),
+                    slot_vals[dst_slot],
+                );
+                b.br(done_bb);
+
+                b.position_at_end(done_bb);
+            }
+            DecodedOp::AddLocalMulIndex2 => {
+                let deopt_bb = make_pc_deopt(b, pc_restore(pc));
+                b.position_at_end(bb);
+                let Some(&(_, la_js, lb_js)) =
+                    add_mul_idx_op_slots.iter().find(|&&(p, _, _)| p == pc)
+                else {
+                    b.br(deopt_bb);
+                    continue;
+                };
+                let dst_slot = inst.a as usize;
+                let idx_slot = inst.d as usize;
+                guard_local_int(b, idx_slot, deopt_bb);
+                let idx_v = b.load_i64(slot_vals[idx_slot]);
+                let (pa, la_len, ka) = load_hoisted_vec_meta(b, la_js as usize);
+                let (pb, lb_len, kb) = load_hoisted_vec_meta(b, lb_js as usize);
+                let same_kind = b.icmp(ICmp::Eq, ka, kb);
+                let is_vec = b.icmp(ICmp::Ult, ka, b.const_i64(2));
+                let ok_bb = b.append_block(func, "ami_ok");
+                b.cond_br(b.bit_and(same_kind, is_vec), ok_bb, deopt_bb);
+                b.position_at_end(ok_bb);
+                let ua = emit_resolve_bounds(b, idx_v, la_len, deopt_bb);
+                let ub = emit_resolve_bounds(b, idx_v, lb_len, deopt_bb);
+                let ea = b.gep_i64_dyn(pa, ua);
+                let eb = b.gep_i64_dyn(pb, ub);
+                let is_f64 = b.icmp(ICmp::Eq, ka, b.const_i64(1));
+                let int_bb = b.append_block(func, "ami_i");
+                let flt_bb = b.append_block(func, "ami_f");
+                let done_bb = b.append_block(func, "ami_done");
+                b.cond_br(is_f64, flt_bb, int_bb);
+
+                b.position_at_end(int_bb);
+                guard_local_int(b, dst_slot, deopt_bb);
+                let prod_i =
+                    emit_i64_binop(b, BinKind::Mul, b.load_i64(ea), b.load_i64(eb), deopt_bb);
+                let sum_i = emit_i64_binop(
+                    b,
+                    BinKind::Add,
+                    b.load_i64(slot_vals[dst_slot]),
+                    prod_i,
+                    deopt_bb,
+                );
+                b.store(sum_i, slot_vals[dst_slot]);
+                b.br(done_bb);
+
+                b.position_at_end(flt_bb);
+                let dst_is_f = b.icmp(
+                    ICmp::Eq,
+                    b.load_i64(slot_tags[dst_slot]),
+                    b.const_i64(JIT_TAG_FLOAT),
+                );
+                let fok = b.append_block(func, "ami_fok");
+                b.cond_br(dst_is_f, fok, deopt_bb);
+                b.position_at_end(fok);
+                let fa = b.bitcast_i64_to_f64(b.load_i64(ea));
+                let fb = b.bitcast_i64_to_f64(b.load_i64(eb));
+                let cur_f = b.bitcast_i64_to_f64(b.load_i64(slot_vals[dst_slot]));
+                b.store(
+                    b.bitcast_f64_to_i64(b.fadd(cur_f, b.fmul(fa, fb))),
+                    slot_vals[dst_slot],
+                );
+                b.br(done_bb);
+
+                b.position_at_end(done_bb);
+            }
+            DecodedOp::InvokeLenLocal => {
+                let deopt_bb = make_pc_deopt(b, pc_restore(pc));
+                b.position_at_end(bb);
+                let Some(&(_, len_js)) = len_op_slots.iter().find(|&&(p, _)| p == pc) else {
+                    b.br(deopt_bb);
+                    continue;
+                };
+                let len_v = b.load_i64(slot_vals[len_js as usize]);
+                b.store(b.const_i64(JIT_TAG_INT), slot_tags[depth]);
+                b.store(len_v, slot_vals[depth]);
+            }
+            DecodedOp::Len => {
+                let deopt_bb = make_pc_deopt(b, pc_restore(pc));
+                b.position_at_end(bb);
+                let Some(&(_, len_js)) = len_op_slots.iter().find(|&&(p, _)| p == pc) else {
+                    b.br(deopt_bb);
+                    continue;
+                };
+                let len_v = b.load_i64(slot_vals[len_js as usize]);
+                b.store(b.const_i64(JIT_TAG_INT), slot_tags[depth - 1]);
+                b.store(len_v, slot_vals[depth - 1]);
+            }
+            DecodedOp::AddLocalLen => {
+                let deopt_bb = make_pc_deopt(b, pc_restore(pc));
+                b.position_at_end(bb);
+                let Some(&(_, len_js)) = len_op_slots.iter().find(|&&(p, _)| p == pc) else {
+                    b.br(deopt_bb);
+                    continue;
+                };
+                let dst_slot = inst.a as usize;
+                guard_local_int(b, dst_slot, deopt_bb);
+                let cur_i = b.load_i64(slot_vals[dst_slot]);
+                let len_v = b.load_i64(slot_vals[len_js as usize]);
+                let next_i = emit_i64_binop(b, BinKind::Add, cur_i, len_v, deopt_bb);
+                b.store(next_i, slot_vals[dst_slot]);
             }
             DecodedOp::IndexSetLocal3
             | DecodedOp::IndexSetLocalPop
@@ -2940,7 +3649,12 @@ fn emit_ir_body(
                     }
                     _ => (b.const_i64(dec.int_consts[inst.c as usize]), depth - 1),
                 };
-                let (base_ptr, len, is_f64) = load_hoisted_vec_meta(b, vec_js as usize);
+                let (base_ptr, len, kind) = load_hoisted_vec_meta(b, vec_js as usize);
+                let is_vec = b.icmp(ICmp::Ult, kind, b.const_i64(2));
+                let vec_bb = b.append_block(func, "vset_v");
+                b.cond_br(is_vec, vec_bb, deopt_bb);
+                b.position_at_end(vec_bb);
+                let is_f64 = b.icmp(ICmp::Eq, kind, b.const_i64(1));
                 let u = emit_resolve_bounds(b, idx_val, len, deopt_bb);
                 let vt = b.load_i64(slot_tags[val_slot]);
                 let expected_tag =
@@ -2963,7 +3677,12 @@ fn emit_ir_body(
                 let mode = inst.aux >> 3;
                 let i_slot = inst.b as usize;
                 guard_local_int(b, i_slot, deopt_bb);
-                let (base_ptr, len, is_f64) = load_hoisted_vec_meta(b, vec_js as usize);
+                let (base_ptr, len, kind) = load_hoisted_vec_meta(b, vec_js as usize);
+                let is_vec = b.icmp(ICmp::Ult, kind, b.const_i64(2));
+                let vec_bb = b.append_block(func, "vaug_v");
+                b.cond_br(is_vec, vec_bb, deopt_bb);
+                b.position_at_end(vec_bb);
+                let is_f64 = b.icmp(ICmp::Eq, kind, b.const_i64(1));
                 let u = emit_resolve_bounds(b, b.load_i64(slot_vals[i_slot]), len, deopt_bb);
 
                 let (rhs_t, rhs_v) = match mode {
@@ -3637,6 +4356,7 @@ where
     let mut pre_callee_spans: Vec<(usize, usize, u16)> = Vec::new(); // (gg_pc, call_pc, gidx)
     let mut pre_invoke_sites: Vec<(usize, usize, u16, u8)> = Vec::new(); // (gl_pc, inv_pc, obj_slot, argc)
     let mut pre_index_gets: Vec<(usize, usize, u16)> = Vec::new(); // (gl_pc, ig_pc, vec_slot)
+    let mut pre_lens: Vec<(usize, usize, u16)> = Vec::new(); // (gl_pc, len_pc, obj_slot)
     {
         #[derive(Clone)]
         enum StackHint {
@@ -3765,14 +4485,26 @@ where
                     skip_getlocal_pcs.push(gl_pc);
                     pre_invoke_sites.push((gl_pc, pc, obj_slot, argc as u8));
                 }
+                DecodedOp::Len => {
+                    let Some(StackHint::Local(gl_pc, obj_slot)) = callee_stack.pop() else {
+                        return None;
+                    };
+                    callee_stack.push(StackHint::None);
+                    skip_getlocal_pcs.push(gl_pc);
+                    pre_lens.push((gl_pc, pc, obj_slot));
+                }
                 DecodedOp::CallGlobal1
                 | DecodedOp::InvokeLocal0
                 | DecodedOp::InvokeLocal1
                 | DecodedOp::FieldGetLocal
                 | DecodedOp::IndexGetLocal2
-                | DecodedOp::IndexGetLocalConst => {
+                | DecodedOp::IndexGetLocalConst
+                | DecodedOp::InvokeLenLocal => {
                     callee_stack.push(StackHint::None);
                 }
+                DecodedOp::AddLocalIndexGet2
+                | DecodedOp::AddLocalMulIndex2
+                | DecodedOp::AddLocalLen => {}
                 DecodedOp::IndexGet => {
                     if callee_stack.len() < 2 {
                         return None;
@@ -3797,6 +4529,8 @@ where
                                     | DecodedOp::SubLocalConstPush
                                     | DecodedOp::BinLocalConstPush
                                     | DecodedOp::BinConstPush
+                                    | DecodedOp::InvokeLenLocal
+                                    | DecodedOp::Len
                                     | DecodedOp::Neg
                                     | DecodedOp::Dup
                             )
@@ -3870,6 +4604,12 @@ where
     let mut vec_op_slots_raw: Vec<(usize, u16, usize)> = Vec::new(); // (pc, vec_local_slot, gl_pc)
     let mut str_slots: Vec<u16> = Vec::new();
     let mut str_cmp_slots_raw: Vec<(usize, u16, u16)> = Vec::new(); // (pc, s1_slot, s2_slot)
+    let mut map_key_reqs: Vec<(u16, u16)> = Vec::new(); // (local_slot, str_key_idx)
+    let mut map_key_op_raw: Vec<(usize, u16, u16)> = Vec::new(); // (pc, local_slot, str_key_idx)
+    let mut len_slots: Vec<u16> = Vec::new();
+    let mut len_op_raw: Vec<(usize, u16, usize)> = Vec::new(); // (pc, local_slot, gl_pc)
+    let mut add_idx_op_raw: Vec<(usize, u16)> = Vec::new(); // (pc, cont_slot)
+    let mut add_mul_idx_op_raw: Vec<(usize, u16, u16)> = Vec::new(); // (pc, la_slot, lb_slot)
     let mut record_vec = |slot: u16, writable: bool| -> bool {
         if (slot as usize) >= header_depth {
             return false;
@@ -3878,6 +4618,24 @@ where
             entry.1 |= writable;
         } else {
             vec_slots.push((slot, writable));
+        }
+        true
+    };
+    let mut record_len = |slot: u16| -> bool {
+        if (slot as usize) >= header_depth {
+            return false;
+        }
+        if !len_slots.contains(&slot) {
+            len_slots.push(slot);
+        }
+        true
+    };
+    let mut record_map_key = |slot: u16, key_idx: u16| -> bool {
+        if (slot as usize) >= header_depth || (key_idx as usize) >= dec.str_keys.len() {
+            return false;
+        }
+        if !map_key_reqs.contains(&(slot, key_idx)) {
+            map_key_reqs.push((slot, key_idx));
         }
         true
     };
@@ -3947,48 +4705,59 @@ where
 
         match ins.op {
             DecodedOp::CallGlobal1 => {
-                if (ins.b as usize) >= depth {
-                    return None;
-                }
-                mark_r(ins.b as usize, &mut read_mask);
-                if !inl_globals.iter().any(|g| g.pc == pc) {
-                    let callee = lookup_global(ins.a)?;
-                    if callee.arity != 1
-                        || callee.min_arity > 1
-                        || callee.own_upvalues != 0
-                        || callee.has_upvalues
-                    {
+                if matches!(chunk.constants.get(ins.a as usize), Some(Value::Str(s)) if s.as_ref() == "len")
+                {
+                    if !record_len(ins.b) {
                         return None;
                     }
-                    let callee_dec = callee
-                        .chunk
-                        .decoded
-                        .get_or_init(|| super::decode::DecodedChunk::compile(&callee.chunk))
-                        .as_ref()?
-                        .clone();
-                    if callee_dec.insts.len() > 64 {
+                    push_guard(JitEntryGuard::CanonicalLenGlobal { gidx: ins.a });
+                    if !len_op_raw.iter().any(|&(p, _, _)| p == pc) {
+                        len_op_raw.push((pc, ins.b, usize::MAX));
+                    }
+                } else {
+                    if (ins.b as usize) >= depth {
                         return None;
                     }
-                    let ca = analyze_chunk(&callee.chunk, &callee_dec, None, 1)?;
-                    if !ca.self_call_pcs.is_empty() || !ca.bitwise_call_pcs.is_empty() {
-                        return None;
+                    mark_r(ins.b as usize, &mut read_mask);
+                    if !inl_globals.iter().any(|g| g.pc == pc) {
+                        let callee = lookup_global(ins.a)?;
+                        if callee.arity != 1
+                            || callee.min_arity > 1
+                            || callee.own_upvalues != 0
+                            || callee.has_upvalues
+                        {
+                            return None;
+                        }
+                        let callee_dec = callee
+                            .chunk
+                            .decoded
+                            .get_or_init(|| super::decode::DecodedChunk::compile(&callee.chunk))
+                            .as_ref()?
+                            .clone();
+                        if callee_dec.insts.len() > 64 {
+                            return None;
+                        }
+                        let ca = analyze_chunk(&callee.chunk, &callee_dec, None, 1)?;
+                        if !ca.self_call_pcs.is_empty() || !ca.bitwise_call_pcs.is_empty() {
+                            return None;
+                        }
+                        // Callee must not require extra global guards resolved in a different chunk.
+                        if !ca.guards.is_empty() {
+                            return None;
+                        }
+                        push_guard(JitEntryGuard::GlobalVFunc {
+                            gidx: ins.a,
+                            func_ptr: callee.func_ptr,
+                        });
+                        inl_globals.push(InlGlobalInfo {
+                            pc,
+                            argc: 1,
+                            gidx: ins.a,
+                            func: callee,
+                            dec: callee_dec,
+                            analysis: ca,
+                        });
                     }
-                    // Callee must not require extra global guards resolved in a different chunk.
-                    if !ca.guards.is_empty() {
-                        return None;
-                    }
-                    push_guard(JitEntryGuard::GlobalVFunc {
-                        gidx: ins.a,
-                        func_ptr: callee.func_ptr,
-                    });
-                    inl_globals.push(InlGlobalInfo {
-                        pc,
-                        argc: 1,
-                        gidx: ins.a,
-                        func: callee,
-                        dec: callee_dec,
-                        analysis: ca,
-                    });
                 }
             }
             DecodedOp::FieldGetLocal
@@ -4105,11 +4874,75 @@ where
                 }
             }
             DecodedOp::IndexGetLocalConst => {
-                if ins.aux != 2 || !record_vec(ins.a, false) {
+                if ins.aux == 1 {
+                    if !record_map_key(ins.a, ins.c) {
+                        return None;
+                    }
+                    if !map_key_op_raw.iter().any(|&(p, _, _)| p == pc) {
+                        map_key_op_raw.push((pc, ins.a, ins.c));
+                    }
+                } else if ins.aux == 2 && record_vec(ins.a, false) {
+                    if !vec_op_slots_raw.iter().any(|&(p, _, _)| p == pc) {
+                        vec_op_slots_raw.push((pc, ins.a, usize::MAX));
+                    }
+                } else {
                     return None;
                 }
-                if !vec_op_slots_raw.iter().any(|&(p, _, _)| p == pc) {
-                    vec_op_slots_raw.push((pc, ins.a, usize::MAX));
+            }
+            DecodedOp::AddLocalIndexGet2 => {
+                if (ins.a as usize) >= depth
+                    || (ins.c as usize) >= depth
+                    || !record_vec(ins.b, false)
+                {
+                    return None;
+                }
+                mark_r(ins.a as usize, &mut read_mask);
+                mark_w(ins.a as usize, &mut write_mask);
+                mark_r(ins.c as usize, &mut read_mask);
+                if !add_idx_op_raw.iter().any(|&(p, _)| p == pc) {
+                    add_idx_op_raw.push((pc, ins.b));
+                }
+            }
+            DecodedOp::AddLocalMulIndex2 => {
+                if (ins.a as usize) >= depth
+                    || (ins.d as usize) >= depth
+                    || !record_vec(ins.b, false)
+                    || !record_vec(ins.c, false)
+                {
+                    return None;
+                }
+                mark_r(ins.a as usize, &mut read_mask);
+                mark_w(ins.a as usize, &mut write_mask);
+                mark_r(ins.d as usize, &mut read_mask);
+                if !add_mul_idx_op_raw.iter().any(|&(p, _, _)| p == pc) {
+                    add_mul_idx_op_raw.push((pc, ins.b, ins.c));
+                }
+            }
+            DecodedOp::InvokeLenLocal => {
+                if !record_len(ins.a) {
+                    return None;
+                }
+                if !len_op_raw.iter().any(|&(p, _, _)| p == pc) {
+                    len_op_raw.push((pc, ins.a, usize::MAX));
+                }
+            }
+            DecodedOp::AddLocalLen => {
+                if (ins.a as usize) >= depth || !record_len(ins.b) {
+                    return None;
+                }
+                mark_r(ins.a as usize, &mut read_mask);
+                mark_w(ins.a as usize, &mut write_mask);
+                if !len_op_raw.iter().any(|&(p, _, _)| p == pc) {
+                    len_op_raw.push((pc, ins.b, usize::MAX));
+                }
+            }
+            DecodedOp::Len => {
+                let &(gl_pc, _, obj_slot) = pre_lens.iter().find(|&&(_, p, _)| p == pc)?;
+                if !record_len(obj_slot) {
+                    return None;
+                }
+                if !len_op_raw.iter().any(|&(p, _, _)| p == pc) {
+                    len_op_raw.push((pc, obj_slot, gl_pc));
                 }
             }
             DecodedOp::IndexGet => {
@@ -4198,7 +5031,16 @@ where
                 }
             }
             _ => {
-                if !is_supported_op(chunk, ins) {
+                let is_sso_const = matches!(ins.op, DecodedOp::Const | DecodedOp::ConstSetLocal)
+                    && matches!(
+                        chunk.constants.get(if ins.op == DecodedOp::Const {
+                            ins.a as usize
+                        } else {
+                            ins.b as usize
+                        }),
+                        Some(Value::Str(s)) if s.is_ascii_fast() && s.len() <= 7
+                    );
+                if !is_sso_const && !is_supported_op(chunk, ins) {
                     return None;
                 }
             }
@@ -4460,18 +5302,25 @@ where
         });
     }
 
-    // Finalize hoisted containers (`Vec` & `Str`, `P3-4`). Reject if any hoisted
-    // container is read/written by scalar ops, overwritten, or exceeds `MAX_JIT_SLOTS`.
+    // Finalize hoisted containers (`Vec`, `Str`, `Map` keys, `len()`, `P3-4` / Phase 2).
     let mut hoisted_vecs: Vec<OsrHoistedVec> = Vec::with_capacity(vec_slots.len());
     let mut hoisted_strs: Vec<OsrHoistedStr> = Vec::with_capacity(str_slots.len());
+    let mut hoisted_map_keys: Vec<OsrHoistedMapKey> = Vec::with_capacity(map_key_reqs.len());
+    let mut hoisted_lens: Vec<OsrHoistedLen> = Vec::with_capacity(len_slots.len());
     let mut vec_op_slots: Vec<(usize, u16, usize)> = Vec::with_capacity(vec_op_slots_raw.len());
     let mut str_cmp_slots: Vec<(usize, u16, u16)> = Vec::with_capacity(str_cmp_slots_raw.len());
+    let mut map_key_op_slots: Vec<(usize, u16)> = Vec::with_capacity(map_key_op_raw.len());
+    let mut len_op_slots: Vec<(usize, u16)> = Vec::with_capacity(len_op_raw.len());
+    let mut add_idx_op_slots: Vec<(usize, u16)> = Vec::with_capacity(add_idx_op_raw.len());
+    let mut add_mul_idx_op_slots: Vec<(usize, u16, u16)> =
+        Vec::with_capacity(add_mul_idx_op_raw.len());
     for &(slot, writable) in &vec_slots {
         if ((read_mask | write_mask) & (1u64 << slot)) != 0
             || hoisted_instance
                 .as_ref()
                 .is_some_and(|h| h.local_slot == slot)
             || str_slots.contains(&slot)
+            || (writable && map_key_reqs.iter().any(|&(s, _)| s == slot))
             || total_max_slots >= MAX_JIT_SLOTS
         {
             return None;
@@ -4498,6 +5347,40 @@ where
         });
         total_max_slots += 1;
     }
+    for &(slot, key_idx) in &map_key_reqs {
+        if ((read_mask | write_mask) & (1u64 << slot)) != 0
+            || hoisted_instance
+                .as_ref()
+                .is_some_and(|h| h.local_slot == slot)
+            || total_max_slots >= MAX_JIT_SLOTS
+        {
+            return None;
+        }
+        hoisted_map_keys.push(OsrHoistedMapKey {
+            local_slot: slot,
+            str_key_idx: key_idx,
+            jit_slot: total_max_slots as u16,
+            cached_map_ptr: AtomicUsize::new(0),
+            cached_gen: AtomicU64::new(u64::MAX),
+            cached_idx: std::sync::atomic::AtomicU32::new(0),
+        });
+        total_max_slots += 1;
+    }
+    for &slot in &len_slots {
+        if ((read_mask | write_mask) & (1u64 << slot)) != 0
+            || hoisted_instance
+                .as_ref()
+                .is_some_and(|h| h.local_slot == slot)
+            || total_max_slots >= MAX_JIT_SLOTS
+        {
+            return None;
+        }
+        hoisted_lens.push(OsrHoistedLen {
+            local_slot: slot,
+            jit_slot: total_max_slots as u16,
+        });
+        total_max_slots += 1;
+    }
     for (pc, slot, gl_pc) in vec_op_slots_raw {
         let js = hoisted_vecs
             .iter()
@@ -4516,15 +5399,47 @@ where
             .map(|s| s.jit_slot)?;
         str_cmp_slots.push((pc, js1, js2));
     }
+    for (pc, slot, key_idx) in map_key_op_raw {
+        let js = hoisted_map_keys
+            .iter()
+            .find(|m| m.local_slot == slot && m.str_key_idx == key_idx)
+            .map(|m| m.jit_slot)?;
+        map_key_op_slots.push((pc, js));
+    }
+    for (pc, slot, _gl_pc) in len_op_raw {
+        let js = hoisted_lens
+            .iter()
+            .find(|l| l.local_slot == slot)
+            .map(|l| l.jit_slot)?;
+        len_op_slots.push((pc, js));
+    }
+    for (pc, cont_slot) in add_idx_op_raw {
+        let js = hoisted_vecs
+            .iter()
+            .find(|v| v.local_slot == cont_slot)
+            .map(|v| v.jit_slot)?;
+        add_idx_op_slots.push((pc, js));
+    }
+    for (pc, la_slot, lb_slot) in add_mul_idx_op_raw {
+        let ja = hoisted_vecs
+            .iter()
+            .find(|v| v.local_slot == la_slot)
+            .map(|v| v.jit_slot)?;
+        let jb = hoisted_vecs
+            .iter()
+            .find(|v| v.local_slot == lb_slot)
+            .map(|v| v.jit_slot)?;
+        add_mul_idx_op_slots.push((pc, ja, jb));
+    }
 
     // Check `orc::is_available()` only after full static eligibility & slot checks (`P3-1`).
     if !orc::is_available() {
         return None;
     }
 
-    // Build per-PC rewind table for deopts inside skipped-`GetLocal` `IndexGet` spans (`P3-4`).
+    // Build per-PC rewind table for deopts inside skipped-`GetLocal` `IndexGet` / `Len` spans (`P3-4`).
     let mut rewind_deopts: Vec<(usize, u32, usize)> = Vec::new();
-    for &(gl_pc, ig_pc, _) in &pre_index_gets {
+    for &(gl_pc, ig_pc, _) in pre_index_gets.iter().chain(pre_lens.iter()) {
         if let Some(gl_depth) = depths[gl_pc] {
             let gl_orig_ip = dec.insts[gl_pc].orig_ip;
             for k in (gl_pc + 1)..=ig_pc {
@@ -4639,6 +5554,12 @@ where
                 vec_op_slots: &vec_op_slots,
                 hoisted_strs: &hoisted_strs,
                 str_cmp_slots: &str_cmp_slots,
+                hoisted_map_keys: &hoisted_map_keys,
+                map_key_op_slots: &map_key_op_slots,
+                hoisted_lens: &hoisted_lens,
+                len_op_slots: &len_op_slots,
+                add_idx_op_slots: &add_idx_op_slots,
+                add_mul_idx_op_slots: &add_mul_idx_op_slots,
                 callee_restores: &callee_restores,
                 exits: &exits,
             },
@@ -4676,6 +5597,8 @@ where
         hoisted_instance,
         hoisted_vecs,
         hoisted_strs,
+        hoisted_map_keys,
+        hoisted_lens,
         deopt_points,
         guards,
     }))
@@ -4702,9 +5625,6 @@ enum BgJitJob {
 
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 fn bg_jit_sender() -> Option<&'static std::sync::mpsc::SyncSender<BgJitJob>> {
-    if !crate::native::llvm::orc::is_available() {
-        return None;
-    }
     static TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<BgJitJob>> =
         std::sync::OnceLock::new();
     Some(TX.get_or_init(|| {
@@ -4713,6 +5633,9 @@ fn bg_jit_sender() -> Option<&'static std::sync::mpsc::SyncSender<BgJitJob>> {
             .name("spid3r-jit-bg".to_string())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
+                    if !crate::native::llvm::orc::is_available() {
+                        continue;
+                    }
                     match job {
                         BgJitJob::Chunk {
                             chunk,
@@ -5841,10 +6764,12 @@ fn main() -> int {
                 .as_ref()
                 .unwrap();
             assert!(is_tiny_loop_free_leaf(f_dec), "{name} should be tiny leaf");
-            assert!(
-                !is_chunk_eligible(&f_fn.chunk, f_dec, Some(name), f_fn.arity, JitMode::Auto),
-                "{name} must not promote standalone under JitMode::Auto"
-            );
+            if !is_llvm_loaded() {
+                assert!(
+                    !is_chunk_eligible(&f_fn.chunk, f_dec, Some(name), f_fn.arity, JitMode::Auto),
+                    "{name} must not promote standalone under cold JitMode::Auto"
+                );
+            }
             #[cfg(any(
                 all(feature = "native", not(target_arch = "wasm32")),
                 all(feature = "jit-x86", target_arch = "x86_64")
@@ -5855,7 +6780,7 @@ fn main() -> int {
             );
             assert!(
                 !matches!(f_dec.jit.get(), Some(JitCacheSlot::Compiled(_))),
-                "{name} must not have compiled standalone entry under Auto"
+                "{name} must not have compiled standalone entry under Auto with only 40 calls"
             );
         }
 
@@ -5897,19 +6822,256 @@ fn main() -> int {
     fn p3_3_adaptive_tiering_policy_cold_vs_warm() {
         let mut vm = Vm::new(Arc::from("p3_3_policy.matrix"), Vec::new());
         // Low custom test thresholds promote immediately.
-        assert!(vm.should_tier_up_auto(20, 20, 4_096, 60_000));
-        assert!(vm.should_tier_up_auto(1_000, 1_000, 32_768, 250_000));
+        assert!(vm.should_tier_up_auto(20, 20, WARM_THRESHOLD_CALLS, DEFAULT_THRESHOLD_CALLS));
+        assert!(vm.should_tier_up_auto(1_000, 1_000, WARM_THRESHOLD_OSR, DEFAULT_THRESHOLD_OSR));
         if is_llvm_loaded() {
-            assert!(vm.should_tier_up_auto(4_096, 60_000, 4_096, 60_000));
-            assert!(!vm.should_tier_up_auto(4_095, 60_000, 4_096, 60_000));
-            assert!(vm.should_tier_up_auto(32_768, 250_000, 32_768, 250_000));
-            assert!(!vm.should_tier_up_auto(32_767, 250_000, 32_768, 250_000));
+            assert!(vm.should_tier_up_auto(
+                WARM_THRESHOLD_CALLS,
+                DEFAULT_THRESHOLD_CALLS,
+                WARM_THRESHOLD_CALLS,
+                DEFAULT_THRESHOLD_CALLS
+            ));
+            assert!(!vm.should_tier_up_auto(
+                WARM_THRESHOLD_CALLS - 1,
+                DEFAULT_THRESHOLD_CALLS,
+                WARM_THRESHOLD_CALLS,
+                DEFAULT_THRESHOLD_CALLS
+            ));
+            assert!(vm.should_tier_up_auto(
+                WARM_THRESHOLD_OSR,
+                DEFAULT_THRESHOLD_OSR,
+                WARM_THRESHOLD_OSR,
+                DEFAULT_THRESHOLD_OSR
+            ));
+            assert!(!vm.should_tier_up_auto(
+                WARM_THRESHOLD_OSR - 1,
+                DEFAULT_THRESHOLD_OSR,
+                WARM_THRESHOLD_OSR,
+                DEFAULT_THRESHOLD_OSR
+            ));
+            // Warm tiny leaf promotes at WARM_TINY_LEAF_CALLS without waiting for DEFAULT_THRESHOLD_CALLS.
+            assert!(!vm.should_tier_up_auto_fn(WARM_TINY_LEAF_CALLS - 1, true).0);
+            assert!(vm.should_tier_up_auto_fn(WARM_TINY_LEAF_CALLS, true).0);
         } else {
             vm.jit_work_units = 100;
-            assert!(!vm.should_tier_up_auto(60_000, 60_000, 4_096, 60_000));
-            vm.jit_work_units = 1_500_000;
-            assert!(vm.should_tier_up_auto(60_000, 60_000, 4_096, 60_000));
-            assert!(vm.should_tier_up_auto(250_000, 250_000, 32_768, 250_000));
+            assert!(!vm.should_tier_up_auto(
+                DEFAULT_THRESHOLD_CALLS,
+                DEFAULT_THRESHOLD_CALLS,
+                WARM_THRESHOLD_CALLS,
+                DEFAULT_THRESHOLD_CALLS
+            ));
+            assert!(!vm.should_tier_up_auto_fn(WARM_TINY_LEAF_CALLS, true).0);
+            vm.jit_work_units = 800_000;
+            assert!(vm.should_tier_up_auto(
+                DEFAULT_THRESHOLD_CALLS,
+                DEFAULT_THRESHOLD_CALLS,
+                WARM_THRESHOLD_CALLS,
+                DEFAULT_THRESHOLD_CALLS
+            ));
+            assert!(vm.should_tier_up_auto(
+                DEFAULT_THRESHOLD_OSR,
+                DEFAULT_THRESHOLD_OSR,
+                WARM_THRESHOLD_OSR,
+                DEFAULT_THRESHOLD_OSR
+            ));
+        }
+
+        // Verify cost model distinguishes short loops from long loops when cold.
+        #[cfg(any(
+            all(feature = "native", not(target_arch = "wasm32")),
+            all(feature = "jit-x86", target_arch = "x86_64")
+        ))]
+        {
+            let short_src = "fn main() -> int { let n = 2000000; let s = 0; let i = 0; while i < n { s = s + i; i = i + 1; } return s; }";
+            let sp = parser::parse_file(short_src, Arc::from("p2_cm_short.matrix")).unwrap();
+            semantic::check_file(&sp, true, "p2_cm_short.matrix").unwrap();
+            let (sf, _) = compile_program(&sp, "p2_cm_short.matrix", &[]).unwrap();
+            let sm = sf
+                .chunk
+                .functions
+                .iter()
+                .find(|f| f.name.as_deref() == Some("main"))
+                .unwrap();
+            let sdec = super::super::decode::DecodedChunk::compile(&sm.chunk).unwrap();
+            let shdr = sdec.osr_entries[0].0 as usize;
+            let s_slots = vec![
+                Value::Int(2_000_000),
+                Value::Int(120_000_000),
+                Value::Int(16_000),
+            ];
+            assert_eq!(
+                evaluate_osr_cost_model(&sm.chunk, &sdec, shdr, &s_slots, false),
+                OsrTierDecision::Skip
+            );
+            let l_slots = vec![Value::Int(200_000_000), Value::Int(0), Value::Int(16_000)];
+            assert_eq!(
+                evaluate_osr_cost_model(&sm.chunk, &sdec, shdr, &l_slots, false),
+                OsrTierDecision::CompileSync
+            );
+        }
+    }
+
+    #[test]
+    fn p2_inline_collections_len_sso_str_and_map_gen_guard_parity_and_teeth() {
+        let src = r#"
+fn sum_and_dot(xs, ys) -> int {
+    let s = 0;
+    let d = 0;
+    let i = 0;
+    let n = xs.len();
+    while i < n {
+        s = s + xs[i];
+        d = d + xs[i] * ys[i];
+        i = i + 1;
+    }
+    return s + d + len(xs);
+}
+fn sso_str_and_utf8(s: string) -> int {
+    let hits = 0;
+    let i = 0;
+    while i < s.len() {
+        let ch = s[i];
+        if ch == "a" {
+            hits = hits + 1;
+        }
+        i = i + 1;
+    }
+    let last_ok = 0;
+    let j = 0;
+    while j < 40 {
+        if s[-1] == "a" {
+            last_ok = last_ok + 1;
+        }
+        j = j + 1;
+    }
+    return hits * 100 + last_ok;
+}
+fn map_const_and_dyn(m, keys: string) -> int {
+    let acc = 0;
+    let i = 0;
+    while i < 60 {
+        let k = keys[i % keys.len()];
+        acc = acc + m["a"] + m[k];
+        i = i + 1;
+    }
+    return acc + m.len();
+}
+fn map_missing_deopt() -> int {
+    let m = { "a": 5 };
+    let acc = 0;
+    try {
+        let i = 0;
+        while i < 40 {
+            if i == 25 {
+                acc = acc + m["z"];
+            } else {
+                acc = acc + m["a"];
+            }
+            i = i + 1;
+        }
+    } catch (e) {
+        acc = acc + 777;
+    }
+    return acc;
+}
+fn len_inside_loop(xs, s: string, m) -> int {
+    let acc = 0;
+    let i = 0;
+    while i < 60 {
+        acc = acc + xs.len();
+        acc = acc + len(xs);
+        acc = acc + s.len();
+        acc = acc + m.len();
+        i = i + 1;
+    }
+    return acc;
+}
+fn main() -> int {
+    let xs = [1, 2, 3, 4, 5, 6];
+    let ys = [2, 3, 4, 5, 6, 7];
+    let r1 = sum_and_dot(xs, ys);
+    let r2 = sso_str_and_utf8("abaca");
+    let r3 = sso_str_and_utf8("a🦀a");
+    let m = { "a": 10, "b": 20, "c": 30 };
+    let r4 = map_const_and_dyn(m, "abc");
+    m["a"] = 100;
+    let r5 = map_const_and_dyn(m, "abc");
+    let r6 = map_missing_deopt();
+    let r7 = len_inside_loop(xs, "hello", m);
+    return r1 + r2 + r3 + r4 + r5 + r6 + r7;
+}
+"#;
+        let (tr, off, auto, eag, _eag_arc) = run_all_modes(src, "p2_inline_all.matrix");
+        assert_eq!(tr, off);
+        assert_eq!(tr, auto);
+        assert_eq!(tr, eag);
+
+        #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+        if is_available() {
+            for fname in [
+                "sum_and_dot",
+                "sso_str_and_utf8",
+                "map_const_and_dyn",
+                "len_inside_loop",
+            ] {
+                let func = _eag_arc
+                    .chunk
+                    .functions
+                    .iter()
+                    .find(|f| f.name.as_deref() == Some(fname))
+                    .unwrap();
+                let dec = func.chunk.decoded.get().unwrap().as_ref().unwrap();
+                let compiled_osr = dec
+                    .osr_entries
+                    .iter()
+                    .filter(|(_, _, cell)| matches!(cell.get(), Some(OsrCacheSlot::Compiled(_))))
+                    .count();
+                assert!(
+                    compiled_osr >= 1,
+                    "expected {fname} to OSR-compile under Tier-1 inline container JIT, got {compiled_osr}"
+                );
+            }
+
+            // GR-4 teeth proof on inline `AddLocalLen` / `AddLocalIndexGet2` OSR loop.
+            let t_src = r#"
+fn main() -> int {
+    let m = { "a": 3 };
+    let acc = 0;
+    let i = 0;
+    while i < 1000 {
+        acc = acc + m["a"];
+        i = i + 1;
+    }
+    return acc;
+}
+"#;
+            let tp = parser::parse_file(t_src, Arc::from("p2_teeth.matrix")).unwrap();
+            semantic::check_file(&tp, true, "p2_teeth.matrix").unwrap();
+            let ttree = crate::interpreter::Interp::new(Arc::from("p2_teeth.matrix"), Vec::new())
+                .run_program(&tp)
+                .unwrap();
+            assert_eq!(ttree, 3000);
+            let run_t_eager = || {
+                let (f, _) = compile_program(&tp, "p2_teeth.matrix", &[]).unwrap();
+                let mut vm = Vm::new(Arc::from("p2_teeth.matrix"), Vec::new());
+                vm.set_jit_config(JitConfig {
+                    mode: JitMode::Eager,
+                    threshold_calls: 1,
+                    threshold_osr: 100,
+                    code_cache_mb: 64,
+                });
+                vm.run_compiled(Arc::new(f)).unwrap()
+            };
+            set_teeth_proof_fault(false);
+            assert_eq!(run_t_eager(), ttree);
+            set_teeth_proof_fault(true);
+            let bad = run_t_eager();
+            set_teeth_proof_fault(false);
+            assert_ne!(
+                bad, ttree,
+                "GR-4 teeth proof must diverge when fault injected"
+            );
+            assert_eq!(run_t_eager(), ttree);
         }
     }
 

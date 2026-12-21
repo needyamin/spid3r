@@ -38,7 +38,9 @@ while ((match = regex.exec(html)) !== null) {
   // footer buttons, then the next card). That used to surface as
   // "unexpected character '⚡'" from the parser, which points at the emoji and
   // not at the missing tag. Report the structural cause instead.
-  const strayTag = raw.match(/<\/?(div|button|span|a|p|ul|li)\b[^>]*>/i);
+  // Check raw HTML (before entity unescaping) so escaped Spid3r code such as
+  // `html"<span>ok</span>"` is not mistaken for an unclosed <div>.
+  const strayTag = match[2].match(/<\/?(div|button|span|a|p|ul|li)\b[^>]*>/i);
   if (strayTag) {
     errors.push({
       snippetIdx: count,

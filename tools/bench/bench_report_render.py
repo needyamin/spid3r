@@ -1751,6 +1751,49 @@ def _render_languages_section(languages_suite, sec_num="02"):
       </div>"""
 
     ver_parts = [v for v in (vers.get("spid3r"), vers.get("selfhost"), vers.get("rust"), vers.get("nodejs"), vers.get("php"), vers.get("python")) if v]
+    aff = meta.get("affinity") or {}
+    aff_label = f"Pinned core {aff.get('core')} ({aff.get('method')})" if aff.get("pinned") else "Unpinned"
+    rflags = meta.get("runtime_flags") or {}
+    php_rf = rflags.get("php") if isinstance(rflags.get("php"), dict) else {}
+    if php_rf.get("available"):
+        if php_rf.get("opcache_enabled") and php_rf.get("jit_enabled"):
+            php_flag_label = f"OPcache + JIT={php_rf.get('jit_mode')}"
+        elif php_rf.get("opcache_enabled"):
+            php_flag_label = "OPcache (no JIT)"
+        else:
+            php_flag_label = "default (no OPcache/JIT)"
+    else:
+        php_flag_label = "n/a"
+
+    gates = languages_suite.get("gates") or {}
+    gate_rows_html = []
+    avm_map = gates.get("aot_vs_vm") or {}
+    avm_limit = gates.get("aot_vs_vm_limit", 1.10)
+    for gkey, gv in avm_map.items():
+        g_ok = bool(gv.get("pass"))
+        g_badge = '<span class="badge pass">PASS</span>' if g_ok else '<span class="badge fail">FAIL</span>'
+        g_lbl = (bench.get(gkey) or {}).get("label", gkey)
+        gate_rows_html.append(
+            f'<tr><td class="name">{esc(g_lbl)}</td>'
+            f'<td class="mono">{fmt_ms(gv.get("aot_ms"))}&nbsp;ms</td>'
+            f'<td class="mono">{fmt_ms(gv.get("vm_ms"))}&nbsp;ms</td>'
+            f'<td class="mono"><b>{gv.get("ratio", 0.0):.2f}&times;</b></td>'
+            f'<td>{g_badge}</td></tr>'
+        )
+    gate_table_html = ""
+    if gate_rows_html:
+        g_overall = gates.get("status", "UNKNOWN")
+        g_overall_cls = "pass" if g_overall == "PASS" else "fail"
+        gate_table_html = f"""
+    <h3>{sec_num}.3 AOT vs VM Anomaly Gate (<code>AOT &le; {avm_limit:.2f}&times; VM</code>) <span class="badge {g_overall_cls}">{esc(g_overall)}</span></h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Benchmark</th><th>Spid3r AOT (median)</th><th>Spid3r VM JIT (median)</th><th>AOT / VM Ratio</th><th>Gate</th></tr>
+        </thead>
+        <tbody>{''.join(gate_rows_html)}</tbody>
+      </table>
+    </div>"""
     lang_json = json.dumps(languages_suite).replace("</", "<\\/")
 
     html = f"""
@@ -1764,10 +1807,10 @@ def _render_languages_section(languages_suite, sec_num="02"):
     </p>
 
     <dl class="lang-setup">
-      <div><dt>Host Machine</dt><dd>{esc(meta.get('cpu', 'unknown'))} ({meta.get('cores', '?')} threads)</dd></div>
+      <div><dt>Host Machine</dt><dd>{esc(meta.get('cpu', 'unknown'))} ({meta.get('cores', '?')} threads) &middot; {esc(aff_label)}</dd></div>
       <div><dt>OS Platform</dt><dd>{esc(meta.get('os', 'unknown'))}</dd></div>
-      <div><dt>Toolchains</dt><dd>{esc(' · '.join(ver_parts[:4]))}</dd></div>
-      <div><dt>Script Peers &amp; Input</dt><dd>{esc(' · '.join(ver_parts[4:]))} &middot; <code>{esc(meta.get('lev_input', ''))}</code></dd></div>
+      <div><dt>Toolchains &amp; Flags</dt><dd>{esc(' · '.join(ver_parts[:4]))} &middot; Rust <code>-O3</code> &middot; Node V8</dd></div>
+      <div><dt>Script Peers &amp; Input</dt><dd>{esc(' · '.join(ver_parts[4:]))} ({esc(php_flag_label)}) &middot; <code>{esc(meta.get('lev_input', ''))}</code></dd></div>
     </dl>
 
     <div class="cards">{''.join(v_cards)}</div>
@@ -1822,6 +1865,7 @@ def _render_languages_section(languages_suite, sec_num="02"):
         <tbody>{''.join(jit_rows_html)}</tbody>
       </table>
     </div>
+    {gate_table_html}
 """
     return html, lang_json
 

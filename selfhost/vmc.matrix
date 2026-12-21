@@ -32,15 +32,15 @@ import "bytecode_matrix";
 // The opcode byte for each mnemonic (src/vm/bytecode.rs OpCode discriminants).
 public fn op(name) {
     let names = ["constant", "null", "true", "false", "none", "pop", "get_local",
-        "set_local", "get_global", "set_global", "define_global", "get_upvalue",
-        "set_upvalue", "closure", "add", "sub", "mul", "div", "mod", "neg", "not",
-        "equal", "not_equal", "less", "less_eq", "greater", "greater_eq", "jump",
-        "jump_if_false", "jump_if_true", "loop", "call", "invoke", "index_get",
-        "index_set", "field_get", "field_set", "construct", "return", "try",
-        "end_try", "throw", "await", "spawn", "import", "class", "truthy",
-        "for_each_init", "len", "enter_finally", "dup", "dup2", "capture_sync",
-        "uncapture", "import_as", "define_const", "super_ctor", "super_method",
-        "field_get_soft", "rotate", "iadd", "isub", "imul", "idiv", "imod"];
+    "set_local", "get_global", "set_global", "define_global", "get_upvalue",
+    "set_upvalue", "closure", "add", "sub", "mul", "div", "mod", "neg", "not",
+    "equal", "not_equal", "less", "less_eq", "greater", "greater_eq", "jump",
+    "jump_if_false", "jump_if_true", "loop", "call", "invoke", "index_get",
+    "index_set", "field_get", "field_set", "construct", "return", "try",
+    "end_try", "throw", "await", "spawn", "import", "class", "truthy",
+    "for_each_init", "len", "enter_finally", "dup", "dup2", "capture_sync",
+    "uncapture", "import_as", "define_const", "super_ctor", "super_method",
+    "field_get_soft", "rotate", "iadd", "isub", "imul", "idiv", "imod"];
     let i = 0;
     while i < names.len() {
         if names[i] == name {
@@ -54,10 +54,10 @@ public fn op(name) {
 public fn is_constructor_name(name) {
     // src/value/collections is_constructor — the Construct opcode targets.
     let cons = ["list", "vec", "stack", "queue", "deque", "linked_list",
-        "singly_linked_list", "doubly_linked_list", "map", "module_namespace",
-        "set", "tuple", "binary_tree", "bst", "heap", "priority_queue", "graph",
-        "hash_table", "trie", "matrix", "matrix_from_list", "vector", "bytes",
-        "ring_buffer", "bag", "ref", "channel", "mutex", "some", "none", "ok", "err"];
+    "singly_linked_list", "doubly_linked_list", "map", "module_namespace",
+    "set", "tuple", "binary_tree", "bst", "heap", "priority_queue", "graph",
+    "hash_table", "trie", "matrix", "matrix_from_list", "vector", "bytes",
+    "ring_buffer", "bag", "ref", "channel", "mutex", "some", "none", "ok", "err"];
     for c in cons {
         if c == name {
             return true;
@@ -503,7 +503,17 @@ fn emit_loop_exit(fr_stack, ci, sp, importer_file, embedded, keys, in_progress, 
         emit_op(fr[0], "enter_finally");
         if t[3] != null {
             begin_scope(fr);
-            compile_block(fr_stack, ci, t[3][1], importer_file, embedded, keys, in_progress, top, st_ck);
+            compile_block(
+                fr_stack,
+                ci,
+                t[3][1],
+                importer_file,
+                embedded,
+                keys,
+                in_progress,
+                top,
+                st_ck
+            );
             end_scope(fr);
         }
         emit_op(fr[0], "end_try");
@@ -601,7 +611,15 @@ public fn compile_one(st_ck, prog, importer_file, embedded, keys, in_progress, t
             let mlst = new_lower();
             let mod_lowered = lower_program(mlst, mod_prog);
             in_progress.push(rkey);
-            let mod_result = compile_one(st_ck, mod_lowered, rkey, embedded, keys, in_progress, false);
+            let mod_result = compile_one(
+                st_ck,
+                mod_lowered,
+                rkey,
+                embedded,
+                keys,
+                in_progress,
+                false
+            );
             in_progress.pop();
             let mod_fr = mod_result;
             let public_list = map_keys(mod_fr[6]);
@@ -627,17 +645,37 @@ fn compile_stmt(fr_stack, ci, s, importer_file, embedded, keys, in_progress, top
     set_span(fr[0], stmt_span_of(s));
     let tag = s[0];
     let sp = stmt_span_of(s);
-    if tag == "Yield" or tag == "LetTuple" or tag == "Enum" {
+    if tag == "Yield" or tag == "LetTuple" or tag == "LetPat" or tag == "Defer" or tag == "Enum" {
         throw ["internal error: a lowered-only node (" + tag + ") reached the bytecode compiler without lowering (this is a bug in spid3r)", sp[0], sp[1], sp[2], "vm"];
     }
     if tag == "ExprStmt" {
-        compile_expr(fr_stack, ci, s[1], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_expr(
+            fr_stack,
+            ci,
+            s[1],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         emit_op(fr[0], "pop");
         return;
     }
     if tag == "Let" {
         if s[4] != null {
-            compile_expr(fr_stack, ci, s[4], importer_file, embedded, keys, in_progress, top, st_ck);
+            compile_expr(
+                fr_stack,
+                ci,
+                s[4],
+                importer_file,
+                embedded,
+                keys,
+                in_progress,
+                top,
+                st_ck
+            );
         } else {
             emit_op(fr[0], "null");
         }
@@ -645,7 +683,17 @@ fn compile_stmt(fr_stack, ci, s, importer_file, embedded, keys, in_progress, top
         return;
     }
     if tag == "Const" {
-        compile_expr(fr_stack, ci, s[4], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_expr(
+            fr_stack,
+            ci,
+            s[4],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         define_const_variable(fr_stack, ci, s[2], s[1]);
         return;
     }
@@ -654,7 +702,17 @@ fn compile_stmt(fr_stack, ci, s, importer_file, embedded, keys, in_progress, top
             throw ["extern fn '" + s[1][4] + "' needs a native executable: the bytecode VM cannot call C. Build with `spid3r build`.", s[1][9][0], s[1][9][1], s[1][9][2], "usage"];
         }
         if fr[3] and fr[2] == 0 {
-            let f = compile_function(fr_stack, ci, s[1], importer_file, embedded, keys, in_progress, top, st_ck);
+            let f = compile_function(
+                fr_stack,
+                ci,
+                s[1],
+                importer_file,
+                embedded,
+                keys,
+                in_progress,
+                top,
+                st_ck
+            );
             emit_closure_syncs(fr_stack, ci, f);
             let idx = add_function(fr[0], f);
             emit_u16(fr[0], "closure", idx);
@@ -666,7 +724,17 @@ fn compile_stmt(fr_stack, ci, s, importer_file, embedded, keys, in_progress, top
             }
             emit_op(fr[0], "null");
             let slot = add_local(fr, fname, sp);
-            let f = compile_function(fr_stack, ci, s[1], importer_file, embedded, keys, in_progress, top, st_ck);
+            let f = compile_function(
+                fr_stack,
+                ci,
+                s[1],
+                importer_file,
+                embedded,
+                keys,
+                in_progress,
+                top,
+                st_ck
+            );
             emit_closure_syncs(fr_stack, ci, f);
             let idx = add_function(fr[0], f);
             emit_u16(fr[0], "closure", idx);
@@ -676,7 +744,17 @@ fn compile_stmt(fr_stack, ci, s, importer_file, embedded, keys, in_progress, top
         return;
     }
     if tag == "Class" {
-        let c = compile_class(fr_stack, ci, s, importer_file, embedded, keys, in_progress, top, st_ck);
+        let c = compile_class(
+            fr_stack,
+            ci,
+            s,
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         emit_pending_syncs(fr_stack, ci);
         let idx = add_class(fr[0], c);
         emit_u16(fr[0], "class", idx);
@@ -691,7 +769,17 @@ fn compile_stmt(fr_stack, ci, s, importer_file, embedded, keys, in_progress, top
     }
     if tag == "Return" {
         if s[1] != null {
-            compile_expr(fr_stack, ci, s[1], importer_file, embedded, keys, in_progress, top, st_ck);
+            compile_expr(
+                fr_stack,
+                ci,
+                s[1],
+                importer_file,
+                embedded,
+                keys,
+                in_progress,
+                top,
+                st_ck
+            );
         } else {
             emit_op(fr[0], "null");
         }
@@ -703,7 +791,17 @@ fn compile_stmt(fr_stack, ci, s, importer_file, embedded, keys, in_progress, top
         if fr[7].len() == 0 {
             throw ["break outside a loop", sp[0], sp[1], sp[2], "vm"];
         }
-        emit_loop_exit(fr_stack, ci, sp, importer_file, embedded, keys, in_progress, top, st_ck);
+        emit_loop_exit(
+            fr_stack,
+            ci,
+            sp,
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         let pos = emit_jump(fr[0], "jump");
         fr[7][fr[7].len() - 1][0].push(pos);
         return;
@@ -712,13 +810,33 @@ fn compile_stmt(fr_stack, ci, s, importer_file, embedded, keys, in_progress, top
         if fr[7].len() == 0 {
             throw ["continue outside a loop", sp[0], sp[1], sp[2], "vm"];
         }
-        emit_loop_exit(fr_stack, ci, sp, importer_file, embedded, keys, in_progress, top, st_ck);
+        emit_loop_exit(
+            fr_stack,
+            ci,
+            sp,
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         let pos = emit_jump(fr[0], "jump");
         fr[7][fr[7].len() - 1][1].push(pos);
         return;
     }
     if tag == "BlockStmt" {
-        compile_block(fr_stack, ci, s[1][1], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_block(
+            fr_stack,
+            ci,
+            s[1][1],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         return;
     }
     if tag == "If" {
@@ -726,23 +844,86 @@ fn compile_stmt(fr_stack, ci, s, importer_file, embedded, keys, in_progress, top
         return;
     }
     if tag == "While" {
-        compile_while(fr_stack, ci, s[1], s[2], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_while(
+            fr_stack,
+            ci,
+            s[1],
+            s[2],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         return;
     }
     if tag == "ForIn" {
-        compile_for_in(fr_stack, ci, s[1], s[3], s[4], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_for_in(
+            fr_stack,
+            ci,
+            s[1],
+            s[3],
+            s[4],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         return;
     }
     if tag == "ForC" {
-        compile_stmt(fr_stack, ci, s[1], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_stmt(
+            fr_stack,
+            ci,
+            s[1],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         let start = chunk_here(fr[0]);
-        compile_expr(fr_stack, ci, s[2], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_expr(
+            fr_stack,
+            ci,
+            s[2],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         let exit_jump = emit_jump(fr[0], "jump_if_false");
         let locals_base = fr[1].len();
         fr[7].push([[], [], locals_base]);
-        compile_block(fr_stack, ci, s[4][1], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_block(
+            fr_stack,
+            ci,
+            s[4][1],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         let post_pos = chunk_here(fr[0]);
-        compile_expr(fr_stack, ci, s[3], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_expr(
+            fr_stack,
+            ci,
+            s[3],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         emit_op(fr[0], "pop");
         let loop_jump = emit_jump(fr[0], "jump");
         let end = chunk_here(fr[0]);
@@ -759,17 +940,49 @@ fn compile_stmt(fr_stack, ci, s, importer_file, embedded, keys, in_progress, top
         return;
     }
     if tag == "Try" {
-        compile_try(fr_stack, ci, s[1], s[2], s[3], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_try(
+            fr_stack,
+            ci,
+            s[1],
+            s[2],
+            s[3],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         return;
     }
     if tag == "Throw" {
-        compile_expr(fr_stack, ci, s[1], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_expr(
+            fr_stack,
+            ci,
+            s[1],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         set_span(fr[0], s[2]);
         emit_op(fr[0], "throw");
         return;
     }
     if tag == "Spawn" {
-        compile_expr(fr_stack, ci, s[1], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_expr(
+            fr_stack,
+            ci,
+            s[1],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         set_span(fr[0], s[2]);
         emit_op(fr[0], "spawn");
         emit_op(fr[0], "pop");
@@ -798,7 +1011,17 @@ fn compile_block(fr_stack, ci, stmts, importer_file, embedded, keys, in_progress
     let had = false;
     try {
         for s in stmts {
-            compile_stmt(fr_stack, ci, s, importer_file, embedded, keys, in_progress, top, st_ck);
+            compile_stmt(
+                fr_stack,
+                ci,
+                s,
+                importer_file,
+                embedded,
+                keys,
+                in_progress,
+                top,
+                st_ck
+            );
         }
     } catch (e) {
         had = true;
@@ -813,23 +1036,73 @@ fn compile_block(fr_stack, ci, stmts, importer_file, embedded, keys, in_progress
 
 fn compile_if(fr_stack, ci, s, importer_file, embedded, keys, in_progress, top, st_ck) {
     let fr = fr_stack[ci];
-    compile_expr(fr_stack, ci, s[1], importer_file, embedded, keys, in_progress, top, st_ck);
+    compile_expr(
+        fr_stack,
+        ci,
+        s[1],
+        importer_file,
+        embedded,
+        keys,
+        in_progress,
+        top,
+        st_ck
+    );
     let exit_jumps = [];
     let else_jump = emit_jump(fr[0], "jump_if_false");
-    compile_block(fr_stack, ci, s[2][1], importer_file, embedded, keys, in_progress, top, st_ck);
+    compile_block(
+        fr_stack,
+        ci,
+        s[2][1],
+        importer_file,
+        embedded,
+        keys,
+        in_progress,
+        top,
+        st_ck
+    );
     exit_jumps.push(emit_jump(fr[0], "jump"));
     let next = chunk_here(fr[0]);
     patch_jump(fr[0], else_jump, next, s[5]);
     for e in s[3] {
-        compile_expr(fr_stack, ci, e[1], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_expr(
+            fr_stack,
+            ci,
+            e[1],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         let ej = emit_jump(fr[0], "jump_if_false");
-        compile_block(fr_stack, ci, e[2][1], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_block(
+            fr_stack,
+            ci,
+            e[2][1],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         exit_jumps.push(emit_jump(fr[0], "jump"));
         next = chunk_here(fr[0]);
         patch_jump(fr[0], ej, next, s[5]);
     }
     if s[4] != null {
-        compile_block(fr_stack, ci, s[4][1], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_block(
+            fr_stack,
+            ci,
+            s[4][1],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
     }
     let end = chunk_here(fr[0]);
     for j in exit_jumps {
@@ -838,14 +1111,35 @@ fn compile_if(fr_stack, ci, s, importer_file, embedded, keys, in_progress, top, 
     return;
 }
 
-fn compile_while(fr_stack, ci, cond, body, importer_file, embedded, keys, in_progress, top, st_ck) {
+fn compile_while(
+    fr_stack,
+    ci,
+    cond,
+    body,
+    importer_file,
+    embedded,
+    keys,
+    in_progress,
+    top,
+    st_ck
+) {
     let fr = fr_stack[ci];
     let start = chunk_here(fr[0]);
     compile_expr(fr_stack, ci, cond, importer_file, embedded, keys, in_progress, top, st_ck);
     let exit_jump = emit_jump(fr[0], "jump_if_false");
     let locals_base = fr[1].len();
     fr[7].push([[], [], locals_base]);
-    compile_block(fr_stack, ci, body[1], importer_file, embedded, keys, in_progress, top, st_ck);
+    compile_block(
+        fr_stack,
+        ci,
+        body[1],
+        importer_file,
+        embedded,
+        keys,
+        in_progress,
+        top,
+        st_ck
+    );
     let loop_jump = emit_jump(fr[0], "jump");
     let end = chunk_here(fr[0]);
     patch_jump(fr[0], exit_jump, end, body[2]);
@@ -861,7 +1155,19 @@ fn compile_while(fr_stack, ci, cond, body, importer_file, embedded, keys, in_pro
     return;
 }
 
-fn compile_for_in(fr_stack, ci, var, iter, body, importer_file, embedded, keys, in_progress, top, st_ck) {
+fn compile_for_in(
+    fr_stack,
+    ci,
+    var,
+    iter,
+    body,
+    importer_file,
+    embedded,
+    keys,
+    in_progress,
+    top,
+    st_ck
+) {
     let fr = fr_stack[ci];
     compile_expr(fr_stack, ci, iter, importer_file, embedded, keys, in_progress, top, st_ck);
     emit_op(fr[0], "for_each_init");
@@ -888,7 +1194,17 @@ fn compile_for_in(fr_stack, ci, var, iter, body, importer_file, embedded, keys, 
 
     let locals_base = fr[1].len();
     fr[7].push([[], [], locals_base]);
-    compile_block(fr_stack, ci, body[1], importer_file, embedded, keys, in_progress, top, st_ck);
+    compile_block(
+        fr_stack,
+        ci,
+        body[1],
+        importer_file,
+        embedded,
+        keys,
+        in_progress,
+        top,
+        st_ck
+    );
     let post = chunk_here(fr[0]);
     emit_u8(fr[0], "get_local", idx_slot);
     let one = emit_const(fr[0], ["Int", 1]);
@@ -922,7 +1238,19 @@ fn compile_for_in(fr_stack, ci, var, iter, body, importer_file, embedded, keys, 
     return;
 }
 
-fn compile_try(fr_stack, ci, body, cx, fin, importer_file, embedded, keys, in_progress, top, st_ck) {
+fn compile_try(
+    fr_stack,
+    ci,
+    body,
+    cx,
+    fin,
+    importer_file,
+    embedded,
+    keys,
+    in_progress,
+    top,
+    st_ck
+) {
     let fr = fr_stack[ci];
     let try_pos = chunk_here(fr[0]);
     let has_catch = 0;
@@ -937,7 +1265,17 @@ fn compile_try(fr_stack, ci, body, cx, fin, importer_file, embedded, keys, in_pr
     begin_scope(fr);
     let had = false;
     try {
-        compile_block(fr_stack, ci, body[1], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_block(
+            fr_stack,
+            ci,
+            body[1],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
     } catch (e) {
         had = true;
         end_scope(fr);
@@ -954,7 +1292,17 @@ fn compile_try(fr_stack, ci, body, cx, fin, importer_file, embedded, keys, in_pr
     if cx != null {
         begin_scope(fr);
         let catch_slot = add_local(fr, cx[1], cx[3]);
-        compile_block(fr_stack, ci, cx[2][1], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_block(
+            fr_stack,
+            ci,
+            cx[2][1],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         end_scope(fr);
         fr[8].pop();
         let catch_jump = emit_jump(fr[0], "jump");
@@ -963,7 +1311,17 @@ fn compile_try(fr_stack, ci, body, cx, fin, importer_file, embedded, keys, in_pr
         emit_op(fr[0], "enter_finally");
         if fin != null {
             begin_scope(fr);
-            compile_block(fr_stack, ci, fin[1], importer_file, embedded, keys, in_progress, top, st_ck);
+            compile_block(
+                fr_stack,
+                ci,
+                fin[1],
+                importer_file,
+                embedded,
+                keys,
+                in_progress,
+                top,
+                st_ck
+            );
             end_scope(fr);
         }
         emit_op(fr[0], "end_try");
@@ -977,7 +1335,17 @@ fn compile_try(fr_stack, ci, body, cx, fin, importer_file, embedded, keys, in_pr
         emit_op(fr[0], "enter_finally");
         if fin != null {
             begin_scope(fr);
-            compile_block(fr_stack, ci, fin[1], importer_file, embedded, keys, in_progress, top, st_ck);
+            compile_block(
+                fr_stack,
+                ci,
+                fin[1],
+                importer_file,
+                embedded,
+                keys,
+                in_progress,
+                top,
+                st_ck
+            );
             end_scope(fr);
         }
         emit_op(fr[0], "end_try");
@@ -990,7 +1358,17 @@ fn compile_try(fr_stack, ci, body, cx, fin, importer_file, embedded, keys, in_pr
 
 // ------------------------------------------------------------- functions
 
-fn compile_function(fr_stack, _ci, proto, importer_file, embedded, keys, in_progress, top, st_ck) {
+fn compile_function(
+    fr_stack,
+    _ci,
+    proto,
+    importer_file,
+    embedded,
+    keys,
+    in_progress,
+    top,
+    st_ck
+) {
     fr_stack.push(frame_new_function(importer_file));
     let sub = fr_stack.len() - 1;
     for p in proto[5] {
@@ -1000,7 +1378,17 @@ fn compile_function(fr_stack, _ci, proto, importer_file, embedded, keys, in_prog
     let had = false;
     try {
         for s in proto[8][1] {
-            compile_stmt_fn(fr_stack, sub, s, importer_file, embedded, keys, in_progress, top, st_ck);
+            compile_stmt_fn(
+                fr_stack,
+                sub,
+                s,
+                importer_file,
+                embedded,
+                keys,
+                in_progress,
+                top,
+                st_ck
+            );
         }
     } catch (e) {
         had = true;
@@ -1083,9 +1471,29 @@ fn compile_class(fr_stack, ci, s, importer_file, embedded, keys, in_progress, to
             for p in m[5] {
                 params.push(p);
             }
-            proto = n_fnproto(m[1], m[2], m[3], m[4], params, m[6], m[7], m[8], m[9]);
+            proto = n_fnproto(
+                m[1],
+                m[2],
+                m[3],
+                m[4],
+                params,
+                m[6],
+                m[7],
+                m[8],
+                m[9]
+            );
         }
-        let f = compile_function(fr_stack, ci, proto, importer_file, embedded, keys, in_progress, top, st_ck);
+        let f = compile_function(
+            fr_stack,
+            ci,
+            proto,
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         let idx = add_function(fr_stack[ci][0], f);
         let mname = m[4];
         if mname == null {
@@ -1124,7 +1532,17 @@ fn compile_expr(fr_stack, ci, e, importer_file, embedded, keys, in_progress, top
         throw ["internal error: a surface-only expression reached the bytecode compiler without lowering (this is a bug in spid3r)", e[e.len() - 1][0], e[e.len() - 1][1], e[e.len() - 1][2], "vm"];
     }
     if tag == "OptField" {
-        compile_expr(fr_stack, ci, e[2], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_expr(
+            fr_stack,
+            ci,
+            e[2],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         set_span(fr[0], e[3]);
         let idx = emit_str_const(fr[0], e[1]);
         emit_u16(fr[0], "field_get_soft", idx);
@@ -1170,7 +1588,17 @@ fn compile_expr(fr_stack, ci, e, importer_file, embedded, keys, in_progress, top
             throw ["too many elements in list literal (max 255, got " + string(e[1].len()) + ")", e[2][0], e[2][1], e[2][2], "vm"];
         }
         for it in e[1] {
-            compile_expr(fr_stack, ci, it, importer_file, embedded, keys, in_progress, top, st_ck);
+            compile_expr(
+                fr_stack,
+                ci,
+                it,
+                importer_file,
+                embedded,
+                keys,
+                in_progress,
+                top,
+                st_ck
+            );
         }
         set_span(fr[0], e[2]);
         let idx = emit_str_const(fr[0], "list");
@@ -1178,7 +1606,17 @@ fn compile_expr(fr_stack, ci, e, importer_file, embedded, keys, in_progress, top
         return;
     }
     if tag == "Fn" {
-        let f = compile_function(fr_stack, ci, e[1], importer_file, embedded, keys, in_progress, top, st_ck);
+        let f = compile_function(
+            fr_stack,
+            ci,
+            e[1],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         set_span(fr[0], e[1][9]);
         emit_closure_syncs(fr_stack, ci, f);
         let idx = add_function(fr[0], f);
@@ -1186,7 +1624,17 @@ fn compile_expr(fr_stack, ci, e, importer_file, embedded, keys, in_progress, top
         return;
     }
     if tag == "Unary" {
-        compile_expr(fr_stack, ci, e[2], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_expr(
+            fr_stack,
+            ci,
+            e[2],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         set_span(fr[0], e[3]);
         if e[1] == "Neg" {
             emit_op(fr[0], "neg");
@@ -1196,28 +1644,88 @@ fn compile_expr(fr_stack, ci, e, importer_file, embedded, keys, in_progress, top
         return;
     }
     if tag == "Binary" {
-        compile_expr(fr_stack, ci, e[2], importer_file, embedded, keys, in_progress, top, st_ck);
-        compile_expr(fr_stack, ci, e[3], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_expr(
+            fr_stack,
+            ci,
+            e[2],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
+        compile_expr(
+            fr_stack,
+            ci,
+            e[3],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         set_span(fr[0], e[4]);
         let oc = "add";
-        if e[1] == "Sub" { oc = "sub"; }
-        else if e[1] == "Mul" { oc = "mul"; }
-        else if e[1] == "Div" { oc = "div"; }
-        else if e[1] == "Mod" { oc = "mod"; }
-        else if e[1] == "Eq" { oc = "equal"; }
-        else if e[1] == "Ne" { oc = "not_equal"; }
-        else if e[1] == "Lt" { oc = "less"; }
-        else if e[1] == "Le" { oc = "less_eq"; }
-        else if e[1] == "Gt" { oc = "greater"; }
-        else if e[1] == "Ge" { oc = "greater_eq"; }
+        if e[1] == "Sub" {
+            oc = "sub";
+        }
+        else if e[1] == "Mul" {
+            oc = "mul";
+        }
+        else if e[1] == "Div" {
+            oc = "div";
+        }
+        else if e[1] == "Mod" {
+            oc = "mod";
+        }
+        else if e[1] == "Eq" {
+            oc = "equal";
+        }
+        else if e[1] == "Ne" {
+            oc = "not_equal";
+        }
+        else if e[1] == "Lt" {
+            oc = "less";
+        }
+        else if e[1] == "Le" {
+            oc = "less_eq";
+        }
+        else if e[1] == "Gt" {
+            oc = "greater";
+        }
+        else if e[1] == "Ge" {
+            oc = "greater_eq";
+        }
         emit_op(fr[0], oc);
         return;
     }
     if tag == "Logical" {
-        compile_expr(fr_stack, ci, e[2], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_expr(
+            fr_stack,
+            ci,
+            e[2],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         if e[1] == "And" {
             let false_jump = emit_jump(fr[0], "jump_if_false");
-            compile_expr(fr_stack, ci, e[3], importer_file, embedded, keys, in_progress, top, st_ck);
+            compile_expr(
+                fr_stack,
+                ci,
+                e[3],
+                importer_file,
+                embedded,
+                keys,
+                in_progress,
+                top,
+                st_ck
+            );
             emit_op(fr[0], "truthy");
             let end_jump = emit_jump(fr[0], "jump");
             let f = chunk_here(fr[0]);
@@ -1227,7 +1735,17 @@ fn compile_expr(fr_stack, ci, e, importer_file, embedded, keys, in_progress, top
             patch_jump(fr[0], end_jump, end, e[4]);
         } else {
             let true_jump = emit_jump(fr[0], "jump_if_true");
-            compile_expr(fr_stack, ci, e[3], importer_file, embedded, keys, in_progress, top, st_ck);
+            compile_expr(
+                fr_stack,
+                ci,
+                e[3],
+                importer_file,
+                embedded,
+                keys,
+                in_progress,
+                top,
+                st_ck
+            );
             emit_op(fr[0], "truthy");
             let end_jump = emit_jump(fr[0], "jump");
             let t = chunk_here(fr[0]);
@@ -1239,7 +1757,19 @@ fn compile_expr(fr_stack, ci, e, importer_file, embedded, keys, in_progress, top
         return;
     }
     if tag == "Assign" {
-        compile_assign(fr_stack, ci, e[2], e[1], e[3], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_assign(
+            fr_stack,
+            ci,
+            e[2],
+            e[1],
+            e[3],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         return;
     }
     if tag == "SuperCall" {
@@ -1247,7 +1777,17 @@ fn compile_expr(fr_stack, ci, e, importer_file, embedded, keys, in_progress, top
             throw ["too many arguments in call (max 255, got " + string(e[3].len()) + ")", e[4][0], e[4][1], e[4][2], "vm"];
         }
         for a in e[3] {
-            compile_expr(fr_stack, ci, a, importer_file, embedded, keys, in_progress, top, st_ck);
+            compile_expr(
+                fr_stack,
+                ci,
+                a,
+                importer_file,
+                embedded,
+                keys,
+                in_progress,
+                top,
+                st_ck
+            );
         }
         set_span(fr[0], e[4]);
         let pidx = emit_str_const(fr[0], e[1]);
@@ -1268,31 +1808,81 @@ fn compile_expr(fr_stack, ci, e, importer_file, embedded, keys, in_progress, top
                 throw ["too many arguments in call (max 255, got " + string(e[2].len()) + ")", e[3][0], e[3][1], e[3][2], "vm"];
             }
             for a in e[2] {
-                compile_expr(fr_stack, ci, a, importer_file, embedded, keys, in_progress, top, st_ck);
+                compile_expr(
+                    fr_stack,
+                    ci,
+                    a,
+                    importer_file,
+                    embedded,
+                    keys,
+                    in_progress,
+                    top,
+                    st_ck
+                );
             }
             set_span(fr[0], e[3]);
             let idx = emit_str_const(fr[0], e[1][1]);
             emit_u16_u8(fr[0], "construct", idx, e[2].len());
             return;
         }
-        compile_expr(fr_stack, ci, e[1], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_expr(
+            fr_stack,
+            ci,
+            e[1],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         if e[2].len() > 255 {
             throw ["too many arguments in call (max 255, got " + string(e[2].len()) + ")", e[3][0], e[3][1], e[3][2], "vm"];
         }
         for a in e[2] {
-            compile_expr(fr_stack, ci, a, importer_file, embedded, keys, in_progress, top, st_ck);
+            compile_expr(
+                fr_stack,
+                ci,
+                a,
+                importer_file,
+                embedded,
+                keys,
+                in_progress,
+                top,
+                st_ck
+            );
         }
         set_span(fr[0], e[3]);
         emit_u8(fr[0], "call", e[2].len());
         return;
     }
     if tag == "Method" {
-        compile_expr(fr_stack, ci, e[2], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_expr(
+            fr_stack,
+            ci,
+            e[2],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         if e[3].len() > 255 {
             throw ["too many arguments in call (max 255, got " + string(e[3].len()) + ")", e[4][0], e[4][1], e[4][2], "vm"];
         }
         for a in e[3] {
-            compile_expr(fr_stack, ci, a, importer_file, embedded, keys, in_progress, top, st_ck);
+            compile_expr(
+                fr_stack,
+                ci,
+                a,
+                importer_file,
+                embedded,
+                keys,
+                in_progress,
+                top,
+                st_ck
+            );
         }
         set_span(fr[0], e[4]);
         let idx = emit_str_const(fr[0], e[1]);
@@ -1300,14 +1890,44 @@ fn compile_expr(fr_stack, ci, e, importer_file, embedded, keys, in_progress, top
         return;
     }
     if tag == "Index" {
-        compile_expr(fr_stack, ci, e[1], importer_file, embedded, keys, in_progress, top, st_ck);
-        compile_expr(fr_stack, ci, e[2], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_expr(
+            fr_stack,
+            ci,
+            e[1],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
+        compile_expr(
+            fr_stack,
+            ci,
+            e[2],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         set_span(fr[0], e[3]);
         emit_op(fr[0], "index_get");
         return;
     }
     if tag == "FieldE" {
-        compile_expr(fr_stack, ci, e[2], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_expr(
+            fr_stack,
+            ci,
+            e[2],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         set_span(fr[0], e[3]);
         let idx = emit_str_const(fr[0], e[1]);
         emit_u16(fr[0], "field_get", idx);
@@ -1319,20 +1939,50 @@ fn compile_expr(fr_stack, ci, e, importer_file, embedded, keys, in_progress, top
             throw ["too many arguments in call (max 255, got " + string(e[2].len()) + ")", e[3][0], e[3][1], e[3][2], "vm"];
         }
         for a in e[2] {
-            compile_expr(fr_stack, ci, a, importer_file, embedded, keys, in_progress, top, st_ck);
+            compile_expr(
+                fr_stack,
+                ci,
+                a,
+                importer_file,
+                embedded,
+                keys,
+                in_progress,
+                top,
+                st_ck
+            );
         }
         set_span(fr[0], e[3]);
         emit_u8(fr[0], "call", e[2].len());
         return;
     }
     if tag == "Await" {
-        compile_expr(fr_stack, ci, e[1], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_expr(
+            fr_stack,
+            ci,
+            e[1],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         set_span(fr[0], e[2]);
         emit_op(fr[0], "await");
         return;
     }
     if tag == "Spawn" {
-        compile_expr(fr_stack, ci, e[1], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_expr(
+            fr_stack,
+            ci,
+            e[1],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         set_span(fr[0], e[2]);
         emit_op(fr[0], "spawn");
         return;
@@ -1343,7 +1993,19 @@ fn compile_expr(fr_stack, ci, e, importer_file, embedded, keys, in_progress, top
 // The tree interpreter evaluates the RHS before the target's object/index
 // expressions; Rotate keeps the bytecode in agreement (see the oracle's
 // compile_assign).
-fn compile_assign(fr_stack, ci, target, op, value, importer_file, embedded, keys, in_progress, top, st_ck) {
+fn compile_assign(
+    fr_stack,
+    ci,
+    target,
+    op,
+    value,
+    importer_file,
+    embedded,
+    keys,
+    in_progress,
+    top,
+    st_ck
+) {
     let fr = fr_stack[ci];
     let value_span = nsp(value);
     let ttag = target[0];
@@ -1351,18 +2013,68 @@ fn compile_assign(fr_stack, ci, target, op, value, importer_file, embedded, keys
         let name = target[1];
         if op != "Assign" {
             emit_get(fr_stack, ci, name);
-            compile_expr(fr_stack, ci, value, importer_file, embedded, keys, in_progress, top, st_ck);
+            compile_expr(
+                fr_stack,
+                ci,
+                value,
+                importer_file,
+                embedded,
+                keys,
+                in_progress,
+                top,
+                st_ck
+            );
             emit_binop(fr, op);
         } else {
-            compile_expr(fr_stack, ci, value, importer_file, embedded, keys, in_progress, top, st_ck);
+            compile_expr(
+                fr_stack,
+                ci,
+                value,
+                importer_file,
+                embedded,
+                keys,
+                in_progress,
+                top,
+                st_ck
+            );
         }
         emit_set(fr_stack, ci, name);
         return;
     }
     if ttag == "Index" {
-        compile_expr(fr_stack, ci, value, importer_file, embedded, keys, in_progress, top, st_ck);
-        compile_expr(fr_stack, ci, target[1], importer_file, embedded, keys, in_progress, top, st_ck);
-        compile_expr(fr_stack, ci, target[2], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_expr(
+            fr_stack,
+            ci,
+            value,
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
+        compile_expr(
+            fr_stack,
+            ci,
+            target[1],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
+        compile_expr(
+            fr_stack,
+            ci,
+            target[2],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         if op != "Assign" {
             emit_op(fr[0], "dup2");
             emit_op(fr[0], "index_get");
@@ -1377,8 +2089,28 @@ fn compile_assign(fr_stack, ci, target, op, value, importer_file, embedded, keys
         return;
     }
     if ttag == "FieldE" {
-        compile_expr(fr_stack, ci, value, importer_file, embedded, keys, in_progress, top, st_ck);
-        compile_expr(fr_stack, ci, target[2], importer_file, embedded, keys, in_progress, top, st_ck);
+        compile_expr(
+            fr_stack,
+            ci,
+            value,
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
+        compile_expr(
+            fr_stack,
+            ci,
+            target[2],
+            importer_file,
+            embedded,
+            keys,
+            in_progress,
+            top,
+            st_ck
+        );
         if op != "Assign" {
             emit_op(fr[0], "dup");
             let idx = emit_str_const(fr[0], target[1]);

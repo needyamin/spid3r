@@ -636,7 +636,10 @@ fn uses_gui_natives(program: &crate::ast::Program) -> bool {
             crate::ast::Stmt::Expr(e) => check_expr(e),
             crate::ast::Stmt::Let { value: Some(e), .. }
             | crate::ast::Stmt::Const { value: e, .. } => check_expr(e),
-            crate::ast::Stmt::LetTuple { value, .. } => check_expr(value),
+            crate::ast::Stmt::LetTuple { value, .. } | crate::ast::Stmt::LetPat { value, .. } => {
+                check_expr(value)
+            }
+            crate::ast::Stmt::Defer { body, .. } => check_stmt(body),
             crate::ast::Stmt::If {
                 cond,
                 then,

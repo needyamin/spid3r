@@ -656,12 +656,19 @@ fn rewrite_stmt_in_scope(
                 .map(|b| Box::new(rewrite_block(b, prefix, top_names, scopes))),
             span: span.clone(),
         },
-        Stmt::While { cond, body, span } => Stmt::While {
+        Stmt::While {
+            label,
+            cond,
+            body,
+            span,
+        } => Stmt::While {
+            label: label.clone(),
             cond: Box::new(rewrite_expr(cond, prefix, top_names, scopes)),
             body: Box::new(rewrite_block(body, prefix, top_names, scopes)),
             span: span.clone(),
         },
         Stmt::ForIn {
+            label,
             var,
             var2,
             iter,
@@ -678,6 +685,7 @@ fn rewrite_stmt_in_scope(
             let body = rewrite_block(body, prefix, top_names, scopes);
             scopes.pop();
             Stmt::ForIn {
+                label: label.clone(),
                 var: var.clone(),
                 var2: var2.clone(),
                 iter: Box::new(iter),
@@ -686,6 +694,7 @@ fn rewrite_stmt_in_scope(
             }
         }
         Stmt::ForC {
+            label,
             init,
             cond,
             post,
@@ -699,6 +708,7 @@ fn rewrite_stmt_in_scope(
             let body = rewrite_block(body, prefix, top_names, scopes);
             scopes.pop();
             Stmt::ForC {
+                label: label.clone(),
                 init,
                 cond: Box::new(cond),
                 post: Box::new(post),
@@ -979,7 +989,29 @@ fn collect_pattern_bindings(p: &Pattern, out: &mut HashSet<String>) {
                 collect_pattern_bindings(a, out);
             }
         }
-        Pattern::Wild | Pattern::Literal(_) => {}
+        Pattern::List { elems, rest, .. } => {
+            for e in elems {
+                collect_pattern_bindings(e, out);
+            }
+            if let Some(r) = rest {
+                out.insert(r.clone());
+            }
+        }
+        Pattern::Map { entries, .. } => {
+            for (_, ep) in entries {
+                collect_pattern_bindings(ep, out);
+            }
+        }
+        Pattern::Or { alts, .. } => {
+            for a in alts {
+                collect_pattern_bindings(a, out);
+            }
+        }
+        Pattern::At { name, pat, .. } => {
+            out.insert(name.clone());
+            collect_pattern_bindings(pat, out);
+        }
+        Pattern::Wild | Pattern::Literal(_) | Pattern::Range { .. } => {}
     }
 }
 

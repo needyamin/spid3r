@@ -28,6 +28,9 @@ public fn new_lower() {
     return [0, null, map(), map(), map(), map()];
 }
 
+let LO_LABEL_STACK = [];
+let LO_CLASS_FIELDS = map();
+
 fn fresh(st) {
     let n = st[0];
     st[0] = n + 1;
@@ -70,11 +73,14 @@ fn stmt_needs_lowering(s) {
     if tag == "Import" {
         return true;
     }
+    if tag == "TypeAlias" {
+        return true;
+    }
     if tag == "Interface" {
         return s[4].len() > 0;
     }
     if tag == "Break" or tag == "Continue" {
-        return false;
+        return s.len() > 2;
     }
     if tag == "Enum" {
         return true;
@@ -84,6 +90,9 @@ fn stmt_needs_lowering(s) {
     }
     if tag == "Class" {
         if s[6].len() > 0 {
+            return true;
+        }
+        if s.len() > 11 and s[11].len() > 0 {
             return true;
         }
         for m in s[9] {
@@ -111,7 +120,7 @@ fn stmt_needs_lowering(s) {
         }
         return expr_needs_lowering(s[4]);
     }
-    if tag == "LetTuple" {
+    if tag == "LetTuple" or tag == "LetPat" or tag == "Defer" {
         return true;
     }
     if tag == "If" {
@@ -129,17 +138,23 @@ fn stmt_needs_lowering(s) {
         return false;
     }
     if tag == "While" {
+        if s.len() > 4 {
+            return true;
+        }
         return expr_needs_lowering(s[1]) or block_needs_lowering(s[2]);
     }
     if tag == "ForIn" {
-        if s[1] == "_" or s[2] != null {
+        if s[1] == "_" or s[2] != null or s.len() > 6 {
             return true;
         }
         return expr_needs_lowering(s[3]) or block_needs_lowering(s[4]);
     }
     if tag == "ForC" {
+        if s.len() > 6 {
+            return true;
+        }
         return stmt_needs_lowering(s[1]) or expr_needs_lowering(s[2])
-            or expr_needs_lowering(s[3]) or block_needs_lowering(s[4]);
+        or expr_needs_lowering(s[3]) or block_needs_lowering(s[4]);
     }
     if tag == "Return" {
         if s[1] != null {
@@ -190,7 +205,7 @@ fn expr_needs_lowering(e) {
     if tag == "OptField" {
         return expr_needs_lowering(e[2]);
     }
-    if tag == "IfE" or tag == "Coalesce" or tag == "NamedArg" or tag == "Match" or tag == "Propagate" or tag == "Super" {
+    if tag == "IfE" or tag == "Coalesce" or tag == "NamedArg" or tag == "Match" or tag == "Propagate" or tag == "Super" or tag == "TryExpr" {
         return true;
     }
     if tag == "Int" or tag == "Float" or tag == "Str" or tag == "Bool" or tag == "Null" or tag == "Ident" or tag == "SuperCall" {
@@ -295,6 +310,11 @@ fn collect_tables(st, prog) {
             }
         } else if tag == "Class" {
             let cp = ["CP", s[5], null, map()];
+            let fnames = [];
+            for f in s[8] {
+                fnames.push(f[2]);
+            }
+            LO_CLASS_FIELDS[s[2]] = fnames;
             for m in s[9] {
                 if m[4] == "new" {
                     cp[2] = m[5];
@@ -435,6 +455,11 @@ fn import_tables(st, path, selections, import_types) {
                 continue;
             }
             let cp = ["CP", s[5], null, map()];
+            let fnames = [];
+            for f in s[8] {
+                fnames.push(f[2]);
+            }
+            LO_CLASS_FIELDS[s[2]] = fnames;
             for m in s[9] {
                 if m[4] == "new" {
                     cp[2] = m[5];
@@ -599,6 +624,8 @@ fn reorder_named_args(st, args, params) {
 // --------------------------------------------------------------- the pass
 
 public fn lower_program(st, prog) {
+    LO_LABEL_STACK = [];
+    LO_CLASS_FIELDS = map();
     // The fast path: a program with no surface-only node passes through
     // untouched (Cow::Borrowed in the oracle) — the lowered dump of such a
     // program is the raw AST, empty-Block ForC inits and all.
@@ -613,30 +640,51 @@ public fn lower_program(st, prog) {
         return prog;
     }
     collect_tables(st, prog);
-    let stmts = [];
-    for s in prog[0] {
-        for ns in lower_stmt(st, s) {
-            stmts.push(ns);
+    return [lower_stmt_slice(st, prog[0])];
+}
+
+fn lower_stmt_slice(st, stmts_in) {
+    let out = [];
+    let n = stmts_in.len();
+    let i = 0;
+    while i < n {
+        let s = stmts_in[i];
+        if s[0] == "Defer" {
+            let fin = lower_stmt(st, s[1]);
+            let tail = [];
+            let j = i + 1;
+            while j < n {
+                tail.push(stmts_in[j]);
+                j += 1;
+            }
+            let rest = lower_stmt_slice(st, tail);
+            out.push(
+                n_try(n_block(rest, s[2]), null, n_block(fin, s[2]), s[2])
+            );
+            break;
         }
+        for ns in lower_stmt(st, s) {
+            out.push(ns);
+        }
+        i += 1;
     }
-    return [stmts];
+    return out;
 }
 
 fn lower_block(st, b) {
-    let stmts = [];
-    for s in b[1] {
-        for ns in lower_stmt(st, s) {
-            stmts.push(ns);
-        }
-    }
-    return n_block(stmts, b[2]);
+    return n_block(lower_stmt_slice(st, b[1]), b[2]);
 }
 
 // `name["key"] = value;`
 fn set_index(name, key, value, sp) {
-    return n_expr_stmt(n_assign("Assign",
-        n_index(n_ident(name, sp), n_str(key, sp), sp),
-        value, sp));
+    return n_expr_stmt(
+        n_assign(
+            "Assign",
+            n_index(n_ident(name, sp), n_str(key, sp), sp),
+            value,
+            sp
+        )
+    );
 }
 
 // `name = value;` for an existing binding.
@@ -663,7 +711,32 @@ fn lower_stmt(st, s) {
     if tag == "Enum" {
         return lower_enum_decl(st, s);
     }
-    if tag == "Interface" or tag == "Import" or tag == "Break" or tag == "Continue" {
+    if tag == "TypeAlias" {
+        return [];
+    }
+    if tag == "Break" {
+        if s.len() > 2 {
+            let lbl = s[2];
+            let pos = lo_find_label_pos(lbl);
+            if pos >= 0 and pos < LO_LABEL_STACK.len() - 1 {
+                let flag = LO_LABEL_STACK[pos][1];
+                return [set_local(flag, n_int(1, s[1]), s[1]), n_break(s[1])];
+            }
+        }
+        return [n_break(s[1])];
+    }
+    if tag == "Continue" {
+        if s.len() > 2 {
+            let lbl = s[2];
+            let pos = lo_find_label_pos(lbl);
+            if pos >= 0 and pos < LO_LABEL_STACK.len() - 1 {
+                let flag = LO_LABEL_STACK[pos][1];
+                return [set_local(flag, n_int(2, s[1]), s[1]), n_break(s[1])];
+            }
+        }
+        return [n_continue(s[1])];
+    }
+    if tag == "Interface" or tag == "Import" {
         return [s];
     }
     if tag == "Let" {
@@ -682,13 +755,53 @@ fn lower_stmt(st, s) {
             let pre = pair[1];
             if is_rec_fn {
                 pre.push(n_let(s[1], s[2], null, n_null(s[5]), s[5]));
-                pre.push(n_expr_stmt(n_assign("Assign", n_ident(s[2], s[5]), pair[0], s[5])));
+                pre.push(
+                    n_expr_stmt(
+                        n_assign("Assign", n_ident(s[2], s[5]), pair[0], s[5])
+                    )
+                );
             } else {
                 pre.push(n_let(s[1], s[2], s[3], pair[0], s[5]));
             }
             return pre;
         }
         return [s];
+    }
+    if tag == "LetPat" {
+        let vis = s[1];
+        let pat = s[2];
+        let sp = s[4];
+        let pair = lower_expr(st, s[3]);
+        let pre = pair[1];
+        let d = fresh(st);
+        pre.push(let_stmt_n(d, pair[0], sp));
+        let ptest = pattern_test(st, pat, n_ident(d, sp), sp);
+        pre.push(
+            n_if(
+                n_unary("Not", ptest[0], sp),
+                n_block(
+                    [n_throw(n_str("destructuring pattern did not match value", sp), sp)],
+                    sp
+                ),
+                [],
+                null,
+                sp
+            )
+        );
+        let unames = [];
+        lo_collect_pat_user_names(pat, unames);
+        for bstmt in ptest[1] {
+            if vis == "public" and bstmt[0] == "Let" and lo_in_list(unames, bstmt[2]) {
+                pre.push(n_let("public", bstmt[2], bstmt[3], bstmt[4], bstmt[5]));
+            } else {
+                pre.push(bstmt);
+            }
+        }
+        return pre;
+    }
+    if tag == "Defer" {
+        let fin = lower_stmt(st, s[1]);
+        return [n_try(n_block([], s[2]), null, n_block(fin, s[2]), s[2])];
     }
     if tag == "LetTuple" {
         let pair = lower_expr(st, s[3]);
@@ -776,10 +889,334 @@ fn lower_stmt(st, s) {
 }
 
 public fn stmt_span_of(s) {
+    let tag = s[0];
+    if tag == "Class" and s.len() > 11 {
+        return s[10];
+    }
+    if tag == "Enum" and s.len() > 5 {
+        return s[4];
+    }
+    if tag == "While" and s.len() > 4 {
+        return s[3];
+    }
+    if (tag == "ForIn" or tag == "ForC") and s.len() > 6 {
+        return s[5];
+    }
+    if (tag == "Break" or tag == "Continue") and s.len() > 2 {
+        return s[1];
+    }
     return s[s.len() - 1];
 }
 
+fn lo_find_label_pos(lbl) {
+    let i = LO_LABEL_STACK.len() - 1;
+    while i >= 0 {
+        let entry = LO_LABEL_STACK[i];
+        if entry != null and entry[0] == lbl {
+            return i;
+        }
+        i -= 1;
+    }
+    return -1;
+}
+
+fn lo_scan_label_targets(stmts, hits) {
+    for s in stmts {
+        let tag = s[0];
+        if (tag == "Break" or tag == "Continue") and s.len() > 2 {
+            let pos = lo_find_label_pos(s[2]);
+            if pos >= 0 {
+                hits[string(pos)] = pos;
+            }
+        } else if tag == "If" {
+            lo_scan_label_targets(s[2][1], hits);
+            for eb in s[3] {
+                lo_scan_label_targets(eb[2][1], hits);
+            }
+            if s[4] != null {
+                lo_scan_label_targets(s[4][1], hits);
+            }
+        } else if tag == "While" {
+            lo_scan_label_targets(s[2][1], hits);
+        } else if tag == "ForIn" or tag == "ForC" {
+            lo_scan_label_targets(s[4][1], hits);
+        } else if tag == "BlockStmt" {
+            lo_scan_label_targets(s[1][1], hits);
+        } else if tag == "Try" {
+            lo_scan_label_targets(s[1][1], hits);
+            if s[2] != null {
+                lo_scan_label_targets(s[2][2][1], hits);
+            }
+            if s[3] != null {
+                lo_scan_label_targets(s[3][1], hits);
+            }
+        } else if tag == "Defer" {
+            lo_scan_label_targets([s[1]], hits);
+        } else if tag == "ExprStmt" and s[1][0] == "Match" {
+            for arm in s[1][2] {
+                lo_scan_label_targets(arm[3][1], hits);
+            }
+        }
+    }
+}
+
+fn lo_collect_ancestor_props(stmts) {
+    if LO_LABEL_STACK.len() == 0 {
+        return [];
+    }
+    let hits = map();
+    lo_scan_label_targets(stmts, hits);
+    let keys = hits.keys();
+    if keys.len() == 0 {
+        return [];
+    }
+    let idxs = [];
+    for k in keys {
+        idxs.push(hits[k]);
+    }
+    // simple descending insertion sort
+    let i = 1;
+    while i < idxs.len() {
+        let key_v = idxs[i];
+        let j = i - 1;
+        while j >= 0 and idxs[j] < key_v {
+            idxs[j + 1] = idxs[j];
+            j -= 1;
+        }
+        idxs[j + 1] = key_v;
+        i += 1;
+    }
+    let top = LO_LABEL_STACK.len() - 1;
+    let out = [];
+    for idx in idxs {
+        let entry = LO_LABEL_STACK[idx];
+        if entry != null {
+            out.push([idx == top, entry[1]]);
+        }
+    }
+    return out;
+}
+
+fn lo_emit_label_props(out, props, sp) {
+    for p in props {
+        let is_parent = p[0];
+        let flag = p[1];
+        if is_parent {
+            let elifs = [["Elif", n_binary("Eq", n_ident(flag, sp), n_int(2, sp), sp), n_block(
+                [set_local(flag, n_int(0, sp), sp),
+                n_continue(sp)],
+                sp
+            )]];
+            out.push(
+                n_if(
+                    n_binary("Eq", n_ident(flag, sp), n_int(1, sp), sp),
+                    n_block([set_local(flag, n_int(0, sp), sp), n_break(sp)], sp),
+                    elifs,
+                    null,
+                    sp
+                )
+            );
+        } else {
+            out.push(
+                n_if(
+                    n_binary("Ne", n_ident(flag, sp), n_int(0, sp), sp),
+                    n_block([n_break(sp)], sp),
+                    [],
+                    null,
+                    sp
+                )
+            );
+        }
+    }
+}
+
+fn lo_collect_class_fields(st, cname) {
+    let chain = [];
+    let cur = cname;
+    let seen = map();
+    while cur != null {
+        if seen.has(cur) {
+            break;
+        }
+        seen[cur] = 1;
+        if st[4].has(cur) {
+            chain.push(cur);
+            cur = st[4][cur][1];
+        } else {
+            break;
+        }
+    }
+    let fields = [];
+    let i = chain.len() - 1;
+    while i >= 0 {
+        let cn = chain[i];
+        if LO_CLASS_FIELDS.has(cn) {
+            for f in LO_CLASS_FIELDS[cn] {
+                if not lo_in_list(fields, f) {
+                    fields.push(f);
+                }
+            }
+        }
+        i -= 1;
+    }
+    return fields;
+}
+
+fn lo_synthesize_class_derives(cname, fields, derives, sp) {
+    let out = [];
+    for d in derives {
+        if d == "Eq" {
+            let cond = n_binary(
+                "Eq",
+                n_call(n_ident("type_of", sp), [n_ident("other", sp)], sp),
+                n_str(cname, sp),
+                sp
+            );
+            for f in fields {
+                let cmp = n_binary(
+                    "Eq",
+                    n_field(f, n_ident("self", sp), sp),
+                    n_field(f, n_ident("other", sp), sp),
+                    sp
+                );
+                cond = n_logical("And", cond, cmp, sp);
+            }
+            out.push(
+                n_fnproto(
+                    "public",
+                    false,
+                    false,
+                    "__eq__",
+                    [n_param("self", null, null, sp),
+                    n_param("other", null, null, sp)],
+                    n_type("bool", null, false, [], sp),
+                    [],
+                    n_block([n_return(cond, sp)], sp),
+                    sp
+                )
+            );
+            out.push(
+                n_fnproto(
+                    "public",
+                    false,
+                    false,
+                    "__ne__",
+                    [n_param("self", null, null, sp),
+                    n_param("other", null, null, sp)],
+                    n_type("bool", null, false, [], sp),
+                    [],
+                    n_block(
+                        [n_return(
+                            n_unary(
+                                "Not",
+                                n_method(
+                                    "__eq__",
+                                    n_ident("self", sp),
+                                    [n_ident("other", sp)],
+                                    sp
+                                ),
+                                sp
+                            ),
+                            sp
+                        )],
+                        sp
+                    ),
+                    sp
+                )
+            );
+        } else if d == "Display" {
+            let expr = null;
+            if fields.len() == 0 {
+                expr = n_str(cname + "()", sp);
+            } else {
+                expr = n_str(cname + "(", sp);
+                let i = 0;
+                while i < fields.len() {
+                    let f = fields[i];
+                    let prefix = f + "=";
+                    if i > 0 {
+                        prefix = ", " + f + "=";
+                    }
+                    expr = n_binary("Add", expr, n_str(prefix, sp), sp);
+                    let val_s = n_call(
+                        n_ident("string", sp),
+                        [n_field(f, n_ident("self", sp), sp)],
+                        sp
+                    );
+                    expr = n_binary("Add", expr, val_s, sp);
+                    i += 1;
+                }
+                expr = n_binary("Add", expr, n_str(")", sp), sp);
+            }
+            out.push(
+                n_fnproto(
+                    "public",
+                    false,
+                    false,
+                    "__str__",
+                    [n_param("self", null, null, sp)],
+                    n_type("string", null, false, [], sp),
+                    [],
+                    n_block([n_return(expr, sp)], sp),
+                    sp
+                )
+            );
+            out.push(
+                n_fnproto(
+                    "public",
+                    false,
+                    false,
+                    "to_string",
+                    [n_param("self", null, null, sp)],
+                    n_type("string", null, false, [], sp),
+                    [],
+                    n_block(
+                        [n_return(n_method("__str__", n_ident("self", sp), [], sp), sp)],
+                        sp
+                    ),
+                    sp
+                )
+            );
+        } else if d == "Json" {
+            let jstmts = [let_stmt_n("__j", n_call(n_ident("map", sp), [], sp), sp)];
+            for f in fields {
+                jstmts.push(
+                    set_index("__j", f, n_field(f, n_ident("self", sp), sp), sp)
+                );
+            }
+            jstmts.push(
+                n_return(
+                    n_call(n_ident("json_stringify", sp), [n_ident("__j", sp)], sp),
+                    sp
+                )
+            );
+            out.push(
+                n_fnproto(
+                    "public",
+                    false,
+                    false,
+                    "to_json",
+                    [n_param("self", null, null, sp)],
+                    n_type("string", null, false, [], sp),
+                    [],
+                    n_block(jstmts, sp),
+                    sp
+                )
+            );
+        }
+    }
+    return out;
+}
+
 fn lower_fn_proto(st, f) {
+    let outer_labels = LO_LABEL_STACK;
+    LO_LABEL_STACK = [];
+    let res = lower_fn_proto_inner(st, f);
+    LO_LABEL_STACK = outer_labels;
+    return res;
+}
+
+fn lower_fn_proto_inner(st, f) {
     // Generators: a body containing `yield` becomes an `emit` closure handed
     // to __gen.gen, and the function returns the generator object.
     if contains_yield(f[8][1]) {
@@ -795,11 +1232,33 @@ fn lower_fn_proto(st, f) {
         let new_stmts = replace_yields(body[1]);
         let inner_body = n_block(new_stmts, body[2]);
         let emit_param = n_param("emit", null, null, f[9]);
-        let inner = n_fn_expr(n_fnproto("private", false, false, null, [emit_param], null, [], inner_body, f[9]));
+        let inner = n_fn_expr(
+            n_fnproto(
+                "private",
+                false,
+                false,
+                null,
+                [emit_param],
+                null,
+                [],
+                inner_body,
+                f[9]
+            )
+        );
         let gen_call = n_method("gen", n_ident("__gen", f[9]), [inner], f[9]);
         let wrapped = n_return(gen_call, f[9]);
         let out_body = n_block([wrapped], body[2]);
-        return n_fnproto(f[1], f[2], f[3], f[4], params, f[6], f[7], lower_block(st, out_body), f[9]);
+        return n_fnproto(
+            f[1],
+            f[2],
+            f[3],
+            f[4],
+            params,
+            f[6],
+            f[7],
+            lower_block(st, out_body),
+            f[9]
+        );
     }
     let params = [];
     let init_stmts = [];
@@ -819,9 +1278,15 @@ fn lower_fn_proto(st, f) {
                 let p2 = n_param(pname, p[2], n_null(sp), sp);
                 params.push(p2);
                 pre.push(n_expr_stmt(n_assign("Assign", n_ident(pname, sp), d_low, sp)));
-                init_stmts.push(n_if(
-                    n_binary("Eq", n_ident(pname, sp), n_null(sp), sp),
-                    n_block(pre, sp), [], null, sp));
+                init_stmts.push(
+                    n_if(
+                        n_binary("Eq", n_ident(pname, sp), n_null(sp), sp),
+                        n_block(pre, sp),
+                        [],
+                        null,
+                        sp
+                    )
+                );
             }
         } else {
             params.push(n_param(pname, p[2], null, p[4]));
@@ -834,11 +1299,23 @@ fn lower_fn_proto(st, f) {
         }
         body = n_block(init_stmts, body[2]);
     }
-    return n_fnproto(f[1], f[2], f[3], f[4], params, f[6], f[7], body, f[9]);
+    return n_fnproto(
+        f[1],
+        f[2],
+        f[3],
+        f[4],
+        params,
+        f[6],
+        f[7],
+        body,
+        f[9]
+    );
 }
 
 fn lower_class_decl(st, c) {
     let outer_parent = st[1];
+    let outer_labels = LO_LABEL_STACK;
+    LO_LABEL_STACK = [];
     st[1] = c[5];
     let raw_methods = [];
     for m in c[9] {
@@ -863,12 +1340,40 @@ fn lower_class_decl(st, c) {
             }
         }
     }
+    if c.len() > 11 and c[11].len() > 0 {
+        let all_fields = lo_collect_class_fields(st, c[2]);
+        let derived = lo_synthesize_class_derives(c[2], all_fields, c[11], c[10]);
+        for dm in derived {
+            let dm_name = dm[4];
+            let already = false;
+            for m in raw_methods {
+                if m[4] == dm_name {
+                    already = true;
+                }
+            }
+            if not already {
+                raw_methods.push(dm);
+            }
+        }
+    }
     let methods = [];
     for m in raw_methods {
         methods.push(lower_fn_proto(st, m));
     }
     st[1] = outer_parent;
-    return n_class(c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], methods, c[10]);
+    LO_LABEL_STACK = outer_labels;
+    return n_class(
+        c[1],
+        c[2],
+        c[3],
+        c[4],
+        c[5],
+        c[6],
+        c[7],
+        c[8],
+        methods,
+        c[10]
+    );
 }
 
 // `enum Name { A, B(x) }` -> one public constructor function per variant.
@@ -879,7 +1384,9 @@ fn lower_enum_decl(st, e) {
         st[2][v[1]] = v[2];
         let sp = v[3];
         let body = [];
-        body.push(n_let("private", "__m", null, n_call(n_ident("map", sp), [], sp), sp));
+        body.push(
+            n_let("private", "__m", null, n_call(n_ident("map", sp), [], sp), sp)
+        );
         body.push(set_index("__m", "__tag", n_str(v[1], sp), sp));
         let field_strs = [];
         for f in v[2] {
@@ -889,13 +1396,226 @@ fn lower_enum_decl(st, e) {
         for f in v[2] {
             body.push(set_index("__m", f, n_ident(f, sp), sp));
         }
-        body.push(n_expr_stmt(n_method("__spid3r_seal_enum", n_ident("__m", sp), [], sp)));
+        if e.len() > 5 and e[5].len() > 0 {
+            let derives = e[5];
+            // Always synthesize structural __eq__/__ne__ when any derive is present, matching Rust lower/mod.rs.
+            let eq_cond = n_logical(
+                "And",
+                n_binary(
+                    "Eq",
+                    n_call(n_ident("type_of", sp), [n_ident("__b", sp)], sp),
+                    n_str("map", sp),
+                    sp
+                ),
+                n_method(
+                    "__spid3r_is_enum",
+                    n_ident("__b", sp),
+                    [n_str(v[1], sp)],
+                    sp
+                ),
+                sp
+            );
+            for f in v[2] {
+                let fcmp = n_binary(
+                    "Eq",
+                    n_index(n_ident("__a", sp), n_str(f, sp), sp),
+                    n_index(n_ident("__b", sp), n_str(f, sp), sp),
+                    sp
+                );
+                eq_cond = n_logical("And", eq_cond, fcmp, sp);
+            }
+            body.push(
+                set_index(
+                    "__m",
+                    "__eq__",
+                    n_fn_expr(
+                        n_fnproto(
+                            "private",
+                            false,
+                            false,
+                            null,
+                            [n_param("__a", null, null, sp),
+                            n_param("__b", null, null, sp)],
+                            null,
+                            [],
+                            n_block([n_return(eq_cond, sp)], sp),
+                            sp
+                        )
+                    ),
+                    sp
+                )
+            );
+            body.push(
+                set_index(
+                    "__m",
+                    "__ne__",
+                    n_fn_expr(
+                        n_fnproto(
+                            "private",
+                            false,
+                            false,
+                            null,
+                            [n_param("__a", null, null, sp),
+                            n_param("__b", null, null, sp)],
+                            null,
+                            [],
+                            n_block(
+                                [n_return(
+                                    n_unary(
+                                        "Not",
+                                        n_call(
+                                            n_index(
+                                                n_ident("__a", sp),
+                                                n_str("__eq__", sp),
+                                                sp
+                                            ),
+                                            [n_ident("__a", sp),
+                                            n_ident("__b", sp)],
+                                            sp
+                                        ),
+                                        sp
+                                    ),
+                                    sp
+                                )],
+                                sp
+                            ),
+                            sp
+                        )
+                    ),
+                    sp
+                )
+            );
+            if lo_in_list(derives, "Display") {
+                let disp_s = n_str(v[1], sp);
+                let disp_cap = n_str(v[1], sp);
+                if v[2].len() > 0 {
+                    disp_s = n_binary("Add", disp_s, n_str("(", sp), sp);
+                    disp_cap = n_binary("Add", disp_cap, n_str("(", sp), sp);
+                    let fi = 0;
+                    while fi < v[2].len() {
+                        let f = v[2][fi];
+                        if fi > 0 {
+                            disp_s = n_binary("Add", disp_s, n_str(", ", sp), sp);
+                            disp_cap = n_binary("Add", disp_cap, n_str(", ", sp), sp);
+                        }
+                        disp_s = n_binary(
+                            "Add",
+                            disp_s,
+                            n_call(
+                                n_ident("string", sp),
+                                [n_index(n_ident("__s", sp), n_str(f, sp), sp)],
+                                sp
+                            ),
+                            sp
+                        );
+                        disp_cap = n_binary(
+                            "Add",
+                            disp_cap,
+                            n_call(n_ident("string", sp), [n_ident(f, sp)], sp),
+                            sp
+                        );
+                        fi += 1;
+                    }
+                    disp_s = n_binary("Add", disp_s, n_str(")", sp), sp);
+                    disp_cap = n_binary("Add", disp_cap, n_str(")", sp), sp);
+                }
+                body.push(
+                    set_index(
+                        "__m",
+                        "__str__",
+                        n_fn_expr(
+                            n_fnproto(
+                                "private",
+                                false,
+                                false,
+                                null,
+                                [n_param("__s", null, null, sp)],
+                                null,
+                                [],
+                                n_block([n_return(disp_s, sp)], sp),
+                                sp
+                            )
+                        ),
+                        sp
+                    )
+                );
+                body.push(
+                    set_index(
+                        "__m",
+                        "to_string",
+                        n_fn_expr(
+                            n_fnproto(
+                                "private",
+                                false,
+                                false,
+                                null,
+                                [],
+                                null,
+                                [],
+                                n_block([n_return(disp_cap, sp)], sp),
+                                sp
+                            )
+                        ),
+                        sp
+                    )
+                );
+            }
+            if lo_in_list(derives, "Json") {
+                let jstmts = [let_stmt_n("__j", n_call(n_ident("map", sp), [], sp), sp), set_index("__j", "tag", n_str(v[1], sp), sp)];
+                for f in v[2] {
+                    jstmts.push(set_index("__j", f, n_ident(f, sp), sp));
+                }
+                jstmts.push(
+                    n_return(
+                        n_call(n_ident("json_stringify", sp), [n_ident("__j", sp)], sp),
+                        sp
+                    )
+                );
+                body.push(
+                    set_index(
+                        "__m",
+                        "to_json",
+                        n_fn_expr(
+                            n_fnproto(
+                                "private",
+                                false,
+                                false,
+                                null,
+                                [],
+                                null,
+                                [],
+                                n_block(jstmts, sp),
+                                sp
+                            )
+                        ),
+                        sp
+                    )
+                );
+            }
+        }
+        body.push(
+            n_expr_stmt(n_method("__spid3r_seal_enum", n_ident("__m", sp), [], sp))
+        );
         body.push(n_return(n_ident("__m", sp), sp));
         let params = [];
         for f in v[2] {
             params.push(n_param(f, null, null, sp));
         }
-        out.push(n_fn_stmt(n_fnproto(e[1], false, false, v[1], params, null, [], n_block(body, sp), sp)));
+        out.push(
+            n_fn_stmt(
+                n_fnproto(
+                    e[1],
+                    false,
+                    false,
+                    v[1],
+                    params,
+                    null,
+                    [],
+                    n_block(body, sp),
+                    sp
+                )
+            )
+        );
     }
     let self_named = false;
     for v in ev {
@@ -914,7 +1634,15 @@ fn lower_enum_decl(st, e) {
                 map_args.push(n_ident(v[1], vsp));
             }
         }
-        out.push(n_const(e[1], e[2], null, n_call(n_ident("module_namespace", e[4]), map_args, e[4]), e[4]));
+        out.push(
+            n_const(
+                e[1],
+                e[2],
+                null,
+                n_call(n_ident("module_namespace", e[4]), map_args, e[4]),
+                e[4]
+            )
+        );
     }
     return out;
 }
@@ -958,13 +1686,30 @@ fn lower_match_expr(st, s) {
                 inner.push(x);
             }
         }
-        let cond = n_logical("And", n_unary("Not", n_ident(done, s[3]), s[3]), test, s[3]);
+        let cond = n_logical(
+            "And",
+            n_unary("Not", n_ident(done, s[3]), s[3]),
+            test,
+            s[3]
+        );
         pre.push(n_if(cond, n_block(inner, s[3]), [], null, s[3]));
     }
 
-    pre.push(n_if(n_unary("Not", n_ident(done, s[3]), s[3]),
-        n_block([n_throw(n_str("no match arm matched the value (the match is not exhaustive)", s[3]), s[3])], s[3]),
-        [], null, s[3]));
+    pre.push(
+        n_if(
+            n_unary("Not", n_ident(done, s[3]), s[3]),
+            n_block(
+                [n_throw(
+                    n_str("no match arm matched the value (the match is not exhaustive)", s[3]),
+                    s[3]
+                )],
+                s[3]
+            ),
+            [],
+            null,
+            s[3]
+        )
+    );
 
     return [n_ident(result, s[3]), pre];
 }
@@ -977,13 +1722,97 @@ fn lower_propagate(st, inner, sp) {
     let vspan = nsp(value);
     let v = fresh(st);
     pre.push(let_stmt_n(v, value, vspan));
-    pre.push(n_if(n_call(n_ident("is_failure", sp), [n_ident(v, vspan)], sp),
-        n_block([n_return(n_ident(v, vspan), sp)], sp), [], null, sp));
+    pre.push(
+        n_if(
+            n_call(n_ident("is_failure", sp), [n_ident(v, vspan)], sp),
+            n_block([n_return(n_ident(v, vspan), sp)], sp),
+            [],
+            null,
+            sp
+        )
+    );
     let unwrapped = n_method("unwrap", n_ident(v, vspan), [], sp);
     return [unwrapped, pre];
 }
 
 // The condition a pattern imposes plus the bindings it introduces.
+fn lo_in_list(xs, target) {
+    for x in xs {
+        if x == target {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn lo_collect_pat_user_names(p, out) {
+    let tag = p[0];
+    if tag == "Wild" or tag == "PatLit" or tag == "PatRange" {
+        return;
+    }
+    if tag == "Bind" {
+        if p[1] != "_" and not lo_in_list(out, p[1]) {
+            out.push(p[1]);
+        }
+        return;
+    }
+    if tag == "PatVariant" {
+        for a in p[2] {
+            lo_collect_pat_user_names(a, out);
+        }
+        return;
+    }
+    if tag == "PatList" {
+        for e in p[1] {
+            lo_collect_pat_user_names(e, out);
+        }
+        if p[2] != null and p[2] != "_" and not lo_in_list(out, p[2]) {
+            out.push(p[2]);
+        }
+        return;
+    }
+    if tag == "PatMap" {
+        for ent in p[1] {
+            lo_collect_pat_user_names(ent[1], out);
+        }
+        return;
+    }
+    if tag == "PatAt" {
+        if p[1] != "_" and not lo_in_list(out, p[1]) {
+            out.push(p[1]);
+        }
+        lo_collect_pat_user_names(p[2], out);
+        return;
+    }
+    if tag == "PatOr" {
+        if p[1].len() > 0 {
+            lo_collect_pat_user_names(p[1][0], out);
+        }
+        return;
+    }
+}
+
+fn lo_rewrite_pat_lets(stmts, user_names, sp) {
+    let i = 0;
+    while i < stmts.len() {
+        let s = stmts[i];
+        if s[0] == "Let" and lo_in_list(user_names, s[2]) {
+            stmts[i] = set_local(s[2], s[4], sp);
+        } else if s[0] == "If" {
+            lo_rewrite_pat_lets(s[2][1], user_names, sp);
+            for el in s[3] {
+                lo_rewrite_pat_lets(el[1][1], user_names, sp);
+            }
+            if s[4] != null {
+                lo_rewrite_pat_lets(s[4][1], user_names, sp);
+            }
+        } else if s[0] == "BlockStmt" {
+            lo_rewrite_pat_lets(s[1][1], user_names, sp);
+        }
+        i += 1;
+    }
+}
+
 fn pattern_test(st, p, base, sp) {
     let tag = p[0];
     if tag == "Wild" {
@@ -995,9 +1824,166 @@ fn pattern_test(st, p, base, sp) {
     if tag == "PatLit" {
         return [n_binary("Eq", base, p[1], sp), []];
     }
+    if tag == "PatList" {
+        let pspan = p[3];
+        let binds = [];
+        let ty_c = n_call(n_ident("type_of", pspan), [base], pspan);
+        let is_seq = n_logical(
+            "Or",
+            n_binary("Eq", ty_c, n_str("list", pspan), pspan),
+            n_binary("Eq", ty_c, n_str("tuple", pspan), pspan),
+            pspan
+        );
+        let len_op = "Eq";
+        if p[2] != null {
+            len_op = "Ge";
+        }
+        let len_ok = n_binary(
+            len_op,
+            n_call(n_ident("len", pspan), [base], pspan),
+            n_int(p[1].len(), pspan),
+            pspan
+        );
+        let cond = n_logical("And", is_seq, len_ok, pspan);
+        let i = 0;
+        while i < p[1].len() {
+            let sub = n_index(base, n_int(i, pspan), pspan);
+            let spair = pattern_test(st, p[1][i], sub, sp);
+            cond = n_logical("And", cond, spair[0], pspan);
+            for sb in spair[1] {
+                binds.push(sb);
+            }
+            i += 1;
+        }
+        if p[2] != null and p[2] != "_" {
+            let tail = n_method(
+                "__slice",
+                base,
+                [n_int(p[1].len(), pspan),
+                n_null(pspan)],
+                pspan
+            );
+            binds.push(let_stmt_n(p[2], tail, pspan));
+        }
+        return [cond, binds];
+    }
+    if tag == "PatMap" {
+        let pspan = p[2];
+        let binds = [];
+        let cond = n_binary(
+            "Eq",
+            n_call(n_ident("type_of", pspan), [base], pspan),
+            n_str("map", pspan),
+            pspan
+        );
+        for ent in p[1] {
+            let k = ent[0];
+            let has_k = n_method("has", base, [n_str(k, pspan)], pspan);
+            let sub = n_index(base, n_str(k, pspan), pspan);
+            let spair = pattern_test(st, ent[1], sub, sp);
+            cond = n_logical(
+                "And",
+                cond,
+                n_logical("And", has_k, spair[0], pspan),
+                pspan
+            );
+            for sb in spair[1] {
+                binds.push(sb);
+            }
+        }
+        return [cond, binds];
+    }
+    if tag == "PatRange" {
+        let pspan = p[3];
+        let ty_c = n_call(n_ident("type_of", pspan), [base], pspan);
+        let is_num = n_logical(
+            "Or",
+            n_binary("Eq", ty_c, n_str("int", pspan), pspan),
+            n_binary("Eq", ty_c, n_str("float", pspan), pspan),
+            pspan
+        );
+        let in_r = n_logical(
+            "And",
+            n_binary("Ge", base, p[1], pspan),
+            n_binary("Lt", base, p[2], pspan),
+            pspan
+        );
+        return [n_logical("And", is_num, in_r, pspan), []];
+    }
+    if tag == "PatAt" {
+        let pspan = p[3];
+        let spair = pattern_test(st, p[2], base, sp);
+        let binds = [];
+        if p[1] != "_" {
+            binds.push(let_stmt_n(p[1], base, pspan));
+        }
+        for sb in spair[1] {
+            binds.push(sb);
+        }
+        return [spair[0], binds];
+    }
+    if tag == "PatOr" {
+        let alts = p[1];
+        let pspan = p[2];
+        let unames = [];
+        if alts.len() > 0 {
+            lo_collect_pat_user_names(alts[0], unames);
+        }
+        let full_cond = null;
+        let branches = [];
+        for alt in alts {
+            let apair = pattern_test(st, alt, base, sp);
+            let ac = apair[0];
+            let ab = apair[1];
+            if unames.len() > 0 {
+                lo_rewrite_pat_lets(ab, unames, pspan);
+            }
+            if full_cond == null {
+                full_cond = ac;
+            } else {
+                full_cond = n_logical("Or", full_cond, ac, pspan);
+            }
+            branches.push([ac, ab]);
+        }
+        if full_cond == null {
+            full_cond = n_bool(false, pspan);
+        }
+        if unames.len() == 0 {
+            return [full_cond, []];
+        }
+        let binds = [];
+        for un in unames {
+            binds.push(let_stmt_n(un, n_null(pspan), pspan));
+        }
+        let elifs = [];
+        let bi = 1;
+        while bi < branches.len() {
+            elifs.push(
+                ["Elif",
+                branches[bi][0],
+                n_block(branches[bi][1], pspan)]
+            );
+            bi += 1;
+        }
+        binds.push(
+            n_if(
+                branches[0][0],
+                n_block(branches[0][1], pspan),
+                elifs,
+                null,
+                pspan
+            )
+        );
+        return [full_cond, binds];
+    }
     // PatVariant: type_of(base) == "map" and base.__spid3r_is_enum("Name"), then per-field sub-tests.
     let vspan = p[3];
-    let is_map = n_binary("Eq", n_call(n_ident("type_of", vspan), [base], vspan), n_str("map", vspan), vspan);
+    let is_map = n_binary(
+        "Eq",
+        n_call(n_ident("type_of", vspan), [base], vspan),
+        n_str("map", vspan),
+        vspan
+    );
     let is_variant = n_method("__spid3r_is_enum", base, [n_str(p[1], vspan)], vspan);
     let cond = n_logical("And", is_map, is_variant, vspan);
     let fields = null;
@@ -1008,7 +1994,9 @@ fn pattern_test(st, p, base, sp) {
     let dynamic_fields = null;
     if fields == null and p[2].len() > 0 {
         let fl = fresh(st);
-        binds.push(let_stmt_n(fl, n_index(base, n_str("__fields", vspan), vspan), vspan));
+        binds.push(
+            let_stmt_n(fl, n_index(base, n_str("__fields", vspan), vspan), vspan)
+        );
         dynamic_fields = fl;
     }
     let i = 0;
@@ -1061,6 +2049,25 @@ fn lower_expr(st, e) {
     }
     if tag == "Match" {
         return lower_match_expr(st, e);
+    }
+    if tag == "TryExpr" {
+        let sp = e[4];
+        let res = fresh(st);
+        let pre = [let_stmt_n(res, n_null(sp), sp)];
+        let ep = lower_expr(st, e[1]);
+        let epre = ep[1];
+        epre.push(set_local(res, ep[0], sp));
+        let fp = lower_expr(st, e[3]);
+        let fpre = fp[1];
+        fpre.push(set_local(res, fp[0], sp));
+        let cname = e[2];
+        if cname == null {
+            cname = fresh(st);
+        }
+        pre.push(
+            n_try(n_block(epre, sp), n_catch(cname, n_block(fpre, sp), sp), null, sp)
+        );
+        return [n_ident(res, sp), pre];
     }
     if tag == "Propagate" {
         return lower_propagate(st, e[1], e[2]);
@@ -1224,6 +2231,18 @@ fn value_block(st, b, temp) {
     let i = 0;
     while i < stmts_in.len() {
         let s = stmts_in[i];
+        if s[0] == "Defer" {
+            let fin = lower_stmt(st, s[1]);
+            let tail = [];
+            let j = i + 1;
+            while j < stmts_in.len() {
+                tail.push(stmts_in[j]);
+                j += 1;
+            }
+            let rest = value_block(st, n_block(tail, b[2]), temp);
+            stmts.push(n_try(rest, null, n_block(fin, s[2]), s[2]));
+            break;
+        }
         if i == last and s[0] == "ExprStmt" {
             let pair = lower_expr(st, s[1]);
             let value = pair[0];
@@ -1232,7 +2251,9 @@ fn value_block(st, b, temp) {
             for x in pre {
                 stmts.push(x);
             }
-            stmts.push(n_expr_stmt(n_assign("Assign", n_ident(temp, span), value, span)));
+            stmts.push(
+                n_expr_stmt(n_assign("Assign", n_ident(temp, span), value, span))
+            );
         } else if i == last and s[0] == "BlockStmt" {
             stmts.push(n_block_stmt(value_block(st, s[1], temp)));
         } else if i == last and s[0] == "If" {
@@ -1268,7 +2289,15 @@ fn value_block(st, b, temp) {
                     for x in ep[1] {
                         inner.push(x);
                     }
-                    inner.push(n_if(ep[0], value_block(st, eb[2], temp), [], tail_els, s[5]));
+                    inner.push(
+                        n_if(
+                            ep[0],
+                            value_block(st, eb[2], temp),
+                            [],
+                            tail_els,
+                            s[5]
+                        )
+                    );
                     tail_els = n_block(inner, s[5]);
                     ei -= 1;
                 }
@@ -1295,9 +2324,18 @@ fn lower_coalesce(st, e) {
     let rpair = lower_expr(st, e[2]);
     let right = rpair[0];
     let then_stmts = rpair[1];
-    then_stmts.push(n_expr_stmt(n_assign("Assign", n_ident(t, e[3]), right, e[3])));
-    pre.push(n_if(n_binary("Eq", n_ident(t, lspan), n_null(lspan), lspan),
-        n_block(then_stmts, e[3]), [], null, e[3]));
+    then_stmts.push(
+        n_expr_stmt(n_assign("Assign", n_ident(t, e[3]), right, e[3]))
+    );
+    pre.push(
+        n_if(
+            n_binary("Eq", n_ident(t, lspan), n_null(lspan), lspan),
+            n_block(then_stmts, e[3]),
+            [],
+            null,
+            e[3]
+        )
+    );
     return [n_ident(t, e[3]), pre];
 }
 
@@ -1333,7 +2371,9 @@ fn lower_logical(st, e) {
     for x in right_pre {
         then_stmts.push(x);
     }
-    then_stmts.push(n_expr_stmt(n_assign("Assign", n_ident(t, e[4]), right_b, e[4])));
+    then_stmts.push(
+        n_expr_stmt(n_assign("Assign", n_ident(t, e[4]), right_b, e[4]))
+    );
     pre.push(n_if(cond, n_block(then_stmts, e[4]), [], null, e[4]));
     return [n_ident(t, e[4]), pre];
 }
@@ -1362,38 +2402,38 @@ fn lower_assign(st, e) {
 
 fn lower_is_constructor(name) {
     return name == "list"
-        or name == "vec"
-        or name == "stack"
-        or name == "queue"
-        or name == "deque"
-        or name == "linked_list"
-        or name == "singly_linked_list"
-        or name == "doubly_linked_list"
-        or name == "map"
-        or name == "module_namespace"
-        or name == "set"
-        or name == "tuple"
-        or name == "binary_tree"
-        or name == "bst"
-        or name == "heap"
-        or name == "priority_queue"
-        or name == "graph"
-        or name == "hash_table"
-        or name == "trie"
-        or name == "matrix"
-        or name == "matrix_from_list"
-        or name == "vector"
-        or name == "bytes"
-        or name == "ring_buffer"
-        or name == "bag"
-        or name == "ref"
-        or name == "channel"
-        or name == "mutex"
-        or name == "atomic_int"
-        or name == "some"
-        or name == "none"
-        or name == "ok"
-        or name == "err";
+    or name == "vec"
+    or name == "stack"
+    or name == "queue"
+    or name == "deque"
+    or name == "linked_list"
+    or name == "singly_linked_list"
+    or name == "doubly_linked_list"
+    or name == "map"
+    or name == "module_namespace"
+    or name == "set"
+    or name == "tuple"
+    or name == "binary_tree"
+    or name == "bst"
+    or name == "heap"
+    or name == "priority_queue"
+    or name == "graph"
+    or name == "hash_table"
+    or name == "trie"
+    or name == "matrix"
+    or name == "matrix_from_list"
+    or name == "vector"
+    or name == "bytes"
+    or name == "ring_buffer"
+    or name == "bag"
+    or name == "ref"
+    or name == "channel"
+    or name == "mutex"
+    or name == "atomic_int"
+    or name == "some"
+    or name == "none"
+    or name == "ok"
+    or name == "err";
 }
 
 fn lower_call(st, e) {
@@ -1539,33 +2579,78 @@ fn lower_if_stmt(st, s) {
 // A while whose condition needs a prelude becomes while (true) { prelude;
 // if (not cond) { break } body }.
 fn lower_while_stmt(st, s) {
+    let sp = s[3];
+    let lbl = null;
+    if s.len() > 4 {
+        lbl = s[4];
+    }
+    let out = [];
+    let flag = null;
+    if lbl != null {
+        flag = fresh(st);
+        out.push(let_stmt_n(flag, n_int(0, sp), sp));
+    }
+    let props = lo_collect_ancestor_props(s[2][1]);
     let pair = lower_expr(st, s[1]);
     let pre = pair[1];
     let cond = pair[0];
+    let entry = null;
+    if lbl != null {
+        entry = [lbl, flag];
+    }
+    LO_LABEL_STACK.push(entry);
+    let body = lower_block(st, s[2]);
+    LO_LABEL_STACK.pop();
     if pre.len() == 0 {
-        return [n_while(cond, lower_block(st, s[2]), s[3])];
+        out.push(n_while(cond, body, sp));
+        lo_emit_label_props(out, props, sp);
+        return out;
     }
     let stmts = [];
     for x in pre {
         stmts.push(x);
     }
-    stmts.push(n_if(n_unary("Not", cond, s[3]),
-        n_block([n_break(s[3])], s[3]), [], null, s[3]));
-    let body = lower_block(st, s[2]);
+    stmts.push(
+        n_if(
+            n_unary("Not", cond, sp),
+            n_block([n_break(sp)], sp),
+            [],
+            null,
+            sp
+        )
+    );
     for x in body[1] {
         stmts.push(x);
     }
-    return [n_while(n_bool(true, s[3]), n_block(stmts, body[2]), s[3])];
+    out.push(n_while(n_bool(true, sp), n_block(stmts, body[2]), sp));
+    lo_emit_label_props(out, props, sp);
+    return out;
 }
 
 // `for (k, v) in m`: maps iterate keys with a `let v = m[k]` body; lists
 // iterate a positional counter. The type_of dispatch keeps both shapes.
 fn lower_for_in(st, s) {
+    let sp = s[5];
+    let lbl = null;
+    if s.len() > 6 {
+        lbl = s[6];
+    }
     let pair = lower_expr(st, s[3]);
     let pre = pair[1];
     let iter = pair[0];
+    let flag = null;
+    if lbl != null {
+        flag = fresh(st);
+        pre.push(let_stmt_n(flag, n_int(0, sp), sp));
+    }
+    let props = lo_collect_ancestor_props(s[4][1]);
+    let entry = null;
+    if lbl != null {
+        entry = [lbl, flag];
+    }
+    LO_LABEL_STACK.push(entry);
     let body = lower_block(st, s[4]);
-    let sp = s[5];
+    LO_LABEL_STACK.pop();
     let var = s[1];
     if var == "_" {
         var = fresh(st);
@@ -1584,56 +2669,111 @@ fn lower_for_in(st, s) {
         for x in body[1] {
             body_map_stmts.push(x);
         }
-        body_map_stmts.insert(0, n_let("private", v2, null,
-            n_index(n_ident(src, sp), n_ident(var, sp), sp), sp));
-        let for_map = n_for_in(var, null, n_ident(src, sp), n_block(body_map_stmts, body[2]), sp);
+        body_map_stmts.insert(
+            0,
+            n_let(
+                "private",
+                v2,
+                null,
+                n_index(n_ident(src, sp), n_ident(var, sp), sp),
+                sp
+            )
+        );
+        let for_map = n_for_in(
+            var,
+            null,
+            n_ident(src, sp),
+            n_block(body_map_stmts, body[2]),
+            sp
+        );
 
         let body_seq_stmts = [];
         for x in body[1] {
             body_seq_stmts.push(x);
         }
-        body_seq_stmts.insert(0, set_local(idx,
-            n_binary("Add", n_ident(idx, sp), n_int(1, sp), sp), sp));
+        body_seq_stmts.insert(
+            0,
+            set_local(
+                idx,
+                n_binary("Add", n_ident(idx, sp), n_int(1, sp), sp),
+                sp
+            )
+        );
         body_seq_stmts.insert(0, let_stmt_n(v2, n_ident(item, sp), sp));
         body_seq_stmts.insert(0, let_stmt_n(var, n_ident(idx, sp), sp));
-        let for_seq = n_for_in(item, null, n_ident(src, sp), n_block(body_seq_stmts, body[2]), sp);
+        let for_seq = n_for_in(
+            item,
+            null,
+            n_ident(src, sp),
+            n_block(body_seq_stmts, body[2]),
+            sp
+        );
 
         let type_call = n_call(n_ident("type_of", sp), [n_ident(src, sp)], sp);
         let is_map_type = n_binary("Eq", type_call, n_str("map", sp), sp);
-        let not_gen = n_unary("Not", n_method("has", n_ident(src, sp), [n_str("__spid3r_gen", sp)], sp), sp);
+        let not_gen = n_unary(
+            "Not",
+            n_method("has", n_ident(src, sp), [n_str("__spid3r_gen", sp)], sp),
+            sp
+        );
         let is_map = n_logical("And", is_map_type, not_gen, sp);
         let type_call2 = n_call(n_ident("type_of", sp), [n_ident(src, sp)], sp);
         let is_hash_table = n_binary("Eq", type_call2, n_str("hash_table", sp), sp);
         let cond = n_logical("Or", is_map, is_hash_table, sp);
 
-        pre.push(n_if(cond,
-            n_block([for_map], sp), [],
-            n_block([let_stmt_n(idx, n_int(0, sp), sp), for_seq], sp), sp));
+        pre.push(
+            n_if(
+                cond,
+                n_block([for_map], sp),
+                [],
+                n_block([let_stmt_n(idx, n_int(0, sp), sp), for_seq], sp),
+                sp
+            )
+        );
+        lo_emit_label_props(pre, props, sp);
         return pre;
     }
     pre.push(n_for_in(var, null, iter, body, sp));
+    lo_emit_label_props(pre, props, sp);
     return pre;
 }
 
 // `for let i = …; cond; post { body }` — with preludes this becomes the
 // equivalent while (true) loop.
 fn lower_for_c(st, s) {
+    let sp = s[5];
+    let lbl = null;
+    if s.len() > 6 {
+        lbl = s[6];
+    }
     let init_stmts = lower_stmt(st, s[1]);
+    let out = [];
+    for x in init_stmts {
+        out.push(x);
+    }
+    let flag = null;
+    if lbl != null {
+        flag = fresh(st);
+        out.push(let_stmt_n(flag, n_int(0, sp), sp));
+    }
+    let props = lo_collect_ancestor_props(s[4][1]);
     let cpair = lower_expr(st, s[2]);
     let cond = cpair[0];
     let cond_pre = cpair[1];
     let ppair = lower_expr(st, s[3]);
     let post = ppair[0];
     let post_pre = ppair[1];
+    let entry = null;
+    if lbl != null {
+        entry = [lbl, flag];
+    }
+    LO_LABEL_STACK.push(entry);
     let lowered_body = lower_block(st, s[4]);
-    let sp = s[5];
+    LO_LABEL_STACK.pop();
 
     if cond_pre.len() == 0 and post_pre.len() == 0 {
-        let out = [];
-        for x in init_stmts {
-            out.push(x);
-        }
         out.push(n_for_c(n_block_stmt(n_block([], sp)), cond, post, lowered_body, sp));
+        lo_emit_label_props(out, props, sp);
         return out;
     }
 
@@ -1641,8 +2781,15 @@ fn lower_for_c(st, s) {
     for x in cond_pre {
         loop_body.push(x);
     }
-    loop_body.push(n_if(n_unary("Not", cond, sp),
-        n_block([n_break(sp)], sp), [], null, sp));
+    loop_body.push(
+        n_if(
+            n_unary("Not", cond, sp),
+            n_block([n_break(sp)], sp),
+            [],
+            null,
+            sp
+        )
+    );
     for x in lowered_body[1] {
         loop_body.push(x);
     }
@@ -1651,11 +2798,8 @@ fn lower_for_c(st, s) {
     }
     loop_body.push(n_expr_stmt(post));
 
-    let out = [];
-    for x in init_stmts {
-        out.push(x);
-    }
     out.push(n_while(n_bool(true, sp), n_block(loop_body, lowered_body[2]), sp));
+    lo_emit_label_props(out, props, sp);
     return out;
 }
 
@@ -1729,19 +2873,53 @@ fn replace_yields(stmts) {
         } else if tag == "If" {
             let elifs = [];
             for e in s[3] {
-                elifs.push(["Elif", e[1], n_block(replace_yields(e[2][1]), e[2][2])]);
+                elifs.push(
+                    ["Elif",
+                    e[1],
+                    n_block(replace_yields(e[2][1]), e[2][2])]
+                );
             }
             let els = null;
             if s[4] != null {
                 els = n_block(replace_yields(s[4][1]), s[4][2]);
             }
-            out.push(n_if(s[1], n_block(replace_yields(s[2][1]), s[2][2]), elifs, els, s[5]));
+            out.push(
+                n_if(
+                    s[1],
+                    n_block(replace_yields(s[2][1]), s[2][2]),
+                    elifs,
+                    els,
+                    s[5]
+                )
+            );
         } else if tag == "While" {
-            out.push(n_while(s[1], n_block(replace_yields(s[2][1]), s[2][2]), s[3]));
+            out.push(
+                n_while(
+                    s[1],
+                    n_block(replace_yields(s[2][1]), s[2][2]),
+                    s[3]
+                )
+            );
         } else if tag == "ForIn" {
-            out.push(n_for_in(s[1], s[2], s[3], n_block(replace_yields(s[4][1]), s[4][2]), s[5]));
+            out.push(
+                n_for_in(
+                    s[1],
+                    s[2],
+                    s[3],
+                    n_block(replace_yields(s[4][1]), s[4][2]),
+                    s[5]
+                )
+            );
         } else if tag == "ForC" {
-            out.push(n_for_c(s[1], s[2], s[3], n_block(replace_yields(s[4][1]), s[4][2]), s[5]));
+            out.push(
+                n_for_c(
+                    s[1],
+                    s[2],
+                    s[3],
+                    n_block(replace_yields(s[4][1]), s[4][2]),
+                    s[5]
+                )
+            );
         } else if tag == "BlockStmt" {
             out.push(n_block_stmt(n_block(replace_yields(s[1][1]), s[1][2])));
         } else {
@@ -1786,6 +2964,21 @@ fn lo_stmts_mention_ident(stmts, target) {
                 if n == target {
                     return false;
                 }
+            }
+        } else if tag == "LetPat" {
+            if lo_expr_mentions_ident(s[3], target) {
+                return true;
+            }
+            let pnames = [];
+            lo_collect_pat_user_names(s[2], pnames);
+            for n in pnames {
+                if n == target {
+                    return false;
+                }
+            }
+        } else if tag == "Defer" {
+            if lo_stmts_mention_ident([s[1]], target) {
+                return true;
             }
         } else if tag == "ExprStmt" or tag == "Throw" or tag == "Yield" {
             if lo_expr_mentions_ident(s[1], target) {
@@ -1919,6 +3112,15 @@ fn lo_expr_mentions_ident(e, target) {
     }
     if tag == "IfE" {
         return lo_expr_mentions_ident(e[1], target) or lo_stmts_mention_ident(e[2][1], target) or lo_stmts_mention_ident(e[3][1], target);
+    }
+    if tag == "TryExpr" {
+        if lo_expr_mentions_ident(e[1], target) {
+            return true;
+        }
+        if e[2] == target {
+            return false;
+        }
+        return lo_expr_mentions_ident(e[3], target);
     }
     if tag == "Match" {
         if lo_expr_mentions_ident(e[1], target) {

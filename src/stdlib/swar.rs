@@ -54,6 +54,73 @@ pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
     None
 }
 
+/// Find the first byte offset of `needle` inside `haystack` using a two-byte
+/// SWAR prefilter on 8-byte chunks (safe Rust, zero allocations).
+#[inline]
+pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if nlen == 1 {
+        return find_byte(haystack, needle[0]);
+    }
+    let hlen = haystack.len();
+    if nlen > hlen {
+        return None;
+    }
+    let first = needle[0];
+    let last = needle[nlen - 1];
+    let first_mask = splat(first);
+    let last_mask = splat(last);
+    let mid_needle = &needle[1..nlen - 1];
+    let limit = hlen - nlen + 1;
+    let mut i = 0usize;
+    while i + 8 <= limit {
+        let wf = u64::from_le_bytes([
+            haystack[i],
+            haystack[i + 1],
+            haystack[i + 2],
+            haystack[i + 3],
+            haystack[i + 4],
+            haystack[i + 5],
+            haystack[i + 6],
+            haystack[i + 7],
+        ]);
+        let j = i + nlen - 1;
+        let wl = u64::from_le_bytes([
+            haystack[j],
+            haystack[j + 1],
+            haystack[j + 2],
+            haystack[j + 3],
+            haystack[j + 4],
+            haystack[j + 5],
+            haystack[j + 6],
+            haystack[j + 7],
+        ]);
+        let mut m = has_zero_byte(wf ^ first_mask) & has_zero_byte(wl ^ last_mask);
+        while m != 0 {
+            let off = (m.trailing_zeros() >> 3) as usize;
+            let pos = i + off;
+            if &haystack[pos + 1..pos + nlen - 1] == mid_needle {
+                return Some(pos);
+            }
+            m &= m - 1;
+        }
+        i += 8;
+    }
+    while i < limit {
+        if haystack[i] == first
+            && haystack[i + nlen - 1] == last
+            && &haystack[i + 1..i + nlen - 1] == mid_needle
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Find the first `"` (`0x22`) or `\` (`0x5C`) in JSON string content.
 #[cfg(test)]
 #[inline]
@@ -218,5 +285,47 @@ mod tests {
         ];
         assert_eq!(find_json_escape_needed(&mixed), Some(1));
         assert_eq!(find_json_string_end(&mixed), Some(2));
+    }
+
+    #[test]
+    fn swar_find_subslice_matches_naive() {
+        let corpus: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"aa",
+            b"hello world",
+            b"aaaaabaaaaac",
+            b"0123456789abcdefghijklmnopqrstuvwxyz0123456789",
+            "prefix_🦀_middle_é_suffix_🦀!".as_bytes(),
+        ];
+        let needles: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"z",
+            b"aa",
+            b"ab",
+            b"world",
+            b"aab",
+            b"ac",
+            b"xyz",
+            b"6789",
+            b"missing_needle",
+            "🦀".as_bytes(),
+            "é_suffix".as_bytes(),
+        ];
+        for hay in corpus {
+            for needle in needles {
+                let expected = if needle.is_empty() {
+                    Some(0)
+                } else {
+                    hay.windows(needle.len()).position(|w| w == *needle)
+                };
+                assert_eq!(
+                    find_subslice(hay, needle),
+                    expected,
+                    "hay={hay:?} needle={needle:?}"
+                );
+            }
+        }
     }
 }

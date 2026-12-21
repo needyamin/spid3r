@@ -30,7 +30,7 @@ fn joined() {
 
 public fn tokens_json(file, toks) {
     let out = [
-        "{\"file\":" + jstr(file) + ",\"count\":" + string(toks.len()) + ",\"tokens\":["
+    "{\"file\":" + jstr(file) + ",\"count\":" + string(toks.len()) + ",\"tokens\":["
     ];
     let k_names = KIND_NAMES;
     let kn_len = k_names.len();
@@ -54,7 +54,7 @@ public fn tokens_json(file, toks) {
         let kind = t[0];
         if i == 0 {
             let name = k_names[kind];
-            if kind == K_IDENT or kind == K_KW {
+            if kind == K_IDENT or kind == K_KW or kind == K_LABEL {
                 chunk = "{\"kind\":\"" + name + "\",\"value\":\"" + t[1] + "\",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
             } else if kind == K_INT {
                 chunk = "{\"kind\":\"" + name + "\",\"value\":" + string(t[1]) + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
@@ -66,10 +66,14 @@ public fn tokens_json(file, toks) {
                 OUT = [];
                 pieces_json(t[1]);
                 chunk = "{\"kind\":\"" + name + "\",\"pieces\":" + OUT.join("") + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+            } else if kind == K_HTML {
+                OUT = [];
+                html_pieces_json(t[1]);
+                chunk = "{\"kind\":\"" + name + "\",\"pieces\":" + OUT.join("") + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
             } else {
                 chunk = "{\"kind\":\"" + name + "\",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
             }
-        } else if kind == K_IDENT or kind == K_KW {
+        } else if kind == K_IDENT or kind == K_KW or kind == K_LABEL {
             chunk = chunk + k_val_str[kind] + t[1] + "\",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
         } else if kind == K_INT {
             chunk = chunk + k_val_raw[kind] + string(t[1]) + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
@@ -80,6 +84,10 @@ public fn tokens_json(file, toks) {
         } else if kind == K_INTERP {
             OUT = [];
             pieces_json(t[1]);
+            chunk = chunk + ",{\"kind\":\"" + k_names[kind] + "\",\"pieces\":" + OUT.join("") + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+        } else if kind == K_HTML {
+            OUT = [];
+            html_pieces_json(t[1]);
             chunk = chunk + ",{\"kind\":\"" + k_names[kind] + "\",\"pieces\":" + OUT.join("") + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
         } else {
             chunk = chunk + k_open[kind] + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
@@ -129,7 +137,7 @@ public fn emit_tokens_json(file, toks) {
         let piece = "";
         if i == 0 {
             let name = k_names[kind];
-            if kind == K_IDENT or kind == K_KW {
+            if kind == K_IDENT or kind == K_KW or kind == K_LABEL {
                 piece = "{\"kind\":\"" + name + "\",\"value\":\"" + t[1] + "\",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
             } else if kind == K_INT {
                 piece = "{\"kind\":\"" + name + "\",\"value\":" + string(t[1]) + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
@@ -141,10 +149,14 @@ public fn emit_tokens_json(file, toks) {
                 OUT = [];
                 pieces_json(t[1]);
                 piece = "{\"kind\":\"" + name + "\",\"pieces\":" + OUT.join("") + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+            } else if kind == K_HTML {
+                OUT = [];
+                html_pieces_json(t[1]);
+                piece = "{\"kind\":\"" + name + "\",\"pieces\":" + OUT.join("") + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
             } else {
                 piece = "{\"kind\":\"" + name + "\",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
             }
-        } else if kind == K_IDENT or kind == K_KW {
+        } else if kind == K_IDENT or kind == K_KW or kind == K_LABEL {
             piece = k_val_str[kind] + t[1] + "\",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
         } else if kind == K_INT {
             piece = k_val_raw[kind] + string(t[1]) + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
@@ -155,6 +167,10 @@ public fn emit_tokens_json(file, toks) {
         } else if kind == K_INTERP {
             OUT = [];
             pieces_json(t[1]);
+            piece = ",{\"kind\":\"" + k_names[kind] + "\",\"pieces\":" + OUT.join("") + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
+        } else if kind == K_HTML {
+            OUT = [];
+            html_pieces_json(t[1]);
             piece = ",{\"kind\":\"" + k_names[kind] + "\",\"pieces\":" + OUT.join("") + ",\"line\":" + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
         } else {
             piece = k_open[kind] + string(t[2]) + ",\"col\":" + string(t[3]) + ",\"len\":" + string(t[4]) + "}";
@@ -203,6 +219,54 @@ fn pieces_json(pieces) {
             emit("{\"hole\":");
             emit(jstr(p[1]));
             emit("}");
+        }
+        i += 1;
+    }
+    emit("]");
+}
+
+fn html_pieces_json(pieces) {
+    emit("[");
+    let n = pieces.len();
+    let i = 0;
+    while i < n {
+        if i > 0 {
+            emit(",");
+        }
+        let p = pieces[i];
+        let tag = p[0];
+        if tag == "lit" {
+            emit("{\"lit\":");
+            emit(jstr(p[1]));
+            emit("}");
+        } else if tag == "esc" {
+            emit("{\"esc\":");
+            emit(jstr(p[1]));
+            emit("}");
+        } else if tag == "raw" {
+            emit("{\"raw\":");
+            emit(jstr(p[1]));
+            emit("}");
+        } else if tag == "if" {
+            emit("{\"if\":");
+            emit(jstr(p[1]));
+            emit("}");
+        } else if tag == "elif" {
+            emit("{\"elif\":");
+            emit(jstr(p[1]));
+            emit("}");
+        } else if tag == "else" {
+            emit("{\"else\":true}");
+        } else if tag == "endif" {
+            emit("{\"endif\":true}");
+        } else if tag == "for" {
+            emit("{\"for\":[");
+            emit(jstr(p[1]));
+            emit(",");
+            emit(jstr(p[2]));
+            emit("]}");
+        } else {
+            emit("{\"endfor\":true}");
         }
         i += 1;
     }

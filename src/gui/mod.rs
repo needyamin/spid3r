@@ -472,6 +472,16 @@ pub fn cmd_gui(args: &[String]) -> Result<i32, Diagnostic> {
             display: &str,
         ) -> Result<Program, Diagnostic> {
             let program: Program = parser::parse_file(src, file_id)?;
+            let has_main = program
+                .stmts
+                .iter()
+                .any(|s| matches!(s, crate::ast::Stmt::Fn(f) if f.name.as_deref() == Some("main")));
+            if !has_main {
+                return Err(Diagnostic::new(
+                    Phase::Semantic,
+                    "a GUI program needs fn main()",
+                ));
+            }
             let warnings = semantic::check_file_with_warnings(&program, true, display)?;
             for w in &warnings {
                 if w.message.contains("explicit call to 'main'") {

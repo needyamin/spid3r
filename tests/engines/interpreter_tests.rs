@@ -279,13 +279,14 @@ fn const_cannot_be_reassigned() {
 }
 
 #[test]
-fn main_is_required_for_programs() {
-    expect_err(
-        r#"
+fn main_is_optional_for_programs() {
+    // Phase 5 (p5-1) lifted the `fn main` requirement for entry scripts:
+    // a top-level program without `fn main` executes cleanly and exits 0.
+    let code = run(r#"
         fn helper() { return 1; }
-    "#,
-        "fn main",
-    );
+    "#)
+    .expect("main-less script should succeed since Phase 5");
+    assert_eq!(code, 0);
 }
 
 #[test]

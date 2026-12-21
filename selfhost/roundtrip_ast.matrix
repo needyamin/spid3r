@@ -96,7 +96,11 @@ fn from_json_node(m) {
             let n = raw.len();
             let i = 0;
             while i < n {
-                elifs.push(["Elif", from_json_node(raw[i]["cond"]), block_n(raw[i]["body"])]);
+                elifs.push(
+                    ["Elif",
+                    from_json_node(raw[i]["cond"]),
+                    block_n(raw[i]["body"])]
+                );
                 i += 1;
             }
             return ["If", from_json_node(m["cond"]), block_n(m["then"]), elifs, block_opt(m["els"]), spj(m)];
@@ -115,6 +119,9 @@ fn from_json_node(m) {
     if tag == "Match" {
         return ["Match", from_json_node(m["scrutinee"]), node_list(m["arms"]), spj(m)];
     }
+    if tag == "TryExpr" {
+        return ["TryExpr", from_json_node(m["expr"]), m["catch_var"], from_json_node(m["fallback"]), spj(m)];
+    }
     if tag == "MatchArm" {
         return ["MatchArm", pattern(m["pattern"]), expr_opt(m["guard"]), block_n(m["body"]), spj(m)];
     }
@@ -123,8 +130,8 @@ fn from_json_node(m) {
     }
     if tag == "FnProto" {
         return ["FnProto", m["vis"], m["is_async"], m["is_extern"], m["name"],
-            node_list(m["params"]), type_opt(m["ret"]), str_list(m["type_params"]),
-            block_n(m["body"]), spj(m)];
+        node_list(m["params"]), type_opt(m["ret"]), str_list(m["type_params"]),
+        block_n(m["body"]), spj(m)];
     }
     if tag == "Param" {
         return ["Param", m["name"], type_opt(m["ty"]), expr_opt(m["default"]), spj(m)];
@@ -160,6 +167,45 @@ fn from_json_node(m) {
     }
     if tag == "Literal" {
         return ["PatLit", from_json_node(m["expr"]), spj(m)];
+    }
+    if tag == "ListPat" {
+        let elems = [];
+        let raw = m["elems"];
+        let n = raw.len();
+        let i = 0;
+        while i < n {
+            elems.push(from_json_node(raw[i]));
+            i += 1;
+        }
+        return ["PatList", elems, m["rest"], spj(m)];
+    }
+    if tag == "MapPat" {
+        let entries = [];
+        let raw = m["entries"];
+        let n = raw.len();
+        let i = 0;
+        while i < n {
+            entries.push([raw[i]["key"], from_json_node(raw[i]["pattern"])]);
+            i += 1;
+        }
+        return ["PatMap", entries, spj(m)];
+    }
+    if tag == "OrPat" {
+        let alts = [];
+        let raw = m["alts"];
+        let n = raw.len();
+        let i = 0;
+        while i < n {
+            alts.push(from_json_node(raw[i]));
+            i += 1;
+        }
+        return ["PatOr", alts, spj(m)];
+    }
+    if tag == "RangePat" {
+        return ["PatRange", from_json_node(m["lo"]), from_json_node(m["hi"]), spj(m)];
+    }
+    if tag == "AtPat" {
+        return ["PatAt", m["name"], from_json_node(m["pattern"]), spj(m)];
     }
     return ["UNKNOWN", tag];
 }
@@ -253,8 +299,12 @@ fn stmt_from_json(m) {
             i += 1;
         }
         let abstracts = m["abstracts"];
-        return ["Class", m["vis"], m["name"], m["is_abstract"], abstracts, m["parent"],
-            m["interfaces"], m["type_params"], fields, methods, spj(m)];
+        let cnode = ["Class", m["vis"], m["name"], m["is_abstract"], abstracts, m["parent"],
+        m["interfaces"], m["type_params"], fields, methods, spj(m)];
+        if m.has("derives") and m["derives"].len() > 0 {
+            cnode.push(str_list(m["derives"]));
+        }
+        return cnode;
     }
     if tag == "Interface" {
         let methods = [];
@@ -263,7 +313,13 @@ fn stmt_from_json(m) {
         let i = 0;
         while i < n {
             let x = raw[i];
-            methods.push(["IMethod", x["name"], node_list(x["params"]), type_opt(x["ret"]), spj(x)]);
+            methods.push(
+                ["IMethod",
+                x["name"],
+                node_list(x["params"]),
+                type_opt(x["ret"]),
+                spj(x)]
+            );
             i += 1;
         }
         let defaults = [];
@@ -276,8 +332,15 @@ fn stmt_from_json(m) {
         }
         return ["Interface", m["vis"], m["name"], methods, defaults, spj(m)];
     }
+    if tag == "TypeAlias" {
+        return ["TypeAlias", m["vis"], m["name"], str_list(m["type_params"]), from_json_node(m["target"]), spj(m)];
+    }
     if tag == "Enum" {
-        return ["Enum", m["vis"], m["name"], node_list(m["variants"]), spj(m)];
+        let enode = ["Enum", m["vis"], m["name"], node_list(m["variants"]), spj(m)];
+        if m.has("derives") and m["derives"].len() > 0 {
+            enode.push(str_list(m["derives"]));
+        }
+        return enode;
     }
     if tag == "Let" {
         return ["Let", m["vis"], m["name"], type_opt(m["ty"]), expr_opt(m["value"]), spj(m)];
@@ -288,34 +351,64 @@ fn stmt_from_json(m) {
     if tag == "LetTuple" {
         return ["LetTuple", m["vis"], m["names"], from_json_node(m["value"]), spj(m)];
     }
+    if tag == "LetPat" {
+        return ["LetPat", m["vis"], from_json_node(m["pattern"]), from_json_node(m["value"]), spj(m)];
+    }
+    if tag == "Defer" {
+        return ["Defer", stmt_from_json(m["body"]), spj(m)];
+    }
     if tag == "If" {
         let elifs = [];
         let raw = m["elifs"];
         let n = raw.len();
         let i = 0;
         while i < n {
-            elifs.push(["Elif", from_json_node(raw[i]["cond"]), block_n(raw[i]["body"])]);
+            elifs.push(
+                ["Elif",
+                from_json_node(raw[i]["cond"]),
+                block_n(raw[i]["body"])]
+            );
             i += 1;
         }
         return ["If", from_json_node(m["cond"]), block_n(m["then"]), elifs, block_opt(m["els"]), spj(m)];
     }
     if tag == "While" {
-        return ["While", from_json_node(m["cond"]), block_n(m["body"]), spj(m)];
+        let w = ["While", from_json_node(m["cond"]), block_n(m["body"]), spj(m)];
+        if m.has("label") and m["label"] != null {
+            w.push(m["label"]);
+        }
+        return w;
     }
     if tag == "ForIn" {
-        return ["ForIn", m["var"], m["var2"], from_json_node(m["iter"]), block_n(m["body"]), spj(m)];
+        let fi = ["ForIn", m["var"], m["var2"], from_json_node(m["iter"]), block_n(m["body"]), spj(m)];
+        if m.has("label") and m["label"] != null {
+            fi.push(m["label"]);
+        }
+        return fi;
     }
     if tag == "ForC" {
-        return ["ForC", stmt_from_json(m["init"]), from_json_node(m["cond"]), from_json_node(m["post"]), block_n(m["body"]), spj(m)];
+        let fc = ["ForC", stmt_from_json(m["init"]), from_json_node(m["cond"]), from_json_node(m["post"]), block_n(m["body"]), spj(m)];
+        if m.has("label") and m["label"] != null {
+            fc.push(m["label"]);
+        }
+        return fc;
     }
     if tag == "Return" {
         return ["Return", expr_opt(m["value"]), spj(m)];
     }
     if tag == "Break" {
-        return ["Break", spj(m)];
+        let b = ["Break", spj(m)];
+        if m.has("label") and m["label"] != null {
+            b.push(m["label"]);
+        }
+        return b;
     }
     if tag == "Continue" {
-        return ["Continue", spj(m)];
+        let cn = ["Continue", spj(m)];
+        if m.has("label") and m["label"] != null {
+            cn.push(m["label"]);
+        }
+        return cn;
     }
     if tag == "Block" {
         let inner = block_n(m["block"]);
@@ -346,8 +439,8 @@ fn stmt_from_json(m) {
 
 fn fnproto(m) {
     return ["FnProto", m["vis"], m["is_async"], m["is_extern"], m["name"],
-        node_list(m["params"]), type_opt(m["ret"]), str_list(m["type_params"]),
-        block_n(m["body"]), spj(m)];
+    node_list(m["params"]), type_opt(m["ret"]), str_list(m["type_params"]),
+    block_n(m["body"]), spj(m)];
 }
 
 fn main() {

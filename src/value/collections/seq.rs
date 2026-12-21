@@ -1207,6 +1207,24 @@ impl VecData {
                 };
                 Ok(Value::List(new_ref(sliced)))
             }
+            "__slice" => {
+                want(name, args, 2)?;
+                let len = self.len();
+                let a = resolve_opt_slice_bound(&args[0], len, 0, "slice")?;
+                let b = resolve_opt_slice_bound(&args[1], len, len, "slice")?;
+                if a >= b {
+                    return Ok(Value::List(new_ref(VecData::new())));
+                }
+                let sliced = match &self.storage {
+                    VecStorage::Empty => VecData::new(),
+                    VecStorage::Int(v) => VecData::from_i64(v[a..b].to_vec()),
+                    VecStorage::Float(v) => VecData::from_f64(v[a..b].to_vec()),
+                    VecStorage::Any(v) => {
+                        VecData::from_items(v[a..b].iter().map(deep_clone).collect())
+                    }
+                };
+                Ok(Value::List(new_ref(sliced)))
+            }
             "join" => {
                 want(name, args, 1)?;
                 let sep = want_str(&args[0], "list.join")?;
@@ -1610,6 +1628,18 @@ pub fn vec_detached(
             };
             if a > b || b > items.len() {
                 return Err(format!("slice range {}..{} out of bounds", a, b));
+            }
+            Ok(Value::List(new_ref(VecData::from_items(
+                items[a..b].iter().map(deep_clone).collect(),
+            ))))
+        }
+        "__slice" => {
+            want(name, args, 2)?;
+            let len = items.len();
+            let a = resolve_opt_slice_bound(&args[0], len, 0, "slice")?;
+            let b = resolve_opt_slice_bound(&args[1], len, len, "slice")?;
+            if a >= b {
+                return Ok(Value::List(new_ref(VecData::new())));
             }
             Ok(Value::List(new_ref(VecData::from_items(
                 items[a..b].iter().map(deep_clone).collect(),
@@ -2547,6 +2577,7 @@ pub struct MapShape {
     pub keys: Box<[super::KeyStr]>,
     pub hashes: Box<[u64]>,
     pub small_tags: [u8; SMALL_MAP_MAX],
+    first_transition: std::sync::OnceLock<(super::KeyStr, u64, Arc<MapShape>)>,
     transitions: std::sync::Mutex<Vec<(super::KeyStr, Arc<MapShape>)>>,
 }
 
@@ -2576,6 +2607,11 @@ impl MapShape {
         if cur_len >= SMALL_MAP_MAX {
             return None;
         }
+        if let Some((ref fk, fh, ref next)) = self.first_transition.get() {
+            if *fh == hash && fk.eq_bytes(key.as_bytes()) {
+                return Some(Arc::clone(next));
+            }
+        }
         let mut trans = self.transitions.lock().unwrap_or_else(|e| e.into_inner());
         for (k, next) in trans.iter() {
             if k.as_bytes() == key.as_bytes() {
@@ -2599,8 +2635,14 @@ impl MapShape {
             keys: keys.into_boxed_slice(),
             hashes: hashes.into_boxed_slice(),
             small_tags,
+            first_transition: std::sync::OnceLock::new(),
             transitions: std::sync::Mutex::new(Vec::new()),
         });
+        if trans.is_empty() {
+            let _ = self
+                .first_transition
+                .set((key.clone(), hash, Arc::clone(&next)));
+        }
         trans.push((key, Arc::clone(&next)));
         Some(next)
     }
@@ -2627,6 +2669,7 @@ pub fn root_map_shape() -> Arc<MapShape> {
                 keys: Box::default(),
                 hashes: Box::default(),
                 small_tags: [0; SMALL_MAP_MAX],
+                first_transition: std::sync::OnceLock::new(),
                 transitions: std::sync::Mutex::new(Vec::new()),
             })
         })
@@ -2639,6 +2682,7 @@ pub fn root_map_shape() -> Arc<MapShape> {
 pub struct GeneralMapStorage {
     pub entries: Vec<(super::MapKey, Value)>,
     small_tags: [u8; SMALL_MAP_MAX],
+    small_hashes: [u64; SMALL_MAP_MAX],
     slots: Vec<(u32, u32)>,
 }
 
@@ -2647,11 +2691,14 @@ impl GeneralMapStorage {
         let mut g = GeneralMapStorage {
             entries,
             small_tags: [0; SMALL_MAP_MAX],
+            small_hashes: [0; SMALL_MAP_MAX],
             slots: Vec::new(),
         };
         if g.entries.len() <= SMALL_MAP_MAX {
             for (i, (k, _)) in g.entries.iter().enumerate() {
-                g.small_tags[i] = map_tag(super::fx_hash_map_key(k));
+                let h = super::fx_hash_map_key(k);
+                g.small_hashes[i] = h;
+                g.small_tags[i] = map_tag(h);
             }
         } else {
             g.rebuild_slots();
@@ -2660,6 +2707,9 @@ impl GeneralMapStorage {
     }
 
     fn from_shape_and_values(shape: &MapShape, values: Vec<Value>) -> Self {
+        let mut small_hashes = [0u64; SMALL_MAP_MAX];
+        let n = shape.hashes.len().min(SMALL_MAP_MAX);
+        small_hashes[..n].copy_from_slice(&shape.hashes[..n]);
         let entries: Vec<(super::MapKey, Value)> = shape
             .keys
             .iter()
@@ -2670,6 +2720,7 @@ impl GeneralMapStorage {
         GeneralMapStorage {
             entries,
             small_tags: shape.small_tags,
+            small_hashes,
             slots: Vec::new(),
         }
     }
@@ -2771,12 +2822,10 @@ impl GeneralMapStorage {
     fn get_str_bytes_with_hash(&self, s: &[u8], h: u64) -> Option<&Value> {
         if self.slots.is_empty() {
             let n = self.entries.len().min(SMALL_MAP_MAX);
-            let idx = swar_find_str_bytes_rev(
-                &self.small_tags,
-                n,
-                map_tag(h),
-                |i| matches!(&self.entries[i].0, super::MapKey::Str(k) if k.eq_bytes(s)),
-            )?;
+            let idx = swar_find_str_bytes_rev(&self.small_tags, n, map_tag(h), |i| {
+                self.small_hashes[i] == h
+                    && matches!(&self.entries[i].0, super::MapKey::Str(k) if k.eq_bytes(s))
+            })?;
             return Some(&self.entries[idx].1);
         }
         let h32 = (h >> 32) as u32;
@@ -2917,6 +2966,7 @@ impl GeneralMapStorage {
             self.entries.push((super::MapKey::Str(ks), val));
             if idx < SMALL_MAP_MAX {
                 self.small_tags[idx] = tag;
+                self.small_hashes[idx] = h;
             } else if let Err(e) = self.try_rebuild_slots() {
                 self.entries.pop();
                 return Err(e);
@@ -2960,12 +3010,19 @@ impl GeneralMapStorage {
 
     fn try_set_key(&mut self, k: super::MapKey, val: Value) -> Result<(), String> {
         let h = super::fx_hash_map_key(&k);
+        let k = match k {
+            super::MapKey::Str(super::KeyStr::Thin(ref t)) if t.len() <= 64 => {
+                super::MapKey::Str(super::intern_key_from_thin(t, h))
+            }
+            other => other,
+        };
         let self_addr = self as *const _ as usize;
         crate::value::gc::insert_child_barrier(self_addr, &val);
         if self.slots.is_empty() {
             let tag = map_tag(h);
             for i in (0..self.entries.len()).rev() {
-                if self.small_tags[i] == tag && self.entries[i].0 == k {
+                if self.small_tags[i] == tag && self.small_hashes[i] == h && self.entries[i].0 == k
+                {
                     crate::value::gc::drop_child_barrier(&self.entries[i].1);
                     self.entries[i].1 = val;
                     return Ok(());
@@ -2978,6 +3035,7 @@ impl GeneralMapStorage {
             self.entries.push((k, val));
             if idx < SMALL_MAP_MAX {
                 self.small_tags[idx] = tag;
+                self.small_hashes[idx] = h;
             } else if let Err(e) = self.try_rebuild_slots() {
                 self.entries.pop();
                 return Err(e);
@@ -3016,12 +3074,19 @@ impl GeneralMapStorage {
 
     fn set_key(&mut self, k: super::MapKey, val: Value) {
         let h = super::fx_hash_map_key(&k);
+        let k = match k {
+            super::MapKey::Str(super::KeyStr::Thin(ref t)) if t.len() <= 64 => {
+                super::MapKey::Str(super::intern_key_from_thin(t, h))
+            }
+            other => other,
+        };
         let self_addr = self as *const _ as usize;
         crate::value::gc::insert_child_barrier(self_addr, &val);
         if self.slots.is_empty() {
             let tag = map_tag(h);
             for i in (0..self.entries.len()).rev() {
-                if self.small_tags[i] == tag && self.entries[i].0 == k {
+                if self.small_tags[i] == tag && self.small_hashes[i] == h && self.entries[i].0 == k
+                {
                     crate::value::gc::drop_child_barrier(&self.entries[i].1);
                     self.entries[i].1 = val;
                     return;
@@ -3031,6 +3096,7 @@ impl GeneralMapStorage {
             self.entries.push((k, val));
             if idx < SMALL_MAP_MAX {
                 self.small_tags[idx] = tag;
+                self.small_hashes[idx] = h;
             } else {
                 self.rebuild_slots();
             }
@@ -3066,11 +3132,14 @@ impl GeneralMapStorage {
         if self.slots.is_empty() {
             for j in i..self.entries.len() {
                 self.small_tags[j] = self.small_tags[j + 1];
+                self.small_hashes[j] = self.small_hashes[j + 1];
             }
         } else if self.entries.len() <= SMALL_MAP_MAX {
             self.slots.clear();
             for (j, (ek, _)) in self.entries.iter().enumerate() {
-                self.small_tags[j] = map_tag(super::fx_hash_map_key(ek));
+                let h = super::fx_hash_map_key(ek);
+                self.small_hashes[j] = h;
+                self.small_tags[j] = map_tag(h);
             }
         } else {
             self.rebuild_slots();
@@ -3252,7 +3321,7 @@ impl MapData {
             };
         }
         if entries.len() <= SMALL_MAP_MAX {
-            let mut key_hashes: Vec<(super::KeyStr, u64)> = Vec::with_capacity(entries.len());
+            let mut hashes = [0u64; SMALL_MAP_MAX];
             let mut all_unique_str = true;
             'check: for (i, (k, _)) in entries.iter().enumerate() {
                 let super::MapKey::Str(ref ks) = k else {
@@ -3260,18 +3329,41 @@ impl MapData {
                     break;
                 };
                 let h = super::fxhash::fx_hash_bytes(ks.as_bytes());
-                for prev in &key_hashes[..i] {
-                    if prev.1 == h && prev.0.as_bytes() == ks.as_bytes() {
-                        all_unique_str = false;
-                        break 'check;
+                for (j, prev_h) in hashes.iter().enumerate().take(i) {
+                    if *prev_h == h {
+                        if let super::MapKey::Str(ref pk) = entries[j].0 {
+                            if pk.as_bytes() == ks.as_bytes() {
+                                all_unique_str = false;
+                                break 'check;
+                            }
+                        }
                     }
                 }
-                key_hashes.push((ks.clone(), h));
+                hashes[i] = h;
             }
             if all_unique_str {
-                if let Some(shape) = MapShape::from_keys(&key_hashes) {
+                let mut cur = root_map_shape();
+                let mut ok = true;
+                for (i, (k, _)) in entries.iter().enumerate() {
+                    let super::MapKey::Str(ref ks) = k else {
+                        ok = false;
+                        break;
+                    };
+                    let key = match ks {
+                        super::KeyStr::Thin(ref t) if t.len() <= 64 => {
+                            super::intern_key_from_thin(t, hashes[i])
+                        }
+                        other => other.clone(),
+                    };
+                    let Some(next) = cur.transition(key, hashes[i]) else {
+                        ok = false;
+                        break;
+                    };
+                    cur = next;
+                }
+                if ok {
                     let values: Vec<Value> = entries.into_iter().map(|(_, v)| v).collect();
-                    return MapStorage::Shaped { shape, values };
+                    return MapStorage::Shaped { shape: cur, values };
                 }
             }
         }
@@ -3555,7 +3647,9 @@ impl MapData {
             if g.entries.len() <= SMALL_MAP_MAX {
                 g.slots.clear();
                 for (i, (k, _)) in g.entries.iter().enumerate() {
-                    g.small_tags[i] = map_tag(super::fx_hash_map_key(k));
+                    let h = super::fx_hash_map_key(k);
+                    g.small_hashes[i] = h;
+                    g.small_tags[i] = map_tag(h);
                 }
             } else {
                 g.rebuild_slots();
@@ -3608,8 +3702,11 @@ impl MapData {
                     values: Vec::new(),
                 },
             );
-            let small_tags = match old {
+            let (small_tags, small_hashes) = match old {
                 MapStorage::Shaped { shape, values } => {
+                    let mut sh = [0u64; SMALL_MAP_MAX];
+                    let n = shape.hashes.len().min(SMALL_MAP_MAX);
+                    sh[..n].copy_from_slice(&shape.hashes[..n]);
                     vec.extend(
                         shape
                             .keys
@@ -3618,7 +3715,7 @@ impl MapData {
                             .map(super::MapKey::Str)
                             .zip(values),
                     );
-                    shape.small_tags
+                    (shape.small_tags, sh)
                 }
                 MapStorage::General(g) => {
                     self.storage = MapStorage::General(g);
@@ -3631,6 +3728,7 @@ impl MapData {
             self.storage = MapStorage::General(Box::new(GeneralMapStorage {
                 entries: vec,
                 small_tags,
+                small_hashes,
                 slots: Vec::new(),
             }));
         } else if extra > 0 {
@@ -3689,7 +3787,7 @@ impl MapData {
                 let len = g.entries.len();
                 if len <= SMALL_MAP_MAX {
                     for i in 0..len {
-                        if g.small_tags[i] == tag {
+                        if g.small_tags[i] == tag && g.small_hashes[i] == h {
                             if let super::MapKey::Str(existing) = &g.entries[i].0 {
                                 if existing == &key {
                                     g.entries[i].1 = value;
@@ -3700,6 +3798,7 @@ impl MapData {
                     }
                     if len < SMALL_MAP_MAX {
                         g.small_tags[len] = tag;
+                        g.small_hashes[len] = h;
                     }
                     g.entries.push((super::MapKey::Str(key), value));
                     return;
@@ -3739,7 +3838,9 @@ impl MapData {
             let len = g.entries.len();
             if len < SMALL_MAP_MAX && (*seen_mask & bit) == 0 {
                 *seen_mask |= bit;
+                let h = super::fxhash::fx_hash_bytes(key.as_bytes());
                 g.small_tags[len] = tag;
+                g.small_hashes[len] = h;
                 g.entries.push((super::MapKey::Str(key), value));
                 return;
             }
@@ -4102,12 +4203,22 @@ impl MapData {
                         }
                         if values.len() < SMALL_MAP_MAX {
                             try_reserve_values(values, 1)?;
+                            let ks = match ks {
+                                super::KeyStr::Thin(ref t) if t.len() <= 64 => {
+                                    super::intern_key_from_thin(t, h)
+                                }
+                                other => other,
+                            };
                             if let Some(next) = shape.transition(ks.clone(), h) {
                                 *shape = next;
                                 values.push(val);
                                 self.bump_generation();
                                 return Ok(());
                             }
+                            let g = self.try_demote_to_general(1)?;
+                            g.try_set_key(super::MapKey::Str(ks), val)?;
+                            self.bump_generation();
+                            return Ok(());
                         }
                         let g = self.try_demote_to_general(1)?;
                         g.try_set_key(super::MapKey::Str(ks), val)?;
@@ -4146,11 +4257,20 @@ impl MapData {
                             return;
                         }
                         if values.len() < SMALL_MAP_MAX {
+                            let ks = match ks {
+                                super::KeyStr::Thin(ref t) if t.len() <= 64 => {
+                                    super::intern_key_from_thin(t, h)
+                                }
+                                other => other,
+                            };
                             if let Some(next) = shape.transition(ks.clone(), h) {
                                 *shape = next;
                                 values.push(val);
                                 return;
                             }
+                            let g = self.demote_to_general();
+                            g.set_key(super::MapKey::Str(ks), val);
+                            return;
                         }
                         let g = self.demote_to_general();
                         g.set_key(super::MapKey::Str(ks), val);
@@ -5276,6 +5396,32 @@ pub fn want_index(v: &Value, who: &str) -> Result<usize, String> {
     }
 }
 
+/// Resolve an optional slice bound (`xs[a..b]`, `xs[..b]`, `xs[a..]`, `xs[..]`),
+/// accepting `null` as `default`, clamping out-of-bounds values, and mapping
+/// negative indices from the end of `len`.
+pub fn resolve_opt_slice_bound(
+    v: &Value,
+    len: usize,
+    default: usize,
+    who: &str,
+) -> Result<usize, String> {
+    match v {
+        Value::Null => Ok(default),
+        Value::Int(i) => {
+            if *i >= 0 {
+                Ok((*i as usize).min(len))
+            } else {
+                Ok(len.saturating_sub(i.unsigned_abs() as usize))
+            }
+        }
+        other => Err(format!(
+            "{} expects int or null, found {}",
+            who,
+            super::type_name(other)
+        )),
+    }
+}
+
 /// Resolve an index for `obj[i]`, allowing Python-style negative indices:
 /// `-1` is the last element, `-len` the first.
 ///
@@ -6007,5 +6153,79 @@ mod tests {
         for h in handles {
             h.join().expect("thread exit TLS teardown must never panic");
         }
+    }
+
+    #[test]
+    fn p3_3_map_first_transition_interning_and_small_hashes() {
+        let long_key_str = "phase3_interned_map_key_length_28";
+        assert!(long_key_str.len() > 15 && long_key_str.len() <= 64);
+
+        let mut m1 = MapData::from_entries(Vec::new());
+        let k_thin = super::super::MapKey::Str(super::super::KeyStr::Thin(
+            crate::value::ThinArcStr::from(long_key_str),
+        ));
+        m1.try_set_key(k_thin.clone(), Value::Int(1)).unwrap();
+        assert!(matches!(m1.get_str(long_key_str), Some(Value::Int(1))));
+
+        let mut m2 = MapData::from_entries(vec![(k_thin.clone(), Value::Int(2))]);
+        assert!(matches!(m2.get_str(long_key_str), Some(Value::Int(2))));
+
+        // Both shaped maps share the exact same shape via lock-free first_transition,
+        // and the 33-byte key was canonicalized to KeyStr::Static.
+        match (&m1.storage, &m2.storage) {
+            (MapStorage::Shaped { shape: s1, .. }, MapStorage::Shaped { shape: s2, .. }) => {
+                assert_eq!(s1.id, s2.id);
+                assert!(matches!(s1.keys[0], super::super::KeyStr::Static(_)));
+            }
+            _ => panic!("expected shaped storage for 1-key string map"),
+        }
+
+        // Force demotion to GeneralMapStorage via an int key and verify small_hashes.
+        m2.try_set_int(42, Value::Int(99)).unwrap();
+        assert!(matches!(m2.storage, MapStorage::General(_)));
+        assert!(matches!(m2.get_str(long_key_str), Some(Value::Int(2))));
+        assert!(matches!(m2.get_int(42), Some(Value::Int(99))));
+        let removed_idx = m2.find_str(long_key_str).unwrap();
+        assert!(matches!(m2.remove_at(&k_thin, removed_idx), Value::Int(2)));
+        assert!(m2.get_str(long_key_str).is_none());
+        assert!(matches!(m2.get_int(42), Some(Value::Int(99))));
+
+        // MapData size invariant stays <= 72 bytes.
+        assert!(std::mem::size_of::<MapData>() <= 72);
+    }
+
+    #[test]
+    fn p8_general_map_parsed_entries_and_sync_index_keep_small_hashes() {
+        let mut m = MapData::from_entries(Vec::new());
+        // Force demotion to GeneralMapStorage while keeping len <= SMALL_MAP_MAX.
+        m.demote_to_general();
+        assert!(matches!(m.storage, MapStorage::General(_)));
+
+        let mut seen_mask = 0u64;
+        let k1 = super::super::KeyStr::from("schema");
+        let t1 = map_tag(super::super::fxhash::fx_hash_bytes(k1.as_bytes()));
+        m.set_parsed_str_entry_masked(k1.clone(), t1, Value::Int(1), &mut seen_mask);
+
+        let k2 = super::super::KeyStr::from("version");
+        let t2 = map_tag(super::super::fxhash::fx_hash_bytes(k2.as_bytes()));
+        m.set_parsed_str_entry(k2.clone(), t2, Value::Str("1.7.3".into()));
+
+        assert!(matches!(m.get_str("schema"), Some(Value::Int(1))));
+        assert!(matches!(m.get_str("version"), Some(Value::Str(s)) if s.as_str() == "1.7.3"));
+        assert_eq!(m.find_str("version"), Some(1));
+
+        // Update existing parsed entry and confirm overwrite rather than duplicate.
+        m.set_parsed_str_entry(k2, t2, Value::Str("2.0.0".into()));
+        assert_eq!(m.len(), 2);
+        assert!(matches!(m.get_str("version"), Some(Value::Str(s)) if s.as_str() == "2.0.0"));
+
+        // Zero small_hashes, call sync_index(), and verify lookups still succeed.
+        if let MapStorage::General(g) = &mut m.storage {
+            g.small_hashes = [0; SMALL_MAP_MAX];
+        }
+        m.sync_index();
+        assert!(matches!(m.get_str("schema"), Some(Value::Int(1))));
+        assert!(matches!(m.get_str("version"), Some(Value::Str(s)) if s.as_str() == "2.0.0"));
+        assert_eq!(m.find_str("schema"), Some(0));
     }
 }

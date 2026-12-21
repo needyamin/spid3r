@@ -418,3 +418,197 @@ fn aot_run_native_cache_sandbox_and_tamper() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase1_untyped_ulist_hoisting_and_ascii_str_indexing_parity() {
+    let src = r#"
+fn min3(a: int, b: int, c: int) -> int {
+    let m = a;
+    if b < m { m = b; }
+    if c < m { m = c; }
+    return m;
+}
+
+fn loops_pat(n: int, u_str: string) -> int {
+    let u = int(u_str);
+    let arr = list();
+    let i = 0;
+    while i < n {
+        arr.push(0);
+        i = i + 1;
+    }
+    let oi = 0;
+    while oi < n {
+        let acc = arr[oi];
+        let j = 0;
+        while j < 10 {
+            acc = acc + (j % u);
+            j = j + 1;
+        }
+        arr[oi] = acc + 7;
+        oi = oi + 1;
+    }
+    return arr[n - 1] + len(arr);
+}
+
+fn lev_pat(s1: string, s2: string) -> int {
+    let m = len(s1);
+    let n = len(s2);
+    let prev = list();
+    let curr = list();
+    let i = 0;
+    while i <= m {
+        prev.push(i);
+        curr.push(0);
+        i = i + 1;
+    }
+    let ii = 1;
+    while ii <= n {
+        curr[0] = ii;
+        let j = 1;
+        while j <= m {
+            let cost = 1;
+            if s1[j - 1] == s2[ii - 1] {
+                cost = 0;
+            }
+            let del = prev[j] + 1;
+            let ins = curr[j - 1] + 1;
+            let sub = prev[j - 1] + cost;
+            curr[j] = min3(del, ins, sub);
+            j = j + 1;
+        }
+        let k = 0;
+        while k <= m {
+            prev[k] = curr[k];
+            k = k + 1;
+        }
+        ii = ii + 1;
+    }
+    return prev[m];
+}
+
+fn mixed_and_escaping() -> string {
+    let m = list();
+    m.push(1);
+    m.push("x");
+    let alias_src = list();
+    alias_src.push(10);
+    let alias_dst = alias_src;
+    alias_dst.push(20);
+    let chained = list();
+    chained.push(m[0]);
+    let eq_neg = "";
+    let s = "abcdefghi";
+    let t = "abcxefghi";
+    let idx = 0;
+    while idx < len(s) {
+        if s[idx] == t[idx] {
+            eq_neg = eq_neg + s[idx];
+        } else {
+            eq_neg = eq_neg + "?";
+        }
+        idx = idx + 1;
+    }
+    let neg_c = s[-1];
+    let lit_cmp = false;
+    let ii = 0;
+    while ii < 1 {
+        if s[0] == "a" and "i" == s[-1] {
+            lit_cmp = true;
+        }
+        ii = ii + 1;
+    }
+    return string(m[1]) + "," + string(len(alias_src)) + "," + string(chained[0]) + "," + eq_neg + "," + neg_c + "," + string(lit_cmp);
+}
+
+fn utf8_and_oob() -> string {
+    let u = "café";
+    let e = "🚀a";
+    let i = 0;
+    let out = "";
+    while i < 1 {
+        out = u[3] + "," + e[0] + "," + e[1] + "," + u[-1];
+        i = i + 1;
+    }
+    let caught = false;
+    try {
+        let j = 0;
+        while j < 1 {
+            let _c = u[9];
+            j = j + 1;
+        }
+    } catch (_) {
+        caught = true;
+    }
+    let s1 = "ab";
+    let s2 = "cd";
+    let order = false;
+    try {
+        let k = 0;
+        while k < 1 {
+            if s1[9] == s2[9] {
+                order = true;
+            }
+            k = k + 1;
+        }
+    } catch (err) {
+        order = string(err).contains("out of bounds");
+    }
+    return out + "," + string(caught) + "," + string(order);
+}
+
+fn loop_local_cleanup() -> int {
+    let total = 0;
+    let i = 0;
+    while i < 50 {
+        let tmp = list();
+        tmp.push(i);
+        tmp.push(i + 1);
+        total = total + tmp[0] + tmp[1];
+        i = i + 1;
+    }
+    return total;
+}
+
+fn main() {
+    println(loops_pat(20, "4"));
+    println(lev_pat("kitten", "sitting"));
+    println(lev_pat("abcdef123", "abcxyz123"));
+    println(mixed_and_escaping());
+    println(utf8_and_oob());
+    println(loop_local_cleanup());
+    return 0;
+}
+"#;
+    assert_all_engines(
+        "phase1_untyped_ulist_str",
+        src,
+        "40\n3\n3\nx,2,1,abc?efghi,i,true\né,🚀,a,é,true,true\n2500\n",
+    );
+}
+
+#[test]
+fn phase1_shadowed_len_and_int_not_misoptimized() {
+    let src = r#"
+fn len(x) {
+    return "custom_len:" + string(x);
+}
+
+fn int(x) {
+    return "custom_int:" + string(x);
+}
+
+fn main() {
+    let a = len(7);
+    let b = int(9);
+    println(a);
+    println(b);
+    return 0;
+}
+"#;
+    assert_all_engines(
+        "phase1_shadowed_len_int",
+        src,
+        "custom_len:7\ncustom_int:9\n",
+    );
+}

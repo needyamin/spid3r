@@ -1298,8 +1298,10 @@ pub struct GcStats {
     pub full_collections: usize,
     pub last_minor_us: u64,
     pub max_minor_us: u64,
+    pub total_minor_us: u64,
     pub last_full_us: u64,
     pub max_full_us: u64,
+    pub total_full_us: u64,
     pub last_stw_us: u64,
     pub max_stw_us: u64,
     pub nursery_cells: usize,
@@ -1316,8 +1318,10 @@ static MINOR_COLLECTIONS: AtomicUsize = AtomicUsize::new(0);
 static FULL_COLLECTIONS: AtomicUsize = AtomicUsize::new(0);
 static LAST_MINOR_US: AtomicU64 = AtomicU64::new(0);
 static MAX_MINOR_US: AtomicU64 = AtomicU64::new(0);
+static TOTAL_MINOR_US: AtomicU64 = AtomicU64::new(0);
 static LAST_FULL_US: AtomicU64 = AtomicU64::new(0);
 static MAX_FULL_US: AtomicU64 = AtomicU64::new(0);
+static TOTAL_FULL_US: AtomicU64 = AtomicU64::new(0);
 static LAST_STW_US: AtomicU64 = AtomicU64::new(0);
 static MAX_STW_US: AtomicU64 = AtomicU64::new(0);
 static CONCURRENT_MARKS: AtomicUsize = AtomicUsize::new(0);
@@ -1337,8 +1341,10 @@ pub fn stats() -> GcStats {
         full_collections: FULL_COLLECTIONS.load(Ordering::Relaxed),
         last_minor_us: LAST_MINOR_US.load(Ordering::Relaxed),
         max_minor_us: MAX_MINOR_US.load(Ordering::Relaxed),
+        total_minor_us: TOTAL_MINOR_US.load(Ordering::Relaxed),
         last_full_us: LAST_FULL_US.load(Ordering::Relaxed),
         max_full_us: MAX_FULL_US.load(Ordering::Relaxed),
+        total_full_us: TOTAL_FULL_US.load(Ordering::Relaxed),
         last_stw_us: LAST_STW_US.load(Ordering::Relaxed),
         max_stw_us: MAX_STW_US.load(Ordering::Relaxed),
         nursery_cells,
@@ -1360,8 +1366,10 @@ pub fn reset_pause_stats() {
     FULL_COLLECTIONS.store(0, Ordering::Relaxed);
     LAST_MINOR_US.store(0, Ordering::Relaxed);
     MAX_MINOR_US.store(0, Ordering::Relaxed);
+    TOTAL_MINOR_US.store(0, Ordering::Relaxed);
     LAST_FULL_US.store(0, Ordering::Relaxed);
     MAX_FULL_US.store(0, Ordering::Relaxed);
+    TOTAL_FULL_US.store(0, Ordering::Relaxed);
     LAST_STW_US.store(0, Ordering::Relaxed);
     MAX_STW_US.store(0, Ordering::Relaxed);
     CONCURRENT_MARKS.store(0, Ordering::Relaxed);
@@ -1637,6 +1645,7 @@ pub fn collect_minor() -> usize {
         let us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
         LAST_MINOR_US.store(us, Ordering::Relaxed);
         MAX_MINOR_US.fetch_max(us, Ordering::Relaxed);
+        TOTAL_MINOR_US.fetch_add(us, Ordering::Relaxed);
     }
 
     if crate::budget::active_mem_cap_mb() > 0 {
@@ -1919,6 +1928,7 @@ fn run_concurrent_mark_and_incremental_sweep(hs: FullSnapshotHandshake) -> usize
         let us = hs.started_at.elapsed().as_micros().min(u64::MAX as u128) as u64;
         LAST_FULL_US.store(us, Ordering::Relaxed);
         MAX_FULL_US.fetch_max(us, Ordering::Relaxed);
+        TOTAL_FULL_US.fetch_add(us, Ordering::Relaxed);
     }
 
     if crate::budget::active_mem_cap_mb() > 0 {

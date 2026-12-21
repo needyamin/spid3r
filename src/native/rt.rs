@@ -4752,10 +4752,35 @@ fn index_get_i64_slow(out: *mut ValueV2, obj: *const ValueV2, idx: i64) -> i8 {
 }
 
 /// Direct unboxed-`i64` index lookup returning throw flag (`0` ok, `1` threw),
-/// avoiding stack `ValueV2` boxing on integer-indexed `List`/`Bytes`/`Vector`.
+/// avoiding stack `ValueV2` boxing on integer-indexed `List`/`Bytes`/`Vector`/`Str`.
 #[no_mangle]
 pub extern "C" fn spid3r_index_get_i64_chk(out: *mut ValueV2, obj: *const ValueV2, idx: i64) -> i8 {
     let ov = read_v2(obj);
+    if ov.is_sso() {
+        #[cfg(target_endian = "little")]
+        {
+            if ((ov.tag | ov.payload) & 0x8080_8080_8080_8080) == 0 {
+                let len = ov.sso_len();
+                let resolved = if idx < 0 { len as i64 + idx } else { idx };
+                return if resolved >= 0 && (resolved as usize) < len {
+                    let mut buf = [0u8; 16];
+                    let _ = ov.write_sso_bytes(&mut buf);
+                    let b = buf[1 + resolved as usize];
+                    write_out(
+                        out,
+                        ValueV2 {
+                            tag: (ValueV2::TAG_SSO_BASE + 1) | ((b as u64) << 8),
+                            payload: 0,
+                        },
+                    );
+                    0
+                } else {
+                    throw_index_oob(idx, len)
+                };
+            }
+        }
+        return index_get_i64_slow(out, obj, idx);
+    }
     if let Some(object) = deref_heap(ov) {
         match object {
             Value::List(d) | Value::VecDyn(d) => {
@@ -4781,6 +4806,38 @@ pub extern "C" fn spid3r_index_get_i64_chk(out: *mut ValueV2, obj: *const ValueV
                         throw_index_oob(idx, len)
                     };
                 }
+            }
+            Value::Str(s) => {
+                if s.is_ascii_fast() {
+                    let bytes = s.as_str().as_bytes();
+                    let len = bytes.len();
+                    let resolved = if idx < 0 { len as i64 + idx } else { idx };
+                    return if resolved >= 0 && (resolved as usize) < len {
+                        let b = bytes[resolved as usize];
+                        write_out(
+                            out,
+                            ValueV2 {
+                                tag: (ValueV2::TAG_SSO_BASE + 1) | ((b as u64) << 8),
+                                payload: 0,
+                            },
+                        );
+                        0
+                    } else {
+                        throw_index_oob(idx, len)
+                    };
+                }
+                return match s.char_at(idx) {
+                    Ok(ch) => {
+                        let mut ch_buf = [0u8; 4];
+                        let ch_bytes = ch.encode_utf8(&mut ch_buf).as_bytes();
+                        write_out(out, ValueV2::from_sso_bytes(ch_bytes));
+                        0
+                    }
+                    Err(msg) => {
+                        rt_throw_v2(&msg);
+                        1
+                    }
+                };
             }
             _ => {}
         }
@@ -7062,6 +7119,7 @@ pub extern "C" fn spid3r_len(v: *const ValueV2) -> i64 {
 enum ForInState {
     Slice { items: Vec<Value>, next: usize },
     Generator { map: Value, done: bool },
+    Iterator { obj: Value, done: bool },
 }
 
 #[no_mangle]
@@ -7079,6 +7137,14 @@ pub extern "C" fn spid3r_forin_start(obj: *const ValueV2) -> *mut c_void {
             map: val.clone(),
             done: false,
         })) as *mut c_void;
+    }
+    if let Value::CInstance(inst) = val {
+        if inst.lock().unwrap().class.vtable_slots.contains_key("next") {
+            return Box::into_raw(Box::new(ForInState::Iterator {
+                obj: val.clone(),
+                done: false,
+            })) as *mut c_void;
+        }
     }
     match collections::iter_values(val) {
         Ok(items) => Box::into_raw(Box::new(ForInState::Slice { items, next: 0 })) as *mut c_void,
@@ -7123,6 +7189,36 @@ pub extern "C" fn spid3r_forin_next(out: *mut ValueV2, iter: *mut c_void) -> u8 
                 Err(msg) => {
                     *done = true;
                     rt_throw_v2(&msg);
+                    0
+                }
+            }
+        }
+        ForInState::Iterator { obj, done } => {
+            if *done {
+                return 0;
+            }
+            let obj_v2 = from_value_v2(obj.clone());
+            let res_v2 = spid3r_method_inner(&obj_v2, c"next".as_ptr(), 0, std::ptr::null());
+            if spid3r_threw() != 0 {
+                *done = true;
+                return 0;
+            }
+            let res = v2_to_value(res_v2);
+            match res {
+                Value::Option(Some(opt)) => {
+                    write_out(out, from_value_v2(opt.0.clone()));
+                    1
+                }
+                Value::Option(None) => {
+                    *done = true;
+                    0
+                }
+                other => {
+                    *done = true;
+                    rt_throw_v2(&format!(
+                        "Iterator.next() must return option (some(v) or none), found {}",
+                        crate::value::type_name(&other)
+                    ));
                     0
                 }
             }
@@ -7597,6 +7693,9 @@ fn run_program(entry: extern "C" fn(*mut ValueV2)) -> i32 {
     let _active = crate::sched::enter_active();
     let mut entry_out = ValueV2::NULL;
     entry(&mut entry_out);
+    if spid3r_threw() != 0 {
+        spid3r_uncaught();
+    }
     let main = {
         let g = globals().lock().unwrap();
         g.get("main").map(|cell| cell.clone_value())
@@ -7623,12 +7722,7 @@ fn run_program(entry: extern "C" fn(*mut ValueV2)) -> i32 {
             );
             1
         }
-        None => {
-            eprintln!(
-                "error[semantic]: this program has no fn main; add one to run it as a program"
-            );
-            1
-        }
+        None => 0,
     };
     crate::sched::finish_aot_at_exit();
     let _ = std::io::stdout().flush();
@@ -8099,6 +8193,94 @@ pub extern "C" fn spid3r_ulist_f64_pop(p: *mut c_void) -> f64 {
             0.0
         }
     }
+}
+
+/// Free a non-escaping `RawUList<i64>` allocated by `spid3r_ulist_i64_new`.
+/// Passing null is a safe no-op.
+#[no_mangle]
+pub extern "C" fn spid3r_ulist_i64_free(p: *mut c_void) {
+    if !p.is_null() {
+        // SAFETY: `p` was allocated by `spid3r_ulist_i64_new` and is owned by the calling frame.
+        unsafe {
+            drop(Box::from_raw(p as *mut RawUList<i64>));
+        }
+    }
+}
+
+/// Free a non-escaping `RawUList<f64>` allocated by `spid3r_ulist_f64_new`.
+/// Passing null is a safe no-op.
+#[no_mangle]
+pub extern "C" fn spid3r_ulist_f64_free(p: *mut c_void) {
+    if !p.is_null() {
+        // SAFETY: `p` was allocated by `spid3r_ulist_f64_new` and is owned by the calling frame.
+        unsafe {
+            drop(Box::from_raw(p as *mut RawUList<f64>));
+        }
+    }
+}
+
+/// Borrowed contiguous ASCII byte slice view into an immutable SSO or heap
+/// `ThinArcStr` for loop-hoisted O(1) AOT string indexing.
+#[repr(C)]
+pub struct StrView {
+    pub ptr: *const u8,
+    pub len: i64,
+}
+
+/// Populate `out` with an ASCII byte slice view of `obj` if it is an inline
+/// ASCII SSO string or an ASCII `Value::Str(ThinArcStr)`. Returns `1` on hit;
+/// on miss (non-ASCII, rope, non-string) writes `{ null, 0 }` and returns `0`
+/// so unsigned `ULT(idx, len)` always takes the exact generic fallback.
+#[no_mangle]
+pub extern "C" fn spid3r_str_ascii_view(obj: *const ValueV2, out: *mut StrView) -> i8 {
+    if out.is_null() {
+        return 0;
+    }
+    let miss = StrView {
+        ptr: std::ptr::null(),
+        len: 0,
+    };
+    if obj.is_null() {
+        // SAFETY: caller provides a valid stack-allocated `StrView` destination.
+        unsafe {
+            out.write(miss);
+        }
+        return 0;
+    }
+    let ov = read_v2(obj);
+    #[cfg(target_endian = "little")]
+    if ov.is_sso() && ((ov.tag | ov.payload) & 0x8080_8080_8080_8080) == 0 {
+        let len = ov.sso_len() as i64;
+        // SAFETY: `obj` is a stationary, non-reassigned `VarLoc::Local` stack slot
+        // holding an inline little-endian SSO `ValueV2` whose UTF-8 bytes start at offset 1.
+        let ptr = unsafe { (obj as *const u8).add(1) };
+        // SAFETY: caller provides a valid stack-allocated `StrView` destination.
+        unsafe {
+            out.write(StrView { ptr, len });
+        }
+        return 1;
+    }
+    if let Some(Value::Str(s)) = deref_heap(ov) {
+        if s.is_ascii_fast() {
+            let bytes = s.as_str().as_bytes();
+            if let Ok(len) = i64::try_from(bytes.len()) {
+                // SAFETY: caller provides a valid stack-allocated `StrView` destination;
+                // `obj` is rooted in `ROOT_FRAMES` and `ThinArcStr` bytes are immutable.
+                unsafe {
+                    out.write(StrView {
+                        ptr: bytes.as_ptr(),
+                        len,
+                    });
+                }
+                return 1;
+            }
+        }
+    }
+    // SAFETY: caller provides a valid stack-allocated `StrView` destination.
+    unsafe {
+        out.write(miss);
+    }
+    0
 }
 
 /// Phase 1: borrowed contiguous slice view into a homogeneous `list<int>` or

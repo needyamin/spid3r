@@ -37,6 +37,22 @@ public fn join(a, b) {
 
 // The span of any node that carries one (the trailing triple).
 public fn nsp(node) {
+    let tag = node[0];
+    if tag == "Class" and node.len() > 11 {
+        return node[10];
+    }
+    if tag == "Enum" and node.len() > 5 {
+        return node[4];
+    }
+    if tag == "While" and node.len() > 4 {
+        return node[3];
+    }
+    if (tag == "ForIn" or tag == "ForC") and node.len() > 6 {
+        return node[5];
+    }
+    if (tag == "Break" or tag == "Continue") and node.len() > 2 {
+        return node[1];
+    }
     return node[node.len() - 1];
 }
 
@@ -50,7 +66,18 @@ public fn n_fn_stmt(f) {
     return ["Fn", f, nsp(f)];
 }
 
-public fn n_class(vis, name, is_abstract, abstracts, parent, interfaces, type_params, fields, methods, sp) {
+public fn n_class(
+    vis,
+    name,
+    is_abstract,
+    abstracts,
+    parent,
+    interfaces,
+    type_params,
+    fields,
+    methods,
+    sp
+) {
     return ["Class", vis, name, is_abstract, abstracts, parent, interfaces, type_params, fields, methods, sp];
 }
 
@@ -64,6 +91,40 @@ public fn n_imethod(name, params, ret, sp) {
 
 public fn n_enum(vis, name, variants, sp) {
     return ["Enum", vis, name, variants, sp];
+}
+
+public fn n_type_alias(vis, name, type_params, target, sp) {
+    return ["TypeAlias", vis, name, type_params, target, sp];
+}
+
+public fn n_try_expr(expr, catch_var, fallback, sp) {
+    return ["TryExpr", expr, catch_var, fallback, sp];
+}
+
+public fn n_class_with_derives(c, derives) {
+    if derives.len() == 0 {
+        return c;
+    }
+    return [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], derives];
+}
+
+public fn n_enum_with_derives(e, derives) {
+    if derives.len() == 0 {
+        return e;
+    }
+    return [e[0], e[1], e[2], e[3], e[4], derives];
+}
+
+public fn n_label_stmt(s, lbl) {
+    if lbl == null {
+        return s;
+    }
+    let out = [];
+    for x in s {
+        out.push(x);
+    }
+    out.push(lbl);
+    return out;
 }
 
 public fn n_let(vis, name, ty, value, sp) {
@@ -176,6 +237,34 @@ public fn n_pat_lit(e) {
 
 public fn n_pat_variant(name, args, sp) {
     return ["PatVariant", name, args, sp];
+}
+
+public fn n_pat_list(elems, rest, sp) {
+    return ["PatList", elems, rest, sp];
+}
+
+public fn n_pat_map(entries, sp) {
+    return ["PatMap", entries, sp];
+}
+
+public fn n_pat_or(alts, sp) {
+    return ["PatOr", alts, sp];
+}
+
+public fn n_pat_range(lo, hi, sp) {
+    return ["PatRange", lo, hi, sp];
+}
+
+public fn n_pat_at(name, pat, sp) {
+    return ["PatAt", name, pat, sp];
+}
+
+public fn n_let_pat(vis, pat, value, sp) {
+    return ["LetPat", vis, pat, value, sp];
+}
+
+public fn n_defer(body, sp) {
+    return ["Defer", body, sp];
 }
 
 // expressions
@@ -441,6 +530,10 @@ fn stmt_json(s) {
         aemit("],\"methods\":[");
         list_json(s[9], "fn_proto_json");
         aemit("]");
+        if s.len() > 11 and s[11].len() > 0 {
+            aemit(",\"derives\":");
+            emit_str_list(s[11]);
+        }
         emit_span(s[10]);
         aemit("}");
     } else if tag == "Interface" {
@@ -472,6 +565,17 @@ fn stmt_json(s) {
         aemit("]");
         emit_span(s[5]);
         aemit("}");
+    } else if tag == "TypeAlias" {
+        aemit("{\"node\":\"TypeAlias\",\"vis\":\"");
+        aemit(vis_str(s[1]));
+        aemit("\",\"name\":");
+        aemit(jstr(s[2]));
+        aemit(",\"type_params\":");
+        emit_str_list(s[3]);
+        aemit(",\"target\":");
+        type_json(s[4]);
+        emit_span(s[5]);
+        aemit("}");
     } else if tag == "Enum" {
         aemit("{\"node\":\"Enum\",\"vis\":\"");
         aemit(vis_str(s[1]));
@@ -480,6 +584,10 @@ fn stmt_json(s) {
         aemit(",\"variants\":[");
         list_json(s[3], "variant_json");
         aemit("]");
+        if s.len() > 5 and s[5].len() > 0 {
+            aemit(",\"derives\":");
+            emit_str_list(s[5]);
+        }
         emit_span(s[4]);
         aemit("}");
     } else if tag == "Let" {
@@ -538,14 +646,24 @@ fn stmt_json(s) {
         emit_span(s[5]);
         aemit("}");
     } else if tag == "While" {
-        aemit("{\"node\":\"While\",\"cond\":");
+        aemit("{\"node\":\"While\"");
+        if s.len() > 4 and s[4] != null {
+            aemit(",\"label\":");
+            aemit(jstr(s[4]));
+        }
+        aemit(",\"cond\":");
         expr_json(s[1]);
         aemit(",\"body\":");
         block_json(s[2]);
         emit_span(s[3]);
         aemit("}");
     } else if tag == "ForIn" {
-        aemit("{\"node\":\"ForIn\",\"var\":");
+        aemit("{\"node\":\"ForIn\"");
+        if s.len() > 6 and s[6] != null {
+            aemit(",\"label\":");
+            aemit(jstr(s[6]));
+        }
+        aemit(",\"var\":");
         aemit(jstr(s[1]));
         aemit(",\"var2\":");
         aemit(jstr_null(s[2]));
@@ -556,7 +674,12 @@ fn stmt_json(s) {
         emit_span(s[5]);
         aemit("}");
     } else if tag == "ForC" {
-        aemit("{\"node\":\"ForC\",\"init\":");
+        aemit("{\"node\":\"ForC\"");
+        if s.len() > 6 and s[6] != null {
+            aemit(",\"label\":");
+            aemit(jstr(s[6]));
+        }
+        aemit(",\"init\":");
         stmt_json(s[1]);
         aemit(",\"cond\":");
         expr_json(s[2]);
@@ -573,10 +696,18 @@ fn stmt_json(s) {
         aemit("}");
     } else if tag == "Break" {
         aemit("{\"node\":\"Break\"");
+        if s.len() > 2 and s[2] != null {
+            aemit(",\"label\":");
+            aemit(jstr(s[2]));
+        }
         emit_span(s[1]);
         aemit("}");
     } else if tag == "Continue" {
         aemit("{\"node\":\"Continue\"");
+        if s.len() > 2 and s[2] != null {
+            aemit(",\"label\":");
+            aemit(jstr(s[2]));
+        }
         emit_span(s[1]);
         aemit("}");
     } else if tag == "BlockStmt" {
@@ -620,6 +751,20 @@ fn stmt_json(s) {
     } else if tag == "Throw" {
         aemit("{\"node\":\"Throw\",\"value\":");
         expr_json(s[1]);
+        emit_span(s[2]);
+        aemit("}");
+    } else if tag == "LetPat" {
+        aemit("{\"node\":\"LetPat\",\"vis\":\"");
+        aemit(vis_str(s[1]));
+        aemit("\",\"pattern\":");
+        pattern_json(s[2]);
+        aemit(",\"value\":");
+        expr_json(s[3]);
+        emit_span(s[4]);
+        aemit("}");
+    } else if tag == "Defer" {
+        aemit("{\"node\":\"Defer\",\"body\":");
+        stmt_json(s[1]);
         emit_span(s[2]);
         aemit("}");
     } else {
@@ -715,6 +860,56 @@ fn pattern_json(p) {
         aemit("{\"node\":\"Literal\",\"expr\":");
         expr_json(p[1]);
         emit_span(p[2]);
+        aemit("}");
+    } else if tag == "PatList" {
+        aemit("{\"node\":\"ListPat\",\"elems\":[");
+        list_json(p[1], "pattern_json");
+        aemit("],\"rest\":");
+        if p[2] == null {
+            aemit("null");
+        } else {
+            aemit(jstr(p[2]));
+        }
+        emit_span(p[3]);
+        aemit("}");
+    } else if tag == "PatMap" {
+        aemit("{\"node\":\"MapPat\",\"entries\":[");
+        let entries = p[1];
+        let en = entries.len();
+        let ei = 0;
+        while ei < en {
+            if ei > 0 {
+                aemit(",");
+            }
+            aemit("{\"key\":");
+            aemit(jstr(entries[ei][0]));
+            aemit(",\"pattern\":");
+            pattern_json(entries[ei][1]);
+            aemit("}");
+            ei += 1;
+        }
+        aemit("]");
+        emit_span(p[2]);
+        aemit("}");
+    } else if tag == "PatOr" {
+        aemit("{\"node\":\"OrPat\",\"alts\":[");
+        list_json(p[1], "pattern_json");
+        aemit("]");
+        emit_span(p[2]);
+        aemit("}");
+    } else if tag == "PatRange" {
+        aemit("{\"node\":\"RangePat\",\"lo\":");
+        expr_json(p[1]);
+        aemit(",\"hi\":");
+        expr_json(p[2]);
+        emit_span(p[3]);
+        aemit("}");
+    } else if tag == "PatAt" {
+        aemit("{\"node\":\"AtPat\",\"name\":");
+        aemit(jstr(p[1]));
+        aemit(",\"pattern\":");
+        pattern_json(p[2]);
+        emit_span(p[3]);
         aemit("}");
     } else {
         aemit("{\"node\":\"Variant\",\"name\":");
@@ -917,6 +1112,15 @@ fn expr_json(e) {
         list_json(e[2], "match_arm_json");
         aemit("]");
         emit_span(e[3]);
+        aemit("}");
+    } else if tag == "TryExpr" {
+        aemit("{\"node\":\"TryExpr\",\"expr\":");
+        expr_json(e[1]);
+        aemit(",\"catch_var\":");
+        aemit(jstr_null(e[2]));
+        aemit(",\"fallback\":");
+        expr_json(e[3]);
+        emit_span(e[4]);
         aemit("}");
     } else {
         aemit("{\"node\":\"UNKNOWN-EXPR\"}");

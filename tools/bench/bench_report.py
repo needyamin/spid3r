@@ -370,7 +370,7 @@ JIT_WORKLOADS = [
 ]
 
 
-def measure_jit(binp: str, runs: int = 5):
+def measure_jit(binp: str, runs: int = 5, affinity: dict | None = None):
     """Measure Tier-0 (--jit=off) vs Tier-1 (--jit=auto / --jit=eager) vs Native AOT."""
     exe_suf = ".exe" if os.name == "nt" else ""
     sp_startup, sp_mad = startup_stats([binp, "--version"], runs=9)
@@ -391,6 +391,7 @@ def measure_jit(binp: str, runs: int = 5):
             "cpu": cpu_name(),
             "cores": os.cpu_count(),
         },
+        "affinity": affinity or {"pinned": False, "core": None, "method": None},
         "runs": runs,
         "startup": {"spid3r": sp_startup},
         "startup_mad": {"spid3r": sp_mad},
@@ -505,8 +506,9 @@ def measure_jit(binp: str, runs: int = 5):
     return out
 
 
-def measure(runs_spid3r=5, runs_tree=3, runs_other=3):
+def measure(runs_spid3r=5, runs_tree=3, runs_other=3, affinity: dict | None = None):
     binp = str(bin_path())
+    php_prefix, php_info = rss_measure.resolve_php_cli(enable_jit=True)
     data = {
         "generated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "git_sha": git_sha(),
@@ -515,6 +517,10 @@ def measure(runs_spid3r=5, runs_tree=3, runs_other=3):
             "cpu": cpu_name(),
             "cores": os.cpu_count(),
             "python": platform.python_version(),
+        },
+        "affinity": affinity or {"pinned": False, "core": None, "method": None},
+        "runtime_flags": {
+            "php": php_info,
         },
         "runs": {"spid3r": runs_spid3r, "aot": runs_spid3r, "tree": runs_tree, "other": runs_other},
         "spid3r_version": parse_spid3r_version(
@@ -555,10 +561,10 @@ def measure(runs_spid3r=5, runs_tree=3, runs_other=3):
         data["node_version"] = (
             subprocess.run(["node", "-v"], capture_output=True, text=True).stdout.strip().lstrip("v")
         )
-    if shutil.which("php"):
-        record_startup("php", ["php", "-r", ""])
-        data["php_version"] = (
-            subprocess.run(["php", "-r", "echo PHP_VERSION;"], capture_output=True, text=True).stdout.strip()
+    if php_prefix:
+        record_startup("php", php_prefix + ["-r", ""])
+        data["php_version"] = php_info.get("version") or (
+            subprocess.run(php_prefix + ["-r", "echo PHP_VERSION;"], capture_output=True, text=True).stdout.strip()
         )
     if shutil.which("python"):
         record_startup("python", [sys.executable, "-c", ""])
@@ -647,8 +653,8 @@ def measure(runs_spid3r=5, runs_tree=3, runs_other=3):
         if js.exists() and shutil.which("node"):
             data["nodejs"][stem] = best_of(["node", str(js)], runs_other)
         php = BENCH / "php" / f"{fname}.php"
-        if php.exists() and shutil.which("php"):
-            data["php"][stem] = best_of(["php", str(php)], runs_other)
+        if php.exists() and php_prefix:
+            data["php"][stem] = best_of(php_prefix + [str(php)], runs_other)
         py = BENCH / "python" / f"{fname}.py"
         if py.exists():
             data["python"][stem] = best_of([sys.executable, str(py)], runs_other)
@@ -873,6 +879,8 @@ def main():
     ap.add_argument("--render", action="store_true")
     ap.add_argument("--quick", action="store_true", help="Fast smoke parameters (lev20, reduced rounds)")
     ap.add_argument("--all", action="store_true", help="Also refresh Phase 0 selfhost-latest.json and compute-latest.json")
+    ap.add_argument("--pin-core", type=int, default=None, help="Pin CPU core affinity for reproducible runs")
+    ap.add_argument("--check-gates", action="store_true", help="Exit 1 if languages-suite AOT-vs-VM/regression gates fail")
     ap.add_argument("--skip-languages", action="store_true", help="Skip interleaved Cross-Language suite measurement")
     ap.add_argument("--check-startup-floor", action="store_true")
     ap.add_argument("--verify-sync", action="store_true")
@@ -889,21 +897,28 @@ def main():
     JSON_DIR.mkdir(parents=True, exist_ok=True)
 
     if do_measure:
+        affinity = rss_measure.pin_process_affinity(args.pin_core)
         print("measuring (spid3r aot, selfhost aot, spid3r vm, spid3r tree, rust, node, php, python)...")
         runs_sp = min(3, args.runs) if args.quick else args.runs
         runs_oth = min(3, args.other_runs) if args.quick else args.other_runs
-        data = measure(runs_spid3r=runs_sp, runs_other=runs_oth)
+        data = measure(runs_spid3r=runs_sp, runs_other=runs_oth, affinity=affinity)
         OUT_JSON.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
         print(f"wrote {OUT_JSON.relative_to(ROOT)}")
         print("measuring Tier-1 ORC v2 LLJIT suite (--jit=off vs --jit=auto vs --jit=eager vs AOT)...")
-        jit_data = measure_jit(str(bin_path()), runs=runs_sp)
+        jit_data = measure_jit(str(bin_path()), runs=runs_sp, affinity=affinity)
         JIT_SUITE_JSON.write_text(json.dumps(jit_data, indent=2) + "\n", encoding="utf-8", newline="\n")
         print(f"wrote {JIT_SUITE_JSON.relative_to(ROOT)}")
         if not args.skip_languages:
             import languages_bench  # noqa: E402
 
             print("measuring interleaved Cross-Language Languages suite (spid3r, selfhost, rust, node, php, python)...")
-            languages_data = languages_bench.measure_languages(quick=args.quick, full_lev=not args.quick, verbose=True)
+            languages_data = languages_bench.measure_languages(
+                quick=args.quick,
+                full_lev=not args.quick,
+                verbose=True,
+                pin_core=args.pin_core,
+                enable_php_jit=True,
+            )
             LANGUAGES_SUITE_JSON.write_text(json.dumps(languages_data, indent=2) + "\n", encoding="utf-8", newline="\n")
             print(f"wrote {LANGUAGES_SUITE_JSON.relative_to(ROOT)}")
         else:
@@ -912,6 +927,9 @@ def main():
             p0_py = Path(__file__).resolve().parent / "phase0_bench.py"
             sh_cmd = [sys.executable, str(p0_py), "--selfhost-bench", "--advisory", "--out", str(LATEST_SELFHOST_JSON)]
             cmp_cmd = [sys.executable, str(p0_py), "--measure", "--advisory", "--out", str(LATEST_COMPUTE_JSON)]
+            if args.pin_core is not None:
+                sh_cmd.extend(["--pin-core", str(args.pin_core)])
+                cmp_cmd.extend(["--pin-core", str(args.pin_core)])
             if args.quick:
                 sh_cmd.append("--quick")
                 cmp_cmd.append("--quick")
@@ -971,6 +989,13 @@ def main():
         )
         OUT_HTML.write_text(rendered, encoding="utf-8", newline="\n")
         print(f"wrote {OUT_HTML.relative_to(ROOT)} ({len(rendered):,} bytes)")
+
+    if args.check_gates and languages_data:
+        gates = languages_data.get("gates") or {}
+        if gates.get("status") != "PASS":
+            for msg in gates.get("failures") or []:
+                print(f"GATE FAIL: {msg}", file=sys.stderr)
+            sys.exit(1)
 
 
 if __name__ == "__main__":

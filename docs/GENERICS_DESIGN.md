@@ -88,6 +88,21 @@ In `src/native/ir.rs` and `src/native/rt.rs`:
 
 ---
 
+## 7. Phase 1 Untyped-`list()` Unboxing, Loop Hoisting & ASCII String Indexing
+
+Phase 1 extends AOT specialization in both Stage 0 (`src/native/{ir,rt}.rs`) and selfhost (`selfhost/codegen.matrix`, SH-3) without changing language semantics or adding new Cargo dependencies:
+
+1. **Unshadowed `len(x)` / `int(x)` scalar recognition:** Unshadowed 1-arg builtin calls `len(x)` and `int(x)` participate in `is_pure_int_expr_with_strs`, `is_int_expr`, and `compile_expr_i64` (`len(UList)` / `len(RowView)` read the header length directly; `len(other)` calls `spid3r_len`; `int(i64)` is identity).
+2. **Optimistic greatest-fixed-point untyped-`list()` unboxing:** `collect_unboxed_list_cands` gathers typed `list<int>`/`list<float>` and untyped `let xs = list();` / `let xs = [...];` candidates (allowing non-escaping `.push`/`.pop`/`.get`/`.set`/`len(xs)`/`xs[i]`/`xs[i] = v`/`for x in xs`). `analyze_fn_locals` jointly iterates `filter_top_level_ulists` + `analyze_int_locals_with_params` (with `shadowed_here` covering both global and local shadows), dropping any untyped candidate whose recorded write expressions are not pure `i64`.
+3. **Zero-leak `RawUList` frame cleanup:** Frame-owned `RawUList<i64|f64>` slots are null-initialized in the entry block, freed via `spid3r_ulist_{i64,f64}_free` before re-allocation inside loops, and freed on every function `ret_bb` / `propagate_bb` exit.
+4. **Loop-invariant view hoisting & O(1) ASCII string indexing:**
+   - Non-resizing `UList` bindings (no `.push`/`.pop`/`.set`/`for-in`) hoist `data`/`len` into mutable `RowViewI64`/`RowViewF64` SSA registers across `while` loops (`spid3r_ulist_*_set` on slow path).
+   - Read-only `VarLoc::Local` values indexed inside `while` loops call `spid3r_str_ascii_view` once before the loop (`{ null, 0 }` on non-ASCII/rope/non-string so unsigned `ULT(idx, len)` always takes the exact generic fallback).
+   - `s[i]` on `StrViewAscii` packs a 1-byte inline SSO `ValueV2` directly from an `i8` load; `s1[i1] == s2[i2]` / `!=` and `s[i] == "<1-byte-ascii>"` compare loaded `i8` bytes directly while preserving exact left-to-right evaluation and throw order.
+   - `spid3r_index_get_i64_chk` also fast-paths inline ASCII SSO and heap `Value::Str(ThinArcStr)` reads.
+
+---
+
 ## 6. Corpus & Parity Impact List
 
 | Surface | Impact | Action |

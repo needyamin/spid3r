@@ -306,12 +306,13 @@ impl Vm {
             return Vec::new();
         };
         let ip = f.ip;
+        let slots = self.slot_slice(frame_idx);
         f.func
             .debug_locals
             .iter()
             .filter(|d| ip >= d.from && ip < d.to)
             .filter_map(|d| {
-                f.slots
+                slots
                     .get(d.slot as usize)
                     .map(|v| (d.name.clone(), v.clone()))
             })
@@ -565,13 +566,14 @@ impl Vm {
             println!("no frame");
             return;
         };
+        let slots = self.slot_slice(self.frames.len() - 1);
         let name = frame
             .func
             .name
             .clone()
             .unwrap_or_else(|| "<script>".to_string());
         let arity = frame.func.arity;
-        if frame.slots.is_empty() {
+        if slots.is_empty() {
             println!("{}: no slots", name);
             return;
         }
@@ -593,7 +595,7 @@ impl Vm {
             .iter()
             .map(|d| (d.slot, d.name.as_str()))
             .collect();
-        for (i, v) in frame.slots.iter().enumerate() {
+        for (i, v) in slots.iter().enumerate() {
             let tag = if i < arity {
                 "param"
             } else if names.contains_key(&(i as u8)) {

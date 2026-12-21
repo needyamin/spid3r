@@ -567,6 +567,7 @@ pub struct ModuleExports {
     pub ancestor_classes: Vec<crate::ast::ClassDecl>,
     pub interfaces: Vec<crate::ast::InterfaceDecl>,
     pub enums: Vec<crate::ast::EnumDecl>,
+    pub type_aliases: Vec<crate::ast::TypeAliasDecl>,
 }
 
 /// Scoped cache of parsed module ASTs keyed by canonical path so repeated scans
@@ -972,6 +973,17 @@ fn module_exports_inner(
                         .push((i.name.clone(), mod_display.clone(), "interface"));
                 }
             }
+            crate::ast::Stmt::TypeAlias(ta) => {
+                if ta.vis == crate::ast::Vis::Public {
+                    if direct {
+                        out.names.push((ta.name.clone(), false));
+                    }
+                    out.type_aliases.push((**ta).clone());
+                } else if direct {
+                    out.unexported
+                        .push((ta.name.clone(), mod_display.clone(), "type alias"));
+                }
+            }
             crate::ast::Stmt::Enum(e) => {
                 let self_named = e.variants.iter().any(|v| v.name == e.name);
                 if e.vis == crate::ast::Vis::Public {
@@ -1134,6 +1146,13 @@ pub fn module_info_with_funcs_in_cached_with_alias(
                     names.push((i.name.clone(), false));
                 } else {
                     unexported.push((i.name.clone(), mod_display.clone(), "interface"));
+                }
+            }
+            crate::ast::Stmt::TypeAlias(ta) => {
+                if ta.vis == crate::ast::Vis::Public {
+                    names.push((ta.name.clone(), false));
+                } else {
+                    unexported.push((ta.name.clone(), mod_display.clone(), "type alias"));
                 }
             }
             crate::ast::Stmt::Enum(e) => {

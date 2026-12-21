@@ -41,6 +41,8 @@ use crate::value::{
     VmFunc, VmInstanceData,
 };
 use crate::vm::bytecode::*;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use crate::vm::compiler::compile_program_from_source;
 pub use crate::vm::compiler::{compile_program, compile_program_unoptimized};
 
 /// Modules embedded by the compiler (keyed by import literal) so `exec` can run a
@@ -158,6 +160,7 @@ struct ForInGenState {
     slot: usize,
     marker_ptr: usize,
     gen: Value,
+    is_iterator: bool,
     fetched_idx: Option<i64>,
     fetched_val: Value,
     done: bool,
@@ -182,7 +185,9 @@ struct CallFrame {
     ret_pc: u32,
     /// Cached `DecodedChunk` held while a callee runs from `CallGlobal1`.
     decoded: Option<Arc<decode::DecodedChunk>>,
-    slots: Vec<Value>,
+    slot_base: usize,
+    slot_len: usize,
+    ret_stack_top: usize,
     /// Captured locals: slot index -> shared cell. Created lazily on first
     /// capture so reads/writes of that local stay in sync after the frame
     /// returns and across tasks.
@@ -291,7 +296,7 @@ pub struct Vm {
     /// Ring cache for `try_fused_prefix_string` (`prefix + string(i)`
     /// where `0 <= i < 64`), avoiding repeated formatting and `Arc<str>` heap
     /// allocation when keys cycle (e.g. `r % 64`).
-    prefix_str_cache: Vec<Option<(usize, i64, crate::value::ThinArcStr, u64)>>,
+    prefix_str_cache: Vec<Option<(crate::value::ThinArcStr, i64, crate::value::ThinArcStr, u64)>>,
     /// Cached `(globals_ptr, chunk_ptr, gidx, gen, is_string_native)` check for
     /// `try_fused_prefix_string`, `is_canonical_string_global`, and `CallGlobal1CmpConstJump`.
     prefix_global_cache: (usize, usize, u16, u64, bool),
@@ -330,7 +335,10 @@ pub struct Vm {
     ))]
     jit_out_vals: [i64; jit::MAX_JIT_SLOTS],
     /// Recycled `CallFrame::slots` buffers to avoid malloc/free on every call.
-    slot_pool: Vec<Vec<Value>>,
+    /// Contiguous value/operand stack shared across all active `CallFrame`s.
+    /// Each frame owns `reg_stack[slot_base .. slot_base + slot_len]` (the
+    /// active top frame owns `reg_stack[slot_base..]`).
+    reg_stack: Vec<Value>,
     /// LIFO pool of recently popped leaf/recursive `CallFrame`s and their decoded chunks (cap 64).
     frame_pool: Vec<(CallFrame, Arc<decode::DecodedChunk>)>,
     /// Reusable local slots scratch buffer for zero-frame pure-leaf calls.
@@ -710,11 +718,24 @@ impl Profiler {
         line_allocs.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
 
         let gc_end = crate::value::gc::stats();
+        let wall_us = self.now_us();
+        let gc_minor_us = gc_end
+            .total_minor_us
+            .saturating_sub(self.gc_start.total_minor_us);
+        let gc_full_us = gc_end
+            .total_full_us
+            .saturating_sub(self.gc_start.total_full_us);
+        let gc_total_us = gc_minor_us.saturating_add(gc_full_us);
+        let gc_share_pct = if wall_us > 0 {
+            100.0 * (gc_total_us as f64) / (wall_us as f64)
+        } else {
+            0.0
+        };
         prof_export::ProfSnapshot {
             engine: "vm".to_string(),
             script: script.to_string(),
             total_insts: self.instructions,
-            wall_us: self.now_us(),
+            wall_us,
             folded,
             funcs,
             line_allocs,
@@ -725,6 +746,10 @@ impl Profiler {
             gc_full_delta: gc_end
                 .full_collections
                 .saturating_sub(self.gc_start.full_collections),
+            gc_minor_us,
+            gc_full_us,
+            gc_total_us,
+            gc_share_pct,
             gc_max_minor_us: gc_end.max_minor_us,
             gc_max_full_us: gc_end.max_full_us,
             gc_live_cells: gc_end.nursery_cells + gc_end.tenured_cells,
@@ -790,6 +815,38 @@ impl Profiler {
                 ));
             }
         }
+        let gc_end = crate::value::gc::stats();
+        let wall_us = self.now_us();
+        let gc_minor_delta = gc_end
+            .minor_collections
+            .saturating_sub(self.gc_start.minor_collections);
+        let gc_full_delta = gc_end
+            .full_collections
+            .saturating_sub(self.gc_start.full_collections);
+        let gc_minor_us = gc_end
+            .total_minor_us
+            .saturating_sub(self.gc_start.total_minor_us);
+        let gc_full_us = gc_end
+            .total_full_us
+            .saturating_sub(self.gc_start.total_full_us);
+        let gc_total_us = gc_minor_us.saturating_add(gc_full_us);
+        let gc_share_pct = if wall_us > 0 {
+            100.0 * (gc_total_us as f64) / (wall_us as f64)
+        } else {
+            0.0
+        };
+        out.push_str(&format!(
+            "\ngc: minor={} ({} us, max {} us) full={} ({} us, max {} us) total={} us ({:.1}% of wall) live_cells={}\n",
+            gc_minor_delta,
+            gc_minor_us,
+            gc_end.max_minor_us,
+            gc_full_delta,
+            gc_full_us,
+            gc_end.max_full_us,
+            gc_total_us,
+            gc_share_pct,
+            gc_end.nursery_cells + gc_end.tenured_cells
+        ));
         out
     }
 }
@@ -1013,7 +1070,7 @@ impl Vm {
                 all(feature = "jit-x86", target_arch = "x86_64")
             ))]
             jit_out_vals: [0i64; jit::MAX_JIT_SLOTS],
-            slot_pool: Vec::with_capacity(16),
+            reg_stack: Vec::with_capacity(256),
             frame_pool: Vec::with_capacity(32),
             leaf_slots: Vec::with_capacity(16),
             budget: None,
@@ -1109,7 +1166,14 @@ impl Vm {
         }
     }
 
-    /// Adaptive cold-DLL vs. warm-LLVM threshold check for `JitMode::Auto` (`P3-3`).
+    /// Adaptive cold-DLL vs. warm-LLVM threshold check for `JitMode::Auto` (`P3-3` / Phase 2).
+    #[cfg_attr(
+        not(any(
+            all(feature = "native", not(target_arch = "wasm32")),
+            all(feature = "jit-x86", target_arch = "x86_64")
+        )),
+        allow(dead_code)
+    )]
     #[inline]
     pub(super) fn should_tier_up_auto(
         &self,
@@ -1125,17 +1189,77 @@ impl Vm {
             true
         } else if cfg_threshold < default_threshold {
             counter >= cfg_threshold
+        } else if counter < cfg_threshold {
+            false
+        } else if self.jit_work_units >= 800_000 {
+            true
         } else {
+            let check_time = (self.jit_work_units & 4095) == 0
+                || (crate::value::is_multithreaded() && (self.jit_work_units & 4095) < 64);
+            if !check_time {
+                return false;
+            }
             #[cfg(not(target_arch = "wasm32"))]
-            let elapsed_ready = self.vm_start.elapsed() >= std::time::Duration::from_millis(12);
+            {
+                self.vm_start.elapsed() >= std::time::Duration::from_millis(18)
+            }
             #[cfg(target_arch = "wasm32")]
-            let elapsed_ready = false;
-            counter >= cfg_threshold
-                && (self.jit_work_units >= 1_500_000
-                    || (((self.jit_work_units & 4095) == 0
-                        || (crate::value::is_multithreaded()
-                            && (self.jit_work_units & 4095) < 64))
-                        && elapsed_ready))
+            {
+                false
+            }
+        }
+    }
+
+    /// Adaptive function tier-up decision returning `(should_tier_up, compile_sync)`.
+    /// Tiny loop-free leaves stay on Tier-0 while LLVM is cold, then promote once warm
+    /// at `WARM_TINY_LEAF_CALLS` without waiting for `DEFAULT_THRESHOLD_CALLS`.
+    #[inline]
+    pub(super) fn should_tier_up_auto_fn(&self, calls: u32, is_tiny_leaf: bool) -> (bool, bool) {
+        let warm = jit::is_llvm_loaded();
+        if is_tiny_leaf {
+            if !warm {
+                return (false, false);
+            }
+            return (calls >= jit::WARM_TINY_LEAF_CALLS, false);
+        }
+        if calls
+            < self
+                .jit_config
+                .threshold_calls
+                .min(jit::WARM_THRESHOLD_CALLS)
+        {
+            return (false, false);
+        }
+        if warm {
+            return (true, self.depth >= 8);
+        }
+        if self.jit_config.threshold_calls < jit::DEFAULT_THRESHOLD_CALLS {
+            return (calls >= self.jit_config.threshold_calls, false);
+        }
+        if calls < self.jit_config.threshold_calls {
+            return (false, false);
+        }
+        if self.depth >= 8 {
+            return (true, true);
+        }
+        if self.jit_work_units >= 800_000 {
+            return (true, false);
+        }
+        let check_time = (self.jit_work_units & 4095) == 0
+            || (crate::value::is_multithreaded() && (self.jit_work_units & 4095) < 64);
+        if !check_time {
+            return (false, false);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            (
+                self.vm_start.elapsed() >= std::time::Duration::from_millis(18),
+                false,
+            )
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            (false, false)
         }
     }
 
@@ -1206,7 +1330,7 @@ impl Vm {
                 all(feature = "jit-x86", target_arch = "x86_64")
             ))]
             jit_out_vals: [0i64; jit::MAX_JIT_SLOTS],
-            slot_pool: Vec::new(),
+            reg_stack: Vec::new(),
             frame_pool: Vec::new(),
             leaf_slots: Vec::new(),
             budget: None,
@@ -1290,7 +1414,7 @@ impl Vm {
     #[inline(always)]
     fn ensure_prefix_str_cache(
         &mut self,
-    ) -> &mut Vec<Option<(usize, i64, crate::value::ThinArcStr, u64)>> {
+    ) -> &mut Vec<Option<(crate::value::ThinArcStr, i64, crate::value::ThinArcStr, u64)>> {
         if self.prefix_str_cache.is_empty() {
             let cap = if self.is_child_vm {
                 CHILD_PREFIX_STR_CACHE_SLOTS
@@ -1413,14 +1537,17 @@ impl Vm {
         }
         validate_chunk(&script.chunk)?;
         self.frames.clear();
+        self.reg_stack.clear();
         self.stop = 0;
         self.call_vfunc_frame(Arc::new(script), Vec::new(), FrameLabel::Fn)
             .map_err(|e| {
                 self.frames.clear();
+                self.reg_stack.clear();
                 e.to_diag()
             })?;
         let _ = self.run().map_err(|e| {
             self.frames.clear();
+            self.reg_stack.clear();
             e.to_diag()
         })?;
         if invoke_main {
@@ -1429,10 +1556,12 @@ impl Vm {
                 self.call_vfunc_frame(f, Vec::new(), FrameLabel::Fn)
                     .map_err(|e| {
                         self.frames.clear();
+                        self.reg_stack.clear();
                         e.to_diag()
                     })?;
                 let ret = self.run().map_err(|e| {
                     self.frames.clear();
+                    self.reg_stack.clear();
                     e.to_diag()
                 })?;
                 return Ok(match ret {
@@ -1507,10 +1636,12 @@ impl Vm {
                     v
                 });
             vm.frames.clear();
+            vm.reg_stack.clear();
             vm.stop = 0;
             let _inv_guard = crate::stdlib::eventloop::push_invoker(vm.make_invoker());
             let out = vm.run_function(fd, args).map_err(|e| e.to_diag().message);
             vm.frames.clear();
+            vm.reg_stack.clear();
             let _ = TL_VM_CACHE.try_with(|c| {
                 if let Ok(mut slot) = c.try_borrow_mut() {
                     *slot = Some((globals_key, vm));
@@ -1566,10 +1697,7 @@ impl Vm {
                     Phase::Semantic,
                     "main must be a function: fn main() { ... }",
                 )),
-                None => Err(Diagnostic::new(
-                    Phase::Semantic,
-                    "this program has no fn main; add one to run it as a program",
-                )),
+                None => Ok(0),
             }
         })();
         // Join-on-exit (audit A-3): the VM runs on the caller thread, so wait
@@ -1844,8 +1972,11 @@ impl Vm {
                     } else {
                         Ok(self
                             .frames
-                            .last_mut()
-                            .and_then(|f| f.slots.pop())
+                            .last()
+                            .and_then(|f| {
+                                (self.reg_stack.len() > f.slot_base)
+                                    .then(|| self.reg_stack.pop().unwrap())
+                            })
                             .unwrap_or(Value::Null))
                     }
                 });
@@ -1862,8 +1993,11 @@ impl Vm {
                     } else {
                         Ok(self
                             .frames
-                            .last_mut()
-                            .and_then(|f| f.slots.pop())
+                            .last()
+                            .and_then(|f| {
+                                (self.reg_stack.len() > f.slot_base)
+                                    .then(|| self.reg_stack.pop().unwrap())
+                            })
                             .unwrap_or(Value::Null))
                     }
                 });
@@ -1921,7 +2055,7 @@ impl Vm {
 
     fn close_all_forin_gens(gens: Vec<ForInGenState>) {
         for g in gens.into_iter().rev() {
-            if !g.done {
+            if !g.done && !g.is_iterator {
                 let _ = collections::gen_close(&g.gen);
             }
         }
@@ -1936,13 +2070,13 @@ impl Vm {
 
     #[cold]
     fn close_dropped_forin_gens_cold(&mut self, nf: usize) {
-        let slen = self.frames[nf].slots.len();
+        let slen = self.slot_slice(nf).len();
         while let Some(last) = self.frames[nf].forin_gens.last() {
             if last.slot < slen {
                 break;
             }
             let g = self.frames[nf].forin_gens.pop().unwrap();
-            if !g.done {
+            if !g.done && !g.is_iterator {
                 let _ = collections::gen_close(&g.gen);
             }
         }
@@ -1964,7 +2098,52 @@ impl Vm {
         None
     }
 
-    fn forin_gen_len_step(&mut self, nf: usize, gi: usize, idx: i64) -> Result<i64, String> {
+    fn forin_pull_iterator(&mut self, nf: usize, gi: usize) -> Result<Option<Value>, VmError> {
+        let g = self.frames[nf].forin_gens[gi].gen.clone();
+        let next_fn = match &g {
+            Value::VInstance(inst) => {
+                let cls = inst.lock().unwrap().class.clone();
+                find_method_vclass(&cls, "next")
+            }
+            _ => None,
+        };
+        let Some(next_fn) = next_fn else {
+            self.frames[nf].forin_gens[gi].done = true;
+            return Err(VmError {
+                fatal: false,
+                thrown: None,
+                message: "iterator object has no next() method".to_string(),
+                span: self.cur_span(),
+                trace: Vec::new(),
+            });
+        };
+        match self.call_value_sync(&Value::VFunc(next_fn), vec![g]) {
+            Ok(Value::Option(Some(opt))) => Ok(Some(opt.0.clone())),
+            Ok(Value::Option(None)) => {
+                self.frames[nf].forin_gens[gi].done = true;
+                Ok(None)
+            }
+            Ok(other) => {
+                self.frames[nf].forin_gens[gi].done = true;
+                Err(VmError {
+                    fatal: false,
+                    thrown: None,
+                    message: format!(
+                        "Iterator.next() must return option (some(v) or none), found {}",
+                        crate::value::type_name(&other)
+                    ),
+                    span: self.cur_span(),
+                    trace: Vec::new(),
+                })
+            }
+            Err(err) => {
+                self.frames[nf].forin_gens[gi].done = true;
+                Err(err)
+            }
+        }
+    }
+
+    fn forin_gen_len_step(&mut self, nf: usize, gi: usize, idx: i64) -> Result<i64, VmError> {
         let done = self.frames[nf].forin_gens[gi].done;
         if done {
             return Ok(idx);
@@ -1972,21 +2151,40 @@ impl Vm {
         if self.frames[nf].forin_gens[gi].fetched_idx == Some(idx) {
             return Ok(idx + 1);
         }
-        let g = self.frames[nf].forin_gens[gi].gen.clone();
-        match collections::gen_pull_next(&g) {
-            Ok(Some(item)) => {
-                let entry = &mut self.frames[nf].forin_gens[gi];
-                entry.fetched_idx = Some(idx);
-                entry.fetched_val = item;
-                Ok(idx + 1)
+        let is_iter = self.frames[nf].forin_gens[gi].is_iterator;
+        if is_iter {
+            match self.forin_pull_iterator(nf, gi)? {
+                Some(item) => {
+                    let entry = &mut self.frames[nf].forin_gens[gi];
+                    entry.fetched_idx = Some(idx);
+                    entry.fetched_val = item;
+                    Ok(idx + 1)
+                }
+                None => Ok(idx),
             }
-            Ok(None) => {
-                self.frames[nf].forin_gens[gi].done = true;
-                Ok(idx)
-            }
-            Err(msg) => {
-                self.frames[nf].forin_gens[gi].done = true;
-                Err(msg)
+        } else {
+            let g = self.frames[nf].forin_gens[gi].gen.clone();
+            match collections::gen_pull_next(&g) {
+                Ok(Some(item)) => {
+                    let entry = &mut self.frames[nf].forin_gens[gi];
+                    entry.fetched_idx = Some(idx);
+                    entry.fetched_val = item;
+                    Ok(idx + 1)
+                }
+                Ok(None) => {
+                    self.frames[nf].forin_gens[gi].done = true;
+                    Ok(idx)
+                }
+                Err(msg) => {
+                    self.frames[nf].forin_gens[gi].done = true;
+                    Err(VmError {
+                        fatal: false,
+                        thrown: None,
+                        message: msg,
+                        span: self.cur_span(),
+                        trace: Vec::new(),
+                    })
+                }
             }
         }
     }
@@ -1994,6 +2192,7 @@ impl Vm {
     fn pop_frame(&mut self) -> Option<CallFrame> {
         let mut popped = self.frames.pop();
         if let Some(ref mut f) = popped {
+            self.reg_stack.truncate(f.ret_stack_top);
             if !f.forin_gens.is_empty() {
                 Self::close_all_forin_gens(std::mem::take(&mut f.forin_gens));
             }
@@ -2210,23 +2409,23 @@ impl Vm {
                     }
                     let v = self.const_at(nf, idx);
                     self.frames[nf].ip = ip + 3;
-                    self.frames[nf].slots.push(v);
+                    self.reg_stack.push(v);
                 }
                 OpCode::Null => {
                     self.frames[nf].ip = ip + 1;
-                    self.frames[nf].slots.push(Value::Null);
+                    self.reg_stack.push(Value::Null);
                 }
                 OpCode::True => {
                     self.frames[nf].ip = ip + 1;
-                    self.frames[nf].slots.push(Value::Bool(true));
+                    self.reg_stack.push(Value::Bool(true));
                 }
                 OpCode::False => {
                     self.frames[nf].ip = ip + 1;
-                    self.frames[nf].slots.push(Value::Bool(false));
+                    self.reg_stack.push(Value::Bool(false));
                 }
                 OpCode::None => {
                     self.frames[nf].ip = ip + 1;
-                    self.frames[nf].slots.push(Value::Option(None));
+                    self.reg_stack.push(Value::Option(None));
                 }
                 OpCode::Pop => {
                     self.frames[nf].ip = ip + 1;
@@ -2282,8 +2481,9 @@ impl Vm {
                                         let inverted =
                                             code.get(ip + 5) == Some(&(OpCode::JumpIfTrue as u8));
                                         if let (Some(&Value::Int(a)), Some(&Value::Int(b))) = (
-                                            self.frames[nf].slots.get(slot),
-                                            self.frames[nf].slots.get(slot_b),
+                                            self.reg_stack.get(self.frames[nf].slot_base + (slot)),
+                                            self.reg_stack
+                                                .get(self.frames[nf].slot_base + (slot_b)),
                                         ) {
                                             if let (Some(&lo), Some(&hi)) =
                                                 (code.get(ip + 6), code.get(ip + 7))
@@ -2375,9 +2575,12 @@ impl Vm {
                                                     Some(&Value::Int(mut i_cur)),
                                                     Some(&Value::Int(n_lim)),
                                                 ) = (
-                                                    self.frames[nf].slots.get(slot),
-                                                    self.frames[nf].slots.get(slot_b),
-                                                    self.frames[nf].slots.get(slot_n),
+                                                    self.reg_stack
+                                                        .get(self.frames[nf].slot_base + (slot)),
+                                                    self.reg_stack
+                                                        .get(self.frames[nf].slot_base + (slot_b)),
+                                                    self.reg_stack
+                                                        .get(self.frames[nf].slot_base + (slot_n)),
                                                 ) {
                                                     let mut steps = 0u32;
                                                     while steps < 64 {
@@ -2395,9 +2598,11 @@ impl Vm {
                                                         }
                                                     }
                                                     if steps > 0 {
-                                                        self.frames[nf].slots[slot] =
+                                                        self.reg_stack
+                                                            [self.frames[nf].slot_base + slot] =
                                                             Value::Int(s_cur);
-                                                        self.frames[nf].slots[slot_b] =
+                                                        self.reg_stack
+                                                            [self.frames[nf].slot_base + slot_b] =
                                                             Value::Int(i_cur);
                                                         self.frames[nf].ip = if i_cur < n_lim {
                                                             ip
@@ -2436,10 +2641,13 @@ impl Vm {
                                             }
                                         };
                                         if let (Some(&Value::Int(a)), Some(&Value::Int(b))) = (
-                                            self.frames[nf].slots.get(slot),
-                                            self.frames[nf].slots.get(slot_b),
+                                            self.reg_stack.get(self.frames[nf].slot_base + (slot)),
+                                            self.reg_stack
+                                                .get(self.frames[nf].slot_base + (slot_b)),
                                         ) {
-                                            if dst < self.frames[nf].slots.len() {
+                                            if dst
+                                                < (self.reg_stack.len() - self.frames[nf].slot_base)
+                                            {
                                                 // Same mapping as the
                                                 // GetLocal+Constant write-back
                                                 // arm below, and as the generic
@@ -2479,7 +2687,9 @@ impl Vm {
                                                     {
                                                         *crate::value::lock_ref(c) = Value::Int(v);
                                                     }
-                                                    self.frames[nf].slots[dst] = Value::Int(v);
+                                                    self.reg_stack
+                                                        [self.frames[nf].slot_base + dst] =
+                                                        Value::Int(v);
                                                     self.frames[nf].ip = folded.unwrap_or(ip + 8);
                                                     continue;
                                                 }
@@ -2498,8 +2708,10 @@ impl Vm {
                                                 self.flush_pending_str();
                                             }
                                             if let (Some(Value::Str(lhs)), Some(Value::Str(rhs))) = (
-                                                self.frames[nf].slots.get(slot),
-                                                self.frames[nf].slots.get(slot_b),
+                                                self.reg_stack
+                                                    .get(self.frames[nf].slot_base + (slot)),
+                                                self.reg_stack
+                                                    .get(self.frames[nf].slot_base + (slot_b)),
                                             ) {
                                                 let (lhs, rhs) = (lhs.clone(), rhs.clone());
                                                 if self.pending_str.as_ref().is_some_and(
@@ -2553,8 +2765,9 @@ impl Vm {
                                         // VM-1: Fused `GetLocal(arr) + GetLocal(idx) + IndexGet`
                                         // (+ optional `Add; SetLocal dst; Pop`).
                                         let elem: Option<Value> = match (
-                                            self.frames[nf].slots.get(slot),
-                                            self.frames[nf].slots.get(slot_b),
+                                            self.reg_stack.get(self.frames[nf].slot_base + (slot)),
+                                            self.reg_stack
+                                                .get(self.frames[nf].slot_base + (slot_b)),
                                         ) {
                                             (Some(Value::Map(m)), Some(Value::Str(k))) => {
                                                 let guard = crate::value::lock_ref(m);
@@ -2589,17 +2802,28 @@ impl Vm {
                                                         == Some(&(OpCode::Pop as u8))
                                                 {
                                                     let dst = code[ip + 7] as usize;
-                                                    let slen = self.frames[nf].slots.len();
+                                                    let slen = self.reg_stack.len()
+                                                        - self.frames[nf].slot_base;
                                                     if slen > 0 && dst < slen - 1 {
-                                                        if let Some(&Value::Int(acc_int)) =
-                                                            self.frames[nf].slots.last()
+                                                        if let Some(&Value::Int(acc_int)) = (self
+                                                            .reg_stack
+                                                            .len()
+                                                            > self.frames[nf].slot_base)
+                                                            .then(|| self.reg_stack.last().unwrap())
                                                         {
                                                             if let Some(sum) =
                                                                 acc_int.checked_add(v_int)
                                                             {
-                                                                self.frames[nf].slots.pop();
-                                                                self.frames[nf].slots[dst] =
-                                                                    Value::Int(sum);
+                                                                (self.reg_stack.len()
+                                                                    > self.frames[nf].slot_base)
+                                                                    .then(|| {
+                                                                        self.reg_stack
+                                                                            .pop()
+                                                                            .unwrap()
+                                                                    });
+                                                                self.reg_stack[self.frames[nf]
+                                                                    .slot_base
+                                                                    + dst] = Value::Int(sum);
                                                                 self.frames[nf].ip = ip + 9;
                                                                 continue;
                                                             }
@@ -2607,7 +2831,7 @@ impl Vm {
                                                     }
                                                 }
                                             }
-                                            self.frames[nf].slots.push(val);
+                                            self.reg_stack.push(val);
                                             self.frames[nf].ip = ip + 5;
                                             continue;
                                         }
@@ -2627,8 +2851,10 @@ impl Vm {
                                             );
                                             if is_push {
                                                 let pushed = match (
-                                                    self.frames[nf].slots.get(slot),
-                                                    self.frames[nf].slots.get(slot_b),
+                                                    self.reg_stack
+                                                        .get(self.frames[nf].slot_base + (slot)),
+                                                    self.reg_stack
+                                                        .get(self.frames[nf].slot_base + (slot_b)),
                                                 ) {
                                                     (
                                                         Some(Value::List(d) | Value::VecDyn(d)),
@@ -2702,8 +2928,10 @@ impl Vm {
                                                     }
                                                 };
                                                 let new_acc = match (
-                                                    self.frames[nf].slots.get(slot),
-                                                    self.frames[nf].slots.get(slot_b),
+                                                    self.reg_stack
+                                                        .get(self.frames[nf].slot_base + (slot)),
+                                                    self.reg_stack
+                                                        .get(self.frames[nf].slot_base + (slot_b)),
                                                 ) {
                                                     (
                                                         Some(&Value::Int(acc)),
@@ -2727,7 +2955,9 @@ impl Vm {
                                                     _ => None,
                                                 };
                                                 if let Some(sum) = new_acc {
-                                                    self.frames[nf].slots[slot] = Value::Int(sum);
+                                                    self.reg_stack
+                                                        [self.frames[nf].slot_base + slot] =
+                                                        Value::Int(sum);
                                                     self.frames[nf].ip =
                                                         folded_pop.unwrap_or(ip + 12);
                                                     continue;
@@ -2762,9 +2992,12 @@ impl Vm {
                                                 Some(&Value::Int(b)),
                                                 Some(&Value::Int(c)),
                                             ) = (
-                                                self.frames[nf].slots.get(slot),
-                                                self.frames[nf].slots.get(slot_b),
-                                                self.frames[nf].slots.get(slot_c),
+                                                self.reg_stack
+                                                    .get(self.frames[nf].slot_base + (slot)),
+                                                self.reg_stack
+                                                    .get(self.frames[nf].slot_base + (slot_b)),
+                                                self.reg_stack
+                                                    .get(self.frames[nf].slot_base + (slot_c)),
                                             ) {
                                                 // Mirrors generic Mul (:1392).
                                                 // None => fall through so
@@ -2818,8 +3051,10 @@ impl Vm {
                                                 Some(&Value::Int(b)),
                                                 Some(&Value::Int(k)),
                                             ) = (
-                                                self.frames[nf].slots.get(slot),
-                                                self.frames[nf].slots.get(slot_b),
+                                                self.reg_stack
+                                                    .get(self.frames[nf].slot_base + (slot)),
+                                                self.reg_stack
+                                                    .get(self.frames[nf].slot_base + (slot_b)),
                                                 self.frames[nf].func.chunk.constants.get(cidx),
                                             ) {
                                                 // checked_rem (NOT a new
@@ -2883,10 +3118,11 @@ impl Vm {
                                         }
                                     };
                                     if let (Some(&Value::Int(a)), Some(&Value::Int(b))) = (
-                                        self.frames[nf].slots.get(slot),
+                                        self.reg_stack.get(self.frames[nf].slot_base + (slot)),
                                         self.frames[nf].func.chunk.constants.get(cidx),
                                     ) {
-                                        if dst < self.frames[nf].slots.len() {
+                                        if dst < (self.reg_stack.len() - self.frames[nf].slot_base)
+                                        {
                                             // Each op reproduces its generic
                                             // handler exactly (OpCode::Sub /
                                             // Mul / Div / Mod below):
@@ -2936,7 +3172,8 @@ impl Vm {
                                                         p += 1;
                                                     }
                                                     let pops = p - n0;
-                                                    let slen = self.frames[nf].slots.len();
+                                                    let slen = self.reg_stack.len()
+                                                        - self.frames[nf].slot_base;
                                                     if slen >= pops
                                                         && dst < slen - pops
                                                         && code.get(p)
@@ -2965,10 +3202,11 @@ impl Vm {
                                                                     {
                                                                         Some(v)
                                                                     } else {
-                                                                        match self.frames[nf]
-                                                                            .slots
-                                                                            .get(lim_slot)
-                                                                        {
+                                                                        match self.reg_stack.get(
+                                                                            self.frames[nf]
+                                                                                .slot_base
+                                                                                + lim_slot,
+                                                                        ) {
                                                                             Some(&Value::Int(
                                                                                 l,
                                                                             )) => Some(l),
@@ -2993,10 +3231,13 @@ impl Vm {
                                                                         if let Some(next_ip) = next
                                                                         {
                                                                             if pops > 0 {
-                                                                                self.frames[nf]
-                                                                                    .slots
+                                                                                let fb_t = self
+                                                                                    .frames[nf]
+                                                                                    .slot_base;
+                                                                                self.reg_stack
                                                                                     .truncate(
-                                                                                        slen - pops,
+                                                                                        fb_t + slen
+                                                                                            - pops,
                                                                                     );
                                                                             }
                                                                             if let Some(Some(cap)) =
@@ -3007,8 +3248,10 @@ impl Vm {
                                                                                 *crate::value::lock_ref(cap) =
                                                                                     Value::Int(v);
                                                                             }
-                                                                            self.frames[nf].slots
-                                                                                [dst] =
+                                                                            self.reg_stack[self
+                                                                                .frames[nf]
+                                                                                .slot_base
+                                                                                + dst] =
                                                                                 Value::Int(v);
                                                                             self.frames[nf].ip =
                                                                                 next_ip;
@@ -3060,10 +3303,13 @@ impl Vm {
                                                                     };
                                                                     if let Some(next_ip) = next {
                                                                         if pops > 0 {
-                                                                            self.frames[nf]
-                                                                                .slots
+                                                                            let fb_t = self.frames
+                                                                                [nf]
+                                                                                .slot_base;
+                                                                            self.reg_stack
                                                                                 .truncate(
-                                                                                    slen - pops,
+                                                                                    fb_t + slen
+                                                                                        - pops,
                                                                                 );
                                                                         }
                                                                         if let Some(Some(cap)) =
@@ -3075,8 +3321,10 @@ impl Vm {
                                                                                 cap,
                                                                             ) = Value::Int(v);
                                                                         }
-                                                                        self.frames[nf].slots
-                                                                            [dst] = Value::Int(v);
+                                                                        self.reg_stack[self
+                                                                            .frames[nf]
+                                                                            .slot_base
+                                                                            + dst] = Value::Int(v);
                                                                         self.frames[nf].ip =
                                                                             next_ip;
                                                                         continue;
@@ -3091,7 +3339,8 @@ impl Vm {
                                                 {
                                                     *crate::value::lock_ref(cap) = Value::Int(v);
                                                 }
-                                                self.frames[nf].slots[dst] = Value::Int(v);
+                                                self.reg_stack[self.frames[nf].slot_base + dst] =
+                                                    Value::Int(v);
                                                 self.frames[nf].ip = folded.unwrap_or(ip + 9);
                                                 continue;
                                             }
@@ -3126,8 +3375,10 @@ impl Vm {
                                                 }
                                             }
                                             self.flush_pending_str();
-                                            if let Some(Value::Str(lhs)) =
-                                                self.frames[nf].slots.get(slot).cloned()
+                                            if let Some(Value::Str(lhs)) = self
+                                                .reg_stack
+                                                .get(self.frames[nf].slot_base + (slot))
+                                                .cloned()
                                             {
                                                 match crate::budget::concat_strings_checked(
                                                     &lhs, &rhs,
@@ -3147,7 +3398,7 @@ impl Vm {
                                         }
                                     }
                                 } else if let (Some(&Value::Int(a)), Some(&Value::Int(b))) = (
-                                    self.frames[nf].slots.get(slot),
+                                    self.reg_stack.get(self.frames[nf].slot_base + (slot)),
                                     self.frames[nf].func.chunk.constants.get(cidx),
                                 ) {
                                     if op2 == OpCode::Mul as u8 {
@@ -3166,40 +3417,38 @@ impl Vm {
                                                     if m != 0 {
                                                         if let Some(r) = v.checked_rem(m) {
                                                             self.frames[nf].ip = ip + 10;
-                                                            self.frames[nf]
-                                                                .slots
-                                                                .push(Value::Int(r));
+                                                            self.reg_stack.push(Value::Int(r));
                                                             continue;
                                                         }
                                                     }
                                                 }
                                             }
                                             self.frames[nf].ip = ip + 6;
-                                            self.frames[nf].slots.push(Value::Int(v));
+                                            self.reg_stack.push(Value::Int(v));
                                             continue;
                                         }
                                     } else if op2 == OpCode::Div as u8 && b != 0 {
                                         if let Some(v) = a.checked_div(b) {
                                             self.frames[nf].ip = ip + 6;
-                                            self.frames[nf].slots.push(Value::Int(v));
+                                            self.reg_stack.push(Value::Int(v));
                                             continue;
                                         }
                                     } else if op2 == OpCode::Mod as u8 && b != 0 {
                                         if let Some(r) = a.checked_rem(b) {
                                             self.frames[nf].ip = ip + 6;
-                                            self.frames[nf].slots.push(Value::Int(r));
+                                            self.reg_stack.push(Value::Int(r));
                                             continue;
                                         }
                                     } else if op2 == OpCode::Sub as u8 {
                                         if let Some(v) = a.checked_sub(b) {
                                             self.frames[nf].ip = ip + 6;
-                                            self.frames[nf].slots.push(Value::Int(v));
+                                            self.reg_stack.push(Value::Int(v));
                                             continue;
                                         }
                                     } else if op2 == OpCode::Add as u8 {
                                         if let Some(v) = a.checked_add(b) {
                                             self.frames[nf].ip = ip + 6;
-                                            self.frames[nf].slots.push(Value::Int(v));
+                                            self.reg_stack.push(Value::Int(v));
                                             continue;
                                         }
                                     } else if (op2 == OpCode::Less as u8
@@ -3275,7 +3524,7 @@ impl Vm {
                                         Some(Value::List(d) | Value::VecDyn(d)),
                                         Some(&Value::Int(k)),
                                     ) = (
-                                        self.frames[nf].slots.get(slot),
+                                        self.reg_stack.get(self.frames[nf].slot_base + (slot)),
                                         self.frames[nf].func.chunk.constants.get(c_idx),
                                     ) {
                                         let len = crate::value::lock_ref(d).len() as i64;
@@ -3314,18 +3563,19 @@ impl Vm {
                         if let Some(Some(c)) = f.captured.get(slot) {
                             Some(crate::value::lock_ref(c).clone())
                         } else {
-                            f.slots.get(slot).cloned()
+                            let fb_g = f.slot_base;
+                            self.reg_stack.get(fb_g + slot).cloned()
                         }
                     };
                     let Some(v) = v else {
-                        let len = self.frames[nf].slots.len();
+                        let len = self.reg_stack.len() - self.frames[nf].slot_base;
                         self.fail(format!(
                             "GetLocal: local slot {} out of range (frame has {} slots)",
                             slot, len
                         ));
                         continue;
                     };
-                    self.frames[nf].slots.push(v);
+                    self.reg_stack.push(v);
                 }
                 OpCode::SetLocal => {
                     let slot = self.code_u8(nf, ip + 1) as usize;
@@ -3340,7 +3590,10 @@ impl Vm {
                     // Peek (do not pop) the assigned value: in the clox shared
                     // stack model an assignment leaves its value on top so the
                     // enclosing expression/statement balances it with `OpPop`.
-                    let v = self.frames[nf].slots.last().cloned().unwrap_or(Value::Null);
+                    let v = (self.reg_stack.len() > self.frames[nf].slot_base)
+                        .then(|| self.reg_stack.last().unwrap())
+                        .cloned()
+                        .unwrap_or(Value::Null);
                     // VM-04: reject out-of-range slots instead of growing the
                     // frame's slot vector without bound. Valid bytecode always
                     // declares the local (initializer on top) before SetLocal.
@@ -3351,10 +3604,10 @@ impl Vm {
                     if let Some(c) = captured_cell {
                         *crate::value::lock_ref(&c) = v.clone();
                     }
-                    if slot < self.frames[nf].slots.len() {
-                        self.frames[nf].slots[slot] = v;
+                    if slot < (self.reg_stack.len() - self.frames[nf].slot_base) {
+                        self.reg_stack[self.frames[nf].slot_base + slot] = v;
                     } else {
-                        let len = self.frames[nf].slots.len();
+                        let len = self.reg_stack.len() - self.frames[nf].slot_base;
                         self.fail(format!(
                             "SetLocal: local slot {} out of range (frame has {} slots)",
                             slot, len
@@ -3435,7 +3688,7 @@ impl Vm {
                                 {
                                     let arg_slot = code[ip + 4] as usize;
                                     if let Some(&Value::Int(arg_i)) =
-                                        self.frames[nf].slots.get(arg_slot)
+                                        self.reg_stack.get(self.frames[nf].slot_base + (arg_slot))
                                     {
                                         let s = crate::stdlib::int_to_string_value(arg_i);
                                         if ip + 13 < code.len()
@@ -3480,7 +3733,7 @@ impl Vm {
                                                 }
                                             }
                                         }
-                                        self.frames[nf].slots.push(Value::Str(s));
+                                        self.reg_stack.push(Value::Str(s));
                                         self.frames[nf].ip = ip + 7;
                                         continue;
                                     }
@@ -3489,7 +3742,7 @@ impl Vm {
                         }
                     }
                     self.frames[nf].ip = ip + 3;
-                    self.frames[nf].slots.push(v);
+                    self.reg_stack.push(v);
                 }
                 OpCode::SetGlobal => {
                     let idx = self.code_u16(nf, ip + 1) as usize;
@@ -3501,7 +3754,10 @@ impl Vm {
                             continue;
                         }
                     };
-                    let v = self.frames[nf].slots.last().cloned().unwrap_or(Value::Null);
+                    let v = (self.reg_stack.len() > self.frames[nf].slot_base)
+                        .then(|| self.reg_stack.last().unwrap())
+                        .cloned()
+                        .unwrap_or(Value::Null);
                     // Imported `public const` names are immutable: the tree
                     // rejects the rebind in `environment::assign` with this
                     // same message. Declarations (`DefineGlobal`) stay
@@ -3584,9 +3840,9 @@ impl Vm {
                         }
                     };
                     // The receiver is the executing frame's `self` (slot 0).
-                    let recv = self.frames[nf]
-                        .slots
-                        .first()
+                    let recv = self
+                        .reg_stack
+                        .get(self.frames[nf].slot_base)
                         .cloned()
                         .unwrap_or(Value::Null);
                     let args = self.pop_n(argc);
@@ -3659,7 +3915,7 @@ impl Vm {
                         ));
                         continue;
                     }
-                    let mut call_args = self.alloc_slots(want);
+                    let mut call_args = Vec::with_capacity(want);
                     call_args.push(recv);
                     call_args.extend(args);
                     // `super()` is rare, so materialising the name here is
@@ -3688,14 +3944,17 @@ impl Vm {
                             None => Value::Null,
                         }
                     };
-                    self.frames[nf].slots.push(v);
+                    self.reg_stack.push(v);
                 }
                 OpCode::SetUpvalue => {
                     UPVALUE_MUTATED.store(true, std::sync::atomic::Ordering::Relaxed);
                     let slot = self.code_u8(nf, ip + 1) as usize;
                     self.frames[nf].ip = ip + 2;
                     // Peek (do not pop), matching `SetLocal`.
-                    let v = self.frames[nf].slots.last().cloned().unwrap_or(Value::Null);
+                    let v = (self.reg_stack.len() > self.frames[nf].slot_base)
+                        .then(|| self.reg_stack.last().unwrap())
+                        .cloned()
+                        .unwrap_or(Value::Null);
                     let f = &mut self.frames[nf];
                     if let Some(c) = f.func.upvalues.get(slot).cloned() {
                         *crate::value::lock_ref(&c) = v;
@@ -3707,7 +3966,7 @@ impl Vm {
                     self.frames[nf].ip = ip + 3;
                     let fproto = self.func_proto_at(nf, idx);
                     let closure = self.make_closure(fproto, nf);
-                    self.frames[nf].slots.push(Value::VFunc(closure));
+                    self.reg_stack.push(Value::VFunc(closure));
                 }
                 OpCode::Class => {
                     self.flush_pending_str();
@@ -3715,7 +3974,7 @@ impl Vm {
                     self.frames[nf].ip = ip + 3;
                     let cproto = self.class_proto_at(nf, idx);
                     match self.build_class(cproto, nf) {
-                        Ok(vclass) => self.frames[nf].slots.push(Value::VClass(vclass)),
+                        Ok(vclass) => self.reg_stack.push(Value::VClass(vclass)),
                         Err(e) => {
                             // If the module's initialization exhausted the
                             // shared budget (or the shared wall-clock
@@ -3734,9 +3993,11 @@ impl Vm {
                 }
                 OpCode::Add => {
                     let r = self.pop_top();
-                    if let (Some(&Value::Int(a)), Value::Int(b)) =
-                        (self.frames[nf].slots.last(), &r)
-                    {
+                    if let (Some(&Value::Int(a)), Value::Int(b)) = (
+                        (self.reg_stack.len() > self.frames[nf].slot_base)
+                            .then(|| self.reg_stack.last().unwrap()),
+                        &r,
+                    ) {
                         if let Some(sum) = a.checked_add(*b) {
                             if self.debug.is_none()
                                 && (self.frames[nf].captured.is_empty()
@@ -3747,7 +4008,7 @@ impl Vm {
                                     && code.get(ip + 3) == Some(&(OpCode::Pop as u8))
                                 {
                                     let dst = code[ip + 2] as usize;
-                                    let slen = self.frames[nf].slots.len();
+                                    let slen = self.reg_stack.len() - self.frames[nf].slot_base;
                                     if dst < slen - 1 {
                                         if self
                                             .pending_str
@@ -3759,14 +4020,16 @@ impl Vm {
                                         if let Some(Some(cap)) = self.frames[nf].captured.get(dst) {
                                             *crate::value::lock_ref(cap) = Value::Int(sum);
                                         }
-                                        self.frames[nf].slots.pop();
-                                        self.frames[nf].slots[dst] = Value::Int(sum);
+                                        (self.reg_stack.len() > self.frames[nf].slot_base)
+                                            .then(|| self.reg_stack.pop().unwrap());
+                                        self.reg_stack[self.frames[nf].slot_base + dst] =
+                                            Value::Int(sum);
                                         self.frames[nf].ip = ip + 4;
                                         continue;
                                     }
                                 }
                             }
-                            *self.frames[nf].slots.last_mut().unwrap() = Value::Int(sum);
+                            *self.reg_stack.last_mut().unwrap() = Value::Int(sum);
                             self.frames[nf].ip = ip + 1;
                             continue;
                         }
@@ -3796,7 +4059,7 @@ impl Vm {
                                     && code.get(ip + 3) == Some(&(OpCode::Pop as u8))
                                 {
                                     let dst = code[ip + 2] as usize;
-                                    if dst < self.frames[nf].slots.len() {
+                                    if dst < (self.reg_stack.len() - self.frames[nf].slot_base) {
                                         if self
                                             .pending_str
                                             .as_ref()
@@ -3804,14 +4067,14 @@ impl Vm {
                                         {
                                             self.pending_str = None;
                                         }
-                                        self.frames[nf].slots[dst] = v;
+                                        self.reg_stack[self.frames[nf].slot_base + dst] = v;
                                         self.frames[nf].ip = ip + 4;
                                         continue;
                                     }
                                 }
                             }
                             self.frames[nf].ip = ip + 1;
-                            self.frames[nf].slots.push(v);
+                            self.reg_stack.push(v);
                         }
                         Err(m) => {
                             self.frames[nf].ip = ip + 1;
@@ -3822,9 +4085,7 @@ impl Vm {
                 OpCode::Sub => {
                     self.frames[nf].ip = ip + 1;
                     let r = self.pop_top();
-                    if let (Some(Value::Int(a)), Value::Int(b)) =
-                        (self.frames[nf].slots.last_mut(), &r)
-                    {
+                    if let (Some(Value::Int(a)), Value::Int(b)) = (self.reg_stack.last_mut(), &r) {
                         if let Some(v) = a.checked_sub(*b) {
                             *a = v;
                             continue;
@@ -3838,16 +4099,14 @@ impl Vm {
                         Some(over) => over,
                         None => vm_eval_binary(BinOp::Sub, l.clone(), r.clone()),
                     } {
-                        Ok(v) => self.frames[nf].slots.push(v),
+                        Ok(v) => self.reg_stack.push(v),
                         Err(m) => self.fail(m),
                     }
                 }
                 OpCode::Mul => {
                     self.frames[nf].ip = ip + 1;
                     let r = self.pop_top();
-                    if let (Some(Value::Int(a)), Value::Int(b)) =
-                        (self.frames[nf].slots.last_mut(), &r)
-                    {
+                    if let (Some(Value::Int(a)), Value::Int(b)) = (self.reg_stack.last_mut(), &r) {
                         if let Some(v) = a.checked_mul(*b) {
                             *a = v;
                             continue;
@@ -3861,16 +4120,14 @@ impl Vm {
                         Some(over) => over,
                         None => vm_eval_binary(BinOp::Mul, l.clone(), r.clone()),
                     } {
-                        Ok(v) => self.frames[nf].slots.push(v),
+                        Ok(v) => self.reg_stack.push(v),
                         Err(m) => self.fail(m),
                     }
                 }
                 OpCode::Div => {
                     self.frames[nf].ip = ip + 1;
                     let r = self.pop_top();
-                    if let (Some(Value::Int(a)), Value::Int(b)) =
-                        (self.frames[nf].slots.last_mut(), &r)
-                    {
+                    if let (Some(Value::Int(a)), Value::Int(b)) = (self.reg_stack.last_mut(), &r) {
                         if *b != 0 {
                             if let Some(res) = a.checked_div(*b) {
                                 *a = res;
@@ -3886,16 +4143,14 @@ impl Vm {
                         Some(over) => over,
                         None => vm_eval_binary(BinOp::Div, l.clone(), r.clone()),
                     } {
-                        Ok(v) => self.frames[nf].slots.push(v),
+                        Ok(v) => self.reg_stack.push(v),
                         Err(m) => self.fail(m),
                     }
                 }
                 OpCode::Mod => {
                     self.frames[nf].ip = ip + 1;
                     let r = self.pop_top();
-                    if let (Some(Value::Int(a)), Value::Int(b)) =
-                        (self.frames[nf].slots.last_mut(), &r)
-                    {
+                    if let (Some(Value::Int(a)), Value::Int(b)) = (self.reg_stack.last_mut(), &r) {
                         if *b != 0 {
                             if let Some(res) = a.checked_rem(*b) {
                                 *a = res;
@@ -3911,7 +4166,7 @@ impl Vm {
                         Some(over) => over,
                         None => vm_eval_binary(BinOp::Mod, l.clone(), r.clone()),
                     } {
-                        Ok(v) => self.frames[nf].slots.push(v),
+                        Ok(v) => self.reg_stack.push(v),
                         Err(m) => self.fail(m),
                     }
                 }
@@ -3960,7 +4215,7 @@ impl Vm {
                                     && code.get(ip + 3) == Some(&(OpCode::Pop as u8))
                                 {
                                     let dst = code[ip + 2] as usize;
-                                    if dst < self.frames[nf].slots.len() {
+                                    if dst < (self.reg_stack.len() - self.frames[nf].slot_base) {
                                         if self
                                             .pending_str
                                             .as_ref()
@@ -3968,13 +4223,13 @@ impl Vm {
                                         {
                                             self.pending_str = None;
                                         }
-                                        self.frames[nf].slots[dst] = v;
+                                        self.reg_stack[self.frames[nf].slot_base + dst] = v;
                                         self.frames[nf].ip = ip + 4;
                                         continue;
                                     }
                                 }
                             }
-                            self.frames[nf].slots.push(v);
+                            self.reg_stack.push(v);
                         }
                         Err(m) => self.fail(m),
                     }
@@ -3987,7 +4242,7 @@ impl Vm {
                         None => vm_eval_unary(UnOp::Neg, v),
                     };
                     match res {
-                        Ok(x) => self.frames[nf].slots.push(x),
+                        Ok(x) => self.reg_stack.push(x),
                         Err(m) => self.fail(m),
                     }
                 }
@@ -3995,17 +4250,20 @@ impl Vm {
                     self.frames[nf].ip = ip + 1;
                     let v = self.pop_top();
                     match vm_eval_unary(UnOp::Not, v) {
-                        Ok(x) => self.frames[nf].slots.push(x),
+                        Ok(x) => self.reg_stack.push(x),
                         Err(m) => self.fail(m),
                     }
                 }
                 OpCode::Equal => {
                     self.frames[nf].ip = ip + 1;
                     let r = self.pop_top();
-                    if let (Some(Value::Int(a)), Value::Int(b)) = (self.frames[nf].slots.last(), &r)
-                    {
+                    if let (Some(Value::Int(a)), Value::Int(b)) = (
+                        (self.reg_stack.len() > self.frames[nf].slot_base)
+                            .then(|| self.reg_stack.last().unwrap()),
+                        &r,
+                    ) {
                         let res = *a == *b;
-                        *self.frames[nf].slots.last_mut().unwrap() = Value::Bool(res);
+                        *self.reg_stack.last_mut().unwrap() = Value::Bool(res);
                         continue;
                     }
                     let l = self.pop_top();
@@ -4013,20 +4271,21 @@ impl Vm {
                         .try_operator(&l, &r, "__eq__")
                         .or_else(|| self.try_operator(&r, &l, "__eq__"))
                     {
-                        Some(Ok(v)) => self.frames[nf].slots.push(v),
+                        Some(Ok(v)) => self.reg_stack.push(v),
                         Some(Err(m)) => self.fail(m),
-                        None => self.frames[nf]
-                            .slots
-                            .push(Value::Bool(values_equal(&l, &r))),
+                        None => self.reg_stack.push(Value::Bool(values_equal(&l, &r))),
                     }
                 }
                 OpCode::NotEqual => {
                     self.frames[nf].ip = ip + 1;
                     let r = self.pop_top();
-                    if let (Some(Value::Int(a)), Value::Int(b)) = (self.frames[nf].slots.last(), &r)
-                    {
+                    if let (Some(Value::Int(a)), Value::Int(b)) = (
+                        (self.reg_stack.len() > self.frames[nf].slot_base)
+                            .then(|| self.reg_stack.last().unwrap()),
+                        &r,
+                    ) {
                         let res = *a != *b;
-                        *self.frames[nf].slots.last_mut().unwrap() = Value::Bool(res);
+                        *self.reg_stack.last_mut().unwrap() = Value::Bool(res);
                         continue;
                     }
                     let l = self.pop_top();
@@ -4035,7 +4294,7 @@ impl Vm {
                         .or_else(|| self.try_operator(&r, &l, "__ne__"))
                     {
                         match res {
-                            Ok(v) => self.frames[nf].slots.push(v),
+                            Ok(v) => self.reg_stack.push(v),
                             Err(m) => self.fail(m),
                         }
                     } else if let Some(res) = self
@@ -4043,22 +4302,23 @@ impl Vm {
                         .or_else(|| self.try_operator(&r, &l, "__eq__"))
                     {
                         match res {
-                            Ok(v) => self.frames[nf].slots.push(Value::Bool(!truthy(&v))),
+                            Ok(v) => self.reg_stack.push(Value::Bool(!truthy(&v))),
                             Err(m) => self.fail(m),
                         }
                     } else {
-                        self.frames[nf]
-                            .slots
-                            .push(Value::Bool(!values_equal(&l, &r)));
+                        self.reg_stack.push(Value::Bool(!values_equal(&l, &r)));
                     }
                 }
                 OpCode::Less => {
                     self.frames[nf].ip = ip + 1;
                     let r = self.pop_top();
-                    if let (Some(Value::Int(a)), Value::Int(b)) = (self.frames[nf].slots.last(), &r)
-                    {
+                    if let (Some(Value::Int(a)), Value::Int(b)) = (
+                        (self.reg_stack.len() > self.frames[nf].slot_base)
+                            .then(|| self.reg_stack.last().unwrap()),
+                        &r,
+                    ) {
                         let res = *a < *b;
-                        *self.frames[nf].slots.last_mut().unwrap() = Value::Bool(res);
+                        *self.reg_stack.last_mut().unwrap() = Value::Bool(res);
                         continue;
                     }
                     let l = self.pop_top();
@@ -4069,17 +4329,20 @@ impl Vm {
                         Some(over) => over,
                         None => vm_eval_binary(BinOp::Lt, l, r),
                     } {
-                        Ok(v) => self.frames[nf].slots.push(v),
+                        Ok(v) => self.reg_stack.push(v),
                         Err(m) => self.fail(m),
                     }
                 }
                 OpCode::LessEq => {
                     self.frames[nf].ip = ip + 1;
                     let r = self.pop_top();
-                    if let (Some(Value::Int(a)), Value::Int(b)) = (self.frames[nf].slots.last(), &r)
-                    {
+                    if let (Some(Value::Int(a)), Value::Int(b)) = (
+                        (self.reg_stack.len() > self.frames[nf].slot_base)
+                            .then(|| self.reg_stack.last().unwrap()),
+                        &r,
+                    ) {
                         let res = *a <= *b;
-                        *self.frames[nf].slots.last_mut().unwrap() = Value::Bool(res);
+                        *self.reg_stack.last_mut().unwrap() = Value::Bool(res);
                         continue;
                     }
                     let l = self.pop_top();
@@ -4090,17 +4353,20 @@ impl Vm {
                         Some(over) => over,
                         None => vm_eval_binary(BinOp::Le, l, r),
                     } {
-                        Ok(v) => self.frames[nf].slots.push(v),
+                        Ok(v) => self.reg_stack.push(v),
                         Err(m) => self.fail(m),
                     }
                 }
                 OpCode::Greater => {
                     self.frames[nf].ip = ip + 1;
                     let r = self.pop_top();
-                    if let (Some(Value::Int(a)), Value::Int(b)) = (self.frames[nf].slots.last(), &r)
-                    {
+                    if let (Some(Value::Int(a)), Value::Int(b)) = (
+                        (self.reg_stack.len() > self.frames[nf].slot_base)
+                            .then(|| self.reg_stack.last().unwrap()),
+                        &r,
+                    ) {
                         let res = *a > *b;
-                        *self.frames[nf].slots.last_mut().unwrap() = Value::Bool(res);
+                        *self.reg_stack.last_mut().unwrap() = Value::Bool(res);
                         continue;
                     }
                     let l = self.pop_top();
@@ -4111,17 +4377,20 @@ impl Vm {
                         Some(over) => over,
                         None => vm_eval_binary(BinOp::Gt, l, r),
                     } {
-                        Ok(v) => self.frames[nf].slots.push(v),
+                        Ok(v) => self.reg_stack.push(v),
                         Err(m) => self.fail(m),
                     }
                 }
                 OpCode::GreaterEq => {
                     self.frames[nf].ip = ip + 1;
                     let r = self.pop_top();
-                    if let (Some(Value::Int(a)), Value::Int(b)) = (self.frames[nf].slots.last(), &r)
-                    {
+                    if let (Some(Value::Int(a)), Value::Int(b)) = (
+                        (self.reg_stack.len() > self.frames[nf].slot_base)
+                            .then(|| self.reg_stack.last().unwrap()),
+                        &r,
+                    ) {
                         let res = *a >= *b;
-                        *self.frames[nf].slots.last_mut().unwrap() = Value::Bool(res);
+                        *self.reg_stack.last_mut().unwrap() = Value::Bool(res);
                         continue;
                     }
                     let l = self.pop_top();
@@ -4132,7 +4401,7 @@ impl Vm {
                         Some(over) => over,
                         None => vm_eval_binary(BinOp::Ge, l, r),
                     } {
-                        Ok(v) => self.frames[nf].slots.push(v),
+                        Ok(v) => self.reg_stack.push(v),
                         Err(m) => self.fail(m),
                     }
                 }
@@ -4185,16 +4454,19 @@ impl Vm {
                 OpCode::Call => {
                     let argc = self.code_u8(nf, ip + 1) as usize;
                     self.frames[nf].ip = ip + 2;
-                    let slen = self.frames[nf].slots.len();
+                    let slen = self.reg_stack.len() - self.frames[nf].slot_base;
                     if argc == 1 && slen >= 2 {
-                        match &self.frames[nf].slots[slen - 2] {
+                        match &self.reg_stack[self.frames[nf].slot_base..][slen - 2] {
                             Value::Native(n) => {
                                 // Phase 2 security fix: gate the inline on the
                                 // INSTALLED function pointer, never on `n.name`.
                                 if std::ptr::fn_addr_eq(n.func, crate::stdlib::inline_string_impl())
                                 {
-                                    let arg = self.frames[nf].slots.pop().unwrap();
-                                    self.frames[nf].slots.pop();
+                                    let arg = (self.reg_stack.len() > self.frames[nf].slot_base)
+                                        .then(|| self.reg_stack.pop().unwrap())
+                                        .unwrap();
+                                    (self.reg_stack.len() > self.frames[nf].slot_base)
+                                        .then(|| self.reg_stack.pop().unwrap());
                                     let s: crate::value::ThinArcStr = match arg {
                                         Value::Int(i) => crate::stdlib::int_to_string_value(i),
                                         Value::Str(s) => s,
@@ -4209,18 +4481,19 @@ impl Vm {
                                         }
                                         other => crate::value::display_value(&other).into(),
                                     };
-                                    self.frames[nf].slots.push(Value::Str(s));
+                                    self.reg_stack.push(Value::Str(s));
                                     continue;
                                 } else if std::ptr::fn_addr_eq(
                                     n.func,
                                     crate::stdlib::inline_len_impl(),
                                 ) {
-                                    let arg = self.frames[nf].slots.pop().unwrap();
-                                    self.frames[nf].slots.pop();
+                                    let arg = (self.reg_stack.len() > self.frames[nf].slot_base)
+                                        .then(|| self.reg_stack.pop().unwrap())
+                                        .unwrap();
+                                    (self.reg_stack.len() > self.frames[nf].slot_base)
+                                        .then(|| self.reg_stack.pop().unwrap());
                                     match collections::len_of(&arg) {
-                                        Ok(len) => {
-                                            self.frames[nf].slots.push(Value::Int(len as i64))
-                                        }
+                                        Ok(len) => self.reg_stack.push(Value::Int(len as i64)),
                                         Err(msg) => self.fail(msg),
                                     }
                                     continue;
@@ -4242,7 +4515,7 @@ impl Vm {
                             {
                                 let u_idx = fd.chunk.code[3] as usize;
                                 let sum_opt = match (
-                                    &self.frames[nf].slots[slen - 1],
+                                    &self.reg_stack[self.frames[nf].slot_base..][slen - 1],
                                     fd.upvalues.get(u_idx),
                                 ) {
                                     (Value::Int(a), Some(cell)) => {
@@ -4254,8 +4527,10 @@ impl Vm {
                                     _ => None,
                                 };
                                 if let Some(sum) = sum_opt {
-                                    self.frames[nf].slots.pop();
-                                    self.frames[nf].slots[slen - 2] = Value::Int(sum);
+                                    (self.reg_stack.len() > self.frames[nf].slot_base)
+                                        .then(|| self.reg_stack.pop().unwrap());
+                                    self.reg_stack[self.frames[nf].slot_base + slen - 2] =
+                                        Value::Int(sum);
                                     continue;
                                 }
                             }
@@ -4276,7 +4551,7 @@ impl Vm {
                                 && args.len() == 1
                             {
                                 match self.stringify_value_vm(&args[0]) {
-                                    Ok(s) => self.frames[nf].slots.push(Value::Str(s)),
+                                    Ok(s) => self.reg_stack.push(Value::Str(s)),
                                     Err(e) => {
                                         self.error = Some(e);
                                         continue;
@@ -4298,7 +4573,7 @@ impl Vm {
                                     sched: self.sched.clone(),
                                 };
                                 match (n.func)(&ctx, args) {
-                                    Ok(v) => self.frames[nf].slots.push(v),
+                                    Ok(v) => self.reg_stack.push(v),
                                     Err(msg) => self.fail_native(msg),
                                 }
                             }
@@ -4308,7 +4583,7 @@ impl Vm {
                                 sched: self.sched.clone(),
                             };
                             match (n.func)(&ctx, args) {
-                                Ok(v) => self.frames[nf].slots.push(v),
+                                Ok(v) => self.reg_stack.push(v),
                                 Err(msg) => self.fail_native(msg),
                             }
                         }
@@ -4334,23 +4609,24 @@ impl Vm {
                     let idx = self.code_u16(nf, ip + 1) as usize;
                     let argc = self.code_u8(nf, ip + 3) as usize;
                     self.frames[nf].ip = ip + 4;
-                    let slen = self.frames[nf].slots.len();
+                    let slen = self.reg_stack.len() - self.frames[nf].slot_base;
                     if slen > argc {
                         let recv_idx = slen - 1 - argc;
                         // VM-3 fast path: check `VInstance` / `VClass` in
                         // `invoke_cache` before cloning the method name constant.
                         if matches!(
-                            self.frames[nf].slots[recv_idx],
+                            self.reg_stack[self.frames[nf].slot_base + recv_idx],
                             Value::VInstance(_) | Value::VClass(_)
                         ) {
                             let chunk_ptr = Arc::as_ptr(&self.frames[nf].func.chunk) as usize;
-                            let class_id = match &self.frames[nf].slots[recv_idx] {
-                                Value::VInstance(inst) => {
-                                    Arc::as_ptr(&crate::value::lock_ref(inst).class) as usize
-                                }
-                                Value::VClass(c) => Arc::as_ptr(c) as usize,
-                                _ => unreachable!(),
-                            };
+                            let class_id =
+                                match &self.reg_stack[self.frames[nf].slot_base..][recv_idx] {
+                                    Value::VInstance(inst) => {
+                                        Arc::as_ptr(&crate::value::lock_ref(inst).class) as usize
+                                    }
+                                    Value::VClass(c) => Arc::as_ptr(c) as usize,
+                                    _ => unreachable!(),
+                                };
                             let slot_idx = self.ensure_invoke_cache_slot(chunk_ptr, ip);
                             let hit = match &self.invoke_cache[slot_idx] {
                                 Some(c)
@@ -4368,7 +4644,8 @@ impl Vm {
                             };
                             if let Some((fd, class, method_name)) = hit {
                                 if argc + 1 < fd.min_arity || argc + 1 > fd.arity {
-                                    self.frames[nf].slots.truncate(recv_idx);
+                                    self.reg_stack
+                                        .truncate(self.frames[nf].slot_base + (recv_idx));
                                     let want = if fd.min_arity == fd.arity {
                                         format!("{} argument(s)", fd.arity - 1)
                                     } else {
@@ -4384,8 +4661,9 @@ impl Vm {
                                     ));
                                     continue;
                                 }
-                                let mut call_args = self.alloc_slots(argc + 1);
-                                call_args.extend(self.frames[nf].slots.drain(recv_idx..));
+                                let mut call_args = Vec::with_capacity(argc + 1);
+                                let fb_inv = self.frames[nf].slot_base;
+                                call_args.extend(self.reg_stack.drain((fb_inv + recv_idx)..));
                                 let label = FrameLabel::Method {
                                     class,
                                     method: method_name,
@@ -4406,12 +4684,17 @@ impl Vm {
                     };
                     if slen > argc {
                         let recv_idx = slen - 1 - argc;
-                        match &self.frames[nf].slots[recv_idx] {
+                        match &self.reg_stack[self.frames[nf].slot_base..][recv_idx] {
                             Value::List(d) | Value::VecDyn(d) => {
                                 let mname = name.as_ref();
                                 if mname == "push" && argc == 1 {
-                                    let val = self.frames[nf].slots.pop().unwrap();
-                                    let d = match self.frames[nf].slots.pop().unwrap() {
+                                    let val = (self.reg_stack.len() > self.frames[nf].slot_base)
+                                        .then(|| self.reg_stack.pop().unwrap())
+                                        .unwrap();
+                                    let d = match (self.reg_stack.len() > self.frames[nf].slot_base)
+                                        .then(|| self.reg_stack.pop().unwrap())
+                                        .unwrap()
+                                    {
                                         Value::List(d) | Value::VecDyn(d) => d,
                                         _ => unreachable!(),
                                     };
@@ -4432,7 +4715,7 @@ impl Vm {
                                             if track_self {
                                                 crate::value::gc::track(d);
                                             }
-                                            self.frames[nf].slots.push(Value::Null);
+                                            self.reg_stack.push(Value::Null);
                                         }
                                         Err(msg) => {
                                             self.fail(msg);
@@ -4442,12 +4725,13 @@ impl Vm {
                                 } else if mname == "pop" && argc == 0 {
                                     let popped = crate::value::lock_ref(d).pop_item();
                                     if let Some(v) = popped {
-                                        self.frames[nf].slots[recv_idx] = v;
+                                        self.reg_stack[self.frames[nf].slot_base + recv_idx] = v;
                                         continue;
                                     }
                                 } else if mname == "len" && argc == 0 {
                                     let n = crate::value::lock_ref(d).len() as i64;
-                                    self.frames[nf].slots[recv_idx] = Value::Int(n);
+                                    self.reg_stack[self.frames[nf].slot_base + recv_idx] =
+                                        Value::Int(n);
                                     continue;
                                 }
                             }
@@ -4460,7 +4744,8 @@ impl Vm {
                                             self.frames[nf].guards.push(
                                                 crate::sched::MutexGuardToken::new(m.clone()),
                                             );
-                                            self.frames[nf].slots[recv_idx] = v;
+                                            self.reg_stack[self.frames[nf].slot_base + recv_idx] =
+                                                v;
                                             continue;
                                         }
                                         Err(msg) => {
@@ -4478,14 +4763,15 @@ impl Vm {
                                             }
                                         }
                                     }
-                                    self.frames[nf].slots[recv_idx] = Value::Null;
+                                    self.reg_stack[self.frames[nf].slot_base + recv_idx] =
+                                        Value::Null;
                                     continue;
                                 }
                                 if (mname == "with" || mname == "query") && argc == 1 {
                                     let args = self.pop_n(argc);
                                     let obj = self.pop_top();
                                     match self.host_callback_method(&obj, &name, args) {
-                                        Ok(v) => self.frames[nf].slots.push(v),
+                                        Ok(v) => self.reg_stack.push(v),
                                         Err(e) => self.error = Some(e),
                                     }
                                     continue;
@@ -4503,14 +4789,18 @@ impl Vm {
                                     let args = self.pop_n(argc);
                                     let obj = self.pop_top();
                                     match self.host_callback_method(&obj, &name, args) {
-                                        Ok(v) => self.frames[nf].slots.push(v),
+                                        Ok(v) => self.reg_stack.push(v),
                                         Err(e) => self.error = Some(e),
                                     }
                                     continue;
                                 }
                                 if mname == "set" && argc == 2 {
-                                    let val = self.frames[nf].slots.pop().unwrap();
-                                    let key = self.frames[nf].slots.pop().unwrap();
+                                    let val = (self.reg_stack.len() > self.frames[nf].slot_base)
+                                        .then(|| self.reg_stack.pop().unwrap())
+                                        .unwrap();
+                                    let key = (self.reg_stack.len() > self.frames[nf].slot_base)
+                                        .then(|| self.reg_stack.pop().unwrap())
+                                        .unwrap();
                                     if let Ok(mk) = crate::value::as_map_key(&key) {
                                         let non_scalar = !crate::value::collections::seq::is_non_recursive_scalar(&val);
                                         if non_scalar {
@@ -4520,7 +4810,9 @@ impl Vm {
                                         }
                                         let mut track_m = None;
                                         let mut set_err = None;
-                                        if let Value::Map(m) = &self.frames[nf].slots[recv_idx] {
+                                        if let Value::Map(m) =
+                                            &self.reg_stack[self.frames[nf].slot_base..][recv_idx]
+                                        {
                                             let mut g = crate::value::lock_ref(m);
                                             let nt = non_scalar && g.needs_track_for(&val);
                                             match g.try_set_key(mk, val) {
@@ -4533,7 +4825,8 @@ impl Vm {
                                             }
                                         }
                                         if let Some(msg) = set_err {
-                                            self.frames[nf].slots.pop();
+                                            (self.reg_stack.len() > self.frames[nf].slot_base)
+                                                .then(|| self.reg_stack.pop().unwrap());
                                             self.fail(msg);
                                             continue;
                                         }
@@ -4545,19 +4838,26 @@ impl Vm {
                                             && self.frames[nf].func.chunk.code.get(ip + 4)
                                                 == Some(&(OpCode::Pop as u8))
                                         {
-                                            self.frames[nf].slots.pop();
+                                            (self.reg_stack.len() > self.frames[nf].slot_base)
+                                                .then(|| self.reg_stack.pop().unwrap());
                                             self.frames[nf].ip = ip + 5;
                                             continue;
                                         }
-                                        self.frames[nf].slots[recv_idx] = Value::Null;
+                                        self.reg_stack[self.frames[nf].slot_base + recv_idx] =
+                                            Value::Null;
                                         continue;
                                     } else {
-                                        self.frames[nf].slots.push(key);
-                                        self.frames[nf].slots.push(val);
+                                        self.reg_stack.push(key);
+                                        self.reg_stack.push(val);
                                     }
                                 } else if mname == "get" && argc == 1 {
-                                    let key = self.frames[nf].slots.pop().unwrap();
-                                    let found = match (&self.frames[nf].slots[recv_idx], &key) {
+                                    let key = (self.reg_stack.len() > self.frames[nf].slot_base)
+                                        .then(|| self.reg_stack.pop().unwrap())
+                                        .unwrap();
+                                    let found = match (
+                                        &self.reg_stack[self.frames[nf].slot_base..][recv_idx],
+                                        &key,
+                                    ) {
                                         (Value::Map(m), Value::Str(s)) => {
                                             let guard = crate::value::lock_ref(m);
                                             guard.get_str(s.as_ref()).cloned()
@@ -4576,18 +4876,24 @@ impl Vm {
                                         _ => None,
                                     };
                                     if let Some(v) = found {
-                                        self.frames[nf].slots[recv_idx] = v;
+                                        self.reg_stack[self.frames[nf].slot_base + recv_idx] = v;
                                         continue;
                                     } else {
-                                        self.frames[nf].slots.push(key);
+                                        self.reg_stack.push(key);
                                     }
                                 } else if mname == "len" && argc == 0 {
                                     let n = crate::value::lock_ref(m).len() as i64;
-                                    self.frames[nf].slots[recv_idx] = Value::Int(n);
+                                    self.reg_stack[self.frames[nf].slot_base + recv_idx] =
+                                        Value::Int(n);
                                     continue;
                                 } else if mname == "has" && argc == 1 {
-                                    let key = self.frames[nf].slots.pop().unwrap();
-                                    let has_opt = match (&self.frames[nf].slots[recv_idx], &key) {
+                                    let key = (self.reg_stack.len() > self.frames[nf].slot_base)
+                                        .then(|| self.reg_stack.pop().unwrap())
+                                        .unwrap();
+                                    let has_opt = match (
+                                        &self.reg_stack[self.frames[nf].slot_base..][recv_idx],
+                                        &key,
+                                    ) {
                                         (Value::Map(m), Value::Str(s)) => Some(
                                             crate::value::lock_ref(m)
                                                 .find_str(s.as_ref())
@@ -4601,26 +4907,30 @@ impl Vm {
                                         _ => None,
                                     };
                                     if let Some(b) = has_opt {
-                                        self.frames[nf].slots[recv_idx] = Value::Bool(b);
+                                        self.reg_stack[self.frames[nf].slot_base + recv_idx] =
+                                            Value::Bool(b);
                                         continue;
                                     } else {
-                                        self.frames[nf].slots.push(key);
+                                        self.reg_stack.push(key);
                                     }
                                 } else if !collections::seq::is_builtin_map_method(mname) {
-                                    let found =
-                                        if let Value::Map(m) = &self.frames[nf].slots[recv_idx] {
-                                            let guard = crate::value::lock_ref(m);
-                                            guard.get_str(mname).cloned()
-                                        } else {
-                                            None
-                                        };
+                                    let found = if let Value::Map(m) =
+                                        &self.reg_stack[self.frames[nf].slot_base..][recv_idx]
+                                    {
+                                        let guard = crate::value::lock_ref(m);
+                                        guard.get_str(mname).cloned()
+                                    } else {
+                                        None
+                                    };
                                     match found {
                                         Some(callee) => {
-                                            let mut call_args = self.alloc_slots(argc);
+                                            let mut call_args = Vec::with_capacity(argc);
+                                            let fb_inv = self.frames[nf].slot_base;
                                             call_args.extend(
-                                                self.frames[nf].slots.drain((recv_idx + 1)..),
+                                                self.reg_stack.drain((fb_inv + recv_idx + 1)..),
                                             );
-                                            self.frames[nf].slots.pop();
+                                            (self.reg_stack.len() > self.frames[nf].slot_base)
+                                                .then(|| self.reg_stack.pop().unwrap());
                                             match callee {
                                                 Value::VFunc(fd) => {
                                                     if let Err(e) = self.call_vfunc_frame(
@@ -4637,7 +4947,7 @@ impl Vm {
                                                         sched: self.sched.clone(),
                                                     };
                                                     match (n.func)(&ctx, call_args) {
-                                                        Ok(v) => self.frames[nf].slots.push(v),
+                                                        Ok(v) => self.reg_stack.push(v),
                                                         Err(msg) => self.fail_native(msg),
                                                     }
                                                 }
@@ -4646,7 +4956,7 @@ impl Vm {
                                                         sched: self.sched.clone(),
                                                     };
                                                     match (n.func)(&ctx, call_args) {
-                                                        Ok(v) => self.frames[nf].slots.push(v),
+                                                        Ok(v) => self.reg_stack.push(v),
                                                         Err(msg) => self.fail_native(msg),
                                                     }
                                                 }
@@ -4678,7 +4988,8 @@ impl Vm {
                                             continue;
                                         }
                                         None => {
-                                            self.frames[nf].slots.truncate(recv_idx);
+                                            self.reg_stack
+                                                .truncate(self.frames[nf].slot_base + (recv_idx));
                                             self.fail(format!(
                                                 "map has no method or function '{}'",
                                                 name
@@ -4689,18 +5000,20 @@ impl Vm {
                                 }
                             }
                             Value::Str(s) if name.as_ref() == "len" && argc == 0 => {
-                                let n = s.chars().count() as i64;
-                                self.frames[nf].slots[recv_idx] = Value::Int(n);
+                                let n = s.char_len() as i64;
+                                self.reg_stack[self.frames[nf].slot_base + recv_idx] =
+                                    Value::Int(n);
                                 continue;
                             }
                             Value::VInstance(_) | Value::VClass(_) => {
-                                let class = match &self.frames[nf].slots[recv_idx] {
-                                    Value::VInstance(inst) => {
-                                        crate::value::lock_ref(inst).class.clone()
-                                    }
-                                    Value::VClass(c) => c.clone(),
-                                    _ => unreachable!(),
-                                };
+                                let class =
+                                    match &self.reg_stack[self.frames[nf].slot_base..][recv_idx] {
+                                        Value::VInstance(inst) => {
+                                            crate::value::lock_ref(inst).class.clone()
+                                        }
+                                        Value::VClass(c) => c.clone(),
+                                        _ => unreachable!(),
+                                    };
                                 let chunk_ptr = Arc::as_ptr(&self.frames[nf].func.chunk) as usize;
                                 let class_id = Arc::as_ptr(&class) as usize;
                                 let slot_idx = self.ensure_invoke_cache_slot(chunk_ptr, ip);
@@ -4722,7 +5035,8 @@ impl Vm {
                                 match resolved {
                                     Some(fd) => {
                                         if argc + 1 < fd.min_arity || argc + 1 > fd.arity {
-                                            self.frames[nf].slots.truncate(recv_idx);
+                                            self.reg_stack
+                                                .truncate(self.frames[nf].slot_base + (recv_idx));
                                             let want = if fd.min_arity == fd.arity {
                                                 format!("{} argument(s)", fd.arity - 1)
                                             } else {
@@ -4738,8 +5052,10 @@ impl Vm {
                                             ));
                                             continue;
                                         }
-                                        let mut call_args = self.alloc_slots(argc + 1);
-                                        call_args.extend(self.frames[nf].slots.drain(recv_idx..));
+                                        let mut call_args = Vec::with_capacity(argc + 1);
+                                        let fb_inv = self.frames[nf].slot_base;
+                                        call_args
+                                            .extend(self.reg_stack.drain((fb_inv + recv_idx)..));
                                         let label = FrameLabel::Method {
                                             class: class.clone(),
                                             method: name.clone(),
@@ -4751,7 +5067,8 @@ impl Vm {
                                         }
                                     }
                                     None => {
-                                        self.frames[nf].slots.truncate(recv_idx);
+                                        self.reg_stack
+                                            .truncate(self.frames[nf].slot_base + (recv_idx));
                                         if name.as_ref() == "class_name" {
                                             // LB-22: built-in runtime class identity method.
                                             if argc != 0 {
@@ -4760,8 +5077,7 @@ impl Vm {
                                                     argc
                                                 ));
                                             } else {
-                                                self.frames[nf]
-                                                    .slots
+                                                self.reg_stack
                                                     .push(Value::Str(class.name.as_str().into()));
                                             }
                                         } else {
@@ -4784,7 +5100,7 @@ impl Vm {
                             Value::List(d) | Value::VecDyn(d) => {
                                 let items = d.lock().unwrap().clone_items();
                                 match self.list_callback_vm(&obj, &items, &name, args) {
-                                    Ok(v) => self.frames[nf].slots.push(v),
+                                    Ok(v) => self.reg_stack.push(v),
                                     Err(e) => self.error = Some(e),
                                 }
                                 continue;
@@ -4796,7 +5112,7 @@ impl Vm {
                             // context" while the tree engine ran it fine.
                             Value::Option(_) | Value::Result(_) => {
                                 match self.host_callback_method(&obj, &name, args) {
-                                    Ok(v) => self.frames[nf].slots.push(v),
+                                    Ok(v) => self.reg_stack.push(v),
                                     Err(e) => self.error = Some(e),
                                 }
                                 continue;
@@ -4805,7 +5121,7 @@ impl Vm {
                         }
                     }
                     match collections::call_method(&obj, &name, args) {
-                        Ok(v) => self.frames[nf].slots.push(v),
+                        Ok(v) => self.reg_stack.push(v),
                         Err(msg) => {
                             // Callbacks and `task.join()` stash the thrown
                             // user value behind their String error; rebind it
@@ -4837,7 +5153,7 @@ impl Vm {
                             if let Some(item) =
                                 Self::take_forin_gen_item(&mut self.frames[nf].forin_gens, t, *n)
                             {
-                                self.frames[nf].slots.push(item);
+                                self.reg_stack.push(item);
                                 continue;
                             }
                         }
@@ -4886,7 +5202,7 @@ impl Vm {
                         _ => collections::index_get(&obj, &idx),
                     };
                     match res {
-                        Ok(v) => self.frames[nf].slots.push(v),
+                        Ok(v) => self.reg_stack.push(v),
                         Err(msg) => self.fail(msg),
                     }
                 }
@@ -4907,7 +5223,7 @@ impl Vm {
                     match res {
                         // Leave the assigned value on the stack, matching
                         // `SetLocal`/`SetGlobal` (see the FieldSet note).
-                        Ok(()) => self.frames[nf].slots.push(v),
+                        Ok(()) => self.reg_stack.push(v),
                         Err(msg) => self.fail(msg),
                     }
                 }
@@ -4928,7 +5244,7 @@ impl Vm {
                                 {
                                     let val = ib.slots[c.slot_idx].clone();
                                     drop(ib);
-                                    self.frames[nf].slots.push(val);
+                                    self.reg_stack.push(val);
                                     continue;
                                 }
                             }
@@ -4951,7 +5267,7 @@ impl Vm {
                                             class_ptr,
                                             slot_idx: i,
                                         });
-                                    self.frames[nf].slots.push(val);
+                                    self.reg_stack.push(val);
                                 }
                                 None => {
                                     let err = format!(
@@ -4972,7 +5288,7 @@ impl Vm {
                                 }
                             };
                             match self.cached_map_field_get(nf, ip, &m, &name) {
-                                Some(val) => self.frames[nf].slots.push(val),
+                                Some(val) => self.reg_stack.push(val),
                                 None => self.fail(collections::missing_map_key_str(name.as_ref())),
                             }
                         }
@@ -5003,10 +5319,10 @@ impl Vm {
                         }
                     };
                     match obj {
-                        Value::Null => self.frames[nf].slots.push(Value::Null),
+                        Value::Null => self.reg_stack.push(Value::Null),
                         Value::Map(m) => match self.cached_map_field_get(nf, ip, &m, &name) {
-                            Some(val) => self.frames[nf].slots.push(val),
-                            None => self.frames[nf].slots.push(Value::Null),
+                            Some(val) => self.reg_stack.push(val),
+                            None => self.reg_stack.push(Value::Null),
                         },
                         other => match other {
                             Value::VInstance(inst) => {
@@ -5022,7 +5338,7 @@ impl Vm {
                                     {
                                         let val = ib.slots[c.slot_idx].clone();
                                         drop(ib);
-                                        self.frames[nf].slots.push(val);
+                                        self.reg_stack.push(val);
                                         continue;
                                     }
                                 }
@@ -5037,7 +5353,7 @@ impl Vm {
                                                 class_ptr,
                                                 slot_idx: i,
                                             });
-                                        self.frames[nf].slots.push(val);
+                                        self.reg_stack.push(val);
                                     }
                                     None => {
                                         let err = format!(
@@ -5071,7 +5387,7 @@ impl Vm {
                                 {
                                     ib.slots[c.slot_idx] = v.clone();
                                     drop(ib);
-                                    self.frames[nf].slots.push(v);
+                                    self.reg_stack.push(v);
                                     continue;
                                 }
                             }
@@ -5094,7 +5410,7 @@ impl Vm {
                                             class_ptr,
                                             slot_idx: i,
                                         });
-                                    self.frames[nf].slots.push(v);
+                                    self.reg_stack.push(v);
                                 }
                                 None => {
                                     let err = format!(
@@ -5131,7 +5447,7 @@ impl Vm {
                     };
                     let args = self.pop_n(argc);
                     match collections::construct(&name, args) {
-                        Ok(v) => self.frames[nf].slots.push(v),
+                        Ok(v) => self.reg_stack.push(v),
                         Err(msg) => self.fail(msg),
                     }
                 }
@@ -5166,7 +5482,8 @@ impl Vm {
                         h.pending_return = Some(ret);
                         let stack_len = h.stack_len;
                         let finally_target = h.finally_target;
-                        self.frames[nf].slots.truncate(stack_len);
+                        self.reg_stack
+                            .truncate(self.frames[nf].slot_base + (stack_len));
                         self.close_dropped_forin_gens(nf);
                         self.frames[nf].ip = finally_target;
                         continue;
@@ -5185,14 +5502,12 @@ impl Vm {
                         // any waiter).
                         let _ = std::mem::take(&mut self.frames[nf].guards);
                     }
-                    if let Some(popped_frame) = self.pop_frame() {
-                        self.free_slots(popped_frame.slots);
-                    }
+                    let _ = self.pop_frame();
                     self.depth = self.depth.saturating_sub(1);
                     if self.frames.len() == self.stop {
                         return Ok(ret_or_ctor);
                     }
-                    self.frames.last_mut().unwrap().slots.push(ret_or_ctor);
+                    self.reg_stack.push(ret_or_ctor);
                 }
                 OpCode::Try => {
                     let has_catch = self.code_u8(nf, ip + 1) != 0;
@@ -5224,7 +5539,7 @@ impl Vm {
                         catch_slot,
                         catch_target,
                         finally_target,
-                        stack_len: self.frames[nf].slots.len(),
+                        stack_len: (self.reg_stack.len() - self.frames[nf].slot_base),
                         frame_depth: self.frames.len(),
                         phase: HandlerPhase::Try,
                         pending_return: None,
@@ -5240,17 +5555,17 @@ impl Vm {
                 OpCode::Dup => {
                     self.frames[nf].ip = ip + 1;
                     let v = self.pop_top();
-                    self.frames[nf].slots.push(v.clone());
-                    self.frames[nf].slots.push(v);
+                    self.reg_stack.push(v.clone());
+                    self.reg_stack.push(v);
                 }
                 OpCode::Dup2 => {
                     self.frames[nf].ip = ip + 1;
                     let b = self.pop_top();
                     let a = self.pop_top();
-                    self.frames[nf].slots.push(a.clone());
-                    self.frames[nf].slots.push(b.clone());
-                    self.frames[nf].slots.push(a);
-                    self.frames[nf].slots.push(b);
+                    self.reg_stack.push(a.clone());
+                    self.reg_stack.push(b.clone());
+                    self.reg_stack.push(a);
+                    self.reg_stack.push(b);
                 }
                 OpCode::Rotate => {
                     // `a b c d` with depth 4 -> `b c d a`: the value `depth`
@@ -5261,13 +5576,12 @@ impl Vm {
                     self.flush_pending_str();
                     let depth = self.code_u8(nf, ip + 1) as usize;
                     self.frames[nf].ip = ip + 2;
-                    if depth < 2 || self.frames[nf].slots.len() < depth {
+                    if depth < 2 || (self.reg_stack.len() - self.frames[nf].slot_base) < depth {
                         self.fail("rotate depth out of range");
                         continue;
                     }
-                    let f = &mut self.frames[nf];
-                    let moved = f.slots.remove(f.slots.len() - depth);
-                    f.slots.push(moved);
+                    let moved = self.reg_stack.remove(self.reg_stack.len() - depth);
+                    self.reg_stack.push(moved);
                 }
                 OpCode::CaptureSync => {
                     self.flush_pending_str();
@@ -5288,9 +5602,8 @@ impl Vm {
                     // to the collector and the recursion cycle of a nested
                     // named function is collectible.
                     let cell = new_ref(
-                        self.frames[nf]
-                            .slots
-                            .get(slot)
+                        self.reg_stack
+                            .get(self.frames[nf].slot_base + slot)
                             .cloned()
                             .unwrap_or(Value::Null),
                     );
@@ -5326,7 +5639,8 @@ impl Vm {
                             outer.pending_return = Some(ret);
                             let stack_len = outer.stack_len;
                             let finally_target = outer.finally_target;
-                            self.frames[nf].slots.truncate(stack_len);
+                            self.reg_stack
+                                .truncate(self.frames[nf].slot_base + (stack_len));
                             self.close_dropped_forin_gens(nf);
                             self.frames[nf].ip = finally_target;
                             continue;
@@ -5337,14 +5651,12 @@ impl Vm {
                             // Dropping the tokens unlocks the mutexes.
                             let _ = std::mem::take(&mut self.frames[nf].guards);
                         }
-                        if let Some(popped_frame) = self.pop_frame() {
-                            self.free_slots(popped_frame.slots);
-                        }
+                        let _ = self.pop_frame();
                         self.depth = self.depth.saturating_sub(1);
                         if self.frames.len() == self.stop {
                             return Ok(ret_or_ctor);
                         }
-                        self.frames.last_mut().unwrap().slots.push(ret_or_ctor);
+                        self.reg_stack.push(ret_or_ctor);
                     }
                 }
                 OpCode::Throw => {
@@ -5363,7 +5675,7 @@ impl Vm {
                     let v = self.pop_top();
                     match v {
                         Value::Task(t) => match t.join() {
-                            Ok(val) => self.frames[nf].slots.push(val),
+                            Ok(val) => self.reg_stack.push(val),
                             Err(msg) => {
                                 // A task that threw a user value rethrows it
                                 // structurally so `catch` rebinds the original
@@ -5383,7 +5695,7 @@ impl Vm {
                         },
                         Value::Channel(c) => {
                             let val = c.recv();
-                            self.frames[nf].slots.push(val);
+                            self.reg_stack.push(val);
                         }
                         other => self.fail(format!(
                             "await expects a task or a channel, found {}",
@@ -5455,7 +5767,7 @@ impl Vm {
                             },
                         }
                     }));
-                    self.frames[nf].slots.push(Value::Task(handle));
+                    self.reg_stack.push(Value::Task(handle));
                 }
                 OpCode::Import => {
                     let idx = self.code_u16(nf, ip + 1) as usize;
@@ -5486,7 +5798,7 @@ impl Vm {
                             for (n, v, _is_const) in exports {
                                 g.insert(n, v);
                             }
-                            self.frames[nf].slots.push(Value::Null);
+                            self.reg_stack.push(Value::Null);
                         }
                         Err(e) => {
                             // If the module's initialization exhausted the
@@ -5541,7 +5853,7 @@ impl Vm {
                                         g.insert(local_name, value.clone());
                                     }
                                 }
-                                self.frames[nf].slots.push(Value::Null);
+                                self.reg_stack.push(Value::Null);
                                 continue;
                             }
                             let mut entries = Vec::new();
@@ -5571,7 +5883,7 @@ impl Vm {
                             let frame_globals = self.frames[nf].globals.clone();
                             let mut g = frame_globals.lock().unwrap();
                             g.insert(alias.to_string(), map_val);
-                            self.frames[nf].slots.push(Value::Null);
+                            self.reg_stack.push(Value::Null);
                         }
                         Err(e) => {
                             // If the module's initialization exhausted the
@@ -5592,7 +5904,7 @@ impl Vm {
                 OpCode::Truthy => {
                     self.frames[nf].ip = ip + 1;
                     let v = self.pop_top();
-                    self.frames[nf].slots.push(Value::Bool(truthy(&v)));
+                    self.reg_stack.push(Value::Bool(truthy(&v)));
                 }
                 OpCode::ForEachInit => {
                     self.frames[nf].ip = ip + 1;
@@ -5603,19 +5915,40 @@ impl Vm {
                             unreachable!()
                         };
                         let marker_ptr = Arc::as_ptr(t) as usize;
-                        let slot = self.frames[nf].slots.len();
+                        let slot = self.reg_stack.len() - self.frames[nf].slot_base;
                         self.frames[nf].forin_gens.push(ForInGenState {
                             slot,
                             marker_ptr,
                             gen: v,
+                            is_iterator: false,
                             fetched_idx: None,
                             fetched_val: Value::Null,
                             done: false,
                         });
-                        self.frames[nf].slots.push(marker);
+                        self.reg_stack.push(marker);
+                    } else if matches!(&v, Value::VInstance(inst) if {
+                        let cls = inst.lock().unwrap().class.clone();
+                        find_method_vclass(&cls, "next").is_some()
+                    }) {
+                        let marker = Value::tuple(Vec::new());
+                        let Value::Tuple(ref t) = marker else {
+                            unreachable!()
+                        };
+                        let marker_ptr = Arc::as_ptr(t) as usize;
+                        let slot = self.reg_stack.len() - self.frames[nf].slot_base;
+                        self.frames[nf].forin_gens.push(ForInGenState {
+                            slot,
+                            marker_ptr,
+                            gen: v,
+                            is_iterator: true,
+                            fetched_idx: None,
+                            fetched_val: Value::Null,
+                            done: false,
+                        });
+                        self.reg_stack.push(marker);
                     } else {
                         match collections::iter_values(&v) {
-                            Ok(items) => self.frames[nf].slots.push(Value::tuple(items)),
+                            Ok(items) => self.reg_stack.push(Value::tuple(items)),
                             Err(msg) => self.fail(msg),
                         }
                     }
@@ -5631,11 +5964,14 @@ impl Vm {
                                 .iter()
                                 .rposition(|g| g.marker_ptr == ptr)
                             {
-                                if let Some(&Value::Int(idx)) = self.frames[nf].slots.last() {
+                                if let Some(&Value::Int(idx)) = (self.reg_stack.len()
+                                    > self.frames[nf].slot_base)
+                                    .then(|| self.reg_stack.last().unwrap())
+                                {
                                     if idx >= 0 {
                                         match self.forin_gen_len_step(nf, gi, idx) {
-                                            Ok(n) => self.frames[nf].slots.push(Value::Int(n)),
-                                            Err(msg) => self.fail(msg),
+                                            Ok(n) => self.reg_stack.push(Value::Int(n)),
+                                            Err(err) => self.error = Some(err),
                                         }
                                         continue;
                                     }
@@ -5644,7 +5980,7 @@ impl Vm {
                         }
                     }
                     match collections::len_of(&v) {
-                        Ok(n) => self.frames[nf].slots.push(Value::Int(n as i64)),
+                        Ok(n) => self.reg_stack.push(Value::Int(n as i64)),
                         Err(msg) => self.fail(msg),
                     }
                 }
@@ -5675,24 +6011,21 @@ impl Vm {
         out
     }
 
-    #[inline]
-    fn alloc_slots(&mut self, cap: usize) -> Vec<Value> {
-        match self.slot_pool.pop() {
-            Some(mut v) => {
-                v.clear();
-                v.reserve(cap);
-                v
-            }
-            None => Vec::with_capacity(cap.max(8)),
-        }
+    #[inline(always)]
+    fn slot_slice(&self, frame_idx: usize) -> &[Value] {
+        let f = &self.frames[frame_idx];
+        let end = if frame_idx + 1 == self.frames.len() {
+            self.reg_stack.len()
+        } else {
+            f.slot_base + f.slot_len
+        };
+        &self.reg_stack[f.slot_base..end]
     }
 
-    #[inline]
-    fn free_slots(&mut self, mut v: Vec<Value>) {
-        if self.slot_pool.len() < 64 && v.capacity() <= 256 {
-            v.clear();
-            self.slot_pool.push(v);
-        }
+    #[inline(always)]
+    fn save_caller_slot_len(&mut self, frame_idx: usize, end_abs: usize) {
+        let base = self.frames[frame_idx].slot_base;
+        self.frames[frame_idx].slot_len = end_abs.saturating_sub(base);
     }
 
     /// Phase 1 fused superinstruction C (runtime pattern peek, exactly like
@@ -5751,7 +6084,7 @@ impl Vm {
                 && code.get(ip + 14) == Some(&(OpCode::Add as u8))
             {
                 let kidx = u16::from_le_bytes([*code.get(ip + 9)?, *code.get(ip + 10)?]) as usize;
-                let a = match frame.slots.get(slot) {
+                let a = match self.slot_slice(nf).get(slot) {
                     Some(Value::Int(a)) => *a,
                     _ => return None,
                 };
@@ -5764,7 +6097,7 @@ impl Vm {
                 && code.get(ip + 9) == Some(&1)
                 && code.get(ip + 10) == Some(&(OpCode::Add as u8))
             {
-                let a = match frame.slots.get(slot) {
+                let a = match self.slot_slice(nf).get(slot) {
                     Some(Value::Int(a)) => *a,
                     _ => return None,
                 };
@@ -5851,7 +6184,9 @@ impl Vm {
                         Some(Value::Str(ms)) if ms.as_ref() == "get"
                     );
                     if is_get {
-                        let found_opt = match frame.slots.last() {
+                        let fb = frame.slot_base;
+                        let fslots = &mut self.reg_stack[fb..];
+                        let found_opt = match fslots.last() {
                             Some(Value::Map(m)) => {
                                 let guard = crate::value::lock_ref(m);
                                 if !guard.namespace {
@@ -5870,19 +6205,19 @@ impl Vm {
                                     && code[next + 7] == OpCode::Pop as u8
                                 {
                                     let dst = code[next + 6] as usize;
-                                    let slen = frame.slots.len();
+                                    let slen = fslots.len();
                                     if slen >= 2 && dst < slen - 2 {
-                                        if let Value::Int(acc_int) = frame.slots[slen - 2] {
+                                        if let Value::Int(acc_int) = fslots[slen - 2] {
                                             if let Some(sum) = acc_int.checked_add(v_int) {
-                                                frame.slots.truncate(slen - 2);
-                                                frame.slots[dst] = Value::Int(sum);
+                                                self.reg_stack.truncate(fb + slen - 2);
+                                                self.reg_stack[fb + dst] = Value::Int(sum);
                                                 return Some(next + 8);
                                             }
                                         }
                                     }
                                 }
                             }
-                            *frame.slots.last_mut().unwrap() = val;
+                            *self.reg_stack.last_mut().unwrap() = val;
                             return Some(next + 4);
                         }
                     }
@@ -5898,15 +6233,16 @@ impl Vm {
                         frame.func.chunk.constants.get(m_idx),
                         Some(Value::Str(ms)) if ms.as_ref() == "set"
                     );
-                    if is_set && val_slot < frame.slots.len() - 1 {
-                        let val = frame.slots[val_slot].clone();
+                    let fb = frame.slot_base;
+                    if is_set && val_slot + 1 < self.reg_stack.len() - fb {
+                        let val = self.reg_stack[fb + val_slot].clone();
                         let non_scalar =
                             !crate::value::collections::seq::is_non_recursive_scalar(&val);
                         if non_scalar {
                             crate::value::collections::seq::track_if_untracked(&val);
                         }
                         let mut track_m = None;
-                        let did_set = match frame.slots.last() {
+                        let did_set = match self.reg_stack.last() {
                             Some(Value::Map(m)) => {
                                 let mut guard = crate::value::lock_ref(m);
                                 if !guard.namespace && !guard.enum_variant {
@@ -5937,34 +6273,33 @@ impl Vm {
                             crate::value::gc::track(m);
                         }
                         if did_set {
-                            frame.slots.pop();
+                            self.reg_stack.pop();
                             return Some(next + 7);
                         }
                     }
                 }
-                let p_ptr = prefix.as_ptr() as usize;
                 let arc_s = if (0..64).contains(&value) {
                     let cache = self.ensure_prefix_str_cache();
                     let cslot = (value as usize) & (cache.len() - 1);
-                    if let Some((cp, cv, ref cs, _ch)) = cache[cslot] {
-                        if cp == p_ptr && cv == value {
+                    if let Some((ref cp, cv, ref cs, _ch)) = cache[cslot] {
+                        if cp.as_str() == prefix.as_str() && cv == value {
                             cs.clone()
                         } else {
                             let h = crate::value::collections::fx_hash_str(s);
                             let a = crate::value::ThinArcStr::from(s);
-                            cache[cslot] = Some((p_ptr, value, a.clone(), h));
+                            cache[cslot] = Some((prefix.clone(), value, a.clone(), h));
                             a
                         }
                     } else {
                         let h = crate::value::collections::fx_hash_str(s);
                         let a = crate::value::ThinArcStr::from(s);
-                        cache[cslot] = Some((p_ptr, value, a.clone(), h));
+                        cache[cslot] = Some((prefix.clone(), value, a.clone(), h));
                         a
                     }
                 } else {
                     crate::value::ThinArcStr::from(s)
                 };
-                self.frames[nf].slots.push(Value::Str(arc_s));
+                self.reg_stack.push(Value::Str(arc_s));
                 return Some(next);
             }
         }
@@ -5973,8 +6308,7 @@ impl Vm {
         let mut out = String::with_capacity(prefix.len() + suffix.len());
         out.push_str(&prefix);
         out.push_str(&suffix);
-        self.frames[nf]
-            .slots
+        self.reg_stack
             .push(Value::Str(crate::value::ThinArcStr::from(out)));
         Some(next)
     }
@@ -5985,23 +6319,33 @@ impl Vm {
         if let Some((fidx, slot, mut buf)) = self.pending_str.take() {
             if let Some((tx_f, tx_s, orig_len, sentinel_pos)) = tx {
                 if tx_f == fidx && tx_s == slot {
-                    if let Some(f) = self.frames.get_mut(tx_f) {
-                        if sentinel_pos < f.slots.len()
-                            && matches!(f.slots[sentinel_pos], Value::Null)
-                        {
-                            f.slots[sentinel_pos] = Value::Str(buf.as_str().into());
+                    if let Some(f) = self.frames.get(tx_f) {
+                        let abs_sent = f.slot_base + sentinel_pos;
+                        let end = if tx_f + 1 == self.frames.len() {
+                            self.reg_stack.len()
+                        } else {
+                            f.slot_base + f.slot_len
+                        };
+                        if abs_sent < end && matches!(self.reg_stack[abs_sent], Value::Null) {
+                            self.reg_stack[abs_sent] = Value::Str(buf.as_str().into());
                         }
                     }
                     buf.truncate(orig_len);
                 }
             }
-            if let Some(f) = self.frames.get_mut(fidx) {
+            if let Some(f) = self.frames.get(fidx) {
                 let val = Value::Str(buf.into());
                 if let Some(Some(c)) = f.captured.get(slot) {
                     *c.lock().unwrap() = val.clone();
                 }
-                if slot < f.slots.len() {
-                    f.slots[slot] = val;
+                let abs_slot = f.slot_base + slot;
+                let end = if fidx + 1 == self.frames.len() {
+                    self.reg_stack.len()
+                } else {
+                    f.slot_base + f.slot_len
+                };
+                if abs_slot < end {
+                    self.reg_stack[abs_slot] = val;
                 }
             }
         }
@@ -6009,28 +6353,28 @@ impl Vm {
 
     fn pop_top(&mut self) -> Value {
         let nf = self.frames.len() - 1;
-        match self.frames[nf].slots.pop() {
-            Some(v) => {
-                let new_len = self.frames[nf].slots.len();
-                if self
-                    .pending_str
-                    .as_ref()
-                    .is_some_and(|&(pf, ps, _)| pf == nf && ps >= new_len)
-                {
-                    self.pending_str = None;
-                }
-                v
+        let fb = self.frames[nf].slot_base;
+        if self.reg_stack.len() > fb {
+            let v = self.reg_stack.pop().unwrap();
+            let new_len = self.reg_stack.len() - fb;
+            if self
+                .pending_str
+                .as_ref()
+                .is_some_and(|&(pf, ps, _)| pf == nf && ps >= new_len)
+            {
+                self.pending_str = None;
             }
-            None => {
-                self.fail("stack underflow: not enough operands on the stack");
-                Value::Null
-            }
+            v
+        } else {
+            self.fail("stack underflow: not enough operands on the stack");
+            Value::Null
         }
     }
 
     fn pop_n(&mut self, n: usize) -> Vec<Value> {
         let nf = self.frames.len() - 1;
-        let len = self.frames[nf].slots.len();
+        let fb = self.frames[nf].slot_base;
+        let len = self.reg_stack.len() - fb;
         if len < n {
             self.fail("stack underflow: not enough operands on the stack");
             return vec![Value::Null; n];
@@ -6043,9 +6387,7 @@ impl Vm {
         {
             self.pending_str = None;
         }
-        let mut v = self.alloc_slots(n + 1);
-        v.extend(self.frames[nf].slots.drain(new_len..));
-        v
+        self.reg_stack.drain(fb + new_len..).collect()
     }
 
     fn call_vfunc_frame(
@@ -6133,6 +6475,12 @@ impl Vm {
                 p.enter_frame(&prof_name);
             }
         }
+        let callee_base = self.reg_stack.len();
+        if let Some(caller_idx) = self.frames.len().checked_sub(1) {
+            self.save_caller_slot_len(caller_idx, callee_base);
+        }
+        let slot_len = args.len();
+        self.reg_stack.extend(args);
         self.frames.push(CallFrame {
             func: fd,
             globals: frame_globals,
@@ -6141,7 +6489,9 @@ impl Vm {
             inst_ip: 0,
             ret_pc: u32::MAX,
             decoded: None,
-            slots: args,
+            slot_base: callee_base,
+            slot_len,
+            ret_stack_top: callee_base,
             captured: Vec::new(),
             own_cells,
             guards: Vec::new(),
@@ -6216,7 +6566,7 @@ impl Vm {
                         let val = self
                             .frames
                             .get(nf)
-                            .and_then(|f| f.slots.get(slot).cloned())
+                            .and_then(|_| self.slot_slice(nf).get(slot).cloned())
                             .unwrap_or(Value::Null);
                         // A-13 (VM side): registered, like every capture cell
                         // (see the Capture opcode).
@@ -6230,7 +6580,7 @@ impl Vm {
                         let val = self
                             .frames
                             .get(nf)
-                            .and_then(|f| f.slots.get(slot).cloned())
+                            .and_then(|_| self.slot_slice(nf).get(slot).cloned())
                             .unwrap_or(Value::Null);
                         new_ref(val)
                     }
@@ -6337,7 +6687,7 @@ impl Vm {
                         trace: Vec::new(),
                     });
                 }
-                let mut call_args = self.alloc_slots(args.len() + 1);
+                let mut call_args = Vec::with_capacity(args.len() + 1);
                 call_args.push(obj.clone());
                 call_args.extend(args);
                 // Constructor frames read `Class::new` in stack traces.
@@ -6362,8 +6712,7 @@ impl Vm {
                         trace: Vec::new(),
                     });
                 }
-                let nf = self.frames.len() - 1;
-                self.frames[nf].slots.push(obj);
+                self.reg_stack.push(obj);
             }
         }
         Ok(())
@@ -6379,13 +6728,9 @@ impl Vm {
             // keep running. Tear the run down to its boundary so the caller
             // resumes on a clean frame stack.
             while self.frames.len() > self.stop {
-                let nf = self.frames.len() - 1;
-                if !self.frames[nf].guards.is_empty() {
-                    let _ = std::mem::take(&mut self.frames[nf].guards);
-                }
-                if let Some(popped_frame) = self.pop_frame() {
-                    self.free_slots(popped_frame.slots);
-                }
+                let _nf = self.frames.len() - 1;
+                let _ = std::mem::take(&mut self.frames[_nf].guards);
+                let _ = self.pop_frame();
                 self.depth = self.depth.saturating_sub(1);
             }
             self.handlers.clear();
@@ -6412,9 +6757,7 @@ impl Vm {
                         // any waiter).
                         let _ = std::mem::take(&mut self.frames[nf].guards);
                     }
-                    if let Some(popped_frame) = self.pop_frame() {
-                        self.free_slots(popped_frame.slots);
-                    }
+                    let _ = self.pop_frame();
                     self.depth = self.depth.saturating_sub(1);
                 }
                 self.error = Some(err.clone());
@@ -6426,14 +6769,13 @@ impl Vm {
                     // Dropping the tokens unlocks the mutexes.
                     let _ = std::mem::take(&mut self.frames[nf].guards);
                 }
-                if let Some(popped_frame) = self.pop_frame() {
-                    self.free_slots(popped_frame.slots);
-                }
+                let _ = self.pop_frame();
                 self.depth = self.depth.saturating_sub(1);
             }
             {
                 let top_nf = self.frames.len() - 1;
-                self.frames[top_nf].slots.truncate(h.stack_len);
+                let top_base = self.frames[top_nf].slot_base;
+                self.reg_stack.truncate(top_base + h.stack_len);
                 self.close_dropped_forin_gens(top_nf);
             }
             let thrown = err
@@ -6448,10 +6790,11 @@ impl Vm {
                         h.phase = HandlerPhase::Catch;
                         self.handlers.push(h);
                         let top = self.frames.last_mut().unwrap();
-                        if (catch_slot as usize) >= top.slots.len() {
-                            top.slots.resize(catch_slot as usize + 1, Value::Null);
+                        let abs_slot = top.slot_base + catch_slot as usize;
+                        if abs_slot >= self.reg_stack.len() {
+                            self.reg_stack.resize(abs_slot + 1, Value::Null);
                         }
-                        top.slots[catch_slot as usize] = thrown;
+                        self.reg_stack[abs_slot] = thrown;
                         top.ip = catch_target;
                         return Ok(());
                     } else {
@@ -6655,6 +6998,63 @@ impl Vm {
             }
             crate::modules::Claim::Acquired(claim) => claim,
         };
+        let precompiled = if self.obs == 0 && self.opt_enabled {
+            resolved
+                .to_str()
+                .and_then(|s| s.strip_prefix(crate::modules::EMBEDDED_PREFIX))
+                .and_then(crate::stdlib_embed::precompiled_module)
+        } else {
+            None
+        };
+        if let Some((func, public, deps)) = precompiled {
+            let func_arc = Arc::new(func);
+            {
+                let mut emb = self.embedded.lock().unwrap();
+                for dep_key in deps {
+                    if emb.contains_key(&dep_key) {
+                        continue;
+                    }
+                    if let Some(dep_bare) = dep_key.strip_prefix(crate::modules::EMBEDDED_PREFIX) {
+                        if let Some((df, dpub, _)) =
+                            crate::stdlib_embed::precompiled_module(dep_bare)
+                        {
+                            emb.insert(dep_key, (Arc::new(df), dpub));
+                        }
+                    }
+                }
+            }
+            let globals: crate::value::Ref<HashMap<String, Value>> =
+                Arc::new(crate::value::FastMutex::new(HashMap::new()));
+            let mut mvm = Vm::with_shared(
+                globals,
+                self.global_consts.clone(),
+                Arc::new(Mutex::new(HashSet::new())),
+                self.sched.clone(),
+                self.modules.clone(),
+                self.embedded.clone(),
+                Arc::from(resolved.to_string_lossy().to_string()),
+                self.module_dirs.clone(),
+            );
+            mvm.budget = self.budget.clone();
+            mvm.wall_clock = self.wall_clock.clone();
+            mvm.mem_limit = self.mem_limit.clone();
+            mvm.max_depth = self.max_depth;
+            mvm.opt_enabled = self.opt_enabled;
+            mvm.jit_config = self.jit_config;
+            mvm.install_stdlib();
+            {
+                let extra = self.extra_natives.lock().unwrap().clone();
+                if !extra.is_empty() {
+                    mvm.define_natives(&extra);
+                }
+            }
+            let out = mvm.run_module_from_func(func_arc, public);
+            match &out {
+                Ok(exports) => claim.complete(exports.clone()),
+                Err(_) => drop(claim),
+            }
+            return out;
+        }
         let src = crate::modules::read_module_source(&resolved).map_err(|e| VmError {
             fatal: false,
             thrown: None,
@@ -7142,32 +7542,31 @@ impl Vm {
 
     #[inline]
     fn eval_prefix_mod_str_cached(
-        cache: &mut [Option<(usize, i64, crate::value::ThinArcStr, u64)>],
+        cache: &mut [Option<(crate::value::ThinArcStr, i64, crate::value::ThinArcStr, u64)>],
         scratch: &mut String,
-        prefix: &str,
-        p_ptr: usize,
+        prefix: &crate::value::ThinArcStr,
         val: i64,
     ) -> (crate::value::ThinArcStr, u64) {
         if (0..64).contains(&val) && !cache.is_empty() {
             let cslot = (val as usize) & (cache.len() - 1);
-            if let Some((cp, cv, ref cs, ch)) = cache[cslot] {
-                if cp == p_ptr && cv == val {
+            if let Some((ref cp, cv, ref cs, ch)) = cache[cslot] {
+                if cp.as_str() == prefix.as_str() && cv == val {
                     return (cs.clone(), ch);
                 }
             }
             let mut buf = std::mem::take(scratch);
             buf.clear();
-            buf.push_str(prefix);
+            buf.push_str(prefix.as_str());
             Self::push_i64_decimal_into(&mut buf, val);
             let h = crate::value::collections::fx_hash_str(buf.as_str());
             let a = crate::value::ThinArcStr::from(buf.as_str());
             *scratch = buf;
-            cache[cslot] = Some((p_ptr, val, a.clone(), h));
+            cache[cslot] = Some((prefix.clone(), val, a.clone(), h));
             (a, h)
         } else {
             let mut buf = std::mem::take(scratch);
             buf.clear();
-            buf.push_str(prefix);
+            buf.push_str(prefix.as_str());
             Self::push_i64_decimal_into(&mut buf, val);
             let h = crate::value::collections::fx_hash_str(buf.as_str());
             let a = crate::value::ThinArcStr::from(buf.as_str());
@@ -7207,7 +7606,8 @@ impl Vm {
         if target != pc_u {
             return None;
         }
-        let slen = self.frames[nf].slots.len();
+        let fb = self.frames[nf].slot_base;
+        let slen = self.reg_stack.len() - fb;
         if acc_slot >= slen || cont_slot >= slen || var_slot >= slen || inc_slot >= slen {
             return None;
         }
@@ -7239,7 +7639,7 @@ impl Vm {
             {
                 return None;
             }
-            match self.frames[nf].slots.get(lim_slot) {
+            match self.reg_stack.get(fb + lim_slot) {
                 Some(&Value::Int(l)) => l,
                 _ => return None,
             }
@@ -7252,24 +7652,23 @@ impl Vm {
             Some(Value::Str(s)) => s.clone(),
             _ => return None,
         };
-        let p_ptr = prefix_s.as_ptr() as usize;
 
-        let &Value::Int(mut acc) = self.frames[nf].slots.get(acc_slot)? else {
+        let &Value::Int(mut acc) = self.reg_stack.get(fb + acc_slot)? else {
             return None;
         };
-        let &Value::Int(mut idx) = self.frames[nf].slots.get(inc_slot)? else {
+        let &Value::Int(mut idx) = self.reg_stack.get(fb + inc_slot)? else {
             return None;
         };
         let var_is_inc = var_slot == inc_slot;
         let static_var = if var_is_inc {
             0
         } else {
-            match self.frames[nf].slots.get(var_slot) {
+            match self.reg_stack.get(fb + var_slot) {
                 Some(&Value::Int(v)) => v,
                 _ => return None,
             }
         };
-        let Value::Map(m) = self.frames[nf].slots.get(cont_slot)? else {
+        let Value::Map(m) = self.reg_stack.get(fb + cont_slot)? else {
             return None;
         };
         let m_arc = m.clone();
@@ -7301,16 +7700,10 @@ impl Vm {
                     let cslot = (val as usize) & (cache.len() - 1);
                     let hit = matches!(
                         cache[cslot],
-                        Some((cp, cv, _, _)) if cp == p_ptr && cv == val
+                        Some((ref cp, cv, _, _)) if cp.as_str() == prefix_s.as_str() && cv == val
                     );
                     if !hit {
-                        let _ = Self::eval_prefix_mod_str_cached(
-                            cache,
-                            scratch,
-                            prefix_s.as_str(),
-                            p_ptr,
-                            val,
-                        );
+                        let _ = Self::eval_prefix_mod_str_cached(cache, scratch, &prefix_s, val);
                     }
                     if let Some((_, _, ref cs, ch)) = cache[cslot] {
                         (
@@ -7328,13 +7721,7 @@ impl Vm {
                         unreachable!()
                     }
                 } else {
-                    let (a, h) = Self::eval_prefix_mod_str_cached(
-                        cache,
-                        scratch,
-                        prefix_s.as_str(),
-                        p_ptr,
-                        val,
-                    );
+                    let (a, h) = Self::eval_prefix_mod_str_cached(cache, scratch, &prefix_s, val);
                     (
                         match guard.get_str_with_hash(a.as_str(), h) {
                             Some(&Value::Int(v)) => Some(v),
@@ -7372,7 +7759,7 @@ impl Vm {
             Some(end)
         })?;
 
-        let flush = |slots: &mut Vec<Value>, lk: Option<crate::value::ThinArcStr>| {
+        let flush = |slots: &mut [Value], lk: Option<crate::value::ThinArcStr>| {
             if let Some(Value::Int(r)) = slots.get_mut(acc_slot) {
                 *r = acc;
             } else {
@@ -7393,22 +7780,34 @@ impl Vm {
                 if steps == 0 && lk.is_none() {
                     return None;
                 }
-                flush(&mut self.frames[nf].slots, lk);
+                {
+                    let fb = self.frames[nf].slot_base;
+                    flush(&mut self.reg_stack[fb..], lk);
+                }
                 *cancel_poll = cancel_poll.saturating_add(steps);
                 None
             }
             LoopEnd::BatchCap(lk) => {
-                flush(&mut self.frames[nf].slots, lk);
+                {
+                    let fb = self.frames[nf].slot_base;
+                    flush(&mut self.reg_stack[fb..], lk);
+                }
                 *cancel_poll = cancel_poll.saturating_add(steps);
                 Some((pc_u, false))
             }
             LoopEnd::ExitLoop(lk) => {
-                flush(&mut self.frames[nf].slots, lk);
+                {
+                    let fb = self.frames[nf].slot_base;
+                    flush(&mut self.reg_stack[fb..], lk);
+                }
                 *cancel_poll = cancel_poll.saturating_add(steps);
                 Some((pc_u + 3, false))
             }
             LoopEnd::Yield(lk) => {
-                flush(&mut self.frames[nf].slots, lk);
+                {
+                    let fb = self.frames[nf].slot_base;
+                    flush(&mut self.reg_stack[fb..], lk);
+                }
                 *cancel_poll = cancel_poll.saturating_add(steps);
                 Some((pc_u, true))
             }
@@ -7454,6 +7853,25 @@ impl Vm {
                         None => {
                             crate::stdlib::resolve_builtin_native(name.as_ref()).is_some_and(|n| {
                                 std::ptr::fn_addr_eq(n.func, crate::stdlib::inline_string_impl())
+                            })
+                        }
+                    };
+                    if !ok {
+                        return false;
+                    }
+                }
+                jit::JitEntryGuard::CanonicalLenGlobal { gidx } => {
+                    let Some(Value::Str(name)) = func.chunk.constants.get(gidx as usize) else {
+                        return false;
+                    };
+                    let ok = match g.get(name.as_ref()) {
+                        Some(Value::Native(n)) => {
+                            std::ptr::fn_addr_eq(n.func, crate::stdlib::inline_len_impl())
+                        }
+                        Some(_) => false,
+                        None => {
+                            crate::stdlib::resolve_builtin_native(name.as_ref()).is_some_and(|n| {
+                                std::ptr::fn_addr_eq(n.func, crate::stdlib::inline_len_impl())
                             })
                         }
                     };
@@ -7557,13 +7975,12 @@ impl Vm {
                 {
                     return None;
                 }
-                let hot = self.jit_config.mode == jit::JitMode::Eager
-                    || self.should_tier_up_auto(
-                        dec.feedback.calls(),
-                        self.jit_config.threshold_calls,
-                        4_096,
-                        60_000,
-                    );
+                let is_tiny = jit::is_tiny_loop_free_leaf(dec);
+                let (hot, compile_sync) = if self.jit_config.mode == jit::JitMode::Eager {
+                    (true, true)
+                } else {
+                    self.should_tier_up_auto_fn(dec.feedback.calls(), is_tiny)
+                };
                 if !hot {
                     return None;
                 }
@@ -7574,10 +7991,15 @@ impl Vm {
                     func.arity,
                     self.jit_config.mode,
                 ) {
-                    dec.jit.get_or_init(|| jit::JitCacheSlot::Ineligible);
+                    if !(self.jit_config.mode == jit::JitMode::Auto
+                        && is_tiny
+                        && !jit::is_llvm_loaded())
+                    {
+                        dec.jit.get_or_init(|| jit::JitCacheSlot::Ineligible);
+                    }
                     return None;
                 }
-                if self.jit_config.mode == jit::JitMode::Auto {
+                if self.jit_config.mode == jit::JitMode::Auto && !compile_sync {
                     if !dec
                         .jit_queued
                         .swap(true, std::sync::atomic::Ordering::AcqRel)
@@ -7654,7 +8076,7 @@ impl Vm {
         }
         // Exact Tier-0 deoptimization recovery (`JitDeoptPoint`).
         let dp = *compiled.deopt_points.get(res.deopt_id as usize)?;
-        let mut slots = self.alloc_slots((dp.live_slots as usize).max(16));
+        let mut slots = Vec::with_capacity((dp.live_slots as usize).max(16));
         for i in 0..dp.live_slots as usize {
             slots.push(jit::decode_scalar(
                 self.jit_out_tags[i],
@@ -7830,7 +8252,8 @@ impl Vm {
             return None;
         }
         let (osr_queued, osr_cell) = cur_dec.osr_entry(header_pc)?;
-        let header_depth = self.frames[nf].slots.len();
+        let fb_osr = self.frames[nf].slot_base;
+        let header_depth = self.reg_stack.len() - fb_osr;
         if header_depth > jit::MAX_JIT_SLOTS {
             return None;
         }
@@ -7842,29 +8265,60 @@ impl Vm {
                 {
                     return None;
                 }
-                let hot = self.jit_config.mode == jit::JitMode::Eager
-                    || self.should_tier_up_auto(
-                        cur_dec.feedback.backedges(),
-                        self.jit_config.threshold_osr,
-                        32_768,
-                        250_000,
-                    );
-                if !hot {
-                    return None;
-                }
-                if !jit::is_osr_eligible(
-                    &self.frames[nf].func.chunk,
-                    cur_dec,
-                    header_pc,
-                    header_depth,
-                ) {
-                    osr_cell.get_or_init(|| jit::OsrCacheSlot::Ineligible);
-                    return None;
-                }
                 let func = self.frames[nf].func.clone();
                 let globals = self.frames[nf].globals.clone();
-                let slots_ref = &self.frames[nf].slots;
-                if self.jit_config.mode == jit::JitMode::Auto {
+                let slots_ref = &self.reg_stack[fb_osr..];
+                let compile_sync = if self.jit_config.mode == jit::JitMode::Eager {
+                    if !jit::is_osr_eligible(&func.chunk, cur_dec, header_pc, header_depth) {
+                        osr_cell.get_or_init(|| jit::OsrCacheSlot::Ineligible);
+                        return None;
+                    }
+                    true
+                } else {
+                    let backedges = cur_dec.feedback.backedges();
+                    let warm = jit::is_llvm_loaded();
+                    let min_thresh = if warm {
+                        self.jit_config.threshold_osr.min(jit::WARM_THRESHOLD_OSR)
+                    } else {
+                        self.jit_config.threshold_osr
+                    };
+                    if backedges < min_thresh {
+                        return None;
+                    }
+                    if !jit::is_osr_eligible(&func.chunk, cur_dec, header_pc, header_depth) {
+                        osr_cell.get_or_init(|| jit::OsrCacheSlot::Ineligible);
+                        return None;
+                    }
+                    if self.jit_config.threshold_osr < jit::DEFAULT_THRESHOLD_OSR {
+                        false
+                    } else {
+                        match jit::evaluate_osr_cost_model(
+                            &func.chunk,
+                            cur_dec,
+                            header_pc,
+                            slots_ref,
+                            warm,
+                        ) {
+                            jit::OsrTierDecision::CompileSync => true,
+                            jit::OsrTierDecision::CompileBg => false,
+                            jit::OsrTierDecision::Skip => return None,
+                            jit::OsrTierDecision::Unknown => {
+                                let fallback_ok = backedges >= 250_000
+                                    && self.should_tier_up_auto(
+                                        backedges,
+                                        250_000,
+                                        jit::WARM_THRESHOLD_OSR,
+                                        250_000,
+                                    );
+                                if !fallback_ok {
+                                    return None;
+                                }
+                                false
+                            }
+                        }
+                    }
+                };
+                if self.jit_config.mode == jit::JitMode::Auto && !compile_sync {
                     if !osr_queued.swap(true, std::sync::atomic::Ordering::AcqRel) {
                         let snap = Self::snapshot_osr_loop(
                             &func.chunk,
@@ -7954,14 +8408,14 @@ impl Vm {
         let mut in_vals = [0i64; jit::MAX_JIT_SLOTS];
         for s in 0..header_depth {
             if (active_mask & (1u64 << s)) != 0 {
-                let (t, v) = jit::encode_scalar(&self.frames[nf].slots[s])?;
+                let (t, v) = jit::encode_scalar(&self.reg_stack[fb_osr + s])?;
                 in_tags[s] = t;
                 in_vals[s] = v;
             }
         }
         if let Some(ref hi) = compiled.hoisted_instance {
             let Some(Value::VInstance(inst_ref)) =
-                self.frames[nf].slots.get(hi.local_slot as usize)
+                self.reg_stack.get(fb_osr + hi.local_slot as usize)
             else {
                 return None;
             };
@@ -7989,7 +8443,7 @@ impl Vm {
         let mut str_pins: Vec<crate::value::ThinArcStr> =
             Vec::with_capacity(compiled.hoisted_strs.len());
         for hs in &compiled.hoisted_strs {
-            let Some(Value::Str(s)) = self.frames[nf].slots.get(hs.local_slot as usize) else {
+            let Some(Value::Str(s)) = self.reg_stack.get(fb_osr + hs.local_slot as usize) else {
                 return None;
             };
             if !s.is_ascii() {
@@ -8001,20 +8455,47 @@ impl Vm {
         }
         let mut vec_meta: Vec<(usize, crate::value::Ref<collections::VecData>, bool)> =
             Vec::with_capacity(compiled.hoisted_vecs.len());
+        let mut map_meta: Vec<(usize, crate::value::Ref<collections::MapData>)> =
+            Vec::with_capacity(compiled.hoisted_map_keys.len());
         for hv in &compiled.hoisted_vecs {
-            let Some(Value::List(d) | Value::VecDyn(d)) =
-                self.frames[nf].slots.get(hv.local_slot as usize)
-            else {
+            match self.reg_stack.get(fb_osr + hv.local_slot as usize) {
+                Some(Value::List(d) | Value::VecDyn(d)) => {
+                    let ptr_id = Arc::as_ptr(d) as usize;
+                    if let Some(entry) = vec_meta.iter_mut().find(|(p, _, _)| *p == ptr_id) {
+                        entry.2 |= hv.writable;
+                    } else {
+                        vec_meta.push((ptr_id, d.clone(), hv.writable));
+                    }
+                }
+                Some(Value::Str(s)) => {
+                    if hv.writable || !s.is_ascii_fast() {
+                        return None;
+                    }
+                    str_pins.push(s.clone());
+                }
+                Some(Value::Map(m)) => {
+                    if hv.writable {
+                        return None;
+                    }
+                    let ptr_id = Arc::as_ptr(m) as usize;
+                    if !map_meta.iter().any(|(p, _)| *p == ptr_id) {
+                        map_meta.push((ptr_id, m.clone()));
+                    }
+                }
+                _ => return None,
+            }
+        }
+        for mk in &compiled.hoisted_map_keys {
+            let Some(Value::Map(m)) = self.reg_stack.get(fb_osr + mk.local_slot as usize) else {
                 return None;
             };
-            let ptr_id = Arc::as_ptr(d) as usize;
-            if let Some(entry) = vec_meta.iter_mut().find(|(p, _, _)| *p == ptr_id) {
-                entry.2 |= hv.writable;
-            } else {
-                vec_meta.push((ptr_id, d.clone(), hv.writable));
+            let ptr_id = Arc::as_ptr(m) as usize;
+            if !map_meta.iter().any(|(p, _)| *p == ptr_id) {
+                map_meta.push((ptr_id, m.clone()));
             }
         }
         vec_meta.sort_unstable_by_key(|(p, _, _)| *p);
+        map_meta.sort_unstable_by_key(|(p, _)| *p);
         let mut locked_vecs: Vec<(
             usize,
             bool,
@@ -8023,27 +8504,113 @@ impl Vm {
         for (ptr_id, ref arc, writable) in &vec_meta {
             locked_vecs.push((*ptr_id, *writable, crate::value::lock_ref(arc)));
         }
+        let mut locked_maps: Vec<(
+            usize,
+            crate::value::FastMutexGuard<'_, collections::MapData>,
+        )> = Vec::with_capacity(map_meta.len());
+        for (ptr_id, ref arc) in &map_meta {
+            locked_maps.push((*ptr_id, crate::value::lock_ref(arc)));
+        }
         for hv in &compiled.hoisted_vecs {
-            let Some(Value::List(d) | Value::VecDyn(d)) =
-                self.frames[nf].slots.get(hv.local_slot as usize)
-            else {
+            match self.reg_stack.get(fb_osr + hv.local_slot as usize) {
+                Some(Value::List(d) | Value::VecDyn(d)) => {
+                    let ptr_id = Arc::as_ptr(d) as usize;
+                    let (_, _, guard) = locked_vecs.iter_mut().find(|(p, _, _)| *p == ptr_id)?;
+                    match guard.storage_mut() {
+                        collections::VecStorage::Int(v) => {
+                            in_tags[hv.jit_slot as usize] = (v.len() as i64) << 2;
+                            in_vals[hv.jit_slot as usize] = v.as_mut_ptr() as usize as i64;
+                        }
+                        collections::VecStorage::Float(v) => {
+                            in_tags[hv.jit_slot as usize] = ((v.len() as i64) << 2) | 1;
+                            in_vals[hv.jit_slot as usize] = v.as_mut_ptr() as usize as i64;
+                        }
+                        _ => {
+                            return None;
+                        }
+                    }
+                }
+                Some(Value::Str(s)) => {
+                    in_tags[hv.jit_slot as usize] = ((s.len() as i64) << 2) | 2;
+                    in_vals[hv.jit_slot as usize] = s.as_bytes().as_ptr() as usize as i64;
+                }
+                Some(Value::Map(m)) => {
+                    let ptr_id = Arc::as_ptr(m) as usize;
+                    let (_, guard) = locked_maps.iter_mut().find(|(p, _)| *p == ptr_id)?;
+                    if guard.namespace {
+                        return None;
+                    }
+                    let (slots_ptr, mask) = guard.ensure_dense_sso_i64()?;
+                    in_tags[hv.jit_slot as usize] = ((mask as i64) << 2) | 3;
+                    in_vals[hv.jit_slot as usize] = slots_ptr as usize as i64;
+                }
+                _ => return None,
+            }
+        }
+        for mk in &compiled.hoisted_map_keys {
+            let Some(Value::Map(m)) = self.reg_stack.get(fb_osr + mk.local_slot as usize) else {
                 return None;
             };
-            let ptr_id = Arc::as_ptr(d) as usize;
-            let (_, _, guard) = locked_vecs.iter_mut().find(|(p, _, _)| *p == ptr_id)?;
-            match guard.storage_mut() {
-                collections::VecStorage::Int(v) => {
-                    in_tags[hv.jit_slot as usize] = (v.len() as i64) << 1;
-                    in_vals[hv.jit_slot as usize] = v.as_mut_ptr() as usize as i64;
-                }
-                collections::VecStorage::Float(v) => {
-                    in_tags[hv.jit_slot as usize] = ((v.len() as i64) << 1) | 1;
-                    in_vals[hv.jit_slot as usize] = v.as_mut_ptr() as usize as i64;
-                }
-                _ => {
-                    return None;
-                }
+            let ptr_id = Arc::as_ptr(m) as usize;
+            let (_, guard) = locked_maps.iter().find(|(p, _)| *p == ptr_id)?;
+            if guard.namespace {
+                return None;
             }
+            let cached_ptr = mk.cached_map_ptr.load(std::sync::atomic::Ordering::Relaxed);
+            let cached_gen = mk.cached_gen.load(std::sync::atomic::Ordering::Relaxed);
+            let idx = if cached_ptr == ptr_id && cached_gen == guard.generation {
+                mk.cached_idx.load(std::sync::atomic::Ordering::Relaxed) as usize
+            } else {
+                let (ks, h) = cur_dec.str_keys.get(mk.str_key_idx as usize)?;
+                let found = guard.find_str_bytes_with_hash(ks.as_bytes(), *h)?;
+                mk.cached_idx
+                    .store(found as u32, std::sync::atomic::Ordering::Relaxed);
+                mk.cached_gen
+                    .store(guard.generation, std::sync::atomic::Ordering::Relaxed);
+                mk.cached_map_ptr
+                    .store(ptr_id, std::sync::atomic::Ordering::Relaxed);
+                found
+            };
+            let val = guard.get_value_at(idx)?;
+            let (t, v) = jit::encode_scalar_or_sso(val)?;
+            in_tags[mk.jit_slot as usize] = t;
+            in_vals[mk.jit_slot as usize] = v;
+        }
+        for hl in &compiled.hoisted_lens {
+            let len_i: i64 = match self.reg_stack.get(fb_osr + hl.local_slot as usize) {
+                Some(Value::List(d) | Value::VecDyn(d)) => {
+                    let ptr_id = Arc::as_ptr(d) as usize;
+                    if let Some((_, _, g)) = locked_vecs.iter().find(|(p, _, _)| *p == ptr_id) {
+                        g.len() as i64
+                    } else {
+                        crate::value::with_ref(d, |g| g.len() as i64)
+                    }
+                }
+                Some(Value::Str(s)) => s.char_len() as i64,
+                Some(Value::Bytes(b)) => crate::value::with_ref(b, |g| g.len() as i64),
+                Some(Value::Map(m)) => {
+                    let ptr_id = Arc::as_ptr(m) as usize;
+                    if let Some((_, g)) = locked_maps.iter().find(|(p, _)| *p == ptr_id) {
+                        if g.namespace {
+                            return None;
+                        }
+                        g.len() as i64
+                    } else {
+                        crate::value::with_ref(m, |g| {
+                            if g.namespace {
+                                None
+                            } else {
+                                Some(g.len() as i64)
+                            }
+                        })?
+                    }
+                }
+                Some(Value::Set(s)) => crate::value::with_ref(s, |g| g.items.len() as i64),
+                Some(Value::Tuple(t)) => crate::value::with_ref(t, |g| g.len() as i64),
+                _ => return None,
+            };
+            in_tags[hl.jit_slot as usize] = jit::JIT_TAG_INT;
+            in_vals[hl.jit_slot as usize] = len_i;
         }
 
         let has_limits =
@@ -8073,7 +8640,9 @@ impl Vm {
                 guard.bump_data();
             }
         }
+        drop(locked_maps);
         drop(locked_vecs);
+        drop(map_meta);
         drop(vec_meta);
         drop(str_pins);
         if has_limits {
@@ -8089,7 +8658,7 @@ impl Vm {
         // Write back hoisted instance fields on BOTH normal exit and deopt.
         if let Some(ref hi) = compiled.hoisted_instance {
             if let Some(Value::VInstance(inst_ref)) =
-                self.frames[nf].slots.get(hi.local_slot as usize).cloned()
+                self.reg_stack.get(fb_osr + hi.local_slot as usize).cloned()
             {
                 inst_ref.with_mut(|ib| {
                     for hf in &hi.fields {
@@ -8103,24 +8672,27 @@ impl Vm {
         }
 
         // Write back modified scalar locals in `0..header_depth` + any operand stack values.
-        let frame_slots = &mut self.frames[nf].slots;
-        for (s, slot) in frame_slots.iter_mut().enumerate().take(header_depth) {
+        for s in 0..header_depth {
+            if fb_osr + s >= self.reg_stack.len() {
+                break;
+            }
             if (compiled.write_mask & (1u64 << s)) != 0 {
-                *slot = jit::decode_scalar(self.jit_out_tags[s], self.jit_out_vals[s]);
+                self.reg_stack[fb_osr + s] =
+                    jit::decode_scalar(self.jit_out_tags[s], self.jit_out_vals[s]);
             }
         }
-        frame_slots.truncate(header_depth);
+        self.reg_stack.truncate(fb_osr + header_depth);
         let live = dp.live_slots as usize;
         for s in header_depth..live {
-            frame_slots.push(jit::decode_scalar(
+            self.reg_stack.push(jit::decode_scalar(
                 self.jit_out_tags[s],
                 self.jit_out_vals[s],
             ));
         }
         if let Some((slot_idx, gidx)) = dp.restore_callee {
             if let Some(callee) = Self::lookup_global_for_deopt(&func, &globals, gidx) {
-                if (slot_idx as usize) < frame_slots.len() {
-                    frame_slots[slot_idx as usize] = callee;
+                if fb_osr + (slot_idx as usize) < self.reg_stack.len() {
+                    self.reg_stack[fb_osr + slot_idx as usize] = callee;
                 }
             }
         }
@@ -8175,6 +8747,7 @@ impl Vm {
         use decode::{BinKind, CmpKind, DecodedOp, StrPartKind};
 
         let mut nf = self.frames.len().checked_sub(1)?;
+        let mut fb = self.frames[nf].slot_base;
         let mut cur_dec = self.decoded_for_frame(nf)?;
         let pc = cur_dec.ip_to_pc.get(self.frames[nf].ip).copied()?;
         if pc == u32::MAX {
@@ -8194,17 +8767,15 @@ impl Vm {
             let ready = !queued_auto
                 && (cur_dec.jit.get().is_some()
                     || self.jit_config.mode == jit::JitMode::Eager
-                    || self.should_tier_up_auto(
-                        cur_dec.feedback.calls(),
-                        self.jit_config.threshold_calls,
-                        4_096,
-                        60_000,
-                    ));
+                    || self
+                        .should_tier_up_auto_fn(
+                            cur_dec.feedback.calls(),
+                            jit::is_tiny_loop_free_leaf(&cur_dec),
+                        )
+                        .0);
             if ready
                 && self.jit_effectively_enabled()
                 && !matches!(cur_dec.jit.get(), Some(jit::JitCacheSlot::Ineligible))
-                && !(self.jit_config.mode == jit::JitMode::Auto
-                    && jit::is_tiny_loop_free_leaf(&cur_dec))
                 && !self
                     .handlers
                     .last()
@@ -8215,8 +8786,8 @@ impl Vm {
                 let func_arc = self.frames[nf].func.clone();
                 let globals_arc = self.frames[nf].globals.clone();
                 let arity = func_arc.arity;
-                if self.frames[nf].slots.len() == arity {
-                    let args_copy: Vec<Value> = self.frames[nf].slots.clone();
+                if self.reg_stack.len() - fb == arity {
+                    let args_copy: Vec<Value> = self.reg_stack[fb..].to_vec();
                     if let Some(jit_out) = self.try_exec_jit_direct(
                         &func_arc,
                         &globals_arc,
@@ -8228,22 +8799,18 @@ impl Vm {
                     ) {
                         match jit_out {
                             Ok(ret_val) => {
-                                if let Some(popped) = self.pop_frame() {
-                                    self.free_slots(popped.slots);
-                                }
+                                let _ = self.pop_frame();
                                 self.depth = self.depth.saturating_sub(1);
                                 if self.frames.len() == self.stop {
                                     self.frame_pool.clear();
                                     return Some(ret_val);
                                 }
-                                let caller_nf = self.frames.len() - 1;
-                                self.frames[caller_nf].slots.push(ret_val);
+                                self.reg_stack.push(ret_val);
                                 return None;
                             }
                             Err((deopt_ip, deopt_slots)) => {
-                                let old_slots =
-                                    std::mem::replace(&mut self.frames[nf].slots, deopt_slots);
-                                self.free_slots(old_slots);
+                                self.reg_stack.truncate(fb);
+                                self.reg_stack.extend(deopt_slots);
                                 self.frames[nf].ip = deopt_ip;
                                 self.frames[nf].inst_ip = deopt_ip;
                                 return None;
@@ -8296,7 +8863,7 @@ impl Vm {
                     if target <= pc_u {
                         *cancel_poll = cancel_poll.saturating_add(1);
                         let is_mt = crate::value::is_multithreaded();
-                        let osr_cap = self.jit_config.threshold_osr.max(1024);
+                        let osr_cap = self.jit_config.threshold_osr.max(2_000_000);
                         if !is_mt || cur_dec.feedback.backedges() < 64 {
                             cur_dec.feedback.add_backedges_capped(1, osr_cap);
                         } else if (*cancel_poll & 63) == 0 {
@@ -8323,15 +8890,34 @@ impl Vm {
                                         if self.jit_config.mode == jit::JitMode::Eager {
                                             true
                                         } else {
+                                            let backedges = cur_dec.feedback.backedges();
+                                            let warm = jit::is_llvm_loaded();
+                                            let min_t = if warm {
+                                                self.jit_config
+                                                    .threshold_osr
+                                                    .min(jit::WARM_THRESHOLD_OSR)
+                                            } else {
+                                                self.jit_config.threshold_osr
+                                            };
+                                            let due = if self.jit_config.threshold_osr
+                                                < jit::DEFAULT_THRESHOLD_OSR
+                                            {
+                                                backedges >= min_t
+                                            } else if is_mt {
+                                                backedges >= min_t
+                                                    && (backedges < min_t.saturating_add(64)
+                                                        || (backedges < osr_cap
+                                                            && (backedges & 262_143) < 64))
+                                            } else {
+                                                backedges == min_t
+                                                    || (backedges > min_t
+                                                        && backedges < osr_cap
+                                                        && (backedges & 262_143) == 0)
+                                            };
                                             (!is_mt || (*cancel_poll & 63) == 0)
                                                 && !queued
                                                     .load(std::sync::atomic::Ordering::Relaxed)
-                                                && self.should_tier_up_auto(
-                                                    cur_dec.feedback.backedges(),
-                                                    self.jit_config.threshold_osr,
-                                                    32_768,
-                                                    250_000,
-                                                )
+                                                && due
                                         }
                                     }
                                 },
@@ -8377,7 +8963,7 @@ impl Vm {
                             continue;
                         }
                     }
-                    let cur_opt = match self.frames[nf].slots.get(s_slot) {
+                    let cur_opt = match self.reg_stack.get(fb + (s_slot)) {
                         Some(Value::Str(s)) => Some(s.clone()),
                         _ => None,
                     };
@@ -8403,14 +8989,14 @@ impl Vm {
                     if let Some((f, ps, ref buf)) = self.pending_str {
                         if f == nf && ps == s_slot {
                             let orig_len = buf.len();
-                            let sentinel_pos = self.frames[nf].slots.len();
+                            let sentinel_pos = self.reg_stack.len() - fb;
                             self.pending_str_tx = Some((nf, s_slot, orig_len, sentinel_pos));
-                            self.frames[nf].slots.push(Value::Null);
+                            self.reg_stack.push(Value::Null);
                             pc_u += 1;
                             continue;
                         }
                     }
-                    let cur_opt = match self.frames[nf].slots.get(s_slot) {
+                    let cur_opt = match self.reg_stack.get(fb + (s_slot)) {
                         Some(Value::Str(s)) => Some(s.clone()),
                         _ => None,
                     };
@@ -8419,28 +9005,32 @@ impl Vm {
                             self.flush_pending_str();
                         }
                         let orig_len = cur.len();
-                        let sentinel_pos = self.frames[nf].slots.len();
+                        let sentinel_pos = self.reg_stack.len() - fb;
                         self.pending_str = Some((nf, s_slot, cur.as_ref().to_owned()));
                         self.pending_str_tx = Some((nf, s_slot, orig_len, sentinel_pos));
-                        self.frames[nf].slots.push(Value::Null);
+                        self.reg_stack.push(Value::Null);
                         pc_u += 1;
                     } else {
-                        let Some(v) = self.frames[nf].slots.get(s_slot).cloned() else {
+                        let Some(v) = self.reg_stack.get(fb + (s_slot)).cloned() else {
                             fallback!();
                         };
-                        self.frames[nf].slots.push(v);
+                        self.reg_stack.push(v);
                         pc_u += 1;
                     }
                 }
                 DecodedOp::StrAppendStep => {
                     let s_slot = inst.a as usize;
-                    let slen = self.frames[nf].slots.len();
+                    let slen = self.reg_stack.len() - fb;
                     if slen < 2 || s_slot >= slen - 2 {
                         fallback!();
                     }
-                    let rhs = self.frames[nf].slots.pop().unwrap();
-                    let lhs = self.frames[nf].slots.pop().unwrap();
-                    let sentinel_pos = self.frames[nf].slots.len();
+                    let rhs = (self.reg_stack.len() > fb)
+                        .then(|| self.reg_stack.pop().unwrap())
+                        .unwrap();
+                    let lhs = (self.reg_stack.len() > fb)
+                        .then(|| self.reg_stack.pop().unwrap())
+                        .unwrap();
+                    let sentinel_pos = self.reg_stack.len() - fb;
                     if let Some((tx_f, tx_s, orig_len, tx_pos)) = self.pending_str_tx {
                         if tx_f == nf
                             && tx_s == s_slot
@@ -8453,7 +9043,7 @@ impl Vm {
                                         if crate::budget::append_string_checked(buf, rs.as_ref())
                                             .is_ok()
                                         {
-                                            self.frames[nf].slots.push(Value::Null);
+                                            self.reg_stack.push(Value::Null);
                                             pc_u += 1;
                                             continue;
                                         }
@@ -8462,8 +9052,8 @@ impl Vm {
                                     buf.truncate(orig_len);
                                     self.pending_str_tx = None;
                                     self.flush_pending_str();
-                                    self.frames[nf].slots.push(real_lhs);
-                                    self.frames[nf].slots.push(rhs);
+                                    self.reg_stack.push(real_lhs);
+                                    self.reg_stack.push(rhs);
                                     fallback!();
                                 }
                             }
@@ -8471,24 +9061,28 @@ impl Vm {
                     }
                     if let (Value::Int(a), Value::Int(b)) = (&lhs, &rhs) {
                         if let Some(sum) = a.checked_add(*b) {
-                            self.frames[nf].slots.push(Value::Int(sum));
+                            self.reg_stack.push(Value::Int(sum));
                             pc_u += 1;
                             continue;
                         }
                     }
-                    self.frames[nf].slots.push(lhs);
-                    self.frames[nf].slots.push(rhs);
+                    self.reg_stack.push(lhs);
+                    self.reg_stack.push(rhs);
                     fallback!();
                 }
                 DecodedOp::StrAppendFinish => {
                     let s_slot = inst.a as usize;
-                    let slen = self.frames[nf].slots.len();
+                    let slen = self.reg_stack.len() - fb;
                     if slen < 2 || s_slot >= slen - 2 {
                         fallback!();
                     }
-                    let rhs = self.frames[nf].slots.pop().unwrap();
-                    let lhs = self.frames[nf].slots.pop().unwrap();
-                    let sentinel_pos = self.frames[nf].slots.len();
+                    let rhs = (self.reg_stack.len() > fb)
+                        .then(|| self.reg_stack.pop().unwrap())
+                        .unwrap();
+                    let lhs = (self.reg_stack.len() > fb)
+                        .then(|| self.reg_stack.pop().unwrap())
+                        .unwrap();
+                    let sentinel_pos = self.reg_stack.len() - fb;
                     let tx = self.pending_str_tx.take();
                     if let Some((f, ps, ref mut buf)) = self.pending_str {
                         if f == nf && ps == s_slot && matches!(lhs, Value::Null) {
@@ -8505,8 +9099,8 @@ impl Vm {
                                 }
                             }
                             self.flush_pending_str();
-                            self.frames[nf].slots.push(real_lhs);
-                            self.frames[nf].slots.push(rhs);
+                            self.reg_stack.push(real_lhs);
+                            self.reg_stack.push(rhs);
                             fallback!();
                         }
                     }
@@ -8524,7 +9118,7 @@ impl Vm {
                     }
                     if matches!(lhs, Value::Null) {
                         if let (Some(Value::Str(cur)), Value::Str(rs)) =
-                            (self.frames[nf].slots.get(s_slot), &rhs)
+                            (self.reg_stack.get(fb + (s_slot)), &rhs)
                         {
                             let cur_s = cur.clone();
                             if self.pending_str.is_some() {
@@ -8541,28 +9135,28 @@ impl Vm {
                     }
                     if let (Value::Int(a), Value::Int(b)) = (&lhs, &rhs) {
                         if let Some(sum) = a.checked_add(*b) {
-                            let slots = &mut self.frames[nf].slots;
+                            let slots = &mut self.reg_stack[fb..];
                             set_int_slot!(slots, s_slot, sum);
                             pc_u += 1;
                             continue;
                         }
                     }
                     let restore_lhs = if matches!(lhs, Value::Null)
-                        && matches!(self.frames[nf].slots.get(s_slot), Some(Value::Str(_)))
+                        && matches!(self.reg_stack.get(fb + (s_slot)), Some(Value::Str(_)))
                     {
-                        self.frames[nf].slots[s_slot].clone()
+                        self.reg_stack[fb + s_slot].clone()
                     } else {
                         lhs
                     };
-                    self.frames[nf].slots.push(restore_lhs);
-                    self.frames[nf].slots.push(rhs);
+                    self.reg_stack.push(restore_lhs);
+                    self.reg_stack.push(rhs);
                     fallback!();
                 }
                 DecodedOp::AddLocalConst => {
                     let dst = inst.a as usize;
                     let src = inst.b as usize;
                     let c = cur_dec.int_consts[inst.c as usize];
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     if dst >= slots.len() {
                         fallback!();
                     }
@@ -8579,7 +9173,7 @@ impl Vm {
                     let dst = inst.a as usize;
                     let src = inst.b as usize;
                     let c = cur_dec.int_consts[inst.c as usize];
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     if dst >= slots.len() {
                         fallback!();
                     }
@@ -8601,7 +9195,7 @@ impl Vm {
                         flush_if!(sb);
                         if let Some((f, ps, ref mut buf)) = self.pending_str {
                             if f == nf && ps == dst {
-                                if let Some(Value::Str(rs)) = self.frames[nf].slots.get(sb) {
+                                if let Some(Value::Str(rs)) = self.reg_stack.get(fb + (sb)) {
                                     if crate::budget::append_string_checked(buf, rs.as_ref())
                                         .is_ok()
                                     {
@@ -8613,7 +9207,7 @@ impl Vm {
                             }
                         }
                         if let (Some(Value::Str(ls)), Some(Value::Str(rs))) =
-                            (self.frames[nf].slots.get(sa), self.frames[nf].slots.get(sb))
+                            (self.reg_stack.get(fb + (sa)), self.reg_stack.get(fb + (sb)))
                         {
                             let (ls, rs) = (ls.clone(), rs.clone());
                             if self.pending_str.is_some() {
@@ -8629,7 +9223,7 @@ impl Vm {
                             continue;
                         }
                     }
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     if dst >= slots.len() {
                         fallback!();
                     }
@@ -8657,8 +9251,8 @@ impl Vm {
                         self.pending_str = None;
                     }
                     match res_val {
-                        Value::Int(v) => set_int_slot!(self.frames[nf].slots, dst, v),
-                        other => self.frames[nf].slots[dst] = other,
+                        Value::Int(v) => set_int_slot!(&mut self.reg_stack[fb..], dst, v),
+                        other => self.reg_stack[fb + dst] = other,
                     }
                     pc_u += 1;
                 }
@@ -8668,7 +9262,7 @@ impl Vm {
                     let lim_slot = inst.c as usize;
                     let is_jtrue = inst.aux != 0;
                     let pops = inst.ext as usize;
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     let slen = slots.len();
                     if slen < pops || slot >= slen - pops || lim_slot >= slen - pops {
                         fallback!();
@@ -8690,10 +9284,10 @@ impl Vm {
                     let Some(prod) = next_v.checked_mul(next_v) else {
                         fallback!();
                     };
-                    if pops > 0 {
-                        slots.truncate(slen - pops);
-                    }
                     set_int_slot!(slots, slot, next_v);
+                    if pops > 0 {
+                        self.reg_stack.truncate(fb + (slen - pops));
+                    }
                     self.close_dropped_forin_gens(nf);
                     if (prod <= lim) == is_jtrue {
                         jump_to!(inst.d as usize);
@@ -8708,7 +9302,7 @@ impl Vm {
                     let is_jtrue = (inst.aux & 2) != 0;
                     let cmp = CmpKind::from_u8(inst.aux >> 2);
                     let pops = inst.ext as usize;
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     let slen = slots.len();
                     if slen < pops || slot >= slen - pops {
                         fallback!();
@@ -8731,10 +9325,10 @@ impl Vm {
                         };
                         l
                     };
-                    if pops > 0 {
-                        slots.truncate(slen - pops);
-                    }
                     set_int_slot!(slots, slot, next_v);
+                    if pops > 0 {
+                        self.reg_stack.truncate(fb + (slen - pops));
+                    }
                     self.close_dropped_forin_gens(nf);
                     if cmp.eval_i64(next_v, lim) == is_jtrue {
                         jump_to!(inst.d as usize);
@@ -8748,7 +9342,7 @@ impl Vm {
                     let lim_is_const = (inst.aux & 1) != 0;
                     let is_jtrue = (inst.aux & 2) != 0;
                     let cmp = CmpKind::from_u8(inst.aux >> 2);
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     let (Some(&Value::Int(cur_s)), Some(&Value::Int(cur_i))) =
                         (slots.get(sum_slot), slots.get(idx_slot))
                     else {
@@ -8779,7 +9373,7 @@ impl Vm {
                 DecodedOp::CmpJumpLocal2 => {
                     let is_jtrue = (inst.aux & 1) != 0;
                     let cmp = CmpKind::from_u8(inst.aux >> 1);
-                    let slots = &self.frames[nf].slots;
+                    let slots = &self.reg_stack[fb..];
                     let (Some(&Value::Int(a)), Some(&Value::Int(b))) =
                         (slots.get(inst.a as usize), slots.get(inst.b as usize))
                     else {
@@ -8795,7 +9389,7 @@ impl Vm {
                     let is_jtrue = (inst.aux & 1) != 0;
                     let cmp = CmpKind::from_u8(inst.aux >> 1);
                     let b = cur_dec.int_consts[inst.b as usize];
-                    let Some(&Value::Int(a)) = self.frames[nf].slots.get(inst.a as usize) else {
+                    let Some(&Value::Int(a)) = self.reg_stack.get(fb + (inst.a as usize)) else {
                         fallback!();
                     };
                     if cmp.eval_i64(a, b) == is_jtrue {
@@ -8806,7 +9400,7 @@ impl Vm {
                 }
                 DecodedOp::MulCmpJumpLocal3 => {
                     let is_jtrue = inst.aux != 0;
-                    let slots = &self.frames[nf].slots;
+                    let slots = &self.reg_stack[fb..];
                     let (Some(&Value::Int(a)), Some(&Value::Int(b)), Some(&Value::Int(c))) = (
                         slots.get(inst.a as usize),
                         slots.get(inst.b as usize),
@@ -8847,7 +9441,7 @@ impl Vm {
                             {
                                 return None;
                             }
-                            let slots = &self.frames[nf].slots;
+                            let slots = &self.reg_stack[fb..];
                             let step = cur_dec.int_consts[inc_i.b as usize];
                             if inc_i.op == DecodedOp::IncMulCmpJumpLocal {
                                 let lim_slot = inc_i.c as usize;
@@ -8900,7 +9494,7 @@ impl Vm {
                     if let Some((inc_pc, jump_to_inc, is_mul_inc, step, lim, inc_jtrue, inc_cmp)) =
                         batch_cfg
                     {
-                        let slots = &mut self.frames[nf].slots;
+                        let slots = &mut self.reg_stack[fb..];
                         if let (Some(&Value::Int(a)), Some(&Value::Int(mut b))) =
                             (slots.get(a_slot), slots.get(b_slot))
                         {
@@ -9052,7 +9646,7 @@ impl Vm {
                         }
                     }
 
-                    let slots = &self.frames[nf].slots;
+                    let slots = &self.reg_stack[fb..];
                     let (Some(&Value::Int(a)), Some(&Value::Int(b))) =
                         (slots.get(a_slot), slots.get(b_slot))
                     else {
@@ -9073,8 +9667,8 @@ impl Vm {
                     flush_if!(inst.b as usize);
                     if !self.frames[nf].forin_gens.is_empty() {
                         let maybe_t = match (
-                            self.frames[nf].slots.get(inst.a as usize),
-                            self.frames[nf].slots.get(inst.b as usize),
+                            self.reg_stack.get(fb + (inst.a as usize)),
+                            self.reg_stack.get(fb + (inst.b as usize)),
                         ) {
                             (Some(Value::Tuple(t)), Some(&Value::Int(idx))) => {
                                 Some((Arc::clone(t), idx))
@@ -9085,13 +9679,13 @@ impl Vm {
                             if let Some(item) =
                                 Self::take_forin_gen_item(&mut self.frames[nf].forin_gens, &t, idx)
                             {
-                                self.frames[nf].slots.push(item);
+                                self.reg_stack.push(item);
                                 pc_u += 1;
                                 continue;
                             }
                         }
                     }
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     let val_opt = match (slots.get(inst.a as usize), slots.get(inst.b as usize)) {
                         (Some(Value::Map(m)), Some(Value::Str(k))) => {
                             crate::value::with_ref(m, |guard| guard.get_str(k.as_ref()).cloned())
@@ -9145,7 +9739,7 @@ impl Vm {
                     let Some(v) = val_opt else {
                         fallback!();
                     };
-                    slots.push(v);
+                    self.reg_stack.push(v);
                     pc_u += 1;
                 }
                 DecodedOp::IndexGetLocalConst => {
@@ -9153,7 +9747,7 @@ impl Vm {
                     flush_if!(cont);
                     let val_opt = match inst.aux {
                         1 => {
-                            let map_ref = match self.frames[nf].slots.get(cont) {
+                            let map_ref = match self.reg_stack.get(fb + (cont)) {
                                 Some(Value::Map(m)) => Some(m),
                                 _ => None,
                             };
@@ -9237,7 +9831,7 @@ impl Vm {
                             }
                         }
                         2 => {
-                            let slots = &self.frames[nf].slots;
+                            let slots = &self.reg_stack[fb..];
                             match (
                                 slots.get(cont),
                                 self.frames[nf].func.chunk.constants.get(inst.b as usize),
@@ -9295,7 +9889,7 @@ impl Vm {
                     let Some(v) = val_opt else {
                         fallback!();
                     };
-                    self.frames[nf].slots.push(v);
+                    self.reg_stack.push(v);
                     pc_u += 1;
                 }
                 DecodedOp::AddLocalMulIndex2 => {
@@ -9303,7 +9897,7 @@ impl Vm {
                     let la = inst.b as usize;
                     let lb = inst.c as usize;
                     let idx_s = inst.d as usize;
-                    if dst >= self.frames[nf].slots.len() {
+                    if dst >= (self.reg_stack.len() - fb) {
                         fallback!();
                     }
 
@@ -9327,7 +9921,7 @@ impl Vm {
                                 let ls = next_i.c as usize;
                                 if ls == dst || ls == idx_s {
                                     None
-                                } else if let Some(&Value::Int(l)) = self.frames[nf].slots.get(ls) {
+                                } else if let Some(&Value::Int(l)) = self.reg_stack.get(fb + (ls)) {
                                     Some(l)
                                 } else {
                                     None
@@ -9339,7 +9933,7 @@ impl Vm {
                         }
                     });
 
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     if let (
                         Some(&Value::Int(mut s_cur)),
                         Some(&Value::Int(mut j_cur)),
@@ -9582,7 +10176,7 @@ impl Vm {
                     let dst = inst.a as usize;
                     let cont = inst.b as usize;
                     let key_s = inst.c as usize;
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     if dst >= slots.len() {
                         fallback!();
                     }
@@ -9752,12 +10346,12 @@ impl Vm {
                         continue;
                     }
                     let div = cur_dec.int_consts[div_ic];
-                    if (dst != u16::MAX as usize && dst >= self.frames[nf].slots.len())
+                    if (dst != u16::MAX as usize && dst >= (self.reg_stack.len() - fb))
                         || !self.is_canonical_string_global(nf, gidx)
                     {
                         fallback!();
                     }
-                    let Some(&Value::Int(raw_i)) = self.frames[nf].slots.get(var_slot) else {
+                    let Some(&Value::Int(raw_i)) = self.reg_stack.get(fb + (var_slot)) else {
                         fallback!();
                     };
                     let Some(val) = raw_i.checked_rem(div) else {
@@ -9766,12 +10360,10 @@ impl Vm {
                     let _ = self.ensure_prefix_str_cache();
                     let arc_s = match self.frames[nf].func.chunk.constants.get(str_cidx) {
                         Some(Value::Str(s)) => {
-                            let p_ptr = s.as_ptr() as usize;
                             Self::eval_prefix_mod_str_cached(
                                 &mut self.prefix_str_cache,
                                 &mut self.scratch_str,
-                                s.as_str(),
-                                p_ptr,
+                                s,
                                 val,
                             )
                             .0
@@ -9779,9 +10371,9 @@ impl Vm {
                         _ => fallback!(),
                     };
                     if dst == u16::MAX as usize {
-                        self.frames[nf].slots.push(Value::Str(arc_s));
+                        self.reg_stack.push(Value::Str(arc_s));
                     } else {
-                        self.frames[nf].slots[dst] = Value::Str(arc_s);
+                        self.reg_stack[fb + dst] = Value::Str(arc_s);
                     }
                     pc_u += 1;
                 }
@@ -9798,7 +10390,7 @@ impl Vm {
                             self.flush_pending_str();
                         }
                     }
-                    if dst != u16::MAX as usize && dst >= self.frames[nf].slots.len() {
+                    if dst != u16::MAX as usize && dst >= (self.reg_stack.len() - fb) {
                         fallback!();
                     }
                     let tpl_parts_len = cur_dec.str_templates[tpl_idx].parts.len();
@@ -9842,7 +10434,7 @@ impl Vm {
                                 fallback!();
                             }
                             let Some(&Value::Int(raw_i)) =
-                                self.frames[nf].slots.get(var_slot as usize)
+                                self.reg_stack.get(fb + (var_slot as usize))
                             else {
                                 fallback!();
                             };
@@ -9854,12 +10446,10 @@ impl Vm {
                             let arc_s =
                                 match self.frames[nf].func.chunk.constants.get(str_cidx as usize) {
                                     Some(Value::Str(s)) => {
-                                        let p_ptr = s.as_ptr() as usize;
                                         Self::eval_prefix_mod_str_cached(
                                             &mut self.prefix_str_cache,
                                             &mut self.scratch_str,
-                                            s.as_str(),
-                                            p_ptr,
+                                            s,
                                             val,
                                         )
                                         .0
@@ -9867,9 +10457,9 @@ impl Vm {
                                     _ => fallback!(),
                                 };
                             if dst == u16::MAX as usize {
-                                self.frames[nf].slots.push(Value::Str(arc_s));
+                                self.reg_stack.push(Value::Str(arc_s));
                             } else {
-                                self.frames[nf].slots[dst] = Value::Str(arc_s);
+                                self.reg_stack[fb + dst] = Value::Str(arc_s);
                             }
                             pc_u += 1;
                             continue;
@@ -9900,7 +10490,7 @@ impl Vm {
                     let mut buf = std::mem::take(&mut self.scratch_str);
                     buf.clear();
                     let consts = &self.frames[nf].func.chunk.constants;
-                    let slots = &self.frames[nf].slots;
+                    let slots = &self.reg_stack[fb..];
                     for part in &cur_dec.str_templates[tpl_idx].parts {
                         match *part {
                             StrPartKind::Lit(cidx) => {
@@ -9967,9 +10557,9 @@ impl Vm {
                     let arc_s = crate::value::ThinArcStr::from(buf.as_str());
                     self.scratch_str = buf;
                     if dst == u16::MAX as usize {
-                        self.frames[nf].slots.push(Value::Str(arc_s));
+                        self.reg_stack.push(Value::Str(arc_s));
                     } else {
-                        self.frames[nf].slots[dst] = Value::Str(arc_s);
+                        self.reg_stack[fb + dst] = Value::Str(arc_s);
                     }
                     pc_u += 1;
                 }
@@ -9977,7 +10567,7 @@ impl Vm {
                     flush_if!(inst.b as usize);
                     let dst = inst.a as usize;
                     let obj = inst.b as usize;
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     if dst >= slots.len() {
                         fallback!();
                     }
@@ -10013,7 +10603,7 @@ impl Vm {
                 }
                 DecodedOp::InvokeLenLocal => {
                     flush_if!(inst.a as usize);
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     let len_opt = match slots.get(inst.a as usize) {
                         Some(Value::Str(s)) => Some(if s.is_ascii() {
                             s.len()
@@ -10035,7 +10625,7 @@ impl Vm {
                     let Some(len_i) = len_opt else {
                         fallback!();
                     };
-                    slots.push(Value::Int(len_i));
+                    self.reg_stack.push(Value::Int(len_i));
                     pc_u += 1;
                 }
                 DecodedOp::CallGlobal1 => {
@@ -10060,7 +10650,7 @@ impl Vm {
                     if cache_hit.is_none() && self.resolve_global_fast(nf, gidx).is_none() {
                         fallback!();
                     }
-                    let arg_val = match self.frames[nf].slots.get(arg_slot) {
+                    let arg_val = match self.reg_stack.get(fb + (arg_slot)) {
                         Some(Value::Int(i)) => Value::Int(*i),
                         Some(Value::Bool(b)) => Value::Bool(*b),
                         Some(Value::Float(x)) => Value::Float(*x),
@@ -10090,19 +10680,18 @@ impl Vm {
                                     Some(jit::JitCacheSlot::Ineligible)
                                 ) && !(self.jit_config.mode
                                     == jit::JitMode::Auto
-                                    && (jit::is_tiny_loop_free_leaf(callee_dec)
-                                        || (callee_dec.jit.get().is_none()
-                                            && callee_dec
-                                                .jit_queued
-                                                .load(std::sync::atomic::Ordering::Relaxed))))
+                                    && callee_dec.jit.get().is_none()
+                                    && callee_dec
+                                        .jit_queued
+                                        .load(std::sync::atomic::Ordering::Relaxed))
                                     && (callee_dec.jit.get().is_some()
                                         || self.jit_config.mode == jit::JitMode::Eager
-                                        || self.should_tier_up_auto(
-                                            calls,
-                                            self.jit_config.threshold_calls,
-                                            4_096,
-                                            60_000,
-                                        ));
+                                        || self
+                                            .should_tier_up_auto_fn(
+                                                calls,
+                                                jit::is_tiny_loop_free_leaf(callee_dec),
+                                            )
+                                            .0);
                                 if self.jit_effectively_enabled()
                                     && jit_candidate
                                     && matches!(
@@ -10156,17 +10745,21 @@ impl Vm {
                                                         _ => {}
                                                     }
                                                 }
-                                                self.frames[nf].slots.push(ret_val);
+                                                self.reg_stack.push(ret_val);
                                                 pc_u += 1;
                                                 continue;
                                             }
                                             Err((deopt_ip, deopt_slots)) => {
                                                 let ret_ip =
                                                     inst.orig_ip as usize + inst.ext as usize;
+                                                let callee_base = self.reg_stack.len();
+                                                self.frames[nf].slot_len = callee_base - fb;
                                                 self.frames[nf].ip = ret_ip;
                                                 self.frames[nf].inst_ip = inst.orig_ip as usize;
                                                 self.frames[nf].ret_pc = (pc_u + 1) as u32;
                                                 self.frames[nf].decoded = Some(cur_dec);
+                                                let dlen = deopt_slots.len();
+                                                self.reg_stack.extend(deopt_slots);
                                                 self.depth += 1;
                                                 self.frames.push(CallFrame {
                                                     func: fd_c,
@@ -10176,7 +10769,9 @@ impl Vm {
                                                     inst_ip: deopt_ip,
                                                     ret_pc: u32::MAX,
                                                     decoded: None,
-                                                    slots: deopt_slots,
+                                                    slot_base: callee_base,
+                                                    slot_len: dlen,
+                                                    ret_stack_top: callee_base,
                                                     captured: Vec::new(),
                                                     own_cells: Vec::new(),
                                                     guards: Vec::new(),
@@ -10234,7 +10829,7 @@ impl Vm {
                                                 _ => {}
                                             }
                                         }
-                                        self.frames[nf].slots.push(ret_val);
+                                        self.reg_stack.push(ret_val);
                                         pc_u += 1;
                                         continue;
                                     }
@@ -10256,14 +10851,20 @@ impl Vm {
                                 rec_dec
                                     .feedback
                                     .bump_call_capped(self.jit_config.threshold_calls.max(1024));
+                                let callee_base = self.reg_stack.len();
+                                self.frames[nf].slot_len = callee_base - fb;
                                 self.frames[nf].ip = ret_ip;
                                 self.frames[nf].inst_ip = inst.orig_ip as usize;
                                 self.frames[nf].ret_pc = (pc_u + 1) as u32;
                                 self.frames[nf].decoded = Some(cur_dec);
-                                rec.slots.push(arg_val);
+                                rec.slot_base = callee_base;
+                                rec.slot_len = 1;
+                                rec.ret_stack_top = callee_base;
+                                self.reg_stack.push(arg_val);
                                 self.depth += 1;
                                 self.frames.push(rec);
                                 nf = self.frames.len() - 1;
+                                fb = callee_base;
                                 cur_dec = rec_dec;
                                 pc_u = 0;
                             } else {
@@ -10279,8 +10880,9 @@ impl Vm {
                                 self.frames[nf].inst_ip = inst.orig_ip as usize;
                                 self.frames[nf].ret_pc = (pc_u + 1) as u32;
                                 self.frames[nf].decoded = Some(cur_dec);
-                                let mut args = self.alloc_slots(16);
-                                args.push(arg_val);
+                                let callee_base = self.reg_stack.len();
+                                self.frames[nf].slot_len = callee_base - fb;
+                                self.reg_stack.push(arg_val);
                                 self.depth += 1;
                                 self.frames.push(CallFrame {
                                     func: fd_c,
@@ -10290,7 +10892,9 @@ impl Vm {
                                     inst_ip: 0,
                                     ret_pc: u32::MAX,
                                     decoded: None,
-                                    slots: args,
+                                    slot_base: callee_base,
+                                    slot_len: 1,
+                                    ret_stack_top: callee_base,
                                     captured: Vec::new(),
                                     own_cells: Vec::new(),
                                     guards: Vec::new(),
@@ -10298,6 +10902,7 @@ impl Vm {
                                     forin_gens: Vec::new(),
                                 });
                                 nf = self.frames.len() - 1;
+                                fb = callee_base;
                                 cur_dec = callee_dec;
                                 pc_u = 0;
                             }
@@ -10314,7 +10919,7 @@ impl Vm {
                                 Value::VInstance(_) | Value::Map(_) => fallback!(),
                                 other => crate::value::display_value(&other).into(),
                             };
-                            self.frames[nf].slots.push(Value::Str(s));
+                            self.reg_stack.push(Value::Str(s));
                             pc_u += 1;
                         }
                         Value::Native(n)
@@ -10323,7 +10928,7 @@ impl Vm {
                             let Ok(len) = collections::len_of(&arg_val) else {
                                 fallback!();
                             };
-                            self.frames[nf].slots.push(Value::Int(len as i64));
+                            self.reg_stack.push(Value::Int(len as i64));
                             pc_u += 1;
                         }
                         Value::Native(n)
@@ -10346,7 +10951,7 @@ impl Vm {
                                 }
                                 first as i64
                             };
-                            self.frames[nf].slots.push(Value::Int(cp));
+                            self.reg_stack.push(Value::Int(cp));
                             pc_u += 1;
                         }
                         _ => fallback!(),
@@ -10384,7 +10989,7 @@ impl Vm {
                     if !is_ord {
                         fallback!();
                     }
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     let (Some(Value::Str(ref st)), Some(&Value::Int(idx))) =
                         (slots.get(s_slot), slots.get(i_slot))
                     else {
@@ -10393,7 +10998,7 @@ impl Vm {
                     let Ok(cp) = st.char_code_at(idx) else {
                         fallback!();
                     };
-                    slots.push(Value::Int(cp));
+                    self.reg_stack.push(Value::Int(cp));
                     pc_u += 1;
                 }
                 DecodedOp::CallGlobal1CmpConstJump => {
@@ -10439,7 +11044,7 @@ impl Vm {
                     if !is_string_fn {
                         fallback!();
                     }
-                    let eq_opt = match self.frames[nf].slots.get(arg_slot) {
+                    let eq_opt = match self.reg_stack.get(fb + (arg_slot)) {
                         Some(Value::Int(i)) => {
                             if inst.ext == u16::MAX - 1 {
                                 Some(false)
@@ -10471,46 +11076,46 @@ impl Vm {
                 DecodedOp::AddLocalConstPush => {
                     let src = inst.a as usize;
                     let c = cur_dec.int_consts[inst.b as usize];
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     let Some(&Value::Int(a)) = slots.get(src) else {
                         fallback!();
                     };
                     let Some(sum) = a.checked_add(c) else {
                         fallback!();
                     };
-                    slots.push(Value::Int(sum));
+                    self.reg_stack.push(Value::Int(sum));
                     pc_u += 1;
                 }
                 DecodedOp::SubLocalConstPush => {
                     let src = inst.a as usize;
                     let c = cur_dec.int_consts[inst.b as usize];
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     let Some(&Value::Int(a)) = slots.get(src) else {
                         fallback!();
                     };
                     let Some(diff) = a.checked_sub(c) else {
                         fallback!();
                     };
-                    slots.push(Value::Int(diff));
+                    self.reg_stack.push(Value::Int(diff));
                     pc_u += 1;
                 }
                 DecodedOp::BinLocalConstPush => {
                     let src = inst.a as usize;
                     let c = cur_dec.int_consts[inst.b as usize];
                     let bk = BinKind::from_u8(inst.aux);
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     match slots.get(src) {
                         Some(&Value::Int(a)) => {
                             cur_dec.feedback.record_type(inst.c, decode::FB_TYPE_INT);
                             let Some(res) = bk.eval_i64(a, c) else {
                                 fallback!();
                             };
-                            slots.push(Value::Int(res));
+                            self.reg_stack.push(Value::Int(res));
                             pc_u += 1;
                         }
                         Some(&Value::Float(a)) => {
                             cur_dec.feedback.record_type(inst.c, decode::FB_TYPE_FLOAT);
-                            slots.push(Value::Float(bk.eval_f64(a, c as f64)));
+                            self.reg_stack.push(Value::Float(bk.eval_f64(a, c as f64)));
                             pc_u += 1;
                         }
                         _ => fallback!(),
@@ -10519,7 +11124,7 @@ impl Vm {
                 DecodedOp::BinConstPush => {
                     let c = cur_dec.int_consts[inst.a as usize];
                     let bk = BinKind::from_u8(inst.aux);
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     match slots.last_mut() {
                         Some(Value::Int(a)) => {
                             cur_dec.feedback.record_type(inst.c, decode::FB_TYPE_INT);
@@ -10541,7 +11146,7 @@ impl Vm {
                     let xs_slot = inst.a as usize;
                     let v_slot = inst.b as usize;
                     flush_if!(v_slot);
-                    let slots = &self.frames[nf].slots;
+                    let slots = &self.reg_stack[fb..];
                     let (Some(Value::List(d) | Value::VecDyn(d)), Some(v_ref)) =
                         (slots.get(xs_slot), slots.get(v_slot))
                     else {
@@ -10573,13 +11178,13 @@ impl Vm {
                     }
                 }
                 DecodedOp::ListPushPop => {
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     let slen = slots.len();
                     if slen < 2 || !matches!(&slots[slen - 2], Value::List(_) | Value::VecDyn(_)) {
                         fallback!();
                     }
-                    let v = slots.pop().unwrap();
-                    let xs = slots.pop().unwrap();
+                    let v = self.reg_stack.pop().unwrap();
+                    let xs = self.reg_stack.pop().unwrap();
                     let (Value::List(d) | Value::VecDyn(d)) = &xs else {
                         unreachable!();
                     };
@@ -10611,7 +11216,7 @@ impl Vm {
                     let items_slot = inst.a as usize;
                     let idx_slot = inst.b as usize;
                     let var_slot = inst.c as usize;
-                    let slots = &self.frames[nf].slots;
+                    let slots = &self.reg_stack[fb..];
                     if var_slot >= slots.len() {
                         fallback!();
                     }
@@ -10638,9 +11243,18 @@ impl Vm {
                                     &mut self.frames[nf].forin_gens[gi].fetched_val,
                                     Value::Null,
                                 )))
+                            } else if self.frames[nf].forin_gens[gi].is_iterator {
+                                self.frames[nf].inst_ip = inst.orig_ip as usize;
+                                self.forin_pull_iterator(nf, gi)
                             } else {
                                 let g = self.frames[nf].forin_gens[gi].gen.clone();
-                                collections::gen_pull_next(&g)
+                                collections::gen_pull_next(&g).map_err(|msg| VmError {
+                                    fatal: false,
+                                    thrown: None,
+                                    message: msg,
+                                    span: self.cur_span(),
+                                    trace: Vec::new(),
+                                })
                             };
                             match pulled {
                                 Ok(Some(elem)) => {
@@ -10651,7 +11265,7 @@ impl Vm {
                                     {
                                         self.pending_str = None;
                                     }
-                                    self.frames[nf].slots[var_slot] = elem;
+                                    self.reg_stack[fb + var_slot] = elem;
                                     pc_u += 1;
                                     continue;
                                 }
@@ -10660,10 +11274,10 @@ impl Vm {
                                     jump_to!(inst.d as usize);
                                     continue;
                                 }
-                                Err(msg) => {
+                                Err(err) => {
                                     self.frames[nf].forin_gens[gi].done = true;
                                     self.frames[nf].inst_ip = inst.orig_ip as usize;
-                                    self.fail(msg);
+                                    self.error = Some(err);
                                     return None;
                                 }
                             }
@@ -10686,7 +11300,7 @@ impl Vm {
                             {
                                 self.pending_str = None;
                             }
-                            self.frames[nf].slots[var_slot] = elem;
+                            self.reg_stack[fb + var_slot] = elem;
                             pc_u += 1;
                         }
                         None => {
@@ -10699,11 +11313,11 @@ impl Vm {
                     pc_u += 1;
                 }
                 DecodedOp::Len => {
-                    if !self.frames[nf].forin_gens.is_empty() && self.frames[nf].slots.len() >= 2 {
-                        let slen = self.frames[nf].slots.len();
+                    if !self.frames[nf].forin_gens.is_empty() && (self.reg_stack.len() - fb) >= 2 {
+                        let slen = self.reg_stack.len() - fb;
                         let maybe_pair = match (
-                            self.frames[nf].slots.get(slen - 2),
-                            self.frames[nf].slots.get(slen - 1),
+                            self.reg_stack.get(fb + (slen - 2)),
+                            self.reg_stack.get(fb + (slen - 1)),
                         ) {
                             (Some(&Value::Int(idx)), Some(Value::Tuple(t))) if idx >= 0 => {
                                 let ptr = Arc::as_ptr(t) as usize;
@@ -10716,21 +11330,22 @@ impl Vm {
                             _ => None,
                         };
                         if let Some((gi, idx)) = maybe_pair {
+                            self.frames[nf].inst_ip = inst.orig_ip as usize;
                             match self.forin_gen_len_step(nf, gi, idx) {
                                 Ok(n) => {
-                                    *self.frames[nf].slots.last_mut().unwrap() = Value::Int(n);
+                                    *self.reg_stack.last_mut().unwrap() = Value::Int(n);
                                     pc_u += 1;
                                     continue;
                                 }
-                                Err(msg) => {
+                                Err(err) => {
                                     self.frames[nf].inst_ip = inst.orig_ip as usize;
-                                    self.fail(msg);
+                                    self.error = Some(err);
                                     return None;
                                 }
                             }
                         }
                     }
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     let Some(top) = slots.last() else {
                         fallback!();
                     };
@@ -10743,7 +11358,7 @@ impl Vm {
                         Value::Vector(v) => Some(crate::value::with_ref(v, |g| g.data.len())),
                         Value::Matrix(m) => Some(crate::value::with_ref(m, |g| g.rows * g.cols)),
                         Value::Bytes(b) => Some(crate::value::with_ref(b, |g| g.len())),
-                        Value::Str(s) => Some(s.chars().count()),
+                        Value::Str(s) => Some(s.char_len()),
                         Value::ListView(v) => Some(v.len),
                         _ => None,
                     };
@@ -10817,7 +11432,7 @@ impl Vm {
                                     DecodedOp::GetLocal => {
                                         let s2 = i2.a as usize;
                                         flush_if!(s2);
-                                        match self.frames[nf].slots.get(s2) {
+                                        match self.reg_stack.get(fb + (s2)) {
                                             Some(Value::Int(v)) => Some(*v),
                                             _ => None,
                                         }
@@ -10836,7 +11451,7 @@ impl Vm {
                                     _ => None,
                                 };
                                 if let (Some(Value::Int(av)), Some(bv)) =
-                                    (self.frames[nf].slots.get(s1), rhs_opt)
+                                    (self.reg_stack.get(fb + (s1)), rhs_opt)
                                 {
                                     let res = match kind {
                                         0 => Some(*av & bv),
@@ -10847,7 +11462,7 @@ impl Vm {
                                         _ => None,
                                     };
                                     if let Some(v) = res {
-                                        self.frames[nf].slots.push(Value::Int(v));
+                                        self.reg_stack.push(Value::Int(v));
                                         pc_u += 4;
                                         continue;
                                     }
@@ -10879,17 +11494,17 @@ impl Vm {
                             None => fallback!(),
                         },
                     };
-                    self.frames[nf].slots.push(val);
+                    self.reg_stack.push(val);
                     pc_u += 1;
                 }
                 DecodedOp::Call => {
                     let argc = inst.aux as usize;
-                    let slen = self.frames[nf].slots.len();
+                    let slen = self.reg_stack.len() - fb;
                     if slen < argc + 1 {
                         fallback!();
                     }
                     let callee_pos = slen - 1 - argc;
-                    match &self.frames[nf].slots[callee_pos] {
+                    match &self.reg_stack[fb..][callee_pos] {
                         Value::VFunc(fd)
                             if fd.arity == argc
                                 && fd.min_arity == argc
@@ -10915,19 +11530,18 @@ impl Vm {
                                 callee_dec.jit.get(),
                                 Some(jit::JitCacheSlot::Ineligible)
                             ) && !(self.jit_config.mode == jit::JitMode::Auto
-                                && (jit::is_tiny_loop_free_leaf(callee_dec)
-                                    || (callee_dec.jit.get().is_none()
-                                        && callee_dec
-                                            .jit_queued
-                                            .load(std::sync::atomic::Ordering::Relaxed))))
+                                && callee_dec.jit.get().is_none()
+                                && callee_dec
+                                    .jit_queued
+                                    .load(std::sync::atomic::Ordering::Relaxed))
                                 && (callee_dec.jit.get().is_some()
                                     || self.jit_config.mode == jit::JitMode::Eager
-                                    || self.should_tier_up_auto(
-                                        calls,
-                                        self.jit_config.threshold_calls,
-                                        4_096,
-                                        60_000,
-                                    ));
+                                    || self
+                                        .should_tier_up_auto_fn(
+                                            calls,
+                                            jit::is_tiny_loop_free_leaf(callee_dec),
+                                        )
+                                        .0);
                             if (*cancel_poll & 63) == 0
                                 && self.jit_config.mode == jit::JitMode::Auto
                                 && !jit::is_llvm_loaded()
@@ -10939,7 +11553,7 @@ impl Vm {
                                 && fd.upvalues.is_empty()
                                 && argc <= jit::MAX_JIT_ARITY
                             {
-                                let args_slice = &self.frames[nf].slots[callee_pos + 1..slen];
+                                let args_slice = &self.reg_stack[fb..][callee_pos + 1..slen];
                                 if args_slice.iter().all(|v| {
                                     matches!(
                                         v,
@@ -10975,7 +11589,7 @@ impl Vm {
                                     ) {
                                         match jit_out {
                                             Ok(ret_val) => {
-                                                self.frames[nf].slots.truncate(callee_pos);
+                                                self.reg_stack.truncate(fb + (callee_pos));
                                                 if let Value::Bool(b) = ret_val {
                                                     match cur_dec.insts.get(pc_u + 1) {
                                                         Some(next)
@@ -11004,18 +11618,22 @@ impl Vm {
                                                         _ => {}
                                                     }
                                                 }
-                                                self.frames[nf].slots.push(ret_val);
+                                                self.reg_stack.push(ret_val);
                                                 pc_u += 1;
                                                 continue;
                                             }
                                             Err((deopt_ip, deopt_slots)) => {
                                                 let ret_ip =
                                                     inst.orig_ip as usize + inst.ext as usize;
-                                                self.frames[nf].slots.truncate(callee_pos);
+                                                self.reg_stack.truncate(fb + callee_pos);
+                                                let callee_base = self.reg_stack.len();
+                                                self.frames[nf].slot_len = callee_pos;
                                                 self.frames[nf].ip = ret_ip;
                                                 self.frames[nf].inst_ip = inst.orig_ip as usize;
                                                 self.frames[nf].ret_pc = (pc_u + 1) as u32;
                                                 self.frames[nf].decoded = Some(cur_dec);
+                                                let dlen = deopt_slots.len();
+                                                self.reg_stack.extend(deopt_slots);
                                                 self.depth += 1;
                                                 self.frames.push(CallFrame {
                                                     func: fd_c,
@@ -11025,7 +11643,9 @@ impl Vm {
                                                     inst_ip: deopt_ip,
                                                     ret_pc: u32::MAX,
                                                     decoded: None,
-                                                    slots: deopt_slots,
+                                                    slot_base: callee_base,
+                                                    slot_len: dlen,
+                                                    ret_stack_top: callee_base,
                                                     captured: Vec::new(),
                                                     own_cells: Vec::new(),
                                                     guards: Vec::new(),
@@ -11038,13 +11658,13 @@ impl Vm {
                                     }
                                 }
                             }
-                            let Value::VFunc(fd) = &self.frames[nf].slots[callee_pos] else {
+                            let Value::VFunc(fd) = &self.reg_stack[fb..][callee_pos] else {
                                 fallback!();
                             };
                             let callee_dec =
                                 fd.chunk.decoded.get().and_then(|d| d.as_ref()).unwrap();
                             if callee_dec.is_pure_leaf && fd.upvalues.is_empty() && argc <= 4 {
-                                let args_slice = &self.frames[nf].slots[callee_pos + 1..slen];
+                                let args_slice = &self.reg_stack[fb..][callee_pos + 1..slen];
                                 if args_slice.iter().all(|v| {
                                     matches!(
                                         v,
@@ -11064,7 +11684,7 @@ impl Vm {
                                         poll_limit,
                                     ) {
                                         *cancel_poll = local_poll;
-                                        self.frames[nf].slots.truncate(callee_pos);
+                                        self.reg_stack.truncate(fb + (callee_pos));
                                         if let Value::Bool(b) = ret_val {
                                             match cur_dec.insts.get(pc_u + 1) {
                                                 Some(next) if next.op == DecodedOp::JumpIfFalse => {
@@ -11082,7 +11702,7 @@ impl Vm {
                                                 _ => {}
                                             }
                                         }
-                                        self.frames[nf].slots.push(ret_val);
+                                        self.reg_stack.push(ret_val);
                                         pc_u += 1;
                                         continue;
                                     }
@@ -11102,25 +11722,29 @@ impl Vm {
                                 None
                             };
                             if let Some((mut rec, rec_dec)) = rec_hit {
-                                rec.slots
-                                    .extend(self.frames[nf].slots.drain(callee_pos + 1..));
-                                self.frames[nf].slots.pop();
+                                let ret_top = fb + callee_pos;
+                                let callee_base = ret_top + 1;
+                                self.frames[nf].slot_len = callee_pos;
                                 self.frames[nf].ip = ret_ip;
                                 self.frames[nf].inst_ip = inst.orig_ip as usize;
                                 self.frames[nf].ret_pc = (pc_u + 1) as u32;
                                 self.frames[nf].decoded = Some(cur_dec);
+                                rec.slot_base = callee_base;
+                                rec.slot_len = argc;
+                                rec.ret_stack_top = ret_top;
                                 self.depth += 1;
                                 self.frames.push(rec);
                                 nf = self.frames.len() - 1;
+                                fb = callee_base;
                                 cur_dec = rec_dec;
                                 pc_u = 0;
                             } else {
                                 let callee_dec_c = Arc::clone(callee_dec);
                                 let fd_c = Arc::clone(fd);
                                 let frame_globals = Arc::clone(expected_globals);
-                                let mut args = self.alloc_slots(argc.max(16));
-                                args.extend(self.frames[nf].slots.drain(callee_pos + 1..));
-                                self.frames[nf].slots.pop();
+                                let ret_top = fb + callee_pos;
+                                let callee_base = ret_top + 1;
+                                self.frames[nf].slot_len = callee_pos;
                                 self.frames[nf].ip = ret_ip;
                                 self.frames[nf].inst_ip = inst.orig_ip as usize;
                                 self.frames[nf].ret_pc = (pc_u + 1) as u32;
@@ -11134,7 +11758,9 @@ impl Vm {
                                     inst_ip: 0,
                                     ret_pc: u32::MAX,
                                     decoded: None,
-                                    slots: args,
+                                    slot_base: callee_base,
+                                    slot_len: argc,
+                                    ret_stack_top: ret_top,
                                     captured: Vec::new(),
                                     own_cells: Vec::new(),
                                     guards: Vec::new(),
@@ -11142,6 +11768,7 @@ impl Vm {
                                     forin_gens: Vec::new(),
                                 });
                                 nf = self.frames.len() - 1;
+                                fb = callee_base;
                                 cur_dec = callee_dec_c;
                                 pc_u = 0;
                             }
@@ -11154,19 +11781,21 @@ impl Vm {
                                 ) =>
                         {
                             if matches!(
-                                self.frames[nf].slots[slen - 1],
+                                self.reg_stack[fb + slen - 1],
                                 Value::VInstance(_) | Value::Map(_)
                             ) {
                                 fallback!();
                             }
-                            let arg_val = self.frames[nf].slots.pop().unwrap();
-                            self.frames[nf].slots.pop();
+                            let arg_val = (self.reg_stack.len() > fb)
+                                .then(|| self.reg_stack.pop().unwrap())
+                                .unwrap();
+                            (self.reg_stack.len() > fb).then(|| self.reg_stack.pop().unwrap());
                             let s: crate::value::ThinArcStr = match arg_val {
                                 Value::Int(i) => crate::stdlib::int_to_string_value(i),
                                 Value::Str(s) => s,
                                 other => crate::value::display_value(&other).into(),
                             };
-                            self.frames[nf].slots.push(Value::Str(s));
+                            self.reg_stack.push(Value::Str(s));
                             pc_u += 1;
                         }
                         Value::Native(n)
@@ -11176,12 +11805,12 @@ impl Vm {
                                     crate::stdlib::inline_len_impl(),
                                 ) =>
                         {
-                            let Ok(len) = collections::len_of(&self.frames[nf].slots[slen - 1])
+                            let Ok(len) = collections::len_of(&self.reg_stack[fb..][slen - 1])
                             else {
                                 fallback!();
                             };
-                            self.frames[nf].slots.truncate(callee_pos);
-                            self.frames[nf].slots.push(Value::Int(len as i64));
+                            self.reg_stack.truncate(fb + (callee_pos));
+                            self.reg_stack.push(Value::Int(len as i64));
                             pc_u += 1;
                         }
                         Value::Native(n) if argc == 2 => {
@@ -11211,8 +11840,8 @@ impl Vm {
                             };
                             if let Some(kind) = bit_kind {
                                 if let (Value::Int(av), Value::Int(bv)) = (
-                                    &self.frames[nf].slots[callee_pos + 1],
-                                    &self.frames[nf].slots[callee_pos + 2],
+                                    &self.reg_stack[fb..][callee_pos + 1],
+                                    &self.reg_stack[fb..][callee_pos + 2],
                                 ) {
                                     let res = match kind {
                                         0 => Some(*av & *bv),
@@ -11223,8 +11852,8 @@ impl Vm {
                                         _ => None,
                                     };
                                     if let Some(v) = res {
-                                        self.frames[nf].slots.truncate(callee_pos);
-                                        self.frames[nf].slots.push(Value::Int(v));
+                                        self.reg_stack.truncate(fb + (callee_pos));
+                                        self.reg_stack.push(Value::Int(v));
                                         pc_u += 1;
                                         continue;
                                     }
@@ -11236,11 +11865,11 @@ impl Vm {
                     }
                 }
                 DecodedOp::IndexGet => {
-                    if !self.frames[nf].forin_gens.is_empty() && self.frames[nf].slots.len() >= 2 {
-                        let slen = self.frames[nf].slots.len();
+                    if !self.frames[nf].forin_gens.is_empty() && (self.reg_stack.len() - fb) >= 2 {
+                        let slen = self.reg_stack.len() - fb;
                         let maybe_t = match (
-                            &self.frames[nf].slots[slen - 2],
-                            &self.frames[nf].slots[slen - 1],
+                            &self.reg_stack[fb..][slen - 2],
+                            &self.reg_stack[fb..][slen - 1],
                         ) {
                             (Value::Tuple(t), Value::Int(idx)) => Some((Arc::clone(t), *idx)),
                             _ => None,
@@ -11249,15 +11878,14 @@ impl Vm {
                             if let Some(item) =
                                 Self::take_forin_gen_item(&mut self.frames[nf].forin_gens, &t, idx)
                             {
-                                let slots = &mut self.frames[nf].slots;
-                                slots.truncate(slen - 2);
-                                slots.push(item);
+                                self.reg_stack.truncate(fb + (slen - 2));
+                                self.reg_stack.push(item);
                                 pc_u += 1;
                                 continue;
                             }
                         }
                     }
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     let slen = slots.len();
                     if slen < 2 {
                         fallback!();
@@ -11326,13 +11954,13 @@ impl Vm {
                     let Some(v) = val_opt else {
                         fallback!();
                     };
-                    slots.truncate(slen - 2);
-                    slots.push(v);
+                    self.reg_stack.truncate(fb + (slen - 2));
+                    self.reg_stack.push(v);
                     pc_u += 1;
                 }
                 DecodedOp::IndexSet | DecodedOp::IndexSetPop => {
                     let keep_val = inst.op == DecodedOp::IndexSet;
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     let slen = slots.len();
                     if slen < 3 {
                         fallback!();
@@ -11403,11 +12031,11 @@ impl Vm {
                         fallback!();
                     }
                     if keep_val {
-                        let v = slots.pop().unwrap();
-                        slots.truncate(slen - 3);
-                        slots.push(v);
+                        let v = self.reg_stack.pop().unwrap();
+                        self.reg_stack.truncate(fb + (slen - 3));
+                        self.reg_stack.push(v);
                     } else {
-                        slots.truncate(slen - 3);
+                        self.reg_stack.truncate(fb + (slen - 3));
                     }
                     pc_u += 1;
                 }
@@ -11418,7 +12046,7 @@ impl Vm {
                     flush_if!(a_slot);
                     flush_if!(i_slot);
                     flush_if!(v_slot);
-                    let slots = &self.frames[nf].slots;
+                    let slots = &self.reg_stack[fb..];
                     let ok = match (slots.get(a_slot), slots.get(i_slot), slots.get(v_slot)) {
                         (
                             Some(Value::List(d) | Value::VecDyn(d)),
@@ -11482,7 +12110,7 @@ impl Vm {
                     let i_slot = inst.b as usize;
                     flush_if!(a_slot);
                     flush_if!(i_slot);
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     let ok = match (slots.get(a_slot), slots.get(i_slot), slots.last()) {
                         (
                             Some(Value::List(d) | Value::VecDyn(d)),
@@ -11539,13 +12167,13 @@ impl Vm {
                     if !ok {
                         fallback!();
                     }
-                    slots.pop();
+                    self.reg_stack.pop();
                     pc_u += 1;
                 }
                 DecodedOp::IndexSetLocalConst => {
                     let a_slot = inst.a as usize;
                     flush_if!(a_slot);
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     let ok = match (inst.aux, slots.get(a_slot), slots.last()) {
                         (1, Some(Value::Map(m)), Some(v)) => {
                             let (ref ks, _) = cur_dec.str_keys[inst.c as usize];
@@ -11607,7 +12235,7 @@ impl Vm {
                     if !ok {
                         fallback!();
                     }
-                    slots.pop();
+                    self.reg_stack.pop();
                     pc_u += 1;
                 }
                 DecodedOp::IndexAugLocal => {
@@ -11623,7 +12251,7 @@ impl Vm {
                         flush_if!((inst.c >> 8) as usize);
                         flush_if!((inst.c & 0xff) as usize);
                     }
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     enum AugRhs {
                         Int(i64),
                         Float(f64),
@@ -11683,7 +12311,7 @@ impl Vm {
                         fallback!();
                     }
                     if mode == 0 {
-                        slots.pop();
+                        self.reg_stack.pop();
                     }
                     pc_u += 1;
                 }
@@ -11694,7 +12322,7 @@ impl Vm {
                     flush_if!(a_slot);
                     flush_if!(i_slot);
                     flush_if!(k_slot);
-                    let slots = &self.frames[nf].slots;
+                    let slots = &self.reg_stack[fb..];
                     let val_opt = match (slots.get(a_slot), slots.get(i_slot), slots.get(k_slot)) {
                         (
                             Some(Value::List(outer) | Value::VecDyn(outer)),
@@ -11706,7 +12334,7 @@ impl Vm {
                     let Some(v) = val_opt else {
                         fallback!();
                     };
-                    self.frames[nf].slots.push(v);
+                    self.reg_stack.push(v);
                     pc_u += 1;
                 }
                 DecodedOp::AddLocalMulIndex2D => {
@@ -11716,7 +12344,7 @@ impl Vm {
                     let j_slot = (inst.b & 0xff) as usize;
                     let s_slot = (inst.c >> 8) as usize;
                     let k_slot = (inst.c & 0xff) as usize;
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     let next_int = match (
                         slots.get(s_slot),
                         slots.get(a_slot),
@@ -11806,7 +12434,7 @@ impl Vm {
                     flush_if!(s2_slot);
                     flush_if!(i_slot);
                     flush_if!(j_slot);
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     let cond_opt = match (
                         slots.get(s1_slot),
                         slots.get(i_slot),
@@ -11844,7 +12472,7 @@ impl Vm {
                             pc_u += 1;
                         }
                     } else {
-                        slots.push(Value::Bool(cond));
+                        self.reg_stack.push(Value::Bool(cond));
                         pc_u += 1;
                     }
                 }
@@ -11867,14 +12495,16 @@ impl Vm {
                         DecodedOp::ReturnTrue => Value::Bool(true),
                         DecodedOp::ReturnLocal => {
                             flush_if!(inst.a as usize);
-                            let Some(v) = self.frames[nf].slots.get(inst.a as usize).cloned()
+                            let Some(v) = self.reg_stack.get(fb + (inst.a as usize)).cloned()
                             else {
                                 fallback!();
                             };
                             v
                         }
                         _ => {
-                            let Some(v) = self.frames[nf].slots.pop() else {
+                            let Some(v) =
+                                (self.reg_stack.len() > fb).then(|| self.reg_stack.pop().unwrap())
+                            else {
                                 fallback!();
                             };
                             v
@@ -11892,18 +12522,16 @@ impl Vm {
                             && popped.ctor_result.is_none()
                             && popped.forin_gens.is_empty()
                         {
-                            popped.slots.clear();
+                            popped.slot_base = 0;
+                            popped.slot_len = 0;
+                            popped.ret_stack_top = 0;
                             popped.ip = 0;
                             popped.inst_ip = 0;
                             popped.ret_pc = u32::MAX;
                             popped.decoded = None;
                             if self.frame_pool.len() < 64 {
                                 self.frame_pool.push((popped, cur_dec));
-                            } else {
-                                self.free_slots(popped.slots);
                             }
-                        } else {
-                            self.free_slots(popped.slots);
                         }
                     }
                     self.depth = self.depth.saturating_sub(1);
@@ -11912,7 +12540,7 @@ impl Vm {
                         return Some(ret_val);
                     }
                     let caller_nf = self.frames.len() - 1;
-                    self.frames[caller_nf].slots.push(ret_val);
+                    self.reg_stack.push(ret_val);
                     if !self.frames[caller_nf].captured.is_empty() {
                         self.frames[caller_nf].ret_pc = u32::MAX;
                         return None;
@@ -11943,15 +12571,16 @@ impl Vm {
                         pc
                     };
                     nf = caller_nf;
+                    fb = self.frames[nf].slot_base;
                     cur_dec = caller_dec;
                     pc_u = ret_pc as usize;
                 }
                 DecodedOp::GetLocal => {
                     flush_if!(inst.a as usize);
-                    let Some(v) = self.frames[nf].slots.get(inst.a as usize).cloned() else {
+                    let Some(v) = self.reg_stack.get(fb + (inst.a as usize)).cloned() else {
                         fallback!();
                     };
-                    self.frames[nf].slots.push(v);
+                    self.reg_stack.push(v);
                     pc_u += 1;
                 }
                 DecodedOp::SetLocal => {
@@ -11963,7 +12592,7 @@ impl Vm {
                     {
                         self.pending_str = None;
                     }
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     let Some(v) = slots.last().cloned() else {
                         fallback!();
                     };
@@ -11982,22 +12611,22 @@ impl Vm {
                     {
                         self.pending_str = None;
                     }
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     if dst + 1 >= slots.len() {
                         fallback!();
                     }
-                    let v = slots.pop().unwrap();
-                    slots[dst] = v;
+                    let v = self.reg_stack.pop().unwrap();
+                    self.reg_stack[fb + dst] = v;
                     pc_u += 1;
                 }
                 DecodedOp::Const => {
                     let v = self.const_at(nf, inst.a as usize);
-                    self.frames[nf].slots.push(v);
+                    self.reg_stack.push(v);
                     pc_u += 1;
                 }
                 DecodedOp::IntConst => {
                     let n = cur_dec.int_consts[inst.a as usize];
-                    self.frames[nf].slots.push(Value::Int(n));
+                    self.reg_stack.push(Value::Int(n));
                     pc_u += 1;
                 }
                 DecodedOp::ConstSetLocal => {
@@ -12009,7 +12638,7 @@ impl Vm {
                     {
                         self.pending_str = None;
                     }
-                    if dst >= self.frames[nf].slots.len() {
+                    if dst >= (self.reg_stack.len() - fb) {
                         fallback!();
                     }
                     let v = if inst.ext != u16::MAX {
@@ -12017,14 +12646,16 @@ impl Vm {
                     } else {
                         self.const_at(nf, inst.b as usize)
                     };
-                    self.frames[nf].slots[dst] = v;
+                    self.reg_stack[fb + dst] = v;
                     pc_u += 1;
                 }
                 DecodedOp::Jump | DecodedOp::Loop => {
                     jump_to!(inst.d as usize);
                 }
                 DecodedOp::JumpIfFalse => {
-                    let Some(v) = self.frames[nf].slots.pop() else {
+                    let Some(v) =
+                        (self.reg_stack.len() > fb).then(|| self.reg_stack.pop().unwrap())
+                    else {
                         fallback!();
                     };
                     if !truthy(&v) {
@@ -12034,7 +12665,9 @@ impl Vm {
                     }
                 }
                 DecodedOp::JumpIfTrue => {
-                    let Some(v) = self.frames[nf].slots.pop() else {
+                    let Some(v) =
+                        (self.reg_stack.len() > fb).then(|| self.reg_stack.pop().unwrap())
+                    else {
                         fallback!();
                     };
                     if truthy(&v) {
@@ -12048,7 +12681,7 @@ impl Vm {
                 | DecodedOp::Mul
                 | DecodedOp::Div
                 | DecodedOp::Mod => {
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     let len = slots.len();
                     if len < 2 {
                         fallback!();
@@ -12066,29 +12699,29 @@ impl Vm {
                             let Some(res) = bk.eval_i64(*a, *b) else {
                                 fallback!();
                             };
-                            slots.pop();
                             set_int_slot!(slots, len - 2, res);
+                            self.reg_stack.pop();
                             pc_u += 1;
                         }
                         (Value::Float(a), Value::Float(b)) => {
                             cur_dec.feedback.record_type(inst.c, decode::FB_TYPE_FLOAT);
                             let res = bk.eval_f64(*a, *b);
-                            slots.pop();
                             slots[len - 2] = Value::Float(res);
+                            self.reg_stack.pop();
                             pc_u += 1;
                         }
                         (Value::Int(a), Value::Float(b)) => {
                             cur_dec.feedback.record_type(inst.c, decode::FB_TYPE_FLOAT);
                             let res = bk.eval_f64(*a as f64, *b);
-                            slots.pop();
                             slots[len - 2] = Value::Float(res);
+                            self.reg_stack.pop();
                             pc_u += 1;
                         }
                         (Value::Float(a), Value::Int(b)) => {
                             cur_dec.feedback.record_type(inst.c, decode::FB_TYPE_FLOAT);
                             let res = bk.eval_f64(*a, *b as f64);
-                            slots.pop();
                             slots[len - 2] = Value::Float(res);
+                            self.reg_stack.pop();
                             pc_u += 1;
                         }
                         (Value::Str(a), Value::Str(b)) if bk == BinKind::Add => {
@@ -12098,8 +12731,8 @@ impl Vm {
                             else {
                                 fallback!();
                             };
-                            slots.pop();
                             slots[len - 2] = Value::Str(joined.into());
+                            self.reg_stack.pop();
                             pc_u += 1;
                         }
                         _ => {
@@ -12114,7 +12747,7 @@ impl Vm {
                 | DecodedOp::LessEq
                 | DecodedOp::Greater
                 | DecodedOp::GreaterEq => {
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     let len = slots.len();
                     if len < 2 {
                         fallback!();
@@ -12131,8 +12764,8 @@ impl Vm {
                         (Value::Int(a), Value::Int(b)) => {
                             cur_dec.feedback.record_type(inst.c, decode::FB_TYPE_INT);
                             let cond = cmp.eval_i64(*a, *b);
-                            slots.pop();
                             slots[len - 2] = Value::Bool(cond);
+                            self.reg_stack.pop();
                             pc_u += 1;
                         }
                         (Value::Float(a), Value::Float(b)) => {
@@ -12150,8 +12783,8 @@ impl Vm {
                                     None => false,
                                 },
                             };
-                            slots.pop();
                             slots[len - 2] = Value::Bool(cond);
+                            self.reg_stack.pop();
                             pc_u += 1;
                         }
                         (Value::Int(a), Value::Float(b)) => {
@@ -12176,8 +12809,8 @@ impl Vm {
                                     None => false,
                                 },
                             };
-                            slots.pop();
                             slots[len - 2] = Value::Bool(cond);
+                            self.reg_stack.pop();
                             pc_u += 1;
                         }
                         (Value::Float(a), Value::Int(b)) => {
@@ -12200,8 +12833,8 @@ impl Vm {
                                     None => false,
                                 },
                             };
-                            slots.pop();
                             slots[len - 2] = Value::Bool(cond);
+                            self.reg_stack.pop();
                             pc_u += 1;
                         }
                         (Value::Str(a), Value::Str(b)) => {
@@ -12214,8 +12847,8 @@ impl Vm {
                                 CmpKind::Gt => a.as_str() > b.as_str(),
                                 CmpKind::Ge => a.as_str() >= b.as_str(),
                             };
-                            slots.pop();
                             slots[len - 2] = Value::Bool(cond);
+                            self.reg_stack.pop();
                             pc_u += 1;
                         }
                         (Value::Bool(a), Value::Bool(b))
@@ -12223,14 +12856,14 @@ impl Vm {
                         {
                             cur_dec.feedback.record_type(inst.c, decode::FB_TYPE_BOOL);
                             let cond = if cmp == CmpKind::Eq { a == b } else { a != b };
-                            slots.pop();
                             slots[len - 2] = Value::Bool(cond);
+                            self.reg_stack.pop();
                             pc_u += 1;
                         }
                         (Value::Null, Value::Null) if matches!(cmp, CmpKind::Eq | CmpKind::Ne) => {
                             cur_dec.feedback.record_type(inst.c, decode::FB_TYPE_OTHER);
-                            slots.pop();
                             slots[len - 2] = Value::Bool(cmp == CmpKind::Eq);
+                            self.reg_stack.pop();
                             pc_u += 1;
                         }
                         (l, r)
@@ -12253,8 +12886,8 @@ impl Vm {
                             cur_dec.feedback.record_type(inst.c, decode::FB_TYPE_OTHER);
                             let eq = values_equal(l, r);
                             let cond = if cmp == CmpKind::Eq { eq } else { !eq };
-                            slots.pop();
                             slots[len - 2] = Value::Bool(cond);
+                            self.reg_stack.pop();
                             pc_u += 1;
                         }
                         _ => {
@@ -12264,26 +12897,28 @@ impl Vm {
                     }
                 }
                 DecodedOp::True => {
-                    self.frames[nf].slots.push(Value::Bool(true));
+                    self.reg_stack.push(Value::Bool(true));
                     pc_u += 1;
                 }
                 DecodedOp::False => {
-                    self.frames[nf].slots.push(Value::Bool(false));
+                    self.reg_stack.push(Value::Bool(false));
                     pc_u += 1;
                 }
                 DecodedOp::Null => {
-                    self.frames[nf].slots.push(Value::Null);
+                    self.reg_stack.push(Value::Null);
                     pc_u += 1;
                 }
                 DecodedOp::Not => {
-                    let Some(v) = self.frames[nf].slots.pop() else {
+                    let Some(v) =
+                        (self.reg_stack.len() > fb).then(|| self.reg_stack.pop().unwrap())
+                    else {
                         fallback!();
                     };
-                    self.frames[nf].slots.push(Value::Bool(!truthy(&v)));
+                    self.reg_stack.push(Value::Bool(!truthy(&v)));
                     pc_u += 1;
                 }
                 DecodedOp::Neg => {
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     match slots.last_mut() {
                         Some(Value::Int(i)) => {
                             let Some(neg) = i.checked_neg() else {
@@ -12300,51 +12935,55 @@ impl Vm {
                     }
                 }
                 DecodedOp::Dup => {
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     let Some(v) = slots.last().cloned() else {
                         fallback!();
                     };
-                    slots.push(v);
+                    self.reg_stack.push(v);
                     pc_u += 1;
                 }
                 DecodedOp::Dup2 => {
-                    let slots = &mut self.frames[nf].slots;
+                    let slots = &mut self.reg_stack[fb..];
                     let slen = slots.len();
                     if slen < 2 {
                         fallback!();
                     }
                     let a = slots[slen - 2].clone();
                     let b = slots[slen - 1].clone();
-                    slots.push(a);
-                    slots.push(b);
+                    self.reg_stack.push(a);
+                    self.reg_stack.push(b);
                     pc_u += 1;
                 }
                 DecodedOp::Rotate => {
                     let depth = inst.aux as usize;
-                    let slots = &mut self.frames[nf].slots;
-                    let slen = slots.len();
+                    let slen = self.reg_stack.len() - fb;
                     if depth < 2 || slen < depth {
                         fallback!();
                     }
-                    slots[slen - depth..slen].rotate_left(1);
+                    self.reg_stack[fb + slen - depth..fb + slen].rotate_left(1);
                     pc_u += 1;
                 }
                 DecodedOp::Pop => {
-                    if self.frames[nf].slots.pop().is_none() {
+                    if (self.reg_stack.len() > fb)
+                        .then(|| self.reg_stack.pop().unwrap())
+                        .is_none()
+                    {
                         fallback!();
                     }
                     self.close_dropped_forin_gens(nf);
                     pc_u += 1;
                 }
                 DecodedOp::NoneVal => {
-                    self.frames[nf].slots.push(Value::Option(None));
+                    self.reg_stack.push(Value::Option(None));
                     pc_u += 1;
                 }
                 DecodedOp::Truthy => {
-                    let Some(v) = self.frames[nf].slots.pop() else {
+                    let Some(v) =
+                        (self.reg_stack.len() > fb).then(|| self.reg_stack.pop().unwrap())
+                    else {
                         fallback!();
                     };
-                    self.frames[nf].slots.push(Value::Bool(truthy(&v)));
+                    self.reg_stack.push(Value::Bool(truthy(&v)));
                     pc_u += 1;
                 }
                 DecodedOp::GetUpvalue => {
@@ -12353,12 +12992,15 @@ impl Vm {
                         fallback!();
                     };
                     let val = crate::value::with_ref(cell, |v| v.clone());
-                    self.frames[nf].slots.push(val);
+                    self.reg_stack.push(val);
                     pc_u += 1;
                 }
                 DecodedOp::SetUpvalue => {
                     let idx = inst.a as usize;
-                    let Some(val) = self.frames[nf].slots.last().cloned() else {
+                    let Some(val) = (self.reg_stack.len() > fb)
+                        .then(|| self.reg_stack.last().unwrap())
+                        .cloned()
+                    else {
                         fallback!();
                     };
                     let Some(cell) = self.frames[nf].func.upvalues.get(idx) else {
@@ -12375,7 +13017,10 @@ impl Vm {
                         fallback!();
                     };
                     let name = name.clone();
-                    let Some(val) = self.frames[nf].slots.last().cloned() else {
+                    let Some(val) = (self.reg_stack.len() > fb)
+                        .then(|| self.reg_stack.last().unwrap())
+                        .cloned()
+                    else {
                         fallback!();
                     };
                     if self.global_consts.lock().unwrap().contains(name.as_ref()) {
@@ -12396,7 +13041,7 @@ impl Vm {
                     let name_idx = inst.b as usize;
                     let pic_idx = inst.c as usize;
                     flush_if!(obj_slot);
-                    let val_opt = match self.frames[nf].slots.get(obj_slot) {
+                    let val_opt = match self.reg_stack.get(fb + (obj_slot)) {
                         Some(Value::VInstance(inst_ref)) => inst_ref.with_ref(|ib| {
                             if let Some(pic) = cur_dec.feedback.field_pics.get(pic_idx) {
                                 if let Some(slot) = pic.lookup(ib.class.id) {
@@ -12428,62 +13073,64 @@ impl Vm {
                     let Some(val) = val_opt else {
                         fallback!();
                     };
-                    self.frames[nf].slots.push(val);
+                    self.reg_stack.push(val);
                     pc_u += 1;
                 }
                 DecodedOp::FieldGet | DecodedOp::FieldGetSoft => {
                     let soft = inst.op == DecodedOp::FieldGetSoft;
                     let name_idx = inst.a as usize;
                     let pic_idx = inst.b as usize;
-                    let val_opt = match self.frames[nf].slots.last() {
-                        Some(Value::VInstance(inst_ref)) => inst_ref.with_ref(|ib| {
-                            if let Some(pic) = cur_dec.feedback.field_pics.get(pic_idx) {
-                                if let Some(slot) = pic.lookup(ib.class.id) {
-                                    return Some(ib.slots[slot].clone());
+                    let val_opt =
+                        match (self.reg_stack.len() > fb).then(|| self.reg_stack.last().unwrap()) {
+                            Some(Value::VInstance(inst_ref)) => inst_ref.with_ref(|ib| {
+                                if let Some(pic) = cur_dec.feedback.field_pics.get(pic_idx) {
+                                    if let Some(slot) = pic.lookup(ib.class.id) {
+                                        return Some(ib.slots[slot].clone());
+                                    }
+                                }
+                                let Value::Str(name) =
+                                    self.frames[nf].func.chunk.constants.get(name_idx)?
+                                else {
+                                    return None;
+                                };
+                                let &slot = ib.class.slot_index.get(name.as_ref())?;
+                                if let Some(pic) = cur_dec.feedback.field_pics.get(pic_idx) {
+                                    pic.record(ib.class.id, slot);
+                                }
+                                Some(ib.slots[slot].clone())
+                            }),
+                            Some(Value::Map(m)) => {
+                                let Some(Value::Str(name)) =
+                                    self.frames[nf].func.chunk.constants.get(name_idx)
+                                else {
+                                    fallback!();
+                                };
+                                let name_ref = name.as_ref();
+                                match m.with_ref(|g| g.get_str(name_ref).cloned()) {
+                                    Some(v) => Some(v),
+                                    None if soft => Some(Value::Null),
+                                    None => None,
                                 }
                             }
-                            let Value::Str(name) =
-                                self.frames[nf].func.chunk.constants.get(name_idx)?
-                            else {
-                                return None;
-                            };
-                            let &slot = ib.class.slot_index.get(name.as_ref())?;
-                            if let Some(pic) = cur_dec.feedback.field_pics.get(pic_idx) {
-                                pic.record(ib.class.id, slot);
-                            }
-                            Some(ib.slots[slot].clone())
-                        }),
-                        Some(Value::Map(m)) => {
-                            let Some(Value::Str(name)) =
-                                self.frames[nf].func.chunk.constants.get(name_idx)
-                            else {
-                                fallback!();
-                            };
-                            let name_ref = name.as_ref();
-                            match m.with_ref(|g| g.get_str(name_ref).cloned()) {
-                                Some(v) => Some(v),
-                                None if soft => Some(Value::Null),
-                                None => None,
-                            }
-                        }
-                        Some(Value::Null) if soft => Some(Value::Null),
-                        _ => None,
-                    };
+                            Some(Value::Null) if soft => Some(Value::Null),
+                            _ => None,
+                        };
                     let Some(val) = val_opt else {
                         fallback!();
                     };
-                    *self.frames[nf].slots.last_mut().unwrap() = val;
+                    *self.reg_stack.last_mut().unwrap() = val;
                     pc_u += 1;
                 }
                 DecodedOp::FieldSet | DecodedOp::FieldSetPop => {
                     let keep_val = inst.op == DecodedOp::FieldSet;
                     let name_idx = inst.a as usize;
                     let pic_idx = inst.b as usize;
-                    let slen = self.frames[nf].slots.len();
+                    let slots = &mut self.reg_stack[fb..];
+                    let slen = slots.len();
                     if slen < 2 {
                         fallback!();
                     }
-                    let slot_opt = match &self.frames[nf].slots[slen - 2] {
+                    let slot_opt = match &self.reg_stack[fb..][slen - 2] {
                         Value::VInstance(inst_ref) => inst_ref.with_ref(|ib| {
                             if let Some(pic) = cur_dec.feedback.field_pics.get(pic_idx) {
                                 if let Some(slot) = pic.lookup(ib.class.id) {
@@ -12506,24 +13153,26 @@ impl Vm {
                     let Some(field_slot) = slot_opt else {
                         fallback!();
                     };
-                    let val = self.frames[nf].slots.pop().unwrap();
+                    let val = (self.reg_stack.len() > fb)
+                        .then(|| self.reg_stack.pop().unwrap())
+                        .unwrap();
                     if !crate::value::collections::seq::is_non_recursive_scalar(&val) {
                         crate::value::collections::seq::track_if_untracked(&val);
                     }
                     if keep_val {
-                        if let Value::VInstance(ref inst_ref) = self.frames[nf].slots[slen - 2] {
+                        if let Value::VInstance(ref inst_ref) = self.reg_stack[fb + slen - 2] {
                             inst_ref.with_mut(|ib| {
                                 ib.slots[field_slot] = val.clone();
                             });
                         }
-                        self.frames[nf].slots[slen - 2] = val;
+                        self.reg_stack[fb + slen - 2] = val;
                     } else {
-                        if let Value::VInstance(ref inst_ref) = self.frames[nf].slots[slen - 2] {
+                        if let Value::VInstance(ref inst_ref) = self.reg_stack[fb + slen - 2] {
                             inst_ref.with_mut(|ib| {
                                 ib.slots[field_slot] = val;
                             });
                         }
-                        self.frames[nf].slots.pop();
+                        (self.reg_stack.len() > fb).then(|| self.reg_stack.pop().unwrap());
                     }
                     pc_u += 1;
                 }
@@ -12532,11 +13181,11 @@ impl Vm {
                     let name_idx = inst.b as usize;
                     let pic_idx = inst.c as usize;
                     flush_if!(obj_slot);
-                    let slen = self.frames[nf].slots.len();
+                    let slen = self.reg_stack.len() - fb;
                     if slen == 0 || obj_slot >= slen - 1 {
                         fallback!();
                     }
-                    let slot_opt = match &self.frames[nf].slots[obj_slot] {
+                    let slot_opt = match &self.reg_stack[fb..][obj_slot] {
                         Value::VInstance(inst_ref) => inst_ref.with_ref(|ib| {
                             if let Some(pic) = cur_dec.feedback.field_pics.get(pic_idx) {
                                 if let Some(slot) = pic.lookup(ib.class.id) {
@@ -12559,11 +13208,13 @@ impl Vm {
                     let Some(field_slot) = slot_opt else {
                         fallback!();
                     };
-                    let val = self.frames[nf].slots.pop().unwrap();
+                    let val = (self.reg_stack.len() > fb)
+                        .then(|| self.reg_stack.pop().unwrap())
+                        .unwrap();
                     if !crate::value::collections::seq::is_non_recursive_scalar(&val) {
                         crate::value::collections::seq::track_if_untracked(&val);
                     }
-                    if let Value::VInstance(ref inst_ref) = self.frames[nf].slots[obj_slot] {
+                    if let Value::VInstance(ref inst_ref) = self.reg_stack[fb + obj_slot] {
                         inst_ref.with_mut(|ib| {
                             ib.slots[field_slot] = val;
                         });
@@ -12576,14 +13227,14 @@ impl Vm {
                     let pic_idx = inst.c as usize;
                     let bk = decode::BinKind::from_u8(inst.aux);
                     flush_if!(obj_slot);
-                    let slen = self.frames[nf].slots.len();
+                    let slen = self.reg_stack.len() - fb;
                     if slen == 0 || obj_slot >= slen - 1 {
                         fallback!();
                     }
-                    let Value::Int(rhs) = self.frames[nf].slots[slen - 1] else {
+                    let Value::Int(rhs) = self.reg_stack[fb + slen - 1] else {
                         fallback!();
                     };
-                    let ok = match &self.frames[nf].slots[obj_slot] {
+                    let ok = match &self.reg_stack[fb..][obj_slot] {
                         Value::VInstance(inst_ref) => inst_ref.with_mut(|ib| {
                             let field_slot = if let Some(pic) =
                                 cur_dec.feedback.field_pics.get(pic_idx)
@@ -12647,7 +13298,7 @@ impl Vm {
                     if !ok {
                         fallback!();
                     }
-                    self.frames[nf].slots.pop();
+                    (self.reg_stack.len() > fb).then(|| self.reg_stack.pop().unwrap());
                     pc_u += 1;
                 }
                 DecodedOp::InvokeLocal0 | DecodedOp::InvokeLocal1 => {
@@ -12658,11 +13309,11 @@ impl Vm {
                     flush_if!(obj_slot);
                     if is_arg1 {
                         flush_if!(arg1_slot);
-                        if arg1_slot >= self.frames[nf].slots.len() {
+                        if arg1_slot >= (self.reg_stack.len() - fb) {
                             fallback!();
                         }
                     }
-                    match self.frames[nf].slots.get(obj_slot) {
+                    match self.reg_stack.get(fb + (obj_slot)) {
                         Some(Value::VInstance(inst_ref)) => {
                             let class_id = inst_ref.with_ref(|ib| ib.class.id);
                             let chunk_ptr = Arc::as_ptr(&self.frames[nf].func.chunk) as usize;
@@ -12758,7 +13409,7 @@ impl Vm {
                                 .feedback
                                 .bump_call_capped(self.jit_config.threshold_calls.max(1024));
                             let arg1_val = if is_arg1 {
-                                Some(self.frames[nf].slots[arg1_slot].clone())
+                                Some(self.reg_stack[fb + arg1_slot].clone())
                             } else {
                                 None
                             };
@@ -12776,7 +13427,7 @@ impl Vm {
                                     poll_limit,
                                 ) {
                                     *cancel_poll = local_poll;
-                                    self.frames[nf].slots.push(ret_val);
+                                    self.reg_stack.push(ret_val);
                                     pc_u += 1;
                                     continue;
                                 }
@@ -12808,17 +13459,25 @@ impl Vm {
                                         method: entry.method_name.clone(),
                                     };
                                 }
-                                rec.slots.push(recv_val);
+                                let callee_base = self.reg_stack.len();
+                                self.frames[nf].slot_len = callee_base - fb;
+                                self.reg_stack.push(recv_val);
+                                let mut sl = 1;
                                 if let Some(a1) = arg1_val {
-                                    rec.slots.push(a1);
+                                    self.reg_stack.push(a1);
+                                    sl = 2;
                                 }
                                 self.frames[nf].ip = ret_ip;
                                 self.frames[nf].inst_ip = inst.orig_ip as usize;
                                 self.frames[nf].ret_pc = (pc_u + 1) as u32;
                                 self.frames[nf].decoded = Some(cur_dec);
+                                rec.slot_base = callee_base;
+                                rec.slot_len = sl;
+                                rec.ret_stack_top = callee_base;
                                 self.depth += 1;
                                 self.frames.push(rec);
                                 nf = self.frames.len() - 1;
+                                fb = callee_base;
                                 cur_dec = rec_dec;
                                 pc_u = 0;
                             } else {
@@ -12829,10 +13488,13 @@ impl Vm {
                                     class: entry.class.clone(),
                                     method: entry.method_name.clone(),
                                 };
-                                let mut call_args = self.alloc_slots(16);
-                                call_args.push(recv_val);
+                                let callee_base = self.reg_stack.len();
+                                self.frames[nf].slot_len = callee_base - fb;
+                                self.reg_stack.push(recv_val);
+                                let mut sl = 1;
                                 if let Some(a1) = arg1_val {
-                                    call_args.push(a1);
+                                    self.reg_stack.push(a1);
+                                    sl = 2;
                                 }
                                 self.frames[nf].ip = ret_ip;
                                 self.frames[nf].inst_ip = inst.orig_ip as usize;
@@ -12847,7 +13509,9 @@ impl Vm {
                                     inst_ip: 0,
                                     ret_pc: u32::MAX,
                                     decoded: None,
-                                    slots: call_args,
+                                    slot_base: callee_base,
+                                    slot_len: sl,
+                                    ret_stack_top: callee_base,
                                     captured: Vec::new(),
                                     own_cells: Vec::new(),
                                     guards: Vec::new(),
@@ -12855,6 +13519,7 @@ impl Vm {
                                     forin_gens: Vec::new(),
                                 });
                                 nf = self.frames.len() - 1;
+                                fb = callee_base;
                                 cur_dec = callee_dec_c;
                                 pc_u = 0;
                             }
@@ -12868,17 +13533,17 @@ impl Vm {
                             let mname = name.as_ref();
                             if !is_arg1 && mname == "len" {
                                 let n = d.with_ref(|g| g.len() as i64);
-                                self.frames[nf].slots.push(Value::Int(n));
+                                self.reg_stack.push(Value::Int(n));
                                 pc_u += 1;
                             } else if !is_arg1 && mname == "pop" {
                                 let Some(v) = d.with_mut(|g| g.pop_item()) else {
                                     fallback!();
                                 };
-                                self.frames[nf].slots.push(v);
+                                self.reg_stack.push(v);
                                 pc_u += 1;
                             } else if is_arg1 && mname == "push" {
                                 let d_arc = d.clone();
-                                let val = self.frames[nf].slots[arg1_slot].clone();
+                                let val = self.reg_stack[fb + arg1_slot].clone();
                                 let non_scalar =
                                     !crate::value::collections::seq::is_non_recursive_scalar(&val);
                                 if non_scalar {
@@ -12902,7 +13567,7 @@ impl Vm {
                                 if need_track {
                                     crate::value::gc::track(d_arc);
                                 }
-                                self.frames[nf].slots.push(Value::Null);
+                                self.reg_stack.push(Value::Null);
                                 pc_u += 1;
                             } else {
                                 fallback!();
@@ -12920,10 +13585,10 @@ impl Vm {
                             }
                             if !is_arg1 && mname == "len" {
                                 let n = m.with_ref(|g| g.len() as i64);
-                                self.frames[nf].slots.push(Value::Int(n));
+                                self.reg_stack.push(Value::Int(n));
                                 pc_u += 1;
                             } else if is_arg1 && mname == "get" {
-                                let found = match &self.frames[nf].slots[arg1_slot] {
+                                let found = match &self.reg_stack[fb..][arg1_slot] {
                                     Value::Str(s) => m.with_ref(|g| g.get_str(s.as_ref()).cloned()),
                                     Value::Int(k) => m.with_ref(|g| g.get_int(*k).cloned()),
                                     other_k => {
@@ -12937,10 +13602,10 @@ impl Vm {
                                 let Some(v) = found else {
                                     fallback!();
                                 };
-                                self.frames[nf].slots.push(v);
+                                self.reg_stack.push(v);
                                 pc_u += 1;
                             } else if is_arg1 && mname == "has" {
-                                let has_opt = match &self.frames[nf].slots[arg1_slot] {
+                                let has_opt = match &self.reg_stack[fb..][arg1_slot] {
                                     Value::Str(s) => {
                                         Some(m.with_ref(|g| g.find_str(s.as_ref()).is_some()))
                                     }
@@ -12952,7 +13617,7 @@ impl Vm {
                                 let Some(b) = has_opt else {
                                     fallback!();
                                 };
-                                self.frames[nf].slots.push(Value::Bool(b));
+                                self.reg_stack.push(Value::Bool(b));
                                 pc_u += 1;
                             } else {
                                 fallback!();
@@ -12964,12 +13629,12 @@ impl Vm {
                 DecodedOp::Invoke => {
                     let name_idx = inst.a as usize;
                     let argc = inst.aux as usize;
-                    let slen = self.frames[nf].slots.len();
+                    let slen = self.reg_stack.len() - fb;
                     if slen <= argc {
                         fallback!();
                     }
                     let recv_idx = slen - 1 - argc;
-                    match &self.frames[nf].slots[recv_idx] {
+                    match &self.reg_stack[fb..][recv_idx] {
                         Value::VInstance(inst_ref) => {
                             let class_id = inst_ref.with_ref(|ib| ib.class.id);
                             let chunk_ptr = Arc::as_ptr(&self.frames[nf].func.chunk) as usize;
@@ -13085,14 +13750,19 @@ impl Vm {
                                         method: entry.method_name.clone(),
                                     };
                                 }
-                                rec.slots.extend(self.frames[nf].slots.drain(recv_idx..));
+                                let callee_base = fb + recv_idx;
+                                self.frames[nf].slot_len = recv_idx;
                                 self.frames[nf].ip = ret_ip;
                                 self.frames[nf].inst_ip = inst.orig_ip as usize;
                                 self.frames[nf].ret_pc = (pc_u + 1) as u32;
                                 self.frames[nf].decoded = Some(cur_dec);
+                                rec.slot_base = callee_base;
+                                rec.slot_len = argc + 1;
+                                rec.ret_stack_top = callee_base;
                                 self.depth += 1;
                                 self.frames.push(rec);
                                 nf = self.frames.len() - 1;
+                                fb = callee_base;
                                 cur_dec = rec_dec;
                                 pc_u = 0;
                             } else {
@@ -13103,8 +13773,8 @@ impl Vm {
                                     class: entry.class.clone(),
                                     method: entry.method_name.clone(),
                                 };
-                                let mut call_args = self.alloc_slots((argc + 1).max(16));
-                                call_args.extend(self.frames[nf].slots.drain(recv_idx..));
+                                let callee_base = fb + recv_idx;
+                                self.frames[nf].slot_len = recv_idx;
                                 self.frames[nf].ip = ret_ip;
                                 self.frames[nf].inst_ip = inst.orig_ip as usize;
                                 self.frames[nf].ret_pc = (pc_u + 1) as u32;
@@ -13118,7 +13788,9 @@ impl Vm {
                                     inst_ip: 0,
                                     ret_pc: u32::MAX,
                                     decoded: None,
-                                    slots: call_args,
+                                    slot_base: callee_base,
+                                    slot_len: argc + 1,
+                                    ret_stack_top: callee_base,
                                     captured: Vec::new(),
                                     own_cells: Vec::new(),
                                     guards: Vec::new(),
@@ -13126,6 +13798,7 @@ impl Vm {
                                     forin_gens: Vec::new(),
                                 });
                                 nf = self.frames.len() - 1;
+                                fb = callee_base;
                                 cur_dec = callee_dec_c;
                                 pc_u = 0;
                             }
@@ -13143,10 +13816,10 @@ impl Vm {
                             }
                             if mname == "len" && argc == 0 {
                                 let n = m.with_ref(|g| g.len() as i64);
-                                self.frames[nf].slots[recv_idx] = Value::Int(n);
+                                self.reg_stack[fb + recv_idx] = Value::Int(n);
                                 pc_u += 1;
                             } else if mname == "get" && argc == 1 {
-                                let found = match &self.frames[nf].slots[recv_idx + 1] {
+                                let found = match &self.reg_stack[fb..][recv_idx + 1] {
                                     Value::Str(s) => m.with_ref(|g| g.get_str(s.as_ref()).cloned()),
                                     Value::Int(k) => m.with_ref(|g| g.get_int(*k).cloned()),
                                     other_k => {
@@ -13160,11 +13833,11 @@ impl Vm {
                                 let Some(v) = found else {
                                     fallback!();
                                 };
-                                self.frames[nf].slots.pop();
-                                self.frames[nf].slots[recv_idx] = v;
+                                (self.reg_stack.len() > fb).then(|| self.reg_stack.pop().unwrap());
+                                self.reg_stack[fb + recv_idx] = v;
                                 pc_u += 1;
                             } else if mname == "has" && argc == 1 {
-                                let has_opt = match &self.frames[nf].slots[recv_idx + 1] {
+                                let has_opt = match &self.reg_stack[fb..][recv_idx + 1] {
                                     Value::Str(s) => {
                                         Some(m.with_ref(|g| g.find_str(s.as_ref()).is_some()))
                                     }
@@ -13176,11 +13849,11 @@ impl Vm {
                                 let Some(b) = has_opt else {
                                     fallback!();
                                 };
-                                self.frames[nf].slots.pop();
-                                self.frames[nf].slots[recv_idx] = Value::Bool(b);
+                                (self.reg_stack.len() > fb).then(|| self.reg_stack.pop().unwrap());
+                                self.reg_stack[fb + recv_idx] = Value::Bool(b);
                                 pc_u += 1;
                             } else if mname == "set" && argc == 2 {
-                                let k_ref = &self.frames[nf].slots[recv_idx + 1];
+                                let k_ref = &self.reg_stack[fb..][recv_idx + 1];
                                 let fast_kind = match k_ref {
                                     Value::Str(_) | Value::Int(_) => true,
                                     other => crate::value::as_map_key(other).is_ok(),
@@ -13189,8 +13862,12 @@ impl Vm {
                                     fallback!();
                                 }
                                 let m_arc = m.clone();
-                                let val = self.frames[nf].slots.pop().unwrap();
-                                let key_val = self.frames[nf].slots.pop().unwrap();
+                                let val = (self.reg_stack.len() > fb)
+                                    .then(|| self.reg_stack.pop().unwrap())
+                                    .unwrap();
+                                let key_val = (self.reg_stack.len() > fb)
+                                    .then(|| self.reg_stack.pop().unwrap())
+                                    .unwrap();
                                 let non_scalar =
                                     !crate::value::collections::seq::is_non_recursive_scalar(&val);
                                 if non_scalar {
@@ -13214,7 +13891,8 @@ impl Vm {
                                     })
                                 });
                                 if let Err(msg) = set_res {
-                                    self.frames[nf].slots.pop();
+                                    (self.reg_stack.len() > fb)
+                                        .then(|| self.reg_stack.pop().unwrap());
                                     self.frames[nf].ip = inst.orig_ip as usize;
                                     self.frames[nf].inst_ip = inst.orig_ip as usize;
                                     self.fail(msg);
@@ -13223,7 +13901,7 @@ impl Vm {
                                 if need_track {
                                     crate::value::gc::track(m_arc);
                                 }
-                                self.frames[nf].slots[recv_idx] = Value::Null;
+                                self.reg_stack[fb + recv_idx] = Value::Null;
                                 pc_u += 1;
                             } else {
                                 fallback!();
@@ -13238,18 +13916,20 @@ impl Vm {
                             let mname = name.as_ref();
                             if mname == "len" && argc == 0 {
                                 let n = d.with_ref(|g| g.len() as i64);
-                                self.frames[nf].slots[recv_idx] = Value::Int(n);
+                                self.reg_stack[fb + recv_idx] = Value::Int(n);
                                 pc_u += 1;
                             } else if mname == "pop" && argc == 0 {
                                 let popped = d.with_mut(|g| g.pop_item());
                                 let Some(v) = popped else {
                                     fallback!();
                                 };
-                                self.frames[nf].slots[recv_idx] = v;
+                                self.reg_stack[fb + recv_idx] = v;
                                 pc_u += 1;
                             } else if mname == "push" && argc == 1 {
                                 let d_arc = d.clone();
-                                let val = self.frames[nf].slots.pop().unwrap();
+                                let val = (self.reg_stack.len() > fb)
+                                    .then(|| self.reg_stack.pop().unwrap())
+                                    .unwrap();
                                 let non_scalar =
                                     !crate::value::collections::seq::is_non_recursive_scalar(&val);
                                 if non_scalar {
@@ -13265,7 +13945,8 @@ impl Vm {
                                     })
                                 });
                                 if let Err(msg) = push_res {
-                                    self.frames[nf].slots.pop();
+                                    (self.reg_stack.len() > fb)
+                                        .then(|| self.reg_stack.pop().unwrap());
                                     self.frames[nf].ip = inst.orig_ip as usize;
                                     self.frames[nf].inst_ip = inst.orig_ip as usize;
                                     self.fail(msg);
@@ -13274,7 +13955,7 @@ impl Vm {
                                 if need_track {
                                     crate::value::gc::track(d_arc);
                                 }
-                                self.frames[nf].slots[recv_idx] = Value::Null;
+                                self.reg_stack[fb + recv_idx] = Value::Null;
                                 pc_u += 1;
                             } else {
                                 fallback!();
@@ -13287,8 +13968,8 @@ impl Vm {
                                 fallback!();
                             };
                             if name.as_ref() == "len" && argc == 0 {
-                                let n = s.chars().count() as i64;
-                                self.frames[nf].slots[recv_idx] = Value::Int(n);
+                                let n = s.char_len() as i64;
+                                self.reg_stack[fb + recv_idx] = Value::Int(n);
                                 pc_u += 1;
                             } else {
                                 fallback!();
@@ -13299,7 +13980,7 @@ impl Vm {
                 }
                 DecodedOp::Construct => {
                     let argc = inst.aux as usize;
-                    let slen = self.frames[nf].slots.len();
+                    let slen = self.reg_stack.len() - fb;
                     if slen < argc {
                         fallback!();
                     }
@@ -13309,10 +13990,10 @@ impl Vm {
                         fallback!();
                     };
                     let name = name.clone();
-                    let args: Vec<Value> = self.frames[nf].slots.drain((slen - argc)..).collect();
+                    let args: Vec<Value> = self.reg_stack.drain((fb + slen - argc)..).collect();
                     match collections::construct(name.as_ref(), args) {
                         Ok(v) => {
-                            self.frames[nf].slots.push(v);
+                            self.reg_stack.push(v);
                             pc_u += 1;
                         }
                         Err(msg) => {
@@ -13330,7 +14011,7 @@ impl Vm {
                     let idx = inst.a as usize;
                     let fproto = self.func_proto_at(nf, idx);
                     let closure = self.make_closure(fproto, nf);
-                    self.frames[nf].slots.push(Value::VFunc(closure));
+                    self.reg_stack.push(Value::VFunc(closure));
                     pc_u += 1;
                 }
                 DecodedOp::Fallback => {
@@ -14610,7 +15291,7 @@ mod tests {
         assert!(child.map_cache.is_empty());
         assert!(child.global_cache.is_empty());
         assert!(child.prefix_str_cache.is_empty());
-        assert_eq!(child.slot_pool.capacity(), 0);
+        assert_eq!(child.reg_stack.capacity(), 0);
         assert_eq!(child.frame_pool.capacity(), 0);
         assert_eq!(child.leaf_slots.capacity(), 0);
 

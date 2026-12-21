@@ -286,6 +286,19 @@ impl ThinArcStr {
         }
         self.char_at(raw).map(|c| c as u32 as i64)
     }
+
+    #[cfg(test)]
+    #[inline]
+    pub fn is_inline_sso(&self) -> bool {
+        #[cfg(target_endian = "little")]
+        {
+            self.is_inline()
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            self.as_bytes().is_empty()
+        }
+    }
 }
 
 #[inline(always)]
@@ -4907,5 +4920,29 @@ mod tests {
         assert_eq!(heap_utf8.index_char_str(6).unwrap().as_str(), "🦀");
         assert_eq!(heap_utf8.index_char_str(-1).unwrap().as_str(), "d");
         assert_eq!(heap_utf8.char_code_at(6).unwrap(), '🦀' as u32 as i64);
+    }
+
+    #[test]
+    fn p3_1_zero_heap_alloc_str_indexing_and_char_ops() {
+        let ascii = ThinArcStr::from("hello_world_long_string");
+        for i in [0, 5, 11, -1, -5] {
+            let ch = ascii.index_char_str(i).unwrap();
+            assert_eq!(ch.char_len(), 1);
+            assert!(ch.is_inline_sso(), "ASCII s[{i}] must be inline SSO");
+        }
+        let utf8 = ThinArcStr::from("a_é_中_🦀_z");
+        for i in [0, 2, 4, 6, -1] {
+            let ch = utf8.index_char_str(i).unwrap();
+            assert_eq!(ch.char_len(), 1);
+            assert!(ch.is_inline_sso(), "UTF-8 s[{i}] must be inline SSO");
+        }
+        let items = collections::iter_values(&Value::Str(utf8.clone())).unwrap();
+        for item in items {
+            if let Value::Str(s) = item {
+                assert!(s.is_inline_sso(), "iter_values char must be inline SSO");
+            } else {
+                panic!("expected string char");
+            }
+        }
     }
 }

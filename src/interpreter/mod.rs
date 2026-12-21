@@ -535,12 +535,7 @@ impl Interp {
                     "main must be a function: fn main() { ... }",
                 ))
             }
-            None => {
-                return Err(Diagnostic::new(
-                    Phase::Semantic,
-                    "this program has no fn main; add one to run it as a program",
-                ))
-            }
+            None => return Ok(0),
         };
         let span = main.proto.span.clone();
         let v = match self.call_function_arc(&main, Vec::new(), &span) {
@@ -768,7 +763,7 @@ impl Interp {
             ),
             // `crate::lower` turns an enum into constructor functions; a backend
             // must never see the declaration itself.
-            Stmt::LetTuple { span, .. } => {
+            Stmt::LetTuple { span, .. } | Stmt::LetPat { span, .. } => {
                 Flow::Error(Box::new(crate::diagnostics::Diagnostic::at(
                     crate::diagnostics::Phase::Runtime,
                     span.clone(),
@@ -776,6 +771,12 @@ impl Interp {
                  lowering (this is a bug in spid3r)",
                 )))
             }
+            Stmt::Defer { span, .. } => Flow::Error(Box::new(crate::diagnostics::Diagnostic::at(
+                crate::diagnostics::Phase::Runtime,
+                span.clone(),
+                "internal error: a `defer` reached the interpreter without lowering \
+                 (this is a bug in spid3r)",
+            ))),
             Stmt::Enum(e) => Flow::Error(Box::new(crate::diagnostics::Diagnostic::at(
                 crate::diagnostics::Phase::Runtime,
                 e.span.clone(),
@@ -1051,6 +1052,60 @@ impl Interp {
                         }
                     }
                 }
+                if let Value::Instance(ref inst) = iter_val {
+                    let has_next = {
+                        let ib = inst.lock().unwrap();
+                        Self::find_method(&ib.class, "next").is_some()
+                    };
+                    if has_next {
+                        loop {
+                            if let Some(flow) = self.charge_budget(iter.span()) {
+                                return flow;
+                            }
+                            if let Some(flow) = self.check_limits(iter.span()) {
+                                return flow;
+                            }
+                            let next_val = match self.call_instance_method(
+                                inst,
+                                "next",
+                                Vec::new(),
+                                iter.span(),
+                            ) {
+                                Ok(v) => v,
+                                Err(f) => return f,
+                            };
+                            let item = match next_val {
+                                Value::Option(Some(opt)) => opt.0.clone(),
+                                Value::Option(None) => return Flow::Value(Value::Null),
+                                other => {
+                                    return self.rt(
+                                        iter.span(),
+                                        format!(
+                                            "Iterator.next() must return option (some(v) or none), found {}",
+                                            crate::value::type_name(&other)
+                                        ),
+                                    );
+                                }
+                            };
+                            let ienv = environment::child(env);
+                            environment::define(&ienv, var, item);
+                            let mark = self.guard_mark();
+                            match self.exec_block(&body.stmts, &ienv) {
+                                Flow::Value(_) | Flow::Continue => {
+                                    self.release_guards(mark);
+                                }
+                                Flow::Break => {
+                                    self.release_guards(mark);
+                                    return Flow::Value(Value::Null);
+                                }
+                                other => {
+                                    self.release_guards(mark);
+                                    return other;
+                                }
+                            }
+                        }
+                    }
+                }
                 let items = match collections::iter_values(&iter_val) {
                     Ok(items) => items,
                     Err(msg) => return self.rt(iter.span(), msg),
@@ -1287,6 +1342,7 @@ impl Interp {
                 d.thrown = Some(v);
                 Flow::Error(Box::new(d))
             }
+            Stmt::TypeAlias(_) => Flow::Value(Value::Null),
         }
     }
 
@@ -1738,6 +1794,7 @@ impl Interp {
                     )),
                 }
             }
+            Expr::Try { span, .. } => Err(self.rt(span, "try expression was not lowered")),
         }
     }
 

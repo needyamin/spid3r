@@ -2324,6 +2324,8 @@ pub fn compile_osr_loop_x86(
         hoisted_instance: None,
         hoisted_vecs: Vec::new(),
         hoisted_strs: Vec::new(),
+        hoisted_map_keys: Vec::new(),
+        hoisted_lens: Vec::new(),
         deopt_points,
         guards,
     }))

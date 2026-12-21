@@ -162,6 +162,8 @@ struct Checker {
     ribs: Vec<(SymId, VarInfo)>,
     rib_marks: Vec<usize>,
     loop_depth: usize,
+    loop_labels: Vec<Option<String>>,
+    defer_depth: usize,
     fn_depth: usize,
     in_async: bool,
     in_main_fn: bool,
@@ -178,6 +180,8 @@ struct Checker {
     enums: FxHashMap<String, Vec<String>>,
     /// Variant name -> its enum, so a match can tell which enum it covers.
     variant_enum: FxHashMap<String, String>,
+    /// Type aliases: `type Name<T> = Target;`.
+    type_aliases: FxHashMap<String, (Vec<String>, TypeExpr)>,
     /// Externally-bound names (embedding API): host-registered natives and
     /// globals. They resolve as dynamic (`Any`) bindings — known but unchecked.
     externals: FxHashSet<String>,
@@ -740,6 +744,8 @@ impl Checker {
             ribs: Vec::with_capacity(64),
             rib_marks: Vec::with_capacity(16),
             loop_depth: 0,
+            loop_labels: Vec::new(),
+            defer_depth: 0,
             fn_depth: 0,
             in_async: false,
             in_main_fn: false,
@@ -751,6 +757,7 @@ impl Checker {
             warnings: Vec::new(),
             enums: FxHashMap::default(),
             variant_enum: FxHashMap::default(),
+            type_aliases: FxHashMap::default(),
             externals: FxHashSet::default(),
             module_dirs: Vec::new(),
             type_params: Vec::new(),
@@ -1255,23 +1262,54 @@ fn builtin_return_type(name: &str) -> Option<Ty> {
 }
 
 impl Checker {
-    /// Declare the names a pattern binds inside the arm's scope.
-    fn declare_pattern(&mut self, p: &Pattern) -> SpidResult<()> {
+    fn collect_pattern_bindings(p: &Pattern, out: &mut Vec<(String, Span)>) {
         match p {
-            Pattern::Wild | Pattern::Literal(_) => Ok(()),
+            Pattern::Wild | Pattern::Literal(_) | Pattern::Range { .. } => {}
             Pattern::Bind(name) => {
-                self.declare(
-                    name,
-                    &p.span(),
-                    VarInfo {
-                        is_const: false,
-                        class: None,
-                        ty: None,
-                        is_import: false,
-                        ..Default::default()
-                    },
-                )?;
-                Ok(())
+                if name != "_" {
+                    out.push((name.clone(), p.span()));
+                }
+            }
+            Pattern::Variant { args, .. } => {
+                for a in args {
+                    Self::collect_pattern_bindings(a, out);
+                }
+            }
+            Pattern::List { elems, rest, span } => {
+                for e in elems {
+                    Self::collect_pattern_bindings(e, out);
+                }
+                if let Some(r) = rest {
+                    if r != "_" {
+                        out.push((r.clone(), span.clone()));
+                    }
+                }
+            }
+            Pattern::Map { entries, .. } => {
+                for (_, ep) in entries {
+                    Self::collect_pattern_bindings(ep, out);
+                }
+            }
+            Pattern::At { name, pat, span } => {
+                if name != "_" {
+                    out.push((name.clone(), span.clone()));
+                }
+                Self::collect_pattern_bindings(pat, out);
+            }
+            Pattern::Or { alts, .. } => {
+                if let Some(first) = alts.first() {
+                    Self::collect_pattern_bindings(first, out);
+                }
+            }
+        }
+    }
+
+    fn validate_pattern_only(&mut self, p: &Pattern) -> SpidResult<()> {
+        match p {
+            Pattern::Wild | Pattern::Bind(_) | Pattern::Literal(_) => Ok(()),
+            Pattern::Range { lo, hi, .. } => {
+                self.check_expr(lo)?;
+                self.check_expr(hi)
             }
             Pattern::Variant { name, args, span } => {
                 if !self.variant_enum.contains_key(name) && !self.known(name) {
@@ -1281,10 +1319,122 @@ impl Checker {
                     ));
                 }
                 for a in args {
-                    self.declare_pattern(a)?;
+                    self.validate_pattern_only(a)?;
                 }
                 Ok(())
             }
+            Pattern::List { elems, .. } => {
+                for e in elems {
+                    self.validate_pattern_only(e)?;
+                }
+                Ok(())
+            }
+            Pattern::Map { entries, .. } => {
+                for (_, ep) in entries {
+                    self.validate_pattern_only(ep)?;
+                }
+                Ok(())
+            }
+            Pattern::At { pat, .. } => self.validate_pattern_only(pat),
+            Pattern::Or { alts, span } => {
+                for a in alts {
+                    self.validate_pattern_only(a)?;
+                }
+                let mut first_names: Vec<String> = Vec::new();
+                if let Some(first) = alts.first() {
+                    let mut bs = Vec::new();
+                    Self::collect_pattern_bindings(first, &mut bs);
+                    first_names = bs.into_iter().map(|(n, _)| n).collect();
+                    first_names.sort();
+                    first_names.dedup();
+                }
+                for alt in alts.iter().skip(1) {
+                    let mut bs = Vec::new();
+                    Self::collect_pattern_bindings(alt, &mut bs);
+                    let mut names: Vec<String> = bs.into_iter().map(|(n, _)| n).collect();
+                    names.sort();
+                    names.dedup();
+                    if names != first_names {
+                        return Err(
+                            self.err(span, "or-pattern alternatives must bind the same names")
+                        );
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Declare the names a pattern binds inside the arm's scope.
+    fn declare_pattern(&mut self, p: &Pattern) -> SpidResult<()> {
+        self.validate_pattern_only(p)?;
+        let mut binds = Vec::new();
+        Self::collect_pattern_bindings(p, &mut binds);
+        for (name, sp) in binds {
+            self.declare(
+                &name,
+                &sp,
+                VarInfo {
+                    is_const: false,
+                    class: None,
+                    ty: None,
+                    is_import: false,
+                    ..Default::default()
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn pattern_is_catchall(p: &Pattern) -> bool {
+        match p {
+            Pattern::Wild | Pattern::Bind(_) => true,
+            Pattern::At { pat, .. } => Self::pattern_is_catchall(pat),
+            Pattern::Or { alts, .. } => alts.iter().any(Self::pattern_is_catchall),
+            _ => false,
+        }
+    }
+
+    fn collect_covered_variants<'a>(
+        &'a self,
+        p: &'a Pattern,
+        scrut_enum: Option<&'a str>,
+        owner: &mut Option<&'a str>,
+        covered: &mut Vec<&'a str>,
+    ) -> bool {
+        match p {
+            Pattern::Wild | Pattern::Bind(_) => true,
+            Pattern::At { pat, .. } => {
+                self.collect_covered_variants(pat, scrut_enum, owner, covered)
+            }
+            Pattern::Or { alts, .. } => {
+                for a in alts {
+                    if !self.collect_covered_variants(a, scrut_enum, owner, covered) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Pattern::Variant { name, .. } => {
+                let Some(e) = self.variant_enum.get(name) else {
+                    return scrut_enum.is_some();
+                };
+                match *owner {
+                    None => *owner = Some(e.as_str()),
+                    Some(prev) if prev != e.as_str() => {
+                        return scrut_enum.is_some();
+                    }
+                    _ => {}
+                }
+                if !covered.contains(&name.as_str()) {
+                    covered.push(name.as_str());
+                }
+                true
+            }
+            Pattern::Literal(_)
+            | Pattern::List { .. }
+            | Pattern::Map { .. }
+            | Pattern::Range { .. } => scrut_enum.is_some(),
         }
     }
 
@@ -1315,6 +1465,31 @@ impl Checker {
                 }
                 Some(format!("V:{}({})", name, inner.join(",")))
             }
+            Pattern::List { elems, rest, .. } => {
+                let mut inner = Vec::with_capacity(elems.len());
+                for e in elems {
+                    inner.push(Self::pattern_key(e)?);
+                }
+                let r = if rest.is_some() { ",..." } else { "" };
+                Some(format!("L:[{}{}]", inner.join(","), r))
+            }
+            Pattern::Map { entries, .. } => {
+                let mut inner = Vec::with_capacity(entries.len());
+                for (k, ep) in entries {
+                    inner.push(format!("{}:{}", k, Self::pattern_key(ep)?));
+                }
+                inner.sort();
+                Some(format!("M:{{{}}}", inner.join(",")))
+            }
+            Pattern::Range { lo, hi, .. } => Some(format!("R:{:?}..{:?}", lo, hi)),
+            Pattern::At { pat, .. } => Self::pattern_key(pat),
+            Pattern::Or { alts, .. } => {
+                let mut inner = Vec::with_capacity(alts.len());
+                for a in alts {
+                    inner.push(Self::pattern_key(a)?);
+                }
+                Some(format!("O:({})", inner.join("|")))
+            }
         }
     }
 
@@ -1331,7 +1506,7 @@ impl Checker {
                 continue;
             }
             if arm.guard.is_none() {
-                if matches!(arm.pattern, Pattern::Wild | Pattern::Bind(_)) {
+                if Self::pattern_is_catchall(&arm.pattern) {
                     seen_catchall = true;
                 } else if let Some(key) = Self::pattern_key(&arm.pattern) {
                     if !seen_keys.insert(key) {
@@ -1348,7 +1523,7 @@ impl Checker {
 
     fn check_exhaustive(&self, scrutinee: &Expr, arms: &[MatchArm], span: &Span) -> SpidResult<()> {
         for arm in arms {
-            if matches!(arm.pattern, Pattern::Wild | Pattern::Bind(_)) {
+            if Self::pattern_is_catchall(&arm.pattern) {
                 // A catch-all (or a guard on one) makes the match total.
                 return Ok(());
             }
@@ -1366,32 +1541,8 @@ impl Checker {
         let mut owner: Option<&str> = scrut_enum;
         let mut covered: Vec<&str> = Vec::new();
         for arm in arms {
-            match &arm.pattern {
-                Pattern::Wild | Pattern::Bind(_) => return Ok(()),
-                Pattern::Literal(_) => {
-                    if scrut_enum.is_none() {
-                        return Ok(());
-                    }
-                }
-                Pattern::Variant { name, .. } => {
-                    let Some(e) = self.variant_enum.get(name) else {
-                        if scrut_enum.is_none() {
-                            return Ok(());
-                        }
-                        continue;
-                    };
-                    match owner {
-                        None => owner = Some(e.as_str()),
-                        Some(prev) if prev != e.as_str() => {
-                            if scrut_enum.is_none() {
-                                return Ok(());
-                            }
-                            continue;
-                        }
-                        _ => {}
-                    }
-                    covered.push(name.as_str());
-                }
+            if !self.collect_covered_variants(&arm.pattern, scrut_enum, &mut owner, &mut covered) {
+                return Ok(());
             }
         }
         let Some(e) = owner else {
@@ -1849,6 +2000,17 @@ impl Checker {
                         .entry(i.name.clone())
                         .or_insert_with(|| i.span.clone());
                 }
+                Stmt::TypeAlias(ta) => {
+                    if !seen.insert(ta.name.clone()) {
+                        return Err(self.dup_decl_err(
+                            &ta.span,
+                            &ta.name,
+                            format!("'{}' is declared twice", ta.name),
+                        ));
+                    }
+                    self.type_aliases
+                        .insert(ta.name.clone(), (ta.type_params.clone(), ta.target.clone()));
+                }
                 Stmt::Let { name, span, .. } | Stmt::Const { name, span, .. } if name != "_" => {
                     if !seen.insert(name.clone()) {
                         return Err(self.dup_decl_err(
@@ -1965,6 +2127,23 @@ impl Checker {
                             }
                         }
                     }
+                    for ta in exports.type_aliases {
+                        if seen.contains(&ta.name) || self.type_aliases.contains_key(&ta.name) {
+                            continue;
+                        }
+                        if let Some(sel) = &selections {
+                            for (exp, loc) in sel {
+                                if exp == &ta.name && loc != &ta.name && !seen.contains(loc) {
+                                    self.type_aliases.insert(
+                                        loc.clone(),
+                                        (ta.type_params.clone(), ta.target.clone()),
+                                    );
+                                }
+                            }
+                        }
+                        self.type_aliases
+                            .insert(ta.name.clone(), (ta.type_params.clone(), ta.target.clone()));
+                    }
                     for e in exports.enums {
                         if seen.contains(&e.name) || self.enums.contains_key(&e.name) {
                             continue;
@@ -1999,6 +2178,25 @@ impl Checker {
                     }
                 }
             }
+        }
+        // Built-in `Iterator` protocol interface (`fn next(self) -> option`).
+        {
+            let sp = Span::new(std::sync::Arc::from("<builtin>"), 0, 0, 0);
+            let mut it_methods = FxHashMap::default();
+            it_methods.insert(
+                "next".to_string(),
+                (
+                    1usize,
+                    Some(TypeExpr {
+                        name: "option".to_string(),
+                        args: Vec::new(),
+                        nullable: false,
+                        union: Vec::new(),
+                        span: sp,
+                    }),
+                ),
+            );
+            self.interfaces.insert("Iterator".to_string(), it_methods);
         }
         for s in &program.stmts {
             if let Stmt::Interface(i) = s {
@@ -2075,6 +2273,63 @@ impl Checker {
                                 ret: dm.ret.clone(),
                                 min_arity: dm.min_arity(),
                             });
+                        }
+                    }
+                }
+                // Pre-register `@derive(Eq, Display, Json)` synthesized method signatures
+                // without overwriting explicit user implementations.
+                for d in &c.derives {
+                    let mk_ty = |name: &str, sp: &Span| {
+                        Some(Box::new(TypeExpr {
+                            name: name.to_string(),
+                            args: Vec::new(),
+                            nullable: false,
+                            union: Vec::new(),
+                            span: sp.clone(),
+                        }))
+                    };
+                    match d.as_str() {
+                        "Eq" => {
+                            for mn in ["__eq__", "__ne__"] {
+                                methods.entry(mn.to_string()).or_insert_with(|| MethodInfo {
+                                    vis: Vis::Public,
+                                    params: vec![None, None],
+                                    param_names: vec!["self".to_string(), "other".to_string()],
+                                    ret: mk_ty("bool", &c.span),
+                                    min_arity: 2,
+                                });
+                            }
+                        }
+                        "Display" => {
+                            for mn in ["__str__", "to_string"] {
+                                methods.entry(mn.to_string()).or_insert_with(|| MethodInfo {
+                                    vis: Vis::Public,
+                                    params: vec![None],
+                                    param_names: vec!["self".to_string()],
+                                    ret: mk_ty("string", &c.span),
+                                    min_arity: 1,
+                                });
+                            }
+                        }
+                        "Json" => {
+                            methods
+                                .entry("to_json".to_string())
+                                .or_insert_with(|| MethodInfo {
+                                    vis: Vis::Public,
+                                    params: vec![None],
+                                    param_names: vec!["self".to_string()],
+                                    ret: mk_ty("string", &c.span),
+                                    min_arity: 1,
+                                });
+                        }
+                        _ => {
+                            return Err(self.err(
+                                &c.span,
+                                format!(
+                                    "unknown derive trait '{}'; expected Eq, Display, or Json",
+                                    d
+                                ),
+                            ));
                         }
                     }
                 }
@@ -2347,17 +2602,10 @@ impl Checker {
         }
         // Release Pass-1 duplicate-name set before walking bodies (`SRV-PERF1`).
         drop(seen);
-        // main
-        if self.is_main && !self.funcs.contains_key("main") {
-            return Err(Diagnostic::new(
-                Phase::Semantic,
-                "a runnable program needs fn main()",
-            ));
-        }
-
         // pass 2: walk bodies
+        let has_main = self.funcs.contains_key("main");
         for s in &program.stmts {
-            if self.is_main {
+            if self.is_main && has_main {
                 if let Stmt::Expr(Expr::Call { callee, span, .. }) = s {
                     if let Expr::Ident(name, _) = &**callee {
                         if name == "main" {
@@ -2545,6 +2793,60 @@ impl Checker {
             .or_else(|| self.ancestor_classes.get(name))
     }
 
+    fn register_derive_methods(
+        methods: &mut FxHashMap<String, MethodInfo>,
+        derives: &[String],
+        span: &Span,
+    ) {
+        let mk_ty = |name: &str, sp: &Span| {
+            Some(Box::new(TypeExpr {
+                name: name.to_string(),
+                args: Vec::new(),
+                nullable: false,
+                union: Vec::new(),
+                span: sp.clone(),
+            }))
+        };
+        for d in derives {
+            match d.as_str() {
+                "Eq" => {
+                    for mn in ["__eq__", "__ne__"] {
+                        methods.entry(mn.to_string()).or_insert_with(|| MethodInfo {
+                            vis: Vis::Public,
+                            params: vec![None, None],
+                            param_names: vec!["self".to_string(), "other".to_string()],
+                            ret: mk_ty("bool", span),
+                            min_arity: 2,
+                        });
+                    }
+                }
+                "Display" => {
+                    for mn in ["__str__", "to_string"] {
+                        methods.entry(mn.to_string()).or_insert_with(|| MethodInfo {
+                            vis: Vis::Public,
+                            params: vec![None],
+                            param_names: vec!["self".to_string()],
+                            ret: mk_ty("string", span),
+                            min_arity: 1,
+                        });
+                    }
+                }
+                "Json" => {
+                    methods
+                        .entry("to_json".to_string())
+                        .or_insert_with(|| MethodInfo {
+                            vis: Vis::Public,
+                            params: vec![None],
+                            param_names: vec!["self".to_string()],
+                            ret: mk_ty("string", span),
+                            min_arity: 1,
+                        });
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn class_info_from_decl(c: &crate::ast::ClassDecl) -> ClassInfo {
         let mut fields = FxHashMap::default();
         for f in &c.fields {
@@ -2564,6 +2866,7 @@ impl Checker {
                 },
             );
         }
+        Self::register_derive_methods(&mut methods, &c.derives, &c.span);
         ClassInfo {
             parent: c.parent.clone(),
             interfaces: c.interfaces.clone(),
@@ -3177,6 +3480,9 @@ impl Checker {
             Expr::Match { arms, .. } => arms
                 .iter()
                 .any(|a| Self::stmts_contain_yield(&a.body.stmts)),
+            Expr::Try { expr, fallback, .. } => {
+                Self::expr_contains_yield(expr) || Self::expr_contains_yield(fallback)
+            }
             _ => false,
         }
     }
@@ -3186,6 +3492,7 @@ impl Checker {
             let found = match s {
                 Stmt::Yield { .. } => true,
                 Stmt::Block(b) => Self::stmts_contain_yield(&b.stmts),
+                Stmt::Defer { body, .. } => Self::stmts_contain_yield(std::slice::from_ref(body)),
                 Stmt::If {
                     then, elifs, els, ..
                 } => {
@@ -3233,6 +3540,7 @@ impl Checker {
             let found = match s {
                 Stmt::Break { .. } => true,
                 Stmt::Block(b) => Self::stmts_can_break(&b.stmts),
+                Stmt::Defer { body, .. } => Self::stmts_can_break(std::slice::from_ref(body)),
                 Stmt::If {
                     then, elifs, els, ..
                 } => {
@@ -3279,34 +3587,28 @@ impl Checker {
             return false;
         }
         let mut has_catch_all = false;
+        let mut mixed = false;
         let mut owner: Option<&str> = None;
         let mut covered: Vec<&str> = Vec::new();
         for arm in arms {
             if arm.guard.is_some() {
                 continue;
             }
-            match &arm.pattern {
-                Pattern::Wild | Pattern::Bind(_) => {
-                    has_catch_all = true;
-                    break;
-                }
-                Pattern::Variant { name, .. } => {
-                    if let Some(e) = self.variant_enum.get(name) {
-                        match owner {
-                            None => owner = Some(e.as_str()),
-                            Some(prev) if prev != e.as_str() => return false,
-                            _ => {}
-                        }
-                        if !covered.contains(&name.as_str()) {
-                            covered.push(name.as_str());
-                        }
-                    }
-                }
-                Pattern::Literal(_) => {}
+            if Self::pattern_is_catchall(&arm.pattern) {
+                has_catch_all = true;
+                break;
+            }
+            if !mixed
+                && !self.collect_covered_variants(&arm.pattern, None, &mut owner, &mut covered)
+            {
+                mixed = true;
             }
         }
         if has_catch_all {
             return true;
+        }
+        if mixed {
+            return false;
         }
         let Some(e) = owner else {
             return false;
@@ -3631,10 +3933,19 @@ impl Checker {
     fn check_stmt(&mut self, s: &Stmt) -> SpidResult<()> {
         match s {
             Stmt::Yield { value, span } => {
+                if self.defer_depth > 0 {
+                    return Err(self.err(span, "cannot use 'yield' inside a defer statement"));
+                }
                 if self.in_main_fn {
                     return Err(self.err(span, "fn main cannot be a generator"));
                 }
                 self.check_expr(value)
+            }
+            Stmt::Defer { body, .. } => {
+                self.defer_depth += 1;
+                let r = self.check_stmt(body);
+                self.defer_depth -= 1;
+                r
             }
             // Variants were registered in pass 1; a variant declaration carries
             // no body to check.
@@ -3657,6 +3968,10 @@ impl Checker {
                     )?;
                 }
                 Ok(())
+            }
+            Stmt::LetPat { pattern, value, .. } => {
+                self.check_expr(value)?;
+                self.declare_pattern(pattern)
             }
             Stmt::Import { path, alias, span } => {
                 let (names, unexported, mod_funcs) =
@@ -3904,6 +4219,8 @@ impl Checker {
                 // checker accepts it and the VM compiler then panics on a
                 // `break` bound for an enclosing loop it cannot see).
                 let was_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+                let was_loop_labels = std::mem::take(&mut self.loop_labels);
+                let was_defer_depth = std::mem::replace(&mut self.defer_depth, 0);
                 self.fn_scope_base.push(self.scope_depth());
                 self.push_scope();
                 let mut names = FxHashSet::default();
@@ -3972,6 +4289,8 @@ impl Checker {
                 self.fn_scope_base.pop();
                 self.in_async = was_async;
                 self.loop_depth = was_loop_depth;
+                self.loop_labels = was_loop_labels;
+                self.defer_depth = was_defer_depth;
                 self.fn_depth -= 1;
                 self.type_params.pop();
                 r?;
@@ -4033,6 +4352,7 @@ impl Checker {
                     self.in_async = m.is_async;
                     // Fresh loop context per method body (see Stmt::Fn).
                     let was_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+                    let was_defer_depth = std::mem::replace(&mut self.defer_depth, 0);
                     self.fn_scope_base.push(self.scope_depth());
                     self.push_scope();
                     let is_ctor = m.name.as_deref() == Some("new");
@@ -4125,6 +4445,7 @@ impl Checker {
                     self.type_params.pop();
                     self.in_async = was_async;
                     self.loop_depth = was_loop_depth;
+                    self.defer_depth = was_defer_depth;
                     self.fn_depth -= 1;
                     r?;
                     ret_check?;
@@ -4412,29 +4733,63 @@ impl Checker {
                 }
                 Ok(())
             }
-            Stmt::While { cond, body, .. } => {
+            Stmt::TypeAlias(ta) => {
+                let mut visiting = vec![ta.name.clone()];
+                self.check_type_alias_cycles(&ta.target, &mut visiting, &ta.span)?;
+                self.type_params.push(ta.type_params.clone());
+                let r = self.check_type_expr(&ta.target);
+                self.type_params.pop();
+                r
+            }
+            Stmt::While {
+                label,
+                cond,
+                body,
+                span,
+            } => {
                 self.check_expr(cond)?;
+                if let Some(lbl) = label {
+                    if self
+                        .loop_labels
+                        .iter()
+                        .any(|l| l.as_deref() == Some(lbl.as_str()))
+                    {
+                        return Err(self.err(span, format!("duplicate loop label '{}'", lbl)));
+                    }
+                }
                 let before_uninit = self.snapshot_uninit();
                 let (true_map, _) = self.extract_null_guards(cond);
                 self.loop_depth += 1;
+                self.loop_labels.push(label.clone());
                 self.push_narrowed_layer(&true_map);
                 let r = self.check_block(body);
                 if r.is_ok() {
                     self.check_loop_perf_advisory(cond, body, None);
                 }
                 self.pop_narrowed_layer();
+                self.loop_labels.pop();
                 self.loop_depth -= 1;
                 self.restore_uninit(&before_uninit);
                 r
             }
             Stmt::ForIn {
+                label,
                 var,
                 var2,
                 iter,
                 body,
-                ..
+                span,
             } => {
                 self.check_expr(iter)?;
+                if let Some(lbl) = label {
+                    if self
+                        .loop_labels
+                        .iter()
+                        .any(|l| l.as_deref() == Some(lbl.as_str()))
+                    {
+                        return Err(self.err(span, format!("duplicate loop label '{}'", lbl)));
+                    }
+                }
                 let it = self.type_of(iter);
                 if matches!(it, Ty::Int | Ty::Float | Ty::Bool | Ty::Null | Ty::Fn(_)) {
                     return Err(self.err(
@@ -4476,19 +4831,31 @@ impl Checker {
                 }
                 let before_uninit = self.snapshot_uninit();
                 self.loop_depth += 1;
+                self.loop_labels.push(label.clone());
                 let r = self.check_stmts(&body.stmts);
+                self.loop_labels.pop();
                 self.loop_depth -= 1;
                 self.pop_scope();
                 self.restore_uninit(&before_uninit);
                 r
             }
             Stmt::ForC {
+                label,
                 init,
                 cond,
                 post,
                 body,
-                ..
+                span,
             } => {
+                if let Some(lbl) = label {
+                    if self
+                        .loop_labels
+                        .iter()
+                        .any(|l| l.as_deref() == Some(lbl.as_str()))
+                    {
+                        return Err(self.err(span, format!("duplicate loop label '{}'", lbl)));
+                    }
+                }
                 self.push_scope();
                 if let Stmt::Let {
                     name,
@@ -4536,7 +4903,9 @@ impl Checker {
                 self.check_expr(post)?;
                 let before_uninit = self.snapshot_uninit();
                 self.loop_depth += 1;
+                self.loop_labels.push(label.clone());
                 let r = self.check_stmts(&body.stmts);
+                self.loop_labels.pop();
                 self.loop_depth -= 1;
                 if r.is_ok() {
                     self.check_loop_perf_advisory(cond, body, Some(post));
@@ -4546,6 +4915,9 @@ impl Checker {
                 r
             }
             Stmt::Return { value, span } => {
+                if self.defer_depth > 0 {
+                    return Err(self.err(span, "cannot use 'return' inside a defer statement"));
+                }
                 if self.fn_depth == 0 {
                     return Err(self.err(span, "return outside a function"));
                 }
@@ -4577,15 +4949,39 @@ impl Checker {
                 }
                 Ok(())
             }
-            Stmt::Break { span } => {
+            Stmt::Break { label, span } => {
+                if self.defer_depth > 0 {
+                    return Err(self.err(span, "cannot use 'break' inside a defer statement"));
+                }
                 if self.loop_depth == 0 {
                     return Err(self.err(span, "break outside a loop"));
                 }
+                if let Some(lbl) = label {
+                    if !self
+                        .loop_labels
+                        .iter()
+                        .any(|l| l.as_deref() == Some(lbl.as_str()))
+                    {
+                        return Err(self.err(span, format!("unknown loop label '{}'", lbl)));
+                    }
+                }
                 Ok(())
             }
-            Stmt::Continue { span } => {
+            Stmt::Continue { label, span } => {
+                if self.defer_depth > 0 {
+                    return Err(self.err(span, "cannot use 'continue' inside a defer statement"));
+                }
                 if self.loop_depth == 0 {
                     return Err(self.err(span, "continue outside a loop"));
+                }
+                if let Some(lbl) = label {
+                    if !self
+                        .loop_labels
+                        .iter()
+                        .any(|l| l.as_deref() == Some(lbl.as_str()))
+                    {
+                        return Err(self.err(span, format!("unknown loop label '{}'", lbl)));
+                    }
                 }
                 Ok(())
             }
@@ -4644,7 +5040,21 @@ impl Checker {
     /// Resolve a parsed `: Type` annotation into a `Ty`. Unknown-but-validated
     /// names fall back to `Any`; `check_type_name` has already rejected truly
     /// unknown names before this is called.
-    fn resolve_single_type(&self, t: &TypeExpr) -> Ty {
+    fn resolve_single_type_depth(&self, t: &TypeExpr, depth: usize) -> Ty {
+        if depth <= 16 && t.union.is_empty() {
+            if let Some((params, target)) = self.type_aliases.get(&t.name) {
+                let expanded = if params.is_empty() || t.args.is_empty() {
+                    target.clone()
+                } else {
+                    Self::subst_type_expr(target, params, &t.args)
+                };
+                let mut res = self.resolve_type_depth(&expanded, depth + 1);
+                if t.nullable && !matches!(res, Ty::Nullable(_)) {
+                    res = Ty::Nullable(Box::new(res));
+                }
+                return res;
+            }
+        }
         let lower = t.name.to_ascii_lowercase();
         let base = match lower.as_str() {
             "any" => Ty::Any,
@@ -4664,7 +5074,10 @@ impl Checker {
             | "bytes" | "ring_buffer" | "bag" | "ref" | "weak_map" | "fixed_array" | "option"
             | "result" | "task" | "channel" | "mutex" | "atomic_int" | "some" | "none" | "ok"
             | "err" => {
-                let elem = t.args.first().map(|a| Box::new(self.resolve_type(a)));
+                let elem = t
+                    .args
+                    .first()
+                    .map(|a| Box::new(self.resolve_type_depth(a, depth + 1)));
                 Ty::Coll(lower, elem)
             }
             _ => {
@@ -4685,16 +5098,72 @@ impl Checker {
     }
 
     fn resolve_type(&self, t: &TypeExpr) -> Ty {
-        let first = self.resolve_single_type(t);
+        self.resolve_type_depth(t, 0)
+    }
+
+    fn resolve_type_depth(&self, t: &TypeExpr, depth: usize) -> Ty {
+        let first = self.resolve_single_type_depth(t, depth);
         if t.union.is_empty() {
             first
         } else {
             let mut members = vec![first];
             for u in &t.union {
-                members.push(self.resolve_single_type(u));
+                members.push(self.resolve_single_type_depth(u, depth));
             }
             Ty::Union(members)
         }
+    }
+
+    fn subst_type_expr(te: &TypeExpr, params: &[String], args: &[TypeExpr]) -> TypeExpr {
+        if te.args.is_empty() && te.union.is_empty() {
+            if let Some(pos) = params.iter().position(|p| p == &te.name) {
+                if let Some(a) = args.get(pos) {
+                    let mut out = a.clone();
+                    if te.nullable {
+                        out.nullable = true;
+                    }
+                    return out;
+                }
+            }
+        }
+        TypeExpr {
+            name: te.name.clone(),
+            args: te
+                .args
+                .iter()
+                .map(|a| Self::subst_type_expr(a, params, args))
+                .collect(),
+            nullable: te.nullable,
+            union: te
+                .union
+                .iter()
+                .map(|u| Self::subst_type_expr(u, params, args))
+                .collect(),
+            span: te.span.clone(),
+        }
+    }
+
+    fn check_type_alias_cycles(
+        &self,
+        t: &TypeExpr,
+        visiting: &mut Vec<String>,
+        span: &Span,
+    ) -> SpidResult<()> {
+        if visiting.iter().any(|v| v == &t.name) {
+            return Err(self.err(span, format!("cyclic type alias '{}'", t.name)));
+        }
+        if let Some((_, target)) = self.type_aliases.get(&t.name) {
+            visiting.push(t.name.clone());
+            self.check_type_alias_cycles(target, visiting, span)?;
+            visiting.pop();
+        }
+        for a in &t.args {
+            self.check_type_alias_cycles(a, visiting, span)?;
+        }
+        for u in &t.union {
+            self.check_type_alias_cycles(u, visiting, span)?;
+        }
+        Ok(())
     }
 
     /// Best-effort static type of an expression. Returns `Any` whenever the type
@@ -5021,6 +5490,15 @@ impl Checker {
                 .iter()
                 .map(|a| block_value_type(self, &a.body))
                 .fold(Ty::Null, common_type),
+            Expr::Try { expr, fallback, .. } => {
+                let et = self.type_of(expr);
+                let ft = self.type_of(fallback);
+                if et == ft {
+                    et
+                } else {
+                    Ty::Any
+                }
+            }
             Expr::OptField { object, name, .. } => {
                 let obj_ty = self.type_of(object);
                 let non_null_obj = Self::non_null_ty(&obj_ty);
@@ -5505,6 +5983,15 @@ impl Checker {
     }
 
     fn resolve_type_with_subst(&self, t: &TypeExpr, subst: &FxHashMap<String, Ty>) -> Ty {
+        self.resolve_type_with_subst_depth(t, subst, 0)
+    }
+
+    fn resolve_type_with_subst_depth(
+        &self,
+        t: &TypeExpr,
+        subst: &FxHashMap<String, Ty>,
+        depth: usize,
+    ) -> Ty {
         if t.union.is_empty() && t.args.is_empty() {
             if let Some(bound_ty) = subst.get(&t.name) {
                 return if t.nullable {
@@ -5514,9 +6001,23 @@ impl Checker {
                 };
             }
         }
+        if depth <= 16 && t.union.is_empty() {
+            if let Some((params, target)) = self.type_aliases.get(&t.name) {
+                let expanded = if params.is_empty() || t.args.is_empty() {
+                    target.clone()
+                } else {
+                    Self::subst_type_expr(target, params, &t.args)
+                };
+                let mut res = self.resolve_type_with_subst_depth(&expanded, subst, depth + 1);
+                if t.nullable && !matches!(res, Ty::Nullable(_)) {
+                    res = Ty::Nullable(Box::new(res));
+                }
+                return res;
+            }
+        }
         if !t.args.is_empty() {
             let lower = t.name.to_ascii_lowercase();
-            let elem = Box::new(self.resolve_type_with_subst(&t.args[0], subst));
+            let elem = Box::new(self.resolve_type_with_subst_depth(&t.args[0], subst, depth + 1));
             let base = Ty::Coll(lower, Some(elem));
             return if t.nullable {
                 Ty::Nullable(Box::new(base))
@@ -5774,6 +6275,7 @@ impl Checker {
             || self.classes.contains_key(name)
             || self.interfaces.contains_key(name)
             || self.enums.contains_key(name)
+            || self.type_aliases.contains_key(name)
             // An erased generic parameter is in scope for its own declaration.
             || self.type_params.iter().any(|level| level.iter().any(|p| p == name))
         {
@@ -5881,6 +6383,31 @@ impl Checker {
                 }
                 Ok(())
             }
+            Expr::Try {
+                expr,
+                catch_var,
+                fallback,
+                span,
+            } => {
+                self.check_expr(expr)?;
+                self.push_scope();
+                if let Some(cv) = catch_var {
+                    self.declare(
+                        cv,
+                        span,
+                        VarInfo {
+                            is_const: false,
+                            class: None,
+                            ty: None,
+                            is_import: false,
+                            ..Default::default()
+                        },
+                    )?;
+                }
+                let r = self.check_expr(fallback);
+                self.pop_scope();
+                r
+            }
             Expr::Match {
                 scrutinee,
                 arms,
@@ -5970,6 +6497,8 @@ impl Checker {
                 // never bound to a loop outside the literal (see the Stmt::Fn
                 // path for the full rationale).
                 let was_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+                let was_loop_labels = std::mem::take(&mut self.loop_labels);
+                let was_defer_depth = std::mem::replace(&mut self.defer_depth, 0);
                 self.fn_scope_base.push(self.scope_depth());
                 self.push_scope();
                 self.type_params.push(f.type_params.clone());
@@ -6036,6 +6565,8 @@ impl Checker {
                 self.fn_scope_base.pop();
                 self.in_async = was_async;
                 self.loop_depth = was_loop_depth;
+                self.loop_labels = was_loop_labels;
+                self.defer_depth = was_defer_depth;
                 self.fn_depth -= 1;
                 r?;
                 ret_check
@@ -7040,6 +7571,22 @@ impl Checker {
                             locals.insert(n.clone());
                         }
                     }
+                    Stmt::LetPat { pattern, .. } => {
+                        let mut bs = Vec::new();
+                        Checker::collect_pattern_bindings(pattern, &mut bs);
+                        for (n, _) in bs {
+                            locals.insert(n);
+                        }
+                    }
+                    Stmt::Defer { body, .. } => {
+                        collect_block_locals(
+                            &Block {
+                                stmts: vec![(**body).clone()],
+                                span: body.span().clone(),
+                            },
+                            locals,
+                        );
+                    }
                     Stmt::ForIn {
                         var, var2, body, ..
                     } => {
@@ -7231,6 +7778,10 @@ impl Checker {
                         scan_block(checker, &arm.body, locals, seen, out);
                     }
                 }
+                Expr::Try { expr, fallback, .. } => {
+                    scan_expr(checker, expr, locals, seen, out);
+                    scan_expr(checker, fallback, locals, seen, out);
+                }
                 Expr::New { args, .. } => {
                     for a in args {
                         scan_expr(checker, a, locals, seen, out);
@@ -7261,9 +7812,22 @@ impl Checker {
                     Stmt::Let { value: Some(e), .. }
                     | Stmt::Const { value: e, .. }
                     | Stmt::LetTuple { value: e, .. }
+                    | Stmt::LetPat { value: e, .. }
                     | Stmt::Return { value: Some(e), .. }
                     | Stmt::Throw { value: e, .. } => {
                         scan_expr(checker, e, locals, seen, out);
+                    }
+                    Stmt::Defer { body, .. } => {
+                        scan_block(
+                            checker,
+                            &Block {
+                                stmts: vec![(**body).clone()],
+                                span: body.span().clone(),
+                            },
+                            locals,
+                            seen,
+                            out,
+                        );
                     }
                     Stmt::If {
                         cond,
@@ -7541,6 +8105,15 @@ fn collect_loop_mutations_stmt(s: &Stmt, out: &mut HashSet<String>) {
             }
             collect_loop_mutations_expr(value, out);
         }
+        Stmt::LetPat { pattern, value, .. } => {
+            let mut bs = Vec::new();
+            Checker::collect_pattern_bindings(pattern, &mut bs);
+            for (n, _) in bs {
+                out.insert(n);
+            }
+            collect_loop_mutations_expr(value, out);
+        }
+        Stmt::Defer { body, .. } => collect_loop_mutations_stmt(body, out),
         Stmt::If {
             cond,
             then,
@@ -7614,6 +8187,7 @@ fn collect_loop_mutations_stmt(s: &Stmt, out: &mut HashSet<String>) {
         | Stmt::Import { .. }
         | Stmt::Class(_)
         | Stmt::Interface(_)
+        | Stmt::TypeAlias(_)
         | Stmt::Enum(_)
         | Stmt::Break { .. }
         | Stmt::Continue { .. } => {}

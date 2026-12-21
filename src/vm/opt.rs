@@ -78,6 +78,9 @@ fn optimize_chunk(chunk: &mut Chunk, stats: &mut OptStats) {
         optimize_chunk(Arc::make_mut(&mut proto.chunk), stats);
     }
     for m in chunk.modules.iter_mut() {
+        if m.preoptimized {
+            continue;
+        }
         let func = Arc::make_mut(&mut m.func);
         optimize_chunk(Arc::make_mut(&mut func.chunk), stats);
     }

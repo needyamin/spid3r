@@ -593,7 +593,9 @@ impl<'a> Resolver<'a> {
                     span: span.clone(),
                 })
             }
-            Stmt::While { cond, body, span } => Some(RStmt::While {
+            Stmt::While {
+                cond, body, span, ..
+            } => Some(RStmt::While {
                 cond: self.resolve_expr(cond)?,
                 body: self.resolve_block(&body.stmts, true)?,
                 span: span.clone(),
@@ -604,6 +606,7 @@ impl<'a> Resolver<'a> {
                 iter,
                 body,
                 span,
+                ..
             } => {
                 let riter = self.resolve_expr(iter)?;
                 self.scopes.push(Vec::new());
@@ -623,6 +626,7 @@ impl<'a> Resolver<'a> {
                 post,
                 body,
                 span,
+                ..
             } => {
                 self.scopes.push(Vec::new());
                 let rinit = Box::new(self.resolve_stmt(init)?);
@@ -648,8 +652,8 @@ impl<'a> Resolver<'a> {
                     span: span.clone(),
                 })
             }
-            Stmt::Break { span } => Some(RStmt::Break(span.clone())),
-            Stmt::Continue { span } => Some(RStmt::Continue(span.clone())),
+            Stmt::Break { span, .. } => Some(RStmt::Break(span.clone())),
+            Stmt::Continue { span, .. } => Some(RStmt::Continue(span.clone())),
             Stmt::Block(b) => Some(RStmt::Block(
                 self.resolve_block(&b.stmts, true)?,
                 b.span.clone(),
@@ -1736,6 +1740,53 @@ impl Interp {
                         }
                     }
                 }
+                if let Value::Instance(ref inst) = iter_val {
+                    let has_next = {
+                        let ib = inst.lock().unwrap();
+                        Self::find_method(&ib.class, "next").is_some()
+                    };
+                    if has_next {
+                        loop {
+                            if self.budget.is_some() {
+                                if let Some(flow) = self.charge_budget(span) {
+                                    return flow;
+                                }
+                            }
+                            if self.wall_clock.is_some() || self.mem_limit.is_some() {
+                                if let Some(flow) = self.check_limits(span) {
+                                    return flow;
+                                }
+                            }
+                            let next_val =
+                                match self.call_instance_method(inst, "next", Vec::new(), span) {
+                                    Ok(v) => v,
+                                    Err(f) => return f,
+                                };
+                            let item = match next_val {
+                                Value::Option(Some(opt)) => opt.0.clone(),
+                                Value::Option(None) => return Flow::Value(Value::Null),
+                                other => {
+                                    return self.rt(
+                                        span,
+                                        format!(
+                                            "Iterator.next() must return option (some(v) or none), found {}",
+                                            crate::value::type_name(&other)
+                                        ),
+                                    );
+                                }
+                            };
+                            slots.set(*slot, item);
+                            let mark = self.guard_mark();
+                            let res = self.exec_r_block(ctx, body, slots, env, poll);
+                            self.release_guards(mark);
+                            match res {
+                                Flow::Value(_) | Flow::Continue => {}
+                                Flow::Break => return Flow::Value(Value::Null),
+                                other => return other,
+                            }
+                        }
+                    }
+                }
                 let items = match collections::iter_values(&iter_val) {
                     Ok(items) => items,
                     Err(msg) => return self.rt(span, msg),
@@ -2629,6 +2680,9 @@ impl Interp {
                                 let s = match arg {
                                     Value::Int(i) => crate::stdlib::int_to_string_value(i),
                                     Value::Str(s) => s,
+                                    other @ (Value::Instance(_) | Value::Map(_)) => {
+                                        self.stringify_value(&other, span)?
+                                    }
                                     other => crate::value::display_value(&other).into(),
                                 };
                                 if self.wall_clock.is_some() || self.mem_limit.is_some() {

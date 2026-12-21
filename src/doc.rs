@@ -372,9 +372,10 @@ fn stmt_is_public(s: &Stmt) -> bool {
         Stmt::Class(c) => c.vis == Vis::Public,
         Stmt::Interface(i) => i.vis == Vis::Public,
         Stmt::Enum(e) => e.vis == Vis::Public,
-        Stmt::Let { vis, .. } | Stmt::Const { vis, .. } | Stmt::LetTuple { vis, .. } => {
-            *vis == Vis::Public
-        }
+        Stmt::Let { vis, .. }
+        | Stmt::Const { vis, .. }
+        | Stmt::LetTuple { vis, .. }
+        | Stmt::LetPat { vis, .. } => *vis == Vis::Public,
         _ => false,
     }
 }

@@ -159,6 +159,18 @@ public fn iter(src) {
     try {
         return src.iter();
     } catch (_e) {
+        if t != "int" and t != "float" and t != "bool" and t != "null" and t != "string" and t != "map" and t != "fn" {
+            return new Iter(fn() {
+                let r = src.next();
+                if type_of(r) == "option" {
+                    if r.is_some() {
+                        return r.unwrap();
+                    }
+                    return null;
+                }
+                return r;
+            });
+        }
         throw "iter(): unsupported source of type " + t;
     }
 }

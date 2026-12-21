@@ -40,7 +40,7 @@
 //! mark-sweep (see `gc::maybe_collect`).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread;
@@ -467,8 +467,119 @@ fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn current_tid_u64() -> u64 {
+    static NEXT_TID: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        static TID: u64 = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+    }
+    TID.with(|t| *t)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn current_tid_u64() -> u64 {
+    1
+}
+
+const SPSC_RING_MAX_CAP: usize = 65_536;
+const SPSC_SPIN_ITERS: usize = 64;
+
+enum ChannelBuf {
+    Unbounded(VecDeque<Value>),
+    Bounded {
+        ring: Vec<Option<Value>>,
+        head: usize,
+        tail: usize,
+        len: usize,
+    },
+}
+
+impl ChannelBuf {
+    fn new(cap: Option<usize>) -> Self {
+        match cap {
+            Some(n) if n > 0 && n <= SPSC_RING_MAX_CAP => ChannelBuf::Bounded {
+                ring: (0..n).map(|_| None).collect(),
+                head: 0,
+                tail: 0,
+                len: 0,
+            },
+            _ => ChannelBuf::Unbounded(VecDeque::new()),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            ChannelBuf::Unbounded(q) => q.len(),
+            ChannelBuf::Bounded { len, .. } => *len,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn push_back(&mut self, v: Value) {
+        match self {
+            ChannelBuf::Unbounded(q) => q.push_back(v),
+            ChannelBuf::Bounded {
+                ring, tail, len, ..
+            } => {
+                debug_assert!(*len < ring.len());
+                ring[*tail] = Some(v);
+                *tail = (*tail + 1) % ring.len();
+                *len += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn pop_front(&mut self) -> Option<Value> {
+        match self {
+            ChannelBuf::Unbounded(q) => q.pop_front(),
+            ChannelBuf::Bounded {
+                ring, head, len, ..
+            } => {
+                if *len == 0 {
+                    return None;
+                }
+                let v = ring[*head].take();
+                *head = (*head + 1) % ring.len();
+                *len -= 1;
+                v
+            }
+        }
+    }
+
+    fn take_all(&mut self) -> Vec<Value> {
+        match self {
+            ChannelBuf::Unbounded(q) => std::mem::take(q).into_iter().collect(),
+            ChannelBuf::Bounded {
+                ring,
+                head,
+                tail,
+                len,
+            } => {
+                let mut out = Vec::with_capacity(*len);
+                while *len > 0 {
+                    if let Some(v) = ring[*head].take() {
+                        out.push(v);
+                    }
+                    *head = (*head + 1) % ring.len();
+                    *len -= 1;
+                }
+                *head = 0;
+                *tail = 0;
+                out
+            }
+        }
+    }
+}
+
 struct ChannelState {
-    queue: VecDeque<Value>,
+    buf: ChannelBuf,
     closed: bool,
     recv_waiters: usize,
     space_waiters: usize,
@@ -476,12 +587,22 @@ struct ChannelState {
 
 /// Message queue between tasks. `cap == None` is unbounded (`channel()` /
 /// `channel(0)`); `cap == Some(n)` is bounded to `n` buffered items (`channel(n)`,
-/// V9), applying backpressure on `send()` when full.
+/// V9), applying backpressure on `send()` when full. Bounded channels up to
+/// `65_536` items use a pre-allocated ring buffer with a lock-free SPSC spin
+/// fast path that automatically degrades to MPSC mutex+condvar when a second
+/// producer or consumer thread touches the channel.
 pub struct ChannelData {
     state: Mutex<ChannelState>,
     cv: Condvar,
     space_cv: Condvar,
     cap: Option<usize>,
+    len_atomic: AtomicUsize,
+    closed_atomic: AtomicBool,
+    recv_waiters_atomic: AtomicUsize,
+    space_waiters_atomic: AtomicUsize,
+    producer_tid: AtomicU64,
+    consumer_tid: AtomicU64,
+    spsc_mode: AtomicBool,
 }
 
 impl ChannelData {
@@ -490,17 +611,48 @@ impl ChannelData {
     }
 
     pub fn with_capacity(cap: Option<usize>) -> Self {
+        let cap = cap.filter(|&n| n > 0);
+        let is_spsc_eligible = matches!(cap, Some(n) if n <= SPSC_RING_MAX_CAP);
         ChannelData {
             state: Mutex::new(ChannelState {
-                queue: VecDeque::new(),
+                buf: ChannelBuf::new(cap),
                 closed: false,
                 recv_waiters: 0,
                 space_waiters: 0,
             }),
             cv: Condvar::new(),
             space_cv: Condvar::new(),
-            cap: cap.filter(|&n| n > 0),
+            cap,
+            len_atomic: AtomicUsize::new(0),
+            closed_atomic: AtomicBool::new(false),
+            recv_waiters_atomic: AtomicUsize::new(0),
+            space_waiters_atomic: AtomicUsize::new(0),
+            producer_tid: AtomicU64::new(0),
+            consumer_tid: AtomicU64::new(0),
+            spsc_mode: AtomicBool::new(is_spsc_eligible),
         }
+    }
+
+    #[inline]
+    fn record_spsc_role(&self, slot: &AtomicU64) -> bool {
+        if !self.spsc_mode.load(Ordering::Relaxed) {
+            return false;
+        }
+        let tid = current_tid_u64();
+        let cur = slot.load(Ordering::Relaxed);
+        if cur == tid {
+            return true;
+        }
+        if cur == 0 {
+            match slot.compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(existing) if existing == tid => return true,
+                Err(_) => {}
+            }
+        }
+        // Second distinct thread observed on this endpoint: degrade to MPSC.
+        self.spsc_mode.store(false, Ordering::Release);
+        false
     }
 
     /// Configured buffer capacity (`0` means unbounded).
@@ -513,22 +665,45 @@ impl ChannelData {
     }
 
     pub fn send_checked(&self, v: Value) -> Result<(), String> {
+        let spsc = self.record_spsc_role(&self.producer_tid);
+        if spsc {
+            if let Some(cap) = self.cap {
+                if self.len_atomic.load(Ordering::Acquire) >= cap
+                    && !self.closed_atomic.load(Ordering::Acquire)
+                {
+                    for _ in 0..SPSC_SPIN_ITERS {
+                        std::hint::spin_loop();
+                        if self.len_atomic.load(Ordering::Acquire) < cap
+                            || self.closed_atomic.load(Ordering::Acquire)
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         let mut st = self.state.lock().unwrap();
         if st.closed {
             return Err("channel.send: cannot send on a closed channel".to_string());
         }
         if let Some(cap) = self.cap {
-            if st.queue.len() >= cap && !st.closed {
+            if st.buf.len() >= cap && !st.closed {
                 ensure_deadlock_watchdog();
                 let _untimed = enter_untimed_park();
                 st.space_waiters += 1;
-                while st.queue.len() >= cap && !st.closed {
+                self.space_waiters_atomic
+                    .store(st.space_waiters, Ordering::Release);
+                while st.buf.len() >= cap && !st.closed {
                     if current_task_cancelled() {
                         st.space_waiters = st.space_waiters.saturating_sub(1);
+                        self.space_waiters_atomic
+                            .store(st.space_waiters, Ordering::Release);
                         return Err("task cancelled".to_string());
                     }
                     if let Some(msg) = crate::budget::active_wall_message() {
                         st.space_waiters = st.space_waiters.saturating_sub(1);
+                        self.space_waiters_atomic
+                            .store(st.space_waiters, Ordering::Release);
                         return Err(msg);
                     }
                     let _blocked = enter_blocked();
@@ -539,6 +714,8 @@ impl ChannelData {
                     st = guard;
                 }
                 st.space_waiters = st.space_waiters.saturating_sub(1);
+                self.space_waiters_atomic
+                    .store(st.space_waiters, Ordering::Release);
             }
             if let Some(msg) = crate::budget::active_wall_message() {
                 let wake = st.space_waiters > 0;
@@ -552,9 +729,13 @@ impl ChannelData {
                 return Err("channel.send: cannot send on a closed channel".to_string());
             }
         }
-        st.queue.push_back(v);
-        note_wait_progress();
+        st.buf.push_back(v);
+        let new_len = st.buf.len();
+        self.len_atomic.store(new_len, Ordering::Release);
         let wake = st.recv_waiters > 0;
+        if wake {
+            note_wait_progress();
+        }
         drop(st);
         if wake {
             self.cv.notify_one();
@@ -565,18 +746,22 @@ impl ChannelData {
     /// Non-blocking send (V9): returns `Ok(true)` if enqueued, `Ok(false)` if
     /// the channel is bounded and currently full, or `Err(...)` if closed.
     pub fn try_send(&self, v: Value) -> Result<bool, String> {
+        let _ = self.record_spsc_role(&self.producer_tid);
         let mut st = self.state.lock().unwrap();
         if st.closed {
             return Err("channel.try_send: cannot send on a closed channel".to_string());
         }
         if let Some(cap) = self.cap {
-            if st.queue.len() >= cap {
+            if st.buf.len() >= cap {
                 return Ok(false);
             }
         }
-        st.queue.push_back(v);
-        note_wait_progress();
+        st.buf.push_back(v);
+        self.len_atomic.store(st.buf.len(), Ordering::Release);
         let wake = st.recv_waiters > 0;
+        if wake {
+            note_wait_progress();
+        }
         drop(st);
         if wake {
             self.cv.notify_one();
@@ -590,6 +775,7 @@ impl ChannelData {
     pub fn close(&self) {
         let mut st = self.state.lock().unwrap();
         st.closed = true;
+        self.closed_atomic.store(true, Ordering::Release);
         note_wait_progress();
         let wake_r = st.recv_waiters > 0;
         let wake_s = st.space_waiters > 0;
@@ -603,7 +789,7 @@ impl ChannelData {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.state.lock().unwrap().closed
+        self.closed_atomic.load(Ordering::Acquire)
     }
 
     /// Blocks until a message arrives. Parks the worker; it does not spin.
@@ -618,22 +804,42 @@ impl ChannelData {
     /// The wait is time-sliced so a cancelled task wakes up promptly even
     /// while it is parked on an empty channel.
     pub fn recv_checked(&self) -> Result<Value, String> {
+        let spsc = self.record_spsc_role(&self.consumer_tid);
+        if spsc
+            && self.len_atomic.load(Ordering::Acquire) == 0
+            && !self.closed_atomic.load(Ordering::Acquire)
+        {
+            for _ in 0..SPSC_SPIN_ITERS {
+                std::hint::spin_loop();
+                if self.len_atomic.load(Ordering::Acquire) > 0
+                    || self.closed_atomic.load(Ordering::Acquire)
+                {
+                    break;
+                }
+            }
+        }
         let mut st = self.state.lock().unwrap();
-        if st.queue.is_empty() && !st.closed {
+        if st.buf.is_empty() && !st.closed {
             // Nothing can ever arrive without another task to send it, so the
             // wait is untimed: register it and make sure the deadlock
             // watchdog is running (a program that never spawns still has one).
             ensure_deadlock_watchdog();
             let _untimed = enter_untimed_park();
             st.recv_waiters += 1;
-            while st.queue.is_empty() && !st.closed {
+            self.recv_waiters_atomic
+                .store(st.recv_waiters, Ordering::Release);
+            while st.buf.is_empty() && !st.closed {
                 if current_task_cancelled() {
                     st.recv_waiters = st.recv_waiters.saturating_sub(1);
+                    self.recv_waiters_atomic
+                        .store(st.recv_waiters, Ordering::Release);
                     return Err("task cancelled".to_string());
                 }
                 // SEC-V2: enforce armed wall-clock deadlines while parked.
                 if let Some(msg) = crate::budget::active_wall_message() {
                     st.recv_waiters = st.recv_waiters.saturating_sub(1);
+                    self.recv_waiters_atomic
+                        .store(st.recv_waiters, Ordering::Release);
                     return Err(msg);
                 }
                 let _blocked = enter_blocked();
@@ -644,6 +850,8 @@ impl ChannelData {
                 st = guard;
             }
             st.recv_waiters = st.recv_waiters.saturating_sub(1);
+            self.recv_waiters_atomic
+                .store(st.recv_waiters, Ordering::Release);
         }
         // SEC-V2: close the exit race where a sender wakes the channel right as
         // (or after) the wall-clock deadline expires — fail without consuming
@@ -656,11 +864,14 @@ impl ChannelData {
             }
             return Err(msg);
         }
-        match st.queue.pop_front() {
+        match st.buf.pop_front() {
             Some(v) => {
+                self.len_atomic.store(st.buf.len(), Ordering::Release);
                 if self.cap.is_some() {
-                    note_wait_progress();
                     let wake = st.space_waiters > 0;
+                    if wake {
+                        note_wait_progress();
+                    }
                     drop(st);
                     if wake {
                         self.space_cv.notify_one();
@@ -673,31 +884,39 @@ impl ChannelData {
     }
 
     pub fn try_recv(&self) -> Option<Value> {
+        let _ = self.record_spsc_role(&self.consumer_tid);
         let mut st = self.state.lock().unwrap();
-        let v = st.queue.pop_front();
-        if v.is_some() && self.cap.is_some() {
-            note_wait_progress();
-            let wake = st.space_waiters > 0;
-            drop(st);
-            if wake {
-                self.space_cv.notify_one();
+        let v = st.buf.pop_front();
+        if v.is_some() {
+            self.len_atomic.store(st.buf.len(), Ordering::Release);
+            if self.cap.is_some() {
+                let wake = st.space_waiters > 0;
+                if wake {
+                    note_wait_progress();
+                }
+                drop(st);
+                if wake {
+                    self.space_cv.notify_one();
+                }
             }
         }
         v
     }
 
     pub fn len(&self) -> usize {
-        self.state.lock().unwrap().queue.len()
+        self.len_atomic.load(Ordering::Acquire)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.state.lock().unwrap().queue.is_empty()
+        self.len_atomic.load(Ordering::Acquire) == 0
     }
 
     /// Drain all queued values without recursing (used by iterative teardown).
     pub(crate) fn take_all(&self) -> Vec<Value> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut st.queue).into_iter().collect()
+        let out = st.buf.take_all();
+        self.len_atomic.store(0, Ordering::Release);
+        out
     }
 }
 
@@ -705,7 +924,9 @@ impl Drop for ChannelData {
     fn drop(&mut self) {
         let items: Vec<Value> = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut st.queue).into_iter().collect()
+            let out = st.buf.take_all();
+            self.len_atomic.store(0, Ordering::Release);
+            out
         };
         if !items.is_empty() {
             crate::value::collections::drop_iteratively(items);
@@ -2326,6 +2547,9 @@ fn watchdog_loop(inner: Arc<SchedInner>) {
     loop {
         {
             let tick = inner.watch.lock().unwrap();
+            if inner.stopping.load(Ordering::SeqCst) {
+                return;
+            }
             let (tick, _) = inner
                 .watch_cv
                 .wait_timeout(tick, WATCHDOG_TICK)
@@ -2655,6 +2879,90 @@ mod wall_race_tests {
                 _ => -1,
             },
             1000
+        );
+    }
+
+    #[test]
+    fn p4_4_bounded_spsc_ring_wraparound_and_mpsc_fallback() {
+        let _serial = crate::budget::tests::LIMIT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = crate::budget::ActiveLimitGuard::clear_for_test();
+        // 1. Bounded SPSC ring correctness & wraparound.
+        let ch = Arc::new(ChannelData::with_capacity(Some(8)));
+        assert!(ch.spsc_mode.load(Ordering::Relaxed));
+        let prod_ch = Arc::clone(&ch);
+        let prod = thread::spawn(move || {
+            for i in 0..20_000i64 {
+                prod_ch.send_checked(Value::Int(i)).unwrap();
+            }
+        });
+        let mut sum = 0i64;
+        for i in 0..20_000i64 {
+            match ch.recv_checked().unwrap() {
+                Value::Int(v) => {
+                    assert_eq!(v, i);
+                    sum += v;
+                }
+                _ => panic!("expected int"),
+            }
+        }
+        prod.join().unwrap();
+        assert_eq!(sum, (19_999i64 * 20_000) / 2);
+        assert!(ch.spsc_mode.load(Ordering::Relaxed));
+        assert!(ch.is_empty());
+
+        // 2. Second producer automatically degrades to MPSC fallback.
+        let mpsc_ch = Arc::new(ChannelData::with_capacity(Some(16)));
+        let producers: Vec<_> = (0..4)
+            .map(|p| {
+                let c = Arc::clone(&mpsc_ch);
+                thread::spawn(move || {
+                    for i in 0..500i64 {
+                        c.send_checked(Value::Int(p * 1000 + i)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        let mut got = 0usize;
+        while got < 2000 {
+            if let Value::Int(_) = mpsc_ch.recv_checked().unwrap() {
+                got += 1;
+            }
+        }
+        for p in producers {
+            p.join().unwrap();
+        }
+        assert!(!mpsc_ch.spsc_mode.load(Ordering::Relaxed));
+        assert_eq!(mpsc_ch.len(), 0);
+
+        // 3. Close wakes senders/receivers and try_send respects backpressure.
+        let small = Arc::new(ChannelData::with_capacity(Some(2)));
+        assert!(small.try_send(Value::Int(1)).unwrap());
+        assert!(small.try_send(Value::Int(2)).unwrap());
+        assert!(!small.try_send(Value::Int(3)).unwrap());
+        let s2 = Arc::clone(&small);
+        let waiter = thread::spawn(move || s2.send_checked(Value::Int(4)));
+        thread::sleep(std::time::Duration::from_millis(10));
+        small.close();
+        assert!(waiter.join().unwrap().is_err());
+        assert!(small.is_closed());
+        assert!(matches!(small.recv_checked().unwrap(), Value::Int(1)));
+        assert!(matches!(small.recv_checked().unwrap(), Value::Int(2)));
+        assert!(matches!(small.recv_checked().unwrap(), Value::Null));
+    }
+
+    #[test]
+    fn p4_4_watchdog_shutdown_is_prompt() {
+        let sched = Scheduler::start();
+        sched.ensure_watchdog();
+        let t0 = std::time::Instant::now();
+        assert!(sched.shutdown());
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "watchdog shutdown took {:?} (expected < 200ms)",
+            elapsed
         );
     }
 }

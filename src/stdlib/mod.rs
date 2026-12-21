@@ -726,10 +726,62 @@ static NORMAL_NATIVE_MAP: OnceLock<std::collections::HashMap<&'static str, Arc<N
 static SANDBOX_NATIVE_MAP: OnceLock<std::collections::HashMap<&'static str, Arc<NativeFn>>> =
     OnceLock::new();
 
+/// Resolve pure core builtins directly without constructing the full 320-entry
+/// `NORMAL_NATIVE_MAP` when default unrestricted policy is active (`Speed Move 07`).
+fn resolve_core_fast(name: &str) -> Option<Arc<NativeFn>> {
+    macro_rules! fast_core {
+        ($static_name:ident, $lit:literal, $func:expr) => {{
+            static $static_name: OnceLock<Arc<NativeFn>> = OnceLock::new();
+            Some(
+                $static_name
+                    .get_or_init(|| {
+                        Arc::new(NativeFn {
+                            name: $lit,
+                            func: $func,
+                        })
+                    })
+                    .clone(),
+            )
+        }};
+    }
+    match name {
+        "print" => fast_core!(F_PRINT, "print", n_print),
+        "println" => fast_core!(F_PRINTLN, "println", n_println),
+        "eprint" => fast_core!(F_EPRINT, "eprint", n_eprint),
+        "string" => fast_core!(F_STRING, "string", n_string),
+        "int" => fast_core!(F_INT, "int", n_int),
+        "float" => fast_core!(F_FLOAT, "float", n_float),
+        "bool" => fast_core!(F_BOOL, "bool", n_bool),
+        "len" => fast_core!(F_LEN, "len", n_len),
+        "type_of" => fast_core!(F_TYPE_OF, "type_of", n_type_of),
+        "abs" => fast_core!(F_ABS, "abs", n_abs),
+        "min" => fast_core!(F_MIN, "min", n_min),
+        "max" => fast_core!(F_MAX, "max", n_max),
+        "ord" => fast_core!(F_ORD, "ord", n_ord),
+        "chr" => fast_core!(F_CHR, "chr", n_chr),
+        "bit_and" => fast_core!(F_BIT_AND, "bit_and", n_bit_and),
+        "bit_or" => fast_core!(F_BIT_OR, "bit_or", n_bit_or),
+        "bit_xor" => fast_core!(F_BIT_XOR, "bit_xor", n_bit_xor),
+        "shl" => fast_core!(F_SHL, "shl", n_shl),
+        "shr" => fast_core!(F_SHR, "shr", n_shr),
+        "assert" => fast_core!(F_ASSERT, "assert", n_assert),
+        "assert_eq" => fast_core!(F_ASSERT_EQ, "assert_eq", n_assert_eq),
+        _ => None,
+    }
+}
+
 /// Lazily resolve a policy-checked builtin native on first access. Plain
 /// programs that call no builtins never construct or insert these entries
 /// into engine global maps (P-5 startup & lightness budget).
 pub(crate) fn resolve_builtin_native(name: &str) -> Option<Arc<NativeFn>> {
+    if !sandbox_armed() {
+        let pol = fs_policy::policy();
+        if !pol.pin_failed_at_initialization && pol.disabled_natives.is_empty() {
+            if let Some(entry) = resolve_core_fast(name) {
+                return Some(entry);
+            }
+        }
+    }
     let table = if sandbox_armed() {
         SANDBOX_NATIVE_MAP.get_or_init(|| build_native_map(true))
     } else {
@@ -3787,12 +3839,16 @@ fn n_chr(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     }
     let c = char::from_u32(code as u32)
         .ok_or_else(|| format!("chr: {} is not a valid code point", code))?;
-    Ok(Value::Str(c.to_string().into()))
+    Ok(Value::Str(crate::value::ThinArcStr::from_char(c)))
 }
 
 /// `ord(s)` — the code point of a one-character string.
 fn n_ord(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     let s = want_str(&one("ord", &args)?, "ord")?;
+    let bytes = s.as_bytes();
+    if bytes.len() == 1 && bytes[0] < 0x80 {
+        return Ok(Value::Int(bytes[0] as i64));
+    }
     let mut chars = s.chars();
     let first = chars
         .next()

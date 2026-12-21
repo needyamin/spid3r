@@ -303,6 +303,9 @@ def toolchain_info(binp: Path) -> dict:
         "php_opcache_jit": capture(["php", "-r", "echo ini_get('opcache.jit');"]),
         "node": capture(["node", "--version"]),
     }
+    _, php_fair = rss_measure.resolve_php_cli(enable_jit=True)
+    if php_fair.get("available"):
+        info["php_fair_cli"] = php_fair
     return info
 
 
@@ -989,7 +992,7 @@ def measure_selfhost_suite(args) -> dict:
         sc_sha = {r: sha256_file(ROOT / r) for r in sc_mods}
 
         requested = (
-            ["lex", "parse", "check", "self_compile", "corpus_build"]
+            ["lex", "parse", "check", "self_compile", "corpus_build", "corpus_136"]
             if args.workloads == "prime,json,map,set,equality"
             else [w.strip() for w in args.workloads.split(",") if w.strip()]
         )
@@ -1179,6 +1182,65 @@ def measure_selfhost_suite(args) -> dict:
                 "selfhost_vs_stage0_time": round(s1_e["median_ms"] / s0_e["median_ms"], 4),
             }
 
+        if "corpus_136" in requested:
+            manifest_path = ROOT / "selfhost" / "corpus" / "MANIFEST.sha256"
+            corpus_files = []
+            for ln in manifest_path.read_text(encoding="utf-8").splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                parts = ln.split(None, 1)
+                if len(parts) == 2 and parts[1].endswith(".matrix"):
+                    corpus_files.append(ROOT / "selfhost" / "corpus" / parts[1])
+            if not args.quiet:
+                print(f"[corpus_136] {len(corpus_files)} frozen corpus programs")
+
+            def corpus_batch(prefix: list[str]) -> tuple[float, list[int]]:
+                rcs: list[int] = []
+                t0 = time.perf_counter_ns()
+                for f in corpus_files:
+                    p = subprocess.run(
+                        prefix + [str(f)],
+                        cwd=ROOT,
+                        capture_output=True,
+                        stdin=subprocess.DEVNULL,
+                        timeout=timeout,
+                    )
+                    rcs.append(p.returncode)
+                return (time.perf_counter_ns() - t0) / 1e6, rcs
+
+            _, rcs0 = corpus_batch([str(binp), "check", "--dump-registry-json"])
+            _, rcs1 = corpus_batch([str(selfp), "registry"])
+            mismatches = sum(1 for a, b in zip(rcs0, rcs1) if (a == 0) != (b == 0))
+            s0_e = _sh_two_pass(
+                "corpus_136 / stage0",
+                args.warmup,
+                args.repeats,
+                args.passes,
+                lambda: corpus_batch([str(binp), "check", "--dump-registry-json"])[0],
+                quiet=args.quiet,
+            )
+            s1_e = _sh_two_pass(
+                "corpus_136 / selfhost",
+                args.warmup,
+                args.repeats,
+                args.passes,
+                lambda: corpus_batch([str(selfp), "registry"])[0],
+                quiet=args.quiet,
+            )
+            for e in (s0_e, s1_e):
+                e["programs_per_s"] = round(len(corpus_files) / (e["median_ms"] / 1000.0), 3)
+                track_verdict(e)
+            results["corpus_136"] = {
+                "workload": "selfhost/corpus/MANIFEST.sha256",
+                "programs": len(corpus_files),
+                "metric": "batch_ms",
+                "exit_parity_mismatches": mismatches,
+                "stage0": s0_e,
+                "selfhost": s1_e,
+                "selfhost_vs_stage0_time": round(s1_e["median_ms"] / s0_e["median_ms"], 4),
+            }
+
         targets = {}
         if "lex" in results:
             r = results["lex"]
@@ -1220,6 +1282,16 @@ def measure_selfhost_suite(args) -> dict:
             r = results["corpus_build"]
             targets["corpus_build"] = {
                 "metric": "batch_ms",
+                "stage0_baseline_ms": r["stage0"]["median_ms"],
+                "selfhost_baseline_ms": r["selfhost"]["median_ms"],
+                "selfhost_vs_stage0_time": r["selfhost_vs_stage0_time"],
+                "tier_a_max_batch_ms": round(r["selfhost"]["median_ms"] * 1.25, 1),
+            }
+        if "corpus_136" in results:
+            r = results["corpus_136"]
+            targets["corpus_136"] = {
+                "metric": "batch_ms",
+                "programs": r["programs"],
                 "stage0_baseline_ms": r["stage0"]["median_ms"],
                 "selfhost_baseline_ms": r["selfhost"]["median_ms"],
                 "selfhost_vs_stage0_time": r["selfhost_vs_stage0_time"],

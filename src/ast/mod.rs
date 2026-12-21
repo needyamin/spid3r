@@ -79,6 +79,8 @@ pub struct EnumDecl {
     /// `public` marks the enum's constructors as module exports.
     pub vis: Vis,
     pub name: String,
+    /// Compile-time `@derive(...)` trait names (`Eq`, `Display`, `Json`).
+    pub derives: Vec<String>,
     pub variants: Vec<VariantDecl>,
     pub span: Span,
 }
@@ -98,6 +100,31 @@ pub enum Pattern {
         args: Vec<Pattern>,
         span: Span,
     },
+    /// `[a, b, ...rest]` — matches a list/tuple element-by-element.
+    List {
+        elems: Vec<Pattern>,
+        rest: Option<String>,
+        span: Span,
+    },
+    /// `{name, age: a}` — matches a map by keys.
+    Map {
+        entries: Vec<(String, Pattern)>,
+        span: Span,
+    },
+    /// `p1 | p2` — matches if any alternative succeeds.
+    Or { alts: Vec<Pattern>, span: Span },
+    /// `lo..hi` — matches a numeric value `lo <= v && v < hi`.
+    Range {
+        lo: Box<Expr>,
+        hi: Box<Expr>,
+        span: Span,
+    },
+    /// `name @ pat` — binds the matched value while checking `pat`.
+    At {
+        name: String,
+        pat: Box<Pattern>,
+        span: Span,
+    },
 }
 
 impl Pattern {
@@ -106,7 +133,12 @@ impl Pattern {
             Pattern::Wild => Span::new(std::sync::Arc::from("<match>"), 0, 0, 0),
             Pattern::Bind(_) => Span::new(std::sync::Arc::from("<match>"), 0, 0, 0),
             Pattern::Literal(e) => e.span().clone(),
-            Pattern::Variant { span, .. } => span.clone(),
+            Pattern::Variant { span, .. }
+            | Pattern::List { span, .. }
+            | Pattern::Map { span, .. }
+            | Pattern::Or { span, .. }
+            | Pattern::Range { span, .. }
+            | Pattern::At { span, .. } => span.clone(),
         }
     }
 }
@@ -150,8 +182,19 @@ pub struct ClassDecl {
     pub type_params: Vec<String>,
     /// Optional constraint bounds parallel to `type_params`.
     pub type_bounds: Vec<Option<String>>,
+    /// Compile-time `@derive(...)` trait names (`Eq`, `Display`, `Json`).
+    pub derives: Vec<String>,
     pub fields: Vec<FieldDecl>,
     pub methods: Vec<FnProto>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct TypeAliasDecl {
+    pub vis: Vis,
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub target: TypeExpr,
     pub span: Span,
 }
 
@@ -184,6 +227,7 @@ pub enum Stmt {
     Fn(Box<FnProto>),
     Class(Box<ClassDecl>),
     Interface(Box<InterfaceDecl>),
+    TypeAlias(Box<TypeAliasDecl>),
     /// `enum Shape { Empty, Circle(radius), Rect(w, h) }`
     ///
     /// A sum type: the variants are the constructors. `crate::lower` turns the
@@ -217,6 +261,15 @@ pub enum Stmt {
         value: Expr,
         span: Span,
     },
+    /// `let [head, ...tail] = expr;` / `let {name, age} = expr;` —
+    /// destructuring bind using a structural `Pattern`. Lowered to ordinary
+    /// statements before execution.
+    LetPat {
+        vis: Vis,
+        pattern: Pattern,
+        value: Expr,
+        span: Span,
+    },
     If {
         cond: Box<Expr>,
         then: Box<Block>,
@@ -225,11 +278,13 @@ pub enum Stmt {
         span: Span,
     },
     While {
+        label: Option<String>,
         cond: Box<Expr>,
         body: Box<Block>,
         span: Span,
     },
     ForIn {
+        label: Option<String>,
         var: String,
         /// `for (k, v) in map` — the value for each key. Lowered to a lookup in
         /// the body, so the engines still only see a one-variable loop.
@@ -239,6 +294,7 @@ pub enum Stmt {
         span: Span,
     },
     ForC {
+        label: Option<String>,
         init: Box<Stmt>,
         cond: Box<Expr>,
         post: Box<Expr>,
@@ -250,9 +306,11 @@ pub enum Stmt {
         span: Span,
     },
     Break {
+        label: Option<String>,
         span: Span,
     },
     Continue {
+        label: Option<String>,
         span: Span,
     },
     Block(Block),
@@ -278,6 +336,11 @@ pub enum Stmt {
         value: Expr,
         span: Span,
     },
+    /// `defer <stmt>;` — lowered to LIFO `try`/`finally` cleanup at scope exit.
+    Defer {
+        body: Box<Stmt>,
+        span: Span,
+    },
 }
 
 impl Stmt {
@@ -290,17 +353,20 @@ impl Stmt {
             | Stmt::While { span, .. }
             | Stmt::ForIn { span, .. }
             | Stmt::LetTuple { span, .. }
+            | Stmt::LetPat { span, .. }
             | Stmt::ForC { span, .. }
             | Stmt::Return { span, .. }
-            | Stmt::Break { span }
-            | Stmt::Continue { span }
+            | Stmt::Break { span, .. }
+            | Stmt::Continue { span, .. }
             | Stmt::Spawn { span, .. }
             | Stmt::Yield { span, .. }
             | Stmt::Try { span, .. }
-            | Stmt::Throw { span, .. } => span,
+            | Stmt::Throw { span, .. }
+            | Stmt::Defer { span, .. } => span,
             Stmt::Fn(f) => &f.span,
             Stmt::Class(c) => &c.span,
             Stmt::Interface(i) => &i.span,
+            Stmt::TypeAlias(t) => &t.span,
             Stmt::Enum(e) => &e.span,
             Stmt::Block(b) => &b.span,
             Stmt::Expr(e) => e.span(),
@@ -441,6 +507,13 @@ pub enum Expr {
         arms: Vec<MatchArm>,
         span: Span,
     },
+    /// `try <expr> catch <fallback>` / `try <expr> catch (e) <fallback>`.
+    Try {
+        expr: Box<Expr>,
+        catch_var: Option<String>,
+        fallback: Box<Expr>,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -470,6 +543,7 @@ impl Expr {
             | Expr::OptField { span, .. }
             | Expr::Coalesce { span, .. }
             | Expr::Match { span, .. }
+            | Expr::Try { span, .. }
             | Expr::SuperCall { span, .. } => span,
             Expr::Propagate(_, span) => span,
             Expr::Fn(f) => &f.span,

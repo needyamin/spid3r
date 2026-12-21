@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use super::nodes::join_words;
 use super::seq::{
-    make_list, unknown, value_cmp, want, want_index, want_int, want_num, want_str, MapData,
+    make_list, resolve_opt_slice_bound, unknown, value_cmp, want, want_index, want_int, want_num,
+    want_str, MapData,
 };
 use super::{deep_clone, key_to_value, new_ref, values_equal, MapKey, Value};
 use crate::value::{new_acyclic_ref, Ref};
@@ -1418,6 +1419,18 @@ impl VectorData {
                 Ok(Value::Vector(new_acyclic_ref(VectorData {
                     data: self.data[start..end].to_vec(),
                 })))
+            }
+            "__slice" => {
+                want(name, args, 2)?;
+                let len = self.data.len();
+                let s = resolve_opt_slice_bound(&args[0], len, 0, "slice")?;
+                let e = resolve_opt_slice_bound(&args[1], len, len, "slice")?;
+                let data = if s < e {
+                    self.data[s..e].to_vec()
+                } else {
+                    Vec::new()
+                };
+                Ok(Value::Vector(new_acyclic_ref(VectorData { data })))
             }
             "to_list" => {
                 want(name, args, 0)?;
@@ -3017,6 +3030,18 @@ pub fn tuple_method(items: &[Value], name: &str, args: &[Value]) -> Result<Value
             want(name, args, 0)?;
             Ok(Value::tuple(items.iter().map(deep_clone).collect()))
         }
+        "__slice" => {
+            want(name, args, 2)?;
+            let len = items.len();
+            let s = resolve_opt_slice_bound(&args[0], len, 0, "slice")?;
+            let e = resolve_opt_slice_bound(&args[1], len, len, "slice")?;
+            let sub = if s < e {
+                items[s..e].iter().map(deep_clone).collect()
+            } else {
+                Vec::new()
+            };
+            Ok(Value::tuple(sub))
+        }
         "push" | "pop" | "set" | "insert" => Err(format!("tuple is immutable: no {}", name)),
         _ => Err(unknown(name, "tuple")),
     }
@@ -3341,6 +3366,15 @@ pub fn bytes_method(cell: &Ref<Vec<u8>>, name: &str, args: &[Value]) -> Result<V
             } else {
                 len
             };
+            let sub = if s < e { b[s..e].to_vec() } else { Vec::new() };
+            Ok(Value::Bytes(new_acyclic_ref(sub)))
+        }
+        "__slice" => {
+            want(name, args, 2)?;
+            let b = cell.lock().unwrap();
+            let len = b.len();
+            let s = resolve_opt_slice_bound(&args[0], len, 0, "slice")?;
+            let e = resolve_opt_slice_bound(&args[1], len, len, "slice")?;
             let sub = if s < e { b[s..e].to_vec() } else { Vec::new() };
             Ok(Value::Bytes(new_acyclic_ref(sub)))
         }

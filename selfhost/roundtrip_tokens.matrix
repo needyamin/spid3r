@@ -30,7 +30,7 @@ fn from_json_token(m) {
     let value = null;
     if k == K_INT or k == K_FLOAT {
         value = m["value"];
-    } else if k == K_BIGINT or k == K_STR or k == K_IDENT or k == K_KW {
+    } else if k == K_BIGINT or k == K_STR or k == K_IDENT or k == K_KW or k == K_LABEL {
         value = m["value"];
     } else if k == K_INTERP {
         let raw = m["pieces"];
@@ -45,6 +45,36 @@ fn from_json_token(m) {
                 pieces.push(["path", p["path"]]);
             } else {
                 pieces.push(["hole", p["hole"]]);
+            }
+            i += 1;
+        }
+        value = pieces;
+    } else if k == K_HTML {
+        let raw = m["pieces"];
+        let pieces = [];
+        let n = raw.len();
+        let i = 0;
+        while i < n {
+            let p = raw[i];
+            if p.has("lit") {
+                pieces.push(["lit", p["lit"]]);
+            } else if p.has("esc") {
+                pieces.push(["esc", p["esc"]]);
+            } else if p.has("raw") {
+                pieces.push(["raw", p["raw"]]);
+            } else if p.has("if") {
+                pieces.push(["if", p["if"]]);
+            } else if p.has("elif") {
+                pieces.push(["elif", p["elif"]]);
+            } else if p.has("else") {
+                pieces.push(["else"]);
+            } else if p.has("endif") {
+                pieces.push(["endif"]);
+            } else if p.has("for") {
+                let fp = p["for"];
+                pieces.push(["for", fp[0], fp[1]]);
+            } else {
+                pieces.push(["endfor"]);
             }
             i += 1;
         }

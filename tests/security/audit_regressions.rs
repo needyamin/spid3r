@@ -3488,3 +3488,218 @@ fn main() {
 "#;
     assert_both_engines("mod08_xml", src, "ok\n");
 }
+
+/// Phase 0 (P0-2): end-to-end regression & negative-control test covering all
+/// five High findings from `bugs_01.html` (`SEC-01`, `VM-01`, `FS-01`,
+/// `NET-01`, `PKG-01`) without silently skipping on Windows (uses a directory
+/// junction where unprivileged file symlinks return WinError 1314).
+#[test]
+fn high5_bugs01_end_to_end_regression_guards() {
+    use spid3r_lang::embed::{Capability, Engine};
+    use spid3r_lang::native::payload::{append_signed, read_filtered_with_trust_pks};
+    use spid3r_lang::vm::bytecode::{validate_chunk, Chunk, OpCode, VmFuncProto};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    // 1. SEC-01: all five previously-unlisted network natives are blocked under
+    //    `Engine::deny(Capability::Network)`.
+    let sec01_src = r#"
+fn main() {
+    let blocked = 0;
+    try { tcp_listen_opts("127.0.0.1:0"); } catch e {
+        assert(string(e).contains("denied"), "tcp_listen_opts: " + string(e));
+        blocked = blocked + 1;
+    }
+    try { http_respond_json(0, 200, map()); } catch e {
+        assert(string(e).contains("denied"), "http_respond_json: " + string(e));
+        blocked = blocked + 1;
+    }
+    try { __http_serve_reactor(0, null); } catch e {
+        assert(string(e).contains("denied"), "__http_serve_reactor: " + string(e));
+        blocked = blocked + 1;
+    }
+    try { __http_text(200, "x"); } catch e {
+        assert(string(e).contains("denied"), "__http_text: " + string(e));
+        blocked = blocked + 1;
+    }
+    try { __http_json(200, map()); } catch e {
+        assert(string(e).contains("denied"), "__http_json: " + string(e));
+        blocked = blocked + 1;
+    }
+    assert_eq(blocked, 5, "all 5 SEC-01 natives must be denied");
+    return blocked;
+}
+"#;
+    let sec01_out = Engine::new()
+        .deny(Capability::Network)
+        .run("sec01.matrix", sec01_src)
+        .expect("SEC-01 embed check");
+    assert_eq!(sec01_out.exit_code, 5, "SEC-01 blocked count");
+
+    // 2. VM-01: crafted function prototypes with inconsistent arity/min_arity/
+    //    defaults must be rejected by `validate_chunk`.
+    let make_proto = |arity: usize, min_arity: usize| {
+        Arc::new(VmFuncProto {
+            name: Some("crafted".to_string()),
+            arity,
+            min_arity,
+            defaults: Vec::new(),
+            is_async: false,
+            upvalues: Vec::new(),
+            own_upvalues: 0,
+            chunk: Arc::new({
+                let mut fc = Chunk::new();
+                fc.emit(OpCode::Null);
+                fc.emit(OpCode::Return);
+                fc
+            }),
+            debug_locals: Vec::new(),
+        })
+    };
+    let mut bad_defaults = Chunk::new();
+    bad_defaults.emit(OpCode::Null);
+    bad_defaults.emit(OpCode::Return);
+    bad_defaults.functions.push(make_proto(2, 0));
+    let err_def = validate_chunk(&bad_defaults).expect_err("VM-01 defaults mismatch");
+    assert!(
+        err_def.message.contains("default(s)"),
+        "{}",
+        err_def.message
+    );
+
+    let mut bad_min = Chunk::new();
+    bad_min.emit(OpCode::Null);
+    bad_min.emit(OpCode::Return);
+    bad_min.functions.push(make_proto(1, 2));
+    let err_min = validate_chunk(&bad_min).expect_err("VM-01 min_arity > arity");
+    assert!(err_min.message.contains("min_arity"), "{}", err_min.message);
+
+    // 3. FS-01: static HTTP serving allows files inside root (200) and rejects
+    //    escapes via symlink (Unix) or directory junction (Windows) with 403.
+    let base = std::env::temp_dir().join(format!("spid3r_high5_fs01_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("root");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(root.join("index.html"), "<h1>ok</h1>").unwrap();
+    std::fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+    let link = root.join("esc");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &link).expect("create symlink for FS-01");
+    #[cfg(windows)]
+    {
+        let st = Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                link.to_str().unwrap(),
+                outside.to_str().unwrap(),
+            ])
+            .status()
+            .expect("spawn mklink /J for FS-01");
+        assert!(st.success(), "mklink /J failed for FS-01: {st}");
+    }
+    let root_esc = root.to_string_lossy().replace('\\', "/");
+    let fs01_src = format!(
+        r#"import "http";
+fn main() {{
+    let ok_r = http_serve_static("{root_esc}", "/index.html");
+    assert_eq(ok_r["status"], 200, "inside root must return 200");
+    let esc_r = http_serve_static("{root_esc}", "/esc/secret.txt");
+    assert_eq(esc_r["status"], 403, "escape outside root must return 403");
+    println("fs01_ok");
+    return 0;
+}}
+"#
+    );
+    assert_both_engines("high5_fs01", &fs01_src, "fs01_ok\n");
+    let _ = std::fs::remove_dir_all(&base);
+
+    // 4. NET-01: `http_fetch` streaming to `out_file` rejects responses above
+    //    `max_download_bytes` (128) and succeeds when the cap allows it (8192).
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind NET-01 mock");
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        let body = vec![b'A'; 4096];
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        for stream in listener.incoming().take(4) {
+            let Ok(mut s) = stream else { continue };
+            let mut req_buf = [0u8; 1024];
+            let _ = s.read(&mut req_buf);
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&body);
+            let _ = s.flush();
+        }
+    });
+    let net_dir = std::env::temp_dir().join(format!("spid3r_high5_net01_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&net_dir);
+    std::fs::create_dir_all(&net_dir).unwrap();
+    let capped_out = net_dir.join("capped.bin");
+    let ok_out = net_dir.join("ok.bin");
+    let capped_esc = capped_out.to_string_lossy().replace('\\', "/");
+    let ok_esc = ok_out.to_string_lossy().replace('\\', "/");
+    let net01_src = format!(
+        r#"fn main() {{
+    let bad = http_fetch("GET", "http://127.0.0.1:{port}/big", null, null, map("out_file", "{capped_esc}", "max_download_bytes", 128));
+    assert(bad.is_err(), "oversized out_file download must fail");
+    assert(string(bad.unwrap_err()).contains("limit"), "unexpected err: " + string(bad.unwrap_err()));
+    let good = http_fetch("GET", "http://127.0.0.1:{port}/big", null, null, map("out_file", "{ok_esc}", "max_download_bytes", 8192));
+    assert(good.is_ok(), "allowed out_file download must succeed");
+    assert_eq(file_size("{ok_esc}").unwrap(), 4096);
+    println("net01_ok");
+    return 0;
+}}
+"#
+    );
+    assert_both_engines("high5_net01", &net01_src, "net01_ok\n");
+    if capped_out.exists() {
+        assert!(
+            std::fs::metadata(&capped_out).unwrap().len() <= 128,
+            "NET-01 wrote past cap"
+        );
+    }
+    let _ = srv.join();
+    let _ = std::fs::remove_dir_all(&net_dir);
+
+    // 5. PKG-01: signed v2 payload rejects unpinned, untrusted, and tampered bytes.
+    let pkg_dir = std::env::temp_dir().join(format!("spid3r_high5_pkg01_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&pkg_dir);
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    let exe = pkg_dir.join("app.exe");
+    std::fs::write(&exe, [0x4du8, 0x5a, 0x90, 0x00]).unwrap();
+    let entries = vec![(
+        "main.matrix".to_string(),
+        b"fn main() { return 0; }\n".to_vec(),
+    )];
+    let seed = [0x42u8; 32];
+    let other_pk = [0x99u8; 32];
+    let pk = append_signed(&exe, &entries, &seed).expect("append_signed");
+    let err_unpinned =
+        read_filtered_with_trust_pks(&exe, |_| true, &[]).expect_err("PKG-01 unpinned");
+    assert!(err_unpinned.contains("no trust pin"), "{err_unpinned}");
+    assert_eq!(
+        read_filtered_with_trust_pks(&exe, |_| true, &[pk])
+            .unwrap()
+            .unwrap(),
+        entries
+    );
+    let err_untrusted =
+        read_filtered_with_trust_pks(&exe, |_| true, &[other_pk]).expect_err("PKG-01 wrong key");
+    assert!(err_untrusted.contains("untrusted"), "{err_untrusted}");
+    let mut raw = std::fs::read(&exe).unwrap();
+    raw[5] ^= 0x01;
+    std::fs::write(&exe, raw).unwrap();
+    let err_tamper =
+        read_filtered_with_trust_pks(&exe, |_| true, &[pk]).expect_err("PKG-01 tamper");
+    assert!(
+        err_tamper.contains("Ed25519 signature verification"),
+        "{err_tamper}"
+    );
+    let _ = std::fs::remove_dir_all(&pkg_dir);
+}

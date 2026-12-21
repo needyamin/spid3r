@@ -34,15 +34,16 @@ public fn put_i16_le(b, v) {
     return;
 }
 
-// i64 → 8 little-endian bytes (two's complement via 8 shifted masks).
+// i64 → 8 little-endian bytes (unrolled two's complement shifts).
 fn put_i64_le(b, v) {
-    let i = 0;
-    while i < 8 {
-        let shift = 8 * i;
-        let byte = (v >> shift) & 255;
-        b.push(byte);
-        i += 1;
-    }
+    b.push(v & 255);
+    b.push((v >> 8) & 255);
+    b.push((v >> 16) & 255);
+    b.push((v >> 24) & 255);
+    b.push((v >> 32) & 255);
+    b.push((v >> 40) & 255);
+    b.push((v >> 48) & 255);
+    b.push((v >> 56) & 255);
     return;
 }
 
@@ -67,8 +68,8 @@ public fn put_str(b, s) {
     }
     // The oracle writes the UTF-8 BYTE length; s.len() counts characters.
     let data = bytes(s);
-    put_usize(b, data.len());
     let n = data.len();
+    put_usize(b, n);
     let i = 0;
     while i < n {
         b.push(data[i]);
@@ -308,9 +309,10 @@ public fn serialize_vmfunc(func) {
 
 // A Spid3r `bytes` value from a list of byte ints.
 public fn bytes_from_ints(ints) {
-    let b = bytes(ints.len());
+    let n = ints.len();
+    let b = bytes(n);
     let i = 0;
-    while i < ints.len() {
+    while i < n {
         b[i] = ints[i];
         i += 1;
     }

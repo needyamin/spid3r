@@ -257,8 +257,21 @@ pub fn compile_program(
     importer_file: &str,
     module_dirs: &[PathBuf],
 ) -> Result<(crate::value::VmFunc, HashSet<String>), Diagnostic> {
-    let (mut func, public) = compile_program_unoptimized(program, importer_file, module_dirs)?;
+    let (mut func, public) = compile_program_inner(program, importer_file, module_dirs, true)?;
     // Constant folding / peephole / dead-code removal (see vm::opt).
+    super::opt::optimize_script(&mut func);
+    Ok((func, public))
+}
+
+/// Compile directly from source (bypassing precompiled stdlib bytecode) and
+/// run the optimizer. Used by `stdlib_embed::build_precompiled_bundle`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn compile_program_from_source(
+    program: &Program,
+    importer_file: &str,
+    module_dirs: &[PathBuf],
+) -> Result<(crate::value::VmFunc, HashSet<String>), Diagnostic> {
+    let (mut func, public) = compile_program_inner(program, importer_file, module_dirs, false)?;
     super::opt::optimize_script(&mut func);
     Ok((func, public))
 }
@@ -269,6 +282,15 @@ pub fn compile_program_unoptimized(
     program: &Program,
     importer_file: &str,
     module_dirs: &[PathBuf],
+) -> Result<(crate::value::VmFunc, HashSet<String>), Diagnostic> {
+    compile_program_inner(program, importer_file, module_dirs, false)
+}
+
+fn compile_program_inner(
+    program: &Program,
+    importer_file: &str,
+    module_dirs: &[PathBuf],
+    use_precompiled: bool,
 ) -> Result<(crate::value::VmFunc, HashSet<String>), Diagnostic> {
     // The compiler consumes the lowered AST, like every other backend.
     let lowered = crate::lower::lower(program);
@@ -286,6 +308,7 @@ pub fn compile_program_unoptimized(
         &mut keys,
         &mut in_progress,
         true,
+        use_precompiled,
     )?;
     Ok((func, public))
 }
@@ -299,6 +322,7 @@ pub fn compile_program_unoptimized(
 /// source literal: `import "lib/util"` and `import "./lib/util"` then share
 /// one embedded entry and one runtime instance, and the runtime module cache
 /// keys on the same string.
+#[allow(clippy::too_many_arguments)]
 fn compile_one(
     program: &Program,
     importer_file: &str,
@@ -307,6 +331,7 @@ fn compile_one(
     keys: &mut HashSet<String>,
     in_progress: &mut Vec<String>,
     top: bool,
+    use_precompiled: bool,
 ) -> Result<(crate::value::VmFunc, HashSet<String>), Diagnostic> {
     // Pre-resolve this program's imports: the `Import` ops will carry the
     // resolved path so every spelling of the same module shares one entry.
@@ -391,6 +416,42 @@ fn compile_one(
                     crate::modules::circular_import_message(&chain, path),
                 ));
             }
+            if use_precompiled {
+                if let Some(bare) = rkey.strip_prefix(crate::modules::EMBEDDED_PREFIX) {
+                    if let Some((mod_func, public_vec, deps)) =
+                        crate::stdlib_embed::precompiled_module(bare)
+                    {
+                        for dep_key in deps {
+                            if keys.contains(&dep_key) {
+                                continue;
+                            }
+                            if let Some(dep_bare) =
+                                dep_key.strip_prefix(crate::modules::EMBEDDED_PREFIX)
+                            {
+                                if let Some((df, dpub, _)) =
+                                    crate::stdlib_embed::precompiled_module(dep_bare)
+                                {
+                                    keys.insert(dep_key.clone());
+                                    embedded.push(EmbeddedModule {
+                                        key: dep_key,
+                                        public: dpub,
+                                        func: Arc::new(df),
+                                        preoptimized: true,
+                                    });
+                                }
+                            }
+                        }
+                        embedded.push(EmbeddedModule {
+                            key: rkey.clone(),
+                            public: public_vec,
+                            func: Arc::new(mod_func),
+                            preoptimized: true,
+                        });
+                        keys.insert(rkey);
+                        continue;
+                    }
+                }
+            }
             let src =
                 crate::modules::read_module_source(std::path::Path::new(&rkey)).map_err(|e| {
                     Diagnostic::new(Phase::Semantic, format!("cannot import '{}': {}", path, e))
@@ -411,6 +472,7 @@ fn compile_one(
                 keys,
                 in_progress,
                 false,
+                use_precompiled,
             )?;
             in_progress.retain(|k| k != &rkey);
             let public_vec: Vec<String> = mod_public.into_iter().collect();
@@ -418,6 +480,7 @@ fn compile_one(
                 key: rkey.clone(),
                 public: public_vec,
                 func: Arc::new(mod_func),
+                preoptimized: false,
             });
             keys.insert(rkey);
         }
@@ -479,11 +542,19 @@ fn compile_stmt(compilers: &mut Vec<Compiler>, ci: usize, stmt: &Stmt) -> Result
             ))
         }
         // `crate::lower` expands these before compilation.
-        Stmt::LetTuple { span, .. } => {
+        Stmt::LetTuple { span, .. } | Stmt::LetPat { span, .. } => {
             return Err(Diagnostic::at(
                 Phase::Vm,
                 span.clone(),
                 "internal error: a destructuring `let` reached the bytecode compiler \
+                 without lowering (this is a bug in spid3r)",
+            ))
+        }
+        Stmt::Defer { span, .. } => {
+            return Err(Diagnostic::at(
+                Phase::Vm,
+                span.clone(),
+                "internal error: a `defer` reached the bytecode compiler \
                  without lowering (this is a bug in spid3r)",
             ))
         }
@@ -574,7 +645,7 @@ fn compile_stmt(compilers: &mut Vec<Compiler>, ci: usize, stmt: &Stmt) -> Result
             compilers[ci].chunk.set_span(span.clone());
             compilers[ci].chunk.emit(OpCode::Return);
         }
-        Stmt::Break { span } => {
+        Stmt::Break { span, .. } => {
             // The semantic checker rejects `break` outside a loop (and scopes
             // the loop context per function body), so this is defense in
             // depth: emit a clean diagnostic instead of panicking on a
@@ -595,7 +666,7 @@ fn compile_stmt(compilers: &mut Vec<Compiler>, ci: usize, stmt: &Stmt) -> Result
                 .break_patches
                 .push(pos);
         }
-        Stmt::Continue { span } => {
+        Stmt::Continue { span, .. } => {
             if compilers[ci].loops.is_empty() {
                 return Err(Diagnostic::at(
                     Phase::Vm,
@@ -700,6 +771,7 @@ fn compile_stmt(compilers: &mut Vec<Compiler>, ci: usize, stmt: &Stmt) -> Result
                 compilers[ci].chunk.emit_u16(OpCode::Import, path_idx);
             }
         }
+        Stmt::TypeAlias(_) => {}
     }
     Ok(())
 }
@@ -1444,6 +1516,13 @@ fn compile_expr(compilers: &mut Vec<Compiler>, ci: usize, e: &Expr) -> Result<()
             compile_expr(compilers, ci, callable)?;
             compilers[ci].chunk.set_span(span.clone());
             compilers[ci].chunk.emit(OpCode::Spawn);
+        }
+        Expr::Try { span, .. } => {
+            return Err(Diagnostic::at(
+                Phase::Vm,
+                span.clone(),
+                "try expression was not lowered",
+            ));
         }
     }
     Ok(())

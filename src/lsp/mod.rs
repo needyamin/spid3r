@@ -306,6 +306,7 @@ enum SymKind {
     Method,
     Class,
     Interface,
+    TypeAlias,
     Enum,
     Variant,
     Field,
@@ -320,6 +321,7 @@ fn kind_num(k: SymKind) -> i64 {
         SymKind::Method => 6,
         SymKind::Class => 5,
         SymKind::Interface => 11,
+        SymKind::TypeAlias => 26,
         SymKind::Enum => 10,
         SymKind::Variant => 22,
         SymKind::Field => 8,
@@ -335,6 +337,7 @@ fn kind_word(k: SymKind) -> &'static str {
         SymKind::Method => "method",
         SymKind::Class => "class",
         SymKind::Interface => "interface",
+        SymKind::TypeAlias => "type",
         SymKind::Enum => "enum",
         SymKind::Variant => "variant",
         SymKind::Field => "field",
@@ -452,7 +455,9 @@ fn stmt_extent(s: &Stmt, start: &mut Pos, end: &mut Pos) {
                 grow(start, end, &b.span);
             }
         }
-        Stmt::While { cond, body, span } => {
+        Stmt::While {
+            cond, body, span, ..
+        } => {
             grow(start, end, span);
             expr_extent(cond, start, end);
             grow(start, end, &body.span);
@@ -716,6 +721,26 @@ fn build_index(program: &Program, comments: &[Comment], file_extent: Extent) -> 
                     extent: file_extent,
                     detail: String::new(),
                     doc: doc_above(&i.span, comments),
+                });
+            }
+            Stmt::TypeAlias(ta) => {
+                let tparams = if ta.type_params.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", ta.type_params.join(", "))
+                };
+                decls.push(Decl {
+                    name: ta.name.clone(),
+                    kind: SymKind::TypeAlias,
+                    def_span: ta.span.clone(),
+                    extent: file_extent,
+                    detail: format!(
+                        "{}{} = {}",
+                        ta.name,
+                        tparams,
+                        type_str(&Some(ta.target.clone()))
+                    ),
+                    doc: doc_above(&ta.span, comments),
                 });
             }
             Stmt::Enum(e) => {
@@ -2056,6 +2081,9 @@ fn document_symbol_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
                     .collect();
                 out.push(symbol(&i.name, SymKind::Interface, &i.span, children, doc));
             }
+            Stmt::TypeAlias(ta) => {
+                out.push(symbol(&ta.name, SymKind::TypeAlias, &ta.span, vec![], doc));
+            }
             Stmt::Enum(e) => {
                 let children = e
                     .variants
@@ -2338,6 +2366,7 @@ fn sym_token_type(k: SymKind) -> u32 {
         SymKind::Method => 9,
         SymKind::Class => 1,
         SymKind::Interface => 3,
+        SymKind::TypeAlias => 2,
         SymKind::Enum => 2,
         SymKind::Variant => 7,
         SymKind::Field => 6,
@@ -2432,7 +2461,7 @@ fn semantic_tokens_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
                     .or(Some(10))
             }
             TokenKind::Int(_) | TokenKind::Float(_) | TokenKind::BigIntLit(_) => Some(13),
-            TokenKind::Str(_) | TokenKind::InterpStr(_) => Some(12),
+            TokenKind::Str(_) | TokenKind::InterpStr(_) | TokenKind::HtmlTemplate(_) => Some(12),
             TokenKind::Ident(name) => {
                 let resolved = decl_for_token(doc, span, name);
                 if resolved.is_some_and(|d| is_decl_name(doc, d, span)) {

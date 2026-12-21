@@ -16,8 +16,10 @@ POSIX (Linux / macOS):
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import platform
+import shutil
 import subprocess
 import threading
 import time
@@ -201,4 +203,123 @@ def run_subprocess_measured(
         "peak_rss_bytes": peak_bytes,
         "peak_rss_mib": peak_mib,
         "rss_method": rss_method,
+    }
+
+
+def pin_process_affinity(core: int | None) -> dict:
+    """Best-effort CPU core affinity pinning (inherited by child processes)."""
+    if core is None:
+        return {"pinned": False, "core": None, "method": None}
+    info: dict = {"pinned": False, "core": int(core), "method": None}
+    try:
+        if hasattr(os, "sched_setaffinity"):
+            os.sched_setaffinity(0, {int(core)})
+            info.update(
+                pinned=True,
+                method="os.sched_setaffinity",
+                cpuset=sorted(os.sched_getaffinity(0)),
+            )
+        elif _IS_WINDOWS:
+            k = ctypes.windll.kernel32
+            k.GetCurrentProcess.restype = ctypes.c_void_p
+            k.SetProcessAffinityMask.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            k.SetProcessAffinityMask.restype = ctypes.c_int
+            handle = k.GetCurrentProcess()
+            if k.SetProcessAffinityMask(handle, 1 << int(core)):
+                info.update(pinned=True, method="SetProcessAffinityMask")
+            else:
+                info["error"] = f"SetProcessAffinityMask returned 0 for core {core}"
+        else:
+            info["error"] = "no affinity API available on this platform"
+    except (OSError, ValueError) as exc:
+        info["error"] = str(exc)
+    return info
+
+
+def resolve_php_cli(enable_jit: bool = True) -> tuple[list[str], dict]:
+    """Return (cmd_prefix, info_dict) for PHP CLI with OPcache + JIT enabled when available."""
+    php_exe = shutil.which("php")
+    if not php_exe:
+        return [], {"available": False}
+
+    probe_code = (
+        "echo json_encode(["
+        "'version'=>PHP_VERSION,"
+        "'opcache'=>function_exists('opcache_get_status') ? opcache_get_status(false) : null"
+        "]);"
+    )
+
+    def _probe(prefix: list[str]) -> dict | None:
+        try:
+            p = subprocess.run(
+                prefix + ["-r", probe_code],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if p.returncode != 0:
+            return None
+        text = p.stdout.strip()
+        if not text:
+            return None
+        # Ignore leading warnings only when a JSON object is present.
+        idx = text.find("{")
+        if idx < 0:
+            return None
+        try:
+            return json.loads(text[idx:])
+        except json.JSONDecodeError:
+            return None
+
+    base_info = _probe([php_exe]) or {}
+    version = base_info.get("version")
+
+    if enable_jit:
+        candidates: list[list[str]] = []
+        jit_flags = [
+            "-d", "opcache.enable_cli=1",
+            "-d", "opcache.jit=1255",
+            "-d", "opcache.jit_buffer_size=64M",
+        ]
+        if _IS_WINDOWS:
+            ext_dir = Path(php_exe).resolve().parent / "ext"
+            if (ext_dir / "php_opcache.dll").is_file():
+                candidates.append(
+                    [php_exe, "-d", f"extension_dir={ext_dir}", "-d", "zend_extension=opcache"]
+                    + jit_flags
+                )
+        candidates.append([php_exe] + jit_flags)
+        candidates.append([php_exe, "-d", "zend_extension=opcache"] + jit_flags)
+
+        for cand in candidates:
+            st = _probe(cand)
+            if not st:
+                continue
+            opc = st.get("opcache")
+            if isinstance(opc, dict) and opc.get("opcache_enabled"):
+                jit = opc.get("jit") if isinstance(opc.get("jit"), dict) else {}
+                return cand, {
+                    "available": True,
+                    "version": st.get("version") or version,
+                    "flags": cand[1:],
+                    "opcache_enabled": True,
+                    "jit_enabled": bool(jit.get("enabled") and jit.get("on")),
+                    "jit_mode": 1255,
+                    "jit_buffer_bytes": jit.get("buffer_size"),
+                }
+
+    opc = base_info.get("opcache") if isinstance(base_info.get("opcache"), dict) else {}
+    jit = opc.get("jit") if isinstance(opc.get("jit"), dict) else {}
+    return [php_exe], {
+        "available": True,
+        "version": version,
+        "flags": [],
+        "opcache_enabled": bool(opc.get("opcache_enabled", False)),
+        "jit_enabled": bool(jit.get("enabled") and jit.get("on")),
+        "jit_mode": None,
+        "jit_buffer_bytes": jit.get("buffer_size"),
     }

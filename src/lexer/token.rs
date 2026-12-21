@@ -156,6 +156,10 @@ pub enum TokenKind {
     /// `"{{ user }}"`, and that stays a literal because `{` is followed by `{`
     /// or a space. There is no `{{` escape for the same reason.
     InterpStr(Vec<InterpPiece>),
+    /// An HTML template literal (`html"..."` or `html"""..."""`).
+    HtmlTemplate(Vec<HtmlPiece>),
+    /// A loop label (`'outer`).
+    Label(String),
     Ident(String),
     Kw(Keyword),
 
@@ -252,4 +256,27 @@ pub enum InterpPiece {
     /// parser (so `"{len(xs)}"` and `"{a + 1}"` work). The text is captured
     /// only when it is NOT a plain path, which keeps the simple form cheap.
     Hole(String),
+}
+
+/// One piece of an `html"..."` / `html"""..."""` template literal.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HtmlPiece {
+    /// Literal HTML text between template tags.
+    Lit(String),
+    /// `{expr}`: evaluated, converted with `string(...)`, and HTML-escaped.
+    EscExpr(String),
+    /// `{!expr}`: evaluated, converted with `string(...)`, inserted raw.
+    RawExpr(String),
+    /// `{if cond}`
+    If(String),
+    /// `{elif cond}`
+    Elif(String),
+    /// `{else}`
+    Else,
+    /// `{/if}`
+    EndIf,
+    /// `{for var in iter}`
+    For { var: String, iter: String },
+    /// `{/for}`
+    EndFor,
 }
