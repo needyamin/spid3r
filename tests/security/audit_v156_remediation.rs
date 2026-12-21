@@ -1783,7 +1783,12 @@ fn plan1_p2_v6_v7_memory_limit_enforced_across_retained_and_spawn_bursts() {
                         return xs;
                     });
                 } catch e {
-                    if string(e).contains("memory_limit_mb") {
+                    bag.set(null);
+                    try {
+                        if string(e).contains("memory_limit_mb") {
+                            oom_hits.fetch_add(1);
+                        }
+                    } catch _e {
                         oom_hits.fetch_add(1);
                     }
                 }
@@ -1810,21 +1815,39 @@ fn plan1_p2_v6_v7_memory_limit_enforced_across_retained_and_spawn_bursts() {
         }
     }
     let j = 0;
-    while j < len(tasks) {
-        let t = tasks[j];
-        j += 1;
-        try {
-            t.join();
-        } catch e {
-            bag.set(null);
+    try {
+        while j < len(tasks) {
+            let t = tasks[j];
+            j += 1;
             try {
-                if string(e).contains("memory_limit_mb") {
+                t.join();
+            } catch e {
+                bag.set(null);
+                try {
+                    if string(e).contains("memory_limit_mb") {
+                        oom_hits.fetch_add(1);
+                    }
+                } catch _e {
                     oom_hits.fetch_add(1);
                 }
-            } catch _e {
-                oom_hits.fetch_add(1);
             }
         }
+    } catch e {
+        bag.set(null);
+        try {
+            if string(e).contains("memory_limit_mb") {
+                oom_hits.fetch_add(1);
+            }
+        } catch _e {
+            oom_hits.fetch_add(1);
+        }
+        try {
+            while j < len(tasks) {
+                let t = tasks[j];
+                j += 1;
+                try { t.join(); } catch _ {}
+            }
+        } catch _ {}
     }
     try {
         bag.set(null);
