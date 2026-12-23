@@ -84,6 +84,63 @@ extern fn yam_pal_crypto_aes256_gcm_enc(key_hex: string, iv12_hex: string, aad_h
 extern fn yam_pal_crypto_aes256_gcm_dec(key_hex: string, iv12_hex: string, aad_hex: string, ct_hex: string, tag_hex: string) -> string;
 extern fn yam_pal_crypto_hmac_sha1(key_hex: string, msg_hex: string) -> string;
 
+// Phase 9: SQLite3, Socket Passing, HugePage SHM, Raw TCP/Epoll, TLS 1.3 ALPN/SNI & ACMEv2
+extern fn yam_pal_sqlite_open(path: string) -> int;
+extern fn yam_pal_sqlite_close(handle: int) -> int;
+extern fn yam_pal_sqlite_exec(handle: int, sql: string) -> int;
+extern fn yam_pal_sqlite_last_rowid(handle: int) -> int;
+extern fn yam_pal_sqlite_last_error() -> string;
+extern fn yam_pal_sqlite_query_json(handle: int, sql: string) -> string;
+extern fn yam_pal_tcp_listen_fd(ip_str: string, port: int, reuseport: int) -> int;
+extern fn yam_pal_tcp_accept_fd(listen_fd: int) -> int;
+extern fn yam_pal_tcp_connect_fd(ip_str: string, port: int) -> int;
+extern fn yam_pal_fd_set_nonblock(fd: int, nb: int) -> int;
+extern fn yam_pal_fd_read_str(fd: int, max_bytes: int) -> string;
+extern fn yam_pal_fd_read_hex(fd: int, max_bytes: int) -> string;
+extern fn yam_pal_fd_write_str(fd: int, s: string) -> int;
+extern fn yam_pal_fd_write_hex(fd: int, hex: string) -> int;
+extern fn yam_pal_fd_close(fd: int) -> int;
+extern fn yam_pal_epoll_create() -> int;
+extern fn yam_pal_epoll_ctl(epfd: int, op: int, fd: int, events: int) -> int;
+extern fn yam_pal_epoll_wait_csv(epfd: int, timeout_ms: int) -> string;
+extern fn yam_pal_socketpair() -> string;
+extern fn yam_pal_send_fd(unix_fd: int, fd_to_send: int, tag: string) -> int;
+extern fn yam_pal_recv_fd(unix_fd: int) -> int;
+extern fn yam_pal_recv_fd_tag() -> string;
+extern fn yam_pal_shm_create(key: int, size: int, hugepage: int) -> int;
+extern fn yam_pal_shm_attach(shm_id: int) -> int;
+extern fn yam_pal_shm_write(shm_id: int, offset: int, data: string) -> int;
+extern fn yam_pal_shm_read(shm_id: int, offset: int, max_len: int) -> string;
+extern fn yam_pal_shm_stat_str(shm_id: int) -> string;
+extern fn yam_pal_shm_unlink(shm_id: int) -> int;
+extern fn yam_pal_fsync_file(path: string) -> int;
+extern fn yam_pal_fork() -> int;
+extern fn yam_pal_waitpid_nb(pid: int) -> int;
+extern fn yam_pal_kill(pid: int, sig: int) -> int;
+extern fn yam_pal_exec_file(path: string, arg1: string, arg2: string) -> int;
+extern fn yam_pal_gzip_hex(input: string) -> string;
+extern fn yam_pal_tls_srv_init(cert_path: string, key_path: string, alpn_csv: string) -> int;
+extern fn yam_pal_tls_srv_reload_cert(ctx_id: int, sni_host: string, cert_path: string, key_path: string) -> int;
+extern fn yam_pal_tls_srv_set_acme_alpn(ctx_id: int, domain: string, key_auth: string) -> int;
+extern fn yam_pal_tls_srv_set_ocsp(ctx_id: int, ocsp_hex: string) -> int;
+extern fn yam_pal_tls_srv_get_ocsp(ctx_id: int) -> string;
+extern fn yam_pal_tls_accept(ctx_id: int, tcp_fd: int) -> int;
+extern fn yam_pal_tls_handshake_step(ssl_id: int) -> int;
+extern fn yam_pal_tls_alpn(ssl_id: int) -> string;
+extern fn yam_pal_tls_version(ssl_id: int) -> string;
+extern fn yam_pal_tls_read_str(ssl_id: int, max_bytes: int) -> string;
+extern fn yam_pal_tls_read_hex(ssl_id: int, max_bytes: int) -> string;
+extern fn yam_pal_tls_write_str(ssl_id: int, s: string) -> int;
+extern fn yam_pal_tls_write_hex(ssl_id: int, hex: string) -> int;
+extern fn yam_pal_tls_close(ssl_id: int) -> int;
+extern fn yam_pal_tls_cli_connect(ip_str: string, port: int, sni: string, ca_path: string) -> int;
+extern fn yam_pal_b64u_str(s: string) -> string;
+extern fn yam_pal_sha256_b64u(s: string) -> string;
+extern fn yam_pal_acme_keygen_pem() -> string;
+extern fn yam_pal_acme_jwk_json(priv_pem: string) -> string;
+extern fn yam_pal_acme_jws_es256(priv_pem: string, protected_json: string, payload_str: string) -> string;
+extern fn yam_pal_acme_csr_b64u(domain: string, out_key_path: string) -> string;
+
 public fn yamos_getpid() -> int { return yam_pal_getpid(); }
 public fn yamos_getppid() -> int { return yam_pal_getppid(); }
 public fn yamos_yield() -> int { return yam_pal_yield(); }
@@ -210,4 +267,91 @@ public fn yamos_aes256_gcm_dec(key_hex: string, iv12_hex: string, aad_hex: strin
 }
 public fn yamos_hmac_sha1(key_hex: string, msg_hex: string) -> string {
     return yam_pal_crypto_hmac_sha1(key_hex, msg_hex);
+}
+
+// Phase 9: YamWeb, ACMEv2, SQLite3, Socket Passing & HugePage SHM
+public fn yamos_sqlite_open(path: string) -> int { return yam_pal_sqlite_open(path); }
+public fn yamos_sqlite_close(handle: int) -> int { return yam_pal_sqlite_close(handle); }
+public fn yamos_sqlite_exec(handle: int, sql: string) -> int { return yam_pal_sqlite_exec(handle, sql); }
+public fn yamos_sqlite_last_rowid(handle: int) -> int { return yam_pal_sqlite_last_rowid(handle); }
+public fn yamos_sqlite_last_error() -> string { return yam_pal_sqlite_last_error(); }
+public fn yamos_sqlite_query_json(handle: int, sql: string) -> string { return yam_pal_sqlite_query_json(handle, sql); }
+
+public fn yamos_tcp_listen(ip_str: string, port: int, reuseport: int = 1) -> int {
+    return yam_pal_tcp_listen_fd(ip_str, port, reuseport);
+}
+public fn yamos_tcp_accept(listen_fd: int) -> int { return yam_pal_tcp_accept_fd(listen_fd); }
+public fn yamos_tcp_connect(ip_str: string, port: int) -> int { return yam_pal_tcp_connect_fd(ip_str, port); }
+public fn yamos_fd_set_nonblock(fd: int, nb: int = 1) -> int { return yam_pal_fd_set_nonblock(fd, nb); }
+public fn yamos_fd_read_str(fd: int, max_bytes: int = 8192) -> string { return yam_pal_fd_read_str(fd, max_bytes); }
+public fn yamos_fd_read_hex(fd: int, max_bytes: int = 8192) -> string { return yam_pal_fd_read_hex(fd, max_bytes); }
+public fn yamos_fd_write_str(fd: int, s: string) -> int { return yam_pal_fd_write_str(fd, s); }
+public fn yamos_fd_write_hex(fd: int, hex: string) -> int { return yam_pal_fd_write_hex(fd, hex); }
+public fn yamos_fd_close(fd: int) -> int { return yam_pal_fd_close(fd); }
+public fn yamos_epoll_create() -> int { return yam_pal_epoll_create(); }
+public fn yamos_epoll_ctl(epfd: int, op: int, fd: int, events: int) -> int { return yam_pal_epoll_ctl(epfd, op, fd, events); }
+public fn yamos_epoll_wait_csv(epfd: int, timeout_ms: int = 10) -> string { return yam_pal_epoll_wait_csv(epfd, timeout_ms); }
+
+public fn yamos_socketpair() -> string { return yam_pal_socketpair(); }
+public fn yamos_send_fd(unix_fd: int, fd_to_send: int, tag: string = "FD") -> int {
+    return yam_pal_send_fd(unix_fd, fd_to_send, tag);
+}
+public fn yamos_recv_fd(unix_fd: int) -> int { return yam_pal_recv_fd(unix_fd); }
+public fn yamos_recv_fd_tag() -> string { return yam_pal_recv_fd_tag(); }
+
+public fn yamos_shm_create(key: int, size: int, hugepage: int = 1) -> int {
+    return yam_pal_shm_create(key, size, hugepage);
+}
+public fn yamos_shm_attach(shm_id: int) -> int { return yam_pal_shm_attach(shm_id); }
+public fn yamos_shm_write(shm_id: int, offset: int, data: string) -> int { return yam_pal_shm_write(shm_id, offset, data); }
+public fn yamos_shm_read(shm_id: int, offset: int = 0, max_len: int = 4096) -> string {
+    return yam_pal_shm_read(shm_id, offset, max_len);
+}
+public fn yamos_shm_stat(shm_id: int) -> string { return yam_pal_shm_stat_str(shm_id); }
+public fn yamos_shm_unlink(shm_id: int) -> int { return yam_pal_shm_unlink(shm_id); }
+public fn yamos_fsync_file(path: string) -> int { return yam_pal_fsync_file(path); }
+public fn yamos_fork() -> int { return yam_pal_fork(); }
+public fn yamos_waitpid_nb(pid: int) -> int { return yam_pal_waitpid_nb(pid); }
+public fn yamos_kill(pid: int, sig: int) -> int { return yam_pal_kill(pid, sig); }
+public fn yamos_exec_file(path: string, arg1: string = "", arg2: string = "") -> int {
+    return yam_pal_exec_file(path, arg1, arg2);
+}
+public fn yamos_gzip_hex(input: string) -> string { return yam_pal_gzip_hex(input); }
+
+public fn yamos_tls_srv_init(cert_path: string = "/etc/yamos/server.crt", key_path: string = "/etc/yamos/server.key", alpn_csv: string = "h2,http/1.1,acme-tls/1") -> int {
+    return yam_pal_tls_srv_init(cert_path, key_path, alpn_csv);
+}
+public fn yamos_tls_srv_reload_cert(ctx_id: int, sni_host: string, cert_path: string, key_path: string) -> int {
+    return yam_pal_tls_srv_reload_cert(ctx_id, sni_host, cert_path, key_path);
+}
+public fn yamos_tls_srv_set_acme_alpn(ctx_id: int, domain: string, key_auth: string) -> int {
+    return yam_pal_tls_srv_set_acme_alpn(ctx_id, domain, key_auth);
+}
+public fn yamos_tls_srv_set_ocsp(ctx_id: int, ocsp_hex: string) -> int {
+    return yam_pal_tls_srv_set_ocsp(ctx_id, ocsp_hex);
+}
+public fn yamos_tls_srv_get_ocsp(ctx_id: int) -> string {
+    return yam_pal_tls_srv_get_ocsp(ctx_id);
+}
+public fn yamos_tls_accept(ctx_id: int, tcp_fd: int) -> int { return yam_pal_tls_accept(ctx_id, tcp_fd); }
+public fn yamos_tls_handshake_step(ssl_id: int) -> int { return yam_pal_tls_handshake_step(ssl_id); }
+public fn yamos_tls_alpn(ssl_id: int) -> string { return yam_pal_tls_alpn(ssl_id); }
+public fn yamos_tls_version(ssl_id: int) -> string { return yam_pal_tls_version(ssl_id); }
+public fn yamos_tls_read_str(ssl_id: int, max_bytes: int = 8192) -> string { return yam_pal_tls_read_str(ssl_id, max_bytes); }
+public fn yamos_tls_read_hex(ssl_id: int, max_bytes: int = 8192) -> string { return yam_pal_tls_read_hex(ssl_id, max_bytes); }
+public fn yamos_tls_write_str(ssl_id: int, s: string) -> int { return yam_pal_tls_write_str(ssl_id, s); }
+public fn yamos_tls_write_hex(ssl_id: int, hex: string) -> int { return yam_pal_tls_write_hex(ssl_id, hex); }
+public fn yamos_tls_close(ssl_id: int) -> int { return yam_pal_tls_close(ssl_id); }
+public fn yamos_tls_cli_connect(ip_str: string, port: int, sni: string = "", ca_path: string = "") -> int {
+    return yam_pal_tls_cli_connect(ip_str, port, sni, ca_path);
+}
+public fn yamos_b64u_str(s: string) -> string { return yam_pal_b64u_str(s); }
+public fn yamos_sha256_b64u(s: string) -> string { return yam_pal_sha256_b64u(s); }
+public fn yamos_acme_keygen_pem() -> string { return yam_pal_acme_keygen_pem(); }
+public fn yamos_acme_jwk_json(priv_pem: string) -> string { return yam_pal_acme_jwk_json(priv_pem); }
+public fn yamos_acme_jws_es256(priv_pem: string, protected_json: string, payload_str: string) -> string {
+    return yam_pal_acme_jws_es256(priv_pem, protected_json, payload_str);
+}
+public fn yamos_acme_csr_b64u(domain: string, out_key_path: string) -> string {
+    return yam_pal_acme_csr_b64u(domain, out_key_path);
 }

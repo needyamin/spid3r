@@ -1,0 +1,794 @@
+[
+ {
+  "id": "PAR-01",
+  "title": "Speculative generic-call rollback can corrupt the token stream on failure",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "try_parse_call_type_args speculatively parses <T...> after an identifier and, on failure, tries to undo any >> split by looking at self.pos.saturating_sub(1) at the point where the speculative parse stopped. That heuristic only holds when the parse failed immediately after the closing > (e.g. not followed by (). If parse_type_arg_list fails deeper inside the argument list, pos-1 is not the split location: the Shr token remains permanently split into two Gt tokens, or an unrelated token at pos is removed. The rollback also runs only when self.toks.len() > saved_toks_len, so an undo that happens to restore the length is fine but the general case is not.",
+  "Location": "src/parser/mod.rs \u2014 try_parse_call_type_args (\u2248 lines 2383\u20132411), interacting with expect_type_gt (line 858)",
+  "Why it matters": "Parser state corruption is silent: the error path returns None and parsing continues with a token stream that no longer matches the source. Valid programs can then produce confusing cascading diagnostics, and IDE/LSP tooling that re-parses on every keystroke is especially likely to hit partial generic expressions. Rollback should record the exact split index (or restore a saved token slice) instead of inferring it from pos."
+ },
+ {
+  "id": "PAR-02",
+  "title": "Parser silently stops reporting after 25 diagnostics",
+  "sev": "Low",
+  "checked": false,
+  "Description": "Diagnostics are capped at MAX_PARSE_DIAGS = 25; once the cap is reached further syntax errors are dropped without a \"too many errors, stopping\" marker.",
+  "Location": "src/parser/mod.rs \u2014 diagnostic cap constant and error push path",
+  "Why it matters": "A truncated diagnostic list is indistinguishable from a complete one, which misleads users and automated tooling about how much of the file still needs attention. Emit an explicit suppression notice when the cap is hit."
+ },
+ {
+  "id": "PAR-03",
+  "title": "In-place token mutation for >> splitting breaks token/span fidelity",
+  "sev": "Low",
+  "checked": false,
+  "Description": "expect_type_gt rewrites a Shr token into a Gt and inserts a synthetic second Gt into self.toks. Token indices therefore no longer correspond to lexer output, and the synthetic token carries a derived span.",
+  "Location": "src/parser/mod.rs \u2014 expect_type_gt (line 858)",
+  "Why it matters": "Combined with PAR-01 this makes rollback fragile; separately it means diagnostics, formatter spans, and any consumer that maps token indices back to the lexer stream can be off by one or point at a zero-width synthetic token. A dedicated token queue / cursor view would keep the lexer stream immutable."
+ },
+ {
+  "id": "SEM-01",
+  "title": "unwrap() in interface conformance check can panic the compiler",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "While checking that class c satisfies interface iface, the code does self.classes.get(&c.name).unwrap(). The class entry is assumed to exist because the checker is already iterating over c, but the lookup is by name and the pass runs in multi-error recovery mode where earlier duplicate/invalid class declarations may have been rejected without aborting.",
+  "Location": "src/semantic/mod.rs:2266 (interface conformance loop)",
+  "Why it matters": "A compiler must never panic on user input: a panic aborts the whole compilation, loses the diagnostics collected so far, and in LSP mode can take down the language server. Replace with a graceful diagnostic or iterate the class map directly."
+ },
+ {
+  "id": "SEM-02",
+  "title": "SymInterner::resolve indexes its string table unchecked",
+  "sev": "Low",
+  "checked": false,
+  "Description": "resolve(id) returns self.strings[id.0 as usize] with no bounds check, relying on every SymId having been produced by the same interner.",
+  "Location": "src/semantic/mod.rs \u2014 SymInterner::resolve",
+  "Why it matters": "Any cross-pass or cached SymId reuse (incremental compilation, LSP, serialized symbols) turns into an index panic rather than a diagnostic. A get(\u2026).unwrap_or(\"<unknown>\") or a debug assertion is safer and makes invariants explicit."
+ },
+ {
+  "id": "SEM-03",
+  "title": "Internal __-prefixed natives are user-callable and undocumented",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "The type-checker builtin allowlist admits __http_serve_reactor, __http_text, __http_json (and the non-underscored tcp_listen_opts, http_respond_json). They are registered in native_defs() and therefore callable by any script, yet the double-underscore naming convention implies \"compiler/runtime internal, not public API\".",
+  "Location": "src/semantic/mod.rs \u2248 lines 930\u20131100 (builtin allowlist) \u00b7 src/stdlib/net.rs:275, 328\u2013331 (native_defs) \u00b7 src/embed.rs:178\u2013242 (Capability::Network, none of these listed)",
+  "Why it matters": "These are exactly the four natives that bypass the network capability (SEC-01). Even ignoring sandboxing, exposing internals as first-class builtins freezes their signatures as public API and widens the attack surface (reactor entry point takes raw listener handles; fast-path response writers skip the validation in http_write_response). Either make them genuinely internal (callable only from stdlib modules via a hidden import) or document and capability-gate them."
+ },
+ {
+  "id": "SEM-04",
+  "title": "Builtin allowlist is a hand-maintained duplicate of native_defs() with no cross-check test",
+  "sev": "Low",
+  "checked": false,
+  "Description": "The semantic pass lists every native name (and arity/type information) by hand; the runtime registry is assembled separately from each module's native_defs(); the capability lists in src/embed.rs are a third hand-written copy. No test asserts that the three sets agree.",
+  "Location": "src/semantic/mod.rs (allowlist) \u00b7 src/stdlib/*/native_defs() \u00b7 src/embed.rs (Capability::natives)",
+  "Why it matters": "Drift is not hypothetical: tcp_listen_opts, http_respond_json and the three __http_* natives are already missing from the capability list (SEC-01), and internal names already leaked into the public allowlist (SEM-03). Generate at least one of the lists (or add a test comparing them) so the next native cannot silently escape policy."
+ },
+ {
+  "id": "VM-01",
+  "title": "Bytecode validator does not check prototype arity/default invariants \u2014 crafted .matrixc aborts the VM",
+  "sev": "High",
+  "checked": true,
+  "Description": "v2/v3 function prototypes deserialize arity, min_arity and defaults independently (get_func_proto / get_vmfunc, bytecode.rs:1338\u20131345 / 1418\u20131425). validate_chunk_inner never checks that min_arity <= arity or that defaults.len() == arity - min_arity (no min_arity/defaults validation exists in bytecode.rs outside (de)serialization). At call time call_vfunc_frame accepts min_arity <= args.len() <= arity, then computes let missing = fd.arity - args.len(); and let start = fd.defaults.len() - missing; (vm/mod.rs:6018\u20136045). With arity=2, min_arity=0, defaults=[] and a zero-argument call, defaults.len() - missing is 0usize - 2: an integer underflow that panics with overflow-checks = true (enabled in the release profile per SECURITY.md).",
+  "Location": "src/vm/bytecode.rs \u2014 get_func_proto (1327\u20131362), get_vmfunc (1408\u20131435), validate_chunk_inner (no prototype invariant checks) \u00b7 src/vm/mod.rs:6018\u20136045 (call_vfunc_frame)",
+  "Why it matters": "The v3 container checksum is plain SHA-256 over the file, so anyone who can write a .matrixc can produce a valid container; validation exists precisely to make untrusted bytecode safe to load, and this is a trivially reachable process abort (DoS) \u2014 and a verifier gap that invites further exploitation. Fix: reject in validate_chunk_inner unless min_arity <= arity and defaults.len() == arity - min_arity, and replace the subtraction in call_vfunc_frame with checked arithmetic plus an explicit error."
+ },
+ {
+  "id": "VM-02",
+  "title": "Checksummed bytecode provides integrity, not authenticity \u2014 untrusted .matrixc executes with full native access",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "The v3 container adds a SHA-256 checksum; there is no signature or trust anchor. Running a .matrixc obtained from elsewhere executes attacker-authored bytecode with the same capabilities as the user running spid3r run (all natives, filesystem, network) unless --sandbox/--untrusted is passed explicitly.",
+  "Location": "src/vm/bytecode.rs \u2014 deserialize_checksummed/deserialize_vmfunc \u00b7 src/cli.rs \u2014 cmd_run bytecode path",
+  "Why it matters": "Users reasonably assume a \"checksummed\" artifact is safe to execute; it is only safe against accidental corruption. At minimum the docs/CLI should say bytecode is executable code, and ideally loading a .matrixc from outside the project (or without a pinned hash) should warn or default to a restricted capability set."
+ },
+ {
+  "id": "VM-03",
+  "title": "OpCode::Try computes its catch target with an unchecked cast at runtime",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "The catch handler address is derived at execution time as (operand_end + catch_off as i64) as usize and used to set the instruction pointer, without verifying it is within the chunk's instruction list. Safety depends entirely on validate_chunk_inner having checked the jump target.",
+  "Location": "src/vm/mod.rs \u2014 OpCode::Try execution arm",
+  "Why it matters": "Defence in depth: every other jump in the VM is either validated at load or checked at runtime; a single runtime bounds check here turns any future validator regression from memory-unsafe instruction-pointer corruption into a clean VM error. The same applies to any other computed target (e.g. Rotate/Jump variants) \u2014 make the runtime check uniform."
+ },
+ {
+  "id": "VM-04",
+  "title": "GetLocal silently yields null and SetLocal grows slots without bound",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "An out-of-range local read falls back to f.slots.get(slot).cloned().unwrap_or(Value::Null); an out-of-range write resizes the frame's slot vector to fit the requested index. Neither is rejected as a malformed-chunk error.",
+  "Location": "src/vm/mod.rs \u2014 OpCode::GetLocal / OpCode::SetLocal",
+  "Why it matters": "Silent null masks verifier bugs and makes bytecode behave differently from the source semantics; unbounded slot growth lets crafted bytecode allocate an arbitrarily large frame (a loop of SetLocal(1<<30)-style writes) despite the memory limit, and also defeats the purpose of static slot validation. Both should be hard errors when slot >= local_count."
+ },
+ {
+  "id": "VM-05",
+  "title": "Int\u2194Float ordering loses precision above 2^53 and contradicts exact equality",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "Mixed Int/Float relational operators convert the integer to f64 and compare: (Int(a), Float(b)) => (*a as f64).partial_cmp(b) in the interpreter (interpreter/mod.rs:1907\u20131909) and the equivalent in vm_eval_binary (vm/mod.rs) and n_min/n_max (stdlib/mod.rs:2968, 3007). Equality (values_equal) and collection sorting (int_vs_float_total in seq.rs) are exact. For |int| > 2^53 the two disagree: 9007199254740993 == 9007199254740992.0 is false yet 9007199254740993 > 9007199254740992.0 is also false, and <= is true in both directions.",
+  "Location": "src/interpreter/mod.rs:1907\u20131909 \u00b7 src/vm/mod.rs vm_eval_binary \u00b7 src/stdlib/mod.rs:2968, 3007 (n_min, n_max)",
+  "Why it matters": "This breaks trichotomy and transitivity of </>/== on the same pair of values, so comparisons, sorting, min/max, and JIT fast paths can disagree depending on which tier executes the code. A language with 64-bit ints needs a single exact mixed comparison helper (already present as int_vs_float_total) used by every engine and by min/max."
+ },
+ {
+  "id": "VM-06",
+  "title": "Arithmetic semantics are duplicated across interpreter, VM, optimiser and JIT",
+  "sev": "Low",
+  "checked": false,
+  "Description": "Integer overflow checks, division-by-zero, remainder wrapping, and mixed numeric comparison are implemented separately in interpreter::eval_binary, vm_eval_binary, constant folding in vm/opt.rs (which calls vm_eval_binary), and the x86-64 JIT fast paths.",
+  "Location": "src/interpreter/mod.rs \u00b7 src/vm/mod.rs (vm_eval_binary) \u00b7 src/vm/opt.rs \u00b7 src/vm/jit_x86_64.rs \u00b7 src/vm/jit.rs",
+  "Why it matters": "The divergence in VM-05 already exists because of this duplication. The tree-walk interpreter is supposed to be the semantic oracle for the VM; when both re-implement the rules, differential testing cannot tell you which one is \"right\". Centralise numeric semantics in one module (e.g. value::arith) and call it from all tiers."
+ },
+ {
+  "id": "VM-07",
+  "title": "% wraps on i64::MIN % -1 while / errors \u2014 inconsistent overflow policy",
+  "sev": "Low",
+  "checked": false,
+  "Description": "Division uses checked_div and raises an error on i64::MIN / -1; remainder uses wrapping_rem, so i64::MIN % -1 silently evaluates to 0.",
+  "Location": "src/interpreter/mod.rs \u2014 eval_binary (Rem arm) \u00b7 src/vm/mod.rs \u2014 vm_eval_binary",
+  "Why it matters": "A language that treats integer overflow as an error should treat the one overflowing remainder the same way; otherwise a % b can succeed where a / b fails on the same operands. Pick one policy (error or documented wrap) and apply it to both, and mirror it in the JIT guard."
+ },
+ {
+  "id": "VM-08",
+  "title": "range() step accumulation uses wrapping_add",
+  "sev": "Low",
+  "checked": false,
+  "Description": "n_range advances the current value with wrapping_add, so a range whose bounds are near i64::MAX/i64::MIN wraps around and either loops forever (if the wrapped value still satisfies the comparison) or silently produces wrong elements, instead of raising an overflow error like + does.",
+  "Location": "src/stdlib/mod.rs:3127 \u2014 n_range",
+  "Why it matters": "for i in range(a, b, step) is the most common loop construct; a wrapped loop is an accidental infinite loop that also bypasses any iteration budget if the budget is charged per call rather than per element. Use checked arithmetic and error on overflow."
+ },
+ {
+  "id": "JIT-01",
+  "title": "x86-64 JIT fast paths only trigger for exact arity \u2014 default-argument functions always deopt",
+  "sev": "Low",
+  "checked": false,
+  "Description": "The JIT compile decisions compare callee.min_arity != argc / method.min_arity != expected_arity (jit.rs:3706, 3962, 4017, 4068), i.e. only functions where min_arity == arity and the call passes exactly that many arguments can be compiled; any function with parameter defaults falls back to the interpreter for all calls, even when all arguments are supplied.",
+  "Location": "src/vm/jit.rs:3706, 3962, 4017, 4068 \u00b7 src/vm/jit_x86_64.rs (arity guards)",
+  "Why it matters": "Parameter defaults are common in idiomatic stdlib-style code, so the hottest functions can be excluded from JIT entirely. The guard could check min_arity <= argc <= arity and handle default filling on the slow path while still compiling the body. (Correctness is preserved; this is a performance/design inconsistency.)"
+ },
+ {
+  "id": "JIT-02",
+  "title": "JIT/AOT inherit the duplicated numeric semantics and are not part of the differential test matrix",
+  "sev": "Low",
+  "checked": false,
+  "Description": "Both the x86-64 JIT (inline jo deopt, div guards) and the LLVM AOT backend lower the same operations independently of vm_eval_binary and the interpreter; the three tiers can produce different results for edge inputs (overflow, i64::MIN / -1, mixed int/float compare from VM-05).",
+  "Location": "src/vm/jit_x86_64.rs \u00b7 src/vm/jit.rs \u00b7 src/native/ir.rs \u00b7 src/native/llvm.rs",
+  "Why it matters": "The tree-walk interpreter is documented as the oracle; if tiers are only spot-checked, a JIT miscompile becomes a silent mis-execution of otherwise correct programs. Add a cross-tier differential test that runs the same arithmetic edge-case corpus under interpreter, VM, JIT and AOT and asserts identical results."
+ },
+ {
+  "id": "VAL-01",
+  "title": "string(bytes) yields the placeholder <bytes len=N>, silently corrupting downstream text",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "display_value renders a Bytes value as the literal text <bytes len=N>, and n_string/string() routes through that same display path. Code that converts binary data to a string \u2014 CSV export (write_csv_field_into), ETag hashing in mw_etag, template rendering, logging, JSON fallbacks \u2014 therefore sees a length placeholder instead of the payload.",
+  "Location": "src/value/mod.rs \u2014 display_value \u00b7 src/stdlib/mod.rs \u2014 n_string \u00b7 src/stdlib/csv.rs \u2014 write_csv_field_into \u00b7 stdlib/middleware.matrix:340+ (mw_etag)",
+  "Why it matters": "The conversion is lossy and non-obvious: two different byte blobs of the same length produce identical strings, so an ETag/checksum computed over a Bytes response is wrong, and a CSV containing a bytes column exports the placeholder text. Either make string(bytes) an explicit error requiring an encoding (hex/base64/utf8) or return the raw UTF-8 where valid, and make display_value a debug-only formatting."
+ },
+ {
+  "id": "VAL-02",
+  "title": "String slice/index are char-based with an O(n) byte-mapping scan per call",
+  "sev": "Low",
+  "checked": false,
+  "Description": "string_method_inner maps char indices to byte offsets by iterating the string's characters on every slice/index operation, while len is char-based and the underlying storage is UTF-8 bytes.",
+  "Location": "src/value/collections/mod.rs \u2014 string_method_inner (len, slice, index_of)",
+  "Why it matters": "Repeated slicing of a long string in a loop is quadratic (each call re-walks from the start), and char-indexed semantics differ from the byte-oriented bytes/len(bytes) API, which is a recurring source of off-by-one confusion in a language whose main string type is UTF-8. Document the index units on every string method and consider caching/byte-offset helpers for hot paths."
+ },
+ {
+  "id": "GC-01",
+  "title": "Card table is telemetry only \u2014 minor GC never scans dirty tenured cards",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "drain_dirty_cards() returns a count (usize), not the set of dirty slots: it clears CARD_TABLE entries and stores the number in LAST_DIRTY_CARDS (gc.rs:1193\u20131211). collect_minor discards that value (let _dirty_cards = drain_dirty_cards();, gc.rs:1507) and proceeds to collect_snapshot(snapshot) over the nursery only. No tenured container recorded by card_write_barrier is ever re-scanned from the card table. Also, card_write_barrier pushes into DIRTY_CARD_QUEUE only under try_lock() and silently drops the record on contention (gc.rs:1165), and drain_dirty_cards clears the entire table when the queue lock is busy.",
+  "Location": "src/value/gc.rs:1160\u20131211 (card_write_barrier, drain_dirty_cards), 1479\u20131508 (collect_minor)",
+  "Why it matters": "Minor-GC correctness therefore rests entirely on the strong_count arithmetic (external(cell) = strong_count - internal_edges) rather than on generational card scanning, which contradicts the architecture description (and the fix history in bug.html, which treats card-barrier coverage as the safety mechanism). That is not memory-unsafe today because Arc strong counts keep young cells alive, but it means (a) minor GC is O(live young objects + their strong counts), not O(dirty cards), (b) the card barrier is dead weight except for telemetry, and (c) any future optimisation that removes the strong-count root calculation will silently collect live objects. Either implement real card scanning or document the card table as telemetry and remove the \"barrier required for safety\" invariant."
+ },
+ {
+  "id": "GC-02",
+  "title": "SATB pre-write barrier records at most 8 child cell ids per value",
+  "sev": "Low",
+  "checked": false,
+  "Description": "satb_pre_write_barrier collects child ids into a fixed [usize; 8] array and stops once n == 8 (if n < 8 { ids[n] = cid; n += 1; }), silently discarding the remaining children of containers with more than 8 elements.",
+  "Location": "src/value/gc.rs:1174\u20131190 \u2014 satb_pre_write_barrier",
+  "Why it matters": "When SATB is armed (concurrent/incremental full collection), overwriting a slot in a large list/map must preserve all old child references that concurrent marking might not have visited yet; truncating at 8 can drop references to children at index \u2265 8 and lead to premature reclamation during a concurrent cycle. Use a growable buffer or per-container card marking instead of a fixed 8-entry stack array."
+ },
+ {
+  "id": "GC-03",
+  "title": "Barrier coverage depends on every container mutation path remembering to call it \u2014 no systematic guard",
+  "sev": "Low",
+  "checked": false,
+  "Description": "Write barriers are invoked manually at individual mutation sites (e.g. seq.rs lines 539, 544, 581, 586, 810, 839, 852, 3995, 4033, 4081 and equivalents in mod.rs/misc.rs). The existing ledger (bug.html) records one such omission that was found only after the fact (VM list.push / VecData::try_push_item).",
+  "Location": "src/value/collections/seq.rs \u00b7 src/value/collections/mod.rs \u00b7 src/value/collections/misc.rs",
+  "Why it matters": "This class of bug (a missed barrier) is invisible in tests until GC timing changes. Add a debug-mode assertion in the container setters (or a central \"store child\" helper used by all containers) so a missing barrier is caught deterministically, and a test that mutates every container kind under a forced minor GC."
+ },
+ {
+  "id": "GC-04",
+  "title": "GC trigger counters use relaxed atomics, making collection timing racy across threads",
+  "sev": "Low",
+  "checked": false,
+  "Description": "ALLOCS, MINOR_NEXT_GC and related counters are updated with Ordering::Relaxed; in multi-threaded execution (spawn) multiple workers can observe different values and race to trigger or skip a minor collection.",
+  "Location": "src/value/gc.rs \u2014 allocation counters and collect_minor trigger path",
+  "Why it matters": "Not memory-unsafe (the STW/collect lock serialises actual collection), but it makes memory high-water marks nondeterministic and can cause collection storms or missed thresholds under load. Document the intentional relaxation or use AcqRel with a single owner for the trigger decision."
+ },
+ {
+  "id": "INT-01",
+  "title": "Tree-walk oracle disagrees with the VM on mixed int/float comparisons",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "The interpreter's eval_binary compares Int with Float via as f64 (interpreter/mod.rs:1907\u20131909); equality uses the exact helper. The same imprecision exists in the VM (VM-05), so the two tiers agree with each other on the wrong answer, which means differential tests between interpreter and VM cannot detect it.",
+  "Location": "src/interpreter/mod.rs:1759+ (eval_binary), specifically 1907\u20131909",
+  "Why it matters": "The interpreter is the reference implementation for the language semantics; a reference implementation that itself violates the spec (exact numeric ordering) cannot be used to validate the optimiser/JIT. Fix the shared helper and add a property test over random 64-bit ints and doubles asserting trichotomy and consistency with ==."
+ },
+ {
+  "id": "INT-02",
+  "title": "Mixed arithmetic silently produces NaN/Infinity floats",
+  "sev": "Low",
+  "checked": false,
+  "Description": "Integer arithmetic is checked and errors on overflow, but as soon as one operand is a float the result is an unchecked f64: division by zero yields Infinity/NaN, and Inf - Inf/0.0/0.0 yield NaN, with no diagnostic or opt-in strictness.",
+  "Location": "src/interpreter/mod.rs:1766\u20131859 \u00b7 src/vm/mod.rs \u2014 vm_eval_binary",
+  "Why it matters": "The language's stated model treats overflow as an error; the jump from \"error on int overflow\" to \"silent NaN propagates through comparisons and JSON output\" is a design inconsistency worth documenting explicitly (or gating behind a strict-float mode). Note that JSON serialisation already rejects non-finite floats (write_json_float), so a NaN can crash a later serialisation step far from its origin."
+ },
+ {
+  "id": "SEC-01",
+  "title": "Network capability bypass: tcp_listen_opts, http_respond_json, __http_serve_reactor, __http_text, __http_json are not in Capability::Network",
+  "sev": "High",
+  "checked": true,
+  "Description": "All five are registered in net.rs::native_defs() (lines 275, 328\u2013331) and callable from scripts, but Capability::Network.natives() (embed.rs:178\u2013242) lists only tcp_listen, http_fetch, etc. capability_stub (stdlib/mod.rs:7783\u20137804) decides denial strictly by membership in that list, so under --sandbox, --untrusted, security.deny_network = true, or an embedding host's Engine::deny(Capability::Network), a script can still: let l = tcp_listen_opts(\"0.0.0.0:8080\", map(\"reuse_port\", true)); // binds a socket __http_serve_reactor(l, handler); // serves HTTP http_respond_json(conn, 200, map(\"a\", 1)); // writes responses None of these five functions perform their own capability check; they rely entirely on being replaced by sandbox_net_stub, which never happens for them.",
+  "Location": "src/embed.rs:178\u2013242 (Capability::Network::natives) \u00b7 src/stdlib/net.rs:275, 328\u2013331, 1078 (n_tcp_listen_opts), 5933 (n_http_respond_json), 6021\u20136040 \u00b7 src/stdlib/mod.rs:7783\u20137804 (capability_stub)",
+  "Why it matters": "This defeats the primary network-isolation guarantee for sandboxed and embedded scripts \u2014 the exact use case --sandbox exists for. A malicious script can bind a listening socket, accept connections, and exfiltrate or serve data over HTTP despite deny_network. Fix immediately by adding the five names to Capability::Network (or better, deriving the capability lists from the registry \u2014 see SEM-04), and add a test that iterates every name in native_defs() and asserts it is covered by at least one capability group."
+ },
+ {
+  "id": "SEC-02",
+  "title": "Process/filesystem capability lists miss path-bearing and process-spawning natives",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "The guarded-native table (fs_policy::guarded) wraps proc_spawn for cwd validation but not the other process entry points (spawn_process, exec_capture, exec_shell, run_payload), and the capability lists in embed.rs are hand-maintained. Handle-based I/O (file_read/file_write/file_seek) and fs_watch_poll are likewise not policy-checked (they operate on an already-open handle, which is reasonable, but this assumption is undocumented).",
+  "Location": "src/stdlib/fs_policy.rs \u2014 guarded_fs/guarded_data tables \u00b7 src/embed.rs \u2014 Capability::Process::natives() \u00b7 src/stdlib/proc.rs",
+  "Why it matters": "Any native that accepts a filesystem path or launches a process must go through guarded_fs/check_path; if spawn_process/exec_capture/exec_shell accept a program path or working directory without the guard, security.basedir is bypassed for process execution (and a spawned child is outside the path policy entirely). Verify each of these against the guarded table and wrap them consistently."
+ },
+ {
+  "id": "SEC-03",
+  "title": "Sandbox decision is a process-global OnceLock \u2014 mixed trusted/untrusted engines in one process are impossible",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "resolve_builtin_native chooses between NORMAL_NATIVE_MAP and SANDBOX_NATIVE_MAP from the global sandbox_armed() flag at first lookup and caches the chosen map forever (stdlib/mod.rs:716\u2013730). arm_sandbox() sets a process-wide AtomicBool; once a native has been resolved in non-sandbox mode, later arming (or any second engine with different policy in the same process) keeps using the cached normal map.",
+  "Location": "src/stdlib/mod.rs:706\u2013730 (NORMAL_NATIVE_MAP, SANDBOX_NATIVE_MAP, resolve_builtin_native) \u00b7 arm_sandbox/sandbox_armed",
+  "Why it matters": "Embedding hosts (and tools such as the LSP, control panel, or test harnesses) legitimately run trusted and untrusted scripts in the same process; a single global flag means the second engine inherits the first engine's capability map \u2014 either over-permissive (sandbox escape) or over-restrictive (trusted script broken). Policy must be per-engine (or per-native-map) rather than a process-global one-shot decision. At minimum, arming after any native resolution must fail loudly."
+ },
+ {
+  "id": "SEC-04",
+  "title": "fs_policy is baked into a OnceLock, so config_reload cannot change path/network policy",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "The policy snapshot (security.basedir, disable_*, deny_*, disabled modules) is stored in a OnceLock and initialised once per process. config_set correctly rejects frozen keys, but config_reload re-reads the INI file and silently has no effect on the already-baked filesystem/network policy.",
+  "Location": "src/stdlib/fs_policy.rs \u2014 Policy, policy() (OnceLock) \u00b7 src/stdlib/mod.rs \u2014 n_config_reload, n_config_set",
+  "Why it matters": "Operators who edit spid3r.ini to tighten security.basedir or deny a module and then call config_reload() (or restart-free control panel reload) will believe the new restriction is in force while the old policy remains active. Either make the policy reloadable under a lock (with a clear \"cannot loosen once armed\" rule) or have config_reload report which keys were ignored because they are startup-only."
+ },
+ {
+  "id": "SEC-05",
+  "title": "Transmuted function-pointer hook (KEYRING_VERIFY_HOOK) is an unverified unsafe ABI boundary",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "verify_ed25519_with_os_hook stores an OS-provided verification hook via a transmuted function pointer and calls it through the transmuted signature. The safety of the call depends on the hook having exactly the expected Rust ABI signature; nothing at the boundary enforces that.",
+  "Location": "src/lib.rs \u2014 verify_ed25519_with_os_hook, KEYRING_VERIFY_HOOK",
+  "Why it matters": "A mismatch in parameter types or calling convention between the installed hook and the transmuted call is undefined behaviour, not a caught error \u2014 and this is on the signature-verification path used for YamOS/PAL keyring integration. Prefer a properly typed extern \"C\" function-pointer type with a versioned struct, or a safe trait object registered through a typed API; document the required ABI in the hook's public contract."
+ },
+ {
+  "id": "SEC-06",
+  "title": "arm_sandbox/sandbox_armed use Relaxed ordering and are not monotonic",
+  "sev": "Low",
+  "checked": false,
+  "Description": "The sandbox flag is a plain AtomicBool read/written with Ordering::Relaxed; there is no release/acquire pairing to guarantee that policy setup performed before arming is visible to worker threads that read the flag, and nothing prevents the flag from being cleared again (if an API exposes it).",
+  "Location": "src/stdlib/mod.rs \u2014 arm_sandbox, sandbox_armed",
+  "Why it matters": "In a multi-threaded run (spawn), a worker could in theory observe false after the main thread armed the sandbox, resolving the non-sandbox native map. Use Release/Acquire (or a OnceLock for the armed state) and make arming one-way."
+ },
+ {
+  "id": "SEC-07",
+  "title": "SECURITY.md guarantees overstate what the code enforces",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "The security document states hard guarantees (all config keys audited, capability boundaries enforced by Engine::deny, decompression ratio guard, strict bool casts, constant-time compare, etc.) without qualifying the gaps found here: capability lists omit five network natives (SEC-01), Argon2 has no budget/wall polling (LIB-02), http_serve_static follows symlinks (FS-01), the card table is telemetry-only (GC-01), and the policy is baked once so reload cannot tighten it (SEC-04).",
+  "Location": "SECURITY.md vs src/embed.rs, src/stdlib/mod.rs, src/stdlib/argon2.rs, stdlib/http.matrix, src/value/gc.rs, src/stdlib/fs_policy.rs",
+  "Why it matters": "A security document is itself a control: auditors and downstream users rely on it to decide what threats are mitigated. Overstated guarantees cause users to deploy the runtime in threat models it does not cover. Re-audit the document against the code after fixing the High/Medium items, and tie each claim to a test or a code reference."
+ },
+ {
+  "id": "SEC-08",
+  "title": "security.disable_natives is an exact-match denylist with no wildcard or group syntax",
+  "sev": "Low",
+  "checked": false,
+  "Description": "Disabled natives are matched by exact name; there is no way to disable a family (e.g. all http_* or all __http_*) without enumerating every name, and no error if a configured name does not exist (typos fail open silently).",
+  "Location": "src/stdlib/mod.rs:686\u2013692 (disabled-native loop) \u00b7 src/config/schema.rs (security.disable_natives)",
+  "Why it matters": "Operators who try to lock down a category can miss a newly added native (as happened with the five network natives in SEC-01). Validate configured names at startup and warn on unknown entries; consider supporting prefix patterns."
+ },
+ {
+  "id": "FS-01",
+  "title": "http_serve_static follows symlinks out of the served root (arbitrary file read)",
+  "sev": "High",
+  "checked": true,
+  "Description": "http_serve_static(root_dir, req_path, req_headers) (stdlib/http.matrix:123+) sanitises the URL path lexically (rejects \\, NUL, :, skips ., rejects ..), then builds full = base + \"/\" + clean.join(\"/\") and checks is_file(full) (line 162) before opening file_open(full, \"rb\") (line 227). Neither step canonicalises full or verifies that the resolved path stays under root_dir. A symlink placed inside the web root (e.g. public/leak -> /etc/passwd, or a symlinked directory) is followed by is_file/file_open and its target is served with a 200.",
+  "Location": "stdlib/http.matrix:123\u2013240 (http_serve_static; is_file at 162, file_open at 227)",
+  "Why it matters": "Directory traversal is blocked lexically, but symlink traversal is the standard bypass and yields full arbitrary-file read on the server (including credentials, .env, SSH keys, spid3r.ini). The GUI's serve_file in src/gui/window.rs already does this correctly (canonicalize + starts_with(root)) \u2014 the stdlib server should do the same: canonicalise the root once at startup and canonicalise the candidate before comparing, rejecting symlinks that escape. Note that under a configured security.basedir the native file_open guard may narrow the impact, but the default (no basedir) leaves it fully open, and the stdlib should not rely on that."
+ },
+ {
+  "id": "FS-02",
+  "title": "Path policy is check-then-open (TOCTOU) and fails open for non-canonicalisable paths in some flows",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "fs_policy::check_path resolves the candidate path (including symlink handling, with dangling symlinks failing closed) and compares components against basedir, after which the native opens the path by name. Between the check and the open, a symlink can be swapped to point outside the basedir. The resolved comparison is also done on a canonical form while the subsequent open re-traverses the original path.",
+  "Location": "src/stdlib/fs_policy.rs \u2014 check_path, resolve_for_compare, inside \u00b7 src/stdlib/file.rs (file_open, fs_watch)",
+  "Why it matters": "On a shared or attacker-writable directory, a racing process can swap a checked in-root file for a symlink to /etc/shadow between check and open. Where the OS supports it, open first and verify the opened handle (Linux openat2/RESOLVE_BENEATH, or fstat+/proc/self/fd re-check) rather than path-checking then opening. At minimum, document the residual TOCTOU risk in SECURITY.md."
+ },
+ {
+  "id": "FS-03",
+  "title": "security.basedir is an in-process path filter, not OS-level confinement",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "The sandbox/basedir policy is enforced by checking arguments to a subset of natives in the current process. Any spawned child process (proc_spawn and friends), native library loaded via FFI/SQLite dlopen, or syscall reachable through them runs with the host process's full filesystem/network rights. --sandbox also does not install OS sandboxing (seccomp/AppContainer/seatbelt) \u2014 it only stubs native entry points.",
+  "Location": "src/stdlib/fs_policy.rs \u00b7 src/stdlib/proc.rs \u00b7 src/stdlib/db.rs (load_sqlite dlopen) \u00b7 src/cli.rs (--sandbox)",
+  "Why it matters": "Users reading \"sandbox\" may assume confinement against a determined attacker; in reality a script that can spawn a process or load a library escapes the path filter entirely. Either rename/document this clearly as a capability filter (the code comments do call it a capability filter) and ensure process-spawning natives are always denied under --sandbox, or add OS-level confinement for untrusted execution."
+ },
+ {
+  "id": "FS-04",
+  "title": "SPID3R_PATH search-path shadowing of shipped stdlib modules",
+  "sev": "Low",
+  "checked": false,
+  "Description": "Module resolution walks importer dir, SPID3R_PATH, ./stdlib, the shipped stdlib, vendor and embedded modules in order. In non-sandboxed mode a directory earlier in that list (notably SPID3R_PATH or a project-local stdlib/) can provide a file with the same name as a shipped stdlib module and shadow it.",
+  "Location": "src/modules/resolve.rs \u2014 resolve_module search order \u00b7 src/modules/mod.rs \u2014 check_import_path",
+  "Why it matters": "Shadowing http.matrix or web.matrix by dropping a same-named file in the project directory is a classic supply-chain trick when a project is opened and run; at minimum log/print the resolved path for stdlib-named imports, and prefer the shipped stdlib for its own module names unless the import is relative."
+ },
+ {
+  "id": "NET-01",
+  "title": "http_fetch with out_file streams to disk with no body-size cap (disk-exhaustion DoS)",
+  "sev": "High",
+  "checked": true,
+  "Description": "The in-memory response path enforces max_body_bytes() (default 8 MiB) in read_exact_body_with_deadline and read_chunked_ext_with_deadline. When out_file is set, the body is streamed through stream_exact_to_writer (net.rs:3925) or stream_chunked_to_writer (net.rs:3988) straight to the file with no byte counter and no limit at all. Related: read_to_eof_with_deadline (net.rs:3834) checks body.len() > cap only before each read, so the in-memory path can overshoot the cap by one read chunk (up to 8 KiB).",
+  "Location": "src/stdlib/net.rs:3834 (read_to_eof_with_deadline), 3925 (stream_exact_to_writer), 3988 (stream_chunked_to_writer) \u00b7 opts parsing in parse_http_fetch_opts / fetch_once_ext",
+  "Why it matters": "A malicious or compromised server (or a redirect to one \u2014 redirects are followed by default) can answer with a Content-Length of terabytes or an endless chunked stream and fill the host disk before the fetch returns, completely bypassing net.max_body. Enforce the same cap (or an explicit opt-in max_download_bytes) inside the streaming writers, count bytes written, abort and remove the partial file on limit exceeded, and also enforce a wall-clock deadline over the whole transfer."
+ },
+ {
+  "id": "NET-02",
+  "title": "tls_upgrade loses the connection handle when the TLS handshake or connector setup fails",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "n_tls_upgrade (net.rs:1631) removes the plain handle from the connection table, clones the TCP stream, drops the original connection, then builds the TLS connector and performs the handshake. Error paths after the removal (e.g. build_tls_connector returning an error for a bad ca_cert/insecure_skip_verify combination, or a handshake failure) return err(e) while the original handle is already gone from the table.",
+  "Location": "src/stdlib/net.rs:1631+ \u2014 n_tls_upgrade (plus feature-gated stubs at 1707/1716)",
+  "Why it matters": "The caller still holds a numeric handle that can never be closed or queried again (leak in the handle table's ID space and in the socket if the clone is retained), and in a server upgrading many connections on transient handshake failures this accumulates leaked fds. Validate/build the connector before removing the plain handle, and on handshake failure either restore the handle or explicitly close it."
+ },
+ {
+  "id": "NET-03",
+  "title": "WebSocket frame parser does not enforce RFC 6455 masking, control-frame, or RSV rules",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "read_ws_frame (net.rs:3179\u20133221) reads fin, opcode, masked, length and payload, and masks only when the peer set the mask bit. It never rejects: (a) unmasked client\u2192server frames on a server-accepted connection (RFC 6455 \u00a75.1), (b) masked server\u2192client frames on a client connection, (c) control frames (opcodes 8/9/10) with payload > 125 bytes or FIN=0 (\u00a75.5), (d) non-zero RSV1\u2013RSV3 bits without a negotiated extension, (e) non-minimal length encodings. ws_accept likewise does not verify the request method is GET, the Connection: Upgrade/Upgrade: websocket headers are present, or Sec-WebSocket-Version: 13.",
+  "Location": "src/stdlib/net.rs:3179\u20133221 (read_ws_frame) \u00b7 n_ws_accept \u00b7 n_ws_connect",
+  "Why it matters": "Accepting unmasked client frames lets a malicious client smuggle frames through intermediaries that assume masking, and is the classic WebSocket cache-poisoning/proxy-desync primitive; accepting fragmented or oversized control frames and non-zero RSV bits causes interoperability failures and can desynchronise the frame stream. Masking enforcement should be role-aware (server requires masked; client rejects masked), control frames must be \u2264125 bytes with FIN=1, and RSV bits must be zero absent an extension."
+ },
+ {
+  "id": "NET-04",
+  "title": "ws_recv: unbounded fragmented-message reassembly, silent reset on mid-fragment data opcode, lossy UTF-8",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "In n_ws_recv (net.rs:3297\u20133346): continuation frames append via message.extend_from_slice(&payload) (line 3317) with no cap on the assembled message \u2014 each frame is capped at 8 MiB (DEFAULT_BODY_BYTES) but any number of continuation frames may follow, so a peer can grow the message to arbitrary size. A data frame (opcode 1/2) arriving while a fragmented message is in progress silently replaces message (line 3311) instead of being a protocol error. Text frames are decoded with String::from_utf8_lossy (line 3341), silently replacing invalid UTF-8 with U+FFFD instead of failing the connection with close code 1007. The close acknowledgement (line 3331) sends an empty close frame rather than echoing the peer's status code.",
+  "Location": "src/stdlib/net.rs:3297\u20133346 \u2014 n_ws_recv (reassembly at 3317, UTF-8 at 3341)",
+  "Why it matters": "An unauthenticated peer can exhaust server memory with a stream of small continuation frames \u2014 the per-frame limit gives a false sense of protection. Interleaving a new data frame mid-fragment is required to be an error (\u00a75.4), and lossy UTF-8 means the application receives corrupted text instead of knowing the peer violated the protocol. Track an explicit fragmented-message state machine and enforce a total-message cap (configurable, default \u2264 the frame cap)."
+ },
+ {
+  "id": "NET-05",
+  "title": "IPv6 literal authority handling in the HTTP client is wrong for bracketed hosts with ports",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "In fetch_once_ext, the authority is split with rsplit_once(':') and the host is derived with a fallback that keeps the whole authority when the left part contains ']' (to protect [::1]). For a bracketed IPv6 literal with a port, e.g. http://[::1]:8080/, rsplit_once(':') yields h = \"[::1]\", which contains ']', so the fallback returns the entire \"[::1]:8080\" as the host instead of \"::1\"; the port-detection branch (authority.contains(':') && !authority.ends_with(']')) also mis-handles [::1]:8080 when defaulting the port.",
+  "Location": "src/stdlib/net.rs \u2014 fetch_once_ext (authority/host parsing) \u00b7 same pattern in tls_connect default-host derivation",
+  "Why it matters": "Connections to IPv6 literals with non-default ports either fail (invalid host passed to DNS/SNI) or send the wrong Host header / SNI ([::1]:8080 instead of [::1]), and the default-port logic can append a second port. Parse the authority with proper bracket awareness (if authority.starts_with('[') { find ']' }) and share one helper between the fetch and TLS paths."
+ },
+ {
+  "id": "NET-06",
+  "title": "HTTP/1.1 request reading has no per-read deadline re-check and duplicate Transfer-Encoding is not rejected",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "n_http_read_request/read_request_with_buf read the body in a loop calling stream.read(&mut chunk) without re-evaluating the deadline, relying solely on the socket read timeout; a slow-drip client that sends one byte just inside each timeout keeps the request alive indefinitely (slowloris) and occupies a worker. In the reactor, parse_one_http_request rejects duplicate Content-Length but does not reject duplicate Transfer-Encoding headers, and determines chunked framing from a substring check on the joined value.",
+  "Location": "src/stdlib/net.rs \u2014 read_request_with_buf (body loop), http_reactor::parse_one_http_request, parse_chunked_nonblock",
+  "Why it matters": "Slow-drip bodies are a standard resource-exhaustion vector against any hand-written HTTP server; a deadline must cover the whole request (head + body), not each individual read. Duplicate/ambiguous Transfer-Encoding is a request-smuggling primitive when a front proxy and the backend disagree \u2014 reject any second TE header and any non-chunked final coding."
+ },
+ {
+  "id": "NET-07",
+  "title": "ws_connect has no connect timeout; ws_accept has no read deadline",
+  "sev": "Low",
+  "checked": false,
+  "Description": "ws_connect calls TcpStream::connect(&host_port) with no timeout (blocking for the OS connect timeout, minutes on a black-holed address); ws_accept reads the handshake head without a deadline (head size is capped by MAX_HEAD_BYTES, but the peer can send one byte per minute).",
+  "Location": "src/stdlib/net.rs \u2014 n_ws_connect, n_ws_accept (read_head_conn)",
+  "Why it matters": "Unlike tls_connect/tcp_connect which use connect_with_timeout, the WebSocket entry points can hang a worker indefinitely; a handful of slow handshakes exhausts the worker pool. Use the same timeout helpers as the TCP/TLS paths and make the timeout configurable."
+ },
+ {
+  "id": "NET-08",
+  "title": "http_write_response_chunk accepts writes after the terminating chunk",
+  "sev": "Low",
+  "checked": false,
+  "Description": "The chunk writer emits 0\\r\\n\\r\\n for an empty chunk but keeps no per-connection state, so a caller that writes after the terminator produces trailing bytes on the connection (response splitting on keep-alive or corrupting the next response); there is also no per-chunk size cap.",
+  "Location": "src/stdlib/net.rs \u2014 n_http_write_response_chunk",
+  "Why it matters": "Malformed framing breaks keep-alive clients and can be abused for desync. Track \"headers sent / terminated\" per connection handle and return an error on writes after termination."
+ },
+ {
+  "id": "NET-09",
+  "title": "Database TLS (postgres/mysql) uses system roots only; sslmode=prefer allows an active downgrade to cleartext",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "postgres.rs and mysql.rs build TLS with native_tls::TlsConnector::new() \u2014 no option for a custom CA, client certificate, or hostname override (unlike the HTTP/TLS natives which accept ca_cert/client_pkcs12). With sslmode=prefer (or the driver default if it is prefer), a server answering N to the SSLRequest causes the connection to continue in plaintext, sending the cleartext password (MySQL) or SCRAM exchange (Postgres) over the wire; an active MITM can force this downgrade.",
+  "Location": "src/stdlib/postgres.rs (TLS connector + sslmode handling) \u00b7 src/stdlib/mysql.rs (TLS connector + sslmode handling)",
+  "Why it matters": "Credentials and query data can be intercepted or the session hijacked by a network attacker who strips TLS. Default to require (or verify-full) when a password is supplied, warn loudly on prefer/disable, and expose CA/client-cert options matching the HTTP TLS API so private CAs do not push users toward disabling verification."
+ },
+ {
+  "id": "NET-10",
+  "title": "tcp_listen_opts sets SO_REUSEPORT unconditionally",
+  "sev": "Low",
+  "checked": false,
+  "Description": "n_tcp_listen_opts (net.rs:1078) applies SO_REUSEPORT whenever requested by opts (and per the module comment, binds with it); HttpServer.bind in http.matrix passes reuse_port when configured. On Linux/macOS SO_REUSEPORT allows another process with the same effective UID to bind the same port and receive a share of connections; on some BSDs it historically allowed hijacking by other users.",
+  "Location": "src/stdlib/net.rs:1078\u20131160 \u2014 n_tcp_listen_opts",
+  "Why it matters": "Enabling SO_REUSEPORT by default weakens port ownership for local multi-user hosts and makes load-balanced restarts silently share traffic with a stale or malicious listener. Keep it opt-in (as the opts map suggests) and document the security trade-off next to the option."
+ },
+ {
+  "id": "NET-11",
+  "title": "Reactor read-buffer cap not applied uniformly across read paths",
+  "sev": "Low",
+  "checked": false,
+  "Description": "The HTTP reactor caps its per-connection read buffer at opts.max_body_bytes + MAX_HEAD_BYTES + 1024 on the body-accumulation paths (around net.rs:8811 and 9245), but the early accept/head-reading loop (\u2248 lines 8590\u20138660) appends into the same rb buffer without an equivalent check in the reviewed code. (Confirm against the exact loop before fixing; the concern is a connection that sends a huge header block or pipelined data before the first request is parsed.)",
+  "Location": "src/stdlib/net.rs \u2014 http_reactor accept/head loop (\u22488590\u20138660) vs body loops (\u22488811, 9245)",
+  "Why it matters": "An unbounded per-connection buffer is a cheap memory-exhaustion vector against the reactor (which, unlike the threaded path, has no per-connection worker to blame). Centralise the buffer-append with a cap so every read site shares the same limit."
+ },
+ {
+  "id": "LIB-01",
+  "title": "Base64/base32 decoders accept non-canonical padding and trailing bits",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "base64_decode_str (stdlib/mod.rs:3822\u20133863) strips all trailing = via trim_end_matches('=') and never checks the count against core.len() % 4, so \"AA===\" and \"AAAA====\" are accepted; it also never verifies that the unused low bits of the final quantum are zero, so \"AB==\" decodes to the same byte as \"AA==\". n_base32_decode (stdlib/mod.rs:4013) breaks at the first = without verifying that the remaining characters are = or that the padding count matches the data length.",
+  "Location": "src/stdlib/mod.rs:3822\u20133863 (base64_decode_str, used by n_base64_decode at 3891 and by web.matrix's b64url_decode_str) \u00b7 src/stdlib/mod.rs:4013 (n_base32_decode)",
+  "Why it matters": "Non-injective decoding creates token/signature malleability: the same decoded bytes have many valid encodings, so any equality check on the encoded form (cache keys, replay caches, comparing a signature string) can be bypassed, and lenient decoders are a classic source of JWT/CSRF-token confusion. Enforce canonical padding (exactly 0/1/2 = for the data length, no = when length % 4 == 0) and reject non-zero trailing bits, at least for a strict variant used by jwt_verify/session code."
+ },
+ {
+  "id": "LIB-02",
+  "title": "Argon2 ignores its documented 8th argument and never polls the budget/wall clock",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "n_argon2 (argon2.rs:419\u2013515) advertises \"6 to 8 arguments (password, salt, passes, memory_kib, lanes, variant, out_len=32, mode=id)\" but only reads args 0\u20136; args[7] is accepted and silently ignored. Inside argon2() there is no call to the budget/wall-clock check (no active_wall_message() in argon2.rs), so up to MAX_MEMORY_KIB (1 GiB) and unbounded passes (validated only as > 0 and \u2264 u32::MAX) can run without the --budget/wall limit ever aborting. Compare bcrypt, which polls every 256 iterations, and scrypt, which charges budget bytes.",
+  "Location": "src/stdlib/argon2.rs:232\u2013414 (argon2 core loop), 419\u2013515 (n_argon2); error text at line 421 documents the ignored arg",
+  "Why it matters": "A script (or a server handling a user-supplied hash parameter) can pin a CPU core for hours and allocate 1 GiB despite a configured budget, and the ignored mode argument means callers who pass mode=\"id\" as documented get whichever variant args[5] selected \u2014 a silent parameter-contract bug. Remove or implement the 8th argument, cap passes to a sane maximum, and poll the wall clock / budget inside the pass loop."
+ },
+ {
+  "id": "LIB-03",
+  "title": "Datetime accepts impossible dates (Feb 31) and can overflow in civil_from_days",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "datetime_from_parts (datetime.rs:89+) validates month 1\u201312 and day 1\u201331 independently and never checks the day against the month's length, so datetime(2024, 2, 31) is accepted and silently normalised to 2024-03-02 by days_from_civil; second = 60 (leap second) is also accepted and carried into the next minute. Separately, civil_from_days (datetime.rs:11) computes z + 719468 on an i64 derived from the input epoch seconds; with the full i64 epoch range (e.g. datetime_parts(i64::MAX)) that addition overflows and panics under overflow-checks = true.",
+  "Location": "src/stdlib/datetime.rs:11 (civil_from_days), 89+ (datetime_from_parts)",
+  "Why it matters": "Silent date normalisation produces wrong timestamps and round-trip surprises (formatting the value back gives a different date than the caller passed); the i64 overflow is a reachable panic from a plain native call with an extreme integer. Validate day-of-month against the month/leap-year table (rejecting or explicitly documenting leap seconds), and use checked arithmetic or a clamped epoch range in civil_from_days."
+ },
+ {
+  "id": "LIB-04",
+  "title": "fft/ifft: unchecked power-of-two loop and no budget charge",
+  "sev": "Low",
+  "checked": false,
+  "Description": "next_pow2 (signal.rs:11) doubles p until p >= n; for lengths above the highest representable power of two it can overflow (p <<= 1 wraps to 0 in release, looping forever) instead of erroring. n_fft/n_ifft (signal.rs:124+) perform an O(n log n) transform with large temporary allocations and charge neither the memory budget nor the wall clock.",
+  "Location": "src/stdlib/signal.rs:11 (next_pow2), 124+ (n_fft/n_ifft)",
+  "Why it matters": "Input lists are already memory-bounded, but the transform allocates several n-sized float vectors on top of the input without charging the budget, so a budgeted script can exceed its memory ceiling, and an extreme length turns next_pow2 into an infinite loop. Bound n (e.g. \u2264 2^24) with an explicit error and charge budget for the working set."
+ },
+ {
+  "id": "LIB-05",
+  "title": "kdf::pbkdf2 allocates Vec::with_capacity(dklen) without a cap",
+  "sev": "Low",
+  "checked": false,
+  "Description": "The library-level pbkdf2 in kdf.rs sizes its output vector directly from the caller-supplied dklen with no upper bound; only scrypt_hex caps dklen at 1 MiB.",
+  "Location": "src/stdlib/kdf.rs \u2014 pbkdf2 (unbounded dklen) vs scrypt_hex (capped at 1 MiB)",
+  "Why it matters": "Today the pbkdf2_sha256 native returns a fixed 32-byte key so the path may not be reachable from scripts, but as a public library function used by future natives it is one careless signature away from an allocation-abort DoS (dklen = usize::MAX aborts the allocator, which cannot be caught). Add the same cap as scrypt_hex and a comment."
+ },
+ {
+  "id": "LIB-06",
+  "title": "random_int is a non-cryptographic PRNG in a stdlib that ships CSPRNG helpers",
+  "sev": "Low",
+  "checked": false,
+  "Description": "n_random_int (stdlib/mod.rs:4525) draws from the language's general-purpose PRNG rather than entropy::fill_random; the name and signature give no indication that it must not be used for tokens, session IDs, salts, or nonces.",
+  "Location": "src/stdlib/mod.rs:4525 \u2014 n_random_int \u00b7 src/stdlib/entropy.rs (fill_random)",
+  "Why it matters": "Predictable randomness is a recurring root cause of token forgery in user applications. Either document prominently that random_int is not for security use and add a secure_random_int/random_bytes builtin backed by entropy, or make random_int CSPRNG-backed."
+ },
+ {
+  "id": "LIB-07",
+  "title": "Regex: reversed ranges silently normalised; match/find and captures use different match-selection strategies",
+  "sev": "Low",
+  "checked": false,
+  "Description": "parse_class accepts [z-a] by ordering the endpoints with min/max instead of reporting an error, hiding a typo as a valid range. The Thompson-NFA search keeps the leftmost-longest match via a visited set, while the PikeVM captures follows leftmost-first alternation preference; for patterns with alternations (e.g. a|ab) the match chosen by regex_match/regex_find can differ from the one regex_captures reports.",
+  "Location": "src/stdlib/regex.rs \u2014 parse_class, search, captures, regex_match/regex_find/regex_replace",
+  "Why it matters": "Different APIs returning different matches for the same pattern/input is a subtle correctness trap (e.g. validating with match but extracting with captures). Pick one semantics (leftmost-first is the common expectation) and use the same engine for all entry points; reject reversed ranges."
+ },
+ {
+  "id": "FMT-01",
+  "title": "Encoders charge the memory budget only after building the full output",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "msgpack_encode/cbor_encode/pb_encode (and JSON serialisation) build the entire encoded Vec<u8> first and then call charge_active_budget_bytes(out.len()). The allocation happens outside any tracked/budgeted path, and the rejection comes only after the memory has already been consumed (and then freed).",
+  "Location": "src/stdlib/serialize.rs \u2014 msgpack_encode, cbor_encode, n_pb_encode \u00b7 src/stdlib/mod.rs \u2014 JSON writer (write_json)",
+  "Why it matters": "A budgeted/untrusted script can serialise a structure far larger than its memory budget: the encoder allocates the whole output (possibly hundreds of MiB) before the budget check fires, and on the failure path the allocation is simply dropped rather than prevented. Enforce the budget incrementally as output grows (reserve-check-append), or pre-compute the encoded size against the remaining budget."
+ },
+ {
+  "id": "FMT-02",
+  "title": "MessagePack/CBOR/Protobuf decoders silently lose type information",
+  "sev": "Low",
+  "checked": false,
+  "Description": "In serialize.rs: mp_key maps non-string/int/bool map keys (float, bytes, list, map) to MapKey::Null, so distinct keys collide and round-tripping changes the document; MessagePack 0xd3 (int64) decodes as r.u64be()? as i64 without the range check that 0xcf (uint64) performs, wrapping values > i64::MAX to negative; CBOR undefined (0xf7) becomes null and major type 6 (tags) is unsupported; pb_read_varint shifts the 10th byte by 63 and silently truncates, and n_pb_decode wraps unsigned varints into i64.",
+  "Location": "src/stdlib/serialize.rs:240 (mp_key), msgpack int64 decode, CBOR simple/tag handling, pb_read_varint, n_pb_decode (794)",
+  "Why it matters": "These are data-integrity issues for a serialization layer: values change silently on decode (uint64 \u2192 negative, distinct keys \u2192 same key, undefined \u2192 null), which is worst kind of bug for wire formats and for anything hashed/signed after decoding. Reject unsupported key types and out-of-range integers with explicit errors, or preserve them (e.g. represent uint64 keys/values distinctly)."
+ },
+ {
+  "id": "FMT-03",
+  "title": "Protobuf encoder allows field number 0 and unchecked field-number shifting",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "n_pb_encode parses field keys from map keys with s.parse::<u64>(), which accepts \"0\", while the nested pb_encode_field path requires field > 0; field numbers above 2^29-1 (the protobuf maximum) are not rejected, and pb_encode_field computes the tag as field << 3 without checking for overflow (a large u64 wraps and emits a tag for a different field/wire type).",
+  "Location": "src/stdlib/serialize.rs:583 (pb_encode_field), n_pb_encode (field key parsing), n_pb_decode (794)",
+  "Why it matters": "Field number 0 is illegal in protobuf and produces a wire message that no conformant decoder accepts; an overflowing field << 3 silently re-targets the field (and can change the wire type), corrupting the message in a way that looks valid on the wire. Validate 1 <= field <= 536_870_911 in one shared helper used by both encode paths, and use checked_shl."
+ },
+ {
+  "id": "FMT-04",
+  "title": "ZIP writer truncates entry count and offsets; ZIP reader lacks central-directory bounds checks",
+  "sev": "Low",
+  "checked": false,
+  "Description": "zip_create (compress.rs:221) casts entries.len() as u16 for the entry count (no cap and no ZIP64), and stores local-header offsets as out.len() as u32 (silent wrap above 4 GiB); the archive size fields are likewise 32-bit. zip_read (compress.rs:314) does not verify that the central-directory walk stays inside the central-directory region or that the EOCD comment length fits in the buffer, and uses loff.saturating_add(26) without first checking loff < data.len() (it relies on the later truncating reads).",
+  "Location": "src/stdlib/compress.rs:221\u2013312 (zip_create), 314+ (zip_read)",
+  "Why it matters": "Silent 16/32-bit truncation produces archives that look valid but are unreadable or contain wrong offsets once a project crosses 65,535 entries or 4 GiB. On the read side, the decompression-ratio and total-output caps are good, but malformed central-directory metadata should be rejected explicitly rather than tolerated by truncating readers. Reject archives above the 16-bit/32-bit limits (or implement ZIP64), and bounds-check every offset before arithmetic."
+ },
+ {
+  "id": "FMT-05",
+  "title": "Multipart builder injects content_type into part headers unescaped; CSV/PNG/WAV edge gaps",
+  "sev": "Low",
+  "checked": false,
+  "Description": "n_build (multipart.rs:348+) escapes the name and filename parameters but inserts ctype raw into the Content-Type header, and does not validate the boundary against CR/LF (asymmetric with the parser). In csv.rs, a \" appearing mid-field in an unquoted field switches to quote mode instead of being rejected, and type inference trims whitespace before deciding (so \" 42 \" becomes an int 42); write_csv uses non-atomic fs::write and does not check row width against the header. In media.rs, png_decode computes need = height * (1 + width * bpp) and the interlace variant ph * (1 + pw * bpp) with unchecked multiplication, and wav_decode reads chunk sizes with unchecked body + size addition (overflow possible on 32-bit targets).",
+  "Location": "src/stdlib/multipart.rs:348 (n_build) \u00b7 src/stdlib/csv.rs (parser/infer/write_csv) \u00b7 src/stdlib/media.rs (png_decode, wav_decode)",
+  "Why it matters": "Header injection through content_type lets a caller-controlled MIME string add arbitrary part headers (e.g. a second Content-Disposition or a forged boundary line) and break out of the part; the CSV and image issues are robustness/portability gaps (a malformed PNG/WAV on a 32-bit build can wrap a size computation; CSV round-trips change values). Validate header parameter values against CR/LF in n_build (same predicate as parse), use checked_mul/checked_add in the media parsers, and document or reject mid-field quotes in CSV."
+ },
+ {
+  "id": "DB-01",
+  "title": "SQL path policy is a first-token denylist and is inert unless a basedir is configured",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "policy_check_sql_with_checker (db.rs:512\u2013608) inspects only the first token of each statement for attach/vacuum/pragma; a statement preceded by EXPLAIN or a WITH prefix is not inspected at all (the guard is purely lexical). For PRAGMA, only temp_store_directory and data_store_directory are denied \u2014 other pragmas that affect file behaviour are not audited. The whole check is skipped when basedir_active(policy()) is false (db.rs:614\u2013619), so with security.deny_filesystem = false and no security.basedir, SQLite can open/attach any file the process can reach.",
+  "Location": "src/stdlib/db.rs:512\u2013608 (policy_check_sql_with_checker), 614\u2013619 (policy_check_sql_file_paths), resolve_sql_path_token, run_sql",
+  "Why it matters": "The first-token approach is fragile: any SQLite syntax that reaches ATTACH/VACUUM/PRAGMA without them being the leading token (now or after an upgrade) bypasses the path check, and the set of side-effecting pragmas is not enumerated. The tokenizer already handles comments/quotes and multi-statement splitting via prepare_v2 tail, so the check can be made structural: scan every statement for ATTACH/VACUUM INTO tokens anywhere (outside string literals), and apply the same path validation regardless of basedir when a path argument is non-:memory: under sandbox."
+ },
+ {
+  "id": "DB-02",
+  "title": "SQLite is loaded via dlopen from a configurable path with no integrity check",
+  "sev": "Low",
+  "checked": false,
+  "Description": "load_sqlite dynamically loads the SQLite shared library at runtime (path from paths.sqlite_path / platform defaults) and resolves entry points by name; there is no hash/signature verification and no check that the library is the expected one.",
+  "Location": "src/stdlib/db.rs \u2014 load_sqlite (library search order + dlopen)",
+  "Why it matters": "An attacker who can write to the configured library path (or to a directory earlier in the search order) gets code execution inside the Spid3r process. This is typical for dlopen-based bindings, but the search order and the config key should be documented as trusted-input, and the default should prefer a system-installed absolute path rather than a relative/CWD lookup."
+ },
+ {
+  "id": "DB-03",
+  "title": "PostgreSQL/MySQL TLS: no custom CA or hostname control, and prefer permits plaintext downgrade",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "Both drivers build TLS with native_tls::TlsConnector::new() \u2014 no ca_cert, client certificate, or hostname-override option (contrast build_tls_connector in net.rs). With sslmode=prefer the Postgres driver continues in plaintext when the server answers 'N' to the SSLRequest, and the MySQL driver follows the same prefer/require/disable model.",
+  "Location": "src/stdlib/postgres.rs (TLS setup, sslmode handling) \u00b7 src/stdlib/mysql.rs (TLS setup, sslmode handling)",
+  "Why it matters": "An active network attacker can force the prefer downgrade and capture the authentication exchange; and because there is no CA option, users with private CAs are pushed toward disabling verification entirely. Add CA/client-cert parameters mirroring the HTTP TLS options and default to require/verify when credentials are sent (see also NET-09, which covers the same gap from the network section)."
+ },
+ {
+  "id": "DB-04",
+  "title": "SCRAM server-nonce check accepts an unextended server nonce",
+  "sev": "Low",
+  "checked": false,
+  "Description": "The PostgreSQL SCRAM implementation validates the server-first message with server_nonce.starts_with(client_nonce); RFC 5802 requires the server nonce to be the client nonce followed by a server-generated nonce, so a server that echoes the client nonce with an empty extension (or a trivial one) passes the check.",
+  "Location": "src/stdlib/postgres.rs \u2014 SCRAM server-first verification",
+  "Why it matters": "Weakening nonce freshness reduces the replay/reflection resistance of the SCRAM exchange (though the server signature check still authenticates the server). Require server_nonce.len() > client_nonce.len() and a minimum entropy/length for the server-supplied portion."
+ },
+ {
+  "id": "MOD-01",
+  "title": "web.matrix cookie() concatenates name, value and options without validation (cookie/attribute injection)",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "public fn cookie(name, value, opts) (web.matrix:204\u2013245) builds the header as string(name) + \"=\" + string(value) and appends Path=, Max-Age=, Expires=, SameSite= directly from the opts map. There is no rejection of ;, \\r, \\n, or , in any component. While http_write_response rejects CR/LF in header values (so classic response splitting is blocked at the transport layer), semicolons pass through and let an attacker-controlled value or same_site/path option add extra cookie attributes or a second Set-Cookie directive.",
+  "Location": "stdlib/web.matrix:204\u2013245 (cookie), 464\u2013475 (with_cookies/set_cookie)",
+  "Why it matters": "Any app that reflects a user-supplied value into a cookie (e.g. a \"remember preference\" cookie) can be tricked into emitting attributes the app never intended (Domain=, Path=, SameSite=None) \u2014 a classic session-fixation/scope-escalation vector. Reject control characters and ; in name/value (or percent-encode the value), validate same_site against the four legal tokens, and validate path/expires syntax."
+ },
+ {
+  "id": "MOD-02",
+  "title": "Session middleware creates and persists a session for every cookie-less request",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "SessionManager.middleware() (session.matrix:445+) starts a new session (store.start(req, map())) whenever a request has no valid session cookie, attaches a fresh Set-Cookie, and on save persists it to a file via persist using non-atomic write_file with no locking. Session IDs are 24 random bytes hex + a 32-hex-char (128-bit) truncated HMAC signature.",
+  "Location": "stdlib/session.matrix:164 (signature), id_of, persist, 445+ (middleware)",
+  "Why it matters": "Every unauthenticated request (or bot scan) creates an in-memory session and a file on disk \u2014 an unauthenticated disk/inode and memory exhaustion vector that grows without bound, since there is no expiry sweep in the middleware path. Create sessions lazily (only when the handler actually writes to the session) or cap the store and expire old sessions; write session files atomically (temp + rename) so concurrent requests cannot leave truncated JSON."
+ },
+ {
+  "id": "MOD-03",
+  "title": "Recover/access-log middleware writes raw request paths to logs (log injection)",
+  "sev": "Low",
+  "checked": false,
+  "Description": "mw_recover (middleware.matrix:121+) and mw_access_log (167+) print the request method/path with eprint/print without applying log_escape, even though the module documentation/README recommends escaping untrusted values before logging.",
+  "Location": "stdlib/middleware.matrix:121\u2013200 (mw_recover, mw_access_log)",
+  "Why it matters": "A crafted URL containing newlines/ANSI escapes can forge log lines or corrupt terminal output/log aggregation. Apply the existing escaping helper to every untrusted field before logging."
+ },
+ {
+  "id": "MOD-04",
+  "title": "Rate limiter bucket map grows without bound",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "mw_rate_limit (middleware.matrix:503+) stores per-key counters in a map keyed by client identity (IP / API key) with fixed-window expiry checked per lookup but no eviction of stale buckets and no maximum size.",
+  "Location": "stdlib/middleware.matrix:503+ (mw_rate_limit)",
+  "Why it matters": "An attacker rotating source addresses (or spoofing a header used as the key) can grow the map without limit \u2014 memory exhaustion in a security control that is supposed to protect the service. Add periodic pruning of expired buckets and a hard cap (evict oldest/LRU) so the limiter's memory is bounded."
+ },
+ {
+  "id": "MOD-05",
+  "title": "mw_etag hashes body_text(body) \u2014 bytes bodies hash as the placeholder string",
+  "sev": "Low",
+  "checked": false,
+  "Description": "mw_etag (middleware.matrix:340+) derives the ETag from body_text(body). For a Bytes response body, body_text/string yields <bytes len=N> (see VAL-01), so two different binary responses of equal length receive the same ETag.",
+  "Location": "stdlib/middleware.matrix:340+ (mw_etag) \u00b7 stdlib/web.matrix (body_text)",
+  "Why it matters": "Caches and conditional requests will serve a 304 for a different binary payload \u2014 cache poisoning of images/downloads. Hash the raw bytes when the body is bytes and the text when it is a string."
+ },
+ {
+  "id": "MOD-06",
+  "title": "mw_body_limit trusts content-length and skips chunked bodies",
+  "sev": "Low",
+  "checked": false,
+  "Description": "mw_body_limit reads the content-length header and converts it with int(cl); if the header is absent (chunked transfer encoding) it does not limit the body at all, delegating to the server's net.max_body setting.",
+  "Location": "stdlib/middleware.matrix \u2014 mw_body_limit",
+  "Why it matters": "A chunked request bypasses the per-route limit entirely, so the middleware gives a false sense of enforcement. Check the actual buffered body length (already available on the request object) in addition to the header, and return 413 when exceeded."
+ },
+ {
+  "id": "MOD-07",
+  "title": "jwt_verify relies on the lenient base64url decoder and does not reject crit/unknown critical headers",
+  "sev": "Low",
+  "checked": false,
+  "Description": "jwt_verify (web.matrix:550+) decodes segments via b64url_decode_str (which uses the lenient base64_decode_str from LIB-01), requires alg == HS256 and a map payload, and validates exp/nbf with a skew window; it does not reject a crit header or unknown header parameters, and jwt_sign accepts any non-empty secret (no minimum length).",
+  "Location": "stdlib/web.matrix:508 (b64url_decode_str), 550+ (jwt_verify), jwt_sign",
+  "Why it matters": "Lenient base64url decoding means multiple token strings verify to the same claims (cache/replay-key confusion), and RFC 7515 requires rejecting a JWS with a crit header containing unsupported extensions. Use strict base64url for JWT segments, reject crit, and warn/require a minimum secret length for HS256 (RFC 7518 recommends \u2265 32 bytes)."
+ },
+ {
+  "id": "MOD-08",
+  "title": "xml.matrix numeric-entity parsing can overflow before range validation",
+  "sev": "Low",
+  "checked": false,
+  "Description": "parse_radix accumulates value * base + digit in a signed integer with no overflow check, then validates <= 0 or > 0x10FFFF; a very long digit sequence wraps around to a small positive value and passes as a valid code point instead of erroring. Separately, skip_doctype rejects every <!DOCTYPE (safe against XXE, but also rejects benign documents with a DTD).",
+  "Location": "stdlib/xml.matrix \u2014 parse_radix, decode_entities, skip_doctype",
+  "Why it matters": "Malformed entity references produce a wrong character rather than a parse error, which is a data-integrity issue for XML consumed as configuration/data. Use checked arithmetic (saturating to an invalid sentinel) and document the DTD rejection as intentional."
+ },
+ {
+  "id": "MOD-09",
+  "title": "http_serve_static reads the whole file into memory (no streaming)",
+  "sev": "Low",
+  "checked": false,
+  "Description": "For a normal (non-Range) request, http_serve_static reads the file in chunks (up to 64 MiB per read) and concatenates the slices into a single in-memory value before writing the response, so peak memory is proportional to file size and the whole file is held twice (chunks + joined bytes).",
+  "Location": "stdlib/http.matrix:123\u2013260 (http_serve_static, chunk loop + slice join)",
+  "Why it matters": "Serving a few large videos/archives concurrently can exhaust memory even though a streaming path exists in the runtime (tcp_send_file). Stream from the handle to the socket (or use a bounded buffer with chunked encoding) and cap the in-memory path for large files."
+ },
+ {
+  "id": "PKG-01",
+  "title": "Payload signature is self-anchored when no trust pin is configured (TOFU only)",
+  "sev": "High",
+  "checked": true,
+  "Description": "read_filtered_with_trust_pks (native/payload.rs) behaves as follows: if trust_pks is non-empty, the payload must be v2 and its Ed25519 signature must verify against one of the pinned keys; if trust_pks is empty, it accepts an unsigned v1 payload or any v2 payload whose signature verifies against the public key embedded in the payload itself (attacker-controlled). append_signed writes the key alongside the signature.",
+  "Location": "src/native/payload.rs \u2014 read_filtered_with_trust_pks, payload_signing_digest, append_signed, body_range",
+  "Why it matters": "Without a trust pin, \"signed v2\" provides integrity against accidental corruption but zero authenticity: anyone can re-sign a modified payload with their own key and it is accepted. Since the payload is executable bytecode/code loaded by spid3r exec --payload, users may believe the presence of a signature means \"trusted publisher\". Require a trust pin for v2 (or make the trust-pin-less path verify against the shipped official key / refuse to run with a clear warning), and document that v1 is unsigned."
+ },
+ {
+  "id": "PKG-02",
+  "title": "fetch_remote_version writes registry.pub from the network without verification",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "The registry client has a path that fetches a public key (registry.pub) from the remote endpoint and stores it locally without verifying it against a pinned key or fingerprint (trust-on-first-use). trust_pk values \"none\"/\"off\"/\"disabled\" disable signature requirements entirely, and the default official key applies only to the spid3r-spkg.github.io endpoint.",
+  "Location": "src/pkg/registry.rs \u2014 fetch_remote_version, fetch_and_verify_version, configured_trust_pks_for_endpoint \u00b7 src/pkg/vendor.rs",
+  "Why it matters": "If the TOFU-fetched key is later used as the trust anchor, a MITM at first contact can establish a permanent trusted key and sign arbitrary packages thereafter. Never write a trust anchor learned from the network; require the key to come from local config/shipped defaults, and print a prominent warning whenever signature checks are disabled."
+ },
+ {
+  "id": "PKG-03",
+  "title": "Tar extraction is vulnerable to pre-existing symlinks in the destination (TOCTOU) and relies on lexical containment",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "read_tar rejects symlink/hardlink entry typeflags and caps entries/total size, and extract_tar_checked checks target.starts_with(dest) plus a lowercase case-collision check before writing with fs::write. The containment check is lexical on the joined path, and fs::write follows any symlink that already exists at that path or in a parent directory inside dest; there is no canonicalisation of existing parents before writing, so a symlink present in the destination (pre-existing, or created by a concurrent process/race) redirects the write outside the extraction root.",
+  "Location": "src/pkg/tar.rs \u2014 extract_tar_checked, validate_archive_path, read_tar",
+  "Why it matters": "Archive extraction is a classic path-traversal sink; refusing link entries in the archive is good but does not cover symlinks already present in the target tree or swapped in during extraction. Extract into a freshly created empty temp directory (guaranteed no symlinks), verify/canonicalise parents, and use O_NOFOLLOW/create_new semantics where available before moving into place."
+ },
+ {
+  "id": "PKG-04",
+  "title": "Semver parser rejects pre-release and build metadata; constraints are simplified",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "Version::parse accepts only 1\u20133 numeric components: 1.0.0-beta.1 and 1.0.0+build are rejected outright, so the package manager cannot express or resolve prerelease versions. Constraints support only ^, ~, =, comparisons and *, with simplified caret semantics (e.g. ^0.0.x exact, ^0.minor pinned to minor) and no space-separated compound constraints or ~>.",
+  "Location": "src/pkg/semver.rs \u2014 Version::parse, Constraint parsing/matching",
+  "Why it matters": "Any real-world package with a prerelease or build tag cannot be depended on or published, and caret semantics for 0.x differ from Cargo/npm conventions users will assume \u2014 both are interoperability and correctness gaps for a package ecosystem. Follow SemVer 2.0.0 (prerelease/build fields with correct precedence, prereleases excluded unless requested) and document the constraint grammar."
+ },
+ {
+  "id": "PKG-05",
+  "title": "Git fetcher relies on the system git binary resolved through PATH",
+  "sev": "Low",
+  "checked": false,
+  "Description": "fetch_git spawns git with hardening flags (core.symlinks=false, core.fsmonitor=false, core.hooksPath neutralised, --no-recurse-submodules, detached checkout, hard reset/clean, commit pin comparison) and validates the URL and commit, but the executable itself is found via PATH with no pinning or version check.",
+  "Location": "src/pkg/git.rs \u2014 fetch_git, run_git, validate_git_url, verify_offline_checkout",
+  "Why it matters": "On a machine where an attacker can influence PATH (or drop a git shim in a project-local bin directory), package installation executes that binary with the user's privileges; all the in-process URL/commit validation is then irrelevant. Document that git must be trusted, or resolve it to an absolute system path and check it is not writable by non-admins."
+ },
+ {
+  "id": "PKG-06",
+  "title": "Git checkout verification checks tracked/untracked/ignored cleanliness but not submodule/attributes tricks",
+  "sev": "Low",
+  "checked": false,
+  "Description": "verify_offline_checkout runs git status --porcelain --untracked-files=all --ignored=matching and requires empty output, and fetch_git disables submodule recursion. A repository can still carry a .gitattributes with filter=/export-ignore/smudge-style configuration or a .gitmodules file that downstream tooling (or the build/FFI step) might honour later; also git status can be influenced by repo-local config that survives the clone.",
+  "Location": "src/pkg/git.rs \u2014 verify_offline_checkout, fetch_git (git config flags)",
+  "Why it matters": "Checkout cleanliness is necessary but not sufficient: textconv/clean-smudge filters or later tooling that invokes git in the vendored tree can behave unexpectedly. Add -c core.attributesFile=/dev/null (or equivalent) and consider rejecting a non-empty .gitmodules unless submodules are explicitly allowed."
+ },
+ {
+  "id": "PKG-07",
+  "title": "Hand-written Ed25519 implementation is security-critical and outside the project's own crypto policy",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "src/pkg/ed25519.rs is a from-scratch TweetNaCl-style Ed25519 (field arithmetic, scalar reduction, unpack/verify/sign). It does implement good checks (non-canonical y, small-order A, canonical S, non-cofactored equation), but it is not a vetted library and AGENTS.md \u00a70.2 rule 5 forbids unvetted hand-rolled cryptography in core \u2014 an internal contradiction.",
+  "Location": "src/pkg/ed25519.rs (unpack, sc_reduce, verify, sign) \u00b7 AGENTS.md \u00a70.2 rule 5 \u00b7 src/pkg/registry.rs (consumers)",
+  "Why it matters": "Package signature verification is the trust root of the whole supply chain; a single field-arithmetic carry bug or timing side channel invalidates it. Either replace with a vetted crate (behind the existing feature-flag/dependency policy) or, if zero-dependency is a hard requirement, add RFC 8032 test vectors plus Wycheproof-style edge-case vectors and an independent review note in SECURITY.md, and update AGENTS.md to acknowledge the exception."
+ },
+ {
+  "id": "GUI-01",
+  "title": "parse_byte_range silently returns a shorter range than requested (RFC 9110 violation)",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "When a client requests a byte range larger than MAX_OPEN_RANGE_CHUNK (4 MiB) or MAX_EXPLICIT_RANGE_CHUNK (32 MiB), parse_byte_range/serve_file clamps the served slice to the cap and reports the clamped end in Content-Range with 206. A server may only return the exact requested range (or the full 200, or 416); returning a sub-range shifts the client's offset bookkeeping.",
+  "Location": "src/gui/window.rs \u2014 parse_byte_range, serve_file, serve_slice (MAX_OPEN_RANGE_CHUNK, MAX_EXPLICIT_RANGE_CHUNK)",
+  "Why it matters": "Media players and PDF viewers that issue a large open-ended range and trust Content-Range will interpret the short response as end-of-file or corrupt the stream; some clients loop requesting the remainder, others stall. Either honour the requested range (streaming from disk in chunks) or return 200 for the full resource when the range exceeds the cap."
+ },
+ {
+  "id": "GUI-02",
+  "title": "Privileged GUI OS natives are only partially policy-wrapped",
+  "sev": "Low",
+  "checked": false,
+  "Description": "guarded_gui wraps only gui_icon (filesystem check); the other entries in PRIVILEGED_GUI_OS_NATIVES (open_url, clipboard_read, window controls, blob_put) are registered without a per-native policy hook. validate_open_url restricts schemes (http/https/mailto) and rejects whitespace/control/shell metacharacters, and launch uses an argument list, so command injection is not apparent; clipboard read shells out to PowerShell/pbpaste/wl-paste.",
+  "Location": "src/gui/mod.rs \u2014 GUI_NATIVES, gui_policy_defs, PRIVILEGED_GUI_OS_NATIVES, guarded_gui, validate_open_url, n_open_url, n_clipboard_read",
+  "Why it matters": "A consistent capability model should cover the GUI surface too: reading the clipboard and launching the OS URL handler are host-level actions that a sandboxed/untrusted script should not reach. Add these to the capability/deny tables and document what --sandbox does to GUI natives."
+ },
+ {
+  "id": "GUI-03",
+  "title": "StaticSite root becomes the whole CWD when the entry HTML lives under it",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "StaticSite::from_html_path_in sets the served root to the current working directory when the entry HTML is under the CWD, otherwise to the page's directory. serve_file then permits any canonicalised path under that root (canonical.starts_with(root)). Running spid3r gui ./app/index.html from a project root therefore exposes the entire project tree (config files, .env, spid3r.ini, source) to the page's JS via fetch(\"spid3r://app/...\").",
+  "Location": "src/gui/window.rs \u2014 StaticSite::from_html_path_in, serve_file (canonical.starts_with(root))",
+  "Why it matters": "The custom protocol is same-origin with the app's page, so any injected script (e.g. via a template or remote content) gains read access to every file under the CWD. The root should be the entry file's directory (or an explicit --root flag), not the process CWD."
+ },
+ {
+  "id": "TOOL-01",
+  "title": "Run options placed after the script path are rejected \u2014 spid3r run app.matrix --sandbox fails instead of sandboxing",
+  "sev": "Low",
+  "checked": false,
+  "Description": "cmd_run rejects known run options appearing after the script path unless -- precedes them (is_known_run_option). The failure is an error (safe, the script does not run), but it breaks the common CLI habit of appending flags after the positional argument.",
+  "Location": "src/cli.rs \u2014 cmd_run, is_known_run_option",
+  "Why it matters": "Users who type the flag in the wrong order get a confusing error rather than a sandboxed run, which encourages dropping the flag or writing wrapper scripts. Either accept known flags after the path (with a warning) or make the error message explicitly say \"put --sandbox before the script path\"."
+ },
+ {
+  "id": "TOOL-02",
+  "title": "--sandbox alone sets no CPU/wall budget \u2014 untrusted scripts can loop forever",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "--untrusted caps the budget and call depth and disallows natives; plain --sandbox only installs a 512 MiB memory limit when no --max-mem is given and stubs denied capabilities, but installs no wall-clock/CPU budget by default, so while true {} runs indefinitely.",
+  "Location": "src/cli.rs \u2014 sandbox/untrusted setup (UNTRUSTED_DEFAULT_BUDGET, UNTRUSTED_DEFAULT_MAX_CALL_DEPTH, sandbox memory limit)",
+  "Why it matters": "\"Sandbox\" implies safe execution of untrusted code, but a single-threaded infinite loop is the simplest DoS against the host; --untrusted addresses it while --sandbox does not, which is an easy trap. Apply a default wall budget under --sandbox too (overridable with an explicit flag) or document the distinction prominently in --help."
+ },
+ {
+  "id": "TOOL-03",
+  "title": "LSP columns are UTF-16 code units while diagnostics render character columns",
+  "sev": "Low",
+  "checked": false,
+  "Description": "The LSP converts spans with char_to_utf16_col (correct for the protocol), while the diagnostics renderer draws carets using character counts. The two surfaces therefore report different column numbers for lines containing non-BMP characters (emoji, some CJK extensions) or tabs.",
+  "Location": "src/lsp/mod.rs \u2014 char_to_utf16_col and position conversion \u00b7 src/diagnostics/mod.rs \u2014 caret rendering",
+  "Why it matters": "Copying a column number from terminal diagnostics into an editor/LSP client (or vice versa) lands on the wrong character, and wide-character carets misalign. Standardise on one internal position representation (byte offsets + explicit conversion at each boundary) and document the units in both renderers."
+ },
+ {
+  "id": "DOC-01",
+  "title": "Architecture/security comments describe guarantees the code does not implement",
+  "sev": "Medium",
+  "checked": false,
+  "Description": "Concrete mismatches found during this audit: (a) gc.rs/bug.html describe the card table as the generational write-barrier mechanism, while drain_dirty_cards only returns a count and collect_minor discards it (GC-01); (b) SECURITY.md presents --sandbox/capability boundaries as enforced, while five network natives are outside the capability list (SEC-01); (c) argon2.rs's own error text documents an 8th mode argument that is ignored (LIB-02); (d) AGENTS.md \u00a70.2 rule 5 bans unvetted hand-rolled crypto while pkg/ed25519.rs and several KDF/hash primitives are hand-written (PKG-07).",
+  "Location": "SECURITY.md \u00b7 AGENTS.md \u00b7 src/value/gc.rs (card-table comments) \u00b7 bug.html \u00b7 src/stdlib/argon2.rs:421",
+  "Why it matters": "Comments and security documents are read by maintainers and auditors as specifications; when they diverge from the code, the next change is made against a false model (e.g. adding a container method and assuming the card barrier is safety-critical, or trusting --sandbox to block networking). Reconcile the wording with the actual invariants after fixing the underlying findings."
+ },
+ {
+  "id": "DOC-02",
+  "title": "Areas not covered in depth by this pass",
+  "sev": "Low",
+  "checked": false,
+  "Description": "This audit reviewed the core compiler/VM/runtime/stdlib/network/pkg/gui surfaces but did not exhaustively review: the self-hosted compiler (selfhost/*.matrix), src/control/* panel, src/bundle.rs launcher generation, src/fmt.rs, src/doc.rs, src/repl/*, src/wasm.rs, src/sched/* worker pool internals, src/config/schema.rs key-by-key, src/stdlib/{yaml,toml,smtp,fastcgi,unicode,tz,eventloop,swar,deflate}.rs, and the full tests/ suite for coverage gaps.",
+  "Location": "selfhost/ \u00b7 src/control/ \u00b7 src/bundle.rs \u00b7 src/fmt.rs \u00b7 src/doc.rs \u00b7 src/repl/ \u00b7 src/wasm.rs \u00b7 src/sched/ \u00b7 src/stdlib/{yaml,toml,smtp,fastcgi,unicode,tz,eventloop,swar,deflate}.rs",
+  "Why it matters": "Absence of findings in those areas is not evidence of absence; the self-hosted compiler in particular is a large codebase with its own parser/semantic/linker that should be audited separately (and cross-checked against the Rust Stage-0 for semantic parity)."
+ }
+]

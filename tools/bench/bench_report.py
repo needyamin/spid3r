@@ -204,8 +204,10 @@ RESOLUTION_ABS_MS = 0.5
 RESOLUTION_MAD_FACTOR = 2.0
 
 
-def startup_stats(cmd, runs=9):
-    """(best_ms, mad_ms) for a no-op invocation."""
+def startup_stats(cmd, runs=15, warmup=3):
+    """(best_ms, mad_ms) for a no-op invocation after discarding warmup runs."""
+    for _ in range(warmup):
+        subprocess.run(cmd, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     samples = []
     for _ in range(runs):
         t0 = time.perf_counter()

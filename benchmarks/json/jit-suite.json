@@ -1,6 +1,6 @@
 {
-  "generated": "2026-12-21 16:50:11",
-  "git_sha": "899244f",
+  "generated": "2026-12-22 11:03:04",
+  "git_sha": "f3f9d6d",
   "spid3r_version": "spid3r 1.7.3 (language 1.7.3)",
   "host": {
     "os": "Windows-11-10.0.26300-SP0",
@@ -12,14 +12,14 @@
     "core": 6,
     "method": "SetProcessAffinityMask"
   },
-  "runs": 5,
+  "runs": 9,
   "startup": {
-    "spid3r": 8.720000012544915,
-    "aot": 7.668300007935613
+    "spid3r": 8.91109999975015,
+    "aot": 8.13449999986915
   },
   "startup_mad": {
-    "spid3r": 0.20470001618377864,
-    "aot": 0.10130001464858651
+    "spid3r": 0.9225000003425521,
+    "aot": 0.11730000051102252
   },
   "workloads": [
     {
@@ -29,26 +29,26 @@
       "desc": "20M-iteration integer loop inside main() (triggers OSR at 2M)",
       "checksum": "959998845",
       "wall": {
-        "tier0": 335.6718,
-        "jit_auto": 37.6203,
-        "jit_eager": 37.1465,
-        "aot": 19.2213
+        "tier0": 345.4704,
+        "jit_auto": 72.7509,
+        "jit_eager": 39.2942,
+        "aot": 20.378
       },
       "adj": {
-        "tier0": 326.9517999874551,
-        "jit_auto": 28.900299987455085,
-        "jit_eager": 28.426499987455088,
-        "aot": 11.552999992064386
+        "tier0": 336.55930000024983,
+        "jit_auto": 63.83980000024985,
+        "jit_eager": 30.383100000249847,
+        "aot": 12.243500000130851
       },
       "peak_rss_mib": {
-        "tier0": 11.32,
-        "jit_auto": 31.648,
-        "jit_eager": 31.656,
-        "aot": 6.078
+        "tier0": 11.375,
+        "jit_auto": 31.684,
+        "jit_eager": 31.676,
+        "aot": 6.137
       },
-      "speedup_auto_vs_tier0": 11.313093640182867,
-      "speedup_eager_vs_tier0": 11.50165515036119,
-      "speedup_aot_vs_tier0": 28.30016447780094
+      "speedup_auto_vs_tier0": 5.271935375720673,
+      "speedup_eager_vs_tier0": 11.077187646997253,
+      "speedup_aot_vs_tier0": 27.48881447271229
     },
     {
       "stem": "bitwise_mix",
@@ -57,26 +57,26 @@
       "desc": "10M-iteration xorshift (^, <<, >>, &) + Loop-OSR",
       "checksum": "649995995",
       "wall": {
-        "tier0": 2022.7705,
-        "jit_auto": 55.7639,
-        "jit_eager": 52.489,
-        "aot": 34.9779
+        "tier0": 2067.6378,
+        "jit_auto": 463.2184,
+        "jit_eager": 54.5953,
+        "aot": 35.4826
       },
       "adj": {
-        "tier0": 2014.0504999874552,
-        "jit_auto": 47.043899987455084,
-        "jit_eager": 43.76899998745508,
-        "aot": 27.309599992064385
+        "tier0": 2058.72670000025,
+        "jit_auto": 454.3073000002498,
+        "jit_eager": 45.68420000024985,
+        "aot": 27.34810000013085
       },
       "peak_rss_mib": {
-        "tier0": 11.379,
-        "jit_auto": 32.195,
-        "jit_eager": 32.203,
-        "aot": 6.082
+        "tier0": 11.457,
+        "jit_auto": 32.258,
+        "jit_eager": 32.289,
+        "aot": 6.137
       },
-      "speedup_auto_vs_tier0": 42.81214993919573,
-      "speedup_eager_vs_tier0": 46.015456157662165,
-      "speedup_aot_vs_tier0": 73.7488099632619
+      "speedup_auto_vs_tier0": 4.531573012362156,
+      "speedup_eager_vs_tier0": 45.06430450766327,
+      "speedup_aot_vs_tier0": 75.27860070682789
     },
     {
       "stem": "method_inline",
@@ -85,26 +85,26 @@
       "desc": "3M monomorphic 0-arg leaf method calls (ClassId-guarded inline)",
       "checksum": "3000000",
       "wall": {
-        "tier0": 143.9673,
-        "jit_auto": 28.176,
-        "jit_eager": 27.6967,
-        "aot": 35.3323
+        "tier0": 144.8206,
+        "jit_auto": 129.5776,
+        "jit_eager": 27.69,
+        "aot": 35.4225
       },
       "adj": {
-        "tier0": 135.24729998745508,
-        "jit_auto": 19.455999987455083,
-        "jit_eager": 18.976699987455085,
-        "aot": 27.663999992064383
+        "tier0": 135.90950000024986,
+        "jit_auto": 120.66650000024984,
+        "jit_eager": 18.778900000249852,
+        "aot": 27.28800000013085
       },
       "peak_rss_mib": {
-        "tier0": 11.48,
-        "jit_auto": 31.559,
-        "jit_eager": 31.539,
-        "aot": 6.305
+        "tier0": 11.578,
+        "jit_auto": 31.762,
+        "jit_eager": 31.617,
+        "aot": 6.363
       },
-      "speedup_auto_vs_tier0": 6.9514442883768695,
-      "speedup_eager_vs_tier0": 7.12701892725621,
-      "speedup_aot_vs_tier0": 4.888927849416271
+      "speedup_auto_vs_tier0": 1.1263233788994333,
+      "speedup_eager_vs_tier0": 7.237351495478521,
+      "speedup_aot_vs_tier0": 4.980559220155312
     },
     {
       "stem": "recursion",
@@ -113,26 +113,26 @@
       "desc": "2.69M recursive calls exercising Tier-1 self-recursion",
       "checksum": "832040",
       "wall": {
-        "tier0": 218.738,
-        "jit_auto": 33.0743,
-        "jit_eager": 31.3124,
-        "aot": 10.5016
+        "tier0": 220.5942,
+        "jit_auto": 35.5606,
+        "jit_eager": 30.8239,
+        "aot": 10.464
       },
       "adj": {
-        "tier0": 210.01799998745508,
-        "jit_auto": 24.354299987455086,
-        "jit_eager": 22.592399987455085,
-        "aot": 2.8332999920643864
+        "tier0": 211.68310000024985,
+        "jit_auto": 26.64950000024985,
+        "jit_eager": 21.91280000024985,
+        "aot": 2.3295000001308512
       },
       "peak_rss_mib": {
-        "tier0": 11.305,
-        "jit_auto": 30.914,
-        "jit_eager": 30.879,
-        "aot": 6.047
+        "tier0": 11.328,
+        "jit_auto": 30.902,
+        "jit_eager": 30.895,
+        "aot": 6.105
       },
-      "speedup_auto_vs_tier0": 8.623446376846614,
-      "speedup_eager_vs_tier0": 9.295957937362656,
-      "speedup_aot_vs_tier0": 74.12487226050239
+      "speedup_auto_vs_tier0": 7.943229704056932,
+      "speedup_eager_vs_tier0": 9.660248804253051,
+      "speedup_aot_vs_tier0": 90.87061600702268
     },
     {
       "stem": "hot_calls",
@@ -141,26 +141,26 @@
       "desc": "250K calls to pure integer helper (triggers hot-fn JIT at 60K)",
       "checksum": "376249237",
       "wall": {
-        "tier0": 28.1489,
-        "jit_auto": 28.3963,
-        "jit_eager": 31.0581,
-        "aot": 9.039
+        "tier0": 28.6696,
+        "jit_auto": 28.8173,
+        "jit_eager": 32.5594,
+        "aot": 8.9096
       },
       "adj": {
-        "tier0": 19.428899987455086,
-        "jit_auto": 19.676299987455085,
-        "jit_eager": 22.338099987455085,
-        "aot": 1.3706999920643863
+        "tier0": 19.75850000024985,
+        "jit_auto": 19.90620000024985,
+        "jit_eager": 23.648300000249847,
+        "aot": 0.7751000001308501
       },
       "peak_rss_mib": {
-        "tier0": 11.375,
-        "jit_auto": 11.395,
-        "jit_eager": 32.906,
-        "aot": 6.102
+        "tier0": 11.441,
+        "jit_auto": 11.453,
+        "jit_eager": 32.902,
+        "aot": 6.133
       },
-      "speedup_auto_vs_tier0": 0.9874264978599772,
-      "speedup_eager_vs_tier0": 0.8697651097616277,
-      "speedup_aot_vs_tier0": 14.174436492257925
+      "speedup_auto_vs_tier0": 0.9925802011434555,
+      "speedup_eager_vs_tier0": 0.8355146035884651,
+      "speedup_aot_vs_tier0": 25.49154947350571
     },
     {
       "stem": "prime",
@@ -169,26 +169,26 @@
       "desc": "Phase 0 prime loop calling is_prime() 50K times",
       "checksum": "RESULT 5133 121013308",
       "wall": {
-        "tier0": 16.2235,
-        "jit_auto": 15.1633,
-        "jit_eager": 35.0089,
-        "aot": 9.574
+        "tier0": 15.0126,
+        "jit_auto": 15.1853,
+        "jit_eager": 37.0419,
+        "aot": 10.1068
       },
       "adj": {
-        "tier0": 7.503499987455086,
-        "jit_auto": 6.4432999874550845,
-        "jit_eager": 26.288899987455082,
-        "aot": 1.9056999920643864
+        "tier0": 6.101500000249851,
+        "jit_auto": 6.27420000024985,
+        "jit_eager": 28.13080000024985,
+        "aot": 1.9723000001308506
       },
       "peak_rss_mib": {
-        "tier0": 11.559,
-        "jit_auto": 11.578,
-        "jit_eager": 33.336,
-        "aot": 6.223
+        "tier0": 11.617,
+        "jit_auto": 11.617,
+        "jit_eager": 33.383,
+        "aot": 6.258
       },
-      "speedup_auto_vs_tier0": 1.1645430139934785,
-      "speedup_eager_vs_tier0": 0.2854246465632155,
-      "speedup_aot_vs_tier0": 3.937398341134889
+      "speedup_auto_vs_tier0": 0.9724745784334063,
+      "speedup_eager_vs_tier0": 0.21689749314614798,
+      "speedup_aot_vs_tier0": 3.093596308799398
     },
     {
       "stem": "arith",
@@ -197,26 +197,26 @@
       "desc": "Micro-suite 2M-iteration integer accumulation loop",
       "checksum": "1999999000000",
       "wall": {
-        "tier0": 17.5728,
-        "jit_auto": 20.5275,
-        "jit_eager": 25.4796,
-        "aot": 8.5592
+        "tier0": 18.6844,
+        "jit_auto": 20.7182,
+        "jit_eager": 25.3311,
+        "aot": 9.2994
       },
       "adj": {
-        "tier0": 8.852799987455086,
-        "jit_auto": 11.807499987455085,
-        "jit_eager": 16.759599987455086,
-        "aot": 0.8908999920643872
+        "tier0": 9.77330000024985,
+        "jit_auto": 11.80710000024985,
+        "jit_eager": 16.42000000024985,
+        "aot": 1.1649000001308512
       },
       "peak_rss_mib": {
-        "tier0": 11.305,
-        "jit_auto": 11.336,
-        "jit_eager": 31.324,
-        "aot": 6.086
+        "tier0": 11.352,
+        "jit_auto": 11.367,
+        "jit_eager": 31.352,
+        "aot": 6.133
       },
-      "speedup_auto_vs_tier0": 0.7497607450231438,
-      "speedup_eager_vs_tier0": 0.5282226302585737,
-      "speedup_aot_vs_tier0": 9.936917798081286
+      "speedup_auto_vs_tier0": 0.8277477111266135,
+      "speedup_eager_vs_tier0": 0.5952070645615797,
+      "speedup_aot_vs_tier0": 8.389818867844479
     }
   ]
 }

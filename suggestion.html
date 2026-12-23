@@ -1,0 +1,511 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spid3r — Programming Language Expert Review &amp; Improvement Roadmap</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --surface: #f8f9fa;
+    --border: #d1d5db;
+    --border-soft: #e5e7eb;
+    --text: #111827;
+    --muted: #4b5563;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111315;
+      --surface: #181b1f;
+      --border: #2d3239;
+      --border-soft: #252a30;
+      --text: #e5e7eb;
+      --muted: #9ca3af;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14.5px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  code {
+    font-family: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+    font-size: 0.9em;
+    background: var(--surface);
+    border: 1px solid var(--border-soft);
+    padding: 1px 4px;
+    border-radius: 3px;
+  }
+  .wrap {
+    max-width: 960px;
+    margin: 0 auto;
+    padding: 28px 20px 64px;
+  }
+  header {
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 16px;
+    margin-bottom: 24px;
+  }
+  h1 {
+    font-size: 24px;
+    line-height: 1.25;
+    margin: 0 0 6px;
+    font-weight: 700;
+  }
+  .meta {
+    margin: 0 0 12px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    font-size: 13px;
+  }
+  .status {
+    font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  }
+  button {
+    font: inherit;
+    font-size: 12.5px;
+    color: var(--text);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 4px 10px;
+    cursor: pointer;
+  }
+  button:hover {
+    background: var(--surface);
+  }
+  section {
+    margin-bottom: 26px;
+  }
+  h2 {
+    font-size: 16px;
+    margin: 0 0 10px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border-soft);
+    font-weight: 700;
+  }
+  h2.phase-title {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 9px 12px;
+    margin: 0 0 8px;
+    font-size: 15px;
+  }
+  h2.phase-title label {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    cursor: pointer;
+    width: 100%;
+  }
+  .phase-meta {
+    font-weight: 400;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .tag {
+    font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text);
+    border: 1px solid var(--border);
+    padding: 0 5px;
+    border-radius: 3px;
+    background: var(--bg);
+  }
+  ul.plain {
+    margin: 6px 0 0;
+    padding-left: 20px;
+  }
+  ul.plain li {
+    margin: 4px 0;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 8px 0 12px;
+    font-size: 13.5px;
+  }
+  th, td {
+    text-align: left;
+    vertical-align: top;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+  }
+  th {
+    background: var(--surface);
+    font-weight: 600;
+  }
+  .tasks {
+    list-style: none;
+    margin: 0;
+    padding: 0 4px 0 14px;
+  }
+  .tasks li {
+    padding: 6px 4px;
+    border-bottom: 1px solid var(--border-soft);
+  }
+  .tasks li:last-child {
+    border-bottom: 0;
+  }
+  .tasks label {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    cursor: pointer;
+  }
+  input[type="checkbox"] {
+    margin-top: 3px;
+    flex: 0 0 auto;
+    width: 15px;
+    height: 15px;
+    cursor: pointer;
+    accent-color: #374151;
+  }
+  .checked-text {
+    text-decoration: line-through;
+    opacity: 0.65;
+  }
+  .note-box {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 10px 14px;
+    font-size: 13.5px;
+  }
+  footer {
+    border-top: 1px solid var(--border);
+    margin-top: 32px;
+    padding-top: 12px;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+  @media print {
+    .toolbar button { display: none; }
+    .wrap { max-width: none; padding: 12px; }
+    section { break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Spid3r — Programming Language Expert Review &amp; Improvement Suggestions</h1>
+    <p class="meta">
+      Audited baseline: <code>v1.7.3</code> (commit <code>f3f9d6d</code>) &middot;
+      Scope: Core language, compilers, VM/JIT, selfhost, type system, runtime &amp; developer tooling (<code>AGENTS.md</code> &sect;0.1)
+    </p>
+    <div class="toolbar">
+      <div class="status" id="progressText">Completed: 0 / 18 tasks (0 / 5 phases)</div>
+      <button type="button" id="resetBtn">Reset all checkboxes</button>
+    </div>
+  </header>
+
+  <section>
+    <h2>Expert Verdict — Is Everything All Right as a Programming Language?</h2>
+    <div class="note-box">
+      <p style="margin:0 0 8px;">
+        <strong>Short answer: Yes — Spid3r v1.7.3 is already a coherent, well-engineered, production-capable general-purpose programming language.</strong>
+        You do <em>not</em> need more domain features, extra standard-library bloat, or architectural rewrites. Keeping frameworks and domain libraries outside core (<code>YConnect</code>, external <code>spider.toml</code> packages) matches how Python, PHP, and Java stay maintainable.
+      </p>
+      <ul class="plain">
+        <li><strong>What is already strong:</strong> 4 execution backends kept in lockstep by differential testing against the <code>tree</code> semantic oracle (65-opcode <code>vm</code> + Tier-1 LLVM 23 ORC v2 LLJIT + zero-dep <code>jit-x86</code>, LLVM 23 AOT <code>native</code>, and <code>wasm32</code>); bit-identical <code>Stage-2 == Stage-3</code> self-hosted compiler (<code>selfhost/</code>); zero external Cargo crates in core (<code>--no-default-features</code>); 16-byte <code>Value</code> / <code>Option&lt;Value&gt;</code> with 8-byte SSO <code>ThinArcStr</code>; YamGC 3.0 deterministic RC + 16-shard generational cycle collector; modern ergonomics (generics, algebraic <code>enum</code>s, <code>match</code> destructuring/ranges/or-patterns, <code>Result</code>/<code>Option</code>/<code>?</code>/<code>try</code>, <code>Iterator</code>, <code>defer</code>, operator overloading, <code>@derive</code>); <code>31</code> embedded <code>.matrix</code> modules + <code>320</code> natives; and built-in <code>fmt</code>, <code>doc</code>, <code>lsp</code>, <code>debug</code>, parallel <code>test</code>, package manager, and <code>spid3r-control</code>.</li>
+        <li><strong>Measured AOT quality (<code>f3f9d6d</code>):</strong> Spid3r LLVM 23 AOT runs 100M nested loop iterations in <code>118.19 ms</code> (vs Rust <code>117.18 ms</code>) and 88-word Wagner-Fischer <code>levenshtein</code> in <code>531.17 ms</code> (faster than Node V8 <code>696.96 ms</code>, PHP 8 JIT <code>6,588.65 ms</code>, and Python <code>14,072.55 ms</code>).</li>
+        <li><strong>What still needs work:</strong> Every high-value improvement left is <strong>targeted depth inside existing subsystems</strong> — specifically fixing two measured default <code>--jit=auto</code> Loop-OSR regressions, closing the <code>3.65x</code> selfhost compile-speed gap vs Stage-0, adding callable/tuple type annotations + opt-in <code>--strict-types</code>, upgrading <code>spid3r lsp</code> &amp; <code>debug</code> for multi-file IDE workflows, and locking down native-registry &amp; crypto audit gates.</li>
+      </ul>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th>Subsystem / Workload</th>
+          <th>Current Measured State (<code>f3f9d6d</code>)</th>
+          <th>Assessment &amp; Target</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>AOT compute (<code>loops</code> 100M / <code>levenshtein</code> 88w)</td>
+          <td><code>118.19 ms</code> (Rust <code>117.18 ms</code>) / <code>531.17 ms</code> (Node <code>696.96 ms</code>)</td>
+          <td>Excellent; already at compiled systems-language tier.</td>
+        </tr>
+        <tr>
+          <td>VM recursive JIT (<code>fibonacci(32)</code>)</td>
+          <td><code>--jit=auto</code> <code>32.71 ms</code> vs <code>--jit=off</code> <code>560.20 ms</code> (<code>17.1x</code> speedup)</td>
+          <td>Healthy function-level Tier-1 promotion.</td>
+        </tr>
+        <tr>
+          <td>VM nested Loop-OSR (<code>loops</code> 100M / <code>levenshtein</code> 88w)</td>
+          <td><code>--jit=auto</code> <code>10,330.56 ms</code> vs <code>--jit=off</code> <code>2,825.87 ms</code> vs <code>--jit=eager</code> <code>154.30 ms</code>; <code>levenshtein</code> <code>69,374.52 ms</code> vs <code>41,672.30 ms</code></td>
+          <td><strong>Top priority (<code>[P0]</code>):</strong> default <code>--jit=auto</code> is slower than <code>--jit=off</code> on nested loops while <code>--jit=eager</code> is <code>67x</code> faster on <code>loops</code>.</td>
+        </tr>
+        <tr>
+          <td>Self-hosted compiler (<code>spid3r-self</code> vs Stage-0)</td>
+          <td><code>parse</code> <code>1.03x</code>, <code>check</code> <code>0.94x</code>, <code>lex</code> <code>6.18x</code> slower (<code>255 ms</code> vs <code>41 ms</code>), <code>self_compile</code> <code>3.65x</code> slower (<code>13.90 s</code> vs <code>3.80 s</code>)</td>
+          <td><strong>High leverage (<code>[P1]</code>):</strong> unbox lexer tokens and mirror Stage-0 method-slot + closure fast paths in <code>selfhost/</code>.</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2 class="phase-title">
+      <label for="cb_p1">
+        <input type="checkbox" class="phase-cb" id="cb_p1" data-phase="p1">
+        <span><span class="tag">[P0]</span> Phase 1 — VM Tier-1 JIT &amp; Loop-OSR Auto-Mode Tuning <span class="phase-meta">(make default <code>--jit=auto</code> never lose to <code>--jit=off</code>)</span></span>
+      </label>
+    </h2>
+    <ul class="tasks">
+      <li>
+        <label for="p1_t1">
+          <input type="checkbox" id="p1_t1" data-phase="p1">
+          <span><span class="tag">[P0]</span> <strong>Eliminate per-back-edge OSR probe overhead in <code>jump_to!</code> (<code>src/vm/mod.rs:8863-8939</code>, <code>src/vm/decode.rs:612</code>):</strong> Under <code>--jit=auto</code>, every back-edge currently executes <code>cur_dec.osr_entry(target)</code> (linear scan of <code>osr_entries</code>), <code>OnceLock::get()</code>, and cross-module <code>jit::is_llvm_loaded()</code> (~78 ns extra per iteration across <code>100M</code> back-edges = <code>+7.5 s</code> even when nothing compiles). Pre-store <code>osr_slot_idx: u8</code> directly in <code>DecodedInst</code>, keep a 1-bit <code>has_compiled_osr</code> flag on <code>DecodedChunk</code>, and gate uncompiled tier-up checks behind <code>(*cancel_poll &amp; 255) == 0 &amp;&amp; backedges &lt; osr_cap</code>.</span>
+        </label>
+      </li>
+      <li>
+        <label for="p1_t2">
+          <input type="checkbox" id="p1_t2" data-phase="p1">
+          <span><span class="tag">[P0]</span> <strong>Teach <code>evaluate_osr_cost_model</code> nested-loop cumulative trip counts (<code>src/vm/jit.rs:532-720</code>):</strong> On <code>loops.matrix</code> (<code>10,000 x 10,000</code>), <code>--jit=eager</code> finishes in <code>154.30 ms</code>, but <code>--jit=auto</code> takes <code>10,330.56 ms</code> because <code>evaluate_osr_cost_model</code> estimates only the single active inner trip (<code>remaining_iters &lt;= 10,000</code>, ~<code>0.2 ms &lt; 30 ms</code> cold LLVM load budget) and returns <code>OsrTierDecision::Skip</code> on every probe. Track per-header entry counts alongside cumulative back-edges so hot inner loops nested inside outer loops promote automatically.</span>
+        </label>
+      </li>
+      <li>
+        <label for="p1_t3">
+          <input type="checkbox" id="p1_t3" data-phase="p1">
+          <span><span class="tag">[P0]</span> <strong>Guard Loop-OSR against short-trip marshaling thrash (<code>src/vm/mod.rs:8240-8700</code>):</strong> On 88-word <code>levenshtein.matrix</code>, <code>--jit=auto</code> (<code>69,374.52 ms</code>) trails <code>--jit=off</code> (<code>41,672.30 ms</code>) because tiny inner loops (<code>m ~ 6..12</code> chars) repeatedly pay OSR entry/exit marshaling (<code>FastMutex</code> locks on <code>prev</code>/<code>curr</code> <code>VecData</code> + per-entry <code>Vec::with_capacity</code> allocations for <code>vec_meta</code>/<code>str_pins</code>). Require a minimum observed average trip count (e.g. <code>avg_trip &gt;= 64</code>) before entering Loop-OSR and reuse <code>Vm</code>-owned scratch buffers across OSR entries.</span>
+        </label>
+      </li>
+      <li>
+        <label for="p1_t4">
+          <input type="checkbox" id="p1_t4" data-phase="p1">
+          <span><span class="tag">[P1]</span> <strong>Support trailing scalar default arguments in direct function-level Tier-1 JIT (<code>src/vm/mod.rs:7965</code>, <code>src/vm/jit.rs</code>):</strong> Relax <code>args.len() == func.arity</code> in <code>try_exec_jit_direct</code> to accept <code>func.min_arity..=func.arity</code> when trailing default expressions are scalar constants, pre-filling omitted parameter tag/value slots at entry.</span>
+        </label>
+      </li>
+    </ul>
+  </section>
+
+  <section>
+    <h2 class="phase-title">
+      <label for="cb_p2">
+        <input type="checkbox" class="phase-cb" id="cb_p2" data-phase="p2">
+        <span><span class="tag">[P1]</span> Phase 2 — Self-Hosted Compiler (<code>spid3r-self</code>) Speed &amp; Module Isolation <span class="phase-meta">(close the <code>3.65x</code> <code>self_compile</code> gap vs Stage-0)</span></span>
+      </label>
+    </h2>
+    <ul class="tasks">
+      <li>
+        <label for="p2_t1">
+          <input type="checkbox" id="p2_t1" data-phase="p2">
+          <span><span class="tag">[P1]</span> <strong>Unboxed Struct-of-Arrays token stream in <code>selfhost/lexer.matrix</code> (<code>6.18x</code> gap: <code>255.22 ms</code> vs <code>41.28 ms</code>):</strong> <code>spid3r-self</code> already matches Stage-0 on <code>parse</code> (<code>1.03x</code>) and beats Stage-0 on <code>check</code> (<code>0.94x</code>), but <code>selfhost/lexer.matrix:1995-2085</code> allocates a boxed 5-element <code>[kind, val, line, col, len]</code> list per token. Replace per-token lists with parallel dense <code>list&lt;int&gt;</code> arrays (<code>tok_kinds</code>, <code>tok_lines</code>, <code>tok_cols</code>, <code>tok_lens</code>, <code>tok_val_idx</code>) + a side literal table while keeping <code>Stage-2 == Stage-3</code> fixed-point parity.</span>
+        </label>
+      </li>
+      <li>
+        <label for="p2_t2">
+          <input type="checkbox" id="p2_t2" data-phase="p2">
+          <span><span class="tag">[P1]</span> <strong>Mirror slot-indexed method dispatch &amp; monomorphic devirtualization in <code>selfhost/codegen.matrix</code> (<code>4.33x</code> gap: <code>13.17 ms</code> vs <code>3.04 ms</code>):</strong> <code>selfhost/codegen.matrix:3122</code> lowers user class method calls to generic <code>spid3r_method(out, obj, name_ptr, argc, argv_array)</code>. Mirror Stage-0's <code>spid3r_method_slot</code> and known-class direct LLVM call lowering from <code>src/native/ir.rs</code>.</span>
+        </label>
+      </li>
+      <li>
+        <label for="p2_t3">
+          <input type="checkbox" id="p2_t3" data-phase="p2">
+          <span><span class="tag">[P1]</span> <strong>Mirror non-escaping closure fast paths &amp; leaf-frame elision in <code>selfhost/codegen.matrix</code> (<code>5.72x</code> gap: <code>4.86 ms</code> vs <code>0.85 ms</code>):</strong> <code>compile_closure</code> (<code>selfhost/codegen.matrix:5449</code>) unconditionally heap-allocates <code>spid3r_env_alloc</code> + <code>spid3r_cell_new</code> + <code>spid3r_make_fn</code>. Mirroring Stage-0's stack/direct non-escaping closures and leaf shadow-frame elision will directly cut <code>self_compile</code> (<code>13,899.15 ms</code> vs Stage-0 <code>3,802.97 ms</code>).</span>
+        </label>
+      </li>
+      <li>
+        <label for="p2_t4">
+          <input type="checkbox" id="p2_t4" data-phase="p2">
+          <span><span class="tag">[P1]</span> <strong>Automatic module-private symbol mangling in AOT &amp; selfhost flattening (<code>selfhost/flatten.matrix</code>, <code>src/native/</code>):</strong> Eliminate the flat-namespace trap documented in <code>AGENTS.md</code> &sect;6 (where private helpers need manual <code>chk_</code>/<code>cg_</code>/<code>fl_</code> prefixes across modules) by scoping all non-<code>public</code> module-level functions, globals, and constants to their canonical module ID during flattening.</span>
+        </label>
+      </li>
+    </ul>
+  </section>
+
+  <section>
+    <h2 class="phase-title">
+      <label for="cb_p3">
+        <input type="checkbox" class="phase-cb" id="cb_p3" data-phase="p3">
+        <span><span class="tag">[P1]</span> Phase 3 — Type System &amp; Frontend Expressiveness <span class="phase-meta">(stronger static guarantees without losing scripting speed)</span></span>
+      </label>
+    </h2>
+    <ul class="tasks">
+      <li>
+        <label for="p3_t1">
+          <input type="checkbox" id="p3_t1" data-phase="p3">
+          <span><span class="tag">[P1]</span> <strong>First-class callable function type annotations <code>fn(T1, T2) -&gt; R</code> (<code>src/parser/mod.rs:1064-1109</code>, <code>src/semantic/mod.rs</code>, <code>selfhost/</code>):</strong> <code>parse_single_type</code> currently parses only <code>Ident&lt;Args&gt;?</code> and <code>|</code> unions, forcing higher-order parameters (<code>map</code>, <code>filter</code>, middleware handlers, callbacks) to stay untyped or <code>any</code>. Add callable type syntax across parameter, return, class-field, and <code>type</code>-alias positions.</span>
+        </label>
+      </li>
+      <li>
+        <label for="p3_t2">
+          <input type="checkbox" id="p3_t2" data-phase="p3">
+          <span><span class="tag">[P1]</span> <strong>Structural tuple type annotations <code>(T1, T2, ...)</code> (<code>src/parser/mod.rs</code>, <code>src/semantic/mod.rs</code>, <code>selfhost/</code>):</strong> Pair existing runtime <code>Value::Tuple</code> values and <code>let (a, b) = pair;</code> destructuring with static tuple type syntax (e.g. <code>fn split_pair(s: string) -&gt; (string, int)</code> and <code>Result&lt;(int, string), string&gt;</code>) with compile-time arity and element checking.</span>
+        </label>
+      </li>
+      <li>
+        <label for="p3_t3">
+          <input type="checkbox" id="p3_t3" data-phase="p3">
+          <span><span class="tag">[P1]</span> <strong>Opt-in <code>--strict-types</code> mode / per-file <code>@strict</code> attribute (<code>src/semantic/mod.rs</code>, <code>src/cli.rs</code>):</strong> Preserve zero-ceremony gradual typing by default for scripts, while giving large applications and libraries (such as <code>selfhost/</code> and <code>YConnect</code> apps) an opt-in strict mode that rejects implicit <code>any</code> on <code>public</code> declarations and untyped property/call escapes at <code>spid3r check</code> / <code>build</code> time.</span>
+        </label>
+      </li>
+      <li>
+        <label for="p3_t4">
+          <input type="checkbox" id="p3_t4" data-phase="p3">
+          <span><span class="tag">[P2]</span> <strong>Pre-extracted export signature tables for embedded stdlib modules (<code>src/semantic/mod.rs:2067,3978</code>, <code>src/modules/mod.rs</code>):</strong> Embedded stdlib modules already carry precompiled <code>SP3B</code> bytecode for VM execution, but fresh semantic-check sessions still re-lex and re-parse stdlib <code>.matrix</code> sources to extract exported signatures. Embed compact export metadata tables for <code>O(1)</code> stdlib <code>import</code> type-checking in CLI and LSP runs.</span>
+        </label>
+      </li>
+    </ul>
+  </section>
+
+  <section>
+    <h2 class="phase-title">
+      <label for="cb_p4">
+        <input type="checkbox" class="phase-cb" id="cb_p4" data-phase="p4">
+        <span><span class="tag">[P1]</span> Phase 4 — Multi-File IDE, Visual Debugging &amp; Web Playground Tooling <span class="phase-meta">(<code>spid3r lsp</code>, <code>spid3r debug</code>, <code>wasm32</code>)</span></span>
+      </label>
+    </h2>
+    <ul class="tasks">
+      <li>
+        <label for="p4_t1">
+          <input type="checkbox" id="p4_t1" data-phase="p4">
+          <span><span class="tag">[P1]</span> <strong>Cross-module <code>definition</code>, <code>references</code>, <code>rename</code>, and auto-<code>import</code> in <code>spid3r lsp</code> (<code>src/lsp/mod.rs:1151,1231,1826,2613</code>):</strong> <code>WorkspaceIndex</code> already powers <code>workspace/symbol</code> and export completions, but <code>definition_result</code>, <code>references_result</code>, and <code>rename_result</code> still inspect only the single active open document, and missing-import code actions only check stdlib module names. Wire all four to <code>WorkspaceIndex</code> across project <code>import</code> edges.</span>
+        </label>
+      </li>
+      <li>
+        <label for="p4_t2">
+          <input type="checkbox" id="p4_t2" data-phase="p4">
+          <span><span class="tag">[P1]</span> <strong>Zero-dependency Debug Adapter Protocol server <code>spid3r debug --dap</code> (<code>src/vm/debug.rs</code>):</strong> Expose the VM debugger's existing breakpoints, conditional breakpoints, <code>step</code>/<code>next</code>/<code>finish</code>, <code>locals</code>, <code>watch</code>, and frame expression evaluator over stdio JSON-RPC DAP (reusing <code>src/lsp/mod.rs</code> framing) so <code>ansnew-ide</code>, <code>spid3r-studio</code>, and VS Code support native visual step-debugging.</span>
+        </label>
+      </li>
+      <li>
+        <label for="p4_t3">
+          <input type="checkbox" id="p4_t3" data-phase="p4">
+          <span><span class="tag">[P2]</span> <strong>Multi-diagnostic &amp; FixIt JSON output in <code>wasm32</code> <code>spid3r_check_json</code> (<code>src/wasm.rs:47-84</code>):</strong> Switch <code>spid3r_check_json</code> from single-error <code>semantic::check_file</code> to <code>semantic::check_file_collect</code> so browser playgrounds and online IDEs receive all errors, warnings, full token spans, and FixIt help strings in one check call.</span>
+        </label>
+      </li>
+    </ul>
+  </section>
+
+  <section>
+    <h2 class="phase-title">
+      <label for="cb_p5">
+        <input type="checkbox" class="phase-cb" id="cb_p5" data-phase="p5">
+        <span><span class="tag">[P2]</span> Phase 5 — Compiler Invariant Gates, Package Ecosystem &amp; Security Hardening <span class="phase-meta">(long-term maintainability without core bloat)</span></span>
+      </label>
+    </h2>
+    <ul class="tasks">
+      <li>
+        <label for="p5_t1">
+          <input type="checkbox" id="p5_t1" data-phase="p5">
+          <span><span class="tag">[P2]</span> <strong>Automated 4-way native registry &amp; capability parity test (<code>src/stdlib/mod.rs</code>, <code>src/semantic/mod.rs</code>, <code>selfhost/semantic.matrix</code>, <code>src/embed.rs</code>):</strong> Add a standing unit test verifying that all <code>320</code> built-in natives match 1:1 in name and arity range across runtime registration, Stage-0 semantic checking, selfhost semantic tables, and explicit <code>Capability</code> / pure-builtin classification.</span>
+        </label>
+      </li>
+      <li>
+        <label for="p5_t2">
+          <input type="checkbox" id="p5_t2" data-phase="p5">
+          <span><span class="tag">[P2]</span> <strong><code>spid3r publish --dry-run</code> SemVer API diff &amp; offline lockfile verification (<code>src/pkg/</code>):</strong> Keep heavy domain libraries out of core <code>stdlib</code> (<code>AGENTS.md</code> &sect;0.2 #4) while strengthening external <code>spider.toml</code> packages with pre-publish public export diffing (catching accidental breaking changes before release) and strict <code>spid3r install --frozen</code> CI verification.</span>
+        </label>
+      </li>
+      <li>
+        <label for="p5_t3">
+          <input type="checkbox" id="p5_t3" data-phase="p5">
+          <span><span class="tag">[P2]</span> <strong>Complete open cryptographic audit item <code>R12.1</code> (<code>AGENTS.md</code> &sect;0.2 #5, <code>docs/SECURITY.md</code>):</strong> Add Wycheproof edge-case test vectors in CI and complete an external third-party constant-time/side-channel review for the retained zero-dependency <code>Ed25519</code> (<code>src/pkg/ed25519.rs</code>), <code>Argon2id</code> (<code>src/stdlib/argon2.rs</code>), and <code>bcrypt</code> (<code>src/stdlib/bcrypt.rs</code>) implementations.</span>
+        </label>
+      </li>
+    </ul>
+  </section>
+
+  <footer>
+    Spid3r language review &amp; improvement checklist &middot; checkbox states persist in browser <code>localStorage</code> (<code>spid3r_suggestion_f3f9d6d_v1</code>).
+  </footer>
+</div>
+
+<script>
+(function () {
+  var KEY = "spid3r_suggestion_f3f9d6d_v1";
+  var taskCbs = Array.prototype.slice.call(document.querySelectorAll('.tasks input[type="checkbox"]'));
+  var phaseCbs = Array.prototype.slice.call(document.querySelectorAll('.phase-cb'));
+  var progressEl = document.getElementById("progressText");
+  var resetBtn = document.getElementById("resetBtn");
+  var defaults = {};
+  taskCbs.forEach(function (cb) { defaults[cb.id] = cb.defaultChecked; });
+
+  function loadState() {
+    try { return JSON.parse(localStorage.getItem(KEY) || "{}") || {}; }
+    catch (_) { return {}; }
+  }
+  function saveState(state) {
+    try { localStorage.setItem(KEY, JSON.stringify(state)); }
+    catch (_) {}
+  }
+  function applyStrike(cb) {
+    var label = cb.closest("label");
+    if (!label) return;
+    var span = label.querySelector("span");
+    if (span) span.classList.toggle("checked-text", cb.checked);
+  }
+  function syncUI() {
+    var doneTasks = 0;
+    taskCbs.forEach(function (cb) {
+      if (cb.checked) doneTasks++;
+      applyStrike(cb);
+    });
+    var donePhases = 0;
+    phaseCbs.forEach(function (pcb) {
+      var phase = pcb.getAttribute("data-phase");
+      var children = taskCbs.filter(function (cb) { return cb.getAttribute("data-phase") === phase; });
+      var checkedCount = children.filter(function (cb) { return cb.checked; }).length;
+      pcb.checked = children.length > 0 && checkedCount === children.length;
+      pcb.indeterminate = checkedCount > 0 && checkedCount < children.length;
+      if (pcb.checked) donePhases++;
+      applyStrike(pcb);
+    });
+    progressEl.textContent = "Completed: " + doneTasks + " / " + taskCbs.length + " tasks (" + donePhases + " / " + phaseCbs.length + " phases)";
+  }
+
+  var state = loadState();
+  taskCbs.forEach(function (cb) {
+    cb.checked = Object.prototype.hasOwnProperty.call(state, cb.id) ? Boolean(state[cb.id]) : defaults[cb.id];
+    cb.addEventListener("change", function () {
+      state[cb.id] = cb.checked;
+      saveState(state);
+      syncUI();
+    });
+  });
+  phaseCbs.forEach(function (pcb) {
+    pcb.addEventListener("change", function () {
+      var phase = pcb.getAttribute("data-phase");
+      taskCbs.forEach(function (cb) {
+        if (cb.getAttribute("data-phase") === phase) {
+          cb.checked = pcb.checked;
+          state[cb.id] = cb.checked;
+        }
+      });
+      saveState(state);
+      syncUI();
+    });
+  });
+  resetBtn.addEventListener("click", function () {
+    state = {};
+    taskCbs.forEach(function (cb) { cb.checked = defaults[cb.id]; });
+    saveState(state);
+    syncUI();
+  });
+  syncUI();
+})();
+</script>
+</body>
+</html>

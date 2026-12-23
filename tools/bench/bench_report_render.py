@@ -3572,7 +3572,7 @@ python tools/bench/bench_report.py --verify-sync{java_repro}</pre>
         }});
 
         if (!items.length) {{
-          h2hSummary.innerHTML = '<span class="dim">No overlapping workloads for this engine pair.</span>';
+          h2hSummary.innerHTML = '<span class="dim">No positive ' + (currentMetric === 'adj' ? 'startup-adjusted compute' : 'wall-clock') + ' workloads for this engine pair &mdash; try switching to Raw Wall-Clock.</span>';
           h2hRows.innerHTML = '';
           return;
         }}
