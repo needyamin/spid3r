@@ -568,7 +568,26 @@ pub fn evaluate_osr_cost_model(
     };
     let body_len = end_pc + 1 - header_pc;
     let mut iter_cost_ns: u64 = 0;
+    let mut touches_collections_or_fields = false;
     for ins in &dec.insts[header_pc..=end_pc] {
+        if matches!(
+            ins.op,
+            DecodedOp::IndexGet
+                | DecodedOp::IndexGetLocal2
+                | DecodedOp::IndexGetLocalConst
+                | DecodedOp::IndexSetLocal3
+                | DecodedOp::IndexSetLocalPop
+                | DecodedOp::IndexSetLocalConst
+                | DecodedOp::IndexAugLocal
+                | DecodedOp::AddLocalIndexGet2
+                | DecodedOp::AddLocalMulIndex2
+                | DecodedOp::FieldGetLocal
+                | DecodedOp::FieldSetLocalPop
+                | DecodedOp::FieldAugLocalPop
+                | DecodedOp::CmpEqStrIndexLocal
+        ) {
+            touches_collections_or_fields = true;
+        }
         iter_cost_ns = iter_cost_ns.saturating_add(match ins.op {
             DecodedOp::AddLocalIncCmpJump => 5,
             DecodedOp::InvokeLocal0
@@ -716,6 +735,21 @@ pub fn evaluate_osr_cost_model(
     };
 
     if let Some(rem) = remaining_iters {
+        // BUG-007: skip tiny collection/field trips where lock/marshal overhead
+        // outweighs Tier-1 execution (e.g. `levenshtein.matrix` short strings).
+        if rem < 32 && touches_collections_or_fields {
+            return OsrTierDecision::Skip;
+        }
+        // BUG-007: promote hot nested inner loops whose single trip is too short
+        // to amortize LLVM cold-load cost on its own, using cumulative back-edges.
+        let backedges = dec.feedback.backedges();
+        if rem >= 64 && backedges >= 131_072 {
+            return if backedges >= 524_288 && rem >= 256 {
+                OsrTierDecision::CompileSync
+            } else {
+                OsrTierDecision::CompileBg
+            };
+        }
         let est_rem_ns = rem.saturating_mul(iter_cost_ns);
         if est_rem_ns < compile_cost_ns {
             OsrTierDecision::Skip
@@ -5692,7 +5726,12 @@ fn bg_jit_sender() -> Option<&'static std::sync::mpsc::SyncSender<BgJitJob>> {
                                 Some(compiled) => OsrCacheSlot::Compiled(compiled),
                                 None => OsrCacheSlot::Ineligible,
                             };
+                            let is_compiled = matches!(slot, OsrCacheSlot::Compiled(_));
                             let _ = osr_cell.set(slot);
+                            if is_compiled {
+                                dec.has_compiled_osr
+                                    .store(true, std::sync::atomic::Ordering::Release);
+                            }
                         }
                     }
                 }
@@ -5739,7 +5778,12 @@ pub fn enqueue_bg_osr(
         Some(compiled) => OsrCacheSlot::Compiled(compiled),
         None => OsrCacheSlot::Ineligible,
     };
+    let is_compiled = matches!(slot, OsrCacheSlot::Compiled(_));
     let _ = osr_cell.set(slot);
+    if is_compiled {
+        dec.has_compiled_osr
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Non-blocking enqueue for `JitMode::Auto` function compilation (`p7_5`).
@@ -6013,6 +6057,10 @@ fn main() {
         let lprog = parser::parse_file(loop_src, Arc::from("jit_budget.matrix")).unwrap();
         semantic::check_file(&lprog, true, "jit_budget.matrix").unwrap();
         let (lf, _) = compile_program(&lprog, "jit_budget.matrix", &[]).unwrap();
+        let _serial = crate::budget::tests::LIMIT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = crate::budget::ActiveLimitGuard::clear_for_test();
         let mut bvm = Vm::new(Arc::from("jit_budget.matrix"), Vec::new());
         bvm.set_budget(Some(crate::budget::Budget::new(2000)));
         bvm.set_jit_config(JitConfig {
@@ -6022,6 +6070,9 @@ fn main() {
             code_cache_mb: 64,
         });
         let err = bvm.run_compiled(Arc::new(lf)).unwrap_err();
+        drop(bvm);
+        drop(_restore);
+        drop(_serial);
         assert!(
             err.message.contains("budget"),
             "expected budget exhaustion under JIT, got: {}",
@@ -7295,6 +7346,35 @@ fn main() {
         assert_eq!(
             eager_r, tree_r,
             "Tier-1 eager JIT diverged from tree oracle"
+        );
+    }
+
+    #[test]
+    fn p1_t4_tier1_jit_handles_trailing_scalar_default_params() {
+        let src = r#"
+fn add_scaled(a: int, b: int = 10, scale: int = 2) -> int {
+    return (a + b) * scale;
+}
+fn add_with_list(a: int, xs = [1, 2]) -> int {
+    return a + xs.len();
+}
+fn main() -> int {
+    let total = 0;
+    for i in 0..40 {
+        total += add_scaled(i);
+        total += add_scaled(i, 5);
+        total += add_scaled(i, 5, 3);
+        total += add_with_list(i);
+    }
+    return total;
+}
+"#;
+        let (tree_r, off_r, auto_r, eager_r, _) = run_all_modes(src, "p1_t4_defaults.matrix");
+        assert_eq!(off_r, tree_r, "VM (JIT off) diverged from tree oracle");
+        assert_eq!(auto_r, tree_r, "VM (auto JIT) diverged from tree oracle");
+        assert_eq!(
+            eager_r, tree_r,
+            "Tier-1 eager JIT diverged from tree oracle on default parameters"
         );
     }
 }

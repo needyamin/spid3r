@@ -91,7 +91,7 @@ fn shipped_stdlib_dir() -> Option<PathBuf> {
 
 /// FS-04: true when `candidate` is a file inside the shipped stdlib tree, so
 /// resolving it is not shadowing.
-fn is_shipped_stdlib_file(candidate: &std::path::Path) -> bool {
+pub(super) fn is_shipped_stdlib_file(candidate: &std::path::Path) -> bool {
     let Some(shipped) = shipped_stdlib_dir() else {
         return false;
     };

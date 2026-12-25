@@ -232,6 +232,9 @@ struct Checker {
     /// Declaration spans for top-level symbols (`fn`, `class`, `enum`, `interface`,
     /// `let`, `const`) used to attach secondary diagnostic labels (`DX-01`).
     decl_spans: FxHashMap<String, Span>,
+    /// When true (`@strict` or `--strict-types`, `p3_t3`), public APIs must
+    /// carry explicit non-`any` type annotations.
+    strict_types: bool,
 }
 
 pub fn check(program: &Program, is_main: bool) -> SpidResult<()> {
@@ -272,7 +275,18 @@ pub fn check_file_collect(
     is_main: bool,
     source_file: &str,
 ) -> Result<Vec<Diagnostic>, Vec<Diagnostic>> {
+    check_file_collect_strict(program, is_main, source_file, false)
+}
+
+/// Like [`check_file_collect`], optionally enforcing `--strict-types` (`p3_t3`).
+pub fn check_file_collect_strict(
+    program: &Program,
+    is_main: bool,
+    source_file: &str,
+    strict_types: bool,
+) -> Result<Vec<Diagnostic>, Vec<Diagnostic>> {
     let mut c = Checker::new(is_main, source_file);
+    c.strict_types = strict_types || program.strict_types;
     c.collect_errors = true;
     if let Err(e) = c.check_program(program) {
         c.errors.push(e);
@@ -303,6 +317,8 @@ pub struct Externals {
     pub names: HashSet<String>,
     /// Module search roots appended after the standard ones.
     pub module_dirs: Vec<std::path::PathBuf>,
+    /// Enforce explicit non-`any` type annotations on public declarations (`p3_t3`).
+    pub strict_types: bool,
 }
 
 /// Like [`check_file`], but with EXTERNALLY-BOUND names (embedding API):
@@ -321,6 +337,7 @@ pub fn check_file_with(
     let mut c = Checker::new(is_main, source_file);
     c.externals = externals.names.iter().cloned().collect();
     c.module_dirs = externals.module_dirs.clone();
+    c.strict_types = externals.strict_types || program.strict_types;
     c.check_program(program).map(|_| ())
 }
 
@@ -775,6 +792,43 @@ impl Checker {
             fn_scope_base: Vec::new(),
             parsed_modules: crate::modules::ParsedModuleCache::default(),
             decl_spans: FxHashMap::default(),
+            strict_types: false,
+        }
+    }
+
+    fn check_strict_type_ann(
+        &self,
+        ty: Option<&TypeExpr>,
+        span: &Span,
+        what: &str,
+    ) -> SpidResult<()> {
+        if !self.strict_types {
+            return Ok(());
+        }
+        match ty {
+            None => Err(self
+                .err(
+                    span,
+                    format!(
+                        "strict-types: {} requires an explicit type annotation",
+                        what
+                    ),
+                )
+                .with_help(
+                    "add a concrete type annotation (not `any`), or remove @strict/--strict-types",
+                )),
+            Some(t) => {
+                if matches!(self.resolve_type(t), Ty::Any) {
+                    Err(self
+                        .err(
+                            &t.span,
+                            format!("strict-types: {} cannot use untyped 'any' annotation", what),
+                        )
+                        .with_help("replace `any` with a concrete type annotation"))
+                } else {
+                    Ok(())
+                }
+            }
         }
     }
 
@@ -1815,6 +1869,9 @@ impl Checker {
     }
 
     fn check_program(&mut self, program: &Program) -> SpidResult<()> {
+        if program.strict_types {
+            self.strict_types = true;
+        }
         // pass 1: collect top-level names
         let mut seen = HashSet::new();
         for s in &program.stmts {
@@ -3954,14 +4011,39 @@ impl Checker {
                 names, value, span, ..
             } => {
                 self.check_expr(value)?;
-                for n in names {
+                let rhs_ty = self.type_of(value);
+                let elem_tys: Option<Vec<Ty>> = match rhs_ty {
+                    Ty::Tuple(elems) => {
+                        if elems.len() != names.len() {
+                            return Err(self.mismatch(
+                                span,
+                                format!(
+                                    "tuple destructuring expects {} values, got {}",
+                                    names.len(),
+                                    elems.len()
+                                ),
+                            ));
+                        }
+                        Some(elems)
+                    }
+                    _ => None,
+                };
+                for (i, n) in names.iter().enumerate() {
+                    let bind_ty = elem_tys.as_ref().and_then(|es| {
+                        let t = &es[i];
+                        if *t == Ty::Any {
+                            None
+                        } else {
+                            Some(t.clone())
+                        }
+                    });
                     self.declare(
                         n,
                         span,
                         VarInfo {
                             is_const: false,
                             class: None,
-                            ty: None,
+                            ty: bind_ty,
                             is_import: false,
                             ..Default::default()
                         },
@@ -4246,6 +4328,17 @@ impl Checker {
                     if let Some(t) = &p.ty {
                         self.check_type_expr(t)?;
                     }
+                    if f.vis == Vis::Public && self.scope_depth() == 2 {
+                        self.check_strict_type_ann(
+                            p.ty.as_deref(),
+                            &p.span,
+                            &format!(
+                                "parameter '{}' of public function '{}'",
+                                p.name,
+                                f.name.as_deref().unwrap_or("<anonymous>")
+                            ),
+                        )?;
+                    }
                     let class = p.ty.as_ref().and_then(|t| {
                         if self.classes.contains_key(&t.name) {
                             Some(t.name.clone())
@@ -4262,12 +4355,25 @@ impl Checker {
                             ty: p.ty.as_ref().map(|t| self.resolve_type(t)),
                             is_import: false,
                             kind: BindKind::Param,
+                            // BUG-012: body-less `extern fn` prototypes cannot
+                            // reference their parameter names.
+                            used: f.is_extern,
                             ..Default::default()
                         },
                     )?;
                 }
                 if let Some(ret) = &f.ret {
                     self.check_type_expr(ret)?;
+                }
+                if f.vis == Vis::Public && self.scope_depth() == 2 {
+                    self.check_strict_type_ann(
+                        f.ret.as_deref(),
+                        &f.span,
+                        &format!(
+                            "return type of public function '{}'",
+                            f.name.as_deref().unwrap_or("<anonymous>")
+                        ),
+                    )?;
                 }
                 let saved_ret = self.current_ret.take();
                 self.current_ret = f.ret.as_ref().map(|t| self.resolve_type(t));
@@ -4316,6 +4422,13 @@ impl Checker {
                     if let Some(t) = &f.ty {
                         self.check_type_expr(t)?;
                     }
+                    if c.vis == Vis::Public && f.vis == Vis::Public {
+                        self.check_strict_type_ann(
+                            f.ty.as_ref(),
+                            &f.span,
+                            &format!("public field '{}.{}'", c.name, f.name),
+                        )?;
+                    }
                 }
                 // method bodies: self + fields in scope
                 for m in &c.methods {
@@ -4324,9 +4437,35 @@ impl Checker {
                         if let Some(t) = &p.ty {
                             self.check_type_expr(t)?;
                         }
+                        if c.vis == Vis::Public && m.vis == Vis::Public && p.name != "self" {
+                            self.check_strict_type_ann(
+                                p.ty.as_deref(),
+                                &p.span,
+                                &format!(
+                                    "parameter '{}' of public method '{}.{}'",
+                                    p.name,
+                                    c.name,
+                                    m.name.as_deref().unwrap_or("<method>")
+                                ),
+                            )?;
+                        }
                     }
                     if let Some(ret) = &m.ret {
                         self.check_type_expr(ret)?;
+                    }
+                    if c.vis == Vis::Public
+                        && m.vis == Vis::Public
+                        && m.name.as_deref() != Some("new")
+                    {
+                        self.check_strict_type_ann(
+                            m.ret.as_deref(),
+                            &m.span,
+                            &format!(
+                                "return type of public method '{}.{}'",
+                                c.name,
+                                m.name.as_deref().unwrap_or("<method>")
+                            ),
+                        )?;
                     }
                     if m.params.len() > 255 {
                         self.type_params.pop();
@@ -4481,6 +4620,7 @@ impl Checker {
             }
             Stmt::Let {
                 name,
+                vis,
                 ty,
                 value,
                 span,
@@ -4488,6 +4628,13 @@ impl Checker {
             } => {
                 if let Some(t) = ty {
                     self.check_type_expr(t)?;
+                }
+                if *vis == Vis::Public && self.scope_depth() == 1 {
+                    self.check_strict_type_ann(
+                        ty.as_deref(),
+                        span,
+                        &format!("public let '{}'", name),
+                    )?;
                 }
                 let class = match value {
                     Some(Expr::New { class, .. }) if self.classes.contains_key(class) => {
@@ -4616,6 +4763,7 @@ impl Checker {
             }
             Stmt::Const {
                 name,
+                vis,
                 ty,
                 value,
                 span,
@@ -4623,6 +4771,13 @@ impl Checker {
             } => {
                 if let Some(t) = ty {
                     self.check_type_expr(t)?;
+                }
+                if *vis == Vis::Public && self.scope_depth() == 1 {
+                    self.check_strict_type_ann(
+                        ty.as_deref(),
+                        span,
+                        &format!("public const '{}'", name),
+                    )?;
                 }
                 self.check_expr(value)?;
                 if let Some(t) = ty {
@@ -5068,8 +5223,37 @@ impl Checker {
             // marshalling, not the checker, rejects a non-handle argument.
             "usize" => Ty::Int,
             "ptr" => Ty::Any,
+            "fn" => {
+                if t.args.is_empty() {
+                    Ty::Fn(None)
+                } else {
+                    let ret = self.resolve_type_depth(&t.args[0], depth + 1);
+                    let params: Vec<Option<Ty>> = t.args[1..]
+                        .iter()
+                        .map(|p| Some(self.resolve_type_depth(p, depth + 1)))
+                        .collect();
+                    Ty::Fn(Some(std::sync::Arc::new(ty::FnSig {
+                        arity: params.len(),
+                        min_arity: params.len(),
+                        params,
+                        ret: Some(ret),
+                    })))
+                }
+            }
+            "tuple" => {
+                if t.args.is_empty() {
+                    Ty::Coll("tuple".to_string(), None)
+                } else {
+                    Ty::Tuple(
+                        t.args
+                            .iter()
+                            .map(|a| self.resolve_type_depth(a, depth + 1))
+                            .collect(),
+                    )
+                }
+            }
             "list" | "vec" | "stack" | "queue" | "deque" | "linked_list" | "singly_linked_list"
-            | "doubly_linked_list" | "map" | "set" | "tuple" | "binary_tree" | "bst" | "heap"
+            | "doubly_linked_list" | "map" | "set" | "binary_tree" | "bst" | "heap"
             | "priority_queue" | "graph" | "hash_table" | "trie" | "matrix" | "vector"
             | "bytes" | "ring_buffer" | "bag" | "ref" | "weak_map" | "fixed_array" | "option"
             | "result" | "task" | "channel" | "mutex" | "atomic_int" | "some" | "none" | "ok"
@@ -5612,6 +5796,9 @@ impl Checker {
                             .map(|t| self.resolve_type(t))
                             .unwrap_or(Ty::Any);
                     }
+                    if name == "tuple" {
+                        return Ty::Tuple(args.iter().map(|a| self.type_of(a)).collect());
+                    }
                     if BUILTIN_CONSTRUCTORS.contains(&name.as_str()) {
                         let mut elem: Option<Ty> = None;
                         for a in args {
@@ -5876,7 +6063,19 @@ impl Checker {
             (Ty::Int, Ty::Float) => true, // numeric widening
             (Ty::Null, Ty::Class(_))
             | (Ty::Null, Ty::Interface(_))
-            | (Ty::Null, Ty::Coll(_, _)) => true,
+            | (Ty::Null, Ty::Coll(_, _))
+            | (Ty::Null, Ty::Tuple(_)) => true,
+            (Ty::Tuple(a), Ty::Tuple(b)) => {
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| self.assignable(x, y))
+            }
+            (Ty::Tuple(elems), Ty::Coll(c, Some(e))) if c == "tuple" => {
+                elems.iter().all(|x| self.assignable(x, e))
+            }
+            (Ty::Tuple(_), Ty::Coll(c, None)) | (Ty::Coll(c, None), Ty::Tuple(_))
+                if c == "tuple" =>
+            {
+                true
+            }
             (Ty::Class(c), Ty::Class(p)) => c == p || self.is_subclass(c, p),
             (Ty::Class(c), Ty::Interface(i)) => self.implements(c, i),
             // An enum variant may be inspected as a read-only map, but a plain
@@ -6017,8 +6216,30 @@ impl Checker {
         }
         if !t.args.is_empty() {
             let lower = t.name.to_ascii_lowercase();
-            let elem = Box::new(self.resolve_type_with_subst_depth(&t.args[0], subst, depth + 1));
-            let base = Ty::Coll(lower, Some(elem));
+            let base = if lower == "fn" {
+                let ret = self.resolve_type_with_subst_depth(&t.args[0], subst, depth + 1);
+                let params: Vec<Option<Ty>> = t.args[1..]
+                    .iter()
+                    .map(|p| Some(self.resolve_type_with_subst_depth(p, subst, depth + 1)))
+                    .collect();
+                Ty::Fn(Some(std::sync::Arc::new(ty::FnSig {
+                    arity: params.len(),
+                    min_arity: params.len(),
+                    params,
+                    ret: Some(ret),
+                })))
+            } else if lower == "tuple" {
+                Ty::Tuple(
+                    t.args
+                        .iter()
+                        .map(|a| self.resolve_type_with_subst_depth(a, subst, depth + 1))
+                        .collect(),
+                )
+            } else {
+                let elem =
+                    Box::new(self.resolve_type_with_subst_depth(&t.args[0], subst, depth + 1));
+                Ty::Coll(lower, Some(elem))
+            };
             return if t.nullable {
                 Ty::Nullable(Box::new(base))
             } else {
@@ -6237,6 +6458,7 @@ impl Checker {
             "ptr",
             "usize",
             "null",
+            "fn",
             "list",
             "vec",
             "stack",
@@ -6476,6 +6698,26 @@ impl Checker {
                                     name
                                 )));
                         }
+                    }
+                    // BUG-001: `extern fn` declarations have no first-class
+                    // function value in AOT codegen; reject reading one
+                    // outside direct call callee position instead of letting
+                    // it silently evaluate to `null` at runtime.
+                    let shadowed_local = self
+                        .syms
+                        .lookup(name)
+                        .is_some_and(|id| self.ribs.iter().any(|(sym, _)| *sym == id));
+                    let is_extern_val = !shadowed_local
+                        && (self.funcs.get(name).is_some_and(|fi| fi.is_extern)
+                            || self.imported_funcs.get(name).is_some_and(|fi| fi.is_extern));
+                    if is_extern_val && !self.classes.contains_key(name) {
+                        return Err(self.err(
+                            span,
+                            format!(
+                                "extern fn '{}' cannot be used as a first-class value (call it directly or wrap it in a function)",
+                                name
+                            ),
+                        ));
                     }
                     self.mark_used(name);
                     Ok(())
@@ -8931,6 +9173,235 @@ mod audit_native_registry_tests {
             ungated.is_empty(),
             "internal `__` natives not covered by any capability group: {:?}",
             ungated
+        );
+    }
+
+    /// `p5_t1`: 4-way parity across Stage-0 runtime registry, Stage-0 semantic
+    /// tables, and `selfhost/{semantic,vmc,lower}.matrix` so missing constructors
+    /// or natives (such as `BUG-008`) can never silently drift again.
+    #[test]
+    fn selfhost_builtins_and_constructors_match_stage0_registry() {
+        fn extract_quoted_in_block(
+            src: &str,
+            start_marker: &str,
+            end_marker: &str,
+        ) -> BTreeSet<String> {
+            let start = src
+                .find(start_marker)
+                .unwrap_or_else(|| panic!("missing marker `{start_marker}`"));
+            let rest = &src[start + start_marker.len()..];
+            let end = rest.find(end_marker).unwrap_or_else(|| {
+                panic!("missing end marker `{end_marker}` after `{start_marker}`")
+            });
+            let body = &rest[..end];
+            let mut out = BTreeSet::new();
+            let bytes = body.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    let s = i;
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        i += 1;
+                    }
+                    out.insert(body[s..i].to_string());
+                }
+                i += 1;
+            }
+            out
+        }
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let sh_sem = std::fs::read_to_string(root.join("selfhost/semantic.matrix"))
+            .expect("read selfhost/semantic.matrix");
+        let sh_vmc = std::fs::read_to_string(root.join("selfhost/vmc.matrix"))
+            .expect("read selfhost/vmc.matrix");
+        let sh_low = std::fs::read_to_string(root.join("selfhost/lower.matrix"))
+            .expect("read selfhost/lower.matrix");
+
+        let sh_cons = extract_quoted_in_block(&sh_sem, "const BUILTIN_CONSTRUCTORS = [", "];");
+        let sh_vmc_cons = extract_quoted_in_block(&sh_vmc, "let cons = [", "];");
+        let sh_low_cons = extract_quoted_in_block(&sh_low, "fn lower_is_constructor(name) {", "}");
+
+        for &c in BUILTIN_CONSTRUCTORS {
+            assert!(
+                sh_cons.contains(c),
+                "constructor '{c}' missing from selfhost/semantic.matrix BUILTIN_CONSTRUCTORS"
+            );
+            assert!(
+                sh_vmc_cons.contains(c),
+                "constructor '{c}' missing from selfhost/vmc.matrix is_constructor_name"
+            );
+            assert!(
+                sh_low_cons.contains(c),
+                "constructor '{c}' missing from selfhost/lower.matrix lower_is_constructor"
+            );
+        }
+
+        let mut sh_fns = extract_quoted_in_block(&sh_sem, "const BUILTIN_FUNCTIONS_1 = [", "];");
+        sh_fns.extend(extract_quoted_in_block(
+            &sh_sem,
+            "const BUILTIN_FUNCTIONS_2 = [",
+            "];",
+        ));
+        let runtime = runtime_names();
+        let missing_sh: Vec<_> = runtime
+            .iter()
+            .filter(|&&n| !sh_fns.contains(n) && !sh_cons.contains(n))
+            .copied()
+            .collect();
+        assert!(
+            missing_sh.is_empty(),
+            "runtime natives missing from selfhost/semantic.matrix: {:?}",
+            missing_sh
+        );
+    }
+
+    #[test]
+    fn p3_t1_t2_t3_callable_tuple_and_strict_types_check() {
+        use super::{check_file, check_file_with, Externals};
+        // p3_t1: callable type annotation accepts matching fn and rejects mismatch.
+        let ok_fn = r#"
+public fn apply(f: fn(int) -> int, x: int) -> int {
+    return f(x);
+}
+fn main() -> int {
+    return apply(fn(n: int) -> int { return n + 1; }, 41);
+}
+"#;
+        let p_ok = crate::parser::parse_file(ok_fn, std::sync::Arc::from("ok_fn.matrix")).unwrap();
+        check_file(&p_ok, true, "ok_fn.matrix").expect("matching callable type must check");
+
+        let bad_fn = r#"
+public fn apply(f: fn(int) -> int, x: int) -> int {
+    return f(x);
+}
+fn main() -> int {
+    return apply(fn(s: string) -> int { return s.len(); }, 41);
+}
+"#;
+        let p_bad =
+            crate::parser::parse_file(bad_fn, std::sync::Arc::from("bad_fn.matrix")).unwrap();
+        assert!(
+            check_file(&p_bad, true, "bad_fn.matrix").is_err(),
+            "mismatched callable param type must fail"
+        );
+
+        // p3_t2: tuple type annotation + destructuring arity & element type propagation.
+        let ok_tup = r#"
+public fn make_pair(n: int, s: string) -> (int, string) {
+    return tuple(n, s);
+}
+fn main() -> int {
+    let p: (int, string) = make_pair(7, "hi");
+    let (n, s) = p;
+    return n + s.len();
+}
+"#;
+        let p_tok =
+            crate::parser::parse_file(ok_tup, std::sync::Arc::from("ok_tup.matrix")).unwrap();
+        check_file(&p_tok, true, "ok_tup.matrix").expect("matching tuple type must check");
+
+        let bad_tup_arity = r#"
+fn main() {
+    let p: (int, string) = tuple(1, "a");
+    let (a, b, c) = p;
+    print(a, b, c);
+}
+"#;
+        let p_tba =
+            crate::parser::parse_file(bad_tup_arity, std::sync::Arc::from("bad_tup.matrix"))
+                .unwrap();
+        assert!(
+            check_file(&p_tba, true, "bad_tup.matrix").is_err(),
+            "wrong tuple destructuring arity must fail"
+        );
+
+        let bad_tup_elem = r#"
+fn main() {
+    let p: (int, string) = tuple(1, 2);
+    print(p);
+}
+"#;
+        let p_tbe =
+            crate::parser::parse_file(bad_tup_elem, std::sync::Arc::from("bad_tup_el.matrix"))
+                .unwrap();
+        assert!(
+            check_file(&p_tbe, true, "bad_tup_el.matrix").is_err(),
+            "tuple element mismatch must fail"
+        );
+
+        // p3_t3: @strict rejects untyped or `any` public declarations, accepts typed ones,
+        // and non-strict files keep gradual typing behavior.
+        let strict_bad = r#"
+@strict
+public fn add(a, b: int) -> int {
+    return a + b;
+}
+"#;
+        let p_sb = crate::parser::parse_file(strict_bad, std::sync::Arc::from("strict_bad.matrix"))
+            .unwrap();
+        assert!(
+            check_file(&p_sb, false, "strict_bad.matrix").is_err(),
+            "@strict must reject untyped public param"
+        );
+
+        let strict_any = r#"
+@strict
+public let x: any = 1;
+"#;
+        let p_sa = crate::parser::parse_file(strict_any, std::sync::Arc::from("strict_any.matrix"))
+            .unwrap();
+        assert!(
+            check_file(&p_sa, false, "strict_any.matrix").is_err(),
+            "@strict must reject `any` public binding"
+        );
+
+        let non_strict = r#"
+public fn add(a, b) {
+    return a + b;
+}
+"#;
+        let p_ns = crate::parser::parse_file(non_strict, std::sync::Arc::from("non_strict.matrix"))
+            .unwrap();
+        check_file(&p_ns, false, "non_strict.matrix").expect("non-strict file must remain gradual");
+        let ext = Externals {
+            strict_types: true,
+            ..Default::default()
+        };
+        assert!(
+            check_file_with(&p_ns, false, "non_strict.matrix", &ext).is_err(),
+            "--strict-types flag must reject untyped public decl"
+        );
+
+        let strict_ok = r#"
+@strict
+public const VERSION: string = "1.7.4";
+public class Box {
+    public let val: int;
+    public fn new(v: int) { self.val = v; }
+    public fn get(self) -> int { return self.val; }
+}
+public fn add(a: int, b: int) -> int {
+    return a + b;
+}
+"#;
+        let p_so =
+            crate::parser::parse_file(strict_ok, std::sync::Arc::from("strict_ok.matrix")).unwrap();
+        check_file(&p_so, false, "strict_ok.matrix").expect("fully typed @strict must pass");
+
+        let strict_no_ret = r#"
+@strict
+public fn add(a: int, b: int) {
+    return a + b;
+}
+"#;
+        let p_snr =
+            crate::parser::parse_file(strict_no_ret, std::sync::Arc::from("strict_noret.matrix"))
+                .unwrap();
+        assert!(
+            check_file(&p_snr, false, "strict_noret.matrix").is_err(),
+            "@strict must reject missing return type on public fn"
         );
     }
 }

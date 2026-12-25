@@ -72,7 +72,7 @@ isolation (containers, seccomp, job objects) and keep the host interface narrow.
 
 ## Configuration policy: `security.basedir`, `security.disable_natives`, `modules.disable`
 
-`spid3r.ini` can narrow a run without the embed API. The `[security]` keys (`deny_filesystem`, `deny_process`, `deny_network`, `deny_environment`, `basedir`, `disable_natives`) and `modules.disable` are applied from the resolved config on first use; `config_set` from scripts rejects them as frozen, and also rejects resource-limit keys (`memory.allocation_cap_mb`, `memory.max_steps`, `memory.max_call_depth`, `runtime.wall_clock_limit_ms`, `runtime.memory_limit_mb`). `config_reload` re-reads the file and refreshes the live policy **tighten-only** (`reload_policy` in `src/stdlib/fs_policy.rs`): adding a `deny_*` flag, narrowing `security.basedir`, adding a `disable_natives` pattern or a `modules.disable` entry is accepted, while removing or widening any active restriction returns an error and leaves the stricter policy in force until the process restarts. After a successful reload, subsequent builtin-native name lookups re-check the live policy (`resolve_builtin_native` → `live_policy_override` in `src/stdlib/mod.rs`); a native function value the script already captured in a variable (`let f = read_file;`) keeps the authority it had when resolved, so a restart is required to revoke captured references. Under `--sandbox`, `security.deny_environment`, or `Engine::deny(Capability::Environment)`, introspection and runtime config mutation (`spid3rinfo`, `config_set`, `config_reload`) are denied so environment variables and host layout cannot be leaked or mutated. `--sandbox` also supplies a 30-second default wall-clock deadline when `runtime.wall_clock_limit_ms` is unset (`SANDBOX_DEFAULT_WALL_CLOCK_MS` in `src/cli.rs`). `spid3r.ini` is never auto-loaded from the current working directory (use `SPID3R_INI=./spid3r.ini` or `SPID3R_CONFIG_DIR=.` to opt into a project-local file).
+`spid3r.ini` uses a 4-layer precedence chain (`Compiled Defaults` → `Host spid3r.ini` → `Project-Root spid3r.ini Overlay` → `SPID3R_*` Env) with a three-tier key authority model (`ProjectScope` in `src/config/schema.rs`): **`Project` (`21` keys)** safe runtime preferences auto-load from a project root (`spider.toml` workspace root or script directory, capped at `256 KiB`, symlink-confined, non-world-writable on Unix, skipped under `--sandbox`/`--untrusted`/`--no-project-ini`/`SPID3R_NO_PROJECT_INI=1`); **`TightenOnly` (`13` keys)** resource ceilings (`runtime.wall_clock_limit_ms`, `runtime.memory_limit_mb`, `memory.max_steps`, `memory.max_call_depth`, `memory.gc_threshold`, `memory.allocation_cap_mb`), `security.*`, and `modules.disable` may only tighten host policy monotonically; and **`HostOnly` (`15` keys)** (`spid3r.env`, `paths.*`, `cache.bytecode_dir`, `packages.*`, `logging.*`, `errors.log_file`, `modules.path`) are blocked with a warning in unpinned project overlays and honored only in the trusted host file or explicit `spid3r -c <path>` / `SPID3R_INI=<path>` pin. The `[security]` keys (`deny_filesystem`, `deny_process`, `deny_network`, `deny_environment`, `basedir`, `disable_natives`) and `modules.disable` are applied from the resolved config on first use; `config_set` from scripts rejects them as frozen, and also rejects resource-limit keys (`memory.allocation_cap_mb`, `memory.max_steps`, `memory.max_call_depth`, `runtime.wall_clock_limit_ms`, `runtime.memory_limit_mb`). `config_reload` re-reads the file and refreshes the live policy **tighten-only** (`reload_policy` in `src/stdlib/fs_policy.rs`): adding a `deny_*` flag, narrowing `security.basedir`, adding a `disable_natives` pattern or a `modules.disable` entry is accepted, while removing or widening any active restriction returns an error and leaves the stricter policy in force until the process restarts. After a successful reload, subsequent builtin-native name lookups re-check the live policy (`resolve_builtin_native` → `live_policy_override` in `src/stdlib/mod.rs`); a native function value the script already captured in a variable (`let f = read_file;`) keeps the authority it had when resolved, so a restart is required to revoke captured references. Under `--sandbox`, `security.deny_environment`, or `Engine::deny(Capability::Environment)`, introspection and runtime config mutation (`spid3rinfo`, `config_set`, `config_reload`) are denied so environment variables and host layout cannot be leaked or mutated. `--sandbox` also supplies a 30-second default wall-clock deadline when `runtime.wall_clock_limit_ms` is unset (`SANDBOX_DEFAULT_WALL_CLOCK_MS` in `src/cli.rs`). On Linux/BSDs without `DISPLAY` or `WAYLAND_DISPLAY`, GUI entrypoints (`spid3r control panel`, `spid3r-control`, `spid3r gui`) exit cleanly with code `1` and direct operators to headless CLI subcommands.
 
 ### `security.basedir` — per-path filesystem scope
 
@@ -282,7 +282,10 @@ The stdlib is written assuming its input is hostile:
 | `json_parse` | Depth-capped, iterative |
 | `parse_query` / `parse_form` | No size limit of their own — cap the request body at the server |
 | `http_serve_static` | Canonicalizes the root and the resolved target (`fs_stat(...)["canonical_path"]`) and rejects any target outside the root, so symlinks/junctions placed inside the web root cannot escape it (`FS-01`, `stdlib/http.matrix`) |
-| `argon2` | Passes capped at 10,000, memory charged against the active allocation budget, wall clock polled during hashing (`LIB-02`, `src/stdlib/argon2.rs`) |
+| `argon2` | Passes capped at 10,000, `memory_limit_mb` / `allocation_cap_mb` and allocation budget enforced before allocation, wall clock polled during hashing, conflicting `variant`/`mode` args rejected, block & password buffers zeroized on exit (`LIB-02`, `BUG-015`, `src/stdlib/argon2.rs`) |
+| `scrypt` | `memory_limit_mb` / `allocation_cap_mb` and allocation budget enforced before allocation, `wall_clock_limit_ms` and `--budget` polled inside `romix`, secret buffers (`password`, `b`, `v`, `x`, `dk`) zeroized on exit (`BUG-014`, `src/stdlib/kdf.rs`) |
+| `pbkdf2_sha256` | Accepts `string` or `bytes` passwords, polls `wall_clock_limit_ms` every 4,096 iterations, charges `--budget`, and zeroizes secret buffers (`BUG-015`, `src/stdlib/mod.rs`) |
+| `bcrypt` | `bcrypt_verify` requires `$2[aby]$NN$` with exact 2 ASCII cost digits, no trailing `$` fields, and canonical zero trailing base64 bits; Blowfish state and password key are zeroized on exit (`BUG-013`, `src/stdlib/bcrypt.rs`) |
 
 ### Denial of service
 
@@ -296,7 +299,7 @@ The stdlib is written assuming its input is hostile:
   initialization draws from it too. The native AOT backend does not enforce a
   budget (a counter in generated machine code is not free): run untrusted
   code on the tree or VM engine.
-- **Soft heap and allocation caps (OS cap still advised).** `runtime.memory_limit_mb` sets a catchable script-value heap ceiling, `memory.allocation_cap_mb` (baked once at startup) caps a single allocation, and `runtime.wall_clock_limit_ms` sets a fatal wall-clock deadline. For a hard process-wide memory ceiling across third-party/FFI allocations, also cap the OS process (`cgroup`, job object, `ulimit`) or limit request sizes at the server. Under `--sandbox`, a 30-second default wall-clock deadline applies when `runtime.wall_clock_limit_ms` is unset (`SANDBOX_DEFAULT_WALL_CLOCK_MS` in `src/cli.rs`).
+- **Soft heap and allocation caps (OS cap still advised).** `runtime.memory_limit_mb` sets a catchable script-value heap ceiling, `memory.allocation_cap_mb` (baked once at startup) caps a single allocation, and `runtime.wall_clock_limit_ms` sets a fatal wall-clock deadline. For a hard process-wide memory ceiling across third-party/FFI allocations, also cap the OS process (`cgroup`, job object, `ulimit`) or limit request sizes at the server. Under `--sandbox`, a 512 MiB default memory cap (`SANDBOX_DEFAULT_MEMORY_LIMIT_MB`) and a 30-second default wall-clock deadline (`SANDBOX_DEFAULT_WALL_CLOCK_MS`) apply when unset (`src/cli.rs`); use `--untrusted` for strict step-budget and call-depth caps.
 - **YamGC card table is telemetry, not a safety barrier (`GC-01`).** `gc_stats()["dirty_cards"]` reports write-barrier activity for diagnostics only; `collect_minor()` never scans dirty cards. Minor-collection correctness rests on the `Arc` strong-count root arithmetic (`src/value/gc.rs`), so do not remove that calculation on the assumption that card scanning covers it.
 
 For a server, use the HTTP layer's own limits (`max_body_bytes`,
@@ -319,9 +322,10 @@ For a server, use the HTTP layer's own limits (`max_body_bytes`,
   base64url (padding, whitespace, non-URL-safe characters and non-canonical
   trailing bits are rejected), and rejects any `crit` header because no JWS
   extensions are supported (`MOD-07`). It verifies `HS256` only and requires a
-  secret of at least 32 bytes (RFC 7518 §3.2); shorter secrets are refused by
-  both `jwt_sign` and `jwt_verify`. It does not check `alg` against a policy,
-  so do not feed it tokens from an issuer you do not control.
+  secret of at least 32 UTF-8 bytes (RFC 7518 §3.2); shorter secrets are
+  refused by both `jwt_sign` and `jwt_verify`, and non-string tokens return
+  `err(...)` from `jwt_verify` (`BUG-017`). It does not check `alg` against a
+  policy, so do not feed it tokens from an issuer you do not control.
 - Cookies default to `SameSite=Lax`; `Secure` is opt-in because a `Secure`
   cookie set over plain http is dropped by the browser (fixed 2026-10-28).
 
@@ -498,16 +502,20 @@ Spid3r implements its core cryptographic primitives in-tree with zero external
 crypto crates:
 
 - `src/pkg/ed25519.rs` — Ed25519 signing and verification (`cswap`
-  Montgomery-style ladder in `scalarmult`, canonical `S < L` malleability
-  rejection, small-order public-key rejection, non-cofactored verification
-  equation). Test coverage (`PKG-07`): RFC 8032 §7.1 TEST 1/2/3 vectors,
-  an independent-reference cross-check for a non-vector message, rejection of
-  malleable `S` values and small-order/identity public keys, Wycheproof-style
-  edge cases (`S == L`, `S == 0`, non-canonical `R`/`A` encodings, sign-bit
-  flip, all-zero/all-0xFF signatures), corrupted-public-half signing, and
-  message-length boundary round-trips (0/1/32/64/1024 bytes).
-- `src/stdlib/argon2.rs` — Argon2id password hashing.
-- `src/stdlib/bcrypt.rs` — bcrypt password hashing.
+  Montgomery-style ladder in `scalarmult`, branchless `Fe::sub`,
+  fixed-iteration carry propagation in `sc_mul_wide`, zeroized secret buffers
+  in `keypair_from_seed`/`sign`/`n_ed25519_sign` [`BUG-016`], canonical `S < L`
+  malleability rejection, small-order public-key rejection, non-cofactored
+  verification equation). Test coverage (`PKG-07`): RFC 8032 §7.1 TEST 1/2/3
+  vectors, an independent-reference cross-check for a non-vector message,
+  rejection of malleable `S` values and small-order/identity public keys,
+  Wycheproof-style edge cases (`S == L`, `S == 0`, non-canonical `R`/`A`
+  encodings, sign-bit flip, all-zero/all-0xFF signatures), corrupted-public-half
+  signing, and message-length boundary round-trips (0/1/32/64/1024 bytes).
+- `src/stdlib/argon2.rs` — Argon2d/i/id password hashing (memory cap & budget
+  enforced, conflicting `variant`/`mode` rejected, blocks & password zeroized).
+- `src/stdlib/bcrypt.rs` — bcrypt password hashing (strict 2-digit cost, no
+  trailing `$` fields, canonical trailing base64 bits, Blowfish/key zeroized).
 
 **Honest trust statement:** these primitives are verified by internal RFC test
 vectors, Wycheproof-style edge cases and negative/malleability tests, but

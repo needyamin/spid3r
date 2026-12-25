@@ -32,6 +32,7 @@ pub fn flatten_imports(program: &Program, importer_file: &str) -> Result<Program
     // path when the file does not exist (a synthetic payload name).
     in_progress.push(crate::modules::canonical_key(&PathBuf::from(importer_file)));
     let mut parsed_cache = crate::modules::ParsedModuleCache::default();
+    let mut priv_counter = 0usize;
     flatten_stmts(
         &program.stmts,
         importer_file,
@@ -40,10 +41,15 @@ pub fn flatten_imports(program: &Program, importer_file: &str) -> Result<Program
         &mut done_aliased,
         &mut in_progress,
         &mut parsed_cache,
+        &mut priv_counter,
     )?;
-    Ok(Program { stmts: out })
+    Ok(Program {
+        stmts: out,
+        strict_types: program.strict_types,
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flatten_stmts(
     stmts: &[Stmt],
     importer_file: &str,
@@ -52,6 +58,7 @@ fn flatten_stmts(
     done_aliased: &mut HashSet<(PathBuf, String)>,
     in_progress: &mut Vec<PathBuf>,
     parsed_cache: &mut crate::modules::ParsedModuleCache,
+    priv_counter: &mut usize,
 ) -> Result<(), Diagnostic> {
     // COMP-01: pre-parse sibling imports concurrently before deterministic
     // topological flattening.
@@ -152,6 +159,7 @@ fn flatten_stmts(
                             done_aliased,
                             in_progress,
                             parsed_cache,
+                            priv_counter,
                         )?;
                     } else if let Stmt::Fn(p) = s {
                         if p.is_extern {
@@ -219,16 +227,50 @@ fn flatten_stmts(
             // Same seam as the other backends: an imported module is lowered
             // before its statements are flattened into the caller.
             let lowered = crate::lower::lower(&module);
+            let priv_names = own_private_decls(&lowered.stmts);
             in_progress.push(canon.clone());
-            flatten_stmts(
-                &lowered.stmts,
-                &resolved_str,
-                out,
-                done,
-                done_aliased,
-                in_progress,
-                parsed_cache,
-            )?;
+            if priv_names.is_empty() {
+                flatten_stmts(
+                    &lowered.stmts,
+                    &resolved_str,
+                    out,
+                    done,
+                    done_aliased,
+                    in_progress,
+                    parsed_cache,
+                    priv_counter,
+                )?;
+            } else {
+                // p2_t4: mangle private top-level declarations in plain-imported
+                // modules so two modules defining e.g. private `fn helper()` never
+                // collide when flattened into one AOT program.
+                let prefix = format!("__priv_{}_", *priv_counter);
+                *priv_counter += 1;
+                let mut scopes: Vec<HashSet<String>> = Vec::new();
+                for ms in &lowered.stmts {
+                    if matches!(ms, Stmt::Import { .. }) {
+                        flatten_stmts(
+                            std::slice::from_ref(ms),
+                            &resolved_str,
+                            out,
+                            done,
+                            done_aliased,
+                            in_progress,
+                            parsed_cache,
+                            priv_counter,
+                        )?;
+                    } else if let Stmt::Fn(p) = ms {
+                        if p.is_extern {
+                            let rewritten = rewrite_extern_fn(p, &prefix, &priv_names);
+                            out.push(Stmt::Fn(Box::new(rewritten)));
+                        } else {
+                            out.push(rewrite_top_stmt(ms, &prefix, &priv_names, &mut scopes));
+                        }
+                    } else {
+                        out.push(rewrite_top_stmt(ms, &prefix, &priv_names, &mut scopes));
+                    }
+                }
+            }
             in_progress.retain(|p| p != &canon);
             done.insert(canon);
         } else {
@@ -251,6 +293,36 @@ struct OwnTops {
     /// Own `public const` names — namespace bindings are frozen like the
     /// module's own constants.
     consts: HashSet<String>,
+}
+
+fn own_private_decls(stmts: &[Stmt]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for s in stmts {
+        match s {
+            Stmt::Fn(p) if p.vis == Vis::Private && !p.is_extern => {
+                if let Some(name) = &p.name {
+                    names.insert(name.clone());
+                }
+            }
+            Stmt::Class(c) if c.vis == Vis::Private => {
+                names.insert(c.name.clone());
+            }
+            Stmt::Let {
+                vis: Vis::Private,
+                name,
+                ..
+            }
+            | Stmt::Const {
+                vis: Vis::Private,
+                name,
+                ..
+            } => {
+                names.insert(name.clone());
+            }
+            _ => {}
+        }
+    }
+    names
 }
 
 fn own_top_decls(stmts: &[Stmt]) -> OwnTops {
@@ -477,7 +549,9 @@ fn rewrite_top_stmt(
         Stmt::Fn(p) => {
             let mut p2 = rewrite_fn_proto(p, prefix, top_names, scopes);
             if let Some(name) = &p.name {
-                p2.name = Some(format!("{}{}", prefix, name));
+                if top_names.contains(name) {
+                    p2.name = Some(format!("{}{}", prefix, name));
+                }
             }
             Stmt::Fn(Box::new(p2))
         }
@@ -489,7 +563,11 @@ fn rewrite_top_stmt(
             span,
         } => Stmt::Let {
             vis: *vis,
-            name: format!("{}{}", prefix, name),
+            name: if top_names.contains(name) {
+                format!("{}{}", prefix, name)
+            } else {
+                name.clone()
+            },
             ty: ty.clone(),
             value: value
                 .as_ref()
@@ -504,14 +582,20 @@ fn rewrite_top_stmt(
             span,
         } => Stmt::Const {
             vis: *vis,
-            name: format!("{}{}", prefix, name),
+            name: if top_names.contains(name) {
+                format!("{}{}", prefix, name)
+            } else {
+                name.clone()
+            },
             ty: ty.clone(),
             value: rewrite_expr(value, prefix, top_names, scopes),
             span: span.clone(),
         },
         Stmt::Class(c) => {
             let mut c2 = c.clone();
-            c2.name = format!("{}{}", prefix, c.name);
+            if top_names.contains(&c.name) {
+                c2.name = format!("{}{}", prefix, c.name);
+            }
             if let Some(parent) = &c.parent {
                 if top_names.contains(parent) {
                     c2.parent = Some(format!("{}{}", prefix, parent));
@@ -1037,5 +1121,74 @@ mod tests {
         .expect("parse");
         let e = flatten_imports(&program, "m").unwrap_err();
         assert!(e.message.contains("not found"), "got: {}", e.message);
+    }
+
+    #[test]
+    fn p2_t4_plain_imports_mangle_colliding_private_decls() {
+        let dir = std::env::temp_dir().join(format!(
+            "spid3r_p2_t4_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a_path = dir.join("mod_a.matrix");
+        let b_path = dir.join("mod_b.matrix");
+        let main_path = dir.join("main.matrix");
+        std::fs::write(
+            &a_path,
+            "fn helper() -> int { return 10; }\npublic fn from_a() -> int { return helper() + 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &b_path,
+            "fn helper() -> int { return 20; }\npublic fn from_b() -> int { return helper() + 2; }\n",
+        )
+        .unwrap();
+        let src = "import \"mod_a\";\nimport \"mod_b\";\nfn main() -> int { return from_a() + from_b(); }\n";
+        std::fs::write(&main_path, src).unwrap();
+
+        let main_str = main_path.to_string_lossy().to_string();
+        let program =
+            crate::parser::parse_file(src, std::sync::Arc::from(main_str.as_str())).unwrap();
+        let flat = flatten_imports(&program, &main_str).expect("flatten must succeed");
+        let helper_names: Vec<String> = flat
+            .stmts
+            .iter()
+            .filter_map(|s| match s {
+                Stmt::Fn(f) => f.name.clone(),
+                _ => None,
+            })
+            .filter(|n| n.ends_with("helper"))
+            .collect();
+        assert_eq!(helper_names.len(), 2, "both private helpers must survive");
+        assert_ne!(
+            helper_names[0], helper_names[1],
+            "private helpers must be uniquely mangled: {:?}",
+            helper_names
+        );
+        assert!(helper_names[0].starts_with("__priv_"));
+        assert!(helper_names[1].starts_with("__priv_"));
+        let fn_names: Vec<String> = flat
+            .stmts
+            .iter()
+            .filter_map(|s| match s {
+                Stmt::Fn(f) => f.name.clone(),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            fn_names.iter().any(|n| n == "from_a"),
+            "public fn from_a must remain unmangled: {:?}",
+            fn_names
+        );
+        assert!(
+            fn_names.iter().any(|n| n == "from_b"),
+            "public fn from_b must remain unmangled: {:?}",
+            fn_names
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -30,6 +30,7 @@ public fn new_lower() {
 
 let LO_LABEL_STACK = [];
 let LO_CLASS_FIELDS = map();
+let LO_EXTERNS = map();
 
 fn fresh(st) {
     let n = st[0];
@@ -73,7 +74,7 @@ fn stmt_needs_lowering(s) {
     if tag == "Import" {
         return true;
     }
-    if tag == "TypeAlias" {
+    if tag == "TypeAlias" or tag == "Strict" {
         return true;
     }
     if tag == "Interface" {
@@ -297,6 +298,9 @@ fn collect_tables(st, prog) {
             let f = s[1];
             if f[4] != null {
                 st[3][f[4]] = f[5];
+                if f[3] {
+                    LO_EXTERNS[f[4]] = 1;
+                }
             }
         } else if tag == "Enum" {
             for v in s[3] {
@@ -327,6 +331,21 @@ fn collect_tables(st, prog) {
                 }
             }
             st[4][s[2]] = cp;
+        }
+    }
+    for s in prog[0] {
+        let tag = s[0];
+        if (tag == "Let" or tag == "Const") and s[4] != null and s[4][0] == "Ident" {
+            let rhs = s[4][1];
+            if rhs.len() > 6 and rhs.slice(0, 6) == "__sel_" {
+                let loc = s[2];
+                if st[3].has(rhs) and not st[3].has(loc) {
+                    st[3][loc] = st[3][rhs];
+                }
+                if LO_EXTERNS.has(rhs) {
+                    LO_EXTERNS[loc] = 1;
+                }
+            }
         }
     }
 }
@@ -490,6 +509,30 @@ fn import_tables(st, path, selections, import_types) {
                     st[2][v[1]] = v[2];
                 }
             }
+        } else if tag == "Fn" and import_types {
+            let f = s[1];
+            if f[1] != "public" or f[4] == null {
+                continue;
+            }
+            if selections != null {
+                for pair in selections {
+                    if pair[0] == f[4] {
+                        if f[3] {
+                            LO_EXTERNS[pair[1]] = true;
+                        }
+                        if not st[3].has(pair[1]) {
+                            st[3][pair[1]] = f[5];
+                        }
+                    }
+                }
+            } else {
+                if not st[3].has(f[4]) {
+                    st[3][f[4]] = f[5];
+                }
+                if f[3] {
+                    LO_EXTERNS[f[4]] = 1;
+                }
+            }
         }
     }
 }
@@ -626,6 +669,7 @@ fn reorder_named_args(st, args, params) {
 public fn lower_program(st, prog) {
     LO_LABEL_STACK = [];
     LO_CLASS_FIELDS = map();
+    LO_EXTERNS = map();
     // The fast path: a program with no surface-only node passes through
     // untouched (Cow::Borrowed in the oracle) — the lowered dump of such a
     // program is the raw AST, empty-Block ForC inits and all.
@@ -711,7 +755,7 @@ fn lower_stmt(st, s) {
     if tag == "Enum" {
         return lower_enum_decl(st, s);
     }
-    if tag == "TypeAlias" {
+    if tag == "TypeAlias" or tag == "Strict" {
         return [];
     }
     if tag == "Break" {
@@ -929,16 +973,25 @@ fn lo_scan_label_targets(stmts, hits) {
                 hits[string(pos)] = pos;
             }
         } else if tag == "If" {
+            lo_scan_label_targets_expr(s[1], hits);
             lo_scan_label_targets(s[2][1], hits);
             for eb in s[3] {
+                lo_scan_label_targets_expr(eb[1], hits);
                 lo_scan_label_targets(eb[2][1], hits);
             }
             if s[4] != null {
                 lo_scan_label_targets(s[4][1], hits);
             }
         } else if tag == "While" {
+            lo_scan_label_targets_expr(s[1], hits);
             lo_scan_label_targets(s[2][1], hits);
-        } else if tag == "ForIn" or tag == "ForC" {
+        } else if tag == "ForIn" {
+            lo_scan_label_targets_expr(s[3], hits);
+            lo_scan_label_targets(s[4][1], hits);
+        } else if tag == "ForC" {
+            lo_scan_label_targets([s[1]], hits);
+            lo_scan_label_targets_expr(s[2], hits);
+            lo_scan_label_targets_expr(s[3], hits);
             lo_scan_label_targets(s[4][1], hits);
         } else if tag == "BlockStmt" {
             lo_scan_label_targets(s[1][1], hits);
@@ -952,11 +1005,92 @@ fn lo_scan_label_targets(stmts, hits) {
             }
         } else if tag == "Defer" {
             lo_scan_label_targets([s[1]], hits);
-        } else if tag == "ExprStmt" and s[1][0] == "Match" {
-            for arm in s[1][2] {
-                lo_scan_label_targets(arm[3][1], hits);
+        } else if tag == "Let" {
+            if s[4] != null {
+                lo_scan_label_targets_expr(s[4], hits);
             }
+        } else if tag == "Const" {
+            lo_scan_label_targets_expr(s[4], hits);
+        } else if tag == "LetTuple" or tag == "LetPat" {
+            lo_scan_label_targets_expr(s[3], hits);
+        } else if tag == "Return" {
+            if s[1] != null {
+                lo_scan_label_targets_expr(s[1], hits);
+            }
+        } else if tag == "Throw" or tag == "Yield" or tag == "Spawn" or tag == "ExprStmt" {
+            lo_scan_label_targets_expr(s[1], hits);
         }
+    }
+}
+
+fn lo_scan_label_targets_expr(e, hits) {
+    let tag = e[0];
+    if tag == "IfE" {
+        lo_scan_label_targets_expr(e[1], hits);
+        lo_scan_label_targets(e[2][1], hits);
+        if e[3] != null {
+            lo_scan_label_targets(e[3][1], hits);
+        }
+        return;
+    }
+    if tag == "Match" {
+        lo_scan_label_targets_expr(e[1], hits);
+        for arm in e[2] {
+            if arm[2] != null {
+                lo_scan_label_targets_expr(arm[2], hits);
+            }
+            lo_scan_label_targets(arm[3][1], hits);
+        }
+        return;
+    }
+    if tag == "TryExpr" {
+        lo_scan_label_targets_expr(e[1], hits);
+        lo_scan_label_targets_expr(e[3], hits);
+        return;
+    }
+    if tag == "Unary" or tag == "OptField" or tag == "FieldE" or tag == "NamedArg" {
+        lo_scan_label_targets_expr(e[2], hits);
+        return;
+    }
+    if tag == "Await" or tag == "Propagate" or tag == "Spawn" {
+        lo_scan_label_targets_expr(e[1], hits);
+        return;
+    }
+    if tag == "Binary" or tag == "Logical" or tag == "Assign" {
+        lo_scan_label_targets_expr(e[2], hits);
+        lo_scan_label_targets_expr(e[3], hits);
+        return;
+    }
+    if tag == "Index" or tag == "Coalesce" {
+        lo_scan_label_targets_expr(e[1], hits);
+        lo_scan_label_targets_expr(e[2], hits);
+        return;
+    }
+    if tag == "Call" {
+        lo_scan_label_targets_expr(e[1], hits);
+        for a in e[2] {
+            lo_scan_label_targets_expr(a, hits);
+        }
+        return;
+    }
+    if tag == "Method" {
+        lo_scan_label_targets_expr(e[2], hits);
+        for a in e[3] {
+            lo_scan_label_targets_expr(a, hits);
+        }
+        return;
+    }
+    if tag == "List" {
+        for it in e[1] {
+            lo_scan_label_targets_expr(it, hits);
+        }
+        return;
+    }
+    if tag == "New" or tag == "SuperCall" {
+        for a in e[2] {
+            lo_scan_label_targets_expr(a, hits);
+        }
+        return;
     }
 }
 
@@ -1271,16 +1405,18 @@ fn lower_fn_proto_inner(st, f) {
             if is_scalar_default(p[3]) {
                 params.push(n_param(pname, p[2], p[3], p[4]));
             } else {
+                // BUG-011: private sentinel preserves explicit `null` arguments.
+                let sentinel = "__spid3r_default_omitted_v1__";
                 let pair = lower_expr(st, p[3]);
                 let d_low = pair[0];
                 let pre = pair[1];
                 let sp = p[4];
-                let p2 = n_param(pname, p[2], n_null(sp), sp);
+                let p2 = n_param(pname, p[2], n_str(sentinel, sp), sp);
                 params.push(p2);
                 pre.push(n_expr_stmt(n_assign("Assign", n_ident(pname, sp), d_low, sp)));
                 init_stmts.push(
                     n_if(
-                        n_binary("Eq", n_ident(pname, sp), n_null(sp), sp),
+                        n_binary("Eq", n_ident(pname, sp), n_str(sentinel, sp), sp),
                         n_block(pre, sp),
                         [],
                         null,
@@ -2378,26 +2514,26 @@ fn lower_logical(st, e) {
     return [n_ident(t, e[4]), pre];
 }
 
-// Assignment: the target's parts are lowered first (unless the value needs a
-// prelude, in which case target-prelude then value-prelude — the shared spill
-// rule keeps the target computed before the value).
+// Assignment evaluates value before target (matching tree/VM oracle, BUG-010).
 fn lower_assign(st, e) {
     let vpair = lower_expr(st, e[3]);
     let value_l = vpair[0];
     let value_pre = vpair[1];
-    if value_pre.len() == 0 {
-        let tpair = lower_expr(st, e[2]);
-        return [n_assign(e[1], tpair[0], value_l, e[4]), tpair[1]];
-    }
     let tpair = lower_expr(st, e[2]);
-    let pre = [];
-    for x in tpair[1] {
-        pre.push(x);
+    if tpair[1].len() == 0 {
+        return [n_assign(e[1], tpair[0], value_l, e[4]), value_pre];
     }
+    let pre = [];
     for x in value_pre {
         pre.push(x);
     }
-    return [n_assign(e[1], tpair[0], value_l, e[4]), pre];
+    let vsp = nsp(value_l);
+    let vt = fresh(st);
+    pre.push(let_stmt_n(vt, value_l, vsp));
+    for x in tpair[1] {
+        pre.push(x);
+    }
+    return [n_assign(e[1], tpair[0], n_ident(vt, vsp), e[4]), pre];
 }
 
 fn lower_is_constructor(name) {
@@ -2427,6 +2563,8 @@ fn lower_is_constructor(name) {
     or name == "ring_buffer"
     or name == "bag"
     or name == "ref"
+    or name == "weak_map"
+    or name == "fixed_array"
     or name == "channel"
     or name == "mutex"
     or name == "atomic_int"
@@ -2473,9 +2611,12 @@ fn lower_call(st, e) {
             }
         }
     }
-    // Builtin constructors are dispatched syntactically by direct Ident;
-    // spilling the callee into a temp would evaluate it to null.
-    if callee[0] == "Ident" and lower_is_constructor(callee[1]) {
+    // Builtin constructors and extern fns (BUG-001) are dispatched
+    // syntactically by direct Ident; spilling the callee into a temp
+    // would evaluate it to null.
+    if callee[0] == "Ident" and (
+        lower_is_constructor(callee[1]) or LO_EXTERNS.has(callee[1])
+    ) {
         let pair = lower_seq_list(st, args);
         return [n_call(callee, pair[0], sp), pair[1]];
     }
@@ -2555,21 +2696,34 @@ fn lower_if_stmt(st, s) {
     if s[4] != null {
         tail_els = lower_block(st, s[4]);
     }
-    for e in s[3] {
-        let cpair = lower_expr(st, e[1]);
-        let lc = cpair[0];
-        let lpre = cpair[1];
-        let lb = lower_block(st, e[2]);
-        if lpre.len() == 0 {
-            lowered_elifs.push(["Elif", lc, lb]);
-        } else {
-            // Everything after this arm nests inside the else block.
+    let elifs_in = s[3];
+    let need_fold = false;
+    for eb in elifs_in {
+        if expr_needs_lowering(eb[1]) {
+            need_fold = true;
+        }
+    }
+    if not need_fold {
+        for e in elifs_in {
+            let cpair = lower_expr(st, e[1]);
+            lowered_elifs.push(["Elif", cpair[0], lower_block(st, e[2])]);
+        }
+    } else {
+        // BUG-003: fold ALL elifs in reverse so lowered conditions run in
+        // exact source order.
+        let ei = elifs_in.len() - 1;
+        while ei >= 0 {
+            let e = elifs_in[ei];
+            let cpair = lower_expr(st, e[1]);
             let inner = [];
-            for x in lpre {
+            for x in cpair[1] {
                 inner.push(x);
             }
-            inner.push(n_if(lc, lb, [], tail_els, s[5]));
+            inner.push(
+                n_if(cpair[0], lower_block(st, e[2]), [], tail_els, s[5])
+            );
             tail_els = n_block(inner, s[5]);
+            ei -= 1;
         }
     }
     pre.push(n_if(cond, then, lowered_elifs, tail_els, s[5]));
@@ -2807,126 +2961,410 @@ fn lower_for_c(st, s) {
 
 fn contains_yield(stmts) {
     for s in stmts {
-        let tag = s[0];
-        if tag == "Yield" {
+        if lo_stmt_contains_yield(s) {
             return true;
-        }
-        if tag == "If" {
-            if contains_yield(s[2][1]) {
-                return true;
-            }
-            for e in s[3] {
-                if contains_yield(e[2][1]) {
-                    return true;
-                }
-            }
-            if s[4] != null {
-                if contains_yield(s[4][1]) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if tag == "While" or tag == "ForIn" or tag == "ForC" or tag == "BlockStmt" {
-            let b = s[2];
-            if tag == "ForIn" {
-                b = s[4];
-            }
-            if tag == "ForC" {
-                b = s[4];
-            }
-            if tag == "BlockStmt" {
-                b = s[1];
-            }
-            if contains_yield(b[1]) {
-                return true;
-            }
-            return false;
-        }
-        if tag == "Try" {
-            if contains_yield(s[1][1]) {
-                return true;
-            }
-            if s[2] != null {
-                if contains_yield(s[2][2][1]) {
-                    return true;
-                }
-            }
-            if s[3] != null {
-                if contains_yield(s[3][1]) {
-                    return true;
-                }
-            }
-            return false;
         }
     }
     return false;
 }
 
-// Rewrite `yield v;` into `emit(v);` throughout a generator body.
+fn lo_stmt_contains_yield(s) {
+    let tag = s[0];
+    if tag == "Yield" {
+        return true;
+    }
+    if tag == "If" {
+        if lo_expr_contains_yield(s[1]) or contains_yield(s[2][1]) {
+            return true;
+        }
+        for e in s[3] {
+            if lo_expr_contains_yield(e[1]) or contains_yield(e[2][1]) {
+                return true;
+            }
+        }
+        if s[4] != null and contains_yield(s[4][1]) {
+            return true;
+        }
+        return false;
+    }
+    if tag == "While" {
+        return lo_expr_contains_yield(s[1]) or contains_yield(s[2][1]);
+    }
+    if tag == "ForIn" {
+        return lo_expr_contains_yield(s[3]) or contains_yield(s[4][1]);
+    }
+    if tag == "ForC" {
+        return lo_stmt_contains_yield(s[1]) or lo_expr_contains_yield(s[2]) or lo_expr_contains_yield(s[3]) or contains_yield(s[4][1]);
+    }
+    if tag == "BlockStmt" {
+        return contains_yield(s[1][1]);
+    }
+    if tag == "Try" {
+        if contains_yield(s[1][1]) {
+            return true;
+        }
+        if s[2] != null and contains_yield(s[2][2][1]) {
+            return true;
+        }
+        if s[3] != null and contains_yield(s[3][1]) {
+            return true;
+        }
+        return false;
+    }
+    if tag == "Defer" {
+        return lo_stmt_contains_yield(s[1]);
+    }
+    if tag == "Let" {
+        return s[4] != null and lo_expr_contains_yield(s[4]);
+    }
+    if tag == "Const" {
+        return lo_expr_contains_yield(s[4]);
+    }
+    if tag == "LetTuple" or tag == "LetPat" {
+        return lo_expr_contains_yield(s[3]);
+    }
+    if tag == "Return" {
+        return s[1] != null and lo_expr_contains_yield(s[1]);
+    }
+    if tag == "Throw" or tag == "Spawn" or tag == "ExprStmt" {
+        return lo_expr_contains_yield(s[1]);
+    }
+    return false;
+}
+
+fn lo_expr_contains_yield(e) {
+    let tag = e[0];
+    if tag == "IfE" {
+        if lo_expr_contains_yield(e[1]) or contains_yield(e[2][1]) {
+            return true;
+        }
+        if e[3] != null and contains_yield(e[3][1]) {
+            return true;
+        }
+        return false;
+    }
+    if tag == "Match" {
+        if lo_expr_contains_yield(e[1]) {
+            return true;
+        }
+        for arm in e[2] {
+            if arm[2] != null and lo_expr_contains_yield(arm[2]) {
+                return true;
+            }
+            if contains_yield(arm[3][1]) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if tag == "TryExpr" {
+        return lo_expr_contains_yield(e[1]) or lo_expr_contains_yield(e[3]);
+    }
+    if tag == "Unary" or tag == "OptField" or tag == "FieldE" or tag == "NamedArg" {
+        return lo_expr_contains_yield(e[2]);
+    }
+    if tag == "Await" or tag == "Propagate" or tag == "Spawn" {
+        return lo_expr_contains_yield(e[1]);
+    }
+    if tag == "Binary" or tag == "Logical" or tag == "Assign" {
+        return lo_expr_contains_yield(e[2]) or lo_expr_contains_yield(e[3]);
+    }
+    if tag == "Index" or tag == "Coalesce" {
+        return lo_expr_contains_yield(e[1]) or lo_expr_contains_yield(e[2]);
+    }
+    if tag == "Call" {
+        if lo_expr_contains_yield(e[1]) {
+            return true;
+        }
+        for a in e[2] {
+            if lo_expr_contains_yield(a) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if tag == "Method" {
+        if lo_expr_contains_yield(e[2]) {
+            return true;
+        }
+        for a in e[3] {
+            if lo_expr_contains_yield(a) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if tag == "List" {
+        for it in e[1] {
+            if lo_expr_contains_yield(it) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if tag == "New" or tag == "SuperCall" {
+        for a in e[2] {
+            if lo_expr_contains_yield(a) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+// Rewrite `yield v;` into `emit(v);` throughout a generator body (BUG-002).
 fn replace_yields(stmts) {
     let out = [];
     for s in stmts {
-        let tag = s[0];
-        if tag == "Yield" {
-            out.push(n_expr_stmt(n_call(n_ident("emit", s[2]), [s[1]], s[2])));
-        } else if tag == "If" {
-            let elifs = [];
-            for e in s[3] {
-                elifs.push(
-                    ["Elif",
-                    e[1],
-                    n_block(replace_yields(e[2][1]), e[2][2])]
-                );
-            }
-            let els = null;
-            if s[4] != null {
-                els = n_block(replace_yields(s[4][1]), s[4][2]);
-            }
-            out.push(
-                n_if(
-                    s[1],
-                    n_block(replace_yields(s[2][1]), s[2][2]),
-                    elifs,
-                    els,
-                    s[5]
-                )
-            );
-        } else if tag == "While" {
-            out.push(
-                n_while(
-                    s[1],
-                    n_block(replace_yields(s[2][1]), s[2][2]),
-                    s[3]
-                )
-            );
-        } else if tag == "ForIn" {
-            out.push(
-                n_for_in(
-                    s[1],
-                    s[2],
-                    s[3],
-                    n_block(replace_yields(s[4][1]), s[4][2]),
-                    s[5]
-                )
-            );
-        } else if tag == "ForC" {
-            out.push(
-                n_for_c(
-                    s[1],
-                    s[2],
-                    s[3],
-                    n_block(replace_yields(s[4][1]), s[4][2]),
-                    s[5]
-                )
-            );
-        } else if tag == "BlockStmt" {
-            out.push(n_block_stmt(n_block(replace_yields(s[1][1]), s[1][2])));
-        } else {
-            out.push(s);
-        }
+        out.push(lo_replace_yields_stmt(s));
     }
     return out;
+}
+
+fn lo_replace_yields_stmt(s) {
+    let tag = s[0];
+    if tag == "Yield" {
+        return n_expr_stmt(
+            n_call(n_ident("emit", s[2]), [lo_replace_yields_expr(s[1])], s[2])
+        );
+    }
+    if tag == "If" {
+        let elifs = [];
+        for e in s[3] {
+            elifs.push(
+                ["Elif",
+                lo_replace_yields_expr(e[1]),
+                n_block(replace_yields(e[2][1]), e[2][2])]
+            );
+        }
+        let els = null;
+        if s[4] != null {
+            els = n_block(replace_yields(s[4][1]), s[4][2]);
+        }
+        return n_if(
+            lo_replace_yields_expr(s[1]),
+            n_block(replace_yields(s[2][1]), s[2][2]),
+            elifs,
+            els,
+            s[5]
+        );
+    }
+    if tag == "While" {
+        return n_while(
+            lo_replace_yields_expr(s[1]),
+            n_block(replace_yields(s[2][1]), s[2][2]),
+            s[3]
+        );
+    }
+    if tag == "ForIn" {
+        return n_for_in(
+            s[1],
+            s[2],
+            lo_replace_yields_expr(s[3]),
+            n_block(replace_yields(s[4][1]), s[4][2]),
+            s[5]
+        );
+    }
+    if tag == "ForC" {
+        return n_for_c(
+            lo_replace_yields_stmt(s[1]),
+            lo_replace_yields_expr(s[2]),
+            lo_replace_yields_expr(s[3]),
+            n_block(replace_yields(s[4][1]), s[4][2]),
+            s[5]
+        );
+    }
+    if tag == "BlockStmt" {
+        return n_block_stmt(n_block(replace_yields(s[1][1]), s[1][2]));
+    }
+    if tag == "Try" {
+        let c = null;
+        if s[2] != null {
+            c = n_catch(
+                s[2][1],
+                n_block(replace_yields(s[2][2][1]), s[2][2][2]),
+                s[2][3]
+            );
+        }
+        let fin = null;
+        if s[3] != null {
+            fin = n_block(replace_yields(s[3][1]), s[3][2]);
+        }
+        return n_try(
+            n_block(replace_yields(s[1][1]), s[1][2]),
+            c,
+            fin,
+            s[4]
+        );
+    }
+    if tag == "Defer" {
+        return ["Defer", lo_replace_yields_stmt(s[1]), s[2]];
+    }
+    if tag == "Let" {
+        let v = s[4];
+        if v != null {
+            v = lo_replace_yields_expr(v);
+        }
+        return n_let(s[1], s[2], s[3], v, s[5]);
+    }
+    if tag == "Const" {
+        return n_const(s[1], s[2], s[3], lo_replace_yields_expr(s[4]), s[5]);
+    }
+    if tag == "LetTuple" {
+        return [s[0], s[1], s[2], lo_replace_yields_expr(s[3]), s[4]];
+    }
+    if tag == "LetPat" {
+        return [s[0], s[1], s[2], lo_replace_yields_expr(s[3]), s[4]];
+    }
+    if tag == "Return" {
+        let v = s[1];
+        if v != null {
+            v = lo_replace_yields_expr(v);
+        }
+        return n_return(v, s[2]);
+    }
+    if tag == "Throw" {
+        return n_throw(lo_replace_yields_expr(s[1]), s[2]);
+    }
+    if tag == "Spawn" {
+        return [s[0], lo_replace_yields_expr(s[1]), s[2]];
+    }
+    if tag == "ExprStmt" {
+        return n_expr_stmt(lo_replace_yields_expr(s[1]));
+    }
+    return s;
+}
+
+fn lo_replace_yields_expr(e) {
+    let tag = e[0];
+    if tag == "IfE" {
+        let els = null;
+        if e[3] != null {
+            els = n_block(replace_yields(e[3][1]), e[3][2]);
+        }
+        return n_if_expr(
+            lo_replace_yields_expr(e[1]),
+            n_block(replace_yields(e[2][1]), e[2][2]),
+            els,
+            e[4]
+        );
+    }
+    if tag == "Match" {
+        let arms = [];
+        for arm in e[2] {
+            let g = arm[2];
+            if g != null {
+                g = lo_replace_yields_expr(g);
+            }
+            arms.push(
+                [arm[0],
+                arm[1],
+                g,
+                n_block(replace_yields(arm[3][1]), arm[3][2]),
+                arm[4]]
+            );
+        }
+        return ["Match", lo_replace_yields_expr(e[1]), arms, e[3]];
+    }
+    if tag == "TryExpr" {
+        return ["TryExpr", lo_replace_yields_expr(e[1]), e[2], lo_replace_yields_expr(e[3]), e[4]];
+    }
+    if tag == "Unary" {
+        return n_unary(e[1], lo_replace_yields_expr(e[2]), e[3]);
+    }
+    if tag == "Await" {
+        return n_await(lo_replace_yields_expr(e[1]), e[2]);
+    }
+    if tag == "Propagate" {
+        return n_propagate(lo_replace_yields_expr(e[1]), e[2]);
+    }
+    if tag == "Spawn" {
+        return n_spawn_expr(lo_replace_yields_expr(e[1]), e[2]);
+    }
+    if tag == "Binary" {
+        return n_binary(
+            e[1],
+            lo_replace_yields_expr(e[2]),
+            lo_replace_yields_expr(e[3]),
+            e[4]
+        );
+    }
+    if tag == "Logical" {
+        return n_logical(
+            e[1],
+            lo_replace_yields_expr(e[2]),
+            lo_replace_yields_expr(e[3]),
+            e[4]
+        );
+    }
+    if tag == "Assign" {
+        return n_assign(
+            e[1],
+            lo_replace_yields_expr(e[2]),
+            lo_replace_yields_expr(e[3]),
+            e[4]
+        );
+    }
+    if tag == "Index" {
+        return n_index(
+            lo_replace_yields_expr(e[1]),
+            lo_replace_yields_expr(e[2]),
+            e[3]
+        );
+    }
+    if tag == "Coalesce" {
+        return n_coalesce(
+            lo_replace_yields_expr(e[1]),
+            lo_replace_yields_expr(e[2]),
+            e[3]
+        );
+    }
+    if tag == "Call" {
+        let args = [];
+        for a in e[2] {
+            args.push(lo_replace_yields_expr(a));
+        }
+        return n_call(lo_replace_yields_expr(e[1]), args, e[3]);
+    }
+    if tag == "Method" {
+        let args = [];
+        for a in e[3] {
+            args.push(lo_replace_yields_expr(a));
+        }
+        return n_method(e[1], lo_replace_yields_expr(e[2]), args, e[4]);
+    }
+    if tag == "FieldE" {
+        return n_field(e[1], lo_replace_yields_expr(e[2]), e[3]);
+    }
+    if tag == "OptField" {
+        return n_opt_field(e[1], lo_replace_yields_expr(e[2]), e[3]);
+    }
+    if tag == "List" {
+        let items = [];
+        for it in e[1] {
+            items.push(lo_replace_yields_expr(it));
+        }
+        return n_list(items, e[2]);
+    }
+    if tag == "New" {
+        let args = [];
+        for a in e[2] {
+            args.push(lo_replace_yields_expr(a));
+        }
+        return n_new(e[1], args, e[3]);
+    }
+    if tag == "SuperCall" {
+        let args = [];
+        for a in e[3] {
+            args.push(lo_replace_yields_expr(a));
+        }
+        return n_super_call(e[1], e[2], args, e[4]);
+    }
+    if tag == "NamedArg" {
+        return ["NamedArg", e[1], lo_replace_yields_expr(e[2]), e[3]];
+    }
+    return e;
 }
 
 // P4-LANG: whether `f`'s body mentions `target` not shadowed by `f`'s parameters.

@@ -2,6 +2,38 @@
 
 All notable user-visible and security-relevant changes to the Spid3r language toolchain are documented in this file.
 
+## v1.7.4 (2026-12-25)
+
+### Compiler, Lowering, Tier-1 Loop-OSR, Selfhost Parity & Crypto/KDF Hardening
+- **Frontend, Lowering, AOT Precision & Selfhost Parity (`src/`, `selfhost/`):**
+  - Exempted local, plain-imported, and selective-imported `extern fn` callees from argument-lowering spills and rejected non-void `extern fn` first-class value reads at check time; silenced false-positive unused-parameter warnings on `extern fn`.
+  - Fixed `yield` inside `try`/`catch`/`finally`/`defer`/`match`/`if`, reversed `else if` lowered-condition evaluation, imported/aliased named arguments (`__sel_*` mirroring), labeled `break`/`continue` propagation in value expressions, non-scalar default parameters preserving explicit `null`, and consistent RHS-before-target assignment evaluation order.
+  - Restricted AOT/selfhost `fcmp` fast paths to `(float, float)` for exact mixed `int`/`float` comparisons above 2^53; removed `Value::Set` from `spid3r_has` to match `tree`/`vm`; canonicalized `NaN` in `Set`.
+  - Synced `fixed_array`, `weak_map`, and `atomic_int` constructors and added `pending_gt` / `parse_type_arg_list` / speculative `try_parse_call_type_args` in `selfhost/parser.matrix`.
+- **VM Tier-1 `--jit=auto` Loop-OSR (`src/vm/`):**
+  - Added `has_compiled_osr` fast-path gating, batched back-edge checks, fixed `osr_cap` (`threshold_osr.saturating_add(2_000_000)`), short-trip collection guard, and cumulative back-edge nested-loop promotion.
+- **Cryptography, KDFs, JWT & Sandbox CLI (`src/stdlib/`, `src/pkg/ed25519.rs`, `stdlib/web.matrix`, `src/cli.rs`):**
+  - Tightened `bcrypt_verify` (2-digit cost, no trailing `$` segments, canonical trailing base64 bits, Blowfish/key zeroization).
+  - Enforced active memory/budget/wall-clock limits and buffer zeroization across `scrypt`, `argon2`, and `pbkdf2_sha256`; added `bytes` password support in `pbkdf2_sha256` and rejected conflicting `variant`/`mode` in `argon2`.
+  - Hardened `ed25519` (`Fe::sub` branchless borrow, fixed-iteration `sc_mul_wide`, zeroized secret buffers; external `R12.1` audit remains open).
+  - Measured `jwt_sign`/`jwt_verify` HS256 secret length in UTF-8 bytes and returned `err(...)` on non-string tokens in `jwt_verify`; regenerated `stdlib/precompiled_stdlib.bin`.
+  - Documented `--sandbox` default 512 MiB memory cap and 30 s wall-clock deadline in CLI `--help`, `docs/SECURITY.md`, and `docs/html/doc.html`.
+
+### Type System, Multi-File LSP, Tooling & Selfhost Improvements
+- **Callable & Tuple Types, Opt-In Strict Mode (`src/ast/mod.rs`, `src/semantic/ty.rs`, `src/parser/mod.rs`, `src/semantic/mod.rs`, `src/cli.rs`, `src/native/link.rs`, `selfhost/`):**
+  - Added first-class callable function type annotations `fn(T1, T2) -> R` and structural tuple type annotations `(T1, T2, ...)` with `LetTuple` arity/element checking and `tuple<T>` assignability compatibility.
+  - Added opt-in `--strict-types` (`check`, `run`, `compile`, `build`) and top-level `@strict` directive requiring explicit non-`any` type annotations on public functions, classes (public fields & methods), `let`, and `const`; folded `strict_types` into `check` cache keys and skipped bytecode cache under `--strict-types`.
+- **Developer Tooling & Registry Parity (`src/lsp/mod.rs`, `src/wasm.rs`, `src/pkg/ops.rs`, `src/cli.rs`, `src/semantic/mod.rs`):**
+  - Wired `WorkspaceIndex` across `spid3r lsp` for cross-module `definition`, `references`, `prepareRename`, `rename`, and auto-`import` quickfix code actions.
+  - Upgraded `wasm32` `spid3r_check_json` to `semantic::check_file_collect` emitting `diagnostics` and `warnings` arrays with spans, codes, help text, and structured `fix` FixIts.
+  - Added `spid3r publish --dry-run` with manifest validation, public API signature diffing against the prior published version, and SemVer breaking-change warnings.
+  - Extended `audit_native_registry_tests` to verify `selfhost/{semantic,vmc,lower}.matrix` constructors and runtime natives against Stage-0.
+- **VM JIT Default Args, Stdlib Export Cache, Private Mangling & Selfhost Speed (`src/vm/mod.rs`, `src/modules/`, `src/native/`, `selfhost/`):**
+  - Supported omitted trailing scalar default arguments in direct function-level Tier-1 JIT (`try_exec_jit_direct`).
+  - Added process-wide `RwLock` export signature cache for embedded and shipped disk stdlib modules (with `(len, modified)` stamp invalidation for disk files).
+  - Mangled private top-level declarations in plain-imported modules with unique `__priv_<counter>_` prefixes during AOT and selfhost flattening (stripping `__priv_` in `class_display_name`).
+  - Added Structure-of-Arrays lexer (`lex_all_soa` / `new_state_soa`), leaf-class receiver devirtualization, GC-safe leaf frame elimination (`cg_finish_v2_frame_ex`), and direct calls for non-escaping zero-capture local closures in `selfhost/`.
+
 ## v1.7.3 (2026-12-17)
 
 ### Version Bump, Release Pipeline Portability & Security / YamOS Hardening

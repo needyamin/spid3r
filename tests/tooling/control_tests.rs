@@ -959,3 +959,321 @@ fn cp08_panel_html_contracts_and_max_steps_scope() {
         "picker must guard binary .matrixc files"
     );
 }
+
+#[test]
+fn cp09_config_validate_reads_fresh_disk_and_surfaces_advisories() {
+    let sb = sandbox("cp09");
+    let safe_dir = sb.state_dir.join("allowed_dir");
+    std::fs::create_dir_all(&safe_dir).unwrap();
+    let ini = ini_in(&sb);
+    std::fs::write(
+        &ini,
+        format!(
+            "[security]\nbasedir = {}\ndeny_process = false\n",
+            safe_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let out = sb
+        .command(&["control", "--op", "config_validate", "--params", "{}"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"valid\":\"true\""), "{stdout}");
+    assert!(
+        stdout.contains("deny_process"),
+        "expected security advisory mentioning deny_process: {stdout}"
+    );
+
+    // Corrupt INI on disk externally: config_validate must re-read disk immediately.
+    std::fs::write(&ini, "[net]\ntimeout_ms = not-a-number\n").unwrap();
+    let out2 = sb
+        .command(&["control", "--op", "config_validate", "--params", "{}"])
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(
+        stdout2.contains("\"valid\":\"false\"") && stdout2.contains("timeout_ms"),
+        "expected fresh-disk validation failure: {stdout2}"
+    );
+}
+
+#[test]
+fn cp10_status_reads_fresh_env_engine_jit_and_log_metadata() {
+    let sb = sandbox("cp10");
+    let ini = ini_in(&sb);
+    std::fs::write(
+        &ini,
+        "[spid3r]\nenv = staging\nengine = tree\n\n[jit]\nenabled = eager\n",
+    )
+    .unwrap();
+
+    let out = sb
+        .command(&["control", "--op", "status", "--params", "{}"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for expected in [
+        "\"env\":\"staging\"",
+        "\"engine\":\"tree\"",
+        "\"jit\":\"eager\"",
+        "\"log_path\":",
+        "\"log_enabled\":",
+        "\"toolchain_exe\":",
+        "\"os_arch\":",
+    ] {
+        assert!(stdout.contains(expected), "missing {expected} in {stdout}");
+    }
+}
+
+#[test]
+fn cp11_safety_allow_all_and_overview_confinement_fields() {
+    let sb = sandbox("cp11");
+    let safe_dir = sb.state_dir.join("confined");
+    std::fs::create_dir_all(&safe_dir).unwrap();
+    assert!(sb
+        .command(&[
+            "control",
+            "config",
+            "set",
+            "security.basedir",
+            safe_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(sb
+        .command(&[
+            "control",
+            "config",
+            "set",
+            "security.disable_natives",
+            "exec_capture,spawn_process",
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    assert!(sb
+        .command(&["control", "--op", "safety_restrict_all", "--params", "{}"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let ov1 = sb
+        .command(&["control", "--op", "safety_overview", "--params", "{}"])
+        .output()
+        .unwrap();
+    let s1 = String::from_utf8_lossy(&ov1.stdout);
+    assert!(s1.contains("\"open\":\"0\""), "{s1}");
+    assert!(s1.contains("exec_capture,spawn_process"), "{s1}");
+    assert!(s1.contains("\"basedir\":"), "{s1}");
+
+    let allow = sb
+        .command(&["control", "--op", "safety_allow_all", "--params", "{}"])
+        .output()
+        .unwrap();
+    assert!(
+        allow.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&allow.stderr)
+    );
+    let ov2 = sb
+        .command(&["control", "--op", "safety_overview", "--params", "{}"])
+        .output()
+        .unwrap();
+    let s2 = String::from_utf8_lossy(&ov2.stdout);
+    assert!(s2.contains("\"open\":\"4\""), "{s2}");
+    assert!(
+        s2.contains("deny_process"),
+        "expected advisory when basedir is set with deny_process=false: {s2}"
+    );
+}
+
+#[test]
+fn cp12_config_list_emits_integer_min_max_bounds() {
+    let sb = sandbox("cp12");
+    let out = sb
+        .command(&["control", "--op", "config_list", "--params", "{}"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(r#""key":"spid3r.max_workers""#)
+            && stdout.contains(r#""min":"1","max":"4096""#),
+        "missing max_workers min/max bounds: {stdout}"
+    );
+    assert!(
+        stdout.contains(r#""key":"jit.code_cache_mb""#)
+            && stdout.contains(r#""min":"1","max":"1024""#),
+        "missing jit.code_cache_mb min/max bounds: {stdout}"
+    );
+}
+
+#[test]
+fn cp13_logs_rotate_and_rotated_source_tail() {
+    let sb = sandbox("cp13");
+    let log_file = sb.state_dir.join("rotate-test.log");
+    std::fs::write(
+        &log_file,
+        "2026-01-01T00:00:00Z info: before_rotate_1\n2026-01-01T00:00:01Z warn: before_rotate_2\n",
+    )
+    .unwrap();
+
+    let rot = sb
+        .command(&["control", "logs", "rotate"])
+        .env("SPID3R_LOG_FILE", &log_file)
+        .output()
+        .unwrap();
+    assert!(
+        rot.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rot.stderr)
+    );
+    assert!(String::from_utf8_lossy(&rot.stdout).contains("rotated log to"));
+    let rotated = log_file.with_extension("log.1");
+    assert!(rotated.is_file(), "rotated log file .log.1 missing");
+
+    let tail_cli = sb
+        .command(&["control", "logs", "--rotated", "10"])
+        .env("SPID3R_LOG_FILE", &log_file)
+        .output()
+        .unwrap();
+    assert!(tail_cli.status.success());
+    let cli_out = String::from_utf8_lossy(&tail_cli.stdout);
+    assert!(cli_out.contains("before_rotate_1"), "{cli_out}");
+
+    let tail_op = sb
+        .command(&[
+            "control",
+            "--op",
+            "logs_tail",
+            "--params",
+            r#"{"source":"rotated","n":10}"#,
+        ])
+        .env("SPID3R_LOG_FILE", &log_file)
+        .output()
+        .unwrap();
+    assert!(tail_op.status.success());
+    let op_out = String::from_utf8_lossy(&tail_op.stdout);
+    assert!(op_out.contains("\"rotated_exists\":\"true\""), "{op_out}");
+    assert!(op_out.contains("\"total_lines\":\"2\""), "{op_out}");
+    assert!(op_out.contains("\"size_bytes\":"), "{op_out}");
+    assert!(op_out.contains("\"logging_enabled\":"), "{op_out}");
+}
+
+#[test]
+fn cp14_panel_ui_overhaul_contracts() {
+    let panel = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/control/panel.rs"),
+    )
+    .unwrap();
+    for needle in [
+        "[data-theme=\"dark\"]",
+        "ov-hero",
+        "lang-hero",
+        "safety-hero-card",
+        "cfg-hero",
+        "log-hero",
+        "<optgroup",
+        "NO_FILE_CMDS",
+        "OPTIONAL_FILE_CMDS",
+        "safety_allow_all",
+        "logs_rotate",
+        "ini_info",
+        "lang-gutter",
+        "lang-out-foot",
+        "safety-basedir",
+        "safety-disable-natives",
+    ] {
+        assert!(panel.contains(needle), "panel.rs missing {needle}");
+    }
+    assert!(
+        !panel.contains("low.includes('ok')"),
+        "panel.rs must not use substring 'ok' log severity matching"
+    );
+}
+
+#[test]
+fn cp15_project_ini_overlay_visibility_and_init_project() {
+    let sb = sandbox("cp15");
+    let proj = sb.state_dir.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+
+    // Initialize a safe project-root spid3r.ini via `control ini --init --project`.
+    let init_out = bin()
+        .args(["control", "ini", "--init", "--project"])
+        .current_dir(&proj)
+        .env("SPID3R_CONFIG_DIR", &sb.config_dir)
+        .env("SPID3R_STATE_DIR", &sb.state_dir)
+        .env_remove("SPID3R_INI")
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert!(proj.join("spid3r.ini").is_file());
+
+    // Override a Project-scoped key and try a HostOnly key.
+    std::fs::write(
+        proj.join("spid3r.ini"),
+        "[runtime]\ntimezone = Asia/Dhaka\n[packages]\nallow_insecure_git = true\n",
+    )
+    .unwrap();
+
+    let info_out = bin()
+        .args(["control", "--op", "ini_info", "--params", "{}"])
+        .current_dir(&proj)
+        .env("SPID3R_CONFIG_DIR", &sb.config_dir)
+        .env("SPID3R_STATE_DIR", &sb.state_dir)
+        .env_remove("SPID3R_INI")
+        .output()
+        .unwrap();
+    assert!(info_out.status.success());
+    let info_s = String::from_utf8_lossy(&info_out.stdout);
+    assert!(
+        info_s.contains("\"project_active\":") && info_s.contains("spid3r.ini"),
+        "{info_s}"
+    );
+
+    let list_out = bin()
+        .args(["control", "--op", "config_list", "--params", "{}"])
+        .current_dir(&proj)
+        .env("SPID3R_CONFIG_DIR", &sb.config_dir)
+        .env("SPID3R_STATE_DIR", &sb.state_dir)
+        .env_remove("SPID3R_INI")
+        .env_remove("SPID3R_RUNTIME_TIMEZONE")
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_s = String::from_utf8_lossy(&list_out.stdout);
+    assert!(
+        list_s.contains("\"key\":\"runtime.timezone\"")
+            && list_s.contains("\"project_overridden\":true"),
+        "expected project_overridden:true on runtime.timezone: {list_s}"
+    );
+
+    let val_out = bin()
+        .args(["control", "--op", "config_validate", "--params", "{}"])
+        .current_dir(&proj)
+        .env("SPID3R_CONFIG_DIR", &sb.config_dir)
+        .env("SPID3R_STATE_DIR", &sb.state_dir)
+        .env_remove("SPID3R_INI")
+        .output()
+        .unwrap();
+    assert!(val_out.status.success());
+    let val_s = String::from_utf8_lossy(&val_out.stdout);
+    assert!(
+        val_s.contains("host-only key") && val_s.contains("packages.allow_insecure_git"),
+        "expected host-only warning in advisories: {val_s}"
+    );
+}

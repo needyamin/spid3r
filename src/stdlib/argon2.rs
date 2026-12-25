@@ -311,11 +311,23 @@ pub fn argon2(
     let lane_len = m_prime / lanes as usize;
     let segment_len = lane_len / 4;
 
-    // First two blocks of each lane. LIB-02: charge the memory budget before
-    // allocating the block array so a budgeted run cannot allocate 1 GiB
-    // untracked.
-    crate::budget::charge_active_budget_bytes(m_prime.saturating_mul(1024))?;
-    let mut blocks: Vec<Block> = vec![[0u64; 128]; m_prime];
+    struct ZeroizedBlocks(Vec<Block>);
+    impl Drop for ZeroizedBlocks {
+        fn drop(&mut self) {
+            for b in &mut self.0 {
+                b.fill(0);
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    // First two blocks of each lane. LIB-02 / BUG-015: enforce memory_limit_mb
+    // / allocation_cap_mb and charge the budget before allocating the block array.
+    let alloc_bytes = m_prime.saturating_mul(1024);
+    crate::budget::check_single_allocation(alloc_bytes)?;
+    crate::budget::charge_active_budget_bytes(alloc_bytes)?;
+    let mut blocks_guard = ZeroizedBlocks(vec![[0u64; 128]; m_prime]);
+    let blocks = &mut blocks_guard.0;
     for lane in 0..lanes as usize {
         for idx in 0..2usize {
             let mut input = Vec::with_capacity(72);
@@ -441,7 +453,7 @@ fn n_argon2(ctx_args: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             args.len()
         ));
     }
-    let password = match &args[0] {
+    let mut password = match &args[0] {
         Value::Str(s) => s.as_bytes().to_vec(),
         Value::Bytes(b) => b.lock().unwrap().clone(),
         other => {
@@ -507,8 +519,8 @@ fn n_argon2(ctx_args: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             ))
         }
     };
-    // LIB-02: the documented 8th argument (`mode`) selects the variant too;
-    // previously it was accepted and silently ignored.
+    // LIB-02 / BUG-015: the documented 8th argument (`mode`) selects the variant too;
+    // reject contradictory `variant` vs `mode` instead of silently overwriting.
     let variant = if args.len() >= 8 {
         let mode_name = match &args[7] {
             Value::Str(s) => s.to_string(),
@@ -519,7 +531,7 @@ fn n_argon2(ctx_args: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
                 ))
             }
         };
-        match mode_name.as_str() {
+        let mode_variant = match mode_name.as_str() {
             "d" | "argon2d" => Variant::D,
             "i" | "argon2i" => Variant::I,
             "id" | "argon2id" => Variant::Id,
@@ -529,7 +541,11 @@ fn n_argon2(ctx_args: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
                     other
                 ))
             }
+        };
+        if mode_variant != variant {
+            return Err("argon2: conflicting variant and mode arguments".to_string());
         }
+        mode_variant
     } else {
         variant
     };
@@ -545,7 +561,7 @@ fn n_argon2(ctx_args: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     } else {
         32
     };
-    let tag = argon2(
+    let tag_res = argon2(
         &password,
         &salt,
         &[],
@@ -555,7 +571,10 @@ fn n_argon2(ctx_args: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         lanes,
         out_len,
         variant,
-    )?;
+    );
+    password.fill(0);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    let tag = tag_res?;
     Ok(Value::Str(crate::pkg::hex_encode(&tag).into()))
 }
 
@@ -673,5 +692,48 @@ mod tests {
             crate::pkg::hex_encode(&tag),
             "7d09462c5493d1d2d8bddf6b8a18ee7002d1628ea26ad14c4d8e1e14f3e3b84b"
         );
+    }
+
+    #[test]
+    fn bug015_argon2_enforces_memory_limit_and_rejects_conflicting_mode() {
+        let _serial = crate::budget::tests::LIMIT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = crate::budget::ActiveLimitGuard::clear_for_test();
+        let mem = crate::budget::MemLimit::new(8);
+        let _guard = crate::budget::ActiveLimitGuard::enter(None, None, Some(&mem));
+        let err = argon2(
+            b"password",
+            b"saltsalt",
+            b"",
+            b"",
+            1,
+            65536,
+            1,
+            32,
+            Variant::Id,
+        )
+        .unwrap_err();
+        assert!(err.to_lowercase().contains("memory"), "unexpected: {err}");
+        drop(_guard);
+
+        let ctx = NativeCtx {
+            sched: crate::sched::Scheduler::shared(),
+        };
+        let err2 = n_argon2(
+            &ctx,
+            vec![
+                Value::Str("pw".into()),
+                Value::Str("saltsalt".into()),
+                Value::Int(1),
+                Value::Int(64),
+                Value::Int(1),
+                Value::Str("d".into()),
+                Value::Int(16),
+                Value::Str("id".into()),
+            ],
+        )
+        .unwrap_err();
+        assert!(err2.contains("conflicting"), "unexpected: {err2}");
     }
 }

@@ -441,8 +441,13 @@ const HELP: &str = "\
 spid3r (alias: sp; component CLIs: yamc, yamcvm, spvm, spkg) - the Spid3r language toolchain (.matrix / .mt)
 
 USAGE:
-    spid3r <command> [options]   (or: sp <command> [options])
+    spid3r [global options] <command> [options]   (or: sp <command> [options])
       Component CLIs: yamc (AOT/YamLLVM) · yamcvm (bytecode) · spvm (VM) · spkg (packages)
+
+GLOBAL OPTIONS:
+    -c, --config <path>                    Pin a trusted host spid3r.ini (full 49-key
+                                           authority; fails closed if missing/malformed)
+    --no-project-ini                       Disable auto-loading project-root spid3r.ini
 
 COMMANDS:
     run [--engine tree|vm] [--jit[=off|auto|eager]] [--prof] [--coverage] [--no-opt] [--budget N]
@@ -461,6 +466,7 @@ COMMANDS:
     magic [command] [args...]              Execute Spid3r project magic commands
     check <file.matrix> [--json]           Lex, parse, semantic-check; no run.
       [--error-format=<fmt>] [--watch]
+      [--strict-types]
       [--deny-warnings] [--allow LINT]     Lints: unused-variable, unused-parameter,
                                            unused-import, unreachable-code,
                                            bitwise-xor-literal, builtin-shadow,
@@ -560,8 +566,9 @@ COMMANDS:
                                            completion, formatting)
     info [--json|--html] [--no-redact]     Runtime information (spid3rinfo)
     neofetch [--no-color]                  System and toolchain banner
-    config [get KEY | set KEY VALUE | list | path | validate | reload | init]
-                                           Read and write spid3r.ini
+    config [get KEY | set KEY VALUE | list | path | validate | reload | init [--project]]
+                                           Read and write spid3r.ini (safe project-root
+                                           spid3r.ini overlays auto-load automatically)
     control [status|safety|ini|config|logs]
                                            Runtime control surface (this machine)
     version                                Print version information
@@ -616,10 +623,97 @@ pub fn run(args: Vec<String>) -> i32 {
     run_tool(tool, args)
 }
 
+/// Extract the first positional script/project path argument for anchoring
+/// Layer-3 project-root `spid3r.ini` auto-discovery.
+fn find_project_anchor_arg(args: &[String]) -> Option<PathBuf> {
+    let mut skip_next = false;
+    for a in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == "--" {
+            break;
+        }
+        if matches!(
+            a.as_str(),
+            "--engine"
+                | "--budget"
+                | "--max-steps"
+                | "--max-call-depth"
+                | "--jit"
+                | "-o"
+                | "--html"
+                | "--payload"
+                | "--target"
+                | "--format"
+                | "--icon"
+                | "--subsystem"
+                | "--embed"
+                | "--bytecode"
+                | "--allow"
+                | "--error-format"
+                | "--filter"
+                | "--runs"
+                | "--jobs"
+                | "--assets"
+                | "--stub"
+                | "--name"
+                | "--id"
+                | "--version"
+                | "--profile"
+                | "--arch"
+        ) {
+            skip_next = true;
+            continue;
+        }
+        if a.starts_with('-') {
+            continue;
+        }
+        let p = PathBuf::from(a);
+        if p.exists()
+            || matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("matrix") | Some("mt") | Some("matrixc")
+            )
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
 /// Execute the Spid3r CLI under an explicit additive tool persona (`spid3r`,
 /// `yamc`, `yamcvm`, `spvm`, or `spkg`) with zero wrapper indirection.
 pub fn run_tool(tool: CliTool, args: Vec<String>) -> i32 {
-    let mut it = args.into_iter().skip(1);
+    let mut it = args.into_iter().skip(1).peekable();
+    // Peel leading global config options before any config/policy initialization.
+    while let Some(flag) = it.peek().map(String::as_str) {
+        match flag {
+            "-c" | "--config" => {
+                let flag_owned = it.next().unwrap();
+                let Some(path) = it.next().filter(|s| !s.is_empty()) else {
+                    eprintln!("error[usage]: {} requires a path to spid3r.ini", flag_owned);
+                    return EXIT_USAGE;
+                };
+                crate::config::set_cli_pin(PathBuf::from(path));
+            }
+            s if s.starts_with("--config=") => {
+                let raw = it.next().unwrap();
+                let val = raw.strip_prefix("--config=").unwrap_or("");
+                if val.is_empty() {
+                    eprintln!("error[usage]: --config= requires a non-empty path");
+                    return EXIT_USAGE;
+                }
+                crate::config::set_cli_pin(PathBuf::from(val));
+            }
+            "--no-project-ini" => {
+                it.next();
+                crate::config::set_disable_project_ini(true);
+            }
+            _ => break,
+        }
+    }
     let first = match it.next() {
         Some(c) => c,
         None => {
@@ -677,6 +771,34 @@ pub fn run_tool(tool: CliTool, args: Vec<String>) -> i32 {
         Err(code) => return code,
     };
     crate::config::schema::install_tz_validator(crate::stdlib::tz::check_timezone_setting);
+    // Sandbox / untrusted runs never auto-load a project-root spid3r.ini overlay.
+    if rest.iter().any(|a| a == "--sandbox" || a == "--untrusted") {
+        crate::config::set_disable_project_ini(true);
+    }
+    // Anchor Layer-3 project-root spid3r.ini discovery on the target program's
+    // directory when a source/bytecode path is given (works even when invoked
+    // from another directory on a headless server).
+    if matches!(
+        cmd.as_str(),
+        "run"
+            | "check"
+            | "compile"
+            | "build"
+            | "gui"
+            | "test"
+            | "bench"
+            | "exec"
+            | "disasm"
+            | "modules"
+            | "tokens"
+            | "parse"
+            | "fmt"
+            | "doc"
+    ) {
+        if let Some(anchor) = find_project_anchor_arg(&rest) {
+            crate::config::set_project_anchor(anchor);
+        }
+    }
     // Default `args()` to empty for every subcommand; `run` replaces this with
     // the real script arguments. Without this, programs executed via `exec`,
     // `test`, or `dist` would see the interpreter's own argv.
@@ -1114,7 +1236,10 @@ OPTIONS:
                            to the tree and VM engines (not the AOT backend)
     --sandbox              Deny file-system, network, process and environment
                            access from the program: the covered builtins fail
-                           with the catchable error 'sandboxed: ... denied'
+                           with the catchable error 'sandboxed: ... denied'.
+                           Also enforces default 512 MiB memory cap and 30 s
+                           wall-clock deadline (use --untrusted for strict
+                           step/call-depth limits)
     --untrusted            Safe preset for untrusted code: enables --sandbox
                            plus default --budget 10000000 and
                            --max-call-depth 256 (disallows --native)
@@ -1130,6 +1255,7 @@ OPTIONS:
     --json                 Emit diagnostics as JSON objects
     --error-format=<fmt>   Diagnostic format: human (default) or json
     --watch, -w            Watch source files and re-check on change
+    --strict-types         Require explicit non-`any` type annotations on public APIs
     --deny-warnings        Treat warnings as errors
     --allow <lint>         Silence a specific lint (unused-variable, unused-parameter, unused-import, unreachable-code, bitwise-xor-literal, builtin-shadow, void-method-result, result-in-string, shared-mutable-capture, unsanitized-log-output, mutex-with-type-mismatch, unhoisted-loop-work)
     -h, --help             Print help information
@@ -1144,6 +1270,7 @@ OPTIONS:
     -o <path>              Output bytecode file path
     --dump                 Disassemble and print bytecode
     --no-opt               Disable bytecode optimizer
+    --strict-types         Require explicit non-`any` type annotations on public APIs
     -h, --help             Print help information
 "),
         "build" => Some("\
@@ -1165,6 +1292,7 @@ OPTIONS:
     --freestanding         Minimal freestanding runtime subset
     --entry <sym>          Custom entry point symbol for freestanding builds
     --release              Compile with optimizations
+    --strict-types         Require explicit non-`any` type annotations on public APIs
     --icon <path>          Application icon (.ico); a missing or unreadable file is
                            an error, not a silently skipped step
     --subsystem <kind>     Windows subsystem: 'console' (default) or 'windows'
@@ -1259,13 +1387,16 @@ spid3r control - Runtime control surface for this machine
 
 USAGE:
     spid3r control [status]              Dashboard: version, spid3r.ini, safety
+    spid3r control panel                 Open the Spid3r Control Panel GUI
     spid3r control safety                Capability switches (filesystem /
                                          process / network / environment access)
     spid3r control ini [--init] [--force]
                                          Show the spid3r.ini search order, or
                                          write the commented default file
     spid3r control config ...            Read, set, reset, reload, validate spid3r.ini
-    spid3r control logs [--errors] [N]   Tail main or error log (default 50 lines)
+    spid3r control logs [--errors|--rotated] [N]
+                                         Tail main, error, or rotated log (default 50 lines)
+    spid3r control logs rotate           Rotate the active diagnostic log to .log.1
     spid3r control logs clear [--errors|--main|--all]
                                          Clear diagnostic/error log files
 
@@ -1273,8 +1404,8 @@ OPTIONS:
     -h, --help             Print help information
 
 NOTES:
-    The desktop panel (spid3r-control.exe, Windows installer) drives the same
-    operations.
+    The desktop panel (spid3r-control.exe, or `spid3r control panel`) drives
+    the same operations.
 "),
         "bundle" => Some("\
 spid3r bundle - Package into a distribution (add --self-contained to embed the runtime)
@@ -1312,7 +1443,10 @@ OPTIONS:
                            by `spid3r build --bytecode`
     --sandbox              Deny file-system, network, process and environment
                            access from the program: the covered builtins fail
-                           with the catchable error 'sandboxed: ... denied'
+                           with the catchable error 'sandboxed: ... denied'.
+                           Also enforces default 512 MiB memory cap and 30 s
+                           wall-clock deadline (use --untrusted for strict
+                           step/call-depth limits)
     --untrusted            Safe preset for untrusted bytecode: enables --sandbox
                            plus default --budget 10000000 and
                            --max-call-depth 256
@@ -1405,10 +1539,15 @@ spid3r config - Read and write runtime configuration
 
 USAGE:
     spid3r config [get KEY | set KEY VALUE | list | path | validate | reload | init]
-    spid3r config init [PATH] [--force]
+    spid3r config init [--project] [PATH] [--force]
 
 NOTES:
-    config validate reports value errors and a broken SPID3R_INI pin (exit 1).
+    Host spid3r.ini holds full 49-key authority (-c <path> / SPID3R_INI / exe dir / config dir).
+    Project-root spid3r.ini overlays auto-load for Project-scoped and Tighten-Only keys only;
+    host-only keys (paths, packages, logging, cache, modules.path, errors.log_file, spid3r.env)
+    are ignored with a warning unless explicitly trusted with `spid3r -c <path>`.
+    Use `--no-project-ini` (or `SPID3R_NO_PROJECT_INI=1`) to skip project overlay discovery.
+    config validate reports value errors and a broken host pin (exit 1).
     Unknown options are usage errors (exit 2).
     config init refuses to overwrite an existing file unless --force is given.
     config init --help prints this help; it does not write a file.
@@ -1549,6 +1688,12 @@ spid3r publish - Publish a signed release or wheel into a registry directory
 
 USAGE:
     spid3r publish --to-dir <dir> [--target TRIPLE]
+    spid3r publish --dry-run [--to-dir <dir>] [--target TRIPLE]
+
+OPTIONS:
+    --to-dir <dir>         Registry output directory (optional with --dry-run)
+    --target <triple>      Publish a prebuilt binary wheel for a target triple
+    --dry-run              Validate manifest/tree and diff public API (SemVer) without writing
 "),
         "tool" => Some("\
 spid3r tool - Manage globally installed CLI tools declaring [bin]
@@ -1681,19 +1826,28 @@ fn read_source(path: &str) -> Result<(String, Arc<str>), Diagnostic> {
     Ok((src, file))
 }
 
-fn front_end_source(
+fn front_end_source_strict(
     path: &str,
     src: &str,
     file: Arc<str>,
+    strict_types: bool,
 ) -> Result<(crate::ast::Program, Arc<str>), Diagnostic> {
     let program = parser::parse_file(src, file.clone())?;
-    let warnings = semantic::check_file_with_warnings(&program, true, path)?;
-    for w in &warnings {
-        if w.message.contains("explicit call to 'main'") {
-            // `errors.level` gates script-visible warnings: `error` suppresses
-            // them entirely; `warn`/`info` surface them (default `info`).
-            if crate::logging::level_allows(crate::logging::Level::Warn) {
-                eprintln!("{}", w.render());
+    let ext = semantic::Externals {
+        strict_types,
+        ..Default::default()
+    };
+    if strict_types || program.strict_types {
+        semantic::check_file_with(&program, true, path, &ext)?;
+    } else {
+        let warnings = semantic::check_file_with_warnings(&program, true, path)?;
+        for w in &warnings {
+            if w.message.contains("explicit call to 'main'") {
+                // `errors.level` gates script-visible warnings: `error` suppresses
+                // them entirely; `warn`/`info` surface them (default `info`).
+                if crate::logging::level_allows(crate::logging::Level::Warn) {
+                    eprintln!("{}", w.render());
+                }
             }
         }
     }
@@ -2207,6 +2361,7 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
     let mut max_call_depth: Option<usize> = None;
     let mut sandbox = false;
     let mut untrusted = false;
+    let mut strict_types = false;
     let mut jit_override: Option<crate::vm::JitMode> = None;
     let mut script_args: Vec<String> = Vec::new();
     let mut after_double_dash = false;
@@ -2253,6 +2408,7 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
                 engine_set = true;
             }
             "--no-opt" => no_opt = true,
+            "--strict-types" => strict_types = true,
             "--prof" => prof_mode = Some("text"),
             a if a.starts_with("--prof=") => {
                 let raw = a.strip_prefix("--prof=").unwrap();
@@ -2622,13 +2778,14 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
                     "--coverage is a VM-engine feature; rerun with --engine vm",
                 ));
             }
-            let (program, file) = front_end_source(&file, &src, file_arc)?;
+            let (program, file) = front_end_source_strict(&file, &src, file_arc, strict_types)?;
             run_tree_loaded(&program, file, budget, max_call_depth, &run_limits)
         }
         "vm" => {
             let dirs = modules::default_module_dirs();
             let (result, report, snapshot, cov) = if no_opt {
-                let (program, file_name) = front_end_source(&file, &src, file_arc)?;
+                let (program, file_name) =
+                    front_end_source_strict(&file, &src, file_arc, strict_types)?;
                 let (script, _public) =
                     crate::vm::compile_program_unoptimized(&program, &file, &dirs)?;
                 let mut vm = Vm::new(file_name, dirs);
@@ -2666,17 +2823,21 @@ fn cmd_run(args: &[String]) -> Result<i32, Diagnostic> {
                 // source hash, so a stale entry is impossible by
                 // construction. `--no-opt` bypasses the cache (different
                 // compiler output for the same source).
-                let (file_name, script) = if prof_mode.is_some() {
+                let (file_name, script) = if prof_mode.is_some() || strict_types {
                     // LB-48: under `--prof`, compile fresh so optimizer stats
                     // (folded/removed/rotated loops) reflect this script.
-                    let (program, file_name) = front_end_source(&file, &src, file_arc)?;
+                    // p3_t3: under `--strict-types`, skip bytecode cache so
+                    // strict checks always execute.
+                    let (program, file_name) =
+                        front_end_source_strict(&file, &src, file_arc, strict_types)?;
                     let (script, _public) = crate::vm::compile_program(&program, &file, &dirs)?;
                     (file_name, script)
                 } else {
                     match bytecode_cache_lookup_bytes(&file, src.as_bytes(), &dirs) {
                         Some(hit) => hit,
                         None => {
-                            let (program, file_name) = front_end_source(&file, &src, file_arc)?;
+                            let (program, file_name) =
+                                front_end_source_strict(&file, &src, file_arc, strict_types)?;
                             let (script, _public) =
                                 crate::vm::compile_program(&program, &file, &dirs)?;
                             bytecode_cache_store_bytes(&file, src.as_bytes(), &dirs, &script);
@@ -2963,7 +3124,7 @@ fn run_native_cached(
                 ),
             )
         })?;
-        let (program, _) = front_end_source(file, src, file_arc)?;
+        let (program, _) = front_end_source_strict(file, src, file_arc, false)?;
         // LB-46: flatten static imports into a single compilation unit, matching `spid3r build`.
         let program = crate::native::modules::flatten_imports(&program, file)?;
         let stem = Path::new(file)
@@ -3430,7 +3591,13 @@ fn check_cache_dir() -> Option<PathBuf> {
     Some(std::env::temp_dir().join("spid3r-check-cache-v1"))
 }
 
-fn check_cache_key(file: &str, src: &str, deny_warnings: bool, allow: &[String]) -> Option<String> {
+fn check_cache_key(
+    file: &str,
+    src: &str,
+    deny_warnings: bool,
+    strict_types: bool,
+    allow: &[String],
+) -> Option<String> {
     let dirs = modules::default_module_dirs();
     let deps = collect_transitive_import_digests(file, src, &dirs)?;
     let path = PathBuf::from(file);
@@ -3444,6 +3611,7 @@ fn check_cache_key(file: &str, src: &str, deny_warnings: bool, allow: &[String])
     payload.extend_from_slice(&(src.len() as u64).to_le_bytes());
     payload.extend_from_slice(src.as_bytes());
     payload.push(if deny_warnings { 1 } else { 0 });
+    payload.push(if strict_types { 1 } else { 0 });
     let mut sorted_allow: Vec<&str> = allow.iter().map(String::as_str).collect();
     sorted_allow.sort_unstable();
     payload.extend_from_slice(&(sorted_allow.len() as u32).to_le_bytes());
@@ -3461,19 +3629,21 @@ fn check_cache_key(file: &str, src: &str, deny_warnings: bool, allow: &[String])
     Some(crate::pkg::sha256_hex(&payload))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_single_file_collect(
     file: &str,
     json: bool,
     dump: bool,
     dump_registry: bool,
     deny_warnings: bool,
+    strict_types: bool,
     allow: &[String],
     diags_out: &mut Vec<Diagnostic>,
 ) -> Result<i32, Diagnostic> {
     let (src, file_name) = read_source(file)?;
     let cache_entry: Option<PathBuf> = if !dump && !dump_registry {
         check_cache_dir().and_then(|dir| {
-            check_cache_key(file, &src, deny_warnings, allow)
+            check_cache_key(file, &src, deny_warnings, strict_types, allow)
                 .map(|key| dir.join(format!("{}.ok", key)))
         })
     } else {
@@ -3523,7 +3693,8 @@ fn check_single_file_collect(
         print!("{}", registry);
         return Ok(EXIT_OK);
     }
-    let warnings = match semantic::check_file_collect(&program, has_main, file) {
+    let warnings = match semantic::check_file_collect_strict(&program, has_main, file, strict_types)
+    {
         Ok(w) => w,
         Err(errors) => {
             if json {
@@ -3605,6 +3776,7 @@ fn check_single_file(
     dump: bool,
     dump_registry: bool,
     deny_warnings: bool,
+    strict_types: bool,
     allow: &[String],
 ) -> Result<i32, Diagnostic> {
     let mut diags = Vec::new();
@@ -3614,6 +3786,7 @@ fn check_single_file(
         dump,
         dump_registry,
         deny_warnings,
+        strict_types,
         allow,
         &mut diags,
     )?;
@@ -3632,6 +3805,7 @@ fn cmd_check_with(args: &[String], mut json: bool) -> Result<i32, Diagnostic> {
     let mut dump = false;
     let mut dump_registry = false;
     let mut deny_warnings = false;
+    let mut strict_types = false;
     let mut watch = false;
     let mut allow: Vec<String> = Vec::new();
     let mut positional: Vec<String> = Vec::new();
@@ -3660,6 +3834,7 @@ fn cmd_check_with(args: &[String], mut json: bool) -> Result<i32, Diagnostic> {
             "--dump-lowered" => dump = true,
             "--dump-registry-json" => dump_registry = true,
             "--deny-warnings" => deny_warnings = true,
+            "--strict-types" => strict_types = true,
             "--allow" => {
                 let name = args
                     .get(i + 1)
@@ -3670,7 +3845,7 @@ fn cmd_check_with(args: &[String], mut json: bool) -> Result<i32, Diagnostic> {
             other if other.starts_with("--") => {
                 return Err(usage(&format!(
                     "check: unknown flag '{}' (supported: --json, --error-format=json|human, --watch, --dump-lowered, \
-                     --dump-registry-json, --deny-warnings, --allow LINT)",
+                     --dump-registry-json, --deny-warnings, --strict-types, --allow LINT)",
                     other
                 )))
             }
@@ -3712,7 +3887,15 @@ fn cmd_check_with(args: &[String], mut json: bool) -> Result<i32, Diagnostic> {
         ));
     }
     if files.len() == 1 {
-        return check_single_file(&files[0], json, dump, dump_registry, deny_warnings, &allow);
+        return check_single_file(
+            &files[0],
+            json,
+            dump,
+            dump_registry,
+            deny_warnings,
+            strict_types,
+            &allow,
+        );
     }
     let mut failed = false;
     if json {
@@ -3724,6 +3907,7 @@ fn cmd_check_with(args: &[String], mut json: bool) -> Result<i32, Diagnostic> {
                 false,
                 false,
                 deny_warnings,
+                strict_types,
                 &allow,
                 &mut all_diags,
             ) {
@@ -3738,7 +3922,15 @@ fn cmd_check_with(args: &[String], mut json: bool) -> Result<i32, Diagnostic> {
         println!("{}", format_json_envelope(!failed, &all_diags));
     } else {
         for file in &files {
-            match check_single_file(file, false, false, false, deny_warnings, &allow) {
+            match check_single_file(
+                file,
+                false,
+                false,
+                false,
+                deny_warnings,
+                strict_types,
+                &allow,
+            ) {
                 Ok(EXIT_OK) => {}
                 Ok(_) => failed = true,
                 Err(d) => {
@@ -4046,6 +4238,7 @@ fn cmd_compile(args: &[String]) -> Result<i32, Diagnostic> {
     let mut out: Option<String> = None;
     let mut dump = false;
     let mut no_opt = false;
+    let mut strict_types = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -4059,6 +4252,7 @@ fn cmd_compile(args: &[String]) -> Result<i32, Diagnostic> {
             }
             "--dump" => dump = true,
             "--no-opt" => no_opt = true,
+            "--strict-types" => strict_types = true,
             a if a.starts_with("--") => return Err(usage(&format!("unknown option '{}'", a))),
             a => {
                 if file.is_some() {
@@ -4080,6 +4274,7 @@ fn cmd_compile(args: &[String]) -> Result<i32, Diagnostic> {
             dump,
             no_opt,
             entry: false,
+            strict_types,
         },
     )
 }
@@ -4093,6 +4288,8 @@ struct CompileOptions {
     /// `build`: the file comes from the project manifest; the output defaults
     /// to `target/<package>.matrixc` instead of next to the source.
     entry: bool,
+    /// `--strict-types`: require explicit non-`any` type annotations on public APIs.
+    strict_types: bool,
 }
 
 fn compile_file(file: &str, out: Option<&str>, opts: CompileOptions) -> Result<i32, Diagnostic> {
@@ -4104,7 +4301,11 @@ fn compile_file(file: &str, out: Option<&str>, opts: CompileOptions) -> Result<i
         .stmts
         .iter()
         .any(|s| matches!(s, Stmt::Fn(f) if f.name.as_deref() == Some("main")));
-    semantic::check_file(&program, has_main, file)?;
+    let ext = semantic::Externals {
+        strict_types: opts.strict_types,
+        ..Default::default()
+    };
+    semantic::check_file_with(&program, has_main, file, &ext)?;
     let dirs = modules::default_module_dirs();
     let (script, _public) = if opts.no_opt {
         crate::vm::compile_program_unoptimized(&program, file, &dirs)?
@@ -6211,10 +6412,11 @@ fn cmd_search(args: &[String]) -> Result<i32, Diagnostic> {
     Ok(EXIT_OK)
 }
 
-/// `spidr publish --to-dir <dir> [--target TRIPLE]`: write a registry-shaped package tree.
+/// `spidr publish [--to-dir <dir>] [--target TRIPLE] [--dry-run]`: write a registry-shaped package tree.
 fn cmd_publish(args: &[String]) -> Result<i32, Diagnostic> {
     let mut to_dir: Option<String> = None;
     let mut target: Option<String> = None;
+    let mut dry_run = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -6234,13 +6436,46 @@ fn cmd_publish(args: &[String]) -> Result<i32, Diagnostic> {
                 );
                 i += 1;
             }
+            "--dry-run" => {
+                dry_run = true;
+            }
             a => return Err(usage(&format!("unknown argument '{}'", a))),
         }
         i += 1;
     }
+    let root = project_root()?;
+    if dry_run {
+        let reg_path = to_dir.as_deref().map(PathBuf::from);
+        let rep = crate::pkg::ops::publish_dry_run(&root, reg_path.as_deref(), target.as_deref())
+            .map_err(|e| usage(&e))?;
+        println!(
+            "dry-run: {} {} ({} public export(s))",
+            rep.name,
+            rep.version,
+            rep.public_exports.len()
+        );
+        println!("sha256: {}", rep.sha256);
+        if let Some(prev) = &rep.previous_version {
+            println!(
+                "diff vs {}: +{} added, -{} removed",
+                prev,
+                rep.added.len(),
+                rep.removed.len()
+            );
+            for a in &rep.added {
+                println!("  + {}", a);
+            }
+            for r in &rep.removed {
+                println!("  - {}", r);
+            }
+            if let Some(w) = &rep.breaking_warning {
+                eprintln!("warning[pkg]: {}", w);
+            }
+        }
+        return Ok(EXIT_OK);
+    }
     let to_dir =
         to_dir.ok_or_else(|| usage("publish needs a destination: spidr publish --to-dir <dir>"))?;
-    let root = project_root()?;
     let (dest, hash) = crate::pkg::ops::publish_to_dir_with_target(
         &root,
         &PathBuf::from(&to_dir),
@@ -6807,6 +7042,9 @@ fn cmd_config(args: &[String]) -> Result<i32, Diagnostic> {
             for p in crate::config::candidate_paths() {
                 println!("{}", p.display());
             }
+            if let Some(proj) = crate::config::snapshot().project_path {
+                println!("project: {}", proj.display());
+            }
             Ok(EXIT_OK)
         }
         "validate" => {
@@ -6818,6 +7056,12 @@ fn cmd_config(args: &[String]) -> Result<i32, Diagnostic> {
             problems.extend(crate::config::pin_problems(&cfg));
             for note in crate::config::security_advisories(&cfg) {
                 eprintln!("{}", crate::runtime_info::redact_diagnostic(&note));
+            }
+            for warn in &cfg.project_warnings {
+                eprintln!(
+                    "warning[config]: {}",
+                    crate::runtime_info::redact_diagnostic(warn)
+                );
             }
             if problems.is_empty() {
                 println!("ok");
@@ -6848,15 +7092,24 @@ fn cmd_config(args: &[String]) -> Result<i32, Diagnostic> {
         }
         "init" => {
             let mut force = false;
+            let mut project = false;
             let mut path = None;
             for arg in rest {
                 if arg == "--force" {
                     force = true;
+                } else if arg == "--project" {
+                    project = true;
                 } else if arg.starts_with('-') || path.is_some() {
-                    return Err(usage("config init [PATH] [--force]"));
+                    return Err(usage("config init [--project] [PATH] [--force]"));
                 } else {
                     path = Some(PathBuf::from(arg));
                 }
+            }
+            if project {
+                let written = crate::config::write_project_ini(path.as_deref(), force)
+                    .map_err(|e| usage(&e))?;
+                println!("wrote {}", written.display());
+                return Ok(EXIT_OK);
             }
             let target = match path {
                 Some(p) => Some(p),
@@ -7125,6 +7378,7 @@ fn cmd_project_build(args: &[String]) -> Result<i32, Diagnostic> {
             dump: false,
             no_opt,
             entry: true,
+            strict_types: false,
         },
     )
 }
@@ -8594,33 +8848,57 @@ mod tests {
         let main_s = main.to_string_lossy().to_string();
         let bad_s = bad.to_string_lossy().to_string();
         let main_src = std::fs::read_to_string(&main).unwrap();
-        let key1 = super::check_cache_key(&main_s, &main_src, false, &[]).unwrap();
+        let key1 = super::check_cache_key(&main_s, &main_src, false, false, &[]).unwrap();
         assert!(!cache_dir.join(format!("{}.ok", key1)).exists());
 
         let mut diags = Vec::new();
-        let rc =
-            super::check_single_file_collect(&main_s, false, false, false, false, &[], &mut diags)
-                .unwrap();
+        let rc = super::check_single_file_collect(
+            &main_s,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            &mut diags,
+        )
+        .unwrap();
         assert_eq!(rc, super::EXIT_OK);
         assert!(cache_dir.join(format!("{}.ok", key1)).is_file());
 
         // Cache hit returns EXIT_OK immediately.
-        let rc_hit =
-            super::check_single_file_collect(&main_s, false, false, false, false, &[], &mut diags)
-                .unwrap();
+        let rc_hit = super::check_single_file_collect(
+            &main_s,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            &mut diags,
+        )
+        .unwrap();
         assert_eq!(rc_hit, super::EXIT_OK);
 
         // Transitive import edit changes cache key.
         std::fs::write(&lib, "public fn v() -> int { return 2; }\n").unwrap();
-        let key2 = super::check_cache_key(&main_s, &main_src, false, &[]).unwrap();
+        let key2 = super::check_cache_key(&main_s, &main_src, false, false, &[]).unwrap();
         assert_ne!(key1, key2);
 
         // Error files are never cached.
         let bad_src = std::fs::read_to_string(&bad).unwrap();
-        let bad_key = super::check_cache_key(&bad_s, &bad_src, false, &[]).unwrap();
-        let bad_rc =
-            super::check_single_file_collect(&bad_s, true, false, false, false, &[], &mut diags)
-                .unwrap();
+        let bad_key = super::check_cache_key(&bad_s, &bad_src, false, false, &[]).unwrap();
+        let bad_rc = super::check_single_file_collect(
+            &bad_s,
+            true,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            &mut diags,
+        )
+        .unwrap();
         assert_ne!(bad_rc, super::EXIT_OK);
         assert!(!cache_dir.join(format!("{}.ok", bad_key)).exists());
 

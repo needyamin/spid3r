@@ -3710,118 +3710,60 @@ pub extern "C" fn spid3r_list_new(out: *mut ValueV2, argc: usize, argv: *const *
     write_out(out, alloc_heap_v2(list));
 }
 
-/// Direct `.has(key)` fast path for `Set` and `Map` avoiding `args_vec` allocation
+/// Direct `.has(key)` fast path for `Map` avoiding `args_vec` allocation
 /// and generic method name dispatch (`SH-3` / `AOT-7`).
+/// `Set` uses `.contains(x)`, matching `tree`, `vm`, and `spid3r-self` (`BUG-018`).
 #[no_mangle]
 pub extern "C" fn spid3r_has(out: *mut ValueV2, obj: *const ValueV2, key: *const ValueV2) {
     let ov = read_v2(obj);
     let kv = read_v2(key);
-    if let Some(heap) = deref_heap(ov) {
-        match heap {
-            Value::Set(s) => {
-                if kv.is_sso() {
-                    #[cfg(target_endian = "little")]
-                    let raw = {
-                        let sso_len = kv.sso_len();
-                        // SAFETY: little-endian `ValueV2` SSO stores `sso_len <= 15` UTF-8 bytes at offset 1.
-                        unsafe {
-                            std::slice::from_raw_parts(
-                                (&kv as *const ValueV2 as *const u8).add(1),
-                                sso_len,
-                            )
-                        }
-                    };
-                    #[cfg(not(target_endian = "little"))]
-                    let mut sso_buf = [0u8; 16];
-                    #[cfg(not(target_endian = "little"))]
-                    let raw = {
-                        let sso_len = kv.write_sso_bytes(&mut sso_buf);
-                        &sso_buf[1..1 + sso_len]
-                    };
-                    let found = if let Some(guard) = s.try_borrow_single_thread() {
-                        guard.contains_str_bytes(raw)
-                    } else {
-                        crate::value::with_ref(s, |guard| guard.contains_str_bytes(raw))
-                    };
-                    write_out(out, ValueV2::from_bool(found));
-                    return;
-                }
-                if let Some(Value::Str(ks)) = deref_heap(kv) {
-                    let raw = ks.as_bytes();
-                    let found = if let Some(guard) = s.try_borrow_single_thread() {
-                        guard.contains_str_bytes(raw)
-                    } else {
-                        crate::value::with_ref(s, |guard| guard.contains_str_bytes(raw))
-                    };
-                    write_out(out, ValueV2::from_bool(found));
-                    return;
-                }
-                let key_val = v2_to_value(kv);
-                let found = if let Some(guard) = s.try_borrow_single_thread() {
-                    guard.find(&key_val).is_some()
-                } else {
-                    crate::value::with_ref(s, |guard| guard.find(&key_val).is_some())
+    if let Some(Value::Map(m)) = deref_heap(ov) {
+        if kv.is_sso() {
+            #[cfg(target_endian = "little")]
+            let (raw, h) = {
+                let sso_len = kv.sso_len();
+                // SAFETY: little-endian `ValueV2` SSO stores `sso_len <= 15` UTF-8 bytes at offset 1.
+                let raw = unsafe {
+                    std::slice::from_raw_parts((&kv as *const ValueV2 as *const u8).add(1), sso_len)
                 };
-                write_out(out, ValueV2::from_bool(found));
-                return;
-            }
-            Value::Map(m) => {
-                if kv.is_sso() {
-                    #[cfg(target_endian = "little")]
-                    let (raw, h) = {
-                        let sso_len = kv.sso_len();
-                        // SAFETY: little-endian `ValueV2` SSO stores `sso_len <= 15` UTF-8 bytes at offset 1.
-                        let raw = unsafe {
-                            std::slice::from_raw_parts(
-                                (&kv as *const ValueV2 as *const u8).add(1),
-                                sso_len,
-                            )
-                        };
-                        (raw, collections::fx_hash_sso_tag_le(kv.tag, raw))
-                    };
-                    #[cfg(not(target_endian = "little"))]
-                    let mut sso_buf = [0u8; 16];
-                    #[cfg(not(target_endian = "little"))]
-                    let (raw, h) = {
-                        let sso_len = kv.write_sso_bytes(&mut sso_buf);
-                        let raw = &sso_buf[1..1 + sso_len];
-                        (raw, collections::fx_hash_bytes(raw))
-                    };
-                    let found = if let Some(guard) = m.try_borrow_single_thread() {
-                        guard.get_str_bytes_with_hash(raw, h).is_some()
-                    } else {
-                        crate::value::with_ref(m, |guard| {
-                            guard.get_str_bytes_with_hash(raw, h).is_some()
-                        })
-                    };
-                    write_out(out, ValueV2::from_bool(found));
-                    return;
-                }
-                if let Some(Value::Str(ks)) = deref_heap(kv) {
-                    let raw = ks.as_bytes();
-                    let h = collections::fx_hash_bytes(raw);
-                    let found = if let Some(guard) = m.try_borrow_single_thread() {
-                        guard.get_str_bytes_with_hash(raw, h).is_some()
-                    } else {
-                        crate::value::with_ref(m, |guard| {
-                            guard.get_str_bytes_with_hash(raw, h).is_some()
-                        })
-                    };
-                    write_out(out, ValueV2::from_bool(found));
-                    return;
-                }
-                if kv.tag == ValueV2::TAG_INT {
-                    let mk = crate::value::collections::MapKey::Int(kv.payload as i64);
-                    let found = if let Some(guard) = m.try_borrow_single_thread() {
-                        guard.find(&mk).is_some()
-                    } else {
-                        crate::value::with_ref(m, |guard| guard.find(&mk).is_some())
-                    };
-                    write_out(out, ValueV2::from_bool(found));
-                    return;
-                }
-            }
-            _ => {}
+                (raw, collections::fx_hash_sso_tag_le(kv.tag, raw))
+            };
+            #[cfg(not(target_endian = "little"))]
+            let mut sso_buf = [0u8; 16];
+            #[cfg(not(target_endian = "little"))]
+            let (raw, h) = {
+                let sso_len = kv.write_sso_bytes(&mut sso_buf);
+                let raw = &sso_buf[1..1 + sso_len];
+                (raw, collections::fx_hash_bytes(raw))
+            };
+            let found = if let Some(guard) = m.try_borrow_single_thread() {
+                guard.get_str_bytes_with_hash(raw, h).is_some()
+            } else {
+                crate::value::with_ref(m, |guard| guard.get_str_bytes_with_hash(raw, h).is_some())
+            };
+            write_out(out, ValueV2::from_bool(found));
+            return;
+        }
+        if let Some(Value::Str(ks)) = deref_heap(kv) {
+            let raw = ks.as_bytes();
+            let h = collections::fx_hash_bytes(raw);
+            let found = if let Some(guard) = m.try_borrow_single_thread() {
+                guard.get_str_bytes_with_hash(raw, h).is_some()
+            } else {
+                crate::value::with_ref(m, |guard| guard.get_str_bytes_with_hash(raw, h).is_some())
+            };
+            write_out(out, ValueV2::from_bool(found));
+            return;
+        }
+        if kv.tag == ValueV2::TAG_INT {
+            let mk = crate::value::collections::MapKey::Int(kv.payload as i64);
+            let found = if let Some(guard) = m.try_borrow_single_thread() {
+                guard.find(&mk).is_some()
+            } else {
+                crate::value::with_ref(m, |guard| guard.find(&mk).is_some())
+            };
+            write_out(out, ValueV2::from_bool(found));
+            return;
         }
     }
     let arg_ptrs = [key];

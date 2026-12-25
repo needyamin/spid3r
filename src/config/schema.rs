@@ -57,6 +57,60 @@ pub enum ReloadSafety {
     StartupOnly,
 }
 
+/// Authority tier for a key when loaded from an auto-discovered project-root
+/// `spid3r.ini` overlay (Layer 3). Explicit `-c` / `--config` / `SPID3R_INI`
+/// host pins always have full 49-key authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectScope {
+    /// Safe per-project runtime preference (auto-applied).
+    Project,
+    /// Resource ceiling or capability restriction (monotonic tighten-only).
+    TightenOnly,
+    /// Host policy, path, logging, package supply-chain, or env-profile selector
+    /// (blocked in unpinned project overlays).
+    HostOnly,
+}
+
+/// Classify how an auto-discovered project-root `spid3r.ini` overlay may
+/// affect `dotted`. Unknown keys default to [`ProjectScope::HostOnly`].
+pub fn project_scope(dotted: &str) -> ProjectScope {
+    match dotted {
+        // HostOnly (15 keys)
+        "spid3r.env"
+        | "paths.cache_dir"
+        | "paths.state_dir"
+        | "paths.sqlite_path"
+        | "cache.bytecode_dir"
+        | "packages.registry"
+        | "packages.allow_insecure_git"
+        | "packages.allow_local_git"
+        | "packages.trust_pk"
+        | "logging.enabled"
+        | "logging.file"
+        | "logging.rotate_mb"
+        | "logging.audit"
+        | "errors.log_file"
+        | "modules.path" => ProjectScope::HostOnly,
+        // TightenOnly (13 keys)
+        "runtime.wall_clock_limit_ms"
+        | "runtime.memory_limit_mb"
+        | "memory.max_steps"
+        | "memory.max_call_depth"
+        | "memory.gc_threshold"
+        | "memory.allocation_cap_mb"
+        | "security.deny_filesystem"
+        | "security.deny_process"
+        | "security.deny_network"
+        | "security.deny_environment"
+        | "security.basedir"
+        | "security.disable_natives"
+        | "modules.disable" => ProjectScope::TightenOnly,
+        // Project (21 known keys); unknown keys stay HostOnly
+        _ if known_key(dotted).is_some() => ProjectScope::Project,
+        _ => ProjectScope::HostOnly,
+    }
+}
+
 /// One known configuration key.
 #[derive(Debug, Clone, Copy)]
 pub struct KeySpec {
@@ -967,6 +1021,65 @@ code_cache_mb = 64           ; maximum JIT code cache budget in MiB
 # log_level = trace
 "#;
 
+/// Commented project-root `spid3r.ini` overlay template written by
+/// `spid3r config init --project` and `spid3r control ini --init --project`.
+/// Contains only `Project` and commented `TightenOnly` example keys; host-only
+/// keys (paths, packages, logging, cache, modules.path, spid3r.env) belong in
+/// the trusted host `spid3r.ini` (or an explicit `-c <path>` / `SPID3R_INI` pin).
+pub const PROJECT_DEFAULT_INI_TEXT: &str = r#"# spid3r.ini — Project-root configuration overlay
+# Auto-loaded automatically for safe project settings and tighten-only limits.
+# Host-only keys (paths, packages, logging, cache, modules.path, errors.log_file,
+# spid3r.env) are ignored here unless explicitly trusted via `spid3r -c ./spid3r.ini`.
+
+[spid3r]
+engine = vm
+# max_workers = 256
+# gc = true
+
+[runtime]
+timezone = UTC
+# wall_clock_limit_ms = 0    ; tighten-only: can lower or add a positive deadline
+# memory_limit_mb = 0        ; tighten-only: can lower or add a positive heap cap
+
+[net]
+timeout_ms = 30000
+# max_body = 8388608
+# max_headers = 64
+# keepalive_ms = 5000
+
+[memory]
+# max_steps = 0              ; tighten-only: VM/Tree execution budget
+# max_call_depth = 1000      ; tighten-only: can only lower below host cap
+# allocation_cap_mb = 0      ; tighten-only: single-allocation cap in MiB
+
+[debug]
+enabled = false
+log_level = info             ; error|warn|info|debug|trace
+log_stdout = false
+
+[errors]
+level = info                 ; error|warn|info
+display = false
+
+[modules]
+assert_active = true
+# disable =                  ; tighten-only: unions with host disabled modules
+
+[security]
+# deny_filesystem = false    ; tighten-only: can enable, never disable host true
+# deny_process = false
+# deny_network = false
+# deny_environment = false
+# basedir =                  ; tighten-only: can narrow inside host basedir
+# disable_natives =          ; tighten-only: unions with host disabled natives
+
+[jit]
+enabled = auto               ; off|auto|eager
+# threshold_calls = 16000
+# threshold_osr = 16000
+# code_cache_mb = 64
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1346,5 +1459,45 @@ mod tests {
         assert!(validate_extra("packages.trust_pk", "deadbeef").is_err());
         assert!(validate_extra("packages.trust_pk", &format!("{},", k1)).is_err());
         assert!(validate_extra("packages.trust_pk", &format!("{}, zzzz", k1)).is_err());
+    }
+
+    #[test]
+    fn project_scope_covers_all_49_keys() {
+        let mut proj = 0usize;
+        let mut tighten = 0usize;
+        let mut host = 0usize;
+        for k in KEYS {
+            match project_scope(&k.dotted()) {
+                ProjectScope::Project => proj += 1,
+                ProjectScope::TightenOnly => tighten += 1,
+                ProjectScope::HostOnly => host += 1,
+            }
+        }
+        assert_eq!(proj + tighten + host, KEYS.len());
+        assert_eq!(proj, 21, "expected 21 Project-scoped keys");
+        assert_eq!(tighten, 13, "expected 13 TightenOnly keys");
+        assert_eq!(host, 15, "expected 15 HostOnly keys");
+        assert_eq!(project_scope("unknown.key"), ProjectScope::HostOnly);
+
+        // Every active key in PROJECT_DEFAULT_INI_TEXT must be non-HostOnly.
+        let mut sec = "";
+        for line in PROJECT_DEFAULT_INI_TEXT.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+                continue;
+            }
+            if let Some(name) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                sec = name.trim();
+                continue;
+            }
+            if let Some((key, _)) = t.split_once('=') {
+                let dotted = format!("{}.{}", sec, key.trim());
+                assert_ne!(
+                    project_scope(&dotted),
+                    ProjectScope::HostOnly,
+                    "PROJECT_DEFAULT_INI_TEXT must not activate host-only key {dotted}"
+                );
+            }
+        }
     }
 }

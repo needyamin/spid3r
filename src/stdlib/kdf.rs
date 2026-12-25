@@ -144,15 +144,39 @@ fn block_mix(input: &[u8], r: usize) -> Vec<u8> {
     out
 }
 
-fn romix(block: &mut Vec<u8>, n: usize, r: usize) {
+fn romix(block: &mut Vec<u8>, n: usize, r: usize) -> Result<(), String> {
     let block_len = 128 * r;
     let mut v = vec![0u8; block_len * n];
     let mut x = block.clone();
     for i in 0..n {
+        if (i & 255) == 0 {
+            if let Some(msg) = crate::budget::active_wall_message() {
+                wipe_bytes(&mut v);
+                wipe_bytes(&mut x);
+                return Err(msg);
+            }
+            if let Err(err) = crate::budget::charge_active_budget_work(1) {
+                wipe_bytes(&mut v);
+                wipe_bytes(&mut x);
+                return Err(err);
+            }
+        }
         v[i * block_len..(i + 1) * block_len].copy_from_slice(&x);
         x = block_mix(&x, r);
     }
-    for _ in 0..n {
+    for i in 0..n {
+        if (i & 255) == 0 {
+            if let Some(msg) = crate::budget::active_wall_message() {
+                wipe_bytes(&mut v);
+                wipe_bytes(&mut x);
+                return Err(msg);
+            }
+            if let Err(err) = crate::budget::charge_active_budget_work(1) {
+                wipe_bytes(&mut v);
+                wipe_bytes(&mut x);
+                return Err(err);
+            }
+        }
         let last = (2 * r - 1) * 64;
         let mut j = 0usize;
         for k in 0..8 {
@@ -165,7 +189,10 @@ fn romix(block: &mut Vec<u8>, n: usize, r: usize) {
         }
         x = block_mix(&x, r);
     }
+    wipe_bytes(&mut v);
+    wipe_bytes(block);
     *block = x;
+    Ok(())
 }
 
 /// `scrypt(password, salt, n, r, p, dklen)` — hex digest, like `pbkdf2_sha256`.
@@ -211,15 +238,30 @@ pub fn scrypt_hex(
     let n = n as usize;
     let r = r as usize;
     let p = p as usize;
+    // BUG-014: enforce memory_limit_mb / allocation_cap_mb and --budget before allocating.
+    let total_bytes =
+        usize::try_from(total).map_err(|_| "scrypt: parameters overflow".to_string())?;
+    crate::budget::check_single_allocation(total_bytes)?;
+    crate::budget::charge_active_budget_bytes(total_bytes)?;
     let mut b = pbkdf2_uncapped(password, salt, 1, p * 128 * r);
     for lane in 0..p {
         let start = lane * 128 * r;
         let mut block = b[start..start + 128 * r].to_vec();
-        romix(&mut block, n, r);
+        let mix_res = romix(&mut block, n, r);
+        if let Err(err) = mix_res {
+            wipe_bytes(&mut block);
+            wipe_bytes(&mut b);
+            return Err(err);
+        }
         b[start..start + 128 * r].copy_from_slice(&block);
+        wipe_bytes(&mut block);
     }
-    let dk = pbkdf2(password, &b, 1, dklen)?;
-    Ok(crate::pkg::hex_encode(&dk))
+    let dk_res = pbkdf2(password, &b, 1, dklen);
+    wipe_bytes(&mut b);
+    let mut dk = dk_res?;
+    let hex = crate::pkg::hex_encode(&dk);
+    wipe_bytes(&mut dk);
+    Ok(hex)
 }
 
 fn n_scrypt(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
@@ -229,7 +271,7 @@ fn n_scrypt(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             args.len()
         ));
     }
-    let password = match &args[0] {
+    let mut password = match &args[0] {
         Value::Str(s) => s.as_bytes().to_vec(),
         Value::Bytes(b) => b.lock().unwrap().clone(),
         other => {
@@ -270,7 +312,9 @@ fn n_scrypt(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     } else {
         32
     };
-    let hex = scrypt_hex(&password, &salt, n, r, p, dklen)?;
+    let res = scrypt_hex(&password, &salt, n, r, p, dklen);
+    wipe_bytes(&mut password);
+    let hex = res?;
     Ok(Value::Str(hex.into()))
 }
 
@@ -405,6 +449,10 @@ mod tests {
     /// RFC 7914 §12: scrypt("", "", N=16, r=1, p=1, dkLen=64).
     #[test]
     fn rfc7914_vector_1() {
+        let _serial = crate::budget::tests::LIMIT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = crate::budget::ActiveLimitGuard::clear_for_test();
         let got = scrypt_hex(b"", b"", 16, 1, 1, 64).unwrap();
         assert_eq!(
             got,
@@ -416,6 +464,10 @@ mod tests {
     /// RFC 7914 §12: scrypt("password", "NaCl", N=1024, r=8, p=16, dkLen=64).
     #[test]
     fn rfc7914_vector_2() {
+        let _serial = crate::budget::tests::LIMIT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = crate::budget::ActiveLimitGuard::clear_for_test();
         let got = scrypt_hex(b"password", b"NaCl", 1024, 8, 16, 64).unwrap();
         assert_eq!(
             got,
@@ -487,5 +539,23 @@ mod tests {
 
         assert!(hkdf_sha256_bytes(b"ikm", b"salt", b"info", 0).is_err());
         assert!(hkdf_sha256_bytes(b"ikm", b"salt", b"info", HKDF_SHA256_MAX_LEN + 1).is_err());
+    }
+
+    #[test]
+    fn bug014_scrypt_enforces_memory_and_budget_limits() {
+        let _serial = crate::budget::tests::LIMIT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = crate::budget::ActiveLimitGuard::clear_for_test();
+        let mem = crate::budget::MemLimit::new(8);
+        let _guard = crate::budget::ActiveLimitGuard::enter(None, None, Some(&mem));
+        let err = scrypt_hex(b"password", b"salt", 65536, 8, 1, 32).unwrap_err();
+        assert!(err.to_lowercase().contains("memory"), "unexpected: {err}");
+        drop(_guard);
+
+        let b = crate::budget::Budget::new(10);
+        let _guard2 = crate::budget::ActiveLimitGuard::enter(Some(b), None, None);
+        let err2 = scrypt_hex(b"password", b"salt", 1024, 8, 1, 32).unwrap_err();
+        assert!(err2.to_lowercase().contains("budget"), "unexpected: {err2}");
     }
 }

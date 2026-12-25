@@ -1,13 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 1080" width="920" height="1080" role="img">
-<title>Spid3r v1.7.0 Complete All-Engine &amp; All-Language Benchmark Report: HTTP/1.1 vs Java 21, Full-Stack HTTP + PostgreSQL 16 vs Node/PHP/Python, All-Engine Compute Micro-Suite (AOT/VM/Tree vs Node/PHP/Python/Rust), Tier-1 ORC v2 LLJIT, Self-Host Compiler, and Win-Side Tradeoffs</title>
-<desc>Complete measured benchmark summary for Spid3r v1.7.0 across all four execution engines (YamLLVM AOT, Tier-0/Tier-1 ORC v2 LLJIT VM, Tree Oracle, WebAssembly wasm32) and self-hosted compiler (Stage 1/2/3 spid3r-self) compared against Java 21 (ActiveJ, Undertow, Vert.x, Netty, Spring Boot), Node.js V8, PHP 8.3-FPM + Nginx, Python 3.15 / Uvicorn, and Rust -O. Includes containerized HTTP/1.1 throughput and 64 MiB pod density, full-stack HTTP + Postgres 16 + JSON + gzip throughput, 10-workload all-engine compute and startup table, Tier-1 JIT speedups, self-host compiler throughput, and an honest win-side vs tradeoff matrix. Rendered from benchmarks/json/*.json.</desc>
+<title>Spid3r Complete All-Engine &amp; All-Language Benchmark Report (v1.7.3 datasets · v1.7.4 toolchain): HTTP/1.1 vs Java 21, Full-Stack HTTP + PostgreSQL 16 vs Node/PHP/Python, All-Engine Compute Micro-Suite (AOT/Self-Host/VM/Tree vs Node/PHP/Python/Rust), Tier-1 ORC v2 LLJIT, Self-Host Compiler, and Win-Side Tradeoffs</title>
+<desc>Measured benchmark summary rendered from benchmarks/json/*.json (Docker Java 2026-12-06, Full-Stack PG16 2026-12-14, Micro/JIT/Self-Host v1.7.3 2026-12-22; current toolchain v1.7.4) across all execution engines (YamLLVM AOT, Self-Hosted spid3r-self, Tier-0/Tier-1 ORC v2 LLJIT VM, Tree Oracle, WebAssembly wasm32) compared against Java 21 (ActiveJ, Undertow, Vert.x, Netty, Spring Boot), Node.js V8, PHP 8.3-FPM + Nginx, Python 3.15 / Uvicorn, and Rust -O.</desc>
 
 <!-- Outer Canvas -->
 <rect x="0" y="0" width="920" height="1080" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
 
 <!-- Header -->
-<text x="28" y="34" font-family="ui-sans-serif, system-ui, sans-serif" font-size="16.5" font-weight="700" fill="#0F172A">Spid3r v1.7.0 — Complete All-Engine &amp; Cross-Language Benchmark Report</text>
-<text x="28" y="54" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11" fill="#64748B">Engines: AOT (YamLLVM) · VM (Tier-0 + ORC v2 LLJIT) · Tree Oracle · WASM · Self-Host  |  Peers: Java 21 · Node.js V8 · PHP 8.3 · Python 3.15 · Rust</text>
+<text x="28" y="34" font-family="ui-sans-serif, system-ui, sans-serif" font-size="16.5" font-weight="700" fill="#0F172A">Spid3r — All-Engine &amp; Cross-Language Benchmark Report (v1.7.3 JSONs)</text>
+<text x="28" y="54" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11" fill="#64748B">Engines: AOT (YamLLVM) · Self-Host · VM (Tier-0 + ORC v2 LLJIT) · Tree · WASM  |  Peers: Java 21 · Node.js · PHP 8.3 · Python 3.15 · Rust</text>
 
 <!-- ================= KPI STRIP (4 cards across 864px: 4 x 207 + 3 x 12 = 864) ================= -->
 <rect x="28" y="68" width="207" height="58" rx="8" fill="#F0FDFA" stroke="#0D9488" stroke-width="1.2"/>
@@ -17,13 +17,13 @@
 
 <rect x="247" y="68" width="207" height="58" rx="8" fill="#EEF2FF" stroke="#6366F1" stroke-width="1.2"/>
 <text x="259" y="85" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#3730A3">FULL-STACK HTTP + PG 16 (#1)</text>
-<text x="259" y="104" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14.5" font-weight="700" fill="#0F172A">12,508 req/s</text>
-<text x="259" y="119" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.3" fill="#475569">1.61× Node · 8.19 MiB · 3.02ms p99</text>
+<text x="259" y="104" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14.5" font-weight="700" fill="#0F172A">13,050 req/s</text>
+<text x="259" y="119" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.3" fill="#475569">1.66× Node · 6.65 MiB · 2.94ms p99</text>
 
 <rect x="466" y="68" width="207" height="58" rx="8" fill="#E0F2FE" stroke="#0284C7" stroke-width="1.2"/>
-<text x="478" y="85" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#0C4A6E">COLD START &amp; PERF GATES</text>
-<text x="478" y="104" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14.5" font-weight="700" fill="#0F172A">5.43 ms · 10/10</text>
-<text x="478" y="119" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.3" fill="#475569">4.8× faster than Node · up to 98× AOT</text>
+<text x="478" y="85" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#0C4A6E">COLD START &amp; JIT SPEEDUPS</text>
+<text x="478" y="104" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14.5" font-weight="700" fill="#0F172A">7.88 ms AOT</text>
+<text x="478" y="119" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.3" fill="#475569">3.7× faster than Node · up to 90.9× AOT</text>
 
 <rect x="685" y="68" width="207" height="58" rx="8" fill="#ECFDF5" stroke="#10B981" stroke-width="1.2"/>
 <text x="697" y="85" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#047857">SELF-HOST &amp; STDLIB LAB</text>
@@ -89,40 +89,40 @@
 
 <text x="480" y="204" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" font-weight="700" fill="#3730A3">Spid3r AOT (#1)</text>
 <rect x="586" y="193" width="186" height="17" rx="3" fill="#4F46E5"/>
-<text x="778" y="205" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F172A">12,508</text>
+<text x="778" y="205" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F172A">13,050</text>
 <rect x="826" y="193" width="52" height="17" rx="3" fill="#E0E7FF"/>
-<text x="852" y="205" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="8.6" font-weight="700" fill="#3730A3">8.19 MiB</text>
-<text x="586" y="221" font-family="ui-sans-serif, system-ui, sans-serif" font-size="8.9" fill="#475569">p50 1.17ms · p99 3.02ms · cold 6.2ms · MAD 1.51%</text>
+<text x="852" y="205" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="8.6" font-weight="700" fill="#3730A3">6.65 MiB</text>
+<text x="586" y="221" font-family="ui-sans-serif, system-ui, sans-serif" font-size="8.9" fill="#475569">p50 1.25ms · p99 2.94ms · cold 6.0ms · MAD 0.61%</text>
 
 <text x="480" y="244" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" font-weight="700" fill="#0284C7">Spid3r VM (#2)</text>
-<rect x="586" y="233" width="181" height="17" rx="3" fill="#0EA5E9"/>
-<text x="778" y="245" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F172A">12,164</text>
+<rect x="586" y="233" width="175" height="17" rx="3" fill="#0EA5E9"/>
+<text x="778" y="245" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F172A">12,306</text>
 <rect x="826" y="233" width="52" height="17" rx="3" fill="#E0F2FE"/>
-<text x="852" y="245" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="8.6" font-weight="700" fill="#0369A1">10.7 MiB</text>
-<text x="586" y="261" font-family="ui-sans-serif, system-ui, sans-serif" font-size="8.9" fill="#475569">p50 1.41ms · p99 3.50ms · cold 5.8ms · MAD 0.51%</text>
+<text x="852" y="245" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="8.6" font-weight="700" fill="#0369A1">8.56 MiB</text>
+<text x="586" y="261" font-family="ui-sans-serif, system-ui, sans-serif" font-size="8.9" fill="#475569">p50 1.21ms · p99 2.79ms · cold 6.0ms · MAD 0.18%</text>
 
 <text x="480" y="284" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" fill="#334155">Node.js (pg.Pool)</text>
-<rect x="586" y="273" width="115" height="17" rx="3" fill="#94A3B8"/>
-<text x="778" y="285" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#334155">7,768</text>
+<rect x="586" y="273" width="112" height="17" rx="3" fill="#94A3B8"/>
+<text x="778" y="285" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#334155">7,857</text>
 <rect x="826" y="273" width="52" height="17" rx="3" fill="#F1F5F9"/>
-<text x="852" y="285" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="8.6" fill="#475569">20.9 MiB</text>
-<text x="586" y="301" font-family="ui-sans-serif, system-ui, sans-serif" font-size="8.9" fill="#64748B">p50 2.02ms · p99 3.40ms · cold 8.7ms · MAD 1.00%</text>
+<text x="852" y="285" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="8.6" fill="#475569">20.1 MiB</text>
+<text x="586" y="301" font-family="ui-sans-serif, system-ui, sans-serif" font-size="8.9" fill="#64748B">p50 2.00ms · p99 3.31ms · cold 9.4ms · MAD 2.24%</text>
 
 <text x="480" y="324" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" fill="#334155">PHP 8.3-FPM</text>
-<rect x="586" y="313" width="98" height="17" rx="3" fill="#94A3B8"/>
-<text x="778" y="325" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#334155">6,616</text>
+<rect x="586" y="313" width="90" height="17" rx="3" fill="#94A3B8"/>
+<text x="778" y="325" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#334155">6,284</text>
 <rect x="826" y="313" width="52" height="17" rx="3" fill="#F1F5F9"/>
 <text x="852" y="325" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="8.6" fill="#475569">29.3 MiB</text>
-<text x="586" y="341" font-family="ui-sans-serif, system-ui, sans-serif" font-size="8.9" fill="#64748B">p50 0.66ms · p99 70.50ms · cold 6.2ms · MAD 1.06%</text>
+<text x="586" y="341" font-family="ui-sans-serif, system-ui, sans-serif" font-size="8.9" fill="#64748B">p50 0.68ms · p99 71.50ms · cold 5.9ms · MAD 0.99%</text>
 
 <text x="480" y="364" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" fill="#334155">Python Uvicorn</text>
-<rect x="586" y="353" width="59" height="17" rx="3" fill="#CBD5E1"/>
-<text x="778" y="365" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">3,980</text>
+<rect x="586" y="353" width="56" height="17" rx="3" fill="#CBD5E1"/>
+<text x="778" y="365" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">3,935</text>
 <rect x="826" y="353" width="52" height="17" rx="3" fill="#FEE2E2"/>
-<text x="852" y="365" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="8.6" fill="#991B1B">58.8 MiB</text>
-<text x="586" y="381" font-family="ui-sans-serif, system-ui, sans-serif" font-size="8.9" fill="#64748B">p50 4.08ms · p99 5.76ms · cold 7.1ms · MAD 0.22%</text>
+<text x="852" y="365" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="8.6" fill="#991B1B">58.6 MiB</text>
+<text x="586" y="381" font-family="ui-sans-serif, system-ui, sans-serif" font-size="8.9" fill="#64748B">p50 4.37ms · p99 6.03ms · cold 6.8ms · MAD 2.85%</text>
 
-<text x="480" y="405" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.4" font-weight="700" fill="#047857">Spid3r AOT: 1.61× Node · 1.89× PHP 8.3 · 3.14× Python · 2.5×–7.2× less RAM</text>
+<text x="480" y="405" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.4" font-weight="700" fill="#047857">Spid3r AOT: 1.66× Node · 2.08× PHP 8.3 · 3.32× Python · 3.0×–8.8× less RAM</text>
 
 <!-- ================= PANEL 3 (FULL WIDTH): ALL-ENGINE & ALL-LANGUAGE COMPUTE ================= -->
 <rect x="28" y="432" width="864" height="290" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
@@ -131,7 +131,7 @@
 
 <!-- Table header -->
 <rect x="42" y="479" width="836" height="22" rx="4" fill="#E2E8F0"/>
-<text x="52" y="494" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#334155">Workload</text>
+<text x="52" y="494" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#334155">Workload (micro-suite.json · 2026-12-22)</text>
 <text x="274" y="494" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#0F766E">Spid3r AOT</text>
 <text x="348" y="494" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#0284C7">Spid3r VM</text>
 <text x="424" y="494" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#475569">Spid3r Tree</text>
@@ -141,115 +141,115 @@
 <text x="708" y="494" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#334155">Rust -O</text>
 <text x="868" y="494" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#0F172A">Winner / Speedup</text>
 
-<!-- 10 rows x 21px -->
+<!-- 10 rows x 21px (verified from benchmarks/json/micro-suite.json) -->
 <text x="52" y="518" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.8" font-weight="600" fill="#0F172A">CLI / Empty Startup</text>
-<text x="274" y="518" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F766E">6.08ms</text>
-<text x="348" y="518" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0284C7">5.43ms</text>
-<text x="424" y="518" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">5.43ms</text>
-<text x="502" y="518" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">29.01ms</text>
-<text x="572" y="518" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">22.63ms</text>
-<text x="646" y="518" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">16.09ms</text>
-<text x="708" y="518" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#94A3B8">—</text>
-<text x="868" y="518" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#047857">Spid3r VM #1 (5.3× vs Node)</text>
+<text x="274" y="518" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F766E">7.88ms</text>
+<text x="348" y="518" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0284C7">9.19ms</text>
+<text x="424" y="518" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#94A3B8">—</text>
+<text x="502" y="518" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">29.50ms</text>
+<text x="572" y="518" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">29.13ms</text>
+<text x="646" y="518" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">15.81ms</text>
+<text x="708" y="518" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F172A">3.40ms</text>
+<text x="868" y="518" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#047857">Rust #1 · AOT 3.7× vs Node</text>
 <line x1="42" y1="524" x2="878" y2="524" stroke="#E2E8F0" stroke-width="1"/>
 
-<text x="52" y="539" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.8" font-weight="600" fill="#0F172A">2M Arithmetic Loop</text>
-<text x="274" y="539" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F766E">1.36ms</text>
-<text x="348" y="539" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">20.92ms</text>
-<text x="424" y="539" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">54.23ms</text>
-<text x="502" y="539" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">11.71ms</text>
-<text x="572" y="539" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">17.86ms</text>
-<text x="646" y="539" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">39.46ms</text>
-<text x="708" y="539" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#94A3B8">—</text>
-<text x="868" y="539" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#047857">Spid3r AOT #1 (8.6× vs Node)</text>
+<text x="52" y="539" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.8" font-weight="600" fill="#0F172A">Arithmetic Loop</text>
+<text x="274" y="539" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F766E">1.01ms</text>
+<text x="348" y="539" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">10.52ms</text>
+<text x="424" y="539" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">53.68ms</text>
+<text x="502" y="539" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">17.07ms</text>
+<text x="572" y="539" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">4.95ms</text>
+<text x="646" y="539" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">40.01ms</text>
+<text x="708" y="539" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">3.27ms</text>
+<text x="868" y="539" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#047857">Spid3r AOT #1 (16.9× vs Node)</text>
 <line x1="42" y1="545" x2="878" y2="545" stroke="#E2E8F0" stroke-width="1"/>
 
-<text x="52" y="560" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.8" font-weight="600" fill="#0F172A">30K String Building</text>
-<text x="274" y="560" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F766E">0.62ms</text>
-<text x="348" y="560" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0284C7">1.92ms</text>
-<text x="424" y="560" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">2.48ms</text>
-<text x="502" y="560" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">5.25ms</text>
-<text x="572" y="560" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">3.96ms</text>
-<text x="646" y="560" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">2.46ms</text>
-<text x="708" y="560" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#94A3B8">—</text>
-<text x="868" y="560" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#047857">Spid3r AOT/VM #1/#2 (8.5×)</text>
+<text x="52" y="560" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.8" font-weight="600" fill="#0F172A">String Building</text>
+<text x="274" y="560" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F766E">1.32ms</text>
+<text x="348" y="560" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0284C7">1.71ms</text>
+<text x="424" y="560" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">2.37ms</text>
+<text x="502" y="560" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">6.82ms</text>
+<text x="572" y="560" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">4.83ms</text>
+<text x="646" y="560" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">1.73ms</text>
+<text x="708" y="560" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F172A">0.83ms</text>
+<text x="868" y="560" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#047857">Selfhost 0.69ms · AOT 5.2× Node</text>
 <line x1="42" y1="566" x2="878" y2="566" stroke="#E2E8F0" stroke-width="1"/>
 
-<text x="52" y="581" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.8" font-weight="600" fill="#0F172A">200K List Churn</text>
-<text x="274" y="581" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F766E">1.57ms</text>
-<text x="348" y="581" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">8.99ms</text>
-<text x="424" y="581" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">19.06ms</text>
-<text x="502" y="581" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">5.30ms</text>
-<text x="572" y="581" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">4.14ms</text>
-<text x="646" y="581" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">6.54ms</text>
-<text x="708" y="581" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#94A3B8">—</text>
-<text x="868" y="581" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#047857">Spid3r AOT #1 (3.4× vs Node)</text>
+<text x="52" y="581" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.8" font-weight="600" fill="#0F172A">List Churn</text>
+<text x="274" y="581" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F766E">1.18ms</text>
+<text x="348" y="581" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">7.25ms</text>
+<text x="424" y="581" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">18.76ms</text>
+<text x="502" y="581" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">10.50ms</text>
+<text x="572" y="581" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">3.86ms</text>
+<text x="646" y="581" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">5.70ms</text>
+<text x="708" y="581" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F172A">0.92ms</text>
+<text x="868" y="581" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#0369A1">Rust #1 · AOT #2 (8.9× Node)</text>
 <line x1="42" y1="587" x2="878" y2="587" stroke="#E2E8F0" stroke-width="1"/>
 
-<text x="52" y="602" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.8" font-weight="600" fill="#0F172A">200K Method Dispatch</text>
-<text x="274" y="602" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F766E">2.55ms</text>
-<text x="348" y="602" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">11.20ms</text>
-<text x="424" y="602" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">31.79ms</text>
-<text x="502" y="602" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">3.68ms</text>
-<text x="572" y="602" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">8.66ms</text>
-<text x="646" y="602" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">6.03ms</text>
-<text x="708" y="602" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#94A3B8">—</text>
-<text x="868" y="602" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#047857">Spid3r AOT #1 (1.4× vs Node)</text>
+<text x="52" y="602" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.8" font-weight="600" fill="#0F172A">Method Dispatch</text>
+<text x="274" y="602" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F766E">3.04ms</text>
+<text x="348" y="602" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">10.82ms</text>
+<text x="424" y="602" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">29.19ms</text>
+<text x="502" y="602" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">5.47ms</text>
+<text x="572" y="602" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">3.57ms</text>
+<text x="646" y="602" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">5.58ms</text>
+<text x="708" y="602" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F172A">0.58ms</text>
+<text x="868" y="602" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#0369A1">Rust #1 · AOT #2 (1.8× Node)</text>
 <line x1="42" y1="608" x2="878" y2="608" stroke="#E2E8F0" stroke-width="1"/>
 
-<text x="52" y="623" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.8" font-weight="600" fill="#0F172A">40K Closures</text>
-<text x="274" y="623" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F766E">0.53ms</text>
-<text x="348" y="623" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">4.31ms</text>
-<text x="424" y="623" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">3.82ms</text>
-<text x="502" y="623" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">4.62ms</text>
-<text x="572" y="623" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">2.74ms</text>
-<text x="646" y="623" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">2.95ms</text>
-<text x="708" y="623" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#94A3B8">—</text>
-<text x="868" y="623" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#047857">Spid3r AOT #1 (8.7× vs Node)</text>
+<text x="52" y="623" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.8" font-weight="600" fill="#0F172A">Closures</text>
+<text x="274" y="623" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F766E">0.85ms</text>
+<text x="348" y="623" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">3.93ms</text>
+<text x="424" y="623" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">3.58ms</text>
+<text x="502" y="623" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">13.16ms</text>
+<text x="572" y="623" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">2.95ms</text>
+<text x="646" y="623" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">4.01ms</text>
+<text x="708" y="623" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F172A">0.40ms</text>
+<text x="868" y="623" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#0369A1">Rust #1 · AOT #2 (15.5× Node)</text>
 <line x1="42" y1="629" x2="878" y2="629" stroke="#E2E8F0" stroke-width="1"/>
 
-<text x="52" y="644" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.8" font-weight="600" fill="#0F172A">Map 100K (Phase 0 HR)</text>
-<text x="274" y="644" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F766E">0.09ms</text>
-<text x="348" y="644" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0284C7">0.96ms</text>
-<text x="424" y="644" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#94A3B8">—</text>
-<text x="502" y="644" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">1.57ms</text>
-<text x="572" y="644" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#94A3B8">—</text>
-<text x="646" y="644" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#94A3B8">—</text>
-<text x="708" y="644" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#94A3B8">—</text>
-<text x="868" y="644" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#047857">Spid3r AOT/VM #1/#2 (17×)</text>
+<text x="52" y="644" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.8" font-weight="600" fill="#0F172A">Equality Checks</text>
+<text x="274" y="644" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F766E">1.11ms</text>
+<text x="348" y="644" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0284C7">3.84ms</text>
+<text x="424" y="644" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">11.57ms</text>
+<text x="502" y="644" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">7.46ms</text>
+<text x="572" y="644" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">3.13ms</text>
+<text x="646" y="644" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">10.99ms</text>
+<text x="708" y="644" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">2.99ms</text>
+<text x="868" y="644" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#047857">Spid3r AOT #1 (6.7× vs Node)</text>
 <line x1="42" y1="650" x2="878" y2="650" stroke="#E2E8F0" stroke-width="1"/>
 
-<text x="52" y="665" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.8" font-weight="600" fill="#0F172A">Prime Counting (&lt;50K)</text>
-<text x="274" y="665" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F766E">1.62ms</text>
-<text x="348" y="665" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">5.59ms</text>
-<text x="424" y="665" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#94A3B8">—</text>
-<text x="502" y="665" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">1.76ms</text>
-<text x="572" y="665" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#94A3B8">—</text>
-<text x="646" y="665" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#94A3B8">—</text>
-<text x="708" y="665" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F172A">1.35ms</text>
-<text x="868" y="665" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="600" fill="#0369A1">Rust #1 · AOT #2 (1.08× Node)</text>
+<text x="52" y="665" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.8" font-weight="600" fill="#0F172A">JSON Parse/Encode</text>
+<text x="274" y="665" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F766E">3.62ms</text>
+<text x="348" y="665" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">4.65ms</text>
+<text x="424" y="665" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">5.41ms</text>
+<text x="502" y="665" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">10.29ms</text>
+<text x="572" y="665" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">5.89ms</text>
+<text x="646" y="665" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">17.41ms</text>
+<text x="708" y="665" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F172A">0.65ms</text>
+<text x="868" y="665" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="600" fill="#0369A1">Rust #1 · AOT #2 (2.8× Node)</text>
 <line x1="42" y1="671" x2="878" y2="671" stroke="#E2E8F0" stroke-width="1"/>
 
-<text x="52" y="686" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.8" font-weight="600" fill="#0F172A">2K JSON / P0 Large JSON</text>
-<text x="274" y="686" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">4.43/22.2</text>
-<text x="348" y="686" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">4.81/40.2</text>
-<text x="424" y="686" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">4.99ms</text>
-<text x="502" y="686" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F172A">4.99/17.9</text>
-<text x="572" y="686" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F172A">2.05ms</text>
-<text x="646" y="686" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">15.75ms</text>
-<text x="708" y="686" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#94A3B8">—</text>
-<text x="868" y="686" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#B45309">PHP (micro) / Node V8 (P0)</text>
+<text x="52" y="686" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.8" font-weight="600" fill="#0F172A">Map Ops</text>
+<text x="274" y="686" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F766E">3.71ms</text>
+<text x="348" y="686" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">8.12ms</text>
+<text x="424" y="686" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">12.39ms</text>
+<text x="502" y="686" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">12.26ms</text>
+<text x="572" y="686" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F172A">3.28ms</text>
+<text x="646" y="686" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">4.87ms</text>
+<text x="708" y="686" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">5.25ms</text>
+<text x="868" y="686" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#B45309">PHP #1 · AOT 3.3× vs Node</text>
 <line x1="42" y1="692" x2="878" y2="692" stroke="#E2E8F0" stroke-width="1"/>
 
-<text x="52" y="707" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.8" font-weight="600" fill="#0F172A">2K Tasks · 40K Map (micro)</text>
-<text x="274" y="707" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F766E">2.22/3.71</text>
-<text x="348" y="707" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">3.75/8.71</text>
-<text x="424" y="707" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">4.10/12.8</text>
-<text x="502" y="707" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">17.2/8.14</text>
-<text x="572" y="707" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F172A">0.84/2.96</text>
-<text x="646" y="707" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">8.44/4.69</text>
-<text x="708" y="707" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#94A3B8">—</text>
-<text x="868" y="707" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#475569">PHP C-array · AOT 7.7× Node</text>
+<text x="52" y="707" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.8" font-weight="600" fill="#0F172A">Concurrent Tasks</text>
+<text x="274" y="707" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F766E">2.30ms</text>
+<text x="348" y="707" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">3.88ms</text>
+<text x="424" y="707" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#475569">4.95ms</text>
+<text x="502" y="707" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">19.38ms</text>
+<text x="572" y="707" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">1.44ms</text>
+<text x="646" y="707" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" fill="#64748B">7.50ms</text>
+<text x="708" y="707" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0F172A">1.16ms</text>
+<text x="868" y="707" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#475569">Rust #1 · AOT 8.4× vs Node</text>
 
 <!-- ================= PANEL 4 (BOTTOM LEFT): Tier-1 JIT + Self-Host + WASM ================= -->
 <rect x="28" y="736" width="426" height="284" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
@@ -258,27 +258,27 @@
 
 <rect x="42" y="784" width="398" height="39" rx="6" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
 <text x="52" y="800" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10" font-weight="700" fill="#0F172A">20M-iter Loop-OSR</text>
-<text x="430" y="800" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#4F46E5">12.1× JIT · 30.5× AOT</text>
-<text x="52" y="816" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.1" fill="#475569">Tier-0 369.7ms → Auto 69.4ms → Eager 30.6ms → AOT 12.1ms</text>
+<text x="430" y="800" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#4F46E5">11.1× JIT · 27.5× AOT</text>
+<text x="52" y="816" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.1" fill="#475569">Tier-0 336.6ms → Auto 63.8ms → Eager 30.4ms → AOT 12.2ms</text>
 
 <rect x="42" y="829" width="398" height="39" rx="6" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
 <text x="52" y="845" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10" font-weight="700" fill="#0F172A">10M Bitwise Mix</text>
-<text x="430" y="845" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#4F46E5">51.6× JIT · 85.3× AOT</text>
-<text x="52" y="861" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.1" fill="#475569">Tier-0 2,221ms → Auto 480.4ms → Eager 43.1ms → AOT 26.0ms</text>
+<text x="430" y="845" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#4F46E5">45.1× JIT · 75.3× AOT</text>
+<text x="52" y="861" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.1" fill="#475569">Tier-0 2,058.7ms → Auto 454.3ms → Eager 45.7ms → AOT 27.3ms</text>
 
 <rect x="42" y="874" width="398" height="39" rx="6" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
 <text x="52" y="890" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10" font-weight="700" fill="#0F172A">Recursive fib(30)</text>
-<text x="430" y="890" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#4F46E5">10.3× JIT · 98.0× AOT</text>
-<text x="52" y="906" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.1" fill="#475569">Tier-0 240.5ms → Auto 31.9ms → Eager 23.2ms → AOT 2.45ms</text>
+<text x="430" y="890" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#4F46E5">9.7× JIT · 90.9× AOT</text>
+<text x="52" y="906" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.1" fill="#475569">Tier-0 211.7ms → Auto 26.6ms → Eager 21.9ms → AOT 2.33ms</text>
 
 <rect x="42" y="919" width="398" height="39" rx="6" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
 <text x="52" y="935" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10" font-weight="700" fill="#0F172A">3M Leaf Methods (Monomorphic Inline)</text>
-<text x="430" y="935" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#4F46E5">7.6× JIT · 4.7× AOT</text>
-<text x="52" y="951" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.1" fill="#475569">Tier-0 130.3ms → Auto 105.0ms → Eager 17.1ms → AOT 27.9ms</text>
+<text x="430" y="935" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#4F46E5">7.2× JIT · 5.0× AOT</text>
+<text x="52" y="951" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.1" fill="#475569">Tier-0 135.9ms → Auto 120.7ms → Eager 18.8ms → AOT 27.3ms</text>
 
 <rect x="42" y="965" width="398" height="44" rx="6" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1"/>
-<text x="52" y="982" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#312E81">Self-Host &amp; WASM: Stage 1 lex 6.59 MB/s (Stage 0 16.4 MB/s) · corpus 5.51 prog/s</text>
-<text x="52" y="998" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.1" fill="#4338CA">136/136 Stage 2≡3 bit-identical · WASM (wasm32) 1,000-eval QA delta: 421 KiB</text>
+<text x="52" y="982" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700" fill="#312E81">Self-Host lex: 4.06 MB/s (Stage 0 25.1 MB/s) · corpus 83.1 prog/s</text>
+<text x="52" y="998" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.1" fill="#4338CA">136/136 Stage 2≡3 bit-identical · selfhost-latest.json (2026-12-22)</text>
 
 <!-- ================= PANEL 5 (BOTTOM RIGHT): WIN SIDE & HONEST TRADEOFFS ================= -->
 <rect x="466" y="736" width="426" height="284" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
@@ -288,17 +288,17 @@
 <!-- Green Win Card -->
 <rect x="480" y="784" width="398" height="122" rx="7" fill="#ECFDF5" stroke="#10B981" stroke-width="1.1"/>
 <text x="492" y="801" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10" font-weight="700" fill="#047857">WHERE SPID3R WINS DECISIVELY</text>
-<text x="492" y="818" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#0F172A">• <tspan font-weight="700">Memory Density (#1):</tspan> 4.27–15.5 MiB RSS (12–34× &lt; Java, 2.5–7.2× &lt; Node/PHP/Py)</text>
-<text x="492" y="835" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#0F172A">• <tspan font-weight="700">Full-Stack Web + DB (#1/#2):</tspan> 12.5K AOT / 12.2K VM req/s vs Node/PHP/Python</text>
-<text x="492" y="852" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#0F172A">• <tspan font-weight="700">HTTP/1.1 &amp; Cold Start (#1):</tspan> 1.286M KA, 70.2K NO-KA, 5.43ms CLI, 64 MiB pod OK</text>
-<text x="492" y="869" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#0F172A">• <tspan font-weight="700">Native AOT Compute (#1 vs dynamic):</tspan> 1.4×–17× faster than Node V8 (6/8 suites)</text>
-<text x="492" y="886" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#0F172A">• <tspan font-weight="700">Zero-Dep Single Binary:</tspan> 30 modules, 280 natives, 100/100 real-server lab score</text>
+<text x="492" y="818" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#0F172A">• <tspan font-weight="700">Memory Density (#1):</tspan> 4.27–15.5 MiB RSS (12–34× &lt; Java, 3.0–8.8× &lt; Node/PHP/Py)</text>
+<text x="492" y="835" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#0F172A">• <tspan font-weight="700">Full-Stack Web + DB (#1/#2):</tspan> 13.1K AOT / 12.3K VM req/s vs Node/PHP/Python</text>
+<text x="492" y="852" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#0F172A">• <tspan font-weight="700">HTTP/1.1 &amp; Cold Start:</tspan> 1.286M KA, 70.2K NO-KA, 7.88ms AOT, 64 MiB pod OK</text>
+<text x="492" y="869" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#0F172A">• <tspan font-weight="700">Native AOT Compute (#1 vs Node):</tspan> 1.8×–16.9× faster on all 9 micro-suite runs</text>
+<text x="492" y="886" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#0F172A">• <tspan font-weight="700">Zero-Dep Single Binary:</tspan> 31 modules, 320 natives, 100/100 real-server lab score</text>
 
 <!-- Amber Tradeoff Card -->
 <rect x="480" y="914" width="398" height="95" rx="7" fill="#FFFBEB" stroke="#F59E0B" stroke-width="1.1"/>
 <text x="492" y="931" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10" font-weight="700" fill="#92400E">HONEST TRADEOFFS (WHERE PEERS LEAD TODAY)</text>
 <text x="492" y="948" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#0F172A">• <tspan font-weight="700">HTTP pipe16 Throughput:</tspan> Java static ByteBuf 5.56–9.07M vs AOT 4.12M (AOT #1 p99)</text>
-<text x="492" y="965" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#0F172A">• <tspan font-weight="700">JSON &amp; Prime Sieve:</tspan> Node V8 (P0 JSON 17.9 vs 22.2ms), PHP C-JSON, Rust -O (1.35ms)</text>
+<text x="492" y="965" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#0F172A">• <tspan font-weight="700">Micro-Suite vs Rust -O:</tspan> Rust leads json/methods/closures/list/strings/tasks</text>
 <text x="492" y="982" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#0F172A">• <tspan font-weight="700">Un-JITted Tier-0 Loops:</tspan> Slower than V8 until Tier-1 ORC JIT or AOT compiles them</text>
 <text x="492" y="999" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#0F172A">• <tspan font-weight="700">HTTP/2, HTTP/3 &amp; gRPC:</tspan> Terminate at Nginx/Caddy in front of Spid3r (verified in lab)</text>
 

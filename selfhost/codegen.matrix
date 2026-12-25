@@ -118,6 +118,11 @@ public fn new_codegen() {
     st["raw_ret_threw"] = null;
     st["v2_frame_ph"] = null;
     st["v2_frame_cnt"] = 0;
+    st["compiled_classes"] = map();
+    st["subclasses"] = map();
+    st["local_classes"] = map();
+    st["local_direct_fns"] = map();
+    st["direct_closure_candidates"] = map();
     return st;
 }
 
@@ -245,6 +250,11 @@ fn cg_begin_v2_frame(st) {
 }
 
 fn cg_finish_v2_frame(st, func) {
+    cg_finish_v2_frame_ex(st, func, true);
+    return;
+}
+
+fn cg_finish_v2_frame_ex(st, func, register_roots) {
     let ph = st["v2_frame_ph"];
     if ph == null {
         return;
@@ -267,8 +277,10 @@ fn cg_finish_v2_frame(st, func) {
     let real_arr = LLVMBuildAlloca(st["builder"], arr_ty, "v2frame");
     LLVMPositionBuilderBefore(st["builder"], ph);
     LLVMBuildMemSet(st["builder"], real_arr, i8c(st, 0), i64c(st, count * 16), 8);
-    let f_enter = tramp(st, "spid3r_frame_enter", [st["ptr"], st["i64"]], null);
-    emit_call(st, f_enter, [real_arr, i64c(st, count)], "");
+    if register_roots {
+        let f_enter = tramp(st, "spid3r_frame_enter", [st["ptr"], st["i64"]], null);
+        emit_call(st, f_enter, [real_arr, i64c(st, count)], "");
+    }
     LLVMReplaceAllUsesWith(ph, real_arr);
     LLVMInstructionEraseFromParent(ph);
     if cur != null {
@@ -1135,7 +1147,7 @@ fn is_float_compare_now(st, e) {
         if op == "Lt" or op == "Le" or op == "Gt" or op == "Ge" or op == "Eq" or op == "Ne" {
             let lf = is_float_expr_now(st, e[2]);
             let rf = is_float_expr_now(st, e[3]);
-            if (lf and (rf or is_int_expr_now(st, e[3]))) or (is_int_expr_now(st, e[2]) and rf) {
+            if lf and rf {
                 return [op, e[2], e[3]];
             }
         }
@@ -3114,6 +3126,40 @@ fn compile_expr_inner(st, e) {
         if e[1] == "get" and vals.len() == 1 {
             return call2p(st, "spid3r_map_get", obj, vals[0]);
         }
+        // p2_t2: direct devirtualized call for known leaf-class local receivers.
+        if e[2][0] == "Ident" and st["local_classes"] != null and st["local_classes"].has(e[2][1]) {
+            let cname = st["local_classes"][e[2][1]];
+            if cname != null and st["compiled_classes"].has(cname) and st["compiled_classes"][cname].has(e[1]) {
+                let me = st["compiled_classes"][cname][e[1]];
+                let total_argc = vals.len() + 1;
+                if me[3] and total_argc >= me[2] and total_argc <= me[1] {
+                    let full_vals = [obj];
+                    for vv in vals {
+                        full_vals.push(vv);
+                    }
+                    let full_arr = argv_array(st, full_vals);
+                    let dout = cg_alloc_v2_slot(st);
+                    let dfty = LLVMFunctionType(
+                        st["void"],
+                        carr([st["ptr"], st["ptr"], st["i64"], st["ptr"]]),
+                        4,
+                        0
+                    );
+                    emit_call(
+                        st,
+                        [me[0],
+                        dfty],
+                        [dout,
+                        null_ptr(st),
+                        i64c(st, total_argc),
+                        full_arr],
+                        ""
+                    );
+                    throw_guard(st);
+                    return dout;
+                }
+            }
+        }
         let np = str_global(st, e[1]);
         let arr = argv_array(st, vals);
         let out = cg_alloc_v2_slot(st);
@@ -3392,6 +3438,13 @@ fn cg_compile_assign(st, target, op, value) {
             let cur = compile_ident(st, name);
             v = call_binop(st, cur, v, assign_binop_code(op));
         }
+        if st["local_classes"] != null {
+            if op == "Assign" and value[0] == "New" and st["compiled_classes"].has(value[1]) {
+                st["local_classes"][name] = value[1];
+            } else if st["local_classes"].has(name) {
+                st["local_classes"][name] = null;
+            }
+        }
         let loc = cg_lookup(st, name);
         if loc != null and (loc[0] == "L" or loc[0] == "SVA") {
             let slot_p = loc[1];
@@ -3418,15 +3471,6 @@ fn cg_compile_assign(st, target, op, value) {
         if op == "Assign" and target[1][0] == "Ident" {
             let loc = cg_lookup(st, target[1][1]);
             if loc != null and loc[0] == "UI" {
-                let ul_ptr = LLVMBuildLoad2(st["builder"], st["ptr"], loc[1], "ul");
-                let idx = null;
-                if is_int_expr_now(st, target[2]) {
-                    idx = cg_compile_expr_i64(st, target[2]);
-                } else {
-                    let bv = cg_compile_expr(st, target[2]);
-                    let tf = tramp(st, "spid3r_to_i64", [st["ptr"]], st["i64"]);
-                    idx = emit_call(st, tf, [bv], "i64");
-                }
                 let iv = null;
                 if is_int_expr_now(st, value) {
                     iv = cg_compile_expr_i64(st, value);
@@ -3435,11 +3479,6 @@ fn cg_compile_assign(st, target, op, value) {
                     let tf = tramp(st, "spid3r_to_i64", [st["ptr"]], st["i64"]);
                     iv = emit_call(st, tf, [bv], "i64");
                 }
-                cg_emit_ulist_i64_set_inline(st, ul_ptr, idx, iv);
-                return v_int_from_i64(st, iv);
-            }
-            if loc != null and loc[0] == "UF" {
-                let ul_ptr = LLVMBuildLoad2(st["builder"], st["ptr"], loc[1], "ul");
                 let idx = null;
                 if is_int_expr_now(st, target[2]) {
                     idx = cg_compile_expr_i64(st, target[2]);
@@ -3448,6 +3487,11 @@ fn cg_compile_assign(st, target, op, value) {
                     let tf = tramp(st, "spid3r_to_i64", [st["ptr"]], st["i64"]);
                     idx = emit_call(st, tf, [bv], "i64");
                 }
+                let ul_ptr = LLVMBuildLoad2(st["builder"], st["ptr"], loc[1], "ul");
+                cg_emit_ulist_i64_set_inline(st, ul_ptr, idx, iv);
+                return v_int_from_i64(st, iv);
+            }
+            if loc != null and loc[0] == "UF" {
                 let fv = null;
                 if is_float_expr_now(st, value) or is_int_expr_now(st, value) {
                     fv = cg_compile_expr_f64(st, value);
@@ -3456,10 +3500,6 @@ fn cg_compile_assign(st, target, op, value) {
                     let tf = tramp(st, "spid3r_to_f64", [st["ptr"]], st["f64"]);
                     fv = emit_call(st, tf, [bv], "f64");
                 }
-                cg_emit_ulist_f64_set_inline(st, ul_ptr, idx, fv);
-                return v_float_from_f64(st, fv);
-            }
-            if loc != null and loc[0] == "RVI" {
                 let idx = null;
                 if is_int_expr_now(st, target[2]) {
                     idx = cg_compile_expr_i64(st, target[2]);
@@ -3468,6 +3508,11 @@ fn cg_compile_assign(st, target, op, value) {
                     let tf = tramp(st, "spid3r_to_i64", [st["ptr"]], st["i64"]);
                     idx = emit_call(st, tf, [bv], "i64");
                 }
+                let ul_ptr = LLVMBuildLoad2(st["builder"], st["ptr"], loc[1], "ul");
+                cg_emit_ulist_f64_set_inline(st, ul_ptr, idx, fv);
+                return v_float_from_f64(st, fv);
+            }
+            if loc != null and loc[0] == "RVI" {
                 let iv = null;
                 if is_int_expr_now(st, value) {
                     iv = cg_compile_expr_i64(st, value);
@@ -3475,19 +3520,19 @@ fn cg_compile_assign(st, target, op, value) {
                     let bv = cg_compile_expr(st, value);
                     let tf = tramp(st, "spid3r_to_i64", [st["ptr"]], st["i64"]);
                     iv = emit_call(st, tf, [bv], "i64");
+                }
+                let idx = null;
+                if is_int_expr_now(st, target[2]) {
+                    idx = cg_compile_expr_i64(st, target[2]);
+                } else {
+                    let bv = cg_compile_expr(st, target[2]);
+                    let tf = tramp(st, "spid3r_to_i64", [st["ptr"]], st["i64"]);
+                    idx = emit_call(st, tf, [bv], "i64");
                 }
                 cg_emit_row_view_i64_set(st, loc[1], loc[2], loc[3], idx, iv);
                 return v_int_from_i64(st, iv);
             }
             if loc != null and loc[0] == "RVF" {
-                let idx = null;
-                if is_int_expr_now(st, target[2]) {
-                    idx = cg_compile_expr_i64(st, target[2]);
-                } else {
-                    let bv = cg_compile_expr(st, target[2]);
-                    let tf = tramp(st, "spid3r_to_i64", [st["ptr"]], st["i64"]);
-                    idx = emit_call(st, tf, [bv], "i64");
-                }
                 let fv = null;
                 if is_float_expr_now(st, value) or is_int_expr_now(st, value) {
                     fv = cg_compile_expr_f64(st, value);
@@ -3495,6 +3540,14 @@ fn cg_compile_assign(st, target, op, value) {
                     let bv = cg_compile_expr(st, value);
                     let tf = tramp(st, "spid3r_to_f64", [st["ptr"]], st["f64"]);
                     fv = emit_call(st, tf, [bv], "f64");
+                }
+                let idx = null;
+                if is_int_expr_now(st, target[2]) {
+                    idx = cg_compile_expr_i64(st, target[2]);
+                } else {
+                    let bv = cg_compile_expr(st, target[2]);
+                    let tf = tramp(st, "spid3r_to_i64", [st["ptr"]], st["i64"]);
+                    idx = emit_call(st, tf, [bv], "i64");
                 }
                 cg_emit_row_view_f64_set(st, loc[1], loc[2], loc[3], idx, fv);
                 return v_float_from_f64(st, fv);
@@ -3531,6 +3584,36 @@ fn compile_call(st, e) {
         let n = callee[1];
         if st["externs"].has(n) {
             return compile_extern_call(st, n, args);
+        }
+        // p2_t3: direct call for non-escaping zero-capture local closures.
+        if st["local_direct_fns"] != null and st["local_direct_fns"].has(n) {
+            let df = st["local_direct_fns"][n];
+            if args.len() >= df[2] and args.len() <= df[1] {
+                let dvals = [];
+                for da in args {
+                    dvals.push(cg_compile_expr(st, da));
+                }
+                let darr = argv_array(st, dvals);
+                let dout = cg_alloc_v2_slot(st);
+                let dfty = LLVMFunctionType(
+                    st["void"],
+                    carr([st["ptr"], st["ptr"], st["i64"], st["ptr"]]),
+                    4,
+                    0
+                );
+                emit_call(
+                    st,
+                    [df[0],
+                    dfty],
+                    [dout,
+                    null_ptr(st),
+                    i64c(st, dvals.len()),
+                    darr],
+                    ""
+                );
+                throw_guard(st);
+                return dout;
+            }
         }
         if args.len() == 1 and n == "len" and cg_is_unshadowed_builtin(st, "len") {
             let a0 = args[0];
@@ -3907,9 +3990,25 @@ fn cg_compile_stmt(st, s) {
             cg_declare(st, s[2], ["F", slot]);
             return;
         }
+        // p2_t3: skip env + closure boxing for non-escaping zero-capture local closures.
+        if s[4] != null and s[4][0] == "Fn" and st["direct_closure_candidates"] != null and st["direct_closure_candidates"].has(s[2]) {
+            let fproto = s[4][1];
+            let fptr = cg_compile_function(st, fproto, [], s[2], 0);
+            st["local_direct_fns"][s[2]] = [fptr, fproto[5].len(), min_arity_of(fproto)];
+            return;
+        }
         let v = v_null(st);
         if s[4] != null {
             v = cg_compile_expr(st, s[4]);
+            if st["local_classes"] != null {
+                if s[4][0] == "New" and st["compiled_classes"].has(s[4][1]) {
+                    st["local_classes"][s[2]] = s[4][1];
+                } else if st["local_classes"].has(s[2]) {
+                    st["local_classes"][s[2]] = null;
+                }
+            }
+        } else if st["local_classes"] != null and st["local_classes"].has(s[2]) {
+            st["local_classes"][s[2]] = null;
         }
         bind_declaration(st, s[2], v);
         return;
@@ -5226,6 +5325,247 @@ fn cg_compile_try(st, body, cx, fin) {
 
 // ------------------------------------------------------------- functions
 
+// p2_t3: conservative leaf-no-GC predicate. True only when the body contains
+// zero heap allocations, zero calls, zero throws/try, and zero GC safepoints.
+fn cg_expr_is_leaf_scalar(e, int_locals, float_locals) {
+    let t = e[0];
+    if t == "Int" or t == "Float" or t == "Bool" or t == "Null" or t == "Ident" {
+        return true;
+    }
+    if t == "Unary" {
+        return cg_expr_is_leaf_scalar(e[2], int_locals, float_locals);
+    }
+    if t == "Binary" {
+        if e[1] == "Add" {
+            let lok = e[2][0] == "Int" or e[2][0] == "Float" or (
+                e[2][0] == "Ident" and (
+                    int_locals.has(e[2][1]) or float_locals.has(e[2][1])
+                )
+            );
+            let rok = e[3][0] == "Int" or e[3][0] == "Float" or (
+                e[3][0] == "Ident" and (
+                    int_locals.has(e[3][1]) or float_locals.has(e[3][1])
+                )
+            );
+            if not (lok and rok) {
+                return false;
+            }
+        }
+        return cg_expr_is_leaf_scalar(e[2], int_locals, float_locals) and cg_expr_is_leaf_scalar(e[3], int_locals, float_locals);
+    }
+    if t == "Logical" {
+        return cg_expr_is_leaf_scalar(e[2], int_locals, float_locals) and cg_expr_is_leaf_scalar(e[3], int_locals, float_locals);
+    }
+    return false;
+}
+
+fn cg_is_leaf_no_gc_body(stmts, int_locals, float_locals) {
+    for s in stmts {
+        let t = s[0];
+        if t == "Return" {
+            if s[1] != null and not cg_expr_is_leaf_scalar(s[1], int_locals, float_locals) {
+                return false;
+            }
+        } else if t == "Let" or t == "Const" {
+            if s[4] != null and not cg_expr_is_leaf_scalar(s[4], int_locals, float_locals) {
+                return false;
+            }
+        } else if t == "Expr" {
+            if s[1][0] == "Assign" {
+                if s[1][2][0] != "Ident" {
+                    return false;
+                }
+                if not cg_expr_is_leaf_scalar(s[1][3], int_locals, float_locals) {
+                    return false;
+                }
+            } else if not cg_expr_is_leaf_scalar(s[1], int_locals, float_locals) {
+                return false;
+            }
+        } else if t == "If" {
+            if not cg_expr_is_leaf_scalar(s[1], int_locals, float_locals) {
+                return false;
+            }
+            if not cg_is_leaf_no_gc_body(s[2][1], int_locals, float_locals) {
+                return false;
+            }
+            for eb in s[3] {
+                if not cg_expr_is_leaf_scalar(eb[0], int_locals, float_locals) {
+                    return false;
+                }
+                if not cg_is_leaf_no_gc_body(eb[1][1], int_locals, float_locals) {
+                    return false;
+                }
+            }
+            if s[4] != null and not cg_is_leaf_no_gc_body(s[4][1], int_locals, float_locals) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+// p2_t3: check whether `target` is only ever referenced as the direct callee
+// of a Call(Ident(target), args), never reassigned, never shadowed, and never
+// escaping as a value.
+fn cg_expr_call_only(e, target) {
+    let t = e[0];
+    if t == "Ident" {
+        return e[1] != target;
+    }
+    if t == "Int" or t == "Float" or t == "Str" or t == "Bool" or t == "Null" or t == "Super" {
+        return true;
+    }
+    if t == "Unary" {
+        return cg_expr_call_only(e[2], target);
+    }
+    if t == "Binary" or t == "Logical" {
+        return cg_expr_call_only(e[2], target) and cg_expr_call_only(e[3], target);
+    }
+    if t == "Assign" {
+        if e[2][0] == "Ident" and e[2][1] == target {
+            return false;
+        }
+        return cg_expr_call_only(e[2], target) and cg_expr_call_only(e[3], target);
+    }
+    if t == "Call" {
+        if e[1][0] == "Ident" and e[1][1] == target {
+            for a in e[2] {
+                if not cg_expr_call_only(a, target) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if not cg_expr_call_only(e[1], target) {
+            return false;
+        }
+        for a in e[2] {
+            if not cg_expr_call_only(a, target) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if t == "Method" {
+        if not cg_expr_call_only(e[2], target) {
+            return false;
+        }
+        for a in e[3] {
+            if not cg_expr_call_only(a, target) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if t == "Index" {
+        return cg_expr_call_only(e[1], target) and cg_expr_call_only(e[2], target);
+    }
+    if t == "Field" or t == "OptField" {
+        return cg_expr_call_only(e[1], target);
+    }
+    if t == "List" or t == "New" {
+        let items = e[1];
+        if t == "New" {
+            items = e[2];
+        }
+        for it in items {
+            if not cg_expr_call_only(it, target) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if t == "Map" {
+        for kv in e[1] {
+            if not cg_expr_call_only(kv[0], target) or not cg_expr_call_only(kv[1], target) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+fn cg_stmts_call_only(stmts, target) {
+    for s in stmts {
+        let t = s[0];
+        if t == "Expr" {
+            if not cg_expr_call_only(s[1], target) {
+                return false;
+            }
+        } else if t == "Return" {
+            if s[1] != null and not cg_expr_call_only(s[1], target) {
+                return false;
+            }
+        } else if t == "Let" or t == "Const" {
+            if s[2] == target {
+                return false;
+            }
+            if s[4] != null and not cg_expr_call_only(s[4], target) {
+                return false;
+            }
+        } else if t == "If" {
+            if not cg_expr_call_only(s[1], target) or not cg_stmts_call_only(s[2][1], target) {
+                return false;
+            }
+            for eb in s[3] {
+                if not cg_expr_call_only(eb[0], target) or not cg_stmts_call_only(eb[1][1], target) {
+                    return false;
+                }
+            }
+            if s[4] != null and not cg_stmts_call_only(s[4][1], target) {
+                return false;
+            }
+        } else if t == "While" {
+            if not cg_expr_call_only(s[1], target) or not cg_stmts_call_only(s[2][1], target) {
+                return false;
+            }
+        } else if t == "ForIn" {
+            if s[1] == target or not cg_expr_call_only(s[2], target) or not cg_stmts_call_only(s[3][1], target) {
+                return false;
+            }
+        } else if t == "Block" {
+            if not cg_stmts_call_only(s[1], target) {
+                return false;
+            }
+        } else if t == "Break" or t == "Continue" {
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn cg_collect_direct_closure_candidates(stmts, boxed) {
+    let out = map();
+    let seen = map();
+    let i = 0;
+    while i < stmts.len() {
+        let s = stmts[i];
+        if s[0] == "Let" and s[4] != null and s[4][0] == "Fn" and not boxed.has(s[2]) and not seen.has(s[2]) {
+            let fproto = s[4][1];
+            if capture_list(fproto).len() == 0 and fproto[4] == null {
+                let tail = [];
+                let j = i + 1;
+                while j < stmts.len() {
+                    tail.push(stmts[j]);
+                    j += 1;
+                }
+                if cg_stmts_call_only(tail, s[2]) {
+                    out[s[2]] = 1;
+                }
+            }
+        }
+        if s[0] == "Let" or s[0] == "Const" {
+            seen[s[2]] = 1;
+        }
+        i += 1;
+    }
+    return out;
+}
+
 // Compile one function: the (env, argc, argv) ABI, the ret slot + merge
 // block, the propagate handler, captures as upvalues, constructor self,
 // default-parameter phis, boxed params as cells.
@@ -5256,27 +5596,6 @@ fn cg_compile_function(st, proto, caps, name_hint, self_offset) {
     st["ulist_cleanup_slots"] = [];
     cg_begin_v2_frame(st);
 
-    let out_ptr = LLVMGetParam(f, 0);
-    let env = LLVMGetParam(f, 1);
-    let argc_v = LLVMGetParam(f, 2);
-    let argv = LLVMGetParam(f, 3);
-    let ret_slot = cg_alloc_v2_slot(st);
-    let ret_bb = LLVMAppendBasicBlockInContext(st["ctx"], f, "ret");
-    LLVMPositionBuilderAtEnd(st["builder"], ret_bb);
-    cg_copy_v2(st, out_ptr, ret_slot);
-    let f_exit = tramp(st, "spid3r_frame_exit", [], null);
-    emit_call(st, f_exit, [], "");
-    LLVMBuildRetVoid(st["builder"]);
-    LLVMPositionBuilderAtEnd(st["builder"], entry_bb);
-
-    // Bottom handler: a throw with no enclosing try returns null to the
-    // caller with the flag set — it propagates to the nearest enclosing try.
-    let propagate_bb = LLVMAppendBasicBlockInContext(st["ctx"], f, "propagate");
-    LLVMPositionBuilderAtEnd(st["builder"], propagate_bb);
-    cg_store_v2_inline(st, ret_slot, 0, i64c(st, 0));
-    LLVMBuildBr(st["builder"], ret_bb);
-    LLVMPositionBuilderAtEnd(st["builder"], entry_bb);
-
     let boxed = boxing_set(proto);
     let shadowed_local = cg_collect_fn_shadowed(proto);
     let shadowed_all = map();
@@ -5298,12 +5617,38 @@ fn cg_compile_function(st, proto, caps, name_hint, self_offset) {
     let int_locals = af[0];
     let float_locals = af[1];
     let ulists = af[2];
+    let leaf_no_gc = caps.len() == 0 and boxed.len() == 0 and cg_is_leaf_no_gc_body(proto[8][1], int_locals, float_locals);
+
+    let out_ptr = LLVMGetParam(f, 0);
+    let env = LLVMGetParam(f, 1);
+    let argc_v = LLVMGetParam(f, 2);
+    let argv = LLVMGetParam(f, 3);
+    let ret_slot = cg_alloc_v2_slot(st);
+    let ret_bb = LLVMAppendBasicBlockInContext(st["ctx"], f, "ret");
+    LLVMPositionBuilderAtEnd(st["builder"], ret_bb);
+    cg_copy_v2(st, out_ptr, ret_slot);
+    if not leaf_no_gc {
+        let f_exit = tramp(st, "spid3r_frame_exit", [], null);
+        emit_call(st, f_exit, [], "");
+    }
+    LLVMBuildRetVoid(st["builder"]);
+    LLVMPositionBuilderAtEnd(st["builder"], entry_bb);
+
+    // Bottom handler: a throw with no enclosing try returns null to the
+    // caller with the flag set — it propagates to the nearest enclosing try.
+    let propagate_bb = LLVMAppendBasicBlockInContext(st["ctx"], f, "propagate");
+    LLVMPositionBuilderAtEnd(st["builder"], propagate_bb);
+    cg_store_v2_inline(st, ret_slot, 0, i64c(st, 0));
+    LLVMBuildBr(st["builder"], ret_bb);
+    LLVMPositionBuilderAtEnd(st["builder"], entry_bb);
+
     // Save the enclosing frame.
     let saved = [st["env"], st["ret_slot"], st["ret_bb"], st["caps"], st["boxed"],
     st["scopes"], st["loops"], st["exc"], st["fstack"], st["is_entry"],
     st["int_locals"], st["float_locals"], st["raw_ret_int"],
     st["raw_ret_float"], st["raw_ret_bool"], st["raw_ret_threw"],
-    st["unboxed_lists"], st["raw_depth_param"]];
+    st["unboxed_lists"], st["raw_depth_param"], st["local_classes"],
+    st["local_direct_fns"], st["direct_closure_candidates"]];
     st["env"] = env;
     st["ret_slot"] = ret_slot;
     st["ret_bb"] = ret_bb;
@@ -5321,6 +5666,9 @@ fn cg_compile_function(st, proto, caps, name_hint, self_offset) {
     st["raw_ret_threw"] = null;
     st["unboxed_lists"] = ulists;
     st["raw_depth_param"] = null;
+    st["local_classes"] = map();
+    st["local_direct_fns"] = map();
+    st["direct_closure_candidates"] = cg_collect_direct_closure_candidates(proto[8][1], boxed);
 
     cg_push_scope(st);
     let i = 0;
@@ -5413,7 +5761,7 @@ fn cg_compile_function(st, proto, caps, name_hint, self_offset) {
 
     cg_emit_forin_cleanup_in_block(st, ret_bb);
     cg_emit_ulist_cleanup_in_block(st, ret_bb);
-    cg_finish_v2_frame(st, f);
+    cg_finish_v2_frame_ex(st, f, not leaf_no_gc);
     st["ulist_cleanup_slots"] = saved_ulist_cleanup;
     st["forin_slots"] = saved_forin_slots;
     st["v2_frame_ph"] = saved_v2_ph;
@@ -5438,6 +5786,9 @@ fn cg_compile_function(st, proto, caps, name_hint, self_offset) {
     st["raw_ret_threw"] = saved[15];
     st["unboxed_lists"] = saved[16];
     st["raw_depth_param"] = saved[17];
+    st["local_classes"] = saved[18];
+    st["local_direct_fns"] = saved[19];
+    st["direct_closure_candidates"] = saved[20];
     if saved_bb != null {
         LLVMPositionBuilderAtEnd(st["builder"], saved_bb);
     }
@@ -5510,7 +5861,7 @@ fn compile_closure(st, proto) {
 // Strip the module-flattening prefixes (__mod_N_/__sel_N_) for the runtime's
 // display name; the mangled name stays the global key.
 fn class_display_name(name) {
-    for pfx in ["__mod_", "__sel_"] {
+    for pfx in ["__mod_", "__sel_", "__priv_"] {
         if name.len() > pfx.len() and name.slice(0, pfx.len()) == pfx {
             let rest = name.slice(pfx.len(), name.len());
             let i = 0;
@@ -5534,6 +5885,8 @@ fn register_class(st, c) {
         parent_ptr = str_global(st, c[5]);
     }
     let cls = call2p(st, "spid3r_class_register", display_ptr, parent_ptr);
+    let methods_map = map();
+    let is_leaf_cls = not st["subclasses"].has(name);
     for field in c[8] {
         let fp = str_global(st, field[2]);
         let vis = 0;
@@ -5589,8 +5942,10 @@ fn register_class(st, c) {
                 null
             );
             emit_call(st, f, [cls, mp, i64c(st, arity), i64c(st, ma), code_ptr], "");
+            methods_map[mh] = [code_ptr, arity, ma, is_leaf_cls];
         }
     }
+    st["compiled_classes"][name] = methods_map;
     // mint class_id + MRO-flattened vtable right before publishing globally (AOT-1/AOT-2)
     let pub_fn = tramp(st, "spid3r_class_publish", [st["ptr"]], st["i64"]);
     emit_call(st, pub_fn, [cls], "pub_cid");
@@ -5798,9 +6153,14 @@ fn build_entry(st, prog) {
 
     // pass 1: classes, then class-alias bindings
     let class_names = map();
+    st["subclasses"] = map();
+    st["compiled_classes"] = map();
     for s in prog[0] {
         if s[0] == "Class" {
             class_names[s[2]] = 1;
+            if s[5] != null {
+                st["subclasses"][s[5]] = 1;
+            }
         }
     }
     for s in prog[0] {

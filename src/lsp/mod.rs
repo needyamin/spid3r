@@ -1003,7 +1003,10 @@ fn analyze(text: &str) -> Doc {
     let file = Arc::from("<lsp>");
     match Lexer::new(text, file).tokenize_with_comments() {
         Err(d) => {
-            program = Program { stmts: vec![] };
+            program = Program {
+                stmts: vec![],
+                strict_types: false,
+            };
             diags = vec![d];
         }
         Ok(lexed) => {
@@ -1148,7 +1151,245 @@ fn hover_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
     ])
 }
 
-fn definition_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
+fn resolve_import_target_uri(
+    cur_uri: &str,
+    import_path: &str,
+    docs: &HashMap<String, Doc>,
+    workspace: &WorkspaceIndex,
+) -> Option<String> {
+    let base_dir = file_uri_to_path(cur_uri)
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .or_else(|| {
+            // Handle synthetic URIs such as file:///dir/main.matrix in tests
+            let s = cur_uri.strip_prefix("file://").unwrap_or(cur_uri);
+            std::path::Path::new(s).parent().map(|d| d.to_path_buf())
+        });
+    let mut candidates = Vec::new();
+    if let Some(dir) = base_dir {
+        candidates.push(dir.join(format!("{import_path}.matrix")));
+        candidates.push(dir.join(format!("{import_path}.mt")));
+        candidates.push(dir.join(import_path));
+    }
+    for cand in candidates {
+        let u = path_to_file_uri(&cand);
+        if docs.contains_key(&u) || workspace.exports_by_uri.contains_key(&u) {
+            return Some(u);
+        }
+    }
+    // Fallback: match stem in open docs or indexed workspace exports.
+    let target_stem = std::path::Path::new(import_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(import_path);
+    for key in docs.keys().chain(workspace.exports_by_uri.keys()) {
+        if key == cur_uri {
+            continue;
+        }
+        let stem = std::path::Path::new(key.strip_prefix("file://").unwrap_or(key))
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if stem == target_stem {
+            return Some(key.clone());
+        }
+    }
+    None
+}
+
+fn find_imported_symbol_origin(
+    cur_uri: &str,
+    doc: &Doc,
+    name: &str,
+    docs: &HashMap<String, Doc>,
+    workspace: &WorkspaceIndex,
+) -> Option<(String, String, Json)> {
+    for stmt in &doc.program.stmts {
+        if let ast::Stmt::Import { path, alias, .. } = stmt {
+            let exported_name = match alias.as_deref() {
+                None => name.to_string(),
+                Some(a) => {
+                    if let Some(sel) = crate::modules::parse_import_selections(a) {
+                        match sel.into_iter().find(|(_, loc)| loc == name) {
+                            Some((exp, _)) => exp,
+                            None => continue,
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+            };
+            if let Some(target_uri) = resolve_import_target_uri(cur_uri, path, docs, workspace) {
+                if let Some((_, sigs)) = workspace.exports_by_uri.get(&target_uri) {
+                    if let Some(sig) = sigs.iter().find(|s| s.name == exported_name) {
+                        return Some((target_uri, exported_name, sig.range.clone()));
+                    }
+                }
+                if let Some(tdoc) = docs.get(&target_uri) {
+                    let ext = whole_extent(&tdoc.text);
+                    if let Some(d) = tdoc
+                        .decls
+                        .iter()
+                        .find(|d| d.extent == ext && d.name == exported_name)
+                    {
+                        return Some((
+                            target_uri,
+                            exported_name,
+                            span_range(&tdoc.text, &d.def_span),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    // Fallback: unique top-level export in workspace.
+    let mut matches = Vec::new();
+    for (u, (_, sigs)) in &workspace.exports_by_uri {
+        if u == cur_uri {
+            continue;
+        }
+        if let Some(sig) = sigs.iter().find(|s| s.name == name) {
+            matches.push((u.clone(), name.to_string(), sig.range.clone()));
+        }
+    }
+    if matches.len() == 1 {
+        return matches.into_iter().next();
+    }
+    None
+}
+
+fn rel_module_name_for_import(cur_uri: &str, target_uri: &str) -> String {
+    let cur_p = file_uri_to_path(cur_uri);
+    let tgt_p = file_uri_to_path(target_uri);
+    if let (Some(cp), Some(tp)) = (cur_p, tgt_p) {
+        if let Some(dir) = cp.parent() {
+            if let Ok(rel) = tp.strip_prefix(dir) {
+                let s = rel.to_string_lossy().replace('\\', "/");
+                if let Some(st) = s.strip_suffix(".matrix").or_else(|| s.strip_suffix(".mt")) {
+                    return st.to_string();
+                }
+                return s;
+            }
+        }
+    }
+    let clean = target_uri.strip_prefix("file://").unwrap_or(target_uri);
+    std::path::Path::new(clean)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(clean)
+        .to_string()
+}
+
+type CrossModuleSymHit = (String, String, Span, bool);
+type CrossModuleRefSet = (String, String, Vec<CrossModuleSymHit>);
+
+fn cross_module_locations_and_edits(
+    cur_uri: &str,
+    cur_doc: &Doc,
+    name: &str,
+    pos: Pos,
+    docs: &HashMap<String, Doc>,
+    workspace: &WorkspaceIndex,
+) -> Option<CrossModuleRefSet> {
+    // Returns (origin_uri, exported_name, vec![(uri, doc_text, span, is_decl)])
+    let file_ext = whole_extent(&cur_doc.text);
+    let local_decl = resolve(cur_doc, name, pos);
+    let (origin_uri, origin_name, is_top_or_import) = match local_decl {
+        Some(d) if d.extent == file_ext => (cur_uri.to_string(), name.to_string(), true),
+        Some(_) => (cur_uri.to_string(), name.to_string(), false),
+        None => match find_imported_symbol_origin(cur_uri, cur_doc, name, docs, workspace) {
+            Some((u, exp, _)) => (u, exp, true),
+            None => return None,
+        },
+    };
+
+    if !is_top_or_import {
+        let decl = local_decl?;
+        let occ = occurrences_of(cur_doc, decl, name)
+            .into_iter()
+            .map(|(sp, is_d)| (cur_uri.to_string(), cur_doc.text.clone(), sp, is_d))
+            .collect();
+        return Some((origin_uri, origin_name, occ));
+    }
+
+    let mut out = Vec::new();
+    let mut candidate_uris: Vec<String> = docs.keys().cloned().collect();
+    for u in workspace.exports_by_uri.keys() {
+        if !candidate_uris.contains(u) {
+            candidate_uris.push(u.clone());
+        }
+    }
+    candidate_uris.sort();
+
+    for u in candidate_uris {
+        let owned_doc;
+        let dref: &Doc = if let Some(d) = docs.get(&u) {
+            d
+        } else if let Some(p) = file_uri_to_path(&u) {
+            let Ok(text) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            owned_doc = analyze(&text);
+            &owned_doc
+        } else {
+            continue;
+        };
+
+        let is_origin = u == origin_uri;
+        let imports_origin = dref.program.stmts.iter().any(|st| {
+            if let ast::Stmt::Import { path, alias, .. } = st {
+                if resolve_import_target_uri(&u, path, docs, workspace).as_deref()
+                    != Some(origin_uri.as_str())
+                {
+                    return false;
+                }
+                match alias.as_deref() {
+                    None => true,
+                    Some(a) => crate::modules::parse_import_selections(a)
+                        .is_some_and(|sel| sel.iter().any(|(exp, _)| exp == &origin_name)),
+                }
+            } else {
+                false
+            }
+        });
+        if !is_origin && !imports_origin {
+            continue;
+        }
+        let d_ext = whole_extent(&dref.text);
+        if is_origin {
+            if let Some(target_decl) = dref
+                .decls
+                .iter()
+                .find(|d| d.extent == d_ext && d.name == origin_name)
+            {
+                for (sp, is_d) in occurrences_of(dref, target_decl, &origin_name) {
+                    out.push((u.clone(), dref.text.clone(), sp, is_d));
+                }
+                continue;
+            }
+        }
+        // In importing files, collect every identifier token matching `origin_name`
+        // that does not resolve to an inner local variable shadowing it.
+        for (tok, (s, _e)) in dref.tokens.iter().zip(dref.ranges.iter()) {
+            if let TokenKind::Ident(n) = &tok.kind {
+                if n != &origin_name {
+                    continue;
+                }
+                let p = pos_at_byte(&dref.text, *s);
+                let shadowed = resolve(dref, &origin_name, p).is_some_and(|dd| dd.extent != d_ext);
+                if !shadowed {
+                    out.push((u.clone(), dref.text.clone(), tok.span.clone(), false));
+                }
+            }
+        }
+    }
+    Some((origin_uri, origin_name, out))
+}
+
+fn definition_result(
+    docs: &HashMap<String, Doc>,
+    workspace: &WorkspaceIndex,
+    params: &Json,
+) -> Json {
     let uri = uri_of(params);
     let doc = match docs.get(&uri) {
         Some(d) => d,
@@ -1159,14 +1400,21 @@ fn definition_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
         Some(x) => x,
         None => return Json::Null,
     };
-    let decl = match resolve(doc, &name, pos) {
-        Some(d) => d,
-        None => return Json::Null,
-    };
-    Json::Arr(vec![Json::Obj(vec![
-        ("uri".into(), Json::Str(uri)),
-        ("range".into(), span_range(&doc.text, &decl.def_span)),
-    ])])
+    if let Some(decl) = resolve(doc, &name, pos) {
+        return Json::Arr(vec![Json::Obj(vec![
+            ("uri".into(), Json::Str(uri)),
+            ("range".into(), span_range(&doc.text, &decl.def_span)),
+        ])]);
+    }
+    if let Some((target_uri, _exp, range)) =
+        find_imported_symbol_origin(&uri, doc, &name, docs, workspace)
+    {
+        return Json::Arr(vec![Json::Obj(vec![
+            ("uri".into(), Json::Str(target_uri)),
+            ("range".into(), range),
+        ])]);
+    }
+    Json::Null
 }
 
 /// The character position for a byte offset — the inverse of `byte_offset`.
@@ -1228,7 +1476,11 @@ fn occurrences_of(doc: &Doc, target: &Decl, name: &str) -> Vec<(Span, bool)> {
     out
 }
 
-fn references_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
+fn references_result(
+    docs: &HashMap<String, Doc>,
+    workspace: &WorkspaceIndex,
+    params: &Json,
+) -> Json {
     let uri = uri_of(params);
     let doc = match docs.get(&uri) {
         Some(d) => d,
@@ -1239,29 +1491,34 @@ fn references_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
         Some(x) => x,
         None => return Json::Null,
     };
-    let decl = match resolve(doc, &name, pos) {
-        Some(d) => d,
-        None => return Json::Null,
-    };
     let include_decl = params
         .get("context")
         .and_then(|c| c.get("includeDeclaration"))
         .and_then(|b| b.as_bool())
         .unwrap_or(true);
+    let Some((_, _, all_occ)) =
+        cross_module_locations_and_edits(&uri, doc, &name, pos, docs, workspace)
+    else {
+        return Json::Null;
+    };
     let mut locs = Vec::new();
-    for (span, is_decl) in occurrences_of(doc, decl, &name) {
+    for (u, text, span, is_decl) in all_occ {
         if is_decl && !include_decl {
             continue;
         }
         locs.push(Json::Obj(vec![
-            ("uri".into(), Json::Str(uri.clone())),
-            ("range".into(), span_range(&doc.text, &span)),
+            ("uri".into(), Json::Str(u)),
+            ("range".into(), span_range(&text, &span)),
         ]));
     }
     Json::Arr(locs)
 }
 
-fn prepare_rename_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
+fn prepare_rename_result(
+    docs: &HashMap<String, Doc>,
+    workspace: &WorkspaceIndex,
+    params: &Json,
+) -> Json {
     let uri = uri_of(params);
     let doc = match docs.get(&uri) {
         Some(d) => d,
@@ -1272,7 +1529,9 @@ fn prepare_rename_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
         Some(x) => x,
         None => return Json::Null,
     };
-    if resolve(doc, &name, pos).is_none() {
+    if resolve(doc, &name, pos).is_none()
+        && find_imported_symbol_origin(&uri, doc, &name, docs, workspace).is_none()
+    {
         return Json::Null;
     }
     Json::Obj(vec![
@@ -1823,7 +2082,7 @@ fn inlay_hint_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
     Json::Arr(hints)
 }
 
-fn rename_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
+fn rename_result(docs: &HashMap<String, Doc>, workspace: &WorkspaceIndex, params: &Json) -> Json {
     let uri = uri_of(params);
     let doc = match docs.get(&uri) {
         Some(d) => d,
@@ -1834,16 +2093,10 @@ fn rename_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
         Some(x) => x,
         None => return Json::Null,
     };
-    let decl = match resolve(doc, &name, pos) {
-        Some(d) => d,
-        None => return Json::Null,
-    };
     let new_name = match params.get("newName").and_then(|n| n.as_str()) {
         Some(n) => n,
         None => return Json::Null,
     };
-    // The replacement must lex as one identifier, or the edit would corrupt
-    // the program the moment the client applies it.
     let valid = !new_name.is_empty()
         && new_name.chars().all(|c| c.is_alphanumeric() || c == '_')
         && !new_name
@@ -1857,19 +2110,24 @@ fn rename_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
             Json::Str(format!("'{}' is not a valid identifier", new_name)),
         )]);
     }
-    let edits: Vec<Json> = occurrences_of(doc, decl, &name)
+    let Some((_, _, all_occ)) =
+        cross_module_locations_and_edits(&uri, doc, &name, pos, docs, workspace)
+    else {
+        return Json::Null;
+    };
+    let mut by_uri: std::collections::BTreeMap<String, Vec<Json>> =
+        std::collections::BTreeMap::new();
+    for (u, text, span, _is_decl) in all_occ {
+        by_uri.entry(u).or_default().push(Json::Obj(vec![
+            ("range".into(), span_range(&text, &span)),
+            ("newText".into(), Json::Str(new_name.to_string())),
+        ]));
+    }
+    let changes: Vec<(String, Json)> = by_uri
         .into_iter()
-        .map(|(span, _is_decl)| {
-            Json::Obj(vec![
-                ("range".into(), span_range(&doc.text, &span)),
-                ("newText".into(), Json::Str(new_name.to_string())),
-            ])
-        })
+        .map(|(u, edits)| (u, Json::Arr(edits)))
         .collect();
-    Json::Obj(vec![(
-        "changes".into(),
-        Json::Obj(vec![(uri, Json::Arr(edits))]),
-    )])
+    Json::Obj(vec![("changes".into(), Json::Obj(changes))])
 }
 
 fn find_ident_token<'a>(tokens: &'a [Token], name: &str, span: &Span) -> Option<&'a Token> {
@@ -2602,7 +2860,11 @@ fn diagnostic_of(doc: &Doc, d: &Diagnostic) -> Json {
 /// A fix is only offered when the edit is mechanical. Anything that needs
 /// judgement (moving a declaration, changing a signature) is left to the
 /// author - a code action that guesses is worse than no code action.
-fn code_actions_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
+fn code_actions_result(
+    docs: &HashMap<String, Doc>,
+    workspace: &WorkspaceIndex,
+    params: &Json,
+) -> Json {
     let uri = uri_of(params);
     let doc = match docs.get(&uri) {
         Some(d) => d,
@@ -2727,6 +2989,46 @@ fn code_actions_result(docs: &HashMap<String, Doc>, params: &Json) -> Json {
                         ),
                     ),
                 ]));
+            }
+            // Cross-module workspace auto-import quickfix (`p4_t1`).
+            let mut ws_uris: Vec<&String> = workspace.exports_by_uri.keys().collect();
+            ws_uris.sort();
+            for target_uri in ws_uris {
+                if target_uri == &uri {
+                    continue;
+                }
+                let Some((_, sigs)) = workspace.exports_by_uri.get(target_uri) else {
+                    continue;
+                };
+                if sigs.iter().any(|s| s.name == name) {
+                    let mod_path = rel_module_name_for_import(&uri, target_uri);
+                    let mut insert_line = 0u32;
+                    for (i, text) in doc.text.split('\n').enumerate() {
+                        if text.trim_start().starts_with("import ") {
+                            insert_line = i as u32 + 1;
+                        }
+                    }
+                    let at = Json::Obj(vec![
+                        ("line".into(), Json::Int(insert_line as i64)),
+                        ("character".into(), Json::Int(0)),
+                    ]);
+                    actions.push(Json::Obj(vec![
+                        (
+                            "title".into(),
+                            Json::Str(format!("Import '{}' from \"{}\"", name, mod_path)),
+                        ),
+                        ("kind".into(), Json::Str("quickfix".into())),
+                        ("diagnostics".into(), Json::Arr(vec![diagnostic_of(doc, d)])),
+                        (
+                            "edit".into(),
+                            one_edit(
+                                &uri,
+                                Json::Obj(vec![("start".into(), at.clone()), ("end".into(), at)]),
+                                &format!("import {{ {} }} from \"{}\";\n", name, mod_path),
+                            ),
+                        ),
+                    ]));
+                }
             }
         }
     }
@@ -2920,22 +3222,26 @@ pub fn cmd_lsp() -> i32 {
             }
             "textDocument/definition" => {
                 if is_request {
-                    send_result(&mut out, &id, definition_result(&docs, &params));
+                    send_result(&mut out, &id, definition_result(&docs, &workspace, &params));
                 }
             }
             "textDocument/references" => {
                 if is_request {
-                    send_result(&mut out, &id, references_result(&docs, &params));
+                    send_result(&mut out, &id, references_result(&docs, &workspace, &params));
                 }
             }
             "textDocument/prepareRename" => {
                 if is_request {
-                    send_result(&mut out, &id, prepare_rename_result(&docs, &params));
+                    send_result(
+                        &mut out,
+                        &id,
+                        prepare_rename_result(&docs, &workspace, &params),
+                    );
                 }
             }
             "textDocument/rename" => {
                 if is_request {
-                    send_result(&mut out, &id, rename_result(&docs, &params));
+                    send_result(&mut out, &id, rename_result(&docs, &workspace, &params));
                 }
             }
             "textDocument/signatureHelp" => {
@@ -2970,7 +3276,11 @@ pub fn cmd_lsp() -> i32 {
             }
             "textDocument/codeAction" => {
                 if is_request {
-                    send_result(&mut out, &id, code_actions_result(&docs, &params));
+                    send_result(
+                        &mut out,
+                        &id,
+                        code_actions_result(&docs, &workspace, &params),
+                    );
                 }
             }
             _ => {
@@ -3155,7 +3465,8 @@ mod tests {
                 ]),
             ),
         ]);
-        let prep = prepare_rename_result(&docs, &prep_params);
+        let empty_ws = WorkspaceIndex::default();
+        let prep = prepare_rename_result(&docs, &empty_ws, &prep_params);
         assert_eq!(
             prep.get("placeholder").and_then(|v| v.as_str()),
             Some("sum")
@@ -3190,7 +3501,7 @@ mod tests {
                 ]),
             ),
         ]);
-        let actions = code_actions_result(&docs, &ca_params);
+        let actions = code_actions_result(&docs, &empty_ws, &ca_params);
         let act_arr = actions.arr().unwrap();
         assert!(
             act_arr.iter().any(|a| a
@@ -3258,6 +3569,118 @@ mod tests {
             .iter()
             .any(|item| item.get("label").and_then(|v| v.as_str()) == Some("Widget")));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p4_t1_cross_module_definition_references_rename_and_auto_import() {
+        let dir = std::env::temp_dir().join(format!("spid3r_p4_t1_lsp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib_p = dir.join("mathlib.matrix");
+        let main_p = dir.join("main.matrix");
+        let lib_src = "public fn double_it(x: int) -> int {\n    return x * 2;\n}\n";
+        let main_src = "import \"mathlib\";\nfn main() -> int {\n    return double_it(21);\n}\n";
+        std::fs::write(&lib_p, lib_src).unwrap();
+        std::fs::write(&main_p, main_src).unwrap();
+
+        let mut ws = WorkspaceIndex::default();
+        ws.index_workspace_root(&dir);
+        let mut docs = HashMap::new();
+        let main_uri = path_to_file_uri(&main_p);
+        let lib_uri = path_to_file_uri(&lib_p);
+        docs.insert(main_uri.clone(), analyze(main_src));
+
+        let pos_params = |uri: &str, line: i64, ch: i64| {
+            Json::Obj(vec![
+                (
+                    "textDocument".into(),
+                    Json::Obj(vec![("uri".into(), Json::Str(uri.to_string()))]),
+                ),
+                (
+                    "position".into(),
+                    Json::Obj(vec![
+                        ("line".into(), Json::Int(line)),
+                        ("character".into(), Json::Int(ch)),
+                    ]),
+                ),
+            ])
+        };
+
+        // 1. Cross-module go-to-definition from main.matrix -> mathlib.matrix
+        let def = definition_result(&docs, &ws, &pos_params(&main_uri, 2, 13));
+        let def_arr = def.arr().expect("definition array");
+        assert_eq!(def_arr.len(), 1);
+        assert_eq!(
+            def_arr[0].get("uri").and_then(|v| v.as_str()),
+            Some(lib_uri.as_str())
+        );
+
+        // 2. Cross-module references spans both files
+        let refs = references_result(&docs, &ws, &pos_params(&main_uri, 2, 13));
+        let ref_uris: std::collections::BTreeSet<&str> = refs
+            .arr()
+            .expect("refs array")
+            .iter()
+            .filter_map(|l| l.get("uri").and_then(|v| v.as_str()))
+            .collect();
+        assert!(
+            ref_uris.contains(main_uri.as_str()) && ref_uris.contains(lib_uri.as_str()),
+            "{:?}",
+            ref_uris
+        );
+
+        // 3. Cross-module rename produces edits in both files
+        let mut ren_params = match pos_params(&main_uri, 2, 13) {
+            Json::Obj(v) => v,
+            _ => unreachable!(),
+        };
+        ren_params.push(("newName".into(), Json::Str("scale_two".into())));
+        let ren = rename_result(&docs, &ws, &Json::Obj(ren_params));
+        let changes = ren.get("changes").unwrap();
+        assert!(changes.get(&main_uri).is_some() && changes.get(&lib_uri).is_some());
+
+        // 4. Auto-import quickfix suggests workspace export
+        let use_p = dir.join("consumer.matrix");
+        let use_src = "fn main() -> int {\n    return double_it(5);\n}\n";
+        let use_uri = path_to_file_uri(&use_p);
+        docs.insert(use_uri.clone(), analyze(use_src));
+        let ca = code_actions_result(
+            &docs,
+            &ws,
+            &Json::Obj(vec![
+                (
+                    "textDocument".into(),
+                    Json::Obj(vec![("uri".into(), Json::Str(use_uri.clone()))]),
+                ),
+                (
+                    "range".into(),
+                    Json::Obj(vec![
+                        (
+                            "start".into(),
+                            Json::Obj(vec![
+                                ("line".into(), Json::Int(1)),
+                                ("character".into(), Json::Int(0)),
+                            ]),
+                        ),
+                        (
+                            "end".into(),
+                            Json::Obj(vec![
+                                ("line".into(), Json::Int(1)),
+                                ("character".into(), Json::Int(30)),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]),
+        );
+        assert!(
+            ca.arr().unwrap().iter().any(|a| a
+                .get("title")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| t.contains("Import 'double_it' from \"mathlib\""))),
+            "expected workspace auto-import quickfix"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

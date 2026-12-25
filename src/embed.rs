@@ -439,6 +439,7 @@ impl Engine {
                 .chain(self.globals.iter().map(|(n, _)| n.clone()))
                 .collect(),
             module_dirs: self.module_dirs.clone(),
+            strict_types: false,
         };
         crate::semantic::check_file_with(&program, true, name, &externals).map_err(|d| {
             ScriptError {

@@ -24,7 +24,12 @@ const I64_MIN = -9223372036854775808;
 // ------------------------------------------------------------------ state
 
 public fn new_state(toks) {
-    return [toks, 0, false, false, 0, 0, false, 0, toks.len(), 0, true];
+    return [toks, 0, false, false, 0, 0, false, 0, toks.len(), 0, true, false, false];
+}
+
+// p2_t1: SoA parser state backed by lexer::lex_all_soa([kinds, lines, cols, lens, val_idx, vals]).
+public fn new_state_soa(soa) {
+    return [soa, 0, false, false, 0, 0, false, 0, soa[0].len(), 0, true, false, true];
 }
 
 fn p_check_expr_depth(st, d: int) {
@@ -40,41 +45,63 @@ fn p_max_i(a: int, b: int) -> int {
     return b;
 }
 
-fn tk(st) {
-    return st[0][st[1]];
+fn kd_at(st, i: int) -> int {
+    if st[12] {
+        return st[0][0][i];
+    }
+    return st[0][i][0];
 }
 
-fn kd(st) -> int {
-    return st[0][st[1]][0];
+fn kv_at(st, i: int) {
+    if st[12] {
+        let vi = st[0][4][i];
+        if vi < 0 {
+            return null;
+        }
+        return st[0][5][vi];
+    }
+    return st[0][i][1];
 }
 
-fn kv(st) {
-    return st[0][st[1]][1];
-}
-
-fn tsp(st) {
-    let t = st[0][st[1]];
+fn tsp_at(st, i: int) {
+    if st[12] {
+        let soa = st[0];
+        return [soa[1][i], soa[2][i], soa[3][i]];
+    }
+    let t = st[0][i];
     return [t[2], t[3], t[4]];
 }
 
-fn tok_at(st, i: int) {
+fn clamp_idx(st, i: int) -> int {
     let n = st[8];
     if i < 0 {
-        i = 0;
+        return 0;
     }
     if i > n - 1 {
-        i = n - 1;
+        return n - 1;
     }
-    return st[0][i];
+    return i;
+}
+
+fn kd(st) -> int {
+    return kd_at(st, st[1]);
+}
+
+fn kv(st) {
+    return kv_at(st, st[1]);
+}
+
+fn tsp(st) {
+    return tsp_at(st, st[1]);
 }
 
 // peek_kind: clamped to the last token (EOF), exactly like the oracle.
 fn pkd(st, n: int) -> int {
-    return tok_at(st, st[1] + n)[0];
+    return kd_at(st, clamp_idx(st, st[1] + n));
 }
 
 fn pkv(st, n: int) {
-    return tok_at(st, st[1] + n)[1];
+    return kv_at(st, clamp_idx(st, st[1] + n));
 }
 
 fn p_adv(st) {
@@ -82,13 +109,13 @@ fn p_adv(st) {
 }
 
 fn at_kw(st, name) -> bool {
-    let t = st[0][st[1]];
-    return t[0] == K_KW and t[1] == name;
+    let i = st[1];
+    return kd_at(st, i) == K_KW and kv_at(st, i) == name;
 }
 
 fn eat_kw(st, name) -> bool {
-    let t = st[0][st[1]];
-    if t[0] == K_KW and t[1] == name {
+    let i = st[1];
+    if kd_at(st, i) == K_KW and kv_at(st, i) == name {
         st[1] += 1;
         return true;
     }
@@ -96,11 +123,11 @@ fn eat_kw(st, name) -> bool {
 }
 
 fn at_c(st, code: int) -> bool {
-    return st[0][st[1]][0] == code;
+    return kd_at(st, st[1]) == code;
 }
 
 fn eat_c(st, code: int) -> bool {
-    if st[0][st[1]][0] == code {
+    if kd_at(st, st[1]) == code {
         st[1] += 1;
         return true;
     }
@@ -172,8 +199,7 @@ fn expect_kw_n(st, name) {
 }
 
 fn prev_span(st) {
-    let t = tok_at(st, st[1] - 1);
-    return [t[2], t[3], t[4]];
+    return tsp_at(st, clamp_idx(st, st[1] - 1));
 }
 
 fn at_eof(st) {
@@ -276,11 +302,15 @@ public fn parse_program(st) {
     let seen_non_import = false;
     while not at_eof(st) {
         if at_c(st, K_AT) {
-            seen_non_import = true;
             let decs = parse_decorators(st);
             let derives = [];
             let rt_decs = [];
+            let saw_strict = false;
             for dec in decs {
+                if dec[0] == "Ident" and dec[1] == "strict" {
+                    saw_strict = true;
+                    continue;
+                }
                 if dec[0] == "Call" and dec[1][0] == "Ident" and dec[1][1] == "derive" {
                     let dargs = dec[2];
                     if dargs.len() == 0 {
@@ -311,6 +341,15 @@ public fn parse_program(st) {
                     rt_decs.push(dec);
                 }
             }
+            if saw_strict and derives.len() == 0 and rt_decs.len() == 0 {
+                // Standalone @strict directive (may precede imports or declarations).
+                stmts.push(["Strict", prev_span(st)]);
+                continue;
+            }
+            if saw_strict {
+                stmts.push(["Strict", prev_span(st)]);
+            }
+            seen_non_import = true;
             let decl = parse_declaration(st);
             if derives.len() > 0 {
                 if decl[0] == "Class" {
@@ -477,14 +516,15 @@ fn parse_declaration(st) {
         } else if at_c(st, K_LT) {
             let ti = st[1];
             let tdepth = 0;
-            while ti < st[0].len() {
-                let tk = st[0][ti][0];
+            let tn = st[8];
+            while ti < tn {
+                let tk = kd_at(st, ti);
                 if tk == K_LT {
                     tdepth += 1;
                 } else if tk == K_GT {
                     tdepth -= 1;
                     if tdepth == 0 {
-                        if ti + 1 < st[0].len() and st[0][ti + 1][0] == K_ASSIGN {
+                        if ti + 1 < tn and kd_at(st, ti + 1) == K_ASSIGN {
                             is_alias = true;
                         }
                         break;
@@ -640,21 +680,96 @@ fn parse_params(st) {
     return params;
 }
 
+fn expect_type_gt(st) {
+    if st[11] {
+        st[11] = false;
+        return;
+    }
+    if eat_c(st, K_GT) {
+        return;
+    }
+    if at_c(st, K_SHR) {
+        p_adv(st);
+        st[11] = true;
+        return;
+    }
+    expect_c(st, K_GT, "'>'");
+}
+
 fn parse_type_arg_list(st) {
     let args = [];
-    if not at_c(st, K_GT) {
+    if not at_c(st, K_GT) and not at_c(st, K_SHR) {
         while true {
             args.push(parse_type(st));
-            if not eat_c(st, K_COMMA) {
+            if st[11] or not eat_c(st, K_COMMA) {
                 break;
             }
         }
     }
-    expect_c(st, K_GT, "'>'");
+    expect_type_gt(st);
     return args;
 }
 
 fn parse_single_type(st) {
+    // Tuple type annotation: (T1, T2, ...) (p3_t2).
+    if at_c(st, K_LPAREN) {
+        let sp = tsp(st);
+        p_adv(st);
+        let targs = [];
+        if not at_c(st, K_RPAREN) {
+            while true {
+                targs.push(parse_type(st));
+                if not eat_c(st, K_COMMA) {
+                    break;
+                }
+                if at_c(st, K_RPAREN) {
+                    break;
+                }
+            }
+        }
+        expect_c(st, K_RPAREN, "')'");
+        let nullable = not st[11] and eat_c(st, K_QUESTION);
+        let arg = null;
+        if targs.len() > 0 {
+            arg = targs;
+        }
+        return n_type("tuple", arg, nullable, [], sp);
+    }
+    // Callable type annotation: fn(T1, T2) -> R (p3_t1).
+    if at_kw(st, "fn") {
+        let sp = tsp(st);
+        p_adv(st);
+        let targs = [];
+        if eat_c(st, K_LPAREN) {
+            let params = [];
+            if not at_c(st, K_RPAREN) {
+                while true {
+                    params.push(parse_type(st));
+                    if not eat_c(st, K_COMMA) {
+                        break;
+                    }
+                    if at_c(st, K_RPAREN) {
+                        break;
+                    }
+                }
+            }
+            expect_c(st, K_RPAREN, "')'");
+            let ret = n_type("any", null, false, [], sp);
+            if eat_c(st, K_ARROW) {
+                ret = parse_single_type(st);
+            }
+            targs.push(ret);
+            for pp in params {
+                targs.push(pp);
+            }
+        }
+        let nullable = not st[11] and eat_c(st, K_QUESTION);
+        let arg = null;
+        if targs.len() > 0 {
+            arg = targs;
+        }
+        return n_type("fn", arg, nullable, [], sp);
+    }
     let name = null;
     let span = null;
     if kd(st) == K_KW and kv(st) == "null" {
@@ -668,10 +783,12 @@ fn parse_single_type(st) {
     }
     let arg = null;
     if eat_c(st, K_LT) {
-        arg = parse_type(st);
-        expect_c(st, K_GT, "'>'");
+        let targs = parse_type_arg_list(st);
+        if targs.len() > 0 {
+            arg = targs[0];
+        }
     }
-    let nullable = eat_c(st, K_QUESTION);
+    let nullable = not st[11] and eat_c(st, K_QUESTION);
     return n_type(name, arg, nullable, [], span);
 }
 
@@ -681,7 +798,7 @@ fn parse_type(st) {
     }
     st[4] += 1;
     let first = parse_single_type(st);
-    while eat_c(st, K_PIPE) {
+    while not st[11] and eat_c(st, K_PIPE) {
         let next = parse_single_type(st);
         first[4].push(next);
     }
@@ -1082,7 +1199,6 @@ fn parse_block(st) {
     let max_depth = 0;
     while not at_c(st, K_RBRACE) {
         if at_eof(st) {
-            let n = st[0].len();
             throw ["unterminated block; expected '}'", start[0], start[1], start[2]];
         }
         st[7] = 0;
@@ -1368,9 +1484,9 @@ fn is_map_literal_at_lbrace(st) {
     }
     let idx = st[1] + 1;
     let depth = 0;
-    let n = st[0].len();
+    let n = st[8];
     while idx < n {
-        let k = st[0][idx][0];
+        let k = kd_at(st, idx);
         if depth == 0 and k == K_COLON {
             return true;
         }
@@ -1722,6 +1838,9 @@ fn parse_while(st) {
 fn parse_for(st) {
     let sp = expect_kw_n(st, "for");
     // `for x in …`, `for (k, v) in map`, or the C-style `for let i = …`.
+    if at_c(st, K_LPAREN) and pkd(st, 1) == K_KW and pkv(st, 1) == "let" {
+        perr(st, "unexpected '(' after 'for'");
+    }
     // A `(` after `for` is always the two-variable form.
     let for_in = at_c(st, K_LPAREN) or pkd(st, 1) == K_KW and pkv(st, 1) == "in";
     if for_in {
@@ -2160,12 +2279,50 @@ fn parse_unary_inner(st) {
     return parse_postfix(st);
 }
 
+fn try_parse_call_type_args(st) {
+    if not at_c(st, K_LT) {
+        return null;
+    }
+    let saved_pos = st[1];
+    let saved_depth = st[4];
+    let saved_pending_gt = st[11];
+    let ok = false;
+    let targs = null;
+    p_adv(st);
+    try {
+        targs = parse_type_arg_list(st);
+        if targs.len() > 0 and not st[11] and at_c(st, K_LPAREN) {
+            ok = true;
+        }
+    } catch _err {
+        ok = false;
+    }
+    if ok {
+        return targs;
+    }
+    st[1] = saved_pos;
+    st[4] = saved_depth;
+    st[11] = saved_pending_gt;
+    return null;
+}
+
 fn parse_postfix(st) {
     let e = parse_primary(st);
     let depth = st[7];
     while true {
         let k = kd(st);
-        if k == K_LPAREN {
+        if k == K_LT and e[0] == "Ident" {
+            let targs = try_parse_call_type_args(st);
+            if targs != null {
+                let args = parse_args(st);
+                depth = p_max_i(depth, st[7]) + 1;
+                p_check_expr_depth(st, depth);
+                e = n_call(e, args, join(nsp(e), prev_span(st)));
+            } else {
+                st[7] = depth;
+                return e;
+            }
+        } else if k == K_LPAREN {
             let args = parse_args(st);
             depth = p_max_i(depth, st[7]) + 1;
             p_check_expr_depth(st, depth);
@@ -2266,7 +2423,7 @@ fn parse_postfix(st) {
 }
 
 fn is_ternary_lookahead(st) {
-    if st[1] + 1 >= st[0].len() {
+    if st[1] + 1 >= st[8] {
         return false;
     }
     let k1 = pkd(st, 1);
@@ -2285,9 +2442,9 @@ fn is_ternary_lookahead(st) {
     }
     let depth = 0;
     let idx = st[1] + 1;
-    let n = st[0].len();
+    let n = st[8];
     while idx < n {
-        let k = st[0][idx][0];
+        let k = kd_at(st, idx);
         if k == K_SEMI or k == K_EOF {
             return false;
         }
@@ -2639,9 +2796,9 @@ fn is_arrow_closure_at_lparen(st) {
         return false;
     }
     let depth = 1;
-    let n = st[0].len();
+    let n = st[8];
     while idx < n and depth > 0 {
-        let k = st[0][idx][0];
+        let k = kd_at(st, idx);
         if k == K_LPAREN {
             depth += 1;
         } else if k == K_RPAREN {
@@ -2654,23 +2811,23 @@ fn is_arrow_closure_at_lparen(st) {
     if depth != 0 {
         return false;
     }
-    if idx < n and st[0][idx][0] == K_ARROW {
+    if idx < n and kd_at(st, idx) == K_ARROW {
         idx += 1;
         while true {
             if idx >= n {
                 return false;
             }
-            let k = st[0][idx][0];
-            if k == K_IDENT or (k == K_KW and st[0][idx][1] == "null") {
+            let k = kd_at(st, idx);
+            if k == K_IDENT or (k == K_KW and kv_at(st, idx) == "null") {
                 idx += 1;
             } else {
                 return false;
             }
-            if idx < n and st[0][idx][0] == K_LT {
+            if idx < n and kd_at(st, idx) == K_LT {
                 let adepth = 1;
                 idx += 1;
                 while idx < n and adepth > 0 {
-                    let kk = st[0][idx][0];
+                    let kk = kd_at(st, idx);
                     if kk == K_LT {
                         adepth += 1;
                     } else if kk == K_GT {
@@ -2681,10 +2838,10 @@ fn is_arrow_closure_at_lparen(st) {
                     idx += 1;
                 }
             }
-            if idx < n and st[0][idx][0] == K_QUESTION {
+            if idx < n and kd_at(st, idx) == K_QUESTION {
                 idx += 1;
             }
-            if idx < n and st[0][idx][0] == K_PIPE {
+            if idx < n and kd_at(st, idx) == K_PIPE {
                 idx += 1;
                 continue;
             }
@@ -2692,7 +2849,7 @@ fn is_arrow_closure_at_lparen(st) {
         }
     }
     if idx < n {
-        return st[0][idx][0] == K_FATARROW;
+        return kd_at(st, idx) == K_FATARROW;
     }
     return false;
 }

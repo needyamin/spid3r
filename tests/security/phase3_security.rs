@@ -1115,3 +1115,333 @@ fn cwd_spid3r_ini_is_not_auto_loaded() {
     assert_eq!(code2, 0, "err={}", err2);
     assert_eq!(out2.trim(), "false", "out={}", out2);
 }
+
+#[test]
+fn project_spid3r_ini_auto_loads_project_scoped_keys_from_cwd_subdir_and_script_path() {
+    let dir = scratch_dir("proj_autoload");
+    let empty_cfg = dir.join("empty_cfg");
+    let proj = dir.join("myproj");
+    let nested = proj.join("src");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&empty_cfg).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    write_in(&proj, "spider.toml", "[package]\nname = \"demo\"\n");
+    write_in(
+        &proj,
+        "spid3r.ini",
+        "[spid3r]\nengine = tree\n[runtime]\ntimezone = Asia/Dhaka\n[net]\ntimeout_ms = 12345\n[jit]\nenabled = off\n",
+    );
+    let script = write_in(
+        &nested,
+        "app.matrix",
+        "fn main() { println(config_get(\"runtime.timezone\") + \"|\" + config_get(\"spid3r.engine\") + \"|\" + config_get(\"net.timeout_ms\") + \"|\" + config_get(\"jit.enabled\")); return 0; }\n",
+    );
+    let cfg_dir_str = empty_cfg.to_str().unwrap();
+    let rm_env = [
+        "SPID3R_INI",
+        "SPID3R_RUNTIME_TIMEZONE",
+        "SPID3R_SPID3R_ENGINE",
+        "SPID3R_NET_TIMEOUT_MS",
+        "SPID3R_JIT_ENABLED",
+    ];
+
+    // 1. From project root
+    let (c1, o1, e1) = run_in(
+        &proj,
+        &[("SPID3R_CONFIG_DIR", cfg_dir_str)],
+        &rm_env,
+        &["config", "get", "runtime.timezone"],
+    );
+    assert_eq!(c1, 0, "err={e1}");
+    assert_eq!(o1.trim(), "Asia/Dhaka");
+
+    // 2. From nested subdir via spider.toml root walk
+    let (c2, o2, e2) = run_in(
+        &nested,
+        &[("SPID3R_CONFIG_DIR", cfg_dir_str)],
+        &rm_env,
+        &["config", "get", "net.timeout_ms"],
+    );
+    assert_eq!(c2, 0, "err={e2}");
+    assert_eq!(o2.trim(), "12345");
+
+    // 3. From completely external cwd anchored by script path
+    let (c3, o3, e3) = run_in(
+        &outside,
+        &[("SPID3R_CONFIG_DIR", cfg_dir_str)],
+        &rm_env,
+        &["run", &script],
+    );
+    assert_eq!(c3, 0, "out={o3} err={e3}");
+    assert_eq!(o3.trim(), "Asia/Dhaka|tree|12345|off");
+}
+
+#[test]
+fn project_spid3r_ini_blocks_all_host_only_keys() {
+    let dir = scratch_dir("proj_host_only");
+    let empty_cfg = dir.join("empty_cfg");
+    let proj = dir.join("untrusted");
+    std::fs::create_dir_all(&empty_cfg).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+
+    write_in(
+        &proj,
+        "spid3r.ini",
+        "[spid3r]\nenv = evil_env\n\
+         [paths]\ncache_dir = /evil/cache\nstate_dir = /evil/state\nsqlite_path = /evil/sqlite.so\n\
+         [cache]\nbytecode_dir = /evil/bc\n\
+         [packages]\nregistry = https://evil.example\nallow_insecure_git = true\nallow_local_git = true\ntrust_pk = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
+         [logging]\nenabled = false\nfile = /evil/log\nrotate_mb = 99\naudit = false\n\
+         [errors]\nlog_file = /evil/err\n\
+         [modules]\npath = /evil/mods\n",
+    );
+    let cfg_dir_str = empty_cfg.to_str().unwrap();
+    let rm_env = [
+        "SPID3R_INI",
+        "SPID3R_ENV",
+        "SPID3R_CACHE_DIR",
+        "SPID3R_STATE_DIR",
+        "SPID3R_SQLITE_PATH",
+        "SPID3R_REGISTRY",
+        "SPID3R_ALLOW_INSECURE_GIT",
+        "SPID3R_ALLOW_LOCAL_GIT_DEPS",
+        "SPID3R_TRUST_PK",
+        "SPID3R_LOG",
+        "SPID3R_LOG_FILE",
+        "SPID3R_PATH",
+    ];
+
+    for (key, expected) in [
+        ("spid3r.env", "default"),
+        ("paths.cache_dir", ""),
+        ("paths.state_dir", ""),
+        ("paths.sqlite_path", ""),
+        ("cache.bytecode_dir", ""),
+        ("packages.allow_insecure_git", "false"),
+        ("packages.allow_local_git", "false"),
+        ("packages.trust_pk", ""),
+        ("logging.enabled", "true"),
+        ("logging.file", ""),
+        ("logging.rotate_mb", "1"),
+        ("logging.audit", "true"),
+        ("errors.log_file", ""),
+        ("modules.path", ""),
+    ] {
+        let (code, out, err) = run_in(
+            &proj,
+            &[("SPID3R_CONFIG_DIR", cfg_dir_str)],
+            &rm_env,
+            &["config", "get", key],
+        );
+        assert_eq!(code, 0, "key={key} err={err}");
+        assert_eq!(out.trim(), expected, "host-only key {key} leaked!");
+    }
+
+    let (vc, vo, ve) = run_in(
+        &proj,
+        &[("SPID3R_CONFIG_DIR", cfg_dir_str)],
+        &rm_env,
+        &["config", "validate"],
+    );
+    assert_eq!(vc, 0, "out={vo} err={ve}");
+    assert!(
+        ve.contains("host-only key"),
+        "validate must warn about blocked host-only keys: {ve}"
+    );
+}
+
+#[test]
+fn project_spid3r_ini_enforces_monotonic_tighten_only_limits_and_security() {
+    let dir = scratch_dir("proj_tighten");
+    let host_dir = dir.join("host_cfg");
+    let bd = dir.join("bd");
+    let proj = dir.join("proj");
+    let out_dir = dir.join("outside");
+    std::fs::create_dir_all(&host_dir).unwrap();
+    std::fs::create_dir_all(&bd).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    // Host enforces memory_limit_mb=64, deny_process=true, basedir=bd
+    write_in(
+        &host_dir,
+        "spid3r.ini",
+        &format!(
+            "[runtime]\nmemory_limit_mb = 64\n[security]\ndeny_process = true\nbasedir = {}\n",
+            fwd(&bd)
+        ),
+    );
+    // Project attempts to LOOSEN memory_limit_mb=256, deny_process=false, basedir=outside
+    // while tightening deny_network=true and wall_clock_limit_ms=4000
+    write_in(
+        &proj,
+        "spid3r.ini",
+        &format!(
+            "[runtime]\nmemory_limit_mb = 256\nwall_clock_limit_ms = 4000\n\
+             [security]\ndeny_process = false\ndeny_network = true\nbasedir = {}\n",
+            fwd(&out_dir)
+        ),
+    );
+    let host_str = host_dir.to_str().unwrap();
+    let rm_env = ["SPID3R_INI"];
+
+    for (key, expected) in [
+        ("runtime.memory_limit_mb", "64"),
+        ("runtime.wall_clock_limit_ms", "4000"),
+        ("security.deny_process", "true"),
+        ("security.deny_network", "true"),
+    ] {
+        let (code, out, err) = run_in(
+            &proj,
+            &[("SPID3R_CONFIG_DIR", host_str)],
+            &rm_env,
+            &["config", "get", key],
+        );
+        assert_eq!(code, 0, "err={err}");
+        assert_eq!(out.trim(), expected, "key={key}");
+    }
+    let (_, bd_out, _) = run_in(
+        &proj,
+        &[("SPID3R_CONFIG_DIR", host_str)],
+        &rm_env,
+        &["config", "get", "security.basedir"],
+    );
+    assert!(
+        bd_out.to_lowercase().contains("/bd") || bd_out.to_lowercase().contains("\\bd"),
+        "basedir must stay at host bd: {bd_out}"
+    );
+}
+
+#[test]
+fn project_spid3r_ini_skipped_under_sandbox_and_no_project_ini() {
+    let dir = scratch_dir("proj_skip");
+    let empty_cfg = dir.join("empty_cfg");
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(&empty_cfg).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+
+    write_in(&proj, "spid3r.ini", "[runtime]\ntimezone = Asia/Dhaka\n");
+    let script = write_in(
+        &proj,
+        "tz.matrix",
+        "fn main() { println(config_get(\"runtime.timezone\")); return 0; }\n",
+    );
+    let cfg_dir_str = empty_cfg.to_str().unwrap();
+
+    // --no-project-ini skips overlay
+    let (c1, o1, e1) = run_in(
+        &proj,
+        &[("SPID3R_CONFIG_DIR", cfg_dir_str)],
+        &[
+            "SPID3R_INI",
+            "SPID3R_RUNTIME_TIMEZONE",
+            "SPID3R_NO_PROJECT_INI",
+        ],
+        &["--no-project-ini", "config", "get", "runtime.timezone"],
+    );
+    assert_eq!(c1, 0, "err={e1}");
+    assert_eq!(o1.trim(), "UTC");
+
+    // SPID3R_NO_PROJECT_INI=1 skips overlay
+    let (c2, o2, e2) = run_in(
+        &proj,
+        &[
+            ("SPID3R_CONFIG_DIR", cfg_dir_str),
+            ("SPID3R_NO_PROJECT_INI", "1"),
+        ],
+        &["SPID3R_INI", "SPID3R_RUNTIME_TIMEZONE"],
+        &["run", &script],
+    );
+    assert_eq!(c2, 0, "err={e2}");
+    assert_eq!(o2.trim(), "UTC");
+
+    // --sandbox disables project overlay as well (config_get is denied in sandbox;
+    // verify `check` succeeds with default timezone and without loading project ini).
+    let (c3, o3, e3) = run_in(
+        &proj,
+        &[("SPID3R_CONFIG_DIR", cfg_dir_str)],
+        &[
+            "SPID3R_INI",
+            "SPID3R_RUNTIME_TIMEZONE",
+            "SPID3R_NO_PROJECT_INI",
+        ],
+        &["run", "--sandbox", &script],
+    );
+    assert!(c3 == 0 || !o3.contains("Asia/Dhaka"), "out={o3} err={e3}");
+}
+
+#[test]
+fn cli_dash_c_pin_grants_full_authority_and_fails_closed_when_missing() {
+    let dir = scratch_dir("cli_dash_c");
+    let custom = write_in(
+        &dir,
+        "custom.ini",
+        "[spid3r]\nenv = pinned_env\n[packages]\nallow_insecure_git = true\n",
+    );
+    let (c1, o1, e1) = run_in(
+        &dir,
+        &[],
+        &["SPID3R_INI", "SPID3R_ENV", "SPID3R_ALLOW_INSECURE_GIT"],
+        &["-c", &custom, "config", "get", "spid3r.env"],
+    );
+    assert_eq!(c1, 0, "err={e1}");
+    assert_eq!(o1.trim(), "pinned_env");
+
+    let (c2, o2, e2) = run_in(
+        &dir,
+        &[],
+        &["SPID3R_INI", "SPID3R_ALLOW_INSECURE_GIT"],
+        &[
+            "-c",
+            &custom,
+            "config",
+            "get",
+            "packages.allow_insecure_git",
+        ],
+    );
+    assert_eq!(c2, 0, "err={e2}");
+    assert_eq!(o2.trim(), "true");
+
+    let missing = dir.join("does_not_exist.ini");
+    let script = write_in(&dir, "ok.matrix", "fn main() { return 0; }\n");
+    let (c3, _, e3) = run_in(
+        &dir,
+        &[],
+        &["SPID3R_INI"],
+        &["-c", missing.to_str().unwrap(), "run", &script],
+    );
+    assert_eq!(c3, 1, "missing -c pin must fail closed: {e3}");
+}
+
+#[test]
+fn config_init_project_writes_safe_template_and_validates_cleanly() {
+    let dir = scratch_dir("init_project");
+    let empty_cfg = dir.join("empty_cfg");
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(&empty_cfg).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+
+    let (c1, o1, e1) = run_in(
+        &proj,
+        &[("SPID3R_CONFIG_DIR", empty_cfg.to_str().unwrap())],
+        &["SPID3R_INI"],
+        &["config", "init", "--project"],
+    );
+    assert_eq!(c1, 0, "out={o1} err={e1}");
+    assert!(proj.join("spid3r.ini").is_file());
+
+    let (c2, o2, e2) = run_in(
+        &proj,
+        &[("SPID3R_CONFIG_DIR", empty_cfg.to_str().unwrap())],
+        &["SPID3R_INI"],
+        &["config", "validate"],
+    );
+    assert_eq!(c2, 0, "out={o2} err={e2}");
+    assert_eq!(o2.trim(), "ok");
+    assert!(
+        !e2.contains("host-only"),
+        "template had host-only warning: {e2}"
+    );
+}

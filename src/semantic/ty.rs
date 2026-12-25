@@ -27,6 +27,8 @@ pub enum Ty {
     Interface(String),
     /// Nullable type `T?` (accepts `T` or `null`).
     Nullable(Box<Ty>),
+    /// Heterogeneous tuple type `(T1, T2, ...)` (`p3_t2`).
+    Tuple(Vec<Ty>),
     /// Union type `A | B` (accepts any member type).
     Union(Vec<Ty>),
     /// A function value (lambda or named function). When its parameter/return
@@ -69,6 +71,14 @@ impl Ty {
             Ty::Class(c) => c.clone(),
             Ty::Interface(i) => i.clone(),
             Ty::Nullable(inner) => format!("{}?", inner.name()),
+            Ty::Tuple(elems) => format!(
+                "({})",
+                elems
+                    .iter()
+                    .map(|e| e.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             Ty::Union(members) => members
                 .iter()
                 .map(|m| m.name())

@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "spid3r-bench-rust"
-version = "1.7.3"
+version = "1.7.4"

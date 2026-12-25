@@ -6,7 +6,7 @@ description: Strict protection ledger for YamOS-critical Spid3r compiler, VM/JIT
 
 These files, symbols, Cargo features, and behaviors were introduced for the sibling **YamOS** operating system (`C:\Users\needyamin\OneDrive\Desktop\YamOS`, commit `3819ef846a9c25281c10495080299e8dd5774b8f` and YamOS Phase 2/3 integration). They are legitimate compiler-target, PAL, runtime-integrity, and zero-dep `jit-x86` capabilities under `AGENTS.md §0.4`.
 
-**Never delete, revert, rename, strip, or break any item in this ledger while refactoring or optimizing Spid3r (`master_plan.html` Phases 0–6 or general language work).**
+**Never delete, revert, rename, strip, or break any item in this ledger while refactoring or optimizing Spid3r (general language work or refactoring).**
 
 ## 1. Protected Files, Features & Symbols
 
@@ -44,3 +44,18 @@ These files, symbols, Cargo features, and behaviors were introduced for the sibl
 5. `cargo test --features native --test ffi`
 
 If any YamOS-required contract above appears to conflict with a Spid3r language change (e.g., `Tier-1 ORC LLJIT 2.0` vs `jit-x86`, or AOT linker refactoring in `link.rs`/`ir.rs`), keep both working cleanly side by side (e.g. via `#[cfg(...)]` or shared traits) rather than removing YamOS paths, or confirm with the owner first.
+
+## 3. YamOS Phase 5 (YamTunnel) Compiler Contracts — NEVER REMOVE OR BREAK
+
+Recorded 2026-12-25 when YamOS 1.1 Phase 5 (`yamtunnel.matrix`, `docker_mockd.c`, PAL `yam_pal_p11.c`) landed. No Spid3r source file was modified in this sync; this section pins the Spid3r-side contracts the Phase 5 gate (`make verify-tunnel`, 51/51 PASS) depends on.
+
+| Contract | Protected Behavior | Origin |
+| --- | --- | --- |
+| `src/lower/mod.rs` — `Lower::expr` / `Expr::Call` / `Lower::seq` | **NEVER spill an `extern fn` callee into a temporary when lowering call arguments** (e.g. an `if`/`??`/`match`/named argument). Builtin constructors are already exempt; `extern fn` names must be exempt too, otherwise AOT turns the callee into `null` and the program dies with `error[runtime]: null is not callable` (tracked as `bug.html` BUG-001). YamOS `yamtunnel.matrix` currently hoists ternary arguments as a workaround. | YamOS P5 |
+| `extern fn` C-ABI marshalling (AOT) | Must keep supporting the Phase 5 PAL signatures used by `src/os/apps/yamtunnel.matrix`: `yam_pal_wg_config`, `yam_pal_wg_add_peer`, `yam_pal_wg_del_peer`, `yam_pal_wg_disable`, `yam_pal_wg_handshake`, `yam_pal_wg_peer_status`, `yam_pal_wg_pubkey_hex`, `yam_pal_wg_stats_json`, `yam_pal_wg_selftest`, `yam_pal_wg_loopback_test`, `yam_pal_docker_policy_check`, `yam_pal_docker_policy_reason`, `yam_pal_docker_socket_valid`, `yam_pal_pve_policy_check`, `yam_pal_pve_policy_reason`, `yam_pal_pve_endpoint_valid`, `yam_pal_p11_sha256_hex`, `yam_pal_yfw_add_rule_full`, `yam_pal_yfw_del_rule`, `yam_pal_yfw_test_packet`, `yam_pal_tunnel_unix_request`, `yam_pal_tunnel_pinned_https`, `yam_pal_p10_chmod`, `yam_pal_p10_file_mode`, `yam_pal_p10_unlink` (int/string/bool/uint32 scalars, `const char *` returns). | YamOS P5 |
+| `stdlib/yamos.matrix` runtime APIs | `yamos_audit_log`, `yamos_audit_flush`, `yamos_unix_time`, `yamos_crypto_random_hex`, `yamos_aes256_gcm_enc`, `yamos_aes256_gcm_dec`, `yamos_hmac_sha1`, `yamos_sleep_ms`, `yamos_fd_write_str`, `yamos_fd_read_str`, `yamos_fd_close`, `yamos_tcp_connect`, `yamos_tcp_listen`, `yamos_tcp_accept`, `yamos_tls_srv_init`, `yamos_tls_accept`, `yamos_tls_handshake_step`, `yamos_tls_version`, `yamos_tls_read_str`, `yamos_tls_write_str`, `yamos_tls_close`, `yamos_tls_cli_connect`, `json_parse`, `json_stringify`, `write_file`, `read_file`, `dir_create`, `args` — plus `hex_encode`/`hex_decode`/`chr`/`ord` builtins. | YamOS P5 |
+| `x86_64-unknown-yamos` TLS app link | `spid3r build <app>.matrix --target x86_64-unknown-yamos --sysroot build/sysroot --release -o <app>.elf` must keep linking the 5 MB Ring-3 ELF with `libspid3r_lang.a` + `libyam_pal.a` + `crt0.o` (no extra flags). | YamOS P5 |
+
+Open compiler item: `bug.html` BUG-001 (extern callee spill). Fixing it must keep the existing constructor exemption and add a regression test; no YamOS workaround removal is required for the gate to stay green.
+
+> **Rule (no extra HTML trackers):** Keep all YamOS compatibility contracts in this file and `AGENTS.md §0.4` only — do **not** create `master_plan.html` or extra root HTML tracker files.

@@ -65,6 +65,8 @@ pub struct Parser {
     /// False while parsing the start expression of a subscript `xs[start..end]`
     /// so `..` terminates the start expression instead of forming a range.
     allow_range: bool,
+    /// True when the file contains a top-level `@strict` directive (`p3_t3`).
+    strict_types: bool,
 }
 
 pub fn parse(toks: Vec<Token>) -> SpidResult<Program> {
@@ -92,6 +94,7 @@ pub fn parse(toks: Vec<Token>) -> SpidResult<Program> {
         pending_gt: false,
         html_tmp_id: 0,
         allow_range: true,
+        strict_types: false,
     };
     p.parse_program()
 }
@@ -102,7 +105,10 @@ pub fn parse(toks: Vec<Token>) -> SpidResult<Program> {
 pub fn parse_recovering(toks: Vec<Token>) -> (Program, Vec<crate::diagnostics::Diagnostic>) {
     if toks.is_empty() {
         return (
-            Program { stmts: Vec::new() },
+            Program {
+                stmts: Vec::new(),
+                strict_types: false,
+            },
             vec![crate::diagnostics::Diagnostic::new(
                 Phase::Parser,
                 "cannot parse an empty token stream (the lexer always emits EOF)",
@@ -124,6 +130,7 @@ pub fn parse_recovering(toks: Vec<Token>) -> (Program, Vec<crate::diagnostics::D
         pending_gt: false,
         html_tmp_id: 0,
         allow_range: true,
+        strict_types: false,
     };
     match p.parse_program() {
         Ok(prog) => (prog, p.diags),
@@ -131,7 +138,13 @@ pub fn parse_recovering(toks: Vec<Token>) -> (Program, Vec<crate::diagnostics::D
             if p.diags.len() < MAX_PARSE_DIAGS {
                 p.diags.push(d);
             }
-            (Program { stmts: Vec::new() }, p.diags)
+            (
+                Program {
+                    stmts: Vec::new(),
+                    strict_types: false,
+                },
+                p.diags,
+            )
         }
     }
 }
@@ -165,6 +178,7 @@ pub(crate) fn hole_is_expression(raw: &str, depth: u32) -> bool {
         pending_gt: false,
         html_tmp_id: 0,
         allow_range: true,
+        strict_types: false,
     };
     match sub.parse_expr() {
         Ok(expr) => {
@@ -209,6 +223,7 @@ pub fn parse_expression(src: &str, file: std::sync::Arc<str>) -> SpidResult<Expr
         pending_gt: false,
         html_tmp_id: 0,
         allow_range: true,
+        strict_types: false,
     };
     let e = p.parse_expr()?;
     if !p.at(&TokenKind::Eof) {
@@ -472,7 +487,12 @@ impl Parser {
         let mut stmts = Vec::new();
         let mut seen_non_import = false;
         self.parse_program_into(&mut stmts, &mut seen_non_import)?;
-        Ok(finalize_program(stmts, self.saw_yield, self.saw_bigint_lit))
+        Ok(finalize_program(
+            stmts,
+            self.saw_yield,
+            self.saw_bigint_lit,
+            self.strict_types,
+        ))
     }
 
     fn parse_program_into(
@@ -484,11 +504,14 @@ impl Parser {
             let item_start = self.pos;
             let step: SpidResult<()> = (|| {
                 if self.at(&TokenKind::At) {
-                    *seen_non_import = true;
                     let decs = self.parse_decorators()?;
                     let mut derives = Vec::new();
                     let mut rt_decs = Vec::new();
                     for dec in decs {
+                        if matches!(&dec, Expr::Ident(n, _) if n == "strict") {
+                            self.strict_types = true;
+                            continue;
+                        }
                         if let Expr::Call {
                             ref callee,
                             ref args,
@@ -536,6 +559,11 @@ impl Parser {
                         }
                         rt_decs.push(dec);
                     }
+                    if derives.is_empty() && rt_decs.is_empty() {
+                        // Standalone `@strict` directive (may precede imports or declarations).
+                        return Ok(());
+                    }
+                    *seen_non_import = true;
                     let mut decl = self.parse_declaration()?;
                     if !derives.is_empty() {
                         match &mut decl {
@@ -1062,6 +1090,75 @@ impl Parser {
     }
 
     fn parse_single_type(&mut self) -> SpidResult<TypeExpr> {
+        // Tuple type annotation: `(T1, T2, ...)` (`p3_t2`).
+        if self.at(&TokenKind::LParen) {
+            let sp = self.span();
+            self.pos += 1;
+            let mut args = Vec::new();
+            if !self.at(&TokenKind::RParen) {
+                loop {
+                    args.push(self.parse_type()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                    if self.at(&TokenKind::RParen) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&TokenKind::RParen, "')'")?;
+            let nullable = !self.pending_gt && self.eat(&TokenKind::Question);
+            return Ok(TypeExpr {
+                name: "tuple".to_string(),
+                args,
+                nullable,
+                union: Vec::new(),
+                span: sp,
+            });
+        }
+        // Callable type annotation: `fn(T1, T2) -> R` (`p3_t1`).
+        // Packed as `name = "fn"`, `args = [ret, params...]`.
+        if self.at_kw(Keyword::Fn) {
+            let sp = self.span();
+            self.pos += 1;
+            let mut args = Vec::new();
+            if self.eat(&TokenKind::LParen) {
+                let mut params = Vec::new();
+                if !self.at(&TokenKind::RParen) {
+                    loop {
+                        params.push(self.parse_type()?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                        if self.at(&TokenKind::RParen) {
+                            break;
+                        }
+                    }
+                }
+                self.expect(&TokenKind::RParen, "')'")?;
+                let ret = if self.eat(&TokenKind::Arrow) {
+                    self.parse_single_type()?
+                } else {
+                    TypeExpr {
+                        name: "any".to_string(),
+                        args: Vec::new(),
+                        nullable: false,
+                        union: Vec::new(),
+                        span: sp.clone(),
+                    }
+                };
+                args.push(ret);
+                args.extend(params);
+            }
+            let nullable = !self.pending_gt && self.eat(&TokenKind::Question);
+            return Ok(TypeExpr {
+                name: "fn".to_string(),
+                args,
+                nullable,
+                union: Vec::new(),
+                span: sp,
+            });
+        }
         let (name, span) = match self.kind().clone() {
             TokenKind::Kw(Keyword::Null) => {
                 let sp = self.span();
@@ -3975,6 +4072,7 @@ impl Parser {
                                 pending_gt: false,
                                 html_tmp_id: self.html_tmp_id,
                                 allow_range: true,
+                                strict_types: false,
                             };
                             match sub.parse_expr() {
                                 Ok(e) if sub.at(&TokenKind::Eof) => {
@@ -4058,6 +4156,7 @@ impl Parser {
             pending_gt: false,
             html_tmp_id: self.html_tmp_id,
             allow_range: true,
+            strict_types: false,
         };
         let expr = sub.parse_expr().map_err(|d| {
             err_at(
@@ -4433,7 +4532,12 @@ fn join(a: Span, b: Span) -> Span {
     }
 }
 
-fn finalize_program(mut stmts: Vec<Stmt>, saw_yield: bool, saw_bigint_lit: bool) -> Program {
+fn finalize_program(
+    mut stmts: Vec<Stmt>,
+    saw_yield: bool,
+    saw_bigint_lit: bool,
+    strict_types: bool,
+) -> Program {
     if saw_yield {
         stmts.insert(
             0,
@@ -4456,7 +4560,10 @@ fn finalize_program(mut stmts: Vec<Stmt>, saw_yield: bool, saw_bigint_lit: bool)
             },
         );
     }
-    Program { stmts }
+    Program {
+        stmts,
+        strict_types,
+    }
 }
 
 /// Byte threshold above which `parse_file` / `parse_file_recovering` stream
@@ -4476,6 +4583,7 @@ pub fn parse_file(src: &str, file: Arc<str>) -> SpidResult<Program> {
     let mut seen_non_import = false;
     let mut saw_yield = false;
     let mut saw_bigint_lit = false;
+    let mut strict_types = false;
     let mut html_tmp_id = 0usize;
     loop {
         let (toks, done) =
@@ -4495,16 +4603,23 @@ pub fn parse_file(src: &str, file: Arc<str>) -> SpidResult<Program> {
             pending_gt: false,
             html_tmp_id,
             allow_range: true,
+            strict_types,
         };
         p.parse_program_into(&mut stmts, &mut seen_non_import)?;
         saw_yield |= p.saw_yield;
         saw_bigint_lit |= p.saw_bigint_lit;
+        strict_types |= p.strict_types;
         html_tmp_id = p.html_tmp_id;
         if done {
             break;
         }
     }
-    Ok(finalize_program(stmts, saw_yield, saw_bigint_lit))
+    Ok(finalize_program(
+        stmts,
+        saw_yield,
+        saw_bigint_lit,
+        strict_types,
+    ))
 }
 
 pub fn parse_file_recovering(
@@ -4514,7 +4629,13 @@ pub fn parse_file_recovering(
     if src.len() < CHUNKED_PARSE_MIN_BYTES {
         return match crate::lexer::Lexer::new(src, file).tokenize() {
             Ok(toks) => parse_recovering(toks),
-            Err(d) => (Program { stmts: Vec::new() }, vec![d]),
+            Err(d) => (
+                Program {
+                    stmts: Vec::new(),
+                    strict_types: false,
+                },
+                vec![d],
+            ),
         };
     }
     let mut lexer = crate::lexer::Lexer::new(src, file);
@@ -4523,6 +4644,7 @@ pub fn parse_file_recovering(
     let mut seen_non_import = false;
     let mut saw_yield = false;
     let mut saw_bigint_lit = false;
+    let mut strict_types = false;
     let mut html_tmp_id = 0usize;
     let mut diags: Vec<crate::diagnostics::Diagnostic> = Vec::new();
     loop {
@@ -4533,7 +4655,13 @@ pub fn parse_file_recovering(
                     if diags.len() < MAX_PARSE_DIAGS {
                         diags.push(d);
                     }
-                    return (Program { stmts: Vec::new() }, diags);
+                    return (
+                        Program {
+                            stmts: Vec::new(),
+                            strict_types: false,
+                        },
+                        diags,
+                    );
                 }
             };
         let mut p = Parser {
@@ -4551,12 +4679,14 @@ pub fn parse_file_recovering(
             pending_gt: false,
             html_tmp_id,
             allow_range: true,
+            strict_types,
         };
         match p.parse_program_into(&mut stmts, &mut seen_non_import) {
             Ok(()) => {
                 diags = p.diags;
                 saw_yield |= p.saw_yield;
                 saw_bigint_lit |= p.saw_bigint_lit;
+                strict_types |= p.strict_types;
                 html_tmp_id = p.html_tmp_id;
             }
             Err(d) => {
@@ -4564,14 +4694,23 @@ pub fn parse_file_recovering(
                 if diags.len() < MAX_PARSE_DIAGS {
                     diags.push(d);
                 }
-                return (Program { stmts: Vec::new() }, diags);
+                return (
+                    Program {
+                        stmts: Vec::new(),
+                        strict_types: false,
+                    },
+                    diags,
+                );
             }
         }
         if done || diags.len() >= MAX_PARSE_DIAGS {
             break;
         }
     }
-    (finalize_program(stmts, saw_yield, saw_bigint_lit), diags)
+    (
+        finalize_program(stmts, saw_yield, saw_bigint_lit, strict_types),
+        diags,
+    )
 }
 
 #[cfg(test)]
@@ -4868,5 +5007,19 @@ mod audit_fix_tests {
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn p3_t1_t2_t3_parse_callable_tuple_and_strict_directive() {
+        let src = r#"
+@strict
+public fn apply(f: fn(int, string) -> bool, pair: (int, string)) -> (bool, int) {
+    let (n, s) = pair;
+    return tuple(f(n, s), n);
+}
+"#;
+        let prog = parse_file(src, std::sync::Arc::from("p3_types.matrix")).expect("must parse");
+        assert!(prog.strict_types, "@strict directive must set strict_types");
+        assert_eq!(prog.stmts.len(), 1);
     }
 }

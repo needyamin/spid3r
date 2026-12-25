@@ -3182,7 +3182,7 @@ def render(
         <span>Spid<span class="accent">3</span>r</span>
         <span class="sub">Benchmarks</span>
       </a>
-      <span class="pill pill-brand" data-spid3r-version="v">v1.7.3</span>
+      <span class="pill pill-brand" data-spid3r-version="v">v1.7.4</span>
     </div>
     <nav class="topbar-center" aria-label="Top Navigation">
       <a href="doc.html" class="top-link">Developers</a>

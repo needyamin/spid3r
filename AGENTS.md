@@ -1,6 +1,6 @@
 # Spid3r — Strict Agent Rules & Language Scope Constitution
 
-Project: **Spid3r**, a general-purpose programming language (`.matrix` sources) with a Rust Stage-0 implementation (v1.7.3, LLVM 23.1.0 AOT backend) and a self-hosted compiler (`selfhost/`, `spid3r-self`).
+Project: **Spid3r**, a general-purpose programming language (`.matrix` sources) with a Rust Stage-0 implementation (v1.7.4, LLVM 23.1.0 AOT backend) and a self-hosted compiler (`selfhost/`, `spid3r-self`).
 Architecture decisions: `docs/selfhost/SELFHOST.md` (SH-1…SH-8). Removed non-language subsystems: `removed.txt`.
 
 ---
@@ -55,20 +55,22 @@ Spid3r provides official cross-compilation, runtime PAL hooks, `SEC-B` signing v
 5. **Zero-Dep Strict `W^X` Tier-1 x86-64 JIT (`jit-x86`):** `jit-x86 = []` in `Cargo.toml`, `src/vm/jit_x86_64.rs`, and `#[cfg(feature = "jit-x86")]` integration in `src/vm/{jit.rs,mod.rs}` & `src/native/llvm.rs` (`RW -> mprotect(RX)` only; `--sandbox` falls back to Tier-0).
 6. **Bytecode Self-Host Compiler Entry:** `selfhost/vm_main.matrix` (pure-Spid3r 9-module bytecode self-hosting compiler for YamOS Stage-3 fixed-point bootstrap).
 7. **Mandatory Gate on Edits to These Files:** Whenever any change in `spid3r` touches one of the files above, run `python tools/ci/check_unsafe_safety.py`, `cargo check --no-default-features --all-targets`, `cargo test --no-default-features --features jit-x86 --lib vm::jit_x86_64`, `cargo test --features native --test freestanding_cross`, and `cargo test --features native --test ffi` before completing the task.
+8. **YamOS 1.1 Phase 5 (YamTunnel) compiler contracts (NEVER REMOVE OR BREAK):** `src/lower/mod.rs` must never spill an `extern fn` callee into a temporary when a call argument needs lowering (the existing constructor exemption in the `Expr::Call` arm must be extended to externs; tracked in `bug.html` BUG-001 — YamOS `yamtunnel.matrix` currently hoists ternary arguments as a workaround). AOT `extern fn` marshalling and the `stdlib/yamos.matrix` runtime APIs listed in `.agents/rules/yamos-protected-surface.md` §3 (WireGuard/Docker/PVE/YamFilter PAL bridges, TLS 1.3 client/server, audit, JSON) must keep linking `yamtunnel.elf` with `spid3r build --target x86_64-unknown-yamos --sysroot build/sysroot --release`. `make verify-tunnel` (51/51) is the YamOS-side regression gate.
 
 ---
 
 ## 1. Current State
 
-- Core toolchain: Stage 0 (`src/`, Rust v1.7.3) + Stage 1/2/3 self-hosted compiler (`selfhost/`, `spid3r-self`, LLVM 23.1.0 AOT).
+- Core toolchain: Stage 0 (`src/`, Rust v1.7.4) + Stage 1/2/3 self-hosted compiler (`selfhost/`, `spid3r-self`, LLVM 23.1.0 AOT).
 - Phases 0–9 + 10.2 + 11.1–11.9 closed; `10.1` release workflow awaits owner `workflow_dispatch`/tag.
 - Post-Phase 11 work completed: generics (`DP-1`), WS/HTTP/tar fuzzing (`R12.2`), Tracks 1–6 speed parity, local `spid3r.ini` (`45/45` keys) + `spid3r-control.exe`, and removal of the 6 non-language subsystems listed in `removed.txt`.
 - Stale ledger rows in `docs/selfhost/SELFHOST.md` are never deleted (append-only ledger; add a correction note instead).
 - Never commit untracked build artifacts in `selfhost/` (`main_native.exe`, `llvm_min.exe`, `spid3r_main.o`).
+- **No extra root HTML files:** Do not create unrequested root HTML trackers (such as `master_plan.html` or stale `plan.html` files). Keep persistent rules and YamOS compatibility contracts in `AGENTS.md` and `.agents/rules/`.
 
-### 1.1 Active Owner-Approved Plan: Cross-Engine Performance & Tiered JIT (`plan.html`)
+### 1.1 Completed Performance & Tiered JIT Architecture Decisions
 
-The owner has approved executing the 5-phase performance & tiered JIT roadmap documented in `plan.html` (git-ignored local tracker; **preserve 100% of existing features, semantics, security boundaries, and compatibility**):
+The 5-phase performance & tiered JIT roadmap shipped in `v1.7.3` (its local `plan.html` tracker was deleted by the owner; **preserve 100% of existing features, semantics, security boundaries, and compatibility**):
 
 - **Pre-Approved Architecture & Surface Decisions (satisfies §0.2 #7, §0.3 #5, §3):**
   1. **Zero new Cargo dependencies & zero new `unsafe` files:** Use **LLVM 23 ORC v2 LLJIT** via ~25 thin `LLVMOrc*` C-API bindings inside existing audited `src/native/llvm.rs` (keeping the 14-file `unsafe` allowlist and `--no-default-features` / `wasm32` builds intact).
@@ -80,7 +82,7 @@ The owner has approved executing the 5-phase performance & tiered JIT roadmap do
      - **Phase 2 (Tree Oracle + VM Tier-0):** `TR-1..TR-3` (slot-indexed `InstanceData` + method IC, closures in `fast.rs`, flat arena `RExpr`) + `VM-1..VM-5` (`DecodedOp::Equal|NotEqual`, decode remaining fallbacks, consolidate 3 VM loops into 1 canonical Tier-0 loop, 2–4 entry PICs + `FeedbackVector`, 16-bit hotness counters). Target: `compute/equality` VM `< 3.0 ms`, cold start `≤ 8.5 ms`.
      - **Phase 3 (Tier-1 ORC v2 LLJIT MVP):** `LLVMOrc*` adapter in `src/native/llvm.rs`, `JIT-1` bytecode → LLVM IR lowering with checked overflow (`llvm.sadd/ssub/smul.with.overflow.i64`), exact `JitDeoptPoint` side-table recovery to `Vm::run_decoded_loop`, and GR-4 teeth proof.
      - **Phase 4 (Loop-OSR, Speculative Inlining & Full Release Gate):** `JIT-2` loop-OSR, monomorphic leaf method/closure inlining + `VecData.dense_i64`/`dense_f64` fast loads, full heavy verification (`gate.sh`, `difftest.sh` across `tree`/`vm`/`vm-jit`/`aot`, Stage 1/2/3 selfhost parity, 2-pass Phase-0 benchmarks) + mandatory doc sync (`doc.html`, `benchmark.html`, `README.md`, `SECURITY.md`).
-- **Progress Tracking:** Work one phase at a time, keep fast-loop checks during active coding and heavy gates at end-of-session (GR-3), and report updated phase checklist status after each completed step.
+- **Progress Tracking:** Work one phase at a time, keep fast-loop checks during active coding and leave heavy gates / `--release` rebuilds strictly on-demand when the owner asks (GR-3), and report updated phase checklist status after each completed step.
 
 ---
 
@@ -89,9 +91,9 @@ The owner has approved executing the 5-phase performance & tiered JIT roadmap do
 1. **No fake implementations, no fake results.** Only claim a step is done when its real verification gate has run and passed on this repository.
 2. **No speed claim without benchmark evidence.** Use `tools/bench/phase0_bench.py` (9 warmups / 21 repeats / 2 passes, MAD/median ≤ 5%, two-pass agreement ≤ 3%, startup-subtracted). Tiers: **A** no-regression floors (blocking), **B** measured targets (blocking), **C** stretch (advisory). Never promise numbers.
 3. **Engine contract & tiered verification cadence.** The tree interpreter is the semantic oracle (`docs/ENGINE_CONTRACT.md`), and the full engine contract (`tools/ci/gate.sh`, `tools/ci/difftest.sh` ALL MATCH, `cargo fmt --check`, `cargo clippy --all-targets --features native -- -D warnings`, and selfhost Stage 1/2 parity) must hold before final sign-off / commit / release.
-   - **Fast loop (during active coding / normal phases):** Run **targeted** checks only (`cargo fmt --check`, targeted `cargo test --features native --test <relevant>` / `--lib <filter>`, and item repros on `tree`/`vm`/`native`). Do **NOT** run slow heavy gates (`tools/ci/gate.sh`, `tools/ci/difftest.sh`, full `cargo test`, `--release` builds, or Stage 1/2 `selfhost_*_parity.sh`) after every normal step or phase.
-   - **Heavy gates (end of coding session — or critical changes only):** Run `tools/ci/gate.sh`, `tools/ci/difftest.sh`, full `cargo test --features native`, selfhost Stage 1/2 parity, and doc-claim checks **once after completing the coding session** (before commit/release). Mid-session heavy runs are allowed **only** for critical/high-risk changes (memory safety, GC, security, ABI, core runtime/compiler crash fixes) or when explicitly requested by the owner.
-   - **Honesty (GR-1):** Always report plainly which targeted checks ran now and which heavy gates are deferred until the end of coding. Never claim a deferred gate passed.
+   - **Fast loop (automatic during active coding):** Run fast **targeted** checks only (`cargo fmt --check`, targeted `cargo test --features native --test <relevant>` / `--lib <filter>`, debug `cargo check`/`cargo build`, targeted YamOS checks in §0.4 #7 when those files change, doc claim checks, and targeted item repros on `tree`/`vm`/`native`).
+   - **Heavy gates & `--release` rebuilds (STRICTLY ON-DEMAND — NEVER AUTO-RUN):** **NEVER** auto-execute heavy repo-wide CI gates (`tools/ci/gate.sh`, `tools/ci/difftest.sh`, full `cargo test`, Stage 1/2 `tools/selfhost/*_parity.sh`) or **`--release` binary rebuilds** (`cargo build --release` / updating `target/release`), whether mid-session or at the end of a coding session. Run them **ONLY** when the user/owner explicitly asks.
+   - **Mandatory alert & honesty (GR-1):** When finishing a task, always report plainly which targeted checks ran and end with a clear **note/alert** stating that heavy repo-wide CI gates and/or `target/release` rebuilds (and `git commit`/`git push`) were **not** auto-executed, so the owner can request them if desired. Never claim an unrun gate passed.
 4. **Frozen corpus (SH-4).** `selfhost/corpus/` (`136` programs, `137` files, pinned by `MANIFEST.sha256`) is what parity gates run against. Any change requires a ledger entry explaining why + `python tools/selfhost/corpus_manifest.py build && python tools/selfhost/corpus_manifest.py verify`.
 5. **Parity is measured against Stage 0 (Rust `spid3r`)**, never from memory. Any lexer/parser/semantic/lower/vm-emission change must be mirrored in `selfhost/*.matrix` (SH-3).
 6. **Teeth proof.** Every new parity harness or gate must be broken once, shown RED, restored, and recorded.
@@ -160,8 +162,8 @@ Stage 2  spid3r-self-2 = Stage 1 compiling selfhost/main.matrix (bit-identical f
 ## 7. Workflow & Git Rules
 
 1. Read relevant source and docs before editing.
-2. Mirror compiler/semantic changes in `selfhost/` (SH-3). During active coding, verify with fast targeted tests + `tree`/`vm`/`native` repros; defer slow Stage 1/2 `tools/selfhost/*_parity.sh` runs until the end of the coding session unless the change is critical or the owner asks.
-3. Run the heavy standing gates (`cargo clippy`, full `cargo test`, `tools/ci/gate.sh`, `tools/ci/difftest.sh`, selfhost Stage 1/2 parity, doc claim checks) **once after completing the coding session** (before commit/release), or immediately when landing a critical/high-risk bug fix. Always report deferred gates honestly.
+2. Mirror compiler/semantic changes in `selfhost/` (SH-3). During active coding, verify with fast targeted tests + `tree`/`vm`/`native` repros; **never** auto-run slow Stage 1/2 `tools/selfhost/*_parity.sh` scripts unless the owner explicitly asks.
+3. **Never auto-execute** heavy repo-wide CI gates (`tools/ci/gate.sh`, `tools/ci/difftest.sh`, full `cargo test`, Stage 1/2 selfhost parity) or `--release` binary rebuilds (`cargo build --release` / `target/release`). Only run them when the owner explicitly asks; otherwise always include a clear note/alert listing what was not run (and whether `target/release` is out of date relative to debug builds).
 4. **Never commit, push, force-push, or rewrite history without the owner explicitly asking.** Always ask before committing.
 5. **Mimosa hook quirk (`.mimosa/`):** If `git commit` is blocked because a staged filename appears in the command text, stage by parent directory (`git add <dir>/`) and commit without naming the file.
 

@@ -348,6 +348,16 @@ pub fn find_spkm_cli() -> Option<PathBuf> {
     find_sibling_file(names).or_else(|| find_on_path(names))
 }
 
+/// Locate the installed `spid3r-self` compiler binary (sibling first, then PATH).
+pub fn find_selfhost_cli() -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) {
+        &["spid3r-self.exe", "spid3r-self"]
+    } else {
+        &["spid3r-self"]
+    };
+    find_sibling_file(names).or_else(|| find_on_path(names))
+}
+
 /// Locate the installed `spkm-gui` launcher binary (sibling first, then PATH).
 pub fn find_spkm_gui_binary() -> Option<PathBuf> {
     let names: &[&str] = if cfg!(windows) {
@@ -396,7 +406,7 @@ fn find_spkm_gui_html() -> Option<PathBuf> {
     None
 }
 
-fn find_control_exe() -> Option<PathBuf> {
+pub(crate) fn find_control_exe() -> Option<PathBuf> {
     if let Ok(me) = std::env::current_exe() {
         let stem = me
             .file_stem()

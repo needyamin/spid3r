@@ -57,7 +57,7 @@ public fn is_constructor_name(name) {
     "singly_linked_list", "doubly_linked_list", "map", "module_namespace",
     "set", "tuple", "binary_tree", "bst", "heap", "priority_queue", "graph",
     "hash_table", "trie", "matrix", "matrix_from_list", "vector", "bytes",
-    "ring_buffer", "bag", "ref", "channel", "mutex", "some", "none", "ok", "err"];
+    "ring_buffer", "bag", "ref", "weak_map", "fixed_array", "channel", "mutex", "atomic_int", "some", "none", "ok", "err"];
     for c in cons {
         if c == name {
             return true;

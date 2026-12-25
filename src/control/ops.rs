@@ -18,6 +18,21 @@ use std::sync::Once;
 
 static INSTALL_TZ_VALIDATOR: Once = Once::new();
 
+/// True when the host environment provides a graphical display session.
+/// On Linux/BSDs, requires `DISPLAY` or `WAYLAND_DISPLAY` so headless
+/// servers (SSH, containers, Ubuntu Server) fail cleanly before GTK init.
+pub fn has_graphical_display() -> bool {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        true
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    }
+}
+
 /// Dispatch one control operation. `params` is a flat JSON object string.
 pub fn dispatch(op: &str, params: &str) -> Result<String, String> {
     INSTALL_TZ_VALIDATOR.call_once(|| {
@@ -27,6 +42,7 @@ pub fn dispatch(op: &str, params: &str) -> Result<String, String> {
         "status" => op_status(params),
         "safety_overview" => op_safety_overview(),
         "safety_restrict_all" => op_safety_restrict_all(),
+        "safety_allow_all" => op_safety_allow_all(),
         "ini_info" => op_ini_info(),
         "ini_init" => op_ini_init(params),
         "config_list" => op_config_list(),
@@ -38,6 +54,7 @@ pub fn dispatch(op: &str, params: &str) -> Result<String, String> {
         "config_validate" => op_config_validate(),
         "logs_tail" => op_logs_tail(params),
         "logs_clear" => op_logs_clear(params),
+        "logs_rotate" => op_logs_rotate(),
         "lang_info" => super::lang::op_lang_info(),
         "lang_exec" => super::lang::op_lang_exec(params),
         "lang_terminal" => super::lang::op_lang_terminal(params),
@@ -135,16 +152,26 @@ fn safety_rows() -> Vec<String> {
 }
 
 fn op_safety_overview() -> Result<String, String> {
+    let cfg = config::snapshot();
     let rows = safety_rows();
     let open = rows
         .iter()
         .filter(|r| r.split('|').nth(1) == Some("open"))
         .count();
+    let basedir = cfg.get("security.basedir").unwrap_or("");
+    let disable_natives = cfg.get("security.disable_natives").unwrap_or("");
+    let advisories: Vec<String> = config::security_advisories(&cfg)
+        .into_iter()
+        .map(|a| crate::runtime_info::redact_diagnostic(&a))
+        .collect();
     Ok(format!(
-        "{{\"open\":\"{}\",\"total\":\"{}\",\"items\":{}}}",
+        "{{\"open\":\"{}\",\"total\":\"{}\",\"items\":{},\"basedir\":{},\"disable_natives\":{},\"advisories\":{}}}",
         open,
         rows.len(),
         jstr(&rows.join("\n")),
+        jstr(basedir),
+        jstr(disable_natives),
+        jstr(&advisories.join("\n")),
     ))
 }
 
@@ -168,6 +195,31 @@ fn op_safety_restrict_all() -> Result<String, String> {
         jstr(&path.display().to_string()),
         jstr(&format!(
             "Restricted all {} capabilities — saved to {}",
+            SAFETY_KEYS.len(),
+            path.display()
+        )),
+    ))
+}
+
+/// Allow all safety switches in a single atomic load/save pass.
+fn op_safety_allow_all() -> Result<String, String> {
+    let bootstrapped = ensure_writable_ini()?;
+    let mut updates: Vec<(&'static str, &'static str)> = Vec::with_capacity(SAFETY_KEYS.len());
+    for k in SAFETY_KEYS {
+        let val = if k.danger_when_open { "true" } else { "false" };
+        updates.push((k.dotted, val));
+    }
+    let path = config::update_ini_keys(Some(&bootstrapped), &updates)?;
+    crate::logging::record_audit(
+        "safety_allow_all",
+        &format!("allowed {} capabilities", SAFETY_KEYS.len()),
+    );
+    Ok(format!(
+        "{{\"count\":\"{}\",\"path\":{},\"message\":{}}}",
+        SAFETY_KEYS.len(),
+        jstr(&path.display().to_string()),
+        jstr(&format!(
+            "Allowed all {} capabilities — saved to {}",
             SAFETY_KEYS.len(),
             path.display()
         )),
@@ -376,27 +428,60 @@ fn op_status(_params: &str) -> Result<String, String> {
         .iter()
         .map(|error| crate::runtime_info::redact_diagnostic(error))
         .collect::<Vec<_>>();
+    let mut advisories = config::security_advisories(&cfg);
+    advisories.extend(config::suspicious_key_warnings(&cfg));
+    advisories.extend(cfg.project_warnings.iter().cloned());
+    let advisories = advisories
+        .iter()
+        .map(|a| crate::runtime_info::redact_diagnostic(a))
+        .collect::<Vec<_>>();
     let ini_display = ini_active
         .as_deref()
         .or_else(|| config::pin_target(&cfg))
         .map(|p| p.display().to_string())
         .unwrap_or_default();
+    let project_ini_path = cfg
+        .project_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
     let ini_exists = ini_active.as_ref().is_some_and(|p| p.is_file());
     let spkm_cli = super::lang::find_spkm_cli();
     let spkm_gui_avail = super::lang::spkm_gui_available();
+    let env_name = cfg.get("spid3r.env").unwrap_or("default");
+    let engine_name = cfg.get("spid3r.engine").unwrap_or("vm");
+    let jit_mode = cfg.get("jit.enabled").unwrap_or("auto");
+    let log_path = crate::logging::path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let log_enabled = crate::logging::enabled();
+    let toolchain_exe = super::lang::toolchain_exe().display().to_string();
+    let selfhost_found = super::lang::find_selfhost_cli().is_some();
+    let os_arch = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     Ok(format!(
         "{{\"version\":{},\"language\":{},\
-         \"env\":{},\
-         \"ini_path\":{},\"ini_exists\":{},\"ini_valid\":{},\"ini_errors\":{},\
-         \"state_dir\":{},\"spkm_found\":{},\"spkm_path\":{},\"spkm_gui_found\":{}}}",
+         \"env\":{},\"engine\":{},\"jit\":{},\
+         \"ini_path\":{},\"project_ini_path\":{},\"ini_exists\":{},\"ini_valid\":{},\"ini_errors\":{},\"advisories\":{},\
+         \"state_dir\":{},\"log_path\":{},\"log_enabled\":{},\
+         \"toolchain_exe\":{},\"selfhost_found\":{},\"os_arch\":{},\
+         \"spkm_found\":{},\"spkm_path\":{},\"spkm_gui_found\":{}}}",
         jstr(crate::VERSION),
         jstr(crate::LANGUAGE_VERSION),
-        jstr(&config::get("spid3r.env").unwrap_or_else(|| "default".into())),
+        jstr(env_name),
+        jstr(engine_name),
+        jstr(jit_mode),
         jstr(&ini_display),
+        jstr(&project_ini_path),
         jstr(if ini_exists { "true" } else { "false" }),
         jstr(if errors.is_empty() { "true" } else { "false" }),
         jstr(&errors.join("\n")),
+        jstr(&advisories.join("\n")),
         jstr(&config::state_dir().display().to_string()),
+        jstr(&log_path),
+        jstr(if log_enabled { "true" } else { "false" }),
+        jstr(&toolchain_exe),
+        jstr(if selfhost_found { "true" } else { "false" }),
+        jstr(&os_arch),
         jstr(if spkm_cli.is_some() { "true" } else { "false" }),
         jstr(
             &spkm_cli
@@ -413,11 +498,19 @@ fn op_ini_info() -> Result<String, String> {
         .iter()
         .map(|p| p.display().to_string())
         .collect();
-    let active = config::load().path;
+    let cfg = config::load();
+    let active = cfg.path;
+    let project_active = cfg.project_path;
     Ok(format!(
-        "{{\"active\":{},\"candidates\":{}}}",
+        "{{\"active\":{},\"project_active\":{},\"candidates\":{}}}",
         jstr(
             &active
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        ),
+        jstr(
+            &project_active
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default()
@@ -428,6 +521,17 @@ fn op_ini_info() -> Result<String, String> {
 
 fn op_ini_init(params: &str) -> Result<String, String> {
     let force = field(params, "force").as_deref() == Some("true");
+    let project = field(params, "project").as_deref() == Some("true");
+    if project {
+        let path = config::write_project_ini(None, force)?;
+        config::reload();
+        crate::logging::record_audit("ini_init_project", &path.display().to_string());
+        return Ok(format!(
+            "{{\"written\":\"true\",\"path\":{},\"message\":{}}}",
+            jstr(&path.display().to_string()),
+            jstr(&format!("project ini written: {}", path.display())),
+        ));
+    }
     let current = config::snapshot();
     if config::pin_failed(&current) {
         eprintln!(
@@ -496,6 +600,7 @@ fn op_config_list() -> Result<String, String> {
         };
         let kind_name = canonical_kind_name(k.kind);
         let env_ov = cfg.env_overridden.contains(&dotted);
+        let proj_ov = cfg.project_overridden.contains(&dotted);
         let scope = config_scope_for_key(&dotted);
         rows.push(format!(
             "{}|{}|{}|{}|{}|{}|{}|{}",
@@ -508,8 +613,10 @@ fn op_config_list() -> Result<String, String> {
             reload,
             if k.frozen { "true" } else { "false" },
         ));
+        let min_s = k.min.map(|v| v.to_string()).unwrap_or_default();
+        let max_s = k.max.map(|v| v.to_string()).unwrap_or_default();
         items.push(format!(
-            "{{\"key\":{},\"kind\":{},\"value\":{},\"default\":{},\"desc\":{},\"options\":{},\"reload\":{},\"frozen\":{},\"env_overridden\":{},\"scope\":{}}}",
+            "{{\"key\":{},\"kind\":{},\"value\":{},\"default\":{},\"desc\":{},\"options\":{},\"reload\":{},\"frozen\":{},\"env_overridden\":{},\"project_overridden\":{},\"scope\":{},\"min\":{},\"max\":{}}}",
             jstr(&dotted),
             jstr(kind_name),
             jstr(&value),
@@ -519,7 +626,10 @@ fn op_config_list() -> Result<String, String> {
             jstr(reload),
             if k.frozen { "true" } else { "false" },
             if env_ov { "true" } else { "false" },
+            if proj_ov { "true" } else { "false" },
             jstr(scope),
+            jstr(&min_s),
+            jstr(&max_s),
         ));
     }
     Ok(format!(
@@ -653,17 +763,25 @@ fn op_config_reset(params: &str) -> Result<String, String> {
 }
 
 fn op_config_validate() -> Result<String, String> {
-    let cfg = config::snapshot();
+    let cfg = config::load();
     let mut errors = config::validate(&cfg);
     errors.extend(config::pin_problems(&cfg));
     let errors = errors
         .iter()
         .map(|error| crate::runtime_info::redact_diagnostic(error))
         .collect::<Vec<_>>();
+    let mut advisories = config::security_advisories(&cfg);
+    advisories.extend(config::suspicious_key_warnings(&cfg));
+    advisories.extend(cfg.project_warnings.iter().cloned());
+    let advisories = advisories
+        .iter()
+        .map(|a| crate::runtime_info::redact_diagnostic(a))
+        .collect::<Vec<_>>();
     Ok(format!(
-        "{{\"valid\":\"{}\",\"errors\":{}}}",
+        "{{\"valid\":\"{}\",\"errors\":{},\"advisories\":{}}}",
         if errors.is_empty() { "true" } else { "false" },
         jstr(&errors.join("\n")),
+        jstr(&advisories.join("\n")),
     ))
 }
 
@@ -724,36 +842,75 @@ fn op_logs_tail(params: &str) -> Result<String, String> {
         .unwrap_or(50)
         .clamp(1, 1000);
     let source = field(params, "source").unwrap_or_else(|| "main".to_string());
+    let main_path = crate::logging::path();
+    let rotated_path = main_path.as_ref().map(|p| p.with_extension("log.1"));
+    let rotated_exists = rotated_path.as_ref().is_some_and(|p| p.is_file());
+    let logging_enabled = crate::logging::enabled();
     let err_path = crate::logging::error_path();
     let err_path_str = err_path
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    let path = if source == "errors" {
-        err_path
-    } else {
-        crate::logging::path()
+    let path = match source.as_str() {
+        "errors" => err_path,
+        "rotated" => rotated_path,
+        _ => main_path,
     };
     let Some(path) = path else {
         return Ok(format!(
-            "{{\"source\":{},\"path\":\"\",\"error_log_path\":{},\"text\":\"\"}}",
+            "{{\"source\":{},\"path\":\"\",\"error_log_path\":{},\"text\":\"\",\"total_lines\":\"0\",\"size_bytes\":\"0\",\"logging_enabled\":\"{}\",\"rotated_exists\":\"{}\"}}",
             jstr(&source),
             jstr(&err_path_str),
+            logging_enabled,
+            rotated_exists,
         ));
     };
+    let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     let mut text = String::new();
     if let Ok(mut f) = std::fs::File::open(&path) {
         let _ = f.read_to_string(&mut text);
     }
     let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(n);
+    let total_lines = lines.len();
+    let start = total_lines.saturating_sub(n);
     Ok(format!(
-        "{{\"source\":{},\"path\":{},\"error_log_path\":{},\"text\":{}}}",
+        "{{\"source\":{},\"path\":{},\"error_log_path\":{},\"text\":{},\"total_lines\":\"{}\",\"size_bytes\":\"{}\",\"logging_enabled\":\"{}\",\"rotated_exists\":\"{}\"}}",
         jstr(&source),
         jstr(&path.display().to_string()),
         jstr(&err_path_str),
         jstr(&lines[start..].join("\n")),
+        total_lines,
+        size_bytes,
+        logging_enabled,
+        rotated_exists,
     ))
+}
+
+fn op_logs_rotate() -> Result<String, String> {
+    let Some(main_path) = crate::logging::path() else {
+        return Ok(
+            "{\"rotated\":\"false\",\"path\":\"\",\"message\":\"no active log file path configured\"}"
+                .to_string(),
+        );
+    };
+    if !main_path.is_file() {
+        return Ok(format!(
+            "{{\"rotated\":\"false\",\"path\":{},\"message\":{}}}",
+            jstr(&main_path.display().to_string()),
+            jstr("no active log file to rotate"),
+        ));
+    }
+    match crate::logging::rotate_now() {
+        Some(rotated) => {
+            crate::logging::record_audit("logs_rotate", &rotated.display().to_string());
+            Ok(format!(
+                "{{\"rotated\":\"true\",\"path\":{},\"message\":{}}}",
+                jstr(&rotated.display().to_string()),
+                jstr(&format!("rotated log to {}", rotated.display())),
+            ))
+        }
+        None => Err(format!("failed to rotate log file {}", main_path.display())),
+    }
 }
 
 fn op_logs_clear(params: &str) -> Result<String, String> {
@@ -828,6 +985,10 @@ pub fn render_ini_info_text(json: &str) -> String {
         out.push_str("no spid3r.ini found yet (defaults apply)\n");
     } else {
         out.push_str(&format!("active: {}\n", active));
+    }
+    let project_active = field(json, "project_active").unwrap_or_default();
+    if !project_active.is_empty() {
+        out.push_str(&format!("project overlay: {}\n", project_active));
     }
     out
 }

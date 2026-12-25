@@ -319,6 +319,7 @@ pub fn cmd_build(args: &[String]) -> Result<i32, Diagnostic> {
     let mut target: Option<String> = None;
     let mut target_cpu: Option<String> = None;
     let mut release = false;
+    let mut strict_types = false;
     let mut icon: Option<PathBuf> = None;
     let mut product_name: Option<String> = None;
     let mut version: Option<String> = None;
@@ -380,6 +381,7 @@ pub fn cmd_build(args: &[String]) -> Result<i32, Diagnostic> {
                 }
             }
             "--release" => release = true,
+            "--strict-types" => strict_types = true,
             // `extern fn` needs a library to resolve against. Repeatable, and a
             // bare name means `-l<name>` / `<name>.lib`.
             "--link-lib" => {
@@ -690,7 +692,11 @@ pub fn cmd_build(args: &[String]) -> Result<i32, Diagnostic> {
     }
 
     let program: Program = crate::parser::parse_file(&src, file_id.clone())?;
-    crate::semantic::check_file(&program, !kernel_profile, &file)?;
+    let ext = crate::semantic::Externals {
+        strict_types,
+        ..Default::default()
+    };
+    crate::semantic::check_file_with(&program, !kernel_profile, &file, &ext)?;
 
     let mut gui_natives = has_gui_natives(&program);
     if gui_natives && !allow_gui {

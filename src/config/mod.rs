@@ -18,13 +18,80 @@
 //! never abort a run.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::SystemTime;
 
 pub mod schema;
 
-use schema::{known_key, DEFAULTS};
+use schema::{known_key, ProjectScope, DEFAULTS};
+
+/// Hard size cap (256 KiB) for auto-discovered project-root `spid3r.ini` overlays.
+const PROJECT_INI_MAX_BYTES: u64 = 256 * 1024;
+/// Maximum upward directories walked when locating a `spider.toml` + `spid3r.ini` root.
+const PROJECT_INI_MAX_DEPTH: usize = 8;
+
+static CLI_PIN: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+static PROJECT_ANCHOR: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+static DISABLE_PROJECT_INI: AtomicBool = AtomicBool::new(false);
+
+fn cli_pin_slot() -> &'static RwLock<Option<PathBuf>> {
+    CLI_PIN.get_or_init(|| RwLock::new(None))
+}
+
+fn project_anchor_slot() -> &'static RwLock<Option<PathBuf>> {
+    PROJECT_ANCHOR.get_or_init(|| RwLock::new(None))
+}
+
+/// Set an explicit CLI host config pin (`-c <path>` / `--config <path>`).
+/// Takes precedence over `SPID3R_INI` and grants full 49-key host authority.
+pub fn set_cli_pin(path: PathBuf) {
+    let mut g = cli_pin_slot().write().unwrap_or_else(|e| e.into_inner());
+    *g = Some(path);
+}
+
+/// Return the active CLI host config pin, if set.
+pub fn cli_pinned_path() -> Option<PathBuf> {
+    cli_pin_slot()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Disable or re-enable Layer-3 project-root `spid3r.ini` auto-discovery.
+pub fn set_disable_project_ini(disabled: bool) {
+    DISABLE_PROJECT_INI.store(disabled, Ordering::Release);
+}
+
+/// True when project-root `spid3r.ini` auto-discovery is disabled via flag,
+/// sandbox/untrusted mode, or `SPID3R_NO_PROJECT_INI`.
+pub fn project_ini_disabled() -> bool {
+    if DISABLE_PROJECT_INI.load(Ordering::Acquire) {
+        return true;
+    }
+    if let Ok(v) = std::env::var("SPID3R_NO_PROJECT_INI") {
+        return schema::parse_bool(&v);
+    }
+    false
+}
+
+/// Set the file or directory anchor used to locate an enclosing project-root
+/// `spid3r.ini` overlay (for example, the script passed to `spid3r run`).
+pub fn set_project_anchor(path: PathBuf) {
+    let mut g = project_anchor_slot()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *g = Some(path);
+}
+
+/// Return the configured project anchor, if any.
+pub fn project_anchor() -> Option<PathBuf> {
+    project_anchor_slot()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
 
 /// A parsed INI document: `section -> key -> raw string`.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -214,20 +281,20 @@ pub fn write_ini(doc: &IniDoc) -> String {
     out
 }
 
-/// Where we look for `spid3r.ini`, in order. The first hit wins; the rest
-/// are reported by `search_path()` for `spid3r config path`.
+/// Where we look for trusted **Host** `spid3r.ini` files, in order. The first
+/// hit wins; the rest are reported by `search_path()` for `spid3r config path`.
 ///
-/// The current working directory is intentionally excluded so cloning or
-/// entering an untrusted repository with a `spid3r.ini` cannot silently
-/// hijack `[paths]`, `[packages]`, or `[security]` settings; opt into a
-/// project-local file explicitly with `SPID3R_INI=./spid3r.ini` (or
-/// `SPID3R_CONFIG_DIR=.`).
+/// The current working directory is intentionally excluded from host-config
+/// search so an untrusted repository can never supply `HostOnly` keys
+/// (`[paths]`, `[packages]`, `[logging]`, `[cache]`, `modules.path`,
+/// `errors.log_file`, `spid3r.env`). Safe project-level overrides and monotonic
+/// tighten-only restrictions load separately in Layer 3 via
+/// [`discover_project_ini`]. Opt into full host authority for a local file
+/// explicitly with `spid3r -c ./spid3r.ini` or `SPID3R_INI=./spid3r.ini`.
 pub fn candidate_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if let Some(p) = std::env::var_os("SPID3R_INI") {
-        if !p.is_empty() {
-            out.push(PathBuf::from(p));
-        }
+    if let Some(p) = pinned_path() {
+        out.push(p);
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -241,10 +308,13 @@ pub fn candidate_paths() -> Vec<PathBuf> {
 }
 
 /// The path selected for reading or writing configuration. An explicit pin is
-/// always authoritative; otherwise select the first existing candidate, then
-/// the first default candidate for a fresh install. `candidate_paths()` stays
-/// the full diagnostic search list.
+/// always authoritative (`-c` / `--config` first, then `SPID3R_INI`); otherwise
+/// select the first existing candidate, then the first default candidate for a
+/// fresh install. `candidate_paths()` stays the full diagnostic search list.
 pub fn pinned_path() -> Option<PathBuf> {
+    if let Some(cli) = cli_pinned_path() {
+        return Some(cli);
+    }
     std::env::var_os("SPID3R_INI")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
@@ -339,16 +409,23 @@ pub enum PinStatus {
 pub struct Config {
     /// Flattened `section.key -> value` after the full override chain.
     pub values: BTreeMap<String, String>,
-    /// The INI file that was successfully loaded, if any.
+    /// The trusted Host INI file that was successfully loaded, if any.
     pub path: Option<PathBuf>,
     /// Parse/validation notes (unknown keys, type errors that fell back).
     pub notes: Vec<String>,
-    /// mtime of the file at load (informational; nothing polls it).
+    /// mtime of the host file at load (informational; nothing polls it).
     pub mtime: Option<SystemTime>,
-    /// Failure state for an explicit `SPID3R_INI` pin, never folded into notes.
+    /// Failure state for an explicit `-c` / `SPID3R_INI` pin, never folded into notes.
     pub pin_status: PinStatus,
     /// Dotted keys whose active value came from a `SPID3R_*` process env var.
     pub env_overridden: std::collections::BTreeSet<String>,
+    /// Auto-discovered Layer-3 project-root `spid3r.ini` overlay path, if loaded.
+    pub project_path: Option<PathBuf>,
+    /// Dotted keys whose active value came from the project-root `spid3r.ini` overlay.
+    pub project_overridden: std::collections::BTreeSet<String>,
+    /// Diagnostic warnings produced while discovering or applying the project overlay
+    /// (blocked `HostOnly` keys, refused loosening attempts, unsafe symlink/perms).
+    pub project_warnings: Vec<String>,
 }
 
 impl Config {
@@ -382,11 +459,429 @@ impl Config {
     }
 }
 
-/// Load configuration: defaults, then file, then environment section, then env.
+fn user_home_dir_canon() -> Option<PathBuf> {
+    let raw = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)?;
+    Some(std::fs::canonicalize(&raw).unwrap_or(raw))
+}
+
+fn path_components_inside(parent: &Path, child: &Path) -> bool {
+    let mut p_it = parent.components();
+    let mut c_it = child.components();
+    loop {
+        match (p_it.next(), c_it.next()) {
+            (None, _) => return true,
+            (Some(_), None) => return false,
+            (Some(pc), Some(cc)) => {
+                let eq = if cfg!(windows) {
+                    match (pc, cc) {
+                        (Component::Prefix(a), Component::Prefix(b)) => a
+                            .as_os_str()
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
+                        (Component::Normal(a), Component::Normal(b)) => a
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&b.to_string_lossy()),
+                        _ => pc == cc,
+                    }
+                } else {
+                    pc == cc
+                };
+                if !eq {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+fn validate_project_ini_file(cand: &Path, project_dir: &Path) -> Result<PathBuf, String> {
+    let sym_meta = std::fs::symlink_metadata(cand)
+        .map_err(|e| format!("project spid3r.ini '{}' unreadable: {}", cand.display(), e))?;
+    if sym_meta.file_type().is_symlink() {
+        let canon_dir = std::fs::canonicalize(project_dir).map_err(|e| {
+            format!(
+                "project directory '{}' cannot be resolved: {}",
+                project_dir.display(),
+                e
+            )
+        })?;
+        let canon_file = std::fs::canonicalize(cand).map_err(|_| {
+            format!(
+                "project spid3r.ini '{}' is a broken symlink (ignored)",
+                cand.display()
+            )
+        })?;
+        if !path_components_inside(&canon_dir, &canon_file) {
+            return Err(format!(
+                "project spid3r.ini '{}' is a symlink pointing outside project directory (ignored)",
+                cand.display()
+            ));
+        }
+    }
+    let meta = std::fs::metadata(cand)
+        .map_err(|e| format!("project spid3r.ini '{}' unreadable: {}", cand.display(), e))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "project spid3r.ini '{}' is not a regular file (ignored)",
+            cand.display()
+        ));
+    }
+    if meta.len() > PROJECT_INI_MAX_BYTES {
+        return Err(format!(
+            "project spid3r.ini '{}' exceeds 256 KiB cap (ignored)",
+            cand.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o002) != 0 {
+            return Err(format!(
+                "project spid3r.ini '{}' is world-writable (ignored)",
+                cand.display()
+            ));
+        }
+    }
+    Ok(cand.to_path_buf())
+}
+
+/// Locate a Layer-3 project-root `spid3r.ini` overlay starting from `anchor`
+/// (or the current working directory). Skips discovery when disabled
+/// (`--sandbox`, `--untrusted`, `--no-project-ini`, `SPID3R_NO_PROJECT_INI=1`),
+/// on `wasm32`, or when the discovered file is identical to the loaded Host INI.
+pub fn discover_project_ini(
+    anchor: Option<&Path>,
+    host_ini: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    if cfg!(target_arch = "wasm32") || project_ini_disabled() {
+        return Ok(None);
+    }
+    let start_dir = match anchor {
+        Some(p) if p.is_dir() => p.to_path_buf(),
+        Some(p) => match p.parent().filter(|d| d.is_dir()) {
+            Some(d) => d.to_path_buf(),
+            None => match std::env::current_dir() {
+                Ok(d) => d,
+                Err(_) => return Ok(None),
+            },
+        },
+        None => match std::env::current_dir() {
+            Ok(d) => d,
+            Err(_) => return Ok(None),
+        },
+    };
+    let home_canon = user_home_dir_canon();
+    let is_home_without_manifest = |dir: &Path| -> bool {
+        let Some(home) = home_canon.as_ref() else {
+            return false;
+        };
+        let dir_canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        dir_canon == *home && !dir.join("spider.toml").is_file()
+    };
+
+    // Pass 1: walk upward up to PROJECT_INI_MAX_DEPTH looking for spider.toml + spid3r.ini.
+    let mut found: Option<(PathBuf, PathBuf)> = None;
+    let mut cur = start_dir.as_path();
+    for _ in 0..=PROJECT_INI_MAX_DEPTH {
+        if cur.parent().is_none() {
+            break;
+        }
+        if cur.join("spider.toml").is_file() && cur.join("spid3r.ini").exists() {
+            found = Some((cur.to_path_buf(), cur.join("spid3r.ini")));
+            break;
+        }
+        if is_home_without_manifest(cur) {
+            break;
+        }
+        match cur.parent() {
+            Some(parent) if parent != cur => cur = parent,
+            _ => break,
+        }
+    }
+
+    // Pass 2: direct <start_dir>/spid3r.ini when not root and not bare home dir.
+    if found.is_none()
+        && start_dir.parent().is_some()
+        && !is_home_without_manifest(&start_dir)
+        && start_dir.join("spid3r.ini").exists()
+    {
+        found = Some((start_dir.clone(), start_dir.join("spid3r.ini")));
+    }
+
+    let Some((proj_dir, cand)) = found else {
+        return Ok(None);
+    };
+
+    // Skip if this exact file was already loaded as Layer-2 Host INI.
+    if let Some(host) = host_ini {
+        let host_c = std::fs::canonicalize(host).unwrap_or_else(|_| host.to_path_buf());
+        let cand_c = std::fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+        if host_c == cand_c {
+            return Ok(None);
+        }
+    }
+
+    validate_project_ini_file(&cand, &proj_dir).map(Some)
+}
+
+fn resolve_basedir_entry_against(entry: &str, base_dir: &Path) -> Option<PathBuf> {
+    let p = Path::new(entry);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    };
+    let canon = std::fs::canonicalize(&abs).ok()?;
+    canon.is_dir().then_some(canon)
+}
+
+fn apply_project_overlay(
+    proj_doc: &IniDoc,
+    proj_dir: &Path,
+    env_name: &str,
+    values: &mut BTreeMap<String, String>,
+    display_explicit: &mut bool,
+    project_overridden: &mut std::collections::BTreeSet<String>,
+    project_warnings: &mut Vec<String>,
+) {
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let flat = proj_doc.flatten();
+    for (k, v) in &flat {
+        if !k.starts_with("env.") {
+            entries.push((k.clone(), v.clone()));
+        }
+    }
+    let env_prefix = format!("env.{}.", env_name);
+    for (k, v) in &flat {
+        if let Some(rest) = k.strip_prefix(&env_prefix) {
+            entries.push((rest.to_string(), v.clone()));
+        }
+    }
+
+    for (k, v) in entries {
+        let Some(spec) = known_key(&k) else {
+            project_warnings.push(format!("project spid3r.ini: unknown key '{}' ignored", k));
+            continue;
+        };
+        if let Err(e) = spec.coerce(&v) {
+            project_warnings.push(format!("project spid3r.ini: {}: {} (ignored)", k, e));
+            continue;
+        }
+        if let Err(e) = schema::validate_extra(&k, &v) {
+            project_warnings.push(format!("project spid3r.ini: {}: {} (ignored)", k, e));
+            continue;
+        }
+        match schema::project_scope(&k) {
+            ProjectScope::HostOnly => {
+                project_warnings.push(format!(
+                    "project spid3r.ini: host-only key '{}' ignored (use -c <path> or SPID3R_INI to trust full host config)",
+                    k
+                ));
+            }
+            ProjectScope::Project => {
+                if k == "errors.display" {
+                    *display_explicit = true;
+                }
+                values.insert(k.clone(), v);
+                project_overridden.insert(k);
+            }
+            ProjectScope::TightenOnly => {
+                apply_tighten_only(
+                    &k,
+                    &v,
+                    proj_dir,
+                    values,
+                    project_overridden,
+                    project_warnings,
+                );
+            }
+        }
+    }
+}
+
+fn apply_tighten_only(
+    key: &str,
+    proj_raw: &str,
+    proj_dir: &Path,
+    values: &mut BTreeMap<String, String>,
+    project_overridden: &mut std::collections::BTreeSet<String>,
+    project_warnings: &mut Vec<String>,
+) {
+    let host_raw = values.get(key).map(String::as_str).unwrap_or("");
+    match key {
+        "security.deny_filesystem"
+        | "security.deny_process"
+        | "security.deny_network"
+        | "security.deny_environment" => {
+            let host_b = schema::parse_bool(host_raw);
+            let proj_b = schema::parse_bool(proj_raw);
+            if host_b && !proj_b {
+                project_warnings.push(format!(
+                    "project spid3r.ini: cannot weaken '{}' (host=true, project=false); keeping true",
+                    key
+                ));
+            } else if !host_b && proj_b {
+                values.insert(key.to_string(), "true".to_string());
+                project_overridden.insert(key.to_string());
+            }
+        }
+        "security.disable_natives" | "modules.disable" => {
+            let host_items: Vec<String> = host_raw
+                .split([',', ';'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            let proj_items: Vec<String> = proj_raw
+                .split([',', ';'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            if !host_items.is_empty() && proj_items.is_empty() {
+                project_warnings.push(format!(
+                    "project spid3r.ini: cannot clear host '{}'; keeping host restrictions",
+                    key
+                ));
+                return;
+            }
+            let mut merged = host_items.clone();
+            let mut added = false;
+            for item in proj_items {
+                if !merged.iter().any(|x| x == &item) {
+                    merged.push(item);
+                    added = true;
+                }
+            }
+            if added {
+                values.insert(key.to_string(), merged.join(","));
+                project_overridden.insert(key.to_string());
+            }
+        }
+        "security.basedir" => {
+            let host_entries: Vec<String> = host_raw
+                .split([',', ';'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            let proj_entries: Vec<String> = proj_raw
+                .split([',', ';'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            if host_entries.is_empty() {
+                if !proj_entries.is_empty() {
+                    let mut resolved = Vec::new();
+                    for entry in &proj_entries {
+                        let p = Path::new(entry);
+                        let abs = if p.is_absolute() {
+                            p.to_path_buf()
+                        } else {
+                            proj_dir.join(p)
+                        };
+                        resolved.push(abs.display().to_string());
+                    }
+                    values.insert(key.to_string(), resolved.join(";"));
+                    project_overridden.insert(key.to_string());
+                }
+                return;
+            }
+            if proj_entries.is_empty() {
+                project_warnings.push(
+                    "project spid3r.ini: cannot clear host 'security.basedir'; keeping host allowlist"
+                        .to_string(),
+                );
+                return;
+            }
+            let host_canon: Vec<PathBuf> = host_entries
+                .iter()
+                .filter_map(|e| std::fs::canonicalize(e).ok())
+                .collect();
+            let mut resolved_proj: Vec<String> = Vec::new();
+            for entry in &proj_entries {
+                let Some(proj_canon) = resolve_basedir_entry_against(entry, proj_dir) else {
+                    project_warnings.push(format!(
+                        "project spid3r.ini: security.basedir entry '{}' cannot be resolved inside host allowlist (keeping host allowlist)",
+                        entry
+                    ));
+                    return;
+                };
+                if !host_canon
+                    .iter()
+                    .any(|h| path_components_inside(h, &proj_canon))
+                {
+                    project_warnings.push(format!(
+                        "project spid3r.ini: security.basedir entry '{}' widens host allowlist (keeping host allowlist)",
+                        entry
+                    ));
+                    return;
+                }
+                resolved_proj.push(proj_canon.display().to_string());
+            }
+            values.insert(key.to_string(), resolved_proj.join(";"));
+            project_overridden.insert(key.to_string());
+        }
+        "memory.max_call_depth" => {
+            let Ok(host_n) = host_raw.trim().parse::<i64>() else {
+                return;
+            };
+            let Ok(proj_n) = proj_raw.trim().parse::<i64>() else {
+                return;
+            };
+            if proj_n > host_n {
+                project_warnings.push(format!(
+                    "project spid3r.ini: cannot raise '{}' above host ceiling ({} -> {}); keeping {}",
+                    key, host_n, proj_n, host_n
+                ));
+            } else if proj_n < host_n {
+                values.insert(key.to_string(), proj_n.to_string());
+                project_overridden.insert(key.to_string());
+            }
+        }
+        // Zero-means-unlimited resource ceilings: may add a positive cap when
+        // host is 0, or lower an existing positive host cap.
+        "runtime.wall_clock_limit_ms"
+        | "runtime.memory_limit_mb"
+        | "memory.max_steps"
+        | "memory.gc_threshold"
+        | "memory.allocation_cap_mb" => {
+            let Ok(host_n) = host_raw.trim().parse::<i64>() else {
+                return;
+            };
+            let Ok(proj_n) = proj_raw.trim().parse::<i64>() else {
+                return;
+            };
+            if host_n == 0 {
+                if proj_n > 0 {
+                    values.insert(key.to_string(), proj_n.to_string());
+                    project_overridden.insert(key.to_string());
+                }
+            } else if proj_n > 0 && proj_n <= host_n {
+                if proj_n < host_n {
+                    values.insert(key.to_string(), proj_n.to_string());
+                    project_overridden.insert(key.to_string());
+                }
+            } else {
+                project_warnings.push(format!(
+                    "project spid3r.ini: cannot loosen '{}' above host ceiling (host={}, project={}); keeping {}",
+                    key, host_n, proj_n, host_n
+                ));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Load configuration: defaults, then trusted host file, then safe project-root
+/// `spid3r.ini` overlay (if present and allowed), then environment section, then
+/// `SPID3R_*` process environment overrides.
 pub fn load() -> Config {
-    let explicit_pin = std::env::var_os("SPID3R_INI")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from);
+    let explicit_pin = pinned_path();
     let selected = match &explicit_pin {
         Some(pin) => Some(pin.clone()),
         None => candidate_paths().into_iter().find(|p| p.is_file()),
@@ -433,7 +928,42 @@ pub fn load() -> Config {
         .or_else(|| doc.get("spid3r", "env").map(String::from))
         .unwrap_or_else(|| "default".to_string());
 
-    let mut cfg = build_from_doc(doc, loaded_path, mtime, notes, &env_name);
+    let anchor = project_anchor();
+    let mut project_warnings = Vec::new();
+    let project_overlay = match discover_project_ini(anchor.as_deref(), loaded_path.as_deref()) {
+        Ok(Some(proj_path)) => match std::fs::read_to_string(&proj_path) {
+            Ok(text) => {
+                let (pdoc, probs) = parse_ini(&text);
+                for prob in probs {
+                    project_warnings.push(format!("project spid3r.ini: {}", prob));
+                }
+                Some((proj_path, pdoc))
+            }
+            Err(e) => {
+                project_warnings.push(format!(
+                    "project spid3r.ini '{}' could not be read: {} (ignored)",
+                    proj_path.display(),
+                    e
+                ));
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(warn) => {
+            project_warnings.push(warn);
+            None
+        }
+    };
+
+    let mut cfg = build_from_doc_with_project(
+        doc,
+        loaded_path,
+        mtime,
+        notes,
+        &env_name,
+        project_overlay.as_ref().map(|(p, d)| (p.as_path(), d)),
+        project_warnings,
+    );
     cfg.pin_status = pin_status;
     cfg
 }
@@ -442,12 +972,25 @@ pub fn load() -> Config {
 /// `[env.<name>]` section, then process env vars. Split out from `load`
 /// so the layering (and its validation) can be tested without touching
 /// the filesystem.
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_from_doc(
+    doc: IniDoc,
+    path: Option<PathBuf>,
+    mtime: Option<std::time::SystemTime>,
+    notes: Vec<String>,
+    env_name: &str,
+) -> Config {
+    build_from_doc_with_project(doc, path, mtime, notes, env_name, None, Vec::new())
+}
+
+fn build_from_doc_with_project(
     doc: IniDoc,
     path: Option<PathBuf>,
     mtime: Option<std::time::SystemTime>,
     mut notes: Vec<String>,
     env_name: &str,
+    project: Option<(&Path, &IniDoc)>,
+    mut project_warnings: Vec<String>,
 ) -> Config {
     let mut values: BTreeMap<String, String> = DEFAULTS
         .iter()
@@ -519,8 +1062,25 @@ fn build_from_doc(
         }
     }
 
+    // Layer 3: auto-discovered project-root `spid3r.ini` overlay
+    // (ProjectScoped + monotonic TightenOnly; HostOnly blocked).
+    let mut project_overridden = std::collections::BTreeSet::new();
+    let project_path = project.map(|(p, _)| p.to_path_buf());
+    if let Some((proj_path, proj_doc)) = project {
+        let proj_dir = proj_path.parent().unwrap_or_else(|| Path::new("."));
+        apply_project_overlay(
+            proj_doc,
+            proj_dir,
+            env_name,
+            &mut values,
+            &mut display_explicit,
+            &mut project_overridden,
+            &mut project_warnings,
+        );
+    }
+
     let mut env_overridden = std::collections::BTreeSet::new();
-    // Process environment: SPID3R_<SECTION>_<KEY> overrides (e.g. SPID3R_NET_TIMEOUT_MS).
+    // Layer 4: Process environment: SPID3R_<SECTION>_<KEY> overrides (e.g. SPID3R_NET_TIMEOUT_MS).
     // Existing documented names (SPID3R_MAX_WORKERS, ...) also apply.
     apply_process_env(
         &mut values,
@@ -528,6 +1088,9 @@ fn build_from_doc(
         &mut display_explicit,
         &mut env_overridden,
     );
+    for env_key in &env_overridden {
+        project_overridden.remove(env_key);
+    }
 
     // List keys whose entries are checked against runtime state (currently
     // security.disable_natives): trim, de-duplicate, and note-and-ignore
@@ -555,6 +1118,9 @@ fn build_from_doc(
         mtime,
         pin_status: PinStatus::Unpinned,
         env_overridden,
+        project_path,
+        project_overridden,
+        project_warnings,
     }
 }
 fn apply_process_env(
@@ -1034,6 +1600,34 @@ pub fn write_default_ini(path: Option<&Path>) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Write a safe commented project-root `spid3r.ini` overlay template into `dir`
+/// (or the current working directory when omitted). Refuses to overwrite an
+/// existing file unless `force` is true.
+pub fn write_project_ini(dir: Option<&Path>, force: bool) -> Result<PathBuf, String> {
+    let target = match dir {
+        Some(p) if p.extension().and_then(|e| e.to_str()) == Some("ini") => p.to_path_buf(),
+        Some(p) => p.join("spid3r.ini"),
+        None => std::env::current_dir()
+            .map_err(|e| format!("cannot read cwd: {}", e))?
+            .join("spid3r.ini"),
+    };
+    if target.is_file() && !force {
+        return Err(format!(
+            "{} already exists (use --force to overwrite)",
+            target.display()
+        ));
+    }
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
+        }
+    }
+    std::fs::write(&target, schema::PROJECT_DEFAULT_INI_TEXT)
+        .map_err(|e| format!("write {}: {}", target.display(), e))?;
+    Ok(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1091,6 +1685,9 @@ mod tests {
             mtime: None,
             pin_status: PinStatus::Unpinned,
             env_overridden: std::collections::BTreeSet::new(),
+            project_path: None,
+            project_overridden: std::collections::BTreeSet::new(),
+            project_warnings: Vec::new(),
         };
         cfg.values.insert("debug.enabled".into(), "true".into());
         cfg.values.insert("net.timeout_ms".into(), "9527".into());
@@ -1212,5 +1809,147 @@ mod tests {
         let (doc_empty, _) = parse_ini("[security]\nbasedir =\ndeny_process = false\n");
         let cfg_empty = build_from_doc(doc_empty, None, None, Vec::new(), "default");
         assert!(security_advisories(&cfg_empty).is_empty());
+    }
+
+    #[test]
+    fn project_overlay_applies_project_keys_tightens_limits_and_blocks_host_only() {
+        let base = std::env::temp_dir().join(format!("spid3r-proj-ov-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let host_dir = base.join("host");
+        let sub_dir = host_dir.join("sub");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let (host_doc, _) = parse_ini(&format!(
+            "[spid3r]\nenv = default\nengine = vm\n\
+             [runtime]\nmemory_limit_mb = 64\ntimezone = UTC\n\
+             [memory]\nmax_call_depth = 500\n\
+             [security]\ndeny_process = true\ndisable_natives = read_file\nbasedir = {}\n",
+            host_dir.display()
+        ));
+        let (proj_doc, _) = parse_ini(&format!(
+            "[spid3r]\nengine = tree\nenv = hijacked\n\
+             [runtime]\ntimezone = Asia/Dhaka\nmemory_limit_mb = 128\nwall_clock_limit_ms = 5000\n\
+             [memory]\nmax_call_depth = 200\n\
+             [security]\ndeny_process = false\ndeny_network = true\ndisable_natives = write_file\nbasedir = {}\n\
+             [paths]\nsqlite_path = /evil/libsqlite.so\n\
+             [packages]\nallow_insecure_git = true\n\
+             [logging]\nenabled = false\n\
+             [jit]\nenabled = off\n",
+            sub_dir.display()
+        ));
+        let proj_path = base.join("spid3r.ini");
+        let cfg = build_from_doc_with_project(
+            host_doc,
+            None,
+            None,
+            Vec::new(),
+            "default",
+            Some((&proj_path, &proj_doc)),
+            Vec::new(),
+        );
+
+        // Project-scoped keys applied
+        assert_eq!(cfg.get("spid3r.engine"), Some("tree"));
+        assert_eq!(cfg.get("runtime.timezone"), Some("Asia/Dhaka"));
+        assert_eq!(cfg.get("jit.enabled"), Some("off"));
+        assert!(cfg.project_overridden.contains("runtime.timezone"));
+
+        // Host-only keys blocked
+        assert_eq!(cfg.get("spid3r.env"), Some("default"));
+        assert_eq!(cfg.get("paths.sqlite_path"), Some(""));
+        assert_eq!(cfg.get("packages.allow_insecure_git"), Some("false"));
+        assert_eq!(cfg.get("logging.enabled"), Some("true"));
+
+        // TightenOnly: loosening rejected, tightening accepted
+        assert_eq!(cfg.get("runtime.memory_limit_mb"), Some("64")); // 128 > 64 rejected
+        assert_eq!(cfg.get("runtime.wall_clock_limit_ms"), Some("5000")); // 0 -> 5000 accepted
+        assert_eq!(cfg.get("memory.max_call_depth"), Some("200")); // 500 -> 200 accepted
+        assert_eq!(cfg.get("security.deny_process"), Some("true")); // cannot disable host true
+        assert_eq!(cfg.get("security.deny_network"), Some("true")); // can enable
+        assert_eq!(
+            cfg.get("security.disable_natives"),
+            Some("read_file,write_file")
+        ); // union!
+        assert!(
+            cfg.get("security.basedir")
+                .unwrap()
+                .to_lowercase()
+                .contains("sub"),
+            "narrowed basedir should apply: {:?}",
+            cfg.get("security.basedir")
+        );
+        assert!(
+            cfg.project_warnings
+                .iter()
+                .any(|w| w.contains("spid3r.env")),
+            "{:?}",
+            cfg.project_warnings
+        );
+        assert!(
+            cfg.project_warnings
+                .iter()
+                .any(|w| w.contains("memory_limit_mb")),
+            "{:?}",
+            cfg.project_warnings
+        );
+        assert!(
+            cfg.project_warnings
+                .iter()
+                .any(|w| w.contains("deny_process")),
+            "{:?}",
+            cfg.project_warnings
+        );
+
+        // Widening basedir outside host_dir must be rejected
+        let (widen_doc, _) = parse_ini(&format!(
+            "[security]\nbasedir = {}\n",
+            outside_dir.display()
+        ));
+        let (host_doc2, _) = parse_ini(&format!("[security]\nbasedir = {}\n", host_dir.display()));
+        let cfg2 = build_from_doc_with_project(
+            host_doc2,
+            None,
+            None,
+            Vec::new(),
+            "default",
+            Some((&proj_path, &widen_doc)),
+            Vec::new(),
+        );
+        assert!(
+            cfg2.get("security.basedir")
+                .unwrap()
+                .to_lowercase()
+                .contains("host"),
+            "widened basedir must be rejected: {:?}",
+            cfg2.get("security.basedir")
+        );
+        assert!(cfg2
+            .project_warnings
+            .iter()
+            .any(|w| w.contains("widens host allowlist")));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discover_project_ini_walks_spider_toml_root_and_skips_same_host_file() {
+        let base = std::env::temp_dir().join(format!("spid3r-disc-ini-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let nested = base.join("src").join("deep");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(base.join("spider.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let proj_ini = base.join("spid3r.ini");
+        std::fs::write(&proj_ini, "[runtime]\ntimezone = Asia/Dhaka\n").unwrap();
+
+        let found = discover_project_ini(Some(&nested), None).unwrap();
+        assert_eq!(found.as_deref(), Some(proj_ini.as_path()));
+
+        // Same file loaded as Host INI must NOT double-load as project overlay.
+        let skipped = discover_project_ini(Some(&nested), Some(&proj_ini)).unwrap();
+        assert!(skipped.is_none(), "expected None when same as host INI");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

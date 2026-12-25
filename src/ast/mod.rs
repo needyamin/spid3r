@@ -6,6 +6,9 @@ use crate::diagnostics::Span;
 #[derive(Clone, Debug)]
 pub struct Program {
     pub stmts: Vec<Stmt>,
+    /// True when the source file carries a top-level `@strict` directive
+    /// (`p3_t3`), requiring explicit non-`any` type annotations on public APIs.
+    pub strict_types: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

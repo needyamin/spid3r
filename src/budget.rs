@@ -742,6 +742,9 @@ pub(crate) mod tests {
             mtime: None,
             pin_status: crate::config::PinStatus::Unpinned,
             env_overridden: Default::default(),
+            project_path: None,
+            project_overridden: Default::default(),
+            project_warnings: Vec::new(),
         }
     }
 

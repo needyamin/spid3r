@@ -305,7 +305,7 @@ def measure_languages(
 
     sp_ver_raw = subprocess.run([str(spid3r_bin), "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
     sp_ver_m = re.search(r"Version\s+(\S+)", sp_ver_raw)
-    sp_ver = sp_ver_m.group(1) if sp_ver_m else "1.7.3"
+    sp_ver = sp_ver_m.group(1) if sp_ver_m else "1.7.4"
 
     meta = {
         "generated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

@@ -600,8 +600,8 @@ public fn find_yamos_linker() {
     }
     if link_is_windows_host() {
         for c in ["C:/Program Files/LLVM/bin/ld.lld.exe",
-                  "C:/LLVM-23/bin/ld.lld.exe",
-                  "C:/Program Files (x86)/LLVM/bin/ld.lld.exe"] {
+        "C:/LLVM-23/bin/ld.lld.exe",
+        "C:/Program Files (x86)/LLVM/bin/ld.lld.exe"] {
             if is_file(c) {
                 return c;
             }
@@ -671,7 +671,9 @@ public fn link_executable_for_target(obj_path, out_path, staticlib_path, triple,
             sysroot = sr.unwrap().trim();
         }
         if sysroot == "" {
-            eprint("error[usage]: --target x86_64-unknown-yamos requires SPID3R_SYSROOT or --sysroot\n");
+            eprint(
+                "error[usage]: --target x86_64-unknown-yamos requires SPID3R_SYSROOT or --sysroot\n"
+            );
             return 2;
         }
         return link_yamos_target(obj_path, out_path, staticlib_path, sysroot, opt);
@@ -1134,7 +1136,9 @@ fn link_load_runtime_manifest(mpath) {
     let is_yamos_target = prov.has("target") and prov["target"] == "x86_64-unknown-yamos";
     if is_yamos_target or m.has("sec_b") {
         if not m.has("sec_b") or type_of(m["sec_b"]) != "map" {
-            eprint("error[corrupt]: runtime manifest missing required sec_b signature in '" + mpath + "'\n");
+            eprint(
+                "error[corrupt]: runtime manifest missing required sec_b signature in '" + mpath + "'\n"
+            );
             return [4, null, null];
         }
         let sb = m["sec_b"];
@@ -1143,7 +1147,10 @@ fn link_load_runtime_manifest(mpath) {
         if env_pk.is_some() and env_pk.unwrap().trim() != "" {
             trusted_pk = link_lower_ascii(env_pk.unwrap().trim());
         }
-        let pk_hex = if sb.has("pubkey_hex") { link_norm_hex64(sb["pubkey_hex"]) } else { null };
+        let pk_hex = if sb.has("pubkey_hex") {
+            link_norm_hex64(sb["pubkey_hex"]) } else {
+            null
+        };
         if pk_hex == null or pk_hex != trusted_pk {
             eprint("error[corrupt]: runtime manifest signed by untrusted Ed25519 key\n");
             return [4, null, null];
@@ -1184,11 +1191,14 @@ fn link_verify_runtime_internal(explicit_manifest, explicit_lib) {
         manifest_map = mr[1];
         expected_hex = mr[2];
         if sl == null {
+            let sibling = link_dirname_of(explicit_manifest) + manifest_map["staticlib_name"];
             let env_lib = env("SPID3R_RUNTIME_LIB");
-            if env_lib.is_some() and env_lib.unwrap().trim() != "" {
+            if is_file(sibling) {
+                sl = sibling;
+            } else if env_lib.is_some() and env_lib.unwrap().trim() != "" {
                 sl = env_lib.unwrap().trim();
             } else {
-                sl = link_dirname_of(explicit_manifest) + manifest_map["staticlib_name"];
+                sl = sibling;
             }
         }
         if not is_file(sl) {

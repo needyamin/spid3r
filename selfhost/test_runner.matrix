@@ -116,10 +116,10 @@ fn tst_find_oracle() {
         }
     }
     let candidates = [
-        "target/debug/spid3r.exe",
-        "target/release/spid3r.exe",
-        "target/debug/spid3r",
-        "target/release/spid3r"
+    "target/debug/spid3r.exe",
+    "target/release/spid3r.exe",
+    "target/debug/spid3r",
+    "target/release/spid3r"
     ];
     for c in candidates {
         if is_file(c) {
@@ -200,21 +200,63 @@ fn tst_has_main_fn(path) {
     }
 }
 
+fn tst_format_diag(src, path, e) {
+    let phase = "semantic";
+    let is_list = false;
+    try {
+        let _ = e[1] + 0;
+        is_list = true;
+    } catch (ignored) {
+        return string(e);
+    }
+    if e.len() >= 5 and e[4] != null {
+        phase = e[4];
+    }
+    let pth = path;
+    if e.len() >= 6 and e[5] != null {
+        pth = e[5];
+    }
+    let out = "error[" + phase + "]: " + msg_of(e);
+    if e[1] > 0 {
+        let line = e[1];
+        let col = e[2];
+        let elen = e[3];
+        if elen < 1 {
+            elen = 1;
+        }
+        out += "\n  --> " + pth + ":" + string(line) + ":" + string(col);
+        let lines = src.split("\n");
+        if line <= lines.len() {
+            let src_line = lines[line - 1].replace("\r", "");
+            let lstr = string(line);
+            let pad = " ".repeat(lstr.len());
+            let carets = " ".repeat(col - 1) + "^".repeat(elen);
+            out += "\n" + pad + " |\n" + lstr + " | " + src_line + "\n" + pad + " | " + carets;
+        }
+    }
+    let h = help_of(e);
+    if h != null {
+        out += "\n  = help: " + h;
+    }
+    out += "\n";
+    return out;
+}
+
 fn tst_check_library(path) {
     let r = read_file(path);
     if r.is_err() {
         return [false, "cannot read '" + path + "'"];
     }
+    let src = r.unwrap();
     try {
-        let toks = lex_all(r.unwrap());
+        let toks = lex_all(src);
         let st = new_state(toks);
         let prog = parse_program(st);
         let cst = new_checker(false, path);
         check_program(cst, prog);
-        println(path + ": ok");
         return [true, ""];
     } catch (e) {
-        return [false, tst_err_msg(e)];
+        return [false, tst_format_diag(src, path, e)];
     }
 }
 
@@ -414,7 +456,9 @@ public fn run_test_cli(argv) {
         } else if arg == "--list" {
             list_only = true;
         } else {
-            eprint("error[usage]: usage error: test: unknown argument '" + arg + "' (supported: --filter SUBSTR, --list)\n");
+            eprint(
+                "error[usage]: usage error: test: unknown argument '" + arg + "' (supported: --filter SUBSTR, --list, --jobs N, --json, --format text|json|junit, --watch)\n"
+            );
             return 2;
         }
         i += 1;
@@ -452,7 +496,9 @@ public fn run_test_cli(argv) {
                         return 2;
                     }
                     if not list_only {
-                        println("member " + m + ": " + string(res[0]) + " ok, " + string(res[1]) + " failed");
+                        println(
+                            "member " + m + ": " + string(res[0]) + " ok, " + string(res[1]) + " failed"
+                        );
                         total_ok += res[0];
                         total_failed += res[1];
                     }
@@ -502,7 +548,10 @@ public fn run_test_cli(argv) {
         if is_prog {
             let tr = tst_run_engine(oracle, ["run", "--engine", "tree", path]);
             let vm = tst_run_engine(oracle, ["run", "--engine", "vm", path]);
-            let tc = tst_join_path(tmp_dir, "spid3r_test_" + tst_sanitize_name(name) + ".matrixc");
+            let tc = tst_join_path(
+                tmp_dir,
+                "spid3r_test_" + tst_sanitize_name(name) + ".matrixc"
+            );
             let comp = tst_compile_matrixc(path, tc);
             let ex = [false, comp[1]];
             if comp[0] {

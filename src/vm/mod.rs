@@ -7962,8 +7962,9 @@ impl Vm {
         if !self.jit_effectively_enabled()
             || func.own_upvalues != 0
             || !func.upvalues.is_empty()
-            || args.len() != func.arity
-            || args.len() > jit::MAX_JIT_ARITY
+            || args.len() < func.min_arity
+            || args.len() > func.arity
+            || func.arity > jit::MAX_JIT_ARITY
         {
             return None;
         }
@@ -8041,6 +8042,19 @@ impl Vm {
             let (t, v) = jit::encode_scalar(a)?;
             in_tags[i] = t;
             in_vals[i] = v;
+        }
+        // p1_t4: fill omitted trailing scalar default parameters directly at JIT entry.
+        if args.len() < func.arity {
+            let expected_defs = func.arity - func.min_arity;
+            if func.defaults.len() != expected_defs {
+                return None;
+            }
+            for i in args.len()..func.arity {
+                let def_val = func.defaults.get(i - func.min_arity)?;
+                let (t, v) = jit::encode_scalar(def_val)?;
+                in_tags[i] = t;
+                in_vals[i] = v;
+            }
         }
         let has_limits =
             self.budget.is_some() || self.wall_clock.is_some() || self.mem_limit.is_some();
@@ -8391,7 +8405,12 @@ impl Vm {
             }
         };
         let compiled = match slot {
-            jit::OsrCacheSlot::Compiled(c) => c,
+            jit::OsrCacheSlot::Compiled(c) => {
+                cur_dec
+                    .has_compiled_osr
+                    .store(true, std::sync::atomic::Ordering::Release);
+                c
+            }
             jit::OsrCacheSlot::Ineligible => return None,
         };
         if compiled.header_depth != header_depth {
@@ -8494,8 +8513,12 @@ impl Vm {
                 map_meta.push((ptr_id, m.clone()));
             }
         }
-        vec_meta.sort_unstable_by_key(|(p, _, _)| *p);
-        map_meta.sort_unstable_by_key(|(p, _)| *p);
+        if vec_meta.len() > 1 {
+            vec_meta.sort_unstable_by_key(|(p, _, _)| *p);
+        }
+        if map_meta.len() > 1 {
+            map_meta.sort_unstable_by_key(|(p, _)| *p);
+        }
         let mut locked_vecs: Vec<(
             usize,
             bool,
@@ -8862,9 +8885,8 @@ impl Vm {
                     let target = $target;
                     if target <= pc_u {
                         *cancel_poll = cancel_poll.saturating_add(1);
-                        let is_mt = crate::value::is_multithreaded();
-                        let osr_cap = self.jit_config.threshold_osr.max(2_000_000);
-                        if !is_mt || cur_dec.feedback.backedges() < 64 {
+                        let osr_cap = self.jit_config.threshold_osr.saturating_add(2_000_000);
+                        if self.jit_config.threshold_osr < 64 || cur_dec.feedback.backedges() < 64 {
                             cur_dec.feedback.add_backedges_capped(1, osr_cap);
                         } else if (*cancel_poll & 63) == 0 {
                             cur_dec.feedback.add_backedges_capped(64, osr_cap);
@@ -8879,49 +8901,52 @@ impl Vm {
                             return None;
                         }
                         if self.jit_config.mode != jit::JitMode::Off
+                            && !cur_dec.osr_entries.is_empty()
                             && self.pending_str.is_none()
                             && self.frames[nf].forin_gens.is_empty()
                         {
-                            let try_osr = match cur_dec.osr_entry(target) {
-                                Some((queued, cell)) => match cell.get() {
-                                    Some(jit::OsrCacheSlot::Compiled(_)) => true,
-                                    Some(jit::OsrCacheSlot::Ineligible) => false,
-                                    None => {
-                                        if self.jit_config.mode == jit::JitMode::Eager {
-                                            true
-                                        } else {
-                                            let backedges = cur_dec.feedback.backedges();
-                                            let warm = jit::is_llvm_loaded();
-                                            let min_t = if warm {
-                                                self.jit_config
-                                                    .threshold_osr
-                                                    .min(jit::WARM_THRESHOLD_OSR)
+                            let skip_auto_probe = self.jit_config.mode == jit::JitMode::Auto
+                                && !cur_dec
+                                    .has_compiled_osr
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                && self.jit_config.threshold_osr >= 256
+                                && (*cancel_poll & 255) != 0;
+                            let try_osr = if skip_auto_probe {
+                                false
+                            } else {
+                                match cur_dec.osr_entry(target) {
+                                    Some((queued, cell)) => match cell.get() {
+                                        Some(jit::OsrCacheSlot::Compiled(_)) => true,
+                                        Some(jit::OsrCacheSlot::Ineligible) => false,
+                                        None => {
+                                            if self.jit_config.mode == jit::JitMode::Eager {
+                                                true
                                             } else {
-                                                self.jit_config.threshold_osr
-                                            };
-                                            let due = if self.jit_config.threshold_osr
-                                                < jit::DEFAULT_THRESHOLD_OSR
-                                            {
-                                                backedges >= min_t
-                                            } else if is_mt {
-                                                backedges >= min_t
-                                                    && (backedges < min_t.saturating_add(64)
+                                                let backedges = cur_dec.feedback.backedges();
+                                                let warm = jit::is_llvm_loaded();
+                                                let min_t = if warm {
+                                                    self.jit_config
+                                                        .threshold_osr
+                                                        .min(jit::WARM_THRESHOLD_OSR)
+                                                } else {
+                                                    self.jit_config.threshold_osr
+                                                };
+                                                let check_due = self.jit_config.threshold_osr < 256
+                                                    || (*cancel_poll & 255) == 0;
+                                                let due = backedges >= min_t
+                                                    && (self.jit_config.threshold_osr
+                                                        < jit::DEFAULT_THRESHOLD_OSR
                                                         || (backedges < osr_cap
-                                                            && (backedges & 262_143) < 64))
-                                            } else {
-                                                backedges == min_t
-                                                    || (backedges > min_t
-                                                        && backedges < osr_cap
-                                                        && (backedges & 262_143) == 0)
-                                            };
-                                            (!is_mt || (*cancel_poll & 63) == 0)
-                                                && !queued
-                                                    .load(std::sync::atomic::Ordering::Relaxed)
-                                                && due
+                                                            && (backedges & 16_383) <= 256));
+                                                check_due
+                                                    && !queued
+                                                        .load(std::sync::atomic::Ordering::Relaxed)
+                                                    && due
+                                            }
                                         }
-                                    }
-                                },
-                                None => false,
+                                    },
+                                    None => false,
+                                }
                             };
                             if try_osr {
                                 if let Some(osr_res) = self.try_exec_osr_loop(

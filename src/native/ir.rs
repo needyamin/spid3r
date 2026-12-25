@@ -7326,7 +7326,7 @@ impl<'ctx> Ir<'ctx> {
         {
             let lf = self.is_float_expr(l);
             let rf = self.is_float_expr(r);
-            if (lf && (rf || self.is_int_expr(r))) || (self.is_int_expr(l) && rf) {
+            if lf && rf {
                 return Some((*op, l.as_ref(), r.as_ref()));
             }
         }
@@ -19379,9 +19379,10 @@ impl<'ctx> Ir<'ctx> {
                     return Ok(None);
                 }
                 let bce_hit = self.is_row_bce_hit(name, index);
-                let idx = self.compile_expr_i64(index)?;
-                let new_v = if op == AssignOp::Assign {
-                    self.compile_expr_i64(value)?
+                let (idx, new_v) = if op == AssignOp::Assign {
+                    let rhs = self.compile_expr_i64(value)?;
+                    let idx = self.compile_expr_i64(index)?;
+                    (idx, rhs)
                 } else {
                     let bin = match op {
                         AssignOp::AddAssign => BinOp::Add,
@@ -19391,11 +19392,12 @@ impl<'ctx> Ir<'ctx> {
                         AssignOp::ModAssign => BinOp::Mod,
                         AssignOp::Assign => unreachable!(),
                     };
+                    let rhs = self.compile_expr_i64(value)?;
+                    let idx = self.compile_expr_i64(index)?;
                     let cur = self.emit_row_view_i64_get(
                         bce_hit, data, len, orig_slot, is_ulist, None, idx,
                     )?;
-                    let rhs = self.compile_expr_i64(value)?;
-                    self.emit_i64_binop(cur, rhs, bin)?
+                    (idx, self.emit_i64_binop(cur, rhs, bin)?)
                 };
                 self.emit_row_view_i64_set(bce_hit, is_ulist, data, len, orig_slot, idx, new_v);
                 if want_val {
@@ -19417,9 +19419,10 @@ impl<'ctx> Ir<'ctx> {
                     return Ok(None);
                 }
                 let bce_hit = self.is_row_bce_hit(name, index);
-                let idx = self.compile_expr_i64(index)?;
-                let new_v = if op == AssignOp::Assign {
-                    self.compile_expr_f64(value)?
+                let (idx, new_v) = if op == AssignOp::Assign {
+                    let rhs = self.compile_expr_f64(value)?;
+                    let idx = self.compile_expr_i64(index)?;
+                    (idx, rhs)
                 } else {
                     let bin = match op {
                         AssignOp::AddAssign => BinOp::Add,
@@ -19428,10 +19431,11 @@ impl<'ctx> Ir<'ctx> {
                         AssignOp::DivAssign => BinOp::Div,
                         _ => unreachable!(),
                     };
+                    let rhs = self.compile_expr_f64(value)?;
+                    let idx = self.compile_expr_i64(index)?;
                     let cur =
                         self.emit_row_view_f64_get(bce_hit, data, len, orig_slot, is_ulist, idx)?;
-                    let rhs = self.compile_expr_f64(value)?;
-                    self.emit_f64_binop(cur, rhs, bin)?
+                    (idx, self.emit_f64_binop(cur, rhs, bin)?)
                 };
                 self.emit_row_view_f64_set(bce_hit, is_ulist, data, len, orig_slot, idx, new_v);
                 if want_val {
@@ -19993,39 +19997,28 @@ impl<'ctx> Ir<'ctx> {
                 if let Expr::Ident(name, _) = &**object {
                     match self.lookup(name) {
                         Some(VarLoc::UListI64(slot)) => {
-                            let ptr = self
-                                .builder
-                                .build_load(self.ptr_ty(), slot, "ul")
-                                .unwrap()
-                                .into_pointer_value();
-                            let idx = if self.is_int_expr(index) {
-                                self.compile_expr_i64(index)?
-                            } else {
-                                let bv = self.compile_expr(index)?;
-                                self.call1p_to_i64("spid3r_to_i64", bv)
-                            };
                             let iv = if self.is_int_expr(value) {
                                 self.compile_expr_i64(value)?
                             } else {
                                 let bv = self.compile_expr(value)?;
                                 self.call1p_to_i64("spid3r_to_i64", bv)
                             };
-                            self.emit_ulist_i64_set_inline(ptr, idx, iv);
-                            return Ok(self.v_int_from_i64(iv));
-                        }
-                        Some(VarLoc::UListF64(slot)) => {
-                            let f64_t = self.ctx.f64_type();
-                            let ptr = self
-                                .builder
-                                .build_load(self.ptr_ty(), slot, "ul")
-                                .unwrap()
-                                .into_pointer_value();
                             let idx = if self.is_int_expr(index) {
                                 self.compile_expr_i64(index)?
                             } else {
                                 let bv = self.compile_expr(index)?;
                                 self.call1p_to_i64("spid3r_to_i64", bv)
                             };
+                            let ptr = self
+                                .builder
+                                .build_load(self.ptr_ty(), slot, "ul")
+                                .unwrap()
+                                .into_pointer_value();
+                            self.emit_ulist_i64_set_inline(ptr, idx, iv);
+                            return Ok(self.v_int_from_i64(iv));
+                        }
+                        Some(VarLoc::UListF64(slot)) => {
+                            let f64_t = self.ctx.f64_type();
                             let fv = if self.is_float_expr(value) || self.is_int_expr(value) {
                                 self.compile_expr_f64(value)?
                             } else {
@@ -20042,6 +20035,17 @@ impl<'ctx> Ir<'ctx> {
                                     _ => unreachable!(),
                                 }
                             };
+                            let idx = if self.is_int_expr(index) {
+                                self.compile_expr_i64(index)?
+                            } else {
+                                let bv = self.compile_expr(index)?;
+                                self.call1p_to_i64("spid3r_to_i64", bv)
+                            };
+                            let ptr = self
+                                .builder
+                                .build_load(self.ptr_ty(), slot, "ul")
+                                .unwrap()
+                                .into_pointer_value();
                             self.emit_ulist_f64_set_inline(ptr, idx, fv);
                             return Ok(self.v_float_from_f64(fv));
                         }
@@ -21747,6 +21751,11 @@ impl<'ctx> Ir<'ctx> {
             .or_else(|| {
                 c.name
                     .strip_prefix("__sel_")
+                    .and_then(|s| s.split_once('_').map(|(_, rest)| rest))
+            })
+            .or_else(|| {
+                c.name
+                    .strip_prefix("__priv_")
                     .and_then(|s| s.split_once('_').map(|(_, rest)| rest))
             })
             .unwrap_or(&c.name);

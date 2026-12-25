@@ -51,6 +51,7 @@ pub fn cmd_control(args: &[String]) -> i32 {
     let sub = args.first().map(String::as_str).unwrap_or("status");
     match sub {
         "status" | "dashboard" => print_status(),
+        "panel" | "gui" => cmd_panel(),
         "safety" => {
             if args
                 .get(1)
@@ -69,10 +70,11 @@ pub fn cmd_control(args: &[String]) -> i32 {
             print!(
                 "USAGE:\n    \
                  spid3r control [status]        Machine-wide runtime dashboard\n    \
+                 spid3r control panel           Open the Spid3r Control Panel GUI\n    \
                  spid3r control safety          Capability switches (deny_*)\n    \
                  spid3r control config set KEY VALUE | get KEY | reset KEY | reset-all [SEC] | reload | validate | list\n    \
                  spid3r control ini [--init] [--force]\n    \
-                 spid3r control logs [--errors] [N] | clear [--errors|--main|--all]\n"
+                 spid3r control logs [--errors|--rotated] [N] | rotate | clear [--errors|--main|--all]\n"
             );
             0
         }
@@ -82,6 +84,49 @@ pub fn cmd_control(args: &[String]) -> i32 {
                 other
             );
             2
+        }
+    }
+}
+
+fn cmd_panel() -> i32 {
+    if !ops::has_graphical_display() {
+        eprintln!(
+            "error[control]: no graphical display detected (DISPLAY / WAYLAND_DISPLAY unset); manage spid3r.ini headlessly with 'spid3r control status|safety|config|ini|logs' or 'spid3r -c <path>'"
+        );
+        return 1;
+    }
+    #[cfg(feature = "gui")]
+    {
+        match panel::run() {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("error[control]: {}", e);
+                1
+            }
+        }
+    }
+    #[cfg(not(feature = "gui"))]
+    {
+        if let Some(exe) = lang::find_control_exe() {
+            let mut c = std::process::Command::new(&exe);
+            c.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            match c.spawn() {
+                Ok(_) => {
+                    println!("opened {}", exe.display());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error[control]: cannot launch {}: {}", exe.display(), e);
+                    1
+                }
+            }
+        } else {
+            eprintln!(
+                "error[control]: desktop panel requires the 'gui' feature (or spid3r-control on PATH)"
+            );
+            1
         }
     }
 }
@@ -146,12 +191,13 @@ fn cmd_ini(args: &[String]) -> i32 {
         .any(|a| a == "--help" || a == "-h" || a == "help")
     {
         println!(
-            "USAGE:\n    spid3r control ini [--init] [--force]\n\nShow spid3r.ini search order or initialize the default config file."
+            "USAGE:\n    spid3r control ini [--init [--project] [--force]]\n\nShow spid3r.ini search order or initialize the default host or project config file."
         );
         return 0;
     }
     let init = args.iter().any(|a| a == "--init");
     let force = args.iter().any(|a| a == "--force");
+    let project = args.iter().any(|a| a == "--project");
     if !init {
         match ops::dispatch("ini_info", "{}") {
             Ok(json) => {
@@ -164,7 +210,7 @@ fn cmd_ini(args: &[String]) -> i32 {
             }
         }
     } else {
-        let params = format!("{{\"force\":{}}}", force);
+        let params = format!("{{\"force\":{},\"project\":{}}}", force, project);
         match ops::dispatch("ini_init", &params) {
             Ok(json) => {
                 println!("{}", ops::field(&json, "message").unwrap_or_default());
@@ -289,9 +335,24 @@ fn cmd_logs(args: &[String]) -> i32 {
         .any(|a| a == "--help" || a == "-h" || a == "help")
     {
         println!(
-            "USAGE:\n    spid3r control logs [--errors] [N]\n    spid3r control logs clear [--errors|--main|--all]"
+            "USAGE:\n    spid3r control logs [--errors|--rotated] [N]\n    spid3r control logs rotate\n    spid3r control logs clear [--errors|--main|--all]"
         );
         return 0;
+    }
+    if args.first().map(String::as_str) == Some("rotate") {
+        if args.len() > 1 {
+            return usage_err("logs rotate takes no arguments");
+        }
+        return match ops::dispatch("logs_rotate", "{}") {
+            Ok(json) => {
+                println!("{}", ops::field(&json, "message").unwrap_or_default());
+                0
+            }
+            Err(e) => {
+                eprintln!("error[control]: {}", e);
+                1
+            }
+        };
     }
     if args.first().map(String::as_str) == Some("clear") {
         let mut source = "all";
@@ -327,6 +388,7 @@ fn cmd_logs(args: &[String]) -> i32 {
     for a in args {
         match a.as_str() {
             "--errors" => source = "errors",
+            "--rotated" => source = "rotated",
             other => {
                 if !saw_n {
                     if let Ok(parsed) = other.parse::<usize>() {
@@ -336,7 +398,7 @@ fn cmd_logs(args: &[String]) -> i32 {
                     }
                 }
                 return usage_err(&format!(
-                    "unknown logs argument '{}' (usage: spid3r control logs [--errors] [N] | clear [--errors|--main|--all])",
+                    "unknown logs argument '{}' (usage: spid3r control logs [--errors|--rotated] [N] | rotate | clear [--errors|--main|--all])",
                     other
                 ));
             }

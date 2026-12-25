@@ -898,6 +898,7 @@ fn join_display(args: &[Value]) -> String {
 
 thread_local! {
     static CAPTURE_OUTPUT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static CAPTURE_STDERR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Begin capturing stdout/stderr into an in-memory buffer (used by WASM and embedded callers).
@@ -906,11 +907,34 @@ pub fn start_capture() {
     CAPTURE_OUTPUT.with(|c| {
         *c.borrow_mut() = Some(String::with_capacity(4096));
     });
+    CAPTURE_STDERR.with(|c| {
+        *c.borrow_mut() = None;
+    });
 }
 
 /// Take the captured output string and reset the buffer.
 pub fn take_capture() -> String {
+    CAPTURE_STDERR.with(|c| {
+        *c.borrow_mut() = None;
+    });
     CAPTURE_OUTPUT.with(|c| c.borrow_mut().take().unwrap_or_default())
+}
+
+/// Begin capturing stdout and stderr into separate in-memory buffers (used by WASM `spid3r_eval_json`).
+pub fn start_capture_split() {
+    CAPTURE_OUTPUT.with(|c| {
+        *c.borrow_mut() = Some(String::with_capacity(4096));
+    });
+    CAPTURE_STDERR.with(|c| {
+        *c.borrow_mut() = Some(String::new());
+    });
+}
+
+/// Take the separately captured `(stdout, stderr)` strings and reset both buffers.
+pub fn take_capture_split() -> (String, String) {
+    let out = CAPTURE_OUTPUT.with(|c| c.borrow_mut().take().unwrap_or_default());
+    let err = CAPTURE_STDERR.with(|c| c.borrow_mut().take().unwrap_or_default());
+    (out, err)
 }
 
 /// Format `args` space-separated directly into `buf` without intermediate
@@ -956,6 +980,17 @@ fn emit_args(args: &[Value], newline: bool) {
 /// standard error: `eprint` is documented as "print to standard error", and an
 /// embedding host reads the captured buffer for both streams anyway.
 fn emit_err(s: &str) {
+    let captured_err = CAPTURE_STDERR.with(|c| {
+        if let Some(buf) = c.borrow_mut().as_mut() {
+            buf.push_str(s);
+            true
+        } else {
+            false
+        }
+    });
+    if captured_err {
+        return;
+    }
     let captured = CAPTURE_OUTPUT.with(|c| {
         if let Some(buf) = c.borrow_mut().as_mut() {
             buf.push_str(s);
@@ -3621,11 +3656,15 @@ fn n_ed25519_sign(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         ));
     }
     let secret_hex = want_str(&args[0], "ed25519_sign")?;
-    let secret = want_hex_n(&secret_hex, 64, "ed25519_sign: secret")?;
+    let mut secret = want_hex_n(&secret_hex, 64, "ed25519_sign: secret")?;
     let msg = want_b64_input(&args[1], "ed25519_sign")?;
     let mut sk = [0u8; 64];
     sk.copy_from_slice(&secret);
-    let sig = crate::pkg::ed25519_sign(&sk, &msg)?;
+    secret.fill(0);
+    let sig_res = crate::pkg::ed25519_sign(&sk, &msg);
+    sk.fill(0);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    let sig = sig_res?;
     Ok(Value::Str(crate::pkg::hex_encode(&sig).into()))
 }
 
@@ -3775,27 +3814,40 @@ fn n_pbkdf2_sha256(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
             args.len()
         ));
     }
-    let password = want_str(&args[0], "pbkdf2_sha256")?;
+    let mut password = want_salt(&args[0], "pbkdf2_sha256")?;
     let salt = want_salt(&args[1], "pbkdf2_sha256")?;
     let iters = match &args[2] {
         Value::Int(i) if (1..=10_000_000).contains(i) => *i as u32,
         Value::Int(i) => {
+            password.fill(0);
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
             return Err(format!(
                 "pbkdf2_sha256: iterations must be between 1 and 10000000, got {}",
                 i
             ));
         }
         other => {
+            password.fill(0);
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
             return Err(format!(
                 "pbkdf2_sha256 expects an int iteration count, found {}",
                 crate::value::type_name(other)
             ));
         }
     };
-    crate::budget::charge_active_budget_work((iters as i64) / 4)?;
-    Ok(Value::Str(
-        crate::pkg::hex_encode(&pbkdf2_sha256_bytes(password.as_bytes(), &salt, iters)).into(),
-    ))
+    if let Err(err) = crate::budget::charge_active_budget_work((iters as i64) / 4) {
+        password.fill(0);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        return Err(err);
+    }
+    let res = pbkdf2_sha256_bytes(&password, &salt, iters);
+    password.fill(0);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    let mut dk = res?;
+    let hex = crate::pkg::hex_encode(&dk);
+    dk.fill(0);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    Ok(Value::Str(hex.into()))
 }
 
 fn want_salt(v: &Value, who: &str) -> Result<Vec<u8>, String> {
@@ -3812,19 +3864,31 @@ fn want_salt(v: &Value, who: &str) -> Result<Vec<u8>, String> {
 
 /// PBKDF2 (RFC 8018) with HMAC-SHA256 as the PRF and dkLen = 32 — a single
 /// block (block index 1), so no dkLen splitting logic is needed.
-fn pbkdf2_sha256_bytes(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+fn pbkdf2_sha256_bytes(password: &[u8], salt: &[u8], iterations: u32) -> Result<[u8; 32], String> {
     let mut block = Vec::with_capacity(salt.len() + 4);
     block.extend_from_slice(salt);
     block.extend_from_slice(&1u32.to_be_bytes());
     let mut u = hmac_sha256_bytes(password, &block);
     let mut out = u;
-    for _ in 1..iterations {
+    for iter in 1..iterations {
+        if (iter & 4095) == 0 {
+            if let Some(msg) = crate::budget::active_wall_message() {
+                block.fill(0);
+                u.fill(0);
+                out.fill(0);
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                return Err(msg);
+            }
+        }
         u = hmac_sha256_bytes(password, &u);
         for (o, b) in out.iter_mut().zip(u.iter()) {
             *o ^= *b;
         }
     }
-    out
+    block.fill(0);
+    u.fill(0);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    Ok(out)
 }
 
 /// `chr(code)` — the one-character string for a Unicode code point.

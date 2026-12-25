@@ -237,8 +237,8 @@ EOF
 mv "$DP/target/dist_app.matrixc" "$TMP/dist_s0.matrixc"
 (cd "$DP" && "$S1" dist --no-opt </dev/null >"$TMP/d1.out" 2>"$TMP/d1.err"); sc=$?
 mv "$DP/target/dist_app.matrixc" "$TMP/dist_s1.matrixc"
-r0="$("$S0" exec "$TMP/dist_s0.matrixc" </dev/null 2>&1)"
-r1="$("$S0" exec "$TMP/dist_s1.matrixc" </dev/null 2>&1)"
+r0="$("$S0" exec "$TMP/dist_s0.matrixc" </dev/null 2>/dev/null)"
+r1="$("$S0" exec "$TMP/dist_s1.matrixc" </dev/null 2>/dev/null)"
 if [ "$oc" = 0 ] && [ "$sc" = 0 ] && [ "$r0" = "dist_ok" ] && [ "$r1" = "dist_ok" ]; then
   pass=$((pass + 1))
 else

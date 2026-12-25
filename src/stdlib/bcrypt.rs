@@ -22,6 +22,16 @@ pub struct Blowfish {
     s: [[u32; 256]; 4],
 }
 
+impl Drop for Blowfish {
+    fn drop(&mut self) {
+        self.p.fill(0);
+        for box_ in &mut self.s {
+            box_.fill(0);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl Blowfish {
     fn new() -> Self {
         Blowfish {
@@ -173,6 +183,9 @@ fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
             out.push(((acc >> bits) & 0xff) as u8);
         }
     }
+    if bits > 0 && (acc & ((1u32 << bits) - 1)) != 0 {
+        return Err("bcrypt: non-canonical trailing base64 bits".to_string());
+    }
     Ok(out)
 }
 
@@ -208,6 +221,8 @@ fn bcrypt_raw_impl(
     for i in 0..rounds {
         if poll_wall && (i & 255) == 0 {
             if let Some(msg) = crate::budget::active_wall_message() {
+                key.fill(0);
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
                 return Err(msg);
             }
         }
@@ -226,6 +241,8 @@ fn bcrypt_raw_impl(
             data[off + 4..off + 8].copy_from_slice(&nr.to_be_bytes());
         }
     }
+    key.fill(0);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     let mut out = [0u8; 23];
     out.copy_from_slice(&data[..23]);
     Ok(out)
@@ -295,6 +312,9 @@ fn bcrypt_parse(hash: &str) -> Result<(u32, [u8; 16], Vec<u8>), String> {
     let cost_text = parts
         .next()
         .ok_or_else(|| "bcrypt: missing cost field".to_string())?;
+    if cost_text.len() != 2 || !cost_text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("bcrypt: bad cost '{}'", cost_text));
+    }
     let cost: u32 = cost_text
         .parse()
         .map_err(|_| format!("bcrypt: bad cost '{}'", cost_text))?;
@@ -307,6 +327,9 @@ fn bcrypt_parse(hash: &str) -> Result<(u32, [u8; 16], Vec<u8>), String> {
     let body = parts
         .next()
         .ok_or_else(|| "bcrypt: missing salt/hash field".to_string())?;
+    if parts.next().is_some() {
+        return Err("bcrypt: unexpected trailing '$' fields".to_string());
+    }
     if body.len() != 53 {
         return Err(format!(
             "bcrypt: salt+hash must be 53 characters, got {}",
@@ -578,5 +601,41 @@ mod tests {
                 .expect_err("out-of-range cost must not truncate");
             assert!(err.contains("4..18"), "cost={bad_cost}: {err}");
         }
+    }
+
+    #[test]
+    fn bug013_bcrypt_verify_rejects_malformed_and_malleable_hashes() {
+        let valid = bcrypt_hash(b"secret", 4).unwrap();
+        assert!(bcrypt_verify(b"secret", &valid).unwrap());
+
+        let trailing = format!("{valid}$injected$garbage");
+        assert!(bcrypt_verify(b"secret", &trailing).is_err());
+
+        let mut parts = valid.split('$');
+        let _ = parts.next();
+        let ver = parts.next().unwrap();
+        let _ = parts.next();
+        let body = parts.next().unwrap();
+        for bad_cost in ["+4", "4", "0004"] {
+            let h = format!("${ver}${bad_cost}${body}");
+            assert!(
+                bcrypt_verify(b"secret", &h).is_err(),
+                "expected reject for cost={bad_cost}"
+            );
+        }
+
+        // Flip unused trailing bit in 31st digest base64 char (body[52]).
+        let mut body_bytes = body.as_bytes().to_vec();
+        let pos = B64.iter().position(|&b| b == body_bytes[52]).unwrap();
+        body_bytes[52] = B64[pos ^ 1];
+        let malleable = format!("${ver}$04${}", std::str::from_utf8(&body_bytes).unwrap());
+        assert!(bcrypt_verify(b"secret", &malleable).is_err());
+
+        // Flip unused trailing bit in 22nd salt base64 char (body[21]).
+        let mut body_bytes2 = body.as_bytes().to_vec();
+        let spos = B64.iter().position(|&b| b == body_bytes2[21]).unwrap();
+        body_bytes2[21] = B64[spos ^ 1];
+        let malleable_salt = format!("${ver}$04${}", std::str::from_utf8(&body_bytes2).unwrap());
+        assert!(bcrypt_verify(b"secret", &malleable_salt).is_err());
     }
 }

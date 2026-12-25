@@ -15,7 +15,7 @@ fn test_wasm_version() {
 fn test_wasm_check_valid() {
     let code = "let x = 42; println(x);";
     let res = spid3r_check_json(code);
-    assert_eq!(res, "{\"ok\":true}");
+    assert_eq!(res, "{\"ok\":true,\"diagnostics\":[],\"warnings\":[]}");
 }
 
 #[test]

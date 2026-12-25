@@ -4987,6 +4987,17 @@ pub fn track_if_untracked(val: &Value) {
 /// Canonical non-zero hash for `SetData` scalar open-addressed index (`Int`, `Str`, `Bool` only).
 /// `Float` is excluded because ±0.0 and `2.0 == 2` cross-equality would
 /// require canonicalizing numeric values across types; `has_float` triggers
+/// Canonical element equality for `Set` membership (`BUG-019`):
+/// matches `values_equal` except all `NaN` floats are treated as equal so
+/// `NaN` cannot be inserted repeatedly or become unremovable.
+#[inline]
+fn set_elem_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Float(x), Value::Float(y)) if x.is_nan() && y.is_nan() => true,
+        _ => values_equal(a, b),
+    }
+}
+
 /// linear fallback when querying `Int` against a set containing `Float`s.
 #[inline]
 fn scalar_set_hash(v: &Value) -> Option<u64> {
@@ -5006,6 +5017,10 @@ fn scalar_set_hash(v: &Value) -> Option<u64> {
         Value::Bool(b) => {
             h.write_u8(3);
             h.write_u8(*b as u8);
+            h.finish()
+        }
+        Value::Float(f) if f.is_nan() => {
+            h.write_u8(4);
             h.finish()
         }
         _ => return None,
@@ -5155,7 +5170,7 @@ impl SetData {
                         break;
                     }
                     let idx = entry as usize;
-                    if self.hashes[idx] == h && values_equal(&self.items[idx], v) {
+                    if self.hashes[idx] == h && set_elem_eq(&self.items[idx], v) {
                         return Some(idx);
                     }
                     slot = (slot + 1) & mask;
@@ -5165,7 +5180,7 @@ impl SetData {
                 return None;
             }
         }
-        self.items.iter().position(|x| values_equal(x, v))
+        self.items.iter().position(|x| set_elem_eq(x, v))
     }
 
     /// Zero-allocation string membership probe matching `scalar_set_hash(&Value::Str)`.
@@ -6227,5 +6242,20 @@ mod tests {
         assert!(matches!(m.get_str("schema"), Some(Value::Int(1))));
         assert!(matches!(m.get_str("version"), Some(Value::Str(s)) if s.as_str() == "2.0.0"));
         assert_eq!(m.find_str("schema"), Some(0));
+    }
+
+    #[test]
+    fn bug019_set_dedups_finds_and_removes_nan() {
+        let mut s = SetData::default();
+        let nan1 = Value::Float(f64::NAN);
+        let nan2 = Value::Float(f64::from_bits(0x7ff8_0000_0000_0001));
+        assert!(s.find(&nan1).is_none());
+        s.push_unchecked(nan1.clone());
+        assert_eq!(s.items.len(), 1);
+        assert_eq!(s.find(&nan1), Some(0));
+        assert_eq!(s.find(&nan2), Some(0));
+        s.remove_at(0);
+        assert!(s.items.is_empty());
+        assert!(s.find(&nan1).is_none());
     }
 }

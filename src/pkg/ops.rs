@@ -530,6 +530,185 @@ pub fn remove_dependency(root: &Path, name: &str) -> Result<bool, String> {
 /// `sha256.txt`, `sha256.txt.sig`, `manifest.sha256`, `manifest.sha256.sig`,
 /// `package.tar`, `<pkg>/index.txt` (+ `.sig`), `registry.pub`, `registry.toml`
 /// (+ `.sig`), and `catalog.txt` (+ `.sig`).
+/// Summary produced by `spid3r publish --dry-run` (`p5_t2`), performing full
+/// manifest/tree validation and public-API SemVer diffing against the latest
+/// previously published release in `to_dir` without writing anything to disk.
+#[derive(Debug, Clone)]
+pub struct PublishDryRunReport {
+    pub name: String,
+    pub version: String,
+    pub sha256: String,
+    pub previous_version: Option<String>,
+    pub public_exports: Vec<String>,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub breaking_warning: Option<String>,
+}
+
+fn collect_public_api_signatures(
+    src_dir: &Path,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let mut sigs = std::collections::BTreeSet::new();
+    let files = super::hash::collect_regular_files(src_dir)?;
+    for f in files {
+        let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext != "matrix" && ext != "mt" {
+            continue;
+        }
+        let rel = f
+            .strip_prefix(src_dir)
+            .unwrap_or(&f)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = std::fs::read_to_string(&f)
+            .map_err(|e| format!("cannot read {}: {}", f.display(), e))?;
+        let prog = crate::parser::parse_file(&text, std::sync::Arc::from(rel.as_str()))
+            .map_err(|d| format!("parse error in {}: {}", rel, d.message))?;
+        for s in &prog.stmts {
+            match s {
+                crate::ast::Stmt::Fn(fp) if fp.vis == crate::ast::Vis::Public => {
+                    if let Some(n) = &fp.name {
+                        let req = fp.params.iter().filter(|p| p.default.is_none()).count();
+                        sigs.insert(format!("{}:fn {}({}..={})", rel, n, req, fp.params.len()));
+                    }
+                }
+                crate::ast::Stmt::Class(c) if c.vis == crate::ast::Vis::Public => {
+                    sigs.insert(format!("{}:class {}", rel, c.name));
+                    for m in &c.methods {
+                        if m.vis == crate::ast::Vis::Public {
+                            if let Some(mn) = &m.name {
+                                let req = m.params.iter().filter(|p| p.default.is_none()).count();
+                                sigs.insert(format!(
+                                    "{}:class {}.{}({}..={})",
+                                    rel,
+                                    c.name,
+                                    mn,
+                                    req,
+                                    m.params.len()
+                                ));
+                            }
+                        }
+                    }
+                }
+                crate::ast::Stmt::Interface(i) if i.vis == crate::ast::Vis::Public => {
+                    sigs.insert(format!("{}:interface {}", rel, i.name));
+                }
+                crate::ast::Stmt::Enum(e) if e.vis == crate::ast::Vis::Public => {
+                    let vs: Vec<&str> = e.variants.iter().map(|v| v.name.as_str()).collect();
+                    sigs.insert(format!("{}:enum {}({})", rel, e.name, vs.join(",")));
+                }
+                crate::ast::Stmt::Const { vis, name, .. }
+                | crate::ast::Stmt::Let { vis, name, .. }
+                    if *vis == crate::ast::Vis::Public =>
+                {
+                    sigs.insert(format!("{}:val {}", rel, name));
+                }
+                crate::ast::Stmt::TypeAlias(ta) if ta.vis == crate::ast::Vis::Public => {
+                    sigs.insert(format!("{}:type {}", rel, ta.name));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(sigs)
+}
+
+/// Validate a package for publishing and diff its public API against the latest
+/// published release in `dir` (if provided) without writing any files (`p5_t2`).
+pub fn publish_dry_run(
+    root: &Path,
+    dir: Option<&Path>,
+    target: Option<&str>,
+) -> Result<PublishDryRunReport, String> {
+    if let Some(t) = target {
+        valid_pkg_name(t)?;
+    }
+    let manifest =
+        Manifest::load(root)?.ok_or_else(|| format!("no spider.toml in {}", root.display()))?;
+    valid_pkg_name(manifest.name())?;
+    let version = manifest.version().to_string();
+    if version.is_empty() {
+        return Err("the package has no version".to_string());
+    }
+    let cur_ver = Version::parse(&version)
+        .map_err(|e| format!("invalid package version '{}': {}", version, e))?;
+
+    let src = root.join("src");
+    let src_meta = std::fs::symlink_metadata(&src)
+        .map_err(|_| format!("no src/ directory in {}", root.display()))?;
+    if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
+        return Err(format!(
+            "invalid or symlinked src/ directory in {}",
+            root.display()
+        ));
+    }
+    let sha256 = content_hash(&src)?;
+    let cur_exports = collect_public_api_signatures(&src)?;
+
+    let mut previous_version: Option<String> = None;
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut breaking_warning = None;
+
+    if let Some(reg_dir) = dir {
+        let pkg_dir = reg_dir.join(manifest.name());
+        if target.is_none() && pkg_dir.join(&version).exists() {
+            return Err(format!(
+                "{} already exists — bump the version instead of overwriting a published release",
+                pkg_dir.join(&version).display()
+            ));
+        }
+        if pkg_dir.is_dir() {
+            let mut prev_versions: Vec<(Version, String)> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&pkg_dir) {
+                for ent in rd.flatten() {
+                    if ent.path().is_dir() {
+                        let name = ent.file_name().to_string_lossy().to_string();
+                        if let Ok(v) = Version::parse(&name) {
+                            if v < cur_ver {
+                                prev_versions.push((v, name));
+                            }
+                        }
+                    }
+                }
+            }
+            prev_versions.sort_by(|a, b| a.0.cmp(&b.0));
+            if let Some((prev_v, prev_name)) = prev_versions.pop() {
+                let prev_src = pkg_dir.join(&prev_name).join("src");
+                if prev_src.is_dir() {
+                    let prev_exports = collect_public_api_signatures(&prev_src)?;
+                    for s in cur_exports.difference(&prev_exports) {
+                        added.push(s.clone());
+                    }
+                    for s in prev_exports.difference(&cur_exports) {
+                        removed.push(s.clone());
+                    }
+                    if !removed.is_empty() && cur_ver.major == prev_v.major && cur_ver.major > 0 {
+                        breaking_warning = Some(format!(
+                            "SemVer warning: {} public API signature(s) removed/changed from {} to {} without a major bump",
+                            removed.len(),
+                            prev_name,
+                            version
+                        ));
+                    }
+                }
+                previous_version = Some(prev_name);
+            }
+        }
+    }
+
+    Ok(PublishDryRunReport {
+        name: manifest.name().to_string(),
+        version,
+        sha256,
+        previous_version,
+        public_exports: cur_exports.into_iter().collect(),
+        added,
+        removed,
+        breaking_warning,
+    })
+}
+
 pub fn publish_to_dir(root: &Path, dir: &Path) -> Result<(PathBuf, String), String> {
     publish_to_dir_with_target(root, dir, None)
 }
@@ -1663,6 +1842,55 @@ mod tests {
             catalog.contains("\ticonbox/icon.png"),
             "catalog should include 8th icon column: {}",
             catalog
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p5_t2_publish_dry_run_diffs_public_api_and_flags_semver_breaks() {
+        let dir = scratch("pub_dry");
+        let pkg = dir.join("pkg");
+        let reg = dir.join("reg");
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        std::fs::create_dir_all(&reg).unwrap();
+        std::fs::write(
+            pkg.join("spider.toml"),
+            "[package]\nname = \"apilib\"\nversion = \"1.0.0\"\nentry = \"src/lib.matrix\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("src/lib.matrix"),
+            "public fn stable(a: int) -> int { return a; }\npublic fn legacy() -> int { return 0; }\n",
+        )
+        .unwrap();
+        publish_to_dir(&pkg, &reg).expect("publish 1.0.0");
+
+        std::fs::write(
+            pkg.join("spider.toml"),
+            "[package]\nname = \"apilib\"\nversion = \"1.1.0\"\nentry = \"src/lib.matrix\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("src/lib.matrix"),
+            "public fn stable(a: int) -> int { return a; }\npublic fn fresh(x: int) -> int { return x; }\n",
+        )
+        .unwrap();
+        let rep = publish_dry_run(&pkg, Some(&reg), None).expect("dry-run");
+        assert_eq!(rep.previous_version.as_deref(), Some("1.0.0"));
+        assert!(
+            rep.added.iter().any(|s| s.contains("fn fresh")),
+            "{:?}",
+            rep.added
+        );
+        assert!(
+            rep.removed.iter().any(|s| s.contains("fn legacy")),
+            "{:?}",
+            rep.removed
+        );
+        assert!(rep.breaking_warning.is_some(), "expected SemVer warning");
+        assert!(
+            !reg.join("apilib").join("1.1.0").exists(),
+            "dry-run must not write"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

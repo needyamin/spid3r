@@ -568,6 +568,10 @@ pub struct ModuleExports {
     pub interfaces: Vec<crate::ast::InterfaceDecl>,
     pub enums: Vec<crate::ast::EnumDecl>,
     pub type_aliases: Vec<crate::ast::TypeAliasDecl>,
+    /// Public functions (including `public extern fn`) declared directly in
+    /// this module so `Lower` can reorder named arguments and keep `extern fn`
+    /// callees direct across imports (`BUG-001`, `BUG-004`).
+    pub fns: Vec<crate::ast::FnProto>,
 }
 
 /// Scoped cache of parsed module ASTs keyed by canonical path so repeated scans
@@ -745,6 +749,41 @@ pub fn module_exports_of_in_cached_with_alias(
     )
 }
 
+type StdlibExportStamp = Option<(u64, Option<std::time::SystemTime>)>;
+type StdlibExportMap =
+    std::collections::HashMap<(std::path::PathBuf, bool), (StdlibExportStamp, ModuleExports)>;
+
+/// Process-wide export signature cache for embedded `<stdlib>/*.matrix` and
+/// shipped disk `stdlib/*.matrix` modules (`p3_t4`) so fresh `Checker` / CLI /
+/// LSP sessions never re-lex or re-parse unchanged stdlib sources. Disk entries
+/// carry a `(len, modified)` stamp so local edits invalidate automatically.
+fn stdlib_export_cache() -> &'static std::sync::OnceLock<std::sync::RwLock<StdlibExportMap>> {
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<StdlibExportMap>> =
+        std::sync::OnceLock::new();
+    &CACHE
+}
+
+fn stdlib_file_stamp(path: &std::path::Path) -> StdlibExportStamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+/// Returns `(entries, hits)` telemetry for the embedded stdlib export cache (`p3_t4`).
+static STDLIB_EXPORT_CACHE_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub fn stdlib_export_cache_stats() -> (usize, usize) {
+    let entries = stdlib_export_cache()
+        .get()
+        .and_then(|rw| rw.read().ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    (
+        entries,
+        STDLIB_EXPORT_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn module_exports_inner(
     path: &str,
@@ -765,6 +804,27 @@ fn module_exports_inner(
             })?
             .path;
     let canon = canonical_key(&resolved);
+    let is_embedded_stdlib = resolved.to_string_lossy().starts_with(EMBEDDED_PREFIX);
+    let is_shipped_stdlib = !is_embedded_stdlib && resolve::is_shipped_stdlib_file(&resolved);
+    let cache_stamp: Option<StdlibExportStamp> = if is_embedded_stdlib {
+        Some(None)
+    } else if is_shipped_stdlib {
+        stdlib_file_stamp(&resolved).map(Some)
+    } else {
+        None
+    };
+    if let Some(ref want_stamp) = cache_stamp {
+        if let Some(rw) = stdlib_export_cache().get() {
+            if let Ok(guard) = rw.read() {
+                if let Some((cached_stamp, hit)) = guard.get(&(canon.clone(), direct)) {
+                    if cached_stamp == want_stamp {
+                        STDLIB_EXPORT_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return Ok(hit.clone());
+                    }
+                }
+            }
+        }
+    }
     if let Some(pos) = visiting.iter().position(|p| p == &canon) {
         let mut chain: Vec<String> = visiting[pos..]
             .iter()
@@ -946,6 +1006,7 @@ fn module_exports_inner(
                 if let Some(n) = &f.name {
                     if f.vis == crate::ast::Vis::Public {
                         out.names.push((n.clone(), false));
+                        out.fns.push((**f).clone());
                     } else {
                         out.unexported.push((n.clone(), mod_display.clone(), "fn"));
                     }
@@ -1027,6 +1088,13 @@ fn module_exports_inner(
         }
     }
     visiting.pop();
+    if let Some(stamp) = cache_stamp {
+        let cache = stdlib_export_cache()
+            .get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+        if let Ok(mut guard) = cache.write() {
+            guard.insert((canon.clone(), direct), (stamp, out.clone()));
+        }
+    }
     visited.insert((canon, direct), out.clone());
     Ok(out)
 }
@@ -1246,5 +1314,23 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p3_t4_stdlib_export_cache_hits_across_fresh_checkers() {
+        let span = Span::new("<test>", 1, 1, 0);
+        let first = module_exports_of_in("web", "<test>", &span, &[])
+            .expect("web stdlib exports should load");
+        let (entries_after_first, hits_after_first) = stdlib_export_cache_stats();
+        assert!(entries_after_first >= 1);
+
+        let second = module_exports_of_in("web", "<test>", &span, &[])
+            .expect("web stdlib exports should hit cache");
+        let (_, hits_after_second) = stdlib_export_cache_stats();
+        assert!(
+            hits_after_second > hits_after_first,
+            "expected stdlib export cache hit across fresh caches"
+        );
+        assert_eq!(first.names, second.names);
     }
 }

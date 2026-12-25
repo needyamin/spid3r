@@ -57,6 +57,7 @@ fn compile_tool_entry(
     let externals = crate::semantic::Externals {
         names: Default::default(),
         module_dirs: module_dirs.to_vec(),
+        strict_types: false,
     };
     crate::semantic::check_file_with(&program, true, &file_str, &externals)
         .map_err(|d| d.render())?;

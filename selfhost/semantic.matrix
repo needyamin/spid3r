@@ -33,7 +33,7 @@ const BUILTIN_CONSTRUCTORS = [
 "list", "vec", "stack", "queue", "deque", "linked_list", "singly_linked_list",
 "doubly_linked_list", "map", "set", "tuple", "binary_tree", "bst", "heap",
 "priority_queue", "graph", "hash_table", "trie", "matrix", "matrix_from_list",
-"vector", "bytes", "ring_buffer", "bag", "ref", "weak_map", "fixed_array", "channel", "mutex",
+"vector", "bytes", "ring_buffer", "bag", "ref", "weak_map", "fixed_array", "channel", "mutex", "atomic_int",
 "some", "none", "ok", "err",
 ];
 
@@ -113,7 +113,7 @@ fn builtin_maps() {
 
 // The Type list names for known builtin types (check_type_name's TYPES).
 const KNOWN_TYPES = [
-"int", "float", "bool", "string", "ptr", "usize", "null", "list", "vec", "stack",
+"int", "float", "bool", "string", "ptr", "usize", "null", "fn", "list", "vec", "stack",
 "queue", "deque", "linked_list", "singly_linked_list", "doubly_linked_list", "map",
 "set", "tuple", "binary_tree", "bst", "heap", "priority_queue", "graph",
 "hash_table", "trie", "matrix", "vector", "bytes", "ring_buffer", "bag", "ref", "weak_map", "fixed_array",
@@ -802,6 +802,16 @@ fn ty_name(t) {
         }
         return t[1];
     }
+    if tag == "Tuple" {
+        let parts = [];
+        for el in t[1] {
+            parts.push(ty_name(el));
+        }
+        return "(" + parts.join(", ") + ")";
+    }
+    if tag == "Fn" {
+        return "function";
+    }
     if tag == "Class" {
         return t[1];
     }
@@ -1097,6 +1107,20 @@ fn implements_iface(st, cls, iface) {
 
 let CHK_LOOP_LABELS = [];
 let CHK_TYPE_ALIASES = map();
+let CHK_STRICT_TYPES = false;
+
+fn chk_strict_ann(st, ty, sp, what) {
+    if not CHK_STRICT_TYPES {
+        return;
+    }
+    if ty == null {
+        chk_err(st, sp, "strict-types: " + what + " requires an explicit type annotation");
+    }
+    let rt = resolve_type(st, ty);
+    if rt[0] == "Any" {
+        chk_err(st, ty[5], "strict-types: " + what + " cannot use untyped 'any' annotation");
+    }
+}
 
 fn resolve_single_type_depth(st, t, depth) {
     if depth <= 16 and t[4].len() == 0 and CHK_TYPE_ALIASES.has(t[1]) {
@@ -1131,6 +1155,25 @@ fn resolve_single_type_depth(st, t, depth) {
         base = ["Int"];
     } else if lower == "ptr" {
         base = ["Any"];
+    } else if lower == "fn" {
+        if t[2] == null or type_of(t[2][0]) == "string" {
+            base = ["Fn", null];
+        } else {
+            let ret = resolve_type_depth(st, t[2][0], depth + 1);
+            let params = [];
+            let pi = 1;
+            while pi < t[2].len() {
+                params.push(resolve_type_depth(st, t[2][pi], depth + 1));
+                pi += 1;
+            }
+            base = ["Fn", [params.len(), params.len(), params, ret]];
+        }
+    } else if lower == "tuple" and t[2] != null and t[2].len() > 0 and type_of(t[2][0]) != "string" {
+        let elems = [];
+        for te in t[2] {
+            elems.push(resolve_type_depth(st, te, depth + 1));
+        }
+        base = ["Tuple", elems];
     } else if in_list(COLL_TYPES, lower) {
         let elem = null;
         if t[2] != null {
@@ -1753,11 +1796,16 @@ fn count_defaults(params) {
 public fn check_program(st, prog) {
     CHK_LOOP_LABELS = [];
     CHK_TYPE_ALIASES = map();
+    CHK_STRICT_TYPES = false;
     let stmts = prog[0];
     // pass 1: collect top-level names
     let seen = map();
     for s in stmts {
         let tag = s[0];
+        if tag == "Strict" {
+            CHK_STRICT_TYPES = true;
+            continue;
+        }
         if tag == "Enum" {
             let self_named = false;
             for v in s[3] {
@@ -1821,7 +1869,7 @@ public fn check_program(st, prog) {
                     );
                 }
                 if f[6] != null {
-                    check_type_name(st, f[6][1], f[6][5]);
+                    check_type_of(st, f[6][1], f[6][5]);
                     if lower_name(f[6][1]) != "int" {
                         chk_err(
                             st,
@@ -2727,8 +2775,37 @@ fn check_stmt(st, s) {
     }
     if tag == "LetTuple" {
         check_expr(st, s[3]);
-        for n in s[2] {
-            declare(st, n, s[4], [false, null, null, false, "local", false, null]);
+        let rhs_ty = chk_type_of(st, s[3]);
+        let elem_tys = null;
+        if rhs_ty[0] == "Tuple" {
+            if rhs_ty[1].len() != s[2].len() {
+                chk_err(
+                    st,
+                    s[4],
+                    "tuple destructuring expects " + string(s[2].len()) + " values, got " + string(rhs_ty[1].len())
+                );
+            }
+            elem_tys = rhs_ty[1];
+        }
+        let ti = 0;
+        while ti < s[2].len() {
+            let bty = null;
+            if elem_tys != null and elem_tys[ti][0] != "Any" {
+                bty = elem_tys[ti];
+            }
+            declare(
+                st,
+                s[2][ti],
+                s[4],
+                [false,
+                null,
+                bty,
+                false,
+                "local",
+                false,
+                null]
+            );
+            ti += 1;
         }
         return;
     }
@@ -2844,6 +2921,9 @@ fn check_stmt(st, s) {
                 }
             }
         }
+        return;
+    }
+    if tag == "Strict" {
         return;
     }
     if tag == "TypeAlias" {
@@ -3635,6 +3715,14 @@ fn check_fn_stmt(st, s) {
                 cls = p[2][1];
             }
         }
+        if f[1] == "public" and st[3].len() == 2 {
+            chk_strict_ann(
+                st,
+                p[2],
+                p[4],
+                "parameter '" + p[1] + "' of public function '" + string(f[4]) + "'"
+            );
+        }
         let tyo = null;
         if p[2] != null {
             tyo = resolve_type(st, p[2]);
@@ -3643,6 +3731,14 @@ fn check_fn_stmt(st, s) {
     }
     if f[6] != null {
         check_type_expr(st, f[6]);
+    }
+    if f[1] == "public" and st[3].len() == 2 {
+        chk_strict_ann(
+            st,
+            f[6],
+            f[9],
+            "return type of public function '" + string(f[4]) + "'"
+        );
     }
     let saved_ret = st[9];
     st[9] = null;
@@ -3700,6 +3796,14 @@ fn check_class_stmt(st, s) {
         if fld[3] != null {
             check_type_expr(st, fld[3]);
         }
+        if c[1] == "public" and fld[1] == "public" {
+            chk_strict_ann(
+                st,
+                fld[3],
+                fld[4],
+                "public field '" + c[2] + "." + fld[2] + "'"
+            );
+        }
     }
     for m in c[9] {
         st[16].push(m[7]);
@@ -3707,9 +3811,25 @@ fn check_class_stmt(st, s) {
             if p[2] != null {
                 check_type_expr(st, p[2]);
             }
+            if c[1] == "public" and m[1] == "public" and p[1] != "self" {
+                chk_strict_ann(
+                    st,
+                    p[2],
+                    p[4],
+                    "parameter '" + p[1] + "' of public method '" + c[2] + "." + string(m[4]) + "'"
+                );
+            }
         }
         if m[6] != null {
             check_type_expr(st, m[6]);
+        }
+        if c[1] == "public" and m[1] == "public" and m[4] != "new" {
+            chk_strict_ann(
+                st,
+                m[6],
+                m[9],
+                "return type of public method '" + c[2] + "." + string(m[4]) + "'"
+            );
         }
         if m[5].len() > 255 {
             chk_err(st, m[9], "too many parameters in one function (max 255)");
@@ -3995,6 +4115,13 @@ fn check_let(st, s, is_const) {
     if s[3] != null {
         check_type_expr(st, s[3]);
     }
+    if s[1] == "public" and st[3].len() == 1 {
+        let kind = "let";
+        if is_const {
+            kind = "const";
+        }
+        chk_strict_ann(st, s[3], s[5], "public " + kind + " '" + s[2] + "'");
+    }
     let cls = null;
     if s[4] != null and s[4][0] == "New" {
         if classes_of(st).has(s[4][1]) {
@@ -4151,22 +4278,34 @@ fn fn_value_type(st, e) {
 }
 
 fn check_type_expr(st, t) {
-    check_type_name(st, t[1], t[5]);
+    check_type_of(st, t[1], t[5]);
     mark_used(st, t[1]);
     if t[2] != null {
-        check_type_expr(st, t[2]);
+        if t[2].len() > 0 and type_of(t[2][0]) != "string" {
+            for te in t[2] {
+                check_type_expr(st, te);
+            }
+        } else {
+            check_type_expr(st, t[2]);
+        }
     }
     for u in t[4] {
-        check_type_name(st, u[1], u[5]);
+        check_type_of(st, u[1], u[5]);
         mark_used(st, u[1]);
         if u[2] != null {
-            check_type_expr(st, u[2]);
+            if u[2].len() > 0 and type_of(u[2][0]) != "string" {
+                for ute in u[2] {
+                    check_type_expr(st, ute);
+                }
+            } else {
+                check_type_expr(st, u[2]);
+            }
         }
     }
     return;
 }
 
-fn check_type_name(st, name, sp) {
+fn check_type_of(st, name, sp) {
     for t in KNOWN_TYPES {
         if lower_name(t) == lower_name(name) {
             return;
@@ -4578,6 +4717,39 @@ fn check_expr(st, e) {
                 );
             }
             mark_used(st, name);
+            let shadowed = false;
+            let scopes = scopes_of(st);
+            if scopes.len() > 1 {
+                let si = scopes.len() - 1;
+                while si >= 1 {
+                    if scopes[si].has(name) {
+                        shadowed = true;
+                        break;
+                    }
+                    si -= 1;
+                }
+            }
+            if not shadowed {
+                let ext_fn = null;
+                if funcs_of(st).has(name) {
+                    let fi = funcs_of(st)[name];
+                    if fi.len() > 5 and fi[5] {
+                        ext_fn = fi;
+                    }
+                } else if st[19].has(name) {
+                    let fi = st[19][name];
+                    if fi.len() > 5 and fi[5] {
+                        ext_fn = fi;
+                    }
+                }
+                if ext_fn != null and not classes_of(st).has(name) {
+                    chk_err(
+                        st,
+                        e[2],
+                        "extern fn '" + name + "' cannot be used as a first-class value (call it directly or wrap it in a function)"
+                    );
+                }
+            }
             return;
         }
         unknown_name(st, e[2], name);
@@ -5384,6 +5556,13 @@ fn chk_type_of(st, e) {
             if classes_of(st).has(name) {
                 return ["Class", name];
             }
+            if name == "tuple" {
+                let elems = [];
+                for a in e[2] {
+                    elems.push(chk_type_of(st, a));
+                }
+                return ["Tuple", elems];
+            }
             if CONS_MAP.has(name) {
                 let elem = null;
                 for a in e[2] {
@@ -5569,7 +5748,42 @@ fn assignable(st, from, to) {
     if f == "Int" and t == "Float" {
         return true;
     }
-    if f == "Null" and (t == "Class" or t == "Interface" or t == "Coll") {
+    if f == "Null" and (t == "Class" or t == "Interface" or t == "Coll" or t == "Tuple") {
+        return true;
+    }
+    if f == "Tuple" and t == "Tuple" {
+        if from[1].len() != to[1].len() {
+            return false;
+        }
+        let ti = 0;
+        while ti < from[1].len() {
+            if not assignable(st, from[1][ti], to[1][ti]) {
+                return false;
+            }
+            ti += 1;
+        }
+        return true;
+    }
+    if f == "Tuple" and t == "Coll" and to[1] == "tuple" {
+        if to[2] == null {
+            return true;
+        }
+        for el in from[1] {
+            if not assignable(st, el, to[2]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if f == "Coll" and from[1] == "tuple" and t == "Tuple" {
+        if from[2] == null {
+            return true;
+        }
+        for el in to[1] {
+            if not assignable(st, from[2], el) {
+                return false;
+            }
+        }
         return true;
     }
     if f == "Class" and t == "Class" {

@@ -586,7 +586,7 @@ public fn jwt_sign(payload_map, secret) {
     if type_of(secret) != "string" or len(secret) == 0 {
         throw "jwt_sign: secret must be a non-empty string";
     }
-    if len(secret) < JWT_MIN_SECRET_BYTES {
+    if len(bytes(secret)) < JWT_MIN_SECRET_BYTES {
         throw "jwt_sign: HS256 secret must be at least " + string(JWT_MIN_SECRET_BYTES) + " bytes (RFC 7518)";
     }
     let header = map("alg", "HS256", "typ", "JWT");
@@ -621,8 +621,11 @@ public fn jwt_verify(token, secret, skew = 60) {
     if type_of(secret) != "string" or len(secret) == 0 {
         return err("invalid JWT: secret must be a non-empty string");
     }
-    if len(secret) < JWT_MIN_SECRET_BYTES {
+    if len(bytes(secret)) < JWT_MIN_SECRET_BYTES {
         return err("invalid JWT: HS256 secret must be at least " + string(JWT_MIN_SECRET_BYTES) + " bytes (RFC 7518)");
+    }
+    if type_of(token) != "string" {
+        return err("invalid JWT: token must be a string");
     }
     let parts = token.split(".");
     if parts.len() != 3 {

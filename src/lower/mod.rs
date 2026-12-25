@@ -85,6 +85,7 @@ pub fn lower(program: &Program) -> Cow<'_, Program> {
         label_stack: Vec::new(),
         variants: std::collections::HashMap::new(),
         fns: std::collections::HashMap::new(),
+        externs: std::collections::HashSet::new(),
         classes: std::collections::HashMap::new(),
         default_iface_methods: std::collections::HashMap::new(),
     };
@@ -288,6 +289,9 @@ struct Lower {
     /// Top-level function name -> its parameters, in declaration order.
     /// Named-argument calls are reordered against it.
     fns: std::collections::HashMap<String, Vec<crate::ast::Param>>,
+    /// Declared or plain-imported `extern fn` names; exempt from callee
+    /// spilling in `Expr::Call` (`BUG-001`).
+    externs: std::collections::HashSet<String>,
     /// Class name -> parameter table. Same purpose for `new X(...)` and
     /// `super` calls.
     classes: std::collections::HashMap<String, ClassParams>,
@@ -421,6 +425,31 @@ impl Lower {
                                     .or_insert_with(|| v.fields.clone());
                             }
                         }
+                        if import_types {
+                            for f in exports.fns {
+                                if let Some(fname) = &f.name {
+                                    if let Some(sel) = &selections {
+                                        for (exp, loc) in sel {
+                                            if exp == fname {
+                                                if f.is_extern {
+                                                    self.externs.insert(loc.clone());
+                                                }
+                                                self.fns
+                                                    .entry(loc.clone())
+                                                    .or_insert_with(|| f.params.clone());
+                                            }
+                                        }
+                                    } else {
+                                        if f.is_extern {
+                                            self.externs.insert(fname.clone());
+                                        }
+                                        self.fns
+                                            .entry(fname.clone())
+                                            .or_insert_with(|| f.params.clone());
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Stmt::Interface(i) => {
@@ -431,6 +460,9 @@ impl Lower {
                 }
                 Stmt::Fn(f) => {
                     if let Some(name) = &f.name {
+                        if f.is_extern {
+                            self.externs.insert(name.clone());
+                        }
                         self.fns.insert(name.clone(), f.params.clone());
                     }
                 }
@@ -476,8 +508,37 @@ impl Lower {
                 _ => {}
             }
         }
+        // BUG-004 / BUG-001: after AOT flatten_imports rewrites selective imports
+        // (`import { f as g } from "m"`) into `let/const g = __sel_N_f;`, mirror
+        // the mangled target's param table and extern flag onto the local alias.
+        for s in &p.stmts {
+            let binding = match s {
+                Stmt::Let {
+                    name,
+                    value: Some(Expr::Ident(rhs, _)),
+                    ..
+                }
+                | Stmt::Const {
+                    name,
+                    value: Expr::Ident(rhs, _),
+                    ..
+                } if rhs.starts_with("__sel_") => Some((name, rhs)),
+                _ => None,
+            };
+            if let Some((name, rhs)) = binding {
+                if let Some(params) = self.fns.get(rhs).cloned() {
+                    self.fns.entry(name.clone()).or_insert(params);
+                }
+                if self.externs.contains(rhs) {
+                    self.externs.insert(name.clone());
+                }
+            }
+        }
         let stmts = self.lower_stmt_slice(&p.stmts);
-        Program { stmts }
+        Program {
+            stmts,
+            strict_types: p.strict_types,
+        }
     }
 
     /// Reorder a call's arguments from named form into the callee's parameter
@@ -1144,9 +1205,16 @@ impl Lower {
                 if is_scalar_default(&d) {
                     p.default = Some(d);
                 } else {
+                    // BUG-011: use a private sentinel instead of `null` so an
+                    // explicit `null` argument is preserved identically to
+                    // scalar defaults.
+                    const OMITTED_DEFAULT_SENTINEL: &str = "__spid3r_default_omitted_v1__";
                     let (d_low, mut pre) = self.expr(&d);
                     let sp = p.span.clone();
-                    p.default = Some(Box::new(Expr::Null(sp.clone())));
+                    p.default = Some(Box::new(Expr::Str(
+                        OMITTED_DEFAULT_SENTINEL.to_string(),
+                        sp.clone(),
+                    )));
                     pre.push(Stmt::Expr(Expr::Assign {
                         target: Box::new(Expr::Ident(p.name.clone(), sp.clone())),
                         op: crate::ast::AssignOp::Assign,
@@ -1157,7 +1225,10 @@ impl Lower {
                         cond: Box::new(Expr::Binary {
                             op: crate::ast::BinOp::Eq,
                             l: Box::new(Expr::Ident(p.name.clone(), sp.clone())),
-                            r: Box::new(Expr::Null(sp.clone())),
+                            r: Box::new(Expr::Str(
+                                OMITTED_DEFAULT_SENTINEL.to_string(),
+                                sp.clone(),
+                            )),
                             span: sp.clone(),
                         }),
                         then: Box::new(Block {
@@ -1539,13 +1610,17 @@ impl Lower {
         let mut lowered_elifs: Vec<(Expr, Block)> = Vec::new();
         let mut tail_els: Option<Block> = els.map(|b| self.block(b));
 
-        for (c, b) in elifs {
-            let (lc, lpre) = self.expr(c);
-            let lb = self.block(b);
-            if lpre.is_empty() {
-                lowered_elifs.push((lc, lb));
-            } else {
-                // Everything after this arm nests inside the else block.
+        if elifs.iter().all(|(c, _)| !expr_needs_lowering(c)) {
+            for (c, b) in elifs {
+                let (lc, _) = self.expr(c);
+                lowered_elifs.push((lc, self.block(b)));
+            }
+        } else {
+            // BUG-003: fold ALL elifs in reverse so lowered conditions execute
+            // in exact source order and never jump behind later plain arms.
+            for (c, b) in elifs.iter().rev() {
+                let (lc, lpre) = self.expr(c);
+                let lb = self.block(b);
                 let mut inner: Vec<Stmt> = lpre;
                 inner.push(Stmt::If {
                     cond: Box::new(lc),
@@ -1608,18 +1683,41 @@ impl Lower {
                     }
                 }
                 Stmt::If {
-                    then, elifs, els, ..
+                    cond,
+                    then,
+                    elifs,
+                    els,
+                    ..
                 } => {
+                    self.scan_label_targets_expr(cond, out);
                     self.scan_label_targets(&then.stmts, out);
-                    for (_, eb) in elifs {
+                    for (ec, eb) in elifs {
+                        self.scan_label_targets_expr(ec, out);
                         self.scan_label_targets(&eb.stmts, out);
                     }
                     if let Some(el) = els {
                         self.scan_label_targets(&el.stmts, out);
                     }
                 }
-                Stmt::While { body, .. } | Stmt::ForIn { body, .. } | Stmt::ForC { body, .. } => {
-                    self.scan_label_targets(&body.stmts, out)
+                Stmt::While { cond, body, .. } => {
+                    self.scan_label_targets_expr(cond, out);
+                    self.scan_label_targets(&body.stmts, out);
+                }
+                Stmt::ForIn { iter, body, .. } => {
+                    self.scan_label_targets_expr(iter, out);
+                    self.scan_label_targets(&body.stmts, out);
+                }
+                Stmt::ForC {
+                    init,
+                    cond,
+                    post,
+                    body,
+                    ..
+                } => {
+                    self.scan_label_targets(std::slice::from_ref(init), out);
+                    self.scan_label_targets_expr(cond, out);
+                    self.scan_label_targets_expr(post, out);
+                    self.scan_label_targets(&body.stmts, out);
                 }
                 Stmt::Block(body) => self.scan_label_targets(&body.stmts, out),
                 Stmt::Try {
@@ -1639,13 +1737,110 @@ impl Lower {
                 Stmt::Defer { body, .. } => {
                     self.scan_label_targets(std::slice::from_ref(body), out);
                 }
-                Stmt::Expr(Expr::Match { arms, .. }) => {
-                    for a in arms {
-                        self.scan_label_targets(&a.body.stmts, out);
-                    }
+                Stmt::Let { value: Some(e), .. }
+                | Stmt::Return { value: Some(e), .. }
+                | Stmt::Const { value: e, .. }
+                | Stmt::LetTuple { value: e, .. }
+                | Stmt::LetPat { value: e, .. }
+                | Stmt::Throw { value: e, .. } => {
+                    self.scan_label_targets_expr(e, out);
+                }
+                Stmt::Yield { value: e, .. } => {
+                    self.scan_label_targets_expr(e, out);
+                }
+                Stmt::Spawn { callable: e, .. } | Stmt::Expr(e) => {
+                    self.scan_label_targets_expr(e, out);
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn scan_label_targets_expr(&self, e: &Expr, out: &mut std::collections::HashSet<usize>) {
+        match e {
+            Expr::If {
+                cond, then, els, ..
+            } => {
+                self.scan_label_targets_expr(cond, out);
+                self.scan_label_targets(&then.stmts, out);
+                if let Some(el) = els {
+                    self.scan_label_targets(&el.stmts, out);
+                }
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                self.scan_label_targets_expr(scrutinee, out);
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        self.scan_label_targets_expr(g, out);
+                    }
+                    self.scan_label_targets(&a.body.stmts, out);
+                }
+            }
+            Expr::Try { expr, fallback, .. } => {
+                self.scan_label_targets_expr(expr, out);
+                self.scan_label_targets_expr(fallback, out);
+            }
+            Expr::Unary { expr, .. } | Expr::Await(expr, _) | Expr::Propagate(expr, _) => {
+                self.scan_label_targets_expr(expr, out);
+            }
+            Expr::Binary { l, r, .. }
+            | Expr::Logical { l, r, .. }
+            | Expr::Coalesce { l, r, .. }
+            | Expr::Assign {
+                target: l,
+                value: r,
+                ..
+            }
+            | Expr::Index {
+                object: l,
+                index: r,
+                ..
+            } => {
+                self.scan_label_targets_expr(l, out);
+                self.scan_label_targets_expr(r, out);
+            }
+            Expr::Call { callee, args, .. } => {
+                self.scan_label_targets_expr(callee, out);
+                for a in args {
+                    self.scan_label_targets_expr(a, out);
+                }
+            }
+            Expr::Method { object, args, .. } => {
+                self.scan_label_targets_expr(object, out);
+                for a in args {
+                    self.scan_label_targets_expr(a, out);
+                }
+            }
+            Expr::Field { object, .. } | Expr::OptField { object, .. } => {
+                self.scan_label_targets_expr(object, out);
+            }
+            Expr::List(items, _) => {
+                for it in items {
+                    self.scan_label_targets_expr(it, out);
+                }
+            }
+            Expr::New { args, .. } | Expr::SuperCall { args, .. } => {
+                for a in args {
+                    self.scan_label_targets_expr(a, out);
+                }
+            }
+            Expr::Spawn { callable, .. } => {
+                self.scan_label_targets_expr(callable, out);
+            }
+            Expr::NamedArg { value, .. } => {
+                self.scan_label_targets_expr(value, out);
+            }
+            // Do not cross nested function boundaries (`fn(...) { ... }`).
+            Expr::Fn(_)
+            | Expr::Int(..)
+            | Expr::Float(..)
+            | Expr::Str(..)
+            | Expr::Bool(..)
+            | Expr::Null(..)
+            | Expr::Ident(..)
+            | Expr::Super { .. } => {}
         }
     }
 
@@ -2979,13 +3174,15 @@ impl Lower {
                 } else {
                     args.clone()
                 };
-                // Builtin constructors (`map`, `list`, `some`, ...) are
-                // dispatched syntactically by direct `Expr::Ident` across tree,
-                // VM, and AOT backends; spilling the callee into a temp
-                // (`let __t = map; __t(...)`) makes it evaluate to `null`.
+                // Builtin constructors (`map`, `list`, `some`, ...) and
+                // `extern fn` declarations (`BUG-001`) are dispatched
+                // syntactically by direct `Expr::Ident` across backends;
+                // spilling the callee into a temp makes it evaluate to `null`.
                 if matches!(
                     &**callee,
-                    Expr::Ident(n, _) if crate::value::collections::is_constructor(n)
+                    Expr::Ident(n, _)
+                        if crate::value::collections::is_constructor(n)
+                            || self.externs.contains(n)
                 ) {
                     let (args, pre) = self.seq_list(&args);
                     return (
@@ -3384,8 +3581,10 @@ impl Lower {
         (Expr::Ident(t, span.clone()), pre)
     }
 
-    /// Assignment evaluates its target's parts before the value, so both are
-    /// lowered with the shared spill rule.
+    /// Assignment evaluates `value` before `target` (matching the `tree`
+    /// semantic oracle and the bytecode VM, `BUG-010`). When `target` needs a
+    /// prelude, `value` is spilled into a temporary before `target`'s prelude
+    /// runs so evaluation order never flips.
     fn assign(
         &mut self,
         target: &Expr,
@@ -3394,8 +3593,8 @@ impl Lower {
         span: &Span,
     ) -> (Expr, Vec<Stmt>) {
         let (value_l, value_pre) = self.expr(value);
-        if value_pre.is_empty() {
-            let (target_l, target_pre) = self.expr(target);
+        let (target_l, target_pre) = self.expr(target);
+        if target_pre.is_empty() {
             return (
                 Expr::Assign {
                     target: Box::new(target_l),
@@ -3403,19 +3602,19 @@ impl Lower {
                     value: Box::new(value_l),
                     span: span.clone(),
                 },
-                target_pre,
+                value_pre,
             );
         }
-        // The value needs statements: lower the target's parts first, spilling
-        // them so the target is still computed before the value.
-        let (target_l, target_pre) = self.expr(target);
-        let mut pre = target_pre;
-        pre.extend(value_pre);
+        let mut pre = value_pre;
+        let vspan = value_l.span().clone();
+        let vt = self.fresh();
+        pre.push(let_null(&vt, value_l, vspan.clone()));
+        pre.extend(target_pre);
         (
             Expr::Assign {
                 target: Box::new(target_l),
                 op,
-                value: Box::new(value_l),
+                value: Box::new(Expr::Ident(vt, vspan)),
                 span: span.clone(),
             },
             pre,
@@ -3463,23 +3662,47 @@ fn let_null(name: &str, value: Expr, span: Span) -> Stmt {
     let_stmt(name, value, span)
 }
 
-/// Does this statement list contain a `yield` (recursively)?
+/// Does this statement list contain a `yield` (recursively, without crossing
+/// nested function boundaries)?
 fn contains_yield(stmts: &[Stmt]) -> bool {
-    stmts.iter().any(|s| match s {
+    stmts.iter().any(stmt_contains_yield)
+}
+
+fn stmt_contains_yield(s: &Stmt) -> bool {
+    match s {
         Stmt::Yield { .. } => true,
         Stmt::If {
-            then, elifs, els, ..
+            cond,
+            then,
+            elifs,
+            els,
+            ..
         } => {
-            contains_yield(&then.stmts)
-                || elifs.iter().any(|(_, b)| contains_yield(&b.stmts))
+            expr_contains_yield(cond)
+                || contains_yield(&then.stmts)
+                || elifs
+                    .iter()
+                    .any(|(c, b)| expr_contains_yield(c) || contains_yield(&b.stmts))
                 || els
                     .as_ref()
                     .map(|b| contains_yield(&b.stmts))
                     .unwrap_or(false)
         }
-        Stmt::While { body, .. } | Stmt::ForIn { body, .. } => contains_yield(&body.stmts),
+        Stmt::While { cond, body, .. } => expr_contains_yield(cond) || contains_yield(&body.stmts),
+        Stmt::ForIn { iter, body, .. } => expr_contains_yield(iter) || contains_yield(&body.stmts),
         Stmt::Block(body) => contains_yield(&body.stmts),
-        Stmt::ForC { body, .. } => contains_yield(&body.stmts),
+        Stmt::ForC {
+            init,
+            cond,
+            post,
+            body,
+            ..
+        } => {
+            stmt_contains_yield(init)
+                || expr_contains_yield(cond)
+                || expr_contains_yield(post)
+                || contains_yield(&body.stmts)
+        }
         Stmt::Try {
             body,
             catch,
@@ -3496,110 +3719,442 @@ fn contains_yield(stmts: &[Stmt]) -> bool {
                     .map(|b| contains_yield(&b.stmts))
                     .unwrap_or(false)
         }
+        Stmt::Defer { body, .. } => stmt_contains_yield(body),
+        Stmt::Let { value: Some(e), .. }
+        | Stmt::Return { value: Some(e), .. }
+        | Stmt::Const { value: e, .. }
+        | Stmt::LetTuple { value: e, .. }
+        | Stmt::LetPat { value: e, .. }
+        | Stmt::Throw { value: e, .. }
+        | Stmt::Spawn { callable: e, .. }
+        | Stmt::Expr(e) => expr_contains_yield(e),
         _ => false,
-    })
+    }
 }
 
-/// Rewrite `yield v;` into `emit(v);` throughout a generator body.
+fn expr_contains_yield(e: &Expr) -> bool {
+    match e {
+        Expr::If {
+            cond, then, els, ..
+        } => {
+            expr_contains_yield(cond)
+                || contains_yield(&then.stmts)
+                || els.as_ref().is_some_and(|b| contains_yield(&b.stmts))
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_contains_yield(scrutinee)
+                || arms.iter().any(|a| {
+                    a.guard.as_ref().is_some_and(expr_contains_yield)
+                        || contains_yield(&a.body.stmts)
+                })
+        }
+        Expr::Try { expr, fallback, .. } => {
+            expr_contains_yield(expr) || expr_contains_yield(fallback)
+        }
+        Expr::Unary { expr, .. } | Expr::Await(expr, _) | Expr::Propagate(expr, _) => {
+            expr_contains_yield(expr)
+        }
+        Expr::Binary { l, r, .. }
+        | Expr::Logical { l, r, .. }
+        | Expr::Coalesce { l, r, .. }
+        | Expr::Assign {
+            target: l,
+            value: r,
+            ..
+        }
+        | Expr::Index {
+            object: l,
+            index: r,
+            ..
+        } => expr_contains_yield(l) || expr_contains_yield(r),
+        Expr::Call { callee, args, .. } => {
+            expr_contains_yield(callee) || args.iter().any(expr_contains_yield)
+        }
+        Expr::Method { object, args, .. } => {
+            expr_contains_yield(object) || args.iter().any(expr_contains_yield)
+        }
+        Expr::Field { object, .. } | Expr::OptField { object, .. } => expr_contains_yield(object),
+        Expr::List(items, _) => items.iter().any(expr_contains_yield),
+        Expr::New { args, .. } | Expr::SuperCall { args, .. } => {
+            args.iter().any(expr_contains_yield)
+        }
+        Expr::Spawn { callable, .. } => expr_contains_yield(callable),
+        Expr::NamedArg { value, .. } => expr_contains_yield(value),
+        Expr::Fn(_)
+        | Expr::Int(..)
+        | Expr::Float(..)
+        | Expr::Str(..)
+        | Expr::Bool(..)
+        | Expr::Null(..)
+        | Expr::Ident(..)
+        | Expr::Super { .. } => false,
+    }
+}
+
+/// Rewrite `yield v;` into `emit(v);` throughout a generator body, matching
+/// every statement and expression shape visited by [`contains_yield`]
+/// (`BUG-002`).
 fn replace_yields(stmts: Vec<Stmt>) -> Vec<Stmt> {
-    stmts
-        .into_iter()
-        .map(|s| match s {
-            Stmt::Yield { value, span } => Stmt::Expr(Expr::Call {
-                callee: Box::new(Expr::Ident("emit".to_string(), span.clone())),
-                type_args: Vec::new(),
-                args: vec![*value],
-                span,
+    stmts.into_iter().map(replace_yields_stmt).collect()
+}
+
+fn replace_yields_stmt(s: Stmt) -> Stmt {
+    match s {
+        Stmt::Yield { value, span } => Stmt::Expr(Expr::Call {
+            callee: Box::new(Expr::Ident("emit".to_string(), span.clone())),
+            type_args: Vec::new(),
+            args: vec![replace_yields_expr(*value)],
+            span,
+        }),
+        Stmt::If {
+            cond,
+            then,
+            elifs,
+            els,
+            span,
+        } => Stmt::If {
+            cond: Box::new(replace_yields_expr(*cond)),
+            then: Box::new(crate::ast::Block {
+                stmts: replace_yields(then.stmts),
+                span: then.span,
             }),
-            Stmt::If {
-                cond,
-                then,
-                elifs,
-                els,
-                span,
-            } => Stmt::If {
-                cond,
-                then: Box::new(crate::ast::Block {
-                    stmts: replace_yields(then.stmts),
-                    span: then.span,
-                }),
-                elifs: elifs
-                    .into_iter()
-                    .map(|(c, b)| {
-                        (
-                            c,
-                            crate::ast::Block {
-                                stmts: replace_yields(b.stmts),
-                                span: b.span,
-                            },
-                        )
-                    })
-                    .collect(),
-                els: els.map(|b| {
-                    Box::new(crate::ast::Block {
-                        stmts: replace_yields(b.stmts),
-                        span: b.span,
-                    })
-                }),
-                span,
-            },
-            Stmt::While {
-                label,
-                cond,
-                body,
-                span,
-            } => Stmt::While {
-                label,
-                cond,
-                body: Box::new(crate::ast::Block {
-                    stmts: replace_yields(body.stmts),
-                    span: body.span,
-                }),
-                span,
-            },
-            Stmt::ForIn {
-                label,
-                var,
-                var2,
-                iter,
-                body,
-                span,
-            } => Stmt::ForIn {
-                label,
-                var,
-                var2,
-                iter,
-                body: Box::new(crate::ast::Block {
-                    stmts: replace_yields(body.stmts),
-                    span: body.span,
-                }),
-                span,
-            },
-            Stmt::ForC {
-                label,
-                init,
-                cond,
-                post,
-                body,
-                span,
-            } => Stmt::ForC {
-                label,
-                init,
-                cond,
-                post,
-                body: Box::new(crate::ast::Block {
-                    stmts: replace_yields(body.stmts),
-                    span: body.span,
-                }),
-                span,
-            },
-            Stmt::Block(b) => Stmt::Block(crate::ast::Block {
-                stmts: replace_yields(b.stmts),
-                span: b.span,
+            elifs: elifs
+                .into_iter()
+                .map(|(c, b)| {
+                    (
+                        replace_yields_expr(c),
+                        crate::ast::Block {
+                            stmts: replace_yields(b.stmts),
+                            span: b.span,
+                        },
+                    )
+                })
+                .collect(),
+            els: els.map(|b| {
+                Box::new(crate::ast::Block {
+                    stmts: replace_yields(b.stmts),
+                    span: b.span,
+                })
             }),
-            other => other,
-        })
-        .collect()
+            span,
+        },
+        Stmt::While {
+            label,
+            cond,
+            body,
+            span,
+        } => Stmt::While {
+            label,
+            cond: Box::new(replace_yields_expr(*cond)),
+            body: Box::new(crate::ast::Block {
+                stmts: replace_yields(body.stmts),
+                span: body.span,
+            }),
+            span,
+        },
+        Stmt::ForIn {
+            label,
+            var,
+            var2,
+            iter,
+            body,
+            span,
+        } => Stmt::ForIn {
+            label,
+            var,
+            var2,
+            iter: Box::new(replace_yields_expr(*iter)),
+            body: Box::new(crate::ast::Block {
+                stmts: replace_yields(body.stmts),
+                span: body.span,
+            }),
+            span,
+        },
+        Stmt::ForC {
+            label,
+            init,
+            cond,
+            post,
+            body,
+            span,
+        } => Stmt::ForC {
+            label,
+            init: Box::new(replace_yields_stmt(*init)),
+            cond: Box::new(replace_yields_expr(*cond)),
+            post: Box::new(replace_yields_expr(*post)),
+            body: Box::new(crate::ast::Block {
+                stmts: replace_yields(body.stmts),
+                span: body.span,
+            }),
+            span,
+        },
+        Stmt::Block(b) => Stmt::Block(crate::ast::Block {
+            stmts: replace_yields(b.stmts),
+            span: b.span,
+        }),
+        Stmt::Try {
+            body,
+            catch,
+            finally,
+            span,
+        } => Stmt::Try {
+            body: Box::new(crate::ast::Block {
+                stmts: replace_yields(body.stmts),
+                span: body.span,
+            }),
+            catch: catch.map(|c| {
+                Box::new(crate::ast::CatchClause {
+                    name: c.name,
+                    body: crate::ast::Block {
+                        stmts: replace_yields(c.body.stmts),
+                        span: c.body.span,
+                    },
+                    span: c.span,
+                })
+            }),
+            finally: finally.map(|b| {
+                Box::new(crate::ast::Block {
+                    stmts: replace_yields(b.stmts),
+                    span: b.span,
+                })
+            }),
+            span,
+        },
+        Stmt::Defer { body, span } => Stmt::Defer {
+            body: Box::new(replace_yields_stmt(*body)),
+            span,
+        },
+        Stmt::Let {
+            vis,
+            name,
+            ty,
+            value,
+            span,
+        } => Stmt::Let {
+            vis,
+            name,
+            ty,
+            value: value.map(replace_yields_expr),
+            span,
+        },
+        Stmt::Const {
+            vis,
+            name,
+            ty,
+            value,
+            span,
+        } => Stmt::Const {
+            vis,
+            name,
+            ty,
+            value: replace_yields_expr(value),
+            span,
+        },
+        Stmt::LetTuple {
+            vis,
+            names,
+            value,
+            span,
+        } => Stmt::LetTuple {
+            vis,
+            names,
+            value: replace_yields_expr(value),
+            span,
+        },
+        Stmt::LetPat {
+            vis,
+            pattern,
+            value,
+            span,
+        } => Stmt::LetPat {
+            vis,
+            pattern,
+            value: replace_yields_expr(value),
+            span,
+        },
+        Stmt::Return { value, span } => Stmt::Return {
+            value: value.map(replace_yields_expr),
+            span,
+        },
+        Stmt::Throw { value, span } => Stmt::Throw {
+            value: replace_yields_expr(value),
+            span,
+        },
+        Stmt::Spawn { callable, span } => Stmt::Spawn {
+            callable: replace_yields_expr(callable),
+            span,
+        },
+        Stmt::Expr(e) => Stmt::Expr(replace_yields_expr(e)),
+        other => other,
+    }
+}
+
+fn replace_yields_expr(e: Expr) -> Expr {
+    match e {
+        Expr::If {
+            cond,
+            then,
+            els,
+            span,
+        } => Expr::If {
+            cond: Box::new(replace_yields_expr(*cond)),
+            then: Box::new(crate::ast::Block {
+                stmts: replace_yields(then.stmts),
+                span: then.span,
+            }),
+            els: els.map(|b| {
+                Box::new(crate::ast::Block {
+                    stmts: replace_yields(b.stmts),
+                    span: b.span,
+                })
+            }),
+            span,
+        },
+        Expr::Match {
+            scrutinee,
+            arms,
+            span,
+        } => Expr::Match {
+            scrutinee: Box::new(replace_yields_expr(*scrutinee)),
+            arms: arms
+                .into_iter()
+                .map(|a| crate::ast::MatchArm {
+                    pattern: a.pattern,
+                    guard: a.guard.map(replace_yields_expr),
+                    body: crate::ast::Block {
+                        stmts: replace_yields(a.body.stmts),
+                        span: a.body.span,
+                    },
+                    span: a.span,
+                })
+                .collect(),
+            span,
+        },
+        Expr::Try {
+            expr,
+            catch_var,
+            fallback,
+            span,
+        } => Expr::Try {
+            expr: Box::new(replace_yields_expr(*expr)),
+            catch_var,
+            fallback: Box::new(replace_yields_expr(*fallback)),
+            span,
+        },
+        Expr::Unary { op, expr, span } => Expr::Unary {
+            op,
+            expr: Box::new(replace_yields_expr(*expr)),
+            span,
+        },
+        Expr::Await(expr, span) => Expr::Await(Box::new(replace_yields_expr(*expr)), span),
+        Expr::Propagate(expr, span) => Expr::Propagate(Box::new(replace_yields_expr(*expr)), span),
+        Expr::Binary { op, l, r, span } => Expr::Binary {
+            op,
+            l: Box::new(replace_yields_expr(*l)),
+            r: Box::new(replace_yields_expr(*r)),
+            span,
+        },
+        Expr::Logical { op, l, r, span } => Expr::Logical {
+            op,
+            l: Box::new(replace_yields_expr(*l)),
+            r: Box::new(replace_yields_expr(*r)),
+            span,
+        },
+        Expr::Coalesce { l, r, span } => Expr::Coalesce {
+            l: Box::new(replace_yields_expr(*l)),
+            r: Box::new(replace_yields_expr(*r)),
+            span,
+        },
+        Expr::Assign {
+            target,
+            op,
+            value,
+            span,
+        } => Expr::Assign {
+            target: Box::new(replace_yields_expr(*target)),
+            op,
+            value: Box::new(replace_yields_expr(*value)),
+            span,
+        },
+        Expr::Index {
+            object,
+            index,
+            span,
+        } => Expr::Index {
+            object: Box::new(replace_yields_expr(*object)),
+            index: Box::new(replace_yields_expr(*index)),
+            span,
+        },
+        Expr::Call {
+            callee,
+            type_args,
+            args,
+            span,
+        } => Expr::Call {
+            callee: Box::new(replace_yields_expr(*callee)),
+            type_args,
+            args: args.into_iter().map(replace_yields_expr).collect(),
+            span,
+        },
+        Expr::Method {
+            object,
+            name,
+            args,
+            span,
+        } => Expr::Method {
+            object: Box::new(replace_yields_expr(*object)),
+            name,
+            args: args.into_iter().map(replace_yields_expr).collect(),
+            span,
+        },
+        Expr::Field { object, name, span } => Expr::Field {
+            object: Box::new(replace_yields_expr(*object)),
+            name,
+            span,
+        },
+        Expr::OptField { object, name, span } => Expr::OptField {
+            object: Box::new(replace_yields_expr(*object)),
+            name,
+            span,
+        },
+        Expr::List(items, span) => {
+            Expr::List(items.into_iter().map(replace_yields_expr).collect(), span)
+        }
+        Expr::New {
+            class,
+            type_args,
+            args,
+            span,
+        } => Expr::New {
+            class,
+            type_args,
+            args: args.into_iter().map(replace_yields_expr).collect(),
+            span,
+        },
+        Expr::SuperCall {
+            parent,
+            method,
+            args,
+            span,
+        } => Expr::SuperCall {
+            parent,
+            method,
+            args: args.into_iter().map(replace_yields_expr).collect(),
+            span,
+        },
+        Expr::Spawn { callable, span } => Expr::Spawn {
+            callable: Box::new(replace_yields_expr(*callable)),
+            span,
+        },
+        Expr::NamedArg { name, value, span } => Expr::NamedArg {
+            name,
+            value: Box::new(replace_yields_expr(*value)),
+            span,
+        },
+        other => other,
+    }
 }
 
 /// P4-LANG: whether `f`'s body mentions `target` as an identifier not shadowed

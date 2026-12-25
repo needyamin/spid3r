@@ -36,8 +36,13 @@ for f in selfhost/corpus/examples/*.matrix \
   base=$(basename "$f" .matrix)
   "$BIN" tokens "$f" --json </dev/null > "$OUT/o.out" 2> "$OUT/o.err"
   ocode=$?
-  "$BIN" run --engine "$ENGINE" "$SELFHOST" tokens "$f" </dev/null > "$OUT/s.out" 2> "$OUT/s.err"
-  scode=$?
+  if [ "$ENGINE" = "native" ] && [ -n "${SELFHOST_BIN:-}" ]; then
+    "$SELFHOST_BIN" tokens "$f" </dev/null > "$OUT/s.out" 2> "$OUT/s.err"
+    scode=$?
+  else
+    "$BIN" run --engine "$ENGINE" "$SELFHOST" tokens "$f" </dev/null > "$OUT/s.out" 2> "$OUT/s.err"
+    scode=$?
+  fi
 
   # A file whose ORACLE run lexes cleanly (exit 0, JSON on stdout) is compared
   # on stdout. A file that fails lexing (error[lexer] on stderr) is compared

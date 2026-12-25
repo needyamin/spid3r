@@ -648,14 +648,13 @@ fn tree_and_vm_answer_identically() {
             let script = server_script(port, 1, "");
             let mut child = spawn_server(&dir, &tag, engine, Some(ini), &[], &script);
             let mut stream = connect_when_ready(port);
-            // The 413 probe declares 2000 bytes; send the body too so the
-            // framing read completes before the policy check answers.
-            stream.write_all(probe).expect("write probe");
+            // Send the full request in one write so Windows does not reset
+            // the socket between headers and body after the server rejects 413.
+            let mut full_probe = probe.to_vec();
             if label == "413" {
-                stream
-                    .write_all(&vec![b'y'; 2000])
-                    .expect("write probe body");
+                full_probe.extend_from_slice(&vec![b'y'; 2000]);
             }
+            stream.write_all(&full_probe).expect("write probe");
             let (status, headers, body) = read_response(&mut stream);
             assert!(!body.is_empty(), "[{tag}] empty response");
             let _ = status;

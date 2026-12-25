@@ -410,6 +410,9 @@ fn collect_with(redact: bool, remote: bool) -> Vec<Section> {
                 .unwrap_or_else(|| "(none; defaults)".into()),
         ),
     );
+    if let Some(proj) = cfg.project_path.as_ref() {
+        s.push("Project INI", local_path(proj.display().to_string()));
+    }
     s.push(
         "Config directory",
         local_path(

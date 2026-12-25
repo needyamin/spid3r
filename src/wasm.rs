@@ -44,7 +44,46 @@ pub fn spid3r_version_json() -> String {
     )
 }
 
+fn format_wasm_diag(d: &crate::diagnostics::Diagnostic, severity: &str) -> String {
+    let line = d.span.as_ref().map(|s| s.line).unwrap_or(0);
+    let col = d.span.as_ref().map(|s| s.col).unwrap_or(0);
+    let len = d.span.as_ref().map(|s| s.len).unwrap_or(0);
+    let code = format!("\"{}\"", json_escape(d.code()));
+    let help = d
+        .help()
+        .map(|h| format!("\"{}\"", json_escape(h)))
+        .unwrap_or_else(|| "null".to_string());
+    let fix = d
+        .fix()
+        .map(|f| {
+            format!(
+                "{{\"title\":\"{}\",\"replacement\":\"{}\",\"line\":{},\"col\":{},\"len\":{}}}",
+                json_escape(&f.title),
+                json_escape(&f.replacement),
+                f.span.line,
+                f.span.col,
+                f.span.len
+            )
+        })
+        .unwrap_or_else(|| "null".to_string());
+    format!(
+        "{{\"severity\":\"{}\",\"phase\":\"{:?}\",\"code\":{},\"message\":\"{}\",\"line\":{},\"col\":{},\"len\":{},\"help\":{},\"fix\":{}}}",
+        severity,
+        d.phase,
+        code,
+        json_escape(&d.message),
+        line,
+        col,
+        len,
+        help,
+        fix
+    )
+}
+
 /// Lex, parse, and semantic check source code without executing.
+/// Emits multi-diagnostic `diagnostics` and `warnings` arrays (with full spans,
+/// `help`, and structured `fix` FixIts) while preserving top-level `ok`,
+/// `phase`, `error`, `line`, `col` fields for backwards compatibility (`p4_t3`).
 pub fn spid3r_check_json(src: &str) -> String {
     let file_id: Arc<str> = Arc::from("<browser>");
     let program = match parser::parse_file(src, file_id.clone()) {
@@ -52,12 +91,14 @@ pub fn spid3r_check_json(src: &str) -> String {
         Err(d) => {
             let line = d.span.as_ref().map(|s| s.line).unwrap_or(0);
             let col = d.span.as_ref().map(|s| s.col).unwrap_or(0);
+            let diag_json = format_wasm_diag(&d, "error");
             return format!(
-                "{{\"ok\":false,\"phase\":\"{:?}\",\"error\":\"{}\",\"line\":{},\"col\":{}}}",
+                "{{\"ok\":false,\"phase\":\"{:?}\",\"error\":\"{}\",\"line\":{},\"col\":{},\"diagnostics\":[{}],\"warnings\":[]}}",
                 d.phase,
                 json_escape(&d.message),
                 line,
-                col
+                col,
+                diag_json
             );
         }
     };
@@ -67,54 +108,82 @@ pub fn spid3r_check_json(src: &str) -> String {
         _ => false,
     });
 
-    if let Err(d) = semantic::check_file(&program, has_main, "<browser>") {
-        let line = d.span.as_ref().map(|s| s.line).unwrap_or(0);
-        let col = d.span.as_ref().map(|s| s.col).unwrap_or(0);
-        return format!(
-            "{{\"ok\":false,\"phase\":\"{:?}\",\"error\":\"{}\",\"line\":{},\"col\":{}}}",
-            d.phase,
-            json_escape(&d.message),
-            line,
-            col
-        );
+    match semantic::check_file_collect(&program, has_main, "<browser>") {
+        Ok(warnings) => {
+            let w_items: Vec<String> = warnings
+                .iter()
+                .map(|w| format_wasm_diag(w, "warning"))
+                .collect();
+            format!(
+                "{{\"ok\":true,\"diagnostics\":[],\"warnings\":[{}]}}",
+                w_items.join(",")
+            )
+        }
+        Err(errors) => {
+            let first = errors.first();
+            let phase = first
+                .map(|d| format!("{:?}", d.phase))
+                .unwrap_or_else(|| "Semantic".to_string());
+            let err_msg = first.map(|d| d.message.as_str()).unwrap_or("check failed");
+            let line = first
+                .and_then(|d| d.span.as_ref())
+                .map(|s| s.line)
+                .unwrap_or(0);
+            let col = first
+                .and_then(|d| d.span.as_ref())
+                .map(|s| s.col)
+                .unwrap_or(0);
+            let d_items: Vec<String> = errors
+                .iter()
+                .map(|d| format_wasm_diag(d, "error"))
+                .collect();
+            format!(
+                "{{\"ok\":false,\"phase\":\"{}\",\"error\":\"{}\",\"line\":{},\"col\":{},\"diagnostics\":[{}],\"warnings\":[]}}",
+                phase,
+                json_escape(err_msg),
+                line,
+                col,
+                d_items.join(",")
+            )
+        }
     }
-
-    "{\"ok\":true}".to_string()
 }
 
 /// Run a program on the tree interpreter or bytecode VM and capture output.
 pub fn spid3r_eval_json(src: &str, engine: &str) -> String {
-    stdlib::start_capture();
+    stdlib::start_capture_split();
     let file_id: Arc<str> = Arc::from("<browser>");
 
     let program = match parser::parse_file(src, file_id.clone()) {
         Ok(p) => p,
         Err(d) => {
-            let stdout = stdlib::take_capture();
+            let (stdout, stderr) = stdlib::take_capture_split();
             let line = d.span.as_ref().map(|s| s.line).unwrap_or(0);
             let col = d.span.as_ref().map(|s| s.col).unwrap_or(0);
             return format!(
-                "{{\"ok\":false,\"phase\":\"{:?}\",\"error\":\"{}\",\"line\":{},\"col\":{},\"stdout\":\"{}\"}}",
+                "{{\"ok\":false,\"phase\":\"{:?}\",\"error\":\"{}\",\"line\":{},\"col\":{},\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
                 d.phase,
                 json_escape(&d.message),
                 line,
                 col,
-                json_escape(&stdout)
+                json_escape(&stdout),
+                json_escape(&stderr)
             );
         }
     };
 
     if let Err(d) = semantic::check_file(&program, true, "<browser>") {
-        let stdout = stdlib::take_capture();
+        let (stdout, stderr) = stdlib::take_capture_split();
         let line = d.span.as_ref().map(|s| s.line).unwrap_or(0);
         let col = d.span.as_ref().map(|s| s.col).unwrap_or(0);
         return format!(
-            "{{\"ok\":false,\"phase\":\"{:?}\",\"error\":\"{}\",\"line\":{},\"col\":{},\"stdout\":\"{}\"}}",
+            "{{\"ok\":false,\"phase\":\"{:?}\",\"error\":\"{}\",\"line\":{},\"col\":{},\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
             d.phase,
             json_escape(&d.message),
             line,
             col,
-            json_escape(&stdout)
+            json_escape(&stdout),
+            json_escape(&stderr)
         );
     }
 
@@ -127,13 +196,14 @@ pub fn spid3r_eval_json(src: &str, engine: &str) -> String {
         interp.run_program_inline(&program)
     };
 
-    let stdout = stdlib::take_capture();
+    let (stdout, stderr) = stdlib::take_capture_split();
     match result {
         Ok(code) => {
             format!(
-                "{{\"ok\":true,\"exit_code\":{},\"stdout\":\"{}\"}}",
+                "{{\"ok\":true,\"exit_code\":{},\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
                 code,
-                json_escape(&stdout)
+                json_escape(&stdout),
+                json_escape(&stderr)
             )
         }
         Err(d) => {
@@ -141,13 +211,14 @@ pub fn spid3r_eval_json(src: &str, engine: &str) -> String {
             let col = d.span.as_ref().map(|s| s.col).unwrap_or(0);
             let thrown_str = d.thrown.as_ref().map(display_value).unwrap_or_default();
             format!(
-                "{{\"ok\":false,\"phase\":\"{:?}\",\"error\":\"{}\",\"thrown\":\"{}\",\"line\":{},\"col\":{},\"stdout\":\"{}\"}}",
+                "{{\"ok\":false,\"phase\":\"{:?}\",\"error\":\"{}\",\"thrown\":\"{}\",\"line\":{},\"col\":{},\"stdout\":\"{}\",\"stderr\":\"{}\"}}",
                 d.phase,
                 json_escape(&d.message),
                 json_escape(&thrown_str),
                 line,
                 col,
-                json_escape(&stdout)
+                json_escape(&stdout),
+                json_escape(&stderr)
             )
         }
     }
@@ -635,6 +706,7 @@ pub fn spid3r_gui_start_json(src: &str, engine: &str) -> String {
             .map(|s| (*s).to_string())
             .collect(),
         module_dirs: Vec::new(),
+        strict_types: false,
     };
     if let Err(d) = semantic::check_file_with(&program, has_main, "<browser>", &gui_ext) {
         let stdout = stdlib::take_capture();
@@ -1232,5 +1304,59 @@ fn main() -> int {
         );
         let miss = spid3r_gui_invoke_json("nope", "null");
         assert!(miss.contains("\"ok\":false"), "{miss}");
+    }
+
+    #[test]
+    fn p4_t3_wasm_check_json_emits_multi_diagnostics_warnings_and_fixits() {
+        let multi_err = r#"
+fn main() {
+    let counter = 1;
+    println(countr);
+    println(unknown_two);
+}
+"#;
+        let out = spid3r_check_json(multi_err);
+        assert!(out.contains("\"ok\":false"), "{out}");
+        assert!(out.contains("\"diagnostics\":["), "{out}");
+        assert!(
+            out.contains("countr") && out.contains("unknown_two"),
+            "{out}"
+        );
+        assert!(
+            out.contains("\"fix\":{"),
+            "expected FixIt for countr: {out}"
+        );
+
+        let warn_src = r#"
+fn main() {
+    let unused_val = 42;
+}
+"#;
+        let out_ok = spid3r_check_json(warn_src);
+        assert!(out_ok.contains("\"ok\":true"), "{out_ok}");
+        assert!(out_ok.contains("\"warnings\":[{"), "{out_ok}");
+        assert!(out_ok.contains("unused_val"), "{out_ok}");
+    }
+
+    #[test]
+    fn issue005_wasm_eval_splits_stdout_and_stderr() {
+        let src = r#"
+fn main() {
+    println("out_line");
+    eprint("err_msg");
+    return 0;
+}
+"#;
+        for eng in ["tree", "vm"] {
+            let res = spid3r_eval_json(src, eng);
+            assert!(
+                res.contains("\"stdout\":\"out_line\\n\""),
+                "[{eng}] expected clean stdout: {res}"
+            );
+            assert!(
+                res.contains("\"stderr\":\"err_msg\""),
+                "[{eng}] expected separate stderr: {res}"
+            );
+        }
     }
 }

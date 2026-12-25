@@ -120,20 +120,16 @@ impl Fe {
     }
 
     fn sub(&self, o: &Fe) -> Fe {
-        // p - o with borrow propagation (o canonical, so no final borrow),
+        // p - o with branchless borrow propagation (o canonical, so no final borrow),
         // then add: self + (p - o) == self - o (mod p).
         let o = o.canonical();
         let mut nb = [0i64; 5];
         let mut borrow = 0i64;
         for i in 0..5 {
             let v = P_LIMBS[i] as i64 - o.0[i] as i64 - borrow;
-            if v < 0 {
-                nb[i] = v + (1 << 51);
-                borrow = 1;
-            } else {
-                nb[i] = v;
-                borrow = 0;
-            }
+            let mask = v >> 63;
+            nb[i] = v + (mask & (1i64 << 51));
+            borrow = -mask;
         }
         debug_assert_eq!(borrow, 0);
         let mut r = Fe([
@@ -519,12 +515,10 @@ fn sc_mul_wide(a: &[u8; 32], b: &[u8; 32]) -> [u8; 64] {
             out[i + j] = t as u64;
             carry = t >> 64;
         }
-        let mut k = i + 4;
-        while carry > 0 {
-            let t = out[k] as u128 + carry;
-            out[k] = t as u64;
+        for slot in out.iter_mut().skip(i + 4) {
+            let t = *slot as u128 + carry;
+            *slot = t as u64;
             carry = t >> 64;
-            k += 1;
         }
     }
     let mut bytes = [0u8; 64];
@@ -561,9 +555,12 @@ fn clamp_scalar(h32: &[u8]) -> [u8; 32] {
 /// Derive (public, secret) from a 32-byte seed per RFC 8032. The secret key
 /// is `seed || public` (64 bytes).
 pub fn keypair_from_seed(seed: &[u8; 32]) -> ([u8; 32], [u8; 64]) {
-    let h = sha512_bytes(seed);
-    let a = clamp_scalar(&h[..32]);
+    let mut h = sha512_bytes(seed);
+    let mut a = clamp_scalar(&h[..32]);
     let pk = scalarbase(&a).pack();
+    h.fill(0);
+    a.fill(0);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     let mut sk = [0u8; 64];
     sk[..32].copy_from_slice(seed);
     sk[32..].copy_from_slice(&pk);
@@ -576,15 +573,16 @@ pub fn keypair_from_seed(seed: &[u8; 32]) -> ([u8; 32], [u8; 64]) {
 pub fn sign(secret: &[u8; 64], msg: &[u8]) -> Result<[u8; 64], String> {
     let mut seed = [0u8; 32];
     seed.copy_from_slice(&secret[..32]);
-    let (pk, _) = keypair_from_seed(&seed);
-    let h = sha512_bytes(&seed);
-    let a = clamp_scalar(&h[..32]);
-    let prefix = &h[32..64];
+    let (pk, mut derived_sk) = keypair_from_seed(&seed);
+    derived_sk.fill(0);
+    let mut h = sha512_bytes(&seed);
+    let mut a = clamp_scalar(&h[..32]);
     let mut r_input = Vec::with_capacity(32 + msg.len());
-    r_input.extend_from_slice(prefix);
+    r_input.extend_from_slice(&h[32..64]);
     r_input.extend_from_slice(msg);
     // RFC 8032: r = SHA-512(prefix || PH(M)) mod L.
-    let r = sc_reduce(&sha512_bytes(&r_input));
+    let mut r_hash = sha512_bytes(&r_input);
+    let mut r = sc_reduce(&r_hash);
     let rb = scalarbase(&r).pack();
     let mut k_input = Vec::with_capacity(64 + msg.len());
     k_input.extend_from_slice(&rb);
@@ -592,11 +590,22 @@ pub fn sign(secret: &[u8; 64], msg: &[u8]) -> Result<[u8; 64], String> {
     k_input.extend_from_slice(msg);
     // RFC 8032: k = SHA-512(R || A || PH(M)) mod L.
     let k = sc_reduce(&sha512_bytes(&k_input));
-    let ka = sc_reduce(&sc_mul_wide(&k, &a));
-    let s = sc_add(&r, &ka);
+    let mut ka_wide = sc_mul_wide(&k, &a);
+    let mut ka = sc_reduce(&ka_wide);
+    let mut s = sc_add(&r, &ka);
     let mut sig = [0u8; 64];
     sig[..32].copy_from_slice(&rb);
     sig[32..].copy_from_slice(&s);
+    seed.fill(0);
+    h.fill(0);
+    a.fill(0);
+    r_input.fill(0);
+    r_hash.fill(0);
+    r.fill(0);
+    ka_wide.fill(0);
+    ka.fill(0);
+    s.fill(0);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     Ok(sig)
 }
 

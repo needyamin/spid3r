@@ -4,9 +4,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Spid3r Developer Documentation — Language, Toolchain &amp; Ecosystem (v1.7.3)</title>
+  <title>Spid3r Developer Documentation — Language, Toolchain &amp; Ecosystem (v1.7.4)</title>
   <meta name="description"
-    content="Complete developer documentation for the Spid3r programming language (v1.7.3): language tour, four execution backends, YamGC 3.0, Tier-1 ORC JIT, 31 stdlib modules, Ecosystem (ANSNEW IDE, YConnect, Spid3r Studio, YamOS), and interactive browser WASM examples.">
+    content="Complete developer documentation for the Spid3r programming language (v1.7.4): language tour, four execution backends, YamGC 3.0, Tier-1 ORC JIT, 31 stdlib modules, Ecosystem (ANSNEW IDE, YConnect, Spid3r Studio, YamOS), and interactive browser WASM examples.">
 
   <link rel="icon" type="image/png" href="../../src/assets/spid3r.png">
 
@@ -125,7 +125,9 @@
       --shadow-lg: 0 22px 48px rgba(0, 0, 0, 0.55);
     }
 
-    *, *::before, *::after {
+    *,
+    *::before,
+    *::after {
       box-sizing: border-box;
       margin: 0;
       padding: 0;
@@ -146,7 +148,10 @@
       -webkit-font-smoothing: antialiased;
     }
 
-    h1, h2, h3, h4 {
+    h1,
+    h2,
+    h3,
+    h4 {
       color: var(--fg-strong);
       font-weight: 700;
       letter-spacing: -0.02em;
@@ -163,12 +168,16 @@
       text-decoration: underline;
     }
 
-    code, kbd {
+    code,
+    kbd {
       font-family: var(--font-mono);
       font-size: 0.87em;
     }
 
-    p code, li code, td code, th code {
+    p code,
+    li code,
+    td code,
+    th code {
       background: var(--bg-subtle);
       border: 1px solid var(--border);
       color: var(--inline-code-fg);
@@ -304,7 +313,8 @@
       white-space: nowrap;
     }
 
-    .top-link:hover, .top-link.is-active {
+    .top-link:hover,
+    .top-link.is-active {
       color: var(--brand);
     }
 
@@ -600,7 +610,8 @@
       margin-bottom: 14px;
     }
 
-    .content ul, .content ol {
+    .content ul,
+    .content ol {
       margin: 0 0 16px 22px;
     }
 
@@ -609,7 +620,8 @@
     }
 
     /* Feature & Ecosystem Grids (2 cards per row) */
-    .pillar-grid, .eco-grid {
+    .pillar-grid,
+    .eco-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 16px;
@@ -617,12 +629,15 @@
     }
 
     @media (max-width: 640px) {
-      .pillar-grid, .eco-grid {
+
+      .pillar-grid,
+      .eco-grid {
         grid-template-columns: 1fr;
       }
     }
 
-    .pillar-card, .eco-card {
+    .pillar-card,
+    .eco-card {
       background: var(--bg-surface);
       border: 1px solid var(--border);
       border-radius: var(--radius);
@@ -636,7 +651,8 @@
       transform: translateY(-1px);
     }
 
-    .pillar-card h4, .eco-card h4 {
+    .pillar-card h4,
+    .eco-card h4 {
       font-size: 15px;
       margin-bottom: 6px;
       display: flex;
@@ -645,7 +661,8 @@
       gap: 8px;
     }
 
-    .pillar-card p, .eco-card p {
+    .pillar-card p,
+    .eco-card p {
       font-size: 13.5px;
       color: var(--fg-muted);
       margin-bottom: 0;
@@ -700,8 +717,13 @@
       margin-bottom: 4px;
     }
 
-    .callout.tip .callout-label { color: var(--tip-border); }
-    .callout.warn .callout-label { color: var(--warn-border); }
+    .callout.tip .callout-label {
+      color: var(--tip-border);
+    }
+
+    .callout.warn .callout-label {
+      color: var(--warn-border);
+    }
 
     .callout p:last-child {
       margin-bottom: 0;
@@ -825,7 +847,8 @@
       border-top: 1px solid rgba(255, 255, 255, 0.07);
     }
 
-    .w3-btn-try, .w3-btn-drawer {
+    .w3-btn-try,
+    .w3-btn-drawer {
       font-family: inherit;
       font-size: 12.2px;
       font-weight: 600;
@@ -854,23 +877,79 @@
       background: rgba(255, 255, 255, 0.16);
     }
 
-    .tok-com { color: var(--tok-com); font-style: italic; }
-    .tok-str { color: var(--tok-str); }
-    .tok-interp { color: var(--tok-interp); }
-    .tok-num { color: var(--tok-num); }
-    .tok-ty { color: var(--tok-ty); }
-    .tok-cls { color: var(--tok-cls); font-weight: 600; }
-    .tok-kw { color: var(--tok-kw); font-weight: 600; }
-    .tok-lit { color: var(--tok-lit); font-weight: 600; }
-    .tok-builtin { color: var(--tok-builtin); }
-    .tok-fn { color: var(--tok-fn); }
-    .tok-prop { color: var(--tok-prop); }
-    .tok-op { color: var(--tok-op); }
-    .tok-punc { color: var(--tok-punc); }
-    .tok-flag { color: var(--tok-flag); }
-    .tok-cmd { color: var(--tok-cmd); font-weight: 600; }
-    .tok-sub { color: var(--tok-sub); }
-    .tok-sec { color: var(--tok-sec); font-weight: 600; }
+    .tok-com {
+      color: var(--tok-com);
+      font-style: italic;
+    }
+
+    .tok-str {
+      color: var(--tok-str);
+    }
+
+    .tok-interp {
+      color: var(--tok-interp);
+    }
+
+    .tok-num {
+      color: var(--tok-num);
+    }
+
+    .tok-ty {
+      color: var(--tok-ty);
+    }
+
+    .tok-cls {
+      color: var(--tok-cls);
+      font-weight: 600;
+    }
+
+    .tok-kw {
+      color: var(--tok-kw);
+      font-weight: 600;
+    }
+
+    .tok-lit {
+      color: var(--tok-lit);
+      font-weight: 600;
+    }
+
+    .tok-builtin {
+      color: var(--tok-builtin);
+    }
+
+    .tok-fn {
+      color: var(--tok-fn);
+    }
+
+    .tok-prop {
+      color: var(--tok-prop);
+    }
+
+    .tok-op {
+      color: var(--tok-op);
+    }
+
+    .tok-punc {
+      color: var(--tok-punc);
+    }
+
+    .tok-flag {
+      color: var(--tok-flag);
+    }
+
+    .tok-cmd {
+      color: var(--tok-cmd);
+      font-weight: 600;
+    }
+
+    .tok-sub {
+      color: var(--tok-sub);
+    }
+
+    .tok-sec {
+      color: var(--tok-sec);
+      font-weight: 600;
+    }
 
     /* Diagrams & Collapsibles */
     figure.diagram {
@@ -1102,18 +1181,31 @@
       overflow-y: auto;
     }
 
-    .term-meta { color: #94a3b8; margin-bottom: 4px; }
-    .term-out { color: #34d399; white-space: pre-wrap; }
-    .term-err { color: #fb7185; white-space: pre-wrap; }
+    .term-meta {
+      color: #94a3b8;
+      margin-bottom: 4px;
+    }
+
+    .term-out {
+      color: #34d399;
+      white-space: pre-wrap;
+    }
+
+    .term-err {
+      color: #fb7185;
+      white-space: pre-wrap;
+    }
 
     /* Responsive Breakpoints */
     @media (max-width: 1260px) {
       .shell {
         grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
       }
+
       .toc-rail {
         display: none;
       }
+
       .topbar-center {
         display: none;
       }
@@ -1123,9 +1215,11 @@
       .shell {
         grid-template-columns: 1fr;
       }
+
       .menu-toggle {
         display: inline-flex;
       }
+
       .sidebar {
         position: fixed;
         top: var(--topbar-h);
@@ -1136,12 +1230,15 @@
         transition: transform 0.2s ease;
         box-shadow: var(--shadow-lg);
       }
+
       .sidebar.open {
         transform: translateX(0);
       }
+
       .content {
         padding: 24px 18px 64px;
       }
+
       .search-wrap {
         display: none;
       }
@@ -1164,7 +1261,7 @@
         <span>Spid3r</span>
         <span class="brand-sub">Developers</span>
       </a>
-      <span class="pill pill-brand" data-spid3r-version="v">v1.7.3</span>
+      <span class="pill pill-brand" data-spid3r-version="v">v1.7.4</span>
       <span class="pill" id="wasmStatusPill" title="In-Browser WebAssembly Runtime Status">
         <span class="wasm-dot"></span>
         <span id="wasmStatusText">WASM Loading...</span>
@@ -1183,11 +1280,13 @@
 
     <div class="topbar-right">
       <div class="search-wrap">
-        <input type="search" class="search-input" id="docSearch" placeholder="Search documentation..." spellcheck="false" aria-label="Search documentation">
+        <input type="search" class="search-input" id="docSearch" placeholder="Search documentation..."
+          spellcheck="false" aria-label="Search documentation">
         <kbd class="search-kbd">/</kbd>
       </div>
       <button type="button" class="btn-top" id="themeBtn" aria-label="Toggle Light or Dark Theme">Theme</button>
-      <a href="playground.html" target="_blank" class="btn-top btn-top-primary" title="Open Interactive Browser Runtime">Playground</a>
+      <a href="playground.html" target="_blank" class="btn-top btn-top-primary"
+        title="Open Interactive Browser Runtime">Playground</a>
     </div>
   </header>
 
@@ -1204,7 +1303,8 @@
         </div>
         <div class="sb-links">
           <a href="#intro" class="sb-link active"><span>Introduction</span></a>
-          <a href="#spid3r-ecosystem" class="sb-link"><span>Spid3r Ecosystem</span><span class="sb-tag">4 apps</span></a>
+          <a href="#spid3r-ecosystem" class="sb-link"><span>Spid3r Ecosystem</span><span class="sb-tag">4
+              apps</span></a>
           <a href="#installation" class="sb-link"><span>Installation</span><span class="sb-tag">setup</span></a>
           <a href="#hello-world" class="sb-link"><span>Your First Program</span></a>
         </div>
@@ -1327,7 +1427,7 @@
       <div class="breadcrumb">
         <a href="doc.html">Spid3r Developers</a>
         <span>/</span>
-        <span>v<span data-spid3r-version="plain">1.7.3</span></span>
+        <span>v<span data-spid3r-version="plain">1.7.4</span></span>
         <span>/</span>
         <span>Developer Documentation</span>
       </div>
@@ -1336,9 +1436,11 @@
         <span class="eyebrow">Spid3r Developer Manual</span>
         <h1 class="page-title">Spid3r Language &amp; Developer Guide</h1>
         <p class="page-subtitle">
-          Clean, expressive documentation for <strong>Spid3r v<span data-spid3r-version="plain">1.7.3</span></strong> —
-          covering the unified frontend, <strong>Tier-0/Tier-1 ORC v2 LLJIT</strong> VM, <strong>YamLLVM</strong> native AOT,
-          <strong>YamGC 3.0</strong>, <code>31</code> embedded stdlib modules, <code>320</code> native builtins, the official Spid3r ecosystem,
+          Clean, expressive documentation for <strong>Spid3r v<span data-spid3r-version="plain">1.7.4</span></strong> —
+          covering the unified frontend, <strong>Tier-0/Tier-1 ORC v2 LLJIT</strong> VM, <strong>YamLLVM</strong> native
+          AOT,
+          <strong>YamGC 3.0</strong>, <code>31</code> embedded stdlib modules, <code>320</code> native builtins, the
+          official Spid3r ecosystem,
           and interactive in-browser WebAssembly code runners.
         </p>
       </header>
@@ -1347,66 +1449,90 @@
       <section class="chapter" id="intro">
         <h2 class="chapter-title"><a class="hash-anchor" href="#intro">#</a>Introduction</h2>
         <p class="chapter-lead">
-          <strong>Spid3r</strong> (<code>.matrix</code> / <code>.mt</code>) pairs crisp, approachable syntax with memory-corruption safety
-          (bounds-checked containers, checked <code>int64</code> overflow, null-safety, cycle-collected RC), generics, BLAS-style vectors &amp; matrices,
+          <strong>Spid3r</strong> (<code>.matrix</code> / <code>.mt</code>) pairs crisp, approachable syntax with
+          memory-corruption safety
+          (bounds-checked containers, checked <code>int64</code> overflow, null-safety, cycle-collected RC), generics,
+          BLAS-style vectors &amp; matrices,
           true multi-core M:N concurrency, and four execution backends driven by a single compiler frontend.
         </p>
 
         <div class="pillar-grid">
           <div class="pillar-card">
             <h4>One Checked Frontend</h4>
-            <p>A single <code>lexer &rarr; parser &rarr; semantic &rarr; lower</code> pipeline feeds the AST <code>tree</code> oracle, <code>spvm</code> bytecode VM + Tier-1 ORC JIT, LLVM 23 AOT, and browser <code>wasm32</code>.</p>
+            <p>A single <code>lexer &rarr; parser &rarr; semantic &rarr; lower</code> pipeline feeds the AST
+              <code>tree</code> oracle, <code>spvm</code> bytecode VM + Tier-1 ORC JIT, LLVM 23 AOT, and browser
+              <code>wasm32</code>.</p>
           </div>
           <div class="pillar-card">
             <h4>Zero-Dependency Core</h4>
-            <p>Compiles cleanly with <code>--no-default-features</code> and zero external crates. Optional features: <code>native</code>, <code>gui</code>, <code>tls</code>, and <code>jit-x86</code>.</p>
+            <p>Compiles cleanly with <code>--no-default-features</code> and zero external crates. Optional features:
+              <code>native</code>, <code>gui</code>, <code>tls</code>, and <code>jit-x86</code>.</p>
           </div>
           <div class="pillar-card">
             <h4>Batteries Included</h4>
-            <p><code>31</code> embedded stdlib modules, <code>320</code> native builtins (SQLite, PostgreSQL 16, MySQL 8.4/MariaDB 11, HTTP/WS/TLS, JSON/CSV/MsgPack/CBOR/Protobuf), and <code>22+</code> containers.</p>
+            <p><code>31</code> embedded stdlib modules, <code>320</code> native builtins (SQLite, PostgreSQL 16, MySQL
+              8.4/MariaDB 11, HTTP/WS/TLS, JSON/CSV/MsgPack/CBOR/Protobuf), and <code>22+</code> containers.</p>
           </div>
           <div class="pillar-card">
             <h4>Self-Hosted Compiler</h4>
-            <p>17-module self-hosted compiler (<code>spid3r-self</code>) reaching a Stage 1&rarr;2&rarr;3 bit-identical object fixed point across the 136-program frozen corpus.</p>
+            <p>17-module self-hosted compiler (<code>spid3r-self</code>) reaching a Stage 1&rarr;2&rarr;3 bit-identical
+              object fixed point across the 136-program frozen corpus.</p>
           </div>
         </div>
 
-        <h3 class="section-h3" id="spid3r-ecosystem"><a class="hash-anchor" href="#spid3r-ecosystem">#</a>The Spid3r Ecosystem</h3>
+        <h3 class="section-h3" id="spid3r-ecosystem"><a class="hash-anchor" href="#spid3r-ecosystem">#</a>The Spid3r
+          Ecosystem</h3>
         <p>
-          Spid3r extends beyond the compiler into an integrated family of developer tools, web/app frameworks, and systems targets:
+          Spid3r extends beyond the compiler into an integrated family of developer tools, web/app frameworks, and
+          systems targets:
         </p>
 
         <div class="eco-grid">
           <div class="eco-card">
-            <h4><a href="https://github.com/needyamin/ansnew-ide" target="_blank" rel="noopener noreferrer">ANSNEW IDE</a> <span class="eco-badge">IDE</span></h4>
-            <p>All-in-one VS Code-grade IDE built natively around <code>spid3r lsp</code>, <code>spid3r check</code>, AppStudio, Magic Fix, and offline AI workflows.</p>
+            <h4><a href="https://github.com/needyamin/ansnew-ide" target="_blank" rel="noopener noreferrer">ANSNEW
+                IDE</a> <span class="eco-badge">IDE</span></h4>
+            <p>All-in-one VS Code-grade IDE built natively around <code>spid3r lsp</code>, <code>spid3r check</code>,
+              AppStudio, Magic Fix, and offline AI workflows.</p>
             <div class="eco-links">
-              <a href="https://github.com/needyamin/ansnew-ide" target="_blank" rel="noopener noreferrer">GitHub &nearr;</a>
-              <a href="https://needyamin.github.io/ansnew-ide/docs/developer.html" target="_blank" rel="noopener noreferrer">Developer Docs &nearr;</a>
+              <a href="https://github.com/needyamin/ansnew-ide" target="_blank" rel="noopener noreferrer">GitHub
+                &nearr;</a>
+              <a href="https://needyamin.github.io/ansnew-ide/docs/developer.html" target="_blank"
+                rel="noopener noreferrer">Developer Docs &nearr;</a>
             </div>
           </div>
 
           <div class="eco-card">
-            <h4><a href="https://github.com/needyamin/YConnect" target="_blank" rel="noopener noreferrer">YConnect</a> <span class="eco-badge">LAN Mesh</span></h4>
-            <p>Private LAN mesh for files, remote control, and power — a Windows desktop app built with Spid3r and a phone web app (PWA) talking directly over your local network with no cloud account or relay server.</p>
+            <h4><a href="https://github.com/needyamin/YConnect" target="_blank" rel="noopener noreferrer">YConnect</a>
+              <span class="eco-badge">LAN Mesh</span></h4>
+            <p>Private LAN mesh for files, remote control, and power — a Windows desktop app built with Spid3r and a
+              phone web app (PWA) talking directly over your local network with no cloud account or relay server.</p>
             <div class="eco-links">
-              <a href="https://github.com/needyamin/YConnect" target="_blank" rel="noopener noreferrer">GitHub &nearr;</a>
-              <a href="https://needyamin.github.io/YConnect/docs/documents.html" target="_blank" rel="noopener noreferrer">Documentation &nearr;</a>
+              <a href="https://github.com/needyamin/YConnect" target="_blank" rel="noopener noreferrer">GitHub
+                &nearr;</a>
+              <a href="https://needyamin.github.io/YConnect/docs/documents.html" target="_blank"
+                rel="noopener noreferrer">Documentation &nearr;</a>
             </div>
           </div>
 
           <div class="eco-card">
-            <h4><a href="https://github.com/needyamin/spid3r-studio" target="_blank" rel="noopener noreferrer">Spid3r Studio</a> <span class="eco-badge">6 Platforms</span></h4>
-            <p>Cross-platform app development platform with a declarative UI framework and MVC architecture to preview and ship apps for Web, Windows, macOS, Linux, Android, and iOS from one <code>.mt</code> codebase.</p>
+            <h4><a href="https://github.com/needyamin/spid3r-studio" target="_blank" rel="noopener noreferrer">Spid3r
+                Studio</a> <span class="eco-badge">6 Platforms</span></h4>
+            <p>Cross-platform app development platform with a declarative UI framework and MVC architecture to preview
+              and ship apps for Web, Windows, macOS, Linux, Android, and iOS from one <code>.mt</code> codebase.</p>
             <div class="eco-links">
-              <a href="https://github.com/needyamin/spid3r-studio" target="_blank" rel="noopener noreferrer">GitHub &nearr;</a>
-              <a href="https://needyamin.github.io/spid3r-studio/docs/documentation.html" target="_blank" rel="noopener noreferrer">Documentation &nearr;</a>
+              <a href="https://github.com/needyamin/spid3r-studio" target="_blank" rel="noopener noreferrer">GitHub
+                &nearr;</a>
+              <a href="https://needyamin.github.io/spid3r-studio/docs/documentation.html" target="_blank"
+                rel="noopener noreferrer">Documentation &nearr;</a>
             </div>
           </div>
 
           <div class="eco-card">
-            <h4><a href="https://github.com/needyamin/YamOS" target="_blank" rel="noopener noreferrer">YamOS</a> <span class="eco-badge">OS Kernel</span></h4>
-            <p>Original <code>x86_64</code> operating system kernel and server platform paired directly with Spid3r's <code>x86_64-unknown-yamos</code> cross-target, <code>--profile=kernel</code>, <code>stdlib/yamos.matrix</code>, <code>SEC-B</code> signing, and <code>jit-x86</code>.</p>
+            <h4><a href="https://github.com/needyamin/YamOS" target="_blank" rel="noopener noreferrer">YamOS</a> <span
+                class="eco-badge">OS Kernel</span></h4>
+            <p>Original <code>x86_64</code> operating system kernel and server platform paired directly with Spid3r's
+              <code>x86_64-unknown-yamos</code> cross-target, <code>--profile=kernel</code>,
+              <code>stdlib/yamos.matrix</code>, <code>SEC-B</code> signing, and <code>jit-x86</code>.</p>
             <div class="eco-links">
               <a href="https://github.com/needyamin/YamOS" target="_blank" rel="noopener noreferrer">GitHub &nearr;</a>
               <a href="#systems-ffi">Kernel ABI &rarr;</a>
@@ -1416,11 +1542,18 @@
 
         <h3 class="section-h3" id="installation"><a class="hash-anchor" href="#installation">#</a>Installation</h3>
         <p>
-          Install Spid3r cleanly via the <a href="https://apps.microsoft.com/detail/9NPH5XX0F6KF?hl=en&amp;gl=BD&amp;ocid=pdpshare" target="_blank" rel="noopener noreferrer">Microsoft Store &nearr;</a>,
-          <a href="https://github.com/needyamin/spid3r/releases" target="_blank" rel="noopener noreferrer">GitHub Releases &nearr;</a>, the Unix shell installer, or Cargo from source. Pair with the official editor extension on
-          <a href="https://marketplace.visualstudio.com/items?itemName=ANSNEWTECH.spid3r-formatter" target="_blank" rel="noopener noreferrer">VS Code Marketplace &nearr;</a> or
-          <a href="https://open-vsx.org/vscode/item?itemName=ANSNEWTECH.spid3r-formatter" target="_blank" rel="noopener noreferrer">Open VSX &nearr;</a>, and browse community modules on
-          <a href="https://spid3r-spkg.github.io/" target="_blank" rel="noopener noreferrer">spid3r-spkg.github.io &nearr;</a>.
+          Install Spid3r cleanly via the <a
+            href="https://apps.microsoft.com/detail/9NPH5XX0F6KF?hl=en&amp;gl=BD&amp;ocid=pdpshare" target="_blank"
+            rel="noopener noreferrer">Microsoft Store &nearr;</a>,
+          <a href="https://github.com/needyamin/spid3r/releases" target="_blank" rel="noopener noreferrer">GitHub
+            Releases &nearr;</a>, the Unix shell installer, or Cargo from source. Pair with the official editor
+          extension on
+          <a href="https://marketplace.visualstudio.com/items?itemName=ANSNEWTECH.spid3r-formatter" target="_blank"
+            rel="noopener noreferrer">VS Code Marketplace &nearr;</a> or
+          <a href="https://open-vsx.org/vscode/item?itemName=ANSNEWTECH.spid3r-formatter" target="_blank"
+            rel="noopener noreferrer">Open VSX &nearr;</a>, and browse community modules on
+          <a href="https://spid3r-spkg.github.io/" target="_blank" rel="noopener noreferrer">spid3r-spkg.github.io
+            &nearr;</a>.
         </p>
 
         <div class="w3-card-example" id="ex-install">
@@ -1430,23 +1563,28 @@
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
-          <div class="w3-code-body" data-lang="console"># Linux / macOS (installs spid3r, spid3r-self, spkm, spkm-gui, spid3r-control)
-curl -fsSL https://raw.githubusercontent.com/needyamin/spid3r/main/install.sh | sh
+          <div class="w3-code-body" data-lang="console"># Linux / macOS (installs spid3r, spid3r-self, spkm, spkm-gui,
+            spid3r-control)
+            curl -fsSL https://raw.githubusercontent.com/needyamin/spid3r/main/install.sh | sh
 
-# Verify installation &amp; inspect runtime
-spid3r version
-spid3r neofetch
+            # Verify installation &amp; inspect runtime
+            spid3r version
+            spid3r neofetch
 
-# Build from source (zero-dep core or full LLVM 23 native + TLS)
-cargo install --path . --no-default-features
-cargo install --path . --no-default-features --features native,tls</div>
+            # Build from source (zero-dep core or full LLVM 23 native + TLS)
+            cargo install --path . --no-default-features
+            cargo install --path . --no-default-features --features native,tls</div>
         </div>
 
-        <h3 class="section-h3" id="hello-world"><a class="hash-anchor" href="#hello-world">#</a>Your First Spid3r Program</h3>
+        <h3 class="section-h3" id="hello-world"><a class="hash-anchor" href="#hello-world">#</a>Your First Spid3r
+          Program</h3>
         <div class="callout">
           <span class="callout-label">Note · Entry Point</span>
           <p>
-            Scripts run top-level statements directly and exit <code>0</code> — <code>fn main()</code> is optional (main-less scripts work identically across <code>tree</code>, <code>vm</code>, <code>exec</code>, native AOT, selfhost, and WASM). Define <code>fn main() -&gt; int { ... }</code> whenever you want an explicit entry point or custom exit code; <code>spid3r gui</code> still requires <code>fn main()</code>.
+            Scripts run top-level statements directly and exit <code>0</code> — <code>fn main()</code> is optional
+            (main-less scripts work identically across <code>tree</code>, <code>vm</code>, <code>exec</code>, native
+            AOT, selfhost, and WASM). Define <code>fn main() -&gt; int { ... }</code> whenever you want an explicit
+            entry point or custom exit code; <code>spid3r gui</code> still requires <code>fn main()</code>.
           </p>
         </div>
 
@@ -1458,13 +1596,13 @@ cargo install --path . --no-default-features --features native,tls</div>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">fn main() {
-    println("Hello, World!");
+            println("Hello, World!");
 
-    let language = "Spid3r";
-    let version = "1.7.3";
-    println("Welcome to " + language + " v" + version + "!");
-    return 0;
-}</div>
+            let language = "Spid3r";
+            let version = "1.7.4";
+            println("Welcome to " + language + " v" + version + "!");
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-hello')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-hello')">Run in Console Drawer</button>
@@ -1482,7 +1620,8 @@ cargo install --path . --no-default-features --features native,tls</div>
         <figure class="diagram">
           <img src="../diagrams/pipeline.svg"
             alt="Source passes through lexer, parser, semantic checker and lowering into a checked AST; four backends consume it — slot-indexed tree oracle, 65-opcode Tier-0 bytecode VM with lazy Tier-1 LLVM 23 ORC v2 LLJIT and Loop-OSR, YamLLVM LLVM 23 native AOT, and Spid3r WebAssembly (wasm32).">
-          <figcaption>One frontend, four parity-pinned backends reproducing identical stdout, error phases, and exit codes.</figcaption>
+          <figcaption>One frontend, four parity-pinned backends reproducing identical stdout, error phases, and exit
+            codes.</figcaption>
         </figure>
 
         <div class="table-wrap">
@@ -1498,32 +1637,41 @@ cargo install --path . --no-default-features --features native,tls</div>
               <tr>
                 <td><strong>1. Lexer</strong></td>
                 <td><code>src/lexer/mod.rs</code></td>
-                <td>DFA tokenizer supporting radix literals (<code>0x</code>/<code>0o</code>/<code>0b</code>), scientific floats, Unicode escapes, shebang line skip, and <code>{expr}</code> string interpolation.</td>
+                <td>DFA tokenizer supporting radix literals (<code>0x</code>/<code>0o</code>/<code>0b</code>),
+                  scientific floats, Unicode escapes, shebang line skip, and <code>{expr}</code> string interpolation.
+                </td>
               </tr>
               <tr>
                 <td><strong>2. Parser</strong></td>
                 <td><code>src/parser/mod.rs</code></td>
-                <td>Recursive-descent + Pratt parser; recovers up to 25 errors in <code>check</code>/<code>lsp</code> with a strict 64-level nesting cap.</td>
+                <td>Recursive-descent + Pratt parser; recovers up to 25 errors in <code>check</code>/<code>lsp</code>
+                  with a strict 64-level nesting cap.</td>
               </tr>
               <tr>
                 <td><strong>3. Semantic</strong></td>
                 <td><code>src/semantic/mod.rs</code></td>
-                <td>Type checking, flow-sensitive <code>T?</code> narrowing, exhaustive <code>match</code>, generics/bounds, visibility, lints (<code>E1399</code>/<code>E1402</code>), and rich diagnostics.</td>
+                <td>Type checking, flow-sensitive <code>T?</code> narrowing, exhaustive <code>match</code>,
+                  generics/bounds, visibility, lints (<code>E1399</code>/<code>E1402</code>), and rich diagnostics.</td>
               </tr>
               <tr>
                 <td><strong>4. Lowering</strong></td>
                 <td><code>src/lower/mod.rs</code></td>
-                <td>Desugars <code>??</code>, value-<code>if</code>, <code>for (k, v) in map</code>, destructuring, and sugar prior to backend execution.</td>
+                <td>Desugars <code>??</code>, value-<code>if</code>, <code>for (k, v) in map</code>, destructuring, and
+                  sugar prior to backend execution.</td>
               </tr>
               <tr>
                 <td><strong>5. Backends</strong></td>
                 <td><code>src/vm/</code> · <code>src/interpreter/</code> · <code>src/native/</code></td>
-                <td><strong>spvm:</strong> 65-opcode pre-decoded Tier-0 VM + lazy <strong>Tier-1 LLVM 23 ORC v2 LLJIT</strong>; <strong>tree:</strong> slot-indexed oracle; <strong>YamLLVM:</strong> LLVM 23 AOT with static devirt, unboxed lists, and 13-group split staticlibs.</td>
+                <td><strong>spvm:</strong> 65-opcode pre-decoded Tier-0 VM + lazy <strong>Tier-1 LLVM 23 ORC v2
+                    LLJIT</strong>; <strong>tree:</strong> slot-indexed oracle; <strong>YamLLVM:</strong> LLVM 23 AOT
+                  with static devirt, unboxed lists, and 13-group split staticlibs.</td>
               </tr>
               <tr>
                 <td><strong>6. YamGC 3.0</strong></td>
                 <td><code>src/value/gc.rs</code> · <code>src/value/mod.rs</code></td>
-                <td>16B RC cells (8B <code>ThinArcStr</code> with 7B SSO + ASCII flag), acyclic fast-skip, compact 24B <code>GcWeak</code> generational 16-shard collector, adaptive pacing, idle TLS trimming, and 4 KiB <code>AOT_HEAP</code> slabs.</td>
+                <td>16B RC cells (8B <code>ThinArcStr</code> with 7B SSO + ASCII flag), acyclic fast-skip, compact 24B
+                  <code>GcWeak</code> generational 16-shard collector, adaptive pacing, idle TLS trimming, and 4 KiB
+                  <code>AOT_HEAP</code> slabs.</td>
               </tr>
             </tbody>
           </table>
@@ -1533,7 +1681,9 @@ cargo install --path . --no-default-features --features native,tls</div>
         <figure class="diagram">
           <img src="../diagrams/targets.svg"
             alt="One .matrix source file feeds five delivery paths: spid3r run for Tier-0 bytecode VM with lazy Tier-1 ORC v2 LLJIT (--jit) or --engine tree, spid3r build for a YamLLVM AOT native executable, bundle --target wasm for Spid3r WebAssembly (wasm32), spid3r gui / bundle for standalone spid3r-gui single-file desktop apps and native installers (exe, nsis, msix, .app, .deb, Android), and the spid3r_lang crate for embedding in a Rust host.">
-          <figcaption>Five delivery paths from one source file — CLI (<code>spvm</code> + Tier-1 ORC JIT), native AOT, <code>wasm32</code> bundle, standalone <code>spid3r-gui</code> / installers, and Rust <code>Engine</code> embedding.</figcaption>
+          <figcaption>Five delivery paths from one source file — CLI (<code>spvm</code> + Tier-1 ORC JIT), native AOT,
+            <code>wasm32</code> bundle, standalone <code>spid3r-gui</code> / installers, and Rust <code>Engine</code>
+            embedding.</figcaption>
         </figure>
 
         <div class="table-wrap">
@@ -1547,107 +1697,168 @@ cargo install --path . --no-default-features --features native,tls</div>
             </thead>
             <tbody>
               <tr>
+                <td>Global options (before subcommand)</td>
+                <td><code>-c, --config &lt;path&gt;</code>, <code>--no-project-ini</code></td>
+                <td>Pin a trusted host <code>spid3r.ini</code> (full 49-key authority; fails closed if missing or
+                  malformed), or disable automatic project-root <code>spid3r.ini</code> overlays.</td>
+              </tr>
+              <tr>
                 <td><code>spid3r run &lt;file&gt;</code> · <code>sp run</code></td>
-                <td><code>--engine vm|tree</code>, <code>--jit[=off|auto|eager]</code>, <code>--prof</code>, <code>--watch</code>, <code>--budget N</code>, <code>--max-call-depth N</code>, <code>--coverage</code>, <code>--no-opt</code>, <code>--sandbox</code>, <code>--untrusted</code></td>
-                <td>Run <code>.matrix</code>/<code>.mt</code> or v3 <code>.matrixc</code> (defaults to VM + lazy <code>--jit=auto</code>; exits <code>4</code> on tamper). Profiler emits flamegraphs, Perfetto JSON, and YamGC time/share telemetry.</td>
+                <td><code>--engine vm|tree</code>, <code>--jit[=off|auto|eager]</code>, <code>--prof</code>,
+                  <code>--watch</code>, <code>--budget N</code>, <code>--max-call-depth N</code>,
+                  <code>--coverage</code>, <code>--no-opt</code>, <code>--sandbox</code>, <code>--untrusted</code></td>
+                <td>Run <code>.matrix</code>/<code>.mt</code> or v3 <code>.matrixc</code> (defaults to VM + lazy
+                  <code>--jit=auto</code>; exits <code>4</code> on tamper). <code>--sandbox</code> enforces a 512 MiB
+                  default memory cap and 30 s wall-clock deadline (use <code>--untrusted</code> for strict
+                  step/call-depth caps). Profiler emits flamegraphs, Perfetto JSON, and YamGC time/share telemetry.</td>
               </tr>
               <tr>
                 <td><code>spid3r check &lt;file&gt;</code></td>
-                <td><code>--json</code>, <code>--error-format=json|human</code>, <code>--watch</code>, <code>--deny-warnings</code>, <code>--allow LINT</code></td>
-                <td>Multi-error check with content-addressed disk cache (<code>SPID3R_NO_CHECK_CACHE</code> / <code>SPID3R_CHECK_CACHE_DIR</code>), FixIt hints, <code>shared-mutable-capture</code> (<code>E1399</code>), and <code>unhoisted-loop-work</code> (<code>E1402</code>) lints.</td>
+                <td><code>--json</code>, <code>--error-format=json|human</code>, <code>--watch</code>,
+                  <code>--deny-warnings</code>, <code>--allow LINT</code></td>
+                <td>Multi-error check with content-addressed disk cache (<code>SPID3R_NO_CHECK_CACHE</code> /
+                  <code>SPID3R_CHECK_CACHE_DIR</code>), FixIt hints, <code>shared-mutable-capture</code>
+                  (<code>E1399</code>), and <code>unhoisted-loop-work</code> (<code>E1402</code>) lints.</td>
               </tr>
               <tr>
                 <td><code>spid3r compile</code> · <code>exec</code> · <code>disasm</code></td>
-                <td><code>-o out.matrixc</code>, <code>--dump</code>, <code>--payload &lt;exe&gt;</code>, <code>--jit[=off|auto|eager]</code></td>
+                <td><code>-o out.matrixc</code>, <code>--dump</code>, <code>--payload &lt;exe&gt;</code>,
+                  <code>--jit[=off|auto|eager]</code></td>
                 <td>Emit, run, or disassemble SHA-256-verified v3 <code>.matrixc</code> bytecode instantaneously.</td>
               </tr>
               <tr>
                 <td><code>spid3r build</code> · <code>yamc</code></td>
-                <td><code>--release</code> (<code>x86-64-v3</code>), <code>--icon</code>, <code>--subsystem windows</code>, <code>--embed</code>, <code>--bytecode *.matrixc</code>, <code>--bundle-runtime</code>, <code>--link-lib</code>, <code>--freestanding</code>, <code>--profile=kernel</code></td>
-                <td>Compile standalone native binaries via <strong>YamLLVM</strong> with split staticlibs &amp; slim link stripping.</td>
+                <td><code>--release</code> (<code>x86-64-v3</code>), <code>--icon</code>,
+                  <code>--subsystem windows</code>, <code>--embed</code>, <code>--bytecode *.matrixc</code>,
+                  <code>--bundle-runtime</code>, <code>--link-lib</code>, <code>--freestanding</code>,
+                  <code>--profile=kernel</code></td>
+                <td>Compile standalone native binaries via <strong>YamLLVM</strong> with split staticlibs &amp; slim
+                  link stripping.</td>
               </tr>
               <tr>
                 <td><code>spid3r gui</code> · <code>bundle</code></td>
-                <td><code>--target wasm|desktop|android</code>, <code>--format exe|nsis|msix|app|dmg|deb|appdir</code>, <code>--single-file</code>, <code>--pwa</code></td>
-                <td>Native WebView desktop apps (36 <code>gui_*</code> builtins) and single-file installers powered by LLVM-free <code>spid3r-gui</code>.</td>
+                <td><code>--target wasm|desktop|android</code>, <code>--format exe|nsis|msix|app|dmg|deb|appdir</code>,
+                  <code>--single-file</code>, <code>--pwa</code></td>
+                <td>Native WebView desktop apps (37 <code>gui_*</code> builtins) and single-file installers powered by
+                  LLVM-free <code>spid3r-gui</code>.</td>
               </tr>
               <tr>
-                <td><code>spid3r fmt</code> · <code>lsp</code> · <code>test</code> · <code>bench</code> · <code>debug</code></td>
-                <td><code>fmt --check</code>, <code>test --jobs N --format json|junit --watch</code>, <code>bench --quick</code>, <code>debug --dap</code></td>
-                <td>Canonical formatter, stdio LSP (incremental <code>WorkspaceIndex</code>), parallel 3-engine differential tests, benchmarks (<code>--quick</code> 3-workload <code>p50</code>/<code>p95</code> summary), and DAP debugger.</td>
+                <td><code>spid3r fmt</code> · <code>lsp</code> · <code>test</code> · <code>bench</code> ·
+                  <code>debug</code></td>
+                <td><code>fmt --check</code>, <code>test --jobs N --format json|junit --watch</code>,
+                  <code>bench --quick</code>, <code>debug --dap</code></td>
+                <td>Canonical formatter, stdio LSP (incremental <code>WorkspaceIndex</code>), parallel 3-engine
+                  differential tests, benchmarks (<code>--quick</code> 3-workload <code>p50</code>/<code>p95</code>
+                  summary), and DAP debugger.</td>
               </tr>
               <tr id="cli-info">
                 <td><code>spid3r info</code> · <code>neofetch</code> · <code>config</code> · <code>control</code></td>
-                <td><code>info --json|--html</code>, <code>config get|set|list|validate|reload</code>, <code>spid3r-control</code></td>
-                <td>Runtime inspection, <code>spid3r.ini</code> management, and desktop Control Panel GUI.</td>
+                <td><code>info --json|--html</code>, <code>config get|set|list|validate|reload|init [--project]</code>,
+                  <code>control [status|panel|safety|ini|config|logs [rotate|clear]]</code>, <code>spid3r-control</code></td>
+                <td>Runtime inspection, <code>spid3r.ini</code> management (including project-root overlays), log rotation,
+                  and desktop Control Panel GUI (auto-falls back to CLI on headless Linux/BSD without
+                  <code>DISPLAY</code>/<code>WAYLAND_DISPLAY</code>).</td>
               </tr>
               <tr>
                 <td><code>spkm</code> · <code>spkm-gui</code> · <code>spkg</code></td>
-                <td><code>init [--template cli|http-api|gui-app|lib]</code>, <code>add</code>, <code>install</code>, <code>verify</code>, <code>audit</code>, <code>publish</code>, <code>gui</code></td>
-                <td>Zero-script package managers with SHA-256 <code>spider.lock</code>, Ed25519 signing, and graphical <code>spkm-gui</code>.</td>
+                <td><code>init [--template cli|http-api|gui-app|lib]</code>, <code>add</code>, <code>install</code>,
+                  <code>list</code>, <code>show</code>, <code>outdated</code>, <code>verify</code>,
+                  <code>verify-runtime</code>, <code>audit</code>, <code>freeze [--sbom]</code>, <code>cache</code>,
+                  <code>tool</code>, <code>publish [--dry-run]</code>, <code>gui</code></td>
+                <td>Zero-script package managers with SHA-256 <code>spider.lock</code>, Ed25519 signing, SemVer API diff
+                  preview (<code>publish --dry-run</code>), and graphical <code>spkm-gui</code>.</td>
               </tr>
             </tbody>
           </table>
         </div>
 
-        <h3 class="section-h3" id="workflows-ci"><a class="hash-anchor" href="#workflows-ci">#</a>Automated CI &amp; Release Pipelines</h3>
+        <h3 class="section-h3" id="workflows-ci"><a class="hash-anchor" href="#workflows-ci">#</a>Automated CI &amp;
+          Release Pipelines</h3>
         <figure class="diagram">
           <img src="../diagrams/workflows.svg"
             alt="Spid3r GitHub Actions workflows: CI matrix covering Core, GUI + spid3r-gui, WASM, LLVM 23 Native AOT with Linux self-host bootstrap, Phase 0 measurement gates, Self-host Parity Gate over the frozen corpus, Supply-Chain Security Audit (cargo-audit), and AddressSanitizer Runtime &amp; Memory Audit (Linux); Self-hosted Release pipeline building 4 tarballs and Windows NSIS/MSIX installers packaging spid3r-self, spid3r, spid3r-gui, spkm, spid3r-control, and pinned runtime artifacts; and scheduled/PR cargo-fuzz regression suite.">
-          <figcaption>CI matrix (<code>ci.yml</code>), Multi-OS Release pipeline (<code>release.yml</code>), and continuous <code>cargo-fuzz</code> coverage (<code>fuzz.yml</code>).</figcaption>
+          <figcaption>CI matrix (<code>ci.yml</code>), Multi-OS Release pipeline (<code>release.yml</code>), and
+            continuous <code>cargo-fuzz</code> coverage (<code>fuzz.yml</code>).</figcaption>
         </figure>
 
-        <h3 class="section-h3" id="module-resolution"><a class="hash-anchor" href="#module-resolution">#</a>Module Resolution Order</h3>
+        <h3 class="section-h3" id="module-resolution"><a class="hash-anchor" href="#module-resolution">#</a>Module
+          Resolution Order</h3>
         <p>
-          All backends resolve <code>import "name"</code> through one deterministic resolver (<code>spid3r modules --tree</code> prints which route matched):
-          <strong>(1)</strong> importing file's directory &rarr; <strong>(2)</strong> <code>SPID3R_PATH</code> &rarr; <strong>(3)</strong> <code>./stdlib</code> &rarr; <strong>(4)</strong> binary's <code>stdlib/</code> &rarr; <strong>(5)</strong> enclosing <code>vendor/</code> &rarr; <strong>(6)</strong> enclosing project root (<code>spider.toml</code> / <code>studio.json</code> + <code>src/</code>) &rarr; <strong>(7)</strong> embedded stdlib table.
-          Path traversal (<code>..</code>), drive prefixes, and unexported private symbols are rejected everywhere. Supports both <code>import "mod" as m;</code> and selective <code>import { A, B as C } from "mod";</code>.
+          All backends resolve <code>import "name"</code> through one deterministic resolver
+          (<code>spid3r modules --tree</code> prints which route matched):
+          <strong>(1)</strong> importing file's directory &rarr; <strong>(2)</strong> <code>SPID3R_PATH</code> &rarr;
+          <strong>(3)</strong> <code>./stdlib</code> &rarr; <strong>(4)</strong> binary's <code>stdlib/</code> &rarr;
+          <strong>(5)</strong> enclosing <code>vendor/</code> &rarr; <strong>(6)</strong> enclosing project root
+          (<code>spider.toml</code> / <code>studio.json</code> + <code>src/</code>) &rarr; <strong>(7)</strong> embedded
+          stdlib table.
+          Path traversal (<code>..</code>), drive prefixes, and unexported private symbols are rejected everywhere.
+          Supports both <code>import "mod" as m;</code> and selective <code>import { A, B as C } from "mod";</code>.
         </p>
 
-        <h3 class="section-h3" id="ecosystem"><a class="hash-anchor" href="#ecosystem">#</a>Packages, Trust Tiers &amp; SPKM</h3>
+        <h3 class="section-h3" id="ecosystem"><a class="hash-anchor" href="#ecosystem">#</a>Packages, Trust Tiers &amp;
+          SPKM</h3>
         <figure class="diagram">
           <img src="../diagrams/ecosystem.svg"
             alt="A Spid3r program receives code through four core routes: the embedded standard library modules and 320 built-in natives, project source files, vendored packages, and native FFI (extern fn) in AOT builds.">
-          <figcaption>Code routes by trust tier: T0 immutable stdlib (31 modules / 320 natives), T1 project code, T2 SHA-256 vendored packages, T5 AOT FFI.</figcaption>
+          <figcaption>Code routes by trust tier: T0 immutable stdlib (31 modules / 320 natives), T1 project code, T2
+            SHA-256 vendored packages, T5 AOT FFI.</figcaption>
         </figure>
         <p id="spkm">
-          <strong><code>spkm</code></strong> (self-hosted CLI + <code>spkm-gui</code>) and <strong><code>spkg</code></strong> manage <code>spider.toml</code> dependencies in <code>vendor/</code> with SHA-256 <code>spider.lock</code> digests, Ed25519 registry verification, offline <code>ETag</code>/<code>304</code> mirror failover, zero-setup <code>~/.spkm/global</code> workspace support, automatic rollback, and <strong>zero install-time scripts</strong>.
+          <strong><code>spkm</code></strong> (self-hosted CLI + <code>spkm-gui</code>) and
+          <strong><code>spkg</code></strong> manage <code>spider.toml</code> dependencies in <code>vendor/</code> with
+          SHA-256 <code>spider.lock</code> digests, Ed25519 registry verification, offline
+          <code>ETag</code>/<code>304</code> mirror failover, zero-setup <code>~/.spkm/global</code> workspace support,
+          automatic rollback, and <strong>zero install-time scripts</strong>.
         </p>
         <figure class="diagram">
           <img src="../diagrams/packages.svg"
             alt="Package flow: spider.toml plus src tree, spid3r add vendors and pins it in spider.lock, spid3r verify re-hashes every file against the lock so hand edits fail, publish --to-dir writes package.tar, index.txt, sha256.txt and Ed25519 sha256.txt.sig, spid3r install supports local or HTTP(S) registries with signature verification and diamond semver unification. Installing never executes package code.">
-          <figcaption>Zero-script package lifecycle: declare, vendor, SHA-256 lock, Ed25519 sign/publish, and diamond-unify.</figcaption>
+          <figcaption>Zero-script package lifecycle: declare, vendor, SHA-256 lock, Ed25519 sign/publish, and
+            diamond-unify.</figcaption>
         </figure>
 
-        <h3 class="section-h3" id="native-compilation"><a class="hash-anchor" href="#native-compilation">#</a>Native AOT Compilation &amp; Single-File Bundles</h3>
+        <h3 class="section-h3" id="native-compilation"><a class="hash-anchor" href="#native-compilation">#</a>Native AOT
+          Compilation &amp; Single-File Bundles</h3>
         <p id="desktop-executables">
-          <code>spid3r build --release</code> emits standalone machine code tuned for <code>x86-64-v3</code> on AVX2 hosts using <code>mold</code>/<code>lld</code> auto-detection on Linux (zero <code>libLLVM.so</code> dependency in compiled apps — runs cleanly in bare <code>debian:trixie-slim</code> containers at ~5&nbsp;MiB idle RSS). Combine <code>--icon</code>, <code>--subsystem windows</code>, <code>--bytecode app.matrixc</code>, <code>--embed ui</code>, and <code>--bundle-runtime</code> to ship single-file GUI executables cleanly.
+          <code>spid3r build --release</code> emits standalone machine code tuned for <code>x86-64-v3</code> on AVX2
+          hosts using <code>mold</code>/<code>lld</code> auto-detection on Linux (zero <code>libLLVM.so</code>
+          dependency in compiled apps — runs cleanly in bare <code>debian:trixie-slim</code> containers at ~5&nbsp;MiB
+          idle RSS). Combine <code>--icon</code>, <code>--subsystem windows</code>, <code>--bytecode app.matrixc</code>,
+          <code>--embed ui</code>, and <code>--bundle-runtime</code> to ship single-file GUI executables cleanly.
         </p>
 
         <div class="w3-card-example" id="ex-ship-cli">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">console</span> Shipping a Single Self-Contained Desktop Binary</span>
+            <span class="w3-card-title"><span class="lang-tag">console</span> Shipping a Single Self-Contained Desktop
+              Binary</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
-          <div class="w3-code-body" data-lang="console"># Compile bytecode + build windowed executable with embedded UI &amp; runtime
-yamcvm app.matrix -o app.matrixc
-yamc app.matrix -o App.exe --release --icon app.ico \
-  --subsystem windows --bytecode app.matrixc --embed ui --bundle-runtime</div>
+          <div class="w3-code-body" data-lang="console"># Compile bytecode + build windowed executable with embedded UI
+            &amp; runtime
+            yamcvm app.matrix -o app.matrixc
+            yamc app.matrix -o App.exe --release --icon app.ico \
+            --subsystem windows --bytecode app.matrixc --embed ui --bundle-runtime</div>
         </div>
       </section>
 
       <!-- 03. SYNTAX, COMMENTS, VARIABLES, PRINT & DATA TYPES -->
       <section class="chapter" id="syntax">
-        <h2 class="chapter-title"><a class="hash-anchor" href="#syntax">#</a>Syntax, Comments, Variables, Print &amp; Data Types</h2>
+        <h2 class="chapter-title"><a class="hash-anchor" href="#syntax">#</a>Syntax, Comments, Variables, Print &amp;
+          Data Types</h2>
         <p class="chapter-lead">
-          Clean brace-delimited blocks (<code>{ ... }</code>), semicolon-terminated statements (<code>;</code>), single/multi-line/doc comments, lexical bindings (<code>let</code> / <code>const</code>), console output (<code>print</code> / <code>println</code> / <code>eprint</code>), and hybrid static-plus-dynamic types.
+          Clean brace-delimited blocks (<code>{ ... }</code>), semicolon-terminated statements (<code>;</code>),
+          single/multi-line/doc comments, lexical bindings (<code>let</code> / <code>const</code>), console output
+          (<code>print</code> / <code>println</code> / <code>eprint</code>), and hybrid static-plus-dynamic types.
         </p>
 
         <h3 class="section-h3" id="comments"><a class="hash-anchor" href="#comments">#</a>Syntax &amp; Comments</h3>
         <p>
-          Spid3r source files end in <code>.matrix</code> or <code>.mt</code> (with optional Unix <code>#!/usr/bin/env spid3r</code> shebang on line 1). Comments come in three forms: single-line <code>// ...</code>, multi-line <code>/* ... */</code>, and documentation comments <code>/// ...</code> (extracted automatically by <code>spid3r doc</code> and displayed on LSP hover).
+          Spid3r source files end in <code>.matrix</code> or <code>.mt</code> (with optional Unix
+          <code>#!/usr/bin/env spid3r</code> shebang on line 1). Comments come in three forms: single-line
+          <code>// ...</code>, multi-line <code>/* ... */</code>, and documentation comments <code>/// ...</code>
+          (extracted automatically by <code>spid3r doc</code> and displayed on LSP hover).
         </p>
 
         <div class="w3-card-example" id="ex-syntax">
@@ -1658,97 +1869,107 @@ yamc app.matrix -o App.exe --release --icon app.ico \
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">/// Doc comment: formats a greeting for `name`.
-fn build_greeting(name: string) -&gt; string {
-    return "Hello, " + name + "!";
-}
+            fn build_greeting(name: string) -&gt; string {
+            return "Hello, " + name + "!";
+            }
 
-fn main() {
-    // Single-line comment
-    /*
-       Multi-line block comment
-    */
-    let msg = build_greeting("Developer");
-    println(msg);
-    return 0;
-}</div>
+            fn main() {
+            // Single-line comment
+            /*
+            Multi-line block comment
+            */
+            let msg = build_greeting("Developer");
+            println(msg);
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-syntax')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-syntax')">Run in Console Drawer</button>
           </div>
         </div>
 
-        <h3 class="section-h3" id="variables"><a class="hash-anchor" href="#variables">#</a>Variables &amp; Constants</h3>
+        <h3 class="section-h3" id="variables"><a class="hash-anchor" href="#variables">#</a>Variables &amp; Constants
+        </h3>
         <p>
-          Bind mutable values with <code>let</code> and compile-time constants with <code>const</code>. Annotations (<code>: T</code>), nullable types (<code>T?</code>), and unions (<code>int | string</code>) are checked when specified and inferred otherwise.
+          Bind mutable values with <code>let</code> and compile-time constants with <code>const</code>. Annotations
+          (<code>: T</code>), nullable types (<code>T?</code>), and unions (<code>int | string</code>) are checked when
+          specified and inferred otherwise.
         </p>
 
         <div class="w3-card-example" id="ex-vars">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Variables, Constants &amp; Null Coalescing</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Variables, Constants &amp; Null
+              Coalescing</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">fn main() {
-    let counter = 10;
-    counter += 5;
-    println("counter: " + string(counter));
+            let counter = 10;
+            counter += 5;
+            println("counter: " + string(counter));
 
-    const MAX_BUFFER = 1024;
-    const APP_NAME = "Spid3rApp";
-    println("Buffer: " + string(MAX_BUFFER) + " for " + APP_NAME);
+            const MAX_BUFFER = 1024;
+            const APP_NAME = "Spid3rApp";
+            println("Buffer: " + string(MAX_BUFFER) + " for " + APP_NAME);
 
-    let port: int | string = 8080;
-    let host: string? = "127.0.0.1";
-    let is_secure: bool = false;
-    println("Listening on " + (host ?? "0.0.0.0") + ":" + string(port) + " tls=" + string(is_secure));
-    return 0;
-}</div>
+            let port: int | string = 8080;
+            let host: string? = "127.0.0.1";
+            let is_secure: bool = false;
+            println("Listening on " + (host ?? "0.0.0.0") + ":" + string(port) + " tls=" + string(is_secure));
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-vars')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-vars')">Run in Console Drawer</button>
           </div>
         </div>
 
-        <h3 class="section-h3" id="print"><a class="hash-anchor" href="#print">#</a>Print, Formatted Output &amp; Input</h3>
+        <h3 class="section-h3" id="print"><a class="hash-anchor" href="#print">#</a>Print, Formatted Output &amp; Input
+        </h3>
         <p>
-          Spid3r provides built-in <code>print(...)</code> (no trailing newline), <code>println(...)</code> (writes with newline to stdout), <code>eprint(...)</code> (writes to stderr), and <code>read_line()</code> (reads interactive stdin on CLI). Custom classes can implement <code>__str__(self)</code> to customize how <code>print</code>, <code>println</code>, <code>string(x)</code>, and <code>"{x}"</code> render objects.
+          Spid3r provides built-in <code>print(...)</code> (no trailing newline), <code>println(...)</code> (writes with
+          newline to stdout), <code>eprint(...)</code> (writes to stderr), and <code>read_line()</code> (reads
+          interactive stdin on CLI). Custom classes can implement <code>__str__(self)</code> to customize how
+          <code>print</code>, <code>println</code>, <code>string(x)</code>, and <code>"{x}"</code> render objects.
         </p>
 
         <div class="w3-card-example" id="ex-print">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Print, Println, Interpolation &amp; __str__</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Print, Println, Interpolation &amp;
+              __str__</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">class Point {
-    public let x: int;
-    public let y: int;
-    public fn new(x: int, y: int) { self.x = x; self.y = y; }
-    public fn __str__(self) -&gt; string {
-        return "Point(" + string(self.x) + ", " + string(self.y) + ")";
-    }
-}
+            public let x: int;
+            public let y: int;
+            public fn new(x: int, y: int) { self.x = x; self.y = y; }
+            public fn __str__(self) -&gt; string {
+            return "Point(" + string(self.x) + ", " + string(self.y) + ")";
+            }
+            }
 
-fn main() {
-    print("Loading");
-    print("...");
-    println(" done!");
+            fn main() {
+            print("Loading");
+            print("...");
+            println(" done!");
 
-    let lang = "Spid3r";
-    let ver = 1.7;
-    println("Runtime: {lang} (~{ver})");
-    println(new Point(3, 7));
-    return 0;
-}</div>
+            let lang = "Spid3r";
+            let ver = 1.7;
+            println("Runtime: {lang} (~{ver})");
+            println(new Point(3, 7));
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-print')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-print')">Run in Console Drawer</button>
           </div>
         </div>
 
-        <h3 class="section-h3" id="types"><a class="hash-anchor" href="#types">#</a>Primitive Data Types &amp; Literals</h3>
+        <h3 class="section-h3" id="types"><a class="hash-anchor" href="#types">#</a>Primitive Data Types &amp; Literals
+        </h3>
         <div class="table-wrap">
           <table>
             <thead>
@@ -1759,18 +1980,48 @@ fn main() {
               </tr>
             </thead>
             <tbody>
-              <tr><td><code>int</code></td><td>Checked 64-bit signed integer</td><td><code>42</code>, <code>1_000_000</code>, <code>0xFF</code>, <code>0b1010_1100</code>, <code>0o755</code></td></tr>
-              <tr><td><code>float</code></td><td>IEEE 754 64-bit float</td><td><code>3.14</code>, <code>1.25e4</code> (always formats decimal point)</td></tr>
-              <tr><td><code>bool</code></td><td>Boolean</td><td><code>true</code>, <code>false</code></td></tr>
-              <tr><td><code>string</code></td><td>Immutable UTF-8 string (7B SSO)</td><td><code>"Spid3r"</code>, <code>'text'</code>, <code>"hi {name}"</code>, <code>"\u{1F600}"</code></td></tr>
-              <tr><td><code>null</code></td><td>Absence of value</td><td><code>null</code></td></tr>
-              <tr><td><code>bytes</code></td><td>Contiguous binary buffer (&le; 256 MiB)</td><td><code>bytes("abc")</code>, <code>bytes([65, 66])</code></td></tr>
-              <tr><td><code>bigint</code></td><td>Arbitrary-precision integer</td><td><code>12345678901234567890n</code></td></tr>
+              <tr>
+                <td><code>int</code></td>
+                <td>Checked 64-bit signed integer</td>
+                <td><code>42</code>, <code>1_000_000</code>, <code>0xFF</code>, <code>0b1010_1100</code>,
+                  <code>0o755</code></td>
+              </tr>
+              <tr>
+                <td><code>float</code></td>
+                <td>IEEE 754 64-bit float</td>
+                <td><code>3.14</code>, <code>1.25e4</code> (always formats decimal point)</td>
+              </tr>
+              <tr>
+                <td><code>bool</code></td>
+                <td>Boolean</td>
+                <td><code>true</code>, <code>false</code></td>
+              </tr>
+              <tr>
+                <td><code>string</code></td>
+                <td>Immutable UTF-8 string (7B SSO)</td>
+                <td><code>"Spid3r"</code>, <code>'text'</code>, <code>"hi {name}"</code>, <code>"\u{1F600}"</code></td>
+              </tr>
+              <tr>
+                <td><code>null</code></td>
+                <td>Absence of value</td>
+                <td><code>null</code></td>
+              </tr>
+              <tr>
+                <td><code>bytes</code></td>
+                <td>Contiguous binary buffer (&le; 256 MiB)</td>
+                <td><code>bytes("abc")</code>, <code>bytes([65, 66])</code></td>
+              </tr>
+              <tr>
+                <td><code>bigint</code></td>
+                <td>Arbitrary-precision integer</td>
+                <td><code>12345678901234567890n</code></td>
+              </tr>
             </tbody>
           </table>
         </div>
 
-        <h3 class="section-h3" id="casting"><a class="hash-anchor" href="#casting">#</a>Type Casting with <code>as</code></h3>
+        <h3 class="section-h3" id="casting"><a class="hash-anchor" href="#casting">#</a>Type Casting with
+          <code>as</code></h3>
         <div class="w3-card-example" id="ex-casting">
           <div class="w3-card-header">
             <span class="w3-card-title"><span class="lang-tag">spid3r</span> Radix Literals &amp; Casting</span>
@@ -1779,31 +2030,36 @@ fn main() {
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">fn main() {
-    let hex_mask = 0xFF;
-    let bin_flags = 0b1010_1100;
-    let scientific = 1.25e4;
+            let hex_mask = 0xFF;
+            let bin_flags = 0b1010_1100;
+            let scientific = 1.25e4;
 
-    println("Hex 0xFF: " + string(hex_mask));
-    println("Binary: " + string(bin_flags));
-    println("Scientific: " + string(scientific));
+            println("Hex 0xFF: " + string(hex_mask));
+            println("Binary: " + string(bin_flags));
+            println("Scientific: " + string(scientific));
 
-    let cast_int = "128" as int;
-    let float_val = cast_int as float;
-    let is_valid = cast_int as bool;
-    println("cast_int + 2 = " + string(cast_int + 2));
-    println("float_val / 2 = " + string(float_val / 2.0));
-    println("is_valid = " + string(is_valid));
-    return 0;
-}</div>
+            let cast_int = "128" as int;
+            let float_val = cast_int as float;
+            let is_valid = cast_int as bool;
+            println("cast_int + 2 = " + string(cast_int + 2));
+            println("float_val / 2 = " + string(float_val / 2.0));
+            println("is_valid = " + string(is_valid));
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-casting')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-casting')">Run in Console Drawer</button>
           </div>
         </div>
 
-        <h3 class="section-h3" id="numbers"><a class="hash-anchor" href="#numbers">#</a>Numbers &amp; Arbitrary Precision</h3>
+        <h3 class="section-h3" id="numbers"><a class="hash-anchor" href="#numbers">#</a>Numbers &amp; Arbitrary
+          Precision</h3>
         <p>
-          Spid3r provides checked 64-bit signed integers (<code>int</code>, trapping cleanly on overflow or division by zero), IEEE-754 64-bit floats (<code>float</code>, with <code>is_nan</code>/<code>is_inf</code> and IEEE-754 <code>/ 0.0</code>), arbitrary-precision <code>bigint</code> literals (<code>12345n</code>), plus fixed-point money decimals (<code>import "decimal"</code>), exact fractions (<code>import "rational"</code>), and complex arithmetic (<code>import "complex"</code>).
+          Spid3r provides checked 64-bit signed integers (<code>int</code>, trapping cleanly on overflow or division by
+          zero), IEEE-754 64-bit floats (<code>float</code>, with <code>is_nan</code>/<code>is_inf</code> and IEEE-754
+          <code>/ 0.0</code>), arbitrary-precision <code>bigint</code> literals (<code>12345n</code>), plus fixed-point
+          money decimals (<code>import "decimal"</code>), exact fractions (<code>import "rational"</code>), and complex
+          arithmetic (<code>import "complex"</code>).
         </p>
 
         <div class="w3-card-example" id="ex-numbers">
@@ -1814,18 +2070,18 @@ fn main() {
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">fn main() {
-    let dec = 1_000_000;
-    let hex = 0x2A;
-    let bin = 0b101010;
-    let oct = 0o755;
-    let sci = 1.25e4;
-    let huge = 987654321098765432109876543210n;
+            let dec = 1_000_000;
+            let hex = 0x2A;
+            let bin = 0b101010;
+            let oct = 0o755;
+            let sci = 1.25e4;
+            let huge = 987654321098765432109876543210n;
 
-    println("dec=" + string(dec) + " hex=" + string(hex) + " bin=" + string(bin) + " oct=" + string(oct));
-    println("sci=" + string(sci) + " big=" + string(huge));
-    println("type(huge)=" + type_of(huge) + " finite=" + string(not is_nan(sci) and not is_inf(sci)));
-    return 0;
-}</div>
+            println("dec=" + string(dec) + " hex=" + string(hex) + " bin=" + string(bin) + " oct=" + string(oct));
+            println("sci=" + string(sci) + " big=" + string(huge));
+            println("type(huge)=" + type_of(huge) + " finite=" + string(not is_nan(sci) and not is_inf(sci)));
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-numbers')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-numbers')">Run in Console Drawer</button>
@@ -1834,27 +2090,36 @@ fn main() {
 
         <h3 class="section-h3" id="math"><a class="hash-anchor" href="#math">#</a>Math Functions</h3>
         <p>
-          Core math functions are built directly into the language without any import: <code>abs</code>, <code>min</code>, <code>max</code>, <code>clamp(x, lo, hi)</code>, <code>sqrt</code>, <code>pow(base, exp)</code>, <code>hypot(a, b)</code>, <code>round(x[, digits])</code>, <code>floor</code>, <code>ceil</code>, <code>trunc</code>, <code>sign</code>, <code>exp</code>, <code>ln</code>, <code>log10</code>, <code>log2</code>, trigonometry (<code>sin</code>, <code>cos</code>, <code>tan</code>, <code>asin</code>, <code>acos</code>, <code>atan</code>, <code>atan2</code>), and PRNG helpers (<code>random_int</code>, <code>random_float</code>, <code>random_normal</code>; for CSPRNG bytes use <code>random_bytes(n)</code> on native OS targets). Additional constants and FFT/root solvers live in <code>import "mathx"</code> and <code>import "stats"</code>.
+          Core math functions are built directly into the language without any import: <code>abs</code>,
+          <code>min</code>, <code>max</code>, <code>clamp(x, lo, hi)</code>, <code>sqrt</code>,
+          <code>pow(base, exp)</code>, <code>hypot(a, b)</code>, <code>round(x[, digits])</code>, <code>floor</code>,
+          <code>ceil</code>, <code>trunc</code>, <code>sign</code>, <code>exp</code>, <code>ln</code>,
+          <code>log10</code>, <code>log2</code>, trigonometry (<code>sin</code>, <code>cos</code>, <code>tan</code>,
+          <code>asin</code>, <code>acos</code>, <code>atan</code>, <code>atan2</code>), and PRNG helpers
+          (<code>random_int</code>, <code>random_float</code>, <code>random_normal</code>; for CSPRNG bytes use
+          <code>random_bytes(n)</code> on native OS targets). Additional constants and FFT/root solvers live in
+          <code>import "mathx"</code> and <code>import "stats"</code>.
         </p>
 
         <div class="w3-card-example" id="ex-math">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Built-in Math, Rounding, Logs &amp; Trig</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Built-in Math, Rounding, Logs &amp;
+              Trig</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">fn main() {
-    println("abs(-42) = " + string(abs(-42)));
-    println("min/max = " + string(min(9, 3, 14)) + " / " + string(max(9, 3, 14)));
-    println("clamp(150, 0, 100) = " + string(clamp(150, 0, 100)));
-    println("sqrt(81) = " + string(sqrt(81.0)) + ", pow(2, 10) = " + string(pow(2, 10)));
-    println("hypot(3, 4) = " + string(hypot(3.0, 4.0)));
-    println("round(3.14159, 2) = " + string(round(3.14159, 2)));
-    println("floor(4.9)/ceil(4.1) = " + string(floor(4.9)) + " / " + string(ceil(4.1)));
-    println("log10(1000) = " + string(log10(1000.0)) + ", sin(0) = " + string(sin(0.0)));
-    return 0;
-}</div>
+            println("abs(-42) = " + string(abs(-42)));
+            println("min/max = " + string(min(9, 3, 14)) + " / " + string(max(9, 3, 14)));
+            println("clamp(150, 0, 100) = " + string(clamp(150, 0, 100)));
+            println("sqrt(81) = " + string(sqrt(81.0)) + ", pow(2, 10) = " + string(pow(2, 10)));
+            println("hypot(3, 4) = " + string(hypot(3.0, 4.0)));
+            println("round(3.14159, 2) = " + string(round(3.14159, 2)));
+            println("floor(4.9)/ceil(4.1) = " + string(floor(4.9)) + " / " + string(ceil(4.1)));
+            println("log10(1000) = " + string(log10(1000.0)) + ", sin(0) = " + string(sin(0.0)));
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-math')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-math')">Run in Console Drawer</button>
@@ -1865,15 +2130,41 @@ fn main() {
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>Group</th><th>Keywords</th></tr>
+              <tr>
+                <th>Group</th>
+                <th>Keywords</th>
+              </tr>
             </thead>
             <tbody>
-              <tr><td><strong>Declarations &amp; Modules</strong></td><td><code>let</code>, <code>const</code>, <code>fn</code>, <code>import</code>, <code>as</code></td></tr>
-              <tr><td><strong>Control Flow</strong></td><td><code>if</code>, <code>elif</code>, <code>else</code>, <code>while</code>, <code>for</code>, <code>in</code>, <code>break</code>, <code>continue</code>, <code>return</code>, <code>match</code></td></tr>
-              <tr><td><strong>Errors</strong></td><td><code>try</code>, <code>catch</code>, <code>finally</code>, <code>throw</code></td></tr>
-              <tr><td><strong>Literals &amp; Logic</strong></td><td><code>true</code>, <code>false</code>, <code>null</code>, <code>and</code>, <code>or</code>, <code>not</code></td></tr>
-              <tr><td><strong>OOP &amp; Enums</strong></td><td><code>class</code>, <code>interface</code>, <code>new</code>, <code>self</code>, <code>super</code>, <code>extends</code>, <code>implements</code>, <code>public</code>, <code>private</code>, <code>abstract</code>, <code>enum</code></td></tr>
-              <tr><td><strong>Generators &amp; Async</strong></td><td><code>yield</code>, <code>spawn</code>, <code>async</code>, <code>await</code></td></tr>
+              <tr>
+                <td><strong>Declarations &amp; Modules</strong></td>
+                <td><code>let</code>, <code>const</code>, <code>fn</code>, <code>import</code>, <code>as</code></td>
+              </tr>
+              <tr>
+                <td><strong>Control Flow</strong></td>
+                <td><code>if</code>, <code>elif</code>, <code>else</code>, <code>while</code>, <code>for</code>,
+                  <code>in</code>, <code>break</code>, <code>continue</code>, <code>return</code>, <code>match</code>
+                </td>
+              </tr>
+              <tr>
+                <td><strong>Errors</strong></td>
+                <td><code>try</code>, <code>catch</code>, <code>finally</code>, <code>throw</code></td>
+              </tr>
+              <tr>
+                <td><strong>Literals &amp; Logic</strong></td>
+                <td><code>true</code>, <code>false</code>, <code>null</code>, <code>and</code>, <code>or</code>,
+                  <code>not</code></td>
+              </tr>
+              <tr>
+                <td><strong>OOP &amp; Enums</strong></td>
+                <td><code>class</code>, <code>interface</code>, <code>new</code>, <code>self</code>, <code>super</code>,
+                  <code>extends</code>, <code>implements</code>, <code>public</code>, <code>private</code>,
+                  <code>abstract</code>, <code>enum</code></td>
+              </tr>
+              <tr>
+                <td><strong>Generators &amp; Async</strong></td>
+                <td><code>yield</code>, <code>spawn</code>, <code>async</code>, <code>await</code></td>
+              </tr>
             </tbody>
           </table>
         </div>
@@ -1881,76 +2172,94 @@ fn main() {
 
       <!-- 04. OPERATORS & STRINGS -->
       <section class="chapter" id="operators">
-        <h2 class="chapter-title"><a class="hash-anchor" href="#operators">#</a>Operators, Null Safety &amp; Strings</h2>
+        <h2 class="chapter-title"><a class="hash-anchor" href="#operators">#</a>Operators, Null Safety &amp; Strings
+        </h2>
         <p class="chapter-lead">
-          C-style precedence, bitwise operators (parenthesize masks like <code>(u &amp; 128) == 0</code>), short-circuit <code>??</code> / <code>?.</code>, operator overloading, and UTF-8 string interpolation.
+          C-style precedence, bitwise operators (parenthesize masks like <code>(u &amp; 128) == 0</code>), short-circuit
+          <code>??</code> / <code>?.</code>, operator overloading, and UTF-8 string interpolation.
         </p>
 
         <div class="callout tip">
           <span class="callout-label">Tip · Truthiness &amp; Strict Bool Cast</span>
           <p>
-            Only <code>false</code>, <code>null</code>, <code>none</code>, <code>""</code>, <code>0</code>, and <code>0.0</code> are falsy — empty lists <code>[]</code> and maps are truthy (use <code>.is_empty()</code> or <code>.len() &gt; 0</code>). <code>string as bool</code> / <code>bool(s)</code> parses strictly <code>"true"</code> or <code>"false"</code> (case-insensitive) and errors on anything else.
+            Only <code>false</code>, <code>null</code>, <code>none</code>, <code>""</code>, <code>0</code>, and
+            <code>0.0</code> are falsy — empty lists <code>[]</code> and maps are truthy (use <code>.is_empty()</code>
+            or <code>.len() &gt; 0</code>). <code>string as bool</code> / <code>bool(s)</code> parses strictly
+            <code>"true"</code> or <code>"false"</code> (case-insensitive) and errors on anything else.
           </p>
         </div>
 
         <div class="w3-card-example" id="ex-operators">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Bitwise Masks, ?? Coalescing &amp; ?. Chaining</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Bitwise Masks, ?? Coalescing &amp; ?.
+              Chaining</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">fn main() {
-    let mask = (1 &lt;&lt; 4) | (0b0011 ^ 0b0001) &amp; 0xFF;
-    println("Mask: " + string(mask));
+            let mask = (1 &lt;&lt; 4) | (0b0011 ^ 0b0001) &amp; 0xFF;
+            println("Mask: " + string(mask));
 
-    let user_name = null;
-    println("Welcome, " + (user_name ?? "Guest") + "!");
+            let user_name = null;
+            println("Welcome, " + (user_name ?? "Guest") + "!");
 
-    let account = null;
-    let balance = account?.wallet?.balance ?? 0.0;
-    println("Balance: $" + string(balance));
+            let account = null;
+            let balance = account?.wallet?.balance ?? 0.0;
+            println("Balance: $" + string(balance));
 
-    let x = 15;
-    if (x &gt;= 10 and x &lt;= 20) {
-        println("x is in [10, 20]");
-    }
-    return 0;
-}</div>
+            let x = 15;
+            if (x &gt;= 10 and x &lt;= 20) {
+            println("x is in [10, 20]");
+            }
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-operators')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-operators')">Run in Console Drawer</button>
           </div>
         </div>
 
-        <h3 class="section-h3" id="strings"><a class="hash-anchor" href="#strings">#</a>Strings, Multiline Dedent &amp; <code>html"..."</code> Templates</h3>
+        <h3 class="section-h3" id="strings"><a class="hash-anchor" href="#strings">#</a>Strings, Multiline Dedent &amp;
+          <code>html"..."</code> Templates</h3>
         <p>
-          Strings are immutable UTF-8 values supporting negative indexing (<code>"Spid3r"[-1]</code>), <code>.slice(a, b)</code>, <code>"{expr}"</code> interpolation, and Python-style <code>.format()</code> with tie-to-even rounding. Triple-quoted <code>"""..."""</code> strings support interpolation, normalize CRLF to LF, and automatically strip common leading indentation; <code>r"""..."""</code> keeps backslashes and <code>{...}</code> raw while dedenting. For safe markup generation, <code>html"..."</code> and <code>html"""..."""</code> HTML-escape <code>{expr}</code> values by default (<code>&amp;</code>, <code>&lt;</code>, <code>&gt;</code>, <code>"</code>, <code>'</code>), allow trusted raw insertion with <code>{!expr}</code>, and support inline <code>{if}</code>/<code>{elif}</code>/<code>{else}</code>/<code>{/if}</code> and <code>{for x in xs}</code>/<code>{/for}</code> blocks. For heavy concatenation inside loops, push fragments into a list and join with <code>.join("")</code>.
+          Strings are immutable UTF-8 values supporting negative indexing (<code>"Spid3r"[-1]</code>),
+          <code>.slice(a, b)</code>, <code>"{expr}"</code> interpolation, and Python-style <code>.format()</code> with
+          tie-to-even rounding. Triple-quoted <code>"""..."""</code> strings support interpolation, normalize CRLF to
+          LF, and automatically strip common leading indentation; <code>r"""..."""</code> keeps backslashes and
+          <code>{...}</code> raw while dedenting. For safe markup generation, <code>html"..."</code> and
+          <code>html"""..."""</code> HTML-escape <code>{expr}</code> values by default (<code>&amp;</code>,
+          <code>&lt;</code>, <code>&gt;</code>, <code>"</code>, <code>'</code>), allow trusted raw insertion with
+          <code>{!expr}</code>, and support inline
+          <code>{if}</code>/<code>{elif}</code>/<code>{else}</code>/<code>{/if}</code> and
+          <code>{for x in xs}</code>/<code>{/for}</code> blocks. For heavy concatenation inside loops, push fragments
+          into a list and join with <code>.join("")</code>.
         </p>
 
         <div class="w3-card-example" id="ex-strings">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Slicing, Interpolation &amp; .format()</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Slicing, Interpolation &amp;
+              .format()</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">fn main() {
-    let text = " Spid3r Language ";
-    println("Trimmed: [" + text.trim() + "]");
-    println("Upper: " + text.upper());
-    println("Slice(2, 8): [" + text.slice(2, 8) + "]");
-    println("Last char: " + "Spid3r"[-1]);
+            let text = " Spid3r Language ";
+            println("Trimmed: [" + text.trim() + "]");
+            println("Upper: " + text.upper());
+            println("Slice(2, 8): [" + text.slice(2, 8) + "]");
+            println("Last char: " + "Spid3r"[-1]);
 
-    let user = "Dev";
-    let score = 98.5;
-    println("Welcome {user}! Score: {score}");
-    println("Result: {:.2}".format(88.6875));
+            let user = "Dev";
+            let score = 98.5;
+            println("Welcome {user}! Score: {score}");
+            println("Result: {:.2}".format(88.6875));
 
-    let parts = "apple,banana,cherry".split(",");
-    println("Count=" + string(len(parts)) + ", second=" + parts[1]);
-    return 0;
-}</div>
+            let parts = "apple,banana,cherry".split(",");
+            println("Count=" + string(len(parts)) + ", second=" + parts[1]);
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-strings')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-strings')">Run in Console Drawer</button>
@@ -1959,32 +2268,33 @@ fn main() {
 
         <div class="w3-card-example" id="ex-templates">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Main-less Script, Multiline Dedent &amp; html"..." Templates</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Main-less Script, Multiline Dedent &amp;
+              html"..." Templates</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">let note = """
-    line one
-      indented line
-""";
-let raw_path = r"""
-    C:\spid3r\{note}
-""";
-println(note);
-println(raw_path);
+            line one
+            indented line
+            """;
+            let raw_path = r"""
+            C:\spid3r\{note}
+            """;
+            println(note);
+            println(raw_path);
 
-let title = "A&amp;B &lt;script&gt;";
-let badge = html"&lt;b&gt;Verified&lt;/b&gt;";
-let items = ["&lt;one&gt;", "two&amp;three"];
-let page = html"""
-    &lt;section&gt;
-        &lt;h1&gt;{title}&lt;/h1&gt;
-        {if true}{!badge}{else}&lt;span&gt;none&lt;/span&gt;{/if}
-        &lt;ul&gt;{for it in items}&lt;li&gt;{it}&lt;/li&gt;{/for}&lt;/ul&gt;
-    &lt;/section&gt;
-""";
-println(page);</div>
+            let title = "A&amp;B &lt;script&gt;";
+            let badge = html"&lt;b&gt;Verified&lt;/b&gt;";
+            let items = ["&lt;one&gt;", "two&amp;three"];
+            let page = html"""
+            &lt;section&gt;
+            &lt;h1&gt;{title}&lt;/h1&gt;
+            {if true}{!badge}{else}&lt;span&gt;none&lt;/span&gt;{/if}
+            &lt;ul&gt;{for it in items}&lt;li&gt;{it}&lt;/li&gt;{/for}&lt;/ul&gt;
+            &lt;/section&gt;
+            """;
+            println(page);</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-templates')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-templates')">Run in Console Drawer</button>
@@ -1994,9 +2304,11 @@ println(page);</div>
 
       <!-- 05. CONTROL FLOW, FUNCTIONS, ENUMS & ERRORS -->
       <section class="chapter" id="control">
-        <h2 class="chapter-title"><a class="hash-anchor" href="#control">#</a>Control Flow, Functions &amp; Pattern Matching</h2>
+        <h2 class="chapter-title"><a class="hash-anchor" href="#control">#</a>Control Flow, Functions &amp; Pattern
+          Matching</h2>
         <p class="chapter-lead">
-          Expression-capable conditionals, C-style &amp; range/collection loops, lexical closures, algebraic payload enums, exhaustive <code>match</code>, and structured error handling.
+          Expression-capable conditionals, C-style &amp; range/collection loops, lexical closures, algebraic payload
+          enums, exhaustive <code>match</code>, and structured error handling.
         </p>
 
         <div class="w3-card-example" id="ex-control">
@@ -2007,133 +2319,148 @@ println(page);</div>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">fn main() {
-    let marks = 85;
-    let grade = "";
-    if (marks &gt;= 90) { grade = "A"; }
-    elif (marks &gt;= 80) { grade = "B"; }
-    elif (marks &gt;= 70) { grade = "C"; }
-    else { grade = "F"; }
+            let marks = 85;
+            let grade = "";
+            if (marks &gt;= 90) { grade = "A"; }
+            elif (marks &gt;= 80) { grade = "B"; }
+            elif (marks &gt;= 70) { grade = "C"; }
+            else { grade = "F"; }
 
-    let status = if (marks &gt;= 60) { "Passed" } else { "Failed" };
-    println("Grade: " + grade + " (" + status + ")");
-    return 0;
-}</div>
+            let status = if (marks &gt;= 60) { "Passed" } else { "Failed" };
+            println("Grade: " + grade + " (" + status + ")");
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-control')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-control')">Run in Console Drawer</button>
           </div>
         </div>
 
-        <h3 class="section-h3" id="loops"><a class="hash-anchor" href="#loops">#</a>Loops (<code>while</code> &amp; <code>for</code>), Labels, Ranges &amp; <code>Iterator</code></h3>
+        <h3 class="section-h3" id="loops"><a class="hash-anchor" href="#loops">#</a>Loops (<code>while</code> &amp;
+          <code>for</code>), Labels, Ranges &amp; <code>Iterator</code></h3>
         <p>
-          Spid3r supports <code>while (cond)</code>, C-style <code>for let i = 0; i &lt; n; i += 1</code>, collection <code>for x in list</code>, indexed <code>for (idx, val) in list</code>, reusable first-class ranges (<code>let r = 1..5; for n in r</code>), map <code>for (k, v) in map</code>, and lazy user-defined iterators implementing the built-in <code>Iterator</code> interface (<code>fn next(self) -&gt; option</code>), plus labeled loops (<code>'outer:</code> or <code>outer:</code>) with <code>break label;</code> and <code>continue label;</code>.
+          Spid3r supports <code>while (cond)</code>, C-style <code>for let i = 0; i &lt; n; i += 1</code>, collection
+          <code>for x in list</code>, indexed <code>for (idx, val) in list</code>, reusable first-class ranges
+          (<code>let r = 1..5; for n in r</code>), map <code>for (k, v) in map</code>, and lazy user-defined iterators
+          implementing the built-in <code>Iterator</code> interface (<code>fn next(self) -&gt; option</code>), plus
+          labeled loops (<code>'outer:</code> or <code>outer:</code>) with <code>break label;</code> and
+          <code>continue label;</code>.
         </p>
         <div class="w3-card-example" id="ex-loops">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> For, Reusable Range, Map &amp; Custom Iterator Loops</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> For, Reusable Range, Map &amp; Custom
+              Iterator Loops</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">class Counter implements Iterator {
-    public let cur: int;
-    public let limit: int;
-    public fn new(limit: int) {
-        self.cur = 0;
-        self.limit = limit;
-    }
-    public fn next(self) -&gt; option {
-        if (self.cur &gt;= self.limit) { return none; }
-        let v = self.cur;
-        self.cur += 1;
-        return some(v);
-    }
-}
+            public let cur: int;
+            public let limit: int;
+            public fn new(limit: int) {
+            self.cur = 0;
+            self.limit = limit;
+            }
+            public fn next(self) -&gt; option {
+            if (self.cur &gt;= self.limit) { return none; }
+            let v = self.cur;
+            self.cur += 1;
+            return some(v);
+            }
+            }
 
-fn main() {
-    let sum_evens = 0;
-    for let i = 0; i &lt;= 10; i += 1 {
-        if (i % 2 != 0) { continue; }
-        if (i &gt; 8) { break; }
-        sum_evens += i;
-    }
-    println("Sum evens &lt;= 8: " + string(sum_evens));
+            fn main() {
+            let sum_evens = 0;
+            for let i = 0; i &lt;= 10; i += 1 {
+            if (i % 2 != 0) { continue; }
+            if (i &gt; 8) { break; }
+            sum_evens += i;
+            }
+            println("Sum evens &lt;= 8: " + string(sum_evens));
 
-    let r = 1..5;
-    let squares = [];
-    for n in r { squares.push(n * n); }
-    println("Range squares: " + string(squares));
+            let r = 1..5;
+            let squares = [];
+            for n in r { squares.push(n * n); }
+            println("Range squares: " + string(squares));
 
-    let counted = [];
-    for c in new Counter(3) { counted.push(c); }
-    println("Counter: " + string(counted));
+            let counted = [];
+            for c in new Counter(3) { counted.push(c); }
+            println("Counter: " + string(counted));
 
-    let hit = 0;
-    'outer: for let i = 0; i &lt; 4; i += 1 {
-        for let j = 0; j &lt; 4; j += 1 {
+            let hit = 0;
+            'outer: for let i = 0; i &lt; 4; i += 1 {
+            for let j = 0; j &lt; 4; j += 1 {
             if (i == 2 and j == 1) { hit = i * 10 + j; break 'outer; }
-        }
-    }
-    println("Labeled break: " + string(hit));
+            }
+            }
+            println("Labeled break: " + string(hit));
 
-    let roles = map("Alice", "Admin", "Bob", "Dev");
-    for (name, role) in roles {
-        println("{name} -&gt; {role}");
-    }
-    return 0;
-}</div>
+            let roles = map("Alice", "Admin", "Bob", "Dev");
+            for (name, role) in roles {
+            println("{name} -&gt; {role}");
+            }
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-loops')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-loops')">Run in Console Drawer</button>
           </div>
         </div>
 
-        <h3 class="section-h3" id="functions"><a class="hash-anchor" href="#functions">#</a>Functions, Closures &amp; Lambdas</h3>
+        <h3 class="section-h3" id="functions"><a class="hash-anchor" href="#functions">#</a>Functions, Closures &amp;
+          Lambdas</h3>
         <div class="w3-card-example" id="ex-functions">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Defaults, Mutable Closures &amp; Functional Chains</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Defaults, Mutable Closures &amp; Functional
+              Chains</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">fn power(base: int, exp: int = 2) -&gt; int {
-    let res = 1;
-    for let i = 0; i &lt; exp; i += 1 { res *= base; }
-    return res;
-}
+            let res = 1;
+            for let i = 0; i &lt; exp; i += 1 { res *= base; }
+            return res;
+            }
 
-fn make_accumulator(start: int) {
-    let total = start;
-    return fn(val: int) {
-        total += val;
-        return total;
-    };
-}
+            fn make_accumulator(start: int) {
+            let total = start;
+            return fn(val: int) {
+            total += val;
+            return total;
+            };
+            }
 
-fn main() {
-    println("power(3): " + string(power(3)));
-    println("power(2, 4): " + string(power(2, 4)));
+            fn main() {
+            println("power(3): " + string(power(3)));
+            println("power(2, 4): " + string(power(2, 4)));
 
-    let acc = make_accumulator(100);
-    println("acc(20): " + string(acc(20)));
-    println("acc(15): " + string(acc(15)));
+            let acc = make_accumulator(100);
+            println("acc(20): " + string(acc(20)));
+            println("acc(15): " + string(acc(15)));
 
-    let nums = [1, 2, 3, 4, 5, 6];
-    let squared_evens = nums.filter(x =&gt; x % 2 == 0).map(x =&gt; x * x);
-    let sum_all = nums.reduce(0, (a, b) =&gt; a + b);
-    println("Squared evens: " + string(squared_evens));
-    println("Sum: " + string(sum_all));
-    return 0;
-}</div>
+            let nums = [1, 2, 3, 4, 5, 6];
+            let squared_evens = nums.filter(x =&gt; x % 2 == 0).map(x =&gt; x * x);
+            let sum_all = nums.reduce(0, (a, b) =&gt; a + b);
+            println("Squared evens: " + string(squared_evens));
+            println("Sum: " + string(sum_all));
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-functions')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-functions')">Run in Console Drawer</button>
           </div>
         </div>
 
-        <h3 class="section-h3" id="enums"><a class="hash-anchor" href="#enums">#</a>Enums, Pattern Matching &amp; Destructuring</h3>
+        <h3 class="section-h3" id="enums"><a class="hash-anchor" href="#enums">#</a>Enums, Pattern Matching &amp;
+          Destructuring</h3>
         <p>
-          Spid3r supports list/map destructuring bindings (<code>let [head, ...tail] = xs;</code>, <code>let {name, age} = m;</code>) and complete <code>match</code> patterns including structural list/map patterns, or-patterns (<code>p1 | p2</code>, equal binding sets enforced), numeric range patterns (<code>lo..hi</code>, including negative bounds), and <code>@</code>-bindings (<code>k @ 1..10</code>) with exhaustiveness checking. Nullary enum constructors are called with parentheses (<code>Stop()</code>), while patterns match bare PascalCase names (<code>Stop</code>).
+          Spid3r supports list/map destructuring bindings (<code>let [head, ...tail] = xs;</code>,
+          <code>let {name, age} = m;</code>) and complete <code>match</code> patterns including structural list/map
+          patterns, or-patterns (<code>p1 | p2</code>, equal binding sets enforced), numeric range patterns
+          (<code>lo..hi</code>, including negative bounds), and <code>@</code>-bindings (<code>k @ 1..10</code>) with
+          exhaustiveness checking. Nullary enum constructors are called with parentheses (<code>Stop()</code>), while
+          patterns match bare PascalCase names (<code>Stop</code>).
         </p>
         <div class="w3-card-example" id="ex-enums">
           <div class="w3-card-header">
@@ -2143,76 +2470,85 @@ fn main() {
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">enum Command {
-    Move(x, y),
-    Rotate(degrees),
-    Stop
-}
+            Move(x, y),
+            Rotate(degrees),
+            Stop
+            }
 
-fn describe_command(cmd) {
-    return match (cmd) {
-        Move(x, y) if x == 0 and y == 0 =&gt; "Hold position",
-        Move(x, y) =&gt; "Move to ({x}, {y})",
-        Rotate(d @ 1..360) =&gt; "Rotate {d} deg",
-        Rotate(0) | Stop =&gt; "Idle",
-        _ =&gt; "Unknown"
-    };
-}
+            fn describe_command(cmd) {
+            return match (cmd) {
+            Move(x, y) if x == 0 and y == 0 =&gt; "Hold position",
+            Move(x, y) =&gt; "Move to ({x}, {y})",
+            Rotate(d @ 1..360) =&gt; "Rotate {d} deg",
+            Rotate(0) | Stop =&gt; "Idle",
+            _ =&gt; "Unknown"
+            };
+            }
 
-fn main() {
-    println(describe_command(Move(10, 20)));
-    println(describe_command(Move(0, 0)));
-    println(describe_command(Rotate(90)));
-    println(describe_command(Stop()));
+            fn main() {
+            println(describe_command(Move(10, 20)));
+            println(describe_command(Move(0, 0)));
+            println(describe_command(Rotate(90)));
+            println(describe_command(Stop()));
 
-    let [head, ...tail] = [10, 20, 30];
-    let {"host": h, "port": p} = {"host": "10.0.0.1", "port": 443};
-    println("head={head} tail=" + string(tail) + " endpoint={h}:{p}");
+            let [head, ...tail] = [10, 20, 30];
+            let {"host": h, "port": p} = {"host": "10.0.0.1", "port": 443};
+            println("head={head} tail=" + string(tail) + " endpoint={h}:{p}");
 
-    let (x, y) = [100, 200];
-    println("Point=({x}, {y})");
-    return 0;
-}</div>
+            let (x, y) = [100, 200];
+            println("Point=({x}, {y})");
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-enums')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-enums')">Run in Console Drawer</button>
           </div>
         </div>
 
-        <h3 class="section-h3" id="errors"><a class="hash-anchor" href="#errors">#</a>Errors, <code>try</code>/<code>catch</code>, <code>defer</code> &amp; <code>Option</code> / <code>Result</code></h3>
+        <h3 class="section-h3" id="errors"><a class="hash-anchor" href="#errors">#</a>Errors,
+          <code>try</code>/<code>catch</code>, <code>defer</code> &amp; <code>Option</code> / <code>Result</code></h3>
         <p>
-          Deterministic <code>defer &lt;stmt&gt;;</code> registers scope-exit cleanup lowered to LIFO nested <code>try</code>/<code>finally</code> blocks, running on normal exit, <code>return</code>, <code>break</code>, <code>continue</code>, and <code>throw</code>. <code>defer</code> is contextual and remains valid as a variable, field, or function name; direct <code>return</code>/<code>break</code>/<code>continue</code>/<code>yield</code> inside a deferred body is rejected at check time. For inline fallbacks, use expression-form <code>try &lt;expr&gt; catch &lt;fallback&gt;</code> or <code>try &lt;expr&gt; catch (e) &lt;fallback&gt;</code>.
+          Deterministic <code>defer &lt;stmt&gt;;</code> registers scope-exit cleanup lowered to LIFO nested
+          <code>try</code>/<code>finally</code> blocks, running on normal exit, <code>return</code>, <code>break</code>,
+          <code>continue</code>, and <code>throw</code>. <code>defer</code> is contextual and remains valid as a
+          variable, field, or function name; direct
+          <code>return</code>/<code>break</code>/<code>continue</code>/<code>yield</code> inside a deferred body is
+          rejected at check time. For inline fallbacks, use expression-form
+          <code>try &lt;expr&gt; catch &lt;fallback&gt;</code> or
+          <code>try &lt;expr&gt; catch (e) &lt;fallback&gt;</code>.
         </p>
         <div class="w3-card-example" id="ex-errors">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Structured Exceptions, LIFO <code>defer</code> &amp; Result Values</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Structured Exceptions, LIFO
+              <code>defer</code> &amp; Result Values</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">fn parse_positive_int(s: string) {
-    defer println("cleanup 1: " + s);
-    defer println("cleanup 2: " + s);
-    try {
-        let val = int(s);
-        if (val &lt;= 0) { throw "must be positive, got " + string(val); }
-        return ok(val);
-    } catch (e) {
-        return err(string(e));
-    } finally {
-        println("checked: " + s);
-    }
-}
+            defer println("cleanup 1: " + s);
+            defer println("cleanup 2: " + s);
+            try {
+            let val = int(s);
+            if (val &lt;= 0) { throw "must be positive, got " + string(val); }
+            return ok(val);
+            } catch (e) {
+            return err(string(e));
+            } finally {
+            println("checked: " + s);
+            }
+            }
 
-fn main() {
-    let r1 = parse_positive_int("42");
-    let r2 = parse_positive_int("-5");
-    println("r1 ok=" + string(is_ok(r1)) + " val=" + string(r1.unwrap()));
-    println("r2 err=" + string(is_err(r2)));
-    let safe_val = try int("oops") catch -1;
-    let safe_msg = try int("bad") catch (e) "fallback:" + string(e);
-    println("try expr=" + string(safe_val) + " " + safe_msg);
-    return 0;
-}</div>
+            fn main() {
+            let r1 = parse_positive_int("42");
+            let r2 = parse_positive_int("-5");
+            println("r1 ok=" + string(is_ok(r1)) + " val=" + string(r1.unwrap()));
+            println("r2 err=" + string(is_err(r2)));
+            let safe_val = try int("oops") catch -1;
+            let safe_msg = try int("bad") catch (e) "fallback:" + string(e);
+            println("try expr=" + string(safe_val) + " " + safe_msg);
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-errors')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-errors')">Run in Console Drawer</button>
@@ -2222,234 +2558,269 @@ fn main() {
 
       <!-- 06. OOP & GENERICS -->
       <section class="chapter" id="oop">
-        <h2 class="chapter-title"><a class="hash-anchor" href="#oop">#</a>Object-Oriented Programming &amp; Generics</h2>
+        <h2 class="chapter-title"><a class="hash-anchor" href="#oop">#</a>Object-Oriented Programming &amp; Generics
+        </h2>
         <p class="chapter-lead">
-          Explicit constructors (<code>public fn new</code>), encapsulation (members default <code>private</code>), single inheritance (<code>extends</code>), interfaces with default methods (<code>implements</code>), abstract bases, and monomorphized generics.
+          Explicit constructors (<code>public fn new</code>), encapsulation (members default <code>private</code>),
+          single inheritance (<code>extends</code>), interfaces with default methods (<code>implements</code>), abstract
+          bases, and monomorphized generics.
         </p>
 
-        <h3 class="section-h3" id="oop-visibility"><a class="hash-anchor" href="#oop-visibility">#</a>Classes, Inheritance &amp; Visibility</h3>
+        <h3 class="section-h3" id="oop-visibility"><a class="hash-anchor" href="#oop-visibility">#</a>Classes,
+          Inheritance &amp; Visibility</h3>
         <div class="w3-card-example" id="ex-oop">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Classes, Visibility &amp; super Delegation</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Classes, Visibility &amp; super
+              Delegation</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">class Animal {
-    public let name;
-    private let energy;
+            public let name;
+            private let energy;
 
-    public fn new(name: string) {
-        self.name = name;
-        self.energy = 100;
-    }
+            public fn new(name: string) {
+            self.name = name;
+            self.energy = 100;
+            }
 
-    public fn speak(self) -&gt; string {
-        return self.name + " makes a sound";
-    }
+            public fn speak(self) -&gt; string {
+            return self.name + " makes a sound";
+            }
 
-    public fn play(self, cost: int) {
-        self.energy -= cost;
-        return self.energy;
-    }
-}
+            public fn play(self, cost: int) {
+            self.energy -= cost;
+            return self.energy;
+            }
+            }
 
-class Dog extends Animal {
-    public let breed;
+            class Dog extends Animal {
+            public let breed;
 
-    public fn new(name: string, breed: string) {
-        super(name);
-        self.breed = breed;
-    }
+            public fn new(name: string, breed: string) {
+            super(name);
+            self.breed = breed;
+            }
 
-    public fn speak(self) -&gt; string {
-        return super.speak() + " -&gt; Woof! (" + self.breed + ")";
-    }
-}
+            public fn speak(self) -&gt; string {
+            return super.speak() + " -&gt; Woof! (" + self.breed + ")";
+            }
+            }
 
-fn main() {
-    let pet = new Dog("Rex", "Shepherd");
-    println(pet.speak());
-    println("Energy left: " + string(pet.play(25)));
-    return 0;
-}</div>
+            fn main() {
+            let pet = new Dog("Rex", "Shepherd");
+            println(pet.speak());
+            println("Energy left: " + string(pet.play(25)));
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-oop')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-oop')">Run in Console Drawer</button>
           </div>
         </div>
 
-        <h3 class="section-h3" id="oop-interfaces"><a class="hash-anchor" href="#oop-interfaces">#</a>Interfaces &amp; Polymorphism</h3>
+        <h3 class="section-h3" id="oop-interfaces"><a class="hash-anchor" href="#oop-interfaces">#</a>Interfaces &amp;
+          Polymorphism</h3>
         <div class="w3-card-example" id="ex-interface">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Interfaces &amp; Polymorphic Dispatch</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Interfaces &amp; Polymorphic
+              Dispatch</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">interface Drawable {
-    fn draw(self) -&gt; string;
-    fn area(self) -&gt; float;
-}
+            fn draw(self) -&gt; string;
+            fn area(self) -&gt; float;
+            }
 
-class Circle implements Drawable {
-    public let radius;
-    public fn new(r: float) { self.radius = r; }
-    public fn draw(self) -&gt; string { return "Circle(r=" + string(self.radius) + ")"; }
-    public fn area(self) -&gt; float { return 3.14159 * self.radius * self.radius; }
-}
+            class Circle implements Drawable {
+            public let radius;
+            public fn new(r: float) { self.radius = r; }
+            public fn draw(self) -&gt; string { return "Circle(r=" + string(self.radius) + ")"; }
+            public fn area(self) -&gt; float { return 3.14159 * self.radius * self.radius; }
+            }
 
-class Rectangle implements Drawable {
-    public let w;
-    public let h;
-    public fn new(w: float, h: float) { self.w = w; self.h = h; }
-    public fn draw(self) -&gt; string { return "Rect(" + string(self.w) + "x" + string(self.h) + ")"; }
-    public fn area(self) -&gt; float { return self.w * self.h; }
-}
+            class Rectangle implements Drawable {
+            public let w;
+            public let h;
+            public fn new(w: float, h: float) { self.w = w; self.h = h; }
+            public fn draw(self) -&gt; string { return "Rect(" + string(self.w) + "x" + string(self.h) + ")"; }
+            public fn area(self) -&gt; float { return self.w * self.h; }
+            }
 
-fn main() {
-    let shapes = [new Circle(5.0), new Rectangle(4.0, 6.0)];
-    for s in shapes {
-        println(s.draw() + " area=" + string(s.area()));
-    }
-    return 0;
-}</div>
+            fn main() {
+            let shapes = [new Circle(5.0), new Rectangle(4.0, 6.0)];
+            for s in shapes {
+            println(s.draw() + " area=" + string(s.area()));
+            }
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-interface')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-interface')">Run in Console Drawer</button>
           </div>
         </div>
 
-        <h3 class="section-h3" id="oop-generics"><a class="hash-anchor" href="#oop-generics">#</a>Generics, Bounds &amp; AOT Monomorphization</h3>
+        <h3 class="section-h3" id="oop-generics"><a class="hash-anchor" href="#oop-generics">#</a>Generics, Bounds &amp;
+          AOT Monomorphization</h3>
         <p>
-          Declare generic classes and functions with constraints (<code>&lt;T: Numeric&gt;</code>, <code>Comparable</code>, <code>Printable</code>, or custom interfaces). Container parameter types (<code>list&lt;int&gt;</code>, <code>map&lt;string, int&gt;</code>) are checked statically and specialized cleanly by <strong>YamLLVM</strong> into unboxed native arrays with loop-hoisted row views and bounds-check elimination.
+          Declare generic classes and functions with constraints (<code>&lt;T: Numeric&gt;</code>,
+          <code>Comparable</code>, <code>Printable</code>, or custom interfaces). Container parameter types
+          (<code>list&lt;int&gt;</code>, <code>map&lt;string, int&gt;</code>) are checked statically and specialized
+          cleanly by <strong>YamLLVM</strong> into unboxed native arrays with loop-hoisted row views and bounds-check
+          elimination.
         </p>
 
         <div class="w3-card-example" id="ex-generics">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Generics &amp; Explicit Type Arguments</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Generics &amp; Explicit Type
+              Arguments</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">class Box&lt;T&gt; {
-    public let value: T;
-    public fn new(v: T) { self.value = v; }
-    public fn get(self) -&gt; T { return self.value; }
-}
+            public let value: T;
+            public fn new(v: T) { self.value = v; }
+            public fn get(self) -&gt; T { return self.value; }
+            }
 
-fn identity&lt;T&gt;(x: T) -&gt; T { return x; }
+            fn identity&lt;T&gt;(x: T) -&gt; T { return x; }
 
-fn main() {
-    let b = new Box&lt;int&gt;(42);
-    println("Boxed int: " + string(b.get()));
-    println("Generic fn: " + identity&lt;string&gt;("Spid3r"));
-    return 0;
-}</div>
+            fn main() {
+            let b = new Box&lt;int&gt;(42);
+            println("Boxed int: " + string(b.get()));
+            println("Generic fn: " + identity&lt;string&gt;("Spid3r"));
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-generics')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-generics')">Run in Console Drawer</button>
           </div>
         </div>
 
-        <h3 class="section-h3" id="oop-ergonomics"><a class="hash-anchor" href="#oop-ergonomics">#</a>Symbolic Operators, <code>type</code> Aliases &amp; <code>@derive</code></h3>
+        <h3 class="section-h3" id="oop-ergonomics"><a class="hash-anchor" href="#oop-ergonomics">#</a>Symbolic
+          Operators, <code>type</code> Aliases &amp; <code>@derive</code></h3>
         <p>
-          Classes and interfaces accept symbolic operator method syntax (<code>fn +</code>, <code>fn -</code> binary or unary, <code>fn *</code>, <code>fn /</code>, <code>fn %</code>, <code>fn ==</code>, <code>fn !=</code>, <code>fn &lt;</code>, <code>fn &lt;=</code>, <code>fn &gt;</code>, <code>fn &gt;=</code>, <code>fn []</code>, and <code>fn []=</code>), desugaring directly onto existing dunder methods (<code>__add__</code>..<code>__setitem__</code>); short-circuit operators (<code>and</code>, <code>or</code>, <code>&amp;&amp;</code>, <code>||</code>, <code>??</code>, <code>?.</code>) cannot be overloaded. Contextual <code>type Alias&lt;T&gt; = Target;</code> declarations alias types at check time (and appear in LSP hover). Compile-time <code>@derive(Eq, Display, Json)</code> synthesizes structural equality, string formatting, and JSON serialization on classes (including inherited fields, with manual overrides winning) and enums with zero reflection overhead.
+          Classes and interfaces accept symbolic operator method syntax (<code>fn +</code>, <code>fn -</code> binary or
+          unary, <code>fn *</code>, <code>fn /</code>, <code>fn %</code>, <code>fn ==</code>, <code>fn !=</code>,
+          <code>fn &lt;</code>, <code>fn &lt;=</code>, <code>fn &gt;</code>, <code>fn &gt;=</code>, <code>fn []</code>,
+          and <code>fn []=</code>), desugaring directly onto existing dunder methods
+          (<code>__add__</code>..<code>__setitem__</code>); short-circuit operators (<code>and</code>, <code>or</code>,
+          <code>&amp;&amp;</code>, <code>||</code>, <code>??</code>, <code>?.</code>) cannot be overloaded. Contextual
+          <code>type Alias&lt;T&gt; = Target;</code> declarations alias types at check time (and appear in LSP hover).
+          Compile-time <code>@derive(Eq, Display, Json)</code> synthesizes structural equality, string formatting, and
+          JSON serialization on classes (including inherited fields, with manual overrides winning) and enums with zero
+          reflection overhead.
         </p>
         <div class="w3-card-example" id="ex-oop-ergonomics">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Symbolic Operators, Type Aliases &amp; <code>@derive</code></span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Symbolic Operators, Type Aliases &amp;
+              <code>@derive</code></span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">type Coord = int;
 
-@derive(Eq, Display, Json)
-class Point {
-    public let x: Coord;
-    public let y: Coord;
-    public fn new(x: Coord, y: Coord) {
-        self.x = x;
-        self.y = y;
-    }
-    public fn +(self, other: Point) -&gt; Point {
-        return new Point(self.x + other.x, self.y + other.y);
-    }
-    public fn -(self) -&gt; Point {
-        return new Point(-self.x, -self.y);
-    }
-    public fn [](self, i: int) -&gt; Coord {
-        if (i == 0) { return self.x; }
-        return self.y;
-    }
-    public fn []=(self, i: int, v: Coord) {
-        if (i == 0) { self.x = v; } else { self.y = v; }
-    }
-}
+            @derive(Eq, Display, Json)
+            class Point {
+            public let x: Coord;
+            public let y: Coord;
+            public fn new(x: Coord, y: Coord) {
+            self.x = x;
+            self.y = y;
+            }
+            public fn +(self, other: Point) -&gt; Point {
+            return new Point(self.x + other.x, self.y + other.y);
+            }
+            public fn -(self) -&gt; Point {
+            return new Point(-self.x, -self.y);
+            }
+            public fn [](self, i: int) -&gt; Coord {
+            if (i == 0) { return self.x; }
+            return self.y;
+            }
+            public fn []=(self, i: int, v: Coord) {
+            if (i == 0) { self.x = v; } else { self.y = v; }
+            }
+            }
 
-@derive(Eq, Display, Json)
-enum Msg {
-    Ping(seq),
-    Quit
-}
+            @derive(Eq, Display, Json)
+            enum Msg {
+            Ping(seq),
+            Quit
+            }
 
-fn main() {
-    let p = new Point(2, 3) + new Point(5, 7);
-    p[0] = 9;
-    println(string(p) + " neg=" + string((-p)[0]) + " json=" + p.to_json());
-    println("eq=" + string(new Point(1, 2) == new Point(1, 2)));
-    let m = Ping(4);
-    println(string(m) + " " + m.to_json() + " " + string(m == Ping(4)));
-    return 0;
-}</div>
+            fn main() {
+            let p = new Point(2, 3) + new Point(5, 7);
+            p[0] = 9;
+            println(string(p) + " neg=" + string((-p)[0]) + " json=" + p.to_json());
+            println("eq=" + string(new Point(1, 2) == new Point(1, 2)));
+            let m = Ping(4);
+            println(string(m) + " " + m.to_json() + " " + string(m == Ping(4)));
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-oop-ergonomics')">Open in Playground</button>
-            <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-oop-ergonomics')">Run in Console Drawer</button>
+            <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-oop-ergonomics')">Run in Console
+              Drawer</button>
           </div>
         </div>
 
         <figure class="diagram">
           <img src="../diagrams/generics-unboxing.svg"
             alt="Generics, constraint bounds, 16-byte Value with 7-byte SSO and guarded dense i64/f64 VecData slices plus Tier-1 ORC JIT scalar lowering on VM, and AOT monomorphization with unboxed list&lt;int&gt;/list&lt;float&gt;, slot-indexed instances, static devirtualization, hoisted 2D row handles, and dense SSO map views.">
-          <figcaption>Generics &amp; specialization (DP-1): VM dense views + Tier-1 ORC JIT scalar lowering paired with AOT monomorphized <code>spid3r_mono_*</code> and unboxed numeric lists.</figcaption>
+          <figcaption>Generics &amp; specialization (DP-1): VM dense views + Tier-1 ORC JIT scalar lowering paired with
+            AOT monomorphized <code>spid3r_mono_*</code> and unboxed numeric lists.</figcaption>
         </figure>
       </section>
 
       <!-- 07. ARRAYS, COLLECTIONS & LINEAR ALGEBRA -->
       <section class="chapter" id="collections">
-        <h2 class="chapter-title"><a class="hash-anchor" href="#collections">#</a>Arrays, Collections &amp; Linear Algebra</h2>
+        <h2 class="chapter-title"><a class="hash-anchor" href="#collections">#</a>Arrays, Collections &amp; Linear
+          Algebra</h2>
         <p class="chapter-lead">
-          Indexed arrays (dynamic lists &amp; fixed-length arrays), multidimensional 2-D arrays, associative arrays (maps), plus <strong>22+ native containers</strong> and contiguous BLAS-style vectors &amp; matrices.
+          Indexed arrays (dynamic lists &amp; fixed-length arrays), multidimensional 2-D arrays, associative arrays
+          (maps), plus <strong>22+ native containers</strong> and contiguous BLAS-style vectors &amp; matrices.
         </p>
 
-        <h3 class="section-h3" id="arrays"><a class="hash-anchor" href="#arrays">#</a>Indexed, Multidimensional, Fixed &amp; Associative Arrays</h3>
+        <h3 class="section-h3" id="arrays"><a class="hash-anchor" href="#arrays">#</a>Indexed, Multidimensional, Fixed
+          &amp; Associative Arrays</h3>
         <p>
-          Spid3r represents indexed arrays with dynamic <code>list</code> (<code>[10, 20, 30]</code>) — automatically storing homogeneous integer or float sequences in tight unboxed <code>VecStorage</code> arrays (8 bytes/elem) — alongside fixed-capacity <code>fixed_array(n, fill)</code>, zero-copy strided <code>a.view(offset, len, stride)</code>, multidimensional nested lists (<code>[[1, 2], [3, 4]]</code>), and associative key-value arrays via <code>map(...)</code>.
+          Spid3r represents indexed arrays with dynamic <code>list</code> (<code>[10, 20, 30]</code>) — automatically
+          storing homogeneous integer or float sequences in tight unboxed <code>VecStorage</code> arrays (8 bytes/elem)
+          — alongside fixed-capacity <code>fixed_array(n, fill)</code>, zero-copy strided
+          <code>a.view(offset, len, stride)</code>, multidimensional nested lists (<code>[[1, 2], [3, 4]]</code>), and
+          associative key-value arrays via <code>map(...)</code>.
         </p>
 
         <div class="w3-card-example" id="ex-arrays">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Indexed, 2-D, Fixed &amp; Associative Arrays</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Indexed, 2-D, Fixed &amp; Associative
+              Arrays</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">fn main() {
-    let langs = ["Spid3r", "Rust", "C"];
-    langs.push("WASM");
+            let langs = ["Spid3r", "Rust", "C"];
+            langs.push("WASM");
 
-    let grid = [[1, 2], [3, 4]];
-    let fixed = fixed_array(3, 0);
-    fixed.set(1, 99);
+            let grid = [[1, 2], [3, 4]];
+            let fixed = fixed_array(3, 0);
+            fixed.set(1, 99);
 
-    let assoc = map("host", "localhost", "port", 8080);
-    for (idx, lang) in langs {
-        println(string(idx) + ": " + lang);
-    }
-    println("grid[1][0]=" + string(grid[1][0]) + " fixed=" + string(fixed.to_list()) + " port=" + string(assoc["port"]));
-    return 0;
-}</div>
+            let assoc = map("host", "localhost", "port", 8080);
+            for (idx, lang) in langs {
+            println(string(idx) + ": " + lang);
+            }
+            println("grid[1][0]=" + string(grid[1][0]) + " fixed=" + string(fixed.to_list()) + " port=" +
+            string(assoc["port"]));
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-arrays')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-arrays')">Run in Console Drawer</button>
@@ -2466,86 +2837,150 @@ fn main() {
               </tr>
             </thead>
             <tbody>
-              <tr><td><strong>List &amp; ListView</strong></td><td><code>list(1, 2)</code> · <code>[1, 2]</code> · <code>a.view(off, len, stride)</code></td><td><code>push</code>, <code>pop</code>, <code>get</code>, <code>set</code>, <code>remove(val)</code>, <code>remove_at(idx)</code>, <code>insert</code>, <code>sort</code>, <code>sort_by</code>, <code>argsort</code>, <code>unique</code>, <code>map</code>/<code>filter</code>/<code>reduce</code>, zero-copy strided <code>list_view</code>.</td></tr>
-              <tr><td><strong>Map</strong></td><td><code>map("k", 1)</code> · <code>{"k": 1}</code></td><td><code>get</code>, <code>set</code>, <code>m[k]</code>, <code>remove(k)</code>, <code>has</code>, <code>keys</code>, <code>values</code>, <code>items</code> (SWAR &le;16 + ordered <code>FxHash</code> &amp; shared <code>MapShape</code>).</td></tr>
-              <tr><td><strong>Set &amp; Bag</strong></td><td><code>set(1, 2)</code> · <code>bag()</code></td><td><code>set</code> supports <code>add</code>, <code>remove</code>, <code>contains</code>, <code>union</code>, <code>intersect</code>, <code>difference</code>, <code>is_subset</code>; zero-arg <code>bag()</code> tracks multiset counts via <code>count_of</code>.</td></tr>
-              <tr><td><strong>Tuple &amp; Bytes</strong></td><td><code>tuple(1, "a")</code> · <code>bytes("s")</code></td><td>Immutable fixed tuples; mutable/sliced <code>bytes</code> up to 256 MiB with endian <code>read/write_{u16,u32,i64}_{be,le}</code>, <code>zeroize</code>, <code>to_hex</code>, <code>to_base64</code>.</td></tr>
-              <tr><td><strong>Stack / Queue / Deque</strong></td><td><code>stack()</code> · <code>queue()</code> · <code>deque()</code></td><td>LIFO stack, FIFO queue, and O(1) double-ended deque (<code>push_front</code>/<code>back</code>, <code>pop_front</code>/<code>back</code>).</td></tr>
-              <tr><td><strong>Heap &amp; Priority Queue</strong></td><td><code>heap("min"|"max")</code> · <code>priority_queue()</code></td><td>O(log n) <code>push</code>/<code>pop</code>, O(1) <code>peek</code>, <code>change_priority</code>, <code>merge</code>.</td></tr>
-              <tr><td><strong>Trees, Tries &amp; Graphs</strong></td><td><code>trie()</code> · <code>bst()</code> · <code>binary_tree()</code> · <code>graph(...)</code></td><td>Prefix lookups (<code>with_prefix</code>), tree traversals, and Dijkstra <code>find_path</code>, <code>bfs</code>, <code>dfs</code>, <code>cycle</code>.</td></tr>
-              <tr><td><strong>RingBuffer, WeakMap &amp; FixedArray</strong></td><td><code>ring_buffer(n)</code> · <code>linked_list()</code> · <code>hash_table(n)</code> · <code>weak_map()</code> · <code>fixed_array(n)</code></td><td>Bounded ring buffer, linked list, bucketed hash table, GC-safe weak-key map, and O(1) fixed-length array.</td></tr>
+              <tr>
+                <td><strong>List &amp; ListView</strong></td>
+                <td><code>list(1, 2)</code> · <code>[1, 2]</code> · <code>a.view(off, len, stride)</code></td>
+                <td><code>push</code>, <code>pop</code>, <code>get</code>, <code>set</code>, <code>remove(val)</code>,
+                  <code>remove_at(idx)</code>, <code>insert</code>, <code>sort</code>, <code>sort_by</code>,
+                  <code>argsort</code>, <code>unique</code>, <code>map</code>/<code>filter</code>/<code>reduce</code>,
+                  zero-copy strided <code>list_view</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>Map</strong></td>
+                <td><code>map("k", 1)</code> · <code>{"k": 1}</code></td>
+                <td><code>get</code>, <code>set</code>, <code>m[k]</code>, <code>remove(k)</code>, <code>has</code>,
+                  <code>keys</code>, <code>values</code>, <code>items</code> (SWAR &le;16 + ordered <code>FxHash</code>
+                  &amp; shared <code>MapShape</code>).</td>
+              </tr>
+              <tr>
+                <td><strong>Set &amp; Bag</strong></td>
+                <td><code>set(1, 2)</code> · <code>bag()</code></td>
+                <td><code>set</code> supports <code>add</code>, <code>remove</code>, <code>contains</code>,
+                  <code>union</code>, <code>intersect</code>, <code>difference</code>, <code>is_subset</code>; zero-arg
+                  <code>bag()</code> tracks multiset counts via <code>count_of</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>Tuple &amp; Bytes</strong></td>
+                <td><code>tuple(1, "a")</code> · <code>(int, string)</code> · <code>bytes("s")</code></td>
+                <td>Immutable fixed tuples with structural <code>(T1, T2)</code> type annotations and destructuring checks;
+                  mutable/sliced <code>bytes</code> up to 256 MiB with endian
+                  <code>read/write_{u16,u32,i64}_{be,le}</code>, <code>zeroize</code>, <code>to_hex</code>,
+                  <code>to_base64</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>Callable Types &amp; Strict Mode</strong></td>
+                <td><code>fn(int, string) -&gt; bool</code> · <code>@strict</code> · <code>--strict-types</code></td>
+                <td>First-class callable signature annotations checked across params, returns, and assignments; opt-in
+                  <code>@strict</code> / <code>--strict-types</code> requires explicit non-<code>any</code> annotations on
+                  public functions, classes (public fields &amp; methods), <code>let</code>, and <code>const</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>Stack / Queue / Deque</strong></td>
+                <td><code>stack()</code> · <code>queue()</code> · <code>deque()</code></td>
+                <td>LIFO stack, FIFO queue, and O(1) double-ended deque (<code>push_front</code>/<code>back</code>,
+                  <code>pop_front</code>/<code>back</code>).</td>
+              </tr>
+              <tr>
+                <td><strong>Heap &amp; Priority Queue</strong></td>
+                <td><code>heap("min"|"max")</code> · <code>priority_queue()</code></td>
+                <td>O(log n) <code>push</code>/<code>pop</code>, O(1) <code>peek</code>, <code>change_priority</code>,
+                  <code>merge</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>Trees, Tries &amp; Graphs</strong></td>
+                <td><code>trie()</code> · <code>bst()</code> · <code>binary_tree()</code> · <code>graph(...)</code></td>
+                <td>Prefix lookups (<code>with_prefix</code>), tree traversals, and Dijkstra <code>find_path</code>,
+                  <code>bfs</code>, <code>dfs</code>, <code>cycle</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>RingBuffer, WeakMap &amp; FixedArray</strong></td>
+                <td><code>ring_buffer(n)</code> · <code>linked_list()</code> · <code>hash_table(n)</code> ·
+                  <code>weak_map()</code> · <code>fixed_array(n)</code></td>
+                <td>Bounded ring buffer, linked list, bucketed hash table, GC-safe weak-key map, and O(1) fixed-length
+                  array.</td>
+              </tr>
             </tbody>
           </table>
         </div>
 
         <p>
-          Slice subscripts <code>xs[a..b]</code>, <code>xs[..b]</code>, <code>xs[a..]</code>, and <code>xs[..]</code> work on <code>list</code>, <code>string</code> (UTF-8 char boundaries), <code>bytes</code>, <code>tuple</code>, and <code>vector</code>, supporting negative bounds, out-of-bounds clamping, and empty reversed slices (while explicit <code>.slice(a, b)</code> stays strict).
+          Slice subscripts <code>xs[a..b]</code>, <code>xs[..b]</code>, <code>xs[a..]</code>, and <code>xs[..]</code>
+          work on <code>list</code>, <code>string</code> (UTF-8 char boundaries), <code>bytes</code>,
+          <code>tuple</code>, and <code>vector</code>, supporting negative bounds, out-of-bounds clamping, and empty
+          reversed slices (while explicit <code>.slice(a, b)</code> stays strict).
         </p>
         <div class="w3-card-example" id="ex-collections">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Lists, Slices, Maps, Sets, Heaps &amp; Tries</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Lists, Slices, Maps, Sets, Heaps &amp;
+              Tries</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">fn main() {
-    let items = [40, 10, 50, 20, 30];
-    items.sort();
-    println("Slice 1..4: " + string(items[1..4]) + " tail: " + string(items[-2..]));
-    println("Sorted: " + string(items) + ", removed=" + string(items.remove(30)));
+            let items = [40, 10, 50, 20, 30];
+            items.sort();
+            println("Slice 1..4: " + string(items[1..4]) + " tail: " + string(items[-2..]));
+            println("Sorted: " + string(items) + ", removed=" + string(items.remove(30)));
 
-    let student = map("name", "David", "grade", 95);
-    student["major"] = "CS";
-    println("Removed grade: " + string(student.remove("grade")) + " keys=" + string(student.keys()));
+            let student = map("name", "David", "grade", 95);
+            student["major"] = "CS";
+            println("Removed grade: " + string(student.remove("grade")) + " keys=" + string(student.keys()));
 
-    let set_a = set(1, 2, 3, 4);
-    let set_b = set(3, 4, 5, 6);
-    println("Union: " + string(set_a.union(set_b)));
+            let set_a = set(1, 2, 3, 4);
+            let set_b = set(3, 4, 5, 6);
+            println("Union: " + string(set_a.union(set_b)));
 
-    let h = heap("min");
-    h.push(50); h.push(10); h.push(30);
-    println("Min heap pop: " + string(h.pop()));
+            let h = heap("min");
+            h.push(50); h.push(10); h.push(30);
+            println("Min heap pop: " + string(h.pop()));
 
-    let words = trie();
-    words.insert("apple"); words.insert("app"); words.insert("banana");
-    println("Prefix 'app': " + string(words.with_prefix("app")));
-    return 0;
-}</div>
+            let words = trie();
+            words.insert("apple"); words.insert("app"); words.insert("banana");
+            println("Prefix 'app': " + string(words.with_prefix("app")));
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-collections')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-collections')">Run in Console Drawer</button>
           </div>
         </div>
 
-        <h3 class="section-h3" id="linalg"><a class="hash-anchor" href="#linalg">#</a>Linear Algebra: <code>vector</code>, <code>matrix</code> &amp; LU Solver</h3>
+        <h3 class="section-h3" id="linalg"><a class="hash-anchor" href="#linalg">#</a>Linear Algebra:
+          <code>vector</code>, <code>matrix</code> &amp; LU Solver</h3>
         <p id="matrix">
-          Contiguous IEEE-754 <code>f64</code> buffers (up to 16,777,216 elements) supporting <code>dot</code>, <code>norm</code>, <code>det()</code>, <code>trace()</code>, <code>transpose()</code>, <code>inverse()</code>, LU <code>solve(b)</code>, axis reductions <code>sum(axis)</code> / <code>mean(axis)</code> (returning a <code>vector</code> or scalar <code>float</code>), and binary NumPy <code>.npy</code> v1.0 I/O via <code>save_npy</code> / <code>load_npy</code>.
+          Contiguous IEEE-754 <code>f64</code> buffers (up to 16,777,216 elements) supporting <code>dot</code>,
+          <code>norm</code>, <code>det()</code>, <code>trace()</code>, <code>transpose()</code>, <code>inverse()</code>,
+          LU <code>solve(b)</code>, axis reductions <code>sum(axis)</code> / <code>mean(axis)</code> (returning a
+          <code>vector</code> or scalar <code>float</code>), and binary NumPy <code>.npy</code> v1.0 I/O via
+          <code>save_npy</code> / <code>load_npy</code>.
         </p>
 
         <div class="w3-card-example" id="ex-matrix">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Vectors, Matrices, Inverse &amp; LU Solve</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Vectors, Matrices, Inverse &amp; LU
+              Solve</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">fn main() {
-    let v1 = vector([1.0, 2.0, 3.0]);
-    let v2 = vector([4.0, 5.0, 6.0]);
-    println("Dot: " + string(v1.dot(v2)) + ", Norm: " + string(v1.norm()));
+            let v1 = vector([1.0, 2.0, 3.0]);
+            let v2 = vector([4.0, 5.0, 6.0]);
+            println("Dot: " + string(v1.dot(v2)) + ", Norm: " + string(v1.norm()));
 
-    let A = matrix(2, 2, 0.0);
-    A.set(0, 0, 4.0); A.set(0, 1, 7.0);
-    A.set(1, 0, 2.0); A.set(1, 1, 6.0);
-    println("det(A)=" + string(A.det()) + " trace(A)=" + string(A.trace()));
+            let A = matrix(2, 2, 0.0);
+            A.set(0, 0, 4.0); A.set(0, 1, 7.0);
+            A.set(1, 0, 2.0); A.set(1, 1, 6.0);
+            println("det(A)=" + string(A.det()) + " trace(A)=" + string(A.trace()));
 
-    let A_inv = A.inverse();
-    println("A^-1[0,0]=" + string(A_inv.get(0, 0)));
+            let A_inv = A.inverse();
+            println("A^-1[0,0]=" + string(A_inv.get(0, 0)));
 
-    let x = A.solve(vector([18.0, 10.0]));
-    println("x = [" + string(x[0]) + ", " + string(x[1]) + "]");
-    return 0;
-}</div>
+            let x = A.solve(vector([18.0, 10.0]));
+            println("x = [" + string(x[0]) + ", " + string(x[1]) + "]");
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-matrix')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-matrix')">Run in Console Drawer</button>
@@ -2557,34 +2992,45 @@ fn main() {
       <section class="chapter" id="concurrency">
         <h2 class="chapter-title"><a class="hash-anchor" href="#concurrency">#</a>Concurrency, Tasks &amp; Channels</h2>
         <p class="chapter-lead">
-          True multi-core M:N worker pool (zero GIL, up to 256 workers via <code>spid3r.max_workers</code>) with typed tasks, backpressure channels, mutexes, and lock-free atomics.
+          True multi-core M:N worker pool (zero GIL, up to 256 workers via <code>spid3r.max_workers</code>) with typed
+          tasks, backpressure channels, mutexes, and lock-free atomics.
         </p>
         <ul>
-          <li><strong><code>spawn</code> &amp; <code>async</code>/<code>await</code>:</strong> Launch concurrent tasks cleanly and synchronize via <code>.join()</code>.</li>
-          <li id="channels"><strong>Channels:</strong> <code>channel()</code> / <code>channel(0)</code> (unbounded) or <code>channel(n)</code> (bounded backpressure up to 16,777,216 slots) with <code>send</code>, <code>try_send</code>, <code>recv</code>, <code>try_recv</code>, <code>close</code>, and <code>is_closed</code>.</li>
-          <li id="mutex"><strong>Mutex, Ref &amp; AtomicInt:</strong> Use <code>mutex(init)</code> (<code>lock</code>/<code>unlock</code>, read-only <code>query</code>, replacing <code>with</code> guarded by lint <code>E1401</code>), <code>ref(v)</code>, and lock-free <code>atomic_int(init)</code> (<code>load</code>, <code>store</code>, <code>add</code>, <code>sub</code>, <code>cas</code>). Static analyzer flags unsynchronized captured mutations (<code>shared-mutable-capture</code> / <code>E1399</code>) and unhoisted loop invariants (<code>unhoisted-loop-work</code> / <code>E1402</code>).</li>
+          <li><strong><code>spawn</code> &amp; <code>async</code>/<code>await</code>:</strong> Launch concurrent tasks
+            cleanly and synchronize via <code>.join()</code>.</li>
+          <li id="channels"><strong>Channels:</strong> <code>channel()</code> / <code>channel(0)</code> (unbounded) or
+            <code>channel(n)</code> (bounded backpressure up to 16,777,216 slots) with <code>send</code>,
+            <code>try_send</code>, <code>recv</code>, <code>try_recv</code>, <code>close</code>, and
+            <code>is_closed</code>.</li>
+          <li id="mutex"><strong>Mutex, Ref &amp; AtomicInt:</strong> Use <code>mutex(init)</code>
+            (<code>lock</code>/<code>unlock</code>, read-only <code>query</code>, replacing <code>with</code> guarded by
+            lint <code>E1401</code>), <code>ref(v)</code>, and lock-free <code>atomic_int(init)</code>
+            (<code>load</code>, <code>store</code>, <code>add</code>, <code>sub</code>, <code>cas</code>). Static
+            analyzer flags unsynchronized captured mutations (<code>shared-mutable-capture</code> / <code>E1399</code>)
+            and unhoisted loop invariants (<code>unhoisted-loop-work</code> / <code>E1402</code>).</li>
         </ul>
 
         <div class="w3-card-example" id="ex-concurrency">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Spawning Concurrent Tasks &amp; Atomic CAS</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Spawning Concurrent Tasks &amp; Atomic
+              CAS</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">fn main() {
-    let worker = spawn fn() {
-        let acc = 0;
-        for let i = 1; i &lt;= 100; i += 1 {
+            let worker = spawn fn() {
+            let acc = 0;
+            for let i = 1; i &lt;= 100; i += 1 {
             acc += i;
-        }
-        return acc;
-    };
-    let atom = atomic_int(7);
-    println("Task sum 1..100: " + string(worker.join()));
-    println("Atomic CAS(7-&gt;42): " + string(atom.cas(7, 42)) + ", val=" + string(atom.load()));
-    return 0;
-}</div>
+            }
+            return acc;
+            };
+            let atom = atomic_int(7);
+            println("Task sum 1..100: " + string(worker.join()));
+            println("Atomic CAS(7-&gt;42): " + string(atom.cas(7, 42)) + ", val=" + string(atom.load()));
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-concurrency')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-concurrency')">Run in Console Drawer</button>
@@ -2596,151 +3042,282 @@ fn main() {
       <section class="chapter" id="stdlib">
         <h2 class="chapter-title"><a class="hash-anchor" href="#stdlib">#</a>Standard Library &amp; Builtin API</h2>
         <p class="chapter-lead">
-          <strong>320 compiled-in native builtins</strong> and <strong>31 embedded <code>.matrix</code> modules</strong> available across every target (sandboxed hosts/WASM omit raw OS &amp; network sockets safely). Use <code>log_escape(s)</code> and <code>ansi_strip(s)</code> when logging untrusted text.
+          <strong>320 compiled-in native builtins</strong> and <strong>31 embedded <code>.matrix</code> modules</strong>
+          available across every target (sandboxed hosts/WASM omit raw OS &amp; network sockets safely). Use
+          <code>log_escape(s)</code> and <code>ansi_strip(s)</code> when logging untrusted text.
         </p>
 
-        <h3 class="section-h3" id="stdlib-console"><a class="hash-anchor" href="#stdlib-console">#</a>System, Filesystem, Networking &amp; SQL Databases</h3>
+        <h3 class="section-h3" id="stdlib-console"><a class="hash-anchor" href="#stdlib-console">#</a>System,
+          Filesystem, Networking &amp; SQL Databases</h3>
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>Domain</th><th>Builtins &amp; Drivers</th><th>Notes</th></tr>
+              <tr>
+                <th>Domain</th>
+                <th>Builtins &amp; Drivers</th>
+                <th>Notes</th>
+              </tr>
             </thead>
             <tbody>
-              <tr><td><strong>Console &amp; OS</strong></td><td><code>println</code>, <code>format</code>, <code>now_ms/us/ns</code>, <code>unix_ms</code>, <code>env</code>, <code>args</code>, <code>os_*</code>, <code>spid3rinfo</code>, <code>config_get/set</code></td><td>Monotonic &amp; wall clocks, runtime diagnostics, and live INI configuration.</td></tr>
-              <tr><td><strong>Filesystem &amp; Watch</strong></td><td><code>read_file</code>, <code>write_file_atomic</code>, <code>fs_stat</code>, <code>file_open/seek/lock</code>, <code>fs_watch</code>/<code>poll</code>/<code>close</code></td><td>Native OS directory watcher (<code>ReadDirectoryChangesW</code>/<code>inotify</code>/<code>kqueue</code>, capped at 64) + <code>security.basedir</code> policy checks.</td></tr>
-              <tr><td><strong>Processes &amp; PTY</strong></td><td><code>spawn_process</code>, <code>exec_capture</code>, <code>exec_shell</code>, <code>proc_spawn</code>..<code>proc_close</code>, <code>proc_resize</code></td><td>Streaming child pipes and ConPTY/POSIX PTY support with clean zombie-free reaping.</td></tr>
-              <tr><td><strong>HTTP Reactor, TLS &amp; WS</strong></td><td><code>HttpServer</code>, <code>http_respond_json</code>, <code>http_serve_static</code>, <code>http_fetch</code>, <code>tls_*</code>, <code>ws_*</code>, <code>uds_*</code></td><td>Non-blocking <code>epoll</code>/<code>kqueue</code>/<code>WSAPoll</code> HTTP/1.1 server (<code>SO_REUSEPORT</code>, O(1) static router, gzip, <code>206 Partial Content</code> Range serving) + OS <code>native-tls</code> sockets.</td></tr>
-              <tr><td><strong>SQL Wire Clients</strong></td><td><code>db_open</code> (SQLite WAL), <code>pg_connect</code> (PostgreSQL 16 SCRAM + TLS), <code>mysql_connect</code> (MySQL 8.4 / MariaDB 11)</td><td>Native wire protocols with prepared statements, exact <code>NUMERIC</code> text, and thread-safe <code>DbPool</code> in <code>stdlib/db</code>.</td></tr>
+              <tr>
+                <td><strong>Console &amp; OS</strong></td>
+                <td><code>println</code>, <code>format</code>, <code>now_ms/us/ns</code>, <code>unix_ms</code>,
+                  <code>env</code>, <code>args</code>, <code>os_*</code>, <code>spid3rinfo</code>,
+                  <code>config_get/set</code></td>
+                <td>Monotonic &amp; wall clocks, runtime diagnostics, and live INI configuration.</td>
+              </tr>
+              <tr>
+                <td><strong>Filesystem &amp; Watch</strong></td>
+                <td><code>read_file</code>, <code>write_file_atomic</code>, <code>fs_stat</code>,
+                  <code>file_open/seek/lock</code>, <code>fs_watch</code>/<code>poll</code>/<code>close</code></td>
+                <td>Native OS directory watcher
+                  (<code>ReadDirectoryChangesW</code>/<code>inotify</code>/<code>kqueue</code>, capped at 64) +
+                  <code>security.basedir</code> policy checks.</td>
+              </tr>
+              <tr>
+                <td><strong>Processes &amp; PTY</strong></td>
+                <td><code>spawn_process</code>, <code>exec_capture</code>, <code>exec_shell</code>,
+                  <code>proc_spawn</code>..<code>proc_close</code>, <code>proc_resize</code></td>
+                <td>Streaming child pipes and ConPTY/POSIX PTY support with clean zombie-free reaping.</td>
+              </tr>
+              <tr>
+                <td><strong>HTTP Reactor, TLS &amp; WS</strong></td>
+                <td><code>HttpServer</code>, <code>http_respond_json</code>, <code>http_serve_static</code>,
+                  <code>http_fetch</code>, <code>tls_*</code>, <code>ws_*</code>, <code>uds_*</code></td>
+                <td>Non-blocking <code>epoll</code>/<code>kqueue</code>/<code>WSAPoll</code> HTTP/1.1 server
+                  (<code>SO_REUSEPORT</code>, O(1) static router, gzip, <code>206 Partial Content</code> Range serving)
+                  + OS <code>native-tls</code> sockets.</td>
+              </tr>
+              <tr>
+                <td><strong>SQL Wire Clients</strong></td>
+                <td><code>db_open</code> (SQLite WAL), <code>pg_connect</code> (PostgreSQL 16 SCRAM + TLS),
+                  <code>mysql_connect</code> (MySQL 8.4 / MariaDB 11)</td>
+                <td>Native wire protocols with prepared statements, exact <code>NUMERIC</code> text, and thread-safe
+                  <code>DbPool</code> in <code>stdlib/db</code>.</td>
+              </tr>
             </tbody>
           </table>
         </div>
 
-        <h3 class="section-h3" id="stdlib-crypto"><a class="hash-anchor" href="#stdlib-crypto">#</a>Hashing, Passwords, Codecs, JSON &amp; Regex</h3>
+        <h3 class="section-h3" id="stdlib-crypto"><a class="hash-anchor" href="#stdlib-crypto">#</a>Hashing, Passwords,
+          Codecs, JSON &amp; Regex</h3>
         <div class="callout warn">
           <span class="callout-label">Security Note · TLS &amp; Cryptography</span>
           <p>
-            Encrypted transport delegates to OS <code>native-tls</code> behind <code>--features tls</code>. Hashing/signing natives (<code>sha256</code>..<code>sha512</code>, <code>hmac_sha256</code>, <code>pbkdf2_sha256</code>, <code>hkdf_sha256</code>, <code>ed25519_*</code>, <code>bcrypt_*</code>, <code>argon2</code>) pass RFC vectors without an external audit; keep high-value signing keys behind an audited HSM/terminator.
+            Encrypted transport delegates to OS <code>native-tls</code> behind <code>--features tls</code>.
+            Hashing/signing natives (<code>sha256</code>..<code>sha512</code>, <code>hmac_sha256</code>,
+            <code>pbkdf2_sha256</code>, <code>hkdf_sha256</code>, <code>scrypt</code>, <code>ed25519_*</code>,
+            <code>bcrypt_*</code>, <code>argon2</code>) enforce active memory/wall-clock/budget limits, zeroize secret
+            buffers, use strict canonical <code>bcrypt</code>/<code>jwt</code> validation, and pass RFC vectors (in-tree
+            primitives have not undergone an external third-party audit; keep high-value signing keys behind an audited
+            HSM/terminator).
           </p>
         </div>
 
         <div class="w3-card-example" id="ex-stdlib">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> JSON, SHA-256/HMAC, Linear-Time Regex &amp; DateTime</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> JSON, SHA-256/HMAC, Linear-Time Regex &amp;
+              DateTime</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">fn main() {
-    let config = map("app", "Spid3r", "port", 8080, "features", ["wasm", "gc", "blas"]);
-    let json_text = json_write(config);
-    println("JSON: " + json_text);
-    println("Parsed app: " + json_parse(json_text)["app"]);
+            let config = map("app", "Spid3r", "port", 8080, "features", ["wasm", "gc", "blas"]);
+            let json_text = json_write(config);
+            println("JSON: " + json_text);
+            println("Parsed app: " + json_parse(json_text)["app"]);
 
-    println("SHA-256: " + sha256("spid3r-token"));
-    println("HMAC: " + hmac_sha256("secret", "user=100"));
+            println("SHA-256: " + sha256("spid3r-token"));
+            println("HMAC: " + hmac_sha256("secret", "user=100"));
 
-    println("Email valid: " + string(regex_match("^[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}$", "dev@spid3r.dev")));
-    println("Ports: " + string(regex_find_all("\\d+", "8080, 8081, 9090")));
-    println("Epoch 0: " + format_datetime(0, "%Y-%m-%d %H:%M:%S UTC"));
-    return 0;
-}</div>
+            println("Email valid: " + string(regex_match("^[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}$",
+            "dev@spid3r.dev")));
+            println("Ports: " + string(regex_find_all("\\d+", "8080, 8081, 9090")));
+            println("Epoch 0: " + format_datetime(0, "%Y-%m-%d %H:%M:%S UTC"));
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-stdlib')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-stdlib')">Run in Console Drawer</button>
           </div>
         </div>
 
-        <h3 class="section-h3" id="superglobals"><a class="hash-anchor" href="#superglobals">#</a>Superglobals, CLI Args, Env &amp; Request Context</h3>
+        <h3 class="section-h3" id="superglobals"><a class="hash-anchor" href="#superglobals">#</a>Superglobals, CLI
+          Args, Env &amp; Request Context</h3>
         <p>
-          Unlike legacy languages that mutate implicit global arrays (such as <code>$_GET</code>, <code>$_POST</code>, <code>$_SERVER</code>, or <code>$_ENV</code>), Spid3r exposes runtime &amp; request metadata cleanly through deterministic built-ins, top-level <code>const</code>/<code>let</code> bindings, and explicit HTTP request maps:
+          Unlike legacy languages that mutate implicit global arrays (such as <code>$_GET</code>, <code>$_POST</code>,
+          <code>$_SERVER</code>, or <code>$_ENV</code>), Spid3r exposes runtime &amp; request metadata cleanly through
+          deterministic built-ins, top-level <code>const</code>/<code>let</code> bindings, and explicit HTTP request
+          maps:
         </p>
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>Web / PHP Concept</th><th>Spid3r Equivalent</th><th>Notes</th></tr>
+              <tr>
+                <th>Web / PHP Concept</th>
+                <th>Spid3r Equivalent</th>
+                <th>Notes</th>
+              </tr>
             </thead>
             <tbody>
-              <tr><td><code>$argv</code> / CLI Args</td><td><code>args()</code></td><td>Returns a <code>list&lt;string&gt;</code> of command-line arguments passed after <code>--</code>.</td></tr>
-              <tr><td><code>$_ENV</code> / Environment</td><td><code>env("KEY")</code> · <code>env_set(k, v)</code></td><td><code>env(name)</code> returns an <code>option</code> (<code>some(val)</code> or <code>none</code>) safely.</td></tr>
-              <tr><td><code>$_SERVER</code> / OS Info</td><td><code>os_name()</code>, <code>os_arch()</code>, <code>os_pid()</code>, <code>os_hostname()</code>, <code>os_cpu_count()</code>, <code>cwd()</code>, <code>exe_path()</code>, <code>spid3rinfo()</code></td><td>Full host/runtime metadata + live <code>spid3r.ini</code> reads via <code>config_get("...")</code>.</td></tr>
-              <tr><td><code>$_GET</code> / Query String</td><td><code>req["query"]</code> · <code>web.parse_query(qs)</code></td><td>Parsed query map from <code>HttpServer</code> request or <code>import "web"</code>.</td></tr>
-              <tr><td><code>$_POST</code> / JSON / Cookies</td><td><code>web.parse_form(body)</code> · <code>http.http_body_json(req)</code> · <code>web.parse_cookies(req)</code></td><td>Structured HTTP payload, JSON, multipart, and HMAC-signed session helpers.</td></tr>
-              <tr><td><code>$GLOBALS</code> / Constants</td><td>Top-level <code>const NAME = ...</code> / <code>let</code> + <code>mutex()</code> / <code>atomic_int()</code></td><td>Module-scoped constants &amp; thread-safe shared synchronization primitives.</td></tr>
+              <tr>
+                <td><code>$argv</code> / CLI Args</td>
+                <td><code>args()</code></td>
+                <td>Returns a <code>list&lt;string&gt;</code> of command-line arguments passed after <code>--</code>.
+                </td>
+              </tr>
+              <tr>
+                <td><code>$_ENV</code> / Environment</td>
+                <td><code>env("KEY")</code> · <code>env_set(k, v)</code></td>
+                <td><code>env(name)</code> returns an <code>option</code> (<code>some(val)</code> or <code>none</code>)
+                  safely.</td>
+              </tr>
+              <tr>
+                <td><code>$_SERVER</code> / OS Info</td>
+                <td><code>os_name()</code>, <code>os_arch()</code>, <code>os_pid()</code>, <code>os_hostname()</code>,
+                  <code>os_cpu_count()</code>, <code>cwd()</code>, <code>exe_path()</code>, <code>spid3rinfo()</code>
+                </td>
+                <td>Full host/runtime metadata + live <code>spid3r.ini</code> reads via <code>config_get("...")</code>.
+                </td>
+              </tr>
+              <tr>
+                <td><code>$_GET</code> / Query String</td>
+                <td><code>req["query"]</code> · <code>web.parse_query(qs)</code></td>
+                <td>Parsed query map from <code>HttpServer</code> request or <code>import "web"</code>.</td>
+              </tr>
+              <tr>
+                <td><code>$_POST</code> / JSON / Cookies</td>
+                <td><code>web.parse_form(body)</code> · <code>http.http_body_json(req)</code> ·
+                  <code>web.parse_cookies(req)</code></td>
+                <td>Structured HTTP payload, JSON, multipart, and HMAC-signed session helpers.</td>
+              </tr>
+              <tr>
+                <td><code>$GLOBALS</code> / Constants</td>
+                <td>Top-level <code>const NAME = ...</code> / <code>let</code> + <code>mutex()</code> /
+                  <code>atomic_int()</code></td>
+                <td>Module-scoped constants &amp; thread-safe shared synchronization primitives.</td>
+              </tr>
             </tbody>
           </table>
         </div>
 
         <div class="w3-card-example" id="ex-superglobals">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> CLI Args, Env, OS Info, Config &amp; Query/Form Params</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> CLI Args, Env, OS Info, Config &amp;
+              Query/Form Params</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">import { parse_query, parse_form } from "web";
 
-const APP_ENV = "production";
+            const APP_ENV = "production";
 
-fn main() {
-    println("CLI args: " + string(args()));
-    println("OS: " + os_name() + " (" + os_arch() + "), CPUs=" + string(os_cpu_count()));
-    println("env(HOME): " + string(env("HOME")));
-    println("Engine config: " + string(config_get("spid3r.engine")));
-    println("Query params: " + string(parse_query("page=2&amp;sort=asc")));
-    println("Form payload: " + string(parse_form("user=ada&amp;role=admin")));
-    println("Global const: " + APP_ENV);
-    return 0;
-}</div>
+            fn main() {
+            println("CLI args: " + string(args()));
+            println("OS: " + os_name() + " (" + os_arch() + "), CPUs=" + string(os_cpu_count()));
+            println("env(HOME): " + string(env("HOME")));
+            println("Engine config: " + string(config_get("spid3r.engine")));
+            println("Query params: " + string(parse_query("page=2&amp;sort=asc")));
+            println("Form payload: " + string(parse_form("user=ada&amp;role=admin")));
+            println("Global const: " + APP_ENV);
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-superglobals')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-superglobals')">Run in Console Drawer</button>
           </div>
         </div>
 
-        <h3 class="section-h3" id="stdlib-modules"><a class="hash-anchor" href="#stdlib-modules">#</a>The 31 Embedded Standard Library Modules</h3>
+        <h3 class="section-h3" id="stdlib-modules"><a class="hash-anchor" href="#stdlib-modules">#</a>The 31 Embedded
+          Standard Library Modules</h3>
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>Category</th><th>Modules (31)</th><th>Capabilities</th></tr>
+              <tr>
+                <th>Category</th>
+                <th>Modules (31)</th>
+                <th>Capabilities</th>
+              </tr>
             </thead>
             <tbody>
-              <tr><td><strong>Web &amp; Networking</strong></td><td><code>http</code>, <code>web</code>, <code>middleware</code>, <code>session</code>, <code>multipart</code>, <code>fastcgi</code>, <code>smtp</code>, <code>ftp</code>, <code>event</code></td><td>HTTP routers, CORS/rate limits, HMAC cookies, uploads, FastCGI, SMTP+STARTTLS, FTPS, event loops.</td></tr>
-              <tr><td><strong>Databases, FS &amp; Errors</strong></td><td><code>db</code>, <code>fs</code>, <code>errors</code></td><td>PDO-style DSN + <code>DbPool</code>, <code>FileInfo</code>/<code>walk_dir</code>/<code>glob</code>/<code>file_read_chunks</code> generators, typed error hierarchy.</td></tr>
-              <tr><td><strong>Data, Text &amp; Time</strong></td><td><code>toml</code>, <code>yaml</code>, <code>xml</code>, <code>unicode</code>, <code>tz</code>, <code>uuid</code>, <code>semver</code></td><td>TOML/YAML/XML DOM (depth 128), UCD 15.1 NFC/NFD, 598 IANA timezones, CSPRNG UUIDv4, semver.</td></tr>
-              <tr><td><strong>Numeric &amp; Scientific</strong></td><td><code>bigint</code>, <code>decimal</code>, <code>rational</code>, <code>complex</code>, <code>mathx</code>, <code>stats</code></td><td>Big ints, money decimals, rationals, complex numbers, FFT/roots, statistics.</td></tr>
-              <tr><td><strong>Testing &amp; Iterators</strong></td><td><code>assert</code>, <code>mock</code>, <code>testkit</code>, <code>gen</code>, <code>iter</code></td><td>Assertions, mocks/spies, suite runner, generators, lazy iterator combinators.</td></tr>
-              <tr><td><strong>System Targets</strong></td><td><code>yamos</code></td><td>YamOS kernel/PAL bindings (MMIO/port/IRQ hooks, <code>YamGraph</code>, <code>yam_pal_keyring_verify</code>, <code>yam_pal_jit_cap</code>).</td></tr>
+              <tr>
+                <td><strong>Web &amp; Networking</strong></td>
+                <td><code>http</code>, <code>web</code>, <code>middleware</code>, <code>session</code>,
+                  <code>multipart</code>, <code>fastcgi</code>, <code>smtp</code>, <code>ftp</code>, <code>event</code>
+                </td>
+                <td>HTTP routers, CORS/rate limits, HMAC cookies, uploads, FastCGI, SMTP+STARTTLS, FTPS, event loops.
+                </td>
+              </tr>
+              <tr>
+                <td><strong>Databases, FS &amp; Errors</strong></td>
+                <td><code>db</code>, <code>fs</code>, <code>errors</code></td>
+                <td>PDO-style DSN + <code>DbPool</code>,
+                  <code>FileInfo</code>/<code>walk_dir</code>/<code>glob</code>/<code>file_read_chunks</code>
+                  generators, typed error hierarchy.</td>
+              </tr>
+              <tr>
+                <td><strong>Data, Text &amp; Time</strong></td>
+                <td><code>toml</code>, <code>yaml</code>, <code>xml</code>, <code>unicode</code>, <code>tz</code>,
+                  <code>uuid</code>, <code>semver</code></td>
+                <td>TOML/YAML/XML DOM (depth 128), UCD 15.1 NFC/NFD, 598 IANA timezones, CSPRNG UUIDv4, semver.</td>
+              </tr>
+              <tr>
+                <td><strong>Numeric &amp; Scientific</strong></td>
+                <td><code>bigint</code>, <code>decimal</code>, <code>rational</code>, <code>complex</code>,
+                  <code>mathx</code>, <code>stats</code></td>
+                <td>Big ints, money decimals, rationals, complex numbers, FFT/roots, statistics.</td>
+              </tr>
+              <tr>
+                <td><strong>Testing &amp; Iterators</strong></td>
+                <td><code>assert</code>, <code>mock</code>, <code>testkit</code>, <code>gen</code>, <code>iter</code>
+                </td>
+                <td>Assertions, mocks/spies, suite runner, generators, lazy iterator combinators.</td>
+              </tr>
+              <tr>
+                <td><strong>System Targets</strong></td>
+                <td><code>yamos</code></td>
+                <td>YamOS kernel/PAL bindings (MMIO/port/IRQ hooks, <code>YamGraph</code>,
+                  <code>yam_pal_keyring_verify</code>, <code>yam_pal_jit_cap</code>).</td>
+              </tr>
             </tbody>
           </table>
         </div>
         <p>
-          <strong>Precompiled bytecode embedding:</strong> <code>30</code> of the <code>31</code> embedded modules also ship SHA-256-verified precompiled VM bytecode (<code>stdlib/precompiled_stdlib.bin</code>, <code>SP3B</code> format) stored with per-module lazy DEFLATE inflation so the VM loads only imported modules directly without re-compiling bytecode or inflating unused modules; <code>yamos.matrix</code> contains AOT-only <code>extern fn</code> declarations and remains source-only. A project-local <code>stdlib/</code> directory still takes precedence over embedded modules.
+          <strong>Precompiled bytecode embedding:</strong> <code>30</code> of the <code>31</code> embedded modules also
+          ship SHA-256-verified precompiled VM bytecode (<code>stdlib/precompiled_stdlib.bin</code>, <code>SP3B</code>
+          format) stored with per-module lazy DEFLATE inflation so the VM loads only imported modules directly without
+          re-compiling bytecode or inflating unused modules; <code>yamos.matrix</code> contains AOT-only
+          <code>extern fn</code> declarations and remains source-only. A project-local <code>stdlib/</code> directory
+          still takes precedence over embedded modules.
         </p>
 
         <div class="w3-card-example" id="ex-modules">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Embedded Stdlib Modules: Decimal, Semver, TOML, YAML &amp; Iter</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Embedded Stdlib Modules: Decimal, Semver,
+              TOML, YAML &amp; Iter</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">import "decimal" as dec;
-import "semver" as sv;
-import "iter" as it;
-import "toml" as tm;
-import "yaml" as ym;
+            import "semver" as sv;
+            import "iter" as it;
+            import "toml" as tm;
+            import "yaml" as ym;
 
-fn main() {
-    let total = dec.add(dec.from_string("19.99"), dec.from_string("0.01"));
-    println("Decimal exact: " + dec.to_string(total));
-    println("Semver cmp: " + string(sv.compare("1.7.3", "1.6.0")));
-    let cfg = tm.toml_parse("name = \"Spid3r\"\nver = 171\n");
-    let y = ym.yaml_parse("env: prod\nworkers: 4\n");
-    println("TOML=" + cfg["name"] + " YAML=" + y["env"]);
-    let top3 = it.collect(it.take(it.map([1, 2, 3, 4, 5], x =&gt; x * x), 3));
-    println("Lazy squares: " + string(top3));
-    return 0;
-}</div>
+            fn main() {
+            let total = dec.add(dec.from_string("19.99"), dec.from_string("0.01"));
+            println("Decimal exact: " + dec.to_string(total));
+            println("Semver cmp: " + string(sv.compare("1.7.4", "1.6.0")));
+            let cfg = tm.toml_parse("name = \"Spid3r\"\nver = 171\n");
+            let y = ym.yaml_parse("env: prod\nworkers: 4\n");
+            println("TOML=" + cfg["name"] + " YAML=" + y["env"]);
+            let top3 = it.collect(it.take(it.map([1, 2, 3, 4, 5], x =&gt; x * x), 3));
+            println("Lazy squares: " + string(top3));
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-modules')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-modules')">Run in Console Drawer</button>
@@ -2750,9 +3327,18 @@ fn main() {
 
       <!-- 10. RUNTIME CONFIG & INTROSPECTION -->
       <section class="chapter" id="runtime-config">
-        <h2 class="chapter-title"><a class="hash-anchor" href="#runtime-config">#</a>Runtime Configuration &amp; Control Panel</h2>
+        <h2 class="chapter-title"><a class="hash-anchor" href="#runtime-config">#</a>Runtime Configuration &amp; Control
+          Panel</h2>
         <p class="chapter-lead">
-          Configure execution limits, Tier-1 ORC JIT thresholds, network guards, security policy switches, and bytecode caching in one local <code>spid3r.ini</code> file (<strong>49 keys across 13 sections</strong>), managed via <code>spid3r config</code> and <code>spid3r-control</code>.
+          Configure execution limits, Tier-1 ORC JIT thresholds, network guards, security policy switches
+          (<code>basedir</code>, <code>disable_natives</code>, <code>deny_*</code>), and bytecode caching in
+          <code>spid3r.ini</code> (<strong>49 keys across 13 sections</strong>). Safe project-root
+          <code>spid3r.ini</code> overlays (<code>spid3r config init --project</code>) auto-load automatically for
+          <code>21</code> project-scoped keys and <code>13</code> tighten-only caps/restrictions while blocking
+          <code>15</code> host-only keys; pass <code>spid3r -c &lt;path&gt;</code> for an explicit full-authority pin
+          or <code>--no-project-ini</code> to skip project overlays. Managed headlessly via <code>spid3r config</code>
+          / <code>spid3r control</code> (works on Ubuntu Server / SSH with no GUI libs) or visually via
+          <code>spid3r control panel</code> / <code>spid3r-control</code>.
         </p>
 
         <div class="w3-card-example" id="ex-ini">
@@ -2763,50 +3349,52 @@ fn main() {
             </div>
           </div>
           <div class="w3-code-body" data-lang="ini">[spid3r]
-engine = vm
-max_workers = 256
-gc = true
+            engine = vm
+            max_workers = 256
+            gc = true
 
-[runtime]
-wall_clock_limit_ms = 0
-memory_limit_mb = 0
-timezone = UTC
+            [runtime]
+            wall_clock_limit_ms = 0
+            memory_limit_mb = 0
+            timezone = UTC
 
-[net]
-timeout_ms = 30000
-max_body = 8388608
-max_headers = 64
-keepalive_ms = 5000
+            [net]
+            timeout_ms = 30000
+            max_body = 8388608
+            max_headers = 64
+            keepalive_ms = 5000
 
-[security]
-basedir =
-disable_natives =
+            [security]
+            basedir =
+            disable_natives =
 
-[jit]
-enabled = auto
-threshold_calls = 16000
-threshold_osr = 16000
-code_cache_mb = 64</div>
+            [jit]
+            enabled = auto
+            threshold_calls = 16000
+            threshold_osr = 16000
+            code_cache_mb = 64</div>
         </div>
 
-        <h3 class="section-h3" id="spid3rinfo"><a class="hash-anchor" href="#spid3rinfo">#</a>Runtime Introspection with <code>spid3rinfo()</code></h3>
+        <h3 class="section-h3" id="spid3rinfo"><a class="hash-anchor" href="#spid3rinfo">#</a>Runtime Introspection with
+          <code>spid3rinfo()</code></h3>
         <div class="w3-card-example" id="ex-spid3rinfo">
           <div class="w3-card-header">
-            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Inspecting Runtime &amp; Configuration Live</span>
+            <span class="w3-card-title"><span class="lang-tag">spid3r</span> Inspecting Runtime &amp; Configuration
+              Live</span>
             <div class="w3-card-actions">
               <button class="btn-card-action" onclick="copySnippet(this)">Copy</button>
             </div>
           </div>
           <div class="w3-code-body" data-lang="spid3r">fn main() {
-    let m = spid3rinfo();
-    println("Version: " + m["Spid3r"]["Spid3r version"]);
-    println("Has AOT Memory: " + string(m.has("AOT Memory")));
-    println("JSON type: " + type_of(spid3rinfo("json")));
+            let m = spid3rinfo();
+            println("Version: " + m["Spid3r"]["Spid3r version"]);
+            println("Has AOT Memory: " + string(m.has("AOT Memory")));
+            println("JSON type: " + type_of(spid3rinfo("json")));
 
-    let eng = config_get("spid3r.engine");
-    println("Engine: " + eng + ", set tz ok=" + string(config_set("runtime.timezone", "UTC")));
-    return 0;
-}</div>
+            let eng = config_get("spid3r.engine");
+            println("Engine: " + eng + ", set tz ok=" + string(config_set("runtime.timezone", "UTC")));
+            return 0;
+            }</div>
           <div class="w3-card-footer">
             <button class="w3-btn-try" onclick="openInBrowserRuntime('ex-spid3rinfo')">Open in Playground</button>
             <button class="w3-btn-drawer" onclick="openDrawerFromCard('ex-spid3rinfo')">Run in Console Drawer</button>
@@ -2816,20 +3404,27 @@ code_cache_mb = 64</div>
 
       <!-- 11. INTERNALS, SELFHOST, GC, WASM, FFI & BENCHMARKS -->
       <section class="chapter" id="internals">
-        <h2 class="chapter-title"><a class="hash-anchor" href="#internals">#</a>Internals, Tier-1 JIT, YamGC 3.0 &amp; WASM</h2>
+        <h2 class="chapter-title"><a class="hash-anchor" href="#internals">#</a>Internals, Tier-1 JIT, YamGC 3.0 &amp;
+          WASM</h2>
         <p class="chapter-lead">
-          Deep architecture of Spid3r's Tier-0/Tier-1 ORC v2 LLJIT execution loop, bit-identical self-hosting compiler, generational cycle collector, browser WASM ABI, systems FFI, and benchmarks.
+          Deep architecture of Spid3r's Tier-0/Tier-1 ORC v2 LLJIT execution loop, bit-identical self-hosting compiler,
+          generational cycle collector, browser WASM ABI, systems FFI, and benchmarks.
         </p>
 
         <figure class="diagram">
           <img src="../diagrams/jit-architecture.svg"
-            alt="Spid3r Tiered VM Execution: v3 .matrixc Chunks lazily decode into 16-byte DecodedInst streams with FeedbackVector counters and 4-entry PICs. Execution starts on Tier-0 Vm::run_decoded_loop with zero LLVM load, promotes hot functions (60,000 calls) or hot loops (250,000 OSR back-edges) to delay-loaded Tier-1 LLVM 23 ORC v2 LLJIT (JIT-1 hot functions, JIT-2 Loop-OSR and speculative monomorphic inlining for 0- and 1-arg leaf methods), and deoptimizes cleanly via JitDeoptPoint back to exact Tier-0 (orig_ip, slots) on overflow, div0, guard miss, or resource limits. Auto-disabled under --sandbox, --debug, --prof, --coverage, --no-opt, or wasm32.">
-          <figcaption>Tiered VM execution: zero-stall Tier-0 decoded loop, delay-loaded Tier-1 LLVM 23 ORC v2 LLJIT (async background under <code>--jit=auto</code>), and exact <code>JitDeoptPoint</code> recovery (<a href="../JIT.md">docs/JIT.md</a>).</figcaption>
+            alt="Spid3r Tiered VM Execution: v3 .matrixc Chunks lazily decode into 16-byte DecodedInst streams with FeedbackVector counters and 4-entry PICs. Execution starts on Tier-0 Vm::run_decoded_loop with zero LLVM load, promotes hot functions (16,000 calls) or hot loops (16,000 OSR back-edges) to delay-loaded Tier-1 LLVM 23 ORC v2 LLJIT (JIT-1 hot functions, JIT-2 Loop-OSR and speculative monomorphic inlining for 0-, 1-, and multi-arg leaf methods), and deoptimizes cleanly via JitDeoptPoint back to exact Tier-0 (orig_ip, slots) on overflow, div0, guard miss, or resource limits. Auto-disabled under --sandbox, --debug, --prof, --coverage, --no-opt, or wasm32.">
+          <figcaption>Tiered VM execution: zero-stall Tier-0 decoded loop, delay-loaded Tier-1 LLVM 23 ORC v2 LLJIT
+            (async background under <code>--jit=auto</code>), and exact <code>JitDeoptPoint</code> recovery (<a
+              href="../JIT.md">docs/JIT.md</a>).</figcaption>
         </figure>
 
-        <h3 class="section-h3" id="selfhost-arch"><a class="hash-anchor" href="#selfhost-arch">#</a>Self-Hosted Compiler (<code>spid3r-self</code>)</h3>
+        <h3 class="section-h3" id="selfhost-arch"><a class="hash-anchor" href="#selfhost-arch">#</a>Self-Hosted Compiler
+          (<code>spid3r-self</code>)</h3>
         <p>
-          Implemented in <a href="../../selfhost/">selfhost/</a> with Stage 1 &rarr; Stage 2 &rarr; Stage 3 bit-identical object fixed-point parity across <strong>136 frozen corpus programs</strong> over the SHA-256-pinned <code>spid3r_lang</code> C ABI.
+          Implemented in <a href="../../selfhost/">selfhost/</a> with Stage 1 &rarr; Stage 2 &rarr; Stage 3
+          bit-identical object fixed-point parity across <strong>136 frozen corpus programs</strong> over the
+          SHA-256-pinned <code>spid3r_lang</code> C ABI.
         </p>
         <figure class="diagram">
           <img src="../selfhost/diagrams/bootstrap-stages.svg"
@@ -2839,52 +3434,81 @@ code_cache_mb = 64</div>
         <figure class="diagram">
           <img src="../selfhost/diagrams/selfhost-pipeline.svg"
             alt="Self-hosted compiler and dev-CLI architecture under selfhost/ driven by main.matrix across byte-scanned front end, v3 .matrixc bytecode, LLVM-C AOT with static globals and inline bitwise, and test/fmt/pkg tools.">
-          <figcaption>Internal architecture of <code>selfhost/</code> driving lexer, parser, checker, flattener, lowerer, LLVM-C codegen, and CLI tools.</figcaption>
+          <figcaption>Internal architecture of <code>selfhost/</code> driving lexer, parser, checker, flattener,
+            lowerer, LLVM-C codegen, and CLI tools.</figcaption>
         </figure>
         <figure class="diagram">
           <img src="../selfhost/diagrams/rust-vs-selfhost-boundary.svg"
-            alt="Ownership boundary between pure self-hosted compiler/CLI builds (zero cargo/rustc), the SHA-256-pinned spid3r_lang runtime staticlib ABI (147 C-ABI exports and 320 stdlib natives in src/native/rt.rs), and permanently retained Rust Stage 0 oracle, runtime, Tier-0/Tier-1 ORC JIT VM, and non-AOT tooling.">
-          <figcaption>Stage 0 Rust vs self-hosted Spid3r boundary over the SHA-256-verified <code>spid3r_lang</code> runtime staticlib.</figcaption>
+            alt="Ownership boundary between pure self-hosted compiler/CLI builds (zero cargo/rustc), the SHA-256-pinned spid3r_lang runtime staticlib ABI (152 C-ABI exports — 139 runtime trampolines + 13 spid3r_reg_* registrars — and 320 stdlib natives in src/native/rt.rs), and permanently retained Rust Stage 0 oracle, runtime, Tier-0/Tier-1 ORC JIT VM, and non-AOT tooling.">
+          <figcaption>Stage 0 Rust vs self-hosted Spid3r boundary over the SHA-256-verified <code>spid3r_lang</code>
+            runtime staticlib.</figcaption>
         </figure>
 
-        <h3 class="section-h3" id="gc"><a class="hash-anchor" href="#gc">#</a>YamGC 3.0 &amp; Security Policy Boundary</h3>
+        <h3 class="section-h3" id="gc"><a class="hash-anchor" href="#gc">#</a>YamGC 3.0 &amp; Security Policy Boundary
+        </h3>
         <p>
-          <strong>YamGC 3.0</strong> pairs immediate RC on 16-byte <code>Value</code> cells (8B <code>ThinArcStr</code> with 7B SSO, acyclic fast-skip for scalars/<code>VecStorage</code>/<code>MapShape</code>) with a rootless 16-shard generational cycle collector using 24-byte <code>GcWeak</code> entries, parallel CSR trace (<code>n &ge; 32,768</code>), adaptive survival-ratio pacing (<code>2.0&times;–4.0&times;</code>), idle TLS scratch pool trimming, and 4 KiB bitset-swept <code>AOT_HEAP</code> slabs.
+          <strong>YamGC 3.0</strong> pairs immediate RC on 16-byte <code>Value</code> cells (8B <code>ThinArcStr</code>
+          with 7B SSO, acyclic fast-skip for scalars/<code>VecStorage</code>/<code>MapShape</code>) with a rootless
+          16-shard generational cycle collector using 24-byte <code>GcWeak</code> entries, parallel CSR trace
+          (<code>n &ge; 32,768</code>), adaptive survival-ratio pacing (<code>2.0&times;–4.0&times;</code>), idle TLS
+          scratch pool trimming, and 4 KiB bitset-swept <code>AOT_HEAP</code> slabs.
         </p>
         <figure class="diagram">
           <img src="../diagrams/memory.svg"
             alt="Top left: compact 16-byte reference-counted Values (8-byte ThinArcStr with 7-byte inline SSO, lock-free FastMutex, flat SetData, OutDegree0 acyclic skip, serialized large-alloc cap) free acyclic garbage immediately. Top right: cyclic graphs are reclaimed by the YamGC 3.0 24-byte GcWeak generational nursery + tenured 16-shard parallel cycle collector with survival-ratio adaptive pacing and idle-worker TLS pool trimming. Bottom: Native AOT uses 16-byte ValueV2 inline scalars/SSO strings, slot-indexed CompiledInstanceData, thread-local 4 KiB slab AOT_HEAP with 256-bit mark bitsets, O(k) frame rewind, STATIC_ROOTS, and loop safepoints.">
-          <figcaption>YamGC 3.0 three-tier memory architecture across Interpreter/VM, Cycle Collector, and Native AOT.</figcaption>
+          <figcaption>YamGC 3.0 three-tier memory architecture across Interpreter/VM, Cycle Collector, and Native AOT.
+          </figcaption>
         </figure>
         <figure class="diagram">
           <img src="../diagrams/security.svg"
             alt="A script reaches the operating system only through built-in natives, which can be filtered opt-in on script engines (tree/vm) via --sandbox, spid3r.ini [security] (49 keys across 13 sections), or Engine::deny; --sandbox also auto-disables Tier-1 ORC v2 LLJIT, while Native AOT binaries run with full user authority.">
-          <figcaption>Capability policy filtering applies on script engines (<code>tree</code>/<code>vm</code>) and auto-disables Tier-1 JIT under <code>--sandbox</code>.</figcaption>
+          <figcaption>Capability policy filtering applies on script engines (<code>tree</code>/<code>vm</code>) and
+            auto-disables Tier-1 JIT under <code>--sandbox</code>.</figcaption>
         </figure>
 
-        <h3 class="section-h3" id="gui-packaging"><a class="hash-anchor" href="#gui-packaging">#</a>Desktop GUI Runtime &amp; Single-File Bundling</h3>
+        <h3 class="section-h3" id="gui-packaging"><a class="hash-anchor" href="#gui-packaging">#</a>Desktop GUI Runtime
+          &amp; Single-File Bundling</h3>
         <p>
-          Build single-file desktop apps and OS installers (<code>--format exe|nsis|msix|zip|app|dmg|deb|appdir|appimage|tar.gz</code>) via LLVM-free <strong><code>spid3r-gui</code></strong> with <code>spider.toml</code> <code>[app]</code> metadata, 36 <code>gui_*</code> builtins (sync/async IPC RPC, <code>gui_send</code>, in-memory <code>gui_blob_put</code> with RFC 9110 <code>206 Partial Content</code> Range streaming), and pure-Rust PE/NSIS/MSIX/<code>.icns</code> generation.
+          Build single-file desktop apps and OS installers
+          (<code>--format exe|nsis|msix|zip|app|dmg|deb|appdir|appimage|tar.gz</code>) via LLVM-free
+          <strong><code>spid3r-gui</code></strong> with <code>spider.toml</code> <code>[app]</code> metadata, 37
+          <code>gui_*</code> builtins (sync/async IPC RPC, <code>gui_send</code>, in-memory <code>gui_blob_put</code>
+          with RFC 9110 <code>206 Partial Content</code> Range streaming), and pure-Rust PE/NSIS/MSIX/<code>.icns</code>
+          generation.
         </p>
 
-        <h3 class="section-h3" id="wasm-arch"><a class="hash-anchor" href="#wasm-arch">#</a>WebAssembly Runtime (<code>wasm32</code>)</h3>
+        <h3 class="section-h3" id="wasm-arch"><a class="hash-anchor" href="#wasm-arch">#</a>WebAssembly Runtime
+          (<code>wasm32</code>)</h3>
         <p>
-          <code>web/spid3r.wasm</code> + <code>web/spid3r.js</code> embed both the <code>vm</code> and <code>tree</code> engines with zero dependencies for browsers, Node.js, Deno, and Workers (<code>runtime.eval</code>, <code>runtime.check</code>, <code>runtime.format</code>, <code>runtime.version</code>, and <code>guiStart</code>).
+          <code>web/spid3r.wasm</code> + <code>web/spid3r.js</code> embed both the <code>vm</code> and <code>tree</code>
+          engines with zero dependencies for browsers, Node.js, Deno, and Workers (<code>runtime.eval</code>,
+          <code>runtime.check</code>, <code>runtime.format</code>, <code>runtime.version</code>, and
+          <code>guiStart</code>).
         </p>
 
-        <h3 class="section-h3" id="systems-ffi"><a class="hash-anchor" href="#systems-ffi">#</a>Systems FFI &amp; YamOS Cross-Target</h3>
+        <h3 class="section-h3" id="systems-ffi"><a class="hash-anchor" href="#systems-ffi">#</a>Systems FFI &amp; YamOS
+          Cross-Target</h3>
         <p>
-          Zero-overhead C interop via <code>extern fn</code> (opaque <code>ptr</code> handles, pass-by-value POD structs, C callbacks via <code>ffi_callback</code>, opt-in <code>--allow-dlopen</code>), freestanding object emission (<code>--freestanding --emit-obj</code>), and first-class support for the <a href="https://github.com/needyamin/YamOS" target="_blank" rel="noopener noreferrer">YamOS</a> target (<code>x86_64-unknown-yamos</code>, <code>--profile=kernel</code>, <code>stdlib/yamos.matrix</code>, <code>SEC-B</code> Ed25519 runtime pinning, zero-dep <code>jit-x86</code>, and bytecode self-host bootstrap).
+          Zero-overhead C interop via <code>extern fn</code> (opaque <code>ptr</code> handles, pass-by-value POD
+          structs, C callbacks via <code>ffi_callback</code>, opt-in <code>--allow-dlopen</code>), freestanding object
+          emission (<code>--freestanding --emit-obj</code>), and first-class support for the <a
+            href="https://github.com/needyamin/YamOS" target="_blank" rel="noopener noreferrer">YamOS</a> target
+          (<code>x86_64-unknown-yamos</code>, <code>--profile=kernel</code>, <code>stdlib/yamos.matrix</code>,
+          <code>SEC-B</code> Ed25519 runtime pinning, zero-dep <code>jit-x86</code>, and bytecode self-host bootstrap).
         </p>
 
-        <h3 class="section-h3" id="benchmarks-overview"><a class="hash-anchor" href="#benchmarks-overview">#</a>All-Engine Performance &amp; Cross-Language Benchmarks</h3>
+        <h3 class="section-h3" id="benchmarks-overview"><a class="hash-anchor"
+            href="#benchmarks-overview">#</a>All-Engine Performance &amp; Cross-Language Benchmarks</h3>
         <p>
-          Explore reproducible benchmarks comparing Spid3r AOT, Tier-0/Tier-1 ORC JIT VM, Tree Oracle, WASM, and <code>spid3r-self</code> against Java 21, Node.js, PHP 8.3-FPM + Nginx, Python 3.15 / Uvicorn, and Rust in <a href="benchmark.html"><strong>docs/html/benchmark.html</strong></a>.
+          Explore reproducible benchmarks comparing Spid3r AOT, Tier-0/Tier-1 ORC JIT VM, Tree Oracle, WASM, and
+          <code>spid3r-self</code> against Java 21, Node.js, PHP 8.3-FPM + Nginx, Python 3.15 / Uvicorn, and Rust in <a
+            href="benchmark.html"><strong>docs/html/benchmark.html</strong></a>.
         </p>
         <figure class="diagram">
           <img src="../diagrams/benchmarks.svg"
             alt="Spid3r Complete All-Engine and Cross-Language Benchmark Report comparing Spid3r AOT, VM, Tree Oracle, WASM, and Self-Host compiler against Java 21, Node.js V8, PHP 8.3-FPM + Nginx, Python 3.15 / Uvicorn, and Rust -O.">
-          <figcaption>All-engine &amp; cross-language performance overview — full interactive charts and datasets in <a href="benchmark.html">benchmark.html</a>.</figcaption>
+          <figcaption>All-engine &amp; cross-language performance overview — full interactive charts and datasets in <a
+              href="benchmark.html">benchmark.html</a>.</figcaption>
         </figure>
       </section>
 
@@ -2912,10 +3536,12 @@ code_cache_mb = 64</div>
     </div>
     <p>
       Spid3r Programming Language — Zero-dependency core toolchain (<code>--no-default-features</code>),
-      <strong>Spid3r Engine</strong>, <strong>YamLLVM</strong> (LLVM 23 AOT), <strong>YamGC 3.0</strong> &amp; WebAssembly.
+      <strong>Spid3r Engine</strong>, <strong>YamLLVM</strong> (LLVM 23 AOT), <strong>YamGC 3.0</strong> &amp;
+      WebAssembly.
     </p>
     <p style="margin-top: 6px; font-size: 12px;">
-      Developed by <a href="https://inside.ansnew.com/" target="_blank" rel="noopener noreferrer">ANSNEW TECH.</a> · GPL-3.0-or-later with Spid3r Runtime Library Exception.
+      Developed by <a href="https://inside.ansnew.com/" target="_blank" rel="noopener noreferrer">ANSNEW TECH.</a> ·
+      GPL-3.0-or-later with Spid3r Runtime Library Exception.
     </p>
   </footer>
 
@@ -2925,7 +3551,8 @@ code_cache_mb = 64</div>
       <div class="drawer-header">
         <div class="drawer-title" id="drawerTitleText">Spid3r Console Drawer — In-Browser WebAssembly Runtime</div>
         <div style="display: flex; align-items: center; gap: 8px;">
-          <a href="playground.html" target="_blank" class="btn-top btn-top-primary" style="font-size: 12px; padding: 4px 10px;">Full Playground</a>
+          <a href="playground.html" target="_blank" class="btn-top btn-top-primary"
+            style="font-size: 12px; padding: 4px 10px;">Full Playground</a>
           <button class="btn-runner-secondary" id="closeDrawerBtn" type="button" title="Close (Esc)">✕</button>
         </div>
       </div>
@@ -2939,7 +3566,8 @@ code_cache_mb = 64</div>
           </div>
           <div style="font-size: 12.5px; color: var(--fg-muted);">
             Engine:
-            <select id="drawerEngineSelect" style="background: var(--bg-surface); color: var(--fg-strong); border: 1px solid var(--border); border-radius: 6px; padding: 3px 8px;">
+            <select id="drawerEngineSelect"
+              style="background: var(--bg-surface); color: var(--fg-strong); border: 1px solid var(--border); border-radius: 6px; padding: 3px 8px;">
               <option value="vm">Bytecode VM (vm)</option>
               <option value="tree">AST Interpreter (tree)</option>
             </select>

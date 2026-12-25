@@ -583,6 +583,8 @@ pub struct DecodedChunk {
     pub jit: std::sync::OnceLock<super::jit::JitCacheSlot>,
     /// Ensures `JitMode::Auto` enqueues at most one background compile per chunk (`p7_5`).
     pub jit_queued: AtomicBool,
+    /// Set once any `OsrCacheSlot::Compiled(_)` is installed in `osr_entries` (`BUG-007`).
+    pub has_compiled_osr: AtomicBool,
     /// Lazily-populated Tier-1 Loop-OSR entries keyed by loop header decoded `pc` (`Phase 4`).
     pub osr_entries: Vec<(
         u32,
@@ -2946,6 +2948,7 @@ impl DecodedChunk {
             feedback: FeedbackVector::new(field_pic_count, type_fb_count, invoke_sites),
             jit: std::sync::OnceLock::new(),
             jit_queued: AtomicBool::new(false),
+            has_compiled_osr: AtomicBool::new(false),
             osr_entries,
         }))
     }

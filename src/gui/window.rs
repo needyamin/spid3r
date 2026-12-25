@@ -322,6 +322,12 @@ pub fn open(
         crate::sched::join_tasks_at_exit();
         return Ok(());
     }
+    if !crate::control::ops::has_graphical_display() {
+        return Err(
+            "no graphical display detected (DISPLAY / WAYLAND_DISPLAY unset); cannot open GUI window on a headless server (use --dry-run for headless replay)"
+                .to_string(),
+        );
+    }
     let title = bridge::take_title().unwrap_or_else(|| "spid3r gui".to_string());
 
     // `cli::run` keeps `spid3r gui` on the OS main thread (required by macOS

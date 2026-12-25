@@ -171,11 +171,11 @@ fn main() {
     }
     let mode = a[0];
     if mode == "--version" or mode == "-V" or mode == "version" {
-        println("spid3r-self 1.7.3");
+        println("spid3r-self 1.7.4");
         return 0;
     }
     if mode == "--help" or mode == "-h" or mode == "help" {
-        println("spid3r-self 1.7.3 — Spid3r self-hosted compiler (YamLLVM AOT) & dev tools");
+        println("spid3r-self 1.7.4 — Spid3r self-hosted compiler (YamLLVM AOT) & dev tools");
         println("Commands:");
         println("  build <file.matrix> [-o <out>] [--release] [--target <triple>]");
         println("  compile <file.matrix> [-o <out> | out] (write .matrixc bytecode)");
@@ -224,6 +224,7 @@ fn main() {
     let chk_dump = false;
     let chk_dump_registry = false;
     let chk_deny_warnings = false;
+    let chk_strict_types = false;
     let chk_json = false;
     let chk_allow = [];
     if mode == "dist" {
@@ -286,6 +287,8 @@ fn main() {
                 chk_dump_registry = true;
             } else if arg == "--deny-warnings" {
                 chk_deny_warnings = true;
+            } else if arg == "--strict-types" {
+                chk_strict_types = true;
             } else if arg == "--json" {
                 chk_json = true;
             } else if arg == "--allow" {
@@ -384,7 +387,14 @@ fn main() {
                 all_diags = [];
             }
             for fp in chk_paths {
-                let rc = sh_check_one_file(fp, chk_json, chk_deny_warnings, chk_allow, all_diags);
+                let rc = sh_check_one_file(
+                    fp,
+                    chk_json,
+                    chk_deny_warnings,
+                    chk_strict_types,
+                    chk_allow,
+                    all_diags
+                );
                 if rc != 0 {
                     any_fail = true;
                 }
@@ -473,7 +483,11 @@ fn main() {
 
     let toks = null;
     try {
-        toks = lex_all(src);
+        if mode == "tokens" {
+            toks = lex_all(src);
+        } else {
+            toks = lex_all_soa(src);
+        }
     } catch (e) {
         let pth = path;
         if e.len() >= 6 {
@@ -510,7 +524,7 @@ fn main() {
 
     let prog = null;
     try {
-        let st = new_state(toks);
+        let st = new_state_soa(toks);
         prog = parse_program(st);
     } catch (e2) {
         // Compiler errors are [msg, line, col, len(, phase(, path))] lists —
@@ -837,6 +851,9 @@ fn main() {
         }
     }
     let cst = new_checker(has_main, path);
+    if chk_strict_types {
+        prog[0].insert(0, ["Strict", [0, 0, 0]]);
+    }
     try {
         check_program(cst, prog);
     } catch (e3) {
@@ -981,7 +998,7 @@ fn sh_collect_matrix_files(dir) {
     return out;
 }
 
-fn sh_check_one_file(path, chk_json, chk_deny_warnings, chk_allow, json_items) {
+fn sh_check_one_file(path, chk_json, chk_deny_warnings, chk_strict_types, chk_allow, json_items) {
     if not file_exists(path) {
         let msg = "usage error: '" + path + "' is not a file";
         if chk_json and json_items != null {
@@ -1004,7 +1021,7 @@ fn sh_check_one_file(path, chk_json, chk_deny_warnings, chk_allow, json_items) {
     let src = r.unwrap();
     let toks = null;
     try {
-        toks = lex_all(src);
+        toks = lex_all_soa(src);
     } catch (e) {
         let pth = path;
         if e.len() >= 6 {
@@ -1031,7 +1048,7 @@ fn sh_check_one_file(path, chk_json, chk_deny_warnings, chk_allow, json_items) {
     }
     let prog = null;
     try {
-        let st = new_state(toks);
+        let st = new_state_soa(toks);
         prog = parse_program(st);
     } catch (e2) {
         if chk_json and json_items != null {
@@ -1050,6 +1067,9 @@ fn sh_check_one_file(path, chk_json, chk_deny_warnings, chk_allow, json_items) {
         }
     }
     let cst = new_checker(has_main, path);
+    if chk_strict_types {
+        prog[0].insert(0, ["Strict", [0, 0, 0]]);
+    }
     try {
         check_program(cst, prog);
     } catch (e3) {
