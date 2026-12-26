@@ -1186,3 +1186,48 @@ fn main() {{
     }
     server.join().unwrap();
 }
+
+#[test]
+fn bug004_tcp_read_into_and_write_from_are_full_duplex() {
+    let src = r#"
+fn main() {
+    let l = tcp_listen("127.0.0.1:0").unwrap();
+    let addr = tcp_local_addr(l).unwrap();
+    let srv_task = spawn fn() {
+        let s = tcp_accept(l).unwrap();
+        let req = bytes(4);
+        let n = tcp_read_into(s, req, 0, 4).unwrap();
+        assert_eq(n, 4);
+        let got = req.to_string().unwrap();
+        let w = tcp_write_from(s, "pong").unwrap();
+        assert_eq(w, 4);
+        tcp_close(s);
+        return got;
+    };
+
+    let c = tcp_connect(addr).unwrap();
+    tcp_set_timeout(c, 5000);
+    let t0 = now_ms();
+
+    let rd_task = spawn fn() {
+        let resp = bytes(4);
+        let n = tcp_read_into(c, resp, 0, 4).unwrap();
+        assert_eq(n, 4);
+        return resp.to_string().unwrap();
+    };
+
+    sleep_ms(40);
+    let nw = tcp_write_from(c, "ping").unwrap();
+    assert_eq(nw, 4);
+
+    assert_eq(rd_task.join(), "pong");
+    assert_eq(srv_task.join(), "ping");
+    let elapsed = now_ms() - t0;
+    assert(elapsed < 2500);
+    tcp_close(c);
+    tcp_close(l);
+    return 0;
+}
+"#;
+    run_both("bug004_full_duplex_tcp", src);
+}

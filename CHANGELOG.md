@@ -20,6 +20,12 @@ All notable user-visible and security-relevant changes to the Spid3r language to
 - **Core Language Independence & YamOS Decoupling:**
   - Migrated OS-specific `stdlib/yamos.matrix` out of Spid3r core into `YamOS/stdlib/yamos.matrix` (resolved automatically from `./stdlib/yamos.matrix` by Stage 0 and Stage 1). Spid3r core now ships `30` portable, precompiled embedded stdlib modules.
   - Added permanent boundary rules in `AGENTS.md` and `.agents/rules/core-language-independence.md`.
+- **Bug Fixes (`BUG-001`..`BUG-004`) & Release Engineering:**
+  - Removed the 255-element VM bytecode cap on list literals via chunked `Construct` + `Dup` + `Invoke("append", 1)` + `Pop` (mirrored in `selfhost/vmc.matrix`).
+  - Fixed semantic typing of `bytes` indexing (`b[i]`) from `string` to `int` in both Stage 0 (`src/semantic/mod.rs`) and `selfhost/semantic.matrix`.
+  - Surfaced PostgreSQL wire v3 `ErrorResponse` `SQLSTATE` (`C`) codes (and `V` severity fallback) in `src/stdlib/postgres.rs`.
+  - Enabled zero-extra-FD full-duplex `tcp_read_into` / `tcp_write_from` (plus `tcp_write`, `tcp_write_bytes`, `tcp_shutdown`, `tcp_close`) on plain TCP and UDS sockets via `Arc<TcpStream>` + `write_lock`.
+  - Raised the P-5 Windows installer size ceiling (`tools/release/release_selfhost.sh`) from `60 MB` to `64 MB` for the v1.7.5 stdlib natives.
 
 ## v1.7.4 (2026-12-25)
 

@@ -1031,8 +1031,8 @@ cmd_verify() {
     smoke_test_compiler_binary "$self_bin" "$out_dir/runtime" "unpacked $base_tar"
     if [ "$skip_budgets" -eq 0 ]; then
       # Ceilings updated for LB-03 OS TLS runtime, Phases 0-7 (precompiled
-      # stdlib, Tier-1 ORC JIT, selfhost ergonomics), and bundled
-      # spkm/spkm-gui/spid3r-control/spid3r-gui.
+      # stdlib, Tier-1 ORC JIT, selfhost ergonomics), bundled
+      # spkm/spkm-gui/spid3r-control/spid3r-gui, and v1.7.5 systems/binary I/O natives.
       check_size_budget "spid3r-self ($base_tar)" "$self_bin" "${SPID3R_MAX_SELF_BYTES:-11000000}"
       local max_tar="${SPID3R_MAX_TAR_BYTES:-33000000}"
       if [ -d "$ext_tmp/lib" ] && [ -z "${SPID3R_MAX_TAR_BYTES:-}" ]; then
@@ -1058,7 +1058,7 @@ cmd_verify() {
     done
     for inst_exe in "$out_dir"/Spid3r-Setup-*.exe; do
       [ -f "$inst_exe" ] || continue
-      check_size_budget "$(basename "$inst_exe")" "$inst_exe" "${SPID3R_MAX_INSTALLER_BYTES:-60000000}"
+      check_size_budget "$(basename "$inst_exe")" "$inst_exe" "${SPID3R_MAX_INSTALLER_BYTES:-64000000}"
     done
     local msix_pkg
     for msix_pkg in "$out_dir"/Spid3r-*.msix; do

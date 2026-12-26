@@ -480,9 +480,12 @@ fn simple_query(stream: &mut PgStream, sql: &str) -> Result<Value, String> {
 }
 
 fn error_fields(payload: &[u8]) -> String {
-    // Fields are <code><value>\0 pairs; 'M' is the message, 'S' the severity.
+    // Fields are <code><value>\0 pairs: 'M' message, 'S' localized severity,
+    // 'V' non-localized severity, 'C' SQLSTATE code (PostgreSQL wire v3).
     let mut message = String::new();
     let mut severity = String::new();
+    let mut severity_v = String::new();
+    let mut sqlstate = String::new();
     let mut at = 0usize;
     while at < payload.len() && payload[at] != 0 {
         let code = payload[at] as char;
@@ -493,14 +496,20 @@ fn error_fields(payload: &[u8]) -> String {
         match code {
             'M' => message = value,
             'S' => severity = value,
+            'V' => severity_v = value,
+            'C' => sqlstate = value,
             _ => {}
         }
         at = next;
     }
     if severity.is_empty() {
-        message
-    } else {
-        format!("{}: {}", severity, message)
+        severity = severity_v;
+    }
+    match (severity.is_empty(), sqlstate.is_empty()) {
+        (false, false) => format!("{} [{}]: {}", severity, sqlstate, message),
+        (true, false) => format!("[{}]: {}", sqlstate, message),
+        (false, true) => format!("{}: {}", severity, message),
+        (true, true) => message,
     }
 }
 
@@ -1258,6 +1267,28 @@ mod tests {
             err_zero.contains("at least 1"),
             "unexpected error: {}",
             err_zero
+        );
+    }
+
+    #[test]
+    fn error_fields_preserves_sqlstate_code() {
+        let mut p1 = Vec::new();
+        p1.extend_from_slice(b"SERROR\0C42501\0Mpermission denied\0\0");
+        assert_eq!(error_fields(&p1), "ERROR [42501]: permission denied");
+
+        let mut p2 = Vec::new();
+        p2.extend_from_slice(b"C0A000\0Mfeature not supported\0\0");
+        assert_eq!(error_fields(&p2), "[0A000]: feature not supported");
+
+        let mut p3 = Vec::new();
+        p3.extend_from_slice(b"SERROR\0Msyntax error\0\0");
+        assert_eq!(error_fields(&p3), "ERROR: syntax error");
+
+        let mut p4 = Vec::new();
+        p4.extend_from_slice(b"VFATAL\0C28P01\0Mpassword authentication failed\0\0");
+        assert_eq!(
+            error_fields(&p4),
+            "FATAL [28P01]: password authentication failed"
         );
     }
 }

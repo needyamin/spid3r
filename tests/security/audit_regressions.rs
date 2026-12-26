@@ -1126,24 +1126,74 @@ fn vm_rejects_more_than_128_captured_variables() {
 }
 
 #[test]
-fn vm_rejects_more_than_255_element_list_literals() {
-    // Was: `Expr::List` emitted `items.len() as u8` into Construct with no
-    // argc guard, so a 256-element literal truncated to argc=0 and corrupted
-    // the value stack ("int has no length"); `compile` still wrote the broken
-    // .matrixc with exit 0.
-    let items: Vec<String> = (1..=300).map(|i| i.to_string()).collect();
-    let src = format!(
-        "fn main() {{\n    let xs = [{}];\n    println(len(xs));\n    return 0;\n}}\n",
-        items.join(", ")
+fn vm_handles_more_than_255_element_list_literals() {
+    // BUG-001: `Expr::List` previously rejected >255 elements in the VM
+    // bytecode compiler even though tree and AOT accepted them. It now emits
+    // chunked `Construct("list", <=255)` + `Dup` + `Invoke("append", 1)` + `Pop`.
+    for count in [300usize, 600usize] {
+        let items: Vec<String> = (1..=count).map(|i| i.to_string()).collect();
+        let src = format!(
+            "fn main() {{\n    let xs = [{}];\n    println(string(len(xs)) + \":\" + string(xs[0]) + \":\" + string(xs[254]) + \":\" + string(xs[255]) + \":\" + string(xs[{}]));\n    return 0;\n}}\n",
+            items.join(", "),
+            count - 1
+        );
+        let expected = format!("{}:1:255:256:{}\n", count, count);
+        let tree = run_src("tree", &format!("list{}_tree", count), &src)
+            .expect("tree handles >255 elements");
+        let vm =
+            run_src("vm", &format!("list{}_vm", count), &src).expect("vm handles >255 elements");
+        assert_eq!(tree, expected);
+        assert_eq!(vm, expected);
+    }
+
+    // Verify exact left-to-right evaluation order across chunk boundaries.
+    let seq_items = vec!["next()"; 300];
+    let order_src = format!(
+        "let counter = 0;\nfn next() -> int {{\n    counter = counter + 1;\n    return counter;\n}}\nfn main() {{\n    let xs = [{}];\n    println(string(len(xs)) + \":\" + string(xs[0]) + \":\" + string(xs[254]) + \":\" + string(xs[255]) + \":\" + string(xs[299]) + \":\" + string(counter));\n    return 0;\n}}\n",
+        seq_items.join(", ")
     );
-    let tree = run_src("tree", "list300_tree", &src).expect("tree handles 300 elements");
-    assert_eq!(tree, "300\n");
-    let vm = run_src("vm", "list300_vm", &src).unwrap_err();
-    assert!(
-        vm.contains("too many elements in list literal"),
-        "expected a clean list-literal diagnostic, got: {}",
-        vm
+    let tree_ord = run_src("tree", "list300_ord_tree", &order_src).expect("tree order");
+    let vm_ord = run_src("vm", "list300_ord_vm", &order_src).expect("vm order");
+    assert_eq!(tree_ord, "300:1:255:256:300:300\n");
+    assert_eq!(vm_ord, "300:1:255:256:300:300\n");
+
+    // Verify compile -> exec (.matrixc) roundtrip for >255 elements.
+    let dir = std::env::temp_dir().join(format!("spid3r_bug001_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src_path = dir.join("big_list.matrix");
+    let bc_path = dir.join("big_list.matrixc");
+    std::fs::write(&src_path, &order_src).unwrap();
+    let comp = Command::new(bin())
+        .args([
+            "compile",
+            src_path.to_str().unwrap(),
+            "-o",
+            bc_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile big_list");
+    assert_eq!(
+        comp.status.code(),
+        Some(0),
+        "compile failed: {}",
+        String::from_utf8_lossy(&comp.stderr)
     );
+    let exec = Command::new(bin())
+        .args(["exec", bc_path.to_str().unwrap()])
+        .output()
+        .expect("exec big_list");
+    assert_eq!(
+        exec.status.code(),
+        Some(0),
+        "exec failed: {}",
+        String::from_utf8_lossy(&exec.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&exec.stdout).replace("\r\n", "\n"),
+        "300:1:255:256:300:300\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ===========================================================================

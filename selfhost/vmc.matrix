@@ -1584,25 +1584,74 @@ fn compile_expr(fr_stack, ci, e, importer_file, embedded, keys, in_progress, top
         return;
     }
     if tag == "List" {
-        if e[1].len() > 255 {
-            throw ["too many elements in list literal (max 255, got " + string(e[1].len()) + ")", e[2][0], e[2][1], e[2][2], "vm"];
+        let items = e[1];
+        let n = items.len();
+        let list_idx = emit_str_const(fr[0], "list");
+        if n <= 255 {
+            for it in items {
+                compile_expr(
+                    fr_stack,
+                    ci,
+                    it,
+                    importer_file,
+                    embedded,
+                    keys,
+                    in_progress,
+                    top,
+                    st_ck
+                );
+            }
+            set_span(fr[0], e[2]);
+            emit_u16_u8(fr[0], "construct", list_idx, n);
+        } else {
+            let k = 0;
+            while k < 255 {
+                compile_expr(
+                    fr_stack,
+                    ci,
+                    items[k],
+                    importer_file,
+                    embedded,
+                    keys,
+                    in_progress,
+                    top,
+                    st_ck
+                );
+                k = k + 1;
+            }
+            set_span(fr[0], e[2]);
+            emit_u16_u8(fr[0], "construct", list_idx, 255);
+            let append_idx = emit_str_const(fr[0], "append");
+            let off = 255;
+            while off < n {
+                let rem = n - off;
+                let chunk_len = rem;
+                if chunk_len > 255 {
+                    chunk_len = 255;
+                }
+                emit_op(fr[0], "dup");
+                let j = 0;
+                while j < chunk_len {
+                    compile_expr(
+                        fr_stack,
+                        ci,
+                        items[off + j],
+                        importer_file,
+                        embedded,
+                        keys,
+                        in_progress,
+                        top,
+                        st_ck
+                    );
+                    j = j + 1;
+                }
+                set_span(fr[0], e[2]);
+                emit_u16_u8(fr[0], "construct", list_idx, chunk_len);
+                emit_u16_u8(fr[0], "invoke", append_idx, 1);
+                emit_op(fr[0], "pop");
+                off = off + chunk_len;
+            }
         }
-        for it in e[1] {
-            compile_expr(
-                fr_stack,
-                ci,
-                it,
-                importer_file,
-                embedded,
-                keys,
-                in_progress,
-                top,
-                st_ck
-            );
-        }
-        set_span(fr[0], e[2]);
-        let idx = emit_str_const(fr[0], "list");
-        emit_u16_u8(fr[0], "construct", idx, e[1].len());
         return;
     }
     if tag == "Fn" {

@@ -486,3 +486,42 @@ fn phase4_constant_time_eq_and_aead_aes256_gcm_three_engines() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bug002_bytes_index_typed_as_int_three_engines() {
+    let dir = std::env::temp_dir().join(format!("spid3r_bug002_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let bad_src = r#"
+fn main() {
+    let b = bytes("abc");
+    let s: string = b[0];
+    println(s);
+}
+"#;
+    let parsed =
+        spid3r_lang::parser::parse_file(bad_src, std::sync::Arc::from("bug002_bad.matrix"))
+            .expect("parse bad bytes index");
+    assert!(
+        spid3r_lang::semantic::check_file(&parsed, true, "bug002_bad.matrix").is_err(),
+        "bytes[i] must not type-check as string"
+    );
+
+    let ok_src = r#"
+fn main() {
+    let b = bytes("abc");
+    let c: int = b[0];
+    assert_eq(c, 97);
+    assert_eq(c + 1, 98);
+    assert(b[1] == 98);
+    let b2: bytes = bytes(4);
+    let c2: int = b2[0];
+    assert_eq(c2, 0);
+    println("BUG002_OK:" + string(c) + ":" + string(c2));
+    return 0;
+}
+"#;
+    run_three_engines(&dir, "bug002_bytes_index", ok_src, "BUG002_OK:97:0");
+    let _ = std::fs::remove_dir_all(&dir);
+}

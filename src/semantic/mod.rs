@@ -5891,6 +5891,9 @@ impl Checker {
                         return Ty::Tuple(args.iter().map(|a| self.type_of(a)).collect());
                     }
                     if BUILTIN_CONSTRUCTORS.contains(&name.as_str()) {
+                        if name == "bytes" {
+                            return Ty::Coll("bytes".to_string(), None);
+                        }
                         let mut elem: Option<Ty> = None;
                         for a in args {
                             let t = self.type_of(a);
@@ -5976,13 +5979,11 @@ impl Checker {
                 }
                 cur_ty
             }
-            Expr::Index { object, .. } => {
-                if let Ty::Coll(_, Some(e)) = self.type_of(object) {
-                    *e
-                } else {
-                    Ty::Any
-                }
-            }
+            Expr::Index { object, .. } => match self.type_of(object) {
+                Ty::Coll(ref kind, _) if kind == "bytes" => Ty::Int,
+                Ty::Coll(_, Some(e)) => *e,
+                _ => Ty::Any,
+            },
             Expr::Field { object, name, .. } => {
                 let mut fields: Vec<&str> = vec![name.as_str()];
                 let mut cur = object.as_ref();

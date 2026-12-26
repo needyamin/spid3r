@@ -5570,6 +5570,9 @@ fn chk_type_of(st, e) {
                 return ["Tuple", elems];
             }
             if CONS_MAP.has(name) {
+                if name == "bytes" {
+                    return ["Coll", "bytes", null];
+                }
                 let elem = null;
                 for a in e[2] {
                     let t = chk_type_of(st, a);
@@ -5661,6 +5664,9 @@ fn chk_type_of(st, e) {
     }
     if tag == "Index" {
         let t = chk_type_of(st, e[1]);
+        if t[0] == "Coll" and t[1] == "bytes" {
+            return ["Int"];
+        }
         if t[0] == "Coll" and t[2] != null {
             return t[2];
         }

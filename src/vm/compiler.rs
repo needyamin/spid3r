@@ -1266,29 +1266,43 @@ fn compile_expr(compilers: &mut Vec<Compiler>, ci: usize, e: &Expr) -> Result<()
             }
         }
         Expr::List(items, span) => {
-            // The Construct argc operand is one byte; a larger literal would
-            // silently truncate the count and corrupt the value stack. The
-            // tree engine has no such limit, so reject with a clean diagnostic
-            // (same contract as `check_argc` for calls) instead of emitting
-            // broken bytecode that `compile` would happily write to disk.
-            if items.len() > u8::MAX as usize {
-                return Err(Diagnostic::at(
-                    Phase::Vm,
-                    span.clone(),
-                    format!(
-                        "too many elements in list literal (max 255, got {})",
-                        items.len()
-                    ),
-                ));
+            // The Construct argc operand is one byte; for literals larger than
+            // 255 elements, build the first 255 items with `Construct` and
+            // append remaining chunks via `Dup` + `Construct` + `Invoke("append", 1)`
+            // + `Pop`. Zero new opcodes, exact left-to-right evaluation, O(N) time.
+            let list_idx = compilers[ci].chunk.emit_str_const("list");
+            if items.len() <= u8::MAX as usize {
+                for it in items {
+                    compile_expr(compilers, ci, it)?;
+                }
+                compilers[ci].chunk.set_span(span.clone());
+                compilers[ci]
+                    .chunk
+                    .emit_u16_u8(OpCode::Construct, list_idx, items.len() as u8);
+            } else {
+                for it in &items[..u8::MAX as usize] {
+                    compile_expr(compilers, ci, it)?;
+                }
+                compilers[ci].chunk.set_span(span.clone());
+                compilers[ci]
+                    .chunk
+                    .emit_u16_u8(OpCode::Construct, list_idx, u8::MAX);
+                let append_idx = compilers[ci].chunk.emit_str_const("append");
+                for chunk in items[u8::MAX as usize..].chunks(u8::MAX as usize) {
+                    compilers[ci].chunk.emit(OpCode::Dup);
+                    for it in chunk {
+                        compile_expr(compilers, ci, it)?;
+                    }
+                    compilers[ci].chunk.set_span(span.clone());
+                    compilers[ci]
+                        .chunk
+                        .emit_u16_u8(OpCode::Construct, list_idx, chunk.len() as u8);
+                    compilers[ci]
+                        .chunk
+                        .emit_u16_u8(OpCode::Invoke, append_idx, 1);
+                    compilers[ci].chunk.emit(OpCode::Pop);
+                }
             }
-            for it in items {
-                compile_expr(compilers, ci, it)?;
-            }
-            compilers[ci].chunk.set_span(span.clone());
-            let idx = compilers[ci].chunk.emit_str_const("list");
-            compilers[ci]
-                .chunk
-                .emit_u16_u8(OpCode::Construct, idx, items.len() as u8);
         }
         Expr::Fn(proto) => {
             let f = compile_function(compilers, ci, proto)?;

@@ -367,13 +367,13 @@ enum Sock {
 }
 
 enum ConnStream {
-    Plain(TcpStream),
+    Plain(Arc<TcpStream>),
     #[cfg(feature = "tls")]
     Tls(Box<native_tls::TlsStream<TcpStream>>),
     #[cfg(feature = "tls")]
     TlsHandshaking(Option<Box<native_tls::MidHandshakeTlsStream<TcpStream>>>),
     #[cfg(unix)]
-    Uds(std::os::unix::net::UnixStream),
+    Uds(Arc<std::os::unix::net::UnixStream>),
 }
 
 impl ConnStream {
@@ -573,7 +573,7 @@ impl ConnStream {
 impl Read for ConnStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            ConnStream::Plain(s) => s.read(buf),
+            ConnStream::Plain(s) => (&**s).read(buf),
             #[cfg(feature = "tls")]
             ConnStream::Tls(s) => s.read(buf),
             #[cfg(feature = "tls")]
@@ -587,7 +587,7 @@ impl Read for ConnStream {
                 "TLS handshake failed or closed",
             )),
             #[cfg(unix)]
-            ConnStream::Uds(s) => s.read(buf),
+            ConnStream::Uds(s) => (&**s).read(buf),
         }
     }
 }
@@ -595,7 +595,7 @@ impl Read for ConnStream {
 impl Write for ConnStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
-            ConnStream::Plain(s) => s.write(buf),
+            ConnStream::Plain(s) => (&**s).write(buf),
             #[cfg(feature = "tls")]
             ConnStream::Tls(s) => s.write(buf),
             #[cfg(feature = "tls")]
@@ -609,12 +609,12 @@ impl Write for ConnStream {
                 "TLS handshake failed or closed",
             )),
             #[cfg(unix)]
-            ConnStream::Uds(s) => s.write(buf),
+            ConnStream::Uds(s) => (&**s).write(buf),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
-            ConnStream::Plain(s) => s.flush(),
+            ConnStream::Plain(s) => (&**s).flush(),
             #[cfg(feature = "tls")]
             ConnStream::Tls(s) => s.flush(),
             #[cfg(feature = "tls")]
@@ -628,7 +628,7 @@ impl Write for ConnStream {
                 "TLS handshake failed or closed",
             )),
             #[cfg(unix)]
-            ConnStream::Uds(s) => s.flush(),
+            ConnStream::Uds(s) => (&**s).flush(),
         }
     }
 }
@@ -649,6 +649,12 @@ impl Write for ConnStream {
 /// HTTP/TCP and TLS sockets.
 struct Conn {
     stream: Mutex<ConnStream>,
+    /// Shared plain TCP/UDS handles enabling full-duplex reads and writes
+    /// (serialized on `write_lock` only) with zero extra OS file descriptors.
+    plain: Option<Arc<TcpStream>>,
+    #[cfg(unix)]
+    uds: Option<Arc<std::os::unix::net::UnixStream>>,
+    write_lock: Mutex<()>,
     writer: OnceLock<Mutex<ConnStream>>,
     pending: Mutex<Vec<u8>>,
     read_buf: Mutex<Vec<u8>>,
@@ -673,8 +679,13 @@ struct Conn {
 
 impl Conn {
     fn new(stream: TcpStream) -> Conn {
+        let shared = Arc::new(stream);
         Conn {
-            stream: Mutex::new(ConnStream::Plain(stream)),
+            stream: Mutex::new(ConnStream::Plain(Arc::clone(&shared))),
+            plain: Some(shared),
+            #[cfg(unix)]
+            uds: None,
+            write_lock: Mutex::new(()),
             writer: OnceLock::new(),
             pending: Mutex::new(Vec::new()),
             read_buf: Mutex::new(Vec::with_capacity(CONN_BUF_INIT_CAP)),
@@ -690,6 +701,10 @@ impl Conn {
     fn new_tls(stream: native_tls::TlsStream<TcpStream>) -> Conn {
         Conn {
             stream: Mutex::new(ConnStream::Tls(Box::new(stream))),
+            plain: None,
+            #[cfg(unix)]
+            uds: None,
+            write_lock: Mutex::new(()),
             writer: OnceLock::new(),
             pending: Mutex::new(Vec::new()),
             read_buf: Mutex::new(Vec::with_capacity(CONN_BUF_INIT_CAP)),
@@ -705,6 +720,10 @@ impl Conn {
     fn new_tls_handshaking(mid: native_tls::MidHandshakeTlsStream<TcpStream>) -> Conn {
         Conn {
             stream: Mutex::new(ConnStream::TlsHandshaking(Some(Box::new(mid)))),
+            plain: None,
+            #[cfg(unix)]
+            uds: None,
+            write_lock: Mutex::new(()),
             writer: OnceLock::new(),
             pending: Mutex::new(Vec::new()),
             read_buf: Mutex::new(Vec::with_capacity(CONN_BUF_INIT_CAP)),
@@ -718,8 +737,12 @@ impl Conn {
 
     #[cfg(unix)]
     fn new_uds(stream: std::os::unix::net::UnixStream) -> Conn {
+        let shared = Arc::new(stream);
         Conn {
-            stream: Mutex::new(ConnStream::Uds(stream)),
+            stream: Mutex::new(ConnStream::Uds(Arc::clone(&shared))),
+            plain: None,
+            uds: Some(shared),
+            write_lock: Mutex::new(()),
             writer: OnceLock::new(),
             pending: Mutex::new(Vec::new()),
             read_buf: Mutex::new(Vec::with_capacity(CONN_BUF_INIT_CAP)),
@@ -729,6 +752,41 @@ impl Conn {
             ws_server_side: AtomicBool::new(false),
             chunked_terminated: AtomicBool::new(false),
         }
+    }
+
+    /// Full-duplex write for plain TCP / UDS connections (zero extra OS FDs):
+    /// holds `write_lock` instead of `stream` so a task blocked inside
+    /// `tcp_read_into` / `tcp_read` never stalls concurrent writes.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn write_all_duplex(&self, src: &[u8]) -> std::io::Result<()> {
+        if let Some(ref tcp) = self.plain {
+            let _wg = self.write_lock.lock().unwrap();
+            let _blocked = crate::sched::enter_blocked();
+            let mut w: &TcpStream = tcp.as_ref();
+            return w.write_all(src).and_then(|_| w.flush());
+        }
+        #[cfg(unix)]
+        if let Some(ref u) = self.uds {
+            let _wg = self.write_lock.lock().unwrap();
+            let _blocked = crate::sched::enter_blocked();
+            let mut w: &std::os::unix::net::UnixStream = u.as_ref();
+            return w.write_all(src).and_then(|_| w.flush());
+        }
+        let mut stream = self.stream.lock().unwrap();
+        let _blocked = crate::sched::enter_blocked();
+        stream.write_all(src).and_then(|_| stream.flush())
+    }
+
+    /// Shutdown without waiting on a blocked reader for plain TCP / UDS handles.
+    fn shutdown_duplex(&self, how: Shutdown) -> std::io::Result<()> {
+        if let Some(ref tcp) = self.plain {
+            return tcp.shutdown(how);
+        }
+        #[cfg(unix)]
+        if let Some(ref u) = self.uds {
+            return u.shutdown(how);
+        }
+        self.stream.lock().unwrap().shutdown(how)
     }
 
     /// Lazily duplicate the plain/UDS socket descriptor on WebSocket upgrade
@@ -741,9 +799,9 @@ impl Conn {
         let cloned = {
             let guard = self.stream.lock().unwrap();
             match &*guard {
-                ConnStream::Plain(s) => s.try_clone().ok().map(ConnStream::Plain),
+                ConnStream::Plain(s) => s.try_clone().ok().map(|c| ConnStream::Plain(Arc::new(c))),
                 #[cfg(unix)]
-                ConnStream::Uds(s) => s.try_clone().ok().map(ConnStream::Uds),
+                ConnStream::Uds(s) => s.try_clone().ok().map(|c| ConnStream::Uds(Arc::new(c))),
                 #[cfg(feature = "tls")]
                 ConnStream::Tls(_) | ConnStream::TlsHandshaking(_) => None,
             }
@@ -2458,8 +2516,7 @@ fn n_tcp_shutdown(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         }
     };
     let conn = get_stream(id, WHO)?;
-    let mut stream = conn.stream.lock().unwrap();
-    match stream.shutdown(how) {
+    match conn.shutdown_duplex(how) {
         Ok(()) => ok(Value::Null),
         Err(e) => err(io_msg(WHO, &e)),
     }
@@ -2566,11 +2623,7 @@ fn n_tcp_write(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     let id = want_int(&args[0], "tcp_write")?;
     let text = want_str(&args[1], "tcp_write")?;
     let conn = get_stream(id, "tcp_write")?;
-    let mut stream = conn.stream.lock().unwrap();
-    match stream
-        .write_all(text.as_bytes())
-        .and_then(|_| stream.flush())
-    {
+    match conn.write_all_duplex(text.as_bytes()) {
         Ok(()) => ok(Value::Int(text.len() as i64)),
         Err(e) => err(io_msg("tcp_write", &e)),
     }
@@ -2661,12 +2714,7 @@ fn n_tcp_write_from(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String>
     {
         let conn = get_stream(id, WHO)?;
         collections::with_byte_slice(&args[1], args.get(2), args.get(3), WHO, |src| {
-            let mut stream = conn.stream.lock().unwrap();
-            let res = {
-                let _blocked = crate::sched::enter_blocked();
-                stream.write_all(src).and_then(|_| stream.flush())
-            };
-            match res {
+            match conn.write_all_duplex(src) {
                 Ok(()) => ok(Value::Int(src.len() as i64)),
                 Err(e) => err(io_msg(WHO, &e)),
             }
@@ -2724,8 +2772,7 @@ fn n_tcp_write_bytes(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String
         Value::IoBuf(b) => {
             let g = b.inner.lock().unwrap();
             let slice = &g.slab.as_slice()[..g.len];
-            let mut stream = conn.stream.lock().unwrap();
-            return match stream.write_all(slice).and_then(|_| stream.flush()) {
+            return match conn.write_all_duplex(slice) {
                 Ok(()) => ok(Value::Int(slice.len() as i64)),
                 Err(e) => err(io_msg(WHO, &e)),
             };
@@ -2734,8 +2781,7 @@ fn n_tcp_write_bytes(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String
             let g = s.buf.inner.lock().unwrap();
             let end = s.offset.saturating_add(s.len).min(g.slab.capacity());
             let slice = &g.slab.as_slice()[s.offset..end];
-            let mut stream = conn.stream.lock().unwrap();
-            return match stream.write_all(slice).and_then(|_| stream.flush()) {
+            return match conn.write_all_duplex(slice) {
                 Ok(()) => ok(Value::Int(slice.len() as i64)),
                 Err(e) => err(io_msg(WHO, &e)),
             };
@@ -2747,8 +2793,7 @@ fn n_tcp_write_bytes(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String
         Value::Str(s) => s.as_bytes().to_vec(),
         other => return Err(format!("{} expects bytes, found {}", WHO, type_name(other))),
     };
-    let mut stream = conn.stream.lock().unwrap();
-    match stream.write_all(&data).and_then(|_| stream.flush()) {
+    match conn.write_all_duplex(&data) {
         Ok(()) => ok(Value::Int(data.len() as i64)),
         Err(e) => err(io_msg(WHO, &e)),
     }
@@ -2887,11 +2932,11 @@ fn n_tcp_close(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     let removed = table().lock().unwrap().remove(&id);
     match removed {
         Some(Sock::Stream(s)) => {
-            let _ = s.stream.lock().unwrap().shutdown(Shutdown::Both);
+            let _ = s.shutdown_duplex(Shutdown::Both);
             Ok(Value::Bool(true))
         }
         Some(Sock::Ws(s)) => {
-            let _ = s.stream.lock().unwrap().shutdown(Shutdown::Both);
+            let _ = s.shutdown_duplex(Shutdown::Both);
             Ok(Value::Bool(true))
         }
         Some(Sock::Udp(s)) => {
@@ -5751,7 +5796,7 @@ fn n_http_write_response(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, St
     }
     let mut s = stream.stream.lock().unwrap();
     let res = match &mut *s {
-        ConnStream::Plain(p) => p.write_all(out),
+        ConnStream::Plain(p) => (&**p).write_all(out),
         #[allow(unreachable_patterns)]
         _ => s.write_all(out).and_then(|_| s.flush()),
     };
@@ -7080,7 +7125,7 @@ fn n_http_respond_json(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, Stri
         )?;
         let mut s = stream.stream.lock().unwrap();
         let res = match &mut *s {
-            ConnStream::Plain(p) => p.write_all(out),
+            ConnStream::Plain(p) => (&**p).write_all(out),
             #[allow(unreachable_patterns)]
             _ => s.write_all(out).and_then(|_| s.flush()),
         };
@@ -11809,7 +11854,7 @@ mod tests {
                 let _ = s.write_all(raw);
             });
             let (stream, _) = listener.accept().unwrap();
-            let mut cs = ConnStream::Plain(stream);
+            let mut cs = ConnStream::Plain(Arc::new(stream));
             let res = read_request(&mut cs, Vec::new());
             client.join().unwrap();
             res
