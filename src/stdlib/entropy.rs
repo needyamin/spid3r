@@ -947,11 +947,11 @@ fn n_aead_aes256_gcm_seal(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, S
     }
     #[cfg(all(not(feature = "tls"), not(target_arch = "wasm32")))]
     {
-        return Err(
+        Err(
             "aead_aes256_gcm_seal needs the `tls` feature (rebuild the toolchain with --features tls); \
              the zero-dependency core ships without OS crypto linkage"
                 .to_string(),
-        );
+        )
     }
     #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
     {
@@ -1007,11 +1007,11 @@ fn n_aead_aes256_gcm_open(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, S
     }
     #[cfg(all(not(feature = "tls"), not(target_arch = "wasm32")))]
     {
-        return Err(
+        Err(
             "aead_aes256_gcm_open needs the `tls` feature (rebuild the toolchain with --features tls); \
              the zero-dependency core ships without OS crypto linkage"
                 .to_string(),
-        );
+        )
     }
     #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
     {

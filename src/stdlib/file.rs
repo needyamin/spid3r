@@ -221,7 +221,7 @@ pub(crate) fn n_file_open(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, S
 }
 
 /// Internal helper for `yamring_rt` host fallback to detect an open Spid3r file handle.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(unix, target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn has_handle(id: i64) -> bool {
     table().lock().unwrap().contains_key(&id)
 }

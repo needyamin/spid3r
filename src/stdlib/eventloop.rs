@@ -1116,6 +1116,12 @@ struct PollerInner {
     ev_buf: Vec<kqueue_sys::Kevent>,
 }
 
+// SAFETY: `PollerInner` owns its kqueue fd and scratch `Kevent` buffer; `udata`
+// stores integer socket IDs (never dereferenced as pointers), and access is
+// serialized by the enclosing `Mutex<PollerInner>`.
+#[cfg(target_os = "macos")]
+unsafe impl Send for PollerInner {}
+
 #[cfg(target_os = "macos")]
 impl Drop for PollerInner {
     fn drop(&mut self) {
