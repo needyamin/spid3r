@@ -37,9 +37,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Pin macos-15 (Apple Silicon arm64) instead of macos-latest (macos-26)
-        # to avoid macos-26 hosted runner capacity starvation.
-        os: [ubuntu-latest, windows-latest, macos-15]
+        # Use macos-15-intel to avoid frequent GitHub macos-15 arm64 hosted
+        # runner acquisition cancellations under capacity starvation (release.yml
+        # builds and smoke-tests both aarch64-apple-darwin and x86_64-apple-darwin).
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -139,10 +140,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Use macos-15-intel here while `core` uses macos-latest (arm64):
-        # cuts concurrent macos-latest arm64 demand in half (avoiding GitHub's
-        # 15-min runner-acquisition cancellation under capacity pressure) while
-        # exercising both Apple Silicon and Intel macOS in CI.
+        # Use macos-15-intel here as well so CI acquires macOS runners reliably
+        # without hitting arm64 capacity cancellations (release.yml covers both
+        # Apple Silicon and Intel macOS builds).
         os: [ubuntu-latest, windows-latest, macos-15-intel]
     steps:
       - name: Checkout repository
@@ -607,20 +607,22 @@ jobs:
         run: bash tools/selfhost/selfhost_semantic_parity.sh target/release/spid3r tree
 
   # Phase 5 (p5_6): Supply-chain CVE gate (`cargo audit`) over Cargo.lock.
+  # Runs `cargo audit` directly (instead of rustsec/audit-check@v2) so nightly
+  # `schedule` runs do not fail with 403 trying to auto-open GitHub issues, and
+  # avoids Node.js 20 deprecation warnings while keeping least-privilege perms.
   security-audit:
     name: Supply-Chain Security Audit (cargo-audit)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
-      checks: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
       - name: Run cargo audit
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo audit
 
   # Phase 5 (p5_1): AddressSanitizer check on core runtime, memory, and crypto surfaces.
   asan-runtime:
