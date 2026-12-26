@@ -250,6 +250,11 @@ pub struct Vm {
     /// Line coverage (`spid3r run --coverage`); `None` in normal runs, so the
     /// hot loop pays one `Option` check per instruction when disabled.
     coverage: Option<coverage::Coverage>,
+    /// Shared coverage sink across spawned tasks, event-loop callbacks, and
+    /// dynamically imported module VMs (`BUG-001`). Each VM records into its
+    /// own local `coverage` with zero per-instruction locking, then merges into
+    /// this sink when finishing (and on `Drop` for child VMs).
+    shared_coverage: Option<Arc<Mutex<coverage::Coverage>>>,
     /// Opcode profiler (`spid3r run --prof`); `None` in normal runs, so the
     /// hot loop pays a single well-predicted `Option` check per instruction.
     prof: Option<Profiler>,
@@ -1024,6 +1029,14 @@ fn vm_index2_get_vec(
     })
 }
 
+impl Drop for Vm {
+    fn drop(&mut self) {
+        if self.is_child_vm {
+            self.flush_coverage_to_shared();
+        }
+    }
+}
+
 impl Vm {
     /// Create a VM with its own globals (natives + `Object`) and module cache.
     pub fn new(file: Arc<str>, module_dirs: Vec<PathBuf>) -> Self {
@@ -1044,6 +1057,7 @@ impl Vm {
             debug: None,
             obs: 0,
             coverage: None,
+            shared_coverage: None,
             prof: None,
             invoke_cache: Vec::new(),
             invoke_pics: Vec::new(),
@@ -1304,6 +1318,7 @@ impl Vm {
             debug: None,
             obs: 0,
             coverage: None,
+            shared_coverage: None,
             prof: None,
             invoke_cache: Vec::new(),
             invoke_pics: Vec::new(),
@@ -1536,6 +1551,9 @@ impl Vm {
             }
         }
         validate_chunk(&script.chunk)?;
+        if let Some(c) = self.coverage.as_mut() {
+            c.instrument(&script.chunk);
+        }
         self.frames.clear();
         self.reg_stack.clear();
         self.stop = 0;
@@ -1564,12 +1582,14 @@ impl Vm {
                     self.reg_stack.clear();
                     e.to_diag()
                 })?;
+                self.finalize_coverage();
                 return Ok(match ret {
                     Value::Int(i) => i as i32,
                     _ => 0,
                 });
             }
         }
+        self.finalize_coverage();
         Ok(0)
     }
 
@@ -1588,6 +1608,7 @@ impl Vm {
         let max_depth = self.max_depth;
         let opt_enabled = self.opt_enabled;
         let jit_config = self.jit_config;
+        let shared_coverage = self.shared_coverage.clone();
         let extra_natives = self.extra_natives.clone();
         let globals_key = Arc::as_ptr(&globals) as usize;
         Arc::new(move |cb, args| {
@@ -1638,8 +1659,10 @@ impl Vm {
             vm.frames.clear();
             vm.reg_stack.clear();
             vm.stop = 0;
+            vm.attach_shared_coverage(shared_coverage.clone());
             let _inv_guard = crate::stdlib::eventloop::push_invoker(vm.make_invoker());
             let out = vm.run_function(fd, args).map_err(|e| e.to_diag().message);
+            vm.flush_coverage_to_shared();
             vm.frames.clear();
             vm.reg_stack.clear();
             let _ = TL_VM_CACHE.try_with(|c| {
@@ -1706,6 +1729,7 @@ impl Vm {
         if !self.defer_task_drain {
             crate::sched::join_tasks_at_exit();
         }
+        self.finalize_coverage();
         result
     }
 
@@ -1720,6 +1744,9 @@ impl Vm {
             }
         }
         validate_chunk(&script.chunk)?;
+        if let Some(c) = self.coverage.as_mut() {
+            c.instrument(&script.chunk);
+        }
         self.call_vfunc_frame(Arc::new(script), Vec::new(), FrameLabel::ModuleInit)
             .map_err(|e| e.to_diag())?;
         let _ = self.run().map_err(|e| e.to_diag())?;
@@ -2208,7 +2235,45 @@ impl Vm {
     /// Collect line coverage for the next run.
     pub fn enable_coverage(&mut self) {
         self.coverage = Some(coverage::Coverage::default());
+        self.shared_coverage = Some(Arc::new(Mutex::new(coverage::Coverage::default())));
+        self.jit_config.mode = jit::JitMode::Off;
         self.refresh_obs();
+    }
+
+    /// Attach a shared coverage collector to a child VM (spawned task,
+    /// event-loop callback, or imported module). Keeps per-instruction hits
+    /// lock-free in `self.coverage` and disables JIT so every line is recorded.
+    fn attach_shared_coverage(&mut self, shared: Option<Arc<Mutex<coverage::Coverage>>>) {
+        if let Some(s) = shared {
+            if self.coverage.is_none() {
+                self.coverage = Some(coverage::Coverage::default());
+            }
+            self.shared_coverage = Some(s);
+            self.jit_config.mode = jit::JitMode::Off;
+            self.refresh_obs();
+        }
+    }
+
+    /// Drain this VM's local coverage counts into the shared sink so sibling
+    /// threads / `join()` callers observe every executed line immediately.
+    fn flush_coverage_to_shared(&mut self) {
+        if let (Some(shared), Some(local)) = (self.shared_coverage.as_ref(), self.coverage.as_mut())
+        {
+            if let Ok(mut guard) = shared.lock() {
+                guard.merge(local);
+            }
+        }
+    }
+
+    /// Pull all child-VM coverage counts merged into the shared sink into this
+    /// root VM's local `Coverage` before reporting via `coverage()`.
+    fn finalize_coverage(&mut self) {
+        if let (Some(shared), Some(local)) = (self.shared_coverage.as_ref(), self.coverage.as_mut())
+        {
+            if let Ok(mut guard) = shared.lock() {
+                local.merge(&mut guard);
+            }
+        }
     }
 
     /// N2.1: recompute the observer bitmask from the three install fields.
@@ -5845,6 +5910,7 @@ impl Vm {
                     let max_depth = self.max_depth;
                     let opt_enabled = self.opt_enabled;
                     let jit_config = self.jit_config;
+                    let shared_coverage = self.shared_coverage.clone();
                     let extra_natives = self.extra_natives.clone();
                     let handle = self.sched.spawn_job(Box::new(move || {
                         let mut vm = Vm::with_shared(
@@ -5865,11 +5931,14 @@ impl Vm {
                         vm.opt_enabled = opt_enabled;
                         vm.jit_config = jit_config;
                         vm.extra_natives = extra_natives;
+                        vm.attach_shared_coverage(shared_coverage);
                         let _inv_guard = crate::stdlib::eventloop::push_invoker(vm.make_invoker());
                         // Carry the thrown value across the task boundary so
                         // `join`/`await` rethrow is structural: `catch` on the
                         // joining side rebinds the original value (audit A-9).
-                        match vm.run_function(fd, Vec::new()) {
+                        let run_res = vm.run_function(fd, Vec::new());
+                        vm.flush_coverage_to_shared();
+                        match run_res {
                             Ok(v) => crate::sched::TaskOutcome {
                                 result: Ok(v),
                                 thrown: None,
@@ -7061,6 +7130,7 @@ impl Vm {
                 mvm.max_depth = self.max_depth;
                 mvm.opt_enabled = self.opt_enabled;
                 mvm.jit_config = self.jit_config;
+                mvm.attach_shared_coverage(self.shared_coverage.clone());
                 // Seed the builtins into the module's own globals (see the
                 // source path's note).
                 mvm.install_stdlib();
@@ -7071,6 +7141,7 @@ impl Vm {
                     }
                 }
                 let out = mvm.run_module_from_func(func, public);
+                mvm.flush_coverage_to_shared();
                 match &out {
                     Ok(exports) => claim.complete(exports.clone()),
                     // The claim drops here: the path is released and any
@@ -7154,6 +7225,7 @@ impl Vm {
             mvm.max_depth = self.max_depth;
             mvm.opt_enabled = self.opt_enabled;
             mvm.jit_config = self.jit_config;
+            mvm.attach_shared_coverage(self.shared_coverage.clone());
             mvm.install_stdlib();
             {
                 let extra = self.extra_natives.lock().unwrap().clone();
@@ -7162,6 +7234,7 @@ impl Vm {
                 }
             }
             let out = mvm.run_module_from_func(func_arc, public);
+            mvm.flush_coverage_to_shared();
             match &out {
                 Ok(exports) => claim.complete(exports.clone()),
                 Err(_) => drop(claim),
@@ -7228,6 +7301,7 @@ impl Vm {
         mvm.max_depth = self.max_depth;
         mvm.opt_enabled = self.opt_enabled;
         mvm.jit_config = self.jit_config;
+        mvm.attach_shared_coverage(self.shared_coverage.clone());
         let budget_exhausted = self.budget.as_ref().is_some_and(|b| b.exhausted());
         let wall_exceeded = self.wall_clock.as_ref().is_some_and(|wc| wc.exceeded());
         let exports = mvm.run_module(&program).map_err(|d| VmError {
@@ -7237,6 +7311,7 @@ impl Vm {
             span: d.span.unwrap_or_else(|| self.cur_span()),
             trace: d.trace,
         });
+        mvm.flush_coverage_to_shared();
         let exports = match exports {
             // A module whose initialization exhausted the shared budget (or
             // the shared wall-clock deadline) must surface as fatal, not as
@@ -7270,6 +7345,9 @@ impl Vm {
                 span: self.cur_span(),
                 trace: Vec::new(),
             });
+        }
+        if let Some(c) = self.coverage.as_mut() {
+            c.instrument(&func.chunk);
         }
         self.call_vfunc_frame(func, Vec::new(), FrameLabel::ModuleInit)?;
         let _ = self.run()?;

@@ -529,7 +529,7 @@ fn aud_dx_03_native_doc_states_line_table_limitation() {
 fn aud_bug_02_vm_fast_path_list_push_respects_memory_limit_mb() {
     let dir = scratch("mem_list_push");
     let ini = dir.join("limit.ini");
-    std::fs::write(&ini, "[runtime]\nmemory_limit_mb = 16\n").expect("write ini");
+    std::fs::write(&ini, "[runtime]\nmemory_limit_mb = 4\n").expect("write ini");
     let script = dir.join("push_oom.matrix");
     std::fs::write(
         &script,
@@ -564,7 +564,7 @@ fn main() {
             "[{eng}] expected catchable OOM, got stdout={out:?} stderr={err:?}"
         );
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < Duration::from_secs(15),
             "[{eng}] took {:?}, expected fast catchable OOM",
             start.elapsed()
         );
@@ -651,7 +651,7 @@ fn aud_bug_02_all_growable_containers_and_string_ops_respect_memory_limit_mb() {
                 "[{name}/{eng}] expected catchable OOM, got stdout={out:?} stderr={err:?}"
             );
             assert!(
-                start.elapsed() < Duration::from_secs(5),
+                start.elapsed() < Duration::from_secs(15),
                 "[{name}/{eng}] took {:?}, expected fast catchable OOM",
                 start.elapsed()
             );

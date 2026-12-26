@@ -299,6 +299,8 @@ fn link_windows(obj_path, out_path, staticlib_path, opt) {
     } else {
         args.push("-opt:noref,noicf");
     }
+    // Zero PE COFF and Debug/Export TimeDateStamp for bit-reproducible builds (OBS-001).
+    args.push("-Brepro");
     args.push("-stack:4194304");
     // Static CRT (matching the staticlib's build — .cargo/config.toml)
     for l in ["libcmt.lib", "libvcruntime.lib", "libucrt.lib",
@@ -441,6 +443,7 @@ fn link_unix(obj_path, out_path, staticlib_path, triple, opt) {
             args.push("-lcrypto");
         }
         args.push("-Wl,--gc-sections");
+        args.push("-Wl,--build-id=sha1");
         if opt {
             args.push("-Wl,--strip-all");
         }

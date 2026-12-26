@@ -2200,3 +2200,87 @@ fn main() {
     );
     let _ = std::fs::remove_file(&exe_s);
 }
+
+/// OBS-001: two `spid3r build --release` invocations of the same source into
+/// separate directories with the same output basename must produce bit-identical
+/// executables (zeroed PE TimeDateStamp via `-Brepro` on Windows, deterministic
+/// SHA-1 ELF build ID via `-Wl,--build-id=sha1` on Linux).
+#[test]
+fn native_release_builds_are_bit_reproducible() {
+    if !native_available() {
+        eprintln!("skip: LLVM-C.dll not found");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("spid3r_nat_repro_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir1 = root.join("d1");
+    let dir2 = root.join("d2");
+    std::fs::create_dir_all(&dir1).expect("mkdir d1");
+    std::fs::create_dir_all(&dir2).expect("mkdir d2");
+
+    let src = root.join("repro_app.matrix");
+    std::fs::write(
+        &src,
+        "fn add(a: int, b: int) -> int { return a + b; }\nfn main() -> int { println(add(19, 23)); return 0; }\n",
+    )
+    .expect("write src");
+
+    let exe_name = if cfg!(windows) {
+        "repro_app.exe"
+    } else {
+        "repro_app"
+    };
+    let exe1 = dir1.join(exe_name);
+    let exe2 = dir2.join(exe_name);
+
+    out(&[
+        "build",
+        "--release",
+        src.to_str().unwrap(),
+        "-o",
+        exe1.to_str().unwrap(),
+    ])
+    .unwrap_or_else(|e| panic!("first release build failed:\n{}", e));
+    // Advance wall clock past 1 second so PE/COFF TimeDateStamp would differ without -Brepro.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    out(&[
+        "build",
+        "--release",
+        src.to_str().unwrap(),
+        "-o",
+        exe2.to_str().unwrap(),
+    ])
+    .unwrap_or_else(|e| panic!("second release build failed:\n{}", e));
+
+    let out1 = run_exe(exe1.to_str().unwrap()).expect("run exe1");
+    let out2 = run_exe(exe2.to_str().unwrap()).expect("run exe2");
+    assert_eq!(out1, "42\n");
+    assert_eq!(out2, "42\n");
+
+    let bytes1 = std::fs::read(&exe1).expect("read exe1");
+    let bytes2 = std::fs::read(&exe2).expect("read exe2");
+    assert_eq!(
+        bytes1.len(),
+        bytes2.len(),
+        "release build sizes differ: {} vs {}",
+        bytes1.len(),
+        bytes2.len()
+    );
+    if bytes1 != bytes2 {
+        let first_diff = bytes1
+            .iter()
+            .zip(bytes2.iter())
+            .position(|(a, b)| a != b)
+            .unwrap();
+        let diff_count = bytes1
+            .iter()
+            .zip(bytes2.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        panic!(
+            "release builds are not bit-reproducible: {} byte(s) differ (first diff at offset 0x{:08x}: 0x{:02x} vs 0x{:02x})",
+            diff_count, first_diff, bytes1[first_diff], bytes2[first_diff]
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -26,6 +26,8 @@ All notable user-visible and security-relevant changes to the Spid3r language to
   - Surfaced PostgreSQL wire v3 `ErrorResponse` `SQLSTATE` (`C`) codes (and `V` severity fallback) in `src/stdlib/postgres.rs`.
   - Enabled zero-extra-FD full-duplex `tcp_read_into` / `tcp_write_from` (plus `tcp_write`, `tcp_write_bytes`, `tcp_shutdown`, `tcp_close`) on plain TCP and UDS sockets via `Arc<TcpStream>` + `write_lock`.
   - Raised the P-5 Windows installer size ceiling (`tools/release/release_selfhost.sh`) from `60 MB` to `64 MB` for the v1.7.5 stdlib natives.
+  - Fixed VM `--coverage` (`BUG-001`) to merge line coverage across `spawn`ed tasks, event-loop callbacks, and dynamically imported modules (`src/vm/coverage.rs`, `src/vm/mod.rs`).
+  - Enabled bit-reproducible AOT builds (`OBS-001`) with `-Brepro` (Windows MSVC/`lld-link`) and `-Wl,--build-id=sha1` (Linux) in both Stage 0 (`src/native/link.rs`) and Stage 1 (`selfhost/link.matrix`) linkers.
 
 ## v1.7.4 (2026-12-25)
 

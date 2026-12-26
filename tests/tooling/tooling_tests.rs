@@ -282,3 +282,110 @@ fn main() {
     assert_eq!(run_tree(src, "tmpdir_tree").unwrap(), 0);
     assert_eq!(run_vm(src, "tmpdir_vm").unwrap(), 0);
 }
+
+#[test]
+fn coverage_records_lines_executed_in_spawned_tasks_and_nested_spawns() {
+    let dir = std::env::temp_dir().join(format!("spid3r_cov_spawn_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+
+    let wt = dir.join("wt.matrix");
+    let wm = dir.join("wm.matrix");
+    let top = dir.join("top.matrix");
+    let lcov = dir.join("spawn.info");
+
+    std::fs::write(
+        &wt,
+        r#"public fn only_in_thread(x: int) -> int {
+    let a = x + 1;
+    let b = a * 2;
+    let c = b - 3;
+    if c > 0 { return c; }
+    return 0;
+}
+"#,
+    )
+    .expect("write wt");
+    std::fs::write(
+        &wm,
+        r#"public fn only_on_main(x: int) -> int {
+    let a = x + 1;
+    let b = a * 2;
+    return b;
+}
+"#,
+    )
+    .expect("write wm");
+    std::fs::write(
+        &top,
+        r#"import "wt" as wt;
+import "wm" as wm;
+fn main() -> int {
+    let t = spawn fn() {
+        let r1 = wt.only_in_thread(5);
+        let inner = spawn fn() { return wt.only_in_thread(0); };
+        return r1 + inner.join();
+    };
+    let m = wm.only_on_main(3);
+    let r = t.join();
+    return m + r - 17;
+}
+"#,
+    )
+    .expect("write top");
+
+    let out = Command::new(bin())
+        .args([
+            "run",
+            "--engine",
+            "vm",
+            "--coverage",
+            "--coverage-out",
+            lcov.to_str().unwrap(),
+            top.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run with coverage");
+    assert!(
+        out.status.success(),
+        "spawn coverage run failed: status={:?}\nstdout={}\nstderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = String::from_utf8_lossy(&out.stderr);
+    let wt_line = report
+        .lines()
+        .find(|l| l.contains("wt.matrix"))
+        .unwrap_or_else(|| panic!("wt.matrix missing from coverage table:\n{}", report));
+    assert!(
+        wt_line.trim_start().starts_with("100.0%"),
+        "expected wt.matrix at 100.0% coverage, got '{}'\nfull report:\n{}",
+        wt_line,
+        report
+    );
+
+    let info = std::fs::read_to_string(&lcov).expect("lcov file");
+    let mut in_wt = false;
+    let mut wt_lf = 0usize;
+    let mut wt_lh = 0usize;
+    for line in info.lines() {
+        if let Some(sf) = line.strip_prefix("SF:") {
+            in_wt = sf.ends_with("wt.matrix");
+        } else if in_wt {
+            if let Some(n) = line.strip_prefix("LF:") {
+                wt_lf = n.parse().expect("LF");
+            } else if let Some(n) = line.strip_prefix("LH:") {
+                wt_lh = n.parse().expect("LH");
+            } else if line == "end_of_record" {
+                break;
+            }
+        }
+    }
+    assert!(
+        wt_lf > 0 && wt_lh == wt_lf,
+        "expected all wt.matrix lines hit in LCOV (LF={wt_lf}, LH={wt_lh}):\n{}",
+        info
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -41,6 +41,21 @@ impl Coverage {
             .or_insert(0) += 1;
     }
 
+    /// Merge another coverage collector (e.g., from a spawned task or imported
+    /// module VM) into `self`, draining `other` so repeated flushes never
+    /// double-count hits.
+    pub fn merge(&mut self, other: &mut Coverage) {
+        for (file, lines) in other.coverable.drain() {
+            self.coverable.entry(file).or_default().extend(lines);
+        }
+        for (file, line_hits) in other.hits.drain() {
+            let dst = self.hits.entry(file).or_default();
+            for (line, count) in line_hits {
+                *dst.entry(line).or_insert(0) += count;
+            }
+        }
+    }
+
     /// Walk a chunk (and the modules it embeds) and note every span line.
     pub fn instrument(&mut self, chunk: &Chunk) {
         self.instrument_at(chunk, 0);

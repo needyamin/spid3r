@@ -2379,6 +2379,8 @@ fn link_windows(
     } else {
         args.push("-opt:noref,noicf".to_string());
     }
+    // Zero PE COFF and Debug/Export TimeDateStamp for bit-reproducible builds (OBS-001).
+    args.push("-Brepro".to_string());
     // headroom above MAX_CALL_DEPTH frames (default 1MB is tight in debug
     // builds where every value lives in its own stack slot)
     args.push("-stack:4194304".to_string());
@@ -2721,12 +2723,14 @@ fn link_plain(
         } else {
             args.push("-Wl,--gc-sections".to_string());
             args.push("-Wl,--strip-all".to_string());
+            args.push("-Wl,--build-id=sha1".to_string());
         }
     } else {
         if cfg!(target_os = "macos") {
             args.push("-Wl,-dead_strip".to_string());
         } else if !cfg!(windows) {
             args.push("-Wl,--gc-sections".to_string());
+            args.push("-Wl,--build-id=sha1".to_string());
         }
     }
     if !extra.is_empty() {
