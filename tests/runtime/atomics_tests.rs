@@ -142,29 +142,32 @@ fn assert_three_engines(name: &str, src: &str, expected: &str) {
         );
     }
 
-    let exe = dir.join(if cfg!(windows) { "app.exe" } else { "app" });
-    let build = Command::new(bin())
-        .args(["build", file.to_str().unwrap(), "-o", exe.to_str().unwrap()])
-        .output()
-        .expect("build aot");
-    assert_eq!(
-        build.status.code(),
-        Some(0),
-        "[aot build] stderr: {}",
-        String::from_utf8_lossy(&build.stderr)
-    );
-    let run = Command::new(&exe).output().expect("run aot");
-    assert_eq!(
-        run.status.code(),
-        Some(0),
-        "[aot run] stderr: {}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
-        expected,
-        "[aot] stdout mismatch"
-    );
+    #[cfg(feature = "native")]
+    {
+        let exe = dir.join(if cfg!(windows) { "app.exe" } else { "app" });
+        let build = Command::new(bin())
+            .args(["build", file.to_str().unwrap(), "-o", exe.to_str().unwrap()])
+            .output()
+            .expect("build aot");
+        assert_eq!(
+            build.status.code(),
+            Some(0),
+            "[aot build] stderr: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = Command::new(&exe).output().expect("run aot");
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "[aot run] stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
+            expected,
+            "[aot] stdout mismatch"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

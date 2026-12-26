@@ -525,42 +525,45 @@ fn phase1_positional_io_truncate_fdatasync_dir_fsync_and_concurrent_workers() {
         );
     }
 
-    let exe = dir.join(if cfg!(windows) {
-        "p1_pio.exe"
-    } else {
-        "p1_pio"
-    });
-    let build = Command::new(bin())
-        .args([
-            "build",
-            script.to_str().unwrap(),
-            "-o",
-            exe.to_str().unwrap(),
-        ])
-        .current_dir(&dir)
-        .output()
-        .expect("build p1_pio");
-    assert_eq!(
-        build.status.code(),
-        Some(0),
-        "[aot build] stderr: {}",
-        String::from_utf8_lossy(&build.stderr)
-    );
-    let run = Command::new(&exe)
-        .current_dir(&dir)
-        .output()
-        .expect("run p1_pio");
-    assert_eq!(
-        run.status.code(),
-        Some(0),
-        "[aot run] stderr: {}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&run.stdout).trim(),
-        "PHASE1_PIO_OK",
-        "[aot] stdout mismatch"
-    );
+    #[cfg(feature = "native")]
+    {
+        let exe = dir.join(if cfg!(windows) {
+            "p1_pio.exe"
+        } else {
+            "p1_pio"
+        });
+        let build = Command::new(bin())
+            .args([
+                "build",
+                script.to_str().unwrap(),
+                "-o",
+                exe.to_str().unwrap(),
+            ])
+            .current_dir(&dir)
+            .output()
+            .expect("build p1_pio");
+        assert_eq!(
+            build.status.code(),
+            Some(0),
+            "[aot build] stderr: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = Command::new(&exe)
+            .current_dir(&dir)
+            .output()
+            .expect("run p1_pio");
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "[aot run] stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            "PHASE1_PIO_OK",
+            "[aot] stdout mismatch"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
