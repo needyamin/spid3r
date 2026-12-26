@@ -33,7 +33,7 @@ const BUILTIN_CONSTRUCTORS = [
 "list", "vec", "stack", "queue", "deque", "linked_list", "singly_linked_list",
 "doubly_linked_list", "map", "set", "tuple", "binary_tree", "bst", "heap",
 "priority_queue", "graph", "hash_table", "trie", "matrix", "matrix_from_list",
-"vector", "bytes", "ring_buffer", "bag", "ref", "weak_map", "fixed_array", "channel", "mutex", "atomic_int",
+"vector", "bytes", "ring_buffer", "bag", "ref", "weak_map", "fixed_array", "channel", "mutex", "rwlock", "atomic_int",
 "some", "none", "ok", "err",
 ];
 
@@ -48,9 +48,9 @@ const BUILTIN_FUNCTIONS_1 = [
 "pow", "min", "max", "clamp", "floor", "ceil", "round", "trunc", "sign", "exp",
 "ln", "log10", "log2", "sin", "cos", "tan", "asin", "acos", "atan", "is_nan",
 "is_inf", "atan2", "hypot", "float_or", "nan", "inf", "random_float",
-"random_normal", "sha256", "sha384", "sha512", "ed25519_keypair", "ed25519_sign",
-"ed25519_verify", "hmac_sha256", "hmac_sha512", "pbkdf2_sha256", "hkdf_sha256", "secure_compare", "random_bytes",
-"chr", "ord", "crc32", "adler32", "deflate", "inflate", "gzip_compress", "gunzip",
+"random_normal", "sha256", "sha256_bytes", "sha384", "sha512", "ed25519_keypair", "ed25519_sign",
+"ed25519_verify", "hmac_sha256", "hmac_sha256_bytes", "hmac_sha512", "pbkdf2_sha256", "hkdf_sha256", "hkdf_sha256_bytes", "secure_compare", "constant_time_eq", "aead_aes256_gcm_seal", "aead_aes256_gcm_open", "random_bytes",
+"chr", "ord", "crc32", "crc32c", "adler32", "deflate", "inflate", "gzip_compress", "gunzip",
 "zlib_compress", "unzlib", "zip_create", "zip_read", "zip_list", "msgpack_encode",
 "msgpack_decode", "cbor_encode", "cbor_decode", "pb_encode", "pb_decode", "fft",
 "ifft", "scrypt", "pg_close",
@@ -65,10 +65,10 @@ const BUILTIN_FUNCTIONS_1 = [
 ];
 
 const BUILTIN_FUNCTIONS_2 = [
-"tcp_listen", "tcp_listen_opts", "tcp_accept", "tcp_accept_timeout", "tls_listen", "tls_accept", "tls_connect", "tls_upgrade", "tls_peer_cert", "uds_listen", "uds_connect", "tcp_connect", "tcp_read", "tcp_read_bytes",
-"tcp_read_exact", "tcp_write_bytes", "tcp_write", "tcp_close", "tcp_shutdown", "tcp_set_nodelay", "tcp_local_addr",
-"tcp_peer_addr", "tcp_set_timeout", "tcp_poll", "dns_lookup", "after_ms", "every_ms", "timer_cancel", "timer_pending", "timer_check", "event_loop_run", "event_loop_stop", "on_readable", "on_writable", "on_timer", "event_loop_unwatch", "tcp_recv_to_file", "tcp_send_file",
-"yamring_open", "yamring_submit_poll", "yamring_submit_send_iobuf", "yamring_submit_recv_iobuf", "yamring_enter", "yamring_drain_cqe", "yamring_close",
+"tcp_listen", "tcp_listen_opts", "tcp_accept", "tcp_accept_timeout", "tls_listen", "tls_accept", "tls_accept_upgrade", "tls_connect", "tls_upgrade", "tls_peer_cert", "uds_listen", "uds_connect", "tcp_connect", "tcp_read", "tcp_read_bytes", "tcp_read_into",
+"tcp_read_exact", "tcp_write_bytes", "tcp_write", "tcp_write_from", "tcp_close", "tcp_shutdown", "tcp_set_nodelay", "tcp_local_addr",
+"tcp_peer_addr", "tcp_set_timeout", "tcp_poll", "poller_open", "poller_add", "poller_mod", "poller_del", "poller_wait", "poller_close", "dns_lookup", "after_ms", "every_ms", "timer_cancel", "timer_pending", "timer_check", "event_loop_run", "event_loop_stop", "on_readable", "on_writable", "on_timer", "event_loop_unwatch", "tcp_recv_to_file", "tcp_send_file",
+"yamring_open", "yamring_submit_poll", "yamring_submit_send_iobuf", "yamring_submit_recv_iobuf", "yamring_submit_pread_iobuf", "yamring_submit_pwrite_iobuf", "yamring_submit_fsync", "yamring_enter", "yamring_drain_cqe", "yamring_close",
 "ws_connect", "ws_accept", "ws_send", "ws_send_bytes", "ws_recv", "ws_close",
 "udp_bind", "udp_local_addr", "udp_send_to", "udp_recv_from", "udp_recv_bytes", "udp_join_multicast",
 "udp_leave_multicast", "udp_set_multicast_ttl", "udp_set_broadcast", "udp_set_timeout", "udp_close",
@@ -76,7 +76,7 @@ const BUILTIN_FUNCTIONS_2 = [
 "multipart_parse", "__multipart_parse", "multipart_build", "__multipart_build",
 "shutdown_requested", "request_shutdown", "reset_shutdown", "signal_requested", "url_decode",
 "url_encode", "read_bytes", "bytes_concat", "write_bytes", "save_npy", "load_npy",
-"file_open", "file_read", "file_read_line", "file_write", "file_seek", "file_tell", "file_flush", "file_fsync", "file_lock", "file_unlock", "file_close", "fs_watch", "fs_watch_poll", "fs_watch_close",
+"file_open", "file_read", "file_read_line", "file_write", "file_pread", "file_pwrite", "file_seek", "file_tell", "file_flush", "file_fsync", "file_fdatasync", "file_truncate", "dir_fsync", "file_lock", "file_unlock", "file_close", "fs_watch", "fs_watch_poll", "fs_watch_close",
 "read_csv", "parse_csv", "write_csv", "regex_match", "regex_find", "regex_find_all",
 "regex_replace", "regex_split", "regex_captures", "unix_time", "now_ms", "now_us", "now_ns", "elapsed_ms", "unix_ms", "datetime_parts",
 "datetime_from_parts", "format_datetime", "tz_names", "tz_info", "tz_parts",
@@ -117,14 +117,14 @@ const KNOWN_TYPES = [
 "queue", "deque", "linked_list", "singly_linked_list", "doubly_linked_list", "map",
 "set", "tuple", "binary_tree", "bst", "heap", "priority_queue", "graph",
 "hash_table", "trie", "matrix", "vector", "bytes", "ring_buffer", "bag", "ref", "weak_map", "fixed_array",
-"option", "result", "task", "channel", "mutex", "atomic_int", "any",
+"option", "result", "task", "channel", "mutex", "rwlock", "atomic_int", "any",
 ];
 
 const COLL_TYPES = [
 "list", "vec", "stack", "queue", "deque", "linked_list", "singly_linked_list",
 "doubly_linked_list", "map", "set", "tuple", "binary_tree", "bst", "heap",
 "priority_queue", "graph", "hash_table", "trie", "matrix", "vector", "bytes",
-"ring_buffer", "bag", "ref", "weak_map", "fixed_array", "option", "result", "task", "channel", "mutex",
+"ring_buffer", "bag", "ref", "weak_map", "fixed_array", "option", "result", "task", "channel", "mutex", "rwlock",
 "some", "none", "ok", "err",
 ];
 
@@ -149,7 +149,7 @@ fn builtin_return_type(name) {
     if name == "is_nan" or name == "is_inf" or name == "is_ok" or name == "is_err" {
         return ["Bool"];
     }
-    if name == "secure_compare" or name == "ed25519_verify" {
+    if name == "secure_compare" or name == "constant_time_eq" or name == "ed25519_verify" {
         return ["Bool"];
     }
     if name == "string" or name == "join" or name == "format" or name == "to_fixed"
@@ -169,7 +169,7 @@ fn builtin_return_type(name) {
     or name == "pbkdf2_sha256" or name == "ed25519_sign" {
         return ["Str"];
     }
-    if name == "crc32" or name == "adler32" {
+    if name == "crc32" or name == "crc32c" or name == "adler32" {
         return ["Int"];
     }
     if name == "scrypt" or name == "argon2" or name == "bcrypt_hash" {
@@ -202,15 +202,20 @@ fn builtin_return_type(name) {
     or name == "list_dir" or name == "file_delete" or name == "remove_file"
     or name == "dir_create" or name == "dir_remove" or name == "cwd"
     or name == "exe_path" or name == "chdir" or name == "env_set"
+    or name == "file_pread" or name == "file_pwrite" or name == "file_fdatasync" or name == "file_truncate" or name == "dir_fsync"
     or name == "fs_watch" or name == "fs_watch_poll" or name == "fs_watch_close"
     or name == "spawn_process" or name == "exec_capture" or name == "exec_shell" or name == "random_bytes"
     or name == "proc_spawn" or name == "proc_write" or name == "proc_close_stdin"
     or name == "proc_read" or name == "proc_read_err" or name == "proc_read_line"
     or name == "proc_try_wait" or name == "proc_wait" or name == "proc_kill"
     or name == "proc_pid" or name == "proc_close" or name == "proc_resize"
-    or name == "tcp_read_bytes" or name == "tcp_shutdown" or name == "tcp_set_nodelay"
+    or name == "tcp_read_bytes" or name == "tcp_read_into" or name == "tcp_write_from"
+    or name == "tls_accept_upgrade" or name == "poller_open" or name == "poller_add"
+    or name == "poller_mod" or name == "poller_del" or name == "poller_wait" or name == "poller_close"
+    or name == "tcp_shutdown" or name == "tcp_set_nodelay"
     or name == "udp_recv_bytes" or name == "udp_set_timeout" or name == "dns_lookup"
     or name == "tls_peer_cert" or name == "hkdf_sha256"
+    or name == "aead_aes256_gcm_seal" or name == "aead_aes256_gcm_open"
     or name == "read_csv" or name == "parse_csv"
     or name == "inflate" or name == "gunzip"
     or name == "unzlib" or name == "zip_list"
@@ -220,7 +225,8 @@ fn builtin_return_type(name) {
     or name == "gui_blob_put" or name == "gui_blob_delete" {
         return ["Coll", "result", null];
     }
-    if name == "deflate" or name == "gzip_compress" or name == "zlib_compress" {
+    if name == "deflate" or name == "gzip_compress" or name == "zlib_compress"
+    or name == "sha256_bytes" or name == "hmac_sha256_bytes" or name == "hkdf_sha256_bytes" {
         return ["Coll", "bytes", null];
     }
     if name == "env" {

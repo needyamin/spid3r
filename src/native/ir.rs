@@ -7113,12 +7113,14 @@ impl<'ctx> Ir<'ctx> {
                             _ => {}
                         }
                     } else if args.len() == 1
-                        && name == "get"
-                        && matches!(
-                            self.lookup(vname),
-                            Some(VarLoc::UListI64(_)) | Some(VarLoc::RowViewI64 { .. })
-                        )
-                        && self.is_int_expr(&args[0])
+                        && (((name == "read_i64_le" || name == "read_u32_le")
+                            && !self.local_classes.contains_key(vname))
+                            || (name == "get"
+                                && matches!(
+                                    self.lookup(vname),
+                                    Some(VarLoc::UListI64(_)) | Some(VarLoc::RowViewI64 { .. })
+                                )
+                                && self.is_int_expr(&args[0])))
                     {
                         return true;
                     }
@@ -13123,6 +13125,32 @@ impl<'ctx> Ir<'ctx> {
                             self.throw_guard();
                             return Ok(out);
                         }
+                        _ if args.len() == 1
+                            && (name == "read_i64_le" || name == "read_u32_le")
+                            && !self.local_classes.contains_key(vname) =>
+                        {
+                            let obj = self.compile_ident(vname)?;
+                            let off = if self.is_int_expr(&args[0]) {
+                                self.compile_expr_i64(&args[0])?
+                            } else {
+                                let ov = self.compile_expr(&args[0])?;
+                                self.call1p_to_i64("spid3r_to_i64", ov)
+                            };
+                            let sym = if name == "read_i64_le" {
+                                "spid3r_iobuf_read_i64_le"
+                            } else {
+                                "spid3r_iobuf_read_u32_le"
+                            };
+                            let f = self.tramp(
+                                sym,
+                                &[self.ptr_ty().into(), self.i64_ty().into()],
+                                Some(self.i64_ty().into()),
+                            );
+                            let out =
+                                call_int(self.emit_call(f, &[obj.into(), off.into()], "ib.rd"));
+                            self.throw_guard();
+                            return Ok(out);
+                        }
                         _ if name == "len"
                             && self.str_locals.as_ref().is_some_and(|s| s.contains(vname)) =>
                         {
@@ -16317,6 +16345,70 @@ impl<'ctx> Ir<'ctx> {
             } => {
                 self.self_field_cache = None;
                 // Fused `bytes.slice(start, end).to_string().unwrap()` fast path (`AOT-6`).
+                if (name == "read_i64_le" || name == "read_u32_le") && args.len() == 1 {
+                    let skip = matches!(&**object, Expr::Ident(vn, _) if self.local_classes.contains_key(vn));
+                    if !skip {
+                        let obj_v = self.compile_expr(object)?;
+                        let off_v = if self.is_int_expr(&args[0]) {
+                            self.compile_expr_i64(&args[0])?
+                        } else {
+                            let ov = self.compile_expr(&args[0])?;
+                            self.call1p_to_i64("spid3r_to_i64", ov)
+                        };
+                        let sym = if name == "read_i64_le" {
+                            "spid3r_iobuf_read_i64_le"
+                        } else {
+                            "spid3r_iobuf_read_u32_le"
+                        };
+                        let f = self.tramp(
+                            sym,
+                            &[self.ptr_ty().into(), self.i64_ty().into()],
+                            Some(self.i64_ty().into()),
+                        );
+                        let iv =
+                            call_int(self.emit_call(f, &[obj_v.into(), off_v.into()], "ib.rd"));
+                        self.throw_guard();
+                        return Ok(self.v_int_from_i64(iv));
+                    }
+                }
+                if (name == "write_i64_le" || name == "write_u32_le") && args.len() == 2 {
+                    let skip = matches!(&**object, Expr::Ident(vn, _) if self.local_classes.contains_key(vn));
+                    if !skip {
+                        let obj_v = self.compile_expr(object)?;
+                        let off_v = if self.is_int_expr(&args[0]) {
+                            self.compile_expr_i64(&args[0])?
+                        } else {
+                            let ov = self.compile_expr(&args[0])?;
+                            self.call1p_to_i64("spid3r_to_i64", ov)
+                        };
+                        let val_v = if self.is_int_expr(&args[1]) {
+                            self.compile_expr_i64(&args[1])?
+                        } else {
+                            let vv = self.compile_expr(&args[1])?;
+                            self.call1p_to_i64("spid3r_to_i64", vv)
+                        };
+                        let sym = if name == "write_i64_le" {
+                            "spid3r_iobuf_write_i64_le"
+                        } else {
+                            "spid3r_iobuf_write_u32_le"
+                        };
+                        let f = self.tramp(
+                            sym,
+                            &[
+                                self.ptr_ty().into(),
+                                self.i64_ty().into(),
+                                self.i64_ty().into(),
+                            ],
+                            Some(self.i8_ty().into()),
+                        );
+                        let call_r = self
+                            .builder
+                            .build_call(f, &[obj_v.into(), off_v.into(), val_v.into()], "ib.wr")
+                            .unwrap();
+                        self.throw_guard_i8_call(call_r);
+                        return Ok(self.v_null());
+                    }
+                }
                 if name == "unwrap" && args.is_empty() {
                     if let Expr::Method {
                         object: to_str_obj,
@@ -23280,6 +23372,7 @@ fn kernel_is_forbidden_builtin(name: &str) -> bool {
             | "fixed_array"
             | "channel"
             | "mutex"
+            | "rwlock"
             | "atomic_int"
             | "some"
             | "none"

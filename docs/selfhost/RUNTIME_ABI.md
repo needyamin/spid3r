@@ -278,6 +278,17 @@ Generated LLVM IR modules (`src/native/ir.rs` and `selfhost/codegen.matrix`) cal
 | `spid3r_reg_data` | `()` | MsgPack/CBOR/Protobuf serialization & FFT/multipart |
 | `spid3r_reg_info` | `()` | `spid3rinfo()` introspection |
 
+### 4.x Phase 3 Unboxed `IoBuf` / `ArenaSlice` / `Bytes` Fast Intrinsics (4)
+
+| Symbol | Signature | Purpose |
+|---|---|---|
+| `spid3r_iobuf_read_i64_le` | `(obj: *const ValueV2, off: i64) -> i64` | Unboxed LE `i64` read from `IoBuf`, `ArenaSlice`, or `Bytes` (fallback to `spid3r_method`) |
+| `spid3r_iobuf_read_u32_le` | `(obj: *const ValueV2, off: i64) -> i64` | Unboxed LE `u32` read from `IoBuf`, `ArenaSlice`, or `Bytes` (fallback to `spid3r_method`) |
+| `spid3r_iobuf_write_i64_le` | `(obj: *const ValueV2, off: i64, val: i64) -> i8` | Unboxed LE `i64` write into `IoBuf`, `ArenaSlice`, or `Bytes` (`1` on throw) |
+| `spid3r_iobuf_write_u32_le` | `(obj: *const ValueV2, off: i64, val: i64) -> i8` | Unboxed LE `u32` write into `IoBuf`, `ArenaSlice`, or `Bytes` (`1` on throw) |
+
+*Note (2026-12-26):* Current `spid3r_lang` exports **156** C-ABI symbols (**143** runtime trampolines + **13** `spid3r_reg_*` registrars) and **344** stdlib natives.
+
 ---
 
 ## 5. Stdlib Native Table (`src/stdlib/mod.rs::builtin_defs()`)

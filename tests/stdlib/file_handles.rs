@@ -346,3 +346,325 @@ fn main() {{
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase1_positional_io_truncate_fdatasync_dir_fsync_and_concurrent_workers() {
+    let dir = scratch_dir("phase1_pio");
+    let data_path = dir.join("pio.bin");
+    let file_path_str = data_path.to_str().unwrap().replace('\\', "/");
+    let dir_path_str = dir.to_str().unwrap().replace('\\', "/");
+
+    let src = format!(
+        r#"fn main() {{
+    let fpath = {file_path:?};
+    let dpath = {dir_path:?};
+
+    let h = file_open(fpath, "w+").unwrap();
+
+    // 1. file_pwrite & file_pread with IoBuf (verifying IoBuf.len() growth from 0)
+    let ib_w = iobuf(64);
+    ib_w.write_str("AA0123456789BB");
+    assert_eq(file_pwrite(h, 0, ib_w, 2, 10), ok(10));
+    assert_eq(file_pwrite(h, 16, "TAIL_XYZ", 5, 3), ok(3));
+    assert_eq(file_fdatasync(h), ok(true));
+
+    let ib_r = iobuf(32);
+    assert_eq(ib_r.len(), 0);
+    assert_eq(file_pread(h, 0, ib_r, 0, 10), ok(10));
+    assert_eq(ib_r.len(), 10);
+    assert_eq(ib_r.to_bytes().utf8(), "0123456789");
+
+    // 2. ArenaSlice positional write/read
+    let sl_w = ib_w.slice(2, 10);
+    assert_eq(file_pwrite(h, 32, sl_w), ok(10));
+    let sl_r = ib_r.slice(16, 10);
+    assert_eq(file_pread(h, 32, sl_r), ok(10));
+    assert_eq(sl_r.to_bytes().utf8(), "0123456789");
+
+    // 3. Bytes positional write/read
+    let b_src = bytes([65, 66, 67, 68, 69, 70]);
+    assert_eq(file_pwrite(h, 48, b_src, 1, 4), ok(4));
+    let b_dst = bytes(6);
+    assert_eq(file_pread(h, 48, b_dst, 1, 4), ok(4));
+    assert_eq(b_dst[0], 0);
+    assert_eq(b_dst[1], 66);
+    assert_eq(b_dst[4], 69);
+    assert_eq(b_dst[5], 0);
+
+    // 4. Zero-copy file_write from IoBuf & ArenaSlice with optional (off, len)
+    assert_eq(file_seek(h, 64, "start"), ok(64));
+    assert_eq(file_write(h, ib_w, 2, 5), ok(5));
+    assert_eq(file_write(h, sl_w, 5, 5), ok(5));
+    assert_eq(file_seek(h, 64, "start"), ok(64));
+    assert_eq(file_read(h, 10).unwrap().utf8(), "0123456789");
+
+    // Positional I/O leaves the sequential cursor untouched on Unix (`pread`/`pwrite`);
+    // on Windows, `FileExt::seek_read`/`seek_write` updates the OS handle cursor.
+    let tmp_cur = iobuf(8);
+    assert_eq(file_pread(h, 16, tmp_cur, 0, 3), ok(3));
+    assert_eq(tmp_cur.to_bytes().utf8(), "XYZ");
+    {cursor_assert}
+
+    // 5. file_truncate shrinks torn tail and pre-sizes cleanly
+    assert_eq(file_truncate(h, 10), ok(true));
+    assert_eq(file_pread(h, 0, ib_r, 0, 20), ok(10));
+    assert_eq(file_truncate(h, 128), ok(true));
+    assert_eq(file_fdatasync(h), ok(true));
+
+    // 6. dir_fsync checks
+    assert_eq(dir_fsync(dpath), ok(true));
+    assert(dir_fsync(fpath).is_err());
+    assert(dir_fsync("NUL").is_err());
+
+    // 7. Error handling: negative offsets, bad slice bounds, non-mutable Str, negative truncate
+    assert(file_pread(h, -1, b_dst).is_err());
+    assert(file_pwrite(h, -1, b_src).is_err());
+    assert(file_truncate(h, -5).is_err());
+    try {{ let _ = file_pread(h, 0, "immutable"); return 2; }} catch (e) {{}}
+    try {{ let _ = file_pread(h, 0, b_dst, 4, 10); return 3; }} catch (e) {{}}
+    try {{ let _ = file_pwrite(h, 0, b_src, 4, 10); return 4; }} catch (e) {{}}
+
+    // 8. Concurrent positional I/O: 4 spawn workers x 8 disjoint 16 KiB pages (512 KiB total)
+    let page_sz = 16384;
+    let pages_per_worker = 8;
+    let total_pages = 4 * pages_per_worker;
+    assert_eq(file_truncate(h, total_pages * page_sz), ok(true));
+
+    let make_worker = fn(wid: int) {{
+        return spawn fn() {{
+            let wbuf = iobuf(page_sz);
+            let rbuf = iobuf(page_sz);
+            let p = 0;
+            while p < pages_per_worker {{
+                let gpage = wid * pages_per_worker + p;
+                let off = gpage * page_sz;
+                let fill_b = (gpage * 37 + 13) & 255;
+                wbuf.fill(fill_b, 0, page_sz);
+                wbuf.write_u32_le(0, gpage);
+                wbuf.write_u32_le(4, fill_b);
+                let expected_crc = crc32c(wbuf, 0, page_sz - 4);
+                wbuf.write_u32_le(page_sz - 4, expected_crc);
+
+                assert_eq(file_pwrite(h, off, wbuf, 0, page_sz), ok(page_sz));
+                assert_eq(file_pread(h, off, rbuf, 0, page_sz), ok(page_sz));
+                assert_eq(rbuf.read_u32_le(0), gpage);
+                assert_eq(rbuf.read_u32_le(page_sz - 4), expected_crc);
+                assert_eq(crc32c(rbuf, 0, page_sz - 4), expected_crc);
+                p += 1;
+            }}
+            return wid + 1;
+        }};
+    }};
+
+    let t0 = make_worker(0);
+    let t1 = make_worker(1);
+    let t2 = make_worker(2);
+    let t3 = make_worker(3);
+    assert_eq(t0.join(), 1);
+    assert_eq(t1.join(), 2);
+    assert_eq(t2.join(), 3);
+    assert_eq(t3.join(), 4);
+
+    assert_eq(file_fdatasync(h), ok(true));
+    assert_eq(file_close(h), ok(true));
+
+    // Closed handle returns clean err
+    assert(file_pread(h, 0, b_dst).is_err());
+    assert(file_pwrite(h, 0, b_src).is_err());
+    assert(file_fdatasync(h).is_err());
+    assert(file_truncate(h, 0).is_err());
+
+    // Final cross-check of all 32 pages sequentially via file_pread
+    let hv = file_open(fpath, "r").unwrap();
+    let vbuf = iobuf(page_sz);
+    let gp = 0;
+    while gp < total_pages {{
+        assert_eq(file_pread(hv, gp * page_sz, vbuf, 0, page_sz), ok(page_sz));
+        assert_eq(vbuf.read_u32_le(0), gp);
+        let fill_b = (gp * 37 + 13) & 255;
+        assert_eq(vbuf.read_u32_le(4), fill_b);
+        assert_eq(crc32c(vbuf, 0, page_sz - 4), vbuf.read_u32_le(page_sz - 4));
+        gp += 1;
+    }}
+    assert_eq(file_close(hv), ok(true));
+
+    println("PHASE1_PIO_OK");
+    return 0;
+}}
+"#,
+        file_path = file_path_str,
+        dir_path = dir_path_str,
+        cursor_assert = if cfg!(unix) {
+            "assert_eq(file_tell(h), ok(74));"
+        } else {
+            "assert_eq(file_tell(h), ok(19));"
+        },
+    );
+
+    let script = dir.join("p1_pio.matrix");
+    std::fs::write(&script, src).expect("write p1_pio.matrix");
+
+    for engine in ["tree", "vm"] {
+        let out = Command::new(bin())
+            .args(["run", "--engine", engine, script.to_str().unwrap()])
+            .current_dir(&dir)
+            .output()
+            .expect("spawn spid3r");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "[{}] stderr: {}",
+            engine,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "PHASE1_PIO_OK",
+            "[{}] stdout mismatch",
+            engine
+        );
+    }
+
+    let exe = dir.join(if cfg!(windows) {
+        "p1_pio.exe"
+    } else {
+        "p1_pio"
+    });
+    let build = Command::new(bin())
+        .args([
+            "build",
+            script.to_str().unwrap(),
+            "-o",
+            exe.to_str().unwrap(),
+        ])
+        .current_dir(&dir)
+        .output()
+        .expect("build p1_pio");
+    assert_eq!(
+        build.status.code(),
+        Some(0),
+        "[aot build] stderr: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&exe)
+        .current_dir(&dir)
+        .output()
+        .expect("run p1_pio");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "[aot run] stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).trim(),
+        "PHASE1_PIO_OK",
+        "[aot] stdout mismatch"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase1_sandbox_and_basedir_deny_new_file_natives() {
+    let dir = scratch_dir("phase1_sec");
+    let allowed = dir.join("allowed");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&allowed).expect("mkdir allowed");
+    std::fs::create_dir_all(&outside).expect("mkdir outside");
+    let allowed_str = allowed.to_str().unwrap().replace('\\', "/");
+    let outside_str = outside.to_str().unwrap().replace('\\', "/");
+
+    let sandbox_src = format!(
+        r#"fn main() {{
+    let b = bytes(4);
+    try {{ let _ = file_pread(1, 0, b); return 1; }} catch (e) {{ println("denied_pread"); }}
+    try {{ let _ = file_pwrite(1, 0, b); return 2; }} catch (e) {{ println("denied_pwrite"); }}
+    try {{ let _ = file_fdatasync(1); return 3; }} catch (e) {{ println("denied_fdatasync"); }}
+    try {{ let _ = file_truncate(1, 0); return 4; }} catch (e) {{ println("denied_truncate"); }}
+    try {{ let _ = dir_fsync({allowed:?}); return 5; }} catch (e) {{ println("denied_dir_fsync"); }}
+    return 0;
+}}
+"#,
+        allowed = allowed_str
+    );
+    let expected_sandbox =
+        "denied_pread\ndenied_pwrite\ndenied_fdatasync\ndenied_truncate\ndenied_dir_fsync\n";
+
+    // 1. CLI --sandbox
+    let sb_script = dir.join("sb.matrix");
+    std::fs::write(&sb_script, &sandbox_src).expect("write sb.matrix");
+    let sb_out = Command::new(bin())
+        .args(["run", "--sandbox", sb_script.to_str().unwrap()])
+        .current_dir(&dir)
+        .output()
+        .expect("spawn sandbox");
+    assert_eq!(
+        sb_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&sb_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&sb_out.stdout).replace("\r\n", "\n"),
+        expected_sandbox
+    );
+
+    // 2. Embedded Engine::new().deny(Capability::FileSystem)
+    let engine = spid3r_lang::embed::Engine::new().deny(spid3r_lang::embed::Capability::FileSystem);
+    let embed_res = engine
+        .run("phase1_embed_sandbox", &sandbox_src)
+        .expect("embed run");
+    assert_eq!(embed_res.exit_code, 0);
+    assert_eq!(embed_res.output, expected_sandbox);
+
+    // 3. security.basedir allows dir_fsync inside basedir and refuses outside
+    let ini = format!("[security]\nbasedir = {}\n", allowed_str);
+    let ini_path = dir.join("spid3r.ini");
+    std::fs::write(&ini_path, ini).expect("write ini");
+
+    let basedir_src = format!(
+        r#"fn main() {{
+    assert_eq(dir_fsync({allowed:?}), ok(true));
+    try {{
+        let _ = dir_fsync({outside:?});
+        return 1;
+    }} catch (e) {{
+        assert(string(e).contains("outside basedir"));
+        println("dir_fsync_denied");
+    }}
+    try {{
+        let _ = file_open({outside_file:?}, "r");
+        return 2;
+    }} catch (e) {{
+        assert(string(e).contains("outside basedir"));
+        println("file_open_denied");
+    }}
+    return 0;
+}}
+"#,
+        allowed = allowed_str,
+        outside = outside_str,
+        outside_file = outside.join("x.bin").to_str().unwrap().replace('\\', "/"),
+    );
+    let bd_script = allowed.join("bd.matrix");
+    std::fs::write(&bd_script, basedir_src).expect("write bd.matrix");
+    let bd_out = Command::new(bin())
+        .args(["run", bd_script.to_str().unwrap()])
+        .env("SPID3R_INI", ini_path.to_str().unwrap())
+        .current_dir(&allowed)
+        .output()
+        .expect("spawn basedir");
+    assert_eq!(
+        bd_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&bd_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&bd_out.stdout).replace("\r\n", "\n"),
+        "dir_fsync_denied\nfile_open_denied\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -7,10 +7,10 @@
 
 <p align="center">
   <a href="https://github.com/needyamin/spid3r/actions/workflows/ci.yml"><img src="https://github.com/needyamin/spid3r/actions/workflows/ci.yml/badge.svg" alt="CI Status"></a>
-  <a href="https://github.com/needyamin/spid3r/releases"><img src="https://img.shields.io/badge/version-1.7.4-6f42c1" alt="Version"></a>
+  <a href="https://github.com/needyamin/spid3r/releases"><img src="https://img.shields.io/badge/version-1.7.5-6f42c1" alt="Version"></a>
   <a href="#architecture"><img src="https://img.shields.io/badge/backends-4-3366cc" alt="Four Backends"></a>
   <a href="#install"><img src="https://img.shields.io/badge/core%20deps-0-brightgreen" alt="Zero Core Dependencies"></a>
-  <a href="#highlights"><img src="https://img.shields.io/badge/stdlib-31%20modules%20%C2%B7%20320%20natives-brightgreen" alt="Standard Library"></a>
+  <a href="#highlights"><img src="https://img.shields.io/badge/stdlib-30%20modules%20%C2%B7%20344%20natives-brightgreen" alt="Standard Library"></a>
   <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-GPL--3.0%20%2B%20exception-blue" alt="License"></a>
 </p>
 
@@ -34,7 +34,7 @@
 | **1** | **One Frontend, Four Backends** | `tree` oracle · `vm` + Tier-1 LLVM 23 ORC v2 LLJIT · `native` AOT (`spid3r-self`) · `wasm32` |
 | **2** | **Safe by Default** | Bounds-checked containers, checked `int64`, null-safety (`T?`, `?.`), exhaustive `match`, **YamGC 3.0** |
 | **3** | **Expressive Syntax** | Main-less scripts, `html"..."` templates, generics, closures, `Iterator`, `defer`, `@derive` |
-| **4** | **Batteries Included** | `31` embedded modules · `320` natives (HTTP/WS/TLS, SQLite/Postgres/MySQL, JSON/TOML/YAML/XML, regex, crypto) |
+| **4** | **Batteries Included** | `30` embedded modules · `344` natives (HTTP/WS/TLS, SQLite/Postgres/MySQL, JSON/TOML/YAML/XML, regex, crypto) |
 | **5** | **Zero Core Dependencies** | `--no-default-features` builds cleanly with zero external crates |
 | **6** | **Self-Hosted & Verified** | Stage 1→2→3 bit-identical `spid3r-self` · `136`-program frozen corpus · `10/10` CI jobs · `8` fuzz targets |
 
@@ -122,10 +122,10 @@ Cold code starts instantly on Tier-0 with zero LLVM load. Hot functions (`16,000
 **Security & `spid3r.ini` Policy** — `49` keys / `13` sections (`21` Project · `13` TightenOnly · `15` HostOnly) · `-c` pin · `--no-project-ini`
 <p align="center"><img src="docs/diagrams/security.svg" alt="Spid3r trust boundary and spid3r.ini policy" width="880"></p>
 
-**Self-Hosting Bootstrap (`spid3r-self`)** — Stage 1→2→3 bit-identical · `152` C-ABI exports (`139` + `13` registrars) · `320` natives
+**Self-Hosting Bootstrap (`spid3r-self`)** — Stage 1→2→3 bit-identical · `156` C-ABI exports (`143` + `13` registrars) · `344` natives
 <p align="center"><img src="docs/selfhost/diagrams/bootstrap-stages.svg" alt="Spid3r self-hosting bootstrap stages" width="880"></p>
 
-**Trust Routes** — T0 stdlib (`31` modules / `320` natives) · T1 project · T2 packages · T5 AOT FFI
+**Trust Routes** — T0 stdlib (`30` modules / `344` natives) · T1 project · T2 packages · T5 AOT FFI
 <p align="center"><img src="docs/diagrams/ecosystem.svg" alt="Four routes by which third-party code reaches a Spid3r program" width="880"></p>
 
 **CI, Release & Fuzz Pipelines** — `10/10` CI jobs · multi-arch tarballs + NSIS/MSIX · `8` `cargo-fuzz` targets

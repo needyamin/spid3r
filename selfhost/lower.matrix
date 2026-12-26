@@ -2567,6 +2567,7 @@ fn lower_is_constructor(name) {
     or name == "fixed_array"
     or name == "channel"
     or name == "mutex"
+    or name == "rwlock"
     or name == "atomic_int"
     or name == "some"
     or name == "none"

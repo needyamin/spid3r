@@ -156,8 +156,8 @@ pub fn build_precompiled_bundle() -> Result<Vec<u8>, String> {
         let file_arc: std::sync::Arc<str> = std::sync::Arc::from(file.as_str());
         let prog = crate::parser::parse_file(src, file_arc)
             .map_err(|d| format!("parse {name}: {}", d.message))?;
-        // AOT-only modules with `extern fn` declarations (e.g. `yamos.matrix`)
-        // cannot be compiled to bytecode VM chunks; retain their embedded source.
+        // AOT-only modules with `extern fn` declarations cannot be compiled
+        // to bytecode VM chunks; retain their embedded source.
         if prog
             .stmts
             .iter()

@@ -17,7 +17,7 @@ pub use intern::{bytes_eq_short, intern_key, intern_key_from_thin, intern_key_wi
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::sched::{ChannelData, MutexData};
+use crate::sched::{ChannelData, MutexData, RwLockData};
 use crate::value::{deep_clone, new_ref, values_equal, Value};
 
 pub use seq::{
@@ -29,6 +29,9 @@ pub use seq::{
 pub use crate::value::{as_map_key, display_value, key_to_value, type_name, MapKey};
 
 // Re-exported so `value` can name the structs directly.
+pub(crate) use misc::{
+    copy_byte_slice, with_byte_slice, with_byte_slice_mut, with_two_byte_slices,
+};
 pub use misc::{
     BagData, FixedArrayData, GraphData, HashTableData, HeapData, MatrixData, PrioQueueData,
     RefBoxData, RingData, TrieData, VectorData, WeakMapData,
@@ -260,6 +263,14 @@ pub(crate) fn take_children_pooled(
                 }
             }
         }
+        Value::RwLockVal(a) => {
+            if let Ok(rw) = Arc::try_unwrap(a) {
+                let inner = rw.take_value();
+                if !crate::value::is_scalar(&inner) {
+                    out.push(inner);
+                }
+            }
+        }
         other => drop(other),
     }
 }
@@ -326,6 +337,7 @@ pub fn is_constructor(name: &str) -> bool {
             | "fixed_array"
             | "channel"
             | "mutex"
+            | "rwlock"
             | "atomic_int"
             | "some"
             | "none"
@@ -780,6 +792,19 @@ pub fn construct(name: &str, args: Vec<Value>) -> Result<Value, String> {
             Ok(Value::Channel(Arc::new(ChannelData::with_capacity(cap))))
         }
         "mutex" => Ok(Value::MutexVal(Arc::new(MutexData::new(one(name, &args)?)))),
+        "rwlock" => {
+            let init = match args.as_slice() {
+                [] => Value::Null,
+                [v] => v.clone(),
+                _ => {
+                    return Err(format!(
+                        "rwlock expects 0 or 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+            };
+            Ok(Value::RwLockVal(Arc::new(RwLockData::new(init))))
+        }
         "atomic_int" => {
             let init = match args.as_slice() {
                 [] => 0,
@@ -866,6 +891,8 @@ pub fn is_callback_method(name: &str) -> bool {
             | "sort_by_key"
             | "sorted_by_key"
             | "argsort"
+            | "with_read"
+            | "with_write"
             // option/result combinators: the VM has to route these through a
             // callback host as well, or they fail with "higher-order methods …
             // not supported in this context".
@@ -1370,12 +1397,36 @@ pub fn call_method_host(
         Value::Task(t) => task_method(t, name, &args),
         Value::Channel(c) => channel_method(c, name, args),
         Value::MutexVal(m) => mutex_method(host, m, name, &args),
+        Value::RwLockVal(rw) => rwlock_method(host, rw, name, &args),
         Value::AtomicInt(a) => atomic_int_method(a, name, &args),
         Value::Database(d) => match DATABASE_METHOD_HOOK.get() {
             Some(f) => f(d, name, &args),
             None => Err("database support not registered".to_string()),
         },
         Value::IoBuf(d) => {
+            if name == "copy_from" {
+                return misc::copy_into_iobuf(d, 0, None, true, "iobuf.copy_from", &args);
+            }
+            if name == "memcmp" {
+                const WHO: &str = "iobuf.memcmp";
+                want(WHO, &args, 4)?;
+                let len_i = want_int(&args[3], WHO)?;
+                if len_i < 0 {
+                    return Err(format!("{}: negative length {}", WHO, len_i));
+                }
+                crate::budget::charge_active_budget_bytes(len_i as usize)?;
+                let recv = Value::IoBuf(d.clone());
+                return misc::with_two_byte_slices(
+                    &recv,
+                    Some(&args[0]),
+                    Some(&args[3]),
+                    &args[1],
+                    Some(&args[2]),
+                    Some(&args[3]),
+                    WHO,
+                    |a, b| Ok(Value::Int(misc::slice_cmp_i64(a, b))),
+                );
+            }
             let mut g = d.inner.lock().unwrap();
             match name {
                 "len" => {
@@ -1413,6 +1464,209 @@ pub fn call_method_host(
                     if idx + 1 > g.len {
                         g.len = idx + 1;
                     }
+                    Ok(Value::Null)
+                }
+                "read_u16_be" | "read_u16_le" => {
+                    want(name, &args, 1)?;
+                    let s = misc::check_slab_span(&args[0], 2, g.len, &format!("iobuf.{}", name))?;
+                    let sl = &g.slab.as_slice()[s..s + 2];
+                    let raw = [sl[0], sl[1]];
+                    let val = if name.ends_with("_be") {
+                        u16::from_be_bytes(raw)
+                    } else {
+                        u16::from_le_bytes(raw)
+                    };
+                    Ok(Value::Int(val as i64))
+                }
+                "read_u32_be" | "read_u32_le" => {
+                    want(name, &args, 1)?;
+                    let s = misc::check_slab_span(&args[0], 4, g.len, &format!("iobuf.{}", name))?;
+                    let sl = &g.slab.as_slice()[s..s + 4];
+                    let raw = [sl[0], sl[1], sl[2], sl[3]];
+                    let val = if name.ends_with("_be") {
+                        u32::from_be_bytes(raw)
+                    } else {
+                        u32::from_le_bytes(raw)
+                    };
+                    Ok(Value::Int(val as i64))
+                }
+                "read_i32_be" | "read_i32_le" => {
+                    want(name, &args, 1)?;
+                    let s = misc::check_slab_span(&args[0], 4, g.len, &format!("iobuf.{}", name))?;
+                    let sl = &g.slab.as_slice()[s..s + 4];
+                    let raw = [sl[0], sl[1], sl[2], sl[3]];
+                    let val = if name.ends_with("_be") {
+                        i32::from_be_bytes(raw)
+                    } else {
+                        i32::from_le_bytes(raw)
+                    };
+                    Ok(Value::Int(val as i64))
+                }
+                "read_i64_be" | "read_i64_le" => {
+                    want(name, &args, 1)?;
+                    let s = misc::check_slab_span(&args[0], 8, g.len, &format!("iobuf.{}", name))?;
+                    let sl = &g.slab.as_slice()[s..s + 8];
+                    let raw = [sl[0], sl[1], sl[2], sl[3], sl[4], sl[5], sl[6], sl[7]];
+                    let val = if name.ends_with("_be") {
+                        i64::from_be_bytes(raw)
+                    } else {
+                        i64::from_le_bytes(raw)
+                    };
+                    Ok(Value::Int(val))
+                }
+                "read_u64_be" | "read_u64_le" => {
+                    want(name, &args, 1)?;
+                    let s = misc::check_slab_span(&args[0], 8, g.len, &format!("iobuf.{}", name))?;
+                    let sl = &g.slab.as_slice()[s..s + 8];
+                    let raw = [sl[0], sl[1], sl[2], sl[3], sl[4], sl[5], sl[6], sl[7]];
+                    let val = if name.ends_with("_be") {
+                        u64::from_be_bytes(raw)
+                    } else {
+                        u64::from_le_bytes(raw)
+                    };
+                    Ok(Value::Int(val as i64))
+                }
+                "read_f64_be" | "read_f64_le" => {
+                    want(name, &args, 1)?;
+                    let s = misc::check_slab_span(&args[0], 8, g.len, &format!("iobuf.{}", name))?;
+                    let sl = &g.slab.as_slice()[s..s + 8];
+                    let raw = [sl[0], sl[1], sl[2], sl[3], sl[4], sl[5], sl[6], sl[7]];
+                    let val = if name.ends_with("_be") {
+                        f64::from_be_bytes(raw)
+                    } else {
+                        f64::from_le_bytes(raw)
+                    };
+                    Ok(Value::Float(val))
+                }
+                "write_u16_be" | "write_u16_le" | "write_u32_be" | "write_u32_le"
+                | "write_i32_be" | "write_i32_le" | "write_i64_be" | "write_i64_le"
+                | "write_u64_be" | "write_u64_le" | "write_f64_be" | "write_f64_le" => {
+                    let who = format!("iobuf.{}", name);
+                    if args.len() != 1 && args.len() != 2 {
+                        return Err(format!(
+                            "{} expects 1 or 2 arguments, got {}",
+                            who,
+                            args.len()
+                        ));
+                    }
+                    let be = name.ends_with("_be");
+                    let width: usize = if name.contains("16") {
+                        2
+                    } else if name.contains("32") {
+                        4
+                    } else {
+                        8
+                    };
+                    let cap = g.slab.capacity();
+                    let pos = if args.len() == 1 {
+                        if g.len.checked_add(width).is_none_or(|e| e > cap) {
+                            return Err(format!(
+                                "{}: overflow ({} + {} > cap {})",
+                                who, g.len, width, cap
+                            ));
+                        }
+                        g.len
+                    } else {
+                        misc::check_slab_span(&args[0], width, cap, &who)?
+                    };
+                    let val_arg = if args.len() == 1 { &args[0] } else { &args[1] };
+                    let dst = &mut g.slab.as_mut_slice()[pos..pos + width];
+                    if name.starts_with("write_u16_") {
+                        let v = want_int(val_arg, &who)?;
+                        if !(0..=65535).contains(&v) {
+                            return Err(format!(
+                                "{}: value {} out of u16 range (0..=65535)",
+                                who, v
+                            ));
+                        }
+                        let b = if be {
+                            (v as u16).to_be_bytes()
+                        } else {
+                            (v as u16).to_le_bytes()
+                        };
+                        dst.copy_from_slice(&b);
+                    } else if name.starts_with("write_u32_") {
+                        let v = want_int(val_arg, &who)?;
+                        if !(0..=4_294_967_295).contains(&v) {
+                            return Err(format!(
+                                "{}: value {} out of u32 range (0..=4294967295)",
+                                who, v
+                            ));
+                        }
+                        let b = if be {
+                            (v as u32).to_be_bytes()
+                        } else {
+                            (v as u32).to_le_bytes()
+                        };
+                        dst.copy_from_slice(&b);
+                    } else if name.starts_with("write_i32_") {
+                        let v = want_int(val_arg, &who)?;
+                        if !(i32::MIN as i64..=i32::MAX as i64).contains(&v) {
+                            return Err(format!(
+                                "{}: value {} out of i32 range ({}..={})",
+                                who,
+                                v,
+                                i32::MIN,
+                                i32::MAX
+                            ));
+                        }
+                        let b = if be {
+                            (v as i32).to_be_bytes()
+                        } else {
+                            (v as i32).to_le_bytes()
+                        };
+                        dst.copy_from_slice(&b);
+                    } else if name.starts_with("write_i64_") {
+                        let v = want_int(val_arg, &who)?;
+                        let b = if be { v.to_be_bytes() } else { v.to_le_bytes() };
+                        dst.copy_from_slice(&b);
+                    } else if name.starts_with("write_u64_") {
+                        let v = want_int(val_arg, &who)?;
+                        let b = if be {
+                            (v as u64).to_be_bytes()
+                        } else {
+                            (v as u64).to_le_bytes()
+                        };
+                        dst.copy_from_slice(&b);
+                    } else {
+                        let v = misc::parse_f64_arg(val_arg, &who)?;
+                        let b = if be { v.to_be_bytes() } else { v.to_le_bytes() };
+                        dst.copy_from_slice(&b);
+                    }
+                    if pos + width > g.len {
+                        g.len = pos + width;
+                    }
+                    Ok(Value::Null)
+                }
+                "fill" => {
+                    let who = "iobuf.fill";
+                    if args.is_empty() || args.len() > 3 {
+                        return Err(format!(
+                            "{} expects 1 to 3 arguments, got {}",
+                            who,
+                            args.len()
+                        ));
+                    }
+                    let byte = misc::parse_iobuf_fill_byte(&args[0], who)?;
+                    let limit = if args.len() == 3 {
+                        g.slab.capacity()
+                    } else {
+                        g.len
+                    };
+                    let (off, len) = misc::resolve_fill_span(limit, &args, who)?;
+                    crate::budget::charge_active_budget_bytes(len)?;
+                    g.slab.as_mut_slice()[off..off + len].fill(byte);
+                    if off + len > g.len {
+                        g.len = off + len;
+                    }
+                    Ok(Value::Null)
+                }
+                "zeroize" => {
+                    want(name, &args, 0)?;
+                    g.slab.as_mut_slice().fill(0);
+                    g.len = 0;
+                    g.cursor = 0;
+                    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
                     Ok(Value::Null)
                 }
                 "write_str" | "append_str" => {
@@ -1590,6 +1844,219 @@ pub fn call_method_host(
                 Ok(Value::Bytes(super::new_acyclic_ref(
                     g.slab.as_slice()[d.offset..d.offset + d.len].to_vec(),
                 )))
+            }
+            "copy_from" => misc::copy_into_iobuf(
+                &d.buf,
+                d.offset,
+                Some(d.len),
+                false,
+                "arena_slice.copy_from",
+                &args,
+            ),
+            "memcmp" => {
+                const WHO: &str = "arena_slice.memcmp";
+                want(WHO, &args, 4)?;
+                let len_i = want_int(&args[3], WHO)?;
+                if len_i < 0 {
+                    return Err(format!("{}: negative length {}", WHO, len_i));
+                }
+                crate::budget::charge_active_budget_bytes(len_i as usize)?;
+                let recv = Value::ArenaSlice(d.clone());
+                misc::with_two_byte_slices(
+                    &recv,
+                    Some(&args[0]),
+                    Some(&args[3]),
+                    &args[1],
+                    Some(&args[2]),
+                    Some(&args[3]),
+                    WHO,
+                    |a, b| Ok(Value::Int(misc::slice_cmp_i64(a, b))),
+                )
+            }
+            "fill" => {
+                let who = "arena_slice.fill";
+                if args.is_empty() || args.len() > 3 {
+                    return Err(format!(
+                        "{} expects 1 to 3 arguments, got {}",
+                        who,
+                        args.len()
+                    ));
+                }
+                let byte = misc::parse_iobuf_fill_byte(&args[0], who)?;
+                let (off, len) = misc::resolve_fill_span(d.len, &args, who)?;
+                crate::budget::charge_active_budget_bytes(len)?;
+                let mut g = d.buf.inner.lock().unwrap();
+                let start = d.offset + off;
+                g.slab.as_mut_slice()[start..start + len].fill(byte);
+                Ok(Value::Null)
+            }
+            "zeroize" => {
+                want(name, &args, 0)?;
+                let mut g = d.buf.inner.lock().unwrap();
+                g.slab.as_mut_slice()[d.offset..d.offset + d.len].fill(0);
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                Ok(Value::Null)
+            }
+            "read_u16_be" | "read_u16_le" => {
+                want(name, &args, 1)?;
+                let s =
+                    misc::check_slab_span(&args[0], 2, d.len, &format!("arena_slice.{}", name))?;
+                let g = d.buf.inner.lock().unwrap();
+                let sl = &g.slab.as_slice()[d.offset + s..d.offset + s + 2];
+                let raw = [sl[0], sl[1]];
+                let val = if name.ends_with("_be") {
+                    u16::from_be_bytes(raw)
+                } else {
+                    u16::from_le_bytes(raw)
+                };
+                Ok(Value::Int(val as i64))
+            }
+            "read_u32_be" | "read_u32_le" => {
+                want(name, &args, 1)?;
+                let s =
+                    misc::check_slab_span(&args[0], 4, d.len, &format!("arena_slice.{}", name))?;
+                let g = d.buf.inner.lock().unwrap();
+                let sl = &g.slab.as_slice()[d.offset + s..d.offset + s + 4];
+                let raw = [sl[0], sl[1], sl[2], sl[3]];
+                let val = if name.ends_with("_be") {
+                    u32::from_be_bytes(raw)
+                } else {
+                    u32::from_le_bytes(raw)
+                };
+                Ok(Value::Int(val as i64))
+            }
+            "read_i32_be" | "read_i32_le" => {
+                want(name, &args, 1)?;
+                let s =
+                    misc::check_slab_span(&args[0], 4, d.len, &format!("arena_slice.{}", name))?;
+                let g = d.buf.inner.lock().unwrap();
+                let sl = &g.slab.as_slice()[d.offset + s..d.offset + s + 4];
+                let raw = [sl[0], sl[1], sl[2], sl[3]];
+                let val = if name.ends_with("_be") {
+                    i32::from_be_bytes(raw)
+                } else {
+                    i32::from_le_bytes(raw)
+                };
+                Ok(Value::Int(val as i64))
+            }
+            "read_i64_be" | "read_i64_le" => {
+                want(name, &args, 1)?;
+                let s =
+                    misc::check_slab_span(&args[0], 8, d.len, &format!("arena_slice.{}", name))?;
+                let g = d.buf.inner.lock().unwrap();
+                let sl = &g.slab.as_slice()[d.offset + s..d.offset + s + 8];
+                let raw = [sl[0], sl[1], sl[2], sl[3], sl[4], sl[5], sl[6], sl[7]];
+                let val = if name.ends_with("_be") {
+                    i64::from_be_bytes(raw)
+                } else {
+                    i64::from_le_bytes(raw)
+                };
+                Ok(Value::Int(val))
+            }
+            "read_u64_be" | "read_u64_le" => {
+                want(name, &args, 1)?;
+                let s =
+                    misc::check_slab_span(&args[0], 8, d.len, &format!("arena_slice.{}", name))?;
+                let g = d.buf.inner.lock().unwrap();
+                let sl = &g.slab.as_slice()[d.offset + s..d.offset + s + 8];
+                let raw = [sl[0], sl[1], sl[2], sl[3], sl[4], sl[5], sl[6], sl[7]];
+                let val = if name.ends_with("_be") {
+                    u64::from_be_bytes(raw)
+                } else {
+                    u64::from_le_bytes(raw)
+                };
+                Ok(Value::Int(val as i64))
+            }
+            "read_f64_be" | "read_f64_le" => {
+                want(name, &args, 1)?;
+                let s =
+                    misc::check_slab_span(&args[0], 8, d.len, &format!("arena_slice.{}", name))?;
+                let g = d.buf.inner.lock().unwrap();
+                let sl = &g.slab.as_slice()[d.offset + s..d.offset + s + 8];
+                let raw = [sl[0], sl[1], sl[2], sl[3], sl[4], sl[5], sl[6], sl[7]];
+                let val = if name.ends_with("_be") {
+                    f64::from_be_bytes(raw)
+                } else {
+                    f64::from_le_bytes(raw)
+                };
+                Ok(Value::Float(val))
+            }
+            "write_u16_be" | "write_u16_le" | "write_u32_be" | "write_u32_le" | "write_i32_be"
+            | "write_i32_le" | "write_i64_be" | "write_i64_le" | "write_u64_be"
+            | "write_u64_le" | "write_f64_be" | "write_f64_le" => {
+                let who = format!("arena_slice.{}", name);
+                want(&who, &args, 2)?;
+                let be = name.ends_with("_be");
+                let width: usize = if name.contains("16") {
+                    2
+                } else if name.contains("32") {
+                    4
+                } else {
+                    8
+                };
+                let pos = misc::check_slab_span(&args[0], width, d.len, &who)?;
+                let mut g = d.buf.inner.lock().unwrap();
+                let dst = &mut g.slab.as_mut_slice()[d.offset + pos..d.offset + pos + width];
+                if name.starts_with("write_u16_") {
+                    let v = want_int(&args[1], &who)?;
+                    if !(0..=65535).contains(&v) {
+                        return Err(format!("{}: value {} out of u16 range (0..=65535)", who, v));
+                    }
+                    let b = if be {
+                        (v as u16).to_be_bytes()
+                    } else {
+                        (v as u16).to_le_bytes()
+                    };
+                    dst.copy_from_slice(&b);
+                } else if name.starts_with("write_u32_") {
+                    let v = want_int(&args[1], &who)?;
+                    if !(0..=4_294_967_295).contains(&v) {
+                        return Err(format!(
+                            "{}: value {} out of u32 range (0..=4294967295)",
+                            who, v
+                        ));
+                    }
+                    let b = if be {
+                        (v as u32).to_be_bytes()
+                    } else {
+                        (v as u32).to_le_bytes()
+                    };
+                    dst.copy_from_slice(&b);
+                } else if name.starts_with("write_i32_") {
+                    let v = want_int(&args[1], &who)?;
+                    if !(i32::MIN as i64..=i32::MAX as i64).contains(&v) {
+                        return Err(format!(
+                            "{}: value {} out of i32 range ({}..={})",
+                            who,
+                            v,
+                            i32::MIN,
+                            i32::MAX
+                        ));
+                    }
+                    let b = if be {
+                        (v as i32).to_be_bytes()
+                    } else {
+                        (v as i32).to_le_bytes()
+                    };
+                    dst.copy_from_slice(&b);
+                } else if name.starts_with("write_i64_") {
+                    let v = want_int(&args[1], &who)?;
+                    let b = if be { v.to_be_bytes() } else { v.to_le_bytes() };
+                    dst.copy_from_slice(&b);
+                } else if name.starts_with("write_u64_") {
+                    let v = want_int(&args[1], &who)?;
+                    let b = if be {
+                        (v as u64).to_be_bytes()
+                    } else {
+                        (v as u64).to_le_bytes()
+                    };
+                    dst.copy_from_slice(&b);
+                } else {
+                    let v = misc::parse_f64_arg(&args[1], &who)?;
+                    let b = if be { v.to_be_bytes() } else { v.to_le_bytes() };
+                    dst.copy_from_slice(&b);
+                }
+                Ok(Value::Null)
             }
             _ => Err(format!("arena_slice has no method '{}'", name)),
         },
@@ -2668,6 +3135,83 @@ fn mutex_method(
     }
 }
 
+fn rwlock_callback_takes_zero_args(cb: &Value) -> bool {
+    match cb {
+        Value::Function(f) => !f.proto.is_variadic && f.proto.params.is_empty(),
+        Value::VFunc(f) => f.arity == 0,
+        Value::Cfn(c) => c.arity == 0,
+        _ => false,
+    }
+}
+
+fn rwlock_method(
+    host: &mut dyn CallbackHost,
+    rw: &Arc<RwLockData>,
+    name: &str,
+    args: &[Value],
+) -> Result<Value, String> {
+    match name {
+        "read_lock" => {
+            want(name, args, 0)?;
+            rw.read_lock()
+        }
+        "read_unlock" => {
+            want(name, args, 0)?;
+            rw.read_unlock()?;
+            Ok(Value::Null)
+        }
+        "write_lock" => {
+            want(name, args, 0)?;
+            rw.write_lock()
+        }
+        "write_unlock" => {
+            want(name, args, 0)?;
+            rw.write_unlock()?;
+            Ok(Value::Null)
+        }
+        "try_read_lock" => {
+            want(name, args, 0)?;
+            Ok(Value::Bool(rw.try_read_lock()))
+        }
+        "try_write_lock" => {
+            want(name, args, 0)?;
+            Ok(Value::Bool(rw.try_write_lock()))
+        }
+        "get" | "load" => {
+            want(name, args, 0)?;
+            rw.get()
+        }
+        "set" | "store" => {
+            want(name, args, 1)?;
+            rw.set(args[0].clone())?;
+            Ok(Value::Null)
+        }
+        "with_read" => {
+            want(name, args, 1)?;
+            let current = rw.read_lock()?;
+            let _guard = crate::sched::MutexGuardToken::new_rw_read(Arc::clone(rw));
+            let cb_args = if rwlock_callback_takes_zero_args(&args[0]) {
+                Vec::new()
+            } else {
+                vec![current]
+            };
+            host.call_callback(&args[0], cb_args)
+        }
+        "with_write" => {
+            want(name, args, 1)?;
+            let current = rw.write_lock()?;
+            let _guard = crate::sched::MutexGuardToken::new_rw_write(Arc::clone(rw));
+            let cb_args = if rwlock_callback_takes_zero_args(&args[0]) {
+                Vec::new()
+            } else {
+                vec![current]
+            };
+            host.call_callback(&args[0], cb_args)
+        }
+        _ => Err(unknown(name, "rwlock")),
+    }
+}
+
 fn atomic_int_method(
     a: &std::sync::atomic::AtomicI64,
     name: &str,
@@ -2707,6 +3251,16 @@ fn atomic_int_method(
             want(name, args, 1)?;
             let d = want_int(&args[0], "atomic_int.fetch_sub")?;
             Ok(Value::Int(a.fetch_sub(d, SeqCst)))
+        }
+        "fetch_or" => {
+            want(name, args, 1)?;
+            let d = want_int(&args[0], "atomic_int.fetch_or")?;
+            Ok(Value::Int(a.fetch_or(d, SeqCst)))
+        }
+        "fetch_and" => {
+            want(name, args, 1)?;
+            let d = want_int(&args[0], "atomic_int.fetch_and")?;
+            Ok(Value::Int(a.fetch_and(d, SeqCst)))
         }
         _ => Err(unknown(name, "atomic_int")),
     }

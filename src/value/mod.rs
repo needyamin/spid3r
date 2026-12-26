@@ -2185,7 +2185,7 @@ pub struct OffHeapSlab {
 }
 
 // SAFETY: `OffHeapSlab` uniquely owns its `mmap` region and is synchronized via
-// the enclosing `Mutex` inside `IoBufData`.
+// the enclosing `FastMutex` inside `IoBufData`.
 unsafe impl Send for OffHeapSlab {}
 // SAFETY: Shared access happens only through synchronized `&mut OffHeapSlab` or read guards.
 unsafe impl Sync for OffHeapSlab {}
@@ -2320,14 +2320,14 @@ pub struct IoBufInner {
 /// Off-heap Zero-GC byte buffer (`Value::IoBuf`, `P5-4`). Never registered with YamGC.
 #[derive(Debug)]
 pub struct IoBufData {
-    pub inner: Mutex<IoBufInner>,
+    pub inner: FastMutex<IoBufInner>,
 }
 
 impl IoBufData {
     pub fn with_capacity(cap: usize) -> Result<Self, String> {
         let slab = OffHeapSlab::with_capacity(cap)?;
         Ok(Self {
-            inner: Mutex::new(IoBufInner {
+            inner: FastMutex::new(IoBufInner {
                 slab,
                 len: 0,
                 cursor: 0,
@@ -2405,6 +2405,7 @@ pub enum Value {
     Task(Arc<crate::sched::TaskHandle>),
     Channel(Arc<crate::sched::ChannelData>),
     MutexVal(std::sync::Arc<crate::sched::MutexData>),
+    RwLockVal(std::sync::Arc<crate::sched::RwLockData>),
     AtomicInt(std::sync::Arc<std::sync::atomic::AtomicI64>),
     /// A handle to an open SQLite database (`db_open`). Methods
     /// (`query`/`run`/`exec`/`close`) route through the shared dispatcher;
@@ -2830,6 +2831,7 @@ fn ref_id(v: &Value) -> Option<u64> {
         Value::VInstance(r) => ref_id_of!(r),
         Value::CInstance(r) => ref_id_of!(r),
         Value::MutexVal(r) => ref_id_of!(r),
+        Value::RwLockVal(r) => ref_id_of!(r),
         Value::AtomicInt(r) => ref_id_of!(r),
         Value::Database(r) => ref_id_of!(r),
         Value::Function(f) => ref_id_of!(f),
@@ -3224,6 +3226,7 @@ fn values_equal_inner(a: &Value, b: &Value, seen: &mut collections::FxHashSet<(u
         (Task(x), Task(y)) => Arc::ptr_eq(x, y),
         (Channel(x), Channel(y)) => Arc::ptr_eq(x, y),
         (MutexVal(x), MutexVal(y)) => arc_id(x) == arc_id(y),
+        (RwLockVal(x), RwLockVal(y)) => arc_id(x) == arc_id(y),
         (AtomicInt(x), AtomicInt(y)) => arc_id(x) == arc_id(y),
         (Database(x), Database(y)) => arc_id(x) == arc_id(y),
         (Cfn(x), Cfn(y)) => arc_id(x) == arc_id(y),
@@ -3296,6 +3299,7 @@ pub fn type_name(v: &Value) -> &'static str {
         Value::Task(_) => "task",
         Value::Channel(_) => "channel",
         Value::MutexVal(_) => "mutex",
+        Value::RwLockVal(_) => "rwlock",
         Value::AtomicInt(_) => "atomic_int",
         Value::Database(_) => "database",
         Value::Cfn(_) => "function",
@@ -4057,6 +4061,7 @@ fn display_value_inner(
         Value::Task(t) => format!("<task {}>", t.id),
         Value::Channel(_) => "<channel>".to_string(),
         Value::MutexVal(_) => "<mutex>".to_string(),
+        Value::RwLockVal(_) => "<rwlock>".to_string(),
         Value::AtomicInt(a) => format!(
             "atomic_int({})",
             a.load(std::sync::atomic::Ordering::SeqCst)
@@ -4410,7 +4415,7 @@ fn deep_clone_inner(v: &Value, memo: &mut collections::FxHashMap<u64, Value>) ->
             let g = d.inner.lock().unwrap();
             let cap = g.slab.capacity();
             let nb = IoBufData::with_capacity(cap).unwrap_or_else(|_| IoBufData {
-                inner: Mutex::new(IoBufInner {
+                inner: FastMutex::new(IoBufInner {
                     slab: OffHeapSlab {
                         mmap_ptr: None,
                         mapped_len: 0,
@@ -4552,6 +4557,7 @@ fn deep_clone_inner(v: &Value, memo: &mut collections::FxHashMap<u64, Value>) ->
         | Value::Task(_)
         | Value::Channel(_)
         | Value::MutexVal(_)
+        | Value::RwLockVal(_)
         | Value::AtomicInt(_)
         | Value::Database(_) => v.clone(),
         Value::Option(o) => match o {

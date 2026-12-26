@@ -877,6 +877,7 @@ const BUILTIN_CONSTRUCTORS: &[&str] = &[
     "fixed_array",
     "channel",
     "mutex",
+    "rwlock",
     "atomic_int",
     "some",
     "none",
@@ -974,20 +975,27 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "random_float",
     "random_normal",
     "sha256",
+    "sha256_bytes",
     "sha384",
     "sha512",
     "ed25519_keypair",
     "ed25519_sign",
     "ed25519_verify",
     "hmac_sha256",
+    "hmac_sha256_bytes",
     "hmac_sha512",
     "pbkdf2_sha256",
     "hkdf_sha256",
+    "hkdf_sha256_bytes",
     "secure_compare",
+    "constant_time_eq",
+    "aead_aes256_gcm_seal",
+    "aead_aes256_gcm_open",
     "random_bytes",
     "chr",
     "ord",
     "crc32",
+    "crc32c",
     "adler32",
     "deflate",
     "inflate",
@@ -1065,6 +1073,7 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "tcp_accept_timeout",
     "tls_listen",
     "tls_accept",
+    "tls_accept_upgrade",
     "tls_connect",
     "tls_upgrade",
     "tls_peer_cert",
@@ -1073,9 +1082,11 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "tcp_connect",
     "tcp_read",
     "tcp_read_bytes",
+    "tcp_read_into",
     "tcp_read_exact",
     "tcp_write_bytes",
     "tcp_write",
+    "tcp_write_from",
     "tcp_close",
     "tcp_shutdown",
     "tcp_set_nodelay",
@@ -1083,6 +1094,12 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "tcp_peer_addr",
     "tcp_set_timeout",
     "tcp_poll",
+    "poller_open",
+    "poller_add",
+    "poller_mod",
+    "poller_del",
+    "poller_wait",
+    "poller_close",
     "dns_lookup",
     "after_ms",
     "every_ms",
@@ -1101,6 +1118,9 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "yamring_submit_poll",
     "yamring_submit_send_iobuf",
     "yamring_submit_recv_iobuf",
+    "yamring_submit_pread_iobuf",
+    "yamring_submit_pwrite_iobuf",
+    "yamring_submit_fsync",
     "yamring_enter",
     "yamring_drain_cqe",
     "yamring_close",
@@ -1150,10 +1170,15 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "file_read",
     "file_read_line",
     "file_write",
+    "file_pread",
+    "file_pwrite",
     "file_seek",
     "file_tell",
     "file_flush",
     "file_fsync",
+    "file_fdatasync",
+    "file_truncate",
+    "dir_fsync",
     "file_lock",
     "file_unlock",
     "file_close",
@@ -1276,14 +1301,14 @@ fn builtin_return_type(name: &str) -> Option<Ty> {
         | "atan2" | "hypot" | "float_or" | "nan" | "inf" | "random_float" | "random_normal"
         | "bits_float" | "bits_float32" => Ty::Float,
         "is_nan" | "is_inf" | "is_ok" | "is_err" => Ty::Bool,
-        "secure_compare" | "ed25519_verify" => Ty::Bool,
+        "secure_compare" | "constant_time_eq" | "ed25519_verify" => Ty::Bool,
         "string" | "join" | "format" | "to_fixed" | "to_sci" | "json_write" | "json_stringify"
         | "log_escape" | "ansi_strip" | "os_name" | "os_arch" | "os_hostname" => Ty::Str,
         "range" => Ty::Coll("list".to_string(), Some(Box::new(Ty::Int))),
         "bit_and" | "bit_or" | "bit_xor" | "shl" | "shr" => Ty::Int,
         "sha256" | "sha384" | "sha512" | "hmac_sha256" | "hmac_sha512" | "pbkdf2_sha256"
         | "ed25519_sign" => Ty::Str,
-        "crc32" | "adler32" => Ty::Int,
+        "crc32" | "crc32c" | "adler32" => Ty::Int,
         "scrypt" => Ty::Str,
         "argon2" => Ty::Str,
         "bcrypt_hash" => Ty::Str,
@@ -1295,20 +1320,86 @@ fn builtin_return_type(name: &str) -> Option<Ty> {
         "type_of" => Ty::Str,
         "is_failure" => Ty::Bool,
         // LB-04 / LB-09: operational I/O, process, and codec builtins return Result.
-        "read_file" | "write_file" | "write_file_atomic" | "read_bytes" | "write_bytes"
-        | "rename" | "copy_file" | "file_size" | "file_mtime" | "fs_stat" | "list_dir"
-        | "file_delete" | "remove_file" | "dir_create" | "dir_remove" | "cwd" | "exe_path"
-        | "fs_watch" | "fs_watch_poll" | "fs_watch_close" | "chdir" | "env_set"
-        | "spawn_process" | "exec_capture" | "exec_shell" | "proc_spawn" | "proc_write"
-        | "proc_close_stdin" | "proc_read" | "proc_read_err" | "proc_read_line"
-        | "proc_try_wait" | "proc_wait" | "proc_kill" | "proc_pid" | "proc_close"
-        | "proc_resize" | "tcp_read_bytes" | "tcp_shutdown" | "tcp_set_nodelay"
-        | "udp_recv_bytes" | "udp_set_timeout" | "dns_lookup" | "tls_peer_cert" | "hkdf_sha256"
-        | "random_bytes" | "read_csv" | "parse_csv" | "inflate" | "gunzip" | "unzlib"
-        | "zip_list" | "zip_read" | "msgpack_decode" | "cbor_decode" | "pb_decode"
-        | "png_decode" | "wav_decode" | "tz_info" | "jwt_verify" | "gui_blob_put"
+        "read_file"
+        | "write_file"
+        | "write_file_atomic"
+        | "read_bytes"
+        | "write_bytes"
+        | "rename"
+        | "copy_file"
+        | "file_size"
+        | "file_mtime"
+        | "fs_stat"
+        | "list_dir"
+        | "file_delete"
+        | "remove_file"
+        | "dir_create"
+        | "dir_remove"
+        | "cwd"
+        | "exe_path"
+        | "fs_watch"
+        | "fs_watch_poll"
+        | "fs_watch_close"
+        | "file_pread"
+        | "file_pwrite"
+        | "file_fdatasync"
+        | "file_truncate"
+        | "dir_fsync"
+        | "chdir"
+        | "env_set"
+        | "spawn_process"
+        | "exec_capture"
+        | "exec_shell"
+        | "proc_spawn"
+        | "proc_write"
+        | "proc_close_stdin"
+        | "proc_read"
+        | "proc_read_err"
+        | "proc_read_line"
+        | "proc_try_wait"
+        | "proc_wait"
+        | "proc_kill"
+        | "proc_pid"
+        | "proc_close"
+        | "proc_resize"
+        | "tcp_read_bytes"
+        | "tcp_read_into"
+        | "tcp_write_from"
+        | "tls_accept_upgrade"
+        | "poller_open"
+        | "poller_add"
+        | "poller_mod"
+        | "poller_del"
+        | "poller_wait"
+        | "poller_close"
+        | "tcp_shutdown"
+        | "tcp_set_nodelay"
+        | "udp_recv_bytes"
+        | "udp_set_timeout"
+        | "dns_lookup"
+        | "tls_peer_cert"
+        | "hkdf_sha256"
+        | "aead_aes256_gcm_seal"
+        | "aead_aes256_gcm_open"
+        | "random_bytes"
+        | "read_csv"
+        | "parse_csv"
+        | "inflate"
+        | "gunzip"
+        | "unzlib"
+        | "zip_list"
+        | "zip_read"
+        | "msgpack_decode"
+        | "cbor_decode"
+        | "pb_decode"
+        | "png_decode"
+        | "wav_decode"
+        | "tz_info"
+        | "jwt_verify"
+        | "gui_blob_put"
         | "gui_blob_delete" => Ty::Coll("result".to_string(), None),
-        "deflate" | "gzip_compress" | "zlib_compress" => Ty::Coll("bytes".to_string(), None),
+        "deflate" | "gzip_compress" | "zlib_compress" | "sha256_bytes" | "hmac_sha256_bytes"
+        | "hkdf_sha256_bytes" => Ty::Coll("bytes".to_string(), None),
         // Lookup builtins with an absent outcome return Option.
         "env" => Ty::Coll("option".to_string(), None),
         _ => return None,
@@ -5256,8 +5347,8 @@ impl Checker {
             | "doubly_linked_list" | "map" | "set" | "binary_tree" | "bst" | "heap"
             | "priority_queue" | "graph" | "hash_table" | "trie" | "matrix" | "vector"
             | "bytes" | "ring_buffer" | "bag" | "ref" | "weak_map" | "fixed_array" | "option"
-            | "result" | "task" | "channel" | "mutex" | "atomic_int" | "some" | "none" | "ok"
-            | "err" => {
+            | "result" | "task" | "channel" | "mutex" | "rwlock" | "atomic_int" | "some"
+            | "none" | "ok" | "err" => {
                 let elem = t
                     .args
                     .first()
@@ -6490,6 +6581,7 @@ impl Checker {
             "task",
             "channel",
             "mutex",
+            "rwlock",
             "atomic_int",
             "any",
         ];
@@ -9376,7 +9468,7 @@ public fn add(a, b) {
 
         let strict_ok = r#"
 @strict
-public const VERSION: string = "1.7.4";
+public const VERSION: string = "1.7.5";
 public class Box {
     public let val: int;
     public fn new(v: int) { self.val = v; }

@@ -598,7 +598,9 @@ basedir_guard!(g_db_open, super::db::n_db_open, [0]);
 basedir_guard!(g_tcp_recv_to_file, super::net::n_tcp_recv_to_file, [1]);
 basedir_guard!(g_tcp_send_file, super::net::n_tcp_send_file, [1]);
 basedir_guard!(g_tls_listen, super::net::n_tls_listen, [0]);
+basedir_guard!(g_tls_accept_upgrade, super::net::n_tls_accept_upgrade, [1]);
 basedir_guard!(g_file_open, super::file::n_file_open, [0]);
+basedir_guard!(g_dir_fsync, super::file::n_dir_fsync, [0]);
 basedir_guard!(g_fs_watch, super::file::n_fs_watch, [0]);
 basedir_guard!(g_uds_listen, super::net::n_uds_listen, [0]);
 basedir_guard!(g_uds_connect, super::net::n_uds_connect, [0]);
@@ -723,6 +725,7 @@ pub fn guarded_fs(name: &str) -> Option<crate::vm::NativeImpl> {
         "read_bytes" => Some(g_read_bytes),
         "write_bytes" => Some(g_write_bytes),
         "file_open" => Some(g_file_open),
+        "dir_fsync" => Some(g_dir_fsync),
         "fs_watch" => Some(g_fs_watch),
         "proc_spawn" => Some(g_proc_spawn),
         "spawn_process" => Some(g_spawn_process),
@@ -759,6 +762,7 @@ pub fn guarded_net(name: &str) -> Option<crate::vm::NativeImpl> {
         "tcp_recv_to_file" => Some(g_tcp_recv_to_file),
         "tcp_send_file" => Some(g_tcp_send_file),
         "tls_listen" => Some(g_tls_listen),
+        "tls_accept_upgrade" => Some(g_tls_accept_upgrade),
         "uds_listen" => Some(g_uds_listen),
         "uds_connect" => Some(g_uds_connect),
         "http_fetch" => Some(g_http_fetch),
@@ -988,13 +992,20 @@ mod tests {
             "file_read",
             "file_read_line",
             "file_write",
+            "file_pread",
+            "file_pwrite",
             "file_seek",
             "file_tell",
             "file_flush",
             "file_fsync",
+            "file_fdatasync",
+            "file_truncate",
             "file_lock",
             "file_unlock",
             "file_close",
+            "yamring_submit_pread_iobuf",
+            "yamring_submit_pwrite_iobuf",
+            "yamring_submit_fsync",
             "fs_watch_poll",
             "fs_watch_close",
         ];
@@ -1048,6 +1059,7 @@ mod tests {
             "tcp_recv_to_file",
             "tcp_send_file",
             "tls_listen",
+            "tls_accept_upgrade",
             "uds_listen",
             "uds_connect",
             "http_fetch",
@@ -1084,6 +1096,7 @@ mod tests {
             "read_csv",
             "write_csv",
             "file_open",
+            "dir_fsync",
             "fs_watch",
             "proc_spawn",
             "spawn_process",
@@ -1095,6 +1108,7 @@ mod tests {
             "tcp_recv_to_file",
             "tcp_send_file",
             "tls_listen",
+            "tls_accept_upgrade",
             "uds_listen",
             "uds_connect",
             "http_fetch",

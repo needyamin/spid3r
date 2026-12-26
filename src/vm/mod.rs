@@ -4777,6 +4777,119 @@ impl Vm {
                                     continue;
                                 }
                             }
+                            Value::RwLockVal(rw) => {
+                                let rw = rw.clone();
+                                let mname = name.as_ref();
+                                if mname == "read_lock" && argc == 0 {
+                                    match rw.read_lock() {
+                                        Ok(v) => {
+                                            self.frames[nf].guards.push(
+                                                crate::sched::MutexGuardToken::new_rw_read(
+                                                    rw.clone(),
+                                                ),
+                                            );
+                                            self.reg_stack[self.frames[nf].slot_base + recv_idx] =
+                                                v;
+                                            continue;
+                                        }
+                                        Err(msg) => {
+                                            self.fail_native(msg);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if mname == "try_read_lock" && argc == 0 {
+                                    let ok = rw.try_read_lock();
+                                    if ok {
+                                        self.frames[nf].guards.push(
+                                            crate::sched::MutexGuardToken::new_rw_read(rw.clone()),
+                                        );
+                                    }
+                                    self.reg_stack[self.frames[nf].slot_base + recv_idx] =
+                                        Value::Bool(ok);
+                                    continue;
+                                }
+                                if mname == "read_unlock" && argc == 0 {
+                                    match rw.read_unlock() {
+                                        Ok(()) => {
+                                            for g in self.frames[nf].guards.iter_mut().rev() {
+                                                if let Some(held) = g.rw_read() {
+                                                    if std::sync::Arc::ptr_eq(held, &rw) {
+                                                        g.disarm();
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            self.reg_stack[self.frames[nf].slot_base + recv_idx] =
+                                                Value::Null;
+                                            continue;
+                                        }
+                                        Err(msg) => {
+                                            self.fail_native(msg);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if mname == "write_lock" && argc == 0 {
+                                    match rw.write_lock() {
+                                        Ok(v) => {
+                                            self.frames[nf].guards.push(
+                                                crate::sched::MutexGuardToken::new_rw_write(
+                                                    rw.clone(),
+                                                ),
+                                            );
+                                            self.reg_stack[self.frames[nf].slot_base + recv_idx] =
+                                                v;
+                                            continue;
+                                        }
+                                        Err(msg) => {
+                                            self.fail_native(msg);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if mname == "try_write_lock" && argc == 0 {
+                                    let ok = rw.try_write_lock();
+                                    if ok {
+                                        self.frames[nf].guards.push(
+                                            crate::sched::MutexGuardToken::new_rw_write(rw.clone()),
+                                        );
+                                    }
+                                    self.reg_stack[self.frames[nf].slot_base + recv_idx] =
+                                        Value::Bool(ok);
+                                    continue;
+                                }
+                                if mname == "write_unlock" && argc == 0 {
+                                    match rw.write_unlock() {
+                                        Ok(()) => {
+                                            for g in self.frames[nf].guards.iter_mut().rev() {
+                                                if let Some(held) = g.rw_write() {
+                                                    if std::sync::Arc::ptr_eq(held, &rw) {
+                                                        g.disarm();
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            self.reg_stack[self.frames[nf].slot_base + recv_idx] =
+                                                Value::Null;
+                                            continue;
+                                        }
+                                        Err(msg) => {
+                                            self.fail_native(msg);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if (mname == "with_read" || mname == "with_write") && argc == 1 {
+                                    let args = self.pop_n(argc);
+                                    let obj = self.pop_top();
+                                    match self.host_callback_method(&obj, &name, args) {
+                                        Ok(v) => self.reg_stack.push(v),
+                                        Err(e) => self.error = Some(e),
+                                    }
+                                    continue;
+                                }
+                            }
                             Value::Map(m) => {
                                 let mname = name.as_ref();
                                 // VM-3: Single-lock map method dispatch using

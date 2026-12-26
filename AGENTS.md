@@ -1,6 +1,6 @@
 # Spid3r — Strict Agent Rules & Language Scope Constitution
 
-Project: **Spid3r**, a general-purpose programming language (`.matrix` sources) with a Rust Stage-0 implementation (v1.7.4, LLVM 23.1.0 AOT backend) and a self-hosted compiler (`selfhost/`, `spid3r-self`).
+Project: **Spid3r**, a general-purpose programming language (`.matrix` sources) with a Rust Stage-0 implementation (v1.7.5, LLVM 23.1.0 AOT backend) and a self-hosted compiler (`selfhost/`, `spid3r-self`).
 Architecture decisions: `docs/selfhost/SELFHOST.md` (SH-1…SH-8). Removed non-language subsystems: `removed.txt`.
 
 ---
@@ -14,8 +14,8 @@ Spid3r follows the **core programming language model of PHP, Python, and Java**:
 | Category | Allowed in Core (PHP / Python / Java standard) |
 | :--- | :--- |
 | **Language & Compilers** | Lexer, parser, AST, type checker/semantic pass, generics & monomorphization, lowering, bytecode compiler, VM (Tier-0 decoded interpreter + optional Tier-1 LLVM 23 ORC v2 LLJIT), tree-walk oracle, LLVM AOT backend, WebAssembly (`wasm32`) target, self-hosted compiler (`selfhost/`). |
-| **Runtime & Memory** | Deterministic RC + cycle GC, concurrency (`spawn`, channels, mutex), C FFI (`extern fn`), structured errors (`try`/`catch`, `Result`, `Option`), local `spid3r.ini` configuration & capability filters (`--sandbox`, `Engine::deny`). |
-| **Standard Library (`stdlib/`, `src/stdlib/`)** | Core data structures, math, strings, Unicode, datetime/IANA tz, regex, filesystem/paths, OS/process/env, TCP/UDP/HTTP/WebSocket/TLS networking, JSON/CSV/TOML/YAML/XML/MsgPack/CBOR/Protobuf/compression, SQLite/PostgreSQL/MySQL drivers, SMTP/FTP, testing (`assert`, `mock`, `testkit`), and standard hashing (`sha256`, `sha512`, `hmac`, `pbkdf2`, `argon2`, `bcrypt`, `ed25519`). |
+| **Runtime & Memory** | Deterministic RC + cycle GC, concurrency (`spawn`, channels, mutex, `rwlock`, atomics), zero-GC `IoBuf`/`ArenaSlice`, C FFI (`extern fn`), structured errors (`try`/`catch`, `Result`, `Option`), local `spid3r.ini` configuration & capability filters (`--sandbox`, `Engine::deny`). |
+| **Standard Library (`stdlib/`, `src/stdlib/`)** | Core data structures, math, strings, Unicode, datetime/IANA tz, regex, binary I/O (`crc32c`, endian reads/writes), filesystem/paths (incl. `file_pread`/`pwrite`/`fdatasync`/`truncate`, `dir_fsync`), OS/process/env, TCP/UDP/HTTP/WebSocket/TLS (incl. `tls_accept_upgrade`, `tcp_read_into`/`write_from`, `poller_*`), JSON/CSV/TOML/YAML/XML/MsgPack/CBOR/Protobuf/compression, SQLite/PostgreSQL/MySQL drivers, SMTP/FTP, testing (`assert`, `mock`, `testkit`), standard hashing (`sha256`, `sha512`, `hmac`, `hkdf`, `pbkdf2`, `argon2`, `bcrypt`, `ed25519`), binary-safe `constant_time_eq`, and OS-vetted `aead_aes256_gcm_{seal,open}` (`--features tls`). |
 | **Developer Tooling** | CLI (`run`, `check`, `compile`, `build`, `exec`, `disasm`, `test`, `bench`, `fmt`, `doc`, `lsp`, `repl`, `debug`, `bundle`, `pack`, `unpack`), package manager (`init`, `install`, `add`, `remove`, `tree`, `verify`, `search`, `publish`), `spid3rinfo()`, local `spid3r control` / `spid3r-control` panel, and optional desktop `gui` (`wry`/`tao`). |
 
 ### 0.2 What is STRICTLY FORBIDDEN (NOT Part of a Programming Language)
@@ -29,14 +29,15 @@ Spid3r follows the **core programming language model of PHP, Python, and Java**:
 5. **NO Unvetted Hand-Rolled Cryptography** (`src/crypto/`, custom ChaCha20, Poly1305, AES, TLS, PAKE, or key-exchange protocols). Use OS/vetted libraries (`native-tls`) for encrypted transport. *Documented exception (audit `DOC-01`/`PKG-07`, `docs/SECURITY.md` § "Hand-rolled cryptography"): the existing in-tree Ed25519 (`src/pkg/ed25519.rs`), Argon2id (`src/stdlib/argon2.rs`), bcrypt (`src/stdlib/bcrypt.rs`) and the standard hash/HMAC/KDF natives allowed in §0.1 are retained, verified against RFC vectors, and have **not** undergone an external third-party audit (`R12.1` open); do not add new hand-rolled primitives and do not treat these as side-channel-hardened.*
 6. **NO Embedded WASM or Native Plugin Hosts** (`src/plugin/`, `wasmi` inside the CLI). External CLI tools use `spidr-<name>` on `PATH`; Rust hosts use `spid3r_lang::embed::Engine`; native libraries use `extern fn` (FFI).
 7. **NO Unrequested Scope Creep** — Do not invent new CLI subcommands, Cargo features, `spid3r.ini` keys, or stdlib modules unless the owner explicitly asks for them **and** they pass the test: *"Does PHP, Python, or Java put this in the core language?"*
+8. **NO New OS-Specific PAL Bindings or Database-Engine Internals (`YamOS` / `YSBASE` Boundary — Permanent Rule):** Freeze adding new YamOS-only `yam_pal_*` bindings or OS-specific builtins to `spid3r` core (existing `§0.4` contracts stay protected; `yamos.matrix` is migrated to `YamOS/stdlib/yamos.matrix` and all new YamOS PAL APIs belong in `YamOS` or an external package). NEVER add `YSBASE` / database-engine internals (B-trees, WAL, MVCC, page cache, SQL query engines, Redis/RESP or `pgwire` servers) to `spid3r`. See `.agents/rules/core-language-independence.md`.
 
 ### 0.3 Strict Anti-Hallucination Rules (Mandatory for Every AI Agent)
 
 1. **Verify before claiming:** Never invent or assume file paths, function names, CLI flags, stdlib modules, config keys, or counts. Read the actual file or run the command first.
 2. **Respect `removed.txt`:** Never cite, import, or recommend any removed subsystem (`kernel`, `oci`, `container`, `agent`, `admin`, `crypto`, `plugin`, `plugins-wasm`, `wasmi`, `redis`, `ml`, `dataframe`, `ssh`) as if it exists.
 3. **Use real, current numbers (verify if changed):**
-   - `31` embedded `.matrix` stdlib modules (`stdlib/`, including `yamos.matrix`)
-   - `320` built-in native stdlib functions (`src/stdlib/`)
+   - `30` embedded `.matrix` stdlib modules (`stdlib/`, all portable & precompiled)
+   - `344` built-in native stdlib functions (`src/stdlib/`)
    - `49` `spid3r.ini` schema keys across `13` sections (`src/config/schema.rs`)
    - `4` optional Cargo features: `gui`, `native`, `tls`, `jit-x86` (zero external deps with `--no-default-features` or `--no-default-features --features jit-x86`)
    - `136` frozen selfhost corpus programs (`137` files in `selfhost/corpus/MANIFEST.sha256`)
@@ -49,40 +50,32 @@ Spid3r provides official cross-compilation, runtime PAL hooks, `SEC-B` signing v
 
 1. **YamOS Target Triple & Ring-0 `--profile=kernel` (`3819ef846a9c25281c10495080299e8dd5774b8f`):**
    - `x86_64-unknown-yamos` sysroot linker & object emission in `src/native/{llvm.rs,link.rs}`, `selfhost/link.matrix`, `src/cli.rs`, `src/semantic/mod.rs`, `src/native/ir.rs` (`EmitProfile::Kernel`, `--profile=kernel`, `validate_kernel_ast`, `build_kernel_module`, `-mno-red-zone -mcmodel=kernel -mno-sse`), tested by `tests/native/freestanding_cross.rs` (`yamos_p2_kernel_profile_and_target_tests`).
-2. **YamOS Stdlib Bindings & Phase 5/7/8/9 Runtime / Networking / Security / Web & DB APIs:** `stdlib/yamos.matrix` (process/sched helpers, `YamGraph` channels, MMIO/port/IRQ, `yam_pal_keyring_verify`, `yam_pal_jit_cap`, `yamos_madvise`, `yamos_cgroup_*`, `yamos_mem_pressure_*`, `yamos_psi_*`, `yamos_gc_handle_pressure`, `yamos_yamring_*`, `yamos_sendfile`, `yamos_yfw_*`, `yamos_net_tcp_stat`, `yamos_cap_*`, `yamos_getuid`/`yamos_setuid`, `yamos_audit_*`, `yamos_unix_time`, `yamos_exec_as`, `yamos_crypto_*`/`yamos_x25519_*`/`yamos_chacha*`/`yamos_aes256_*`/`yamos_hmac_sha1`, `yamos_sqlite_*`, `yamos_tcp_*`/`yamos_fd_*`/`yamos_epoll_*`, `yamos_socketpair`/`yamos_send_fd`/`yamos_recv_fd*`, `yamos_shm_*`, `yamos_tls_*`, `yamos_acme_*`, `yamos_gzip_hex`), `spid3r_on_memory_pressure`, `spid3r_set_os_pressure_hook` (`src/native/rt.rs`), 2 MiB `SuperSlab` `MADV_FREE`/`MADV_DONTNEED` reclamation, 512-byte Card-Table & 3-phase split SATB/incremental `collect_full` (`src/value/gc.rs`), Off-Heap Zero-GC `IoBuf` / `ArenaSlice` (`iobuf`, `arena_slice`, `gc_stats` in `src/value/mod.rs`, `src/stdlib/mod.rs`), and Phase 7 `YamRing` / `SYS_SENDFILE` bindings (`yamring_rt`, `yamring_open`, `yamring_submit_poll`, `yamring_submit_send_iobuf`, `yamring_submit_recv_iobuf`, `yamring_enter`, `yamring_drain_cqe`, `yamring_close` in `src/stdlib/net.rs`, `src/semantic/mod.rs`, `src/stdlib/mod.rs`, `src/embed.rs`, `selfhost/semantic.matrix`).
+2. **YamOS Runtime/Security/DB APIs:** `yamos.matrix` migrated to `YamOS/stdlib/yamos.matrix` in v1.7.5 (resolved automatically from `./stdlib/yamos.matrix` by Stage 0 & Stage 1; full symbol ledger in `.agents/rules/yamos-protected-surface.md`). Protected inside `spid3r`: `spid3r_on_memory_pressure`/`spid3r_set_os_pressure_hook` (`src/native/rt.rs`), 2 MiB `SuperSlab` + 512B Card-Table/SATB `collect_full` (`src/value/gc.rs`), `IoBuf`/`ArenaSlice`/`gc_stats` (`src/value/mod.rs`, `src/stdlib/mod.rs`), and `yamring_rt` + `yamring_*` (`src/stdlib/net.rs`, `src/semantic/mod.rs`, `src/stdlib/mod.rs`, `src/embed.rs`, `src/stdlib/fs_policy.rs`, `selfhost/semantic.matrix`). **Freeze:** do not add new YamOS-only `yam_pal_*` bindings to `spid3r` core (`§0.2 #8`).
 3. **Standalone OS CLI Entry & `#!` Shebang Lexing:** `spid3r_cli_main` (`src/lib.rs`) for multicall `/usr/bin/{spid3r,spvm}`, and line-1 `#!` skip in `src/lexer/mod.rs`.
 4. **`SEC-B` Ed25519 + SHA-256 Runtime Pinning:** `YAMOS_RUNTIME_TRUST_PK_HEX`, `spid3r_set_keyring_verify_hook`, `verify_ed25519_with_os_hook` (`src/lib.rs`, wired into `src/stdlib/mod.rs`), `Phase::Corrupt` (`E1800`, exit `4`) in `src/diagnostics/mod.rs`, `verify_sec_b_manifest_info` (`src/cli.rs`), and `SPID3R_RUNTIME_REQUIRE_PIN=1` default for `x86_64-unknown-yamos` (`src/native/link.rs`, `selfhost/link.matrix`).
 5. **Zero-Dep Strict `W^X` Tier-1 x86-64 JIT (`jit-x86`):** `jit-x86 = []` in `Cargo.toml`, `src/vm/jit_x86_64.rs`, and `#[cfg(feature = "jit-x86")]` integration in `src/vm/{jit.rs,mod.rs}` & `src/native/llvm.rs` (`RW -> mprotect(RX)` only; `--sandbox` falls back to Tier-0).
 6. **Bytecode Self-Host Compiler Entry:** `selfhost/vm_main.matrix` (pure-Spid3r 9-module bytecode self-hosting compiler for YamOS Stage-3 fixed-point bootstrap).
 7. **Mandatory Gate on Edits to These Files:** Whenever any change in `spid3r` touches one of the files above, run `python tools/ci/check_unsafe_safety.py`, `cargo check --no-default-features --all-targets`, `cargo test --no-default-features --features jit-x86 --lib vm::jit_x86_64`, `cargo test --features native --test freestanding_cross`, and `cargo test --features native --test ffi` before completing the task.
-8. **YamOS 1.1 Phase 5 (YamTunnel) compiler contracts (NEVER REMOVE OR BREAK):** `src/lower/mod.rs` must never spill an `extern fn` callee into a temporary when a call argument needs lowering (the existing constructor exemption in the `Expr::Call` arm must be extended to externs; tracked in `bug.html` BUG-001 — YamOS `yamtunnel.matrix` currently hoists ternary arguments as a workaround). AOT `extern fn` marshalling and the `stdlib/yamos.matrix` runtime APIs listed in `.agents/rules/yamos-protected-surface.md` §3 (WireGuard/Docker/PVE/YamFilter PAL bridges, TLS 1.3 client/server, audit, JSON) must keep linking `yamtunnel.elf` with `spid3r build --target x86_64-unknown-yamos --sysroot build/sysroot --release`. `make verify-tunnel` (51/51) is the YamOS-side regression gate.
+8. **YamOS 1.1 Phase 5 (YamTunnel) compiler contracts (NEVER REMOVE OR BREAK):** `src/lower/mod.rs` must never spill an `extern fn` callee into a temporary when a call argument needs lowering (the existing constructor exemption in the `Expr::Call` arm must be extended to externs; tracked in `bug.html` BUG-001 — YamOS `yamtunnel.matrix` currently hoists ternary arguments as a workaround). AOT `extern fn` marshalling and the `YamOS/stdlib/yamos.matrix` runtime APIs listed in `.agents/rules/yamos-protected-surface.md` §3 (WireGuard/Docker/PVE/YamFilter PAL bridges, TLS 1.3 client/server, audit, JSON) must keep linking `yamtunnel.elf` with `spid3r build --target x86_64-unknown-yamos --sysroot build/sysroot --release`. `make verify-tunnel` (51/51) is the YamOS-side regression gate.
 
 ---
 
 ## 1. Current State
 
-- Core toolchain: Stage 0 (`src/`, Rust v1.7.4) + Stage 1/2/3 self-hosted compiler (`selfhost/`, `spid3r-self`, LLVM 23.1.0 AOT).
+- Core toolchain: Stage 0 (`src/`, Rust v1.7.5) + Stage 1/2/3 self-hosted compiler (`selfhost/`, `spid3r-self`, LLVM 23.1.0 AOT).
 - Phases 0–9 + 10.2 + 11.1–11.9 closed; `10.1` release workflow awaits owner `workflow_dispatch`/tag.
 - Post-Phase 11 work completed: generics (`DP-1`), WS/HTTP/tar fuzzing (`R12.2`), Tracks 1–6 speed parity, local `spid3r.ini` (`45/45` keys) + `spid3r-control.exe`, and removal of the 6 non-language subsystems listed in `removed.txt`.
 - Stale ledger rows in `docs/selfhost/SELFHOST.md` are never deleted (append-only ledger; add a correction note instead).
 - Never commit untracked build artifacts in `selfhost/` (`main_native.exe`, `llvm_min.exe`, `spid3r_main.o`).
 - **No extra root HTML files:** Do not create unrequested root HTML trackers (such as `master_plan.html` or stale `plan.html` files). Keep persistent rules and YamOS compatibility contracts in `AGENTS.md` and `.agents/rules/`.
 
-### 1.1 Completed Performance & Tiered JIT Architecture Decisions
+### 1.1 Retained Architecture Decisions (v1.7.3 Perf & Tiered JIT)
 
-The 5-phase performance & tiered JIT roadmap shipped in `v1.7.3` (its local `plan.html` tracker was deleted by the owner; **preserve 100% of existing features, semantics, security boundaries, and compatibility**):
+The 5-phase performance & tiered JIT roadmap shipped in `v1.7.3` (**preserve 100% of existing features, semantics, security boundaries, and compatibility**):
 
-- **Pre-Approved Architecture & Surface Decisions (satisfies §0.2 #7, §0.3 #5, §3):**
-  1. **Zero new Cargo dependencies & zero new `unsafe` files:** Use **LLVM 23 ORC v2 LLJIT** via ~25 thin `LLVMOrc*` C-API bindings inside existing audited `src/native/llvm.rs` (keeping the 14-file `unsafe` allowlist and `--no-default-features` / `wasm32` builds intact).
-  2. **CLI & `spid3r.ini` JIT controls (Phase 3/4):** Add `--jit[=off|auto|eager]` and `[jit]` keys (`enabled`, `threshold_calls`, `threshold_osr`, `code_cache_mb`) — default `off` in Phase 3, `auto` in Phase 4 once all gates pass; always auto-disabled under `--sandbox`, `--debug`, `--prof`, `--coverage`, `--no-opt`, `wasm32`, or absent `LLVM-C.dll` (via Windows `LoadLibraryW` guard). *Update `0.3 #3` key/section counts only when Phase 3 actually lands those keys.*
-  3. **Native Bitwise AST & Bytecode (`SH-2`):** Add `BinOp::{BitAnd, BitOr, BitXor, Shl, Shr}` + VM opcodes and mirror in `selfhost/` (SH-3) for clean cross-engine lowering.
-  4. **Phased Order (Spikes First, Never Skip Gates):**
-     - **Pre-Phase 0:** Spikes `S1` (Windows `LLVM-C.dll` delay-load & ORC latency), `S2` (`ThinArcStr` 8B SSO 16B `Value`/`Option<Value>` layout on `x86_64` & `wasm32`), `S3` (Linux/macOS ARM64 `MAP_JIT` / `LLVMOrcResourceTracker`), `S4` (clean 2-pass `phase0_bench.py` baselines).
-     - **Phase 1 (Shared + AOT + Selfhost):** `SH-1..SH-4` (`ThinArcStr` SSO, inline bitwise, flat `SetData`, `FastMutex` audit) + `AOT-1..AOT-8` (slot-indexed `CompiledInstanceData`, generalized `spid3r_method_slot` + devirt, stack `invoke_cfn`, leaf frame elim, per-global static slots mirrored in `selfhost/codegen.matrix`, pre-hashed AST map dot-access, unannotated `UList`/`.pop()`, direct `m.set`/`m.get`, non-escaping closures). Target: `aot.methods < 3.5 ms`, `selfhost.lex < 180 ms`.
-     - **Phase 2 (Tree Oracle + VM Tier-0):** `TR-1..TR-3` (slot-indexed `InstanceData` + method IC, closures in `fast.rs`, flat arena `RExpr`) + `VM-1..VM-5` (`DecodedOp::Equal|NotEqual`, decode remaining fallbacks, consolidate 3 VM loops into 1 canonical Tier-0 loop, 2–4 entry PICs + `FeedbackVector`, 16-bit hotness counters). Target: `compute/equality` VM `< 3.0 ms`, cold start `≤ 8.5 ms`.
-     - **Phase 3 (Tier-1 ORC v2 LLJIT MVP):** `LLVMOrc*` adapter in `src/native/llvm.rs`, `JIT-1` bytecode → LLVM IR lowering with checked overflow (`llvm.sadd/ssub/smul.with.overflow.i64`), exact `JitDeoptPoint` side-table recovery to `Vm::run_decoded_loop`, and GR-4 teeth proof.
-     - **Phase 4 (Loop-OSR, Speculative Inlining & Full Release Gate):** `JIT-2` loop-OSR, monomorphic leaf method/closure inlining + `VecData.dense_i64`/`dense_f64` fast loads, full heavy verification (`gate.sh`, `difftest.sh` across `tree`/`vm`/`vm-jit`/`aot`, Stage 1/2/3 selfhost parity, 2-pass Phase-0 benchmarks) + mandatory doc sync (`doc.html`, `benchmark.html`, `README.md`, `SECURITY.md`).
-- **Progress Tracking:** Work one phase at a time, keep fast-loop checks during active coding and leave heavy gates / `--release` rebuilds strictly on-demand when the owner asks (GR-3), and report updated phase checklist status after each completed step.
+- **Zero new Cargo deps & zero new `unsafe` files:** Tier-1 **LLVM 23 ORC v2 LLJIT** uses ~25 thin `LLVMOrc*` bindings inside audited `src/native/llvm.rs`, preserving `--no-default-features` / `wasm32` builds and the 16-file `unsafe` allowlist.
+- **CLI & `spid3r.ini` JIT controls:** `--jit[=off|auto|eager]` and `[jit]` keys (`enabled`, `threshold_calls`, `threshold_osr`, `code_cache_mb`) — always auto-disabled under `--sandbox`, `--debug`, `--prof`, `--coverage`, `--no-opt`, `wasm32`, or absent `LLVM-C.dll`.
+- **Cross-engine invariants:** Native `BinOp::{BitAnd, BitOr, BitXor, Shl, Shr}` (`SH-2`/`SH-3` mirrored in `selfhost/`), `ThinArcStr` SSO, checked overflow intrinsics with exact `JitDeoptPoint` recovery to Tier-0 `Vm::run_decoded_loop`, and loop-OSR.
 
 ---
 
@@ -123,7 +116,7 @@ Stage 2  spid3r-self-2 = Stage 1 compiling selfhost/main.matrix (bit-identical f
 ```
 
 - Selfhost pipeline (`selfhost/main.matrix`): `parse → check → flatten → lower → codegen (LLVM-C) → verify → emit object → link.matrix`.
-- Runtime staticlib: `spid3r_lang.lib` (`135`+ AOT exports + `320` stdlib natives; see `docs/selfhost/RUNTIME_ABI.md`).
+- Runtime staticlib: `spid3r_lang.lib` (`156` C-ABI exports + `344` stdlib natives; see `docs/selfhost/RUNTIME_ABI.md`).
 - Retained in Rust (SH-2): Stage 0 oracle, runtime staticlib, VM, tree interpreter, LSP, GUI, `spid3r-control`, debugger, REPL, WASM target.
 
 ---

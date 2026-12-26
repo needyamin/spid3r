@@ -1084,36 +1084,324 @@ impl Drop for MutexData {
     }
 }
 
-/// A held user mutex that unlocks when dropped — including during a panic
-/// unwind. The engines record one of these per `mu.lock()`; without it, a
-/// panic unwinding through the engine leaves the mutex flagged as locked
-/// forever, deadlocking every later `lock()` in a long-lived embedding host.
+/// A held user mutex or rwlock that unlocks when dropped — including during a
+/// panic unwind. The engines record one of these per lock acquisition; without
+/// it, a panic unwinding through the engine leaves the lock flagged as held
+/// forever, deadlocking every later waiter in a long-lived embedding host.
+enum GuardKind {
+    Mutex(Arc<MutexData>),
+    RwRead(Arc<RwLockData>, usize),
+    RwWrite(Arc<RwLockData>, usize),
+}
+
 pub struct MutexGuardToken {
-    m: Option<Arc<MutexData>>,
+    kind: Option<GuardKind>,
 }
 
 impl MutexGuardToken {
     pub fn new(m: Arc<MutexData>) -> Self {
-        MutexGuardToken { m: Some(m) }
+        MutexGuardToken {
+            kind: Some(GuardKind::Mutex(m)),
+        }
+    }
+
+    pub fn new_rw_read(rw: Arc<RwLockData>) -> Self {
+        MutexGuardToken {
+            kind: Some(GuardKind::RwRead(rw, current_owner_id())),
+        }
+    }
+
+    pub fn new_rw_write(rw: Arc<RwLockData>) -> Self {
+        MutexGuardToken {
+            kind: Some(GuardKind::RwWrite(rw, current_owner_id())),
+        }
     }
 
     /// The held mutex, if the token is still armed.
     pub fn mutex(&self) -> Option<&Arc<MutexData>> {
-        self.m.as_ref()
+        match &self.kind {
+            Some(GuardKind::Mutex(m)) => Some(m),
+            _ => None,
+        }
     }
 
-    /// Mark the token as released: the mutex was unlocked explicitly, so the
+    /// The held rwlock read guard, if still armed.
+    pub fn rw_read(&self) -> Option<&Arc<RwLockData>> {
+        match &self.kind {
+            Some(GuardKind::RwRead(rw, _)) => Some(rw),
+            _ => None,
+        }
+    }
+
+    /// The held rwlock write guard, if still armed.
+    pub fn rw_write(&self) -> Option<&Arc<RwLockData>> {
+        match &self.kind {
+            Some(GuardKind::RwWrite(rw, _)) => Some(rw),
+            _ => None,
+        }
+    }
+
+    /// Mark the token as released: the lock was unlocked explicitly, so the
     /// token must not unlock it again on drop (a second unlock could free a
     /// lock another task legitimately holds).
     pub fn disarm(&mut self) {
-        self.m = None;
+        self.kind = None;
     }
 }
 
 impl Drop for MutexGuardToken {
     fn drop(&mut self) {
-        if let Some(m) = self.m.take() {
-            m.unlock();
+        match self.kind.take() {
+            Some(GuardKind::Mutex(m)) => m.unlock(),
+            Some(GuardKind::RwRead(rw, owner)) => {
+                let _ = rw.read_unlock_for(owner);
+            }
+            Some(GuardKind::RwWrite(rw, owner)) => {
+                let _ = rw.write_unlock_for(owner);
+            }
+            None => {}
+        }
+    }
+}
+
+/// Shared reader/writer lock (`rwlock()`). Allows arbitrary concurrent readers
+/// with strictly exclusive writers and writer-fair scheduling so heavy read
+/// traffic cannot starve writers. Non-reentrant write locks and read-to-write
+/// upgrades on the same task fail with a catchable deadlock error.
+pub struct RwLockData {
+    state: Mutex<RwState>,
+    cv: Condvar,
+    value: std::sync::RwLock<Value>,
+}
+
+struct RwState {
+    readers: usize,
+    writer: bool,
+    waiting_writers: usize,
+    writer_owner: Option<usize>,
+    reader_owners: std::collections::HashMap<usize, usize>,
+}
+
+pub const RWLOCK_WRITE_SELF_DEADLOCK_MSG: &str =
+    "rwlock: deadlock - this task already holds the write lock";
+pub const RWLOCK_UPGRADE_DEADLOCK_MSG: &str =
+    "rwlock: deadlock - cannot upgrade read lock to write lock on the same task";
+
+impl RwLockData {
+    pub fn new(v: Value) -> Self {
+        RwLockData {
+            state: Mutex::new(RwState {
+                readers: 0,
+                writer: false,
+                waiting_writers: 0,
+                writer_owner: None,
+                reader_owners: std::collections::HashMap::new(),
+            }),
+            cv: Condvar::new(),
+            value: std::sync::RwLock::new(v),
+        }
+    }
+
+    pub fn read_lock(&self) -> Result<Value, String> {
+        let me = current_owner_id();
+        let mut state = self.state.lock().unwrap();
+        if state.writer && state.writer_owner == Some(me) {
+            return Err(RWLOCK_WRITE_SELF_DEADLOCK_MSG.to_string());
+        }
+        let need_wait = |st: &RwState| {
+            st.writer
+                || (st.waiting_writers > 0 && st.reader_owners.get(&me).copied().unwrap_or(0) == 0)
+        };
+        if need_wait(&state) {
+            ensure_deadlock_watchdog();
+            let _untimed = enter_untimed_park();
+            let mut sliced = false;
+            while need_wait(&state) {
+                if !sliced && !crate::budget::active_wall_armed() {
+                    let _blocked = enter_blocked();
+                    state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                } else {
+                    sliced = true;
+                    if let Some(msg) = crate::budget::active_wall_message() {
+                        return Err(msg);
+                    }
+                    let _blocked = enter_blocked();
+                    let (guard, _timeout) = self
+                        .cv
+                        .wait_timeout(state, std::time::Duration::from_millis(50))
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = guard;
+                }
+            }
+        }
+        if let Some(msg) = crate::budget::active_wall_message() {
+            drop(state);
+            self.cv.notify_all();
+            return Err(msg);
+        }
+        state.readers += 1;
+        *state.reader_owners.entry(me).or_insert(0) += 1;
+        drop(state);
+        Ok(self.value.read().unwrap().clone())
+    }
+
+    pub fn try_read_lock(&self) -> bool {
+        let me = current_owner_id();
+        let mut state = self.state.lock().unwrap();
+        if state.writer
+            || (state.waiting_writers > 0
+                && state.reader_owners.get(&me).copied().unwrap_or(0) == 0)
+        {
+            return false;
+        }
+        state.readers += 1;
+        *state.reader_owners.entry(me).or_insert(0) += 1;
+        true
+    }
+
+    pub fn read_unlock(&self) -> Result<(), String> {
+        self.read_unlock_for(current_owner_id())
+    }
+
+    pub fn read_unlock_for(&self, owner: usize) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        let cnt = match state.reader_owners.get_mut(&owner) {
+            Some(c) if *c > 0 => c,
+            _ => {
+                return Err("rwlock: read_unlock called without holding read lock".to_string());
+            }
+        };
+        *cnt -= 1;
+        if *cnt == 0 {
+            state.reader_owners.remove(&owner);
+        }
+        state.readers -= 1;
+        let wake = state.readers == 0;
+        drop(state);
+        note_wait_progress();
+        if wake {
+            self.cv.notify_all();
+        }
+        Ok(())
+    }
+
+    pub fn write_lock(&self) -> Result<Value, String> {
+        let me = current_owner_id();
+        let mut state = self.state.lock().unwrap();
+        if state.writer && state.writer_owner == Some(me) {
+            return Err(RWLOCK_WRITE_SELF_DEADLOCK_MSG.to_string());
+        }
+        if state.reader_owners.get(&me).copied().unwrap_or(0) > 0 {
+            return Err(RWLOCK_UPGRADE_DEADLOCK_MSG.to_string());
+        }
+        if state.writer || state.readers > 0 {
+            state.waiting_writers += 1;
+            ensure_deadlock_watchdog();
+            let _untimed = enter_untimed_park();
+            let mut sliced = false;
+            while state.writer || state.readers > 0 {
+                if !sliced && !crate::budget::active_wall_armed() {
+                    let _blocked = enter_blocked();
+                    state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                } else {
+                    sliced = true;
+                    if let Some(msg) = crate::budget::active_wall_message() {
+                        state.waiting_writers = state.waiting_writers.saturating_sub(1);
+                        drop(state);
+                        self.cv.notify_all();
+                        return Err(msg);
+                    }
+                    let _blocked = enter_blocked();
+                    let (guard, _timeout) = self
+                        .cv
+                        .wait_timeout(state, std::time::Duration::from_millis(50))
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = guard;
+                }
+            }
+            state.waiting_writers = state.waiting_writers.saturating_sub(1);
+        }
+        if let Some(msg) = crate::budget::active_wall_message() {
+            drop(state);
+            self.cv.notify_all();
+            return Err(msg);
+        }
+        state.writer = true;
+        state.writer_owner = Some(me);
+        drop(state);
+        Ok(self.value.read().unwrap().clone())
+    }
+
+    pub fn try_write_lock(&self) -> bool {
+        let me = current_owner_id();
+        let mut state = self.state.lock().unwrap();
+        if state.writer || state.readers > 0 {
+            return false;
+        }
+        state.writer = true;
+        state.writer_owner = Some(me);
+        true
+    }
+
+    pub fn write_unlock(&self) -> Result<(), String> {
+        self.write_unlock_for(current_owner_id())
+    }
+
+    pub fn write_unlock_for(&self, owner: usize) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        if !state.writer || state.writer_owner != Some(owner) {
+            return Err("rwlock: write_unlock called without holding write lock".to_string());
+        }
+        state.writer = false;
+        state.writer_owner = None;
+        drop(state);
+        note_wait_progress();
+        self.cv.notify_all();
+        Ok(())
+    }
+
+    pub fn get(&self) -> Result<Value, String> {
+        let me = current_owner_id();
+        let already_held = {
+            let state = self.state.lock().unwrap();
+            (state.writer && state.writer_owner == Some(me))
+                || state.reader_owners.get(&me).copied().unwrap_or(0) > 0
+        };
+        if already_held {
+            return Ok(self.value.read().unwrap().clone());
+        }
+        let v = self.read_lock()?;
+        let _ = self.read_unlock();
+        Ok(v)
+    }
+
+    pub fn set(&self, v: Value) -> Result<(), String> {
+        let me = current_owner_id();
+        let already_writer = {
+            let state = self.state.lock().unwrap();
+            state.writer && state.writer_owner == Some(me)
+        };
+        if already_writer {
+            *self.value.write().unwrap() = v;
+            return Ok(());
+        }
+        let _ = self.write_lock()?;
+        *self.value.write().unwrap() = v;
+        let _ = self.write_unlock();
+        Ok(())
+    }
+
+    pub(crate) fn take_value(&self) -> Value {
+        let mut g = self.value.write().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *g, Value::Null)
+    }
+}
+
+impl Drop for RwLockData {
+    fn drop(&mut self) {
+        let v = self.take_value();
+        if !crate::value::is_scalar(&v) {
+            crate::value::collections::drop_iteratively(vec![v]);
         }
     }
 }

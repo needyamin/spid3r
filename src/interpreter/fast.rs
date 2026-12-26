@@ -2883,6 +2883,88 @@ impl Interp {
                         return Ok(Value::Null);
                     }
                 }
+                if let Value::RwLockVal(rw) = &obj {
+                    match name.as_ref() {
+                        "read_lock" => {
+                            if !args.is_empty() {
+                                return Err(self.rt(span, "read_lock takes no arguments"));
+                            }
+                            let v = rw.read_lock().map_err(|e| self.native_err(span, e))?;
+                            let mut guards = self.guards.lock().unwrap();
+                            guards.push(crate::sched::MutexGuardToken::new_rw_read(rw.clone()));
+                            self.guards_len.store(guards.len(), Ordering::Relaxed);
+                            return Ok(v);
+                        }
+                        "try_read_lock" => {
+                            if !args.is_empty() {
+                                return Err(self.rt(span, "try_read_lock takes no arguments"));
+                            }
+                            let ok = rw.try_read_lock();
+                            if ok {
+                                let mut guards = self.guards.lock().unwrap();
+                                guards.push(crate::sched::MutexGuardToken::new_rw_read(rw.clone()));
+                                self.guards_len.store(guards.len(), Ordering::Relaxed);
+                            }
+                            return Ok(Value::Bool(ok));
+                        }
+                        "read_unlock" => {
+                            if !args.is_empty() {
+                                return Err(self.rt(span, "read_unlock takes no arguments"));
+                            }
+                            rw.read_unlock().map_err(|e| self.native_err(span, e))?;
+                            let mut guards = self.guards.lock().unwrap();
+                            for g in guards.iter_mut().rev() {
+                                if let Some(held) = g.rw_read() {
+                                    if Arc::ptr_eq(held, rw) {
+                                        g.disarm();
+                                        break;
+                                    }
+                                }
+                            }
+                            return Ok(Value::Null);
+                        }
+                        "write_lock" => {
+                            if !args.is_empty() {
+                                return Err(self.rt(span, "write_lock takes no arguments"));
+                            }
+                            let v = rw.write_lock().map_err(|e| self.native_err(span, e))?;
+                            let mut guards = self.guards.lock().unwrap();
+                            guards.push(crate::sched::MutexGuardToken::new_rw_write(rw.clone()));
+                            self.guards_len.store(guards.len(), Ordering::Relaxed);
+                            return Ok(v);
+                        }
+                        "try_write_lock" => {
+                            if !args.is_empty() {
+                                return Err(self.rt(span, "try_write_lock takes no arguments"));
+                            }
+                            let ok = rw.try_write_lock();
+                            if ok {
+                                let mut guards = self.guards.lock().unwrap();
+                                guards
+                                    .push(crate::sched::MutexGuardToken::new_rw_write(rw.clone()));
+                                self.guards_len.store(guards.len(), Ordering::Relaxed);
+                            }
+                            return Ok(Value::Bool(ok));
+                        }
+                        "write_unlock" => {
+                            if !args.is_empty() {
+                                return Err(self.rt(span, "write_unlock takes no arguments"));
+                            }
+                            rw.write_unlock().map_err(|e| self.native_err(span, e))?;
+                            let mut guards = self.guards.lock().unwrap();
+                            for g in guards.iter_mut().rev() {
+                                if let Some(held) = g.rw_write() {
+                                    if Arc::ptr_eq(held, rw) {
+                                        g.disarm();
+                                        break;
+                                    }
+                                }
+                            }
+                            return Ok(Value::Null);
+                        }
+                        _ => {}
+                    }
+                }
                 if let Value::Class(class) = &obj {
                     let mut vals = Vec::with_capacity(args.len());
                     for &a in args {

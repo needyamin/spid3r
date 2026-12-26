@@ -9,7 +9,7 @@
 //! Huffman would buy another ~10-20% and is not implemented).
 //!
 //! Natives: `deflate`/`inflate` (raw), `gzip_compress`/`gunzip`,
-//! `zlib_compress`/`unzlib`, plus the checksums `crc32`/`adler32`.
+//! `zlib_compress`/`unzlib`, plus the checksums `crc32`/`crc32c`/`adler32`.
 
 pub use super::deflate::{
     deflate_raw, inflate_raw, inflate_raw_with_limit, inflate_raw_with_limit_and_hook,
@@ -44,6 +44,40 @@ fn crc_table() -> &'static [u32; 256] {
 
 pub fn crc32_bytes(data: &[u8]) -> u32 {
     let t = crc_table();
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in data {
+        c = t[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+    }
+    c ^ 0xFFFF_FFFF
+}
+
+fn crc32c_table() -> &'static [u32; 256] {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        let mut n = 0;
+        while n < 256 {
+            let mut c = n as u32;
+            let mut k = 0;
+            while k < 8 {
+                c = if c & 1 != 0 {
+                    0x82F6_3B78 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+                k += 1;
+            }
+            t[n] = c;
+            n += 1;
+        }
+        t
+    })
+}
+
+/// Castagnoli CRC-32C (iSCSI / NVMe / YamFS checksum polynomial `0x82F63B78`).
+pub fn crc32c_bytes(data: &[u8]) -> u32 {
+    let t = crc32c_table();
     let mut c = 0xFFFF_FFFFu32;
     for &b in data {
         c = t[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
@@ -542,15 +576,7 @@ fn zip_read_with_limit(data: &[u8], total_limit: usize) -> Result<Vec<ZipEntry>,
 // ------------------------------------------------------------------- natives
 
 fn input_bytes(v: &Value, who: &str) -> Result<Vec<u8>, String> {
-    match v {
-        Value::Str(s) => Ok(s.as_bytes().to_vec()),
-        Value::Bytes(b) => Ok(b.lock().unwrap().clone()),
-        other => Err(format!(
-            "{} expects a string or bytes, found {}",
-            who,
-            crate::value::type_name(other)
-        )),
-    }
+    crate::value::collections::copy_byte_slice(v, None, None, who)
 }
 
 fn ok_bytes(data: Vec<u8>) -> Value {
@@ -565,91 +591,94 @@ fn ok_result(r: Result<Vec<u8>, String>) -> Result<Value, String> {
     }
 }
 
-fn n_crc32(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
-    if args.len() != 1 {
-        return Err(format!("crc32 expects 1 argument, got {}", args.len()));
+fn with_slice_args<R>(
+    args: &[Value],
+    who: &str,
+    f: impl FnOnce(&[u8]) -> Result<R, String>,
+) -> Result<R, String> {
+    if args.is_empty() || args.len() > 3 {
+        return Err(format!(
+            "{} expects 1 to 3 arguments, got {}",
+            who,
+            args.len()
+        ));
     }
-    let data = input_bytes(&args[0], "crc32")?;
-    crate::budget::charge_active_budget_bytes(data.len())?;
-    Ok(Value::Int(crc32_bytes(&data) as i64))
+    crate::value::collections::with_byte_slice(&args[0], args.get(1), args.get(2), who, f)
+}
+
+fn n_crc32(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    with_slice_args(&args, "crc32", |data| {
+        crate::budget::charge_active_budget_bytes(data.len())?;
+        Ok(Value::Int(crc32_bytes(data) as i64))
+    })
+}
+
+fn n_crc32c(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    with_slice_args(&args, "crc32c", |data| {
+        crate::budget::charge_active_budget_bytes(data.len())?;
+        Ok(Value::Int(crc32c_bytes(data) as i64))
+    })
 }
 
 fn n_adler32(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
-    if args.len() != 1 {
-        return Err(format!("adler32 expects 1 argument, got {}", args.len()));
-    }
-    let data = input_bytes(&args[0], "adler32")?;
-    crate::budget::charge_active_budget_bytes(data.len())?;
-    Ok(Value::Int(adler32_bytes(&data) as i64))
+    with_slice_args(&args, "adler32", |data| {
+        crate::budget::charge_active_budget_bytes(data.len())?;
+        Ok(Value::Int(adler32_bytes(data) as i64))
+    })
 }
 
 fn n_deflate(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
-    if args.len() != 1 {
-        return Err(format!("deflate expects 1 argument, got {}", args.len()));
-    }
-    let data = input_bytes(&args[0], "deflate")?;
-    crate::budget::charge_active_budget_bytes(data.len())?;
-    let out = deflate_raw(&data);
+    let out = with_slice_args(&args, "deflate", |data| {
+        crate::budget::charge_active_budget_bytes(data.len())?;
+        Ok(deflate_raw(data))
+    })?;
     crate::budget::charge_active_budget_bytes(out.len())?;
     Ok(ok_bytes(out))
 }
 
 fn n_inflate(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
-    if args.len() != 1 {
-        return Err(format!("inflate expects 1 argument, got {}", args.len()));
-    }
-    let data = input_bytes(&args[0], "inflate")?;
-    ok_result(inflate_raw_with_limit_and_hook(
-        &data,
-        effective_inflate_limit(),
-        crate::budget::charge_active_budget_bytes,
-    ))
+    let res = with_slice_args(&args, "inflate", |data| {
+        Ok(inflate_raw_with_limit_and_hook(
+            data,
+            effective_inflate_limit(),
+            crate::budget::charge_active_budget_bytes,
+        ))
+    })?;
+    ok_result(res)
 }
 
 fn n_gzip_compress(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
-    if args.len() != 1 {
-        return Err(format!(
-            "gzip_compress expects 1 argument, got {}",
-            args.len()
-        ));
-    }
-    let data = input_bytes(&args[0], "gzip_compress")?;
-    crate::budget::charge_active_budget_bytes(data.len())?;
-    let out = gzip_compress_bytes(&data);
+    let out = with_slice_args(&args, "gzip_compress", |data| {
+        crate::budget::charge_active_budget_bytes(data.len())?;
+        Ok(gzip_compress_bytes(data))
+    })?;
     crate::budget::charge_active_budget_bytes(out.len())?;
     Ok(ok_bytes(out))
 }
 
 fn n_gunzip(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
-    if args.len() != 1 {
-        return Err(format!("gunzip expects 1 argument, got {}", args.len()));
-    }
-    let data = input_bytes(&args[0], "gunzip")?;
-    crate::budget::charge_active_budget_bytes(data.len())?;
-    ok_result(gunzip_bytes(&data))
+    let res = with_slice_args(&args, "gunzip", |data| {
+        crate::budget::charge_active_budget_bytes(data.len())?;
+        Ok(gunzip_bytes(data))
+    })?;
+    ok_result(res)
 }
 
 fn n_zlib_compress(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
-    if args.len() != 1 {
-        return Err(format!(
-            "zlib_compress expects 1 argument, got {}",
-            args.len()
-        ));
-    }
-    let data = input_bytes(&args[0], "zlib_compress")?;
-    crate::budget::charge_active_budget_bytes(data.len())?;
-    let out = zlib_compress_bytes(&data);
+    let out = with_slice_args(&args, "zlib_compress", |data| {
+        crate::budget::charge_active_budget_bytes(data.len())?;
+        Ok(zlib_compress_bytes(data))
+    })?;
     crate::budget::charge_active_budget_bytes(out.len())?;
     Ok(ok_bytes(out))
 }
 
 fn n_unzlib(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
-    if args.len() != 1 {
-        return Err(format!("unzlib expects 1 argument, got {}", args.len()));
-    }
-    let data = input_bytes(&args[0], "unzlib")?;
-    crate::budget::charge_active_budget_bytes(data.len())?;
-    ok_result(unzlib_bytes(&data))
+    let res = with_slice_args(&args, "unzlib", |data| {
+        crate::budget::charge_active_budget_bytes(data.len())?;
+        Ok(unzlib_bytes(data))
+    })?;
+    ok_result(res)
 }
 
 fn map_field(
@@ -748,6 +777,7 @@ fn n_zip_list(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
 pub fn native_defs() -> Vec<crate::stdlib::NativeDef> {
     vec![
         ("crc32", n_crc32),
+        ("crc32c", n_crc32c),
         ("adler32", n_adler32),
         ("deflate", n_deflate),
         ("inflate", n_inflate),
@@ -769,6 +799,14 @@ mod tests {
     fn crc32_matches_the_known_value() {
         // The canonical CRC-32 of "123456789".
         assert_eq!(crc32_bytes(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn crc32c_matches_known_vectors() {
+        assert_eq!(crc32c_bytes(b""), 0);
+        assert_eq!(crc32c_bytes(b"123456789"), 0xE306_9283);
+        let seq: Vec<u8> = (0u8..32).collect();
+        assert_eq!(crc32c_bytes(&seq), 0x46DD_794E);
     }
 
     #[test]

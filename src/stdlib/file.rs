@@ -1,6 +1,7 @@
 //! Opaque integer file-handle natives (`file_open`, `file_read`,
-//! `file_read_line`, `file_write`, `file_seek`, `file_tell`, `file_flush`,
-//! `file_fsync`, `file_lock`, `file_unlock`, `file_close`) and native
+//! `file_read_line`, `file_write`, `file_pread`, `file_pwrite`, `file_seek`,
+//! `file_tell`, `file_flush`, `file_fsync`, `file_fdatasync`, `file_truncate`,
+//! `file_lock`, `file_unlock`, `file_close`), `dir_fsync`, and native
 //! filesystem watcher builtins (`fs_watch`, `fs_watch_poll`, `fs_watch_close`).
 //!
 //! Mirrors the `Sock` handle table in `src/stdlib/net.rs` (Phase R7.1):
@@ -21,7 +22,8 @@ const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 struct FileHandle {
-    file: Mutex<File>,
+    file: File,
+    seq_lock: Mutex<()>,
     #[allow(dead_code)]
     path: String,
 }
@@ -69,10 +71,15 @@ pub fn native_defs() -> Vec<NativeDef> {
         ("file_read", n_file_read),
         ("file_read_line", n_file_read_line),
         ("file_write", n_file_write),
+        ("file_pread", n_file_pread),
+        ("file_pwrite", n_file_pwrite),
         ("file_seek", n_file_seek),
         ("file_tell", n_file_tell),
         ("file_flush", n_file_flush),
         ("file_fsync", n_file_fsync),
+        ("file_fdatasync", n_file_fdatasync),
+        ("file_truncate", n_file_truncate),
+        ("dir_fsync", n_dir_fsync),
         ("file_lock", n_file_lock),
         ("file_unlock", n_file_unlock),
         ("file_close", n_file_close),
@@ -202,7 +209,8 @@ pub(crate) fn n_file_open(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, S
             t.insert(
                 id,
                 Arc::new(FileHandle {
-                    file: Mutex::new(file),
+                    file,
+                    seq_lock: Mutex::new(()),
                     path,
                 }),
             );
@@ -212,11 +220,79 @@ pub(crate) fn n_file_open(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, S
     }
 }
 
+/// Internal helper for `yamring_rt` host fallback to detect an open Spid3r file handle.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn has_handle(id: i64) -> bool {
+    table().lock().unwrap().contains_key(&id)
+}
+
+/// Internal helper for `yamring_rt` on Unix/YamOS to extract the raw fd of an open file handle.
+#[cfg(unix)]
+pub(crate) fn raw_fd_of_file(id: i64) -> Option<i32> {
+    use std::os::unix::io::AsRawFd;
+    table().lock().unwrap().get(&id).map(|h| h.file.as_raw_fd())
+}
+
+/// Internal helper for `yamring_rt` positional read directly into a caller-provided slice.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn pread_handle_into(id: i64, dst: &mut [u8], offset: u64) -> Result<usize, String> {
+    #[cfg(any(unix, windows))]
+    {
+        let h = lookup(id, "yamring_submit_pread_iobuf")?;
+        if offset.checked_add(dst.len() as u64).is_none() {
+            return Err("yamring_submit_pread_iobuf: file offset overflow".into());
+        }
+        pread_at(&h.file, offset, dst).map_err(|e| format!("yamring_submit_pread_iobuf: {}", e))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (id, dst, offset);
+        Err("yamring_submit_pread_iobuf: not supported on this platform".into())
+    }
+}
+
+/// Internal helper for `yamring_rt` positional write directly from a caller-provided slice.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn pwrite_handle_from(id: i64, src: &[u8], offset: u64) -> Result<usize, String> {
+    #[cfg(any(unix, windows))]
+    {
+        let h = lookup(id, "yamring_submit_pwrite_iobuf")?;
+        if offset.checked_add(src.len() as u64).is_none() {
+            return Err("yamring_submit_pwrite_iobuf: file offset overflow".into());
+        }
+        pwrite_all_at(&h.file, offset, src)
+            .map_err(|e| format!("yamring_submit_pwrite_iobuf: {}", e))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (id, src, offset);
+        Err("yamring_submit_pwrite_iobuf: not supported on this platform".into())
+    }
+}
+
+/// Internal helper for `yamring_rt` data-only durable flush (`fdatasync` / `FlushFileBuffers`).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn fdatasync_handle(id: i64) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let h = lookup(id, "yamring_submit_fsync")?;
+        h.file
+            .sync_data()
+            .map_err(|e| format!("yamring_submit_fsync: {}", e))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = id;
+        Err("yamring_submit_fsync: not supported on wasm32".into())
+    }
+}
+
 /// Internal helper for streaming an open file handle into an HTTP chunked response (`NET-02`).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn read_handle_bytes(id: i64, max_n: usize) -> Result<Vec<u8>, String> {
     let h = lookup(id, "file_read")?;
-    let mut f = h.file.lock().unwrap();
+    let _seq = h.seq_lock.lock().unwrap();
+    let mut f = &h.file;
     let mut buf = vec![0u8; max_n.min(MAX_READ_BYTES)];
     match f.read(&mut buf) {
         Ok(n) => {
@@ -243,7 +319,8 @@ fn n_file_read(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         Ok(h) => h,
         Err(m) => return err(m),
     };
-    let mut f = h.file.lock().unwrap();
+    let _seq = h.seq_lock.lock().unwrap();
+    let mut f = &h.file;
     let mut buf = vec![0u8; max_n as usize];
     match f.read(&mut buf) {
         Ok(n) => {
@@ -266,7 +343,8 @@ fn n_file_read_line(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String>
         Ok(h) => h,
         Err(m) => return err(m),
     };
-    let mut f = h.file.lock().unwrap();
+    let _seq = h.seq_lock.lock().unwrap();
+    let mut f = &h.file;
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -300,30 +378,305 @@ fn n_file_read_line(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String>
     ok(Value::Str(s.into()))
 }
 
-/// `file_write(id, text_or_bytes)` -> `ok(bytes_written)` / `err(msg)`.
+/// `file_write(id, data, off?, len?)` -> `ok(bytes_written)` / `err(msg)`.
+/// Accepts `string`, `bytes`, `iobuf`, or `arena_slice` with optional zero-copy
+/// `(off, len)` sub-slice selection.
 fn n_file_write(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     const WHO: &str = "file_write";
-    arity(WHO, &args, 2)?;
+    if !(2..=4).contains(&args.len()) {
+        return Err(format!(
+            "{} expects 2 to 4 arguments, got {}",
+            WHO,
+            args.len()
+        ));
+    }
     let id = want_int(&args[0], WHO)?;
-    let data: Vec<u8> = match &args[1] {
-        Value::Str(s) => s.as_bytes().to_vec(),
-        Value::Bytes(b) => b.lock().unwrap().clone(),
-        other => {
-            return Err(format!(
-                "{} expects a string or bytes, found {}",
-                WHO,
-                type_name(other)
-            ))
-        }
-    };
     let h = match lookup(id, WHO) {
         Ok(h) => h,
         Err(m) => return err(m),
     };
-    let mut f = h.file.lock().unwrap();
-    match f.write_all(&data) {
-        Ok(()) => ok(Value::Int(data.len() as i64)),
-        Err(e) => err(format!("{}: {}", WHO, e)),
+    collections::with_byte_slice(&args[1], args.get(2), args.get(3), WHO, |slice| {
+        let _seq = h.seq_lock.lock().unwrap();
+        let mut f = &h.file;
+        match f.write_all(slice) {
+            Ok(()) => ok(Value::Int(slice.len() as i64)),
+            Err(e) => err(format!("{}: {}", WHO, e)),
+        }
+    })
+}
+
+#[cfg(any(unix, windows))]
+fn pread_at(file: &File, offset: u64, dst: &mut [u8]) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
+
+    let mut total = 0usize;
+    while total < dst.len() {
+        let pos = offset.checked_add(total as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset overflow")
+        })?;
+        #[cfg(unix)]
+        let res = file.read_at(&mut dst[total..], pos);
+        #[cfg(windows)]
+        let res = file.seek_read(&mut dst[total..], pos);
+        match res {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(any(unix, windows))]
+fn pwrite_all_at(file: &File, offset: u64, src: &[u8]) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
+
+    let mut total = 0usize;
+    while total < src.len() {
+        let pos = offset.checked_add(total as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset overflow")
+        })?;
+        #[cfg(unix)]
+        let res = file.write_at(&src[total..], pos);
+        #[cfg(windows)]
+        let res = file.seek_write(&src[total..], pos);
+        match res {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+/// `file_pread(id, offset, buf, buf_off?, len?)` -> `ok(bytes_read)` / `err(msg)`.
+/// Lock-free positional read directly into `bytes`, `iobuf`, or `arena_slice`.
+///
+/// Platform cursor note: on Unix/YamOS (`read_at`), the sequential file cursor
+/// is untouched. On Windows (`seek_read`), the OS updates the handle's current
+/// byte offset, so callers mixing positional and sequential I/O on the same
+/// handle should call `file_seek` or use separate handles.
+fn n_file_pread(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "file_pread";
+    if !(3..=5).contains(&args.len()) {
+        return Err(format!(
+            "{} expects 3 to 5 arguments, got {}",
+            WHO,
+            args.len()
+        ));
+    }
+    let id = want_int(&args[0], WHO)?;
+    let offset = want_int(&args[1], WHO)?;
+    if offset < 0 {
+        return err(format!("{}: negative file offset {}", WHO, offset));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = id;
+        collections::with_byte_slice_mut(&args[2], args.get(3), args.get(4), WHO, |_slice| {
+            Ok((0, err(format!("{}: not supported on wasm32", WHO))?))
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let h = match lookup(id, WHO) {
+            Ok(h) => h,
+            Err(m) => return err(m),
+        };
+        collections::with_byte_slice_mut(&args[2], args.get(3), args.get(4), WHO, |slice| {
+            if slice.len() > MAX_READ_BYTES {
+                return Ok((
+                    0,
+                    err(format!(
+                        "{}: read length {} exceeds {} byte limit",
+                        WHO,
+                        slice.len(),
+                        MAX_READ_BYTES
+                    ))?,
+                ));
+            }
+            if (offset as u64).checked_add(slice.len() as u64).is_none() {
+                return Ok((0, err(format!("{}: file offset overflow", WHO))?));
+            }
+            if slice.is_empty() {
+                return Ok((0, ok(Value::Int(0))?));
+            }
+            #[cfg(any(unix, windows))]
+            {
+                match pread_at(&h.file, offset as u64, slice) {
+                    Ok(n) => Ok((n, ok(Value::Int(n as i64))?)),
+                    Err(e) => Ok((0, err(format!("{}: {}", WHO, e))?)),
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                let _ = &h;
+                Ok((0, err(format!("{}: not supported on this platform", WHO))?))
+            }
+        })
+    }
+}
+
+/// `file_pwrite(id, offset, data, src_off?, len?)` -> `ok(bytes_written)` / `err(msg)`.
+/// Lock-free positional write directly from `string`, `bytes`, `iobuf`, or `arena_slice`.
+///
+/// Platform cursor note: on Unix/YamOS (`write_at`), the sequential file cursor
+/// is untouched. On Windows (`seek_write`), the OS updates the handle's current
+/// byte offset, so callers mixing positional and sequential I/O on the same
+/// handle should call `file_seek` or use separate handles.
+fn n_file_pwrite(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "file_pwrite";
+    if !(3..=5).contains(&args.len()) {
+        return Err(format!(
+            "{} expects 3 to 5 arguments, got {}",
+            WHO,
+            args.len()
+        ));
+    }
+    let id = want_int(&args[0], WHO)?;
+    let offset = want_int(&args[1], WHO)?;
+    if offset < 0 {
+        return err(format!("{}: negative file offset {}", WHO, offset));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = id;
+        collections::with_byte_slice(&args[2], args.get(3), args.get(4), WHO, |_slice| {
+            err(format!("{}: not supported on wasm32", WHO))
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let h = match lookup(id, WHO) {
+            Ok(h) => h,
+            Err(m) => return err(m),
+        };
+        collections::with_byte_slice(&args[2], args.get(3), args.get(4), WHO, |slice| {
+            if (offset as u64).checked_add(slice.len() as u64).is_none() {
+                return err(format!("{}: file offset overflow", WHO));
+            }
+            #[cfg(any(unix, windows))]
+            {
+                match pwrite_all_at(&h.file, offset as u64, slice) {
+                    Ok(n) => ok(Value::Int(n as i64)),
+                    Err(e) => err(format!("{}: {}", WHO, e)),
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                let _ = &h;
+                err(format!("{}: not supported on this platform", WHO))
+            }
+        })
+    }
+}
+
+/// `file_fdatasync(id)` -> `ok(true)` / `err(msg)` (data-only durable flush;
+/// `fdatasync` on Unix/YamOS, `FlushFileBuffers` via `File::sync_data` on Windows).
+fn n_file_fdatasync(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "file_fdatasync";
+    arity(WHO, &args, 1)?;
+    let id = want_int(&args[0], WHO)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = id;
+        err(format!("{}: not supported on wasm32", WHO))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let h = match lookup(id, WHO) {
+            Ok(h) => h,
+            Err(m) => return err(m),
+        };
+        match h.file.sync_data() {
+            Ok(()) => ok(Value::Bool(true)),
+            Err(e) => err(format!("{}: {}", WHO, e)),
+        }
+    }
+}
+
+/// `file_truncate(id, len)` -> `ok(true)` / `err(msg)`.
+fn n_file_truncate(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "file_truncate";
+    arity(WHO, &args, 2)?;
+    let id = want_int(&args[0], WHO)?;
+    let len = want_int(&args[1], WHO)?;
+    if len < 0 {
+        return err(format!("{}: negative length {}", WHO, len));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = id;
+        err(format!("{}: not supported on wasm32", WHO))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let h = match lookup(id, WHO) {
+            Ok(h) => h,
+            Err(m) => return err(m),
+        };
+        match h.file.set_len(len as u64) {
+            Ok(()) => ok(Value::Bool(true)),
+            Err(e) => err(format!("{}: {}", WHO, e)),
+        }
+    }
+}
+
+/// `dir_fsync(path)` -> `ok(true)` / `err(msg)`.
+/// On Unix, opens the directory and calls `sync_all()`. On Windows, validates
+/// the path exists and is a directory (NTFS journals directory entries
+/// atomically and unprivileged `FlushFileBuffers` on directory handles fails).
+pub(crate) fn n_dir_fsync(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "dir_fsync";
+    arity(WHO, &args, 1)?;
+    let path = want_str(&args[0], WHO)?;
+    if let Err(msg) = check_reserved_windows_device(&path, WHO) {
+        return err(msg);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        err(format!("{}: not supported on wasm32", WHO))
+    }
+    #[cfg(all(not(target_arch = "wasm32"), unix))]
+    {
+        let f = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) => return err(format!("{} '{}': {}", WHO, path, e)),
+        };
+        match f.metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return err(format!("{} '{}': not a directory", WHO, path)),
+            Err(e) => return err(format!("{} '{}': {}", WHO, path, e)),
+        }
+        match f.sync_all() {
+            Ok(()) => ok(Value::Bool(true)),
+            Err(e) => err(format!("{} '{}': {}", WHO, path, e)),
+        }
+    }
+    #[cfg(all(not(target_arch = "wasm32"), windows))]
+    {
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_dir() => ok(Value::Bool(true)),
+            Ok(_) => err(format!("{} '{}': not a directory", WHO, path)),
+            Err(e) => err(format!("{} '{}': {}", WHO, path, e)),
+        }
+    }
+    #[cfg(not(any(target_arch = "wasm32", unix, windows)))]
+    {
+        err(format!("{}: not supported on this platform", WHO))
     }
 }
 
@@ -377,7 +730,8 @@ fn n_file_seek(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         Ok(h) => h,
         Err(m) => return err(m),
     };
-    let mut f = h.file.lock().unwrap();
+    let _seq = h.seq_lock.lock().unwrap();
+    let mut f = &h.file;
     match f.seek(target) {
         Ok(new_pos) => ok(Value::Int(new_pos as i64)),
         Err(e) => err(format!("{}: {}", WHO, e)),
@@ -393,7 +747,8 @@ fn n_file_tell(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         Ok(h) => h,
         Err(m) => return err(m),
     };
-    let mut f = h.file.lock().unwrap();
+    let _seq = h.seq_lock.lock().unwrap();
+    let mut f = &h.file;
     match f.stream_position() {
         Ok(pos) => ok(Value::Int(pos as i64)),
         Err(e) => err(format!("{}: {}", WHO, e)),
@@ -409,7 +764,8 @@ fn n_file_flush(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         Ok(h) => h,
         Err(m) => return err(m),
     };
-    let mut f = h.file.lock().unwrap();
+    let _seq = h.seq_lock.lock().unwrap();
+    let mut f = &h.file;
     match f.flush() {
         Ok(()) => ok(Value::Bool(true)),
         Err(e) => err(format!("{}: {}", WHO, e)),
@@ -426,7 +782,7 @@ fn n_file_fsync(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         Ok(h) => h,
         Err(m) => return err(m),
     };
-    let f = h.file.lock().unwrap();
+    let f = &h.file;
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
@@ -525,7 +881,7 @@ fn n_file_lock(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         Ok(h) => h,
         Err(m) => return err(m),
     };
-    let f = h.file.lock().unwrap();
+    let f = &h.file;
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
@@ -570,8 +926,7 @@ fn n_file_lock(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     }
     #[cfg(not(any(windows, unix)))]
     {
-        drop(f);
-        let _ = exclusive;
+        let _ = (f, exclusive);
         err(format!("{}: not supported on this platform", WHO))
     }
 }
@@ -585,7 +940,7 @@ fn n_file_unlock(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
         Ok(h) => h,
         Err(m) => return err(m),
     };
-    let f = h.file.lock().unwrap();
+    let f = &h.file;
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
@@ -622,7 +977,7 @@ fn n_file_unlock(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     }
     #[cfg(not(any(windows, unix)))]
     {
-        drop(f);
+        let _ = f;
         err(format!("{}: not supported on this platform", WHO))
     }
 }

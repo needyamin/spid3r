@@ -2,6 +2,25 @@
 
 All notable user-visible and security-relevant changes to the Spid3r language toolchain are documented in this file.
 
+## v1.7.5 (2026-12-26)
+
+### Systems & Binary I/O, Concurrency, Vetted AEAD Crypto, Selfhost Parity & Core Independence
+- **General-Purpose Systems & Binary I/O Stdlib (`src/stdlib/`, `src/value/`):**
+  - Added positional/durable file I/O natives: `file_open`, `file_pread`, `file_pwrite`, `file_fdatasync`, `file_truncate`, `dir_fsync`, and `file_close`.
+  - Added `crc32c`, `bytes` endian read/write helpers, and zero-GC off-heap `IoBuf` / `ArenaSlice` buffer APIs.
+- **High-Concurrency I/O Multiplexing, Networking & Synchronization (`src/stdlib/eventloop.rs`, `src/stdlib/net.rs`, `src/sched/mod.rs`):**
+  - Added cross-platform `poller_open`, `poller_add`, `poller_mod`, `poller_del`, `poller_wait`, and `poller_close` multiplexing primitives.
+  - Added `tcp_read_into` / `tcp_write_from` buffer I/O and server TLS/mTLS upgrade (`tls_accept_upgrade`).
+  - Added `rwlock` constructor/methods and extended `atomic_int` CAS/bitwise operations.
+- **Vetted Crypto, Security & YamRing Extensions (`src/stdlib/`, `src/embed.rs`):**
+  - Added OS-vetted `aead_aes256_gcm_seal` / `aead_aes256_gcm_open` (under `--features tls`) and binary-safe `constant_time_eq`.
+  - Added `yamring_submit_pread_iobuf`, `yamring_submit_pwrite_iobuf`, and `yamring_submit_fsync` (`344` total built-in natives).
+- **Selfhost Compiler Parity (`selfhost/`):**
+  - Mirrored all new v1.7.5 builtins and intrinsics across `selfhost/{semantic,codegen,lower,vmc}.matrix` and synced `docs/selfhost/RUNTIME_ABI.md` and `docs/SECURITY.md`.
+- **Core Language Independence & YamOS Decoupling:**
+  - Migrated OS-specific `stdlib/yamos.matrix` out of Spid3r core into `YamOS/stdlib/yamos.matrix` (resolved automatically from `./stdlib/yamos.matrix` by Stage 0 and Stage 1). Spid3r core now ships `30` portable, precompiled embedded stdlib modules.
+  - Added permanent boundary rules in `AGENTS.md` and `.agents/rules/core-language-independence.md`.
+
 ## v1.7.4 (2026-12-25)
 
 ### Compiler, Lowering, Tier-1 Loop-OSR, Selfhost Parity & Crypto/KDF Hardening

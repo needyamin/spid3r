@@ -319,7 +319,11 @@ fn n_scrypt(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
 }
 
 pub fn native_defs() -> Vec<crate::stdlib::NativeDef> {
-    vec![("scrypt", n_scrypt), ("hkdf_sha256", n_hkdf_sha256)]
+    vec![
+        ("scrypt", n_scrypt),
+        ("hkdf_sha256", n_hkdf_sha256),
+        ("hkdf_sha256_bytes", n_hkdf_sha256_bytes),
+    ]
 }
 
 /// RFC 5869 §2.3 maximum output length for HKDF-SHA256 (`255 * HashLen`).
@@ -374,14 +378,74 @@ fn want_hkdf_bytes(v: &Value, who: &str, field: &str, allow_null: bool) -> Resul
         Value::Null if allow_null => Ok(Vec::new()),
         Value::Str(s) => Ok(s.as_bytes().to_vec()),
         Value::Bytes(b) => Ok(b.lock().unwrap().clone()),
+        Value::IoBuf(d) => {
+            let g = d.inner.lock().unwrap();
+            Ok(g.slab.as_slice()[..g.len].to_vec())
+        }
+        Value::ArenaSlice(s) => {
+            let g = s.buf.inner.lock().unwrap();
+            Ok(g.slab.as_slice()[s.offset..s.offset + s.len].to_vec())
+        }
         other => Err(format!(
-            "{}: {} must be a string{} or bytes, found {}",
+            "{}: {} must be a string{} bytes, iobuf, or arena_slice, found {}",
             who,
             field,
             if allow_null { ", null," } else { "" },
             crate::value::type_name(other)
         )),
     }
+}
+
+/// `hkdf_sha256_bytes(ikm, salt, info, len)` -> raw `bytes` (RFC 5869).
+/// Throws on invalid length or budget exhaustion and wipes temporary key buffers.
+fn n_hkdf_sha256_bytes(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "hkdf_sha256_bytes";
+    if args.len() != 4 {
+        return Err(format!(
+            "{} expects 4 arguments (ikm, salt, info, len), got {}",
+            WHO,
+            args.len()
+        ));
+    }
+    let mut ikm = want_hkdf_bytes(&args[0], WHO, "ikm", false)?;
+    let mut salt = want_hkdf_bytes(&args[1], WHO, "salt", true)?;
+    let info = want_hkdf_bytes(&args[2], WHO, "info", true)?;
+    let out_len_i = match &args[3] {
+        Value::Int(n) => *n,
+        other => {
+            wipe_bytes(&mut ikm);
+            wipe_bytes(&mut salt);
+            return Err(format!(
+                "{}: len must be an int, found {}",
+                WHO,
+                crate::value::type_name(other)
+            ));
+        }
+    };
+    if out_len_i <= 0 || (out_len_i as usize) > HKDF_SHA256_MAX_LEN {
+        wipe_bytes(&mut ikm);
+        wipe_bytes(&mut salt);
+        return Err(format!(
+            "{}: len must be between 1 and {}, got {}",
+            WHO, HKDF_SHA256_MAX_LEN, out_len_i
+        ));
+    }
+    let out_len = out_len_i as usize;
+    let charge_res = crate::budget::charge_active_budget_bytes(
+        ikm.len()
+            .saturating_add(salt.len())
+            .saturating_add(info.len())
+            .saturating_add(out_len),
+    );
+    if let Err(e) = charge_res {
+        wipe_bytes(&mut ikm);
+        wipe_bytes(&mut salt);
+        return Err(e);
+    }
+    let okm = hkdf_sha256_bytes(&ikm, &salt, &info, out_len);
+    wipe_bytes(&mut ikm);
+    wipe_bytes(&mut salt);
+    Ok(Value::Bytes(crate::value::new_acyclic_ref(okm?)))
 }
 
 /// `hkdf_sha256(ikm, salt, info, len)` -> `ok(bytes)` / `err(msg)` (RFC 5869).

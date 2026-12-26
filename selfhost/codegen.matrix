@@ -785,6 +785,28 @@ fn cg_compile_expr_i64(st, e) {
             return out;
         }
     }
+    if t == "Method" and e[2][0] == "Ident" and e[3].len() == 1 and (e[1] == "read_i64_le" or e[1] == "read_u32_le") {
+        let is_cls = st["local_classes"] != null and st["local_classes"].has(e[2][1]);
+        if not is_cls {
+            let obj = cg_compile_expr(st, e[2]);
+            let off = null;
+            if is_int_expr_now(st, e[3][0]) {
+                off = cg_compile_expr_i64(st, e[3][0]);
+            } else {
+                let ov = cg_compile_expr(st, e[3][0]);
+                let tf = tramp(st, "spid3r_to_i64", [st["ptr"]], st["i64"]);
+                off = emit_call(st, tf, [ov], "i64");
+            }
+            let sym = "spid3r_iobuf_read_u32_le";
+            if e[1] == "read_i64_le" {
+                sym = "spid3r_iobuf_read_i64_le";
+            }
+            let f = tramp(st, sym, [st["ptr"], st["i64"]], st["i64"]);
+            let out = emit_call(st, f, [obj, off], "ib.rd");
+            throw_guard(st);
+            return out;
+        }
+    }
     if t == "Call" and e[1][0] == "Ident" {
         let cn = e[1][1];
         if e[2].len() == 1 and cn == "len" and cg_is_unshadowed_builtin(st, "len") {
@@ -1034,6 +1056,12 @@ fn is_int_expr_now(st, e) {
             return true;
         }
         if loc != null and (loc[0] == "UF" or loc[0] == "RVI" or loc[0] == "RVF") and e[1] == "len" {
+            return true;
+        }
+    }
+    if t == "Method" and e[2][0] == "Ident" and e[3].len() == 1 and (e[1] == "read_i64_le" or e[1] == "read_u32_le") {
+        let is_cls = st["local_classes"] != null and st["local_classes"].has(e[2][1]);
+        if not is_cls {
             return true;
         }
     }
@@ -3116,6 +3144,37 @@ fn compile_expr_inner(st, e) {
         }
         if e[1] == "push" and vals.len() == 1 {
             return call2p(st, "spid3r_list_push", obj, vals[0]);
+        }
+        if (e[1] == "read_i64_le" or e[1] == "read_u32_le") and vals.len() == 1 {
+            let skip = e[2][0] == "Ident" and st["local_classes"] != null and st["local_classes"].has(e[2][1]);
+            if not skip {
+                let tf = tramp(st, "spid3r_to_i64", [st["ptr"]], st["i64"]);
+                let off = emit_call(st, tf, [vals[0]], "off");
+                let sym = "spid3r_iobuf_read_u32_le";
+                if e[1] == "read_i64_le" {
+                    sym = "spid3r_iobuf_read_i64_le";
+                }
+                let f = tramp(st, sym, [st["ptr"], st["i64"]], st["i64"]);
+                let iv = emit_call(st, f, [obj, off], "ib.rd");
+                throw_guard(st);
+                return v_int_from_i64(st, iv);
+            }
+        }
+        if (e[1] == "write_i64_le" or e[1] == "write_u32_le") and vals.len() == 2 {
+            let skip = e[2][0] == "Ident" and st["local_classes"] != null and st["local_classes"].has(e[2][1]);
+            if not skip {
+                let tf = tramp(st, "spid3r_to_i64", [st["ptr"]], st["i64"]);
+                let off = emit_call(st, tf, [vals[0]], "off");
+                let vv = emit_call(st, tf, [vals[1]], "val");
+                let sym = "spid3r_iobuf_write_u32_le";
+                if e[1] == "write_i64_le" {
+                    sym = "spid3r_iobuf_write_i64_le";
+                }
+                let f = tramp(st, sym, [st["ptr"], st["i64"], st["i64"]], st["i8"]);
+                let _rc = emit_call(st, f, [obj, off, vv], "ib.wr");
+                throw_guard(st);
+                return v_null(st);
+            }
         }
         if e[1] == "pop" and vals.len() == 0 {
             return call1p(st, "spid3r_list_pop", obj);

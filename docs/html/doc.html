@@ -4,9 +4,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Spid3r Developer Documentation — Language, Toolchain &amp; Ecosystem (v1.7.4)</title>
+  <title>Spid3r Developer Documentation — Language, Toolchain &amp; Ecosystem (v1.7.5)</title>
   <meta name="description"
-    content="Complete developer documentation for the Spid3r programming language (v1.7.4): language tour, four execution backends, YamGC 3.0, Tier-1 ORC JIT, 31 stdlib modules, Ecosystem (ANSNEW IDE, YConnect, Spid3r Studio, YamOS), and interactive browser WASM examples.">
+    content="Complete developer documentation for the Spid3r programming language (v1.7.5): language tour, four execution backends, YamGC 3.0, Tier-1 ORC JIT, 30 stdlib modules, Ecosystem (ANSNEW IDE, YConnect, Spid3r Studio, YamOS), and interactive browser WASM examples.">
 
   <link rel="icon" type="image/png" href="../../src/assets/spid3r.png">
 
@@ -1261,7 +1261,7 @@
         <span>Spid3r</span>
         <span class="brand-sub">Developers</span>
       </a>
-      <span class="pill pill-brand" data-spid3r-version="v">v1.7.4</span>
+      <span class="pill pill-brand" data-spid3r-version="v">v1.7.5</span>
       <span class="pill" id="wasmStatusPill" title="In-Browser WebAssembly Runtime Status">
         <span class="wasm-dot"></span>
         <span id="wasmStatusText">WASM Loading...</span>
@@ -1394,10 +1394,10 @@
         </div>
         <div class="sb-links">
           <a href="#superglobals" class="sb-link"><span>Superglobals &amp; Env</span></a>
-          <a href="#stdlib" class="sb-link"><span>Overview (320 Natives)</span></a>
+          <a href="#stdlib" class="sb-link"><span>Overview (344 Natives)</span></a>
           <a href="#stdlib-console" class="sb-link"><span>System, FS, Net &amp; SQL</span></a>
           <a href="#stdlib-crypto" class="sb-link"><span>Crypto, Codecs &amp; Regex</span></a>
-          <a href="#stdlib-modules" class="sb-link"><span>31 Embedded Modules</span></a>
+          <a href="#stdlib-modules" class="sb-link"><span>30 Embedded Modules</span></a>
         </div>
       </div>
 
@@ -1427,7 +1427,7 @@
       <div class="breadcrumb">
         <a href="doc.html">Spid3r Developers</a>
         <span>/</span>
-        <span>v<span data-spid3r-version="plain">1.7.4</span></span>
+        <span>v<span data-spid3r-version="plain">1.7.5</span></span>
         <span>/</span>
         <span>Developer Documentation</span>
       </div>
@@ -1436,10 +1436,10 @@
         <span class="eyebrow">Spid3r Developer Manual</span>
         <h1 class="page-title">Spid3r Language &amp; Developer Guide</h1>
         <p class="page-subtitle">
-          Clean, expressive documentation for <strong>Spid3r v<span data-spid3r-version="plain">1.7.4</span></strong> —
+          Clean, expressive documentation for <strong>Spid3r v<span data-spid3r-version="plain">1.7.5</span></strong> —
           covering the unified frontend, <strong>Tier-0/Tier-1 ORC v2 LLJIT</strong> VM, <strong>YamLLVM</strong> native
           AOT,
-          <strong>YamGC 3.0</strong>, <code>31</code> embedded stdlib modules, <code>320</code> native builtins, the
+          <strong>YamGC 3.0</strong>, <code>30</code> embedded stdlib modules, <code>344</code> native builtins, the
           official Spid3r ecosystem,
           and interactive in-browser WebAssembly code runners.
         </p>
@@ -1470,7 +1470,7 @@
           </div>
           <div class="pillar-card">
             <h4>Batteries Included</h4>
-            <p><code>31</code> embedded stdlib modules, <code>320</code> native builtins (SQLite, PostgreSQL 16, MySQL
+            <p><code>30</code> embedded stdlib modules, <code>344</code> native builtins (SQLite, PostgreSQL 16, MySQL
               8.4/MariaDB 11, HTTP/WS/TLS, JSON/CSV/MsgPack/CBOR/Protobuf), and <code>22+</code> containers.</p>
           </div>
           <div class="pillar-card">
@@ -1532,7 +1532,7 @@
                 class="eco-badge">OS Kernel</span></h4>
             <p>Original <code>x86_64</code> operating system kernel and server platform paired directly with Spid3r's
               <code>x86_64-unknown-yamos</code> cross-target, <code>--profile=kernel</code>,
-              <code>stdlib/yamos.matrix</code>, <code>SEC-B</code> signing, and <code>jit-x86</code>.</p>
+              <code>YamOS/stdlib/yamos.matrix</code>, <code>SEC-B</code> signing, and <code>jit-x86</code>.</p>
             <div class="eco-links">
               <a href="https://github.com/needyamin/YamOS" target="_blank" rel="noopener noreferrer">GitHub &nearr;</a>
               <a href="#systems-ffi">Kernel ABI &rarr;</a>
@@ -1599,7 +1599,7 @@
             println("Hello, World!");
 
             let language = "Spid3r";
-            let version = "1.7.4";
+            let version = "1.7.5";
             println("Welcome to " + language + " v" + version + "!");
             return 0;
             }</div>
@@ -1799,8 +1799,8 @@
           SPKM</h3>
         <figure class="diagram">
           <img src="../diagrams/ecosystem.svg"
-            alt="A Spid3r program receives code through four core routes: the embedded standard library modules and 320 built-in natives, project source files, vendored packages, and native FFI (extern fn) in AOT builds.">
-          <figcaption>Code routes by trust tier: T0 immutable stdlib (31 modules / 320 natives), T1 project code, T2
+            alt="A Spid3r program receives code through four core routes: the embedded standard library modules and 344 built-in natives, project source files, vendored packages, and native FFI (extern fn) in AOT builds.">
+          <figcaption>Code routes by trust tier: T0 immutable stdlib (30 modules / 344 natives), T1 project code, T2
             SHA-256 vendored packages, T5 AOT FFI.</figcaption>
         </figure>
         <p id="spkm">
@@ -3002,10 +3002,14 @@
             <code>channel(n)</code> (bounded backpressure up to 16,777,216 slots) with <code>send</code>,
             <code>try_send</code>, <code>recv</code>, <code>try_recv</code>, <code>close</code>, and
             <code>is_closed</code>.</li>
-          <li id="mutex"><strong>Mutex, Ref &amp; AtomicInt:</strong> Use <code>mutex(init)</code>
+          <li id="mutex"><strong>Mutex, RwLock, Ref &amp; AtomicInt:</strong> Use <code>mutex(init)</code>
             (<code>lock</code>/<code>unlock</code>, read-only <code>query</code>, replacing <code>with</code> guarded by
-            lint <code>E1401</code>), <code>ref(v)</code>, and lock-free <code>atomic_int(init)</code>
-            (<code>load</code>, <code>store</code>, <code>add</code>, <code>sub</code>, <code>cas</code>). Static
+            lint <code>E1401</code>), <code>rwlock(init)</code> (<code>read_lock</code>/<code>read_unlock</code>,
+            <code>write_lock</code>/<code>write_unlock</code>, <code>try_read_lock</code>/<code>try_write_lock</code>,
+            <code>with_read</code>/<code>with_write</code>, <code>get</code>/<code>set</code>), <code>ref(v)</code>, and
+            lock-free <code>atomic_int(init)</code> (<code>load</code>, <code>store</code>, <code>fetch_add</code>,
+            <code>fetch_sub</code>, <code>fetch_or</code>, <code>fetch_and</code>, <code>exchange</code>,
+            <code>cas</code>). Static
             analyzer flags unsynchronized captured mutations (<code>shared-mutable-capture</code> / <code>E1399</code>)
             and unhoisted loop invariants (<code>unhoisted-loop-work</code> / <code>E1402</code>).</li>
         </ul>
@@ -3042,7 +3046,7 @@
       <section class="chapter" id="stdlib">
         <h2 class="chapter-title"><a class="hash-anchor" href="#stdlib">#</a>Standard Library &amp; Builtin API</h2>
         <p class="chapter-lead">
-          <strong>320 compiled-in native builtins</strong> and <strong>31 embedded <code>.matrix</code> modules</strong>
+          <strong>344 compiled-in native builtins</strong> and <strong>30 embedded <code>.matrix</code> modules</strong>
           available across every target (sandboxed hosts/WASM omit raw OS &amp; network sockets safely). Use
           <code>log_escape(s)</code> and <code>ansi_strip(s)</code> when logging untrusted text.
         </p>
@@ -3069,7 +3073,9 @@
               <tr>
                 <td><strong>Filesystem &amp; Watch</strong></td>
                 <td><code>read_file</code>, <code>write_file_atomic</code>, <code>fs_stat</code>,
-                  <code>file_open/seek/lock</code>, <code>fs_watch</code>/<code>poll</code>/<code>close</code></td>
+                  <code>file_open/seek/lock</code>, <code>file_pread/pwrite/fdatasync/truncate</code>,
+                  <code>dir_fsync</code>, <code>yamring_submit_pread_iobuf/pwrite_iobuf/fsync</code>,
+                  <code>fs_watch</code>/<code>poll</code>/<code>close</code></td>
                 <td>Native OS directory watcher
                   (<code>ReadDirectoryChangesW</code>/<code>inotify</code>/<code>kqueue</code>, capped at 64) +
                   <code>security.basedir</code> policy checks.</td>
@@ -3083,7 +3089,9 @@
               <tr>
                 <td><strong>HTTP Reactor, TLS &amp; WS</strong></td>
                 <td><code>HttpServer</code>, <code>http_respond_json</code>, <code>http_serve_static</code>,
-                  <code>http_fetch</code>, <code>tls_*</code>, <code>ws_*</code>, <code>uds_*</code></td>
+                  <code>http_fetch</code>, <code>tls_*</code> (incl. <code>tls_accept_upgrade</code>),
+                  <code>tcp_read_into</code>/<code>tcp_write_from</code>, <code>poller_*</code>, <code>ws_*</code>,
+                  <code>uds_*</code></td>
                 <td>Non-blocking <code>epoll</code>/<code>kqueue</code>/<code>WSAPoll</code> HTTP/1.1 server
                   (<code>SO_REUSEPORT</code>, O(1) static router, gzip, <code>206 Partial Content</code> Range serving)
                   + OS <code>native-tls</code> sockets.</td>
@@ -3104,7 +3112,11 @@
         <div class="callout warn">
           <span class="callout-label">Security Note · TLS &amp; Cryptography</span>
           <p>
-            Encrypted transport delegates to OS <code>native-tls</code> behind <code>--features tls</code>.
+            Encrypted transport delegates to OS <code>native-tls</code> behind <code>--features tls</code>, and
+            authenticated encryption (<code>aead_aes256_gcm_seal</code> / <code>aead_aes256_gcm_open</code>) delegates
+            to OS-vetted libraries (Windows CNG <code>bcrypt.dll</code>, OpenSSL <code>libcrypto</code>, or macOS
+            CommonCrypto) with zero hand-rolled symmetric crypto. Use <code>constant_time_eq</code> /
+            <code>secure_compare</code> for binary-safe constant-time tag checks.
             Hashing/signing natives (<code>sha256</code>..<code>sha512</code>, <code>hmac_sha256</code>,
             <code>pbkdf2_sha256</code>, <code>hkdf_sha256</code>, <code>scrypt</code>, <code>ed25519_*</code>,
             <code>bcrypt_*</code>, <code>argon2</code>) enforce active memory/wall-clock/budget limits, zeroize secret
@@ -3230,14 +3242,14 @@
           </div>
         </div>
 
-        <h3 class="section-h3" id="stdlib-modules"><a class="hash-anchor" href="#stdlib-modules">#</a>The 31 Embedded
+        <h3 class="section-h3" id="stdlib-modules"><a class="hash-anchor" href="#stdlib-modules">#</a>The 30 Embedded
           Standard Library Modules</h3>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
                 <th>Category</th>
-                <th>Modules (31)</th>
+                <th>Modules (30)</th>
                 <th>Capabilities</th>
               </tr>
             </thead>
@@ -3275,22 +3287,17 @@
                 </td>
                 <td>Assertions, mocks/spies, suite runner, generators, lazy iterator combinators.</td>
               </tr>
-              <tr>
-                <td><strong>System Targets</strong></td>
-                <td><code>yamos</code></td>
-                <td>YamOS kernel/PAL bindings (MMIO/port/IRQ hooks, <code>YamGraph</code>,
-                  <code>yam_pal_keyring_verify</code>, <code>yam_pal_jit_cap</code>).</td>
-              </tr>
             </tbody>
           </table>
         </div>
         <p>
-          <strong>Precompiled bytecode embedding:</strong> <code>30</code> of the <code>31</code> embedded modules also
-          ship SHA-256-verified precompiled VM bytecode (<code>stdlib/precompiled_stdlib.bin</code>, <code>SP3B</code>
+          <strong>Precompiled bytecode embedding:</strong> All <code>30</code> embedded modules ship
+          SHA-256-verified precompiled VM bytecode (<code>stdlib/precompiled_stdlib.bin</code>, <code>SP3B</code>
           format) stored with per-module lazy DEFLATE inflation so the VM loads only imported modules directly without
-          re-compiling bytecode or inflating unused modules; <code>yamos.matrix</code> contains AOT-only
-          <code>extern fn</code> declarations and remains source-only. A project-local <code>stdlib/</code> directory
-          still takes precedence over embedded modules.
+          re-compiling bytecode or inflating unused modules. Target-specific OS bindings (such as YamOS's
+          <code>YamOS/stdlib/yamos.matrix</code>) live in their own repositories and resolve automatically via
+          <code>./stdlib/</code> or <code>SPID3R_PATH</code>. A project-local <code>stdlib/</code> directory still takes
+          precedence over embedded modules.
         </p>
 
         <div class="w3-card-example" id="ex-modules">
@@ -3310,7 +3317,7 @@
             fn main() {
             let total = dec.add(dec.from_string("19.99"), dec.from_string("0.01"));
             println("Decimal exact: " + dec.to_string(total));
-            println("Semver cmp: " + string(sv.compare("1.7.4", "1.6.0")));
+            println("Semver cmp: " + string(sv.compare("1.7.5", "1.6.0")));
             let cfg = tm.toml_parse("name = \"Spid3r\"\nver = 171\n");
             let y = ym.yaml_parse("env: prod\nworkers: 4\n");
             println("TOML=" + cfg["name"] + " YAML=" + y["env"]);
@@ -3439,7 +3446,7 @@
         </figure>
         <figure class="diagram">
           <img src="../selfhost/diagrams/rust-vs-selfhost-boundary.svg"
-            alt="Ownership boundary between pure self-hosted compiler/CLI builds (zero cargo/rustc), the SHA-256-pinned spid3r_lang runtime staticlib ABI (152 C-ABI exports — 139 runtime trampolines + 13 spid3r_reg_* registrars — and 320 stdlib natives in src/native/rt.rs), and permanently retained Rust Stage 0 oracle, runtime, Tier-0/Tier-1 ORC JIT VM, and non-AOT tooling.">
+            alt="Ownership boundary between pure self-hosted compiler/CLI builds (zero cargo/rustc), the SHA-256-pinned spid3r_lang runtime staticlib ABI (156 C-ABI exports — 143 runtime trampolines + 13 spid3r_reg_* registrars — and 344 stdlib natives in src/native/rt.rs), and permanently retained Rust Stage 0 oracle, runtime, Tier-0/Tier-1 ORC JIT VM, and non-AOT tooling.">
           <figcaption>Stage 0 Rust vs self-hosted Spid3r boundary over the SHA-256-verified <code>spid3r_lang</code>
             runtime staticlib.</figcaption>
         </figure>
@@ -3657,7 +3664,7 @@ println("SHA-256: " + sha256(string(sum)));</textarea>
         'hkdf_sha256', 'json_parse', 'json_write', 'json_stringify', 'regex_match',
         'regex_find', 'regex_find_all', 'regex_replace', 'format_datetime', 'vector',
         'matrix', 'heap', 'trie', 'graph', 'stack', 'queue', 'deque', 'channel',
-        'mutex', 'atomic_int', 'spid3rinfo', 'config_get', 'config_set',
+        'mutex', 'rwlock', 'atomic_int', 'spid3rinfo', 'config_get', 'config_set',
         'config_reload', 'is_ok', 'is_err', 'ok', 'err', 'string', 'int', 'float',
         'bool', 'bytes', 'tuple', 'map', 'set', 'bag', 'parse_query', 'parse_form',
         'parse_cookies'

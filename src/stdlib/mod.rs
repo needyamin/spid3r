@@ -305,15 +305,18 @@ pub fn crypto_defs() -> Vec<NativeDef> {
             "sha256",
             n_sha256 as fn(&NativeCtx, Vec<Value>) -> Result<Value, String>,
         ),
+        ("sha256_bytes", n_sha256_bytes),
         ("sha384", n_sha384),
         ("sha512", n_sha512),
         ("ed25519_keypair", n_ed25519_keypair),
         ("ed25519_sign", n_ed25519_sign),
         ("ed25519_verify", n_ed25519_verify),
         ("hmac_sha256", n_hmac_sha256),
+        ("hmac_sha256_bytes", n_hmac_sha256_bytes),
         ("hmac_sha512", n_hmac_sha512),
         ("pbkdf2_sha256", n_pbkdf2_sha256),
         ("secure_compare", n_secure_compare),
+        ("constant_time_eq", n_constant_time_eq),
         ("base64_encode", n_base64_encode),
         ("base64_decode", n_base64_decode),
         ("base64_url_encode", n_base64_url_encode),
@@ -373,17 +376,19 @@ pub fn stdlib_group_for_name(name: &str) -> Option<&'static str> {
         | "basename" | "dirname" | "path_ext" | "dir_create" | "dir_remove" | "read_bytes"
         | "write_bytes" | "spawn_process" | "run_payload" | "run_payload_strict"
         | "exec_capture" | "exec_shell" | "file_open" | "file_read" | "file_read_line"
-        | "file_write" | "file_seek" | "file_tell" | "file_flush" | "file_fsync" | "file_lock"
-        | "file_unlock" | "file_close" | "fs_watch" | "fs_watch_poll" | "fs_watch_close"
-        | "proc_spawn" | "proc_write" | "proc_close_stdin" | "proc_read" | "proc_read_err"
-        | "proc_read_line" | "proc_try_wait" | "proc_wait" | "proc_kill" | "proc_pid"
-        | "proc_close" | "proc_resize" => Some("fs"),
+        | "file_write" | "file_pread" | "file_pwrite" | "file_seek" | "file_tell"
+        | "file_flush" | "file_fsync" | "file_fdatasync" | "file_truncate" | "dir_fsync"
+        | "file_lock" | "file_unlock" | "file_close" | "fs_watch" | "fs_watch_poll"
+        | "fs_watch_close" | "proc_spawn" | "proc_write" | "proc_close_stdin" | "proc_read"
+        | "proc_read_err" | "proc_read_line" | "proc_try_wait" | "proc_wait" | "proc_kill"
+        | "proc_pid" | "proc_close" | "proc_resize" => Some("fs"),
         "tcp_listen"
         | "tcp_listen_opts"
         | "tcp_accept"
         | "tcp_accept_timeout"
         | "tls_listen"
         | "tls_accept"
+        | "tls_accept_upgrade"
         | "tls_connect"
         | "tls_upgrade"
         | "tls_peer_cert"
@@ -392,7 +397,9 @@ pub fn stdlib_group_for_name(name: &str) -> Option<&'static str> {
         | "tcp_connect"
         | "tcp_read"
         | "tcp_read_bytes"
+        | "tcp_read_into"
         | "tcp_write"
+        | "tcp_write_from"
         | "tcp_close"
         | "tcp_shutdown"
         | "tcp_set_nodelay"
@@ -400,6 +407,12 @@ pub fn stdlib_group_for_name(name: &str) -> Option<&'static str> {
         | "tcp_peer_addr"
         | "tcp_set_timeout"
         | "tcp_poll"
+        | "poller_open"
+        | "poller_add"
+        | "poller_mod"
+        | "poller_del"
+        | "poller_wait"
+        | "poller_close"
         | "tcp_read_exact"
         | "tcp_write_bytes"
         | "tcp_recv_to_file"
@@ -408,6 +421,9 @@ pub fn stdlib_group_for_name(name: &str) -> Option<&'static str> {
         | "yamring_submit_poll"
         | "yamring_submit_send_iobuf"
         | "yamring_submit_recv_iobuf"
+        | "yamring_submit_pread_iobuf"
+        | "yamring_submit_pwrite_iobuf"
+        | "yamring_submit_fsync"
         | "yamring_enter"
         | "yamring_drain_cqe"
         | "yamring_close"
@@ -479,14 +495,39 @@ pub fn stdlib_group_for_name(name: &str) -> Option<&'static str> {
         | "unicode_strip_marks"
         | "unicode_combining_class"
         | "unicode_version" => Some("unicode"),
-        "sha256" | "sha384" | "sha512" | "ed25519_keypair" | "ed25519_sign" | "ed25519_verify"
-        | "hmac_sha256" | "hmac_sha512" | "pbkdf2_sha256" | "hkdf_sha256" | "secure_compare"
-        | "base64_encode" | "base64_decode" | "base64_url_encode" | "base64_url_decode"
-        | "hex_encode" | "hex_decode" | "base32_encode" | "base32_decode" | "scrypt" | "argon2"
-        | "bcrypt_hash" | "bcrypt_verify" | "random_bytes" => Some("crypto"),
+        "sha256"
+        | "sha256_bytes"
+        | "sha384"
+        | "sha512"
+        | "ed25519_keypair"
+        | "ed25519_sign"
+        | "ed25519_verify"
+        | "hmac_sha256"
+        | "hmac_sha256_bytes"
+        | "hmac_sha512"
+        | "pbkdf2_sha256"
+        | "hkdf_sha256"
+        | "hkdf_sha256_bytes"
+        | "secure_compare"
+        | "constant_time_eq"
+        | "aead_aes256_gcm_seal"
+        | "aead_aes256_gcm_open"
+        | "base64_encode"
+        | "base64_decode"
+        | "base64_url_encode"
+        | "base64_url_decode"
+        | "hex_encode"
+        | "hex_decode"
+        | "base32_encode"
+        | "base32_decode"
+        | "scrypt"
+        | "argon2"
+        | "bcrypt_hash"
+        | "bcrypt_verify"
+        | "random_bytes" => Some("crypto"),
         "save_npy" | "load_npy" | "read_csv" | "parse_csv" | "write_csv" | "regex_match"
         | "regex_find" | "regex_find_all" | "regex_replace" | "regex_split" | "regex_captures"
-        | "crc32" | "adler32" | "deflate" | "inflate" | "gzip_compress" | "gunzip"
+        | "crc32" | "crc32c" | "adler32" | "deflate" | "inflate" | "gzip_compress" | "gunzip"
         | "zlib_compress" | "unzlib" | "zip_create" | "zip_read" | "zip_list" | "fft" | "ifft"
         | "msgpack_encode" | "msgpack_decode" | "cbor_encode" | "cbor_decode" | "pb_encode"
         | "pb_decode" => Some("data"),
@@ -726,7 +767,7 @@ static NORMAL_NATIVE_MAP: OnceLock<std::collections::HashMap<&'static str, Arc<N
 static SANDBOX_NATIVE_MAP: OnceLock<std::collections::HashMap<&'static str, Arc<NativeFn>>> =
     OnceLock::new();
 
-/// Resolve pure core builtins directly without constructing the full 320-entry
+/// Resolve pure core builtins directly without constructing the full 344-entry
 /// `NORMAL_NATIVE_MAP` when default unrestricted policy is active (`Speed Move 07`).
 fn resolve_core_fast(name: &str) -> Option<Arc<NativeFn>> {
     macro_rules! fast_core {
@@ -3575,27 +3616,65 @@ fn n_random_normal(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
 /// Accepts a `bytes` value too, so binary data (a decompressed file, a PNG)
 /// can be hashed without a lossy trip through a string.
 fn n_sha256(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
-    let data = want_b64_input(&one("sha256", &args)?, "sha256")?;
-    crate::budget::charge_active_budget_bytes(data.len())?;
-    Ok(Value::Str(
-        crate::pkg::hex_encode(&sha256_bytes(&data)).into(),
-    ))
+    if args.is_empty() || args.len() > 3 {
+        return Err(format!(
+            "sha256 expects 1 to 3 arguments, got {}",
+            args.len()
+        ));
+    }
+    let digest =
+        collections::with_byte_slice(&args[0], args.get(1), args.get(2), "sha256", |data| {
+            crate::budget::charge_active_budget_bytes(data.len())?;
+            Ok(sha256_bytes(data))
+        })?;
+    Ok(Value::Str(crate::pkg::hex_encode(&digest).into()))
 }
 
-/// `sha384(s)` — FIPS 180-4 SHA-384 digest of `s` (string or `bytes`), lowercase hex.
+/// `sha256_bytes(data, off?, len?)` — FIPS 180-4 SHA-256 returning 32 raw bytes
+/// (zero-copy over `string`, `bytes`, `iobuf`, or `arena_slice`).
+fn n_sha256_bytes(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if args.is_empty() || args.len() > 3 {
+        return Err(format!(
+            "sha256_bytes expects 1 to 3 arguments, got {}",
+            args.len()
+        ));
+    }
+    let digest =
+        collections::with_byte_slice(&args[0], args.get(1), args.get(2), "sha256_bytes", |data| {
+            crate::budget::charge_active_budget_bytes(data.len())?;
+            Ok(sha256_bytes(data))
+        })?;
+    Ok(Value::Bytes(crate::value::new_acyclic_ref(digest.to_vec())))
+}
+
+/// `sha384(s, off?, len?)` — FIPS 180-4 SHA-384 digest (zero-copy over `string`, `bytes`, `iobuf`, or `arena_slice`), lowercase hex.
 fn n_sha384(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
-    let data = want_b64_input(&one("sha384", &args)?, "sha384")?;
-    crate::budget::charge_active_budget_bytes(data.len())?;
-    Ok(Value::Str(crate::pkg::sha384_hex(&data).into()))
+    if args.is_empty() || args.len() > 3 {
+        return Err(format!(
+            "sha384 expects 1 to 3 arguments, got {}",
+            args.len()
+        ));
+    }
+    let hex = collections::with_byte_slice(&args[0], args.get(1), args.get(2), "sha384", |data| {
+        crate::budget::charge_active_budget_bytes(data.len())?;
+        Ok(crate::pkg::sha384_hex(data))
+    })?;
+    Ok(Value::Str(hex.into()))
 }
 
-/// `sha512(s)` — FIPS 180-4 SHA-512 of the UTF-8 bytes of `s`, lowercase
-/// hex. Same argument handling as `sha256` (string or `bytes`); this is also
-/// the hash every Ed25519 operation is built on.
+/// `sha512(s, off?, len?)` — FIPS 180-4 SHA-512 digest (zero-copy over `string`, `bytes`, `iobuf`, or `arena_slice`), lowercase hex.
 fn n_sha512(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
-    let data = want_b64_input(&one("sha512", &args)?, "sha512")?;
-    crate::budget::charge_active_budget_bytes(data.len())?;
-    Ok(Value::Str(crate::pkg::sha512_hex(&data).into()))
+    if args.is_empty() || args.len() > 3 {
+        return Err(format!(
+            "sha512 expects 1 to 3 arguments, got {}",
+            args.len()
+        ));
+    }
+    let hex = collections::with_byte_slice(&args[0], args.get(1), args.get(2), "sha512", |data| {
+        crate::budget::charge_active_budget_bytes(data.len())?;
+        Ok(crate::pkg::sha512_hex(data))
+    })?;
+    Ok(Value::Str(hex.into()))
 }
 
 /// Decode a fixed-length hex field for the ed25519 builtins.
@@ -3711,18 +3790,51 @@ fn n_ed25519_verify(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String>
 /// 64-byte block are pre-hashed, as the construction requires. Both arguments
 /// may be strings or `bytes`.
 fn n_hmac_sha256(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
-    if args.len() != 2 {
+    if args.len() < 2 || args.len() > 4 {
         return Err(format!(
-            "hmac_sha256 expects 2 arguments, got {}",
+            "hmac_sha256 expects 2 to 4 arguments (key, msg, msg_off?, msg_len?), got {}",
             args.len()
         ));
     }
-    let key = want_b64_input(&args[0], "hmac_sha256")?;
-    let msg = want_b64_input(&args[1], "hmac_sha256")?;
-    crate::budget::charge_active_budget_bytes(key.len().saturating_add(msg.len()))?;
-    Ok(Value::Str(
-        crate::pkg::hex_encode(&hmac_sha256_bytes(&key, &msg)).into(),
-    ))
+    let digest = collections::with_two_byte_slices(
+        &args[0],
+        None,
+        None,
+        &args[1],
+        args.get(2),
+        args.get(3),
+        "hmac_sha256",
+        |key, msg| {
+            crate::budget::charge_active_budget_bytes(key.len().saturating_add(msg.len()))?;
+            Ok(hmac_sha256_bytes(key, msg))
+        },
+    )?;
+    Ok(Value::Str(crate::pkg::hex_encode(&digest).into()))
+}
+
+/// `hmac_sha256_bytes(key, msg, msg_off?, msg_len?)` — RFC 2104 HMAC-SHA256
+/// returning 32 raw bytes (zero-copy over `string`, `bytes`, `iobuf`, `arena_slice`).
+fn n_hmac_sha256_bytes(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if args.len() < 2 || args.len() > 4 {
+        return Err(format!(
+            "hmac_sha256_bytes expects 2 to 4 arguments (key, msg, msg_off?, msg_len?), got {}",
+            args.len()
+        ));
+    }
+    let digest = collections::with_two_byte_slices(
+        &args[0],
+        None,
+        None,
+        &args[1],
+        args.get(2),
+        args.get(3),
+        "hmac_sha256_bytes",
+        |key, msg| {
+            crate::budget::charge_active_budget_bytes(key.len().saturating_add(msg.len()))?;
+            Ok(hmac_sha256_bytes(key, msg))
+        },
+    )?;
+    Ok(Value::Bytes(crate::value::new_acyclic_ref(digest.to_vec())))
 }
 
 /// HMAC-SHA256 (RFC 2104) over a 64-byte block.
@@ -3750,21 +3862,29 @@ pub(crate) fn hmac_sha256_bytes(key: &[u8], msg: &[u8]) -> [u8; 32] {
     sha256_bytes(&outer)
 }
 
-/// `hmac_sha512(key, msg)` — RFC 2104 HMAC-SHA512 over a 128-byte block, lowercase hex.
-/// Both arguments may be strings or `bytes`.
+/// `hmac_sha512(key, msg, msg_off?, msg_len?)` — RFC 2104 HMAC-SHA512 over a 128-byte block, lowercase hex.
+/// Both arguments may be strings, `bytes`, `iobuf`, or `arena_slice`.
 fn n_hmac_sha512(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
-    if args.len() != 2 {
+    if args.len() < 2 || args.len() > 4 {
         return Err(format!(
-            "hmac_sha512 expects 2 arguments, got {}",
+            "hmac_sha512 expects 2 to 4 arguments (key, msg, msg_off?, msg_len?), got {}",
             args.len()
         ));
     }
-    let key = want_b64_input(&args[0], "hmac_sha512")?;
-    let msg = want_b64_input(&args[1], "hmac_sha512")?;
-    crate::budget::charge_active_budget_bytes(key.len().saturating_add(msg.len()))?;
-    Ok(Value::Str(
-        crate::pkg::hex_encode(&hmac_sha512_bytes(&key, &msg)).into(),
-    ))
+    let digest = collections::with_two_byte_slices(
+        &args[0],
+        None,
+        None,
+        &args[1],
+        args.get(2),
+        args.get(3),
+        "hmac_sha512",
+        |key, msg| {
+            crate::budget::charge_active_budget_bytes(key.len().saturating_add(msg.len()))?;
+            Ok(hmac_sha512_bytes(key, msg))
+        },
+    )?;
+    Ok(Value::Str(crate::pkg::hex_encode(&digest).into()))
 }
 
 /// HMAC-SHA512 (RFC 2104) over a 128-byte block.
@@ -3937,9 +4057,41 @@ fn n_secure_compare(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String>
             args.len()
         ));
     }
-    let a = want_b64_input(&args[0], "secure_compare")?;
-    let b = want_b64_input(&args[1], "secure_compare")?;
-    Ok(Value::Bool(secure_compare_bytes(&a, &b)))
+    collections::with_two_byte_slices(
+        &args[0],
+        None,
+        None,
+        &args[1],
+        None,
+        None,
+        "secure_compare",
+        |a, b| {
+            crate::budget::charge_active_budget_bytes(a.len().max(b.len()))?;
+            Ok(Value::Bool(secure_compare_bytes(a, b)))
+        },
+    )
+}
+
+fn n_constant_time_eq(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err(format!(
+            "constant_time_eq expects 2 arguments, got {}",
+            args.len()
+        ));
+    }
+    collections::with_two_byte_slices(
+        &args[0],
+        None,
+        None,
+        &args[1],
+        None,
+        None,
+        "constant_time_eq",
+        |a, b| {
+            crate::budget::charge_active_budget_bytes(a.len().max(b.len()))?;
+            Ok(Value::Bool(secure_compare_bytes(a, b)))
+        },
+    )
 }
 
 /// Constant-time byte-slice equality: runs over `max(a, b)` bytes with
@@ -6672,7 +6824,7 @@ mod json_byte_parity_tests {
             }
         }
         let all = builtin_defs();
-        assert_eq!(all.len(), 320);
+        assert_eq!(all.len(), 344);
         assert_eq!(seen.len(), all.len());
         for &(name, _) in &all {
             assert!(

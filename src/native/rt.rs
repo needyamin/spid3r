@@ -3770,6 +3770,289 @@ pub extern "C" fn spid3r_has(out: *mut ValueV2, obj: *const ValueV2, key: *const
     spid3r_method(out, obj, c"has".as_ptr(), 1, arg_ptrs.as_ptr());
 }
 
+#[inline(always)]
+fn iobuf_check_read_span(off: i64, width: usize, len: usize, who: &str) -> Result<usize, String> {
+    if off < 0 {
+        return Err(format!("{}: negative offset {}", who, off));
+    }
+    let start = off as usize;
+    match start.checked_add(width) {
+        Some(end) if end <= len => Ok(start),
+        _ => Err(format!(
+            "{}: offset {} + {} out of bounds for length {}",
+            who, start, width, len
+        )),
+    }
+}
+
+#[inline(always)]
+fn iobuf_check_write_span(off: i64, width: usize, cap: usize, who: &str) -> Result<usize, String> {
+    if off < 0 {
+        return Err(format!("{}: negative offset {}", who, off));
+    }
+    let start = off as usize;
+    match start.checked_add(width) {
+        Some(end) if end <= cap => Ok(start),
+        _ => Err(format!(
+            "{}: offset {} + {} out of capacity {}",
+            who, start, width, cap
+        )),
+    }
+}
+
+/// Fast unboxed AOT `buf.read_i64_le(off)` for `IoBuf`, `ArenaSlice`, and `Bytes`.
+/// Falls back to `spid3r_method` for any other receiver type.
+#[no_mangle]
+pub extern "C" fn spid3r_iobuf_read_i64_le(obj: *const ValueV2, off: i64) -> i64 {
+    let ov = read_v2(obj);
+    if let Some(v) = deref_heap(ov) {
+        match v {
+            Value::IoBuf(d) => {
+                let g = d.inner.lock().unwrap();
+                return match iobuf_check_read_span(off, 8, g.len, "iobuf.read_i64_le") {
+                    Ok(s) => i64::from_le_bytes(g.slab.as_slice()[s..s + 8].try_into().unwrap()),
+                    Err(e) => {
+                        let _ = rt_throw_v2(&e);
+                        0
+                    }
+                };
+            }
+            Value::ArenaSlice(sl) => {
+                let g = sl.buf.inner.lock().unwrap();
+                return match iobuf_check_read_span(off, 8, sl.len, "arena_slice.read_i64_le") {
+                    Ok(s) => {
+                        let p = sl.offset + s;
+                        i64::from_le_bytes(g.slab.as_slice()[p..p + 8].try_into().unwrap())
+                    }
+                    Err(e) => {
+                        let _ = rt_throw_v2(&e);
+                        0
+                    }
+                };
+            }
+            Value::Bytes(b) => {
+                let g = b.lock().unwrap();
+                return match iobuf_check_read_span(off, 8, g.len(), "bytes.read_i64_le") {
+                    Ok(s) => i64::from_le_bytes(g[s..s + 8].try_into().unwrap()),
+                    Err(e) => {
+                        let _ = rt_throw_v2(&e);
+                        0
+                    }
+                };
+            }
+            _ => {}
+        }
+    }
+    let off_v = ValueV2::from_int(off);
+    let args: [*const ValueV2; 1] = [&off_v];
+    let mut out = ValueV2::NULL;
+    spid3r_method(&mut out, obj, c"read_i64_le".as_ptr(), 1, args.as_ptr());
+    if spid3r_threw() != 0 {
+        return 0;
+    }
+    spid3r_to_i64(&out)
+}
+
+/// Fast unboxed AOT `buf.read_u32_le(off)` for `IoBuf`, `ArenaSlice`, and `Bytes`.
+#[no_mangle]
+pub extern "C" fn spid3r_iobuf_read_u32_le(obj: *const ValueV2, off: i64) -> i64 {
+    let ov = read_v2(obj);
+    if let Some(v) = deref_heap(ov) {
+        match v {
+            Value::IoBuf(d) => {
+                let g = d.inner.lock().unwrap();
+                return match iobuf_check_read_span(off, 4, g.len, "iobuf.read_u32_le") {
+                    Ok(s) => {
+                        u32::from_le_bytes(g.slab.as_slice()[s..s + 4].try_into().unwrap()) as i64
+                    }
+                    Err(e) => {
+                        let _ = rt_throw_v2(&e);
+                        0
+                    }
+                };
+            }
+            Value::ArenaSlice(sl) => {
+                let g = sl.buf.inner.lock().unwrap();
+                return match iobuf_check_read_span(off, 4, sl.len, "arena_slice.read_u32_le") {
+                    Ok(s) => {
+                        let p = sl.offset + s;
+                        u32::from_le_bytes(g.slab.as_slice()[p..p + 4].try_into().unwrap()) as i64
+                    }
+                    Err(e) => {
+                        let _ = rt_throw_v2(&e);
+                        0
+                    }
+                };
+            }
+            Value::Bytes(b) => {
+                let g = b.lock().unwrap();
+                return match iobuf_check_read_span(off, 4, g.len(), "bytes.read_u32_le") {
+                    Ok(s) => u32::from_le_bytes(g[s..s + 4].try_into().unwrap()) as i64,
+                    Err(e) => {
+                        let _ = rt_throw_v2(&e);
+                        0
+                    }
+                };
+            }
+            _ => {}
+        }
+    }
+    let off_v = ValueV2::from_int(off);
+    let args: [*const ValueV2; 1] = [&off_v];
+    let mut out = ValueV2::NULL;
+    spid3r_method(&mut out, obj, c"read_u32_le".as_ptr(), 1, args.as_ptr());
+    if spid3r_threw() != 0 {
+        return 0;
+    }
+    spid3r_to_i64(&out)
+}
+
+/// Fast unboxed AOT `buf.write_i64_le(off, val)` for `IoBuf`, `ArenaSlice`, and `Bytes`.
+/// Returns `0` on success, `1` if an exception was thrown.
+#[no_mangle]
+pub extern "C" fn spid3r_iobuf_write_i64_le(obj: *const ValueV2, off: i64, val: i64) -> i8 {
+    let ov = read_v2(obj);
+    if let Some(v) = deref_heap(ov) {
+        match v {
+            Value::IoBuf(d) => {
+                let mut g = d.inner.lock().unwrap();
+                let cap = g.slab.capacity();
+                return match iobuf_check_write_span(off, 8, cap, "iobuf.write_i64_le") {
+                    Ok(s) => {
+                        g.slab.as_mut_slice()[s..s + 8].copy_from_slice(&val.to_le_bytes());
+                        if s + 8 > g.len {
+                            g.len = s + 8;
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        let _ = rt_throw_v2(&e);
+                        1
+                    }
+                };
+            }
+            Value::ArenaSlice(sl) => {
+                let mut g = sl.buf.inner.lock().unwrap();
+                return match iobuf_check_write_span(off, 8, sl.len, "arena_slice.write_i64_le") {
+                    Ok(s) => {
+                        let p = sl.offset + s;
+                        if p + 8 > g.slab.capacity() {
+                            let _ = rt_throw_v2("arena_slice.write_i64_le: backing overflow");
+                            return 1;
+                        }
+                        g.slab.as_mut_slice()[p..p + 8].copy_from_slice(&val.to_le_bytes());
+                        0
+                    }
+                    Err(e) => {
+                        let _ = rt_throw_v2(&e);
+                        1
+                    }
+                };
+            }
+            Value::Bytes(b) => {
+                let mut g = b.lock().unwrap();
+                return match iobuf_check_write_span(off, 8, g.len(), "bytes.write_i64_le") {
+                    Ok(s) => {
+                        g[s..s + 8].copy_from_slice(&val.to_le_bytes());
+                        0
+                    }
+                    Err(e) => {
+                        let _ = rt_throw_v2(&e);
+                        1
+                    }
+                };
+            }
+            _ => {}
+        }
+    }
+    let off_v = ValueV2::from_int(off);
+    let val_v = ValueV2::from_int(val);
+    let args: [*const ValueV2; 2] = [&off_v, &val_v];
+    let mut out = ValueV2::NULL;
+    spid3r_method(&mut out, obj, c"write_i64_le".as_ptr(), 2, args.as_ptr());
+    spid3r_threw() as i8
+}
+
+/// Fast unboxed AOT `buf.write_u32_le(off, val)` for `IoBuf`, `ArenaSlice`, and `Bytes`.
+/// Returns `0` on success, `1` if an exception was thrown.
+#[no_mangle]
+pub extern "C" fn spid3r_iobuf_write_u32_le(obj: *const ValueV2, off: i64, val: i64) -> i8 {
+    let ov = read_v2(obj);
+    if let Some(v) = deref_heap(ov) {
+        match v {
+            Value::IoBuf(d) => {
+                if !(0..=u32::MAX as i64).contains(&val) {
+                    let _ = rt_throw_v2(&format!("u32 value out of range: {}", val));
+                    return 1;
+                }
+                let mut g = d.inner.lock().unwrap();
+                let cap = g.slab.capacity();
+                return match iobuf_check_write_span(off, 4, cap, "iobuf.write_u32_le") {
+                    Ok(s) => {
+                        g.slab.as_mut_slice()[s..s + 4]
+                            .copy_from_slice(&(val as u32).to_le_bytes());
+                        if s + 4 > g.len {
+                            g.len = s + 4;
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        let _ = rt_throw_v2(&e);
+                        1
+                    }
+                };
+            }
+            Value::ArenaSlice(sl) => {
+                if !(0..=u32::MAX as i64).contains(&val) {
+                    let _ = rt_throw_v2(&format!("u32 value out of range: {}", val));
+                    return 1;
+                }
+                let mut g = sl.buf.inner.lock().unwrap();
+                return match iobuf_check_write_span(off, 4, sl.len, "arena_slice.write_u32_le") {
+                    Ok(s) => {
+                        let p = sl.offset + s;
+                        if p + 4 > g.slab.capacity() {
+                            let _ = rt_throw_v2("arena_slice.write_u32_le: backing overflow");
+                            return 1;
+                        }
+                        g.slab.as_mut_slice()[p..p + 4]
+                            .copy_from_slice(&(val as u32).to_le_bytes());
+                        0
+                    }
+                    Err(e) => {
+                        let _ = rt_throw_v2(&e);
+                        1
+                    }
+                };
+            }
+            Value::Bytes(b) => {
+                if !(0..=u32::MAX as i64).contains(&val) {
+                    let _ = rt_throw_v2(&format!("u32 value out of range: {}", val));
+                    return 1;
+                }
+                let mut g = b.lock().unwrap();
+                return match iobuf_check_write_span(off, 4, g.len(), "bytes.write_u32_le") {
+                    Ok(s) => {
+                        g[s..s + 4].copy_from_slice(&(val as u32).to_le_bytes());
+                        0
+                    }
+                    Err(e) => {
+                        let _ = rt_throw_v2(&e);
+                        1
+                    }
+                };
+            }
+            _ => {}
+        }
+    }
+    let off_v = ValueV2::from_int(off);
+    let val_v = ValueV2::from_int(val);
+    let args: [*const ValueV2; 2] = [&off_v, &val_v];
+    let mut out = ValueV2::NULL;
+    spid3r_method(&mut out, obj, c"write_u32_le".as_ptr(), 2, args.as_ptr());
+    spid3r_threw() as i8
+}
+
 /// Fused `bytes.slice(start, end).to_string().unwrap()` fast path avoiding
 /// intermediate `Bytes` and `Result` heap allocations (`AOT-6`).
 /// Returns `0` on success, `1` if an exception was thrown.

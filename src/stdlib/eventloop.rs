@@ -473,6 +473,7 @@ mod unix_sys {
         pub fn pipe(fds: *mut i32) -> i32;
         pub fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
         pub fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
+        pub fn close(fd: i32) -> i32;
     }
 }
 
@@ -491,6 +492,7 @@ mod epoll_sys {
     pub const EPOLLHUP: u32 = 0x010;
     pub const EPOLL_CTL_ADD: i32 = 1;
     pub const EPOLL_CTL_DEL: i32 = 2;
+    pub const EPOLL_CTL_MOD: i32 = 3;
     pub const EPOLL_CLOEXEC: i32 = 0x80000;
     extern "C" {
         pub fn epoll_create1(flags: i32) -> i32;
@@ -632,7 +634,10 @@ pub(crate) mod kqueue_sys {
     pub const EVFILT_READ: i16 = -1;
     pub const EVFILT_WRITE: i16 = -2;
     pub const EV_ADD: u16 = 0x0001;
+    pub const EV_DELETE: u16 = 0x0002;
+    pub const EV_ENABLE: u16 = 0x0004;
     pub const EV_ONESHOT: u16 = 0x0010;
+    pub const EV_ERROR: u16 = 0x4000;
     pub const EV_EOF: u16 = 0x8000;
     extern "C" {
         pub fn kqueue() -> i32;
@@ -781,6 +786,9 @@ mod win_sys {
     }
     pub const POLLIN: i16 = 0x0100;
     pub const POLLOUT: i16 = 0x0010;
+    pub const POLLERR: i16 = 0x0001;
+    pub const POLLHUP: i16 = 0x0002;
+    pub const POLLNVAL: i16 = 0x0004;
     pub const POLLERR_HUP: i16 = 0x0003;
     extern "system" {
         pub fn WSAPoll(fd_array: *mut PollFd, fds: u32, timeout: i32) -> i32;
@@ -864,7 +872,801 @@ pub fn native_defs() -> Vec<NativeDef> {
         ("on_writable", n_on_writable),
         ("on_timer", n_on_timer),
         ("event_loop_unwatch", n_event_loop_unwatch),
+        ("poller_open", n_poller_open),
+        ("poller_add", n_poller_add),
+        ("poller_mod", n_poller_mod),
+        ("poller_del", n_poller_del),
+        ("poller_wait", n_poller_wait),
+        ("poller_close", n_poller_close),
     ]
+}
+
+// -------------------------------------------------- stateful O(1) poller
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+const MAX_OPEN_POLLERS: usize = 256;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+const DEFAULT_MAX_EVENTS: usize = 256;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+const MAX_POLL_EVENTS: usize = 16384;
+const POLLER_READ: u8 = 1;
+const POLLER_WRITE: u8 = 2;
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn poller_ok(v: Value) -> Result<Value, String> {
+    super::collections::construct("ok", vec![v])
+}
+
+fn poller_err(msg: impl Into<String>) -> Result<Value, String> {
+    super::collections::construct("err", vec![Value::Str(msg.into().into())])
+}
+
+fn parse_poll_events(v: &Value, who: &str) -> Result<u8, String> {
+    match v {
+        Value::Int(1) => Ok(POLLER_READ),
+        Value::Int(2) => Ok(POLLER_WRITE),
+        Value::Int(3) => Ok(POLLER_READ | POLLER_WRITE),
+        Value::Str(s) => match s.as_str() {
+            "r" | "read" => Ok(POLLER_READ),
+            "w" | "write" => Ok(POLLER_WRITE),
+            "rw" | "wr" | "readwrite" => Ok(POLLER_READ | POLLER_WRITE),
+            other => Err(format!(
+                "{}: invalid events {:?} (expected \"r\", \"w\", \"rw\", or 1..=3)",
+                who, other
+            )),
+        },
+        other => Err(format!(
+            "{}: events must be a string (\"r\"/\"w\"/\"rw\") or int (1..=3), found {}",
+            who,
+            crate::value::type_name(other)
+        )),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ReadyEvent {
+    id: i64,
+    readable: bool,
+    writable: bool,
+    err: bool,
+    hup: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_ready_event_map(ev: ReadyEvent) -> Result<Value, String> {
+    super::collections::construct(
+        "map",
+        vec![
+            Value::Str("id".into()),
+            Value::Int(ev.id),
+            Value::Str("readable".into()),
+            Value::Bool(ev.readable),
+            Value::Str("writable".into()),
+            Value::Bool(ev.writable),
+            Value::Str("err".into()),
+            Value::Bool(ev.err),
+            Value::Str("hup".into()),
+            Value::Bool(ev.hup),
+        ],
+    )
+}
+
+#[cfg(target_os = "linux")]
+struct PollerInner {
+    epfd: i32,
+    entries: HashMap<i64, (i32, u8)>,
+    ev_buf: Vec<epoll_sys::EpollEvent>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PollerInner {
+    fn drop(&mut self) {
+        if self.epfd >= 0 {
+            // SAFETY: `epfd` is uniquely owned by this `PollerInner`.
+            unsafe {
+                unix_sys::close(self.epfd);
+            }
+            self.epfd = -1;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl PollerInner {
+    fn new() -> Result<Self, String> {
+        // SAFETY: allocates a new epoll fd with CLOEXEC.
+        let epfd = unsafe { epoll_sys::epoll_create1(epoll_sys::EPOLL_CLOEXEC) };
+        if epfd < 0 {
+            return Err(format!("poller_open: {}", std::io::Error::last_os_error()));
+        }
+        Ok(Self {
+            epfd,
+            entries: HashMap::new(),
+            ev_buf: vec![epoll_sys::EpollEvent { events: 0, data: 0 }; DEFAULT_MAX_EVENTS],
+        })
+    }
+
+    fn epoll_mask(mask: u8) -> u32 {
+        let mut ev = 0u32;
+        if mask & POLLER_READ != 0 {
+            ev |= epoll_sys::EPOLLIN;
+        }
+        if mask & POLLER_WRITE != 0 {
+            ev |= epoll_sys::EPOLLOUT;
+        }
+        ev
+    }
+
+    fn add(&mut self, sock_id: i64, mask: u8) -> Result<(), String> {
+        if self.entries.contains_key(&sock_id) {
+            return Err(format!("poller_add: handle {} already registered", sock_id));
+        }
+        let fd = net::raw_fd_of(sock_id)
+            .ok_or_else(|| format!("poller_add: handle {} is not open", sock_id))?;
+        let mut ev = epoll_sys::EpollEvent {
+            events: Self::epoll_mask(mask),
+            data: sock_id as u64,
+        };
+        // SAFETY: `epfd` is valid and `ev` lives across `epoll_ctl`.
+        let rc = unsafe { epoll_sys::epoll_ctl(self.epfd, epoll_sys::EPOLL_CTL_ADD, fd, &mut ev) };
+        if rc < 0 {
+            return Err(format!("poller_add: {}", std::io::Error::last_os_error()));
+        }
+        self.entries.insert(sock_id, (fd, mask));
+        Ok(())
+    }
+
+    fn modify(&mut self, sock_id: i64, mask: u8) -> Result<(), String> {
+        let Some(&(fd, _)) = self.entries.get(&sock_id) else {
+            return Err(format!("poller_mod: handle {} is not registered", sock_id));
+        };
+        let mut ev = epoll_sys::EpollEvent {
+            events: Self::epoll_mask(mask),
+            data: sock_id as u64,
+        };
+        // SAFETY: `epfd` is valid and `ev` lives across `epoll_ctl`.
+        let rc = unsafe { epoll_sys::epoll_ctl(self.epfd, epoll_sys::EPOLL_CTL_MOD, fd, &mut ev) };
+        if rc < 0 {
+            return Err(format!("poller_mod: {}", std::io::Error::last_os_error()));
+        }
+        self.entries.insert(sock_id, (fd, mask));
+        Ok(())
+    }
+
+    fn del(&mut self, sock_id: i64) -> Result<(), String> {
+        let Some((fd, _)) = self.entries.remove(&sock_id) else {
+            return Err(format!("poller_del: handle {} is not registered", sock_id));
+        };
+        // SAFETY: deleting `fd` from our `epfd`. Ignore ENOENT/EBADF if socket already closed.
+        let _ = unsafe {
+            epoll_sys::epoll_ctl(
+                self.epfd,
+                epoll_sys::EPOLL_CTL_DEL,
+                fd,
+                std::ptr::null_mut(),
+            )
+        };
+        Ok(())
+    }
+
+    fn wait(&mut self, timeout_ms: i32, max_events: usize) -> Result<Vec<ReadyEvent>, String> {
+        let cap = max_events.clamp(1, MAX_POLL_EVENTS);
+        if self.ev_buf.len() < cap {
+            self.ev_buf
+                .resize(cap, epoll_sys::EpollEvent { events: 0, data: 0 });
+        }
+        let mut pre_ready: HashMap<i64, bool> = HashMap::new();
+        for (&id, &(_, mask)) in &self.entries {
+            if mask & POLLER_READ != 0 && net::has_pending_read(id) {
+                pre_ready.insert(id, true);
+            }
+        }
+        let eff_timeout = if pre_ready.is_empty() { timeout_ms } else { 0 };
+        let n = {
+            let _blocked = sched::enter_blocked();
+            // SAFETY: `epfd` is open and `ev_buf` has at least `cap` elements.
+            unsafe {
+                epoll_sys::epoll_wait(self.epfd, self.ev_buf.as_mut_ptr(), cap as i32, eff_timeout)
+            }
+        };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                return Ok(Vec::new());
+            }
+            return Err(format!("poller_wait: {}", e));
+        }
+        let mut out = Vec::with_capacity((n as usize).saturating_add(pre_ready.len()));
+        for ev in &self.ev_buf[..n as usize] {
+            let id = ev.data as i64;
+            let mask = ev.events;
+            let pre = pre_ready.remove(&id).unwrap_or(false);
+            let is_err = mask & epoll_sys::EPOLLERR != 0;
+            let is_hup = mask & epoll_sys::EPOLLHUP != 0;
+            let readable = pre || (mask & epoll_sys::EPOLLIN != 0) || is_err || is_hup;
+            let writable = mask & epoll_sys::EPOLLOUT != 0;
+            out.push(ReadyEvent {
+                id,
+                readable,
+                writable,
+                err: is_err,
+                hup: is_hup,
+            });
+        }
+        for (id, _) in pre_ready {
+            if out.len() >= cap {
+                break;
+            }
+            out.push(ReadyEvent {
+                id,
+                readable: true,
+                writable: false,
+                err: false,
+                hup: false,
+            });
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct PollerInner {
+    kq: i32,
+    entries: HashMap<i64, (i32, u8)>,
+    ev_buf: Vec<kqueue_sys::Kevent>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for PollerInner {
+    fn drop(&mut self) {
+        if self.kq >= 0 {
+            // SAFETY: `kq` is uniquely owned by this `PollerInner`.
+            unsafe {
+                unix_sys::close(self.kq);
+            }
+            self.kq = -1;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl PollerInner {
+    fn new() -> Result<Self, String> {
+        // SAFETY: allocates a new kqueue fd.
+        let kq = unsafe { kqueue_sys::kqueue() };
+        if kq < 0 {
+            return Err(format!("poller_open: {}", std::io::Error::last_os_error()));
+        }
+        Ok(Self {
+            kq,
+            entries: HashMap::new(),
+            ev_buf: vec![
+                kqueue_sys::Kevent {
+                    ident: 0,
+                    filter: 0,
+                    flags: 0,
+                    fflags: 0,
+                    data: 0,
+                    udata: std::ptr::null_mut(),
+                };
+                DEFAULT_MAX_EVENTS
+            ],
+        })
+    }
+
+    fn apply_mask(
+        &mut self,
+        sock_id: i64,
+        fd: i32,
+        old_mask: u8,
+        new_mask: u8,
+    ) -> Result<(), String> {
+        let mut changes = Vec::with_capacity(2);
+        let udata = sock_id as usize as *mut std::ffi::c_void;
+        if (old_mask & POLLER_READ == 0) && (new_mask & POLLER_READ != 0) {
+            changes.push(kqueue_sys::Kevent {
+                ident: fd as usize,
+                filter: kqueue_sys::EVFILT_READ,
+                flags: kqueue_sys::EV_ADD | kqueue_sys::EV_ENABLE,
+                fflags: 0,
+                data: 0,
+                udata,
+            });
+        } else if (old_mask & POLLER_READ != 0) && (new_mask & POLLER_READ == 0) {
+            changes.push(kqueue_sys::Kevent {
+                ident: fd as usize,
+                filter: kqueue_sys::EVFILT_READ,
+                flags: kqueue_sys::EV_DELETE,
+                fflags: 0,
+                data: 0,
+                udata,
+            });
+        }
+        if (old_mask & POLLER_WRITE == 0) && (new_mask & POLLER_WRITE != 0) {
+            changes.push(kqueue_sys::Kevent {
+                ident: fd as usize,
+                filter: kqueue_sys::EVFILT_WRITE,
+                flags: kqueue_sys::EV_ADD | kqueue_sys::EV_ENABLE,
+                fflags: 0,
+                data: 0,
+                udata,
+            });
+        } else if (old_mask & POLLER_WRITE != 0) && (new_mask & POLLER_WRITE == 0) {
+            changes.push(kqueue_sys::Kevent {
+                ident: fd as usize,
+                filter: kqueue_sys::EVFILT_WRITE,
+                flags: kqueue_sys::EV_DELETE,
+                fflags: 0,
+                data: 0,
+                udata,
+            });
+        }
+        if changes.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: `kq` is valid and `changes` is a contiguous slice.
+        let rc = unsafe {
+            kqueue_sys::kevent(
+                self.kq,
+                changes.as_ptr(),
+                changes.len() as i32,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, sock_id: i64, mask: u8) -> Result<(), String> {
+        if self.entries.contains_key(&sock_id) {
+            return Err(format!("poller_add: handle {} already registered", sock_id));
+        }
+        let fd = net::raw_fd_of(sock_id)
+            .ok_or_else(|| format!("poller_add: handle {} is not open", sock_id))?;
+        self.apply_mask(sock_id, fd, 0, mask)
+            .map_err(|e| format!("poller_add: {}", e))?;
+        self.entries.insert(sock_id, (fd, mask));
+        Ok(())
+    }
+
+    fn modify(&mut self, sock_id: i64, mask: u8) -> Result<(), String> {
+        let Some(&(fd, old_mask)) = self.entries.get(&sock_id) else {
+            return Err(format!("poller_mod: handle {} is not registered", sock_id));
+        };
+        self.apply_mask(sock_id, fd, old_mask, mask)
+            .map_err(|e| format!("poller_mod: {}", e))?;
+        self.entries.insert(sock_id, (fd, mask));
+        Ok(())
+    }
+
+    fn del(&mut self, sock_id: i64) -> Result<(), String> {
+        let Some((fd, old_mask)) = self.entries.remove(&sock_id) else {
+            return Err(format!("poller_del: handle {} is not registered", sock_id));
+        };
+        let _ = self.apply_mask(sock_id, fd, old_mask, 0);
+        Ok(())
+    }
+
+    fn wait(&mut self, timeout_ms: i32, max_events: usize) -> Result<Vec<ReadyEvent>, String> {
+        let cap = max_events.clamp(1, MAX_POLL_EVENTS);
+        if self.ev_buf.len() < cap {
+            self.ev_buf.resize(
+                cap,
+                kqueue_sys::Kevent {
+                    ident: 0,
+                    filter: 0,
+                    flags: 0,
+                    fflags: 0,
+                    data: 0,
+                    udata: std::ptr::null_mut(),
+                },
+            );
+        }
+        let mut merged: HashMap<i64, ReadyEvent> = HashMap::new();
+        for (&id, &(_, mask)) in &self.entries {
+            if mask & POLLER_READ != 0 && net::has_pending_read(id) {
+                merged.insert(
+                    id,
+                    ReadyEvent {
+                        id,
+                        readable: true,
+                        writable: false,
+                        err: false,
+                        hup: false,
+                    },
+                );
+            }
+        }
+        let eff_ms = if merged.is_empty() { timeout_ms } else { 0 };
+        let ts = kqueue_sys::Timespec {
+            tv_sec: (eff_ms / 1000) as isize,
+            tv_nsec: ((eff_ms % 1000) as isize) * 1_000_000,
+        };
+        let n = {
+            let _blocked = sched::enter_blocked();
+            // SAFETY: `kq` is open and `ev_buf` has at least `cap` elements.
+            unsafe {
+                kqueue_sys::kevent(
+                    self.kq,
+                    std::ptr::null(),
+                    0,
+                    self.ev_buf.as_mut_ptr(),
+                    cap as i32,
+                    &ts,
+                )
+            }
+        };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                return Ok(merged.into_values().take(cap).collect());
+            }
+            return Err(format!("poller_wait: {}", e));
+        }
+        for ev in &self.ev_buf[..n as usize] {
+            let id = ev.udata as usize as i64;
+            let entry = merged.entry(id).or_insert(ReadyEvent {
+                id,
+                readable: false,
+                writable: false,
+                err: false,
+                hup: false,
+            });
+            if ev.flags & kqueue_sys::EV_ERROR != 0 {
+                entry.err = true;
+                entry.readable = true;
+            }
+            if ev.flags & kqueue_sys::EV_EOF != 0 {
+                entry.hup = true;
+                entry.readable = true;
+            }
+            if ev.filter == kqueue_sys::EVFILT_READ {
+                entry.readable = true;
+            }
+            if ev.filter == kqueue_sys::EVFILT_WRITE {
+                entry.writable = true;
+            }
+        }
+        Ok(merged.into_values().take(cap).collect())
+    }
+}
+
+#[cfg(windows)]
+struct PollerInner {
+    fds: Vec<win_sys::PollFd>,
+    ids: Vec<i64>,
+    masks: Vec<u8>,
+    index: HashMap<i64, usize>,
+}
+
+#[cfg(windows)]
+impl PollerInner {
+    fn new() -> Result<Self, String> {
+        Ok(Self {
+            fds: Vec::new(),
+            ids: Vec::new(),
+            masks: Vec::new(),
+            index: HashMap::new(),
+        })
+    }
+
+    fn wsa_events(mask: u8) -> i16 {
+        let mut ev = 0i16;
+        if mask & POLLER_READ != 0 {
+            ev |= win_sys::POLLIN;
+        }
+        if mask & POLLER_WRITE != 0 {
+            ev |= win_sys::POLLOUT;
+        }
+        ev
+    }
+
+    fn add(&mut self, sock_id: i64, mask: u8) -> Result<(), String> {
+        if self.index.contains_key(&sock_id) {
+            return Err(format!("poller_add: handle {} already registered", sock_id));
+        }
+        let fd = net::raw_fd_of(sock_id)
+            .ok_or_else(|| format!("poller_add: handle {} is not open", sock_id))?;
+        let idx = self.fds.len();
+        self.fds.push(win_sys::PollFd {
+            fd,
+            events: Self::wsa_events(mask),
+            revents: 0,
+        });
+        self.ids.push(sock_id);
+        self.masks.push(mask);
+        self.index.insert(sock_id, idx);
+        Ok(())
+    }
+
+    fn modify(&mut self, sock_id: i64, mask: u8) -> Result<(), String> {
+        let Some(&idx) = self.index.get(&sock_id) else {
+            return Err(format!("poller_mod: handle {} is not registered", sock_id));
+        };
+        self.fds[idx].events = Self::wsa_events(mask);
+        self.masks[idx] = mask;
+        Ok(())
+    }
+
+    fn del(&mut self, sock_id: i64) -> Result<(), String> {
+        let Some(idx) = self.index.remove(&sock_id) else {
+            return Err(format!("poller_del: handle {} is not registered", sock_id));
+        };
+        let last = self.fds.len() - 1;
+        self.fds.swap_remove(idx);
+        self.ids.swap_remove(idx);
+        self.masks.swap_remove(idx);
+        if idx < last {
+            let moved_id = self.ids[idx];
+            self.index.insert(moved_id, idx);
+        }
+        Ok(())
+    }
+
+    fn wait(&mut self, timeout_ms: i32, max_events: usize) -> Result<Vec<ReadyEvent>, String> {
+        let cap = max_events.clamp(1, MAX_POLL_EVENTS);
+        if self.fds.is_empty() {
+            let _blocked = sched::enter_blocked();
+            let mut rem = timeout_ms.max(0) as u64;
+            while rem > 0 {
+                if sched::current_task_cancelled() || super::shutdown::is_requested() {
+                    break;
+                }
+                let step = rem.min(25);
+                std::thread::sleep(Duration::from_millis(step));
+                rem -= step;
+            }
+            return Ok(Vec::new());
+        }
+        let mut has_pre_ready = false;
+        for i in 0..self.fds.len() {
+            self.fds[i].revents = 0;
+            if self.masks[i] & POLLER_READ != 0 && net::has_pending_read(self.ids[i]) {
+                has_pre_ready = true;
+            }
+        }
+        let eff_timeout = if has_pre_ready { 0 } else { timeout_ms };
+        let rc = {
+            let _blocked = sched::enter_blocked();
+            // SAFETY: `self.fds` is a non-empty contiguous slice of `PollFd`.
+            unsafe { win_sys::WSAPoll(self.fds.as_mut_ptr(), self.fds.len() as u32, eff_timeout) }
+        };
+        if rc < 0 {
+            return Err(format!(
+                "poller_wait: WSAPoll failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut out = Vec::new();
+        for i in 0..self.fds.len() {
+            let id = self.ids[i];
+            let rev = self.fds[i].revents;
+            let pre =
+                has_pre_ready && self.masks[i] & POLLER_READ != 0 && net::has_pending_read(id);
+            if rev == 0 && !pre {
+                continue;
+            }
+            let is_err = rev & (win_sys::POLLERR | win_sys::POLLNVAL) != 0;
+            let is_hup = rev & (win_sys::POLLHUP | win_sys::POLLNVAL) != 0;
+            let readable = pre || (rev & win_sys::POLLIN != 0) || is_err || is_hup;
+            let writable = rev & win_sys::POLLOUT != 0;
+            out.push(ReadyEvent {
+                id,
+                readable,
+                writable,
+                err: is_err,
+                hup: is_hup,
+            });
+            if out.len() >= cap {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static NEXT_POLLER_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn poller_table() -> &'static Mutex<HashMap<i64, Arc<Mutex<PollerInner>>>> {
+    static T: OnceLock<Mutex<HashMap<i64, Arc<Mutex<PollerInner>>>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn poller_lookup(id: i64, who: &str) -> Result<Arc<Mutex<PollerInner>>, String> {
+    poller_table()
+        .lock()
+        .unwrap()
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| format!("{}: poller {} is not open", who, id))
+}
+
+fn n_poller_open(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "poller_open";
+    super::collections::want(WHO, &args, 0)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        poller_err(format!("{}: not supported on wasm32", WHO))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        {
+            let tbl = poller_table().lock().unwrap();
+            if tbl.len() >= MAX_OPEN_POLLERS {
+                return poller_err(format!(
+                    "{}: too many open pollers (limit {})",
+                    WHO, MAX_OPEN_POLLERS
+                ));
+            }
+        }
+        let inner = match PollerInner::new() {
+            Ok(p) => p,
+            Err(e) => return poller_err(e),
+        };
+        let mut tbl = poller_table().lock().unwrap();
+        if tbl.len() >= MAX_OPEN_POLLERS {
+            return poller_err(format!(
+                "{}: too many open pollers (limit {})",
+                WHO, MAX_OPEN_POLLERS
+            ));
+        }
+        let id = NEXT_POLLER_ID.fetch_add(1, Ordering::Relaxed);
+        tbl.insert(id, Arc::new(Mutex::new(inner)));
+        poller_ok(Value::Int(id))
+    }
+}
+
+fn n_poller_add(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "poller_add";
+    super::collections::want(WHO, &args, 3)?;
+    let pid = want_int(&args[0], WHO)?;
+    let sock_id = want_int(&args[1], WHO)?;
+    let mask = parse_poll_events(&args[2], WHO)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (pid, sock_id, mask);
+        poller_err(format!("{}: not supported on wasm32", WHO))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let p = match poller_lookup(pid, WHO) {
+            Ok(p) => p,
+            Err(e) => return poller_err(e),
+        };
+        let mut g = p.lock().unwrap();
+        match g.add(sock_id, mask) {
+            Ok(()) => poller_ok(Value::Bool(true)),
+            Err(e) => poller_err(e),
+        }
+    }
+}
+
+fn n_poller_mod(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "poller_mod";
+    super::collections::want(WHO, &args, 3)?;
+    let pid = want_int(&args[0], WHO)?;
+    let sock_id = want_int(&args[1], WHO)?;
+    let mask = parse_poll_events(&args[2], WHO)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (pid, sock_id, mask);
+        poller_err(format!("{}: not supported on wasm32", WHO))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let p = match poller_lookup(pid, WHO) {
+            Ok(p) => p,
+            Err(e) => return poller_err(e),
+        };
+        let mut g = p.lock().unwrap();
+        match g.modify(sock_id, mask) {
+            Ok(()) => poller_ok(Value::Bool(true)),
+            Err(e) => poller_err(e),
+        }
+    }
+}
+
+fn n_poller_del(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "poller_del";
+    super::collections::want(WHO, &args, 2)?;
+    let pid = want_int(&args[0], WHO)?;
+    let sock_id = want_int(&args[1], WHO)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (pid, sock_id);
+        poller_err(format!("{}: not supported on wasm32", WHO))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let p = match poller_lookup(pid, WHO) {
+            Ok(p) => p,
+            Err(e) => return poller_err(e),
+        };
+        let mut g = p.lock().unwrap();
+        match g.del(sock_id) {
+            Ok(()) => poller_ok(Value::Bool(true)),
+            Err(e) => poller_err(e),
+        }
+    }
+}
+
+fn n_poller_wait(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "poller_wait";
+    if !(2..=3).contains(&args.len()) {
+        return Err(format!(
+            "{} expects 2 or 3 arguments, got {}",
+            WHO,
+            args.len()
+        ));
+    }
+    let pid = want_int(&args[0], WHO)?;
+    let timeout_ms = want_int(&args[1], WHO)?;
+    if timeout_ms < 0 {
+        return Err(format!(
+            "{}: timeout_ms must be >= 0, got {}",
+            WHO, timeout_ms
+        ));
+    }
+    let max_events = match args.get(2) {
+        None | Some(Value::Null) => DEFAULT_MAX_EVENTS,
+        Some(v) => {
+            let n = want_int(v, WHO)?;
+            if n <= 0 || (n as usize) > MAX_POLL_EVENTS {
+                return Err(format!(
+                    "{}: max_events must be between 1 and {}, got {}",
+                    WHO, MAX_POLL_EVENTS, n
+                ));
+            }
+            n as usize
+        }
+    };
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (pid, timeout_ms, max_events);
+        poller_err(format!("{}: not supported on wasm32", WHO))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let p = match poller_lookup(pid, WHO) {
+            Ok(p) => p,
+            Err(e) => return poller_err(e),
+        };
+        let mut g = p.lock().unwrap();
+        let events = match g.wait(timeout_ms.min(i32::MAX as i64) as i32, max_events) {
+            Ok(ev) => ev,
+            Err(e) => return poller_err(e),
+        };
+        let mut list = Vec::with_capacity(events.len());
+        for ev in events {
+            list.push(build_ready_event_map(ev)?);
+        }
+        poller_ok(super::collections::construct("list", list)?)
+    }
+}
+
+fn n_poller_close(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "poller_close";
+    super::collections::want(WHO, &args, 1)?;
+    let pid = want_int(&args[0], WHO)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = pid;
+        poller_err(format!("{}: not supported on wasm32", WHO))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        match poller_table().lock().unwrap().remove(&pid) {
+            Some(_) => poller_ok(Value::Bool(true)),
+            None => poller_err(format!("{}: poller {} is not open", WHO, pid)),
+        }
+    }
 }
 
 fn n_on_readable(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {

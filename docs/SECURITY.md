@@ -527,6 +527,16 @@ no-hand-rolled-crypto rule and forbids adding new primitives. Do not treat
 them as side-channel-hardened for hostile local-timing adversaries until an
 external audit closes `R12.1`.
 
+**OS-vetted symmetric AEAD (NOT hand-rolled):** `aead_aes256_gcm_seal` and
+`aead_aes256_gcm_open` (gated behind `--features tls` in
+`src/stdlib/entropy.rs`) do **not** implement custom AES or GCM math. They
+delegate directly to OS-vetted libraries — Windows CNG (`bcrypt.dll`), OpenSSL
+`libcrypto` (`EVP_aes_256_gcm`), or macOS CommonCrypto
+(`CCCryptorGCMOneshotEncrypt`/`Decrypt`) — zeroize temporary key/nonce/plaintext
+buffers on drop or error, and fail closed without writing partial plaintext on
+authentication-tag mismatch. Core `--no-default-features` builds link zero OS
+crypto libraries.
+
 ## Reporting
 
 Security issues should go to the maintainers privately rather than in a public

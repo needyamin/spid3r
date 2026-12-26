@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 1080" width="920" height="1080" role="img">
-<title>Spid3r Complete All-Engine &amp; All-Language Benchmark Report (v1.7.3 datasets · v1.7.4 toolchain): HTTP/1.1 vs Java 21, Full-Stack HTTP + PostgreSQL 16 vs Node/PHP/Python, All-Engine Compute Micro-Suite (AOT/Self-Host/VM/Tree vs Node/PHP/Python/Rust), Tier-1 ORC v2 LLJIT, Self-Host Compiler, and Win-Side Tradeoffs</title>
-<desc>Measured benchmark summary rendered from benchmarks/json/*.json (Docker Java 2026-12-06, Full-Stack PG16 2026-12-14, Micro/JIT/Self-Host v1.7.3 2026-12-22; current toolchain v1.7.4) across all execution engines (YamLLVM AOT, Self-Hosted spid3r-self, Tier-0/Tier-1 ORC v2 LLJIT VM, Tree Oracle, WebAssembly wasm32) compared against Java 21 (ActiveJ, Undertow, Vert.x, Netty, Spring Boot), Node.js V8, PHP 8.3-FPM + Nginx, Python 3.15 / Uvicorn, and Rust -O.</desc>
+<title>Spid3r Complete All-Engine &amp; All-Language Benchmark Report (v1.7.3 datasets · v1.7.5 toolchain): HTTP/1.1 vs Java 21, Full-Stack HTTP + PostgreSQL 16 vs Node/PHP/Python, All-Engine Compute Micro-Suite (AOT/Self-Host/VM/Tree vs Node/PHP/Python/Rust), Tier-1 ORC v2 LLJIT, Self-Host Compiler, and Win-Side Tradeoffs</title>
+<desc>Measured benchmark summary rendered from benchmarks/json/*.json (Docker Java 2026-12-06, Full-Stack PG16 2026-12-14, Micro/JIT/Self-Host v1.7.3 2026-12-22; current toolchain v1.7.5) across all execution engines (YamLLVM AOT, Self-Hosted spid3r-self, Tier-0/Tier-1 ORC v2 LLJIT VM, Tree Oracle, WebAssembly wasm32) compared against Java 21 (ActiveJ, Undertow, Vert.x, Netty, Spring Boot), Node.js V8, PHP 8.3-FPM + Nginx, Python 3.15 / Uvicorn, and Rust -O.</desc>
 
 <!-- Outer Canvas -->
 <rect x="0" y="0" width="920" height="1080" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
@@ -292,7 +292,7 @@
 <text x="492" y="835" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#0F172A">• <tspan font-weight="700">Full-Stack Web + DB (#1/#2):</tspan> 13.1K AOT / 12.3K VM req/s vs Node/PHP/Python</text>
 <text x="492" y="852" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#0F172A">• <tspan font-weight="700">HTTP/1.1 &amp; Cold Start:</tspan> 1.286M KA, 70.2K NO-KA, 7.88ms AOT, 64 MiB pod OK</text>
 <text x="492" y="869" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#0F172A">• <tspan font-weight="700">Native AOT Compute (#1 vs Node):</tspan> 1.8×–16.9× faster on all 9 micro-suite runs</text>
-<text x="492" y="886" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#0F172A">• <tspan font-weight="700">Zero-Dep Single Binary:</tspan> 31 modules, 320 natives, 100/100 real-server lab score</text>
+<text x="492" y="886" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#0F172A">• <tspan font-weight="700">Zero-Dep Single Binary:</tspan> 30 modules, 344 natives, 100/100 real-server lab score</text>
 
 <!-- Amber Tradeoff Card -->
 <rect x="480" y="914" width="398" height="95" rx="7" fill="#FFFBEB" stroke="#F59E0B" stroke-width="1.1"/>

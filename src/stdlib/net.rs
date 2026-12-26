@@ -284,6 +284,7 @@ pub fn native_defs() -> Vec<NativeDef> {
         ("tcp_accept_timeout", n_tcp_accept_timeout),
         ("tls_listen", n_tls_listen),
         ("tls_accept", n_tls_accept),
+        ("tls_accept_upgrade", n_tls_accept_upgrade),
         ("tls_connect", n_tls_connect),
         ("tls_upgrade", n_tls_upgrade),
         ("tls_peer_cert", n_tls_peer_cert),
@@ -292,7 +293,9 @@ pub fn native_defs() -> Vec<NativeDef> {
         ("tcp_connect", n_tcp_connect),
         ("tcp_read", n_tcp_read),
         ("tcp_read_bytes", n_tcp_read_bytes),
+        ("tcp_read_into", n_tcp_read_into),
         ("tcp_write", n_tcp_write),
+        ("tcp_write_from", n_tcp_write_from),
         ("tcp_close", n_tcp_close),
         ("tcp_shutdown", n_tcp_shutdown),
         ("tcp_set_nodelay", n_tcp_set_nodelay),
@@ -308,6 +311,9 @@ pub fn native_defs() -> Vec<NativeDef> {
         ("yamring_submit_poll", n_yamring_submit_poll),
         ("yamring_submit_send_iobuf", n_yamring_submit_send_iobuf),
         ("yamring_submit_recv_iobuf", n_yamring_submit_recv_iobuf),
+        ("yamring_submit_pread_iobuf", n_yamring_submit_pread_iobuf),
+        ("yamring_submit_pwrite_iobuf", n_yamring_submit_pwrite_iobuf),
+        ("yamring_submit_fsync", n_yamring_submit_fsync),
         ("yamring_enter", n_yamring_enter),
         ("yamring_drain_cqe", n_yamring_drain_cqe),
         ("yamring_close", n_yamring_close),
@@ -364,6 +370,8 @@ enum ConnStream {
     Plain(TcpStream),
     #[cfg(feature = "tls")]
     Tls(Box<native_tls::TlsStream<TcpStream>>),
+    #[cfg(feature = "tls")]
+    TlsHandshaking(Option<Box<native_tls::MidHandshakeTlsStream<TcpStream>>>),
     #[cfg(unix)]
     Uds(std::os::unix::net::UnixStream),
 }
@@ -374,6 +382,13 @@ impl ConnStream {
             ConnStream::Plain(s) => s.read_timeout(),
             #[cfg(feature = "tls")]
             ConnStream::Tls(s) => s.get_ref().read_timeout(),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(Some(m)) => m.get_ref().read_timeout(),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(None) => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "TLS handshake failed or closed",
+            )),
             #[cfg(unix)]
             ConnStream::Uds(s) => s.read_timeout(),
         }
@@ -384,6 +399,13 @@ impl ConnStream {
             ConnStream::Plain(s) => s.set_read_timeout(dur),
             #[cfg(feature = "tls")]
             ConnStream::Tls(s) => s.get_ref().set_read_timeout(dur),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(Some(m)) => m.get_ref().set_read_timeout(dur),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(None) => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "TLS handshake failed or closed",
+            )),
             #[cfg(unix)]
             ConnStream::Uds(s) => s.set_read_timeout(dur),
         }
@@ -394,6 +416,13 @@ impl ConnStream {
             ConnStream::Plain(s) => s.set_write_timeout(dur),
             #[cfg(feature = "tls")]
             ConnStream::Tls(s) => s.get_ref().set_write_timeout(dur),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(Some(m)) => m.get_ref().set_write_timeout(dur),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(None) => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "TLS handshake failed or closed",
+            )),
             #[cfg(unix)]
             ConnStream::Uds(s) => s.set_write_timeout(dur),
         }
@@ -405,6 +434,13 @@ impl ConnStream {
             ConnStream::Plain(s) => s.set_nonblocking(nonblocking),
             #[cfg(feature = "tls")]
             ConnStream::Tls(s) => s.get_ref().set_nonblocking(nonblocking),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(Some(m)) => m.get_ref().set_nonblocking(nonblocking),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(None) => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "TLS handshake failed or closed",
+            )),
             #[cfg(unix)]
             ConnStream::Uds(s) => s.set_nonblocking(nonblocking),
         }
@@ -415,6 +451,13 @@ impl ConnStream {
             ConnStream::Plain(s) => s.set_nodelay(on),
             #[cfg(feature = "tls")]
             ConnStream::Tls(s) => s.get_ref().set_nodelay(on),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(Some(m)) => m.get_ref().set_nodelay(on),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(None) => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "TLS handshake failed or closed",
+            )),
             #[cfg(unix)]
             ConnStream::Uds(_) => Ok(()),
         }
@@ -446,6 +489,10 @@ impl ConnStream {
                 let _ = s.get_ref().shutdown(how);
                 Ok(())
             }
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(Some(m)) => m.get_ref().shutdown(how),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(None) => Ok(()),
             #[cfg(unix)]
             ConnStream::Uds(s) => s.shutdown(how),
         }
@@ -456,6 +503,13 @@ impl ConnStream {
             ConnStream::Plain(s) => s.local_addr().map(|a| a.to_string()),
             #[cfg(feature = "tls")]
             ConnStream::Tls(s) => s.get_ref().local_addr().map(|a| a.to_string()),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(Some(m)) => m.get_ref().local_addr().map(|a| a.to_string()),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(None) => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "TLS handshake failed or closed",
+            )),
             #[cfg(unix)]
             ConnStream::Uds(s) => s.local_addr().map(|a| {
                 a.as_pathname()
@@ -470,6 +524,13 @@ impl ConnStream {
             ConnStream::Plain(s) => s.peer_addr().map(|a| a.to_string()),
             #[cfg(feature = "tls")]
             ConnStream::Tls(s) => s.get_ref().peer_addr().map(|a| a.to_string()),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(Some(m)) => m.get_ref().peer_addr().map(|a| a.to_string()),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(None) => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "TLS handshake failed or closed",
+            )),
             #[cfg(unix)]
             ConnStream::Uds(s) => s.peer_addr().map(|a| {
                 a.as_pathname()
@@ -486,6 +547,10 @@ impl ConnStream {
             ConnStream::Plain(s) => s.as_raw_socket() as usize,
             #[cfg(feature = "tls")]
             ConnStream::Tls(s) => s.get_ref().as_raw_socket() as usize,
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(Some(m)) => m.get_ref().as_raw_socket() as usize,
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(None) => usize::MAX,
         }
     }
 
@@ -496,6 +561,10 @@ impl ConnStream {
             ConnStream::Plain(s) => s.as_raw_fd(),
             #[cfg(feature = "tls")]
             ConnStream::Tls(s) => s.get_ref().as_raw_fd(),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(Some(m)) => m.get_ref().as_raw_fd(),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(None) => -1,
             ConnStream::Uds(s) => s.as_raw_fd(),
         }
     }
@@ -507,6 +576,16 @@ impl Read for ConnStream {
             ConnStream::Plain(s) => s.read(buf),
             #[cfg(feature = "tls")]
             ConnStream::Tls(s) => s.read(buf),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(Some(_)) => Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "TLS handshake in progress",
+            )),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(None) => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "TLS handshake failed or closed",
+            )),
             #[cfg(unix)]
             ConnStream::Uds(s) => s.read(buf),
         }
@@ -519,6 +598,16 @@ impl Write for ConnStream {
             ConnStream::Plain(s) => s.write(buf),
             #[cfg(feature = "tls")]
             ConnStream::Tls(s) => s.write(buf),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(Some(_)) => Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "TLS handshake in progress",
+            )),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(None) => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "TLS handshake failed or closed",
+            )),
             #[cfg(unix)]
             ConnStream::Uds(s) => s.write(buf),
         }
@@ -528,6 +617,16 @@ impl Write for ConnStream {
             ConnStream::Plain(s) => s.flush(),
             #[cfg(feature = "tls")]
             ConnStream::Tls(s) => s.flush(),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(Some(_)) => Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "TLS handshake in progress",
+            )),
+            #[cfg(feature = "tls")]
+            ConnStream::TlsHandshaking(None) => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "TLS handshake failed or closed",
+            )),
             #[cfg(unix)]
             ConnStream::Uds(s) => s.flush(),
         }
@@ -602,6 +701,21 @@ impl Conn {
         }
     }
 
+    #[cfg(feature = "tls")]
+    fn new_tls_handshaking(mid: native_tls::MidHandshakeTlsStream<TcpStream>) -> Conn {
+        Conn {
+            stream: Mutex::new(ConnStream::TlsHandshaking(Some(Box::new(mid)))),
+            writer: OnceLock::new(),
+            pending: Mutex::new(Vec::new()),
+            read_buf: Mutex::new(Vec::with_capacity(CONN_BUF_INIT_CAP)),
+            write_buf: Mutex::new(Vec::with_capacity(CONN_BUF_INIT_CAP)),
+            peer_addr_cached: OnceLock::new(),
+            timeout_ms: AtomicI64::new(-1),
+            ws_server_side: AtomicBool::new(false),
+            chunked_terminated: AtomicBool::new(false),
+        }
+    }
+
     #[cfg(unix)]
     fn new_uds(stream: std::os::unix::net::UnixStream) -> Conn {
         Conn {
@@ -631,7 +745,7 @@ impl Conn {
                 #[cfg(unix)]
                 ConnStream::Uds(s) => s.try_clone().ok().map(ConnStream::Uds),
                 #[cfg(feature = "tls")]
-                ConnStream::Tls(_) => None,
+                ConnStream::Tls(_) | ConnStream::TlsHandshaking(_) => None,
             }
         };
         if let Some(w) = cloned {
@@ -668,6 +782,14 @@ fn lookup(id: i64) -> Option<Sock> {
 
 pub(crate) fn is_open(id: i64) -> bool {
     table().lock().unwrap().contains_key(&id)
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn has_pending_read(id: i64) -> bool {
+    matches!(
+        lookup(id),
+        Some(Sock::Stream(c) | Sock::Ws(c)) if !c.pending.lock().unwrap().is_empty()
+    )
 }
 
 #[cfg(windows)]
@@ -1377,9 +1499,171 @@ fn n_tcp_accept_timeout(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, Str
 /// `port` may be an `int` (`0..=65535`, bound on `127.0.0.1:<port>`) or an
 /// explicit `"host:port"` string (e.g. `"127.0.0.1:0"` or `"0.0.0.0:8443"`).
 #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+struct TlsServerOpts {
+    min_protocol: Option<native_tls::Protocol>,
+    max_protocol: Option<native_tls::Protocol>,
+    nonblocking: bool,
+    timeout_ms: Option<u64>,
+}
+
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+fn parse_tls_protocol(val: &Value, key: &str, who: &str) -> Result<native_tls::Protocol, String> {
+    let s = want_str(val, who)?;
+    match s.to_ascii_lowercase().as_str() {
+        "tls1.2" | "tlsv1.2" => Ok(native_tls::Protocol::Tlsv12),
+        "tls1.3" | "tlsv1.3" => Ok(native_tls::Protocol::Tlsv13),
+        other => Err(format!(
+            "{}: unsupported {} '{}' (expected \"tls1.2\" or \"tls1.3\")",
+            who, key, other
+        )),
+    }
+}
+
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+fn parse_tls_server_opts(arg: Option<&Value>, who: &str) -> Result<TlsServerOpts, String> {
+    let mut opts = TlsServerOpts {
+        min_protocol: None,
+        max_protocol: None,
+        nonblocking: false,
+        timeout_ms: None,
+    };
+    let map = match arg {
+        None | Some(Value::Null) => return Ok(opts),
+        Some(Value::Map(m)) => m,
+        Some(other) => {
+            return Err(format!(
+                "{} expects an options map or null, found {}",
+                who,
+                type_name(other)
+            ));
+        }
+    };
+    let entries: Vec<(String, Value)> = map
+        .lock()
+        .unwrap()
+        .iter_entries()
+        .map(|(k, v)| (k.display(), v.clone()))
+        .collect();
+    for (k, v) in entries {
+        match k.as_str() {
+            "min_protocol" => {
+                if !matches!(v, Value::Null) {
+                    opts.min_protocol = Some(parse_tls_protocol(&v, "min_protocol", who)?);
+                }
+            }
+            "max_protocol" => {
+                if !matches!(v, Value::Null) {
+                    opts.max_protocol = Some(parse_tls_protocol(&v, "max_protocol", who)?);
+                }
+            }
+            "nonblocking" => {
+                opts.nonblocking = want_bool(&v, who)?;
+            }
+            "timeout_ms" => {
+                if !matches!(v, Value::Null) {
+                    let ms = want_int(&v, who)?;
+                    if ms < 0 {
+                        return Err(format!("{}: timeout_ms must be >= 0, got {}", who, ms));
+                    }
+                    opts.timeout_ms = Some(ms as u64);
+                }
+            }
+            "client_ca" => {
+                if !matches!(v, Value::Null) {
+                    let path = want_str(&v, who)?;
+                    if crate::stdlib::sandbox_armed()
+                        || crate::stdlib::fs_policy::policy().deny_filesystem
+                    {
+                        return Err("sandboxed: filesystem access denied".to_string());
+                    }
+                    crate::stdlib::fs_policy::check_path(&path)?;
+                    return Err(format!(
+                        "{}: client-CA mTLS verification is not supported by OS native-tls 0.2 server acceptors; use YamOS mbedTLS PAL or terminate mTLS at a proxy",
+                        who
+                    ));
+                }
+            }
+            "require_client_cert" => {
+                if !matches!(v, Value::Null) && want_bool(&v, who)? {
+                    return Err(format!(
+                        "{}: client-CA mTLS verification is not supported by OS native-tls 0.2 server acceptors; use YamOS mbedTLS PAL or terminate mTLS at a proxy",
+                        who
+                    ));
+                }
+            }
+            other => {
+                return Err(format!("{}: unknown TLS server option '{}'", who, other));
+            }
+        }
+    }
+    Ok(opts)
+}
+
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+fn build_tls_acceptor(
+    cert_path: &str,
+    passphrase: &str,
+    opts: &TlsServerOpts,
+    who: &str,
+) -> Result<native_tls::TlsAcceptor, String> {
+    if crate::stdlib::sandbox_armed() || crate::stdlib::fs_policy::policy().deny_filesystem {
+        return Err("sandboxed: filesystem access denied".to_string());
+    }
+    crate::stdlib::fs_policy::check_path(cert_path)?;
+    let der = crate::stdlib::read_file_bytes_capped(cert_path, who)?;
+    let trimmed = match der.iter().position(|b| !b.is_ascii_whitespace()) {
+        Some(i) => &der[i..],
+        None => &[],
+    };
+    if trimmed.starts_with(b"-----BEGIN ") || der.windows(11).any(|w| w == b"-----BEGIN ") {
+        return Err(format!(
+            "{}: PEM certificates are not supported; pass a PKCS#12 (.p12 / .pfx) file in cert_path and its passphrase (or \"\" / null) in key_path",
+            who
+        ));
+    }
+    let identity = match native_tls::Identity::from_pkcs12(&der, passphrase) {
+        Ok(id) => id,
+        Err(e) => {
+            let lower_cert = cert_path.to_ascii_lowercase();
+            let lower_key = passphrase.to_ascii_lowercase();
+            if lower_cert.ends_with(".pem")
+                || lower_cert.ends_with(".crt")
+                || lower_key.ends_with(".pem")
+                || lower_key.ends_with(".key")
+            {
+                return Err(format!(
+                    "{}: PEM / separate key files are not supported; pass a PKCS#12 (.p12 / .pfx) file in cert_path and its passphrase (or \"\" / null) in key_path ({})",
+                    who, e
+                ));
+            }
+            return Err(format!(
+                "{} '{}': invalid PKCS#12 identity: {}",
+                who, cert_path, e
+            ));
+        }
+    };
+    let mut builder = native_tls::TlsAcceptor::builder(identity);
+    if let Some(min_p) = opts.min_protocol {
+        builder.min_protocol_version(Some(min_p));
+    }
+    if let Some(max_p) = opts.max_protocol {
+        builder.max_protocol_version(Some(max_p));
+    }
+    builder
+        .build()
+        .map_err(|e| format!("{}: TLS setup failed: {}", who, e))
+}
+
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
 pub(crate) fn n_tls_listen(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     const WHO: &str = "tls_listen";
-    arity(WHO, &args, 3)?;
+    if !(3..=4).contains(&args.len()) {
+        return Err(format!(
+            "{} expects 3 or 4 arguments, got {}",
+            WHO,
+            args.len()
+        ));
+    }
     let cert_path = want_str(&args[0], WHO)?;
     let passphrase = match &args[1] {
         Value::Str(s) => s.to_string(),
@@ -1411,48 +1695,15 @@ pub(crate) fn n_tls_listen(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, 
             ))
         }
     };
-    if crate::stdlib::sandbox_armed() || crate::stdlib::fs_policy::policy().deny_filesystem {
-        return Err("sandboxed: filesystem access denied".to_string());
-    }
-    crate::stdlib::fs_policy::check_path(&cert_path)?;
-    let der = match crate::stdlib::read_file_bytes_capped(&cert_path, WHO) {
-        Ok(b) => b,
-        Err(e) => return err(e),
-    };
-    let trimmed = match der.iter().position(|b| !b.is_ascii_whitespace()) {
-        Some(i) => &der[i..],
-        None => &[],
-    };
-    if trimmed.starts_with(b"-----BEGIN ") || der.windows(11).any(|w| w == b"-----BEGIN ") {
-        return err(format!(
-            "{}: PEM certificates are not supported; pass a PKCS#12 (.p12 / .pfx) file in cert_path and its passphrase (or \"\" / null) in key_path",
-            WHO
-        ));
-    }
-    let identity = match native_tls::Identity::from_pkcs12(&der, &passphrase) {
-        Ok(id) => id,
-        Err(e) => {
-            let lower_cert = cert_path.to_ascii_lowercase();
-            let lower_key = passphrase.to_ascii_lowercase();
-            if lower_cert.ends_with(".pem")
-                || lower_cert.ends_with(".crt")
-                || lower_key.ends_with(".pem")
-                || lower_key.ends_with(".key")
-            {
-                return err(format!(
-                    "{}: PEM / separate key files are not supported; pass a PKCS#12 (.p12 / .pfx) file in cert_path and its passphrase (or \"\" / null) in key_path ({})",
-                    WHO, e
-                ));
-            }
-            return err(format!(
-                "{} '{}': invalid PKCS#12 identity: {}",
-                WHO, cert_path, e
-            ));
-        }
-    };
-    let acceptor = match native_tls::TlsAcceptor::new(identity) {
+    let opts = parse_tls_server_opts(args.get(3), WHO)?;
+    let acceptor = match build_tls_acceptor(&cert_path, &passphrase, &opts, WHO) {
         Ok(a) => a,
-        Err(e) => return err(format!("{}: TLS setup failed: {}", WHO, e)),
+        Err(e) => {
+            if e.starts_with("sandboxed:") || e.starts_with("path outside basedir") {
+                return Err(e);
+            }
+            return err(e);
+        }
     };
     match TcpListener::bind(&bind_addr) {
         Ok(l) => ok(Value::Int(register(Sock::TlsListener(
@@ -1616,6 +1867,243 @@ fn n_tls_accept(_ctx: &NativeCtx, _args: Vec<Value>) -> Result<Value, String> {
     Err("tls_accept is not supported on WebAssembly".to_string())
 }
 
+/// `tls_accept_upgrade(conn, cert_path, key_pass_or_null, opts?)` -> `ok(conn)` / `err(msg)`.
+///
+/// Upgrades an already-accepted plaintext TCP stream in-place into a server-side
+/// TLS stream (for PostgreSQL `SSLRequest`, SMTP `STARTTLS`, etc.). Mirrors
+/// `tls_upgrade` atomicity: certificate, option, or blocking handshake errors
+/// leave the original plain handle intact and usable.
+///
+/// When `opts["nonblocking"] == true`, returns `err("would_block")` while the
+/// TLS handshake awaits more bytes; call `tls_accept_upgrade` again with the
+/// same `conn` handle once ready to resume the handshake.
+#[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
+pub(crate) fn n_tls_accept_upgrade(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "tls_accept_upgrade";
+    if !(3..=4).contains(&args.len()) {
+        return Err(format!(
+            "{} expects 3 or 4 arguments (conn, cert_path, key_pass_or_null, opts?), got {}",
+            WHO,
+            args.len()
+        ));
+    }
+    let id = want_int(&args[0], WHO)?;
+    let cert_path = want_str(&args[1], WHO)?;
+    let passphrase = match &args[2] {
+        Value::Str(s) => s.to_string(),
+        Value::Null => String::new(),
+        other => {
+            return Err(format!(
+                "{} expects a passphrase string or null for key_path, found {}",
+                WHO,
+                type_name(other)
+            ))
+        }
+    };
+    let opts = parse_tls_server_opts(args.get(3), WHO)?;
+    let conn = match lookup(id) {
+        Some(Sock::Stream(c)) => c,
+        Some(_) => return Err(format!("{}: handle {} is not a TCP stream", WHO, id)),
+        None => return Err(format!("{}: handle {} is not open", WHO, id)),
+    };
+
+    // Resume an in-progress non-blocking TLS handshake if present.
+    let is_handshaking = matches!(&*conn.stream.lock().unwrap(), ConnStream::TlsHandshaking(_));
+    if is_handshaking {
+        let mut guard = conn.stream.lock().unwrap();
+        let ConnStream::TlsHandshaking(ref mut slot) = *guard else {
+            unreachable!();
+        };
+        let Some(mid) = slot.take() else {
+            return err(format!("{}: TLS handshake already failed", WHO));
+        };
+        let hs_res = if opts.nonblocking {
+            let _ = mid.get_ref().set_nonblocking(true);
+            mid.handshake()
+        } else {
+            let _ = mid.get_ref().set_nonblocking(false);
+            let timeout = opts
+                .timeout_ms
+                .map(Duration::from_millis)
+                .or_else(default_io_timeout);
+            if let Some(t) = timeout {
+                let _ = mid.get_ref().set_read_timeout(Some(t));
+                let _ = mid.get_ref().set_write_timeout(Some(t));
+            }
+            let _blocked = crate::sched::enter_blocked();
+            mid.handshake()
+        };
+        return match hs_res {
+            Ok(tls) => {
+                let _ = tls.get_ref().set_nonblocking(false);
+                let _ = tls.get_ref().set_read_timeout(None);
+                let _ = tls.get_ref().set_write_timeout(None);
+                let saved_timeout = conn.timeout_ms.load(Ordering::Relaxed);
+                if saved_timeout > 0 {
+                    let dur = Some(Duration::from_millis(saved_timeout as u64));
+                    let _ = tls.get_ref().set_read_timeout(dur);
+                    let _ = tls.get_ref().set_write_timeout(dur);
+                }
+                *guard = ConnStream::Tls(Box::new(tls));
+                ok(Value::Int(id))
+            }
+            Err(native_tls::HandshakeError::WouldBlock(next_mid)) => {
+                *slot = Some(Box::new(next_mid));
+                err("would_block")
+            }
+            Err(native_tls::HandshakeError::Failure(e)) => {
+                err(format!("{}: TLS handshake failed: {}", WHO, e))
+            }
+        };
+    }
+
+    // Build acceptor before touching the plain socket so errors keep it intact.
+    let acceptor = match build_tls_acceptor(&cert_path, &passphrase, &opts, WHO) {
+        Ok(a) => a,
+        Err(e) => {
+            if e.starts_with("sandboxed:") || e.starts_with("path outside basedir") {
+                return Err(e);
+            }
+            return err(e);
+        }
+    };
+    if !conn.pending.lock().unwrap().is_empty() {
+        return err(format!("{}: unread buffered bytes remain in stream", WHO));
+    }
+    let saved_timeout = conn.timeout_ms.load(Ordering::Relaxed);
+    let tcp = {
+        let guard = conn.stream.lock().unwrap();
+        match &*guard {
+            ConnStream::Plain(s) => match s.try_clone() {
+                Ok(cloned) => cloned,
+                Err(e) => return err(format!("{}: failed to clone TCP stream: {}", WHO, e)),
+            },
+            ConnStream::Tls(_) => {
+                return err(format!("{}: handle {} is already TLS", WHO, id));
+            }
+            ConnStream::TlsHandshaking(_) => unreachable!(),
+            #[cfg(unix)]
+            ConnStream::Uds(_) => {
+                return err(format!(
+                    "{}: cannot upgrade Unix domain socket handle {}",
+                    WHO, id
+                ));
+            }
+        }
+    };
+
+    if opts.nonblocking {
+        if let Err(e) = tcp.set_nonblocking(true) {
+            return err(io_msg(WHO, &e));
+        }
+        return match acceptor.accept(tcp) {
+            Ok(tls) => {
+                let _ = tls.get_ref().set_nonblocking(false);
+                let _ = tls.get_ref().set_read_timeout(None);
+                let _ = tls.get_ref().set_write_timeout(None);
+                if saved_timeout > 0 {
+                    let dur = Some(Duration::from_millis(saved_timeout as u64));
+                    let _ = tls.get_ref().set_read_timeout(dur);
+                    let _ = tls.get_ref().set_write_timeout(dur);
+                }
+                table().lock().unwrap().remove(&id);
+                drop(conn);
+                let upgraded = Conn::new_tls(tls);
+                upgraded.timeout_ms.store(saved_timeout, Ordering::Relaxed);
+                table()
+                    .lock()
+                    .unwrap()
+                    .insert(id, Sock::Stream(Arc::new(upgraded)));
+                ok(Value::Int(id))
+            }
+            Err(native_tls::HandshakeError::WouldBlock(mid)) => {
+                table().lock().unwrap().remove(&id);
+                drop(conn);
+                let pending = Conn::new_tls_handshaking(mid);
+                pending.timeout_ms.store(saved_timeout, Ordering::Relaxed);
+                table()
+                    .lock()
+                    .unwrap()
+                    .insert(id, Sock::Stream(Arc::new(pending)));
+                err("would_block")
+            }
+            Err(native_tls::HandshakeError::Failure(e)) => {
+                err(format!("{}: TLS handshake failed: {}", WHO, e))
+            }
+        };
+    }
+
+    let _ = tcp.set_nonblocking(false);
+    let timeout = opts
+        .timeout_ms
+        .map(Duration::from_millis)
+        .or_else(default_io_timeout);
+    if let Some(t) = timeout {
+        let _ = tcp.set_read_timeout(Some(t));
+        let _ = tcp.set_write_timeout(Some(t));
+    }
+    let hs_res = {
+        let _blocked = crate::sched::enter_blocked();
+        acceptor.accept(tcp)
+    };
+    match hs_res {
+        Ok(tls) => {
+            let _ = tls.get_ref().set_read_timeout(None);
+            let _ = tls.get_ref().set_write_timeout(None);
+            if saved_timeout > 0 {
+                let dur = Some(Duration::from_millis(saved_timeout as u64));
+                let _ = tls.get_ref().set_read_timeout(dur);
+                let _ = tls.get_ref().set_write_timeout(dur);
+            }
+            table().lock().unwrap().remove(&id);
+            drop(conn);
+            let upgraded = Conn::new_tls(tls);
+            upgraded.timeout_ms.store(saved_timeout, Ordering::Relaxed);
+            table()
+                .lock()
+                .unwrap()
+                .insert(id, Sock::Stream(Arc::new(upgraded)));
+            ok(Value::Int(id))
+        }
+        Err(native_tls::HandshakeError::WouldBlock(_)) => {
+            err(format!("{}: TLS handshake timed out", WHO))
+        }
+        Err(native_tls::HandshakeError::Failure(e)) => {
+            err(format!("{}: TLS handshake failed: {}", WHO, e))
+        }
+    }
+}
+
+#[cfg(all(not(feature = "tls"), not(target_arch = "wasm32")))]
+pub(crate) fn n_tls_accept_upgrade(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "tls_accept_upgrade";
+    if !(3..=4).contains(&args.len()) {
+        return Err(format!(
+            "{} expects 3 or 4 arguments (conn, cert_path, key_pass_or_null, opts?), got {}",
+            WHO,
+            args.len()
+        ));
+    }
+    Err(
+        "tls_accept_upgrade needs the `tls` feature (rebuild the toolchain with --features tls); \
+         the zero-dependency core ships without a TLS stack"
+            .to_string(),
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn n_tls_accept_upgrade(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "tls_accept_upgrade";
+    if !(3..=4).contains(&args.len()) {
+        return Err(format!(
+            "{} expects 3 or 4 arguments (conn, cert_path, key_pass_or_null, opts?), got {}",
+            WHO,
+            args.len()
+        ));
+    }
+    Err("tls_accept_upgrade is not supported on WebAssembly".to_string())
+}
+
 /// `tls_connect(addr, host?, opts?)` -> `ok(conn)` / `err(msg)`.
 ///
 /// Opens a TCP connection to `addr` ("host:port") and immediately performs a
@@ -1726,6 +2214,9 @@ fn n_tls_upgrade(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
             ConnStream::Tls(_) => {
                 return err(format!("{}: handle {} is already TLS", WHO, id));
             }
+            ConnStream::TlsHandshaking(_) => {
+                return err(format!("{}: handle {} is already handshaking TLS", WHO, id));
+            }
             #[cfg(unix)]
             ConnStream::Uds(_) => {
                 return err(format!(
@@ -1822,6 +2313,10 @@ fn n_tls_peer_cert(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> 
                 Ok(None) => ok(Value::Null),
                 Err(e) => err(format!("{}: {}", WHO, e)),
             },
+            ConnStream::TlsHandshaking(_) => err(format!(
+                "{}: handle {} TLS handshake not completed",
+                WHO, id
+            )),
             ConnStream::Plain(_) => err(format!("{}: handle {} is not a TLS connection", WHO, id)),
             #[cfg(unix)]
             ConnStream::Uds(_) => err(format!("{}: handle {} is not a TLS connection", WHO, id)),
@@ -2078,6 +2573,104 @@ fn n_tcp_write(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
     {
         Ok(()) => ok(Value::Int(text.len() as i64)),
         Err(e) => err(io_msg("tcp_write", &e)),
+    }
+}
+
+/// `tcp_read_into(conn, buf, off?, max_len?)` -> `ok(bytes_read)` / `err(msg)`.
+/// Reads directly into a mutable `bytes`, `iobuf`, or `arena_slice` with zero
+/// intermediate heap allocation. For `iobuf`, advances `len` when bytes arrive.
+fn n_tcp_read_into(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "tcp_read_into";
+    if !(2..=4).contains(&args.len()) {
+        return Err(format!(
+            "{} expects 2 to 4 arguments, got {}",
+            WHO,
+            args.len()
+        ));
+    }
+    let id = want_int(&args[0], WHO)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = id;
+        collections::with_byte_slice_mut(&args[1], args.get(2), args.get(3), WHO, |_dst| {
+            Ok((
+                0,
+                err("tcp_read_into: networking is not available in WebAssembly")?,
+            ))
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let conn = get_stream(id, WHO)?;
+        collections::with_byte_slice_mut(&args[1], args.get(2), args.get(3), WHO, |dst| {
+            if dst.len() > MAX_READ_BYTES as usize {
+                return Ok((
+                    0,
+                    err(format!(
+                        "{}: max_len must be between 0 and {}",
+                        WHO, MAX_READ_BYTES
+                    ))?,
+                ));
+            }
+            if dst.is_empty() {
+                return Ok((0, ok(Value::Int(0))?));
+            }
+            {
+                let mut pending = conn.pending.lock().unwrap();
+                if !pending.is_empty() {
+                    let take = pending.len().min(dst.len());
+                    dst[..take].copy_from_slice(&pending[..take]);
+                    pending.drain(..take);
+                    return Ok((take, ok(Value::Int(take as i64))?));
+                }
+            }
+            let mut stream = conn.stream.lock().unwrap();
+            let res = {
+                let _blocked = crate::sched::enter_blocked();
+                stream.read(dst)
+            };
+            match res {
+                Ok(n) => Ok((n, ok(Value::Int(n as i64))?)),
+                Err(e) => Ok((0, err(io_msg(WHO, &e))?)),
+            }
+        })
+    }
+}
+
+/// `tcp_write_from(conn, buf, off?, len?)` -> `ok(bytes_written)` / `err(msg)`.
+/// Writes directly from `string`, `bytes`, `iobuf`, or `arena_slice` with zero
+/// intermediate heap allocation.
+fn n_tcp_write_from(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "tcp_write_from";
+    if !(2..=4).contains(&args.len()) {
+        return Err(format!(
+            "{} expects 2 to 4 arguments, got {}",
+            WHO,
+            args.len()
+        ));
+    }
+    let id = want_int(&args[0], WHO)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = id;
+        collections::with_byte_slice(&args[1], args.get(2), args.get(3), WHO, |_src| {
+            err("tcp_write_from: networking is not available in WebAssembly")
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let conn = get_stream(id, WHO)?;
+        collections::with_byte_slice(&args[1], args.get(2), args.get(3), WHO, |src| {
+            let mut stream = conn.stream.lock().unwrap();
+            let res = {
+                let _blocked = crate::sched::enter_blocked();
+                stream.write_all(src).and_then(|_| stream.flush())
+            };
+            match res {
+                Ok(()) => ok(Value::Int(src.len() as i64)),
+                Err(e) => err(io_msg(WHO, &e)),
+            }
+        })
     }
 }
 
@@ -10065,7 +10658,12 @@ pub(crate) mod yamring_rt {
     pub const OP_NOP: u8 = 0;
     pub const OP_RECV: u8 = 2;
     pub const OP_SEND: u8 = 3;
+    pub const OP_READ: u8 = 4;
+    pub const OP_WRITE: u8 = 5;
     pub const OP_POLL_ADD: u8 = 7;
+    pub const OP_FSYNC: u8 = 10;
+
+    pub const SQE_OFFSET: u8 = 1 << 2;
 
     #[allow(dead_code)]
     pub const ENTER_GETEVENTS: u32 = 1;
@@ -10135,6 +10733,7 @@ pub(crate) mod yamring_rt {
     struct HostSqOp {
         sqe: YamRingSqe,
         sock_id: Option<i64>,
+        file_id: Option<i64>,
     }
 
     struct RingInstance {
@@ -10222,6 +10821,18 @@ pub(crate) mod yamring_rt {
         (handle_or_fd as i32, None)
     }
 
+    fn resolve_fd_or_file(handle_or_fd: i64) -> (i32, Option<i64>) {
+        #[cfg(unix)]
+        if let Some(fd) = super::super::file::raw_fd_of_file(handle_or_fd) {
+            return (fd, Some(handle_or_fd));
+        }
+        #[cfg(not(unix))]
+        if super::super::file::has_handle(handle_or_fd) {
+            return (handle_or_fd as i32, Some(handle_or_fd));
+        }
+        (handle_or_fd as i32, None)
+    }
+
     pub fn open_ring(entries: u32) -> Result<i64, String> {
         let cap = entries.clamp(8, 4096).next_power_of_two();
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -10302,7 +10913,11 @@ pub(crate) mod yamring_rt {
         if g.kernel_fd >= 0 {
             g.staged_sqes.push(sqe);
         } else {
-            g.host_sq.push(HostSqOp { sqe, sock_id });
+            g.host_sq.push(HostSqOp {
+                sqe,
+                sock_id,
+                file_id: None,
+            });
         }
         Ok(())
     }
@@ -10340,7 +10955,11 @@ pub(crate) mod yamring_rt {
         if g.kernel_fd >= 0 {
             g.staged_sqes.push(sqe);
         } else {
-            g.host_sq.push(HostSqOp { sqe, sock_id });
+            g.host_sq.push(HostSqOp {
+                sqe,
+                sock_id,
+                file_id: None,
+            });
         }
         Ok(())
     }
@@ -10380,7 +10999,128 @@ pub(crate) mod yamring_rt {
         if g.kernel_fd >= 0 {
             g.staged_sqes.push(sqe);
         } else {
-            g.host_sq.push(HostSqOp { sqe, sock_id });
+            g.host_sq.push(HostSqOp {
+                sqe,
+                sock_id,
+                file_id: None,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn submit_pread_iobuf(
+        ring_id: i64,
+        handle_or_fd: i64,
+        buf: Arc<IoBufData>,
+        max_len: usize,
+        offset: u64,
+        user_data: u64,
+    ) -> Result<(), String> {
+        let ring = get_ring(ring_id, "yamring_submit_pread_iobuf")?;
+        let (fd, file_id) = resolve_fd_or_file(handle_or_fd);
+        if fd < 0 {
+            return Err("yamring_submit_pread_iobuf: invalid descriptor".into());
+        }
+        let (addr, cap) = {
+            let mut guard = buf.inner.lock().unwrap();
+            let cap = guard.slab.capacity().min(max_len).min(u32::MAX as usize);
+            let ptr = guard.slab.as_mut_slice().as_mut_ptr() as u64;
+            (ptr, cap as u32)
+        };
+        let sqe = YamRingSqe {
+            opcode: OP_READ,
+            flags: SQE_OFFSET,
+            fd,
+            addr,
+            addr2: offset,
+            len: cap,
+            user_data,
+            ..Default::default()
+        };
+        let mut g = ring.lock().unwrap();
+        g.pending_bufs.push(PendingIoBuf {
+            user_data,
+            is_recv: true,
+            buf,
+        });
+        if g.kernel_fd >= 0 {
+            g.staged_sqes.push(sqe);
+        } else {
+            g.host_sq.push(HostSqOp {
+                sqe,
+                sock_id: None,
+                file_id,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn submit_pwrite_iobuf(
+        ring_id: i64,
+        handle_or_fd: i64,
+        buf: Arc<IoBufData>,
+        offset: u64,
+        user_data: u64,
+    ) -> Result<(), String> {
+        let ring = get_ring(ring_id, "yamring_submit_pwrite_iobuf")?;
+        let (fd, file_id) = resolve_fd_or_file(handle_or_fd);
+        if fd < 0 {
+            return Err("yamring_submit_pwrite_iobuf: invalid descriptor".into());
+        }
+        let (addr, len) = {
+            let guard = buf.inner.lock().unwrap();
+            let ptr = guard.slab.as_slice().as_ptr() as u64;
+            (ptr, guard.len.min(u32::MAX as usize) as u32)
+        };
+        let sqe = YamRingSqe {
+            opcode: OP_WRITE,
+            flags: SQE_OFFSET,
+            fd,
+            addr,
+            addr2: offset,
+            len,
+            user_data,
+            ..Default::default()
+        };
+        let mut g = ring.lock().unwrap();
+        g.pending_bufs.push(PendingIoBuf {
+            user_data,
+            is_recv: false,
+            buf,
+        });
+        if g.kernel_fd >= 0 {
+            g.staged_sqes.push(sqe);
+        } else {
+            g.host_sq.push(HostSqOp {
+                sqe,
+                sock_id: None,
+                file_id,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn submit_fsync(ring_id: i64, handle_or_fd: i64, user_data: u64) -> Result<(), String> {
+        let ring = get_ring(ring_id, "yamring_submit_fsync")?;
+        let (fd, file_id) = resolve_fd_or_file(handle_or_fd);
+        if fd < 0 {
+            return Err("yamring_submit_fsync: invalid descriptor".into());
+        }
+        let sqe = YamRingSqe {
+            opcode: OP_FSYNC,
+            fd,
+            user_data,
+            ..Default::default()
+        };
+        let mut g = ring.lock().unwrap();
+        if g.kernel_fd >= 0 {
+            g.staged_sqes.push(sqe);
+        } else {
+            g.host_sq.push(HostSqOp {
+                sqe,
+                sock_id: None,
+                file_id,
+            });
         }
         Ok(())
     }
@@ -10519,6 +11259,68 @@ pub(crate) mod yamring_rt {
                             }
                         } else {
                             -9
+                        }
+                    } else {
+                        -9
+                    }
+                }
+                OP_READ => {
+                    if let Some(fid) = op.file_id {
+                        if let Some(pbuf) = g
+                            .pending_bufs
+                            .iter()
+                            .find(|p| p.user_data == sqe.user_data && p.is_recv)
+                        {
+                            let mut guard = pbuf.buf.inner.lock().unwrap();
+                            let cap = (sqe.len as usize).min(guard.slab.capacity());
+                            match super::super::file::pread_handle_into(
+                                fid,
+                                &mut guard.slab.as_mut_slice()[..cap],
+                                sqe.addr2,
+                            ) {
+                                Ok(r) => {
+                                    guard.len = r;
+                                    guard.cursor = 0;
+                                    r as i32
+                                }
+                                Err(_) => -5,
+                            }
+                        } else {
+                            -22
+                        }
+                    } else {
+                        -9
+                    }
+                }
+                OP_WRITE => {
+                    if let Some(fid) = op.file_id {
+                        if let Some(pbuf) = g
+                            .pending_bufs
+                            .iter()
+                            .find(|p| p.user_data == sqe.user_data && !p.is_recv)
+                        {
+                            let guard = pbuf.buf.inner.lock().unwrap();
+                            let n = (sqe.len as usize).min(guard.len);
+                            match super::super::file::pwrite_handle_from(
+                                fid,
+                                &guard.slab.as_slice()[..n],
+                                sqe.addr2,
+                            ) {
+                                Ok(w) => w as i32,
+                                Err(_) => -5,
+                            }
+                        } else {
+                            -22
+                        }
+                    } else {
+                        -9
+                    }
+                }
+                OP_FSYNC => {
+                    if let Some(fid) = op.file_id {
+                        match super::super::file::fdatasync_handle(fid) {
+                            Ok(()) => 0,
+                            Err(_) => -5,
                         }
                     } else {
                         -9
@@ -10704,6 +11506,97 @@ fn n_yamring_submit_recv_iobuf(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Val
         max_len as usize,
         user_data as u64,
     ) {
+        Ok(()) => ok(Value::Int(0)),
+        Err(e) => err(e),
+    }
+}
+
+/// `yamring_submit_pread_iobuf(ring_id, file_or_fd, iobuf, max_len, offset, user_data)` -> `ok(0)`.
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+fn n_yamring_submit_pread_iobuf(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "yamring_submit_pread_iobuf";
+    arity(WHO, &args, 6)?;
+    let ring_id = want_int(&args[0], WHO)?;
+    let file_or_fd = want_int(&args[1], WHO)?;
+    let buf = match &args[2] {
+        Value::IoBuf(b) => Arc::clone(b),
+        other => {
+            return Err(format!(
+                "{} expects an IoBuf, found {}",
+                WHO,
+                type_name(other)
+            ))
+        }
+    };
+    let max_len = want_int(&args[3], WHO)?;
+    if max_len <= 0 {
+        return Err(format!("{}: max_len must be positive", WHO));
+    }
+    let offset = want_int(&args[4], WHO)?;
+    if offset < 0 {
+        return Err(format!("{}: offset must be non-negative", WHO));
+    }
+    let user_data = want_int(&args[5], WHO)?;
+    #[cfg(target_arch = "wasm32")]
+    return err("yamring_submit_pread_iobuf is unsupported on wasm32");
+    #[cfg(not(target_arch = "wasm32"))]
+    match yamring_rt::submit_pread_iobuf(
+        ring_id,
+        file_or_fd,
+        buf,
+        max_len as usize,
+        offset as u64,
+        user_data as u64,
+    ) {
+        Ok(()) => ok(Value::Int(0)),
+        Err(e) => err(e),
+    }
+}
+
+/// `yamring_submit_pwrite_iobuf(ring_id, file_or_fd, iobuf, offset, user_data)` -> `ok(0)`.
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+fn n_yamring_submit_pwrite_iobuf(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "yamring_submit_pwrite_iobuf";
+    arity(WHO, &args, 5)?;
+    let ring_id = want_int(&args[0], WHO)?;
+    let file_or_fd = want_int(&args[1], WHO)?;
+    let buf = match &args[2] {
+        Value::IoBuf(b) => Arc::clone(b),
+        other => {
+            return Err(format!(
+                "{} expects an IoBuf, found {}",
+                WHO,
+                type_name(other)
+            ))
+        }
+    };
+    let offset = want_int(&args[3], WHO)?;
+    if offset < 0 {
+        return Err(format!("{}: offset must be non-negative", WHO));
+    }
+    let user_data = want_int(&args[4], WHO)?;
+    #[cfg(target_arch = "wasm32")]
+    return err("yamring_submit_pwrite_iobuf is unsupported on wasm32");
+    #[cfg(not(target_arch = "wasm32"))]
+    match yamring_rt::submit_pwrite_iobuf(ring_id, file_or_fd, buf, offset as u64, user_data as u64)
+    {
+        Ok(()) => ok(Value::Int(0)),
+        Err(e) => err(e),
+    }
+}
+
+/// `yamring_submit_fsync(ring_id, file_or_fd, user_data)` -> `ok(0)`.
+#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+fn n_yamring_submit_fsync(_ctx: &NativeCtx, args: Vec<Value>) -> Result<Value, String> {
+    const WHO: &str = "yamring_submit_fsync";
+    arity(WHO, &args, 3)?;
+    let ring_id = want_int(&args[0], WHO)?;
+    let file_or_fd = want_int(&args[1], WHO)?;
+    let user_data = want_int(&args[2], WHO)?;
+    #[cfg(target_arch = "wasm32")]
+    return err("yamring_submit_fsync is unsupported on wasm32");
+    #[cfg(not(target_arch = "wasm32"))]
+    match yamring_rt::submit_fsync(ring_id, file_or_fd, user_data as u64) {
         Ok(()) => ok(Value::Int(0)),
         Err(e) => err(e),
     }
@@ -11141,5 +12034,69 @@ mod tests {
         yamring_rt::close_ring(ring).unwrap();
         let _ = table().lock().unwrap().remove(&cid);
         client.join().unwrap();
+    }
+
+    #[test]
+    fn yamring_file_pread_pwrite_fsync_roundtrip() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("spid3r_yamring_file_{}.bin", std::process::id()));
+        let path_str = path.to_string_lossy().to_string();
+        let ctx = NativeCtx {
+            sched: crate::sched::Scheduler::shared(),
+        };
+        let open_res = super::super::file::n_file_open(
+            &ctx,
+            vec![Value::Str(path_str.clone().into()), Value::Str("w+".into())],
+        )
+        .unwrap();
+        let fh = match open_res {
+            Value::Result(r) => match &r.0 {
+                Ok(Value::Int(id)) => *id,
+                other => panic!("expected ok(int), got {:?}", other),
+            },
+            other => panic!("expected Result(ok), got {:?}", other),
+        };
+
+        let w0 = Arc::new(crate::value::IoBufData::with_capacity(64).unwrap());
+        let w1 = Arc::new(crate::value::IoBufData::with_capacity(64).unwrap());
+        let p0 = b"page0\x00binary\xffpayload";
+        let p1 = b"page1\x00at4k\xfe\xfd";
+        {
+            let mut g = w0.inner.lock().unwrap();
+            g.slab.as_mut_slice()[..p0.len()].copy_from_slice(p0);
+            g.len = p0.len();
+        }
+        {
+            let mut g = w1.inner.lock().unwrap();
+            g.slab.as_mut_slice()[..p1.len()].copy_from_slice(p1);
+            g.len = p1.len();
+        }
+
+        let ring = yamring_rt::open_ring(32).unwrap();
+        yamring_rt::submit_pwrite_iobuf(ring, fh, Arc::clone(&w0), 0, 201).unwrap();
+        yamring_rt::submit_pwrite_iobuf(ring, fh, Arc::clone(&w1), 4096, 202).unwrap();
+        yamring_rt::submit_fsync(ring, fh, 203).unwrap();
+        assert_eq!(yamring_rt::enter_ring(ring, 3, 3).unwrap(), 3);
+        let wcqes = yamring_rt::drain_cqes(ring, 16).unwrap();
+        assert_eq!(wcqes.len(), 3);
+        assert_eq!(wcqes[0].res, p0.len() as i32);
+        assert_eq!(wcqes[1].res, p1.len() as i32);
+        assert_eq!(wcqes[2].res, 0);
+
+        let r0 = Arc::new(crate::value::IoBufData::with_capacity(64).unwrap());
+        let r1 = Arc::new(crate::value::IoBufData::with_capacity(64).unwrap());
+        yamring_rt::submit_pread_iobuf(ring, fh, Arc::clone(&r0), p0.len(), 0, 301).unwrap();
+        yamring_rt::submit_pread_iobuf(ring, fh, Arc::clone(&r1), p1.len(), 4096, 302).unwrap();
+        assert_eq!(yamring_rt::enter_ring(ring, 2, 2).unwrap(), 2);
+        let rcqes = yamring_rt::drain_cqes(ring, 16).unwrap();
+        assert_eq!(rcqes.len(), 2);
+        assert_eq!(rcqes[0].res, p0.len() as i32);
+        assert_eq!(rcqes[1].res, p1.len() as i32);
+
+        assert_eq!(&r0.inner.lock().unwrap().slab.as_slice()[..p0.len()], p0);
+        assert_eq!(&r1.inner.lock().unwrap().slab.as_slice()[..p1.len()], p1);
+
+        yamring_rt::close_ring(ring).unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }

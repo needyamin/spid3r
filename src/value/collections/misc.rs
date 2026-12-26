@@ -3309,6 +3309,603 @@ pub fn bytes_from_base64(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn resolve_span_bounds(
+    total: usize,
+    off_arg: Option<&Value>,
+    len_arg: Option<&Value>,
+    who: &str,
+) -> Result<(usize, usize), String> {
+    let off = match off_arg {
+        None | Some(Value::Null) => 0usize,
+        Some(v) => {
+            let i = want_int(v, who)?;
+            if i < 0 {
+                return Err(format!("{}: negative offset {}", who, i));
+            }
+            i as usize
+        }
+    };
+    if off > total {
+        return Err(format!(
+            "{}: offset {} out of bounds for length {}",
+            who, off, total
+        ));
+    }
+    let len = match len_arg {
+        None | Some(Value::Null) => total - off,
+        Some(v) => {
+            let i = want_int(v, who)?;
+            if i < 0 {
+                return Err(format!("{}: negative length {}", who, i));
+            }
+            i as usize
+        }
+    };
+    match off.checked_add(len) {
+        Some(end) if end <= total => Ok((off, len)),
+        _ => Err(format!(
+            "{}: offset {} + len {} out of bounds for length {}",
+            who, off, len, total
+        )),
+    }
+}
+
+/// Zero-copy read borrow over `Str`, `Bytes`, `IoBuf`, or `ArenaSlice` with
+/// optional `(offset, len)` sub-slice validation.
+pub(crate) fn with_byte_slice<R>(
+    v: &Value,
+    off_arg: Option<&Value>,
+    len_arg: Option<&Value>,
+    who: &str,
+    f: impl FnOnce(&[u8]) -> Result<R, String>,
+) -> Result<R, String> {
+    match v {
+        Value::Str(s) => {
+            let bytes = s.as_bytes();
+            let (off, len) = resolve_span_bounds(bytes.len(), off_arg, len_arg, who)?;
+            f(&bytes[off..off + len])
+        }
+        Value::Bytes(b) => {
+            let guard = b.lock().unwrap();
+            let (off, len) = resolve_span_bounds(guard.len(), off_arg, len_arg, who)?;
+            f(&guard[off..off + len])
+        }
+        Value::IoBuf(d) => {
+            let guard = d.inner.lock().unwrap();
+            let (off, len) = resolve_span_bounds(guard.len, off_arg, len_arg, who)?;
+            f(&guard.slab.as_slice()[off..off + len])
+        }
+        Value::ArenaSlice(s) => {
+            let guard = s.buf.inner.lock().unwrap();
+            let (off, len) = resolve_span_bounds(s.len, off_arg, len_arg, who)?;
+            let start = s.offset + off;
+            f(&guard.slab.as_slice()[start..start + len])
+        }
+        other => Err(format!(
+            "{} expects string, bytes, iobuf, or arena_slice, found {}",
+            who,
+            crate::value::type_name(other)
+        )),
+    }
+}
+
+/// Zero-copy mutable borrow over `Bytes`, `IoBuf`, or `ArenaSlice` with
+/// optional `(offset, len)` validation. For `IoBuf`, bounds check against
+/// `slab.capacity()` (matching `iobuf.set`/`fill`/`copy_from`), and `f`
+/// returns `(bytes_written, R)` so `IoBufInner::len` advances to
+/// `max(len, off + bytes_written)` when `bytes_written > 0`.
+pub(crate) fn with_byte_slice_mut<R>(
+    v: &Value,
+    off_arg: Option<&Value>,
+    len_arg: Option<&Value>,
+    who: &str,
+    f: impl FnOnce(&mut [u8]) -> Result<(usize, R), String>,
+) -> Result<R, String> {
+    match v {
+        Value::Bytes(b) => {
+            let mut guard = b.lock().unwrap();
+            let (off, len) = resolve_span_bounds(guard.len(), off_arg, len_arg, who)?;
+            let (_, res) = f(&mut guard[off..off + len])?;
+            Ok(res)
+        }
+        Value::IoBuf(d) => {
+            let mut guard = d.inner.lock().unwrap();
+            let cap = guard.slab.capacity();
+            let (off, len) = resolve_span_bounds(cap, off_arg, len_arg, who)?;
+            let (written, res) = f(&mut guard.slab.as_mut_slice()[off..off + len])?;
+            if written > 0 && off + written > guard.len {
+                guard.len = off + written;
+            }
+            Ok(res)
+        }
+        Value::ArenaSlice(s) => {
+            let mut guard = s.buf.inner.lock().unwrap();
+            let (off, len) = resolve_span_bounds(s.len, off_arg, len_arg, who)?;
+            let start = s.offset + off;
+            if start
+                .checked_add(len)
+                .is_none_or(|end| end > guard.slab.capacity())
+            {
+                return Err(format!(
+                    "{}: arena_slice offset {} + len {} out of backing capacity {}",
+                    who,
+                    start,
+                    len,
+                    guard.slab.capacity()
+                ));
+            }
+            let (_, res) = f(&mut guard.slab.as_mut_slice()[start..start + len])?;
+            Ok(res)
+        }
+        other => Err(format!(
+            "{} expects bytes, iobuf, or arena_slice, found {}",
+            who,
+            crate::value::type_name(other)
+        )),
+    }
+}
+
+#[inline]
+fn bytes_ref_addr(cell: &Ref<Vec<u8>>) -> usize {
+    Arc::as_ptr(cell) as usize
+}
+
+#[inline]
+fn iobuf_arc_addr(buf: &Arc<crate::value::IoBufData>) -> usize {
+    Arc::as_ptr(buf) as usize
+}
+
+/// Zero-copy simultaneous read borrow over two byte containers (`Str`, `Bytes`,
+/// `IoBuf`, or `ArenaSlice`), safely handling same-backing-buffer aliasing and
+/// locking distinct buffers in canonical address order to prevent ABBA deadlocks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn with_two_byte_slices<R>(
+    a: &Value,
+    a_off: Option<&Value>,
+    a_len: Option<&Value>,
+    b: &Value,
+    b_off: Option<&Value>,
+    b_len: Option<&Value>,
+    who: &str,
+    f: impl FnOnce(&[u8], &[u8]) -> Result<R, String>,
+) -> Result<R, String> {
+    enum BufLock {
+        Str,
+        Bytes(usize),
+        IoBuf(usize),
+    }
+    let kind_a = match a {
+        Value::Str(_) => BufLock::Str,
+        Value::Bytes(r) => BufLock::Bytes(bytes_ref_addr(r)),
+        Value::IoBuf(d) => BufLock::IoBuf(iobuf_arc_addr(d)),
+        Value::ArenaSlice(s) => BufLock::IoBuf(iobuf_arc_addr(&s.buf)),
+        other => {
+            return Err(format!(
+                "{} expects string, bytes, iobuf, or arena_slice, found {}",
+                who,
+                crate::value::type_name(other)
+            ))
+        }
+    };
+    let kind_b = match b {
+        Value::Str(_) => BufLock::Str,
+        Value::Bytes(r) => BufLock::Bytes(bytes_ref_addr(r)),
+        Value::IoBuf(d) => BufLock::IoBuf(iobuf_arc_addr(d)),
+        Value::ArenaSlice(s) => BufLock::IoBuf(iobuf_arc_addr(&s.buf)),
+        other => {
+            return Err(format!(
+                "{} expects string, bytes, iobuf, or arena_slice, found {}",
+                who,
+                crate::value::type_name(other)
+            ))
+        }
+    };
+
+    // Same-backing-buffer fast path (no double lock).
+    match (&kind_a, &kind_b) {
+        (BufLock::Bytes(pa), BufLock::Bytes(pb)) if pa == pb => {
+            let Value::Bytes(ra) = a else { unreachable!() };
+            let guard = ra.lock().unwrap();
+            let (oa, la) = resolve_span_bounds(guard.len(), a_off, a_len, who)?;
+            let (ob, lb) = resolve_span_bounds(guard.len(), b_off, b_len, who)?;
+            return f(&guard[oa..oa + la], &guard[ob..ob + lb]);
+        }
+        (BufLock::IoBuf(pa), BufLock::IoBuf(pb)) if pa == pb => {
+            let (arc, base_a, total_a) = match a {
+                Value::IoBuf(d) => (d, 0usize, None),
+                Value::ArenaSlice(s) => (&s.buf, s.offset, Some(s.len)),
+                _ => unreachable!(),
+            };
+            let (base_b, total_b) = match b {
+                Value::IoBuf(_) => (0usize, None),
+                Value::ArenaSlice(s) => (s.offset, Some(s.len)),
+                _ => unreachable!(),
+            };
+            let guard = arc.inner.lock().unwrap();
+            let (oa, la) = resolve_span_bounds(total_a.unwrap_or(guard.len), a_off, a_len, who)?;
+            let (ob, lb) = resolve_span_bounds(total_b.unwrap_or(guard.len), b_off, b_len, who)?;
+            let raw = guard.slab.as_slice();
+            let sa = base_a + oa;
+            let sb = base_b + ob;
+            return f(&raw[sa..sa + la], &raw[sb..sb + lb]);
+        }
+        (BufLock::Str, _) => {
+            let Value::Str(sa) = a else { unreachable!() };
+            let ba = sa.as_bytes();
+            let (oa, la) = resolve_span_bounds(ba.len(), a_off, a_len, who)?;
+            return with_byte_slice(b, b_off, b_len, who, |sb| f(&ba[oa..oa + la], sb));
+        }
+        (_, BufLock::Str) => {
+            let Value::Str(sb) = b else { unreachable!() };
+            let bb = sb.as_bytes();
+            let (ob, lb) = resolve_span_bounds(bb.len(), b_off, b_len, who)?;
+            return with_byte_slice(a, a_off, a_len, who, |sa| f(sa, &bb[ob..ob + lb]));
+        }
+        _ => {}
+    }
+
+    // Two distinct locked backing buffers: acquire in canonical address order.
+    let addr_a = match kind_a {
+        BufLock::Bytes(p) | BufLock::IoBuf(p) => p,
+        BufLock::Str => unreachable!(),
+    };
+    let addr_b = match kind_b {
+        BufLock::Bytes(p) | BufLock::IoBuf(p) => p,
+        BufLock::Str => unreachable!(),
+    };
+    if addr_a < addr_b {
+        with_byte_slice(a, a_off, a_len, who, |sa| {
+            with_byte_slice(b, b_off, b_len, who, |sb| f(sa, sb))
+        })
+    } else {
+        with_byte_slice(b, b_off, b_len, who, |sb| {
+            with_byte_slice(a, a_off, a_len, who, |sa| f(sa, sb))
+        })
+    }
+}
+
+/// Snapshot raw bytes from `Str`, `Bytes`, `IoBuf`, or `ArenaSlice` at `(off, len)`.
+pub(crate) fn copy_byte_slice(
+    v: &Value,
+    off_arg: Option<&Value>,
+    len_arg: Option<&Value>,
+    who: &str,
+) -> Result<Vec<u8>, String> {
+    with_byte_slice(v, off_arg, len_arg, who, |s| {
+        crate::budget::charge_active_budget_bytes(s.len())?;
+        Ok(s.to_vec())
+    })
+}
+
+fn want_f64_or_int(v: &Value, who: &str) -> Result<f64, String> {
+    match v {
+        Value::Float(f) => Ok(*f),
+        Value::Int(i) => Ok(*i as f64),
+        other => Err(format!(
+            "{} expects a float or int, found {}",
+            who,
+            crate::value::type_name(other)
+        )),
+    }
+}
+
+fn write_endian_i32(
+    cell: &Ref<Vec<u8>>,
+    name: &str,
+    args: &[Value],
+    be: bool,
+) -> Result<Value, String> {
+    if args.len() != 1 && args.len() != 2 {
+        return Err(format!(
+            "bytes.{} expects 1 or 2 arguments, got {}",
+            name,
+            args.len()
+        ));
+    }
+    let who = format!("bytes.{}", name);
+    let val = want_int(if args.len() == 1 { &args[0] } else { &args[1] }, &who)?;
+    if !(i32::MIN as i64..=i32::MAX as i64).contains(&val) {
+        return Err(format!(
+            "{}: value {} out of i32 range ({}..={})",
+            who,
+            val,
+            i32::MIN,
+            i32::MAX
+        ));
+    }
+    let arr = if be {
+        (val as i32).to_be_bytes()
+    } else {
+        (val as i32).to_le_bytes()
+    };
+    write_bytes_endian(cell, &who, args, arr)
+}
+
+fn write_endian_u64(
+    cell: &Ref<Vec<u8>>,
+    name: &str,
+    args: &[Value],
+    be: bool,
+) -> Result<Value, String> {
+    if args.len() != 1 && args.len() != 2 {
+        return Err(format!(
+            "bytes.{} expects 1 or 2 arguments, got {}",
+            name,
+            args.len()
+        ));
+    }
+    let who = format!("bytes.{}", name);
+    let val = want_int(if args.len() == 1 { &args[0] } else { &args[1] }, &who)?;
+    let arr = if be {
+        (val as u64).to_be_bytes()
+    } else {
+        (val as u64).to_le_bytes()
+    };
+    write_bytes_endian(cell, &who, args, arr)
+}
+
+fn write_endian_f64(
+    cell: &Ref<Vec<u8>>,
+    name: &str,
+    args: &[Value],
+    be: bool,
+) -> Result<Value, String> {
+    if args.len() != 1 && args.len() != 2 {
+        return Err(format!(
+            "bytes.{} expects 1 or 2 arguments, got {}",
+            name,
+            args.len()
+        ));
+    }
+    let who = format!("bytes.{}", name);
+    let val = want_f64_or_int(if args.len() == 1 { &args[0] } else { &args[1] }, &who)?;
+    let arr = if be {
+        val.to_be_bytes()
+    } else {
+        val.to_le_bytes()
+    };
+    write_bytes_endian(cell, &who, args, arr)
+}
+
+#[inline]
+fn check_span_usize(offset: &Value, width: usize, len: usize, who: &str) -> Result<usize, String> {
+    check_bytes_span(offset, width, len, who)
+}
+
+pub(crate) fn slice_cmp_i64(a: &[u8], b: &[u8]) -> i64 {
+    match a.cmp(b) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+pub(crate) fn copy_into_bytes_cell(cell: &Ref<Vec<u8>>, args: &[Value]) -> Result<Value, String> {
+    const WHO: &str = "bytes.copy_from";
+    want(WHO, args, 4)?;
+    let src = &args[0];
+    let src_off_i = want_int(&args[1], WHO)?;
+    let dst_off_i = want_int(&args[2], WHO)?;
+    let len_i = want_int(&args[3], WHO)?;
+    if src_off_i < 0 || dst_off_i < 0 || len_i < 0 {
+        return Err(format!("{}: offset and len must be non-negative", WHO));
+    }
+    let src_off = src_off_i as usize;
+    let dst_off = dst_off_i as usize;
+    let len = len_i as usize;
+    crate::budget::charge_active_budget_bytes(len)?;
+
+    let is_self = matches!(src, Value::Bytes(other) if Arc::ptr_eq(cell, other));
+    if is_self {
+        let mut b = cell.lock().unwrap();
+        let blen = b.len();
+        if src_off.checked_add(len).is_none_or(|e| e > blen) {
+            return Err(format!(
+                "{}: source span {} + {} out of bounds for length {}",
+                WHO, src_off, len, blen
+            ));
+        }
+        if dst_off.checked_add(len).is_none_or(|e| e > blen) {
+            return Err(format!(
+                "{}: destination span {} + {} out of bounds for length {}",
+                WHO, dst_off, len, blen
+            ));
+        }
+        b.copy_within(src_off..src_off + len, dst_off);
+        return Ok(Value::Int(len as i64));
+    }
+
+    let other_addr = match src {
+        Value::Bytes(r) => bytes_ref_addr(r),
+        Value::IoBuf(d) => iobuf_arc_addr(d),
+        Value::ArenaSlice(s) => iobuf_arc_addr(&s.buf),
+        Value::Str(_) => usize::MAX,
+        other => {
+            return Err(format!(
+                "{} expects string, bytes, iobuf, or arena_slice source, found {}",
+                WHO,
+                crate::value::type_name(other)
+            ))
+        }
+    };
+    let my_addr = bytes_ref_addr(cell);
+    let len_val = Value::Int(len_i);
+    let src_off_val = Value::Int(src_off_i);
+    if my_addr < other_addr {
+        let mut b = cell.lock().unwrap();
+        if dst_off.checked_add(len).is_none_or(|e| e > b.len()) {
+            return Err(format!(
+                "{}: destination span {} + {} out of bounds for length {}",
+                WHO,
+                dst_off,
+                len,
+                b.len()
+            ));
+        }
+        with_byte_slice(src, Some(&src_off_val), Some(&len_val), WHO, |s| {
+            b[dst_off..dst_off + len].copy_from_slice(s);
+            Ok(Value::Int(len as i64))
+        })
+    } else {
+        with_byte_slice(src, Some(&src_off_val), Some(&len_val), WHO, |s| {
+            let mut b = cell.lock().unwrap();
+            if dst_off.checked_add(len).is_none_or(|e| e > b.len()) {
+                return Err(format!(
+                    "{}: destination span {} + {} out of bounds for length {}",
+                    WHO,
+                    dst_off,
+                    len,
+                    b.len()
+                ));
+            }
+            b[dst_off..dst_off + len].copy_from_slice(s);
+            Ok(Value::Int(len as i64))
+        })
+    }
+}
+
+pub(crate) fn copy_into_iobuf(
+    dst: &Arc<crate::value::IoBufData>,
+    dst_base: usize,
+    dst_limit: Option<usize>,
+    update_len: bool,
+    who: &str,
+    args: &[Value],
+) -> Result<Value, String> {
+    want(who, args, 4)?;
+    let src = &args[0];
+    let src_off_i = want_int(&args[1], who)?;
+    let dst_off_i = want_int(&args[2], who)?;
+    let len_i = want_int(&args[3], who)?;
+    if src_off_i < 0 || dst_off_i < 0 || len_i < 0 {
+        return Err(format!("{}: offset and len must be non-negative", who));
+    }
+    let src_off = src_off_i as usize;
+    let dst_off = dst_off_i as usize;
+    let len = len_i as usize;
+    crate::budget::charge_active_budget_bytes(len)?;
+
+    let src_same_buf = match src {
+        Value::IoBuf(s) if Arc::ptr_eq(dst, s) => Some((0usize, None)),
+        Value::ArenaSlice(s) if Arc::ptr_eq(dst, &s.buf) => Some((s.offset, Some(s.len))),
+        _ => None,
+    };
+    if let Some((src_base, src_limit)) = src_same_buf {
+        let mut g = dst.inner.lock().unwrap();
+        let src_total = src_limit.unwrap_or(g.len);
+        let dst_total = dst_limit.unwrap_or_else(|| g.slab.capacity());
+        if src_off.checked_add(len).is_none_or(|e| e > src_total) {
+            return Err(format!(
+                "{}: source span {} + {} out of bounds for length {}",
+                who, src_off, len, src_total
+            ));
+        }
+        if dst_off.checked_add(len).is_none_or(|e| e > dst_total) {
+            return Err(format!(
+                "{}: destination span {} + {} out of bounds for length {}",
+                who, dst_off, len, dst_total
+            ));
+        }
+        let abs_src = src_base + src_off;
+        let abs_dst = dst_base + dst_off;
+        g.slab
+            .as_mut_slice()
+            .copy_within(abs_src..abs_src + len, abs_dst);
+        if update_len && abs_dst + len > g.len {
+            g.len = abs_dst + len;
+        }
+        return Ok(Value::Int(len as i64));
+    }
+
+    let other_addr = match src {
+        Value::Bytes(r) => bytes_ref_addr(r),
+        Value::IoBuf(d) => iobuf_arc_addr(d),
+        Value::ArenaSlice(s) => iobuf_arc_addr(&s.buf),
+        Value::Str(_) => usize::MAX,
+        other => {
+            return Err(format!(
+                "{} expects string, bytes, iobuf, or arena_slice source, found {}",
+                who,
+                crate::value::type_name(other)
+            ))
+        }
+    };
+    let my_addr = iobuf_arc_addr(dst);
+    let src_off_val = Value::Int(src_off_i);
+    let len_val = Value::Int(len_i);
+    if my_addr < other_addr {
+        let mut g = dst.inner.lock().unwrap();
+        let dst_total = dst_limit.unwrap_or_else(|| g.slab.capacity());
+        if dst_off.checked_add(len).is_none_or(|e| e > dst_total) {
+            return Err(format!(
+                "{}: destination span {} + {} out of bounds for length {}",
+                who, dst_off, len, dst_total
+            ));
+        }
+        let abs_dst = dst_base + dst_off;
+        with_byte_slice(src, Some(&src_off_val), Some(&len_val), who, |s| {
+            g.slab.as_mut_slice()[abs_dst..abs_dst + len].copy_from_slice(s);
+            if update_len && abs_dst + len > g.len {
+                g.len = abs_dst + len;
+            }
+            Ok(Value::Int(len as i64))
+        })
+    } else {
+        with_byte_slice(src, Some(&src_off_val), Some(&len_val), who, |s| {
+            let mut g = dst.inner.lock().unwrap();
+            let dst_total = dst_limit.unwrap_or_else(|| g.slab.capacity());
+            if dst_off.checked_add(len).is_none_or(|e| e > dst_total) {
+                return Err(format!(
+                    "{}: destination span {} + {} out of bounds for length {}",
+                    who, dst_off, len, dst_total
+                ));
+            }
+            let abs_dst = dst_base + dst_off;
+            g.slab.as_mut_slice()[abs_dst..abs_dst + len].copy_from_slice(s);
+            if update_len && abs_dst + len > g.len {
+                g.len = abs_dst + len;
+            }
+            Ok(Value::Int(len as i64))
+        })
+    }
+}
+
+pub(crate) fn check_slab_span(
+    off_arg: &Value,
+    width: usize,
+    len: usize,
+    who: &str,
+) -> Result<usize, String> {
+    check_span_usize(off_arg, width, len, who)
+}
+
+pub(crate) fn parse_iobuf_fill_byte(v: &Value, who: &str) -> Result<u8, String> {
+    let b = want_int(v, who)?;
+    if !(0..=255).contains(&b) {
+        return Err(format!("{}: byte value must be 0..=255, got {}", who, b));
+    }
+    Ok(b as u8)
+}
+
+pub(crate) fn resolve_fill_span(
+    total: usize,
+    args: &[Value],
+    who: &str,
+) -> Result<(usize, usize), String> {
+    if args.is_empty() || args.len() > 3 {
+        return Err(format!(
+            "{} expects 1 to 3 arguments, got {}",
+            who,
+            args.len()
+        ));
+    }
+    resolve_span_bounds(total, args.get(1), args.get(2), who)
+}
+
+pub(crate) fn parse_f64_arg(v: &Value, who: &str) -> Result<f64, String> {
+    want_f64_or_int(v, who)
+}
+
 pub fn bytes_method(cell: &Ref<Vec<u8>>, name: &str, args: &[Value]) -> Result<Value, String> {
     match name {
         "len" => {
@@ -3489,6 +4086,18 @@ pub fn bytes_method(cell: &Ref<Vec<u8>>, name: &str, args: &[Value]) -> Result<V
             };
             Ok(Value::Int(val as i64))
         }
+        "read_i32_be" | "read_i32_le" => {
+            want(name, args, 1)?;
+            let b = cell.lock().unwrap();
+            let s = check_bytes_span(&args[0], 4, b.len(), &format!("bytes.{}", name))?;
+            let raw = [b[s], b[s + 1], b[s + 2], b[s + 3]];
+            let val = if name.ends_with("_be") {
+                i32::from_be_bytes(raw)
+            } else {
+                i32::from_le_bytes(raw)
+            };
+            Ok(Value::Int(val as i64))
+        }
         "read_i64_be" | "read_i64_le" => {
             want(name, args, 1)?;
             let b = cell.lock().unwrap();
@@ -3510,21 +4119,114 @@ pub fn bytes_method(cell: &Ref<Vec<u8>>, name: &str, args: &[Value]) -> Result<V
             };
             Ok(Value::Int(val))
         }
+        "read_u64_be" | "read_u64_le" => {
+            want(name, args, 1)?;
+            let b = cell.lock().unwrap();
+            let s = check_bytes_span(&args[0], 8, b.len(), &format!("bytes.{}", name))?;
+            let raw = [
+                b[s],
+                b[s + 1],
+                b[s + 2],
+                b[s + 3],
+                b[s + 4],
+                b[s + 5],
+                b[s + 6],
+                b[s + 7],
+            ];
+            let val = if name.ends_with("_be") {
+                u64::from_be_bytes(raw)
+            } else {
+                u64::from_le_bytes(raw)
+            };
+            Ok(Value::Int(val as i64))
+        }
+        "read_f64_be" | "read_f64_le" => {
+            want(name, args, 1)?;
+            let b = cell.lock().unwrap();
+            let s = check_bytes_span(&args[0], 8, b.len(), &format!("bytes.{}", name))?;
+            let raw = [
+                b[s],
+                b[s + 1],
+                b[s + 2],
+                b[s + 3],
+                b[s + 4],
+                b[s + 5],
+                b[s + 6],
+                b[s + 7],
+            ];
+            let val = if name.ends_with("_be") {
+                f64::from_be_bytes(raw)
+            } else {
+                f64::from_le_bytes(raw)
+            };
+            Ok(Value::Float(val))
+        }
         "write_u16_be" => write_endian_u16(cell, name, args, true),
         "write_u16_le" => write_endian_u16(cell, name, args, false),
         "write_u32_be" => write_endian_u32(cell, name, args, true),
         "write_u32_le" => write_endian_u32(cell, name, args, false),
+        "write_i32_be" => write_endian_i32(cell, name, args, true),
+        "write_i32_le" => write_endian_i32(cell, name, args, false),
         "write_i64_be" => write_endian_i64(cell, name, args, true),
         "write_i64_le" => write_endian_i64(cell, name, args, false),
+        "write_u64_be" => write_endian_u64(cell, name, args, true),
+        "write_u64_le" => write_endian_u64(cell, name, args, false),
+        "write_f64_be" => write_endian_f64(cell, name, args, true),
+        "write_f64_le" => write_endian_f64(cell, name, args, false),
+        "copy_from" => copy_into_bytes_cell(cell, args),
+        "fill" => {
+            let who = "bytes.fill";
+            if args.is_empty() || args.len() > 3 {
+                return Err(format!(
+                    "{} expects 1 to 3 arguments, got {}",
+                    who,
+                    args.len()
+                ));
+            }
+            let byte = parse_iobuf_fill_byte(&args[0], who)?;
+            let mut b = cell.lock().unwrap();
+            let (off, len) = resolve_fill_span(b.len(), args, who)?;
+            crate::budget::charge_active_budget_bytes(len)?;
+            b[off..off + len].fill(byte);
+            Ok(Value::Null)
+        }
+        "memcmp" => {
+            const WHO: &str = "bytes.memcmp";
+            want(WHO, args, 4)?;
+            let len_i = want_int(&args[3], WHO)?;
+            if len_i < 0 {
+                return Err(format!("{}: negative length {}", WHO, len_i));
+            }
+            crate::budget::charge_active_budget_bytes(len_i as usize)?;
+            let recv = Value::Bytes(cell.clone());
+            with_two_byte_slices(
+                &recv,
+                Some(&args[0]),
+                Some(&args[3]),
+                &args[1],
+                Some(&args[2]),
+                Some(&args[3]),
+                WHO,
+                |a, b| Ok(Value::Int(slice_cmp_i64(a, b))),
+            )
+        }
         "extend" => {
             want(name, args, 1)?;
             // Snapshot source before locking `cell` so self-aliasing (`b.extend(b)`) cannot deadlock.
             let data: Vec<u8> = match &args[0] {
                 Value::Bytes(other) => other.lock().unwrap().clone(),
+                Value::IoBuf(buf) => {
+                    let g = buf.inner.lock().unwrap();
+                    g.slab.as_slice()[..g.len].to_vec()
+                }
+                Value::ArenaSlice(s) => {
+                    let g = s.buf.inner.lock().unwrap();
+                    g.slab.as_slice()[s.offset..s.offset + s.len].to_vec()
+                }
                 Value::Str(s) => s.as_bytes().to_vec(),
                 other => {
                     return Err(format!(
-                        "bytes.extend expects bytes or string, found {}",
+                        "bytes.extend expects bytes, iobuf, arena_slice, or string, found {}",
                         crate::value::type_name(other)
                     ))
                 }
