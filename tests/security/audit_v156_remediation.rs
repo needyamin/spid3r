@@ -2262,7 +2262,7 @@ fn plan1_p3_bug37_50_link_fluent_chain_checks_instantly() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "Rust check failed: {stderr}");
     assert!(
-        elapsed < std::time::Duration::from_secs(5),
+        elapsed < std::time::Duration::from_secs(15),
         "BUG-37 regression: 50-link fluent chain took {:?}",
         elapsed
     );
@@ -2283,8 +2283,11 @@ fn plan1_p3_bug37_50_link_fluent_chain_checks_instantly() {
     let sh_elapsed = t1.elapsed();
     let sh_err = String::from_utf8_lossy(&sh.stderr);
     assert!(sh.status.success(), "Selfhost check failed: {sh_err}");
+    // Running the full selfhost compiler under the unoptimized debug tree
+    // interpreter in parallel with other tests takes ~11-15s on macos-15-intel,
+    // whereas an O(2^50) regression hangs indefinitely.
     assert!(
-        sh_elapsed < std::time::Duration::from_secs(10),
+        sh_elapsed < std::time::Duration::from_secs(30),
         "BUG-37 selfhost regression: 50-link fluent chain took {:?}",
         sh_elapsed
     );
